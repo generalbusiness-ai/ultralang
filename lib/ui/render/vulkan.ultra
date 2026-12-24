@@ -640,6 +640,19 @@ fn __uvk_create_render_pass (c:UiVulkanCtx, fmt:i64, final_layout:i64) -> i64 ef
   __uvk_w32 sp 24 1
   ptr_write_i64 sp 32 (bytes_ptr aref)
 
+  // External subpass dependency synchronizing prior COLOR_ATTACHMENT_WRITE / TRANSFER_READ
+  // against the next render pass's initial layout transition + COLOR_ATTACHMENT_WRITE
+  // (eliminates SYNC-HAZARD-WRITE-AFTER-WRITE across back-to-back async ring frames).
+  dep = __uvk_z 28
+  dp = bytes_ptr dep
+  __uvk_w32 dp 0  0xFFFFFFFF // VK_SUBPASS_EXTERNAL
+  __uvk_w32 dp 4  0          // dstSubpass = 0
+  __uvk_w32 dp 8  0x1400     // VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | TRANSFER_BIT
+  __uvk_w32 dp 12 0x400      // VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+  __uvk_w32 dp 16 0x900      // VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | TRANSFER_READ_BIT
+  __uvk_w32 dp 20 0x100      // VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+  __uvk_w32 dp 24 0
+
   rpci = __uvk_z 64
   rp = bytes_ptr rpci
   __uvk_w32 rp 0  _VK_STYPE_RENDER_PASS_CI
@@ -647,6 +660,8 @@ fn __uvk_create_render_pass (c:UiVulkanCtx, fmt:i64, final_layout:i64) -> i64 ef
   ptr_write_i64 rp 24 ap
   __uvk_w32 rp 32 1
   ptr_write_i64 rp 40 sp
+  __uvk_w32 rp 48 1
+  ptr_write_i64 rp 56 dp
 
   out = array i64 1
   out[0] = 0
@@ -1495,23 +1510,30 @@ end
 fn __uvk_record_frame (c:UiVulkanCtx, slot:i64, cmd:i64, rp:i64, fb_h:i64, width:i64, height:i64, fl:UiFrameBuffers, clear_r:f32, clear_g:f32, clear_b:f32, clear_a:f32, p_quad:i64, p_tri:i64, p_stroke:i64, p_glyph:i64, p_image:i64) -> i64 effects(read,write,alloc,io)
   base = bytes_ptr c.scr
 
-  // 1. Copy clips & instances directly into persistently mapped ring SSBOs (ZERO vkMapMemory!)
+  // 1. Copy clips & instances directly into persistently mapped ring SSBOs (ZERO vkMapMemory!).
+  // Clamp counts/bytes to fixed SSBO slice capacities so oversized frames never read stale/OOB memory.
   clip_bytes = if fl.clips != 0 then (bytes_len fl.clips) else 0 end
-  if clip_bytes > 0 && clip_bytes <= _VK_SZ_CLIPS
+  if clip_bytes > _VK_SZ_CLIPS; clip_bytes = _VK_SZ_CLIPS; end
+  if clip_bytes > 0
     mem_copy c.ring_clips_ptr[slot] (bytes_ptr fl.clips) clip_bytes
   end
 
   dst_base = c.ring_inst_ptr[slot]
-  q_bytes  = if fl.quads   != 0 then (bytes_len fl.quads)   else 0 end
-  t_bytes  = if fl.tris    != 0 then (bytes_len fl.tris)    else 0 end
-  s_bytes  = if fl.strokes != 0 then (bytes_len fl.strokes) else 0 end
-  g_bytes  = if fl.glyphs  != 0 then (bytes_len fl.glyphs)  else 0 end
-  im_bytes = if fl.images  != 0 then (bytes_len fl.images)  else 0 end
-  if q_bytes  > 0 && q_bytes  <= _VK_SZ_QUAD;   mem_copy (dst_base + _VK_OFF_QUAD)   (bytes_ptr fl.quads)   q_bytes;  end
-  if t_bytes  > 0 && t_bytes  <= _VK_SZ_TRI;    mem_copy (dst_base + _VK_OFF_TRI)    (bytes_ptr fl.tris)    t_bytes;  end
-  if s_bytes  > 0 && s_bytes  <= _VK_SZ_STROKE; mem_copy (dst_base + _VK_OFF_STROKE) (bytes_ptr fl.strokes) s_bytes;  end
-  if g_bytes  > 0 && g_bytes  <= _VK_SZ_GLYPH;  mem_copy (dst_base + _VK_OFF_GLYPH)  (bytes_ptr fl.glyphs)  g_bytes;  end
-  if im_bytes > 0 && im_bytes <= _VK_SZ_IMAGE;  mem_copy (dst_base + _VK_OFF_IMAGE)  (bytes_ptr fl.images)  im_bytes; end
+  q_cnt  = fl.quad_count;   if q_cnt * 80 > _VK_SZ_QUAD;     q_cnt  = _VK_SZ_QUAD / 80;    end
+  t_cnt  = fl.tri_count;    if t_cnt * 64 > _VK_SZ_TRI;      t_cnt  = _VK_SZ_TRI / 64;     end
+  s_cnt  = fl.stroke_count; if s_cnt * 64 > _VK_SZ_STROKE;   s_cnt  = _VK_SZ_STROKE / 64;  end
+  g_cnt  = fl.glyph_count;  if g_cnt * 32 > _VK_SZ_GLYPH;    g_cnt  = _VK_SZ_GLYPH / 32;   end
+  im_cnt = fl.image_count;  if im_cnt * 64 > _VK_SZ_IMAGE;   im_cnt = _VK_SZ_IMAGE / 64;   end
+  q_bytes  = if fl.quads   != 0 then (bytes_len fl.quads)   else 0 end; if q_bytes  > q_cnt * 80;  q_bytes  = q_cnt * 80;  end
+  t_bytes  = if fl.tris    != 0 then (bytes_len fl.tris)    else 0 end; if t_bytes  > t_cnt * 64;  t_bytes  = t_cnt * 64;  end
+  s_bytes  = if fl.strokes != 0 then (bytes_len fl.strokes) else 0 end; if s_bytes  > s_cnt * 64;  s_bytes  = s_cnt * 64;  end
+  g_bytes  = if fl.glyphs  != 0 then (bytes_len fl.glyphs)  else 0 end; if g_bytes  > g_cnt * 32;  g_bytes  = g_cnt * 32;  end
+  im_bytes = if fl.images  != 0 then (bytes_len fl.images)  else 0 end; if im_bytes > im_cnt * 64; im_bytes = im_cnt * 64; end
+  if q_bytes  > 0; mem_copy (dst_base + _VK_OFF_QUAD)   (bytes_ptr fl.quads)   q_bytes;  end
+  if t_bytes  > 0; mem_copy (dst_base + _VK_OFF_TRI)    (bytes_ptr fl.tris)    t_bytes;  end
+  if s_bytes  > 0; mem_copy (dst_base + _VK_OFF_STROKE) (bytes_ptr fl.strokes) s_bytes;  end
+  if g_bytes  > 0; mem_copy (dst_base + _VK_OFF_GLYPH)  (bytes_ptr fl.glyphs)  g_bytes;  end
+  if im_bytes > 0; mem_copy (dst_base + _VK_OFF_IMAGE)  (bytes_ptr fl.images)  im_bytes; end
 
   // 2. Lazily initialize the 5 fixed descriptor sets for this ring slot ONCE (ZERO vkUpdateDescriptorSets/frame!)
   wview = if c.white_tex != 0 then c.white_tex.view else 0 end
@@ -1589,27 +1611,27 @@ fn __uvk_record_frame (c:UiVulkanCtx, slot:i64, cmd:i64, rp:i64, fb_h:i64, width
   ip = if fl.images  != 0 then (bytes_ptr fl.images)  else 0 end
   gp = if fl.glyphs  != 0 then (bytes_ptr fl.glyphs)  else 0 end
 
-  for qi in 0..fl.quad_count
+  for qi in 0..q_cnt
     flg = __uvk_r32 qp (qi * 80 + 36)
     bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
     if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
   end
-  for ti in 0..fl.tri_count
+  for ti in 0..t_cnt
     flg = __uvk_r32 tp (ti * 64 + 48)
     bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
     if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
   end
-  for si in 0..fl.stroke_count
+  for si in 0..s_cnt
     flg = __uvk_r32 sp (si * 64 + 56)
     bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
     if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
   end
-  for ii in 0..fl.image_count
+  for ii in 0..im_cnt
     flg = __uvk_r32 ip (ii * 64 + 60)
     bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
     if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
   end
-  for gi in 0..fl.glyph_count
+  for gi in 0..g_cnt
     flg = __uvk_r32 gp (gi * 32 + 28)
     bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
     if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
@@ -1627,7 +1649,11 @@ fn __uvk_record_frame (c:UiVulkanCtx, slot:i64, cmd:i64, rp:i64, fb_h:i64, width
   end
 
   // 5. Emit contiguous instanced draw runs per sparse active bucket with bind deduplication!
+  // Per-frame external texture descriptor-set cache in `c.scr[800..975]` (11 x {view, ds}) so
+  // multiple image instances referencing the same `tex_id` reuse one descriptor set (zero alloc!).
   ds_arr    = base + 752
+  tex_cache = base + 800
+  tex_cache_n = 0
   last_pipe = 0
   last_ds   = 0
   next_ds   = ds_base + 5
@@ -1639,14 +1665,14 @@ fn __uvk_record_frame (c:UiVulkanCtx, slot:i64, cmd:i64, rp:i64, fb_h:i64, width
     bnd = bucket & 255
 
     // Quads: collapse contiguous matching indices into ONE instanced `vkCmdDraw`!
-    if fl.quad_count > 0
+    if q_cnt > 0
       qi = 0
-      while qi < fl.quad_count
+      while qi < q_cnt
         flg = __uvk_r32 qp (qi * 80 + 36)
         if (ui_gpu_flags_layer flg) == lay && (ui_gpu_flags_band flg) == bnd
           run_s = qi
           qi += 1
-          while qi < fl.quad_count
+          while qi < q_cnt
             f2 = __uvk_r32 qp (qi * 80 + 36)
             if (ui_gpu_flags_layer f2) != lay || (ui_gpu_flags_band f2) != bnd; break; end
             qi += 1
@@ -1665,14 +1691,14 @@ fn __uvk_record_frame (c:UiVulkanCtx, slot:i64, cmd:i64, rp:i64, fb_h:i64, width
     end
 
     // Triangles: contiguous instanced run
-    if fl.tri_count > 0
+    if t_cnt > 0
       ti = 0
-      while ti < fl.tri_count
+      while ti < t_cnt
         flg = __uvk_r32 tp (ti * 64 + 48)
         if (ui_gpu_flags_layer flg) == lay && (ui_gpu_flags_band flg) == bnd
           run_s = ti
           ti += 1
-          while ti < fl.tri_count
+          while ti < t_cnt
             f2 = __uvk_r32 tp (ti * 64 + 48)
             if (ui_gpu_flags_layer f2) != lay || (ui_gpu_flags_band f2) != bnd; break; end
             ti += 1
@@ -1691,14 +1717,14 @@ fn __uvk_record_frame (c:UiVulkanCtx, slot:i64, cmd:i64, rp:i64, fb_h:i64, width
     end
 
     // Strokes: contiguous instanced run
-    if fl.stroke_count > 0
+    if s_cnt > 0
       si = 0
-      while si < fl.stroke_count
+      while si < s_cnt
         flg = __uvk_r32 sp (si * 64 + 56)
         if (ui_gpu_flags_layer flg) == lay && (ui_gpu_flags_band flg) == bnd
           run_s = si
           si += 1
-          while si < fl.stroke_count
+          while si < s_cnt
             f2 = __uvk_r32 sp (si * 64 + 56)
             if (ui_gpu_flags_layer f2) != lay || (ui_gpu_flags_band f2) != bnd; break; end
             si += 1
@@ -1716,9 +1742,9 @@ fn __uvk_record_frame (c:UiVulkanCtx, slot:i64, cmd:i64, rp:i64, fb_h:i64, width
       end
     end
 
-    // Images (external texture per instance)
-    if fl.image_count > 0
-      for ii in 0..fl.image_count
+    // Images (external texture per instance, cached by `tview` within the frame)
+    if im_cnt > 0
+      for ii in 0..im_cnt
         flg = __uvk_r32 ip (ii * 64 + 60)
         if (ui_gpu_flags_layer flg) != lay || (ui_gpu_flags_band flg) != bnd; continue; end
         if last_pipe != p_image; ffi_call(c.fn_cmd_bind_pipe, cmd, 0, p_image); last_pipe = p_image; end
@@ -1729,10 +1755,26 @@ fn __uvk_record_frame (c:UiVulkanCtx, slot:i64, cmd:i64, rp:i64, fb_h:i64, width
           if et != 0 && et.view != 0; tview = et.view; end
         end
         use_ds = ds_im
-        if tview != wview && next_ds < ds_lim
-          use_ds = c.desc_sets[next_ds]
-          __uvk_update_ds_slot c slot use_ds _VK_OFF_IMAGE _VK_SZ_IMAGE tview c.sampler
-          next_ds += 1
+        if tview != wview
+          found_ds = 0
+          for tc in 0..tex_cache_n
+            if (ptr_read_i64 tex_cache (tc * 16)) == tview
+              found_ds = ptr_read_i64 tex_cache (tc * 16 + 8)
+              break
+            end
+          end
+          if found_ds != 0
+            use_ds = found_ds
+          elif next_ds < ds_lim
+            use_ds = c.desc_sets[next_ds]
+            __uvk_update_ds_slot c slot use_ds _VK_OFF_IMAGE _VK_SZ_IMAGE tview c.sampler
+            next_ds += 1
+            if tex_cache_n < 11
+              ptr_write_i64 tex_cache (tex_cache_n * 16) tview
+              ptr_write_i64 tex_cache (tex_cache_n * 16 + 8) use_ds
+              tex_cache_n += 1
+            end
+          end
         end
         if last_ds != use_ds
           ptr_write_i64 ds_arr 0 use_ds
@@ -1744,14 +1786,14 @@ fn __uvk_record_frame (c:UiVulkanCtx, slot:i64, cmd:i64, rp:i64, fb_h:i64, width
     end
 
     // Glyphs: collapse contiguous matching indices into ONE instanced `vkCmdDraw`!
-    if fl.glyph_count > 0
+    if g_cnt > 0
       gi = 0
-      while gi < fl.glyph_count
+      while gi < g_cnt
         flg = __uvk_r32 gp (gi * 32 + 28)
         if (ui_gpu_flags_layer flg) == lay && (ui_gpu_flags_band flg) == bnd
           run_s = gi
           gi += 1
-          while gi < fl.glyph_count
+          while gi < g_cnt
             f2 = __uvk_r32 gp (gi * 32 + 28)
             if (ui_gpu_flags_layer f2) != lay || (ui_gpu_flags_band f2) != bnd; break; end
             gi += 1
