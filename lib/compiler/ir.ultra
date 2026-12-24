@@ -539,6 +539,34 @@ io __u_sym_has_in_cur_mod (c:__UComp, tbl, np, nl) # @effects(read,write,alloc)
   end
   return map_has tbl np nl
 
+io __u_reg_sym_set (c:__UComp, np, nl, rid) # @effects(read,write,alloc)
+  mid = c.cur_mod
+  if mid > 0
+    kb:bytes = __u_mod_key c mid np nl
+    map_set_i64 c.reg_id_map (bytes_ptr kb) (bytes_len kb) rid
+    if (__u_is_mod_priv c mid np nl) == 0
+      if (map_has c.reg_id_map np nl) == 0
+        map_set_i64 c.reg_id_map np nl rid
+      else
+        map_set_i64 c.reg_id_map np nl -2
+      end
+    end
+    return 0
+  end
+  map_set_i64 c.reg_id_map np nl rid
+  return 0
+
+io __u_reg_local_get (c:__UComp, np, nl) # @effects(read,write,alloc)
+  if c.cur_fn_is_pure != 0
+    return -1
+  end
+  mid = c.cur_mod
+  if mid > 0
+    kb:bytes = __u_mod_key c mid np nl
+    return map_get_i64 c.reg_id_map (bytes_ptr kb) (bytes_len kb) -1
+  end
+  return map_get_i64 c.reg_id_map np nl -1
+
 io __u_resolve_alias (c:__UComp, ap, al) # @effects(read,write,alloc)
   mid = c.cur_mod
   if mid <= 0
@@ -3460,18 +3488,19 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) # @
     end
     if (__u_tok_eq c pos "reg_get" 7) != 0
       c.tpos = pos + 1
-      if c.tpos >= end_pos
+      if c.tpos >= end_pos || (__u_tok_kind c c.tpos) != 1
         __u_err c "reg_get expects register name" 29
         return 0
       end
-      rnp = __u_tok_ptr c c.tpos
-      rnl = __u_tok_len c c.tpos
-      c.tpos = c.tpos + 1
-      rid = map_get_i64 c.reg_id_map rnp rnl -1
+      si_r = array i64 2
+      __u_resolve_sym_tok c c.reg_id_map c.tpos end_pos si_r
+      if c.had_err != 0; return 0; end
+      rid = si_r[0]
       if rid < 0
         __u_err c "unknown register in reg_get" 27
         return 0
       end
+      c.tpos = si_r[1]
       dst = __u_alloc_tmp c
       __u_emit c 31 dst rid 0
       return dst
@@ -4143,8 +4172,8 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) # @
       c.last_str_id = -1
       return dst
     end
-    # Live register reference
-    rid = map_get_i64 c.reg_id_map np nl -1
+    # Live register reference (current module only; never inside pure `fn`)
+    rid = __u_reg_local_get c np nl
     if rid >= 0
       c.tpos = pos + 1
       dst = __u_alloc_tmp c
@@ -6603,9 +6632,9 @@ io __u_compile_stmt (c:__UComp) # @effects(read,write,alloc,trap)
       return 0
     end
     inferred_k = c.last_expr_kind
-    # Target is a persistent register (if not shadowed by local)?
+    # Target is a persistent register declared in this module (if not shadowed by local)?
     lslot = map_get_i64 c.loc_map lp ll -1
-    rid = map_get_i64 c.reg_id_map lp ll -1
+    rid = __u_reg_local_get c lp ll
     if lslot < 0 && rid >= 0
       if cop != 0
         old_s = __u_alloc_tmp c
@@ -7658,14 +7687,19 @@ io __u_compile_stmt (c:__UComp) # @effects(read,write,alloc,trap)
       __u_err c "reg_set expects: reg_set <name> <expr>" 38
       return 0
     end
-    rp = __u_tok_ptr c 1
-    rl = __u_tok_len c 1
-    rid = map_get_i64 c.reg_id_map rp rl -1
+    si_rs = array i64 2
+    __u_resolve_sym_tok c c.reg_id_map 1 c.tcnt si_rs
+    if c.had_err != 0; return 0; end
+    rid = si_rs[0]
     if rid < 0
       __u_err c "unknown register in reg_set" 27
       return 0
     end
-    c.tpos = 2
+    if si_rs[1] >= c.tcnt
+      __u_err c "reg_set expects: reg_set <name> <expr>" 38
+      return 0
+    end
+    c.tpos = si_rs[1]
     vs = __u_parse_expr c c.tcnt 1
     if c.had_err != 0; return 0; end
     __u_emit c 32 rid vs 0
@@ -11952,16 +11986,23 @@ io __u_compile_raw (src_p, src_l, err_buf) # @effects(read,write,alloc,trap)
           init_v = 0 - init_v
         end
       end
-      if (map_has c.reg_id_map rnp rnl) == 0
+      if (__u_sym_has_in_cur_mod c c.reg_id_map rnp rnl) == 0
         rid = c.reg_count
-        map_set_i64 c.reg_id_map rnp rnl rid
+        need_reg_mangle = if c.cur_mod > 0 && ((__u_is_mod_priv c c.cur_mod rnp rnl) != 0 || (map_has c.reg_id_map rnp rnl) != 0) then 1 else 0 end
+        __u_reg_sym_set c rnp rnl rid
         rn:bytes = c.reg_names
         rno:vec = c.reg_name_off
         rnlv:vec = c.reg_name_len
         riv:vec = c.reg_init
-        vec_push rno (bytes_len rn)
+        rn_s = bytes_len rn
+        vec_push rno rn_s
+        if need_reg_mangle != 0
+          bytes_push rn "__m" 3
+          bytes_push_i64 rn c.cur_mod
+          bytes_push_u8 rn '_'
+        end
         bytes_push rn rnp rnl
-        vec_push rnlv rnl
+        vec_push rnlv ((bytes_len rn) - rn_s)
         vec_push riv init_v
         c.reg_count = rid + 1
       end
@@ -12327,6 +12368,7 @@ io __u_compile_raw (src_p, src_l, err_buf) # @effects(read,write,alloc,trap)
         floc[cur_fn] = c.next_slot
       end
       cur_fn = tfids[cur_test_idx]
+      c.cur_mod = fm_1b[cur_fn]
       cur_is_test = 1
       cur_test_idx += 1
       map_clear c.loc_map

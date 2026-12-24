@@ -144,3 +144,106 @@ test module_graph_imported_fiber_uses_lexical_scope
   assert_eq (th_bytes_contains out "cannot access private symbol: _helper" 37) 1
   th_rm_rf wd
 end
+
+test module_graph_register_scope_isolates_imported_locals
+  uc = bytes_new 128; th_ultrac_path uc
+  ld = bytes_new 128; th_lib_dir ld
+  wd = bytes_new 128; th_mk_workdir "mg_reg" 6 wd
+  out = bytes_new 256
+
+  # 1. Imported helper (both pure and state-annotated, plus a fiber) must never
+  #    have local `phase` captured by caller's `reg phase`, while intentional
+  #    bare writes inside the declaring module continue to update `reg phase`
+  #    and pure `fn` inside the declaring module still binds locally.
+  helper = bytes_new 512
+  bytes_push helper "io compute () # @effects(pure)\n  phase = 2\n  return phase\nend\n"
+  bytes_push helper "io compute_state () # @effects(state)\n  phase = 2\n  return phase\nend\n"
+  bytes_push helper "fiber f_local () # @effects(read,write,alloc)\n  phase = 2\n  yield 0\n  return phase\nend\n"
+  bytes_push helper "io run_f_local () # @effects(read,write,alloc,io,state,trap)\n  f = fiber_new f_local\n  fiber_step f 0\n  fiber_step f 0\n  return fiber_result f\nend\n"
+  th_write_rel wd "helper.ultra" 12 (bytes_ptr helper) (bytes_len helper)
+
+  main_s = bytes_new 768
+  bytes_push main_s "use ./helper\nstate S\nreg phase 0..3 0\n"
+  bytes_push main_s "fn pure_local () # @effects(pure)\n  phase = 3\n  return phase\nend\n"
+  bytes_push main_s "io bump_own () # @effects(state)\n  phase = 1\n  phase += 2\n  return phase\nend\n"
+  bytes_push main_s "io main () # @effects(read,write,alloc,io,state,trap)\n"
+  bytes_push main_s "  b0 = reg_get phase\n  v1 = compute\n  a1 = reg_get phase\n"
+  bytes_push main_s "  v2 = compute_state\n  a2 = reg_get phase\n"
+  bytes_push main_s "  v3 = run_f_local\n  a3 = reg_get phase\n"
+  bytes_push main_s "  v4 = pure_local\n  a4 = reg_get phase\n"
+  bytes_push main_s "  v5 = bump_own\n  a5 = reg_get phase\n"
+  bytes_push main_s "  println \"{b0} {v1} {a1} {v2} {a2} {v3} {a3} {v4} {a4} {v5} {a5}\"\n  return 0\nend\n"
+  th_write_rel wd "main.ultra" 10 (bytes_ptr main_s) (bytes_len main_s)
+  mp = bytes_new 160; bytes_push mp (bytes_ptr wd) (bytes_len wd); bytes_push mp "/main.ultra"
+  assert_eq (_mg_run uc ld mp out) 0
+  assert_eq (th_expect_eq out "0 2 0 2 0 2 0 3 0 3 3\n" 22 "reg_local_iso" 13) 1
+
+  # 2. Imported helper cannot bare-read or bare-compound-assign caller's register.
+  bad_r = bytes_new 128
+  bytes_push bad_r "io peek () # @effects(state)\n  return phase\nend\n"
+  th_write_rel wd "bad_read.ultra" 14 (bytes_ptr bad_r) (bytes_len bad_r)
+  caller_r = bytes_new 160
+  bytes_push caller_r "use ./bad_read\nstate S\nreg phase 0..3 0\nio main () # @effects(state)\n  return peek\nend\n"
+  th_write_rel wd "caller_read.ultra" 17 (bytes_ptr caller_r) (bytes_len caller_r)
+  crp = bytes_new 160; bytes_push crp (bytes_ptr wd) (bytes_len wd); bytes_push crp "/caller_read.ultra"
+  assert_ne (_mg_run uc ld crp out) 0
+
+  bad_ca = bytes_new 128
+  bytes_push bad_ca "io nudge () # @effects(state)\n  phase += 1\n  return phase\nend\n"
+  th_write_rel wd "bad_ca.ultra" 12 (bytes_ptr bad_ca) (bytes_len bad_ca)
+  caller_ca = bytes_new 160
+  bytes_push caller_ca "use ./bad_ca\nstate S\nreg phase 0..3 0\nio main () # @effects(state)\n  return nudge\nend\n"
+  th_write_rel wd "caller_ca.ultra" 15 (bytes_ptr caller_ca) (bytes_len caller_ca)
+  ccap = bytes_new 160; bytes_push ccap (bytes_ptr wd) (bytes_len wd); bytes_push ccap "/caller_ca.ultra"
+  assert_ne (_mg_run uc ld ccap out) 0
+
+  # 3. Distinct modules declaring the same register name keep independent storage,
+  #    support aliased `reg_get`/`reg_set`, block private `_reg`, and diagnose
+  #    ambiguous unqualified `reg_get`/`reg_set` from a third module.
+  dep_a = bytes_new 256
+  bytes_push dep_a "state A\nreg phase 0..3 1\nreg _priv 0..3 2\n"
+  bytes_push dep_a "io a_bump () # @effects(state)\n  phase = 2\n  return phase\nend\n"
+  bytes_push dep_a "io a_read () # @effects(state)\n  return reg_get phase\nend\n"
+  th_write_rel wd "dep_a.ultra" 11 (bytes_ptr dep_a) (bytes_len dep_a)
+
+  dep_b = bytes_new 256
+  bytes_push dep_b "use ./dep_a as da\nstate B\nreg phase 0..3 3\n"
+  bytes_push dep_b "io main () # @effects(read,write,alloc,io,state,trap)\n"
+  bytes_push dep_b "  x0 = reg_get phase\n  y0 = reg_get da.phase\n"
+  bytes_push dep_b "  _ = da.a_bump\n  x1 = reg_get phase\n  y1 = reg_get da.phase\n"
+  bytes_push dep_b "  reg_set da.phase 0\n  x2 = reg_get phase\n  y2 = da.a_read\n"
+  bytes_push dep_b "  phase = 1\n  x3 = reg_get phase\n  y3 = reg_get da.phase\n"
+  bytes_push dep_b "  println \"{x0} {y0} {x1} {y1} {x2} {y2} {x3} {y3}\"\n  return 0\nend\n"
+  th_write_rel wd "dep_b.ultra" 11 (bytes_ptr dep_b) (bytes_len dep_b)
+  bp = bytes_new 160; bytes_push bp (bytes_ptr wd) (bytes_len wd); bytes_push bp "/dep_b.ultra"
+  assert_eq (_mg_run uc ld bp out) 0
+  assert_eq (th_expect_eq out "3 1 3 2 3 0 1 0\n" 16 "reg_two_mods" 12) 1
+
+  # Private register cannot be read across alias.
+  bad_priv = bytes_new 160
+  bytes_push bad_priv "use ./dep_a as da\nio main () # @effects(state)\n  return reg_get da._priv\nend\n"
+  th_write_rel wd "bad_priv_reg.ultra" 18 (bytes_ptr bad_priv) (bytes_len bad_priv)
+  bpp = bytes_new 160; bytes_push bpp (bytes_ptr wd) (bytes_len wd); bytes_push bpp "/bad_priv_reg.ultra"
+  assert_ne (_mg_run uc ld bpp out) 0
+  assert_eq (th_bytes_contains out "cannot access private symbol: _priv" 35) 1
+
+  # Ambiguous unqualified `reg_get` / `reg_set` from a third module is diagnosed.
+  dep_c = bytes_new 96
+  bytes_push dep_c "state C\nreg phase 0..3 3\n"
+  th_write_rel wd "dep_c.ultra" 11 (bytes_ptr dep_c) (bytes_len dep_c)
+  amb_get = bytes_new 160
+  bytes_push amb_get "use ./dep_a as da\nuse ./dep_c as dc\nio main () # @effects(state)\n  return reg_get phase\nend\n"
+  th_write_rel wd "amb_get.ultra" 13 (bytes_ptr amb_get) (bytes_len amb_get)
+  agp = bytes_new 160; bytes_push agp (bytes_ptr wd) (bytes_len wd); bytes_push agp "/amb_get.ultra"
+  assert_ne (_mg_run uc ld agp out) 0
+  assert_eq (th_bytes_contains out "ambiguous symbol 'phase'" 24) 1
+
+  amb_set = bytes_new 160
+  bytes_push amb_set "use ./dep_a as da\nuse ./dep_c as dc\nio main () # @effects(state)\n  reg_set phase 1\n  return 0\nend\n"
+  th_write_rel wd "amb_set.ultra" 13 (bytes_ptr amb_set) (bytes_len amb_set)
+  asp = bytes_new 160; bytes_push asp (bytes_ptr wd) (bytes_len wd); bytes_push asp "/amb_set.ultra"
+  assert_ne (_mg_run uc ld asp out) 0
+  assert_eq (th_bytes_contains out "ambiguous symbol 'phase'" 24) 1
+
+  th_rm_rf wd
+end
