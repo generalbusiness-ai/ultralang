@@ -95,7 +95,7 @@ test target_desc_all_ten_targets_and_profiles
   assert_eq t4.heap_unmap_nr 11
   assert_eq t4.enable_loop_reg_promo 1
 
-  // 5: linux-riscv64 (RV64IM + TargetDesc TD_DIV_FULL_MULHI64)
+  // 5: linux-riscv64 (RV64IM + TargetDesc TD_DIV_FULL_MULHI64 + nonnull_ext, no RVV)
   t5:TargetDesc = target_desc_default 5
   assert_eq t5.arch (TD_ARCH_RISCV64)
   assert_eq t5.os_abi (TD_OS_LINUX)
@@ -104,6 +104,7 @@ test target_desc_all_ten_targets_and_profiles
   assert_eq t5.vec_bytes 0
   assert_eq t5.div_strategy (TD_DIV_FULL_MULHI64)
   assert_eq t5.bounded_mod_max_k 4
+  assert_eq t5.enable_nonnull_ext 1
   assert_eq t5.enable_loop_idiom_vec 0
 
   // 6: windows-x86_64
@@ -199,7 +200,9 @@ test target_pipeline_format_and_stack_verify_arch_gate
   b5 = bytes_new 1024
   assert_eq (target_desc_format_pipeline 5 (TD_PROF_DEFAULT) b5) 1
   assert_eq (_tp_contains b5 "target=linux-riscv64 (id=5)" 27) 1
+  assert_eq (_tp_contains b5 "[on ] nonnull_ext" 17) 1
   assert_eq (_tp_contains b5 "[on ] divmagic_ub_analyze (strategy=full-mulhi64, bounded_mod_k=4)" 66) 1
+  assert_eq (_tp_contains b5 "[off] loop_idiom_plan" 21) 1
 
   ball = bytes_new 8192
   assert_eq (target_desc_format_pipeline 10 (TD_PROF_DEFAULT) ball) 1
@@ -366,4 +369,100 @@ test target_profile_matrix_and_wasm_mvp_no_simd
   assert_eq (wasm_validate_basic (bytes_ptr w_mvp) (bytes_len w_mvp)) 1
   assert_eq (_tp_wasm_code_has_0xfd w_simd) 1
   assert_eq (_tp_wasm_code_has_0xfd w_mvp) 0
+end
+
+// Count RV64I `beq rs1, x0, imm` instructions (`opcode=0x63, funct3=0, rs2=0`) in emitted code.
+fn _tp_count_rv64_beqz (code:bytes) -> i64 effects(read)
+  n = bytes_len code
+  cnt = 0
+  off = 0
+  while (off + 4) <= n
+    w = (bytes_get code off) | ((bytes_get code (off + 1)) << 8) | ((bytes_get code (off + 2)) << 16) | ((bytes_get code (off + 3)) << 24)
+    if (w & 0x01F0707F) == 0x00000063
+      cnt += 1
+    end
+    off += 4
+  end
+  return cnt
+end
+
+test riscv64_nonnull_ext_elides_proven_guards_and_keeps_nullable
+  src = bytes_new 2048
+  // 0: local allocated array + field + ptr_read/ptr_write -> ALL null guards elided (0 beqz)!
+  bytes_push src "struct Box (a:i64, b:i64)\n"
+  bytes_push src "fn rv_local_alloc (idx:i64) -> i64 effects(read,write,alloc)\n"
+  bytes_push src "  arr = array i64 8\n"
+  bytes_push src "  arr[idx] = 42\n"
+  bytes_push src "  box = alloc Box\n"
+  bytes_push src "  box.a = arr[idx]\n"
+  bytes_push src "  ptr_write_i64 box 8 99\n"
+  bytes_push src "  return box.a + (ptr_read_i64 box 8)\n"
+  bytes_push src "end\n"
+  // 1: branch-guarded nullable parameter (`if p != 0`) -> zero null guards inside guarded body!
+  bytes_push src "fn rv_guarded_param (p:u8[], idx:i64) -> i64 effects(read,write)\n"
+  bytes_push src "  if p != 0\n"
+  bytes_push src "    v = p[idx]\n"
+  bytes_push src "    p[idx] = v + 1\n"
+  bytes_push src "    return v + (ptr_read_u8 p idx)\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return -1\n"
+  bytes_push src "end\n"
+  // 2: unguarded nullable parameter -> MUST keep null guards (>= 2 beqz for read + write)!
+  bytes_push src "fn rv_unguarded_param (p:u8[], idx:i64) -> i64 effects(read,write)\n"
+  bytes_push src "  v = p[idx]\n"
+  bytes_push src "  p[idx] = 7\n"
+  bytes_push src "  return v\n"
+  bytes_push src "end\n"
+  // 3: non-escaping fully-initialized pointer array -> elements proven non-null (0 beqz in read/write)!
+  bytes_push src "fn rv_ptr_array_full () -> i64 effects(read,write,alloc)\n"
+  bytes_push src "  buf = array u8 16\n"
+  bytes_push src "  n = 8\n"
+  bytes_push src "  ptrs = array i64 n\n"
+  bytes_push src "  i = 0\n"
+  bytes_push src "  while i < n\n"
+  bytes_push src "    ptrs[i] = buf + i\n"
+  bytes_push src "    i += 1\n"
+  bytes_push src "  end\n"
+  bytes_push src "  s = 0\n"
+  bytes_push src "  j = 0\n"
+  bytes_push src "  while j < n\n"
+  bytes_push src "    p = ptrs[j]\n"
+  bytes_push src "    ptr_write_u8 p 0 1\n"
+  bytes_push src "    s += ptr_read_u8 p 0\n"
+  bytes_push src "    j += 1\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return s\n"
+  bytes_push src "end\n"
+  // 4: partially-initialized pointer array -> ptrs[4..8) are null, MUST keep null guards (>= 2 beqz)!
+  bytes_push src "fn rv_ptr_array_partial () -> i64 effects(read,write,alloc)\n"
+  bytes_push src "  buf = array u8 16\n"
+  bytes_push src "  ptrs = array i64 8\n"
+  bytes_push src "  i = 0\n"
+  bytes_push src "  while i < 4\n"
+  bytes_push src "    ptrs[i] = buf + i\n"
+  bytes_push src "    i += 1\n"
+  bytes_push src "  end\n"
+  bytes_push src "  s = 0\n"
+  bytes_push src "  j = 0\n"
+  bytes_push src "  while j < 8\n"
+  bytes_push src "    p = ptrs[j]\n"
+  bytes_push src "    ptr_write_u8 p 0 1\n"
+  bytes_push src "    s += ptr_read_u8 p 0\n"
+  bytes_push src "    j += 1\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return s\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  c0:bytes = ultra_emit_riscv64 u 0
+  c1:bytes = ultra_emit_riscv64 u 1
+  c2:bytes = ultra_emit_riscv64 u 2
+  c3:bytes = ultra_emit_riscv64 u 3
+  c4:bytes = ultra_emit_riscv64 u 4
+  assert_eq (_tp_count_rv64_beqz c0) 0
+  assert_eq (_tp_count_rv64_beqz c1) 0
+  assert (_tp_count_rv64_beqz c2) >= 2
+  assert_eq (_tp_count_rv64_beqz c3) 0
+  assert (_tp_count_rv64_beqz c4) >= 2
 end

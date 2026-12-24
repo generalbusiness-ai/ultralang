@@ -310,6 +310,16 @@ Under `RFD0021` (`tools/ultraboot/`), `S1` (built by `S0`) builds `S2`, and `S2`
    - `wasm-mvp` profile (`has_simd = 0`, `vec_bytes = 0`) emitting scalar `mem_find_u8`/`mem_count_u8` with zero `0xFD` bytes for strict MVP runtimes.
    - Enable `div_strategy = FULL_MULHI64` on `linux-riscv64` (`rv64_mulh`/`rv64_mulhu`) using the exact same `divmagic_select_plan` helper.
 
+### Slice 3 (Completed: Deduplication Complete & RISC-V `nonnull_ext`)
+
+1. **Remaining Tier 2 analysis deduplication (`lib/compiler/target_passes.ultra`)**:
+   - Extracted `target_pass_resolve_jmp`, `target_pass_analyze_short_circuit`, `target_pass_compute_live_intervals` (`[iv_lo, iv_hi]`, `slot_dom`, `crosses_call`), `target_pass_analyze_nonneg_nonzero`, and `is_nonnull` seeding into `target_passes.ultra` / `TargetPlan`, removing ~600 duplicated lines across `arm64.ultra` and `x86_64.ultra` with zero codegen delta across all 10 targets.
+2. **RISC-V `nonnull_ext` null-guard elision (`lib/compiler/riscv64.ultra`, `lib/compiler/target_desc.ultra`)**:
+   - Enabled `td.enable_nonnull_ext = 1` on `linux-riscv64` (`id=5`) while keeping `enable_loop_idiom_vec = 0` (no RVV).
+   - Wired shared `target_pass_compute_live_intervals` (`slot_dom`), `target_plan_build` (`is_nonnull`, `insn_nonnull`, `bb_guard_nn`, `slot_ub`), and `nn_gen` tracking into `_rv_emit_fn` and `_rv_emit_builtin`, eliding redundant `beq r, x0` null checks across `ARR_GET`/`ARR_SET`/`FIELD_GET`/`FIELD_SET` and inline pointer/handle builtins while preserving null guards for nullable parameters and partially-initialized/escaping pointer arrays.
+3. **`range.ultra` side-table evaluation**:
+   - Audited all 4,288 lines and all 7 callers of `lib/compiler/range.ultra`. Every range rewrite (constant folding, BCE `204..207`, loop versioning `208..211`, frozen-load hoisting, LICM, CSE, worker split) is 100% target-agnostic and guarded by `u.range_done_fns`, preserving standalone == `--target all` byte-identity across all 10 targets. Because zero target-divergent range rewrites exist today, `range.ultra` remains a single-run Tier 1.5 IR pass rather than adding side-table indirection with no concrete need.
+
 ### Defer (Explicitly Out of Scope for Now)
 
 - **A new unified MIR / LIR**: Ultra's flat 4-word IR + read-only side-table plans (`UltraRangeResult`, `NonNullPlan`, `DivPlan`) already achieves C `-O3` parity on ARM64 and x86-64 with ~1-second self-hosted builds. Introducing a second IR would double maintenance cost without clear payoff.
