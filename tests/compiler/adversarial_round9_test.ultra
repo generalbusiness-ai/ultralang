@@ -1,0 +1,285 @@
+// Adversarial Round 9 regression & stress tests:
+//   1. SW rasterizer `ui_sw_draw_rounded_rect` straight-row border regression (bw > rad / thin rects)
+//   2. Pixel idioms (FILL_U32, BLEND_U32, BLEND_A8_U32) tail/alignment/overlap parity
+//   3. Compiler __NaScratch reuse: stack_arr_sz followed by no-array div/mod function
+//   4. UI Kit 2.0 Tree: OOB parent_idx clamp, collapsed depth>=32 visibility, cycle termination
+//   5. UI Kit 2.0 Table: UTF-8 safe ellipsis truncation & focused_row clamp after row shrink
+//   6. UI Kit 2.0 Combobox/CommandPalette empty-state keyboard nav & UiTextField UTF-8 safety
+
+use ui/core
+use ui/framebuffer
+use ui/event
+use ui/render/sw
+use ui/text/field
+use ui/kit/table
+use ui/kit/tree
+use ui/kit/combobox
+use ui/kit/command
+
+fn __r9_fill_u32 (dst: i64, j0: i64, n: i64, c: i64) -> i64 effects(read,write)
+  j = j0
+  while j < n
+    ptr_write_u32 dst (j << 2) c
+    j += 1
+  end
+  return n
+end
+
+fn __r9_blend_u32 (dst: i64, j0: i64, n: i64, sr: i64, sg: i64, sb: i64, a: i64, ia: i64) -> i64 effects(read,write)
+  j = j0
+  while j < n
+    off = j << 2
+    d = ptr_read_u32 dst off
+    dr = d & 255
+    dg = (d >> 8) & 255
+    db = (d >> 16) & 255
+    nr = (sr * a + dr * ia + 128) >> 8
+    ng = (sg * a + dg * ia + 128) >> 8
+    nb = (sb * a + db * ia + 128) >> 8
+    ptr_write_u32 dst off (nr | (ng << 8) | (nb << 16) | 0xFF000000)
+    j += 1
+  end
+  return n
+end
+
+fn __r9_blend_a8_u32 (dst: i64, cov: i64, j0: i64, n: i64, sr: i64, sg: i64, sb: i64, alpha: i64) -> i64 effects(read,write)
+  j = j0
+  while j < n
+    c = ptr_read_u8 cov j
+    if c != 0
+      a = (c * alpha + 128) >> 8
+      if a > 0
+        ia = 255 - a
+        off = j << 2
+        d = ptr_read_u32 dst off
+        dr = d & 255
+        dg = (d >> 8) & 255
+        db = (d >> 16) & 255
+        nr = (sr * a + dr * ia + 128) >> 8
+        ng = (sg * a + dg * ia + 128) >> 8
+        nb = (sb * a + db * ia + 128) >> 8
+        ptr_write_u32 dst off (nr | (ng << 8) | (nb << 16) | 0xFF000000)
+      end
+    end
+    j += 1
+  end
+  return n
+end
+
+fn __r9_poison_stack_arrs (k: i64) -> i64 effects(read,write,alloc)
+  a0 = array i64 2; a1 = array i64 2; a2 = array i64 2; a3 = array i64 2
+  a4 = array i64 2; a5 = array i64 2; a6 = array i64 2; a7 = array i64 2
+  a0[0] = k; a7[1] = k + 1
+  return a0[0] + a1[0] + a2[0] + a3[0] + a4[0] + a5[0] + a6[0] + a7[1]
+end
+
+fn __r9_no_arr_div_loop (n: i64) -> i64 effects(read,write,alloc)
+  acc = 0
+  for i in 1..(n + 1)
+    b = bytes_new 32
+    bytes_push_u8 b (i & 255)
+    v = i * 97 + (bytes_get b 0)
+    acc = acc + (v / 7) + (v % 13)
+  end
+  return acc
+end
+
+fn __r9_mk_key (k: i64, ch: i64) -> UiEvent effects(read,write,alloc)
+  ev = alloc UiEvent
+  ev.kind = UI_EVT_KEY_DOWN
+  ev.key = k
+  ev.modifiers = 0
+  if ch > 0
+    b = bytes_new 4; bytes_push_u8 b ch
+    ev.text = b
+  else
+    ev.text = 0
+  end
+  return ev
+end
+
+test r9_sw_rounded_rect_straight_row_border_bw_gt_rad
+  fb = ui_fb_new 64 48
+  bg = ui_rgba 10 20 30 255
+  fill = ui_rgba 40 200 60 255
+  bdr = ui_rgba 220 30 40 255
+  ui_fb_clear fb bg
+
+  // Case 1: bw=7 > rad=6 -> row py=y+6 (=16) is inside sy0..sy1 AND inside top border (py < y+7)!
+  ui_sw_draw_rounded_rect fb 10 10 40 28 6 fill 7 bdr 0 0 64 48 0
+  p_top_bdr = ui_fb_get_pixel fb 30 16
+  p_bot_bdr = ui_fb_get_pixel fb 30 31
+  p_interior = ui_fb_get_pixel fb 30 24
+  assert_eq p_top_bdr bdr
+  assert_eq p_bot_bdr bdr
+  assert_eq p_interior fill
+
+  // Case 2: thin rect h=3, rad=6 (clamped to 1), bw=3 -> all 3 rows are solid border!
+  ui_fb_clear fb bg
+  ui_sw_draw_rounded_rect fb 8 10 30 3 6 fill 3 bdr 0 0 64 48 0
+  assert_eq (ui_fb_get_pixel fb 23 11) bdr
+
+  // Case 3: rad=0, bw=4 with rounded clip -> top/bottom straight border rows must be border color
+  ui_fb_clear fb bg
+  ui_sw_draw_rounded_rect fb 8 8 32 24 0 fill 4 bdr 4 4 56 40 8
+  assert_eq (ui_fb_get_pixel fb 24 11) bdr
+  assert_eq (ui_fb_get_pixel fb 24 28) bdr
+  assert_eq (ui_fb_get_pixel fb 24 20) fill
+end
+
+test r9_pixel_idioms_alignment_tails_and_overlap
+  buf = buf_alloc 512
+  cov = buf_alloc 128
+  for i in 0..128; ptr_write_u8 cov i ((i * 37 + 13) & 255); end
+
+  // Non-overlapping tails 0..19 across misaligned offsets +0..+3
+  for mis in 0..4
+    for n in 0..20
+      dst = buf + mis
+      __r9_fill_u32 dst 0 n 0xFF112233
+      for k in 0..n
+        assert_eq (ptr_read_u32 dst (k << 2)) 0xFF112233
+      end
+      __r9_blend_u32 dst 0 n 200 100 50 128 127
+      __r9_blend_a8_u32 dst cov 0 n 40 180 240 200
+      // Verify last pixel against scalar math
+      if n > 0
+        k = n - 1
+        d0 = 0xFF112233
+        r1 = (200 * 128 + (d0 & 255) * 127 + 128) >> 8
+        g1 = (100 * 128 + ((d0 >> 8) & 255) * 127 + 128) >> 8
+        b1 = (50 * 128 + ((d0 >> 16) & 255) * 127 + 128) >> 8
+        cv = ptr_read_u8 cov k
+        ea = (cv * 200 + 128) >> 8
+        if cv != 0 && ea > 0
+          ia = 255 - ea
+          r1 = (40 * ea + r1 * ia + 128) >> 8
+          g1 = (180 * ea + g1 * ia + 128) >> 8
+          b1 = (240 * ea + b1 * ia + 128) >> 8
+        end
+        exp = r1 | (g1 << 8) | (b1 << 16) | 0xFF000000
+        assert_eq (ptr_read_u32 dst (k << 2)) exp
+      end
+    end
+  end
+
+  // Bidirectional overlap on BLEND_A8_U32 (cov inside dst!)
+  ov = buf_alloc 128
+  for i in 0..32; ptr_write_u32 ov (i << 2) (0xFF000000 | ((i * 19) & 255) | (((i * 43) & 255) << 8) | (((i * 71) & 255) << 16)); end
+  ref = buf_alloc 128
+  for i in 0..128; ptr_write_u8 ref i (ptr_read_u8 ov i); end
+  __r9_blend_a8_u32 ov (ov + 3) 0 17 210 90 45 180
+  // Scalar reference on `ref`
+  for j in 0..17
+    c = ptr_read_u8 (ref + 3) j
+    if c != 0
+      a = (c * 180 + 128) >> 8
+      if a > 0
+        ia = 255 - a; off = j << 2; d = ptr_read_u32 ref off
+        nr = (210 * a + (d & 255) * ia + 128) >> 8
+        ng = (90 * a + ((d >> 8) & 255) * ia + 128) >> 8
+        nb = (45 * a + ((d >> 16) & 255) * ia + 128) >> 8
+        ptr_write_u32 ref off (nr | (ng << 8) | (nb << 16) | 0xFF000000)
+      end
+    end
+  end
+  for i in 0..17
+    assert_eq (ptr_read_u32 ov (i << 2)) (ptr_read_u32 ref (i << 2))
+  end
+end
+
+test r9_compiler_scratch_reuse_stack_arr_div_loop
+  assert_eq (__r9_poison_stack_arrs 5) 11
+  r = __r9_no_arr_div_loop 25
+  exp = 0
+  for i in 1..26
+    v = i * 97 + (i & 255)
+    exp = exp + (v / 7) + (v % 13)
+  end
+  assert_eq r exp
+end
+
+test r9_kit2_tree_oob_parent_deep_collapsed_and_cycle
+  // 1. OOB parent_idx clamped to -1 instead of trapping in __tr_rebuild_visible
+  tr = ui_tree_new 8
+  i0 = ui_tree_add_node tr 999 1 "SafeRoot" 8 0 0 1
+  assert_eq i0 0
+  pars:vec = tr.parents
+  assert_eq pars[0] (-1)
+  assert_eq (ui_tree_visible_count tr) 1
+
+  // 2. 40-deep chain with collapsed root -> ONLY root visible (count == 1, not 8!)
+  tr2 = ui_tree_new 8
+  p = ui_tree_add_node tr2 (-1) 10 "Root" 4 1 0 1
+  for i in 1..40
+    p = ui_tree_add_node tr2 p (10 + i) "Node" 4 1 1 1
+  end
+  assert_eq (ui_tree_visible_count tr2) 1
+
+  // 3. Synthetic parent cycle -> terminates cleanly and hides cyclic nodes
+  tr3 = ui_tree_new 8
+  a = ui_tree_add_node tr3 (-1) 1 "A" 1 1 1 1
+  b = ui_tree_add_node tr3 a 2 "B" 1 1 1 1
+  p3:vec = tr3.parents
+  p3[a] = b
+  tr3.vis_dirty = 1
+  assert_eq (ui_tree_visible_count tr3) 0
+end
+
+test r9_kit2_table_utf8_truncation_and_shrink_focus_clamp
+  // 1. UTF-8 multi-byte truncation must not split 2-byte 'é' (0xC3 0xA9) or 4-byte '🚀'
+  tb = bytes_new 16
+  bytes_push tb "Caf" 3
+  bytes_push_u8 tb 0xC3; bytes_push_u8 tb 0xA9
+  bytes_push_u8 tb 0xF0; bytes_push_u8 tb 0x9F; bytes_push_u8 tb 0x9A; bytes_push_u8 tb 0x80
+  bytes_push tb "XYZ" 3
+  dst = buf_alloc 128
+  // max_px=64 -> max_ch=7 -> keep=4 lands on 0xA9 (continuation byte) -> backs up to 3 ("Caf...")
+  tl = __tbl_trunc_ellipsis (bytes_ptr tb) (bytes_len tb) 64 dst
+  assert_eq tl 6
+  assert_eq (ptr_read_u8 dst 0) 67
+  assert_eq (ptr_read_u8 dst 1) 97
+  assert_eq (ptr_read_u8 dst 2) 102
+  assert_eq (ptr_read_u8 dst 3) 46
+  assert_eq (ptr_read_u8 dst 4) 46
+  assert_eq (ptr_read_u8 dst 5) 46
+
+  // 2. Shrinking row_count clamps focused_row/selected_row in ui_data_table_handle_key
+  ts = ui_data_table_new 5 0
+  ts.row_count = 10
+  ts.focused_row = 8
+  ts.row_count = 2
+  ev_up = __r9_mk_key UI_KEY_UP 0
+  assert_eq (ui_data_table_handle_key ts ev_up) 1
+  assert_eq ts.focused_row 0
+  assert_eq ts.selected_row 0
+end
+
+test r9_kit2_empty_combobox_palette_and_field_utf8
+  cb = ui_combobox_new 6
+  assert_eq (ui_combobox_handle_key cb (__r9_mk_key UI_KEY_DOWN 0)) (-2)
+  assert_eq (ui_combobox_handle_key cb (__r9_mk_key UI_KEY_RETURN 0)) (-2)
+  assert_eq (ui_combobox_handle_key cb (__r9_mk_key 0 97)) (-2)
+  assert_eq (ui_combobox_handle_key cb (__r9_mk_key UI_KEY_DELETE 0)) (-2)
+  assert_eq (ui_combobox_handle_key cb (__r9_mk_key UI_KEY_ESCAPE 0)) (-2)
+
+  cp = ui_command_palette_new 8
+  ui_command_palette_open cp
+  assert_eq (ui_command_palette_handle_key cp (__r9_mk_key UI_KEY_TAB 0)) (-2)
+  assert_eq (ui_command_palette_handle_key cp (__r9_mk_key UI_KEY_DOWN 0)) (-2)
+  assert_eq (ui_command_palette_handle_key cp (__r9_mk_key UI_KEY_RETURN 0)) (-2)
+  assert_eq (ui_command_palette_handle_key cp (__r9_mk_key UI_KEY_ESCAPE 0)) (-2)
+  assert_eq cp.is_open 0
+
+  // UiTextField multi-byte UTF-8 boundary editing
+  fld = ui_field_new
+  tb = bytes_new 16
+  bytes_push tb "A" 1
+  bytes_push_u8 tb 0xC3; bytes_push_u8 tb 0xA9
+  bytes_push_u8 tb 0xF0; bytes_push_u8 tb 0x9F; bytes_push_u8 tb 0x9A; bytes_push_u8 tb 0x80
+  bytes_push tb "Z" 1
+  ui_field_insert fld (bytes_ptr tb) (bytes_len tb)
+  ui_field_move_left fld 0 0
+  ui_field_backspace fld 0 // removes 🚀 (4 bytes)
+  assert_eq (bytes_len fld.text) 4 // "AéZ" = 1 + 2 + 1
+end
