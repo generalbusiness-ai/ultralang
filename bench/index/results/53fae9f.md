@@ -1,6 +1,6 @@
-# UltraLang Language-Index Benchmark (53fae9f (v0.83.0 S0)-dirty)
+# UltraLang Language-Index Benchmark (53fae9f — published v0.83.0 S0)
 
-- **Commit:** `53fae9f (v0.83.0 S0)63fb17716fea00ddf1743b46e6038c9df`
+- **Commit:** `53fae9faa2dcff69c7b78df326841ebe537624a0` (published `v0.83.0` `macos-arm64` S0 binary compiling pre-`861b3b6` v0.83-syntax `suite.ultra`/`empty.ultra` from `a3320cf`)
 - **Generated:** 2026-12-24T14:24:30.316Z
 - **Host:** darwin/arm64 (Apple M4 Pro, 12 CPUs, Node v26.14.0)
 - **Host load avg (1m/5m/15m):** start `4.52 / 6.23 / 13.47` → end `4.24 / 6.14 / 13.4` (quiet; quiet threshold <= 6)
