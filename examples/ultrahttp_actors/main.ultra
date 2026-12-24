@@ -8,8 +8,8 @@
 #                        + `net_set_nonblock` + `kqueue`/`epoll` (`net_poll_*`)
 #
 # Usage:
-#   ultrahttp_actors <port> [max_conns] [--workers N]   # Live non-blocking HTTP/1.1 server
-#   ULTRA_WORKERS=8 ultrahttp_actors <port> [max_conns] # Multi-worker SO_REUSEPORT pool
+#   ultrahttp_actors <port> [max_conns] [--workers N]   # Live non-blocking HTTP/1.1 server (default min(cpu_count, 8) workers)
+#   ULTRA_WORKERS=8 ultrahttp_actors <port> [max_conns] # In-process multi-worker reactor pool
 #   ultrahttp_actors --dst [seed]                       # Deterministic concurrent DST replay
 
 use web/http
@@ -1284,6 +1284,330 @@ io run_server (port:i64, max_conns:i64) -> i64 # @effects(read,write,alloc,io,st
   return run_server_worker port max_conns -1 1 -1
 
 # =============================================================================
+# 4b. In-Process RFD0018 Multi-Worker Reactor Pool (`--workers N`)
+# =============================================================================
+# Architecture: 1 dedicated non-blocking acceptor thread dispatches accepted fds
+# round-robin across N share-nothing OS worker threads via cache-line-padded
+# lock-free SPSC ring buffers. Each worker runs its own kqueue/epoll + FiberSched
+# + ActorSystem + ConnPool with ZERO locks on the request hot path.
+
+const MT_RING_CAP = 1024
+const MT_RING_MASK = 1023
+
+struct MtHttpHub
+  n_workers:i64
+  max_conns_per_w:i64
+  # Per-worker 192-byte cache-line-padded SPSC ring metadata:
+  #   [off+0]   head (owned by worker, atomic)
+  #   [off+64]  tail (owned by acceptor, atomic)
+  #   [off+128] fds_buf ptr (1024 * 8 bytes)
+  rings:i64
+  quit_flag:i64
+  ready_cnt:i64
+end
+
+struct MtHttpWorkerArg
+  hub:i64
+  wid:i64
+end
+
+io _http_mt_worker_entry (arg_ptr:i64) -> i64 # @effects(read,write,alloc,io,state,trap)
+  wa:MtHttpWorkerArg = arg_ptr
+  hub:MtHttpHub = wa.hub
+  wid = wa.wid
+  ring_base = hub.rings + (wid * 192)
+  fds_buf = ptr_read_i64 ring_base 128
+  quit_ptr = hub.quit_flag
+  max_c = hub.max_conns_per_w
+
+  pfd = net_poll_new
+  if pfd < 0
+    _rc = atomic_fetch_add_i64 hub.ready_cnt 0 1
+    return 1
+  end
+
+  cap_fibers = if max_c > 2048 then (max_c + 64) else 4096 end
+  sched:FiberSched = fsched_new cap_fibers
+  sys:ActorSystem = asys_new sched cap_fibers
+  stats:ServerStats = stats_new max_c
+  pool:ConnPool = conn_pool_new 256
+  aid_to_pool = vec_new 256
+  fd_to_pool = vec_new 512
+
+  router_aid_box = vec_new 1
+  vec_push router_aid_box -1
+  router_fr = fiber_new router_actor sys stats router_aid_box
+  router_aid = asys_spawn_with_frame sys router_fr 8 1024
+  vec_set router_aid_box 0 router_aid
+  stats.router_aid = router_aid
+  _set_vec_slot aid_to_pool router_aid -1
+  _drain_ready_fibers sched sys pool aid_to_pool pfd router_aid
+
+  # Signal main acceptor that this worker's reactor is ready
+  _rc = atomic_fetch_add_i64 hub.ready_cnt 0 1
+
+  out_fds = vec_new 256
+  out_ev = vec_new 256
+  ctxs:vec = pool.ctxs
+  drain_idle = 0
+
+  while 1
+    # 1. Propagate global shutdown in both directions
+    if stats.quit_requested != 0
+      atomic_store_i64 quit_ptr 0 1
+    elif (atomic_load_i64 quit_ptr 0) != 0
+      stats.quit_requested = 1
+    end
+
+    # 2. Drain lock-free SPSC ring of newly accepted client fds
+    rhead = atomic_load_i64 ring_base 0
+    rtail = atomic_load_i64 ring_base 64
+    if rhead != rtail
+      while rhead != rtail
+        cfd = ptr_read_i64 fds_buf ((rhead & MT_RING_MASK) << 3)
+        rhead += 1
+        if stats.quit_requested != 0 || stats.active_conns >= stats.max_conns
+          stats.rejected_conns = stats.rejected_conns + 1
+          tcp_close cfd
+          continue
+        end
+        stats.total_conns = stats.total_conns + 1
+        stats.active_conns = stats.active_conns + 1
+        if stats.active_conns > stats.peak_conns
+          stats.peak_conns = stats.active_conns
+        end
+        ctx:ConnCtx = conn_pool_acquire pool cfd stats.total_conns
+        if ctx.conn_aid < 0
+          cfr = fiber_new http_conn sys stats pool fd_to_pool pfd ctx
+          caid = asys_spawn_with_frame sys cfr 20 8
+          if caid < 0
+            conn_pool_release pool ctx.pool_idx
+            stats.active_conns = stats.active_conns - 1
+            tcp_close cfd
+            continue
+          end
+          ctx.conn_aid = caid
+          ctx.conn_fid = asys_fid sys caid
+          _set_vec_slot aid_to_pool caid ctx.pool_idx
+          _set_vec_slot fd_to_pool cfd ctx.pool_idx
+        else
+          _set_vec_slot fd_to_pool cfd ctx.pool_idx
+          _wk = fsched_wake sched ctx.conn_fid 0
+        end
+      end
+      atomic_store_i64 ring_base 0 rhead
+    end
+
+    if (fsched_ready_len sched) > 0
+      _drain_ready_fibers sched sys pool aid_to_pool pfd router_aid
+    end
+
+    if stats.quit_requested != 0
+      atomic_store_i64 quit_ptr 0 1
+      if stats.active_conns <= 0
+        break
+      end
+    end
+
+    vec_clear out_fds
+    vec_clear out_ev
+    wait_ms = if stats.quit_requested != 0 then 5 else 1 end
+    n_ev = net_poll_wait pfd out_fds out_ev wait_ms
+    if n_ev < 0
+      break
+    end
+    if n_ev == 0
+      if stats.quit_requested != 0
+        drain_idle += 1
+        if drain_idle >= 20
+          break
+        end
+      end
+      continue
+    end
+    drain_idle = 0
+
+    fast_served = 0
+    ftp_len = vec_len fd_to_pool
+    for i in 0..n_ev
+      efd = vec_get out_fds i
+      ev = vec_get out_ev i
+      if efd >= 0 && efd < ftp_len
+        pidx = vec_get fd_to_pool efd
+        if pidx >= 0
+          c:ConnCtx = vec_get ctxs pidx
+          wm = c.wait_mode
+          if wm == 1 && (ev & 5) == 1 && stats.quit_requested == 0
+            fsrc = _reactor_fast_serve_conn sched stats c efd (ev | 256)
+            if fsrc == 1
+              fast_served += 1
+            end
+            continue
+          end
+          if (wm == 1 && (ev & 5) != 0) || (wm == 2 && (ev & 6) != 0)
+            c.wait_mode = 0
+            _wk = fsched_wake sched c.conn_fid ev
+          end
+        end
+      end
+    end
+
+    # Adaptive NAPI-style fair round-robin drain under saturated keep-alive load
+    if fast_served >= 4 && stats.quit_requested == 0 && (fsched_ready_len sched) == 0
+      n_slots = vec_len ctxs
+      if n_slots <= 256
+        drain_round = 0
+        while drain_round < 12 && stats.quit_requested == 0 && (fsched_ready_len sched) == 0
+          hits = 0
+          tried = 0
+          for si in 0..n_slots
+            hc:ConnCtx = vec_get ctxs si
+            if hc.in_use != 0 && hc.wait_mode == 1 && hc.fd >= 0
+              tried += 1
+              fsrc2 = _reactor_fast_serve_conn sched stats hc hc.fd 1
+              if fsrc2 == 1
+                hits += 1
+              end
+            end
+          end
+          if tried < 4 || (hits * 4) < (tried * 3)
+            break
+          end
+          drain_round += 1
+        end
+      end
+    end
+  end
+
+  _sd = asys_send sys router_aid MSG_ROUTER_SHUTDOWN 0 0
+  _drain_ready_fibers sched sys pool aid_to_pool pfd router_aid
+  net_poll_close pfd
+  return 0
+
+io run_server_mt (port:i64, max_conns:i64, n_workers:i64) -> i64 # @effects(read,write,alloc,io,state,trap)
+  nw = net_clamp_workers n_workers
+  if nw <= 1
+    return run_server_worker port max_conns -1 1 -1
+  end
+
+  lfd = net_listen port
+  if lfd < 0
+    io_write 2 "ultrahttp_actors: tcp_listen failed\n"
+    return 1
+  end
+  apfd = net_poll_new
+  if apfd < 0
+    tcp_close lfd
+    io_write 2 "ultrahttp_actors: net_poll_new failed\n"
+    return 1
+  end
+  if (net_poll_add apfd lfd 1) != 0
+    net_poll_close apfd
+    tcp_close lfd
+    io_write 2 "ultrahttp_actors: net_poll_add listen failed\n"
+    return 1
+  end
+
+  hub:MtHttpHub = alloc MtHttpHub
+  hub.n_workers = nw
+  per_w = (max_conns + nw - 1) / nw
+  hub.max_conns_per_w = if per_w < 64 then 64 else per_w end
+  hub.rings = buf_alloc (nw * 192)
+  mem_set hub.rings 0 (nw * 192)
+  hub.quit_flag = buf_alloc 8
+  atomic_store_i64 hub.quit_flag 0 0
+  hub.ready_cnt = buf_alloc 8
+  atomic_store_i64 hub.ready_cnt 0 0
+
+  for w in 0..nw
+    rb = hub.rings + (w * 192)
+    fbuf = buf_alloc (MT_RING_CAP * 8)
+    ptr_write_i64 rb 128 fbuf
+  end
+
+  tids = buf_alloc (nw * 8)
+  spawned = 0
+  for w in 0..nw
+    wa:MtHttpWorkerArg = alloc MtHttpWorkerArg
+    wa.hub = hub
+    wa.wid = w
+    tid = thread_spawn _http_mt_worker_entry wa
+    if tid != 0
+      ptr_write_i64 tids (spawned << 3) tid
+      spawned += 1
+    else
+      break
+    end
+  end
+  if spawned == 0
+    net_poll_close apfd
+    tcp_close lfd
+    return run_server_worker port max_conns -1 1 -1
+  end
+
+  # Wait until all worker reactors are initialized before publishing READY line
+  while (atomic_load_i64 hub.ready_cnt 0) < spawned
+    0
+  end
+  ready_msg = bytes_new 96
+  fmt_into2 ready_msg "READY port={} workers={}\n" port spawned
+  io_write 1 (bytes_ptr ready_msg) (bytes_len ready_msg)
+
+  out_fds = vec_new 16
+  out_ev = vec_new 16
+  rr = 0
+  quit_ptr = hub.quit_flag
+
+  while (atomic_load_i64 quit_ptr 0) == 0
+    vec_clear out_fds
+    vec_clear out_ev
+    n_ev = net_poll_wait apfd out_fds out_ev 20
+    if n_ev < 0
+      break
+    end
+    if n_ev == 0
+      continue
+    end
+    while (atomic_load_i64 quit_ptr 0) == 0
+      cfd = tcp_accept lfd
+      if cfd < 0
+        break
+      end
+      if (net_set_nonblock cfd) != 0
+        tcp_close cfd
+        continue
+      end
+      # Round-robin dispatch across all spawned worker SPSC rings
+      pushed = 0
+      for tries in 0..spawned
+        tw = (rr + tries) % spawned
+        rb = hub.rings + (tw * 192)
+        rhead = atomic_load_i64 rb 0
+        rtail = atomic_load_i64 rb 64
+        if (rtail - rhead) < MT_RING_CAP
+          fb = ptr_read_i64 rb 128
+          ptr_write_i64 fb ((rtail & MT_RING_MASK) << 3) cfd
+          atomic_store_i64 rb 64 (rtail + 1)
+          rr = (tw + 1) % spawned
+          pushed = 1
+          break
+        end
+      end
+      if pushed == 0
+        tcp_close cfd
+      end
+    end
+  end
+
+  net_poll_close apfd
+  tcp_close lfd
+  atomic_store_i64 quit_ptr 0 1
+  for w in 0..spawned
+    thread_join (ptr_read_i64 tids (w << 3))
+  end
+  return 0
+
+# =============================================================================
 # 5. Deterministic Simulation Testing (DST) Over Concurrent Simulated Clients
 # =============================================================================
 
@@ -1555,7 +1879,9 @@ io main () # @effects(read,write,alloc,io,state,trap)
 
   port = 18080
   max_conns = 256
-  n_workers = net_env_workers 1
+  ncpu = cpu_count
+  def_w = if ncpu > 8 then 8 elif ncpu < 1 then 1 else ncpu end
+  n_workers = net_env_workers def_w
   worker_id = -1
   worker_fd = -1
   pos_idx = 0
@@ -1586,7 +1912,7 @@ io main () # @effects(read,write,alloc,io,state,trap)
 
   rc = 0
   if n_workers > 1 && worker_id < 0
-    rc = net_spawn_workers port max_conns n_workers 0
+    rc = run_server_mt port max_conns n_workers
   else
     rc = run_server_worker port max_conns worker_id n_workers worker_fd
   end

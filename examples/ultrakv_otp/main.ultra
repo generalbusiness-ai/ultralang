@@ -9,9 +9,9 @@
 #   5. Zero-`cc` Direct-Syscall HTTP/1.1 Server (`web/http` + stackless `fiber` + non-blocking `kqueue`/`epoll` reactor)
 #
 # CLI Usage:
-#   ultrakv_otp --dst [seed]                 # Deterministic chaos simulation (default seed=42)
-#   ultrakv_otp --chaos [seeds] [ops]        # N-seed deterministic chaos sweep (default 1000 x 24)
-#   ultrakv_otp --serve <port> [max_conns]   # Live direct-syscall HTTP/1.1 replicated KV server
+#   ultrakv_otp --dst [seed]                               # Deterministic chaos simulation (default seed=42)
+#   ultrakv_otp --chaos [seeds] [ops]                      # N-seed deterministic chaos sweep (default 1000 x 24)
+#   ultrakv_otp --serve <port> [max_conns] [--workers N]   # Live HTTP/1.1 replicated KV server (default min(cpu_count, 8) workers)
 
 use web/http
 use fiber
@@ -105,6 +105,8 @@ struct KvHttpStats
   hdr_200_cl:i64
   hdr_404_ka:i64
   hdr_404_cl:i64
+  # Multi-worker sharded OTP store pointer (0 in single-worker mode)
+  mt_store:i64
 end
 
 struct KvConnCtx
@@ -151,7 +153,339 @@ io kv_http_stats_new (max_conns:i64) -> KvHttpStats # @effects(read,write,alloc,
   st.hdr_200_cl = _kv_make_hdr_pfx "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nServer: ultrakv-otp/0.80\r\nContent-Length: " 110
   st.hdr_404_ka = _kv_make_hdr_pfx "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nServer: ultrakv-otp/0.80\r\nContent-Length: " 122
   st.hdr_404_cl = _kv_make_hdr_pfx "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\nServer: ultrakv-otp/0.80\r\nContent-Length: " 117
+  st.mt_store = 0
   return st
+end
+
+# =============================================================================
+# 2b. Sharded + Seqlock-Accelerated Multi-Worker OTP KV Store (`--workers N`)
+# =============================================================================
+# 16 independent 3-node OTP-supervised `KvClusterRt` shards (`shard = kh & 15`).
+# - PUT / DEL / KILL acquire ONLY their shard's 64-byte-padded spinlock, commit
+#   through the real 3-node OTP quorum (`kv_cluster_put` / `kv_cluster_del` /
+#   `kv_cluster_kill_node`), and publish to the shard's flat seqlock mirror.
+# - GET uses a lock-free ARM64-safe (`atomic_load_i64` RCsc `ldar`) seqlock
+#   probe with ZERO atomic writes and ZERO cache-line bouncing across workers,
+#   falling back to the locked OTP replica read only on mirror overflow or heavy
+#   concurrent write contention.
+
+const MT_KV_SHARDS = 16
+const MT_KV_SHARD_MASK = 15
+const MT_KV_MIRROR_CAP = 2048
+const MT_KV_MIRROR_MASK = 2047
+const MT_KV_MIRROR_LIMIT = 1536
+const MT_KV_RING_CAP = 1024
+const MT_KV_RING_MASK = 1023
+
+struct MtKvStore
+  shards:i64       # buf[16 * 8]: KvClusterRt pointers
+  locks:i64        # buf[16 * 64]: cache-line-padded spinlocks (0=free, 1=held)
+  seqs:i64         # buf[16 * 64]: cache-line-padded seqlock counters (even=idle, odd=writing)
+  m_keys:i64       # buf[16 * 8]: pointers to buf[2048 * 8] key hashes
+  m_vals:i64       # buf[16 * 8]: pointers to buf[2048 * 8] values
+  m_states:i64     # buf[16 * 8]: pointers to buf[2048 * 8] states (0=empty, 1=live, 2=tomb)
+  m_counts:i64     # buf[16 * 8]: occupied slots per shard
+  m_overflow:i64   # buf[16 * 8]: 1 if shard mirror exceeded load limit
+end
+
+io mt_kv_store_new () -> MtKvStore # @effects(read,write,alloc,io,trap)
+  ms:MtKvStore = alloc MtKvStore
+  ms.shards = buf_alloc (MT_KV_SHARDS * 8)
+  ms.locks = buf_alloc (MT_KV_SHARDS * 64)
+  ms.seqs = buf_alloc (MT_KV_SHARDS * 64)
+  ms.m_keys = buf_alloc (MT_KV_SHARDS * 8)
+  ms.m_vals = buf_alloc (MT_KV_SHARDS * 8)
+  ms.m_states = buf_alloc (MT_KV_SHARDS * 8)
+  ms.m_counts = buf_alloc (MT_KV_SHARDS * 8)
+  ms.m_overflow = buf_alloc (MT_KV_SHARDS * 8)
+  mem_set ms.locks 0 (MT_KV_SHARDS * 64)
+  mem_set ms.seqs 0 (MT_KV_SHARDS * 64)
+  mem_set ms.m_counts 0 (MT_KV_SHARDS * 8)
+  mem_set ms.m_overflow 0 (MT_KV_SHARDS * 8)
+  for s in 0..16
+    cl:KvClusterRt = kv_cluster_new 1000 60000
+    ptr_write_i64 ms.shards (s << 3) cl
+    kb = buf_alloc (MT_KV_MIRROR_CAP * 8)
+    vb = buf_alloc (MT_KV_MIRROR_CAP * 8)
+    sb = buf_alloc (MT_KV_MIRROR_CAP * 8)
+    mem_set sb 0 (MT_KV_MIRROR_CAP * 8)
+    ptr_write_i64 ms.m_keys (s << 3) kb
+    ptr_write_i64 ms.m_vals (s << 3) vb
+    ptr_write_i64 ms.m_states (s << 3) sb
+  end
+  return ms
+end
+
+io _mt_kv_lock (ms:MtKvStore, s:i64) -> i64 # @effects(read,write,io,trap)
+  off = s << 6
+  lp = ms.locks
+  while (atomic_cas_i64 lp off 0 1) != 0
+    0
+  end
+  return 0
+end
+
+io _mt_kv_unlock (ms:MtKvStore, s:i64) -> i64 # @effects(read,write,io,trap)
+  atomic_store_i64 ms.locks (s << 6) 0
+  return 0
+end
+
+io _mt_kv_mirror_put_locked (ms:MtKvStore, s:i64, kh:i64, val:i64) -> i64 # @effects(read,write,io,trap)
+  if (ptr_read_i64 ms.m_overflow (s << 3)) != 0
+    return 0
+  end
+  kb = ptr_read_i64 ms.m_keys (s << 3)
+  vb = ptr_read_i64 ms.m_vals (s << 3)
+  sb = ptr_read_i64 ms.m_states (s << 3)
+  idx = kh & MT_KV_MIRROR_MASK
+  first_tomb = -1
+  for step in 0..2048
+    slot_off = idx << 3
+    st = ptr_read_i64 sb slot_off
+    if st == 0
+      use_off = if first_tomb >= 0 then (first_tomb << 3) else slot_off end
+      cnt = (ptr_read_i64 ms.m_counts (s << 3)) + 1
+      if first_tomb < 0 && cnt > MT_KV_MIRROR_LIMIT
+        atomic_store_i64 ms.m_overflow (s << 3) 1
+        return 0
+      end
+      if first_tomb < 0
+        ptr_write_i64 ms.m_counts (s << 3) cnt
+      end
+      atomic_store_i64 kb use_off kh
+      atomic_store_i64 vb use_off val
+      atomic_store_i64 sb use_off 1
+      return 1
+    elif st == 1 && (ptr_read_i64 kb slot_off) == kh
+      atomic_store_i64 vb slot_off val
+      return 1
+    elif st == 2
+      if (ptr_read_i64 kb slot_off) == kh
+        atomic_store_i64 vb slot_off val
+        atomic_store_i64 sb slot_off 1
+        return 1
+      end
+      if first_tomb < 0
+        first_tomb = idx
+      end
+    end
+    idx = (idx + 1) & MT_KV_MIRROR_MASK
+  end
+  atomic_store_i64 ms.m_overflow (s << 3) 1
+  return 0
+end
+
+io _mt_kv_mirror_del_locked (ms:MtKvStore, s:i64, kh:i64) -> i64 # @effects(read,write,io,trap)
+  if (ptr_read_i64 ms.m_overflow (s << 3)) != 0
+    return 0
+  end
+  kb = ptr_read_i64 ms.m_keys (s << 3)
+  sb = ptr_read_i64 ms.m_states (s << 3)
+  idx = kh & MT_KV_MIRROR_MASK
+  for step in 0..2048
+    slot_off = idx << 3
+    st = ptr_read_i64 sb slot_off
+    if st == 0
+      return 0
+    end
+    if (ptr_read_i64 kb slot_off) == kh
+      if st == 1
+        atomic_store_i64 sb slot_off 2
+      end
+      return 1
+    end
+    idx = (idx + 1) & MT_KV_MIRROR_MASK
+  end
+  return 0
+end
+
+io mt_kv_put (ms:MtKvStore, kh:i64, val:i64) -> i64 # @effects(read,write,alloc,io,trap)
+  s = kh & MT_KV_SHARD_MASK
+  _lk = _mt_kv_lock ms s
+  cl:KvClusterRt = ptr_read_i64 ms.shards (s << 3)
+  acks = kv_cluster_put cl kh val
+  if acks >= 2
+    soff = s << 6
+    seq0 = atomic_load_i64 ms.seqs soff
+    atomic_store_i64 ms.seqs soff (seq0 + 1)
+    _mp = _mt_kv_mirror_put_locked ms s kh val
+    atomic_store_i64 ms.seqs soff (seq0 + 2)
+  end
+  _ul = _mt_kv_unlock ms s
+  return acks
+end
+
+io mt_kv_del (ms:MtKvStore, kh:i64) -> i64 # @effects(read,write,alloc,io,trap)
+  s = kh & MT_KV_SHARD_MASK
+  _lk = _mt_kv_lock ms s
+  cl:KvClusterRt = ptr_read_i64 ms.shards (s << 3)
+  drc = kv_cluster_del cl kh
+  if drc >= 0
+    soff = s << 6
+    seq0 = atomic_load_i64 ms.seqs soff
+    atomic_store_i64 ms.seqs soff (seq0 + 1)
+    _md = _mt_kv_mirror_del_locked ms s kh
+    atomic_store_i64 ms.seqs soff (seq0 + 2)
+  end
+  _ul = _mt_kv_unlock ms s
+  return drc
+end
+
+io mt_kv_get (ms:MtKvStore, kh:i64, out_val:vec) -> i64 # @effects(read,write,alloc,io,trap)
+  s = kh & MT_KV_SHARD_MASK
+  soff = s << 6
+  if (atomic_load_i64 ms.m_overflow (s << 3)) == 0
+    kb = ptr_read_i64 ms.m_keys (s << 3)
+    vb = ptr_read_i64 ms.m_vals (s << 3)
+    sb = ptr_read_i64 ms.m_states (s << 3)
+    for tries in 0..64
+      seq1 = atomic_load_i64 ms.seqs soff
+      if (seq1 & 1) != 0
+        continue
+      end
+      found = 0
+      val = 0
+      idx = kh & MT_KV_MIRROR_MASK
+      for step in 0..2048
+        slot_off = idx << 3
+        st = atomic_load_i64 sb slot_off
+        if st == 0
+          break
+        end
+        k = atomic_load_i64 kb slot_off
+        if k == kh
+          if st == 1
+            val = atomic_load_i64 vb slot_off
+            found = 1
+          end
+          break
+        end
+        idx = (idx + 1) & MT_KV_MIRROR_MASK
+      end
+      seq2 = atomic_load_i64 ms.seqs soff
+      if seq1 == seq2
+        if (atomic_load_i64 ms.m_overflow (s << 3)) != 0
+          break
+        end
+        if found != 0
+          if (vec_len out_val) == 0
+            vec_push out_val val
+          else
+            vec_set out_val 0 val
+          end
+        end
+        return found
+      end
+    end
+  end
+  # Locked fallback (overflow or heavy write contention)
+  _lk = _mt_kv_lock ms s
+  cl:KvClusterRt = ptr_read_i64 ms.shards (s << 3)
+  rc = kv_cluster_get cl kh out_val
+  _ul = _mt_kv_unlock ms s
+  return rc
+end
+
+io _mt_kv_write_health (ms:MtKvStore, body:bytes) -> i64 # @effects(read,write,alloc,io,trap)
+  min_live = 3
+  min_ping = 3
+  tot_restarts = 0
+  min_reg = 3
+  for s in 0..16
+    _lk = _mt_kv_lock ms s
+    cl:KvClusterRt = ptr_read_i64 ms.shards (s << 3)
+    lv = kv_cluster_live_count cl
+    pg = kv_cluster_ping_all cl
+    rs = kv_cluster_restarts cl
+    rg = kv_cluster_registry_count cl
+    _ul = _mt_kv_unlock ms s
+    if lv < min_live; min_live = lv; end
+    if pg < min_ping; min_ping = pg; end
+    if rg < min_reg; min_reg = rg; end
+    tot_restarts += rs
+  end
+  fmt_into4 body "{\"status\":\"ok\",\"live_nodes\":{},\"ping_ok\":{},\"restarts\":{},\"registry_count\":{}}\n" min_live min_ping tot_restarts min_reg
+  return 0
+end
+
+io _mt_kv_write_stats (ms:MtKvStore, st:KvHttpStats, body:bytes) -> i64 # @effects(read,write,alloc,io,trap)
+  min_live = 3
+  tot_restarts = 0
+  tot_rec = 0
+  tot_downs = 0
+  tot_exits = 0
+  tot_writes = 0
+  tot_reads = 0
+  tot_dels = 0
+  tot_sync = 0
+  max_epoch = 0
+  min_reg = 3
+  g0 = 0
+  g1 = 0
+  g2 = 0
+  for s in 0..16
+    _lk = _mt_kv_lock ms s
+    cl:KvClusterRt = ptr_read_i64 ms.shards (s << 3)
+    packed = kv_cluster_admin_stats cl
+    lv = packed >> 32
+    rs = packed & 0xffffffff
+    rg = kv_cluster_registry_count cl
+    if s == 0
+      g0 = kv_cluster_node_gen cl 0
+      g1 = kv_cluster_node_gen cl 1
+      g2 = kv_cluster_node_gen cl 2
+    end
+    tot_restarts += rs
+    tot_rec += cl.total_recoveries
+    tot_downs += cl.total_downs_rx
+    tot_exits += cl.total_exits_rx
+    tot_writes += cl.committed_writes
+    tot_reads += cl.total_reads
+    tot_dels += cl.total_dels
+    tot_sync += cl.total_sync_msgs
+    if cl.epoch > max_epoch; max_epoch = cl.epoch; end
+    _ul = _mt_kv_unlock ms s
+    if lv < min_live; min_live = lv; end
+    if rg < min_reg; min_reg = rg; end
+  end
+  fmt_into6 body "{\"live_nodes\":{},\"restarts\":{},\"recoveries\":{},\"downs\":{},\"exits\":{},\"writes\":{}" min_live tot_restarts tot_rec tot_downs tot_exits tot_writes
+  fmt_into6 body ",\"reads\":{},\"dels\":{},\"sync_msgs\":{},\"epoch\":{},\"registry_count\":{},\"total_reqs\":{}" tot_reads tot_dels tot_sync max_epoch min_reg (st.total_reqs + 1)
+  fmt_into5 body ",\"active_conns\":{},\"peak_conns\":{},\"node_gens\":[{},{},{}]}\n" st.active_conns st.peak_conns g0 g1 g2
+  return 0
+end
+
+io _mt_kv_write_kill (ms:MtKvStore, idx:i64, body:bytes) -> i64 # @effects(read,write,alloc,io,trap)
+  all_ok = 1
+  tot_restarts = 0
+  tot_rec = 0
+  tot_downs = 0
+  tot_exits = 0
+  tot_synced = 0
+  gen_idx = 0
+  min_live = 3
+  min_reg = 3
+  for s in 0..16
+    _lk = _mt_kv_lock ms s
+    cl:KvClusterRt = ptr_read_i64 ms.shards (s << 3)
+    krc = kv_cluster_kill_node cl idx
+    if krc != 1; all_ok = 0; end
+    tot_restarts += kv_cluster_restarts cl
+    tot_rec += cl.total_recoveries
+    tot_downs += cl.total_downs_rx
+    tot_exits += cl.total_exits_rx
+    tot_synced += cl.last_sync_count
+    if s == 0
+      gen_idx = kv_cluster_node_gen cl idx
+    end
+    lv = kv_cluster_live_count cl
+    rg = kv_cluster_registry_count cl
+    _ul = _mt_kv_unlock ms s
+    if lv < min_live; min_live = lv; end
+    if rg < min_reg; min_reg = rg; end
+  end
+  fmt_into6 body "{\"killed\":{},\"recovered\":{s},\"restarts\":{},\"recoveries\":{},\"downs\":{},\"exits\":{}" idx (if all_ok != 0 then "true" else "false" end) tot_restarts tot_rec tot_downs tot_exits
+  fmt_into4 body ",\"synced_keys\":{},\"node_gen\":{},\"live_nodes\":{},\"registry_count\":{}}\n" tot_synced gen_idx min_live min_reg
+  return 0
 end
 
 io kv_conn_pool_new (cap:i64) -> KvConnPool # @effects(read,write,alloc,io,trap)
@@ -392,14 +726,25 @@ io kv_route_http_request (ctx:KvConnCtx, cl:KvClusterRt, st:KvHttpStats) -> i64 
   reason_l = 2
   bytes_clear body
 
+  ms_ptr = st.mt_store
   if (str_eq path_p path_l "/health") != 0
-    fmt_into4 body "{\"status\":\"ok\",\"live_nodes\":{},\"ping_ok\":{},\"restarts\":{},\"registry_count\":{}}\n" (kv_cluster_live_count cl) (kv_cluster_ping_all cl) (kv_cluster_restarts cl) (kv_cluster_registry_count cl)
+    if ms_ptr != 0
+      ms_h:MtKvStore = ms_ptr
+      _wh = _mt_kv_write_health ms_h body
+    else
+      fmt_into4 body "{\"status\":\"ok\",\"live_nodes\":{},\"ping_ok\":{},\"restarts\":{},\"registry_count\":{}}\n" (kv_cluster_live_count cl) (kv_cluster_ping_all cl) (kv_cluster_restarts cl) (kv_cluster_registry_count cl)
+    end
 
   elif (str_eq path_p path_l "/stats") != 0
-    packed = kv_cluster_admin_stats cl
-    fmt_into6 body "{\"live_nodes\":{},\"restarts\":{},\"recoveries\":{},\"downs\":{},\"exits\":{},\"writes\":{}" (packed >> 32) (packed & 0xffffffff) cl.total_recoveries cl.total_downs_rx cl.total_exits_rx cl.committed_writes
-    fmt_into6 body ",\"reads\":{},\"dels\":{},\"sync_msgs\":{},\"epoch\":{},\"registry_count\":{},\"total_reqs\":{}" cl.total_reads cl.total_dels cl.total_sync_msgs cl.epoch (kv_cluster_registry_count cl) (st.total_reqs + 1)
-    fmt_into5 body ",\"active_conns\":{},\"peak_conns\":{},\"node_gens\":[{},{},{}]}\n" st.active_conns st.peak_conns (kv_cluster_node_gen cl 0) (kv_cluster_node_gen cl 1) (kv_cluster_node_gen cl 2)
+    if ms_ptr != 0
+      ms_s:MtKvStore = ms_ptr
+      _ws = _mt_kv_write_stats ms_s st body
+    else
+      packed = kv_cluster_admin_stats cl
+      fmt_into6 body "{\"live_nodes\":{},\"restarts\":{},\"recoveries\":{},\"downs\":{},\"exits\":{},\"writes\":{}" (packed >> 32) (packed & 0xffffffff) cl.total_recoveries cl.total_downs_rx cl.total_exits_rx cl.committed_writes
+      fmt_into6 body ",\"reads\":{},\"dels\":{},\"sync_msgs\":{},\"epoch\":{},\"registry_count\":{},\"total_reqs\":{}" cl.total_reads cl.total_dels cl.total_sync_msgs cl.epoch (kv_cluster_registry_count cl) (st.total_reqs + 1)
+      fmt_into5 body ",\"active_conns\":{},\"peak_conns\":{},\"node_gens\":[{},{},{}]}\n" st.active_conns st.peak_conns (kv_cluster_node_gen cl 0) (kv_cluster_node_gen cl 1) (kv_cluster_node_gen cl 2)
+    end
 
   elif path_l > 4 && (mem_eq path_p "/kv/" 4) != 0
     kp = path_p + 4
@@ -419,7 +764,13 @@ io kv_route_http_request (ctx:KvConnCtx, cl:KvClusterRt, st:KvHttpStats) -> i64 
         bytes_push body "{\"ok\":false,\"error\":\"missing or invalid v\"}\n"
       else
         val = vec_get vbox 0
-        acks = kv_cluster_put cl kh val
+        acks = 0
+        if ms_ptr != 0
+          ms_p:MtKvStore = ms_ptr
+          acks = mt_kv_put ms_p kh val
+        else
+          acks = kv_cluster_put cl kh val
+        end
         if acks >= 2
           fmt_into4 body "{\"ok\":true,\"key\":{J},\"val\":{},\"acks\":{}}\n" kp kl val acks
         else
@@ -430,7 +781,13 @@ io kv_route_http_request (ctx:KvConnCtx, cl:KvClusterRt, st:KvHttpStats) -> i64 
         end
       end
     elif (str_eq meth_p meth_l "DELETE") != 0
-      drc = kv_cluster_del cl kh
+      drc = 0
+      if ms_ptr != 0
+        ms_d:MtKvStore = ms_ptr
+        drc = mt_kv_del ms_d kh
+      else
+        drc = kv_cluster_del cl kh
+      end
       if drc < 0
         status_code = 503
         reason_p = "Service Unavailable"
@@ -441,7 +798,13 @@ io kv_route_http_request (ctx:KvConnCtx, cl:KvClusterRt, st:KvHttpStats) -> i64 
       end
     else
       # GET /kv/<k>
-      found = kv_cluster_get cl kh vbox
+      found = 0
+      if ms_ptr != 0
+        ms_g:MtKvStore = ms_ptr
+        found = mt_kv_get ms_g kh vbox
+      else
+        found = kv_cluster_get cl kh vbox
+      end
       if found == 1
         val = vec_get vbox 0
         fmt_into3 body "{\"found\":true,\"key\":{J},\"val\":{}}\n" kp kl val
@@ -476,7 +839,13 @@ io kv_route_http_request (ctx:KvConnCtx, cl:KvClusterRt, st:KvHttpStats) -> i64 
       else
         kh = kv_hash_key kp kl
         val = vec_get vbox 0
-        acks = kv_cluster_put cl kh val
+        acks = 0
+        if ms_ptr != 0
+          ms_p2:MtKvStore = ms_ptr
+          acks = mt_kv_put ms_p2 kh val
+        else
+          acks = kv_cluster_put cl kh val
+        end
         if acks >= 2
           fmt_into4 body "{\"ok\":true,\"key\":{J},\"val\":{},\"acks\":{}}\n" kp kl val acks
         else
@@ -492,7 +861,13 @@ io kv_route_http_request (ctx:KvConnCtx, cl:KvClusterRt, st:KvHttpStats) -> i64 
     kp = path_p + 5
     kl = path_l - 5
     kh = kv_hash_key kp kl
-    drc = kv_cluster_del cl kh
+    drc = 0
+    if ms_ptr != 0
+      ms_d2:MtKvStore = ms_ptr
+      drc = mt_kv_del ms_d2 kh
+    else
+      drc = kv_cluster_del cl kh
+    end
     if drc < 0
       status_code = 503
       reason_p = "Service Unavailable"
@@ -517,9 +892,14 @@ io kv_route_http_request (ctx:KvConnCtx, cl:KvClusterRt, st:KvHttpStats) -> i64 
         reason_l = 11
         bytes_push body "{\"error\":\"node index out of range 0..2\"}\n"
       else
-        krc = kv_cluster_kill_node cl idx
-        fmt_into6 body "{\"killed\":{},\"recovered\":{s},\"restarts\":{},\"recoveries\":{},\"downs\":{},\"exits\":{}" idx (if krc == 1 then "true" else "false" end) (kv_cluster_restarts cl) cl.total_recoveries cl.total_downs_rx cl.total_exits_rx
-        fmt_into4 body ",\"synced_keys\":{},\"node_gen\":{},\"live_nodes\":{},\"registry_count\":{}}\n" cl.last_sync_count (kv_cluster_node_gen cl idx) (kv_cluster_live_count cl) (kv_cluster_registry_count cl)
+        if ms_ptr != 0
+          ms_k:MtKvStore = ms_ptr
+          _wk = _mt_kv_write_kill ms_k idx body
+        else
+          krc = kv_cluster_kill_node cl idx
+          fmt_into6 body "{\"killed\":{},\"recovered\":{s},\"restarts\":{},\"recoveries\":{},\"downs\":{},\"exits\":{}" idx (if krc == 1 then "true" else "false" end) (kv_cluster_restarts cl) cl.total_recoveries cl.total_downs_rx cl.total_exits_rx
+          fmt_into4 body ",\"synced_keys\":{},\"node_gen\":{},\"live_nodes\":{},\"registry_count\":{}}\n" cl.last_sync_count (kv_cluster_node_gen cl idx) (kv_cluster_live_count cl) (kv_cluster_registry_count cl)
+        end
       end
     end
 
@@ -1090,6 +1470,308 @@ io run_kv_server (port:i64, max_conns:i64) -> i64 # @effects(read,write,alloc,io
 end
 
 # =============================================================================
+# 3b. In-Process RFD0018 Multi-Worker Sharded KV Server (`--workers N`)
+# =============================================================================
+
+struct MtKvHub
+  n_workers:i64
+  max_conns_per_w:i64
+  store:i64
+  rings:i64
+  quit_flag:i64
+  ready_cnt:i64
+end
+
+struct MtKvWorkerArg
+  hub:i64
+  wid:i64
+end
+
+io _kv_mt_worker_entry (arg_ptr:i64) -> i64 # @effects(read,write,alloc,io,state,trap)
+  wa:MtKvWorkerArg = arg_ptr
+  hub:MtKvHub = wa.hub
+  wid = wa.wid
+  ring_base = hub.rings + (wid * 192)
+  fds_buf = ptr_read_i64 ring_base 128
+  quit_ptr = hub.quit_flag
+  max_c = hub.max_conns_per_w
+
+  pfd = net_poll_new
+  if pfd < 0
+    _rc = atomic_fetch_add_i64 hub.ready_cnt 0 1
+    return 1
+  end
+
+  cap_f = if max_c > 1024 then (max_c + 64) else 2048 end
+  http_sched:FiberSched = fsched_new cap_f
+  st:KvHttpStats = kv_http_stats_new max_c
+  st.mt_store = hub.store
+  pool:KvConnPool = kv_conn_pool_new 128
+  fid_to_pool = vec_new 128
+  fd_to_pool = vec_new 256
+  null_cl:KvClusterRt = 0
+
+  _rc = atomic_fetch_add_i64 hub.ready_cnt 0 1
+
+  out_fds = vec_new 256
+  out_ev = vec_new 256
+  drain_idle = 0
+  ctxs:vec = pool.ctxs
+
+  while 1
+    if st.quit_requested != 0
+      atomic_store_i64 quit_ptr 0 1
+    elif (atomic_load_i64 quit_ptr 0) != 0
+      st.quit_requested = 1
+    end
+
+    rhead = atomic_load_i64 ring_base 0
+    rtail = atomic_load_i64 ring_base 64
+    if rhead != rtail
+      while rhead != rtail
+        cfd = ptr_read_i64 fds_buf ((rhead & MT_KV_RING_MASK) << 3)
+        rhead += 1
+        if st.quit_requested != 0 || st.active_conns >= st.max_conns
+          st.rejected_conns = st.rejected_conns + 1
+          tcp_close cfd
+          continue
+        end
+        st.total_conns = st.total_conns + 1
+        st.active_conns = st.active_conns + 1
+        if st.active_conns > st.peak_conns
+          st.peak_conns = st.active_conns
+        end
+        ctx:KvConnCtx = kv_conn_pool_acquire pool cfd
+        if ctx.conn_fid < 0
+          cfr = fiber_new kv_http_conn null_cl st pool fd_to_pool pfd ctx
+          cfid = fsched_spawn http_sched cfr
+          if cfid < 0
+            _rel = kv_conn_pool_release pool ctx.pool_idx
+            st.active_conns = st.active_conns - 1
+            tcp_close cfd
+            continue
+          end
+          ctx.conn_fid = cfid
+          _sp = _kv_set_vec_slot fid_to_pool cfid ctx.pool_idx
+          _sf = _kv_set_vec_slot fd_to_pool cfd ctx.pool_idx
+        else
+          _sf = _kv_set_vec_slot fd_to_pool cfd ctx.pool_idx
+          _wk = fsched_wake http_sched ctx.conn_fid 0
+        end
+      end
+      atomic_store_i64 ring_base 0 rhead
+    end
+
+    if (fsched_ready_len http_sched) > 0
+      _dr = _kv_drain_http_fibers http_sched pool fid_to_pool pfd
+    end
+
+    if st.quit_requested != 0
+      atomic_store_i64 quit_ptr 0 1
+      if st.active_conns <= 0
+        break
+      end
+    end
+
+    vec_clear out_fds
+    vec_clear out_ev
+    wait_ms = if st.quit_requested != 0 then 5 else 1 end
+    n_ev = net_poll_wait pfd out_fds out_ev wait_ms
+    if n_ev < 0
+      break
+    end
+    if n_ev == 0
+      if st.quit_requested != 0
+        drain_idle += 1
+        if drain_idle >= 20
+          break
+        end
+      end
+      continue
+    end
+    drain_idle = 0
+
+    fast_served = 0
+    ftp_len = vec_len fd_to_pool
+    for i in 0..n_ev
+      efd = vec_get out_fds i
+      ev = vec_get out_ev i
+      if efd >= 0 && efd < ftp_len
+        pidx = vec_get fd_to_pool efd
+        if pidx >= 0
+          c:KvConnCtx = vec_get ctxs pidx
+          wm = c.wait_mode
+          if wm == 1 && (ev & 5) == 1 && st.quit_requested == 0
+            fsrc = _kv_reactor_fast_serve http_sched null_cl st c (ev | 256)
+            if fsrc == 1
+              fast_served += 1
+            end
+            continue
+          end
+          if (wm == 1 && (ev & 5) != 0) || (wm == 2 && (ev & 6) != 0)
+            c.wait_mode = 0
+            _wk = fsched_wake http_sched c.conn_fid ev
+          end
+        end
+      end
+    end
+
+    # Adaptive NAPI-style fair round-robin drain under saturated keep-alive load
+    if fast_served >= 4 && st.quit_requested == 0 && (fsched_ready_len http_sched) == 0
+      n_slots = vec_len ctxs
+      if n_slots <= 256
+        drain_round = 0
+        while drain_round < 12 && st.quit_requested == 0 && (fsched_ready_len http_sched) == 0
+          hits = 0
+          tried = 0
+          for si in 0..n_slots
+            hc:KvConnCtx = vec_get ctxs si
+            if hc.in_use != 0 && hc.wait_mode == 1 && hc.fd >= 0
+              tried += 1
+              fsrc2 = _kv_reactor_fast_serve http_sched null_cl st hc 1
+              if fsrc2 == 1
+                hits += 1
+              end
+            end
+          end
+          if tried < 4 || (hits * 4) < (tried * 3)
+            break
+          end
+          drain_round += 1
+        end
+      end
+    end
+  end
+
+  net_poll_close pfd
+  return 0
+end
+
+io run_kv_server_mt (port:i64, max_conns:i64, n_workers:i64) -> i64 # @effects(read,write,alloc,io,state,trap)
+  nw = net_clamp_workers n_workers
+  if nw <= 1
+    return run_kv_server port max_conns
+  end
+
+  lfd = net_listen port
+  if lfd < 0
+    io_write 2 "ultrakv_otp: tcp_listen failed\n"
+    return 1
+  end
+  apfd = net_poll_new
+  if apfd < 0
+    tcp_close lfd
+    io_write 2 "ultrakv_otp: net_poll_new failed\n"
+    return 1
+  end
+  if (net_poll_add apfd lfd 1) != 0
+    net_poll_close apfd
+    tcp_close lfd
+    io_write 2 "ultrakv_otp: net_poll_add listen failed\n"
+    return 1
+  end
+
+  store:MtKvStore = (mt_kv_store_new)
+  hub:MtKvHub = alloc MtKvHub
+  hub.n_workers = nw
+  per_w = (max_conns + nw - 1) / nw
+  hub.max_conns_per_w = if per_w < 64 then 64 else per_w end
+  hub.store = store
+  hub.rings = buf_alloc (nw * 192)
+  mem_set hub.rings 0 (nw * 192)
+  hub.quit_flag = buf_alloc 8
+  atomic_store_i64 hub.quit_flag 0 0
+  hub.ready_cnt = buf_alloc 8
+  atomic_store_i64 hub.ready_cnt 0 0
+
+  for w in 0..nw
+    rb = hub.rings + (w * 192)
+    fbuf = buf_alloc (MT_KV_RING_CAP * 8)
+    ptr_write_i64 rb 128 fbuf
+  end
+
+  tids = buf_alloc (nw * 8)
+  spawned = 0
+  for w in 0..nw
+    wa:MtKvWorkerArg = alloc MtKvWorkerArg
+    wa.hub = hub
+    wa.wid = w
+    tid = thread_spawn _kv_mt_worker_entry wa
+    if tid != 0
+      ptr_write_i64 tids (spawned << 3) tid
+      spawned += 1
+    else
+      break
+    end
+  end
+  if spawned == 0
+    net_poll_close apfd
+    tcp_close lfd
+    return run_kv_server port max_conns
+  end
+
+  while (atomic_load_i64 hub.ready_cnt 0) < spawned
+    0
+  end
+  ready = bytes_new 96
+  fmt_into2 ready "READY port={} workers={}\n" port spawned
+  io_write 1 (bytes_ptr ready) (bytes_len ready)
+
+  out_fds = vec_new 16
+  out_ev = vec_new 16
+  rr = 0
+  quit_ptr = hub.quit_flag
+
+  while (atomic_load_i64 quit_ptr 0) == 0
+    vec_clear out_fds
+    vec_clear out_ev
+    n_ev = net_poll_wait apfd out_fds out_ev 20
+    if n_ev < 0
+      break
+    end
+    if n_ev == 0
+      continue
+    end
+    while (atomic_load_i64 quit_ptr 0) == 0
+      cfd = tcp_accept lfd
+      if cfd < 0
+        break
+      end
+      if (net_set_nonblock cfd) != 0
+        tcp_close cfd
+        continue
+      end
+      pushed = 0
+      for tries in 0..spawned
+        tw = (rr + tries) % spawned
+        rb = hub.rings + (tw * 192)
+        rhead = atomic_load_i64 rb 0
+        rtail = atomic_load_i64 rb 64
+        if (rtail - rhead) < MT_KV_RING_CAP
+          fb = ptr_read_i64 rb 128
+          ptr_write_i64 fb ((rtail & MT_KV_RING_MASK) << 3) cfd
+          atomic_store_i64 rb 64 (rtail + 1)
+          rr = (tw + 1) % spawned
+          pushed = 1
+          break
+        end
+      end
+      if pushed == 0
+        tcp_close cfd
+      end
+    end
+  end
+
+  net_poll_close apfd
+  tcp_close lfd
+  atomic_store_i64 quit_ptr 0 1
+  for w in 0..spawned
+    thread_join (ptr_read_i64 tids (w << 3))
+  end
+  return 0
+end
+
+# =============================================================================
 # 4. CLI Entrypoint (`--dst`, `--chaos`, `--serve`)
 # =============================================================================
 
@@ -1154,18 +1836,37 @@ io main () # @effects(read,write,alloc,io,state,trap)
 
   if (str_eq a0p a0l "--serve") != 0
     if argc < 2 || (_kv_parse_strict_i64 (arg_ptr 1) (arg_len 1) vbox) == 0
-      io_write 2 "usage: ultrakv_otp --serve <port> [max_conns]\n"
+      io_write 2 "usage: ultrakv_otp --serve <port> [max_conns] [--workers N]\n"
       return 1
     end
     port = vec_get vbox 0
     max_c = 256
-    if argc >= 3 && (_kv_parse_strict_i64 (arg_ptr 2) (arg_len 2) vbox) != 0
-      max_c = vec_get vbox 0
+    ncpu = cpu_count
+    def_w = if ncpu > 8 then 8 elif ncpu < 1 then 1 else ncpu end
+    n_workers = net_env_workers def_w
+    ai = 2
+    while ai < argc
+      ap = arg_ptr ai
+      al = arg_len ai
+      if (str_eq ap al "--workers") != 0 && (ai + 1) < argc
+        if (_kv_parse_strict_i64 (arg_ptr (ai + 1)) (arg_len (ai + 1)) vbox) != 0
+          n_workers = net_clamp_workers (vec_get vbox 0)
+        end
+        ai += 2
+      else
+        if (_kv_parse_strict_i64 ap al vbox) != 0
+          max_c = vec_get vbox 0
+        end
+        ai += 1
+      end
+    end
+    if n_workers > 1
+      return run_kv_server_mt port max_c n_workers
     end
     return run_kv_server port max_c
   end
 
-  io_write 2 "usage: ultrakv_otp [--dst <seed> | --chaos [seeds] [ops] | --serve <port>]\n"
+  io_write 2 "usage: ultrakv_otp [--dst <seed> | --chaos [seeds] [ops] | --serve <port> [max_conns] [--workers N]]\n"
   return 1
 end
 
@@ -1259,4 +1960,45 @@ test http_router_end_to_end_put_kill_recover_get_and_stats
   http_msg_reset msg
   bad = "POST /kv/x HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
   assert ((http_parse_req bad 84 msg) < 0)
+end
+
+test mt_kv_sharded_seqlock_put_get_del_kill_and_stats
+  ms:MtKvStore = (mt_kv_store_new)
+  st:KvHttpStats = kv_http_stats_new 64
+  st.mt_store = ms
+  pool:KvConnPool = kv_conn_pool_new 4
+  ctx:KvConnCtx = kv_conn_pool_acquire pool -1
+  null_cl:KvClusterRt = 0
+  wbuf:bytes = ctx.resp_buf
+
+  # PUT /kv/alpha?v=1234 & GET /kv/alpha through sharded seqlock mirror
+  c1 = _test_dispatch_http null_cl st ctx "PUT /kv/alpha?v=1234 HTTP/1.1\r\nHost: x\r\n\r\n" 42
+  assert_eq c1 200
+  assert ((mem_find (bytes_ptr wbuf) (bytes_len wbuf) "\"acks\":3" 8) >= 0)
+
+  c2 = _test_dispatch_http null_cl st ctx "GET /kv/alpha HTTP/1.1\r\nHost: x\r\n\r\n" 35
+  assert_eq c2 200
+  assert ((mem_find (bytes_ptr wbuf) (bytes_len wbuf) "\"val\":1234" 10) >= 0)
+
+  # DELETE /kv/alpha -> 404 on subsequent GET
+  c3 = _test_dispatch_http null_cl st ctx "DELETE /kv/alpha HTTP/1.1\r\nHost: x\r\n\r\n" 38
+  assert_eq c3 200
+  c4 = _test_dispatch_http null_cl st ctx "GET /kv/alpha HTTP/1.1\r\nHost: x\r\n\r\n" 35
+  assert_eq c4 404
+
+  # PUT beta, kill node 0 across all 16 shards, verify recovery & beta intact
+  c5 = _test_dispatch_http null_cl st ctx "PUT /kv/beta?v=5678 HTTP/1.1\r\nHost: x\r\n\r\n" 41
+  assert_eq c5 200
+  c6 = _test_dispatch_http null_cl st ctx "GET /kill/0 HTTP/1.1\r\nHost: x\r\n\r\n" 33
+  assert_eq c6 200
+  assert ((mem_find (bytes_ptr wbuf) (bytes_len wbuf) "\"recovered\":true" 16) >= 0)
+  assert ((mem_find (bytes_ptr wbuf) (bytes_len wbuf) "\"live_nodes\":3" 14) >= 0)
+
+  c7 = _test_dispatch_http null_cl st ctx "GET /kv/beta HTTP/1.1\r\nHost: x\r\n\r\n" 34
+  assert_eq c7 200
+  assert ((mem_find (bytes_ptr wbuf) (bytes_len wbuf) "\"val\":5678" 10) >= 0)
+
+  c8 = _test_dispatch_http null_cl st ctx "GET /health HTTP/1.1\r\nHost: x\r\n\r\n" 33
+  assert_eq c8 200
+  assert ((mem_find (bytes_ptr wbuf) (bytes_len wbuf) "\"live_nodes\":3" 14) >= 0)
 end
