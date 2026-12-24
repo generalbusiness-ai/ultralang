@@ -1,0 +1,117 @@
+use compiler/ir
+use compiler/wasm
+use binfmt/wasm
+
+io _ic_uleb (p, n, pos_ref:i64[]) -> i64 # @effects(read,write)
+  v = 0
+  sh = 0
+  pos = pos_ref[0]
+  while pos < n
+    b = ptr_read_u8 p pos
+    pos += 1
+    v = v | ((b & 127) << sh)
+    if (b & 128) == 0
+      break
+    end
+    sh += 7
+  end
+  pos_ref[0] = pos
+  return v
+
+# Copy the raw bytecode body (after locals decl) of function index `want_fid` into `out`.
+io _wasm_func_body (wasm:bytes, want_fid, out:bytes) -> i64 # @effects(read,write,alloc)
+  bytes_clear out
+  p = bytes_ptr wasm
+  n = bytes_len wasm
+  pos_ref = array i64 1
+  pos_ref[0] = 8
+  while pos_ref[0] < n
+    sid = ptr_read_u8 p pos_ref[0]
+    pos_ref[0] = pos_ref[0] + 1
+    sz = _ic_uleb p n pos_ref
+    s_start = pos_ref[0]
+    s_end = s_start + sz
+    if sid == 10
+      fc = _ic_uleb p s_end pos_ref
+      for fi in 0..fc
+        bsz = _ic_uleb p s_end pos_ref
+        b_start = pos_ref[0]
+        b_end = b_start + bsz
+        if fi == want_fid
+          ng = _ic_uleb p b_end pos_ref
+          for g in 0..ng
+            _ic_uleb p b_end pos_ref
+            pos_ref[0] = pos_ref[0] + 1
+          end
+          bytes_push out (p + pos_ref[0]) (b_end - pos_ref[0])
+          return 1
+        end
+        pos_ref[0] = b_end
+      end
+    end
+    pos_ref[0] = s_end
+  end
+  return 0
+
+io _has_byte (b:bytes, target) -> i64 # @effects(read)
+  p = bytes_ptr b
+  n = bytes_len b
+  for i in 0..n
+    if (ptr_read_u8 p i) == target
+      return 1
+    end
+  end
+  return 0
+
+test wasm_ifconv_lowers_pure_updates_and_sel_branchlessly
+  src = bytes_new 1024
+  bytes_push src "fn f_sel (c:i32, a:i32, b:i32) -> i32 # @effects(pure)\n"
+  bytes_push src "  sel (c != 0) a b\n"
+  bytes_push src "io f_inc1 (c:i32, n:i32) -> i32 # @effects(pure)\n"
+  bytes_push src "  r = n\n  if c == 48\n    r += 1\n  end\n  r\n"
+  bytes_push src "io f_dec1 (c:i32, n:i32) -> i32 # @effects(pure)\n"
+  bytes_push src "  r = n\n  if c == 32\n    r -= 1\n  end\n  r\n"
+  bytes_push src "io f_setk (c:i32, x:i32) -> i32 # @effects(pure)\n"
+  bytes_push src "  r = x\n  if c > 10\n    r = 99\n  end\n  r\n"
+  bytes_push src "io f_addk (c:i32, x:i32, k:i32) -> i32 # @effects(pure)\n"
+  bytes_push src "  r = x\n  if c != 0\n    r += k\n  end\n  r\n"
+  bytes_push src "io f_div (c:i32, a:i32, b:i32) -> i32 # @effects(trap)\n"
+  bytes_push src "  r = 10\n  if c != 0\n    r = a / b\n  end\n  r\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  wasm:bytes = ultra_emit_native_wasm_opts u 0 1
+  assert_eq (wasm_validate_basic (bytes_ptr wasm) (bytes_len wasm)) 1
+
+  body = bytes_new 256
+  # f_sel: branchless select (0x1B), no br_if (0x0D)
+  assert_eq (_wasm_func_body wasm 0 body) 1
+  assert_eq (_has_byte body 0x1B) 1
+  assert_eq (_has_byte body 0x0D) 0
+
+  # f_inc1: branchless i64.extend_i32_u (0xAD) + i64.add (0x7C), no br_if (0x0D)
+  assert_eq (_wasm_func_body wasm 1 body) 1
+  assert_eq (_has_byte body 0xAD) 1
+  assert_eq (_has_byte body 0x7C) 1
+  assert_eq (_has_byte body 0x0D) 0
+
+  # f_dec1: branchless i64.extend_i32_u (0xAD) + i64.sub (0x7D), no br_if (0x0D)
+  assert_eq (_wasm_func_body wasm 2 body) 1
+  assert_eq (_has_byte body 0xAD) 1
+  assert_eq (_has_byte body 0x7D) 1
+  assert_eq (_has_byte body 0x0D) 0
+
+  # f_setk: branchless select (0x1B), no br_if (0x0D)
+  assert_eq (_wasm_func_body wasm 3 body) 1
+  assert_eq (_has_byte body 0x1B) 1
+  assert_eq (_has_byte body 0x0D) 0
+
+  # f_addk: branchless select (0x1B), no br_if (0x0D)
+  assert_eq (_wasm_func_body wasm 4 body) 1
+  assert_eq (_has_byte body 0x1B) 1
+  assert_eq (_has_byte body 0x0D) 0
+
+  # f_div: trapping arm MUST keep its branch (br_if 0x0D)
+  assert_eq (_wasm_func_body wasm 5 body) 1
+  assert_eq (_has_byte body 0x0D) 1
+end

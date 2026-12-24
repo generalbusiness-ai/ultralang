@@ -57,6 +57,11 @@ struct __UWFn
   div_tmp_loc: i64
   slot_ub: i64
   ret_is_i32: i64
+  ic_kind: i64
+  ic_sub: i64
+  ic_t_idx: i64
+  ic_f_idx: i64
+  cur_ic_nofwd: i64
 end
 
 # =============================================================================
@@ -6785,7 +6790,7 @@ io __nw_emit_store_dst (u:UltraEnv, cv:vec, start_pc, idx, be, body:bytes, dst, 
       st.stack_slot = dst
       return 0
     end
-    if (__nw_can_forward u cv start_pc idx be dst st 0) != 0
+    if !(st.cur_ic_nofwd != 0 && cv[npc] == 27) && (__nw_can_forward u cv start_pc idx be dst st 0) != 0
       wasm_local_tee body rm_dst
       st.stack_slot = dst
       return 0
@@ -7321,9 +7326,344 @@ io __nw_emit_insn (u:UltraEnv, nw:__UWasm, cv:vec, start_pc, idx, be, c:bytes, o
   end
   return 0
 
+# Helpers for branchless if-conversion of simple side-effect-free conditional updates / `sel`.
+io __nw_is_pure_op (op) # @effects(pure)
+  if op == 1 || op == 2 || op == 3 || op == 4 || op == 5
+    return 1
+  end
+  if (op >= 8 && op <= 25) || (op >= 48 && op <= 52) || op == 62 || op == 63
+    return 1
+  end
+  return 0
+
+io __nw_tree_is_pure (cv:vec, start_pc, st:__UWFn, slot, depth) # @effects(read)
+  if depth > 8
+    return 0
+  end
+  if slot < 0 || slot >= st.nl
+    return 1
+  end
+  tidx = ptr_read_i64 st.tree_def_idx (slot << 3)
+  if tidx < 0
+    return 1
+  end
+  pc = start_pc + (tidx << 2)
+  op = cv[pc]
+  if (__nw_is_pure_op op) == 0
+    return 0
+  end
+  if op == 1
+    return 1
+  end
+  a = cv[pc + 2]
+  if (__nw_tree_is_pure cv start_pc st a (depth + 1)) == 0
+    return 0
+  end
+  if op == 2 || op == 23 || op == 24 || op == 25 || op == 63
+    return 1
+  end
+  b = cv[pc + 3]
+  return __nw_tree_is_pure cv start_pc st b (depth + 1)
+
+# Checks if basic block `[bs, be)` with natural fallthrough `nlb` is a single pure
+# side-effect-free assignment to a local slot, terminating cleanly at `want_merge`.
+# Returns instruction index >= 0 on match, -1 otherwise.
+io __nw_pure_arm_insn (cv:vec, start_pc, bs, be, nlb, n_insns, bb_of_idx:i64[], resolve_bb:i64[], new_bb:i64[], n_live, st:__UWFn, expect_jmp, want_merge) # @effects(read)
+  skip_p = st.insn_skip
+  ec_p = st.elide_const
+  ef_p = st.elide_fwd
+  tdi_p = st.tree_def_idx
+  found = -1
+  saw_jmp = 0
+  idx = bs
+  while idx < be
+    if (ptr_read_i64 skip_p (idx << 3)) != 0
+      idx += 1
+      continue
+    end
+    pc = start_pc + (idx << 2)
+    op = cv[pc]
+    if op == 26
+      tgt = (cv[pc + 2] - start_pc) >> 2
+      tlb = if tgt >= 0 && tgt <= n_insns then new_bb[resolve_bb[bb_of_idx[tgt]]] else n_live end
+      if tlb != want_merge
+        return -1
+      end
+      saw_jmp = 1
+      break
+    end
+    if found >= 0 || (__nw_is_pure_op op) == 0
+      return -1
+    end
+    dst = cv[pc + 1]
+    if dst < 0 || dst >= st.nl
+      return -1
+    end
+    if (ptr_read_i64 ec_p (dst << 3)) != 0 || (ptr_read_i64 ef_p (dst << 3)) != 0 || (ptr_read_i64 tdi_p (dst << 3)) >= 0
+      return -1
+    end
+    if op != 1
+      a = cv[pc + 2]
+      if (__nw_tree_is_pure cv start_pc st a 0) == 0
+        return -1
+      end
+      if op != 2 && op != 23 && op != 24 && op != 25 && op != 63
+        b = cv[pc + 3]
+        if (__nw_tree_is_pure cv start_pc st b 0) == 0
+          return -1
+        end
+      end
+    end
+    found = idx
+    idx += 1
+  end
+  if found < 0
+    return -1
+  end
+  if expect_jmp != 0
+    if saw_jmp == 0
+      return -1
+    end
+  else
+    if saw_jmp == 0 && nlb != want_merge
+      return -1
+    end
+  end
+  return found
+
+# Pushes strict 0/1 `i32` truth value for condition `dst` (TRUE polarity, opposite of JZ).
+io __nw_emit_cond_i32 (body:bytes, cv:vec, start_pc, dst, st:__UWFn) # @effects(read,write,alloc)
+  tdi_p = st.tree_def_idx
+  if dst >= 0 && dst < st.nl
+    tidx = ptr_read_i64 tdi_p (dst << 3)
+    if tidx >= 0
+      tpc = start_pc + (tidx << 2)
+      top = cv[tpc]
+      ta = cv[tpc + 2]
+      tb = cv[tpc + 3]
+      if (top >= 8 && top <= 13) || (top >= 49 && top <= 52) || top == 19 || top == 20 || top == 24
+        if top == 24
+          __nw_push_slot body st ta
+          wasm_i64_eqz body
+        elif top == 19
+          __nw_push_slot body st ta
+          wasm_i64_eqz body
+          wasm_i32_eqz body
+          __nw_push_slot body st tb
+          wasm_i64_eqz body
+          wasm_i32_eqz body
+          wasm_i32_and body
+        elif top == 20
+          __nw_push_slot body st ta
+          __nw_push_slot body st tb
+          wasm_i64_or body
+          wasm_i64_eqz body
+          wasm_i32_eqz body
+        elif top == 8 && (__nw_is_const_val st tb 0) != 0
+          __nw_push_slot body st ta
+          wasm_i64_eqz body
+        elif top == 8 && (__nw_is_const_val st ta 0) != 0
+          __nw_push_slot body st tb
+          wasm_i64_eqz body
+        elif top == 9 && (__nw_is_const_val st tb 0) != 0
+          __nw_push_slot body st ta
+          wasm_i64_eqz body
+          wasm_i32_eqz body
+        elif top == 9 && (__nw_is_const_val st ta 0) != 0
+          __nw_push_slot body st tb
+          wasm_i64_eqz body
+          wasm_i32_eqz body
+        else
+          __nw_push_slot body st ta
+          __nw_push_slot body st tb
+          if top == 8; wasm_i64_eq body; end
+          if top == 9; wasm_i64_ne body; end
+          if top == 10; wasm_i64_lt_s body; end
+          if top == 11; wasm_i64_le_s body; end
+          if top == 12; wasm_i64_gt_s body; end
+          if top == 13; wasm_i64_ge_s body; end
+          if top == 49; wasm_i64_lt_u body; end
+          if top == 50; wasm_i64_le_u body; end
+          if top == 51; wasm_i64_gt_u body; end
+          if top == 52; wasm_i64_ge_u body; end
+        end
+        return 0
+      end
+    end
+  end
+  __nw_push_slot body st dst
+  wasm_i64_eqz body
+  wasm_i32_eqz body
+  return 0
+
+io __nw_emit_pure_val (body:bytes, cv:vec, start_pc, arm_idx, st:__UWFn) # @effects(read,write,alloc)
+  pc = start_pc + (arm_idx << 2)
+  if cv[pc] == 1
+    wasm_i64_const body cv[pc + 2]
+  else
+    __nw_emit_tree_val body st arm_idx
+  end
+  return 0
+
+# Pass 4.4: Branchless if-conversion for simple conditional updates (`if cond { x += 1 / x -= 1 / x = v }`)
+# and pure diamonds (`if cond { x = a } else { x = b }` / `sel`). Runs before local reuse so cleared
+# `elide_fwd` slots receive normal locals when `select` evaluates values before `cond`.
+io __nw_pass_ifconv (cv:vec, start_pc, n_insns, n_live, live_orig:i64[], bb_start:vec, bb_eff_end:i64[], bb_of_idx:i64[], resolve_bb:i64[], new_bb:i64[], be_src:vec, be_tgt:vec, st:__UWFn, ic_kind:i64[], ic_sub:i64[], ic_t_idx:i64[], ic_f_idx:i64[], ic_skip:i64[]) # @effects(read,write,alloc)
+  if n_live < 3 || n_live > 256
+    return 0
+  end
+  pred_cnt = array i64 (n_live + 1)
+  pred_cnt[0] = 1
+  for lb in 0..n_live
+    ob = live_orig[lb]
+    bs = bb_start[ob]
+    be = bb_eff_end[ob]
+    term = 0
+    for idx in bs..be
+      pc = start_pc + (idx << 2)
+      op = cv[pc]
+      if op == 26 || op == 27
+        tgt = (cv[pc + 2] - start_pc) >> 2
+        tlb = if tgt >= 0 && tgt <= n_insns then new_bb[resolve_bb[bb_of_idx[tgt]]] else n_live end
+        if tlb >= 0 && tlb <= n_live
+          pred_cnt[tlb] = pred_cnt[tlb] + 1
+        end
+        if op == 26
+          term = 1
+          break
+        end
+      elif op == 30 || (op == 45 && cv[pc + 2] == 63)
+        term = 1
+        break
+      end
+    end
+    if term == 0
+      nlb = new_bb[resolve_bb[ob + 1]]
+      if nlb >= 0 && nlb <= n_live
+        pred_cnt[nlb] = pred_cnt[nlb] + 1
+      end
+    end
+  end
+
+  n_be = vec_len be_src
+  skip_p = st.insn_skip
+  ef_p = st.elide_fwd
+  for lb in 0..n_live
+    if ic_skip[lb] != 0
+      continue
+    end
+    ob = live_orig[lb]
+    bs = bb_start[ob]
+    be = bb_eff_end[ob]
+    if bs >= be
+      continue
+    end
+    last_pc = start_pc + ((be - 1) << 2)
+    if cv[last_pc] != 27
+      continue
+    end
+    nlb = new_bb[resolve_bb[ob + 1]]
+    if nlb != lb + 1
+      continue
+    end
+    tgt = (cv[last_pc + 2] - start_pc) >> 2
+    tlb = if tgt >= 0 && tgt <= n_insns then new_bb[resolve_bb[bb_of_idx[tgt]]] else n_live end
+    if tlb != lb + 2 || lb + 2 >= n_live || pred_cnt[lb + 1] != 1
+      continue
+    end
+
+    # Try Pattern A (triangle: `lb` -> `lb+1` -> `lb+2`, `lb` JZ -> `lb+2`)
+    ok_loop_a = 1
+    for bi in 0..n_be
+      if be_tgt[bi] <= lb && lb <= be_src[bi] && (lb + 2) > be_src[bi]
+        ok_loop_a = 0
+        break
+      end
+    end
+    if ok_loop_a != 0
+      ob1 = live_orig[lb + 1]
+      nlb1 = new_bb[resolve_bb[ob1 + 1]]
+      t_idx = __nw_pure_arm_insn cv start_pc bb_start[ob1] bb_eff_end[ob1] nlb1 n_insns bb_of_idx resolve_bb new_bb n_live st 0 (lb + 2)
+      if t_idx >= 0
+        tpc = start_pc + (t_idx << 2)
+        top = cv[tpc]
+        tdst = cv[tpc + 1]
+        ta = cv[tpc + 2]
+        tb = cv[tpc + 3]
+        sub = 0
+        if top == 3 && ((ta == tdst && (__nw_is_const_val st tb 1) != 0) || (tb == tdst && (__nw_is_const_val st ta 1) != 0))
+          sub = 1
+        elif top == 4 && ta == tdst && (__nw_is_const_val st tb 1) != 0
+          sub = 2
+        end
+        ic_kind[lb] = 1
+        ic_sub[lb] = sub
+        ic_t_idx[lb] = t_idx
+        ic_skip[lb + 1] = 1
+        if sub != 1
+          # Ensure no `elide_fwd` feeds directly into the JZ when values are pushed before cond.
+          pj = be - 2
+          while pj >= bs && (ptr_read_i64 skip_p (pj << 3)) != 0
+            pj -= 1
+          end
+          if pj >= bs
+            pdst = cv[start_pc + (pj << 2) + 1]
+            if pdst >= 0 && pdst < st.nl && (ptr_read_i64 ef_p (pdst << 3)) != 0
+              ptr_write_i64 ef_p (pdst << 3) 0
+            end
+          end
+        end
+        continue
+      end
+    end
+
+    # Try Pattern B (diamond: `lb` -> `lb+1` (JMP `lb+3`), `lb` JZ -> `lb+2` -> `lb+3`)
+    if lb + 3 < n_live && pred_cnt[lb + 2] == 1
+      ok_loop_b = 1
+      for bi in 0..n_be
+        if be_tgt[bi] <= lb && lb <= be_src[bi] && (lb + 3) > be_src[bi]
+          ok_loop_b = 0
+          break
+        end
+      end
+      if ok_loop_b != 0
+        ob1 = live_orig[lb + 1]
+        nlb1 = new_bb[resolve_bb[ob1 + 1]]
+        t_idx = __nw_pure_arm_insn cv start_pc bb_start[ob1] bb_eff_end[ob1] nlb1 n_insns bb_of_idx resolve_bb new_bb n_live st 1 (lb + 3)
+        if t_idx >= 0
+          ob2 = live_orig[lb + 2]
+          nlb2 = new_bb[resolve_bb[ob2 + 1]]
+          f_idx = __nw_pure_arm_insn cv start_pc bb_start[ob2] bb_eff_end[ob2] nlb2 n_insns bb_of_idx resolve_bb new_bb n_live st 0 (lb + 3)
+          if f_idx >= 0 && cv[start_pc + (t_idx << 2) + 1] == cv[start_pc + (f_idx << 2) + 1]
+            ic_kind[lb] = 2
+            ic_sub[lb] = 0
+            ic_t_idx[lb] = t_idx
+            ic_f_idx[lb] = f_idx
+            ic_skip[lb + 1] = 1
+            ic_skip[lb + 2] = 1
+            pj = be - 2
+            while pj >= bs && (ptr_read_i64 skip_p (pj << 3)) != 0
+              pj -= 1
+            end
+            if pj >= bs
+              pdst = cv[start_pc + (pj << 2) + 1]
+              if pdst >= 0 && pdst < st.nl && (ptr_read_i64 ef_p (pdst << 3)) != 0
+                ptr_write_i64 ef_p (pdst << 3) 0
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  return 0
+
 # Emits all instructions + terminator / fallthrough for one live basic block `lb`.
 io __nw_emit_block (u:UltraEnv, nw:__UWasm, cv:vec, start_pc, n_insns, body:bytes, lb, bs, be, nlb, bb_of_idx:i64[], resolve_bb:i64[], new_bb:i64[], g_end, n_live, pc_loc, d_disp, d_exit, st:__UWFn) # @effects(read,write,alloc)
   st.stack_slot = -1
+  ic_k = if st.ic_kind != 0 then (ptr_read_i64 st.ic_kind (lb << 3)) else 0 end
+  ic_s = if ic_k != 0 then (ptr_read_i64 st.ic_sub (lb << 3)) else 0 end
+  st.cur_ic_nofwd = if ic_k != 0 && ic_s != 1 then 1 else 0 end
   skip_p = st.insn_skip
   tdi_p = st.tree_def_idx
   ended_term = 0
@@ -7346,6 +7686,43 @@ io __nw_emit_block (u:UltraEnv, nw:__UWasm, cv:vec, start_pc, n_insns, body:byte
       ended_term = 1
       break
     elif op == 27
+      if ic_k != 0
+        t_idx = ptr_read_i64 st.ic_t_idx (lb << 3)
+        tdst = cv[start_pc + (t_idx << 2) + 1]
+        rm_x = ptr_read_i64 st.remap (tdst << 3)
+        if ic_k == 1 && ic_s == 1
+          # Branchless `if cond { x += 1 }` -> `cond_i32; i64.extend_i32_u; local.get x; i64.add; local.set x`
+          __nw_emit_cond_i32 body cv start_pc dst st
+          wasm_i64_extend_i32_u body
+          wasm_local_get body rm_x
+          wasm_i64_add body
+          wasm_local_set body rm_x
+        elif ic_k == 1 && ic_s == 2
+          # Branchless `if cond { x -= 1 }` -> `local.get x; cond_i32; i64.extend_i32_u; i64.sub; local.set x`
+          wasm_local_get body rm_x
+          __nw_emit_cond_i32 body cv start_pc dst st
+          wasm_i64_extend_i32_u body
+          wasm_i64_sub body
+          wasm_local_set body rm_x
+        elif ic_k == 1
+          # Branchless `if cond { x = val }` -> `val; local.get x; cond_i32; select; local.set x`
+          __nw_emit_pure_val body cv start_pc t_idx st
+          wasm_local_get body rm_x
+          __nw_emit_cond_i32 body cv start_pc dst st
+          wasm_select body
+          wasm_local_set body rm_x
+        else
+          # Branchless `if cond { x = tval } else { x = fval }` / `sel`
+          f_idx = ptr_read_i64 st.ic_f_idx (lb << 3)
+          __nw_emit_pure_val body cv start_pc t_idx st
+          __nw_emit_pure_val body cv start_pc f_idx st
+          __nw_emit_cond_i32 body cv start_pc dst st
+          wasm_select body
+          wasm_local_set body rm_x
+        end
+        ended_term = 1
+        break
+      end
       tgt = (a - start_pc) >> 2
       tlb = if tgt >= 0 && tgt <= n_insns then new_bb[resolve_bb[bb_of_idx[tgt]]] else n_live end
       # Fused compare/not/land/lor + jz directly from tree-inlined producer!
@@ -7432,6 +7809,7 @@ io __nw_emit_block (u:UltraEnv, nw:__UWasm, cv:vec, start_pc, n_insns, body:byte
   if ended_term == 0
     __nw_emit_branch body 0 lb nlb g_end n_live pc_loc d_disp d_exit st
   end
+  st.cur_ic_nofwd = 0
   st.last_term = ended_term
   return 0
 
@@ -8238,6 +8616,11 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid) # @effects(read,write,alloc,trap)
   st.div_tmp_loc = -1
   st.slot_ub = 0
   st.ret_is_i32 = if rk != 0 then 1 else 0 end
+  st.ic_kind = 0
+  st.ic_sub = 0
+  st.ic_t_idx = 0
+  st.ic_f_idx = 0
+  st.cur_ic_nofwd = 0
   st.ar = ar
   st.nl = nl
   st.is_wasi = nw.is_wasi
@@ -8628,6 +9011,20 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid) # @effects(read,write,alloc,trap)
     end
   end
 
+  # ---- Pass 4.4: Branchless if-conversion for simple conditional updates / `sel` ----
+  ic_kind = array i64 (if n_live > 0 then n_live else 1 end)
+  ic_sub = array i64 (if n_live > 0 then n_live else 1 end)
+  ic_t_idx = array i64 (if n_live > 0 then n_live else 1 end)
+  ic_f_idx = array i64 (if n_live > 0 then n_live else 1 end)
+  ic_skip = array i64 (if n_live > 0 then n_live else 1 end)
+  if n_live <= 256
+    __nw_pass_ifconv cv start_pc n_insns n_live live_orig bb_start bb_eff_end bb_of_idx resolve_bb new_bb be_src be_tgt st ic_kind ic_sub ic_t_idx ic_f_idx ic_skip
+    st.ic_kind = ic_kind
+    st.ic_sub = ic_sub
+    st.ic_t_idx = ic_t_idx
+    st.ic_f_idx = ic_f_idx
+  end
+
   # ---- Pass 4.5: Dead-local compaction + Local-Slot Reuse + Hotness Sorting ----
   extra_i64 = 0
   if nl > ar
@@ -8724,6 +9121,9 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid) # @effects(read,write,alloc,trap)
   if n_live <= 256
     is_tgt = array i64 (n_live + 1)
     for lb in 0..n_live
+      if ic_skip[lb] != 0
+        continue
+      end
       ob = live_orig[lb]
       bs = bb_start[ob]
       be = bb_eff_end[ob]
@@ -8741,6 +9141,10 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid) # @effects(read,write,alloc,trap)
           term = 1
           break
         elif op == 27
+          if ic_kind[lb] != 0
+            term = 1
+            break
+          end
           tgt = (cv[pc + 2] - start_pc) >> 2
           tlb = if tgt >= 0 && tgt <= n_insns then new_bb[resolve_bb[bb_of_idx[tgt]]] else n_live end
           t = if tlb >= n_live then n_live else tlb end
@@ -8775,6 +9179,9 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid) # @effects(read,write,alloc,trap)
         wasm_block body (WASM_VOID)
       end
       for lb in 0..n_live
+        if ic_skip[lb] != 0
+          continue
+        end
         if lb > 0 && is_tgt[lb] != 0
           wasm_end body
         end
@@ -8881,6 +9288,9 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid) # @effects(read,write,alloc,trap)
           wasm_block body (WASM_VOID)
         end
         for lb in 0..h
+          if ic_skip[lb] != 0
+            continue
+          end
           if lb > 0 && is_tgt[lb] != 0
             wasm_end body
           end
@@ -8897,6 +9307,9 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid) # @effects(read,write,alloc,trap)
           wasm_block body (WASM_VOID)
         end
         for lb in h..lend
+          if ic_skip[lb] != 0
+            continue
+          end
           if lb > h && is_tgt[lb] != 0
             wasm_end body
           end
@@ -8907,6 +9320,9 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid) # @effects(read,write,alloc,trap)
         wasm_end body
         # Post-loop region (`lend .. n_live-1`)
         for lb in lend..n_live
+          if ic_skip[lb] != 0
+            continue
+          end
           if is_tgt[lb] != 0
             wasm_end body
           end
@@ -8987,6 +9403,9 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid) # @effects(read,write,alloc,trap)
     wasm_br_table body disp_tgts last_dt
 
     for lb in 0..n_live
+      if ic_skip[lb] != 0
+        continue
+      end
       if is_blk[lb] != 0
         wasm_end body
       end
