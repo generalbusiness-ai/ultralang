@@ -30,7 +30,8 @@ In-repo benchmark, **Language-Index Edition 13** scorer, and CI regression gate 
 | `empty.ultra` | Empty `fn main() -> i64` program for startup & binary-size floor tracking |
 | `cases.json` | 96 tasks × 40 canonical `(input, expected)` pairs + family/array metadata |
 | `c-reference.json` | Pinned upstream C suite + empty C program + `-O3` flags + C per-task token counts (`o200k`/`cl100k`/`p50k`) |
-| `score.mjs` | Same-host C builder, `wait4`/`VmHWM` meter, Edition 13 rubric formula, and safety audit |
+| `score.mjs` | Same-host C builder (`gcc -O3` / `clang -O3`), `wait4`/`VmHWM` meter, Edition 13 rubric formula, and safety audit |
+| `RUBRIC.md` | Auditable Edition 13 rubric specification, upstream commit/URLs, weights & golden-archive verification |
 | `run.mjs` | Benchmark runner, Markdown/JSON reporter, and `--check` regression gate |
 | `baseline.json` | Full reference measurement + budgets |
 | `score-baseline.json` | Compact committed rubric score & per-host baseline used by CI |

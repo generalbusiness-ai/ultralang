@@ -609,15 +609,15 @@ async function main() {
     // 5. Measure UltraLang startup (unscored)
     const uStartWalls = [];
     const uStartCpus = [];
-    let uStartRss = 0;
+    const uStartRsses = [];
     for (let r = 0; r < opts.runs; r++) {
       const m = runMetered(tools.meterBin, hostEmptyBin, [], "");
       uStartWalls.push(m.wall_ns);
       uStartCpus.push(m.cpu_us);
-      uStartRss = Math.max(uStartRss, m.rss_kib);
+      const vm = measurePeakVmHwm(tools.peakBin, hostEmptyBin, [], "");
+      uStartRsses.push(vm ? vm.rss_kib : m.rss_kib);
     }
-    const uStartVm = measurePeakVmHwm(tools.peakBin, hostEmptyBin, [], "");
-    if (uStartVm) uStartRss = uStartVm.rss_kib;
+    const uStartRss = median(uStartRsses);
 
     // 6. Measure all 96 UltraLang tasks (160-input batches)
     const taskResults = [];
@@ -632,14 +632,13 @@ async function main() {
         const m = runMetered(tools.meterBin, hostSuiteBin, argv, expected);
         wallNsSamples.push(m.wall_ns);
         cpuUsSamples.push(m.cpu_us);
-        rssSamples.push(m.rss_kib);
+        const vm = measurePeakVmHwm(tools.peakBin, hostSuiteBin, argv, expected);
+        rssSamples.push(vm ? vm.rss_kib : m.rss_kib);
         if (!rssMethod) rssMethod = m.rss_method;
       }
-      const medWallNs = Math.round(median(wallNsSamples));
-      const medCpuUs = Math.max(1, Math.round(median(cpuUsSamples)));
-      let rssKib = Math.round(median(rssSamples));
-      const vm = measurePeakVmHwm(tools.peakBin, hostSuiteBin, argv, expected);
-      if (vm) rssKib = vm.rss_kib;
+      const medWallNs = median(wallNsSamples);
+      const medCpuUs = Math.max(1, median(cpuUsSamples));
+      const rssKib = median(rssSamples);
 
       const tokens = tokenizer.count(kernelTexts.get(task.index));
       taskResults.push({
@@ -660,8 +659,8 @@ async function main() {
     // 7. Build & measure same-host C reference suite + compute Edition 13 rubric
     const cRefResult = opts.skipC
       ? null
-      : buildAndMeasureCReference(scratch, tools, casesData, buildBatch, opts.runs, opts.warmup);
-    const rubric = computeEdition13Rubric(taskResults, cRefResult, casesData.families);
+      : buildAndMeasureCReference(scratch, tools, casesData, buildBatch, opts.runs, opts.warmup, tokenizer);
+    const rubric = computeEdition13Rubric(taskResults, cRefResult, casesData.families, tokenizer.exact);
     const loadavgEnd = readLoadAvg();
     const maxLoad1m = Number(Math.max(loadavgStart[0], loadavgEnd[0]).toFixed(2));
     const hostQuiet = maxLoad1m <= quietThreshold;

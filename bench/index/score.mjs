@@ -153,7 +153,8 @@ static int run_child(long argc, char **argv) {
     while (*tag) *p++ = *tag++;
     p = num(p, peak); *p++ = ' ';
     p = num(p, seen < 0 ? 0 : seen); *p++ = ' ';
-    p = num(p, ru.ru_maxrss); *p++ = '\\n';
+    p = num(p, ru.ru_maxrss); *p++ = ' ';
+    p = num(p, (status >> 8) & 0xff); *p++ = '\\n';
     return sys(WRITE, 2, (long)line, p - line, 0) != p - line;
 }
 __attribute__((used)) static void enter(long argc, char **argv) {
@@ -164,11 +165,19 @@ __asm__(".global _start\\n_start:\\n  mov (%rsp), %rdi\\n  lea 8(%rsp), %rsi\\n 
 `;
 
 export function findCCompiler() {
-  for (const cc of ["clang", "gcc", "cc"]) {
+  // Upstream evaluation/matched/build.py builds C with `gcc -O3 Suite.c -o suite`.
+  // Prefer gcc (so Linux CI matches upstream gcc -O3), falling back to clang/cc.
+  for (const cc of ["gcc", "clang", "cc"]) {
     const r = spawnSync("which", [cc], { encoding: "utf8" });
     if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
   }
   return null;
+}
+
+export function detectCCompilerLabel(cc) {
+  const r = spawnSync(cc, ["--version"], { encoding: "utf8" });
+  const first = (r.stdout || r.stderr || "").trim().split("\n")[0] || path.basename(cc);
+  return first;
 }
 
 export function buildMeterTools(scratchDir) {
@@ -267,12 +276,17 @@ export function measurePeakVmHwm(peakBin, binPath, argv, expected) {
   if (expected !== null && res.stdout !== expected) {
     throw new Error(`Output mismatch in VmHWM launch (${path.basename(binPath)} task ${argv[0]})`);
   }
-  const m = res.stderr.match(/KERN_PEAK\s+(\d+)\s+(\d+)\s+(\d+)/);
+  const m = res.stderr.match(/KERN_PEAK\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/);
   if (!m) return null;
-  return { rss_kib: Number(m[1]), vmhwm_kib: Number(m[2]), ru_maxrss_kib: Number(m[3]) };
+  const peakKib = Number(m[1]);
+  const vmhwmKib = Number(m[2]);
+  const ruMaxrssKib = Number(m[3]);
+  const exitStatus = Number(m[4]);
+  if (exitStatus !== 0 || vmhwmKib <= 0) return null;
+  return { rss_kib: peakKib, vmhwm_kib: vmhwmKib, ru_maxrss_kib: ruMaxrssKib };
 }
 
-export function buildAndMeasureCReference(scratchDir, tools, casesData, buildBatchFn, runs, warmup) {
+export function buildAndMeasureCReference(scratchDir, tools, casesData, buildBatchFn, runs, warmup, tokenizer = null) {
   const cRef = JSON.parse(fs.readFileSync(C_REF_PATH, "utf8"));
   if (!tools.cc) {
     return {
@@ -282,6 +296,24 @@ export function buildAndMeasureCReference(scratchDir, tools, casesData, buildBat
       tasks: null,
       startup: null,
     };
+  }
+
+  // When running with exact tiktoken/gpt-tokenizer, use upstream exact C token counts.
+  // If running with the regex fallback tokenizer, tokenize C kernels with the same
+  // fallback so source scores remain apples-to-apples (still flagged non-exact).
+  let cTokensByTask = cRef.c_tokens_by_task;
+  if (tokenizer && !tokenizer.exact) {
+    const cKernelRe = /^static long long q(\d+)\([^)]*\)\s*\{[\s\S]*?^\}$/gm;
+    const approx = {};
+    let m;
+    while ((m = cKernelRe.exec(cRef.c_source)) !== null) {
+      const idx = Number(m[1]);
+      const task = casesData.tasks.find((t) => t.index === idx);
+      if (task) approx[task.name] = tokenizer.count(m[0]);
+    }
+    if (Object.keys(approx).length === casesData.tasks.length) {
+      cTokensByTask = approx;
+    }
   }
 
   const cSrcPath = path.join(scratchDir, "c_suite.c");
@@ -319,15 +351,14 @@ export function buildAndMeasureCReference(scratchDir, tools, casesData, buildBat
   // Startup (unscored)
   const startWalls = [];
   const startCpus = [];
-  let startRss = 0;
+  const startRsses = [];
   for (let r = 0; r < runs; r++) {
     const m = runMetered(tools.meterBin, cEmptyBin, [], "");
     startWalls.push(m.wall_ns);
     startCpus.push(m.cpu_us);
-    startRss = Math.max(startRss, m.rss_kib);
+    const vm = measurePeakVmHwm(tools.peakBin, cEmptyBin, [], "");
+    startRsses.push(vm ? vm.rss_kib : m.rss_kib);
   }
-  const startVm = measurePeakVmHwm(tools.peakBin, cEmptyBin, [], "");
-  if (startVm) startRss = startVm.rss_kib;
 
   const cTasks = {};
   let rssMethod = tools.peakBin ? "Linux VmHWM (ptrace /proc/PID/status)" : null;
@@ -341,27 +372,30 @@ export function buildAndMeasureCReference(scratchDir, tools, casesData, buildBat
       const m = runMetered(tools.meterBin, cBinPath, argv, expected);
       walls.push(m.wall_ns);
       cpus.push(m.cpu_us);
-      rsses.push(m.rss_kib);
+      const vm = measurePeakVmHwm(tools.peakBin, cBinPath, argv, expected);
+      rsses.push(vm ? vm.rss_kib : m.rss_kib);
       if (!rssMethod) rssMethod = m.rss_method;
     }
-    let rssKib = Math.round(median(rsses));
-    const vm = measurePeakVmHwm(tools.peakBin, cBinPath, argv, expected);
-    if (vm) rssKib = vm.rss_kib;
+    const medWallNs = median(walls);
+    const medCpuUs = Math.max(1, median(cpus));
+    const medRssKib = median(rsses);
 
     cTasks[task.name] = {
-      wall_ns: Math.round(median(walls)),
-      wall_ms: Number((median(walls) / 1e6).toFixed(3)),
-      cpu_us: Math.max(1, Math.round(median(cpus))),
-      cpu_ms: Number((Math.max(1, median(cpus)) / 1000).toFixed(3)),
-      rss_kib: rssKib,
-      tokens: cRef.c_tokens_by_task[task.name],
+      wall_ns: medWallNs,
+      wall_ms: Number((medWallNs / 1e6).toFixed(3)),
+      cpu_us: medCpuUs,
+      cpu_ms: Number((medCpuUs / 1000).toFixed(3)),
+      rss_kib: medRssKib,
+      tokens: cTokensByTask[task.name],
     };
   }
 
+  const ccVersion = detectCCompilerLabel(tools.cc);
   return {
     available: true,
-    mode: `same-host (${path.basename(tools.cc)} ${flags.join(" ")})`,
+    mode: `same-host (${path.basename(tools.cc)} ${flags.join(" ")}; ${ccVersion})`,
     compiler: tools.cc,
+    compiler_version: ccVersion,
     flags,
     rss_method: rssMethod,
     suite_bytes: fs.statSync(cBinPath).size,
@@ -369,10 +403,10 @@ export function buildAndMeasureCReference(scratchDir, tools, casesData, buildBat
     build_ms: Number(cBuildMs.toFixed(2)),
     startup: {
       wall_ms: Number((median(startWalls) / 1e6).toFixed(3)),
-      cpu_us: Math.max(1, Math.round(median(startCpus))),
-      rss_kib: startRss,
+      cpu_us: Math.max(1, median(startCpus)),
+      rss_kib: median(startRsses),
     },
-    c_tokens_by_task: cRef.c_tokens_by_task,
+    c_tokens_by_task: cTokensByTask,
     tasks: cTasks,
   };
 }
@@ -418,7 +452,7 @@ export function scoreProgram(ultraCosts, cCosts) {
   };
 }
 
-export function computeEdition13Rubric(ultraTasks, cRefResult, familyNames) {
+export function computeEdition13Rubric(ultraTasks, cRefResult, familyNames, tokenizerExact = true) {
   if (!cRefResult || !cRefResult.available || !cRefResult.tasks) {
     return null;
   }
@@ -474,6 +508,8 @@ export function computeEdition13Rubric(ultraTasks, cRefResult, familyNames) {
 
   return {
     rubric_version: "language-index-edition-13",
+    score_version: 1,
+    tokenizer_exact: tokenizerExact,
     c_baseline_mode: cRefResult.mode,
     c_reference_commit: JSON.parse(fs.readFileSync(C_REF_PATH, "utf8")).upstream_commit,
     overall,
