@@ -35,3 +35,15 @@ not descendant-quiescence inference or hostile-mutator protection. Negative
 launch/wait can follow effects and retains diagnostic residue using close-only;
 there is no relaunch or pathname cleanup retry. See RFD0013 and
 `tests/native_cli/fixtures/test_native_routes.py` for executable functional checks.
+
+## Language-Index Benchmark & Opt-In Regression Gate (`bench/index/`)
+
+For the 96-kernel, 24-family `language-index.parkerhunt.me` workload (wall/CPU
+time, peak RSS with explicit tracking of the 12 `array i64 257` tasks,
+`linux-x86_64`/`macos-arm64`/`wasm` binary sizes, and kernel token counts), see
+[`bench/index/README.md`](index/README.md). It is opt-in (not part of the
+default CI test corpus):
+
+```sh
+node bench/index/run.mjs --ultrac /path/to/ultrac --runs 5 --check --no-write
+```
