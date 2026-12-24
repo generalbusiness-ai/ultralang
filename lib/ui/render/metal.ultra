@@ -133,9 +133,22 @@ struct UiMetalRenderer
   off_reg:          MetalRegion
   // Attached CAMetalLayer (optional live window presentation)
   metal_layer:      i64
-  // Reusable FFI scratch buffers
+  // Reusable FFI scratch buffers & zero-alloc radix-pack scratch arrays
   iargs:            i64[]
   fargs:            i64[]
+  fout:             i64[]
+  rad_cur:          i64[]
+  rad_active:       i64[]
+  rad_q_cnt:        i64[]
+  rad_q_off:        i64[]
+  rad_t_cnt:        i64[]
+  rad_t_off:        i64[]
+  rad_i_cnt:        i64[]
+  rad_i_off:        i64[]
+  rad_s_cnt:        i64[]
+  rad_s_off:        i64[]
+  rad_g_cnt:        i64[]
+  rad_g_off:        i64[]
   // Reusable dynamic MTLBuffer ring (7 slots: 0=uniforms,1=clips,2=quads,3=tris,4=images,5=strokes,6=glyphs)
   dyn_bufs:         vec
   dyn_ptrs:         vec
@@ -262,6 +275,14 @@ fn ui_metal_render_open () -> UiMetalRenderer effects(read,write,alloc,io)
   mr.last_err = bytes_new 256
   mr.iargs = array i64 8
   mr.fargs = array i64 4
+  mr.fout  = array i64 4
+  mr.rad_cur    = array i64 512
+  mr.rad_active = array i64 512
+  mr.rad_q_cnt  = array i64 512; mr.rad_q_off = array i64 512
+  mr.rad_t_cnt  = array i64 512; mr.rad_t_off = array i64 512
+  mr.rad_i_cnt  = array i64 512; mr.rad_i_off = array i64 512
+  mr.rad_s_cnt  = array i64 512; mr.rad_s_off = array i64 512
+  mr.rad_g_cnt  = array i64 512; mr.rad_g_off = array i64 512
   mr.img_textures = vec_new 8
   mr.icon_keys    = vec_new 16
   mr.icon_tex_ids = vec_new 16
@@ -579,7 +600,7 @@ fn __uimtl_radix_pack_slot (mr:UiMetalRenderer, slot:i64, src:bytes, count:i64, 
     cnt[bk] = cnt[bk] + 1
     active[bk] = 1
   end
-  cur = array i64 512
+  cur = mr.rad_cur
   acc = 0
   for bk in 0..512
     boff[bk] = acc
@@ -680,8 +701,7 @@ end
 fn ui_metal_layer_get_scale (mr:UiMetalRenderer) -> f64 effects(read,write,alloc,io)
   if mr == 0 || mr.metal_layer == 0 || mr.mctx == 0; return 1.0; end
   mc:MetalCtx = mr.mctx
-  ia = mr.iargs
-  fo = array i64 4
+  ia = mr.iargs; fo = mr.fout
   ia[0] = mr.metal_layer
   ia[1] = ffi_call(mc.fn_reg_sel, "contentsScale")
   ffi_call_fp(mc.fn_msg_send, ia, 2, 0, 0, fo)
@@ -693,8 +713,7 @@ end
 fn ui_metal_layer_get_drawable_size (mr:UiMetalRenderer, out_wh:i64[]) -> i64 effects(read,write,alloc,io)
   if mr == 0 || mr.metal_layer == 0 || mr.mctx == 0 || out_wh == 0; return UI_ERR_INVALID_ARG; end
   mc:MetalCtx = mr.mctx
-  ia = mr.iargs
-  fo = array i64 4
+  ia = mr.iargs; fo = mr.fout
   ia[0] = mr.metal_layer
   ia[1] = ffi_call(mc.fn_reg_sel, "drawableSize")
   ffi_call_fp(mc.fn_msg_send, ia, 2, 0, 0, fo)
@@ -742,13 +761,16 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
     if cp != 0; mem_set cp 0 32; end
   end
 
-  // 2. O(N) 512-bucket stable radix pack directly into reusable GPU slots 2..6
-  active = array i64 512
-  q_cnt = array i64 512; q_off = array i64 512
-  t_cnt = array i64 512; t_off = array i64 512
-  i_cnt = array i64 512; i_off = array i64 512
-  s_cnt = array i64 512; s_off = array i64 512
-  g_cnt = array i64 512; g_off = array i64 512
+  // 2. O(N) 512-bucket stable radix pack directly into reusable GPU slots 2..6 (zero per-frame alloc!)
+  active = mr.rad_active
+  q_cnt = mr.rad_q_cnt; q_off = mr.rad_q_off
+  t_cnt = mr.rad_t_cnt; t_off = mr.rad_t_off
+  i_cnt = mr.rad_i_cnt; i_off = mr.rad_i_off
+  s_cnt = mr.rad_s_cnt; s_off = mr.rad_s_off
+  g_cnt = mr.rad_g_cnt; g_off = mr.rad_g_off
+  for zb in 0..512
+    active[zb] = 0; q_cnt[zb] = 0; t_cnt[zb] = 0; i_cnt[zb] = 0; s_cnt[zb] = 0; g_cnt[zb] = 0
+  end
 
   q_buf = __uimtl_radix_pack_slot mr 2 fl.quads   fl.quad_count   80 36 active q_cnt q_off
   t_buf = __uimtl_radix_pack_slot mr 3 fl.tris    fl.tri_count    64 48 active t_cnt t_off
@@ -998,6 +1020,13 @@ fn ui_metal_attach_window (mr:UiMetalRenderer, win:UiMacWindow) -> i64 effects(r
   return UI_OK
 end
 
+// Create and attach a dedicated `CAMetalLayer` to `win.content_view` (for multi-window runners
+// sharing one compiled `UiMetalRenderer`). Returns the `CAMetalLayer*` handle, or 0 on error.
+fn ui_metal_create_layer_for_window (mr:UiMetalRenderer, win:UiMacWindow) -> i64 effects(read,write,alloc,io)
+  if (ui_metal_attach_window mr win) != UI_OK; return 0; end
+  return mr.metal_layer
+end
+
 // Render `fl` directly into the attached `CAMetalLayer`'s `nextDrawable`, present it, and optionally
 // read back the BGRA drawable texture (swizzled to RGBA8888) into `opt_readback_fb` if non-zero!
 fn ui_metal_present_window (mr:UiMetalRenderer, fl:UiFrameBuffers, opt_readback_fb:UiFramebuffer) -> i64 effects(read,write,alloc,io)
@@ -1035,7 +1064,7 @@ fn ui_metal_present_window (mr:UiMetalRenderer, fl:UiFrameBuffers, opt_readback_
 
   if rc == UI_OK && opt_readback_fb != 0
     ui_fb_resize opt_readback_fb pw ph
-    reg = alloc MetalRegion
+    reg:MetalRegion = mr.off_reg
     reg.ox = 0; reg.oy = 0; reg.oz = 0
     reg.w = pw; reg.h = ph; reg.d = 1
     ffi_call(ms, tex, mr.sel_get_bytes, (bytes_ptr opt_readback_fb.pixels), opt_readback_fb.stride, reg, 0)

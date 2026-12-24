@@ -12,20 +12,29 @@
 // `ui_macos_poll_events` will make simultaneous non-active window event routing
 // exact when multiple macOS windows receive interleaved Cocoa events.
 
+use std/gpu/metal
 use ui/core
 use ui/event
 use ui/framebuffer
 use ui/app/scene
 use ui/app/runner
 use ui/platform/macos
+use ui/render/metal
+use ui/render/scene_metal
 
 struct UiMacRunner
-  plat:          UiMacPlatform
-  runner:        UiRunner
-  win_ids:       vec      // parallel i64 win_id
-  mac_wins:      vec      // parallel UiMacWindow
-  sel_set_title: i64      // cached ObjC selector "setTitle:"
-  presented_cnt: i64
+  plat:             UiMacPlatform
+  runner:           UiRunner
+  win_ids:          vec      // parallel i64 win_id
+  mac_wins:         vec      // parallel UiMacWindow
+  metal_layers:     vec      // parallel CAMetalLayer* (0 if SW fallback)
+  metal_renderer:   UiMetalRenderer
+  metal_bridge:     UiSceneMetalBridge
+  use_metal:        i64      // 1 = Metal GPU default active, 0 = CG/SW fallback
+  sel_set_title:    i64      // cached ObjC selector "setTitle:"
+  presented_cnt:    i64
+  gpu_presents_cnt: i64
+  sw_presents_cnt:  i64
 end
 
 fn ui_mac_runner_new () -> UiMacRunner effects(read,write,alloc,io)
@@ -35,12 +44,32 @@ fn ui_mac_runner_new () -> UiMacRunner effects(read,write,alloc,io)
     return 0
   end
   mr = alloc UiMacRunner
-  mr.plat          = p
-  mr.runner        = ui_runner_new 0
-  mr.win_ids       = vec_new 8
-  mr.mac_wins      = vec_new 8
-  mr.sel_set_title = if p.fn_reg_sel != 0 then (ffi_call(p.fn_reg_sel, "setTitle:")) else 0 end
-  mr.presented_cnt = 0
+  mr.plat             = p
+  mr.runner           = ui_runner_new 0
+  mr.win_ids          = vec_new 8
+  mr.mac_wins         = vec_new 8
+  mr.metal_layers     = vec_new 8
+  mr.metal_renderer   = 0
+  mr.metal_bridge     = 0
+  mr.use_metal        = 0
+  if (metal_available) != 0
+    mtl:UiMetalRenderer = ui_metal_render_open
+    if mtl != 0
+      bs = ui_macos_backing_scale p
+      br:UiSceneMetalBridge = ui_scene_metal_open p mtl UI_SCENE_METAL_TEXT_CORETEXT (f32_from_f64 bs)
+      if br != 0
+        mr.metal_renderer = mtl
+        mr.metal_bridge   = br
+        mr.use_metal      = 1
+      else
+        ui_metal_render_close mtl
+      end
+    end
+  end
+  mr.sel_set_title    = if p.fn_reg_sel != 0 then (ffi_call(p.fn_reg_sel, "setTitle:")) else 0 end
+  mr.presented_cnt    = 0
+  mr.gpu_presents_cnt = 0
+  mr.sw_presents_cnt  = 0
   return mr
 end
 
@@ -60,14 +89,17 @@ fn ui_mac_runner_window (mr: UiMacRunner, win_id: i64) -> UiMacWindow effects(re
   return mws[idx]
 end
 
-// Open a real macOS NSWindow registered inside `mr.runner`. Returns `win_id` (>= 1) or 0 on error.
+// Open a real macOS NSWindow registered inside `mr.runner` (attaching a Retina `CAMetalLayer`
+// automatically when Metal is active). Returns `win_id` (>= 1) or 0 on error.
 fn ui_mac_runner_open_window (mr: UiMacRunner, title_p: i64, title_l: i64, w: i64, h: i64, resizable: i64) -> i64 effects(read,write,alloc,io)
   if mr == 0 || mr.plat == 0; return 0; end
   mw = ui_macos_window_create mr.plat title_p title_l w h resizable
   if mw == 0; return 0; end
   wid = ui_runner_open_window mr.runner title_p title_l w h
+  ml = if mr.use_metal != 0 && mr.metal_renderer != 0 then (ui_metal_create_layer_for_window mr.metal_renderer mw) else 0 end
   vec_push mr.win_ids wid
   vec_push mr.mac_wins mw
+  vec_push mr.metal_layers ml
   return wid
 end
 
@@ -89,10 +121,12 @@ fn ui_mac_runner_close_window (mr: UiMacRunner, win_id: i64) -> i64 effects(read
   idx = __mr_find_idx mr win_id
   if idx >= 0
     mws:vec = mr.mac_wins
+    mls:vec = mr.metal_layers
     mw:UiMacWindow = mws[idx]
     if mw != 0
       ui_macos_window_destroy mw
       mws[idx] = 0
+      mls[idx] = 0
     end
   end
   return ui_runner_close_window mr.runner win_id
@@ -112,36 +146,45 @@ fn ui_mac_runner_step (mr: UiMacRunner, dt_ms: i64, timeout_sec: f64) -> i64 eff
     if slot == 0; continue; end
     t_wait = if first_alive != 0 then timeout_sec else 0.0 end
     first_alive = 0
-    ui_macos_poll_events mw slot.pending_events t_wait
+    ui_macos_poll_events_window mw slot.pending_events mw.ns_window t_wait
     if mw.closed != 0
       ui_event_queue_push slot.pending_events (ui_event_new UI_EVT_CLOSE)
     end
   end
   ev_n = ui_runner_step mr.runner dt_ms
   // Destroy macOS windows whose runner slots just closed
+  mls:vec = mr.metal_layers
   for i in 0..n
     mw:UiMacWindow = mws[i]
     if mw != 0 && (ui_runner_find_window mr.runner ids[i]) == 0
       ui_macos_window_destroy mw
       mws[i] = 0
+      mls[i] = 0
     end
   end
   return ev_n
 end
 
-// Render every dirty window's `UiScene` into its `UiFramebuffer` and present via `ui_macos_present`.
+// Render every dirty window's `UiScene` via Apple Metal GPU (at native Retina backing scale)
+// by default, with automatic fail-safe fallback to CG/SW `ui_macos_present`.
 fn ui_mac_runner_present_all (mr: UiMacRunner) -> i64 effects(read,write,alloc,io)
   if mr == 0; return 0; end
   ids:vec = mr.win_ids
   mws:vec = mr.mac_wins
+  mls:vec = mr.metal_layers
   presented = 0
   for i in 0..(vec_len ids)
     mw:UiMacWindow = mws[i]
     if mw == 0; continue; end
     slot = ui_runner_find_window mr.runner ids[i]
     if slot == 0 || slot.dirty == 0; continue; end
-    ui_scene_render_sw slot.scene
-    ui_macos_present mw slot.scene.fb
+    ml = if mr.use_metal != 0 then mls[i] else 0 end
+    mode = ui_scene_present_gpu mr.metal_renderer mr.metal_bridge mw ml slot.scene
+    if mode == 1
+      mr.gpu_presents_cnt = mr.gpu_presents_cnt + 1
+    elif mode == 2
+      mr.sw_presents_cnt = mr.sw_presents_cnt + 1
+    end
     slot.dirty = 0
     slot.frames_drawn = slot.frames_drawn + 1
     mr.presented_cnt = mr.presented_cnt + 1
@@ -174,6 +217,14 @@ fn ui_mac_runner_free (mr: UiMacRunner) -> i64 effects(read,write,alloc,io)
       ui_macos_window_destroy mw
       mws[i] = 0
     end
+  end
+  if mr.metal_bridge != 0
+    ui_scene_metal_close mr.metal_bridge
+    mr.metal_bridge = 0
+  end
+  if mr.metal_renderer != 0
+    ui_metal_render_close mr.metal_renderer
+    mr.metal_renderer = 0
   end
   if mr.plat != 0
     ui_macos_close mr.plat

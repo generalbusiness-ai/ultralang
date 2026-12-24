@@ -61,6 +61,18 @@ struct UiSceneMetalBridge
   last_strokes:    i64
   ct_cache_hits:   i64
   ct_cache_misses: i64
+  // Metal-side post effects (backdrop blur & Liquid Glass for overlay layers / explicit rects)
+  frost_overlays:  i64 // 0=exact SW parity, 1=promote layer==1 overlays to QUAD_FROST, 2=QUAD_GLASS
+  post_kind:       vec // 0=frost, 1=glass
+  post_x:          vec
+  post_y:          vec
+  post_w:          vec
+  post_h:          vec
+  post_rad:        vec
+  post_tint:       vec
+  post_aux:        vec // border_rgba (frost) or rim_rgba (glass)
+  post_bw:         vec
+  post_cnt:        i64
 end
 
 fn __smb_u8_f32 (v:i64) -> f32 effects(pure)
@@ -99,7 +111,49 @@ fn ui_scene_metal_open (p:UiMacPlatform, mr:UiMetalRenderer, text_mode:i64, scal
   br.last_strokes    = 0
   br.ct_cache_hits   = 0
   br.ct_cache_misses = 0
+  br.frost_overlays  = 0
+  br.post_kind = vec_new 8; br.post_x = vec_new 8; br.post_y = vec_new 8
+  br.post_w = vec_new 8; br.post_h = vec_new 8; br.post_rad = vec_new 8
+  br.post_tint = vec_new 8; br.post_aux = vec_new 8; br.post_bw = vec_new 8
+  br.post_cnt  = 0
   return br
+end
+
+// Configure automatic Metal post-effects for `layer == 1` overlay quads:
+//   0 = exact SW parity (default), 1 = 2-pass Gaussian backdrop frost, 2 = Liquid Glass refraction + rim.
+fn ui_scene_metal_set_frost_overlays (br:UiSceneMetalBridge, mode:i64) -> i64 effects(read,write)
+  if br == 0; return UI_ERR_INVALID_ARG; end
+  br.frost_overlays = mode
+  return UI_OK
+end
+
+fn ui_scene_metal_clear_post_overlays (br:UiSceneMetalBridge) -> i64 effects(read,write)
+  if br == 0; return 0; end
+  vec_clear br.post_kind; vec_clear br.post_x; vec_clear br.post_y
+  vec_clear br.post_w; vec_clear br.post_h; vec_clear br.post_rad
+  vec_clear br.post_tint; vec_clear br.post_aux; vec_clear br.post_bw
+  br.post_cnt = 0
+  return 0
+end
+
+// Attach a real 2-pass Metal Gaussian frosted-glass overlay rect on top of a `UiScene`.
+fn ui_scene_metal_add_frost_rect (br:UiSceneMetalBridge, x:i64, y:i64, w:i64, h:i64, rad:i64, tint_rgba:i64, border_w:i64, border_rgba:i64) -> i64 effects(read,write,alloc)
+  if br == 0 || br.post_cnt >= UI_MAX_FROST_PER_FRAME; return -1; end
+  vec_push br.post_kind 0; vec_push br.post_x x; vec_push br.post_y y
+  vec_push br.post_w w; vec_push br.post_h h; vec_push br.post_rad rad
+  vec_push br.post_tint tint_rgba; vec_push br.post_aux border_rgba; vec_push br.post_bw border_w
+  br.post_cnt = br.post_cnt + 1
+  return br.post_cnt - 1
+end
+
+// Attach a real Metal Liquid Glass (SDF normal refraction + Fresnel specular rim) overlay rect on top of a `UiScene`.
+fn ui_scene_metal_add_glass_rect (br:UiSceneMetalBridge, x:i64, y:i64, w:i64, h:i64, rad:i64, tint_rgba:i64, rim_rgba:i64) -> i64 effects(read,write,alloc)
+  if br == 0 || br.post_cnt >= UI_MAX_FROST_PER_FRAME; return -1; end
+  vec_push br.post_kind 1; vec_push br.post_x x; vec_push br.post_y y
+  vec_push br.post_w w; vec_push br.post_h h; vec_push br.post_rad rad
+  vec_push br.post_tint tint_rgba; vec_push br.post_aux rim_rgba; vec_push br.post_bw 0
+  br.post_cnt = br.post_cnt + 1
+  return br.post_cnt - 1
 end
 
 fn ui_scene_metal_close (br:UiSceneMetalBridge) -> i64 effects(read,write,alloc,io)
@@ -336,7 +390,13 @@ fn ui_scene_metal_encode (br:UiSceneMetalBridge, sc:UiScene) -> i64 effects(read
         if k == UI_CMD_QUAD
           x = x0_v[idx]; y = y0_v[idx]; w = x1_v[idx]; h = y1_v[idx]
           rad = x2_v[idx]; bw = y2_v[idx]
-          ui_frame_push_quad_styled fl (f32_from_i64 x) (f32_from_i64 y) (f32_from_i64 w) (f32_from_i64 h) (f32_from_i64 rad) UI_QUAD_SOLID (f32_from_i64 bw) (__smb_u8_f32 (ui_color_r col2)) (__smb_u8_f32 (ui_color_g col2)) (__smb_u8_f32 (ui_color_b col2)) (__smb_u8_f32 (ui_color_r col)) (__smb_u8_f32 (ui_color_g col)) (__smb_u8_f32 (ui_color_b col)) (__smb_u8_f32 (ui_color_a col)) 0.0f32 0.0f32 0.0f32 0.0f32 ly bd cix
+          if ly == 1 && br.frost_overlays == 1
+            ui_frame_push_frost fl (f32_from_i64 x) (f32_from_i64 y) (f32_from_i64 w) (f32_from_i64 h) (f32_from_i64 rad) 8.0f32 (__smb_u8_f32 (ui_color_r col)) (__smb_u8_f32 (ui_color_g col)) (__smb_u8_f32 (ui_color_b col)) 0.62f32 (f32_from_i64 bw) (__smb_u8_f32 (ui_color_r col2)) (__smb_u8_f32 (ui_color_g col2)) (__smb_u8_f32 (ui_color_b col2)) bd cix
+          elif ly == 1 && br.frost_overlays == 2
+            ui_frame_push_glass fl (f32_from_i64 x) (f32_from_i64 y) (f32_from_i64 w) (f32_from_i64 h) (f32_from_i64 rad) 6.0f32 (__smb_u8_f32 (ui_color_r col)) (__smb_u8_f32 (ui_color_g col)) (__smb_u8_f32 (ui_color_b col)) 0.35f32 0.85f32 0.92f32 1.0f32 0.90f32 bd cix
+          else
+            ui_frame_push_quad_styled fl (f32_from_i64 x) (f32_from_i64 y) (f32_from_i64 w) (f32_from_i64 h) (f32_from_i64 rad) UI_QUAD_SOLID (f32_from_i64 bw) (__smb_u8_f32 (ui_color_r col2)) (__smb_u8_f32 (ui_color_g col2)) (__smb_u8_f32 (ui_color_b col2)) (__smb_u8_f32 (ui_color_r col)) (__smb_u8_f32 (ui_color_g col)) (__smb_u8_f32 (ui_color_b col)) (__smb_u8_f32 (ui_color_a col)) 0.0f32 0.0f32 0.0f32 0.0f32 ly bd cix
+          end
         elif k == UI_CMD_TEXT
           toff = a0_v[idx]; tlen = a1_v[idx]; fsc = a2_v[idx]
           if tlen > 0 && toff >= 0 && (toff + tlen) <= tbuf_n
@@ -412,6 +472,21 @@ fn ui_scene_metal_encode (br:UiSceneMetalBridge, sc:UiScene) -> i64 effects(read
     end
   end
 
+  // 4. Emit any explicit Metal post-effect frost / Liquid Glass overlays on overlay layer 1
+  if br.post_cnt > 0
+    pk:vec = br.post_kind; px:vec = br.post_x; py:vec = br.post_y
+    pw:vec = br.post_w; ph:vec = br.post_h; pr:vec = br.post_rad
+    pt:vec = br.post_tint; pa:vec = br.post_aux; pbw:vec = br.post_bw
+    for pi in 0..(br.post_cnt)
+      tc = pt[pi]; ac = pa[pi]
+      if pk[pi] == 0
+        ui_frame_push_frost fl (f32_from_i64 px[pi]) (f32_from_i64 py[pi]) (f32_from_i64 pw[pi]) (f32_from_i64 ph[pi]) (f32_from_i64 pr[pi]) 8.0f32 (__smb_u8_f32 (ui_color_r tc)) (__smb_u8_f32 (ui_color_g tc)) (__smb_u8_f32 (ui_color_b tc)) (__smb_u8_f32 (ui_color_a tc)) (f32_from_i64 pbw[pi]) (__smb_u8_f32 (ui_color_r ac)) (__smb_u8_f32 (ui_color_g ac)) (__smb_u8_f32 (ui_color_b ac)) (240 + pi) (-1)
+      else
+        ui_frame_push_glass fl (f32_from_i64 px[pi]) (f32_from_i64 py[pi]) (f32_from_i64 pw[pi]) (f32_from_i64 ph[pi]) (f32_from_i64 pr[pi]) 6.0f32 (__smb_u8_f32 (ui_color_r tc)) (__smb_u8_f32 (ui_color_g tc)) (__smb_u8_f32 (ui_color_b tc)) (__smb_u8_f32 (ui_color_a tc)) (__smb_u8_f32 (ui_color_r ac)) (__smb_u8_f32 (ui_color_g ac)) (__smb_u8_f32 (ui_color_b ac)) (__smb_u8_f32 (ui_color_a ac)) (240 + pi) (-1)
+      end
+    end
+  end
+
   br.last_quads   = fl.quad_count
   br.last_glyphs  = fl.glyph_count
   br.last_strokes = fl.stroke_count
@@ -436,4 +511,26 @@ fn ui_scene_metal_present_window (br:UiSceneMetalBridge, sc:UiScene, opt_readbac
   rc = ui_metal_present_window br.mr br.fl opt_readback_fb
   if rc == UI_OK; br.frames_rendered = br.frames_rendered + 1; end
   return rc
+end
+
+// Default macOS GPU presentation helper for `UiScene`:
+// Uses Apple Metal (`CAMetalLayer`) at `win.scale` (Retina 2x) when available; automatically
+// falls back to CG/SW (`ui_scene_render_sw` + `ui_macos_present`) when Metal is unavailable.
+// Returns `1` if presented via Metal GPU, `2` if presented via CG/SW fallback, `<= 0` on error.
+fn ui_scene_present_gpu (mr:UiMetalRenderer, br:UiSceneMetalBridge, win:UiMacWindow, metal_layer:i64, sc:UiScene) -> i64 effects(read,write,alloc,io)
+  if win == 0 || sc == 0; return UI_ERR_INVALID_ARG; end
+  if mr != 0 && br != 0 && metal_layer != 0
+    mr.metal_layer = metal_layer
+    wsc = ui_macos_window_backing_scale win
+    br.scale = f32_from_f64 (if wsc >= 1.0 then wsc else 1.0 end)
+    if (ui_scene_metal_present_window br sc 0) == UI_OK
+      return 1
+    end
+  end
+  // Automatic fail-safe CG/SW fallback
+  ui_scene_render_sw sc
+  if (ui_macos_present win sc.fb) == UI_OK
+    return 2
+  end
+  return UI_ERR_WINDOW_CREATE
 end
