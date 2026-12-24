@@ -892,50 +892,54 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
   rp = bytes_ptr raw
   rl = bytes_len raw
 
-  // Pass 1: Resolve and recursively load all `use` dependencies first; collect `as <alias>` bindings in deterministic order.
+  // Pass 1: Resolve and recursively load all `use` dependencies first; collect `as <alias>` bindings
+  // and `export` whitelist in a single scan (col-0 fast-filter avoids scanning non-directive lines).
   alias_names:vec = vec_new 8
   alias_mids:vec = vec_new 8
   uspec = bytes_new 128
   ualias = bytes_new 64
   mpath = bytes_new 256
+  exp_syms = bytes_new 64
+  has_exp = 0
   is_std_flag = array i64 1
   for_lines lp ll in rp rl
-    ukind = uc_parse_use_line lp ll uspec ualias
-    if ukind == 0
-      continue
-    end
-    if ukind < 0
-      uc_set_err ld "invalid use directive" 21
-      return 0
-    end
-    is_q = if ukind == 2 then 1 else 0 end
-    if (uc_resolve_module ld (bytes_ptr basedir) (bytes_len basedir) (bytes_ptr uspec) (bytes_len uspec) is_q mpath is_std_flag) == 0
-      uc_set_err2 ld "cannot resolve module: " 23 (bytes_ptr uspec) (bytes_len uspec)
-      return 0
-    end
-    sub_std = if is_std != 0 || is_std_flag[0] != 0 then 1 else 0 end
-    if (uc_load_file_ex ld ctx (bytes_ptr mpath) (bytes_len mpath) proj sub_std 1) == 0
-      return 0
-    end
-    if (bytes_len ualias) > 0
-      t_mid = map_get_i64 module_ids_by_path (bytes_ptr mpath) (bytes_len mpath) 0
-      ab = bytes_new (bytes_len ualias)
-      bytes_push ab (bytes_ptr ualias) (bytes_len ualias)
-      vec_push alias_names ab
-      vec_push alias_mids t_mid
+    if ll < 5; continue; end
+    b0 = ptr_read_u8 lp 0
+    if b0 == 'u'
+      ukind = uc_parse_use_line lp ll uspec ualias
+      if ukind == 0
+        continue
+      end
+      if ukind < 0
+        uc_set_err ld "invalid use directive" 21
+        return 0
+      end
+      is_q = if ukind == 2 then 1 else 0 end
+      if (uc_resolve_module ld (bytes_ptr basedir) (bytes_len basedir) (bytes_ptr uspec) (bytes_len uspec) is_q mpath is_std_flag) == 0
+        uc_set_err2 ld "cannot resolve module: " 23 (bytes_ptr uspec) (bytes_len uspec)
+        return 0
+      end
+      sub_std = if is_std != 0 || is_std_flag[0] != 0 then 1 else 0 end
+      if (uc_load_file_ex ld ctx (bytes_ptr mpath) (bytes_len mpath) proj sub_std 1) == 0
+        return 0
+      end
+      if (bytes_len ualias) > 0
+        t_mid = map_get_i64 module_ids_by_path (bytes_ptr mpath) (bytes_len mpath) 0
+        ab = bytes_new (bytes_len ualias)
+        bytes_push ab (bytes_ptr ualias) (bytes_len ualias)
+        vec_push alias_names ab
+        vec_push alias_mids t_mid
+      end
+    elif b0 == 'e'
+      if (uc_parse_export_line lp ll exp_syms) != 0
+        has_exp = 1
+      end
     end
   end
 
-  // Assign unique 1-based module id and scan `export` whitelist (resolved in compiler per-module symbol tables).
+  // Assign unique 1-based module id (after dependency recursion so module IDs match DFS post-order).
   ld.file_n = ld.file_n + 1
   mod_id = ld.file_n
-  exp_syms = bytes_new 64
-  has_exp = 0
-  for_lines lp ll in rp rl
-    if (uc_parse_export_line lp ll exp_syms) != 0
-      has_exp = 1
-    end
-  end
 
   while (vec_len mod_privs) <= mod_id
     vec_push mod_privs 0
@@ -979,9 +983,10 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
   end
   ld.merged_line_next = ld.merged_line_next + hdr_lines
 
-  append_start = bytes_len out
   unit.merged_line_start = ld.merged_line_next
+  next_line = unit.merged_line_start
   for_lines lp ll in rp rl
+    next_line += 1
     s = uc_skip_ws lp ll 0
     if s >= ll
       bytes_push_u8 out 10
@@ -1004,24 +1009,25 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
       if is_std == 0 && proj != 0; bytes_push_u8 proj 10; end
       continue
     end
-    we = s
-    while we < ll && (uc_is_ident_ch (ptr_read_u8 lp we)) != 0
-      we += 1
-    end
-    wl = we - s
-    is_col0 = if s == 0 then 1 else 0 end
-    next_op = uc_next_non_ws_is_op lp ll we
-    // Skip `use` and `export` directives (already recorded in `#@mod` / `#@alias` / `#@export` headers)
-    if (uc_parse_use_line lp ll uspec ualias) != 0 || (is_col0 != 0 && next_op == 0 && wl == 6 && (mem_eq (lp + s) "export" 6) != 0)
-      bytes_push_u8 out 10
-      if is_std == 0 && proj != 0; bytes_push_u8 proj 10; end
-      continue
-    end
-    // Count top-level fn (and deprecated io) definitions + pure subset for `ultrac check` reporting
-    if is_col0 != 0 && wl == 2 && ((mem_eq (lp + s) "fn" 2) != 0 || (mem_eq (lp + s) "io" 2) != 0) && next_op == 0 && (uc_line_has_lparen lp ll we) != 0
-      ld.fn_n = ld.fn_n + 1
-      if (uc_line_has_pure_effect lp ll we) != 0
-        ld.pure_fn_n = ld.pure_fn_n + 1
+    // `use`, `export`, and top-level `fn`/`io` directives only occur at column 0 (`s == 0`).
+    if s == 0 && (c0 == 'u' || c0 == 'e' || c0 == 'f' || c0 == 'i')
+      we = 0
+      while we < ll && (uc_is_ident_ch (ptr_read_u8 lp we)) != 0
+        we += 1
+      end
+      next_op = uc_next_non_ws_is_op lp ll we
+      // Skip `use` and `export` directives (already recorded in `#@mod` / `#@alias` / `#@export` headers)
+      if (c0 == 'u' && (uc_parse_use_line lp ll uspec ualias) != 0) || (c0 == 'e' && next_op == 0 && we == 6 && (mem_eq lp "export" 6) != 0)
+        bytes_push_u8 out 10
+        if is_std == 0 && proj != 0; bytes_push_u8 proj 10; end
+        continue
+      end
+      // Count top-level fn (and deprecated io) definitions + pure subset for `ultrac check` reporting
+      if we == 2 && next_op == 0 && ((mem_eq lp "fn" 2) != 0 || (mem_eq lp "io" 2) != 0) && (uc_line_has_lparen lp ll we) != 0
+        ld.fn_n = ld.fn_n + 1
+        if (uc_line_has_pure_effect lp ll we) != 0
+          ld.pure_fn_n = ld.pure_fn_n + 1
+        end
       end
     end
     bytes_push out lp ll
@@ -1032,15 +1038,6 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
     end
   end
 
-  // Count actual emitted LF bytes, including rewritten/directive/blank lines.
-  // Dependency chunks were completed before this chunk.
-  emitted_p = bytes_ptr out
-  next_line = unit.merged_line_start
-  for emitted_i in append_start..(bytes_len out)
-    if (ptr_read_u8 emitted_p emitted_i) == 10
-      next_line += 1
-    end
-  end
   unit.merged_line_end = next_line
   ld.merged_line_next = next_line
 
