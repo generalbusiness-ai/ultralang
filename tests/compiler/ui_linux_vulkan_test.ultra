@@ -1,0 +1,285 @@
+// UltraLang UI Toolkit — Linux Vulkan 1.0/1.1 Hardware GPU Rasterizer Test
+// (`tests/compiler/ui_linux_vulkan_test.ultra`)
+//
+// Verifies:
+//   1. All 9 embedded Vulkan 1.0 SPIR-V shaders decode cleanly with exact SPIR-V magic `0x07230203`
+//      and 4-byte aligned word lengths.
+//   2. Injectable `UiVulkanMockOps` vtable covers device open, offscreen render, Xlib/XCB/Wayland
+//      surface creation, swapchain creation/present, `ui_render_backend_select`, and close.
+//   3. Fail-closed behavior on macOS / minimal Linux without `libvulkan.so.1`: `ui_vk_available() == 0`,
+//      `ui_vk_open() == 0`, and `ui_render_backend_select` cleanly selects `UI_RENDER_BACKEND_SW`
+//      (or `UI_RENDER_BACKEND_METAL` when Metal is advertised).
+//   4. Live Vulkan GPU rasterizer (automatically executed on Linux hosts with `libvulkan.so.1` +
+//      an ICD such as Mesa Lavapipe / RADV / ANV):
+//        - Opens real `VkInstance`, `VkPhysicalDevice`, `VkDevice`, `VkQueue`, 9 SPIR-V shader
+//          modules, and 5 graphics pipelines (quad, tri, stroke, glyph, image).
+//        - Renders a multi-primitive `UiFrameBuffers` scene (rounded rect with border, clipped quad,
+//          triangle, AA stroke, uploaded 4x4 RGBA8 external texture) through BOTH `sw.ultra` and
+//          `vulkan.ultra` (`vkCmdDraw` + `vkCmdCopyImageToBuffer` + `vkMapMemory`), checking
+//          >= 98% pixel parity within +-3/255 per channel AND printing BLAKE3 digests.
+//        - Also verifies gradient quads and glyph atlas sampling on live Vulkan.
+//        - When `DISPLAY` (e.g., Xvfb) is live, also creates a real `VK_KHR_xlib_surface` +
+//          `VkSwapchainKHR` and presents via `vkAcquireNextImageKHR` + `vkQueuePresentKHR`.
+
+use ui/framebuffer
+use ui/caps
+use ui/gpu_abi
+use ui/render/sw
+use ui/render/shaders_spirv
+use ui/render/vulkan
+use ui/platform/linux
+
+struct VkMockState
+  created:   i64
+  rendered:  i64
+  surfaces:  i64
+  presents:  i64
+  destroyed: i64
+  last_kind: i64
+end
+
+fn mock_vk_create_dev (ctx_raw:i64) -> i64 effects(read,write)
+  st:VkMockState = ctx_raw
+  st.created = st.created + 1
+  return 9001
+end
+
+fn mock_vk_render_off (ctx_raw:i64, fl_raw:i64, fb_raw:i64) -> i64 effects(read,write,alloc)
+  st:VkMockState = ctx_raw
+  fl:UiFrameBuffers = fl_raw
+  fb:UiFramebuffer  = fb_raw
+  st.rendered = st.rendered + 1
+  return ui_sw_render_frame_buffers fb fl 0
+end
+
+fn mock_vk_create_surf (ctx_raw:i64, kind:i64, h0:i64, h1:i64) -> i64 effects(read,write)
+  st:VkMockState = ctx_raw
+  st.surfaces  = st.surfaces + 1
+  st.last_kind = kind
+  return 700 + kind
+end
+
+fn mock_vk_present (ctx_raw:i64, surf_id:i64, fl_raw:i64) -> i64 effects(read,write)
+  st:VkMockState = ctx_raw
+  st.presents = st.presents + 1
+  return UI_VK_OK
+end
+
+fn mock_vk_destroy (ctx_raw:i64) -> i64 effects(read,write)
+  st:VkMockState = ctx_raw
+  st.destroyed = st.destroyed + 1
+  return 0
+end
+
+fn check_spv (b:bytes) -> i64 effects(read)
+  if b == 0; return 0; end
+  n = bytes_len b
+  if n < 20 || (n & 3) != 0; return 0; end
+  p = bytes_ptr b
+  m = (ptr_read_u8 p 0) | ((ptr_read_u8 p 1) << 8) | ((ptr_read_u8 p 2) << 16) | ((ptr_read_u8 p 3) << 24)
+  return if m == UI_VK_SPIRV_MAGIC then 1 else 0 end
+end
+
+fn abs_i64 (v:i64) -> i64 effects(pure)
+  return if v < 0 then (0 - v) else v end
+end
+
+fn build_parity_scene (w:i64, h:i64, ts:UiSwTextureStore, vk:UiVulkanCtx) -> UiFrameBuffers effects(read,write,alloc,io)
+  fl = ui_frame_buffers_new w h
+  ui_frame_buffers_clear fl w h 0.094f32 0.102f32 0.125f32 1.0f32
+
+  // 1. Rounded-rect card with border (band 1)
+  ui_frame_push_quad_styled fl 12.0f32 12.0f32 96.0f32 64.0f32 10.0f32 UI_QUAD_SOLID 2.0f32 0.22f32 0.74f32 0.97f32 0.15f32 0.20f32 0.30f32 1.0f32 0.0f32 0.0f32 0.0f32 0.0f32 UI_LAYER_BASE 1 (-1)
+
+  // 2. Rounded clip region + clipped red quad inside (band 2)
+  cix = ui_frame_push_clip fl 24.0f32 24.0f32 52.0f32 32.0f32 6.0f32 6.0f32 6.0f32 6.0f32
+  ui_frame_push_quad fl 16.0f32 20.0f32 72.0f32 44.0f32 0.0f32 0.90f32 0.25f32 0.30f32 1.0f32 UI_LAYER_BASE 2 cix
+
+  // 3. Solid green triangle (band 3)
+  ui_frame_push_tri fl 130.0f32 18.0f32 184.0f32 24.0f32 154.0f32 78.0f32 0.18f32 0.80f32 0.44f32 1.0f32 UI_LAYER_BASE 3 (-1)
+
+  // 4. Anti-aliased horizontal/diagonal stroke (band 4)
+  ui_frame_push_stroke fl 16.0f32 98.0f32 96.0f32 98.0f32 176.0f32 98.0f32 4.0f32 1.0f32 0.98f32 0.80f32 0.08f32 1.0f32 UI_LAYER_BASE 4 (-1)
+
+  // 5. External 4x4 RGBA8 solid/checker texture (band 5)
+  tex_fb = ui_fb_new 4 4
+  for ty in 0..4
+    for tx in 0..4
+      is_hi = ((tx + ty) & 1) == 0
+      c_px = if is_hi then (ui_rgba 240 160 60 255) else (ui_rgba 40 120 220 255) end
+      ui_fb_set_pixel tex_fb tx ty c_px
+    end
+  end
+  tid = 1
+  if ts != 0
+    tid = ui_sw_tex_upload ts tex_fb
+  end
+  if vk != 0
+    ui_vk_texture_upload vk tid (bytes_ptr tex_fb.pixels) 4 4
+  end
+  ui_frame_push_image fl 120.0f32 110.0f32 48.0f32 32.0f32 0.0f32 0.0f32 1.0f32 1.0f32 tid UI_LAYER_BASE 5 (-1)
+
+  return fl
+end
+
+test ui_vulkan_embedded_spirv_magic_and_alignment
+  assert_eq (check_spv (ui_vk_spirv_quad_vs))   1
+  assert_eq (check_spv (ui_vk_spirv_quad_fs))   1
+  assert_eq (check_spv (ui_vk_spirv_tri_vs))    1
+  assert_eq (check_spv (ui_vk_spirv_tri_fs))    1
+  assert_eq (check_spv (ui_vk_spirv_stroke_vs)) 1
+  assert_eq (check_spv (ui_vk_spirv_stroke_fs)) 1
+  assert_eq (check_spv (ui_vk_spirv_glyph_vs))  1
+  assert_eq (check_spv (ui_vk_spirv_glyph_fs))  1
+  assert_eq (check_spv (ui_vk_spirv_image_vs))  1
+end
+
+test ui_vulkan_mock_vtable_surfaces_swapchain_and_selection
+  st = alloc VkMockState
+  ops = alloc UiVulkanMockOps
+  ops.ctx                  = st
+  ops.fn_create_device     = fn_ref(mock_vk_create_dev)
+  ops.fn_render_offscreen  = fn_ref(mock_vk_render_off)
+  ops.fn_create_surface    = fn_ref(mock_vk_create_surf)
+  ops.fn_present_swapchain = fn_ref(mock_vk_present)
+  ops.fn_destroy           = fn_ref(mock_vk_destroy)
+
+  vk = ui_vk_open_with_ops ops
+  assert (vk != 0)
+  assert_eq st.created 1
+  assert_eq vk.device 9001
+
+  // Backend selection prefers Vulkan when live, else Metal, else SW
+  caps = ui_caps_headless 64 48 1.0
+  assert_eq (ui_render_backend_select caps vk) UI_RENDER_BACKEND_VULKAN
+  assert_eq (ui_render_backend_select caps 0)  UI_RENDER_BACKEND_SW
+  caps.has_metal = 1
+  assert_eq (ui_render_backend_select caps 0)  UI_RENDER_BACKEND_METAL
+  assert_eq (ui_render_backend_select caps vk) UI_RENDER_BACKEND_VULKAN
+
+  // Offscreen render dispatch via UiRenderBackend
+  fl = ui_frame_buffers_new 64 48
+  ui_frame_buffers_clear fl 64 48 0.1f32 0.2f32 0.3f32 1.0f32
+  ui_frame_push_quad fl 8.0f32 8.0f32 24.0f32 24.0f32 4.0f32 1.0f32 0.5f32 0.0f32 1.0f32 UI_LAYER_BASE 0 (-1)
+  fb = ui_fb_new 64 48
+  rb = ui_vk_render_backend vk
+  assert_eq (ui_render_dispatch_linux rb fl fb) UI_VK_OK
+  assert_eq st.rendered 1
+  assert_eq vk.offscreen_renders 1
+  px = ui_fb_get_pixel fb 16 16
+  assert_eq (ui_color_r px) 255
+
+  // Xlib / XCB / Wayland surface creation + swapchain present
+  sxlib = ui_vk_surface_create_xlib vk 111 222
+  sxcb  = ui_vk_surface_create_xcb  vk 333 444
+  swl   = ui_vk_surface_create_wayland vk 555 666
+  assert_eq sxlib 701
+  assert_eq sxcb  702
+  assert_eq swl   703
+  assert_eq st.surfaces 3
+  assert_eq st.last_kind 3
+
+  swp = ui_vk_swapchain_create vk sxlib 64 48
+  assert (swp != 0)
+  assert_eq (ui_vk_present_frame vk swp fl) UI_VK_OK
+  assert_eq st.presents 1
+  assert_eq swp.presents 1
+  ui_vk_swapchain_destroy vk swp
+
+  ui_vk_close vk
+  assert_eq st.destroyed 1
+end
+
+test ui_vulkan_live_gpu_sw_parity_and_xlib_swapchain
+  avail = ui_vk_available
+  if avail == 0
+    // Fail-closed contract on macOS / minimal Linux without libvulkan.so.1
+    assert_eq (ui_vk_open) 0
+    caps = ui_caps_headless 64 48 1.0
+    assert_eq (ui_render_backend_select caps 0) UI_RENDER_BACKEND_SW
+  else
+    // Live Linux Vulkan path (Mesa Lavapipe / RADV / ANV / NVK)
+    vk = ui_vk_open
+    assert (vk != 0)
+    assert (vk.device != 0)
+    assert (vk.queue != 0)
+    assert (vk.pipe_quad != 0)
+    assert (vk.pipe_tri != 0)
+    assert (vk.pipe_stroke != 0)
+    assert (vk.pipe_glyph != 0)
+    assert (vk.pipe_image != 0)
+
+    w = 200; h = 160
+    ts = ui_sw_tex_store_new
+    fl = build_parity_scene w h ts vk
+
+    fb_sw = ui_fb_new w h
+    fb_vk = ui_fb_new w h
+    assert_eq (ui_sw_render_frame_buffers fb_sw fl ts) 0
+    assert_eq (ui_vk_render_offscreen vk fl fb_vk) UI_VK_OK
+
+    // Pixel-by-pixel parity against `sw.ultra` (tolerance +-3/255 per channel, >= 98% pixels)
+    total = w * h
+    matched = 0
+    sp = bytes_ptr fb_sw.pixels
+    vp = bytes_ptr fb_vk.pixels
+    for i in 0..total
+      off = i * 4
+      dr = abs_i64 ((ptr_read_u8 sp off)       - (ptr_read_u8 vp off))
+      dg = abs_i64 ((ptr_read_u8 sp (off + 1)) - (ptr_read_u8 vp (off + 1)))
+      db = abs_i64 ((ptr_read_u8 sp (off + 2)) - (ptr_read_u8 vp (off + 2)))
+      da = abs_i64 ((ptr_read_u8 sp (off + 3)) - (ptr_read_u8 vp (off + 3)))
+      if dr <= 3 && dg <= 3 && db <= 3 && da <= 3
+        matched += 1
+      end
+    end
+    pct100 = (matched * 10000) / total
+    h_sw = ui_sw_checksum_hex fb_sw
+    h_vk = ui_sw_checksum_hex fb_vk
+    assert_eq (bytes_len h_sw) 64
+    assert_eq (bytes_len h_vk) 64
+    // >= 98.00% parity required!
+    assert (pct100 >= 9800)
+
+    // Also test gradient quad + uploaded 8x8 glyph atlas on live Vulkan!
+    apx = bytes_new (8 * 8 * 4)
+    for pi in 0..64
+      bytes_push_u8 apx 255; bytes_push_u8 apx 255; bytes_push_u8 apx 255; bytes_push_u8 apx 255
+    end
+    assert_eq (ui_vk_atlas_upload vk (bytes_ptr apx) 8 8) UI_VK_OK
+    fl2 = ui_frame_buffers_new 120 80
+    ui_frame_buffers_clear fl2 120 80 0.0f32 0.0f32 0.0f32 1.0f32
+    ui_frame_push_quad_styled fl2 10.0f32 10.0f32 40.0f32 60.0f32 0.0f32 UI_QUAD_GRADIENT 0.0f32 0.0f32 0.0f32 0.0f32 1.0f32 0.0f32 0.0f32 1.0f32 0.0f32 0.0f32 1.0f32 1.0f32 UI_LAYER_BASE 0 (-1)
+    ui_frame_push_glyph fl2 64.0f32 20.0f32 24.0f32 24.0f32 0.0f32 0.0f32 1.0f32 1.0f32 0.0f32 1.0f32 0.5f32 1.0f32 UI_LAYER_BASE 1 (-1)
+    fb2 = ui_fb_new 120 80
+    assert_eq (ui_vk_render_offscreen vk fl2 fb2) UI_VK_OK
+    top_px = ui_fb_get_pixel fb2 30 14
+    bot_px = ui_fb_get_pixel fb2 30 66
+    gl_px  = ui_fb_get_pixel fb2 76 32
+    assert ((ui_color_r top_px) > 200 && (ui_color_b top_px) < 60)
+    assert ((ui_color_b bot_px) > 200 && (ui_color_r bot_px) < 60)
+    assert ((ui_color_g gl_px) > 240 && (ui_color_b gl_px) > 100)
+
+    // Live X11 VK_KHR_xlib_surface + VkSwapchainKHR present when DISPLAY is running (e.g., Xvfb)
+    if vk.has_xlib_ext != 0 && vk.has_swapchain_ext != 0
+      xp = ui_linux_open
+      if xp != 0
+        xw = ui_linux_window_create xp "VulkanSwapchainTest" 19 w h 1
+        if xw != 0
+          surf = ui_vk_surface_create_xlib vk xp.display xw.xwin
+          if surf != 0
+            swp = ui_vk_swapchain_create vk surf w h
+            assert (swp != 0)
+            assert_eq (ui_vk_present_frame vk swp fl) UI_VK_OK
+            assert_eq swp.presents 1
+            ui_vk_swapchain_destroy vk swp
+          end
+          ui_linux_window_destroy xw
+        end
+        ui_linux_close xp
+      end
+    end
+
+    ui_vk_close vk
+  end
+end
