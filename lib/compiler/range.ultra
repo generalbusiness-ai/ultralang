@@ -1235,6 +1235,761 @@ fn __ur_ctz_pow2 (c) effects(pure)
   end
   return k
 
+io __ur_emit4 (cv:vec, op, dst, a, b) # @effects(read,write,alloc)
+  pc = vec_len cv
+  vec_push cv op
+  vec_push cv dst
+  vec_push cv a
+  vec_push cv b
+  return pc
+
+io __ur_op_defines_dst (op) # @effects(pure)
+  if op == 1 || (op >= 2 && op <= 25) || (op >= 48 && op <= 52) || op == 29 || op == 31 || (op >= 34 && op <= 37) || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || op == 53 || op == 55 || op == 56 || op == 57 || op == 60 || op == 61 || op == 62 || op == 63
+    return 1
+  end
+  return 0
+
+# Step 3: Fail-closed innermost loop bounds-check versioning & hoisted `(ptr, len)` pass.
+# Ports BuildLang's `LoopVersionPlan` guard terms (`NonNeg`, `LimitLeLen`, `LimitPlusConstLeLen`,
+# `RowPlusLimitLeLen`, `ConstLtLen`, `CountdownPosLeLen`) over UltraLang's flat 4-word IR.
+# Returns number of loops versioned/hoisted.
+io __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) # @effects(read,write,alloc,trap)
+  if res == 0 || res.valid == 0 || res.verified == 0
+    return 0
+  end
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  floc:vec = u.fn_locals
+  s_pc = fpc[fid]
+  e_pc = fepc[fid]
+  n_insns = (e_pc - s_pc) >> 2
+  nl = floc[fid]
+  if n_insns < 6 || nl <= 0 || n_insns != res.n_insns || nl != res.nl
+    return 0
+  end
+
+  bb_of_insn:i64[] = res.bb_of_insn
+  in_reach:i64[] = res.in_reach
+  in_lo:i64[] = res.in_lo
+  in_hi:i64[] = res.in_hi
+  in_sym_h:i64[] = res.in_sym_h
+  in_sym_k:i64[] = res.in_sym_k
+  in_sym_off:i64[] = res.in_sym_off
+
+  # Up to 16 non-overlapping innermost loops per function.
+  max_loops = 16
+  lp_hdr = array i64 max_loops
+  lp_back = array i64 max_loops
+  lp_mode = array i64 max_loops
+  lp_is_le = array i64 max_loops
+  lp_iv = array i64 max_loops
+  lp_lim = array i64 max_loops
+  lp_iv_def = array i64 max_loops
+  lp_nh = array i64 max_loops
+  lp_need_slow = array i64 max_loops
+  lp_req_min_iv = array i64 max_loops
+  lp_skip_min_chk = array i64 max_loops
+  # Per-loop handles (max 4 handles/loop => 64 slots)
+  lh_slot = array i64 64
+  lh_kind = array i64 64
+  lh_has_iv = array i64 64
+  lh_min_off = array i64 64
+  lh_max_off = array i64 64
+  lh_proven = array i64 64
+  # Per-loop extra guard terms (RowPlusLimitLeLen / ConstLtLen, max 4/loop => 64)
+  lp_nextra = array i64 max_loops
+  le_hidx = array i64 64
+  le_kind = array i64 64
+  le_val = array i64 64
+
+  # Per-instruction rewrite tags (applied ONLY inside the fast loop clone):
+  #   insn_rw_bid[i] != 0 => builtin at `i` rewrites to `insn_rw_bid[i]`
+  #   insn_arg0_hidx[i] >= 0 => ARG 0 at `i` rewrites its src slot to `ptr_slot[hidx]`
+  insn_rw_bid = array i64 n_insns
+  insn_arg0_hidx = array i64 n_insns
+  for i in 0..n_insns; insn_arg0_hidx[i] = -1; end
+
+  # Scratch arrays reused per candidate loop.
+  def_in_lp = array i64 nl
+  iv_def_cnt = 0
+  # Intra-BB index expression tracking inside loop body:
+  #   ek[s]: 0=unknown, 1=iv+off, 2=row+iv (row in er[s]), 3=const (val in eo[s])
+  ek = array i64 nl
+  eo = array i64 nl
+  er = array i64 nl
+  l_arg_s = array i64 16
+  l_arg_i = array i64 16
+
+  n_loops = 0
+  scan_i = 0
+  while scan_i < n_insns && n_loops < max_loops
+    ip_b = s_pc + (scan_i << 2)
+    if cv[ip_b] != 26
+      scan_i += 1
+      continue
+    end
+    hdr_i = (cv[ip_b + 2] - s_pc) >> 2
+    back_i = scan_i
+    scan_i += 1
+    if hdr_i < 0 || hdr_i >= back_i || (back_i - hdr_i) < 4 || (back_i - hdr_i) > 128
+      continue
+    end
+    # Must not overlap any previously selected loop.
+    overlaps = 0
+    for pl in 0..n_loops
+      if !(back_i < lp_hdr[pl] || hdr_i > lp_back[pl])
+        overlaps = 1
+        break
+      end
+    end
+    if overlaps != 0; continue; end
+
+    exit_i = back_i + 1
+    if exit_i >= n_insns; continue; end
+    hdr_bb = bb_of_insn[hdr_i]
+    if in_reach[hdr_bb] == 0; continue; end
+
+    # 1. Verify single-entry innermost natural loop CFG.
+    cfg_ok = 1
+    for j in 0..n_insns
+      jip = s_pc + (j << 2)
+      jop = cv[jip]
+      if jop == 26 || jop == 27
+        ti = (cv[jip + 2] - s_pc) >> 2
+        if j < hdr_i || j > back_i
+          if ti > hdr_i && ti <= back_i
+            cfg_ok = 0; break
+          end
+        else
+          if ti <= j
+            # Only backward jump allowed is latch back to `hdr_i`.
+            if ti != hdr_i; cfg_ok = 0; break; end
+          else
+            # Forward jumps must stay inside the loop or exit to `exit_i`.
+            if ti > exit_i; cfg_ok = 0; break; end
+          end
+        end
+      end
+    end
+    if cfg_ok == 0; continue; end
+
+    # 2. Verify canonical header `hdr_i..jz_i` (allowing 1 leading `OP_CONST` for `while r > 0`).
+    cmp_i = hdr_i
+    hdr_const_slot = -1
+    hdr_const_val = 0
+    if cv[s_pc + (hdr_i << 2)] == 1 && hdr_i + 2 <= back_i
+      hdr_const_slot = cv[s_pc + (hdr_i << 2) + 1]
+      hdr_const_val = cv[s_pc + (hdr_i << 2) + 2]
+      cmp_i = hdr_i + 1
+    end
+    hp = s_pc + (cmp_i << 2)
+    h_op = cv[hp]; h_cmp = cv[hp + 1]; h_a = cv[hp + 2]; h_b = cv[hp + 3]
+    jp = hp + 4
+    body_start_i = cmp_i + 2
+    if body_start_i > back_i || cv[jp] != 27 || cv[jp + 1] != h_cmp || ((cv[jp + 2] - s_pc) >> 2) != exit_i
+      continue
+    end
+    mode = 0
+    is_le = 0
+    iv = -1
+    lim_s = -1
+    hdr_base = hdr_bb * nl
+    if (h_op == 10 || h_op == 11) && hdr_const_slot < 0
+      mode = 1
+      is_le = if h_op == 11 then 1 else 0 end
+      iv = h_a; lim_s = h_b
+    elif h_op == 12
+      # Countdown: `iv > zero_s` where `zero_s == 0` (either loop-invariant or defined at `hdr_i`).
+      if h_b >= 0 && h_b < nl && ((hdr_const_slot == h_b && hdr_const_val == 0) || (hdr_const_slot < 0 && in_lo[hdr_base + h_b] == 0 && in_hi[hdr_base + h_b] == 0))
+        mode = 2
+        iv = h_a; lim_s = h_b
+      end
+    end
+    if mode == 0 || iv < 0 || iv >= nl || lim_s < 0 || lim_s >= nl || iv == lim_s
+      continue
+    end
+
+    # 3. Scan defs & check non-resizing body effects.
+    for s in 0..nl; def_in_lp[s] = 0; end
+    body_ok = 1
+    iv_def_cnt = 0
+    iv_def_i = -1
+    for j in hdr_i..(back_i + 1)
+      jip = s_pc + (j << 2)
+      jop = cv[jip]; jdst = cv[jip + 1]; ja = cv[jip + 2]
+      if (__ur_op_defines_dst jop) != 0 && jdst >= 0 && jdst < nl
+        def_in_lp[jdst] = def_in_lp[jdst] + 1
+        if jdst == iv
+          iv_def_cnt += 1
+          iv_def_i = j
+        end
+      end
+      if jop == 38 || jop == 40 || jop == 42 || jop == 44 || (jop >= 54 && jop <= 61)
+        body_ok = 0; break
+      elif jop == 29
+        if effects == 0 || ja < 0 || ja >= u.fn_count
+          body_ok = 0; break
+        end
+        ceff = effects[ja] - 1
+        if ceff < 0 || (ceff & 26) != 0
+          body_ok = 0; break
+        end
+      elif jop == 45
+        if !(ja == 2 || ja == 3 || ja == 4 || ja == 5 || ja == 11 || ja == 12 || ja == 13 || ja == 14 || (ja >= 204 && ja <= 211))
+          beff = __u_builtin_effects ja
+          if (beff & 26) != 0
+            body_ok = 0; break
+          end
+        end
+      end
+    end
+    lim_def_ok = if mode == 1 then (if def_in_lp[lim_s] == 0 then 1 else 0 end) else (if def_in_lp[lim_s] == 0 || (hdr_const_slot == lim_s && def_in_lp[lim_s] == 1) then 1 else 0 end) end
+    if body_ok == 0 || lim_def_ok == 0 || iv_def_cnt != 1 || iv_def_i <= body_start_i - 1
+      continue
+    end
+
+    # 4. Verify unique IV step at `iv_def_i`:
+    #    - direct `iv = iv + 1` (Mode 1) / `iv = iv - 1` or `iv + (-1)` (Mode 2)
+    #    - OR LVN-CSE'd `t = iv +/- 1; ...; iv = MOV t` in the same basic block!
+    iv_bb = bb_of_insn[iv_def_i]
+    step_ok = 0
+    step_insn_i = iv_def_i
+    ivp = s_pc + (iv_def_i << 2)
+    if cv[ivp] == 2 && cv[ivp + 2] >= 0 && cv[ivp + 2] < nl
+      # Follow `MOV iv, src_t` back to its unique def in the same BB!
+      src_t = cv[ivp + 2]
+      k = iv_def_i - 1
+      while k >= body_start_i && bb_of_insn[k] == iv_bb
+        kp = s_pc + (k << 2)
+        if cv[kp + 1] == src_t && (__ur_op_defines_dst cv[kp]) != 0
+          step_insn_i = k
+          break
+        end
+        k -= 1
+      end
+    end
+    ivp = s_pc + (step_insn_i << 2)
+    iv_op = cv[ivp]; iv_a = cv[ivp + 2]; iv_b = cv[ivp + 3]
+    if (iv_op == 3 || (mode == 2 && iv_op == 4)) && (iv_a == iv || (iv_op == 3 && iv_b == iv))
+      step_s = if iv_a == iv then iv_b else iv_a end
+      if step_s >= 0 && step_s < nl
+        has_sc = 0; sc_val = 0
+        if def_in_lp[step_s] == 0
+          if in_lo[hdr_base + step_s] == in_hi[hdr_base + step_s]
+            has_sc = 1; sc_val = in_lo[hdr_base + step_s]
+          end
+        else
+          # Look backward in same BB for single `OP_CONST step_s, imm`.
+          k = step_insn_i - 1
+          while k >= hdr_i && bb_of_insn[k] == iv_bb
+            kp = s_pc + (k << 2)
+            if cv[kp + 1] == step_s && (__ur_op_defines_dst cv[kp]) != 0
+              if cv[kp] == 1; has_sc = 1; sc_val = cv[kp + 2]; end
+              break
+            end
+            k -= 1
+          end
+        end
+        if has_sc != 0
+          if mode == 1 && iv_op == 3 && sc_val == 1; step_ok = 1; end
+          if mode == 2 && iv_op == 4 && iv_a == iv && sc_val == 1; step_ok = 1; end
+          if mode == 2 && iv_op == 3 && sc_val == (-1); step_ok = 1; end
+        end
+      end
+    end
+    if step_ok == 0; continue; end
+
+    # 5. Scan loop body `[body_start_i .. iv_def_i)` for eligible collection accesses and guard terms.
+    nh = 0
+    nextra = 0
+    hb = n_loops * 4
+    eb = n_loops * 4
+    n_rew_acc = 0
+    cur_bb = -1
+    for j in body_start_i..iv_def_i
+      if bb_of_insn[j] != cur_bb
+        cur_bb = bb_of_insn[j]
+        for s in 0..nl
+          ek[s] = 0; eo[s] = 0; er[s] = -1
+          if s == iv
+            ek[s] = 1; eo[s] = 0
+          elif def_in_lp[s] == 0 && in_lo[hdr_base + s] == in_hi[hdr_base + s]
+            ek[s] = 3; eo[s] = in_lo[hdr_base + s]
+          end
+        end
+        for ai in 0..16; l_arg_s[ai] = -1; l_arg_i[ai] = -1; end
+      end
+
+      jip = s_pc + (j << 2)
+      jop = cv[jip]; jdst = cv[jip + 1]; ja = cv[jip + 2]; jb = cv[jip + 3]
+
+      if jop == 28
+        if jdst >= 0 && jdst < 16
+          l_arg_s[jdst] = ja; l_arg_i[jdst] = j
+        end
+        continue
+      end
+
+      if jop == 45 && (ja == 4 || ja == 13 || ja == 5 || ja == 14 || ja == 204 || ja == 205 || ja == 206 || ja == 207)
+        hs = l_arg_s[0]; hi_i = l_arg_i[0]
+        is_s = l_arg_s[1]
+        hk = if ja == 4 || ja == 5 || ja == 204 || ja == 206 then 1 else 2 end
+        if hs >= 0 && hs < nl && def_in_lp[hs] == 0 && hi_i >= hdr_i && is_s >= 0 && is_s < nl
+          ik = ek[is_s]; ioff = eo[is_s]; irow = er[is_s]
+          acc_ok = 0
+          if ik == 1 && ioff >= (-1048576) && ioff <= 1048576
+            if mode == 1
+              acc_ok = 1
+            elif mode == 2 && ioff == (-1)
+              acc_ok = 1
+            end
+          elif ik == 2 && mode == 1 && irow >= 0 && irow < nl && def_in_lp[irow] == 0
+            acc_ok = 1
+          elif ik == 3 && ioff >= 0 && ioff <= 1048576
+            acc_ok = 1
+          end
+
+          if acc_ok != 0
+            # Find or add handle `(hs, hk)` in this loop's handle table (max 4).
+            hidx = -1
+            for k in 0..nh
+              if lh_slot[hb + k] == hs && lh_kind[hb + k] == hk
+                hidx = k; break
+              end
+            end
+            if hidx < 0 && nh < 4
+              hidx = nh; nh += 1
+              lh_slot[hb + hidx] = hs
+              lh_kind[hb + hidx] = hk
+              lh_has_iv[hb + hidx] = 0
+              lh_min_off[hb + hidx] = 0
+              lh_max_off[hb + hidx] = 0
+              lh_proven[hb + hidx] = 0
+            end
+            if hidx >= 0
+              term_ok = 1
+              if ik == 1
+                if lh_has_iv[hb + hidx] == 0
+                  lh_has_iv[hb + hidx] = 1
+                  lh_min_off[hb + hidx] = ioff
+                  lh_max_off[hb + hidx] = ioff
+                else
+                  if ioff < lh_min_off[hb + hidx]; lh_min_off[hb + hidx] = ioff; end
+                  if ioff > lh_max_off[hb + hidx]; lh_max_off[hb + hidx] = ioff; end
+                end
+              else
+                # Extra term: dedup or append (max 4).
+                ex_kind = if ik == 2 then 1 else 2 end
+                ex_val = if ik == 2 then irow else ioff end
+                found_e = 0
+                for ek_i in 0..nextra
+                  if le_hidx[eb + ek_i] == hidx && le_kind[eb + ek_i] == ex_kind && le_val[eb + ek_i] == ex_val
+                    found_e = 1; break
+                  end
+                end
+                if found_e == 0
+                  if nextra < 4
+                    le_hidx[eb + nextra] = hidx
+                    le_kind[eb + nextra] = ex_kind
+                    le_val[eb + nextra] = ex_val
+                    nextra += 1
+                  else
+                    term_ok = 0
+                  end
+                end
+              end
+              if term_ok != 0
+                nbid = 208
+                if ja == 13 || ja == 205; nbid = 209
+                elif ja == 5 || ja == 206; nbid = 210
+                elif ja == 14 || ja == 207; nbid = 211
+                end
+                insn_rw_bid[j] = nbid
+                insn_arg0_hidx[hi_i] = hidx
+                n_rew_acc += 1
+              end
+            end
+          end
+        end
+      end
+
+      if jop == 29 || jop == 45
+        for ai in 0..16; l_arg_s[ai] = -1; l_arg_i[ai] = -1; end
+      end
+
+      # Update intra-BB expression tracker for `jdst`.
+      if (__ur_op_defines_dst jop) != 0 && jdst >= 0 && jdst < nl
+        nek = 0; neo = 0; ner = -1
+        if jop == 1
+          nek = 3; neo = ja
+        elif jop == 2 && ja >= 0 && ja < nl
+          nek = ek[ja]; neo = eo[ja]; ner = er[ja]
+        elif jop == 3 && ja >= 0 && ja < nl && jb >= 0 && jb < nl
+          if ek[ja] == 1 && ek[jb] == 3
+            nek = 1; neo = eo[ja] + eo[jb]
+          elif ek[jb] == 1 && ek[ja] == 3
+            nek = 1; neo = eo[jb] + eo[ja]
+          elif ek[ja] == 1 && eo[ja] == 0 && def_in_lp[jb] == 0
+            nek = 2; ner = jb
+          elif ek[jb] == 1 && eo[jb] == 0 && def_in_lp[ja] == 0
+            nek = 2; ner = ja
+          end
+        elif jop == 4 && ja >= 0 && ja < nl && jb >= 0 && jb < nl
+          if ek[ja] == 1 && ek[jb] == 3
+            nek = 1; neo = eo[ja] - eo[jb]
+          end
+        end
+        ek[jdst] = nek; eo[jdst] = neo; er[jdst] = ner
+      end
+    end
+
+    if n_rew_acc == 0 || nh == 0
+      # Clear any stale marks (none should exist when n_rew_acc == 0).
+      continue
+    end
+
+    # 6. Compute required `iv >= req_min_iv` and check whether all guard terms are statically proven!
+    req_min_iv = 0
+    if mode == 1
+      for k in 0..nh
+        if lh_has_iv[hb + k] != 0
+          need_lo = 0 - lh_min_off[hb + k]
+          if need_lo > req_min_iv; req_min_iv = need_lo; end
+        end
+      end
+    end
+    skip_min_chk = if mode == 1 && in_lo[hdr_base + iv] >= req_min_iv then 1 else 0 end
+
+    need_slow = 0
+    if mode == 2 || is_le != 0 || skip_min_chk == 0 || nextra > 0
+      need_slow = 1
+    end
+    for k in 0..nh
+      if lh_has_iv[hb + k] != 0
+        hs = lh_slot[hb + k]; hk = lh_kind[hb + k]; mo = lh_max_off[hb + k]
+        if mode == 1 && is_le == 0 && mo >= 0 && in_sym_h[hdr_base + lim_s] == hs && in_sym_k[hdr_base + lim_s] == hk && in_sym_off[hdr_base + lim_s] <= (0 - mo)
+          lh_proven[hb + k] = 1
+        else
+          need_slow = 1
+        end
+      else
+        need_slow = 1
+      end
+    end
+
+    lp_hdr[n_loops] = hdr_i
+    lp_back[n_loops] = back_i
+    lp_mode[n_loops] = mode
+    lp_is_le[n_loops] = is_le
+    lp_iv[n_loops] = iv
+    lp_lim[n_loops] = lim_s
+    lp_iv_def[n_loops] = iv_def_i
+    lp_nh[n_loops] = nh
+    lp_nextra[n_loops] = nextra
+    lp_need_slow[n_loops] = need_slow
+    lp_req_min_iv[n_loops] = req_min_iv
+    lp_skip_min_chk[n_loops] = skip_min_chk
+    n_loops += 1
+  end
+
+  if n_loops == 0
+    return 0
+  end
+
+  # 7. Rebuild the function at the end of `u.code` with pre-loop O(1) guards + hoisted ptrs + fast/slow loops!
+  new_s_pc = vec_len cv
+  old_to_new = array i64 (n_insns + 1)
+  # Patch list for jumps targeting `exit_i` or `slow_hdr` of each loop.
+  # Patch entries: (jmp_pc, target_kind: 0=old_idx in target_val, 1=loop_exit[target_val], 2=loop_slow[target_val])
+  patch_pc = vec_new 64
+  patch_kind = vec_new 64
+  patch_val = vec_new 64
+  lp_exit_pc = array i64 max_loops
+  lp_slow_pc = array i64 max_loops
+  next_slot = nl
+  ptr_slots = array i64 4
+  len_slots = array i64 4
+
+  cur_lp = 0
+  i = 0
+  while i < n_insns
+    if cur_lp < n_loops && i == lp_hdr[cur_lp]
+      L = cur_lp
+      cur_lp += 1
+      hdr_i = lp_hdr[L]; back_i = lp_back[L]; exit_i = back_i + 1
+      mode = lp_mode[L]; is_le = lp_is_le[L]
+      iv = lp_iv[L]; lim_s = lp_lim[L]
+      nh = lp_nh[L]; nextra = lp_nextra[L]
+      need_slow = lp_need_slow[L]
+      hb = L * 4; eb = L * 4
+
+      # Map original `hdr_i` to the pre-loop guard entry!
+      old_to_new[hdr_i] = vec_len cv
+
+      # 7a. Pre-loop empty check: if loop executes 0 iterations, skip all hoisting & jump straight to exit!
+      t_cmp = next_slot; next_slot += 1
+      hdr_op = if mode == 2 then 12 elif is_le != 0 then 11 else 10 end
+      cmp_rhs = lim_s
+      if mode == 2
+        cmp_rhs = next_slot; next_slot += 1
+        __ur_emit4 cv 1 cmp_rhs 0 0
+      end
+      __ur_emit4 cv hdr_op t_cmp iv cmp_rhs
+      j_empty = __ur_emit4 cv 27 t_cmp 0 0
+      vec_push patch_pc j_empty; vec_push patch_kind 1; vec_push patch_val L
+
+      # 7b. Pre-loop O(1) guard terms (only when `need_slow != 0`).
+      if need_slow != 0
+        if mode == 1 && lp_skip_min_chk[L] == 0
+          t_c = next_slot; next_slot += 1
+          t_ok = next_slot; next_slot += 1
+          __ur_emit4 cv 1 t_c lp_req_min_iv[L] 0
+          __ur_emit4 cv 13 t_ok iv t_c
+          j_s = __ur_emit4 cv 27 t_ok 0 0
+          vec_push patch_pc j_s; vec_push patch_kind 2; vec_push patch_val L
+        end
+
+        for k in 0..nh
+          hs = lh_slot[hb + k]; hk = lh_kind[hb + k]
+          ls = next_slot; next_slot += 1
+          len_slots[k] = ls
+          __ur_emit4 cv 28 0 hs 0
+          __ur_emit4 cv 45 ls (if hk == 1 then 2 else 11 end) 1
+
+          if lh_has_iv[hb + k] != 0 && lh_proven[hb + k] == 0
+            if mode == 1
+              adj = lh_max_off[hb + k] + is_le
+              if adj < 0
+                # Ensure handle is non-null / non-empty (`len > 0`).
+                t_z = next_slot; next_slot += 1
+                t_nz = next_slot; next_slot += 1
+                __ur_emit4 cv 1 t_z 0 0
+                __ur_emit4 cv 12 t_nz ls t_z
+                j_nz = __ur_emit4 cv 27 t_nz 0 0
+                vec_push patch_pc j_nz; vec_push patch_kind 2; vec_push patch_val L
+              end
+              bnd_s = ls
+              if adj != 0
+                t_a = next_slot; next_slot += 1
+                bnd_s = next_slot; next_slot += 1
+                __ur_emit4 cv 1 t_a adj 0
+                __ur_emit4 cv 4 bnd_s ls t_a
+              end
+              t_ok = next_slot; next_slot += 1
+              __ur_emit4 cv 11 t_ok lim_s bnd_s
+              j_s = __ur_emit4 cv 27 t_ok 0 0
+              vec_push patch_pc j_s; vec_push patch_kind 2; vec_push patch_val L
+            else
+              # Mode 2 (Countdown): `iv > 0` already checked above; guard `iv <= len(h)`.
+              t_ok = next_slot; next_slot += 1
+              __ur_emit4 cv 11 t_ok iv ls
+              j_s = __ur_emit4 cv 27 t_ok 0 0
+              vec_push patch_pc j_s; vec_push patch_kind 2; vec_push patch_val L
+            end
+          end
+        end
+
+        for ek_i in 0..nextra
+          hidx = le_hidx[eb + ek_i]
+          ex_k = le_kind[eb + ek_i]
+          ex_v = le_val[eb + ek_i]
+          ls = len_slots[hidx]
+          if ex_k == 1
+            # RowPlusLimitLeLen: `row >= 0 && lim <= len - is_le && row <= (len - is_le) - lim`
+            t_z = next_slot; next_slot += 1
+            t_ok1 = next_slot; next_slot += 1
+            __ur_emit4 cv 1 t_z 0 0
+            __ur_emit4 cv 13 t_ok1 ex_v t_z
+            j_1 = __ur_emit4 cv 27 t_ok1 0 0
+            vec_push patch_pc j_1; vec_push patch_kind 2; vec_push patch_val L
+
+            adj_len = ls
+            if is_le != 0
+              t_1 = next_slot; next_slot += 1
+              adj_len = next_slot; next_slot += 1
+              __ur_emit4 cv 1 t_1 1 0
+              __ur_emit4 cv 4 adj_len ls t_1
+            end
+            t_ok2 = next_slot; next_slot += 1
+            __ur_emit4 cv 11 t_ok2 lim_s adj_len
+            j_2 = __ur_emit4 cv 27 t_ok2 0 0
+            vec_push patch_pc j_2; vec_push patch_kind 2; vec_push patch_val L
+
+            t_rem = next_slot; next_slot += 1
+            t_ok3 = next_slot; next_slot += 1
+            __ur_emit4 cv 4 t_rem adj_len lim_s
+            __ur_emit4 cv 11 t_ok3 ex_v t_rem
+            j_3 = __ur_emit4 cv 27 t_ok3 0 0
+            vec_push patch_pc j_3; vec_push patch_kind 2; vec_push patch_val L
+          else
+            # ConstLtLen: `const_idx < len`
+            t_c = next_slot; next_slot += 1
+            t_ok = next_slot; next_slot += 1
+            __ur_emit4 cv 1 t_c ex_v 0
+            __ur_emit4 cv 10 t_ok t_c ls
+            j_c = __ur_emit4 cv 27 t_ok 0 0
+            vec_push patch_pc j_c; vec_push patch_kind 2; vec_push patch_val L
+          end
+        end
+      end
+
+      # 7c. Hoist raw data pointers `ptr_k = bytes_ptr(h_k)` / `vec_ptr(h_k)` ONCE before the fast loop!
+      for k in 0..nh
+        hs = lh_slot[hb + k]; hk = lh_kind[hb + k]
+        ps = next_slot; next_slot += 1
+        ptr_slots[k] = ps
+        __ur_emit4 cv 28 0 hs 0
+        __ur_emit4 cv 45 ps (if hk == 1 then 3 else 12 end) 1
+      end
+
+      # 7d. Emit FAST loop (unchecked + hoisted raw pointers `208..211`)!
+      lp_len = back_i - hdr_i + 1
+      fast_map = array i64 lp_len
+      for k in 0..lp_len
+        oi = hdr_i + k
+        fast_map[k] = vec_len cv
+        oip = s_pc + (oi << 2)
+        oop = cv[oip]; odst = cv[oip + 1]; oa = cv[oip + 2]; ob = cv[oip + 3]
+        if insn_arg0_hidx[oi] >= 0
+          oa = ptr_slots[insn_arg0_hidx[oi]]
+        elif insn_rw_bid[oi] != 0
+          oa = insn_rw_bid[oi]
+        end
+        __ur_emit4 cv oop odst oa ob
+      end
+      # Remap internal jumps of the fast loop!
+      for k in 0..lp_len
+        fpc_k = fast_map[k]
+        fop = cv[fpc_k]
+        if fop == 26 || fop == 27
+          ti = (cv[fpc_k + 2] - s_pc) >> 2
+          if ti >= hdr_i && ti <= back_i
+            cv[fpc_k + 2] = fast_map[ti - hdr_i]
+          elif ti == exit_i
+            vec_push patch_pc fpc_k; vec_push patch_kind 1; vec_push patch_val L
+          else
+            vec_push patch_pc fpc_k; vec_push patch_kind 0; vec_push patch_val ti
+          end
+        end
+      end
+
+      # 7e. Emit SLOW fallback loop (exact original checked loop) if `need_slow != 0`!
+      # Remap loop-private temp slots (`def` in loop, never touched outside) to fresh slots in the
+      # slow clone so `fast_hdr` preserves `def_cnt == 1 && use_cnt == 1` for backend CMP+JZ fusion
+      # and bottom-tested loop rotation!
+      if need_slow != 0
+        slow_slot_map = array i64 nl
+        out_touch = array i64 nl
+        in_def = array i64 nl
+        for s in 0..nl; slow_slot_map[s] = s; end
+        for j in 0..n_insns
+          jip = s_pc + (j << 2)
+          jop = cv[jip]; jdst = cv[jip + 1]; ja = cv[jip + 2]; jb = cv[jip + 3]
+          in_lp = if j >= hdr_i && j <= back_i then 1 else 0 end
+          if in_lp != 0
+            if (__ur_op_defines_dst jop) != 0 && jdst >= 0 && jdst < nl
+              in_def[jdst] = 1
+            end
+          else
+            if jop != 0 && jop != 26 && jop != 28 && jop != 32 && jop != 47 && jdst >= 0 && jdst < nl
+              out_touch[jdst] = 1
+            end
+            if ((jop >= 2 && jop <= 25) || (jop >= 48 && jop <= 52) || jop == 28 || jop == 32 || (jop >= 37 && jop <= 43) || jop == 47 || jop == 53 || jop == 54 || jop == 56 || jop == 57 || jop == 58 || jop == 62 || jop == 63) && ja >= 0 && ja < nl
+              out_touch[ja] = 1
+            end
+            if ((jop >= 3 && jop <= 22) || (jop >= 48 && jop <= 52) || jop == 35 || (jop >= 37 && jop <= 42) || jop == 44 || jop == 47 || jop == 53 || jop == 54 || jop == 56 || jop == 57 || jop == 58 || jop == 62) && jb >= 0 && jb < nl
+              out_touch[jb] = 1
+            end
+          end
+        end
+        far_v:vec = u.fn_arity
+        ar_f = far_v[fid]
+        for s in ar_f..nl
+          if in_def[s] != 0 && out_touch[s] == 0 && s != iv
+            slow_slot_map[s] = next_slot
+            next_slot += 1
+          end
+        end
+
+        lp_slow_pc[L] = vec_len cv
+        slow_map = array i64 lp_len
+        for k in 0..lp_len
+          oi = hdr_i + k
+          slow_map[k] = vec_len cv
+          oip = s_pc + (oi << 2)
+          sop = cv[oip]; sdst = cv[oip + 1]; sa = cv[oip + 2]; sb = cv[oip + 3]
+          if sop != 0 && sop != 26 && sop != 28 && sop != 32 && sop != 47 && sdst >= 0 && sdst < nl
+            sdst = slow_slot_map[sdst]
+          end
+          if ((sop >= 2 && sop <= 25) || (sop >= 48 && sop <= 52) || sop == 28 || sop == 32 || (sop >= 37 && sop <= 43) || sop == 47 || sop == 53 || sop == 54 || sop == 56 || sop == 57 || sop == 58 || sop == 62 || sop == 63) && sa >= 0 && sa < nl
+            sa = slow_slot_map[sa]
+          end
+          if ((sop >= 3 && sop <= 22) || (sop >= 48 && sop <= 52) || sop == 35 || (sop >= 37 && sop <= 42) || sop == 44 || sop == 47 || sop == 53 || sop == 54 || sop == 56 || sop == 57 || sop == 58 || sop == 62) && sb >= 0 && sb < nl
+            sb = slow_slot_map[sb]
+          end
+          __ur_emit4 cv sop sdst sa sb
+        end
+        for k in 0..lp_len
+          spc_k = slow_map[k]
+          sop = cv[spc_k]
+          if sop == 26 || sop == 27
+            ti = (cv[spc_k + 2] - s_pc) >> 2
+            if ti >= hdr_i && ti <= back_i
+              cv[spc_k + 2] = slow_map[ti - hdr_i]
+            elif ti == exit_i
+              vec_push patch_pc spc_k; vec_push patch_kind 1; vec_push patch_val L
+            else
+              vec_push patch_pc spc_k; vec_push patch_kind 0; vec_push patch_val ti
+            end
+          end
+        end
+      else
+        lp_slow_pc[L] = vec_len cv
+      end
+
+      lp_exit_pc[L] = vec_len cv
+      for k in (hdr_i + 1)..(back_i + 1)
+        old_to_new[k] = lp_exit_pc[L]
+      end
+      i = exit_i
+    else
+      old_to_new[i] = vec_len cv
+      oip = s_pc + (i << 2)
+      oop = cv[oip]
+      npc = __ur_emit4 cv oop cv[oip + 1] cv[oip + 2] cv[oip + 3]
+      if oop == 26 || oop == 27
+        ti = (cv[oip + 2] - s_pc) >> 2
+        vec_push patch_pc npc; vec_push patch_kind 0; vec_push patch_val ti
+      end
+      i += 1
+    end
+  end
+  new_e_pc = vec_len cv
+  old_to_new[n_insns] = new_e_pc
+
+  # 8. Resolve all deferred jump patches.
+  np = vec_len patch_pc
+  for k in 0..np
+    jpc = patch_pc[k]
+    pk = patch_kind[k]
+    pv = patch_val[k]
+    if pk == 0
+      if pv >= 0 && pv <= n_insns
+        cv[jpc + 2] = old_to_new[pv]
+      end
+    elif pk == 1
+      cv[jpc + 2] = lp_exit_pc[pv]
+    else
+      cv[jpc + 2] = lp_slow_pc[pv]
+    end
+  end
+
+  fpc[fid] = new_s_pc
+  fepc[fid] = new_e_pc
+  floc[fid] = next_slot
+  return n_loops
+
 # Independent proof verifier for emitted unchecked collection builtins (`bid == 204..207`).
 # Fails closed (returns 0) if ANY unchecked collection access lacks a valid proof in `res`.
 io ultra_range_verify_unchecked_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effects(read,write,alloc,trap)
@@ -1473,7 +2228,28 @@ io ultra_opt_range_fn (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode) e
     end
   end
 
-  return n_bce + n_pow2 + n_mod_id
+  # Step 3: Loop bounds-check versioning + hoisted `(ptr, len)` for innermost loops.
+  res_v:UltraRangeResult = res
+  if n_expand > 0
+    res_v = ultra_range_analyze_fn u fid effects
+    if res_v.valid != 0 && (ultra_range_verify_fn u fid effects res_v) == 0
+      if stats != 0; stats[6] = stats[6] + 1; end
+      return if verify_mode != 0 then (-1) else (n_bce + n_pow2 + n_mod_id) end
+    end
+  end
+  n_ver = __ur_version_loops_fn u fid effects res_v
+  if stats != 0
+    stats[3] = stats[3] + n_ver
+  end
+  if verify_mode != 0 && n_ver > 0
+    res3:UltraRangeResult = ultra_range_analyze_fn u fid effects
+    if res3.valid == 0 || (ultra_range_verify_fn u fid effects res3) == 0
+      if stats != 0; stats[6] = stats[6] + 1; end
+      return -1
+    end
+  end
+
+  return n_bce + n_pow2 + n_mod_id + n_ver
 
 # Run range optimization once per live function on `u` (idempotent across multi-target emission).
 io ultra_opt_range_env_live (u:UltraEnv, live_fn:vec) effects(read,write,alloc,trap)

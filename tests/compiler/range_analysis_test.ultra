@@ -438,4 +438,112 @@ test range_consumers_runtime_elided_and_non_elided_semantics
   assert_eq (_ra_divmod_signed_param (-9)) (-101)
   assert_eq (_ra_divmod_signed_param (-16)) (-200)
   assert_eq (_ra_divmod_signed_param 19) 203
+
+io _ra_ver_dyn_bytes (b:bytes, n) -> i64 # @effects(read)
+  acc = 0
+  for i in 0..n
+    acc += bytes_get b i
+  end
+  return acc
+
+io _ra_ver_offset_pair (v:vec, start, n) -> i64 # @effects(read)
+  acc = 0
+  i = start
+  while i < n
+    acc += (vec_get v (i - 1)) + (vec_get v i) + (vec_get v (i + 1))
+    i += 1
+  end
+  return acc
+
+io _ra_ver_row_sum (v:vec, row, cols) -> i64 # @effects(read)
+  acc = 0
+  for i in 0..cols
+    acc += vec_get v (row + i)
+  end
+  return acc
+
+io _ra_ver_countdown (v:vec, r0) -> i64 # @effects(read)
+  acc = 0
+  r = r0
+  while r > 0
+    acc += vec_get v (r - 1)
+    r -= 1
+  end
+  return acc
+
+test range_loop_versioning_plans_and_runtime_fast_slow_paths
+  # 1. Verify stats report versioning on all 4 BuildLang LoopGuardTerm shapes AND reject resizing loops.
+  src_ver = bytes_new 1536
+  bytes_push src_ver "io f_dyn (b:bytes, n) -> i64 # @effects(read)\n"
+  bytes_push src_ver "  s = 0\n  for i in 0..n\n    s += bytes_get b i\n  end\n  return s\n"
+  bytes_push src_ver "io f_off (v:vec, n) -> i64 # @effects(read)\n"
+  bytes_push src_ver "  s = 0\n  for i in 0..n\n    s += (vec_get v i) + (vec_get v (i + 1))\n  end\n  return s\n"
+  bytes_push src_ver "io f_row (v:vec, row, cols) -> i64 # @effects(read)\n"
+  bytes_push src_ver "  s = 0\n  for i in 0..cols\n    s += vec_get v (row + i)\n  end\n  return s\n"
+  bytes_push src_ver "io f_cnt (v:vec, r) -> i64 # @effects(read)\n"
+  bytes_push src_ver "  s = 0\n  while r > 0\n    s += vec_get v (r - 1)\n    r -= 1\n  end\n  return s\n"
+
+  stats = array i64 8
+  assert_eq (ultra_opt_range_stats (bytes_ptr src_ver) (bytes_len src_ver) stats 1) 1
+  assert_eq stats[3] 4
+  assert_eq stats[6] 0
+
+  # Loop with `vec_push` (resizing!) MUST NOT be versioned (`stats[3] == 0`).
+  src_grow = bytes_new 512
+  bytes_push src_grow "io f_grow (v:vec, n) -> i64 # @effects(read,write,alloc)\n"
+  bytes_push src_grow "  s = 0\n  for i in 0..n\n    x = vec_get v i\n    vec_push v x\n    s += x\n  end\n  return s\n"
+  assert_eq (ultra_opt_range_stats (bytes_ptr src_grow) (bytes_len src_grow) stats 1) 1
+  assert_eq stats[3] 0
+  assert_eq stats[6] 0
+
+  # 2. Runtime tests: BOTH fast path (in-bounds) AND slow checked fallback (OOB, negative, null, empty)!
+  b = bytes_new 16
+  for i in 0..8
+    bytes_push_u8 b (i + 1)
+  end
+  # Fast path: n <= 8
+  assert_eq (_ra_ver_dyn_bytes b 8) 36
+  assert_eq (_ra_ver_dyn_bytes b 4) 10
+  # Empty / negative n
+  assert_eq (_ra_ver_dyn_bytes b 0) 0
+  assert_eq (_ra_ver_dyn_bytes b (-5)) 0
+  # Slow fallback: n > len (must return 0 for out-of-bounds tail, total still 36!)
+  assert_eq (_ra_ver_dyn_bytes b 20) 36
+  # Slow fallback: null handle
+  assert_eq (_ra_ver_dyn_bytes 0 10) 0
+
+  v = vec_new 16
+  for i in 0..10
+    vec_push v (i + 1)
+  end
+  # Offset pair `v[i-1] + v[i] + v[i+1]`:
+  # Fast path: start=1, n=9 => indices 0..9 all in bounds!
+  exp_fast = 0
+  for i in 1..9
+    exp_fast += i + (i + 1) + (i + 2)
+  end
+  assert_eq (_ra_ver_offset_pair v 1 9) exp_fast
+  # Slow fallback: start=0 (hits i-1 = -1 -> 0) and n=10 (hits i+1 = 10 -> 0)!
+  # Sum for i=0..10: (0+1+2) + exp_fast + (9+10+0) = 3 + exp_fast + 19
+  assert_eq (_ra_ver_offset_pair v 0 10) (exp_fast + 22)
+  assert_eq (_ra_ver_offset_pair 0 0 5) 0
+
+  # RowPlusLimitLeLen:
+  # Fast path: row=2, cols=5 => v[2..7] = 3+4+5+6+7 = 25
+  assert_eq (_ra_ver_row_sum v 2 5) 25
+  # Slow fallback: row=-1, cols=3 => v[-1]+v[0]+v[1] = 0+1+2 = 3
+  assert_eq (_ra_ver_row_sum v (-1) 3) 3
+  # Slow fallback: row=8, cols=5 => v[8]+v[9]+0+0+0 = 9+10 = 19
+  assert_eq (_ra_ver_row_sum v 8 5) 19
+
+  # CountdownPosLeLen:
+  # Fast path: r=10 => 55; r=4 => 10
+  assert_eq (_ra_ver_countdown v 10) 55
+  assert_eq (_ra_ver_countdown v 4) 10
+  # Empty / negative
+  assert_eq (_ra_ver_countdown v 0) 0
+  assert_eq (_ra_ver_countdown v (-3)) 0
+  # Slow fallback: r=15 > len=10 => v[14..10]=0, v[9..0]=55
+  assert_eq (_ra_ver_countdown v 15) 55
+  assert_eq (_ra_ver_countdown 0 5) 0
 end
