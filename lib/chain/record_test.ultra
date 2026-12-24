@@ -1,0 +1,534 @@
+use ./lib
+
+fn _one (x:i64) -> bytes effects(read,write,alloc)
+  b = bytes_new 1
+  bytes_push_u8 b x
+  return b
+
+fn _id (n) -> bytes effects(read,write,alloc)
+  return chain_hash (_one n)
+
+fn _address (n) -> bytes effects(read,write,alloc,trap)
+  row = chain_start (_id n) (_id 1) (_one 0)
+  return row.actor
+
+fn _start (actor:i64) -> ChainEntry effects(read,write,alloc,trap)
+  return chain_start (_id actor) (chain_hash (_one 1)) (_one 0)
+
+fn _turn (prev:ChainEntry, q:ChainInput) -> ChainTurn effects(read,write,alloc)
+  return chain_turn prev q (bytes_new 0)
+
+fn _accepted (turn:ChainTurn, state:bytes, reply:i64) -> ChainEffect effects(write,alloc)
+  return chain_bind turn (chain_accept state reply)
+
+test chain_step_is_isolated_and_zero_is_an_answer
+  root = _start 10
+  data:bytes = _one 4
+  a = chain_request (_id 7) 42 data
+  effect = _accepted (_turn root a) data 0
+  row = chain_step effect
+  assert (row != 0)
+  assert_eq row.reply 0
+  assert_eq root.seq 0
+  assert_eq row.seq 1
+  assert_eq (chain_step 0) 0
+  assert_eq (bytes_eq row.rules root.rules) 1
+  data[0] = 8
+  assert_eq (bytes_eq row.state (_one 4)) 1
+  assert_eq (bytes_eq row.input.body (_one 4)) 1
+  restored = chain_fold root row.frame
+  assert (restored != 0)
+  assert_eq (bytes_eq restored.head row.head) 1
+end
+
+test chain_one_parent_one_winner_and_lost_reply
+  root = _start 1
+  log = chain_open root
+  a = chain_request (_id 3) 1 (_one 4)
+  b = chain_request (_id 4) 1 (_one 4)
+  sale = _accepted (_turn root a) (_one 1) 13
+  pending = _accepted (_turn root b) (_one 1) 13
+  approved = chain_commit log sale
+  late = chain_commit log pending
+  assert_eq approved.code CHAIN_OK
+  assert_eq late.code CHAIN_STALE
+  assert_eq log.tip.seq 1
+  retry = chain_lookup log a
+  assert_eq retry.code CHAIN_REPEAT
+  assert_eq retry.entry.reply 13
+  changed = chain_request (_id 3) 1 (_one 7)
+  bad = chain_lookup log changed
+  assert_eq bad.code CHAIN_CONFLICT
+  other = chain_step pending
+  assert_eq (bytes_eq other.state log.tip.state) 1
+  stale = chain_commit log (_accepted (_turn other a) (_one 7) 22)
+  assert_eq stale.code CHAIN_STALE
+  assert_eq (vec_len log.rows) 2
+end
+
+test chain_old_rule_decides_the_change_and_replay_must_reach_the_receipt
+  root = _start 2
+  a = chain_request (_id 7) 1 (_one 12)
+  effect = _accepted (_turn root a) (_one 3) 0
+  chain_adopt effect.decision (chain_hash (_one 2))
+  change = chain_step effect
+  assert_eq (bytes_eq change.rules (chain_hash (_one 2))) 1
+  b = chain_request (_id 7) 2 (_one 4)
+  next = chain_step (_accepted (_turn change b) (_one 4) 2)
+  rows = vec_new 3
+  vec_push rows root.frame
+  vec_push rows change.frame
+  old = chain_open root
+  missing = chain_restore old rows 2 next.head next.state
+  assert_eq missing.code CHAIN_INCOMPLETE
+  assert_eq missing.entry.seq 1
+  assert_eq old.tip.seq 0
+  vec_push rows next.frame
+  at_one = chain_restore (chain_open root) rows 1 change.head change.state
+  assert_eq at_one.code CHAIN_OK
+  assert_eq at_one.entry.seq 1
+  wrong = chain_restore (chain_open root) rows 2 change.head change.state
+  assert_eq wrong.code CHAIN_MISMATCH
+  copy = chain_open root
+  ok = chain_restore copy rows 2 next.head next.state
+  assert_eq ok.code CHAIN_OK
+  retry = chain_lookup copy a
+  assert_eq retry.code CHAIN_REPEAT
+  assert_eq retry.entry.seq 1
+  audit = chain_open root
+  bad = chain_verify audit change (_accepted (_turn root a) (_one 3) 0)
+  assert_eq bad.code CHAIN_MISMATCH
+  assert_eq audit.tip.seq 0
+  pass = chain_verify audit change effect
+  assert_eq pass.code CHAIN_OK
+  fail = chain_verify audit next (_accepted (_turn change b) (_one 4) 0)
+  assert_eq fail.code CHAIN_MISMATCH
+  assert_eq audit.tip.seq 1
+  // The same reply computed at the wrong parent cannot verify this step.
+  wrong = _accepted (_turn root b) (_one 4) 2
+  nope = chain_verify audit next wrong
+  assert_eq nope.code CHAIN_MISMATCH
+  stale = chain_commit audit wrong
+  assert_eq stale.code CHAIN_STALE
+  assert_eq audit.tip.seq 1
+  good = chain_verify audit next (_accepted (_turn change b) (_one 4) 2)
+  assert_eq good.code CHAIN_OK
+end
+
+fn _pair (root:ChainEntry, client:i64) -> ChainEntry effects(read,write,alloc,trap)
+  e = _accepted (_turn root (chain_request (_id client) 1 (_one 2))) (_one 8) 0
+  chain_send e.decision (_address 3) (_one 7)
+  chain_send e.decision (_address 3) (_one 7)
+  return chain_step e
+
+test chain_cause_is_an_exact_send_and_can_arrive_out_of_order
+  root = _start 1
+  send = _pair root 4
+  other = _pair root 5
+  assert_eq (chain_message send 0 (_address 2)) 0
+  assert_eq (chain_message send 2 (_address 3)) 0
+  a = chain_message send 0 (_address 3)
+  b = chain_message send 1 (_address 3)
+  log = chain_open (_start 3)
+  assert_eq (_turn root a) 0
+  first = chain_commit log (_accepted (_turn log.tip b) (_one 1) 12)
+  forked = chain_lookup log (chain_message other 1 (_address 3))
+  assert_eq forked.code CHAIN_CONFLICT
+  // Only a repeated send is comparable. The router authenticates the sender's prefix.
+  unseen = chain_lookup log (chain_message other 0 (_address 3))
+  assert_eq unseen.code CHAIN_READY
+  second = chain_commit log (_accepted (_turn log.tip a) (_one 2) 13)
+  assert_eq first.code CHAIN_OK
+  assert_eq second.code CHAIN_OK
+  rows = vec_new 3
+  for i in 0..3
+    r:ChainEntry = vec_get log.rows i
+    vec_push rows r.frame
+  end
+  back = chain_open (_start 3)
+  ok = chain_restore back rows 2 log.tip.head log.tip.state
+  assert_eq ok.code CHAIN_OK
+  again = chain_lookup back b
+  assert_eq again.code CHAIN_REPEAT
+  assert_eq again.entry.reply 12
+  conflict = chain_lookup back (chain_message other 0 (_address 3))
+  assert_eq conflict.code CHAIN_CONFLICT
+  assert_eq back.tip.seq 2
+end
+
+test chain_truncated_and_oversized_fields_never_advance
+  root = _start 1
+  e = _accepted (_turn root (chain_request (_id 3) 4 (bytes_new 0))) (_one 5) 8
+  chain_send e.decision (_address 2) (bytes_new 0)
+  row = chain_step e
+  assert (row != 0)
+  frame:bytes = row.frame
+  for i in 0..(bytes_len frame)
+    assert_eq (chain_fold root (bytes_slice_copy frame 0 i)) 0
+  end
+  for i in 0..(bytes_len frame)
+    f:bytes = bytes_slice_copy frame 0 (bytes_len frame)
+    tracker = ptr_read_u8 (bytes_ptr f) i
+    ptr_write_u8 (bytes_ptr f) i (tracker ^ 1)
+    assert_ne (ptr_read_u8 (bytes_ptr f) i) (ptr_read_u8 (bytes_ptr frame) i)
+    read = chain_fold root f
+    if read != 0
+      assert_eq (bytes_eq read.head row.head) 0
+    end
+  end
+  ptr_write_i64 (bytes_ptr frame) 156 0x7fffffffffffffff
+  assert_eq (chain_fold root frame) 0
+end
+
+// UCH3 interoperability vector. Includes an embedded NUL, an integer outside
+// JavaScript's safe Number range and the exact origin of a delivered message.
+test chain_uch3_wire_vector
+  rules = bytes_new 32
+  for i in 0..32
+    bytes_push_u8 rules i
+  end
+  root = chain_start (_id 7) rules (_one 5)
+  dest = chain_start (_id 11) rules (_one 0)
+  q = chain_request (_id 41) 9007199254740993 (_one 0)
+  facts = _one 4
+  bytes_push_u8 facts 0
+  bytes_push_u8 facts 5
+  e = _accepted (chain_turn root q facts) (_one 6) -9007199254740993
+  chain_send e.decision dest.actor (_one 99)
+  row = chain_step e
+  msg = chain_message row 0 dest.actor
+  next = chain_step (_accepted (_turn dest msg) (_one 1) 0)
+  assert_eq (bytes_len row.frame) 233
+  assert_eq (bytes_len next.frame) 221
+  assert_eq (mem_eq (bytes_ptr (blake3_bytes_hex row.frame)) "86146f77ab4eda88a55ba4ff652f82e2c05af488b93df644c018f35a13520d3a" 64) 1
+  assert_eq (mem_eq (bytes_ptr (blake3_bytes_hex next.frame)) "91517d9d293541a1a77ae3c0c58ff2347558ab6b88ccb3263a61171e52088abd" 64) 1
+  q.based_on = root.head
+  bound = _accepted (chain_turn root q facts) (_one 6) -9007199254740993
+  chain_send bound.decision dest.actor (_one 99)
+  with_send = chain_step bound
+  assert_eq (bytes_len with_send.frame) (bytes_len row.frame)
+  assert_eq (mem_eq (bytes_ptr (blake3_bytes_hex with_send.frame)) "fb0d1246bc37d56c0f2cee877671e2aaa3a80b02eeb7742970f7d5d411068b7c" 64) 1
+end
+
+test chain_verification_includes_send_order_and_recovery_rejects_duplicate_keys
+  root = _start 1
+  q = chain_request (_id 3) 1 (_one 42)
+  e = _accepted (_turn root q) (_one 1) 7
+  chain_send e.decision (_address 2) (_one 4)
+  chain_send e.decision (_address 2) (_one 5)
+  row = chain_step e
+  reordered = _accepted (_turn root q) (_one 1) 7
+  chain_send reordered.decision (_address 2) (_one 5)
+  chain_send reordered.decision (_address 2) (_one 4)
+  reader = chain_open root
+  wrong = chain_verify reader row reordered
+  assert_eq wrong.code CHAIN_MISMATCH
+  assert_eq reader.tip.seq 0
+
+  // A stateless step cannot know that this request already has a receipt.
+  repeated = chain_step (_accepted (_turn row q) (_one 1) 7)
+  frames = vec_new 3
+  vec_push frames root.frame
+  vec_push frames row.frame
+  vec_push frames repeated.frame
+  bad = chain_restore reader frames 2 repeated.head repeated.state
+  assert_eq bad.code CHAIN_MISMATCH
+  assert_eq reader.tip.seq 0
+  fresh = chain_lookup reader q
+  assert_eq fresh.code CHAIN_READY
+end
+
+test chain_save_before_publish_and_recover_after_save
+  root = _start 1
+  owner = chain_open root
+  ea = _accepted (_turn root (chain_request (_id 3) 1 (_one 4))) (_one 1) 2
+  eb = _accepted (_turn root (chain_request (_id 4) 1 (_one 4))) (_one 1) 2
+  chain_send eb.decision (_address 2) (_one 5)
+  a = chain_step ea
+  b = chain_step eb
+  assert (a != 0 && b != 0)
+  // A failed save exposes neither candidate and reserves neither request.
+  assert_eq owner.tip.seq 0
+  waiting = chain_lookup owner a.input
+  assert_eq waiting.code CHAIN_READY
+  saved = vec_new 2
+  vec_push saved root.frame
+  vec_push saved b.frame
+  copy = chain_open root
+  recovered = chain_restore copy saved 1 b.head b.state
+  assert_eq recovered.code CHAIN_OK
+  found = chain_lookup copy b.input
+  assert_eq found.code CHAIN_REPEAT
+  ok = chain_publish owner b
+  stale = chain_publish owner a
+  assert_eq ok.code CHAIN_OK
+  assert_eq stale.code CHAIN_STALE
+  assert_eq (bytes_eq copy.tip.head owner.tip.head) 1
+  assert_eq (vec_len owner.tip.sends) 1
+end
+
+test a_retry_ignores_fresh_observations_but_the_record_commits_to_them
+  root = _start 1
+  book = chain_open root
+  caller = _id 7
+  original = chain_request caller 1 (_one 3)
+  first = _one 11
+  a = chain_turn root original first
+  b = chain_turn root original (_one 12)
+  e = _accepted a (_one 7) 0
+  before = chain_step e
+  after = chain_step (_accepted b (_one 7) 0)
+  assert_eq (bytes_eq before.head after.head) 0
+  first[0] = 13
+  original.key = 4
+  payload:bytes = original.body
+  payload[0] = 4
+  saved = chain_commit book e
+  assert_eq saved.entry.input.key 1
+  assert (bytes_eq saved.entry.input.body (_one 3))
+  assert_eq saved.code CHAIN_OK
+  assert_eq (bytes_eq saved.entry.observed (_one 11)) 1
+  retry = chain_lookup book b.request
+  assert_eq retry.code CHAIN_REPEAT
+  assert_eq (bytes_eq retry.entry.head before.head) 1
+  conflict = chain_lookup book (chain_request caller 1 (_one 2))
+  assert_eq conflict.code CHAIN_CONFLICT
+  // Colliding prefixes of full caller IDs do not collide in the retry map.
+  other:bytes = bytes_slice_copy caller 0 32
+  other[31] = other[31] ^ 1
+  independent = chain_lookup book (chain_request other 1 (_one 3))
+  assert_eq independent.code CHAIN_READY
+  bad = chain_lookup book (chain_request (_one 1) 1 (_one 3))
+  assert_eq bad.code CHAIN_INVALID
+  assert_eq (chain_start (_one 1) root.rules (_one 3)) 0
+  assert_eq (bytes_eq root.actor root.head) 1
+  another = chain_start (_id 1) root.rules (_one 3)
+  assert_eq (bytes_eq root.actor another.actor) 0
+end
+
+test compact_frames_answer_retries_before_loading_a_checkpoint
+  root = _start 1
+  big = bytes_new 48000
+  for i in 0..48000
+    bytes_push_u8 big (i & 255)
+  end
+  e = _accepted (_turn root (chain_request (_id 6) 1 (_one 2))) big 17
+  first = chain_step e
+  second = chain_step (_accepted (_turn first (chain_request (_id 6) 2 (_one 2))) (_one 7) 23)
+  assert_eq (bytes_len first.frame) (bytes_len second.frame)
+  assert (bytes_eq first.state_id (chain_hash big))
+  pruned = chain_fold root first.frame
+  assert_eq pruned.state 0
+  check = chain_open root
+  replayed = chain_verify check pruned e
+  assert_eq replayed.code CHAIN_OK
+  assert (bytes_eq replayed.entry.state big)
+  records = vec_new 3
+  vec_push records root.frame
+  vec_push records first.frame
+  vec_push records second.frame
+  bare = chain_open root
+  missing = chain_restore bare records 2 second.head 0
+  assert_eq missing.code CHAIN_OK
+  assert_eq bare.tip.state 0
+  fresh = chain_request (_id 6) 3 (_one 2)
+  waiting = chain_lookup bare fresh
+  assert_eq waiting.code CHAIN_INCOMPLETE
+  assert_eq (_turn bare.tip fresh) 0
+  duplicate = chain_lookup bare second.input
+  assert_eq duplicate.code CHAIN_REPEAT
+  assert_eq duplicate.entry.reply 23
+  assert_eq (chain_load bare.tip big) 0
+  assert_eq bare.tip.state 0
+  assert (chain_load bare.tip second.state)
+  active = chain_lookup bare fresh
+  assert_eq active.code CHAIN_READY
+  cold = chain_open root
+  wrong = chain_restore cold records 2 second.head big
+  assert_eq wrong.code CHAIN_MISMATCH
+  assert_eq cold.tip.seq 0
+  ok = chain_restore cold records 2 second.head second.state
+  assert_eq ok.code CHAIN_OK
+  prior:ChainEntry = vec_get cold.rows 1
+  assert_eq prior.state 0
+  assert (chain_load prior big)
+  assert (bytes_eq cold.tip.state second.state)
+  retry = chain_lookup cold first.input
+  assert_eq retry.code CHAIN_REPEAT
+  assert_eq retry.entry.reply 17
+end
+
+// Model a handler that optimistically edits the buffer before its guard.
+fn _sell_in_place (sold:bytes, q:ChainInput, facts:bytes) -> ChainDecision effects(read,write,alloc)
+  sold[0] = sold[0] + 1
+  if sold[0] > 2
+    return chain_refuse 23
+  end
+  return chain_accept sold sold[0]
+
+test an_in_place_rule_cannot_write_back_through_a_refusal_or_an_old_parent
+  root = _start 1
+  book = chain_open root
+  rules = chain_rules
+  assert (chain_define rules root.rules (fn_ref(_sell_in_place)))
+  rival = _turn root (chain_request (_id 4) 1 (_one 2))
+  for i in 1..5
+    q = chain_request (_id 3) i (_one 2)
+    effect = chain_judge rules (_turn book.tip q)
+    assert (bytes_eq book.tip.state_id (chain_hash book.tip.state))
+    result = chain_commit book effect
+    assert_eq result.code (if i <= 2 then CHAIN_OK else CHAIN_REFUSED end)
+  end
+  late = chain_commit book (chain_judge rules rival)
+  assert_eq late.code CHAIN_STALE
+  assert_eq book.tip.seq 2
+  reader = chain_open root
+  for i in 0..3
+    row:ChainEntry = vec_get book.rows i
+    assert (bytes_eq row.state (_one i))
+    assert (bytes_eq row.state_id (chain_hash row.state))
+    if i > 0
+      checked = chain_replay reader rules row
+      assert_eq checked.code CHAIN_OK
+    end
+  end
+  assert (bytes_eq reader.tip.head book.tip.head)
+end
+
+fn _edit (b:bytes) effects(read,write)
+  b[0] = b[0] ^ 1
+  return 1
+
+test no_writable_child_of_the_turn_aliases_published_history
+  from = _pair (_start 1) 4
+  root = _start 3
+  incoming = chain_message from 0 root.actor
+  t = chain_turn root incoming (_one 8)
+  result = _accepted t (_one 2) 0
+  chain_send result.decision (_id 9) (_one 44)
+  row = chain_step result
+  // Edits after building cannot reach the candidate, either.
+  _edit t.previous.actor
+  _edit t.request.to
+  accepted = chain_change result.decision
+  _edit accepted.state
+  assert (bytes_eq row.actor (_address 3))
+  assert (bytes_eq root.actor row.actor)
+  assert (bytes_eq incoming.to row.actor)
+  assert (bytes_eq row.state (_one 2))
+  next = chain_turn row (chain_message from 1 root.actor) (_one 3)
+  prev = next.previous
+  _edit prev.actor
+  _edit prev.head
+  _edit prev.rules
+  _edit prev.state
+  assert_eq prev.input 0
+  assert_eq prev.observed 0
+  assert_eq prev.frame 0
+  assert_eq prev.sends 0
+  _edit next.request.who
+  _edit next.request.cause
+  _edit next.request.body
+  _edit next.observed
+  prev.seq = 42
+  _edit next.request.to
+  assert_eq row.seq 1
+  assert (bytes_eq row.actor root.actor)
+  assert (bytes_eq row.head (chain_hash row.frame))
+  assert (bytes_eq row.parent root.head)
+  assert (bytes_eq row.rules root.rules)
+  assert (bytes_eq row.input.who from.actor)
+  assert (bytes_eq row.input.to root.actor)
+  assert (bytes_eq row.input.cause from.head)
+  assert (bytes_eq row.input.body (_one 7))
+  assert (bytes_eq row.observed (_one 8))
+  assert (bytes_eq row.state_id (chain_hash row.state))
+  assert_eq (vec_len row.sends) 1
+  delivered = chain_message row 0 (_id 9)
+  assert (delivered != 0 && (bytes_eq delivered.body (_one 44)))
+end
+
+test a_refusal_explains_the_attempt_without_claiming_its_request_key
+  book = chain_open (_start 3)
+  q = chain_request (_id 4) 9 (_one 5)
+  turn = _turn book.tip q
+  denied = chain_bind turn (chain_refuse 23)
+  refused = chain_commit book denied
+  assert_eq refused.code CHAIN_REFUSED
+  assert_eq refused.reason 23
+  assert_eq refused.entry 0
+  assert_eq book.tip.seq 0
+  plain = chain_commit book (chain_bind turn (chain_refuse 0))
+  assert_eq plain.code CHAIN_REFUSED
+  assert_eq plain.reason 0
+  ready = chain_probe book q (bytes_new 48) refused
+  assert_eq ready.code CHAIN_READY
+  assert_eq ready.reason 0
+  assert_eq (chain_step denied) 0
+  assert_eq (chain_send denied.decision (_id 2) (_one 9)) 0
+  accepted = chain_commit book (_accepted turn (_one 1) 0)
+  assert_eq accepted.code CHAIN_OK
+  assert_eq accepted.reason 0
+  assert_eq accepted.entry.reply 0
+  stale = chain_commit book denied
+  assert_eq stale.code CHAIN_STALE
+  assert_eq stale.reason 0
+  assert_eq book.tip.seq 1
+end
+
+test caller_basis_is_optional_exact_and_checked_after_retries
+  root = _start 1
+  book = chain_open root
+  q = chain_request_at (_id 4) 1 (_one 3) root.head
+  ready = chain_lookup book q
+  assert_eq ready.code CHAIN_READY
+  effect = _accepted (_turn root q) (_one 5) 8
+  chain_send effect.decision (_address 2) (_one 0)
+  taken = chain_commit book effect
+  assert_eq taken.code CHAIN_OK
+  row = taken.entry
+  assert (bytes_eq row.input.based_on root.head)
+  frames = vec_new 2
+  vec_push frames root.frame
+  vec_push frames row.frame
+  reader = chain_open root
+  recovered = chain_restore reader frames 1 row.head 0
+  assert_eq recovered.code CHAIN_OK
+  again = chain_lookup reader q
+  assert_eq again.code CHAIN_REPEAT
+  assert_eq again.entry.reply 8
+  unbound = chain_request q.who q.key q.body
+  changed = chain_lookup reader unbound
+  assert_eq changed.code CHAIN_CONFLICT
+  q.based_on = row.head
+  rebased = chain_lookup reader q
+  assert_eq rebased.code CHAIN_CONFLICT
+  q.key = 2
+  q.based_on = root.head
+  stale = chain_lookup reader q
+  assert_eq stale.code CHAIN_STALE
+  assert_eq (_turn row q) 0
+  q.based_on = _one 1
+  bad = chain_lookup book q
+  assert_eq bad.code CHAIN_INVALID
+  unbound.key = 2
+  fresh = chain_lookup book unbound
+  assert_eq fresh.code CHAIN_READY
+  second = chain_commit book (_accepted (_turn row unbound) (_one 7) 0)
+  assert_eq second.code CHAIN_OK
+  unbound.based_on = row.head
+  added = chain_lookup book unbound
+  assert_eq added.code CHAIN_CONFLICT
+  // A compiler cannot smuggle a receiver precondition onto a sent message.
+  dest = _start 2
+  msg = chain_message row 0 dest.actor
+  sent = chain_step (_accepted (_turn dest msg) (_one 0) 1)
+  msg.based_on = dest.head
+  assert_eq (_turn dest msg) 0
+  forged:bytes = sent.frame
+  forged[3] = '4'
+  assert_eq (chain_fold dest forged) 0
+  genesis:bytes = bytes_slice_copy root.frame 0 108
+  genesis[3] = '4'
+  assert_eq (chain_fold 0 genesis) 0
+end

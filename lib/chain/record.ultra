@@ -1,0 +1,258 @@
+// A frame commits to materialized state by digest. One opaque
+// observation belongs to this decision, outside the caller's retry identity.
+use ./decision
+
+struct ChainEntry
+  actor:bytes
+  seq:i64
+  head:bytes
+  parent:bytes
+  rules:bytes
+  input:ChainInput
+  observed:bytes
+  state_id:bytes
+  state:bytes
+  reply:i64
+  sends:vec
+  frame:bytes
+end
+
+struct ChainTurn
+  previous:ChainEntry
+  request:ChainInput
+  observed:bytes
+end
+
+// Only the owner can pair a decision with a particular parent and inputs.
+// A missing evaluator gives no decision, distinct from all three answers.
+struct ChainEffect
+  turn:ChainTurn
+  decision:ChainDecision
+end
+
+fn chain_bind (turn:ChainTurn, d:ChainDecision) -> ChainEffect effects(write,alloc)
+  e = alloc ChainEffect
+  e.turn = turn
+  e.decision = d
+  return e
+
+// The owner retains just the fields required to build a child. No old
+// request, observation, receipt body or outbox is an input to a rule.
+fn _snapshot (row:ChainEntry) -> ChainEntry effects(read,write,alloc)
+  copy = alloc ChainEntry
+  copy.actor = chain_copy row.actor
+  copy.seq = row.seq
+  copy.head = chain_copy row.head
+  copy.rules = chain_copy row.rules
+  copy.state = chain_copy row.state
+  return copy
+
+// Keep the caller's bytes, the owner's observations and the exact parent
+// together. Requests and observations can also come from reusable buffers.
+fn chain_turn (previous:ChainEntry, request:ChainInput, facts:bytes) -> ChainTurn effects(read,write,alloc)
+  if previous == 0 || previous.state == 0 || facts == 0 || (chain_valid request previous.actor) == 0 || (chain_current request previous.head) == 0
+    return 0
+  end
+  t = alloc ChainTurn
+  t.previous = _snapshot previous
+  t.request = chain_copy_request request
+  t.observed = chain_copy facts
+  return t
+
+// Only a committed entry should be used to dispatch a message.
+fn chain_message (entry:ChainEntry, ordinal:i64, to:bytes) -> ChainInput effects(read,write,alloc)
+  if entry == 0 || ordinal < 0 || ordinal >= (vec_len entry.sends)
+    return 0
+  end
+  send:ChainSend = vec_get entry.sends ordinal
+  if (chain_digest to) == 0 || (bytes_eq send.to to) == 0
+    return 0
+  end
+  q = chain_request (bytes_slice_copy entry.actor 0 32) entry.seq (chain_copy send.body)
+  q.ordinal = ordinal
+  q.to = bytes_slice_copy to 0 32
+  q.cause = bytes_slice_copy entry.head 0 32
+  return q
+
+fn _raw (b:bytes, s:bytes) effects(read,write,alloc)
+  bytes_push b (bytes_ptr s) (bytes_len s)
+  return bytes_len s
+
+fn _blob (b:bytes, s:bytes) effects(read,write,alloc)
+  chain_word b (bytes_len s)
+  return _raw b s
+
+struct _Cursor
+  data:bytes
+  at:i64
+end
+
+// Check remaining space before adding an untrusted length or allocating.
+fn _take (c:_Cursor, n:i64) -> bytes effects(read,write,alloc)
+  if n < 0 || n > (bytes_len c.data) - c.at
+    return 0
+  end
+  v = bytes_slice_copy c.data c.at n
+  c.at += n
+  return v
+
+fn _word (c:_Cursor) effects(read,write)
+  if (bytes_len c.data) - c.at < 8
+    return -1
+  end
+  v = ptr_read_i64 (bytes_ptr c.data) c.at
+  c.at += 8
+  return v
+
+fn _get_blob (c:_Cursor) -> bytes effects(read,write,alloc)
+  n = _word c
+  return _take c n
+
+// Decode a canonical record without trusting or requiring a state snapshot.
+// The genesis uses the link slot for a namespace/nonce. Its hash is the
+// address. Every later entry inherits that address through its parent.
+fn chain_fold (prev:ChainEntry, frame:bytes) -> ChainEntry effects(read,write,alloc,trap)
+  if frame == 0 || (bytes_len frame) < 108
+    return 0
+  end
+  // UCH4 binds a direct request to the parent already in the header.
+  // UCH3 retains the exact bytes of genesis, deliveries and unbound calls.
+  pinned = mem_eq (bytes_ptr frame) "UCH4" 4
+  if pinned == 0 && (mem_eq (bytes_ptr frame) "UCH3" 4) == 0
+    return 0
+  end
+  c = alloc _Cursor
+  c.data = frame
+  c.at = 4
+  row = alloc ChainEntry
+  row.seq = _word c
+  row.parent = _take c 32
+  row.rules = _take c 32
+  row.state_id = _take c 32
+  row.state = 0
+  if prev == 0
+    if pinned || row.seq != 0 || (bytes_len frame) != 108
+      return 0
+    end
+    row.input = 0
+    row.observed = 0
+    row.reply = 0
+    row.sends = vec_new 1
+  else
+    if row.seq <= 0 || row.seq != prev.seq + 1 || (bytes_eq row.parent prev.head) == 0
+      return 0
+    end
+    row.actor = chain_copy prev.actor
+    q = alloc ChainInput
+    q.who = _take c 32
+    q.key = _word c
+    q.ordinal = _word c
+    q.to = 0
+    q.cause = 0
+    q.based_on = 0
+    if pinned
+      q.based_on = chain_copy row.parent
+    end
+    if q.ordinal >= 0
+      q.to = row.actor
+      q.cause = _take c 32
+    end
+    q.body = _get_blob c
+    row.observed = _get_blob c
+    if row.observed == 0 || (chain_valid q row.actor) == 0 || (bytes_len frame) - c.at < 16
+      return 0
+    end
+    row.input = q
+    row.reply = _word c
+    count = _word c
+    if count < 0 || count > ((bytes_len frame) - c.at) / 40
+      return 0
+    end
+    row.sends = vec_new (max 1 count)
+    for i in 0..count
+      send:ChainSend = alloc ChainSend
+      send.to = _take c 32
+      send.body = _get_blob c
+      if send.to == 0 || send.body == 0
+        return 0
+      end
+      vec_push row.sends send
+    end
+    if c.at != (bytes_len frame)
+      return 0
+    end
+  end
+  row.frame = chain_copy frame
+  row.head = chain_hash row.frame
+  if prev == 0
+    row.actor = row.head
+  end
+  return row
+
+// Attach a checkpoint to a compact entry only after checking its commitment.
+fn chain_load (row:ChainEntry, state:bytes) effects(read,write,alloc)
+  if row == 0 || state == 0 || (bytes_eq row.state_id (chain_hash state)) == 0
+    return 0
+  end
+  row.state = chain_copy state
+  return 1
+
+fn _header (seq, link:bytes, rules:bytes, state:bytes) -> bytes effects(read,write,alloc)
+  b = bytes_new 256
+  bytes_push b "UCH3" 4
+  chain_word b seq
+  _raw b link
+  _raw b rules
+  _raw b (chain_hash state)
+  return b
+
+// Local construction has just hashed this state. Imported checkpoints are
+// checked by chain_load.
+fn _built (prev:ChainEntry, frame:bytes, state:bytes) -> ChainEntry effects(read,write,alloc,trap)
+  row = chain_fold prev frame
+  if row != 0
+    row.state = chain_copy state
+  end
+  return row
+
+fn chain_start (seed:bytes, rules:bytes, state:bytes) -> ChainEntry effects(read,write,alloc,trap)
+  if (chain_digest seed) == 0 || (chain_digest rules) == 0 || state == 0
+    return 0
+  end
+  return _built 0 (_header 0 seed rules state) state
+
+// A change of rules is an effect of the old decision. Its first use is next turn.
+fn chain_step (e:ChainEffect) -> ChainEntry effects(read,write,alloc,trap)
+  if e == 0 || e.turn == 0
+    return 0
+  end
+  change = chain_change e.decision
+  if (chain_recordable change) == 0
+    return 0
+  end
+  prev = e.turn.previous
+  q = e.turn.request
+  if prev == 0 || prev.state == 0 || e.turn.observed == 0 || (chain_valid q prev.actor) == 0 || (chain_current q prev.head) == 0
+    return 0
+  end
+  rules:bytes = if change.next == 0 then prev.rules else change.next end
+  b = _header (prev.seq + 1) prev.head rules change.state
+  if q.based_on != 0
+    b[3] = '4'
+  end
+  _raw b q.who
+  chain_word b q.key
+  chain_word b q.ordinal
+  if q.ordinal >= 0
+    _raw b q.cause
+  end
+  _blob b q.body
+  _blob b e.turn.observed
+  chain_word b change.reply
+  chain_word b (vec_len change.sends)
+  for i in 0..(vec_len change.sends)
+    send:ChainSend = vec_get change.sends i
+    _raw b send.to
+    _blob b send.body
+  end
+  return _built prev b change.state

@@ -1,0 +1,185 @@
+// Optional single-writer, in-memory owner. The step itself lives in chain/record.
+use ./record
+
+const CHAIN_READY = 2
+const CHAIN_REPEAT = -1
+const CHAIN_CONFLICT = -2
+const CHAIN_STALE = -3
+const CHAIN_MISMATCH = -4
+const CHAIN_INCOMPLETE = -5
+const CHAIN_UNSUPPORTED = -6
+
+struct Chain
+  tip:ChainEntry
+  rows:vec
+  seen:map
+end
+
+struct ChainResult
+  code:i64
+  entry:ChainEntry
+  reason:i64
+  question:i64
+end
+
+fn chain_result (code:i64, row:ChainEntry) -> ChainResult effects(write,alloc)
+  return _assign (alloc ChainResult) code row
+
+fn chain_open (root:ChainEntry) -> Chain effects(read,write,alloc)
+  if root == 0 || root.seq != 0 || root.state == 0 || (bytes_eq root.state_id (chain_hash root.state)) == 0
+    return 0
+  end
+  book = alloc Chain
+  book.tip = root
+  book.rows = vec_new 8
+  vec_push book.rows root
+  book.seen = map_new
+  return book
+
+// Key by caller and request number, plus ordinal for an individual send.
+fn _key (key:bytes, q:ChainInput) -> bytes effects(read,write,alloc)
+  bytes_clear key
+  bytes_push key (bytes_ptr q.who) 32
+  chain_word key q.key
+  chain_word key q.ordinal
+  return key
+
+fn _assign (out:ChainResult, code:i64, row:ChainEntry) -> ChainResult effects(write)
+  out.code = code
+  out.entry = row
+  out.reason = 0
+  out.question = 0
+  return out
+
+// Look up a retry before running a rule. A lost reply is recoverable even
+// after an upgrade. A caller-supplied basis belongs to the request.
+// The actual head and fresh observations do not participate in lookup.
+fn chain_lookup (book:Chain, q:ChainInput) -> ChainResult effects(read,write,alloc,trap)
+  return chain_probe book q (bytes_new 48) (alloc ChainResult)
+
+// Supply reusable, private scratch for polling a long-lived owner. The
+// result is valid until the caller reuses out. Neither buffer is retained.
+fn chain_probe (book:Chain, q:ChainInput, key:bytes, out:ChainResult) -> ChainResult effects(read,write,alloc,trap)
+  if (chain_valid q book.tip.actor) == 0
+    return _assign out CHAIN_INVALID 0
+  end
+  _key key q
+  at = map_get_i64 book.seen (bytes_ptr key) 48 0
+  if at != 0
+    found:ChainEntry = vec_get book.rows at
+    original:ChainInput = found.input
+    if (bytes_eq q.body original.body) == 0 || (q.ordinal >= 0 && (bytes_eq q.cause original.cause) == 0)
+      return _assign out CHAIN_CONFLICT 0
+    end
+    if (q.based_on == 0) != (original.based_on == 0) || (chain_current q found.parent) == 0
+      return _assign out CHAIN_CONFLICT 0
+    end
+    return _assign out CHAIN_REPEAT found
+  end
+  if (chain_current q book.tip.head) == 0
+    return _assign out CHAIN_STALE book.tip
+  end
+  if book.tip.state == 0
+    return _assign out CHAIN_INCOMPLETE book.tip
+  end
+  return _assign out CHAIN_READY book.tip
+
+// Publish only an immutable entry from chain_step or chain_fold. A durable
+// owner first appends row.frame conditionally on row.parent. Recovery uses
+// this same path with compact entries, without releasing any sends.
+fn chain_publish (book:Chain, row:ChainEntry) -> ChainResult effects(read,write,alloc,trap)
+  if row == 0 || row.input == 0
+    return chain_result CHAIN_MISMATCH book.tip
+  end
+  if (bytes_eq row.parent book.tip.head) == 0 || (chain_current row.input book.tip.head) == 0
+    return chain_result CHAIN_STALE book.tip
+  end
+  if row.seq != book.tip.seq + 1 || (bytes_eq row.actor book.tip.actor) == 0
+    return chain_result CHAIN_MISMATCH book.tip
+  end
+  key = _key (bytes_new 48) row.input
+  if (map_get_i64 book.seen (bytes_ptr key) 48 0) != 0
+    return chain_result CHAIN_MISMATCH book.tip
+  end
+  map_set_i64 book.seen (bytes_ptr key) 48 row.seq
+  vec_push book.rows row
+  book.tip = row
+  return chain_result CHAIN_OK row
+
+// In-memory convenience after lookup. Only a fresh live acceptance releases sends.
+fn chain_commit (book:Chain, effect:ChainEffect) -> ChainResult effects(read,write,alloc,trap)
+  if book.tip.state == 0
+    return chain_result CHAIN_INCOMPLETE book.tip
+  end
+  if effect == 0 || effect.turn == 0
+    return chain_result CHAIN_INVALID 0
+  end
+  if (bytes_eq effect.turn.previous.head book.tip.head) == 0
+    return chain_result CHAIN_STALE book.tip
+  end
+  if effect.decision == 0
+    return chain_result CHAIN_UNSUPPORTED book.tip
+  end
+  d = effect.decision
+  match d.answer
+    Refuse(why) =>
+      refused = chain_result CHAIN_REFUSED 0
+      refused.reason = why
+      return refused
+    Need(what) =>
+      pending = chain_result CHAIN_NEED 0
+      pending.question = what
+      return pending
+    Accept(_) =>
+      row = chain_step effect
+      if row == 0; return chain_result CHAIN_INVALID 0; end
+      return chain_publish book row
+  end
+
+// Run the previous entry's rule with the recorded request and facts first.
+// Publish the independently computed entry, including its materialized state.
+fn chain_verify (book:Chain, row:ChainEntry, effect:ChainEffect) -> ChainResult effects(read,write,alloc,trap)
+  if effect != 0 && effect.decision == 0
+    return chain_result CHAIN_UNSUPPORTED book.tip
+  end
+  built = chain_step effect
+  if row == 0 || row.frame == 0 || built == 0 || (bytes_eq built.frame row.frame) == 0
+    return chain_result CHAIN_MISMATCH book.tip
+  end
+  return chain_publish book built
+
+// Check the complete prefix against an independent receipt before replacing
+// the owner. A compact tip answers retries. Load its checkpoint or replay to
+// recover the state needed to judge fresh requests.
+fn chain_restore (book:Chain, frames:vec, through:i64, expected:bytes, checkpoint:bytes) -> ChainResult effects(read,write,alloc,trap)
+  staged = chain_open book.tip
+  if staged == 0 || through < 0 || (chain_digest expected) == 0
+    return chain_result CHAIN_MISMATCH book.tip
+  end
+  if frames == 0 || (vec_len frames) == 0
+    return chain_result CHAIN_INCOMPLETE staged.tip
+  end
+  first:bytes = vec_get frames 0
+  if first == 0 || (bytes_eq first staged.tip.frame) == 0
+    return chain_result CHAIN_MISMATCH staged.tip
+  end
+  last = min through ((vec_len frames) - 1)
+  for i in 1..(last + 1)
+    published = chain_publish staged (chain_fold staged.tip (vec_get frames i))
+    if published.code != CHAIN_OK
+      return published
+    end
+  end
+  if last < through
+    return chain_result CHAIN_INCOMPLETE staged.tip
+  end
+  if (bytes_eq expected staged.tip.head) == 0
+    return chain_result CHAIN_MISMATCH staged.tip
+  end
+  if checkpoint != 0 && (chain_load staged.tip checkpoint) == 0
+    return chain_result CHAIN_MISMATCH staged.tip
+  end
+  book.tip = staged.tip
+  book.rows = staged.rows
+  book.seen = staged.seen
+  return chain_result CHAIN_OK book.tip

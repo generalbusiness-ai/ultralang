@@ -1,0 +1,97 @@
+// Local bindings for immutable rule IDs. Persist IDs, never fn_ref values.
+// The resolver vouches for the bindings (including each conversion and
+// check). A portable host can instead resolve archived modules by digest.
+use ./decision
+
+// The write effect permits filling a new buffer and editing a received
+// one. Give even a refusing rule its own copies, including nested fields.
+fn chain_decide (rule_fn:i64, state:bytes, request:ChainInput, facts:bytes) -> ChainDecision effects(read,write,alloc)
+  if rule_fn == 0 || state == 0 || request == 0 || facts == 0
+    return 0
+  end
+  return call_ind(rule_fn, chain_copy state, chain_copy_request request, chain_copy facts)
+
+struct ChainRules
+  handlers:map
+  transfers:map
+end
+
+struct _Transfer
+  convert:i64
+  check:i64
+  reason:i64
+end
+
+fn chain_rules () -> ChainRules effects(write,alloc)
+  r = alloc ChainRules
+  r.handlers = map_new
+  r.transfers = map_new
+  return r
+
+fn chain_resolve (r:ChainRules, id:bytes) effects(read,write,alloc)
+  if r == 0 || (chain_digest id) == 0; return 0; end
+  return map_get_i64 r.handlers (bytes_ptr id) 32 0
+
+fn chain_define (r:ChainRules, id:bytes, run:i64) effects(read,write,alloc)
+  if r == 0 || (chain_digest id) == 0 || run == 0 || (chain_resolve r id) != 0
+    return 0
+  end
+  map_set_i64 r.handlers (bytes_ptr id) 32 run
+  return 1
+
+fn _pair_key (old:bytes, next:bytes) -> bytes effects(read,write,alloc)
+  b = bytes_new 64
+  bytes_push b (bytes_ptr old) 32
+  bytes_push b (bytes_ptr next) 32
+  return b
+
+// Conversion and the evidence required for this particular change are
+// separate from permission to make it. There is no implicit migration.
+fn chain_transfer (r:ChainRules, old:bytes, next:bytes, convert:i64, check:i64, reason:i64) effects(read,write,alloc)
+  if convert == 0 || check == 0 || (chain_resolve r old) == 0 || (chain_resolve r next) == 0
+    return 0
+  end
+  key = _pair_key old next
+  if (map_get_i64 r.transfers (bytes_ptr key) 64 0) != 0
+    return 0
+  end
+  t = alloc _Transfer
+  t.convert = convert
+  t.check = check
+  t.reason = reason
+  map_set_i64 r.transfers (bytes_ptr key) 64 t
+  return 1
+
+fn chain_keep (state:bytes) -> bytes effects(pure)
+  return state
+
+// Complete one hypothetical or live decision with the same bindings.
+// convert(approved) -> carried bytes. check(approved, carried, successor)
+// can run the actual successor on inherited cases and returns 1 on success.
+// Neither function gets writable access to the other's evidence.
+fn chain_trial (r:ChainRules, id:bytes, state:bytes, q:ChainInput, facts:bytes) -> ChainDecision effects(read,write,alloc)
+  run = chain_resolve r id
+  if run == 0; return 0; end
+  d = chain_decide run state q facts
+  // An absent rule gives no decision. A rule that returns nothing is
+  // broken. Report it as an acceptance that nobody can record.
+  if d == 0; return chain_accept 0 0; end
+  c = chain_change d
+  if c == 0 || c.next == 0 || (chain_recordable c) == 0
+    return d
+  end
+  successor = chain_resolve r c.next
+  if successor == 0
+    return 0
+  end
+  key = _pair_key id c.next
+  link:_Transfer = map_get_i64 r.transfers (bytes_ptr key) 64 0
+  if link == 0
+    return 0
+  end
+  carried:bytes = call_ind(link.convert, chain_copy c.state)
+  if carried == 0 || (call_ind(link.check, chain_copy c.state, chain_copy carried, successor)) != 1
+    return chain_refuse link.reason
+  end
+  c.state = carried
+  return d

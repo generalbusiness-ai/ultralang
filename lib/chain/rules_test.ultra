@@ -1,0 +1,115 @@
+use ./lib
+
+fn _byte (v:i64) -> bytes effects(read,write,alloc)
+  b = bytes_new 1
+  bytes_push_u8 b v
+  return b
+
+fn _approve (state:bytes, request:ChainInput, facts:bytes) -> ChainDecision effects(read,write,alloc)
+  if (bytes_len facts) == 0; return chain_need 0; end
+  if facts[0] != 7; return chain_refuse 0; end
+  state[0] += 1
+  d = chain_accept state 0
+  chain_send d request.who request.body
+  chain_adopt d request.body
+  return d
+
+fn _enlarge (approved:bytes) -> bytes effects(read,write,alloc)
+  bytes_push_u8 approved 1
+  return approved
+
+fn _kept (approved:bytes, carried:bytes, successor:i64) effects(read,write)
+  ok = (bytes_len approved) == 1 && (bytes_len carried) == 2 && carried[0] == approved[0]
+  // Checking a conversion must not change what gets installed.
+  carried[0] = 0
+  return ok
+
+fn _read_new (state:bytes, request:ChainInput, facts:bytes) -> ChainDecision effects(read,write,alloc)
+  return chain_accept state (state[0] + state[1])
+
+test approval_conversion_and_check_are_independent_and_replay_uses_them_all
+  a = chain_hash (_byte 1)
+  b = chain_hash (_byte 2)
+  who = chain_hash (_byte 3)
+  root = chain_start who a (_byte 8)
+  q = chain_request_at who 1 b root.head
+  live = chain_open root
+  r = chain_rules
+  assert_eq (chain_define r a 0) 0
+  assert (chain_define r a (fn_ref(_approve)))
+  assert_eq (chain_define r a (fn_ref(_read_new))) 0
+  ask = chain_submit live r q (bytes_new 0)
+  assert_eq ask.code CHAIN_NEED
+  assert_eq ask.question 0
+  denied = chain_submit live r q (_byte 0)
+  assert_eq denied.code CHAIN_REFUSED
+  assert_eq denied.reason 0
+  missing = chain_submit live r q (_byte 7)
+  assert_eq missing.code CHAIN_UNSUPPORTED
+  assert (chain_define r b (fn_ref(_read_new)))
+  assert_eq (chain_transfer r a b 0 (fn_ref(_kept)) 9) 0
+  assert_eq (chain_transfer r a b (fn_ref(_enlarge)) 0 9) 0
+  unavailable = chain_submit live r q (_byte 7)
+  assert_eq unavailable.code CHAIN_UNSUPPORTED
+  assert_eq live.tip.seq 0
+  assert (chain_transfer r a b (fn_ref(_enlarge)) (fn_ref(_kept)) 9)
+  assert_eq (chain_transfer r a b (fn_ref(chain_keep)) (fn_ref(_kept)) 9) 0
+  installed = chain_submit live r q (_byte 7)
+  assert_eq installed.code CHAIN_OK
+  assert_eq installed.entry.reply 0
+  assert (bytes_eq installed.entry.rules b)
+  assert (bytes_eq root.state (_byte 8))
+  assert_eq (vec_len installed.entry.sends) 1
+  next = chain_submit live r (chain_request who 2 a) (bytes_new 0)
+  assert_eq next.code CHAIN_OK
+  assert_eq next.entry.reply 10
+  lost = chain_submit live 0 q 0
+  assert_eq lost.code CHAIN_REPEAT
+  assert (bytes_eq lost.entry.head installed.entry.head)
+  reader = chain_open root
+  for i in 1..3
+    row:ChainEntry = vec_get live.rows i
+    verified = chain_replay reader r (chain_fold reader.tip row.frame)
+    assert_eq verified.code CHAIN_OK
+  end
+  assert (bytes_eq reader.tip.head live.tip.head)
+  other = chain_rules
+  chain_define other a (fn_ref(_approve))
+  chain_define other b (fn_ref(_read_new))
+  chain_transfer other a b (fn_ref(chain_keep)) (fn_ref(_kept)) 9
+  wrong = chain_open root
+  failed = chain_submit wrong other q (_byte 7)
+  assert_eq failed.code CHAIN_REFUSED
+  assert_eq failed.reason 9
+  mismatch = chain_replay wrong other installed.entry
+  assert_eq mismatch.code CHAIN_MISMATCH
+  assert_eq wrong.tip.seq 0
+end
+
+fn _silent (state:bytes, request:ChainInput, facts:bytes) -> ChainDecision effects(read,write,alloc)
+  return 0
+
+test a_rule_that_returns_nothing_is_broken_and_an_absent_rule_is_unsupported
+  a = chain_hash (_byte 1)
+  who = chain_hash (_byte 3)
+  root = chain_start who a (_byte 8)
+  q = chain_request who 1 a
+  live = chain_open root
+  broken = chain_rules
+  chain_define broken a (fn_ref(_silent))
+  nothing = chain_submit live broken q (bytes_new 0)
+  assert_eq nothing.code CHAIN_INVALID
+  absent = chain_submit live (chain_rules) q (bytes_new 0)
+  assert_eq absent.code CHAIN_UNSUPPORTED
+  assert_eq live.tip.seq 0
+  works = chain_rules
+  chain_define works a (fn_ref(_read_new))
+  pair = chain_open (chain_start who a (bytes_slice_copy who 0 2))
+  saved = chain_submit pair works q (bytes_new 0)
+  assert_eq saved.code CHAIN_OK
+  reader = chain_open (chain_start who a (bytes_slice_copy who 0 2))
+  differs = chain_replay reader broken saved.entry
+  assert_eq differs.code CHAIN_MISMATCH
+  unknown = chain_replay reader (chain_rules) saved.entry
+  assert_eq unknown.code CHAIN_UNSUPPORTED
+end
