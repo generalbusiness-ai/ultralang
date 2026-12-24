@@ -188,6 +188,30 @@ fn x64_elf_data_rel_offset (code_len) effects(pure)
 fn x64_elf_data_offset (code_len) effects(pure)
   return (x64_elf_code_offset) + (x64_elf_data_rel_offset code_len)
 
+// Opt-in dynamic Linux x86-64 ELF64 layout constants (used ONLY when `uses_ffi != 0`).
+// Fixed file offset of machine code (`0x300 = 768`) leaves room for Ehdr + 5 Phdrs +
+// `.interp`, `.dynsym`, `.dynstr`, `.hash`, and `.rela.dyn` inside `PT_LOAD #0`.
+fn x64_elf_dyn_code_offset () effects(pure)
+  return 0x300
+
+// 16-byte aligned byte offset of rodata relative to `code_buf` start in dynamic ELF64.
+fn x64_elf_dyn_data_rel_offset (code_len) effects(pure)
+  n = if code_len < 0 then 0 else code_len end
+  return (n + 15) & -16
+
+// Page-aligned file offset of RW segment (`.dynamic` + `.got`) in dynamic ELF64.
+fn x64_elf_dyn_rw_offset (code_len, data_len) effects(pure)
+  cl = if code_len < 0 then 0 else code_len end
+  dl = if data_len < 0 then 0 else data_len end
+  rx_end = if dl > 0 then ((0x300 + ((cl + 15) & -16)) + dl) else (0x300 + cl) end
+  return (rx_end + 4095) & -4096
+
+// Byte offset of dynamic GOT slot `slot_idx` (`0=dlopen, 1=dlsym, 2=dlclose, 3=__libc_start_main`)
+// relative to `code_buf` start (`0x300`), directly usable with `x64_patch_rel32`.
+fn x64_elf_dyn_got_rel_offset (code_len, data_len, slot_idx) effects(pure)
+  rw_off = x64_elf_dyn_rw_offset code_len data_len
+  return (rw_off + 176 + (slot_idx << 3)) - 0x300
+
 // =============================================================================
 // 2. Low-Level Binary Encoding & Reading Helpers
 // =============================================================================
@@ -1402,6 +1426,205 @@ fn elf_build_x86_64_exe_vaddr_notes (code_buf:bytes, data_buf:bytes, notes_buf:b
 
 fn elf_build_x86_64_exe_notes (code_buf:bytes, data_buf:bytes, notes_buf:bytes, out_buf:bytes) effects(read,write,alloc)
   return elf_build_x86_64_exe_vaddr_notes code_buf data_buf notes_buf (x64_elf_default_vaddr) out_buf
+
+// Emits an opt-in dynamically linked Linux x86-64 ELF64 executable (`PT_INTERP` + `PT_DYNAMIC`
+// + `DT_NEEDED libc.so.6` + 4 `R_X86_64_GLOB_DAT` GOT slots for `dlopen`, `dlsym`, `dlclose`,
+// and `__libc_start_main`). Strictly opt-in: static programs continue using `elf_build_x86_64_exe`.
+fn elf_build_x86_64_dyn_exe_vaddr (code_buf:bytes, data_buf:bytes, base_vaddr, out_buf:bytes) effects(read,write,alloc)
+  if code_buf == 0 || out_buf == 0
+    return 0
+  end
+  if base_vaddr <= 0 || (base_vaddr & 4095) != 0
+    return 0
+  end
+  bytes_clear out_buf
+
+  code_off = x64_elf_dyn_code_offset
+  code_len = bytes_len code_buf
+  data_len = if data_buf != 0 then (bytes_len data_buf) else 0 end
+  data_rel = x64_elf_dyn_data_rel_offset code_len
+  data_off = code_off + data_rel
+  data_pad = if data_len > 0 then (data_off - (code_off + code_len)) else 0 end
+  rx_end = if data_len > 0 then (data_off + data_len) else (code_off + code_len) end
+  rw_off = x64_elf_dyn_rw_offset code_len data_len
+  dyn_sz = 176
+  got_off = rw_off + dyn_sz
+  rw_sz = dyn_sz + 32
+  e_entry = base_vaddr + code_off
+
+  // --- Elf64_Ehdr (64 bytes) ---
+  bytes_push_u8 out_buf 0x7F
+  bytes_push_u8 out_buf 'E'
+  bytes_push_u8 out_buf 'L'
+  bytes_push_u8 out_buf 'F'
+  bytes_push_u8 out_buf 2              // ELFCLASS64
+  bytes_push_u8 out_buf 1              // ELFDATA2LSB
+  bytes_push_u8 out_buf 1              // EV_CURRENT
+  bytes_push_u8 out_buf 0              // ELFOSABI_NONE
+  __x64_zeros out_buf 8
+
+  __x64_u16_le out_buf 2               // e_type = ET_EXEC
+  __x64_u16_le out_buf 62              // e_machine = EM_X86_64
+  __x64_u32_le out_buf 1               // e_version = EV_CURRENT
+  __x64_u64_le out_buf e_entry         // e_entry = base + 0x300
+  __x64_u64_le out_buf 64              // e_phoff = 64
+  __x64_u64_le out_buf 0               // e_shoff = 0
+  __x64_u32_le out_buf 0               // e_flags = 0
+  __x64_u16_le out_buf 64              // e_ehsize
+  __x64_u16_le out_buf 56              // e_phentsize
+  __x64_u16_le out_buf 5               // e_phnum = 5 (PHDR, INTERP, LOAD RX, LOAD RW, DYNAMIC)
+  __x64_u16_le out_buf 0
+  __x64_u16_le out_buf 0
+  __x64_u16_le out_buf 0
+
+  // --- Phdr 0: PT_PHDR (off 64..344, 280 bytes) ---
+  __x64_u32_le out_buf 6               // PT_PHDR
+  __x64_u32_le out_buf 4               // PF_R
+  __x64_u64_le out_buf 64
+  __x64_u64_le out_buf (base_vaddr + 64)
+  __x64_u64_le out_buf (base_vaddr + 64)
+  __x64_u64_le out_buf 280
+  __x64_u64_le out_buf 280
+  __x64_u64_le out_buf 8
+
+  // --- Phdr 1: PT_INTERP (off 344..372, 28 bytes) ---
+  __x64_u32_le out_buf 3               // PT_INTERP
+  __x64_u32_le out_buf 4               // PF_R
+  __x64_u64_le out_buf 344
+  __x64_u64_le out_buf (base_vaddr + 344)
+  __x64_u64_le out_buf (base_vaddr + 344)
+  __x64_u64_le out_buf 28
+  __x64_u64_le out_buf 28
+  __x64_u64_le out_buf 1
+
+  // --- Phdr 2: PT_LOAD RX (0..rx_end) ---
+  __x64_u32_le out_buf 1               // PT_LOAD
+  __x64_u32_le out_buf 5               // PF_R | PF_X
+  __x64_u64_le out_buf 0
+  __x64_u64_le out_buf base_vaddr
+  __x64_u64_le out_buf base_vaddr
+  __x64_u64_le out_buf rx_end
+  __x64_u64_le out_buf rx_end
+  __x64_u64_le out_buf 0x1000
+
+  // --- Phdr 3: PT_LOAD RW (rw_off..rw_off+rw_sz) ---
+  __x64_u32_le out_buf 1               // PT_LOAD
+  __x64_u32_le out_buf 6               // PF_R | PF_W
+  __x64_u64_le out_buf rw_off
+  __x64_u64_le out_buf (base_vaddr + rw_off)
+  __x64_u64_le out_buf (base_vaddr + rw_off)
+  __x64_u64_le out_buf rw_sz
+  __x64_u64_le out_buf rw_sz
+  __x64_u64_le out_buf 0x1000
+
+  // --- Phdr 4: PT_DYNAMIC (rw_off..rw_off+dyn_sz) ---
+  __x64_u32_le out_buf 2               // PT_DYNAMIC
+  __x64_u32_le out_buf 6               // PF_R | PF_W
+  __x64_u64_le out_buf rw_off
+  __x64_u64_le out_buf (base_vaddr + rw_off)
+  __x64_u64_le out_buf (base_vaddr + rw_off)
+  __x64_u64_le out_buf dyn_sz
+  __x64_u64_le out_buf dyn_sz
+  __x64_u64_le out_buf 8
+
+  // --- .interp at 344..372 (28 bytes) ---
+  bytes_push out_buf "/lib64/ld-linux-x86-64.so.2" 27
+  bytes_push_u8 out_buf 0
+  __x64_zeros out_buf 4                // align to 376
+
+  // --- .dynsym at 376..496 (5 x 24 bytes: UNDEF, dlopen, dlsym, dlclose, __libc_start_main) ---
+  __x64_zeros out_buf 24               // sym 0: STN_UNDEF
+  // sym 1: dlopen (dynstr off 11)
+  __x64_u32_le out_buf 11; bytes_push_u8 out_buf 0x12; bytes_push_u8 out_buf 0; __x64_u16_le out_buf 0; __x64_u64_le out_buf 0; __x64_u64_le out_buf 0
+  // sym 2: dlsym (dynstr off 18)
+  __x64_u32_le out_buf 18; bytes_push_u8 out_buf 0x12; bytes_push_u8 out_buf 0; __x64_u16_le out_buf 0; __x64_u64_le out_buf 0; __x64_u64_le out_buf 0
+  // sym 3: dlclose (dynstr off 24)
+  __x64_u32_le out_buf 24; bytes_push_u8 out_buf 0x12; bytes_push_u8 out_buf 0; __x64_u16_le out_buf 0; __x64_u64_le out_buf 0; __x64_u64_le out_buf 0
+  // sym 4: __libc_start_main (dynstr off 32)
+  __x64_u32_le out_buf 32; bytes_push_u8 out_buf 0x12; bytes_push_u8 out_buf 0; __x64_u16_le out_buf 0; __x64_u64_le out_buf 0; __x64_u64_le out_buf 0
+
+  // --- .dynstr at 496..546 (50 bytes) ---
+  bytes_push_u8 out_buf 0
+  bytes_push out_buf "libc.so.6" 9; bytes_push_u8 out_buf 0
+  bytes_push out_buf "dlopen" 6; bytes_push_u8 out_buf 0
+  bytes_push out_buf "dlsym" 5; bytes_push_u8 out_buf 0
+  bytes_push out_buf "dlclose" 7; bytes_push_u8 out_buf 0
+  bytes_push out_buf "__libc_start_main" 17; bytes_push_u8 out_buf 0
+  __x64_zeros out_buf 6                // align to 552
+
+  // --- .hash at 552..584 (SysV hash: nbucket=1, nchain=5, 6 zero entries = 32 bytes) ---
+  __x64_u32_le out_buf 1
+  __x64_u32_le out_buf 5
+  __x64_zeros out_buf 24
+
+  // --- .rela.dyn at 584..680 (4 x 24 = 96 bytes, R_X86_64_GLOB_DAT = 6) ---
+  for rk in 0..4
+    __x64_u64_le out_buf (base_vaddr + got_off + (rk << 3))
+    __x64_u64_le out_buf (((rk + 1) << 32) | 6)
+    __x64_u64_le out_buf 0
+  end
+
+  // Pad to code_off (0x300 = 768)
+  __x64_zeros out_buf (code_off - (bytes_len out_buf))
+
+  // Emit x86-64 machine code + 16-byte aligned rodata
+  if code_len > 0
+    bytes_push out_buf code_buf
+  end
+  if data_len > 0
+    if data_pad > 0; __x64_zeros out_buf data_pad; end
+    bytes_push out_buf data_buf
+  end
+
+  // Page-align to rw_off for PT_LOAD #1 (RW)
+  __x64_zeros out_buf (rw_off - (bytes_len out_buf))
+
+  // --- .dynamic at rw_off (11 x 16 = 176 bytes) ---
+  __x64_u64_le out_buf 1;  __x64_u64_le out_buf 1                  // DT_NEEDED = "libc.so.6"
+  __x64_u64_le out_buf 5;  __x64_u64_le out_buf (base_vaddr + 496) // DT_STRTAB
+  __x64_u64_le out_buf 6;  __x64_u64_le out_buf (base_vaddr + 376) // DT_SYMTAB
+  __x64_u64_le out_buf 10; __x64_u64_le out_buf 50                 // DT_STRSZ
+  __x64_u64_le out_buf 11; __x64_u64_le out_buf 24                 // DT_SYMENT
+  __x64_u64_le out_buf 4;  __x64_u64_le out_buf (base_vaddr + 552) // DT_HASH
+  __x64_u64_le out_buf 7;  __x64_u64_le out_buf (base_vaddr + 584) // DT_RELA
+  __x64_u64_le out_buf 8;  __x64_u64_le out_buf 96                 // DT_RELASZ
+  __x64_u64_le out_buf 9;  __x64_u64_le out_buf 24                 // DT_RELAENT
+  __x64_u64_le out_buf 21; __x64_u64_le out_buf 0                  // DT_DEBUG
+  __x64_u64_le out_buf 0;  __x64_u64_le out_buf 0                  // DT_NULL
+
+  // --- .got at rw_off + 176 (4 x 8 = 32 bytes, populated by ld.so via R_X86_64_GLOB_DAT) ---
+  __x64_zeros out_buf 32
+
+  return bytes_len out_buf
+
+fn elf_build_x86_64_dyn_exe (code_buf:bytes, data_buf:bytes, out_buf:bytes) effects(read,write,alloc)
+  return elf_build_x86_64_dyn_exe_vaddr code_buf data_buf (x64_elf_default_vaddr) out_buf
+
+// Structural validator for dynamically linked Linux x86-64 ELF64 executables:
+// checks base ELF64 invariants plus PT_INTERP, PT_DYNAMIC, and RW PT_LOAD.
+fn elf_validate_x86_64_dyn (buf_ptr, buf_len) effects(read)
+  if (elf_validate_x86_64 buf_ptr buf_len) == 0
+    return 0
+  end
+  e_phoff = __x64_ptr_read_u64_le buf_ptr 32
+  e_phnum = __x64_ptr_read_u16_le buf_ptr 56
+  has_interp = 0
+  has_dyn = 0
+  has_rw = 0
+  for i in 0..e_phnum
+    ph = e_phoff + (i * 56)
+    pt = __x64_ptr_read_u32_le buf_ptr ph
+    pf = __x64_ptr_read_u32_le buf_ptr (ph + 4)
+    po = __x64_ptr_read_u64_le buf_ptr (ph + 8)
+    ps = __x64_ptr_read_u64_le buf_ptr (ph + 32)
+    if pt == 3 && ps > 0 && po + ps <= buf_len; has_interp = 1; end
+    if pt == 2 && ps >= 16 && po + ps <= buf_len; has_dyn = 1; end
+    if pt == 1 && (pf & 2) != 0; has_rw = 1; end
+  end
+  if has_interp == 0 || has_dyn == 0 || has_rw == 0
+    return 0
+  end
+  return 1
 
 // Verifies that `buf_ptr[0..buf_len]` is a structurally valid static Linux x86-64
 // ELF64 executable (`ET_EXEC`, `EM_X86_64 = 62`, valid program headers, page-congruent

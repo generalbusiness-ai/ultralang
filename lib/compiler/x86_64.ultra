@@ -54,6 +54,7 @@ struct __UX64
   rt_need: i64
   rt_done: i64
   rt_changed: i64
+  uses_ffi: i64
 end
 
 fn __nx_rt_take (nx:__UX64, rid) effects(read,write)
@@ -9693,6 +9694,43 @@ fn __nx_emit_builtin (nx:__UX64, bid, argc, need_res_flags, arg_slots:i64[], cac
     return 0
   end
 
+  if bid == 253
+    // Dynamic C FFI call: arg[0]=fn_ptr, arg[1..argc-1]=a0..a10 (SysV AMD64: rdi,rsi,rdx,rcx,r8,r9 + stack)
+    if nx.is_windows == 0 && nx.os_abi == (TD_OS_LINUX)
+      n_cargs = argc - 1
+      c_args = array i64 6
+      n_creg = if n_cargs < 6 then n_cargs else 6 end
+      for ci in 0..n_creg
+        c_args[ci] = arg_slots[ci + 1]
+      end
+      if n_cargs <= 6
+        __nx_load_into nx (X64_RCX) arg_slots[0] cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        x64_push_r code (X64_RCX)
+        x64_sub_ri32 code (X64_RSP) 8
+        __nx_load_call_args nx n_creg c_args cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        x64_add_ri32 code (X64_RSP) 8
+        x64_pop_r code (X64_RAX)
+      else
+        fn_off = (n_cargs - 6) << 3
+        __nx_load_into nx (X64_RCX) arg_slots[0] cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        x64_store_i64 code (X64_RSP) fn_off (X64_RCX)
+        for si in 6..n_cargs
+          __nx_load_into nx (X64_RCX) arg_slots[si + 1] cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          x64_store_i64 code (X64_RSP) ((si - 6) << 3) (X64_RCX)
+        end
+        __nx_load_call_args nx 6 c_args cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        x64_load_i64 code (X64_RAX) (X64_RSP) fn_off
+      end
+      x64_test_rr code (X64_RAX) (X64_RAX)
+      j_ffi_null = x64_jcc_rel32 code (X64_CC_E) 0
+      x64_call_r code (X64_RAX)
+      x64_patch_rel32 code j_ffi_null (bytes_len code)
+    else
+      __nx_zero_reg code (X64_RAX)
+    end
+    return 0
+  end
+
   // Cycle-safe load of up to 6 System V AMD64 argument registers: rdi, rsi, rdx, rcx, r8, r9
   __nx_load_call_args nx argc arg_slots cache_slot const_seen const_val const_gen reg_of_slot slot_off
 
@@ -9833,6 +9871,33 @@ fn __nx_emit_builtin (nx:__UX64, bid, argc, need_res_flags, arg_slots:i64[], cac
   if bid == 232; __nx_emit_call nx (-110); return 0; end
   if bid == 233; __nx_emit_call nx (-111); return 0; end
   if bid == 246; __nx_emit_call nx (-112); return 0; end
+  if bid == 250
+    // dl_open(path_cstr, mode) via dynamic ELF GOT[0] (`dlopen`) on Linux x86-64
+    if nx.is_windows == 0 && nx.os_abi == (TD_OS_LINUX)
+      __nx_emit_iat_call nx 0
+    else
+      __nx_zero_reg code (X64_RAX)
+    end
+    return 0
+  end
+  if bid == 251
+    // dl_sym(handle, sym_cstr) via dynamic ELF GOT[1] (`dlsym`) on Linux x86-64
+    if nx.is_windows == 0 && nx.os_abi == (TD_OS_LINUX)
+      __nx_emit_iat_call nx 1
+    else
+      __nx_zero_reg code (X64_RAX)
+    end
+    return 0
+  end
+  if bid == 252
+    // dl_close(handle) via dynamic ELF GOT[2] (`dlclose`) on Linux x86-64
+    if nx.is_windows == 0 && nx.os_abi == (TD_OS_LINUX)
+      __nx_emit_iat_call nx 2
+    else
+      __nx_zero_reg code (X64_RAX)
+    end
+    return 0
+  end
   __nx_zero_reg code (X64_RAX)
   return 0
 
@@ -16260,6 +16325,7 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
   nx.verify_opt = if is_test != 0 || u.verify_opt != 0 then 1 else 0 end
   nx.iat_disp = vec_new 64
   nx.iat_slot = vec_new 64
+  nx.uses_ffi = 0
   nx.probe_sids = vec_new 16
   nx.probe_offs = vec_new 16
   nx.probe_argcs = vec_new 16
@@ -16321,6 +16387,32 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
   live_fn:vec = ultra_opt_dce u is_test
   ultra_opt_range_env_live u live_fn
   needs_slab = __nx_live_needs_slab u live_fn is_test nx.is_windows
+  // Opt-in dynamic Linux ELF64 detection: activate ONLY when a reachable function invokes
+  // dynamic FFI builtins (`dl_open`=250, `dl_sym`=251, `dl_close`=252, `ffi_call`=253).
+  if nx.is_windows == 0 && nx.os_abi == (TD_OS_LINUX)
+    ff_cv:vec = u.code
+    ff_fpc:vec = u.fn_pc
+    ff_fepc:vec = u.fn_end_pc
+    ff_fc = u.fn_count
+    for ff_i in 0..ff_fc
+      if live_fn[ff_i] != 0
+        ff_p = ff_fpc[ff_i]
+        ff_ep = ff_fepc[ff_i]
+        while ff_p < ff_ep
+          if ff_cv[ff_p] == 45
+            ff_b = ff_cv[ff_p + 2]
+            if ff_b >= 250 && ff_b <= 253
+              nx.uses_ffi = 1
+              needs_slab = 1
+              break
+            end
+          end
+          ff_p += 4
+        end
+      end
+      if nx.uses_ffi != 0; break; end
+    end
+  end
 
   // 2. Emit entry point `_start` at code offset 0:
   //    - Linux ELF64 (`e_entry = 0x400100`): reads argc/argv/envp from `[rsp]`, mmaps slab (when needed), calls `main`, `SYS_exit_group`.
@@ -16373,6 +16465,44 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
     __nx_emit_iat_call nx (PE_IMP_QUERY_PERF_FREQ)
     // Parse GetCommandLineA() into [r15+24]=argc, [r15+32]=argv
     __nx_emit_call nx (-74)
+  elif nx.uses_ffi != 0
+    // Opt-in dynamic Linux ELF64 `_start`: invoke `libc.so.6`'s `__libc_start_main` (GOT[3])
+    // so glibc initializes internal allocator/environ/TLS state before `dlopen` runs.
+    x64_xor_rr code (X64_RBP) (X64_RBP)
+    x64_mov_rr code (X64_RAX) (X64_RSP)
+    x64_load_i64 code (X64_RSI) (X64_RSP) 0
+    x64_mov_rr code (X64_RDX) (X64_RSP)
+    x64_add_ri32 code (X64_RDX) 8
+    x64_and_ri32 code (X64_RSP) (-16)
+    x64_push_r code (X64_RAX)
+    x64_push_r code (X64_RAX)
+    lsm_main_disp = x64_lea_rip_rel32 code (X64_RDI) 0
+    x64_xor_rr code (X64_RCX) (X64_RCX)
+    x64_xor_rr code (X64_R8) (X64_R8)
+    x64_xor_rr code (X64_R9) (X64_R9)
+    __nx_emit_iat_call nx 3
+    __nx_emit_heap_trap code
+    // _ultra_entry(rdi=argc, rsi=argv, rdx=envp): align stack to 16B & initialize slab identically.
+    x64_patch_rel32 code lsm_main_disp (bytes_len code)
+    x64_push_r code (X64_RBP)
+    x64_mov_rr code (X64_RBP) (X64_RSP)
+    x64_mov_rr code (X64_RBX) (X64_RDI)
+    x64_mov_rr code (X64_R12) (X64_RSI)
+    x64_mov_rr code (X64_R13) (X64_RDX)
+    x64_emit_mmap_anon code slab_sz
+    x64_mov_rr code (X64_R15) (X64_RAX)
+    x64_mov_rr code (X64_RCX) (X64_R15)
+    x64_add_ri32 code (X64_RCX) hdr_sz
+    x64_store_i64 code (X64_R15) 0 (X64_RCX)
+    x64_mov_rr code (X64_RCX) (X64_R15)
+    x64_mov_ri code (X64_RDX) slab_sz
+    x64_add_rr code (X64_RCX) (X64_RDX)
+    x64_store_i64 code (X64_R15) 8 (X64_RCX)
+    x64_mov_ri32 code (X64_RCX) 0
+    x64_store_i64 code (X64_R15) 16 (X64_RCX)
+    x64_store_i64 code (X64_R15) 24 (X64_RBX)
+    x64_store_i64 code (X64_R15) 32 (X64_R12)
+    x64_store_i64 code (X64_R15) 40 (X64_R13)
   elif needs_slab != 0
     x64_load_i64 code (X64_RBX) (X64_RSP) 0
     x64_mov_rr code (X64_R12) (X64_RSP)
@@ -16632,6 +16762,23 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
     end
     exe = bytes_new (code_len + rodata_len + 4096)
     pe_build_x86_64_exe (bytes_ptr code) code_len (bytes_ptr data) rodata_len 0 (PE_DEFAULT_IMPORTS_MASK) exe
+    return exe
+  end
+
+  if nx.uses_ffi != 0
+    rodata_len = bytes_len data
+    data_rel = x64_elf_dyn_data_rel_offset code_len
+    for di in 0..nd
+      x64_patch_rel32 code dd[di] (data_rel + do_v[di])
+    end
+    idisp_d:vec = nx.iat_disp
+    islot_d:vec = nx.iat_slot
+    ni_d = vec_len idisp_d
+    for ii in 0..ni_d
+      x64_patch_rel32 code idisp_d[ii] (x64_elf_dyn_got_rel_offset code_len rodata_len islot_d[ii])
+    end
+    exe = bytes_new (code_len + rodata_len + 8192)
+    elf_build_x86_64_dyn_exe code data exe
     return exe
   end
 

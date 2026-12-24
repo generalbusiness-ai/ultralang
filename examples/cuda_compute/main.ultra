@@ -1,0 +1,125 @@
+// Dependency-free CUDA GPU Compute Example (RFD0031 Slice B)
+// Cross-compile from any host (zero nvcc, zero gcc, zero CUDA headers):
+//   ultrac build --native --target linux-x86_64 examples/cuda_compute/main.ultra --lib-dir lib -o cuda_compute
+// Run on any Linux x86-64 host with an NVIDIA driver (`libcuda.so.1`); fails gracefully when no GPU is present.
+
+use compiler/ir
+use compiler/ptx
+use compiler/ptx_verify
+use std/gpu/cuda
+
+fn main () -> i64 effects(read,write,alloc,io,trap)
+  if cuda_available == 0
+    io_write 1 "cuda_compute: no NVIDIA CUDA driver/device detected (graceful exit)\n" 68
+    return 0
+  end
+
+  c:CudaCtx = cuda_init
+  if c == 0
+    io_write 2 "cuda_compute: cuda_init failed\n" 31
+    return 1
+  end
+
+  dname = bytes_new 128
+  cuda_device_name c dname
+  io_write 1 "cuda_compute: device = " 23
+  io_write 1 (bytes_ptr dname) (bytes_len dname)
+  io_write 1 "\n" 1
+
+  // Compile two UltraLang kernels to PTX 7.5 (sm_75) in-process.
+  src = bytes_new 2048
+  bytes_push src "fn gpu_global_id_x () -> i64 effects(pure)\n"
+  bytes_push src "  if 0 != 0; return gpu_global_id_x; end\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "fn vec_fma_i64 (out:i64[], a:i64[], b:i64[], n:i64) -> i64 effects(read,write)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    out[i] = (a[i] * 2) + b[i]\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "fn collatz_steps (out:i64[], inp:i64[], n:i64) -> i64 effects(read,write,trap)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    v = inp[i]\n"
+  bytes_push src "    steps = 0\n"
+  bytes_push src "    while v > 1\n"
+  bytes_push src "      if (v % 2) == 0\n"
+  bytes_push src "        v = v / 2\n"
+  bytes_push src "      else\n"
+  bytes_push src "        v = (v * 3) + 1\n"
+  bytes_push src "      end\n"
+  bytes_push src "      steps += 1\n"
+  bytes_push src "    end\n"
+  bytes_push src "    out[i] = steps\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return 0\n"
+
+  u:UltraEnv = ultra_new
+  if (ultra_compile u (bytes_ptr src) (bytes_len src)) == 0; cuda_destroy c; return 2; end
+  ptx = bytes_new 8192
+  err = bytes_new 256
+  ultra_ptx_emit_header ptx 75 75
+  f1 = map_get_i64 u.fn_map "vec_fma_i64" 11 -1
+  f2 = map_get_i64 u.fn_map "collatz_steps" 13 -1
+  if (ultra_emit_ptx_fn u f1 "vec_fma_i64" 11 ptx err) == 0; cuda_destroy c; return 3; end
+  if (ultra_emit_ptx_fn u f2 "collatz_steps" 13 ptx err) == 0; cuda_destroy c; return 4; end
+  if (ultra_verify_ptx ptx err) == 0; cuda_destroy c; return 5; end
+
+  mod_h = cuda_module_load_ptx c ptx
+  if mod_h == 0
+    jl:bytes = c.jit_log
+    io_write 2 "cuda_compute: PTX JIT failed: " 30
+    io_write 2 (bytes_ptr jl) (bytes_len jl)
+    io_write 2 "\n" 1
+    cuda_destroy c
+    return 6
+  end
+
+  n = 4096
+  nb = n * 8
+  ha = array i64 4096
+  hb = array i64 4096
+  ho = array i64 4096
+  for i in 0..n
+    ha[i] = (i * 1000003) - 500000
+    hb[i] = (i * -7) + 42
+    ho[i] = 0
+  end
+  da = cuda_mem_alloc c nb
+  db = cuda_mem_alloc c nb
+  dout = cuda_mem_alloc c nb
+  if da == 0 || db == 0 || dout == 0; cuda_destroy c; return 7; end
+  cuda_memcpy_htod c da ha nb
+  cuda_memcpy_htod c db hb nb
+
+  arg_vals = array i64 4
+  arg_vals[0] = dout; arg_vals[1] = da; arg_vals[2] = db; arg_vals[3] = n
+  arg_ptrs = array i64 4
+  arg_ptrs[0] = arg_vals; arg_ptrs[1] = arg_vals + 8; arg_ptrs[2] = arg_vals + 16; arg_ptrs[3] = arg_vals + 24
+
+  if (cuda_launch c mod_h "vec_fma_i64" 16 256 arg_ptrs) != 0 || (cuda_sync c) != 0; cuda_destroy c; return 8; end
+  cuda_memcpy_dtoh c ho dout nb
+  for i in 0..n
+    if ho[i] != ((ha[i] * 2) + hb[i]); cuda_destroy c; return 9; end
+  end
+  io_write 1 "cuda_compute: vec_fma_i64   4096/4096 exact\n" 44
+
+  for i in 0..n; ha[i] = i + 1; ho[i] = 0; end
+  cuda_memcpy_htod c da ha nb
+  arg_vals[0] = dout; arg_vals[1] = da; arg_vals[2] = n
+  if (cuda_launch c mod_h "collatz_steps" 16 256 arg_ptrs) != 0 || (cuda_sync c) != 0; cuda_destroy c; return 10; end
+  cuda_memcpy_dtoh c ho dout nb
+  for i in 0..n
+    v = i + 1; st = 0
+    while v > 1
+      if (v % 2) == 0; v = v / 2; else; v = (v * 3) + 1; end
+      st += 1
+    end
+    if ho[i] != st; cuda_destroy c; return 11; end
+  end
+  io_write 1 "cuda_compute: collatz_steps 4096/4096 exact\n" 44
+
+  cuda_mem_free c da; cuda_mem_free c db; cuda_mem_free c dout
+  cuda_module_unload c mod_h
+  cuda_destroy c
+  return 0

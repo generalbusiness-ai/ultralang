@@ -1,0 +1,280 @@
+// Pure-UltraLang Dependency-Free CUDA Driver API Host Loader (RFD0031 Slice B)
+// Loads `libcuda.so.1` (fallback `libcuda.so` / `libcuda.dylib`) at runtime via `dl_open`/`dl_sym`
+// and drives the NVIDIA CUDA Driver API (`cuInit`..`cuLaunchKernel`) with zero `nvcc`,
+// zero CUDA toolkit headers, and zero C glue.
+// Fails gracefully (returning 0 / error codes, never crashing) on hosts without an NVIDIA driver.
+
+struct CudaCtx
+  lib: i64
+  dev: i64
+  ctx: i64
+  fn_init: i64
+  fn_drv_ver: i64
+  fn_dev_cnt: i64
+  fn_dev_get: i64
+  fn_dev_name: i64
+  fn_ctx_create: i64
+  fn_ctx_set_cur: i64
+  fn_ctx_destroy: i64
+  fn_mod_load_ex: i64
+  fn_mod_unload: i64
+  fn_mod_get_fn: i64
+  fn_mem_alloc: i64
+  fn_mem_free: i64
+  fn_htod: i64
+  fn_dtoh: i64
+  fn_launch: i64
+  fn_sync: i64
+  fn_err_str: i64
+  last_rc: i64
+  jit_log: i64
+end
+
+fn __cuda_open_driver () -> i64 effects(read,write,alloc,io)
+  // RTLD_LAZY = 1
+  h = dl_open("libcuda.so.1", 1)
+  if h != 0; return h; end
+  h = dl_open("libcuda.so", 1)
+  if h != 0; return h; end
+  h = dl_open("libcuda.dylib", 1)
+  return h
+
+// Copy a NUL-terminated C string at `cstr_p` (up to `max_len` bytes) into `out`.
+fn __cuda_copy_cstr (cstr_p, max_len, out:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out
+  if cstr_p == 0; return 0; end
+  i = 0
+  while i < max_len
+    ch = ptr_read_u8 cstr_p i
+    if ch == 0; break; end
+    bytes_push_u8 out ch
+    i += 1
+  end
+  return i
+
+// Returns 1 if an NVIDIA CUDA driver and at least 1 CUDA device are available, 0 otherwise.
+// Never crashes on non-GPU hosts (macOS, headless Linux CI, etc.).
+fn cuda_available () -> i64 effects(read,write,alloc,io)
+  h = __cuda_open_driver
+  if h == 0; return 0; end
+  f_init = dl_sym(h, "cuInit")
+  f_cnt = dl_sym(h, "cuDeviceGetCount")
+  if f_init == 0 || f_cnt == 0
+    dl_close h
+    return 0
+  end
+  rc = ffi_call(f_init, 0)
+  if rc != 0
+    dl_close h
+    return 0
+  end
+  cnt_buf = array i64 1
+  rc2 = ffi_call(f_cnt, cnt_buf)
+  cnt = ptr_read_i32 cnt_buf 0
+  dl_close h
+  if rc2 != 0 || cnt <= 0; return 0; end
+  return 1
+
+// Open `libcuda`, resolve all CUDA Driver API symbols, initialize device 0 and create a context.
+// Returns a valid `CudaCtx` handle on success, or `0` gracefully if unavailable/failed.
+fn cuda_init () -> i64 effects(read,write,alloc,io)
+  h = __cuda_open_driver
+  if h == 0; return 0; end
+
+  c = alloc CudaCtx
+  c.lib = h
+  c.dev = 0
+  c.ctx = 0
+  c.last_rc = 0
+  c.jit_log = bytes_new 1024
+
+  c.fn_init = dl_sym(h, "cuInit")
+  c.fn_drv_ver = dl_sym(h, "cuDriverGetVersion")
+  c.fn_dev_cnt = dl_sym(h, "cuDeviceGetCount")
+  c.fn_dev_get = dl_sym(h, "cuDeviceGet")
+  c.fn_dev_name = dl_sym(h, "cuDeviceGetName")
+  c.fn_ctx_create = dl_sym(h, "cuCtxCreate_v2")
+  c.fn_ctx_set_cur = dl_sym(h, "cuCtxSetCurrent")
+  c.fn_ctx_destroy = dl_sym(h, "cuCtxDestroy_v2")
+  c.fn_mod_load_ex = dl_sym(h, "cuModuleLoadDataEx")
+  c.fn_mod_unload = dl_sym(h, "cuModuleUnload")
+  c.fn_mod_get_fn = dl_sym(h, "cuModuleGetFunction")
+  c.fn_mem_alloc = dl_sym(h, "cuMemAlloc_v2")
+  c.fn_mem_free = dl_sym(h, "cuMemFree_v2")
+  c.fn_htod = dl_sym(h, "cuMemcpyHtoD_v2")
+  c.fn_dtoh = dl_sym(h, "cuMemcpyDtoH_v2")
+  c.fn_launch = dl_sym(h, "cuLaunchKernel")
+  c.fn_sync = dl_sym(h, "cuCtxSynchronize")
+  c.fn_err_str = dl_sym(h, "cuGetErrorString")
+
+  if c.fn_init == 0 || c.fn_dev_get == 0 || c.fn_ctx_create == 0 || c.fn_mod_load_ex == 0 || c.fn_mod_get_fn == 0 || c.fn_mem_alloc == 0 || c.fn_htod == 0 || c.fn_dtoh == 0 || c.fn_launch == 0 || c.fn_sync == 0
+    dl_close h
+    return 0
+  end
+
+  rc = ffi_call(c.fn_init, 0)
+  if rc != 0
+    dl_close h
+    return 0
+  end
+
+  dev_buf = array i64 1
+  rc = ffi_call(c.fn_dev_get, dev_buf, 0)
+  if rc != 0
+    dl_close h
+    return 0
+  end
+  c.dev = ptr_read_i32 dev_buf 0
+
+  ctx_buf = array i64 1
+  rc = ffi_call(c.fn_ctx_create, ctx_buf, 0, c.dev)
+  if rc != 0
+    dl_close h
+    return 0
+  end
+  c.ctx = ctx_buf[0]
+  return c
+
+fn cuda_driver_version (c:CudaCtx) -> i64 effects(read,write,alloc,io)
+  if c == 0 || c.fn_drv_ver == 0; return 0; end
+  vbuf = array i64 1
+  rc = ffi_call(c.fn_drv_ver, vbuf)
+  c.last_rc = rc
+  if rc != 0; return 0; end
+  return ptr_read_i32 vbuf 0
+
+fn cuda_device_count (c:CudaCtx) -> i64 effects(read,write,alloc,io)
+  if c == 0 || c.fn_dev_cnt == 0; return 0; end
+  cbuf = array i64 1
+  rc = ffi_call(c.fn_dev_cnt, cbuf)
+  c.last_rc = rc
+  if rc != 0; return 0; end
+  return ptr_read_i32 cbuf 0
+
+fn cuda_device_name (c:CudaCtx, out:bytes) -> i64 effects(read,write,alloc,io)
+  bytes_clear out
+  if c == 0 || c.fn_dev_name == 0; return 0; end
+  nbuf = array i64 32
+  rc = ffi_call(c.fn_dev_name, nbuf, 256, c.dev)
+  c.last_rc = rc
+  if rc != 0; return 0; end
+  return __cuda_copy_cstr nbuf 255 out
+
+fn cuda_set_current (c:CudaCtx) -> i64 effects(read,write,alloc,io)
+  if c == 0 || c.fn_ctx_set_cur == 0; return -1; end
+  rc = ffi_call(c.fn_ctx_set_cur, c.ctx)
+  c.last_rc = rc
+  return rc
+
+// Load and JIT-compile a PTX text module via `cuModuleLoadDataEx`, capturing any JIT compiler
+// error log into `c.jit_log` (`CU_JIT_ERROR_LOG_BUFFER = 5`, `CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES = 6`).
+// Returns non-zero `CUmodule` handle on success, 0 on failure.
+fn cuda_module_load_ptx (c:CudaCtx, ptx:bytes) -> i64 effects(read,write,alloc,io)
+  if c == 0 || ptx == 0; return 0; end
+  jl:bytes = c.jit_log
+  bytes_clear jl
+
+  // Ensure PTX image is NUL-terminated in a contiguous buffer.
+  plen = bytes_len ptx
+  img = bytes_new (plen + 1)
+  if plen > 0; bytes_push img (bytes_ptr ptx) plen; end
+  bytes_push_u8 img 0
+
+  err_buf = array i64 512
+  opts = array i64 2
+  // CUjit_option is 32-bit int[2]: { 5 (CU_JIT_ERROR_LOG_BUFFER), 6 (CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES) }
+  ptr_write_i32 opts 0 5
+  ptr_write_i32 opts 4 6
+  vals = array i64 2
+  vals[0] = err_buf
+  vals[1] = 4096
+
+  mod_buf = array i64 1
+  rc = ffi_call(c.fn_mod_load_ex, mod_buf, (bytes_ptr img), 2, opts, vals)
+  c.last_rc = rc
+  if rc != 0
+    __cuda_copy_cstr err_buf 4095 jl
+    return 0
+  end
+  return mod_buf[0]
+
+fn cuda_module_unload (c:CudaCtx, mod_h) -> i64 effects(read,write,alloc,io)
+  if c == 0 || mod_h == 0 || c.fn_mod_unload == 0; return 0; end
+  rc = ffi_call(c.fn_mod_unload, mod_h)
+  c.last_rc = rc
+  return rc
+
+// Resolve a `.visible .entry` kernel function by NUL-terminated name pointer (`"vec_fma_i64"` or `bytes_ptr`).
+fn cuda_get_function (c:CudaCtx, mod_h, name_p) -> i64 effects(read,write,alloc,io)
+  if c == 0 || mod_h == 0 || name_p == 0; return 0; end
+  fbuf = array i64 1
+  rc = ffi_call(c.fn_mod_get_fn, fbuf, mod_h, name_p)
+  c.last_rc = rc
+  if rc != 0; return 0; end
+  return fbuf[0]
+
+fn cuda_mem_alloc (c:CudaCtx, nbytes) -> i64 effects(read,write,alloc,io)
+  if c == 0 || nbytes <= 0; return 0; end
+  dbuf = array i64 1
+  rc = ffi_call(c.fn_mem_alloc, dbuf, nbytes)
+  c.last_rc = rc
+  if rc != 0; return 0; end
+  return dbuf[0]
+
+fn cuda_mem_free (c:CudaCtx, dptr) -> i64 effects(read,write,alloc,io)
+  if c == 0 || dptr == 0 || c.fn_mem_free == 0; return 0; end
+  rc = ffi_call(c.fn_mem_free, dptr)
+  c.last_rc = rc
+  return rc
+
+fn cuda_memcpy_htod (c:CudaCtx, dptr, host_ptr, nbytes) -> i64 effects(read,write,alloc,io)
+  if c == 0 || dptr == 0 || host_ptr == 0; return -1; end
+  rc = ffi_call(c.fn_htod, dptr, host_ptr, nbytes)
+  c.last_rc = rc
+  return rc
+
+fn cuda_memcpy_dtoh (c:CudaCtx, host_ptr, dptr, nbytes) -> i64 effects(read,write,alloc,io)
+  if c == 0 || dptr == 0 || host_ptr == 0; return -1; end
+  rc = ffi_call(c.fn_dtoh, host_ptr, dptr, nbytes)
+  c.last_rc = rc
+  return rc
+
+// Launch a 1D kernel grid `(grid_x, 1, 1) x (block_x, 1, 1)` with `params_ptr` (`void**`).
+// Returns 0 (CUDA_SUCCESS) on success.
+fn cuda_launch_1d (c:CudaCtx, fn_h, grid_x, block_x, params_ptr) -> i64 effects(read,write,alloc,io)
+  if c == 0 || fn_h == 0; return -1; end
+  rc = ffi_call(c.fn_launch, fn_h, grid_x, 1, 1, block_x, 1, 1, 0, 0, params_ptr, 0)
+  c.last_rc = rc
+  return rc
+
+// Resolve `entry_name_p` in `mod_h` and launch a 1D grid `(grid_x, block_x)` with `params_ptr`.
+fn cuda_launch (c:CudaCtx, mod_h, entry_name_p, grid_x, block_x, params_ptr) -> i64 effects(read,write,alloc,io)
+  fn_h = cuda_get_function c mod_h entry_name_p
+  if fn_h == 0; return -1; end
+  return cuda_launch_1d c fn_h grid_x block_x params_ptr
+
+fn cuda_sync (c:CudaCtx) -> i64 effects(read,write,alloc,io)
+  if c == 0; return -1; end
+  rc = ffi_call(c.fn_sync)
+  c.last_rc = rc
+  return rc
+
+fn cuda_error_string (c:CudaCtx, rc, out:bytes) -> i64 effects(read,write,alloc,io)
+  bytes_clear out
+  if c == 0 || c.fn_err_str == 0; return 0; end
+  pbuf = array i64 1
+  erc = ffi_call(c.fn_err_str, rc, pbuf)
+  if erc != 0 || pbuf[0] == 0; return 0; end
+  return __cuda_copy_cstr pbuf[0] 255 out
+
+fn cuda_destroy (c:CudaCtx) -> i64 effects(read,write,alloc,io)
+  if c == 0; return 0; end
+  if c.ctx != 0 && c.fn_ctx_destroy != 0
+    ffi_call(c.fn_ctx_destroy, c.ctx)
+    c.ctx = 0
+  end
+  if c.lib != 0
+    dl_close c.lib
+    c.lib = 0
+  end
+  return 0

@@ -1,0 +1,179 @@
+// Linux Opt-In Dynamic ELF64 + Pure-UltraLang CUDA Driver API Host Loader Tests (RFD0031 Slice B)
+// - Verifies static ELF64 stays strictly opt-in (0 PT_INTERP/PT_DYNAMIC when FFI is unused).
+// - Verifies opt-in dynamic ELF64 structure (PT_INTERP, PT_DYNAMIC, DT_NEEDED libc.so.6, GOT).
+// - Emits PTX for `vec_fma_i64` + `collatz_steps` via `lib/compiler/ptx.ultra`, verifies with
+//   `lib/compiler/ptx_verify.ultra`, and runs either the graceful non-GPU path (CI) or full
+//   4,096-element live NVIDIA GPU execution when `cuda_available () != 0` (e.g. starbase2).
+
+use compiler/ir
+use compiler/ptx
+use compiler/ptx_verify
+use compiler/x86_64
+use binfmt/x86_64
+use std/gpu/cuda
+
+test linux_dyn_elf64_opt_in_contract
+  // 1. Plain program WITHOUT FFI must emit a 100% static raw-syscall ELF64 (no PT_INTERP/PT_DYNAMIC)
+  src_static = bytes_new 256
+  bytes_push src_static "fn main () -> i64 effects(pure)\n"
+  bytes_push src_static "  return 0\n"
+  u1:UltraEnv = ultra_new
+  assert_eq (ultra_compile u1 (bytes_ptr src_static) (bytes_len src_static)) 1
+  elf_s:bytes = ultra_emit_native_x86_64 u1
+  assert_eq (elf_validate_x86_64 (bytes_ptr elf_s) (bytes_len elf_s)) 1
+  assert_eq (elf_validate_x86_64_dyn (bytes_ptr elf_s) (bytes_len elf_s)) 0
+
+  // 2. Program WITH dl_open/dl_sym/ffi_call/dl_close must emit opt-in dynamic ELF64
+  src_dyn = bytes_new 512
+  bytes_push src_dyn "fn main () -> i64 effects(read,write,alloc,io)\n"
+  bytes_push src_dyn "  h = dl_open(\"libcuda.so.1\", 1)\n"
+  bytes_push src_dyn "  if h != 0\n"
+  bytes_push src_dyn "    f = dl_sym(h, \"cuInit\")\n"
+  bytes_push src_dyn "    if f != 0; ffi_call(f, 0); end\n"
+  bytes_push src_dyn "    dl_close h\n"
+  bytes_push src_dyn "  end\n"
+  bytes_push src_dyn "  return 0\n"
+  u2:UltraEnv = ultra_new
+  assert_eq (ultra_compile u2 (bytes_ptr src_dyn) (bytes_len src_dyn)) 1
+  elf_d:bytes = ultra_emit_native_x86_64 u2
+  assert_eq (elf_validate_x86_64_dyn (bytes_ptr elf_d) (bytes_len elf_d)) 1
+end
+
+test gpu_cuda_emit_and_runtime_or_graceful_fallback
+  // Build PTX module containing both `vec_fma_i64` and `collatz_steps` from UltraLang IR.
+  src = bytes_new 2048
+  bytes_push src "fn gpu_global_id_x () -> i64 effects(pure)\n"
+  bytes_push src "  if 0 != 0; return gpu_global_id_x; end\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "fn vec_fma_i64 (out:i64[], a:i64[], b:i64[], n:i64) -> i64 effects(read,write)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    out[i] = (a[i] * 2) + b[i]\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "fn collatz_steps (out:i64[], inp:i64[], n:i64) -> i64 effects(read,write,trap)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    v = inp[i]\n"
+  bytes_push src "    steps = 0\n"
+  bytes_push src "    while v > 1\n"
+  bytes_push src "      if (v % 2) == 0\n"
+  bytes_push src "        v = v / 2\n"
+  bytes_push src "      else\n"
+  bytes_push src "        v = (v * 3) + 1\n"
+  bytes_push src "      end\n"
+  bytes_push src "      steps += 1\n"
+  bytes_push src "    end\n"
+  bytes_push src "    out[i] = steps\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return 0\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  ptx = bytes_new 8192
+  err = bytes_new 256
+  ultra_ptx_emit_header ptx 75 75
+  f1 = map_get_i64 u.fn_map "vec_fma_i64" 11 -1
+  f2 = map_get_i64 u.fn_map "collatz_steps" 13 -1
+  assert f1 >= 0
+  assert f2 >= 0
+  assert_eq (ultra_emit_ptx_fn u f1 "vec_fma_i64" 11 ptx err) 1
+  assert_eq (ultra_emit_ptx_fn u f2 "collatz_steps" 13 ptx err) 1
+  assert_eq (ultra_verify_ptx ptx err) 1
+
+  avail = cuda_available
+  if avail == 0
+    // Non-GPU host (macOS / Linux CI): must fail gracefully without crashing!
+    c0 = cuda_init
+    assert_eq c0 0
+    return 0
+  end
+
+  // Live NVIDIA GPU execution path (e.g. starbase2 RTX 2080 Ti, zero CUDA toolkit!)
+  c:CudaCtx = cuda_init
+  assert c != 0
+  assert (cuda_driver_version c) > 0
+  assert (cuda_device_count c) >= 1
+  dname = bytes_new 128
+  assert (cuda_device_name c dname) > 0
+  assert_eq (cuda_set_current c) 0
+
+  // Verify CU_JIT_ERROR_LOG_BUFFER captures diagnostics on invalid PTX cleanly
+  bad_ptx = bytes_new 128
+  bytes_push bad_ptx ".version 7.5\n.target sm_75\n.address_size 64\n.visible .entry broken() { bogus_op %rd0; }\n"
+  assert_eq (cuda_module_load_ptx c bad_ptx) 0
+  assert c.last_rc != 0
+  jl:bytes = c.jit_log
+  assert (bytes_len jl) > 0
+  estr = bytes_new 128
+  assert (cuda_error_string c c.last_rc estr) > 0
+
+  // Load valid UltraLang-emitted PTX module onto GPU
+  mod_h = cuda_module_load_ptx c ptx
+  assert mod_h != 0
+
+  // Kernel 1: vec_fma_i64 (N = 4096)
+  n = 4096
+  nb = n * 8
+  ha = array i64 4096
+  hb = array i64 4096
+  ho = array i64 4096
+  for i in 0..n
+    ha[i] = (i * 1000003) - 500000
+    hb[i] = (i * -7) + 42
+    ho[i] = 0
+  end
+  da = cuda_mem_alloc c nb
+  db = cuda_mem_alloc c nb
+  dout = cuda_mem_alloc c nb
+  assert da != 0 && db != 0 && dout != 0
+  assert_eq (cuda_memcpy_htod c da ha nb) 0
+  assert_eq (cuda_memcpy_htod c db hb nb) 0
+
+  // cuLaunchKernel takes `void* params[4]` pointing to each argument slot!
+  arg_vals = array i64 4
+  arg_vals[0] = dout
+  arg_vals[1] = da
+  arg_vals[2] = db
+  arg_vals[3] = n
+  arg_ptrs = array i64 4
+  arg_ptrs[0] = arg_vals
+  arg_ptrs[1] = arg_vals + 8
+  arg_ptrs[2] = arg_vals + 16
+  arg_ptrs[3] = arg_vals + 24
+
+  assert_eq (cuda_launch c mod_h "vec_fma_i64" 16 256 arg_ptrs) 0
+  assert_eq (cuda_sync c) 0
+  assert_eq (cuda_memcpy_dtoh c ho dout nb) 0
+  for i in 0..n
+    assert_eq ho[i] (((ha[i] * 2) + hb[i]))
+  end
+
+  // Kernel 2: collatz_steps (N = 4096)
+  for i in 0..n
+    ha[i] = i + 1
+    ho[i] = 0
+  end
+  assert_eq (cuda_memcpy_htod c da ha nb) 0
+  arg_vals[0] = dout
+  arg_vals[1] = da
+  arg_vals[2] = n
+  assert_eq (cuda_launch c mod_h "collatz_steps" 16 256 arg_ptrs) 0
+  assert_eq (cuda_sync c) 0
+  assert_eq (cuda_memcpy_dtoh c ho dout nb) 0
+  for i in 0..n
+    v = i + 1
+    st = 0
+    while v > 1
+      if (v % 2) == 0; v = v / 2; else; v = (v * 3) + 1; end
+      st += 1
+    end
+    assert_eq ho[i] st
+  end
+
+  cuda_mem_free c da
+  cuda_mem_free c db
+  cuda_mem_free c dout
+  cuda_module_unload c mod_h
+  cuda_destroy c
+end
