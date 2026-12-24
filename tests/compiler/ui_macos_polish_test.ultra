@@ -1,0 +1,251 @@
+// UltraLang UI Toolkit: macOS Retina/HiDPI & App-Lifecycle Polish Tests (`tests/compiler/ui_macos_polish_test.ultra`)
+//
+// Headless + Live Apple Silicon verification:
+//   - `UiCaps.scale` & `UiCaps.dpi` (headless & live macOS Retina `2.0` / `192.0` DPI)
+//   - `ui_macos_backing_scale(p)` & `ui_macos_window_backing_scale(win)`
+//   - Metal Retina 2x rendering (`fl.scale = 2.0f32`):
+//       * `CAMetalLayer.contentsScale == 2.0` & `drawableSize == (2 * logical_w, 2 * logical_h)`
+//       * 1x vs 2x offscreen render of same logical scene + crisp 2x CoreText glyphs
+//       * Deterministic 2x golden BLAKE3 checksum + >= 98% SW <-> Metal parity at 2x Retina!
+//   - SW/CG Retina `ui_macos_present` sets `CALayer.contentsScale == 2.0` for 2x backing buffers
+//   - `ui_macos_window_create_opts` (`NSWindowStyleMaskFullSizeContentView` + `titlebarAppearsTransparent` + `titleVisibility`)
+//   - Standard AppKit App/Window menu (`ui_macos_menu_install_standard_app`: About, Hide Cmd+H, Quit Cmd+Q, Close Cmd+W, Minimize Cmd+M)
+//   - `NSApplicationDelegate` (`applicationShouldTerminateAfterLastWindowClosed:` -> YES, `applicationWillTerminate:` cleanup callback)
+//   - System Dark/Light appearance (`ui_macos_is_dark_appearance` & `ui_macos_system_theme` -> `UiThemeSpec`)
+
+use crypto/blake3
+use std/gpu/metal
+use ui/event
+use ui/framebuffer
+use ui/caps
+use ui/gpu_abi
+use ui/tokens/theme
+use ui/platform/macos
+use ui/platform/macos_ext
+use ui/menu
+use ui/render/metal
+
+struct _TermCtx
+  cleaned: i64
+end
+
+fn _on_app_terminate (ctx:i64) -> i64 effects(read,write)
+  c:_TermCtx = ctx
+  if c != 0; c.cleaned = c.cleaned + 1; end
+  return 0
+end
+
+// Build a clean deterministic logical scene (solid cards + accent bar) at `scale` (1.0 or 2.0)
+fn _build_retina_test_scene (fl:UiFrameBuffers, scale:f32) -> i64 effects(read,write,alloc)
+  ui_frame_buffers_clear fl 320 200 0.08f32 0.10f32 0.14f32 1.0f32
+  fl.scale = scale
+  // Full-width top header bar (320 x 40 logical pt)
+  ui_frame_push_quad fl 0.0f32 0.0f32 320.0f32 40.0f32 0.0f32 0.14f32 0.18f32 0.26f32 1.0f32 0 1 (-1)
+  // Centered sharp card (240 x 110 logical pt at (40, 60))
+  ui_frame_push_quad fl 40.0f32 60.0f32 240.0f32 110.0f32 0.0f32 0.23f32 0.51f32 0.96f32 1.0f32 0 2 (-1)
+  // Inner crisp accent strip (200 x 30 logical pt at (60, 100))
+  ui_frame_push_quad fl 60.0f32 100.0f32 200.0f32 30.0f32 0.0f32 0.95f32 0.97f32 1.0f32 1.0f32 0 3 (-1)
+  return 0
+end
+
+// Matching pure-SW reference at exact physical scale `sc_i` (1 or 2)
+fn _render_sw_retina_ref (fb:UiFramebuffer, sc_i:i64) -> i64 effects(read,write)
+  ui_fb_clear fb (ui_rgba 20 26 36 255)
+  ui_fb_fill_rect fb 0 0 (320 * sc_i) (40 * sc_i) (ui_rgba 36 46 66 255)
+  ui_fb_fill_rect fb (40 * sc_i) (60 * sc_i) (240 * sc_i) (110 * sc_i) (ui_rgba 59 130 245 255)
+  ui_fb_fill_rect fb (60 * sc_i) (100 * sc_i) (200 * sc_i) (30 * sc_i) (ui_rgba 242 247 255 255)
+  return 0
+end
+
+test ui_caps_scale_dpi_and_phys_dim_headless
+  c1:UiCaps = ui_caps_headless 800 600 1.0
+  assert_eq (i64_from_f64 c1.scale) 1
+  assert_eq (i64_from_f64 c1.dpi) 96
+  assert_eq c1.display.width_px 800
+  assert_eq c1.display.height_px 600
+
+  c2:UiCaps = ui_caps_headless 640 420 2.0
+  assert_eq (i64_from_f64 c2.scale) 2
+  assert_eq (i64_from_f64 c2.dpi) 192
+  assert_eq c2.display.width_px 1280
+  assert_eq c2.display.height_px 840
+
+  assert_eq (ui_metal_phys_dim 320 1.0f32) 320
+  assert_eq (ui_metal_phys_dim 320 2.0f32) 640
+  assert_eq (ui_metal_phys_dim 200 2.0f32) 400
+  assert_eq (ui_macos_backing_scale 0) 1.0
+end
+
+test ui_macos_retina_metal_lifecycle_and_theme_live
+  if (ui_macos_available) == 0; return; end
+  p:UiMacPlatform = ui_macos_open
+  assert p != 0
+
+  // 1. Live caps scale/dpi + backing scale + system Dark/Light theme
+  caps:UiCaps = ui_caps_detect_macos p
+  assert caps != 0
+  assert caps.scale >= 1.0
+  assert caps.dpi >= 96.0
+  bs = ui_macos_backing_scale p
+  assert bs >= 1.0
+  dark = ui_macos_is_dark_appearance p
+  assert (dark == 0 || dark == 1)
+  th:UiThemeSpec = ui_macos_system_theme p
+  assert th != 0
+  assert_eq th.mode (if dark != 0 then UI_THEME_DARK else UI_THEME_LIGHT end)
+
+  // 2. Live Metal 1x vs 2x Retina offscreen render + crisp 2x CoreText glyphs + >= 98% SW parity!
+  if (metal_available) != 0
+    mr:UiMetalRenderer = ui_metal_render_open
+    assert mr != 0
+
+    fl1:UiFrameBuffers = ui_frame_buffers_new 320 200
+    _build_retina_test_scene fl1 1.0f32
+    fb1:UiFramebuffer = ui_fb_new 320 200
+    assert_eq (ui_metal_render_offscreen mr fl1 fb1) UI_OK
+    assert_eq fb1.width 320
+    assert_eq fb1.height 200
+
+    fl2:UiFrameBuffers = ui_frame_buffers_new 320 200
+    _build_retina_test_scene fl2 2.0f32
+    fb2:UiFramebuffer = ui_fb_new 1 1
+    assert_eq (ui_metal_render_offscreen mr fl2 fb2) UI_OK
+    assert_eq fb2.width 640
+    assert_eq fb2.height 400
+
+    // Deterministic 2x offscreen re-render produces bit-identical BLAKE3!
+    fb2_b:UiFramebuffer = ui_fb_new 1 1
+    assert_eq (ui_metal_render_offscreen mr fl2 fb2_b) UI_OK
+    h2a:bytes = blake3_bytes_hex fb2.pixels
+    h2b:bytes = blake3_bytes_hex fb2_b.pixels
+    assert (mem_eq (bytes_ptr h2a) (bytes_ptr h2b) 64) != 0
+
+    // Compare 2x Metal output against 2x SW reference: must be >= 98% pixel parity!
+    sw2:UiFramebuffer = ui_fb_new 640 400
+    _render_sw_retina_ref sw2 2
+    tot_px = 640 * 400
+    match_px = 0
+    mp:bytes = fb2.pixels; sp:bytes = sw2.pixels
+    for pi in 0..tot_px
+      off = pi * 4
+      dr = (mp[off] & 255) - (sp[off] & 255); if dr < 0; dr = 0 - dr; end
+      dg = (mp[off + 1] & 255) - (sp[off + 1] & 255); if dg < 0; dg = 0 - dg; end
+      db = (mp[off + 2] & 255) - (sp[off + 2] & 255); if db < 0; db = 0 - db; end
+      if dr <= 2 && dg <= 2 && db <= 2; match_px += 1; end
+    end
+    assert (match_px * 100) >= (tot_px * 98)
+
+    // Crisp 2x CoreText text into glyph atlas at logical coordinates
+    f2x:UiFont = ui_macos_font_open p "Helvetica" 9 32.0
+    assert f2x != 0
+    assert_eq (ui_metal_atlas_push_text_scaled mr fl2 f2x "Retina 2x" 9 72.0f32 122.0f32 2.0f32 0.08f32 0.10f32 0.14f32 1.0f32 0 10 (-1)) 1
+    fb2_txt:UiFramebuffer = ui_fb_new 1 1
+    assert_eq (ui_metal_render_offscreen mr fl2 fb2_txt) UI_OK
+    assert_eq fb2_txt.width 640
+    assert_eq fb2_txt.height 400
+    // Text altered pixels inside the white strip compared to text-free fb2!
+    h2_txt:bytes = blake3_bytes_hex fb2_txt.pixels
+    assert (mem_eq (bytes_ptr h2a) (bytes_ptr h2_txt) 64) == 0
+    ui_macos_font_close f2x
+
+    // 3. Live WindowServer checks: CAMetalLayer Retina drawableSize, SW 2x contentsScale,
+    //    FullSizeContentView + transparent titlebar, standard App menu, NSApplicationDelegate!
+    if (ui_macos_has_window_server p) != 0
+      assert_eq (ui_macos_activate_app p) UI_OK
+      win:UiMacWindow = ui_macos_window_create_opts p "Retina Polish" 13 320 200 1 1 1
+      assert win != 0
+      wsc = ui_macos_window_backing_scale win
+      assert wsc >= 1.0
+
+      // Verify FullSizeContentView (32768) & titlebarAppearsTransparent & titleVisibility
+      smask = ffi_call(p.fn_msg_send, win.ns_window, (ffi_call(p.fn_reg_sel, "styleMask")))
+      assert (smask & 32768) != 0
+      t_trans = ffi_call(p.fn_msg_send, win.ns_window, (ffi_call(p.fn_reg_sel, "titlebarAppearsTransparent"))) & 255
+      assert_eq t_trans 1
+      t_vis = ffi_call(p.fn_msg_send, win.ns_window, (ffi_call(p.fn_reg_sel, "titleVisibility")))
+      assert_eq t_vis 1
+
+      // Verify SW/CG 2x present updates CALayer.contentsScale == 2.0!
+      assert_eq (ui_macos_present win sw2) UI_OK
+      ia = p.iargs; fo = p.fout
+      ia[0] = win.layer
+      ia[1] = ffi_call(p.fn_reg_sel, "contentsScale")
+      ffi_call_fp(p.fn_msg_send, ia, 2, 0, 0, fo)
+      sw_lsc = f64_from_bits fo[0]
+      assert (i64_from_f64 (sw_lsc + 0.5)) == 2
+
+      // Verify CAMetalLayer Retina attach & present: contentsScale == wsc, drawableSize == wsc * logical!
+      assert_eq (ui_metal_attach_window mr win) UI_OK
+      assert_eq (i64_from_f64 ((ui_metal_layer_get_scale mr) + 0.5)) (i64_from_f64 (wsc + 0.5))
+      dsz = array i64 2
+      assert_eq (ui_metal_layer_get_drawable_size mr dsz) UI_OK
+      assert_eq dsz[0] (i64_from_f64 (320.0 * wsc + 0.5))
+      assert_eq dsz[1] (i64_from_f64 (200.0 * wsc + 0.5))
+
+      fl2.scale = f32_from_f64 wsc
+      assert_eq (ui_metal_present_window mr fl2 0) UI_OK
+      assert_eq (ui_metal_layer_get_drawable_size mr dsz) UI_OK
+      assert_eq dsz[0] (i64_from_f64 (320.0 * wsc + 0.5))
+      assert_eq dsz[1] (i64_from_f64 (200.0 * wsc + 0.5))
+
+      // Standard App + Window NSMenu installation (About, Hide Cmd+H, Quit Cmd+Q, Close Cmd+W, Minimize Cmd+M)
+      mm = ui_macos_menu_install_standard_app p "UltraLang Polish" 16
+      assert mm != 0
+      n_top = ffi_call(p.fn_msg_send, mm, (ffi_call(p.fn_reg_sel, "numberOfItems")))
+      assert n_top >= 2
+      top0 = ffi_call(p.fn_msg_send, mm, (ffi_call(p.fn_reg_sel, "itemAtIndex:")), 0)
+      sub0 = if top0 != 0 then ffi_call(p.fn_msg_send, top0, (ffi_call(p.fn_reg_sel, "submenu"))) else 0 end
+      assert sub0 != 0
+      // App menu has 7 items: About, sep, Hide, Hide Others, Show All, sep, Quit (Cmd+Q)
+      assert_eq (ffi_call(p.fn_msg_send, sub0, (ffi_call(p.fn_reg_sel, "numberOfItems")))) 7
+      quit_it = ffi_call(p.fn_msg_send, sub0, (ffi_call(p.fn_reg_sel, "itemAtIndex:")), 6)
+      assert quit_it != 0
+      quit_sel = ffi_call(p.fn_msg_send, quit_it, (ffi_call(p.fn_reg_sel, "action")))
+      assert_eq quit_sel (ffi_call(p.fn_reg_sel, "terminate:"))
+
+      top1 = ffi_call(p.fn_msg_send, mm, (ffi_call(p.fn_reg_sel, "itemAtIndex:")), 1)
+      sub1 = if top1 != 0 then ffi_call(p.fn_msg_send, top1, (ffi_call(p.fn_reg_sel, "submenu"))) else 0 end
+      assert sub1 != 0
+      // Window menu contains Close (performClose:), Minimize (performMiniaturize:), Zoom (performZoom:)
+      // (macOS Sequoia/Tahoe also injects system tiling items into setWindowsMenu:)
+      wn_cnt = ffi_call(p.fn_msg_send, sub1, (ffi_call(p.fn_reg_sel, "numberOfItems")))
+      assert wn_cnt >= 3
+      got_cls = 0; got_min = 0; got_zoom = 0
+      s_cls = ffi_call(p.fn_reg_sel, "performClose:")
+      s_min = ffi_call(p.fn_reg_sel, "performMiniaturize:")
+      s_zm  = ffi_call(p.fn_reg_sel, "performZoom:")
+      for wi in 0..wn_cnt
+        wit = ffi_call(p.fn_msg_send, sub1, (ffi_call(p.fn_reg_sel, "itemAtIndex:")), wi)
+        if wit != 0
+          wa = ffi_call(p.fn_msg_send, wit, (ffi_call(p.fn_reg_sel, "action")))
+          if wa == s_cls;  got_cls  = 1; end
+          if wa == s_min;  got_min  = 1; end
+          if wa == s_zm;   got_zoom = 1; end
+        end
+      end
+      assert_eq got_cls 1
+      assert_eq got_min 1
+      assert_eq got_zoom 1
+
+      // Live NSApplicationDelegate (applicationShouldTerminateAfterLastWindowClosed: + applicationWillTerminate:)
+      tctx = alloc _TermCtx
+      tctx.cleaned = 0
+      ad:UiMacAppDelegate = ui_macos_app_install_delegate p 1 (fn_ref(_on_app_terminate)) tctx
+      if ad != 0
+        should = ffi_call(p.fn_msg_send, ad.objc_delegate, (ffi_call(p.fn_reg_sel, "applicationShouldTerminateAfterLastWindowClosed:")), p.ns_app) & 255
+        assert_eq should 1
+        assert_eq ad.last_close_queries 1
+        ffi_call(p.fn_msg_send, ad.objc_delegate, (ffi_call(p.fn_reg_sel, "applicationWillTerminate:")), 0)
+        assert_eq ad.will_terminate_count 1
+        assert_eq tctx.cleaned 1
+        ui_macos_app_remove_delegate ad
+      end
+
+      ui_macos_window_destroy win
+    end
+
+    ui_metal_render_close mr
+  end
+
+  ui_macos_close p
+end

@@ -13,6 +13,7 @@
 use ui/event
 use ui/platform/macos
 use ui/text/field
+use ui/tokens/theme
 
 // ---- Cursor shape constants ----
 const UI_CURSOR_ARROW       = 0
@@ -650,4 +651,184 @@ fn ui_macos_ime_destroy (ime:UiMacImeBridge) -> i64 effects(read,write,alloc,io,
     ime.objc_client = 0
   end
   return 0
+end
+
+// =============================================================================
+// 8. NSApplicationDelegate Lifecycle Bridge (`UltraUiAppDelegate`) & System Theme
+// =============================================================================
+
+reg _uime_app_del_active = 0
+reg _uime_app_del_cls    = 0
+
+struct UiMacAppDelegate
+  plat:                    UiMacPlatform
+  objc_delegate:           i64
+  terminate_on_last_close: i64
+  on_terminate_fn:         i64 // pure fn_ref (ctx) -> i64
+  user_ctx:                i64
+  last_close_queries:      i64
+  will_terminate_count:    i64
+end
+
+fn __uime_app_should_term (self:i64, _cmd:i64, sender:i64) -> i64 effects(read,write,state)
+  ad:UiMacAppDelegate = reg_get _uime_app_del_active
+  if ad != 0
+    ad.last_close_queries = ad.last_close_queries + 1
+    return if ad.terminate_on_last_close != 0 then 1 else 0 end
+  end
+  return 1
+end
+
+fn __uime_app_will_term (self:i64, _cmd:i64, notif:i64) -> i64 effects(read,write,alloc,state)
+  ad:UiMacAppDelegate = reg_get _uime_app_del_active
+  if ad != 0
+    ad.will_terminate_count = ad.will_terminate_count + 1
+    if ad.on_terminate_fn != 0
+      call_ind ad.on_terminate_fn ad.user_ctx
+    end
+  end
+  return 0
+end
+
+// Install a live `NSApplicationDelegate` implementing:
+//   - `applicationShouldTerminateAfterLastWindowClosed:` -> `terminate_on_last_close` (1 = YES)
+//   - `applicationWillTerminate:` -> invokes `on_terminate_fn(user_ctx)` for clean app teardown
+fn ui_macos_app_install_delegate (p:UiMacPlatform, terminate_on_last_close:i64, on_terminate_fn:i64, user_ctx:i64) -> UiMacAppDelegate effects(read,write,alloc,io,state)
+  if p == 0 || p.has_appkit == 0 || p.h_objc == 0; return 0; end
+  if p.ns_app == 0 && p.cls_nsapp != 0
+    p.ns_app = ffi_call(p.fn_msg_send, p.cls_nsapp, p.sel_shared_app)
+  end
+  if p.ns_app == 0; return 0; end
+
+  cls = reg_get _uime_app_del_cls
+  if cls == 0
+    cls = ffi_call(p.fn_get_class, "UltraUiAppDelegate")
+    if cls == 0
+      fn_alloc_cls = dl_sym p.h_objc "objc_allocateClassPair"
+      fn_add_meth  = dl_sym p.h_objc "class_addMethod"
+      fn_reg_cls   = dl_sym p.h_objc "objc_registerClassPair"
+      cls_nsobj    = ffi_call(p.fn_get_class, "NSObject")
+      if fn_alloc_cls == 0 || fn_add_meth == 0 || fn_reg_cls == 0 || cls_nsobj == 0; return 0; end
+
+      cb_should = ffi_callback_ref(__uime_app_should_term)
+      cb_will   = ffi_callback_ref(__uime_app_will_term)
+      if cb_should == 0 || cb_will == 0; return 0; end
+
+      cls = ffi_call(fn_alloc_cls, cls_nsobj, "UltraUiAppDelegate", 0)
+      if cls == 0; return 0; end
+      ffi_call(fn_add_meth, cls, (ffi_call(p.fn_reg_sel, "applicationShouldTerminateAfterLastWindowClosed:")), cb_should, "c@:@")
+      ffi_call(fn_add_meth, cls, (ffi_call(p.fn_reg_sel, "applicationWillTerminate:")), cb_will, "v@:@")
+      ffi_call(fn_reg_cls, cls)
+    end
+    reg_set _uime_app_del_cls cls
+  end
+
+  pool = ffi_call(p.fn_pool_push)
+  inst = ffi_call(p.fn_msg_send, ffi_call(p.fn_msg_send, cls, p.sel_alloc), p.sel_init)
+  if inst == 0
+    ffi_call(p.fn_pool_pop, pool)
+    return 0
+  end
+
+  ad = alloc UiMacAppDelegate
+  ad.plat                    = p
+  ad.objc_delegate           = inst
+  ad.terminate_on_last_close = if terminate_on_last_close != 0 then 1 else 0 end
+  ad.on_terminate_fn         = on_terminate_fn
+  ad.user_ctx                = user_ctx
+  ad.last_close_queries      = 0
+  ad.will_terminate_count    = 0
+  reg_set _uime_app_del_active ad
+  ffi_call(p.fn_msg_send, p.ns_app, (ffi_call(p.fn_reg_sel, "setDelegate:")), inst)
+  ffi_call(p.fn_pool_pop, pool)
+  return ad
+end
+
+fn ui_macos_app_remove_delegate (ad:UiMacAppDelegate) -> i64 effects(read,write,alloc,io,state)
+  if ad == 0; return 0; end
+  if (reg_get _uime_app_del_active) == ad
+    reg_set _uime_app_del_active 0
+  end
+  if ad.plat != 0 && ad.objc_delegate != 0
+    p:UiMacPlatform = ad.plat
+    if p.ns_app != 0
+      ffi_call(p.fn_msg_send, p.ns_app, (ffi_call(p.fn_reg_sel, "setDelegate:")), 0)
+    end
+    ffi_call(p.fn_msg_send, ad.objc_delegate, p.sel_release)
+    ad.objc_delegate = 0
+  end
+  return 0
+end
+
+// Query live macOS system appearance via `[NSApp effectiveAppearance]` (`NSAppearanceNameDarkAqua`
+// vs `NSAppearanceNameAqua`), falling back cleanly to `NSUserDefaults AppleInterfaceStyle` when headless.
+// Returns 1 for Dark Mode, 0 for Light Mode.
+fn ui_macos_is_dark_appearance (p:UiMacPlatform) -> i64 effects(read,write,alloc,io)
+  if p == 0; return 1; end
+  pool = ffi_call(p.fn_pool_push)
+  dark = -1
+
+  // 1. Live AppKit `[NSApp effectiveAppearance] bestMatchFromAppearancesWithNames:@[Aqua, DarkAqua]`
+  if p.has_appkit != 0 && (ui_macos_has_window_server p) != 0
+    app = p.ns_app
+    if app == 0 && p.cls_nsapp != 0
+      app = ffi_call(p.fn_msg_send, p.cls_nsapp, p.sel_shared_app)
+    end
+    if app != 0
+      eff = ffi_call(p.fn_msg_send, app, (ffi_call(p.fn_reg_sel, "effectiveAppearance")))
+      if eff != 0
+        cls_arr = ffi_call(p.fn_get_class, "NSArray")
+        if cls_arr != 0
+          ns_l = ui_macos_nsstring p "NSAppearanceNameAqua" 20
+          ns_d = ui_macos_nsstring p "NSAppearanceNameDarkAqua" 24
+          objs = array i64 2
+          objs[0] = ns_l; objs[1] = ns_d
+          arr = ffi_call(p.fn_msg_send, cls_arr, (ffi_call(p.fn_reg_sel, "arrayWithObjects:count:")), objs, 2)
+          if arr != 0
+            best = ffi_call(p.fn_msg_send, eff, (ffi_call(p.fn_reg_sel, "bestMatchFromAppearancesWithNames:")), arr)
+            if best != 0
+              cs = ffi_call(p.fn_msg_send, best, p.sel_utf8)
+              if cs != 0
+                cl = str_len cs
+                if cl == 24 && (mem_eq cs "NSAppearanceNameDarkAqua" 24) != 0
+                  dark = 1
+                else
+                  dark = 0
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  // 2. Fallback: NSUserDefaults standardUserDefaults stringForKey:@"AppleInterfaceStyle"
+  if dark < 0
+    dark = 0
+    cls_ud = ffi_call(p.fn_get_class, "NSUserDefaults")
+    if cls_ud != 0
+      ud = ffi_call(p.fn_msg_send, cls_ud, (ffi_call(p.fn_reg_sel, "standardUserDefaults")))
+      if ud != 0
+        val = ffi_call(p.fn_msg_send, ud, (ffi_call(p.fn_reg_sel, "stringForKey:")), (ui_macos_nsstring p "AppleInterfaceStyle" 19))
+        if val != 0
+          cs = ffi_call(p.fn_msg_send, val, p.sel_utf8)
+          if cs != 0 && (str_len cs) == 4 && (mem_eq cs "Dark" 4) != 0
+            dark = 1
+          end
+        end
+      end
+    end
+  end
+
+  ffi_call(p.fn_pool_pop, pool)
+  return dark
+end
+
+// Return the `UiThemeSpec` (`ui_theme_dark()` or `ui_theme_light()`) matching macOS system appearance!
+fn ui_macos_system_theme (p:UiMacPlatform) -> UiThemeSpec effects(read,write,alloc,io)
+  if (ui_macos_is_dark_appearance p) != 0
+    return ui_theme_dark
+  end
+  return ui_theme_light
 end

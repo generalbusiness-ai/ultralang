@@ -445,6 +445,60 @@ fn ui_metal_atlas_upload_rgba (mr:UiMetalRenderer, fl:UiFrameBuffers, rgba_p:i64
   return 1
 end
 
+// Retina/HiDPI variant: upload physical `bw x bh` glyph pixels into the GPU atlas and place
+// the quad at logical dimensions `(dst_w, dst_h)` (e.g. `bw / scale, bh / scale` for crisp 2x glyphs!).
+fn ui_metal_atlas_upload_rgba_scaled (mr:UiMetalRenderer, fl:UiFrameBuffers, rgba_p:i64, bw:i64, bh:i64, stride:i64, dst_x:f32, dst_y:f32, dst_w:f32, dst_h:f32, r:f32, g:f32, b_c:f32, a:f32, layer:i64, band:i64, clip_ix:i64) -> i64 effects(read,write,alloc,io)
+  if mr == 0 || fl == 0 || mr.atlas_tex == 0 || rgba_p == 0 || bw <= 0 || bh <= 0; return 0; end
+  if mr.atlas_x + bw + 1 >= _MTL_ATLAS_DIM
+    mr.atlas_x = 1
+    mr.atlas_y = mr.atlas_y + mr.atlas_row_h + 1
+    mr.atlas_row_h = 0
+  end
+  if mr.atlas_y + bh + 1 >= _MTL_ATLAS_DIM; return 0; end
+
+  ax = mr.atlas_x
+  ay = mr.atlas_y
+  mr.atlas_x = ax + bw + 1
+  if bh > mr.atlas_row_h; mr.atlas_row_h = bh; end
+
+  reg = alloc MetalRegion
+  reg.ox = ax; reg.oy = ay; reg.oz = 0
+  reg.w  = bw; reg.h  = bh; reg.d  = 1
+  mc:MetalCtx = mr.mctx
+  ffi_call(mc.fn_msg_send, mr.atlas_tex, mr.sel_replace_reg, reg, 0, rgba_p, stride)
+
+  inv = 1.0f32 / (f32_from_i64 _MTL_ATLAS_DIM)
+  u0 = (f32_from_i64 ax) * inv
+  v0 = (f32_from_i64 ay) * inv
+  uw = (f32_from_i64 bw) * inv
+  vh = (f32_from_i64 bh) * inv
+  ui_frame_push_glyph fl dst_x dst_y dst_w dst_h u0 v0 uw vh r g b_c a layer band clip_ix
+  return 1
+end
+
+// Rasterize UTF-8 text at `scale` (e.g. 2.0 on Retina) using a physical-size CoreText `font_phys`
+// (opened at `pt_size * scale`) and place the glyph quad at logical `(dst_x, baseline_y)`!
+fn ui_metal_atlas_push_text_scaled (mr:UiMetalRenderer, fl:UiFrameBuffers, font_phys:UiFont, text_p:i64, text_len:i64, dst_x:f32, baseline_y:f32, scale:f32, r:f32, g:f32, b_c:f32, a:f32, layer:i64, band:i64, clip_ix:i64) -> i64 effects(read,write,alloc,io)
+  if mr == 0 || fl == 0 || font_phys == 0 || text_p == 0 || text_len <= 0; return 0; end
+  sc = if scale >= 1.0f32 then scale else 1.0f32 end
+  m = alloc UiTextMetrics
+  if (ui_macos_text_measure font_phys text_p text_len m) != UI_OK; return 0; end
+  bw = (i64_from_f64 m.width) + 6
+  asc_i = (i64_from_f64 font_phys.ascent) + 2
+  desc_i = (i64_from_f64 font_phys.descent) + 2
+  bh = asc_i + desc_i
+  if bw < 2; bw = 2; end
+  if bh < 2; bh = 2; end
+
+  tmp:UiFramebuffer = ui_fb_new bw bh
+  ui_fb_clear tmp (ui_rgba 0 0 0 0)
+  ui_macos_text_draw font_phys tmp text_p text_len 2.0 (f64_from_i64 asc_i) 1.0 1.0 1.0 1.0
+
+  inv_sc = 1.0f32 / sc
+  top_y = baseline_y - (f32_from_i64 asc_i) * inv_sc
+  return ui_metal_atlas_upload_rgba_scaled mr fl (bytes_ptr tmp.pixels) bw bh tmp.stride (dst_x - 2.0f32 * inv_sc) top_y ((f32_from_i64 bw) * inv_sc) ((f32_from_i64 bh) * inv_sc) r g b_c a layer band clip_ix
+end
+
 // Rasterize UTF-8 text via CoreText (`UiFont`) into the GPU glyph atlas and push a `UiGlyphInst`.
 fn ui_metal_atlas_push_text (mr:UiMetalRenderer, fl:UiFrameBuffers, font:UiFont, text_p:i64, text_len:i64, dst_x:f32, baseline_y:f32, r:f32, g:f32, b_c:f32, a:f32, layer:i64, band:i64, clip_ix:i64) -> i64 effects(read,write,alloc,io)
   if mr == 0 || fl == 0 || font == 0 || text_p == 0 || text_len <= 0; return 0; end
@@ -608,6 +662,41 @@ fn __uimtl_emit_range (mr:UiMetalRenderer, enc:i64, pipes:UiMetalPipelines, cmd_
   return 0
 end
 
+// Compute physical pixel dimension for logical `dim` at `scale` (clamped >= 1.0).
+fn ui_metal_phys_dim (dim:i64, scale:f32) -> i64 effects(pure)
+  if dim <= 0; return 0; end
+  sc = if scale > 0.5f32 then (f64_from_f32 scale) else 1.0 end
+  px = i64_from_f64 ((f64_from_i64 dim) * sc + 0.5)
+  return if px > 0 then px else dim end
+end
+
+// Query attached `CAMetalLayer.contentsScale` (returns 1.0 if unattached).
+fn ui_metal_layer_get_scale (mr:UiMetalRenderer) -> f64 effects(read,write,alloc,io)
+  if mr == 0 || mr.metal_layer == 0 || mr.mctx == 0; return 1.0; end
+  mc:MetalCtx = mr.mctx
+  ia = mr.iargs
+  fo = array i64 4
+  ia[0] = mr.metal_layer
+  ia[1] = ffi_call(mc.fn_reg_sel, "contentsScale")
+  ffi_call_fp(mc.fn_msg_send, ia, 2, 0, 0, fo)
+  sc = f64_from_bits fo[0]
+  return if sc >= 1.0 then sc else 1.0 end
+end
+
+// Query attached `CAMetalLayer.drawableSize` into `out_wh[0]=width_px, out_wh[1]=height_px`.
+fn ui_metal_layer_get_drawable_size (mr:UiMetalRenderer, out_wh:i64[]) -> i64 effects(read,write,alloc,io)
+  if mr == 0 || mr.metal_layer == 0 || mr.mctx == 0 || out_wh == 0; return UI_ERR_INVALID_ARG; end
+  mc:MetalCtx = mr.mctx
+  ia = mr.iargs
+  fo = array i64 4
+  ia[0] = mr.metal_layer
+  ia[1] = ffi_call(mc.fn_reg_sel, "drawableSize")
+  ffi_call_fp(mc.fn_msg_send, ia, 2, 0, 0, fo)
+  out_wh[0] = i64_from_f64 ((f64_from_bits fo[0]) + 0.5)
+  out_wh[1] = i64_from_f64 ((f64_from_bits fo[1]) + 0.5)
+  return UI_OK
+end
+
 // Encode a complete instanced render pass for `fl` targeting `target_tex` (`pipes` must match target pixel format).
 // Automatically runs 2-pass separable Gaussian blur + `MTLLoadActionLoad` composite when any
 // `UI_QUAD_FROST` (max 8/frame) or `UI_QUAD_GLASS` overlay quads are present; zero overhead otherwise.
@@ -618,7 +707,11 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
   ms = mc.fn_msg_send
   pool = ffi_call(mc.fn_pool_push)
 
-  // 1. FrameUniforms (16 bytes: float2 viewport, uint clip_count, uint pad0) -> reusable slot 0
+  eff_scale = if fl.scale > 0.5f32 then fl.scale else 1.0f32 end
+  phys_w = ui_metal_phys_dim fl.width eff_scale
+  phys_h = ui_metal_phys_dim fl.height eff_scale
+
+  // 1. FrameUniforms (16 bytes: float2 viewport, uint clip_count, float scale) -> reusable slot 0
   u_buf = __uimtl_ensure_slot mr 0 16
   dp_v:vec = mr.dyn_ptrs
   up = dp_v[0]
@@ -626,7 +719,7 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
     ptr_write_u32 up 0 (f32_bits (f32_from_i64 fl.width))
     ptr_write_u32 up 4 (f32_bits (f32_from_i64 fl.height))
     ptr_write_u32 up 8 (fl.clip_count & 0xFFFFFFFF)
-    ptr_write_u32 up 12 0
+    ptr_write_u32 up 12 (f32_bits eff_scale)
   end
 
   // Clips buffer (always non-empty 32B minimum so buffer(2) binding is valid even with 0 clips) -> reusable slot 1
@@ -751,7 +844,7 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
   ffi_call(ms, enc, mr.sel_set_fbuf, u_buf, 0, 0)
   ffi_call(ms, enc, mr.sel_set_fbuf, c_buf, 0, 2)
 
-  if has_frost_or_glass == 0 || (__uimtl_ensure_blur_texs mr fl.width fl.height) == 0
+  if has_frost_or_glass == 0 || (__uimtl_ensure_blur_texs mr phys_w phys_h) == 0
     // Fast single-pass path (zero overhead when no frosted/glass overlay quads are present)
     __uimtl_emit_range mr enc pipes cmd_kind cmd_off cmd_cnt cmd_tex cmd_ly (-1) q_buf t_buf i_buf s_buf g_buf
     ffi_call(ms, enc, mc.sel_end_enc)
@@ -820,9 +913,11 @@ end
 // =============================================================================
 
 // Render `fl` into the cached offscreen RGBA8888 `MTLTexture` without CPU pixel readback.
+// Automatically sizes the physical GPU render target to `(fl.width * fl.scale, fl.height * fl.scale)`.
 fn ui_metal_render_gpu_only (mr:UiMetalRenderer, fl:UiFrameBuffers) -> i64 effects(read,write,alloc,io)
   if mr == 0 || fl == 0; return UI_ERR_INVALID_ARG; end
-  w = fl.width; h = fl.height
+  w = ui_metal_phys_dim fl.width fl.scale
+  h = ui_metal_phys_dim fl.height fl.scale
   if w <= 0 || h <= 0; return UI_ERR_INVALID_ARG; end
 
   if mr.off_tex == 0 || mr.off_w != w || mr.off_h != h
@@ -840,15 +935,18 @@ end
 
 // Render `fl` into an offscreen RGBA8888 `MTLTexture` and read back into `out_fb` (zero swizzle!).
 // Works 100% headlessly without any NSWindow or WindowServer!
+// Produces physical dimensions `(fl.width * fl.scale, fl.height * fl.scale)` in `out_fb`.
 fn ui_metal_render_offscreen (mr:UiMetalRenderer, fl:UiFrameBuffers, out_fb:UiFramebuffer) -> i64 effects(read,write,alloc,io)
   if mr == 0 || fl == 0 || out_fb == 0; return UI_ERR_INVALID_ARG; end
   rc = ui_metal_render_gpu_only mr fl
   if rc != UI_OK; return rc; end
 
-  ui_fb_resize out_fb fl.width fl.height
+  pw = ui_metal_phys_dim fl.width fl.scale
+  ph = ui_metal_phys_dim fl.height fl.scale
+  ui_fb_resize out_fb pw ph
   reg = alloc MetalRegion
   reg.ox = 0; reg.oy = 0; reg.oz = 0
-  reg.w = fl.width; reg.h = fl.height; reg.d = 1
+  reg.w = pw; reg.h = ph; reg.d = 1
   mc:MetalCtx = mr.mctx
   ffi_call(mc.fn_msg_send, mr.off_tex, mr.sel_get_bytes, (bytes_ptr out_fb.pixels), out_fb.stride, reg, 0)
   return UI_OK
@@ -900,10 +998,18 @@ fn ui_metal_present_window (mr:UiMetalRenderer, fl:UiFrameBuffers, opt_readback_
   ms = mc.fn_msg_send
   pool = ffi_call(mc.fn_pool_push)
 
+  eff_sc = if fl.scale > 0.5f32 then fl.scale else 1.0f32 end
+  pw = ui_metal_phys_dim fl.width eff_sc
+  ph = ui_metal_phys_dim fl.height eff_sc
+
   ia = mr.iargs; fa = mr.fargs
+  ia[0] = mr.metal_layer; ia[1] = mr.sel_set_scale
+  fa[0] = f64_bits (f64_from_f32 eff_sc)
+  ffi_call_fp(ms, ia, 2, fa, 1, 0)
+
   ia[0] = mr.metal_layer; ia[1] = mr.sel_set_draw_sz
-  fa[0] = f64_bits (f64_from_i64 fl.width)
-  fa[1] = f64_bits (f64_from_i64 fl.height)
+  fa[0] = f64_bits (f64_from_i64 pw)
+  fa[1] = f64_bits (f64_from_i64 ph)
   ffi_call_fp(ms, ia, 2, fa, 2, 0)
 
   drawable = ffi_call(ms, mr.metal_layer, mr.sel_next_draw)
@@ -920,10 +1026,10 @@ fn ui_metal_present_window (mr:UiMetalRenderer, fl:UiFrameBuffers, opt_readback_
   rc = __uimtl_render_pass mr fl tex mr.pipe_bgra drawable
 
   if rc == UI_OK && opt_readback_fb != 0
-    ui_fb_resize opt_readback_fb fl.width fl.height
+    ui_fb_resize opt_readback_fb pw ph
     reg = alloc MetalRegion
     reg.ox = 0; reg.oy = 0; reg.oz = 0
-    reg.w = fl.width; reg.h = fl.height; reg.d = 1
+    reg.w = pw; reg.h = ph; reg.d = 1
     ffi_call(ms, tex, mr.sel_get_bytes, (bytes_ptr opt_readback_fb.pixels), opt_readback_fb.stride, reg, 0)
     // Swizzle BGRA8 -> RGBA8 in place so `opt_readback_fb` honors UiFramebuffer RGBA8888 contract!
     px:bytes = opt_readback_fb.pixels
