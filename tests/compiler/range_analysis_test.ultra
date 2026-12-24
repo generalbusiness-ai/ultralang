@@ -1,0 +1,314 @@
+# Interval range analysis, known-zero-bits, symbolic bounds & post-fixed-point verifier tests.
+use compiler/ir
+use compiler/range
+
+io _ra_find_op (u:UltraEnv, fid, want_op, want_a) # @effects(read)
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  s_pc = fpc[fid]
+  n_insns = (fepc[fid] - s_pc) >> 2
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    if cv[ip] == want_op && (want_a < 0 || cv[ip + 2] == want_a)
+      return i
+    end
+  end
+  return -1
+
+io _ra_find_fn (u:UltraEnv, name_p, name_l) # @effects(read)
+  return map_get_i64 u.fn_map name_p name_l -1
+
+test range_constants_arith_zmask_and_wrap_fail_closed
+  src = bytes_new 512
+  bytes_push src "io f (x, y) -> i64 # @effects(pure)\n"
+  bytes_push src "  a = x & 255\n"
+  bytes_push src "  b = a + 10\n"
+  bytes_push src "  c = b >> 2\n"
+  bytes_push src "  d = (y & 7) | 1\n"
+  bytes_push src "  e = x + 1\n"
+  bytes_push src "  return c + d + e\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  fid = _ra_find_fn u "f" 1
+  assert (fid >= 0)
+
+  res:UltraRangeResult = ultra_range_analyze_fn u fid 0
+  assert_eq res.valid 1
+  assert_eq (ultra_range_verify_fn u fid 0 res) 1
+
+  # Find `b = a + 10` (ADD), `c = b >> 2` (SHR), `d = (y & 7) | 1` (OR), and `e = x + 1` (ADD).
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  s_pc = fpc[fid]
+  n_insns = (fepc[fid] - s_pc) >> 2
+  facts = array i64 8
+
+  saw_shr = 0
+  saw_or = 0
+  saw_wrap_add = 0
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    op = cv[ip]
+    dst = cv[ip + 1]
+    a = cv[ip + 2]
+    if op == 18
+      # c = (a + 10) >> 2 => a in [0, 255], b in [10, 265], c in [2, 66]
+      assert_eq (ultra_range_query_slot u fid 0 res i dst 1 facts) 1
+      assert_eq facts[1] 2
+      assert_eq facts[2] 66
+      assert ((facts[3] & ((-9223372036854775807) - 1)) != 0)
+      saw_shr = 1
+    elif op == 15
+      # d = (y & 7) | 1 => [1, 7], upper 61 bits proven zero
+      assert_eq (ultra_range_query_slot u fid 0 res i dst 1 facts) 1
+      assert_eq facts[1] 1
+      assert_eq facts[2] 7
+      assert_eq facts[3] ((-1) ^ 7)
+      saw_or = 1
+    elif op == 3 && a == 0
+      # e = x + 1 where x is unknown param => MUST fail closed to [MIN_I64, MAX_I64]!
+      assert_eq (ultra_range_query_slot u fid 0 res i dst 1 facts) 1
+      assert_eq facts[1] ((-9223372036854775807) - 1)
+      assert_eq facts[2] 9223372036854775807
+      saw_wrap_add = 1
+    end
+  end
+  assert_eq saw_shr 1
+  assert_eq saw_or 1
+  assert_eq saw_wrap_add 1
+
+test range_branch_refinement_and_loop_symbolic_bounds
+  src = bytes_new 512
+  bytes_push src "io sum_bytes (b:bytes) -> i64 # @effects(read)\n"
+  bytes_push src "  n = bytes_len b\n"
+  bytes_push src "  acc = 0\n"
+  bytes_push src "  for i in 0..n\n"
+  bytes_push src "    acc += bytes_get b i\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return acc\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  fid = _ra_find_fn u "sum_bytes" 9
+  assert (fid >= 0)
+
+  res:UltraRangeResult = ultra_range_analyze_fn u fid 0
+  assert_eq res.valid 1
+  assert_eq (ultra_range_verify_fn u fid 0 res) 1
+
+  # Find `bytes_get` (op=45, a=4) and verify index `i` has `lo >= 0` AND `sym=(b=0, kind=1, off=-1)`!
+  bg_idx = _ra_find_op u fid 45 4
+  assert (bg_idx >= 0)
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  s_pc = fpc[fid]
+  # Preceding ARG 1 instruction gives the index slot.
+  idx_slot = -1
+  for k in 0..bg_idx
+    ip = s_pc + (k << 2)
+    if cv[ip] == 28 && cv[ip + 1] == 1
+      idx_slot = cv[ip + 2]
+    end
+  end
+  assert (idx_slot >= 0)
+
+  facts = array i64 8
+  assert_eq (ultra_range_query_slot u fid 0 res bg_idx idx_slot 0 facts) 1
+  assert_eq facts[0] 1
+  assert (facts[1] >= 0)
+  assert_eq facts[4] 0
+  assert_eq facts[5] 1
+  assert_eq facts[6] (-1)
+
+test range_shrinking_mutation_invalidates_symbolic_bound
+  src = bytes_new 512
+  bytes_push src "io bad_loop (b:bytes) -> i64 # @effects(read,write)\n"
+  bytes_push src "  n = bytes_len b\n"
+  bytes_push src "  acc = 0\n"
+  bytes_push src "  for i in 0..n\n"
+  bytes_push src "    bytes_clear b\n"
+  bytes_push src "    acc += bytes_get b i\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return acc\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  fid = _ra_find_fn u "bad_loop" 8
+  assert (fid >= 0)
+
+  res:UltraRangeResult = ultra_range_analyze_fn u fid 0
+  assert_eq res.valid 1
+  assert_eq (ultra_range_verify_fn u fid 0 res) 1
+
+  bg_idx = _ra_find_op u fid 45 4
+  assert (bg_idx >= 0)
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  s_pc = fpc[fid]
+  idx_slot = -1
+  for k in 0..bg_idx
+    ip = s_pc + (k << 2)
+    if cv[ip] == 28 && cv[ip + 1] == 1
+      idx_slot = cv[ip + 2]
+    end
+  end
+  assert (idx_slot >= 0)
+
+  facts = array i64 8
+  assert_eq (ultra_range_query_slot u fid 0 res bg_idx idx_slot 0 facts) 1
+  # After `bytes_clear b`, symbolic bound MUST be invalidated (`sym_h == -1`)!
+  assert_eq facts[4] (-1)
+
+test range_countdown_and_verifier_fails_closed_on_corrupt_fact
+  src = bytes_new 512
+  bytes_push src "io countdown (n) -> i64 # @effects(pure)\n"
+  bytes_push src "  i = n\n"
+  bytes_push src "  acc = 0\n"
+  bytes_push src "  if i < 0; return 0; end\n"
+  bytes_push src "  while i > 0\n"
+  bytes_push src "    acc += i\n"
+  bytes_push src "    i -= 1\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return acc\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  fid = _ra_find_fn u "countdown" 9
+  assert (fid >= 0)
+
+  res:UltraRangeResult = ultra_range_analyze_fn u fid 0
+  assert_eq res.valid 1
+  assert_eq (ultra_range_verify_fn u fid 0 res) 1
+
+  # Inside the `while i > 0` body, `i` is proven >= 1!
+  add_idx = _ra_find_op u fid 3 (-1)
+  assert (add_idx >= 0)
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  i_slot = cv[fpc[fid] + (add_idx << 2) + 3]
+  facts = array i64 8
+  assert_eq (ultra_range_query_slot u fid 0 res add_idx i_slot 0 facts) 1
+  assert (facts[1] >= 1)
+
+  # Deliberately corrupt an entry bound in `res` and verify `ultra_range_verify_fn` fails closed (returns 0)!
+  in_lo:i64[] = res.in_lo
+  in_lo[0] = 42
+  assert_eq (ultra_range_verify_fn u fid 0 res) 0
+
+test range_vec_offset_and_element_write_preserve_and_handle_reassign_inval
+  src = bytes_new 1024
+  bytes_push src "io pair_vec (v:vec) -> i64 # @effects(read,write)\n"
+  bytes_push src "  n = vec_len v\n"
+  bytes_push src "  acc = 0\n"
+  bytes_push src "  for i in 0..(n - 1)\n"
+  bytes_push src "    a = vec_get v i\n"
+  bytes_push src "    vec_set v i (a + 1)\n"
+  bytes_push src "    b = vec_get v (i + 1)\n"
+  bytes_push src "    acc += a + b\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return acc\n"
+  bytes_push src "io reassign_h (a:bytes, b:bytes) -> i64 # @effects(read)\n"
+  bytes_push src "  n = bytes_len a\n"
+  bytes_push src "  acc = 0\n"
+  bytes_push src "  for i in 0..n\n"
+  bytes_push src "    a = b\n"
+  bytes_push src "    acc += bytes_get a i\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return acc\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  # 1. pair_vec: BOTH `vec_get v i` and `vec_get v (i + 1)` have proven nonneg + sym_off <= -1!
+  fid1 = _ra_find_fn u "pair_vec" 8
+  assert (fid1 >= 0)
+  res1:UltraRangeResult = ultra_range_analyze_fn u fid1 0
+  assert_eq res1.valid 1
+  assert_eq (ultra_range_verify_fn u fid1 0 res1) 1
+
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  s_pc = fpc[fid1]
+  ni = (fepc[fid1] - s_pc) >> 2
+  facts = array i64 8
+  vg_proven = 0
+  cur_a1 = -1
+  for i in 0..ni
+    ip = s_pc + (i << 2)
+    op = cv[ip]
+    if op == 28 && cv[ip + 1] == 1
+      cur_a1 = cv[ip + 2]
+    elif op == 45 && cv[ip + 2] == 13
+      assert (cur_a1 >= 0)
+      assert_eq (ultra_range_query_slot u fid1 0 res1 i cur_a1 0 facts) 1
+      assert (facts[1] >= 0)
+      assert_eq facts[4] 0
+      assert_eq facts[5] 2
+      assert (facts[6] <= (-1))
+      vg_proven += 1
+    end
+  end
+  assert_eq vg_proven 2
+
+  # 2. reassign_h: reassigning `a = b` MUST invalidate `sym_h == a`!
+  fid2 = _ra_find_fn u "reassign_h" 10
+  assert (fid2 >= 0)
+  res2:UltraRangeResult = ultra_range_analyze_fn u fid2 0
+  assert_eq res2.valid 1
+  assert_eq (ultra_range_verify_fn u fid2 0 res2) 1
+  bg2 = _ra_find_op u fid2 45 4
+  assert (bg2 >= 0)
+  s_pc2 = fpc[fid2]
+  cur_a1 = -1
+  for i in 0..bg2
+    ip = s_pc2 + (i << 2)
+    if cv[ip] == 28 && cv[ip + 1] == 1; cur_a1 = cv[ip + 2]; end
+  end
+  assert_eq (ultra_range_query_slot u fid2 0 res2 bg2 cur_a1 0 facts) 1
+  assert_eq facts[4] (-1)
+
+test range_div_mod_min_max_abs_and_nonneg_proofs
+  src = bytes_new 1024
+  bytes_push src "io math_ops (x, n) -> i64 # @effects(trap)\n"
+  bytes_push src "  if n <= 0; return 0; end\n"
+  bytes_push src "  acc = 0\n"
+  bytes_push src "  for i in 0..n\n"
+  bytes_push src "    k = i & 15\n"
+  bytes_push src "    q = i / 8\n"
+  bytes_push src "    r = k % 32\n"
+  bytes_push src "    acc += q + r + (min k 7)\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return acc + (x & 0)\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  fid = _ra_find_fn u "math_ops" 8
+  assert (fid >= 0)
+  res:UltraRangeResult = ultra_range_analyze_fn u fid 0
+  assert_eq res.valid 1
+  assert_eq (ultra_range_verify_fn u fid 0 res) 1
+
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  s_pc = fpc[fid]
+  ni = (fepc[fid] - s_pc) >> 2
+  facts = array i64 8
+  div_idx = _ra_find_op u fid 6 (-1)
+  mod_idx = _ra_find_op u fid 7 (-1)
+  assert (div_idx >= 0)
+  assert (mod_idx >= 0)
+  # LHS of `i / 8` is proven non-negative!
+  div_lhs = cv[s_pc + (div_idx << 2) + 2]
+  assert_eq (ultra_range_query_slot u fid 0 res div_idx div_lhs 0 facts) 1
+  assert (facts[1] >= 0)
+  # LHS of `k % 32` is proven in `[0, 15]`, strictly `< 32`!
+  mod_lhs = cv[s_pc + (mod_idx << 2) + 2]
+  assert_eq (ultra_range_query_slot u fid 0 res mod_idx mod_lhs 0 facts) 1
+  assert_eq facts[1] 0
+  assert_eq facts[2] 15
+end

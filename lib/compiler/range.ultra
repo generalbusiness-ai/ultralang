@@ -1,0 +1,1214 @@
+# UltraLang Interval Range Analysis, Known-Zero-Bits & Symbolic Bounds Pass
+# Sound, conservative, fail-closed abstract interpretation over UltraEnv's flat 4-word IR.
+#
+# Abstract domain per local slot `s` at each basic-block entry:
+#   - Closed signed 64-bit interval `[lo, hi]` with wrapping-sound arithmetic
+#     (any possible signed 64-bit wrap fails closed to `[MIN_I64, MAX_I64]`).
+#   - `zmask`: 64-bit known-zero bitmask (bit k == 1 => bit k is proven 0;
+#     unknown = 0; join = bitwise AND). Sign-bit (MIN_I64) in `zmask` <=> `nonneg`.
+#   - Symbolic collection length upper bound `(sym_h, sym_k, sym_off)`:
+#     `sym_k == 1` => `val(s) <= bytes_len(sym_h) + sym_off`
+#     `sym_k == 2` => `val(s) <= vec_len(sym_h) + sym_off`
+#     Invalidated whenever `sym_h` is reassigned or any potentially shrinking
+#     memory write / non-read-only call executes.
+#
+# Includes an independent post-fixed-point verifier (`ultra_range_verify_fn`)
+# that re-checks every CFG edge `transfer(in[u], edge u->v) <= in[v]`.
+
+use ./ir
+
+struct UltraRangeResult
+  valid: i64
+  verified: i64
+  fid: i64
+  n_insns: i64
+  nl: i64
+  n_bb: i64
+  bb_start: i64
+  bb_end: i64
+  bb_of_insn: i64
+  in_reach: i64
+  in_lo: i64
+  in_hi: i64
+  in_zmask: i64
+  in_sym_h: i64
+  in_sym_k: i64
+  in_sym_off: i64
+end
+
+fn __ur_min_i64 () # @effects(pure)
+  return (-9223372036854775807) - 1
+
+fn __ur_max_i64 () # @effects(pure)
+  return 9223372036854775807
+
+# Maximum possible byte/element length of a runtime collection allocation (2^48).
+fn __ur_max_coll_len () # @effects(pure)
+  return 281474976710656
+
+fn __ur_i64_add_ok (a, b) # @effects(pure)
+  lo = (-9223372036854775807) - 1
+  hi = 9223372036854775807
+  if b > 0 && a > hi - b; return 0; end
+  if b < 0 && a < lo - b; return 0; end
+  return 1
+
+fn __ur_i64_sub_ok (a, b) # @effects(pure)
+  lo = (-9223372036854775807) - 1
+  hi = 9223372036854775807
+  if b > 0 && a < lo + b; return 0; end
+  if b < 0 && a > hi + b; return 0; end
+  return 1
+
+fn __ur_i64_mul_ok (a, b) # @effects(trap)
+  if a == 0 || b == 0; return 1; end
+  lo = (-9223372036854775807) - 1
+  hi = 9223372036854775807
+  if a == lo
+    return if b == 1 then 1 else 0 end
+  end
+  if b == lo
+    return if a == 1 then 1 else 0 end
+  end
+  if a > 0
+    if b > 0; return if a <= hi / b then 1 else 0 end; end
+    return if b >= lo / a then 1 else 0 end
+  end
+  if b > 0; return if a >= lo / b then 1 else 0 end; end
+  return if a >= hi / b then 1 else 0 end
+
+# Tighten `(lo, hi, zmask)` mutually in-place for slot `s`.
+io __ur_tighten (s, lo:i64[], hi:i64[], zmask:i64[]) # @effects(read,write)
+  minv = (-9223372036854775807) - 1
+  l = lo[s]
+  h = hi[s]
+  z = zmask[s]
+  if l > h
+    return 0
+  end
+  if l == h
+    z = (-1) ^ l
+    zmask[s] = z
+    return 0
+  end
+  if l >= 0
+    z = z | minv
+    # Any bit strictly above `h` is guaranteed zero for non-negative `x in [l, h]`.
+    if h == 0
+      z = -1
+    else
+      # Compute smallest (2^k - 1) >= h by smearing bits right.
+      m = h
+      m = m | (__u_eval_ushr m 1)
+      m = m | (__u_eval_ushr m 2)
+      m = m | (__u_eval_ushr m 4)
+      m = m | (__u_eval_ushr m 8)
+      m = m | (__u_eval_ushr m 16)
+      m = m | (__u_eval_ushr m 32)
+      z = z | ((-1) ^ m)
+    end
+  end
+  if (z & minv) != 0
+    if l < 0; l = 0; end
+    umax = (-1) ^ z
+    if umax >= 0 && h > umax; h = umax; end
+  end
+  lo[s] = l
+  hi[s] = h
+  zmask[s] = z
+  return 0
+
+io __ur_set_top (s, lo:i64[], hi:i64[], zmask:i64[], sym_h:i64[], sym_k:i64[], sym_off:i64[]) # @effects(write)
+  lo[s] = (-9223372036854775807) - 1
+  hi[s] = 9223372036854775807
+  zmask[s] = 0
+  sym_h[s] = -1
+  sym_k[s] = 0
+  sym_off[s] = 0
+  return 0
+
+io __ur_inval_sym_all (nl, sym_h:i64[], sym_k:i64[], sym_off:i64[]) # @effects(write)
+  for s in 0..nl
+    sym_h[s] = -1
+    sym_k[s] = 0
+    sym_off[s] = 0
+  end
+  return 0
+
+io __ur_inval_sym_handle (nl, h, sym_h:i64[], sym_k:i64[], sym_off:i64[]) # @effects(read,write)
+  for s in 0..nl
+    if sym_h[s] == h
+      sym_h[s] = -1
+      sym_k[s] = 0
+      sym_off[s] = 0
+    end
+  end
+  return 0
+
+# Apply one instruction `(op, dst, a, b)` to current abstract state.
+# Also tracks staged `arg_slots` (for builtins) and intra-BB `cmp_*` facts (for branch refinement).
+io __ur_step_insn (u:UltraEnv, effects:vec, op, dst, a, b, nl, lo:i64[], hi:i64[], zmask:i64[], sym_h:i64[], sym_k:i64[], sym_off:i64[], arg_slots:i64[], sver:i64[], cur_ver_box:i64[], cmp_op:i64[], cmp_a:i64[], cmp_b:i64[], cmp_va:i64[], cmp_vb:i64[]) # @effects(read,write,trap)
+  minv = (-9223372036854775807) - 1
+  maxv = 9223372036854775807
+  max_coll = 281474976710656
+  if op == 0 || op == 26 || op == 27 || op == 30 || op == 32 || op == 33 || op == 47
+    return 0
+  end
+  if op == 28
+    if dst >= 0 && dst < 16
+      arg_slots[dst] = a
+    end
+    return 0
+  end
+  # Raw memory stores and atomic stores invalidate symbolic collection bounds.
+  if op == 38 || op == 40 || op == 42 || op == 44 || op == 54 || op == 58 || op == 59
+    __ur_inval_sym_all nl sym_h sym_k sym_off
+    return 0
+  end
+
+  # All remaining opcodes define `dst`.
+  if dst < 0 || dst >= nl
+    if op == 29 || op == 45 || op == 55 || op == 56 || op == 60 || op == 61
+      __ur_inval_sym_all nl sym_h sym_k sym_off
+    end
+    return 0
+  end
+
+  # Snapshot input operand facts BEFORE overwriting `dst` (handles `dst == a` or `dst == b`).
+  la = minv; ha = maxv; za = 0; sha = -1; ska = 0; soa = 0
+  if a >= 0 && a < nl
+    la = lo[a]; ha = hi[a]; za = zmask[a]
+    sha = sym_h[a]; ska = sym_k[a]; soa = sym_off[a]
+  end
+  lb = minv; hb = maxv; zb = 0; shb = -1; skb = 0; sob = 0
+  if b >= 0 && b < nl
+    lb = lo[b]; hb = hi[b]; zb = zmask[b]
+    shb = sym_h[b]; skb = sym_k[b]; sob = sym_off[b]
+  end
+  va_snap = if a >= 0 && a < nl then sver[a] else 0 end
+  vb_snap = if b >= 0 && b < nl then sver[b] else 0 end
+  a_cmp_op = if a >= 0 && a < nl then cmp_op[a] else 0 end
+  a_cmp_a = if a >= 0 && a < nl then cmp_a[a] else -1 end
+  a_cmp_b = if a >= 0 && a < nl then cmp_b[a] else -1 end
+  a_cmp_va = if a >= 0 && a < nl then cmp_va[a] else 0 end
+  a_cmp_vb = if a >= 0 && a < nl then cmp_vb[a] else 0 end
+
+  # Compute new abstract value into `(nl_r, nh_r, nz_r, nsh, nsk, nso)`.
+  nl_r = minv; nh_r = maxv; nz_r = 0; nsh = -1; nsk = 0; nso = 0
+  new_cmp_op = 0; new_cmp_a = -1; new_cmp_b = -1; new_cmp_va = 0; new_cmp_vb = 0
+  inval_all_sym = 0
+
+  if op == 1
+    nl_r = a; nh_r = a; nz_r = (-1) ^ a
+  elif op == 2
+    nl_r = la; nh_r = ha; nz_r = za
+    if sha != dst
+      nsh = sha; nsk = ska; nso = soa
+    end
+    new_cmp_op = a_cmp_op; new_cmp_a = a_cmp_a; new_cmp_b = a_cmp_b
+    new_cmp_va = a_cmp_va; new_cmp_vb = a_cmp_vb
+  elif op == 3
+    if (__ur_i64_add_ok la lb) != 0 && (__ur_i64_add_ok ha hb) != 0
+      nl_r = la + lb
+      nh_r = ha + hb
+    end
+    if (((-1) ^ za) & ((-1) ^ zb)) == 0
+      nz_r = za & zb
+    end
+    # Symbolic upper bound: `a + c` where `a <= len(h) + soa` and no signed wrap.
+    if sha >= 0 && sha != dst && lb == hb
+      c = lb
+      if c >= 0
+        if soa <= 0 && (__ur_i64_add_ok soa c) != 0 && (soa + c) <= 0
+          nsh = sha; nsk = ska; nso = soa + c
+        elif (__ur_i64_add_ok ha c) != 0 && (__ur_i64_add_ok soa c) != 0
+          nsh = sha; nsk = ska; nso = soa + c
+        end
+      else
+        if (__ur_i64_add_ok la c) != 0 && (__ur_i64_add_ok soa c) != 0
+          nsh = sha; nsk = ska; nso = soa + c
+        end
+      end
+    elif shb >= 0 && shb != dst && la == ha
+      c = la
+      if c >= 0
+        if sob <= 0 && (__ur_i64_add_ok sob c) != 0 && (sob + c) <= 0
+          nsh = shb; nsk = skb; nso = sob + c
+        elif (__ur_i64_add_ok hb c) != 0 && (__ur_i64_add_ok sob c) != 0
+          nsh = shb; nsk = skb; nso = sob + c
+        end
+      else
+        if (__ur_i64_add_ok lb c) != 0 && (__ur_i64_add_ok sob c) != 0
+          nsh = shb; nsk = skb; nso = sob + c
+        end
+      end
+    end
+  elif op == 4
+    if (__ur_i64_sub_ok la hb) != 0 && (__ur_i64_sub_ok ha lb) != 0
+      nl_r = la - hb
+      nh_r = ha - lb
+    end
+    if sha >= 0 && sha != dst && lb == hb
+      c = lb
+      if c >= 0
+        if (__ur_i64_sub_ok la c) != 0 && (__ur_i64_sub_ok soa c) != 0
+          nsh = sha; nsk = ska; nso = soa - c
+        end
+      else
+        if (__ur_i64_sub_ok ha c) != 0 && (__ur_i64_sub_ok soa c) != 0
+          nsh = sha; nsk = ska; nso = soa - c
+        end
+      end
+    end
+  elif op == 5
+    if (la == 0 && ha == 0) || (lb == 0 && hb == 0)
+      nl_r = 0; nh_r = 0; nz_r = -1
+    else
+      if (__ur_i64_mul_ok la lb) != 0 && (__ur_i64_mul_ok la hb) != 0 && (__ur_i64_mul_ok ha lb) != 0 && (__ur_i64_mul_ok ha hb) != 0
+        p0 = la * lb; p1 = la * hb; p2 = ha * lb; p3 = ha * hb
+        nl_r = min (min p0 p1) (min p2 p3)
+        nh_r = max (max p0 p1) (max p2 p3)
+      end
+      if lb == hb && lb > 0 && (lb & (lb - 1)) == 0
+        sh = 0; tv = lb
+        while tv > 1; tv = tv >> 1; sh += 1; end
+        if sh > 0 && sh < 63
+          nz_r = (za << sh) | ((1 << sh) - 1)
+        elif sh == 63
+          nz_r = maxv
+        else
+          nz_r = za
+        end
+      elif la == ha && la > 0 && (la & (la - 1)) == 0
+        sh = 0; tv = la
+        while tv > 1; tv = tv >> 1; sh += 1; end
+        if sh > 0 && sh < 63
+          nz_r = (zb << sh) | ((1 << sh) - 1)
+        elif sh == 63
+          nz_r = maxv
+        else
+          nz_r = zb
+        end
+      end
+    end
+  elif op == 6
+    if lb > 0
+      nl_r = if la >= 0 then (la / hb) else (la / lb) end
+      nh_r = if ha >= 0 then (ha / lb) else (ha / hb) end
+      if la >= 0 && sha >= 0 && sha != dst
+        nsh = sha; nsk = ska; nso = soa
+      end
+    end
+  elif op == 7
+    if lb > 0
+      mrem = hb - 1
+      if la >= 0
+        nl_r = 0
+        nh_r = min ha mrem
+        if shb >= 0 && shb != dst && sob <= 0
+          nsh = shb; nsk = skb; nso = sob - 1
+        elif sha >= 0 && sha != dst && soa <= 0
+          nsh = sha; nsk = ska; nso = soa
+        end
+      elif ha <= 0
+        nl_r = max la (0 - mrem)
+        nh_r = 0
+      else
+        nl_r = max la (0 - mrem)
+        nh_r = min ha mrem
+      end
+    end
+  elif (op >= 8 && op <= 13) || (op >= 49 && op <= 52)
+    nl_r = 0; nh_r = 1; nz_r = (-1) ^ 1
+    new_cmp_op = op; new_cmp_a = a; new_cmp_b = b
+    new_cmp_va = va_snap; new_cmp_vb = vb_snap
+  elif op == 14
+    nz_r = za | zb
+    if (nz_r & minv) != 0
+      nl_r = 0
+      nh_r = (-1) ^ nz_r
+      if la >= 0 && ha < nh_r; nh_r = ha; end
+      if lb >= 0 && hb < nh_r; nh_r = hb; end
+      if la >= 0 && sha >= 0 && sha != dst
+        nsh = sha; nsk = ska; nso = soa
+      elif lb >= 0 && shb >= 0 && shb != dst
+        nsh = shb; nsk = skb; nso = sob
+      end
+    end
+  elif op == 15
+    nz_r = za & zb
+    if (nz_r & minv) != 0
+      nl_r = if la >= 0 && lb >= 0 then (max la lb) else 0 end
+      nh_r = (-1) ^ nz_r
+    end
+  elif op == 16
+    nz_r = za & zb
+    if (nz_r & minv) != 0
+      nl_r = 0
+      nh_r = (-1) ^ nz_r
+    end
+  elif op == 17
+    if lb == hb
+      sh = lb & 63
+      if sh == 0
+        nl_r = la; nh_r = ha; nz_r = za
+        if sha != dst; nsh = sha; nsk = ska; nso = soa; end
+      else
+        if sh < 63
+          nz_r = (za << sh) | ((1 << sh) - 1)
+          if la >= (minv >> sh) && ha <= (maxv >> sh)
+            nl_r = la << sh
+            nh_r = ha << sh
+          end
+        else
+          nz_r = maxv
+        end
+      end
+    end
+  elif op == 18
+    if lb == hb
+      sh = lb & 63
+      nl_r = la >> sh
+      nh_r = ha >> sh
+      if la >= 0
+        hi_zeros = if sh > 0 then ((-1) << (64 - sh)) else 0 end
+        nz_r = (__u_eval_ushr za sh) | hi_zeros
+        if sha >= 0 && sha != dst
+          nsh = sha; nsk = ska; nso = soa
+        end
+      end
+    end
+  elif op == 48
+    if lb == hb
+      sh = lb & 63
+      if sh == 0
+        nl_r = la; nh_r = ha; nz_r = za
+        if sha != dst; nsh = sha; nsk = ska; nso = soa; end
+      else
+        hi_zeros = (-1) << (64 - sh)
+        nz_r = (__u_eval_ushr za sh) | hi_zeros
+        if la >= 0
+          nl_r = la >> sh
+          nh_r = ha >> sh
+          if sha >= 0 && sha != dst
+            nsh = sha; nsk = ska; nso = soa
+          end
+        elif ha < 0
+          nl_r = __u_eval_ushr la sh
+          nh_r = __u_eval_ushr ha sh
+        else
+          nl_r = 0
+          nh_r = __u_eval_ushr (-1) sh
+        end
+      end
+    end
+  elif op == 19 || op == 20
+    nl_r = 0; nh_r = 1; nz_r = (-1) ^ 1
+  elif op == 21
+    nl_r = min la lb
+    nh_r = min ha hb
+    if sha >= 0 && sha != dst
+      nsh = sha; nsk = ska; nso = soa
+      if shb == sha && skb == ska && sob < nso; nso = sob; end
+    elif shb >= 0 && shb != dst
+      nsh = shb; nsk = skb; nso = sob
+    end
+  elif op == 22
+    nl_r = max la lb
+    nh_r = max ha hb
+  elif op == 23
+    if la > minv
+      nl_r = 0 - ha
+      nh_r = 0 - la
+    end
+  elif op == 24
+    nl_r = 0; nh_r = 1; nz_r = (-1) ^ 1
+    # Negating a comparison flips its operator for branch refinement.
+    if a_cmp_op == 8; new_cmp_op = 9
+    elif a_cmp_op == 9; new_cmp_op = 8
+    elif a_cmp_op == 10; new_cmp_op = 13
+    elif a_cmp_op == 11; new_cmp_op = 12
+    elif a_cmp_op == 12; new_cmp_op = 11
+    elif a_cmp_op == 13; new_cmp_op = 10
+    elif a_cmp_op == 49; new_cmp_op = 52
+    elif a_cmp_op == 50; new_cmp_op = 51
+    elif a_cmp_op == 51; new_cmp_op = 50
+    elif a_cmp_op == 52; new_cmp_op = 49
+    end
+    if new_cmp_op != 0
+      new_cmp_a = a_cmp_a; new_cmp_b = a_cmp_b
+      new_cmp_va = a_cmp_va; new_cmp_vb = a_cmp_vb
+    end
+  elif op == 25
+    if la >= 0
+      nl_r = la; nh_r = ha; nz_r = za
+      if sha != dst; nsh = sha; nsk = ska; nso = soa; end
+    elif la > minv
+      if ha <= 0
+        nl_r = 0 - ha; nh_r = 0 - la
+      else
+        nl_r = 0; nh_r = max (0 - la) ha
+      end
+    end
+  elif op == 29
+    # Call: preserve symbolic collection bounds only if callee contract forbids write/io/state.
+    if effects == 0 || a < 0 || a >= u.fn_count
+      inval_all_sym = 1
+    else
+      ceff = effects[a] - 1
+      if ceff < 0 || (ceff & 26) != 0
+        inval_all_sym = 1
+      end
+    end
+  elif op == 36
+    clen:vec = u.const_len
+    if a >= 0 && a < u.const_count
+      nl_r = clen[a]; nh_r = clen[a]; nz_r = (-1) ^ clen[a]
+    end
+  elif op == 39
+    nl_r = 0; nh_r = 255; nz_r = (-1) ^ 255
+  elif op == 41
+    nl_r = -2147483648; nh_r = 2147483647
+  elif op == 45
+    bid = a
+    if bid == 2
+      nl_r = 0; nh_r = max_coll; nz_r = minv
+      h = arg_slots[0]
+      if h >= 0 && h < nl && h != dst
+        nsh = h; nsk = 1; nso = 0
+      end
+    elif bid == 11
+      nl_r = 0; nh_r = max_coll; nz_r = minv
+      h = arg_slots[0]
+      if h >= 0 && h < nl && h != dst
+        nsh = h; nsk = 2; nso = 0
+      end
+    elif bid == 30 || bid == 51 || bid == 53 || bid == 71 || bid == 74 || bid == 75 || bid == 77 || bid == 119
+      nl_r = 0; nh_r = max_coll; nz_r = minv
+    elif bid == 4 || bid == 204 || bid == 31 || bid == 208 || bid == 38
+      nl_r = 0; nh_r = 255; nz_r = (-1) ^ 255
+    elif bid == 200
+      nl_r = 0; nh_r = 65535; nz_r = (-1) ^ 65535
+    elif bid == 201 || bid == 39
+      nl_r = 0; nh_r = 4294967295; nz_r = (-1) ^ 4294967295
+    elif bid == 32
+      nl_r = -2147483648; nh_r = 2147483647
+    elif bid == 55 || bid == 61 || bid == 27
+      nl_r = 0; nh_r = 1; nz_r = (-1) ^ 1
+    elif bid == 5 || bid == 206 || bid == 14 || bid == 207
+      # Element-only writes preserve collection lengths.
+      nl_r = 0; nh_r = 0; nz_r = -1
+    elif bid == 1 || bid == 10 || bid == 20 || bid == 37 || bid == 44
+      # Fresh allocations cannot shrink existing collections.
+      nl_r = minv
+    else
+      beff = __u_builtin_effects bid
+      if (beff & 26) != 0
+        inval_all_sym = 1
+      end
+    end
+  elif op == 55 || op == 56 || op == 60 || op == 61
+    inval_all_sym = 1
+  end
+
+  if inval_all_sym != 0
+    __ur_inval_sym_all nl sym_h sym_k sym_off
+  else
+    __ur_inval_sym_handle nl dst sym_h sym_k sym_off
+  end
+
+  lo[dst] = nl_r
+  hi[dst] = nh_r
+  zmask[dst] = nz_r
+  sym_h[dst] = nsh
+  sym_k[dst] = nsk
+  sym_off[dst] = nso
+  __ur_tighten dst lo hi zmask
+
+  cur_ver_box[0] = cur_ver_box[0] + 1
+  sver[dst] = cur_ver_box[0]
+  cmp_op[dst] = new_cmp_op
+  cmp_a[dst] = new_cmp_a
+  cmp_b[dst] = new_cmp_b
+  cmp_va[dst] = new_cmp_va
+  cmp_vb[dst] = new_cmp_vb
+  return 0
+
+# Refine edge state in-place for condition `(cond_slot != 0)` if `take_true != 0`,
+# or `(cond_slot == 0)` if `take_true == 0`. Returns 1 if feasible, 0 if dead edge!
+io __ur_refine_branch (cond_s, take_true, nl, lo:i64[], hi:i64[], zmask:i64[], sym_h:i64[], sym_k:i64[], sym_off:i64[], sver:i64[], cmp_op:i64[], cmp_a:i64[], cmp_b:i64[], cmp_va:i64[], cmp_vb:i64[]) # @effects(read,write)
+  if cond_s < 0 || cond_s >= nl; return 1; end
+  if take_true == 0
+    # cond_s == 0
+    if lo[cond_s] > 0 || hi[cond_s] < 0; return 0; end
+    lo[cond_s] = 0; hi[cond_s] = 0; zmask[cond_s] = -1
+  else
+    # cond_s != 0
+    if lo[cond_s] == 0 && hi[cond_s] == 0; return 0; end
+    if lo[cond_s] == 0; lo[cond_s] = 1; end
+    if hi[cond_s] == 0; hi[cond_s] = -1; end
+    if lo[cond_s] > hi[cond_s]; return 0; end
+    __ur_tighten cond_s lo hi zmask
+  end
+
+  cop = cmp_op[cond_s]
+  if cop == 0; return 1; end
+  a = cmp_a[cond_s]
+  b = cmp_b[cond_s]
+  if a < 0 || a >= nl || b < 0 || b >= nl; return 1; end
+  if sver[a] != cmp_va[cond_s] || sver[b] != cmp_vb[cond_s]; return 1; end
+
+  if take_true == 0
+    if cop == 8; cop = 9
+    elif cop == 9; cop = 8
+    elif cop == 10; cop = 13
+    elif cop == 11; cop = 12
+    elif cop == 12; cop = 11
+    elif cop == 13; cop = 10
+    elif cop == 49; cop = 52
+    elif cop == 50; cop = 51
+    elif cop == 51; cop = 50
+    elif cop == 52; cop = 49
+    else; return 1
+    end
+  end
+
+  # Canonicalize `>` -> `<` and `>=` -> `<=` by swapping operands.
+  if cop == 12
+    t = a; a = b; b = t; cop = 10
+  elif cop == 13
+    t = a; a = b; b = t; cop = 11
+  elif cop == 51
+    t = a; a = b; b = t; cop = 49
+  elif cop == 52
+    t = a; a = b; b = t; cop = 50
+  end
+
+  minv = (-9223372036854775807) - 1
+  maxv = 9223372036854775807
+
+  if cop == 8
+    # a == b
+    nl_m = max lo[a] lo[b]
+    nh_m = min hi[a] hi[b]
+    if nl_m > nh_m; return 0; end
+    zm = zmask[a] | zmask[b]
+    lo[a] = nl_m; hi[a] = nh_m; zmask[a] = zm
+    lo[b] = nl_m; hi[b] = nh_m; zmask[b] = zm
+    __ur_tighten a lo hi zmask
+    __ur_tighten b lo hi zmask
+    if lo[a] > hi[a] || lo[b] > hi[b]; return 0; end
+    if sym_h[b] >= 0 && sym_h[b] != a
+      if sym_h[a] < 0 || (sym_h[a] == sym_h[b] && sym_k[a] == sym_k[b] && sym_off[b] < sym_off[a])
+        sym_h[a] = sym_h[b]; sym_k[a] = sym_k[b]; sym_off[a] = sym_off[b]
+      end
+    end
+    if sym_h[a] >= 0 && sym_h[a] != b
+      if sym_h[b] < 0 || (sym_h[b] == sym_h[a] && sym_k[b] == sym_k[a] && sym_off[a] < sym_off[b])
+        sym_h[b] = sym_h[a]; sym_k[b] = sym_k[a]; sym_off[b] = sym_off[a]
+      end
+    end
+  elif cop == 9
+    # a != b
+    if a == b; return 0; end
+    if lo[b] == hi[b]
+      c = lo[b]
+      if lo[a] == c && hi[a] == c; return 0; end
+      if lo[a] == c && c < maxv; lo[a] = c + 1; end
+      if hi[a] == c && c > minv; hi[a] = c - 1; end
+      __ur_tighten a lo hi zmask
+    end
+    if lo[a] == hi[a]
+      c = lo[a]
+      if lo[b] == c && hi[b] == c; return 0; end
+      if lo[b] == c && c < maxv; lo[b] = c + 1; end
+      if hi[b] == c && c > minv; hi[b] = c - 1; end
+      __ur_tighten b lo hi zmask
+    end
+    if lo[a] > hi[a] || lo[b] > hi[b]; return 0; end
+  elif cop == 10
+    # a < b (signed)
+    if a == b; return 0; end
+    if hi[b] == minv; return 0; end
+    if lo[a] == maxv; return 0; end
+    if hi[a] > hi[b] - 1; hi[a] = hi[b] - 1; end
+    if lo[b] < lo[a] + 1; lo[b] = lo[a] + 1; end
+    if lo[a] > hi[a] || lo[b] > hi[b]; return 0; end
+    __ur_tighten a lo hi zmask
+    __ur_tighten b lo hi zmask
+    if sym_h[b] >= 0 && sym_h[b] != a && sym_off[b] > minv
+      cand_off = sym_off[b] - 1
+      if sym_h[a] < 0 || (sym_h[a] == sym_h[b] && sym_k[a] == sym_k[b] && cand_off < sym_off[a])
+        sym_h[a] = sym_h[b]; sym_k[a] = sym_k[b]; sym_off[a] = cand_off
+      end
+    end
+  elif cop == 11
+    # a <= b (signed)
+    if hi[a] > hi[b]; hi[a] = hi[b]; end
+    if lo[b] < lo[a]; lo[b] = lo[a]; end
+    if lo[a] > hi[a] || lo[b] > hi[b]; return 0; end
+    __ur_tighten a lo hi zmask
+    __ur_tighten b lo hi zmask
+    if sym_h[b] >= 0 && sym_h[b] != a
+      cand_off = sym_off[b]
+      if sym_h[a] < 0 || (sym_h[a] == sym_h[b] && sym_k[a] == sym_k[b] && cand_off < sym_off[a])
+        sym_h[a] = sym_h[b]; sym_k[a] = sym_k[b]; sym_off[a] = cand_off
+      end
+    end
+  elif cop == 49
+    # a <u b (unsigned): when `b >= 0`, implies `0 <= a < b`!
+    if a == b; return 0; end
+    if lo[b] >= 0
+      if hi[b] == 0; return 0; end
+      if lo[a] < 0; lo[a] = 0; end
+      if hi[a] > hi[b] - 1; hi[a] = hi[b] - 1; end
+      if lo[b] < lo[a] + 1; lo[b] = lo[a] + 1; end
+      if lo[a] > hi[a] || lo[b] > hi[b]; return 0; end
+      __ur_tighten a lo hi zmask
+      __ur_tighten b lo hi zmask
+      if sym_h[b] >= 0 && sym_h[b] != a && sym_off[b] > minv
+        cand_off = sym_off[b] - 1
+        if sym_h[a] < 0 || (sym_h[a] == sym_h[b] && sym_k[a] == sym_k[b] && cand_off < sym_off[a])
+          sym_h[a] = sym_h[b]; sym_k[a] = sym_k[b]; sym_off[a] = cand_off
+        end
+      end
+    end
+  elif cop == 50
+    # a <=u b (unsigned): when `b >= 0`, implies `0 <= a <= b`!
+    if lo[b] >= 0
+      if lo[a] < 0; lo[a] = 0; end
+      if hi[a] > hi[b]; hi[a] = hi[b]; end
+      if lo[b] < lo[a]; lo[b] = lo[a]; end
+      if lo[a] > hi[a] || lo[b] > hi[b]; return 0; end
+      __ur_tighten a lo hi zmask
+      __ur_tighten b lo hi zmask
+      if sym_h[b] >= 0 && sym_h[b] != a
+        cand_off = sym_off[b]
+        if sym_h[a] < 0 || (sym_h[a] == sym_h[b] && sym_k[a] == sym_k[b] && cand_off < sym_off[a])
+          sym_h[a] = sym_h[b]; sym_k[a] = sym_k[b]; sym_off[a] = cand_off
+        end
+      end
+    end
+  end
+  return 1
+
+# Join edge state `(lo, hi, zmask, sym_*)` into `in_*[succ*nl .. (succ+1)*nl]`.
+# Applies widening on back-edges (`succ <= cur_bb` and `visits >= 2`) for fast guaranteed convergence.
+# Returns 1 if `in[succ]` changed, 0 otherwise.
+io __ur_join_into (cur_bb, succ, visits, nl, in_reach:i64[], in_lo:i64[], in_hi:i64[], in_zmask:i64[], in_sym_h:i64[], in_sym_k:i64[], in_sym_off:i64[], lo:i64[], hi:i64[], zmask:i64[], sym_h:i64[], sym_k:i64[], sym_off:i64[]) # @effects(read,write)
+  base = succ * nl
+  if in_reach[succ] == 0
+    in_reach[succ] = 1
+    for s in 0..nl
+      in_lo[base + s] = lo[s]
+      in_hi[base + s] = hi[s]
+      in_zmask[base + s] = zmask[s]
+      in_sym_h[base + s] = sym_h[s]
+      in_sym_k[base + s] = sym_k[s]
+      in_sym_off[base + s] = sym_off[s]
+    end
+    return 1
+  end
+
+  minv = (-9223372036854775807) - 1
+  maxv = 9223372036854775807
+  widen = if succ <= cur_bb && visits >= 2 then 1 else 0 end
+  changed = 0
+  for s in 0..nl
+    idx = base + s
+    ol = in_lo[idx]; oh = in_hi[idx]; oz = in_zmask[idx]
+    osh = in_sym_h[idx]; osk = in_sym_k[idx]; oso = in_sym_off[idx]
+
+    nl_v = min ol lo[s]
+    nh_v = max oh hi[s]
+    nz_v = oz & zmask[s]
+
+    nsh_v = -1; nsk_v = 0; nso_v = 0
+    if osh >= 0 && osh == sym_h[s] && osk == sym_k[s]
+      nsh_v = osh; nsk_v = osk; nso_v = max oso sym_off[s]
+    end
+
+    if widen != 0
+      if nl_v < ol
+        nl_v = if nl_v >= 0 then 0 else minv end
+      end
+      if nh_v > oh
+        nh_v = maxv
+      end
+      if nz_v != oz || nl_v < ol || nh_v > oh
+        nz_v = if nl_v >= 0 then (nz_v & minv) else 0 end
+      end
+      if nsh_v >= 0 && nso_v > oso
+        nsh_v = -1; nsk_v = 0; nso_v = 0
+      end
+    end
+
+    if nl_v != ol || nh_v != oh || nz_v != oz || nsh_v != osh || nsk_v != osk || nso_v != oso
+      in_lo[idx] = nl_v
+      in_hi[idx] = nh_v
+      in_zmask[idx] = nz_v
+      in_sym_h[idx] = nsh_v
+      in_sym_k[idx] = nsk_v
+      in_sym_off[idx] = nso_v
+      changed = 1
+    end
+  end
+  return changed
+
+# Check whether edge state `(lo, hi, zmask, sym_*)` is subsumed by (`<=`) `in_*[succ]`.
+# Used by the independent post-fixed-point verifier (`ultra_range_verify_fn`).
+io __ur_edge_subsumed (succ, nl, in_reach:i64[], in_lo:i64[], in_hi:i64[], in_zmask:i64[], in_sym_h:i64[], in_sym_k:i64[], in_sym_off:i64[], lo:i64[], hi:i64[], zmask:i64[], sym_h:i64[], sym_k:i64[], sym_off:i64[]) # @effects(read)
+  if in_reach[succ] == 0; return 0; end
+  base = succ * nl
+  for s in 0..nl
+    idx = base + s
+    if in_lo[idx] > lo[s]; return 0; end
+    if in_hi[idx] < hi[s]; return 0; end
+    # Every bit claimed zero in `in_zmask[idx]` MUST also be proven zero on this incoming edge.
+    if (in_zmask[idx] & zmask[s]) != in_zmask[idx]; return 0; end
+    # If `in` claims a symbolic upper bound, this edge MUST imply at least as tight a bound.
+    if in_sym_h[idx] >= 0
+      if sym_h[s] != in_sym_h[idx] || sym_k[s] != in_sym_k[idx] || sym_off[s] > in_sym_off[idx]
+        return 0
+      end
+    end
+  end
+  return 1
+
+# Run interval + known-zero-bits + symbolic-length analysis on function `fid`.
+# `effects` may be `0` (fail-closed on all OP_CALL) or `c.effect_bounds`.
+io ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult # @effects(read,write,alloc,trap)
+  res = alloc UltraRangeResult
+  res.valid = 0
+  res.verified = 0
+  res.fid = fid
+  if fid < 0 || fid >= u.fn_count
+    return res
+  end
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  far:vec = u.fn_arity
+  floc:vec = u.fn_locals
+  s_pc = fpc[fid]
+  e_pc = fepc[fid]
+  n_insns = (e_pc - s_pc) >> 2
+  nl = floc[fid]
+  ar = far[fid]
+  if n_insns <= 0 || nl <= 0
+    return res
+  end
+
+  # Bound analysis memory for pathological gigantic functions (fail-closed).
+  if nl > 2048 || n_insns > 16384
+    return res
+  end
+
+  # 1. Exact basic block discovery.
+  is_leader = array i64 (n_insns + 1)
+  is_leader[0] = 1
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    op = cv[ip]
+    if op == 26 || op == 27
+      ti = (cv[ip + 2] - s_pc) >> 2
+      if ti >= 0 && ti < n_insns; is_leader[ti] = 1; end
+      if i + 1 < n_insns; is_leader[i + 1] = 1; end
+    elif op == 30
+      if i + 1 < n_insns; is_leader[i + 1] = 1; end
+    end
+  end
+
+  n_bb = 0
+  for i in 0..n_insns
+    if is_leader[i] != 0; n_bb += 1; end
+  end
+  if n_bb <= 0 || n_bb * nl > 262144
+    return res
+  end
+
+  bb_start = array i64 n_bb
+  bb_end = array i64 n_bb
+  bb_of_insn = array i64 n_insns
+  cur_bb = -1
+  for i in 0..n_insns
+    if is_leader[i] != 0
+      if cur_bb >= 0; bb_end[cur_bb] = i; end
+      cur_bb += 1
+      bb_start[cur_bb] = i
+    end
+    bb_of_insn[i] = cur_bb
+  end
+  if cur_bb >= 0; bb_end[cur_bb] = n_insns; end
+
+  # 2. Allocate per-block entry states.
+  tot = n_bb * nl
+  in_reach = array i64 n_bb
+  in_lo = array i64 tot
+  in_hi = array i64 tot
+  in_zmask = array i64 tot
+  in_sym_h = array i64 tot
+  in_sym_k = array i64 tot
+  in_sym_off = array i64 tot
+
+  minv = (-9223372036854775807) - 1
+  maxv = 9223372036854775807
+
+  # Entry block bb = 0: params are Top; non-param locals start zero-initialized.
+  in_reach[0] = 1
+  for s in 0..nl
+    if s < ar
+      in_lo[s] = minv
+      in_hi[s] = maxv
+      in_zmask[s] = 0
+    else
+      in_lo[s] = 0
+      in_hi[s] = 0
+      in_zmask[s] = -1
+    end
+    in_sym_h[s] = -1
+    in_sym_k[s] = 0
+    in_sym_off[s] = 0
+  end
+
+  # Scratch working arrays for block simulation and edge copies.
+  lo = array i64 nl
+  hi = array i64 nl
+  zmask = array i64 nl
+  sym_h = array i64 nl
+  sym_k = array i64 nl
+  sym_off = array i64 nl
+
+  lo2 = array i64 nl
+  hi2 = array i64 nl
+  zmask2 = array i64 nl
+  sym_h2 = array i64 nl
+  sym_k2 = array i64 nl
+  sym_off2 = array i64 nl
+
+  arg_slots = array i64 16
+  sver = array i64 nl
+  cur_ver_box = array i64 1
+  cmp_op = array i64 nl
+  cmp_a = array i64 nl
+  cmp_b = array i64 nl
+  cmp_va = array i64 nl
+  cmp_vb = array i64 nl
+
+  dirty = array i64 n_bb
+  visits = array i64 n_bb
+  dirty[0] = 1
+
+  # 3. Reverse-postorder-like sweep fixed-point iteration with bounded widening.
+  max_sweeps = 16
+  converged = 0
+  for sweep in 0..max_sweeps
+    any_dirty = 0
+    for bb in 0..n_bb
+      if dirty[bb] == 0 || in_reach[bb] == 0; continue; end
+      dirty[bb] = 0
+      any_dirty = 1
+      visits[bb] = visits[bb] + 1
+
+      # Load entry state of `bb`.
+      base = bb * nl
+      for s in 0..nl
+        lo[s] = in_lo[base + s]
+        hi[s] = in_hi[base + s]
+        zmask[s] = in_zmask[base + s]
+        sym_h[s] = in_sym_h[base + s]
+        sym_k[s] = in_sym_k[base + s]
+        sym_off[s] = in_sym_off[base + s]
+        sver[s] = 0
+        cmp_op[s] = 0
+      end
+      for ai in 0..16; arg_slots[ai] = -1; end
+      cur_ver_box[0] = 0
+
+      bs = bb_start[bb]
+      be = bb_end[bb]
+      last_op = 0
+      last_dst = 0
+      last_a = 0
+      for i in bs..be
+        ip = s_pc + (i << 2)
+        op = cv[ip]
+        dst = cv[ip + 1]
+        a = cv[ip + 2]
+        b = cv[ip + 3]
+        last_op = op; last_dst = dst; last_a = a
+        __ur_step_insn u effects op dst a b nl lo hi zmask sym_h sym_k sym_off arg_slots sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb
+      end
+
+      if last_op == 30
+        # Return: no successor edges.
+        continue
+      elif last_op == 26
+        ti = (last_a - s_pc) >> 2
+        if ti >= 0 && ti < n_insns
+          succ = bb_of_insn[ti]
+          if (__ur_join_into bb succ visits[succ] nl in_reach in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off) != 0
+            dirty[succ] = 1
+          end
+        end
+      elif last_op == 27
+        # Save state copy for taken (false) edge before refining fallthrough (true) edge.
+        for s in 0..nl
+          lo2[s] = lo[s]; hi2[s] = hi[s]; zmask2[s] = zmask[s]
+          sym_h2[s] = sym_h[s]; sym_k2[s] = sym_k[s]; sym_off2[s] = sym_off[s]
+        end
+        # Fallthrough edge: cond != 0 (true).
+        if bb + 1 < n_bb
+          if (__ur_refine_branch last_dst 1 nl lo hi zmask sym_h sym_k sym_off sver cmp_op cmp_a cmp_b cmp_va cmp_vb) != 0
+            if (__ur_join_into bb (bb + 1) visits[bb + 1] nl in_reach in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off) != 0
+              dirty[bb + 1] = 1
+            end
+          end
+        end
+        # Taken edge: cond == 0 (false).
+        ti = (last_a - s_pc) >> 2
+        if ti >= 0 && ti < n_insns
+          succ = bb_of_insn[ti]
+          if (__ur_refine_branch last_dst 0 nl lo2 hi2 zmask2 sym_h2 sym_k2 sym_off2 sver cmp_op cmp_a cmp_b cmp_va cmp_vb) != 0
+            if (__ur_join_into bb succ visits[succ] nl in_reach in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo2 hi2 zmask2 sym_h2 sym_k2 sym_off2) != 0
+              dirty[succ] = 1
+            end
+          end
+        end
+      else
+        if bb + 1 < n_bb
+          if (__ur_join_into bb (bb + 1) visits[bb + 1] nl in_reach in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off) != 0
+            dirty[bb + 1] = 1
+          end
+        end
+      end
+    end
+    if any_dirty == 0
+      converged = 1
+      break
+    end
+  end
+
+  # Fail closed if fixed point did not converge within bounded sweeps!
+  if converged == 0
+    return res
+  end
+
+  res.valid = 1
+  res.n_insns = n_insns
+  res.nl = nl
+  res.n_bb = n_bb
+  res.bb_start = bb_start
+  res.bb_end = bb_end
+  res.bb_of_insn = bb_of_insn
+  res.in_reach = in_reach
+  res.in_lo = in_lo
+  res.in_hi = in_hi
+  res.in_zmask = in_zmask
+  res.in_sym_h = in_sym_h
+  res.in_sym_k = in_sym_k
+  res.in_sym_off = in_sym_off
+  return res
+
+# Independent post-fixed-point soundness verifier!
+# Checks that entry block `0` covers initial params/locals AND every reachable
+# CFG edge `u -> v` satisfies `transfer(in[u], edge u->v) <= in[v]`.
+# Returns 1 iff sound, 0 (fail-closed) if ANY edge violates soundness.
+io ultra_range_verify_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) # @effects(read,write,alloc,trap)
+  if res == 0 || res.valid == 0 || res.fid != fid
+    return 0
+  end
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  far:vec = u.fn_arity
+  s_pc = fpc[fid]
+  n_insns = res.n_insns
+  nl = res.nl
+  n_bb = res.n_bb
+  ar = far[fid]
+
+  bb_start:i64[] = res.bb_start
+  bb_end:i64[] = res.bb_end
+  bb_of_insn:i64[] = res.bb_of_insn
+  in_reach:i64[] = res.in_reach
+  in_lo:i64[] = res.in_lo
+  in_hi:i64[] = res.in_hi
+  in_zmask:i64[] = res.in_zmask
+  in_sym_h:i64[] = res.in_sym_h
+  in_sym_k:i64[] = res.in_sym_k
+  in_sym_off:i64[] = res.in_sym_off
+
+  minv = (-9223372036854775807) - 1
+  maxv = 9223372036854775807
+
+  # 1. Verify entry block `0` is sound wrt initial state (params = Top, locals = 0).
+  if in_reach[0] == 0; return 0; end
+  for s in 0..nl
+    if s < ar
+      if in_lo[s] != minv || in_hi[s] != maxv || in_zmask[s] != 0 || in_sym_h[s] >= 0
+        return 0
+      end
+    else
+      if in_lo[s] > 0 || in_hi[s] < 0 || in_sym_h[s] >= 0
+        return 0
+      end
+    end
+  end
+
+  # 2. Re-simulate every reachable basic block and verify every outgoing edge is subsumed.
+  lo = array i64 nl
+  hi = array i64 nl
+  zmask = array i64 nl
+  sym_h = array i64 nl
+  sym_k = array i64 nl
+  sym_off = array i64 nl
+  lo2 = array i64 nl
+  hi2 = array i64 nl
+  zmask2 = array i64 nl
+  sym_h2 = array i64 nl
+  sym_k2 = array i64 nl
+  sym_off2 = array i64 nl
+  arg_slots = array i64 16
+  sver = array i64 nl
+  cur_ver_box = array i64 1
+  cmp_op = array i64 nl
+  cmp_a = array i64 nl
+  cmp_b = array i64 nl
+  cmp_va = array i64 nl
+  cmp_vb = array i64 nl
+
+  for bb in 0..n_bb
+    if in_reach[bb] == 0; continue; end
+    base = bb * nl
+    for s in 0..nl
+      lo[s] = in_lo[base + s]
+      hi[s] = in_hi[base + s]
+      zmask[s] = in_zmask[base + s]
+      sym_h[s] = in_sym_h[base + s]
+      sym_k[s] = in_sym_k[base + s]
+      sym_off[s] = in_sym_off[base + s]
+      if lo[s] > hi[s]; return 0; end
+      sver[s] = 0
+      cmp_op[s] = 0
+    end
+    for ai in 0..16; arg_slots[ai] = -1; end
+    cur_ver_box[0] = 0
+
+    bs = bb_start[bb]
+    be = bb_end[bb]
+    last_op = 0; last_dst = 0; last_a = 0
+    for i in bs..be
+      ip = s_pc + (i << 2)
+      op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
+      last_op = op; last_dst = dst; last_a = a
+      __ur_step_insn u effects op dst a b nl lo hi zmask sym_h sym_k sym_off arg_slots sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb
+    end
+
+    if last_op == 30
+      continue
+    elif last_op == 26
+      ti = (last_a - s_pc) >> 2
+      if ti >= 0 && ti < n_insns
+        succ = bb_of_insn[ti]
+        if (__ur_edge_subsumed succ nl in_reach in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off) == 0
+          return 0
+        end
+      end
+    elif last_op == 27
+      for s in 0..nl
+        lo2[s] = lo[s]; hi2[s] = hi[s]; zmask2[s] = zmask[s]
+        sym_h2[s] = sym_h[s]; sym_k2[s] = sym_k[s]; sym_off2[s] = sym_off[s]
+      end
+      if bb + 1 < n_bb
+        if (__ur_refine_branch last_dst 1 nl lo hi zmask sym_h sym_k sym_off sver cmp_op cmp_a cmp_b cmp_va cmp_vb) != 0
+          if (__ur_edge_subsumed (bb + 1) nl in_reach in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off) == 0
+            return 0
+          end
+        end
+      end
+      ti = (last_a - s_pc) >> 2
+      if ti >= 0 && ti < n_insns
+        succ = bb_of_insn[ti]
+        if (__ur_refine_branch last_dst 0 nl lo2 hi2 zmask2 sym_h2 sym_k2 sym_off2 sver cmp_op cmp_a cmp_b cmp_va cmp_vb) != 0
+          if (__ur_edge_subsumed succ nl in_reach in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo2 hi2 zmask2 sym_h2 sym_k2 sym_off2) == 0
+            return 0
+          end
+        end
+      end
+    else
+      if bb + 1 < n_bb
+        if (__ur_edge_subsumed (bb + 1) nl in_reach in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off) == 0
+          return 0
+        end
+      end
+    end
+  end
+
+  res.verified = 1
+  return 1
+
+# Query helper: replay basic block containing `target_idx` up to BEFORE `target_idx`
+# (or AFTER if `after != 0`) and fill `out_facts[0..6]` for `slot`:
+#   [0]=reach, [1]=lo, [2]=hi, [3]=zmask, [4]=sym_h, [5]=sym_k, [6]=sym_off.
+io ultra_range_query_slot (u:UltraEnv, fid, effects:vec, res:UltraRangeResult, target_idx, slot, after, out_facts:i64[]) # @effects(read,write,alloc,trap)
+  minv = (-9223372036854775807) - 1
+  maxv = 9223372036854775807
+  out_facts[0] = 0; out_facts[1] = minv; out_facts[2] = maxv
+  out_facts[3] = 0; out_facts[4] = -1; out_facts[5] = 0; out_facts[6] = 0
+  if res == 0 || res.valid == 0 || target_idx < 0 || target_idx >= res.n_insns || slot < 0 || slot >= res.nl
+    return 0
+  end
+  bb_of_insn:i64[] = res.bb_of_insn
+  bb_start:i64[] = res.bb_start
+  in_reach:i64[] = res.in_reach
+  in_lo:i64[] = res.in_lo
+  in_hi:i64[] = res.in_hi
+  in_zmask:i64[] = res.in_zmask
+  in_sym_h:i64[] = res.in_sym_h
+  in_sym_k:i64[] = res.in_sym_k
+  in_sym_off:i64[] = res.in_sym_off
+
+  bb = bb_of_insn[target_idx]
+  if in_reach[bb] == 0; return 0; end
+
+  nl = res.nl
+  lo = array i64 nl
+  hi = array i64 nl
+  zmask = array i64 nl
+  sym_h = array i64 nl
+  sym_k = array i64 nl
+  sym_off = array i64 nl
+  arg_slots = array i64 16
+  sver = array i64 nl
+  cur_ver_box = array i64 1
+  cmp_op = array i64 nl
+  cmp_a = array i64 nl
+  cmp_b = array i64 nl
+  cmp_va = array i64 nl
+  cmp_vb = array i64 nl
+
+  base = bb * nl
+  for s in 0..nl
+    lo[s] = in_lo[base + s]; hi[s] = in_hi[base + s]; zmask[s] = in_zmask[base + s]
+    sym_h[s] = in_sym_h[base + s]; sym_k[s] = in_sym_k[base + s]; sym_off[s] = in_sym_off[base + s]
+  end
+  for ai in 0..16; arg_slots[ai] = -1; end
+
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  s_pc = fpc[fid]
+  end_i = if after != 0 then (target_idx + 1) else target_idx end
+  for i in bb_start[bb]..end_i
+    ip = s_pc + (i << 2)
+    __ur_step_insn u effects cv[ip] cv[ip + 1] cv[ip + 2] cv[ip + 3] nl lo hi zmask sym_h sym_k sym_off arg_slots sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb
+  end
+
+  out_facts[0] = 1
+  out_facts[1] = lo[slot]
+  out_facts[2] = hi[slot]
+  out_facts[3] = zmask[slot]
+  out_facts[4] = sym_h[slot]
+  out_facts[5] = sym_k[slot]
+  out_facts[6] = sym_off[slot]
+  return 1
+end
