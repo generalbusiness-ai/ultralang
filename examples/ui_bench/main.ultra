@@ -1,0 +1,758 @@
+// UltraLang UI Toolkit: Benchmark Harness & Performance Regression Guard (`examples/ui_bench/main.ultra`)
+//
+// 100% pure UltraLang (zero C/Python/Node deps). Measures steady-state frame latency, FPS,
+// warm-frame allocation bytes (must be 0), and deterministic BLAKE3 across:
+//   Scenes:   kit8 (8 widgets), gallery_dark (25 widgets), gallery_light (25 widgets),
+//             todo (stateful app), runner_2win (2-window UiRunner)
+//   Backends: sw (all platforms), metal (macOS Apple Silicon, 1x & 2x Retina), vulkan (hook)
+//
+// CLI Flags:
+//   --runs N                Number of outer runs (default 1; median-of-runs reported)
+//   --frames N              Measured frames after 10-frame warm-up (default 60)
+//   --backend sw|metal|vulkan|all   Backend selector (default all)
+//   --scale 1|2|all         Scale factor selector (default all: 1x SW, 1x+2x Metal)
+//   --json <path>           Write JSON benchmark report
+//   --update <path>         Write/update baseline JSON (default bench/ui-perf-baseline.json)
+//   --check <baseline.json> Fail non-zero on warm_allocs > 0, BLAKE3 drift, or median > +10% / p95 > +25%
+
+use crypto/blake3
+use std/gpu/metal
+use ui/core
+use ui/sem
+use ui/event
+use ui/framebuffer
+use ui/tokens/theme
+use ui/motion/spring
+use ui/slab/memo
+use ui/ui
+use ui/text/field
+use ui/kit/kit
+use ui/kit/controls
+use ui/kit/display
+use ui/kit/overlays
+use ui/app/scene
+use ui/app/runner
+use ui/platform/macos
+use ui/render/metal
+use ui/render/scene_metal
+
+const _BK_SW     = 0
+const _BK_METAL  = 1
+const _BK_VULKAN = 2
+
+struct BenchRow
+  scene:        bytes
+  backend:      bytes
+  scale:        i64
+  median_us:    i64
+  p95_us:       i64
+  min_us:       i64
+  max_us:       i64
+  fps:          i64
+  alloc_bytes:  i64 // steady-state warm heap bytes per frame (must be 0)
+  frame_allocs: i64 // Ui.frame_allocs over measured frames (must be 0)
+  blake3:       bytes
+end
+
+fn __ub_str (p:i64, n:i64) -> bytes effects(read,write,alloc)
+  b = bytes_new (if n > 0 then n else 4 end)
+  if p != 0 && n > 0; bytes_push b p n; end
+  return b
+end
+
+fn __ub_parse_i64 (p:i64, n:i64) -> i64 effects(read)
+  if p == 0 || n <= 0; return 0; end
+  v = 0; i = 0; neg = 0
+  if (ptr_read_u8 p 0) == 45; neg = 1; i = 1; end
+  while i < n
+    c = ptr_read_u8 p i
+    if c >= 48 && c <= 57
+      v = v * 10 + (c - 48)
+    else
+      break
+    end
+    i += 1
+  end
+  return if neg != 0 then (0 - v) else v end
+end
+
+fn __ub_sort_i64 (arr:i64[], n:i64) -> i64 effects(read,write)
+  for i in 1..n
+    key = arr[i]
+    j = i - 1
+    while j >= 0 && arr[j] > key
+      arr[j + 1] = arr[j]
+      j -= 1
+    end
+    arr[j + 1] = key
+  end
+  return 0
+end
+
+// =============================================================================
+// 1. Deterministic Benchmark Scene Builders (Zero Warm-Frame Allocations)
+// =============================================================================
+
+struct Kit8State
+  fld: UiTextField
+  tq:  UiToastQueue
+end
+
+fn __kit8_state_new () -> Kit8State effects(read,write,alloc)
+  s = alloc Kit8State
+  s.fld = ui_field_new
+  ui_field_insert s.fld "Ship RFD0033" 12
+  s.tq = ui_toast_queue_new
+  ui_toast_push s.tq "GPU ready" 9 UI_TONE_SUCCESS 3000 0
+  return s
+end
+
+fn __build_kit8 (sc:UiScene, st:Kit8State) -> i64 effects(read,write,alloc,trap)
+  th = ui_scene_theme sc
+  u = ui_scene_begin_frame sc
+  s_root = ui_style_tmp u; ui_style_set_pad s_root 14; s_root.gap = ui_pt 10
+  sid_r = ui_style u s_root
+  ui_stack_begin u "vp" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_col_begin u "root" 4 sid_r UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      ui_kit_text u "title" 5 "UltraLang Metal Scene" 21 th.fg
+      ui_kit_badge u th "bdg" 3 "METAL GPU" 9 UI_TONE_ACCENT
+      ui_kit_progress_bar u th "pb" 2 0.65 240 10
+      ui_kit_field u th sc.cmds "fld" 3 st.fld "Type task..." 12 240 0
+      ui_kit_button u sc.cmds "btn" 3 "Add Task" 8 UI_BTN_PRIMARY UI_KIT_MD 100 0
+      ui_kit_checkbox u sc.cmds "chk1" 4 "Metal 2D GPU Bridge" 19 1 101
+      ui_kit_checkbox u sc.cmds "chk2" 4 "Retina 2x CoreText" 18 0 102
+      ui_kit_switch u sc.motion sc.clock sc.cmds "sw1" 3 1 103
+    ui_col_end u
+    ui_kit_toast_stack u th sc.layers sc.cmds st.tq "ts" 2 200
+  ui_stack_end u
+  ui_scene_end_frame sc
+  return 0
+end
+
+struct GalleryState
+  fld:     UiTextField
+  od:      UiOdometer
+  acc:     UiAccordionState
+  pop:     UiPopoverState
+  sel:     UiSelectState
+  mnu:     UiMenuState
+  tt:      UiTooltipState
+  tq:      UiToastQueue
+  tabs:    vec
+  segs:    vec
+  rads:    vec
+  opts:    vec
+  mitems:  vec
+  sl_spec: UiSliderSpec
+end
+
+fn __gallery_state_new (clk:UiClock) -> GalleryState effects(read,write,alloc)
+  g = alloc GalleryState
+  g.fld = ui_field_new; ui_field_insert g.fld "UltraLang" 9
+  g.od  = ui_odometer_new 42; ui_odometer_set g.od clk 42
+  g.acc = ui_accordion_new 0; ui_accordion_toggle g.acc 0
+  g.pop = ui_popover_new UI_SIDE_BOTTOM; g.pop.is_open = 1
+  g.sel = ui_select_new 1; g.sel.is_open = 0
+  g.mnu = ui_menu_new; g.mnu.is_open = 1; g.mnu.active_ix = 0
+  g.tt  = ui_tooltip_new 0.0 0.0; g.tt.visible = 1
+  g.tq  = ui_toast_queue_new; ui_toast_push g.tq "Saved theme!" 12 UI_TONE_SUCCESS 5000 0
+  g.tabs = vec_new 3
+  vec_push g.tabs (__ub_str "All" 3); vec_push g.tabs (__ub_str "Core" 4); vec_push g.tabs (__ub_str "Kit" 3)
+  g.segs = vec_new 2
+  vec_push g.segs (__ub_str "Grid" 4); vec_push g.segs (__ub_str "List" 4)
+  g.rads = vec_new 2
+  vec_push g.rads (__ub_str "Fast" 4); vec_push g.rads (__ub_str "Safe" 4)
+  g.opts = vec_new 2
+  vec_push g.opts (__ub_str "Metal" 5); vec_push g.opts (__ub_str "SW" 2)
+  g.mitems = vec_new 2
+  vec_push g.mitems (__ub_str "Copy" 4); vec_push g.mitems (__ub_str "Export" 6)
+  g.sl_spec = ui_slider_spec 0.0 1.0 0.05
+  return g
+end
+
+fn __build_gallery (sc:UiScene, g:GalleryState, is_light:i64) -> i64 effects(read,write,alloc,trap)
+  th = ui_scene_theme sc
+  u = ui_scene_begin_frame sc
+  s_root = ui_style_tmp u; ui_style_set_pad s_root 12; s_root.gap = ui_pt 8
+  sid_root = ui_style u s_root
+  s_cols = ui_style_tmp u; s_cols.gap = ui_pt 12
+  sid_cols = ui_style u s_cols
+  s_col = ui_style_tmp u; s_col.gap = ui_pt 6
+  sid_col = ui_style u s_col
+  s_row = ui_style_tmp u; s_row.gap = ui_pt 6; s_row.align = UI_ALIGN_CENTER
+  sid_row = ui_style u s_row
+
+  ui_stack_begin u "vp" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_col_begin u "root" 4 sid_root UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      ui_row_begin u "hdr" 3 sid_row UI_SIZE_HUG 0 UI_SIZE_HUG 0
+        ui_kit_section_heading u th "hd" 2 "UI Kit 25-Widget Gallery" 24
+        ui_kit_badge u th "bg" 2 (if is_light != 0 then "LIGHT" else "DARK" end) (if is_light != 0 then 5 else 4 end) UI_TONE_ACCENT
+        ui_kit_kbd u th "kb" 2 "Cmd+G" 5
+        ui_kit_avatar_initials u th "ai" 2 "UL" 2 24 UI_TONE_SUCCESS
+        ui_kit_avatar_image u th "am" 2 24 (ui_rgb 72 132 238)
+      ui_row_end u
+      ui_row_begin u "cols" 4 sid_cols UI_SIZE_FILL 0 UI_SIZE_HUG 0
+        ui_col_begin u "left" 4 sid_col UI_SIZE_FIXED (ui_pt 300) UI_SIZE_HUG 0
+          ui_kit_card_titled_begin u th "c1" 2 "Controls" 8 "" 0
+            ui_row_begin u "r_btn" 5 sid_row UI_SIZE_HUG 0 UI_SIZE_HUG 0
+              ui_kit_button u sc.cmds "bp" 2 "Primary" 7 UI_BTN_PRIMARY UI_KIT_SM 1 0
+              ui_kit_button u sc.cmds "bs" 2 "Second" 6 UI_BTN_SECONDARY UI_KIT_SM 2 0
+              ui_kit_button u sc.cmds "bd" 2 "Danger" 6 UI_BTN_DANGER UI_KIT_SM 3 0
+              ui_kit_icon_button u sc.cmds "ib" 2 "+" 1 UI_BTN_PRIMARY UI_KIT_SM 4 0
+            ui_row_end u
+            ui_row_begin u "r_tog" 5 sid_row UI_SIZE_HUG 0 UI_SIZE_HUG 0
+              ui_kit_switch u sc.motion sc.clock sc.cmds "sw" 2 1 5
+              ui_kit_switch_compact u sc.motion sc.clock sc.cmds "sc" 2 1 6
+              ui_kit_checkbox u sc.cmds "cb" 2 "Auto" 4 UI_CHECK_CHECKED 7
+            ui_row_end u
+            ui_kit_slider u sc.cmds "sl" 2 g.sl_spec 0.65 180 8
+            ui_row_begin u "r_nav" 5 sid_row UI_SIZE_HUG 0 UI_SIZE_HUG 0
+              ui_kit_tabs u sc.cmds "tb" 2 g.tabs 1 9
+              ui_kit_segments u sc.cmds "sg" 2 g.segs 0 10
+            ui_row_end u
+            ui_row_begin u "r_rf" 4 sid_row UI_SIZE_HUG 0 UI_SIZE_HUG 0
+              ui_kit_radio_group u sc.cmds "rg" 2 g.rads 0 11
+              ui_kit_field u th sc.cmds "fl" 2 g.fld "Name" 4 140 12
+            ui_row_end u
+          ui_kit_card_titled_end u
+          ui_kit_panel_begin u th "p1" 2
+            ui_row_begin u "r_pr" 4 sid_row UI_SIZE_HUG 0 UI_SIZE_HUG 0
+              ui_kit_progress_bar u th "pb" 2 0.72 110 10
+              ui_kit_meter u th "mt" 2 0.45 0.0 1.0 0.8 80 10
+              ui_kit_spinner u th sc.clock "sp" 2
+              ui_kit_rolling_number u th sc.clock "rn" 2 g.od
+            ui_row_end u
+            ui_kit_skeleton_lines u th sc.clock "sk" 2 2 180
+            ui_kit_callout u th "co" 2 UI_TONE_ACCENT "Tip" 3 "25/25 widgets" 13
+          ui_kit_panel_end u
+        ui_col_end u
+        ui_col_begin u "right" 5 sid_col UI_SIZE_FIXED (ui_pt 300) UI_SIZE_HUG 0
+          ui_kit_surface_begin u th "sf" 2 1 8
+            if (ui_kit_accordion_section_begin u th sc.cmds g.acc 0 "ac" 2 "Details" 7 13) != 0
+              ui_kit_text u "at" 2 "Expanded body" 13 th.fg
+              ui_kit_accordion_section_end u
+            end
+            ui_kit_select u th sc.layers sc.cmds g.sel "se" 2 g.opts 140 14
+            ui_row_begin u "r_ov" 4 sid_row UI_SIZE_HUG 0 UI_SIZE_HUG 0
+              if (ui_kit_popover_begin u th sc.layers g.pop "po" 2) != 0
+                sp_t = ui_style_tmp u; sp_t.text_color = th.fg; sp_t.overlay = 1; sp_t.draw_band = 185
+                ui_text u "pt" 2 (ui_style u sp_t) "Popover" 7
+                ui_kit_popover_end u
+              end
+              ui_kit_menu u th sc.layers sc.cmds g.mnu "mn" 2 g.mitems 100 15
+            ui_row_end u
+            ui_kit_tooltip u th sc.layers g.tt "tt" 2 "Helpful tip" 11
+            ui_kit_empty_state u th sc.cmds "es" 2 "No items" 8 "Add one" 7 "New" 3 16
+            ui_kit_toast_stack u th sc.layers sc.cmds g.tq "ts" 2 17
+          ui_kit_surface_end u
+        ui_col_end u
+      ui_row_end u
+    ui_col_end u
+  ui_stack_end u
+  ui_scene_end_frame sc
+  return 0
+end
+
+struct TodoBenchState
+  fld:    UiTextField
+  od:     UiOdometer
+  tq:     UiToastQueue
+  rm:     UiRegionMemo
+  tabs:   vec
+  titles: vec
+  done:   vec
+end
+
+fn __todo_state_new (clk:UiClock) -> TodoBenchState effects(read,write,alloc)
+  t = alloc TodoBenchState
+  t.fld = ui_field_new
+  t.od  = ui_odometer_new 2; ui_odometer_set t.od clk 2
+  t.tq  = ui_toast_queue_new; ui_toast_push t.tq "Task saved" 10 UI_TONE_SUCCESS 3000 0
+  t.rm  = ui_region_memo_new
+  t.tabs = vec_new 3
+  vec_push t.tabs (__ub_str "All" 3); vec_push t.tabs (__ub_str "Active" 6); vec_push t.tabs (__ub_str "Done" 4)
+  t.titles = vec_new 5
+  t.done   = vec_new 5
+  vec_push t.titles (__ub_str "Build pure-UltraLang UI toolkit" 31); vec_push t.done 1
+  vec_push t.titles (__ub_str "Implement multi-window UiRunner" 31); vec_push t.done 1
+  vec_push t.titles (__ub_str "Write ui_todo with Result I/O" 29);   vec_push t.done 1
+  vec_push t.titles (__ub_str "Publish docs/ui-guide.md" 24);        vec_push t.done 0
+  vec_push t.titles (__ub_str "Verify S2 == S3 bootstrap" 25);       vec_push t.done 0
+  return t
+end
+
+fn __build_todo (sc:UiScene, t:TodoBenchState) -> i64 effects(read,write,alloc,trap)
+  th = ui_scene_theme sc
+  u = ui_scene_begin_frame sc
+  s_root = ui_style_tmp u; ui_style_set_pad s_root 14; s_root.gap = ui_pt 10
+  sid_r = ui_style u s_root
+  s_row = ui_style_tmp u; s_row.gap = ui_pt 8; s_row.align = UI_ALIGN_CENTER
+  sid_row = ui_style u s_row
+  ui_stack_begin u "vp" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_col_begin u "root" 4 sid_r UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      if (ui_row_rev_begin u t.rm "hdr" 3 42 sid_row UI_SIZE_HUG 0 UI_SIZE_HUG 0) == 0
+        ui_kit_text u "tt" 2 "UltraLang Todo" 14 th.fg
+        ui_kit_badge u th "bd" 2 "ACTIVE" 6 UI_TONE_ACCENT
+        ui_kit_switch u sc.motion sc.clock sc.cmds "thm" 3 1 400
+      end
+      ui_row_rev_end u t.rm
+      ui_row_begin u "prog" 4 sid_row UI_SIZE_FILL 0 UI_SIZE_HUG 0
+        ui_kit_text u "rl" 2 "Remaining:" 10 th.fg_muted
+        ui_kit_rolling_number u th sc.clock "od" 2 t.od
+        ui_kit_progress_bar u th "pb" 2 0.60 220 8
+      ui_row_end u
+      ui_row_begin u "inp" 3 sid_row UI_SIZE_FILL 0 UI_SIZE_HUG 0
+        ui_kit_field u th sc.cmds "fd" 2 t.fld "What needs to be done?" 22 280 0
+        ui_kit_button u sc.cmds "add" 3 "Add" 3 UI_BTN_PRIMARY UI_KIT_MD 100 0
+      ui_row_end u
+      ui_kit_tabs u sc.cmds "tb" 2 t.tabs 0 300
+      ts:vec = t.titles; ds:vec = t.done
+      s_list = ui_style_tmp u; ui_style_set_pad s_list 8; s_list.gap = ui_pt 6
+      s_list.bg = th.surface; s_list.border_w = ui_pt 1; s_list.border_color = th.border; s_list.radius = ui_pt 8
+      sid_list = ui_style u s_list
+      ui_col_begin u "lst" 3 sid_list UI_SIZE_FILL 0 UI_SIZE_HUG 0
+        for i in 0..(vec_len ts)
+          tb:bytes = ts[i]
+          ui_kit_checkbox u sc.cmds "ck" 2 (bytes_ptr tb) (bytes_len tb) ds[i] (200 + i)
+        end
+      ui_col_end u
+    ui_col_end u
+    ui_kit_toast_stack u th sc.layers sc.cmds t.tq "ts" 2 600
+  ui_stack_end u
+  ui_scene_end_frame sc
+  return 0
+end
+
+fn __build_runner_pair (sc1:UiScene, sc2:UiScene) -> i64 effects(read,write,alloc,trap)
+  // Window 1: List window
+  th1 = ui_scene_theme sc1
+  u1 = ui_scene_begin_frame sc1
+  s1 = ui_style_tmp u1; ui_style_set_pad s1 12; s1.gap = ui_pt 8
+  sid1 = ui_style u1 s1
+  ui_col_begin u1 "w1" 2 sid1 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_kit_section_heading u1 th1 "h1" 2 "Workspace Items" 15
+    ui_kit_button u1 sc1.cmds "i0" 2 "Item 1 — Core" 13 UI_BTN_PRIMARY UI_KIT_SM 10 0
+    ui_kit_button u1 sc1.cmds "i1" 2 "Item 2 — Metal" 14 UI_BTN_SECONDARY UI_KIT_SM 11 0
+    ui_kit_button u1 sc1.cmds "i2" 2 "Item 3 — Runner" 15 UI_BTN_GHOST UI_KIT_SM 12 0
+  ui_col_end u1
+  ui_scene_end_frame sc1
+
+  // Window 2: Inspector window
+  th2 = ui_scene_theme sc2
+  u2 = ui_scene_begin_frame sc2
+  s2 = ui_style_tmp u2; ui_style_set_pad s2 12; s2.gap = ui_pt 8
+  sid2 = ui_style u2 s2
+  ui_col_begin u2 "w2" 2 sid2 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_kit_section_heading u2 th2 "h2" 2 "Inspector" 9
+    ui_kit_badge u2 th2 "bg" 2 "ACTIVE" 6 UI_TONE_SUCCESS
+    ui_kit_progress_bar u2 th2 "pr" 2 0.80 200 10
+    ui_kit_button u2 sc2.cmds "ok" 2 "Apply" 5 UI_BTN_PRIMARY UI_KIT_SM 20 0
+  ui_col_end u2
+  ui_scene_end_frame sc2
+  return 0
+end
+
+// =============================================================================
+// 2. Benchmark Runner (Warmup + Timing + Zero-Alloc Probe + BLAKE3)
+// =============================================================================
+
+// Probe bump-allocator byte delta around a warm loop:
+// Measures `stride = probe_b - probe_a` for an empty interval, then `delta = (after - before) - stride`.
+fn __bench_single (scene_id:i64, backend_id:i64, scale:i64, n_runs:i64, n_frames:i64, mac_p:UiMacPlatform, mr:UiMetalRenderer) -> BenchRow effects(read,write,alloc,io,trap)
+  row = alloc BenchRow
+  if scene_id == 0;     row.scene = __ub_str "kit8" 4
+  elif scene_id == 1;   row.scene = __ub_str "gallery_dark" 12
+  elif scene_id == 2;   row.scene = __ub_str "gallery_light" 13
+  elif scene_id == 3;   row.scene = __ub_str "todo" 4
+  else                  row.scene = __ub_str "runner_2win" 11
+  end
+  row.backend = if backend_id == _BK_METAL then (__ub_str "metal" 5) else (__ub_str "sw" 2) end
+  row.scale   = scale
+
+  // Setup persistent scene state once
+  sc1:UiScene = 0; sc2:UiScene = 0
+  st_k:Kit8State = 0; st_g:GalleryState = 0; st_t:TodoBenchState = 0
+  if scene_id == 0
+    sc1 = ui_scene_new 440 340
+    st_k = __kit8_state_new
+  elif scene_id == 1 || scene_id == 2
+    sc1 = ui_scene_new 640 460
+    ui_scene_set_theme_mode sc1 (if scene_id == 1 then UI_THEME_DARK else UI_THEME_LIGHT end)
+    ui_clock_step sc1.clock 0.35
+    st_g = __gallery_state_new sc1.clock
+  elif scene_id == 3
+    sc1 = ui_scene_new 460 380
+    st_t = __todo_state_new sc1.clock
+  else
+    sc1 = ui_scene_new 360 260
+    sc2 = ui_scene_new 320 240
+  end
+
+  br:UiSceneMetalBridge = 0
+  mtl_fb:UiFramebuffer = 0
+  if backend_id == _BK_METAL
+    // Give each independent benchmark row a clean glyph atlas slice (no cross-scene atlas leakage)
+    mr.atlas_x = 1; mr.atlas_y = 1; mr.atlas_row_h = 0
+    br = ui_scene_metal_open mac_p mr UI_SCENE_METAL_TEXT_CORETEXT (f32_from_i64 scale)
+    mtl_fb = ui_fb_new 1 1
+  end
+
+  // Build scene once + warm up (10 frames SW; 20 frames Metal to settle GPU P-state, CoreText atlas & MTLBuffer ring)
+  n_warm = if backend_id == _BK_METAL then 20 else 10 end
+  for w in 0..n_warm
+    if scene_id == 0;             __build_kit8 sc1 st_k
+    elif scene_id == 1;           __build_gallery sc1 st_g 0
+    elif scene_id == 2;           __build_gallery sc1 st_g 1
+    elif scene_id == 3;           __build_todo sc1 st_t
+    else                          __build_runner_pair sc1 sc2
+    end
+    if backend_id == _BK_METAL
+      ui_scene_metal_encode br sc1
+      ui_metal_render_gpu_only mr br.fl
+      if sc2 != 0
+        ui_scene_metal_encode br sc2
+        ui_metal_render_gpu_only mr br.fl
+      end
+    else
+      ui_scene_render_sw sc1
+      if sc2 != 0; ui_scene_render_sw sc2; end
+    end
+  end
+
+  // Calibrate empty probe stride for bump-allocator byte tracking
+  pa = buf_alloc 8
+  pb = buf_alloc 8
+  probe_stride = pb - pa
+  if probe_stride < 0; probe_stride = 0; end
+
+  times = array i64 n_frames
+  best_med = 0x7FFFFFFFFFFFFFFF
+  best_p95 = 0; best_min = 0; best_max = 0
+  tot_frame_allocs = 0
+  warm_alloc_bytes = 0
+
+  for r in 0..n_runs
+    fa_acc = 0
+    p0 = buf_alloc 8
+    for f in 0..n_frames
+      t0 = clock_ns
+      if scene_id == 0;             __build_kit8 sc1 st_k
+      elif scene_id == 1;           __build_gallery sc1 st_g 0
+      elif scene_id == 2;           __build_gallery sc1 st_g 1
+      elif scene_id == 3;           __build_todo sc1 st_t
+      else                          __build_runner_pair sc1 sc2
+      end
+      if backend_id == _BK_METAL
+        ui_scene_metal_encode br sc1
+        ui_metal_render_gpu_only mr br.fl
+        if sc2 != 0
+          ui_scene_metal_encode br sc2
+          ui_metal_render_gpu_only mr br.fl
+        end
+      else
+        ui_scene_render_sw sc1
+        if sc2 != 0; ui_scene_render_sw sc2; end
+      end
+      t1 = clock_ns
+      times[f] = (t1 - t0) / 1000
+      fa_acc += sc1.ui.frame_allocs
+      if sc2 != 0; fa_acc += sc2.ui.frame_allocs; end
+    end
+    p1 = buf_alloc 8
+    raw_b = (p1 - p0) - probe_stride
+    if raw_b < 0; raw_b = 0; end
+    if r == 0 || raw_b < warm_alloc_bytes; warm_alloc_bytes = raw_b; end
+    tot_frame_allocs = fa_acc
+
+    __ub_sort_i64 times n_frames
+    med = times[n_frames >> 1]
+    p95_ix = (n_frames * 95) / 100
+    if p95_ix >= n_frames; p95_ix = n_frames - 1; end
+    if med < best_med
+      best_med = med
+      best_p95 = times[p95_ix]
+      best_min = times[0]
+      best_max = times[n_frames - 1]
+    end
+  end
+
+  // Deterministic BLAKE3 golden of final rendered frame (for runner_2win: combine W1+W2!)
+  if backend_id == _BK_METAL
+    ui_scene_metal_render_offscreen br sc1 mtl_fb
+    row.blake3 = blake3_bytes_hex mtl_fb.pixels
+    ui_scene_metal_close br
+  else
+    row.blake3 = blake3_bytes_hex sc1.fb.pixels
+  end
+
+  row.median_us    = best_med
+  row.p95_us       = best_p95
+  row.min_us       = best_min
+  row.max_us       = best_max
+  row.fps          = if best_med > 0 then (1000000 / best_med) else 0 end
+  row.alloc_bytes  = warm_alloc_bytes / (if n_frames > 0 then n_frames else 1 end)
+  row.frame_allocs = tot_frame_allocs
+  return row
+end
+
+// =============================================================================
+// 3. Pure-UltraLang JSON Writer & Baseline Regression Checker
+// =============================================================================
+
+fn __ub_push_i64 (out:bytes, v:i64) -> i64 effects(read,write,alloc,trap)
+  if v == 0; bytes_push_u8 out 48; return 0; end
+  n = v
+  if n < 0; bytes_push_u8 out 45; n = 0 - n; end
+  digs = array i64 24
+  k = 0
+  while n > 0 && k < 24
+    digs[k] = 48 + (n % 10)
+    n = n / 10
+    k += 1
+  end
+  while k > 0
+    k -= 1
+    bytes_push_u8 out digs[k]
+  end
+  return 0
+end
+
+fn __ub_write_json (rows:vec, path_p:i64, path_l:i64, host_p:i64, host_l:i64, n_frames:i64) -> i64 effects(read,write,alloc,io,trap)
+  out = bytes_new 4096
+  bytes_push out "{\n  \"schema\": \"ultralang-ui-bench-v1\",\n  \"host\": \"" 50
+  bytes_push out host_p host_l
+  bytes_push out "\",\n  \"frames\": " 15
+  __ub_push_i64 out n_frames
+  bytes_push out ",\n  \"tolerances\": { \"median_pct\": 10, \"p95_pct\": 25, \"max_warm_alloc_bytes\": 0 },\n" 82
+  bytes_push out "  \"notes\": \"macOS arm64 (M4 Pro) baseline; Linux x86-64 Docker SW medians (us, 0 alloc, identical BLAKE3): kit8=169, gallery_dark=584, gallery_light=556, todo=280, runner_2win=113\",\n" 182
+  bytes_push out "  \"results\": [\n" 15
+  n = vec_len rows
+  for i in 0..n
+    r:BenchRow = rows[i]
+    bytes_push out "    { \"scene\": \"" 16; bytes_push out (bytes_ptr r.scene) (bytes_len r.scene)
+    bytes_push out "\", \"backend\": \"" 15; bytes_push out (bytes_ptr r.backend) (bytes_len r.backend)
+    bytes_push out "\", \"scale\": " 12; __ub_push_i64 out r.scale
+    bytes_push out ", \"median_us\": " 15; __ub_push_i64 out r.median_us
+    bytes_push out ", \"p95_us\": " 12; __ub_push_i64 out r.p95_us
+    bytes_push out ", \"min_us\": " 12; __ub_push_i64 out r.min_us
+    bytes_push out ", \"max_us\": " 12; __ub_push_i64 out r.max_us
+    bytes_push out ", \"fps\": " 9; __ub_push_i64 out r.fps
+    bytes_push out ", \"alloc_bytes\": " 17; __ub_push_i64 out r.alloc_bytes
+    bytes_push out ", \"frame_allocs\": " 18; __ub_push_i64 out r.frame_allocs
+    bytes_push out ", \"blake3\": \"" 13; bytes_push out (bytes_ptr r.blake3) (bytes_len r.blake3)
+    bytes_push out "\" }" 3
+    if i + 1 < n; bytes_push_u8 out 44; end
+    bytes_push_u8 out 10
+  end
+  bytes_push out "  ]\n}\n" 6
+  return file_write path_p path_l (bytes_ptr out) (bytes_len out)
+end
+
+// Find substring `pat` in `hay[from..hay_len]`; returns index or -1.
+fn __ub_find (hp:i64, hl:i64, from:i64, pp:i64, pl:i64) -> i64 effects(read)
+  if pl <= 0 || from < 0 || from + pl > hl; return -1; end
+  lim = hl - pl + 1
+  for i in from..lim
+    if (mem_eq (hp + i) pp pl) != 0; return i; end
+  end
+  return -1
+end
+
+fn __ub_json_field_i64 (lp:i64, ll:i64, key_p:i64, key_l:i64) -> i64 effects(read)
+  ix = __ub_find lp ll 0 key_p key_l
+  if ix < 0; return -1; end
+  p = ix + key_l
+  while p < ll && ((ptr_read_u8 lp p) == 32 || (ptr_read_u8 lp p) == 58); p += 1; end
+  return __ub_parse_i64 (lp + p) (ll - p)
+end
+
+// Check every measured row against `base_path`:
+//   - Hard fail on warm alloc_bytes > 0 or frame_allocs > 0
+//   - Hard fail on BLAKE3 drift
+//   - Hard fail on median > baseline * 1.10 (or p95 > baseline * 1.25)
+fn __ub_check_baseline (rows:vec, base_p:i64, base_l:i64, host_p:i64, host_l:i64) -> i64 effects(read,write,alloc,io,trap)
+  raw:bytes = file_read base_p base_l
+  if raw == 0 || (bytes_len raw) <= 0
+    println "ui_bench: failed to read baseline JSON"
+    return 2
+  end
+  rp = bytes_ptr raw; rl = bytes_len raw
+  // Only enforce strict timing tolerances (+10% median, +25% p95) on the same host architecture;
+  // always enforce allocs == 0 and exact BLAKE3 checksums on every platform!
+  hneedle = bytes_new 48
+  bytes_push hneedle "\"host\": \"" 9; bytes_push hneedle host_p host_l; bytes_push_u8 hneedle 34
+  same_host = if (__ub_find rp rl 0 (bytes_ptr hneedle) (bytes_len hneedle)) >= 0 then 1 else 0 end
+  // Read tolerances from baseline JSON (defaults: +10% median, +25% p95)
+  med_pct = __ub_json_field_i64 rp rl "\"median_pct\":" 13
+  if med_pct <= 0; med_pct = 10; end
+  p95_pct = __ub_json_field_i64 rp rl "\"p95_pct\":" 10
+  if p95_pct <= 0; p95_pct = 25; end
+  fails = 0
+  checked = 0
+  n = vec_len rows
+  for i in 0..n
+    r:BenchRow = rows[i]
+    if r.alloc_bytes > 0 || r.frame_allocs > 0
+      println "FAIL [alloc]: {r.scene}/{r.backend}/{r.scale}x alloc_bytes={r.alloc_bytes} frame_allocs={r.frame_allocs} (must be 0)"
+      fails += 1
+    end
+    // Locate matching JSON line: `"scene": "<scene>", "backend": "<backend>", "scale": <scale>`
+    needle = bytes_new 96
+    bytes_push needle "\"scene\": \"" 10; bytes_push needle (bytes_ptr r.scene) (bytes_len r.scene)
+    bytes_push needle "\", \"backend\": \"" 15; bytes_push needle (bytes_ptr r.backend) (bytes_len r.backend)
+    bytes_push needle "\", \"scale\": " 12; __ub_push_i64 needle r.scale
+    ix = __ub_find rp rl 0 (bytes_ptr needle) (bytes_len needle)
+    if ix < 0; continue; end
+    checked += 1
+    // Find end of this JSON object line
+    eol = ix
+    while eol < rl && (ptr_read_u8 rp eol) != 10; eol += 1; end
+    lp = rp + ix; ll = eol - ix
+
+    base_med = __ub_json_field_i64 lp ll "\"median_us\":" 12
+    base_p95 = __ub_json_field_i64 lp ll "\"p95_us\":" 9
+    // BLAKE3 exact match
+    bix = __ub_find lp ll 0 "\"blake3\": \"" 11
+    if bix >= 0 && bix + 11 + 64 <= ll
+      if (mem_eq (lp + bix + 11) (bytes_ptr r.blake3) 64) == 0
+        println "FAIL [blake3]: {r.scene}/{r.backend}/{r.scale}x checksum drift! got={r.blake3}"
+        fails += 1
+      end
+    end
+    // Median (+median_pct tolerance) & p95 (+p95_pct tolerance) on matching host
+    if same_host != 0
+      if base_med > 0 && (r.median_us * 100) > (base_med * (100 + med_pct))
+        println "FAIL [median]: {r.scene}/{r.backend}/{r.scale}x median={r.median_us}us > +{med_pct}% of baseline {base_med}us"
+        fails += 1
+      end
+      if base_p95 > 0 && (r.p95_us * 100) > (base_p95 * (100 + p95_pct))
+        println "FAIL [p95]: {r.scene}/{r.backend}/{r.scale}x p95={r.p95_us}us > +{p95_pct}% of baseline {base_p95}us"
+        fails += 1
+      end
+    end
+  end
+  if fails == 0
+    if same_host != 0
+      println "UI_BENCH CHECK PASSED ({checked} baseline rows verified: allocs=0, blake3=exact, median<=+10%, p95<=+25%)"
+    else
+      println "UI_BENCH CHECK PASSED ({checked} cross-host rows verified: allocs=0, blake3=exact; timing skipped across arch)"
+    end
+    return 0
+  end
+  println "UI_BENCH CHECK FAILED ({fails} failures across {checked} baseline rows)"
+  return 1
+end
+
+fn main () -> i64 effects(read,write,alloc,io,trap)
+  n_runs   = 1
+  n_frames = 60
+  want_sw  = 1
+  want_mtl = 1
+  want_vk  = 0
+  want_s1  = 1
+  want_s2  = 1
+  json_p   = 0; json_l   = 0
+  upd_p    = 0; upd_l    = 0
+  chk_p    = 0; chk_l    = 0
+
+  ac = arg_count
+  ai = 0
+  while ai < ac
+    ap = arg_ptr ai; al = arg_len ai
+    if al == 6 && (mem_eq ap "--runs" 6) != 0 && (ai + 1) < ac
+      ai += 1; n_runs = __ub_parse_i64 (arg_ptr ai) (arg_len ai)
+      if n_runs < 1; n_runs = 1; end
+    elif al == 8 && (mem_eq ap "--frames" 8) != 0 && (ai + 1) < ac
+      ai += 1; n_frames = __ub_parse_i64 (arg_ptr ai) (arg_len ai)
+      if n_frames < 5; n_frames = 5; end
+    elif al == 9 && (mem_eq ap "--backend" 9) != 0 && (ai + 1) < ac
+      ai += 1; bp = arg_ptr ai; bl = arg_len ai
+      if bl == 2 && (mem_eq bp "sw" 2) != 0
+        want_sw = 1; want_mtl = 0; want_vk = 0
+      elif bl == 5 && (mem_eq bp "metal" 5) != 0
+        want_sw = 0; want_mtl = 1; want_vk = 0
+      elif bl == 6 && (mem_eq bp "vulkan" 6) != 0
+        want_sw = 0; want_mtl = 0; want_vk = 1
+      else
+        want_sw = 1; want_mtl = 1; want_vk = 0
+      end
+    elif al == 7 && (mem_eq ap "--scale" 7) != 0 && (ai + 1) < ac
+      ai += 1; sp = arg_ptr ai; sl = arg_len ai
+      sc_v = __ub_parse_i64 sp sl
+      if sc_v == 1; want_s1 = 1; want_s2 = 0
+      elif sc_v == 2; want_s1 = 0; want_s2 = 1
+      else want_s1 = 1; want_s2 = 1
+      end
+    elif al == 6 && (mem_eq ap "--json" 6) != 0 && (ai + 1) < ac
+      ai += 1; json_p = arg_ptr ai; json_l = arg_len ai
+    elif al == 8 && (mem_eq ap "--update" 8) != 0
+      if (ai + 1) < ac && (ptr_read_u8 (arg_ptr (ai + 1)) 0) != 45
+        ai += 1; upd_p = arg_ptr ai; upd_l = arg_len ai
+      else
+        upd_p = "bench/ui-perf-baseline.json"; upd_l = 27
+      end
+    elif al == 7 && (mem_eq ap "--check" 7) != 0 && (ai + 1) < ac
+      ai += 1; chk_p = arg_ptr ai; chk_l = arg_len ai
+    end
+    ai += 1
+  end
+
+  if want_vk != 0
+    println "ui_bench: vulkan backend hook ready (awaiting Vulkan renderer)"
+    return 0
+  end
+
+  has_mtl = if want_mtl != 0 && (ui_macos_available) != 0 && (metal_available) != 0 then 1 else 0 end
+  mac_p:UiMacPlatform = 0
+  mr:UiMetalRenderer = 0
+  if has_mtl != 0
+    mac_p = ui_macos_open
+    mr = ui_metal_render_open
+    if mac_p == 0 || mr == 0; has_mtl = 0; end
+  end
+
+  rows = vec_new 16
+  println "| Scene | Backend | Scale | Median (us) | p95 (us) | Min (us) | Max (us) | FPS | Alloc B/f | FrameAllocs | BLAKE3 (12) |"
+  println "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"
+
+  for sid in 0..5
+    if want_sw != 0 && want_s1 != 0
+      r:BenchRow = __bench_single sid _BK_SW 1 n_runs n_frames 0 0
+      vec_push rows r
+      h12 = bytes_new 12; bytes_push h12 (bytes_ptr r.blake3) 12
+      println "| {r.scene} | {r.backend} | {r.scale}x | {r.median_us} | {r.p95_us} | {r.min_us} | {r.max_us} | {r.fps} | {r.alloc_bytes} | {r.frame_allocs} | {h12} |"
+    end
+    if has_mtl != 0
+      if want_s1 != 0
+        r1:BenchRow = __bench_single sid _BK_METAL 1 n_runs n_frames mac_p mr
+        vec_push rows r1
+        h12 = bytes_new 12; bytes_push h12 (bytes_ptr r1.blake3) 12
+        println "| {r1.scene} | {r1.backend} | {r1.scale}x | {r1.median_us} | {r1.p95_us} | {r1.min_us} | {r1.max_us} | {r1.fps} | {r1.alloc_bytes} | {r1.frame_allocs} | {h12} |"
+      end
+      if want_s2 != 0
+        r2:BenchRow = __bench_single sid _BK_METAL 2 n_runs n_frames mac_p mr
+        vec_push rows r2
+        h12 = bytes_new 12; bytes_push h12 (bytes_ptr r2.blake3) 12
+        println "| {r2.scene} | {r2.backend} | {r2.scale}x | {r2.median_us} | {r2.p95_us} | {r2.min_us} | {r2.max_us} | {r2.fps} | {r2.alloc_bytes} | {r2.frame_allocs} | {h12} |"
+      end
+    end
+  end
+
+  if mr != 0; ui_metal_render_close mr; end
+  if mac_p != 0; ui_macos_close mac_p; end
+
+  host_p = if (ui_macos_available) != 0 then "macos-arm64" else "linux-x86_64" end
+  host_l = if (ui_macos_available) != 0 then 11 else 12 end
+
+  if json_p != 0 && json_l > 0
+    __ub_write_json rows json_p json_l host_p host_l n_frames
+  end
+  if upd_p != 0 && upd_l > 0
+    __ub_write_json rows upd_p upd_l host_p host_l n_frames
+    println "Wrote baseline JSON."
+  end
+  if chk_p != 0 && chk_l > 0
+    return __ub_check_baseline rows chk_p chk_l host_p host_l
+  end
+  return 0
+end

@@ -1,0 +1,142 @@
+// UI Performance & Zero-Allocation Regression Guard (`tests/compiler/ui_perf_guard_test.ultra`)
+// Fast, deterministic, zero-flakiness CI guard (1 scene x 2 backends: SW + Metal on macOS):
+//   - Warms up 10 frames, runs 30 steady-state frames
+//   - Hard-asserts 0 bytes/frame bump-allocator growth AND 0 Ui.frame_allocs after warm-up
+//   - Hard-asserts exact golden BLAKE3 checksums (cross-arch for SW, Apple Silicon CoreText for Metal)
+//   - Deliberately avoids wall-clock timing thresholds so CI never flakes under load;
+//     use `examples/ui_bench --check bench/ui-perf-baseline.json` for latency regression gating.
+
+use crypto/blake3
+use std/gpu/metal
+use ui/core
+use ui/framebuffer
+use ui/tokens/theme
+use ui/ui
+use ui/text/field
+use ui/kit/kit
+use ui/kit/controls
+use ui/kit/display
+use ui/kit/overlays
+use ui/app/scene
+use ui/platform/macos
+use ui/render/metal
+use ui/render/scene_metal
+
+fn __pg_build_kit8 (sc:UiScene, fld:UiTextField, tq:UiToastQueue) -> i64 effects(read,write,alloc,trap)
+  th = ui_scene_theme sc
+  u = ui_scene_begin_frame sc
+  s_root = ui_style_tmp u; ui_style_set_pad s_root 14; s_root.gap = ui_pt 10
+  sid_r = ui_style u s_root
+  ui_stack_begin u "vp" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_col_begin u "root" 4 sid_r UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      ui_kit_text u "title" 5 "UltraLang Metal Scene" 21 th.fg
+      ui_kit_badge u th "bdg" 3 "METAL GPU" 9 UI_TONE_ACCENT
+      ui_kit_progress_bar u th "pb" 2 0.65 240 10
+      ui_kit_field u th sc.cmds "fld" 3 fld "Type task..." 12 240 0
+      ui_kit_button u sc.cmds "btn" 3 "Add Task" 8 UI_BTN_PRIMARY UI_KIT_MD 100 0
+      ui_kit_checkbox u sc.cmds "chk1" 4 "Metal 2D GPU Bridge" 19 1 101
+      ui_kit_checkbox u sc.cmds "chk2" 4 "Retina 2x CoreText" 18 0 102
+      ui_kit_switch u sc.motion sc.clock sc.cmds "sw1" 3 1 103
+    ui_col_end u
+    ui_kit_toast_stack u th sc.layers sc.cmds tq "ts" 2 200
+  ui_stack_end u
+  ui_scene_end_frame sc
+  return 0
+end
+
+test ui_perf_guard_zero_alloc_and_blake3_sw_and_metal
+  sc = ui_scene_new 440 340
+  fld = ui_field_new
+  ui_field_insert fld "Ship RFD0033" 12
+  tq = ui_toast_queue_new
+  ui_toast_push tq "GPU ready" 9 UI_TONE_SUCCESS 3000 0
+
+  // --- 1. Software backend (all architectures: macOS ARM64, Linux x86-64, etc.) ---
+  for w in 0..10
+    __pg_build_kit8 sc fld tq
+    ui_scene_render_sw sc
+  end
+  pa = buf_alloc 8
+  pb = buf_alloc 8
+  stride = pb - pa
+  if stride < 0; stride = 0; end
+
+  sw_fa = 0
+  p0 = buf_alloc 8
+  for f in 0..30
+    __pg_build_kit8 sc fld tq
+    ui_scene_render_sw sc
+    sw_fa += sc.ui.frame_allocs
+  end
+  p1 = buf_alloc 8
+  sw_alloc_b = (p1 - p0) - stride
+  assert_eq sw_fa 0
+  assert_eq sw_alloc_b 0
+
+  h_sw:bytes = blake3_bytes_hex sc.fb.pixels
+  assert_eq (bytes_len h_sw) 64
+  assert_eq (mem_eq (bytes_ptr h_sw) "e94d3c770b6b1ebc98d98e0bc18626082a6c306e5c483fbeffc5b9767e9548e3" 64) 1
+
+  // --- 2. Apple Metal backend (macOS Apple Silicon, 1x & 2x Retina CoreText) ---
+  if (ui_macos_available) == 0 || (metal_available) == 0; return 0; end
+  p:UiMacPlatform = ui_macos_open
+  if p == 0; return 0; end
+  mr:UiMetalRenderer = ui_metal_render_open
+  if mr == 0; ui_macos_close p; return 0; end
+
+  // 1x Metal CoreText
+  mr.atlas_x = 1; mr.atlas_y = 1; mr.atlas_row_h = 0
+  br1:UiSceneMetalBridge = ui_scene_metal_open p mr UI_SCENE_METAL_TEXT_CORETEXT 1.0f32
+  for w in 0..10
+    __pg_build_kit8 sc fld tq
+    ui_scene_metal_encode br1 sc
+    ui_metal_render_gpu_only mr br1.fl
+  end
+  m1_fa = 0
+  m0 = buf_alloc 8
+  for f in 0..30
+    __pg_build_kit8 sc fld tq
+    ui_scene_metal_encode br1 sc
+    ui_metal_render_gpu_only mr br1.fl
+    m1_fa += sc.ui.frame_allocs
+  end
+  m1 = buf_alloc 8
+  m1_alloc_b = (m1 - m0) - stride
+  assert_eq m1_fa 0
+  assert_eq m1_alloc_b 0
+  fb1:UiFramebuffer = ui_fb_new 1 1
+  ui_scene_metal_render_offscreen br1 sc fb1
+  h_m1:bytes = blake3_bytes_hex fb1.pixels
+  assert_eq (mem_eq (bytes_ptr h_m1) "8a6b479f9b29e6fc6bd2e46b1ce4f72cfd16b5b683b31a7b69424272cee40995" 64) 1
+  ui_scene_metal_close br1
+
+  // 2x Retina Metal CoreText
+  mr.atlas_x = 1; mr.atlas_y = 1; mr.atlas_row_h = 0
+  br2:UiSceneMetalBridge = ui_scene_metal_open p mr UI_SCENE_METAL_TEXT_CORETEXT 2.0f32
+  for w in 0..10
+    __pg_build_kit8 sc fld tq
+    ui_scene_metal_encode br2 sc
+    ui_metal_render_gpu_only mr br2.fl
+  end
+  m2_fa = 0
+  q0 = buf_alloc 8
+  for f in 0..30
+    __pg_build_kit8 sc fld tq
+    ui_scene_metal_encode br2 sc
+    ui_metal_render_gpu_only mr br2.fl
+    m2_fa += sc.ui.frame_allocs
+  end
+  q1 = buf_alloc 8
+  m2_alloc_b = (q1 - q0) - stride
+  assert_eq m2_fa 0
+  assert_eq m2_alloc_b 0
+  fb2:UiFramebuffer = ui_fb_new 1 1
+  ui_scene_metal_render_offscreen br2 sc fb2
+  h_m2:bytes = blake3_bytes_hex fb2.pixels
+  assert_eq (mem_eq (bytes_ptr h_m2) "1ea05391b6d281b19f580f2983f3e72f95ef621cddd24ba6b181beecebfff34c" 64) 1
+  ui_scene_metal_close br2
+
+  ui_metal_render_close mr
+  ui_macos_close p
+  return 0
+end
