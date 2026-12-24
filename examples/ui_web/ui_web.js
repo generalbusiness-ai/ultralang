@@ -729,7 +729,7 @@ function createA11yBridge(ex, canvas, a11yRoot, onMutate) {
 
     for (let i = 0; i < count; i++) {
       const roleId = Number(ex.ui_web_a11y_role(BigInt(i)));
-      const role = SEM_ROLES[roleId] || 'generic';
+      let role = SEM_ROLES[roleId] || 'generic';
       const flags = Number(ex.ui_web_a11y_flags(BigInt(i)));
       const label = readSlice(
         ex.memory,
@@ -741,12 +741,20 @@ function createA11yBridge(ex, canvas, a11yRoot, onMutate) {
         Number(ex.ui_web_a11y_value_ptr(BigInt(i))),
         Number(ex.ui_web_a11y_value_len(BigInt(i)))
       );
+      if (val === 'role=table') role = 'table';
+      else if (val === 'role=tree') role = 'tree';
+      else if (val === 'listbox') role = 'listbox';
+      else if (val.startsWith('columnheader')) role = 'columnheader';
+      else if (val.startsWith('row;')) role = 'row';
+      else if (val.startsWith('treeitem;')) role = 'treeitem';
+      else if (val.startsWith('combobox;')) role = 'combobox';
+      else if (val.startsWith('option;')) role = 'option';
       const x = Number(ex.ui_web_a11y_rect(BigInt(i), 0n));
       const y = Number(ex.ui_web_a11y_rect(BigInt(i), 1n));
       const rw = Number(ex.ui_web_a11y_rect(BigInt(i), 2n));
       const rh = Number(ex.ui_web_a11y_rect(BigInt(i), 3n));
 
-      const isTextbox = role === 'textbox';
+      const isTextbox = role === 'textbox' || role === 'combobox';
       const isSlider  = role === 'slider';
       const el = document.createElement(isTextbox ? 'input' : 'div');
       el.id = `ultra-a11y-${i}`;
@@ -775,7 +783,7 @@ function createA11yBridge(ex, canvas, a11yRoot, onMutate) {
       if (role === 'checkbox' || role === 'switch' || role === 'radio') {
         el.setAttribute('aria-checked', (flags & SEM_FLAG_CHECKED) ? 'true' : 'false');
       }
-      if (role === 'tab' || role === 'listitem' || role === 'menuitem') {
+      if (role === 'tab' || role === 'listitem' || role === 'menuitem' || role === 'row' || role === 'option' || role === 'treeitem') {
         if (flags & SEM_FLAG_SELECTED) el.setAttribute('aria-selected', 'true');
       }
       if (flags & SEM_FLAG_EXPANDED)    el.setAttribute('aria-expanded', 'true');

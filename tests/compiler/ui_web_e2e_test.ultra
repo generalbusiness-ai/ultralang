@@ -1,0 +1,280 @@
+// Headless In-Process Web E2E Tests for Kit 2.0 + WebGPU LIB-3/LIB-4 Glass + ARIA
+// (zero external deps, no Node/Chrome needed at test time; runs on macOS ARM64 & Linux x86-64).
+// Verifies:
+//   1. Kit 2.0 (DataTable sort + selection, Tree collapse/expand/lazy-load, Combobox open + filter)
+//      GPU instance counts/bands, ARIA roles/labels/values, state transitions, and 0 idle damage.
+//   2. Command Palette modal glass WebGPU LIB-3 invariants: glass ONLY on palette panel (`band=205`),
+//      scrim (`band=200`) never glass, non-modal overlays (combobox `186/190`, tooltip `230`) strictly
+//      below scrim & glass, palette input/rows (`208..210`) strictly above glass.
+//   3. Zero-import Wasm compilation of `examples/ui_web/gallery.ultra` with Kit 2.0 integrated.
+
+use compiler/loader
+use compiler/ir
+use compiler/wasm
+use ui/core
+use ui/sem
+use ui/tokens/theme
+use ui/kit/kit
+use ui/kit/overlays
+use ui/kit/table
+use ui/kit/tree
+use ui/kit/combobox
+use ui/kit/command
+use ui/render/webgpu
+use ui/platform/web
+
+fn _e2e_u32_le (p: i64, off: i64) -> i64 effects(read)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b2 = ptr_read_u8 p (off + 2)
+  b3 = ptr_read_u8 p (off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+fn _e2e_has_sub (p: i64, n: i64, pat_p: i64, pat_l: i64) -> i64 effects(read)
+  if p == 0 || n < pat_l || pat_l <= 0; return 0; end
+  for i in 0..(n - pat_l + 1)
+    if (mem_eq (p + i) pat_p pat_l) != 0; return 1; end
+  end
+  return 0
+end
+
+fn _e2e_a11y_has_lbl (h: UiWebHost, pat_p: i64, pat_l: i64) -> i64 effects(read)
+  cnt = ui_web_host_a11y_count h
+  for i in 0..cnt
+    lp = ui_web_host_a11y_label_ptr h i
+    ll = ui_web_host_a11y_label_len h i
+    if (_e2e_has_sub lp ll pat_p pat_l) != 0; return 1; end
+  end
+  return 0
+end
+
+fn _e2e_a11y_has_val (h: UiWebHost, pat_p: i64, pat_l: i64) -> i64 effects(read)
+  cnt = ui_web_host_a11y_count h
+  for i in 0..cnt
+    vp = ui_web_host_a11y_value_ptr h i
+    vl = ui_web_host_a11y_value_len h i
+    if (_e2e_has_sub vp vl pat_p pat_l) != 0; return 1; end
+  end
+  return 0
+end
+
+fn _e2e_a11y_has_role (h: UiWebHost, role: i64) -> i64 effects(read)
+  cnt = ui_web_host_a11y_count h
+  for i in 0..cnt
+    if (ui_web_host_a11y_role h i) == role; return 1; end
+  end
+  return 0
+end
+
+fn _e2e_render_kit2 (h: UiWebHost, dt: UiDataTableState, dm: UiTableModel, tr: UiTreeState, cb: UiComboboxState, cp: UiCommandPaletteState, tt: UiTooltipState) -> i64 effects(read,write,alloc,trap)
+  sc = h.scene
+  th = ui_scene_theme sc
+  u = ui_scene_begin_frame sc
+  s_root = ui_style_tmp u; ui_style_set_pad s_root 12; s_root.gap = ui_pt 8
+  s_row = ui_style_tmp u; s_row.gap = ui_pt 12; s_row.align = UI_ALIGN_START
+  ui_stack_begin u "vp" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_col_begin u "r" 1 (ui_style u s_root) UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      ui_kit_data_table u th sc.clock sc.cmds dt dm "dt" 2 616 40 41
+      ui_row_begin u "b" 1 (ui_style u s_row) UI_SIZE_FILL 0 UI_SIZE_HUG 0
+        ui_kit_tree u th sc.motion sc.clock sc.cmds tr "tr" 2 296 42 43
+        ui_kit_combobox u th sc.layers sc.cmds cb "cb" 2 "Filter backend..." 17 296 290 sc.height 44
+      ui_row_end u
+      if tt != 0 && tt.visible != 0
+        ui_kit_tooltip u th sc.layers tt "tt" 2 "Hint" 4
+      end
+    ui_col_end u
+    if cp != 0 && cp.is_open != 0
+      ui_kit_command_palette u th sc.layers sc.cmds cp "pal" 3 45
+    end
+  ui_stack_end u
+  ui_scene_end_frame sc
+  return ui_web_host_gpu_present h 128
+end
+
+test ui_web_e2e_kit2_gpu_instances_aria_and_interactions
+  h = ui_web_host_new 640 460
+  ui_scene_set_theme_mode h.scene UI_THEME_DARK
+
+  // DataTable (4 rows x 3 cols)
+  dt = ui_data_table_new 4 1
+  ui_data_table_add_col dt "Widget" 6 200 UI_TBL_ALIGN_LEFT 1
+  ui_data_table_add_col dt "Backend" 7 200 UI_TBL_ALIGN_LEFT 1
+  ui_data_table_add_col dt "Latency" 7 0 UI_TBL_ALIGN_LEFT 1
+  dm = ui_table_model_new 4 3
+  ui_table_model_set dm 0 0 "DataTable" 9;       ui_table_model_set dm 0 1 "WebGPU Metal" 12; ui_table_model_set dm 0 2 "0.28 ms" 7
+  ui_table_model_set dm 1 0 "TreeView" 8;        ui_table_model_set dm 1 1 "WebGPU Metal" 12; ui_table_model_set dm 1 2 "0.22 ms" 7
+  ui_table_model_set dm 2 0 "Combobox" 8;        ui_table_model_set dm 2 1 "Canvas 2D SW" 12; ui_table_model_set dm 2 2 "1.65 ms" 7
+  ui_table_model_set dm 3 0 "A11yBridge" 10;     ui_table_model_set dm 3 1 "DOM Diff-Only" 13; ui_table_model_set dm 3 2 "0.02 ms" 7
+
+  // Tree
+  tr = ui_tree_new 5
+  ui_tree_add_node tr -1 1 "lib/ui" 6 1 1 1
+  ui_tree_add_node tr 0 2 "render" 6 1 1 1
+  ui_tree_add_node tr 1 3 "webgpu.ultra" 12 0 0 1
+  ui_tree_add_node tr 0 4 "kit" 3 1 0 0
+
+  // Combobox
+  cb = ui_combobox_new 5
+  ui_combobox_add_option cb "WebGPU Metal" 12
+  ui_combobox_add_option cb "WebGPU SwiftShader" 18
+  ui_combobox_add_option cb "Canvas 2D SW" 12
+  ui_combobox_add_option cb "WebGL2 Texture" 14
+  ui_combobox_refilter cb
+
+  cp = ui_command_palette_new 5
+
+  // 1. Initial Kit 2.0 frame: GPU instances + ARIA roles/values, 0 glass
+  n0 = _e2e_render_kit2 h dt dm tr cb cp 0
+  assert (n0 >= 150)
+  assert_eq (ui_web_host_gpu_glass_count h) 0
+  assert ((ui_web_host_gpu_quads_len h) >= 16 * 64)
+  assert ((ui_web_host_gpu_glyphs_len h) >= 120 * 64)
+  assert_eq (_e2e_a11y_has_val h "role=table" 10) 1
+  assert_eq (_e2e_a11y_has_val h "columnheader;sort=none" 22) 1
+  assert_eq (_e2e_a11y_has_val h "role=tree" 9) 1
+  assert_eq (_e2e_a11y_has_val h "treeitem;level=3" 16) 1
+  assert_eq (_e2e_a11y_has_val h "combobox;" 9) 1
+
+  // 2. Idle check: second identical frame has 0 damage, 0 dirty_mask, 0 a11y diff
+  _e2e_render_kit2 h dt dm tr cb cp 0
+  assert_eq (ui_web_host_damage h) 0
+  assert_eq (ui_web_host_gpu_dirty_mask h) 0
+  assert_eq (ui_web_host_a11y_changed h) 0
+
+  // 3. Sort DataTable col 0 asc + select row 1
+  ui_data_table_cycle_sort dt 0
+  ui_table_model_sort dm dt.sort_col dt.sort_dir
+  ui_data_table_select_row dt 1 1
+  _e2e_render_kit2 h dt dm tr cb cp 0
+  assert_eq (_e2e_a11y_has_val h "columnheader;sort=asc" 21) 1
+  assert_eq (ui_data_table_selected_count dt) 2
+  assert_eq (ui_web_host_a11y_changed h) 1
+
+  // 4. Collapse `render` branch, lazy-load & expand `kit` branch -> `table.ultra` visible
+  ui_tree_set_expanded tr 1 0
+  ui_tree_add_node tr 3 10 "table.ultra" 11 0 0 1
+  ui_tree_mark_loaded tr 3
+  ui_tree_set_expanded tr 3 1
+  _e2e_render_kit2 h dt dm tr cb cp 0
+  assert_eq (_e2e_a11y_has_lbl h "table.ultra" 11) 1
+  assert_eq (_e2e_a11y_has_lbl h "webgpu.ultra" 12) 0
+
+  // 5. Open Combobox + filter "Web" -> listbox + 3 options, popup band 186 (bucket 442) emitted
+  cb.is_open = 1
+  ui_field_insert cb.fld "Web" 3
+  ui_combobox_refilter cb
+  assert_eq cb.match_cnt 3
+  _e2e_render_kit2 h dt dm tr cb cp 0
+  assert_eq (_e2e_a11y_has_lbl h "Options" 7) 1
+  assert_eq (_e2e_a11y_has_lbl h "WebGPU Metal" 12) 1
+  assert_eq (_e2e_a11y_has_lbl h "WebGL2 Texture" 14) 1
+  assert_eq (_e2e_a11y_has_lbl h "Canvas 2D SW" 12) 1 // still in DataTable row, not filtered out of table
+  // Verify combobox popup band (layer=1, band=186 -> bucket 442) is populated in draw list
+  bh:vec = h.scene.dl.band_head
+  assert (bh[442] >= 0)
+
+test ui_web_e2e_command_palette_lib3_glass_invariants
+  h = ui_web_host_new 640 460
+  ui_scene_set_theme_mode h.scene UI_THEME_DARK
+
+  dt = ui_data_table_new 3 0
+  ui_data_table_add_col dt "Widget" 6 300 UI_TBL_ALIGN_LEFT 1
+  ui_data_table_add_col dt "Mode" 4 0 UI_TBL_ALIGN_LEFT 0
+  dm = ui_table_model_new 2 2
+  ui_table_model_set dm 0 0 "DataTable" 9; ui_table_model_set dm 0 1 "WebGPU" 6
+  ui_table_model_set dm 1 0 "Palette" 7;   ui_table_model_set dm 1 1 "Glass" 5
+
+  tr = ui_tree_new 3
+  ui_tree_add_node tr -1 1 "lib/ui" 6 0 0 1
+
+  // Keep Combobox dropdown (band 186/190) AND Tooltip (band 230/235) open simultaneously!
+  cb = ui_combobox_new 3
+  ui_combobox_add_option cb "WebGPU Metal" 12
+  ui_combobox_refilter cb
+  cb.is_open = 1
+
+  tt = ui_tooltip_new 0.0 0.0
+  tt.visible = 1
+
+  // Open Command Palette (scrim=band 200 fullscreen, panel=band 205 -> GLASS, children=208..210)
+  cp = ui_command_palette_new 4
+  ui_command_palette_add cp 1 "Toggle Theme" 12 "View" 4 "T" 1
+  ui_command_palette_add cp 2 "Sort Table" 10 "Data" 4 "S" 1
+  ui_command_palette_open cp
+  ui_command_palette_refilter cp
+
+  _e2e_render_kit2 h dt dm tr cb cp tt
+
+  // LIB-3 invariant 1: EXACTLY ONE frosted glass quad (the palette card, NEVER the fullscreen scrim!)
+  assert_eq (ui_web_host_gpu_glass_count h) 1
+
+  // LIB-3 invariant 2: Walk GPU runs and verify:
+  //   - Exactly one UI_WGPU_RUN_GLASS run with band_key == 461 (layer=1, band=205)
+  //   - Every non-modal overlay band (combobox 442/446, tooltip 486/491) & scrim (456) appear BEFORE glass
+  //   - Palette children (bands 208..210 -> 464..466) appear STRICTLY AFTER glass!
+  rp = ui_web_host_gpu_runs_ptr h
+  rc = (ui_web_host_gpu_runs_len h) >> 4
+  assert (rc >= 3)
+  glass_ix = -1
+  glass_runs = 0
+  after_child_runs = 0
+  for ri in 0..rc
+    rk = _e2e_u32_le rp (ri * 16)
+    rb = _e2e_u32_le rp (ri * 16 + 12)
+    if rk == UI_WGPU_RUN_GLASS
+      glass_ix = ri
+      glass_runs += 1
+      assert_eq rb 461
+    elif glass_ix >= 0
+      // Any run AFTER the glass panel MUST be a palette child (464..466) or focus ring (506..511),
+      // NEVER a non-modal overlay (combobox 442/446, tooltip 486/491) or scrim (456)!
+      assert ((rb >= 464 && rb <= 466) || rb >= 506)
+      after_child_runs += 1
+    end
+  end
+  assert_eq glass_runs 1
+  assert (glass_ix > 0)
+  assert (after_child_runs >= 2)
+
+  // ARIA exposes Command Palette modal dialog & commands
+  assert_eq (_e2e_a11y_has_role h UI_SEM_ROLE_DIALOG) 1
+  assert_eq (_e2e_a11y_has_lbl h "Command Palette" 15) 1
+  assert_eq (_e2e_a11y_has_lbl h "Toggle Theme" 12) 1
+
+test ui_web_e2e_gallery_wasm_compiles_zero_imports_with_kit2
+  lp = "examples/ui_web/gallery.ultra"
+  ll = 29
+  if (path_stat lp ll) <= 0; return 0; end
+  proj = bytes_new 4096
+  ld:UltracLoader = uc_loader_new "lib" 3
+  ld.skip_raw_digest = 1
+  assert_eq (uc_load_target ld lp ll proj) 1
+  src:bytes = ld.merged
+  u = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  wb = ultra_emit_native_wasm u
+  n = bytes_len wb
+  assert (n > 8192)
+  p = bytes_ptr wb
+  // Valid Wasm magic header `\0asm` and 0 import section (id == 2)
+  assert_eq (ptr_read_u8 p 0) 0
+  assert_eq (ptr_read_u8 p 1) 97
+  assert_eq (ptr_read_u8 p 2) 115
+  assert_eq (ptr_read_u8 p 3) 109
+  // Walk top-level sections ensuring sec_id != 2 (zero imports)
+  pos = 8
+  while pos < n
+    sid = ptr_read_u8 p pos
+    pos += 1
+    assert (sid != 2)
+    sz = 0; sh = 0
+    while pos < n && sh < 35
+      b = ptr_read_u8 p pos; pos += 1
+      sz = sz | ((b & 127) << sh)
+      if (b & 128) == 0; break; end
+      sh += 7
+    end
+    pos += sz
+  end
+  assert_eq pos n
