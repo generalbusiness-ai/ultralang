@@ -7525,6 +7525,10 @@ io __nx_emit_builtin (nx:__UX64, bid, argc, need_res_flags, arg_slots:i64[], cac
       hr = X64_RCX
     end
     __nx_zero_reg code (X64_RAX)
+    if ptr_nn != 0
+      x64_store_i64 code hr 8 (X64_RAX)
+      return 0
+    end
     x64_test_rr code hr hr
     j0 = __nx_jcc_rel8 code (X64_CC_E)
     x64_store_i64 code hr 8 (X64_RAX)
@@ -7972,6 +7976,456 @@ io __nx_emit_builtin (nx:__UX64, bid, argc, need_res_flags, arg_slots:i64[], cac
   if bid == 118; __nx_emit_call nx (-101); return 0; end
   if bid == 119; __nx_emit_call nx (-102); return 0; end
   __nx_zero_reg code (X64_RAX)
+  return 0
+
+# Sound extended non-null analysis (mirrors ARM64 `__na_analyze_nonnull_ext`):
+# 1. Single-predecessor branch-guard non-null (`bb_guard_nn[idx] = slot`).
+# 2. Local non-escaping pointer-array element non-null proof (`insn_nonnull[ri] = 1` + `is_nonnull[dst] = 1`).
+io __nx_analyze_nonnull_ext (cv:vec, start_pc, n_insns, nl, ar, is_target:i64[], def_cnt:i64[], first_def_idx:i64[], first_def_bb:i64[], slot_dom:i64[], is_nonnull:i64[], insn_nonnull:i64[], bb_guard_nn:i64[]) # @effects(read,write,alloc)
+  if n_insns <= 0
+    return 0
+  end
+  nl_sz = if nl > 0 then nl else 1 end
+  gconst_ok = array i64 nl_sz
+  gconst_val = array i64 nl_sz
+  for si in ar..nl
+    if def_cnt[si] == 1 && first_def_idx[si] >= 0 && (first_def_bb[si] == 0 || slot_dom[si] != 0)
+      dpc = start_pc + (first_def_idx[si] << 2)
+      if cv[dpc] == 1
+        gconst_ok[si] = 1
+        gconst_val[si] = cv[dpc + 2]
+      end
+    end
+  end
+
+  pred_cnt = array i64 (n_insns + 1)
+  pred_cnt[0] = 1
+  has_arr_get64 = 0
+  has_arr_set64 = 0
+  for ii in 0..n_insns
+    bb_guard_nn[ii] = (-1)
+    ipc = start_pc + (ii << 2)
+    iop = cv[ipc]
+    if iop == 37; has_arr_get64 = 1; end
+    if iop == 38; has_arr_set64 = 1; end
+    if iop != 26 && iop != 30
+      pred_cnt[ii + 1] = pred_cnt[ii + 1] + 1
+    end
+    if iop == 26 || iop == 27
+      ti = (cv[ipc + 2] - start_pc) >> 2
+      if ti >= 0 && ti <= n_insns
+        pred_cnt[ti] = pred_cnt[ti] + 1
+      end
+    end
+  end
+
+  lc_gen = array i64 nl_sz
+  lc_val = array i64 nl_sz
+  cur_g = 1
+  for ii in 0..n_insns
+    if is_target[ii] != 0
+      cur_g += 1
+    end
+    ipc = start_pc + (ii << 2)
+    iop = cv[ipc]
+    idst = cv[ipc + 1]
+    ia = cv[ipc + 2]
+    if iop == 1 && idst >= 0 && idst < nl
+      lc_gen[idst] = cur_g
+      lc_val[idst] = ia
+    elif iop == 27
+      ti = (ia - start_pc) >> 2
+      gp = idst
+      g_fall = 1
+      if ii > 0 && is_target[ii] == 0
+        pop = cv[ipc - 4]
+        pdst = cv[ipc - 3]
+        pa = cv[ipc - 2]
+        pb = cv[ipc - 1]
+        if pdst == idst && (pop == 8 || pop == 9)
+          pa_z = if pa >= 0 && pa < nl && ((gconst_ok[pa] != 0 && gconst_val[pa] == 0) || (lc_gen[pa] == cur_g && lc_val[pa] == 0)) then 1 else 0 end
+          pb_z = if pb >= 0 && pb < nl && ((gconst_ok[pb] != 0 && gconst_val[pb] == 0) || (lc_gen[pb] == cur_g && lc_val[pb] == 0)) then 1 else 0 end
+          if pb_z != 0 && pa >= 0 && pa < nl
+            gp = pa
+            g_fall = if pop == 9 then 1 else 0 end
+          elif pa_z != 0 && pb >= 0 && pb < nl
+            gp = pb
+            g_fall = if pop == 9 then 1 else 0 end
+          end
+        end
+      end
+      if gp >= 0 && gp < nl
+        edge_i = if g_fall != 0 then (ii + 1) else ti end
+        if edge_i >= 0 && edge_i < n_insns && pred_cnt[edge_i] == 1
+          bb_guard_nn[edge_i] = gp
+        end
+      end
+    else
+      if idst >= 0 && idst < nl && (iop == 2 || (iop >= 3 && iop <= 25) || (iop >= 48 && iop <= 52) || iop == 29 || iop == 31 || iop == 34 || iop == 35 || iop == 36 || iop == 37 || iop == 39 || iop == 41 || iop == 43 || iop == 45 || iop == 46 || iop == 53 || iop == 55 || iop == 56 || iop == 57 || iop == 59 || iop == 60 || iop == 61 || iop == 62 || iop == 63)
+        lc_gen[idst] = 0
+      end
+    end
+  end
+
+  if has_arr_get64 == 0 || has_arr_set64 == 0
+    return 0
+  end
+
+  arr_cand = array i64 nl_sz
+  arr_len_s = array i64 nl_sz
+  arr_len_c = array i64 nl_sz
+  arr_first_rd = array i64 nl_sz
+  n_cand = 0
+  for si in ar..nl
+    arr_first_rd[si] = n_insns
+    arr_len_s[si] = (-1)
+    arr_len_c[si] = (-1)
+    if is_nonnull[si] != 0 && def_cnt[si] == 1 && first_def_idx[si] >= 2 && first_def_bb[si] == 0
+      dii = first_def_idx[si]
+      dpc = start_pc + (dii << 2)
+      if cv[dpc] == 45 && cv[dpc + 2] == 44 && cv[dpc + 3] == 2 && is_target[dii] == 0 && is_target[dii - 1] == 0
+        if cv[dpc - 8] == 28 && cv[dpc - 7] == 0 && cv[dpc - 4] == 28 && cv[dpc - 3] == 1
+          esz_s = cv[dpc - 6]
+          len_s = cv[dpc - 2]
+          esz_ok = 0
+          if esz_s >= 0 && esz_s < nl && gconst_ok[esz_s] != 0 && gconst_val[esz_s] == 8
+            esz_ok = 1
+          elif dii >= 3 && is_target[dii - 2] == 0 && cv[dpc - 12] == 1 && cv[dpc - 11] == esz_s && cv[dpc - 10] == 8
+            esz_ok = 1
+          end
+          if esz_ok != 0 && len_s >= 0 && len_s < nl
+            arr_cand[si] = 1
+            arr_len_s[si] = len_s
+            if gconst_ok[len_s] != 0
+              arr_len_c[si] = gconst_val[len_s]
+            elif dii >= 4 && is_target[dii - 2] == 0 && is_target[dii - 3] == 0 && cv[dpc - 16] == 1 && cv[dpc - 15] == len_s
+              arr_len_c[si] = cv[dpc - 14]
+            end
+            n_cand += 1
+          end
+        end
+      end
+    end
+  end
+  if n_cand == 0
+    return 0
+  end
+
+  for ii in 0..n_insns
+    ipc = start_pc + (ii << 2)
+    iop = cv[ipc]
+    idst = cv[ipc + 1]
+    ia = cv[ipc + 2]
+    ib = cv[ipc + 3]
+    if iop == 38
+      if ia >= 0 && ia < nl; arr_cand[ia] = 0; end
+      if ib >= 0 && ib < nl; arr_cand[ib] = 0; end
+    elif iop == 37
+      if idst >= 0 && idst < nl; arr_cand[idst] = 0; end
+      if ib >= 0 && ib < nl; arr_cand[ib] = 0; end
+      if ia >= 0 && ia < nl && arr_cand[ia] != 0 && ii < arr_first_rd[ia]
+        arr_first_rd[ia] = ii
+      end
+    elif iop == 45 && idst >= 0 && idst < nl && ii == first_def_idx[idst]
+      idst = idst
+    else
+      if iop == 2 || iop == 23 || iop == 24 || iop == 25 || iop == 28 || iop == 32 || iop == 43
+        if ia >= 0 && ia < nl; arr_cand[ia] = 0; end
+      elif iop == 27 || iop == 30 || iop == 33
+        if idst >= 0 && idst < nl; arr_cand[idst] = 0; end
+      elif iop == 35
+        if ib >= 0 && ib < nl; arr_cand[ib] = 0; end
+      elif iop == 44
+        if idst >= 0 && idst < nl; arr_cand[idst] = 0; end
+        if ib >= 0 && ib < nl; arr_cand[ib] = 0; end
+      elif iop == 40 || iop == 42 || iop == 54 || iop == 58
+        if idst >= 0 && idst < nl; arr_cand[idst] = 0; end
+        if ia >= 0 && ia < nl; arr_cand[ia] = 0; end
+        if ib >= 0 && ib < nl; arr_cand[ib] = 0; end
+      elif (iop >= 3 && iop <= 22) || (iop >= 48 && iop <= 52) || iop == 39 || iop == 41 || iop == 47 || iop == 53 || iop == 57 || iop == 62
+        if ia >= 0 && ia < nl; arr_cand[ia] = 0; end
+        if ib >= 0 && ib < nl; arr_cand[ib] = 0; end
+      elif iop == 55 || iop == 56 || iop == 59
+        if idst >= 0 && idst < nl; arr_cand[idst] = 0; end
+      end
+    end
+  end
+
+  bb_def_g = array i64 nl_sz
+  bb_def_i = array i64 nl_sz
+  b_g = 1
+  for p in ar..nl
+    if arr_cand[p] == 0 || arr_first_rd[p] >= n_insns
+      continue
+    end
+    mlen_s = arr_len_s[p]
+    mlen_c = arr_len_c[p]
+    init_hdr = (-1)
+    init_exit = (-1)
+    init_iv = (-1)
+    ki = first_def_idx[p] + 1
+    while ki < arr_first_rd[p]
+      kpc = start_pc + (ki << 2)
+      kop = cv[kpc]
+      if is_target[ki] != 0
+        if kop == 10 && ki + 4 < arr_first_rd[p] && cv[kpc + 4] == 27 && cv[kpc + 5] == cv[kpc + 1]
+          civ = cv[kpc + 2]
+          cbnd = cv[kpc + 3]
+          ex_i = (cv[kpc + 6] - start_pc) >> 2
+          bnd_ok = if cbnd == mlen_s then 1 elif mlen_c > 0 && cbnd >= 0 && cbnd < nl && gconst_ok[cbnd] != 0 && gconst_val[cbnd] == mlen_c then 1 else 0 end
+          if bnd_ok != 0 && civ >= 0 && civ < nl && ex_i > ki + 3 && ex_i <= arr_first_rd[p]
+            iv_z = 0
+            if ki >= 1 && is_target[ki - 1] == 0
+              zpc = start_pc + ((ki - 1) << 2)
+              if cv[zpc] == 1 && cv[zpc + 1] == civ && cv[zpc + 2] == 0
+                iv_z = 1
+              elif cv[zpc] == 2 && cv[zpc + 1] == civ && cv[zpc + 2] >= 0 && cv[zpc + 2] < nl && gconst_ok[cv[zpc + 2]] != 0 && gconst_val[cv[zpc + 2]] == 0
+                iv_z = 1
+              end
+            end
+            if iv_z != 0
+              epc = start_pc + ((ex_i - 1) << 2)
+              if cv[epc] == 26 && ((cv[epc + 2] - start_pc) >> 2) == ki
+                apc = start_pc + ((ex_i - 2) << 2)
+                inc_ok = 0
+                if cv[apc] == 3 && cv[apc + 1] == civ && cv[apc + 2] == civ
+                  st_s = cv[apc + 3]
+                  if st_s >= 0 && st_s < nl && gconst_ok[st_s] != 0 && gconst_val[st_s] == 1
+                    inc_ok = 1
+                  elif ex_i - 3 >= ki + 2 && cv[apc - 4] == 1 && cv[apc - 3] == st_s && cv[apc - 2] == 1
+                    inc_ok = 1
+                  end
+                end
+                if inc_ok != 0
+                  body_ok = 1
+                  has_init_wr = 0
+                  bi = ki + 2
+                  while bi < (ex_i - 2)
+                    if is_target[bi] != 0; body_ok = 0; break; end
+                    bpc = start_pc + (bi << 2)
+                    bop = cv[bpc]
+                    bdst = cv[bpc + 1]
+                    if bop == 26 || bop == 27 || bop == 29 || bop == 30
+                      body_ok = 0; break
+                    end
+                    if bdst == civ && bop != 38 && bop != 40 && bop != 42 && bop != 44 && bop != 28 && bop != 32 && bop != 33 && bop != 47 && bop != 54 && bop != 58
+                      body_ok = 0; break
+                    end
+                    if bop == 38 && bdst == p && cv[bpc + 2] == civ
+                      has_init_wr = 1
+                    end
+                    bi += 1
+                  end
+                  if body_ok != 0 && has_init_wr != 0
+                    init_hdr = ki
+                    init_exit = ex_i
+                    init_iv = civ
+                    break
+                  end
+                end
+              end
+            end
+          end
+        end
+        break
+      end
+      if kop == 26 || kop == 27 || kop == 30
+        break
+      end
+      ki += 1
+    end
+    if init_hdr < 0
+      continue
+    end
+
+    all_wr_nn = 1
+    b_g += 1
+    for ii in 0..n_insns
+      if is_target[ii] != 0
+        b_g += 1
+      end
+      ipc = start_pc + (ii << 2)
+      iop = cv[ipc]
+      idst = cv[ipc + 1]
+      ia = cv[ipc + 2]
+      ib = cv[ipc + 3]
+      if iop == 38 && idst == p
+        val_ok = 0
+        if ib >= 0 && ib < nl
+          if is_nonnull[ib] != 0
+            val_ok = 1
+          elif bb_def_g[ib] == b_g
+            di = bb_def_i[ib]
+            dpc = start_pc + (di << 2)
+            dop = cv[dpc]
+            da = cv[dpc + 2]
+            db = cv[dpc + 3]
+            if dop == 34 || dop == 46
+              val_ok = 1
+            elif dop == 45 && (da == 0 || da == 1 || da == 10 || da == 20 || da == 37 || da == 44)
+              val_ok = 1
+            elif dop == 2 && da >= 0 && da < nl && is_nonnull[da] != 0
+              val_ok = 1
+            elif dop == 3 && da >= 0 && da < nl && db >= 0 && db < nl
+              base_s = (-1)
+              off_s = (-1)
+              if is_nonnull[da] != 0; base_s = da; off_s = db
+              elif is_nonnull[db] != 0; base_s = db; off_s = da
+              end
+              if base_s >= 0 && off_s >= 0
+                in_init = if ii > init_hdr && ii < init_exit then 1 else 0 end
+                if gconst_ok[off_s] != 0 && gconst_val[off_s] >= 0 && gconst_val[off_s] <= 1073741824
+                  val_ok = 1
+                elif in_init != 0 && off_s == init_iv && mlen_c > 0 && mlen_c <= 1073741824
+                  val_ok = 1
+                elif bb_def_g[off_s] == b_g
+                  odi = bb_def_i[off_s]
+                  opc = start_pc + (odi << 2)
+                  oop = cv[opc]
+                  oa = cv[opc + 2]
+                  ob = cv[opc + 3]
+                  if oop == 1 && oa >= 0 && oa <= 1073741824
+                    val_ok = 1
+                  elif oop == 14 && oa >= 0 && oa < nl && ob >= 0 && ob < nl
+                    if (gconst_ok[ob] != 0 && gconst_val[ob] >= 0 && gconst_val[ob] <= 1073741824) || (bb_def_g[ob] == b_g && cv[start_pc + (bb_def_i[ob] << 2)] == 1 && cv[start_pc + (bb_def_i[ob] << 2) + 2] >= 0 && cv[start_pc + (bb_def_i[ob] << 2) + 2] <= 1073741824)
+                      val_ok = 1
+                    end
+                  elif oop == 7 && oa >= 0 && oa < nl && ob >= 0 && ob < nl
+                    mv = (-1)
+                    if gconst_ok[ob] != 0; mv = gconst_val[ob]
+                    elif bb_def_g[ob] == b_g && cv[start_pc + (bb_def_i[ob] << 2)] == 1; mv = cv[start_pc + (bb_def_i[ob] << 2) + 2]
+                    end
+                    if mv >= 1 && mv <= 1073741824
+                      num_nn = 0
+                      if in_init != 0 && oa == init_iv && mlen_c > 0 && mlen_c <= 1073741824
+                        num_nn = 1
+                      elif in_init != 0 && bb_def_g[oa] == b_g && mlen_c > 0 && mlen_c <= 1073741824
+                        mpc = start_pc + (bb_def_i[oa] << 2)
+                        if cv[mpc] == 5
+                          ma = cv[mpc + 2]
+                          mb = cv[mpc + 3]
+                          ks = if ma == init_iv then mb elif mb == init_iv then ma else (-1) end
+                          if ks >= 0 && ks < nl
+                            kv = (-1)
+                            if gconst_ok[ks] != 0; kv = gconst_val[ks]
+                            elif bb_def_g[ks] == b_g && cv[start_pc + (bb_def_i[ks] << 2)] == 1; kv = cv[start_pc + (bb_def_i[ks] << 2) + 2]
+                            end
+                            if kv >= 0 && kv <= 1048576
+                              num_nn = 1
+                            end
+                          end
+                        end
+                      end
+                      if num_nn != 0
+                        val_ok = 1
+                      end
+                    end
+                  elif oop == 5 && in_init != 0 && mlen_c > 0 && mlen_c <= 16777216 && oa >= 0 && oa < nl && ob >= 0 && ob < nl
+                    ks = if oa == init_iv then ob elif ob == init_iv then oa else (-1) end
+                    if ks >= 0 && ks < nl
+                      kv = (-1)
+                      if gconst_ok[ks] != 0; kv = gconst_val[ks]
+                      elif bb_def_g[ks] == b_g && cv[start_pc + (bb_def_i[ks] << 2)] == 1; kv = cv[start_pc + (bb_def_i[ks] << 2) + 2]
+                      end
+                      if kv >= 0 && kv <= 64
+                        val_ok = 1
+                      end
+                    end
+                  elif oop == 17 && in_init != 0 && mlen_c > 0 && mlen_c <= 67108864 && oa == init_iv && ob >= 0 && ob < nl
+                    sv = (-1)
+                    if gconst_ok[ob] != 0; sv = gconst_val[ob]
+                    elif bb_def_g[ob] == b_g && cv[start_pc + (bb_def_i[ob] << 2)] == 1; sv = cv[start_pc + (bb_def_i[ob] << 2) + 2]
+                    end
+                    if sv >= 0 && sv <= 4
+                      val_ok = 1
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+        if val_ok == 0
+          all_wr_nn = 0
+          break
+        end
+      elif idst >= 0 && idst < nl && iop != 26 && iop != 27 && iop != 28 && iop != 30 && iop != 32 && iop != 33 && iop != 38 && iop != 40 && iop != 42 && iop != 44 && iop != 47 && iop != 54 && iop != 58
+        bb_def_g[idst] = b_g
+        bb_def_i[idst] = ii
+      end
+    end
+    if all_wr_nn == 0
+      continue
+    end
+
+    for ri in init_exit..n_insns
+      rpc = start_pc + (ri << 2)
+      if cv[rpc] == 37 && cv[rpc + 2] == p
+        dst_r = cv[rpc + 1]
+        ridx = cv[rpc + 3]
+        idx_ok = 0
+        if ridx >= 0 && ridx < nl
+          if mlen_c > 0 && gconst_ok[ridx] != 0 && gconst_val[ridx] >= 0 && gconst_val[ridx] < mlen_c
+            idx_ok = 1
+          else
+            lh = ri - 1
+            while lh >= init_exit
+              if is_target[lh] != 0
+                lpc = start_pc + (lh << 2)
+                if cv[lpc] == 10 && cv[lpc + 2] == ridx && lh + 2 <= ri && cv[lpc + 4] == 27 && cv[lpc + 5] == cv[lpc + 1]
+                  lbnd = cv[lpc + 3]
+                  lex = (cv[lpc + 6] - start_pc) >> 2
+                  lb_ok = if lbnd == mlen_s then 1 elif mlen_c > 0 && lbnd >= 0 && lbnd < nl && gconst_ok[lbnd] != 0 && gconst_val[lbnd] == mlen_c then 1 else 0 end
+                  if lb_ok != 0 && ri < lex && lex <= n_insns && lex >= lh + 4
+                    rz = 0
+                    if lh >= 1
+                      zpc = start_pc + ((lh - 1) << 2)
+                      if cv[zpc] == 1 && cv[zpc + 1] == ridx && cv[zpc + 2] == 0
+                        rz = 1
+                      elif cv[zpc] == 2 && cv[zpc + 1] == ridx && cv[zpc + 2] >= 0 && cv[zpc + 2] < nl && gconst_ok[cv[zpc + 2]] != 0 && gconst_val[cv[zpc + 2]] == 0
+                        rz = 1
+                      end
+                    end
+                    if rz != 0
+                      epc = start_pc + ((lex - 1) << 2)
+                      apc = start_pc + ((lex - 2) << 2)
+                      if cv[epc] == 26 && ((cv[epc + 2] - start_pc) >> 2) == lh && cv[apc] == 3 && cv[apc + 1] == ridx && cv[apc + 2] == ridx
+                        sts = cv[apc + 3]
+                        st_ok = if sts >= 0 && sts < nl && gconst_ok[sts] != 0 && gconst_val[sts] == 1 then 1 elif lex - 3 >= lh + 2 && cv[apc - 4] == 1 && cv[apc - 3] == sts && cv[apc - 2] == 1 then 1 else 0 end
+                        if st_ok != 0
+                          iv_clean = 1
+                          bi = lh + 2
+                          while bi < (lex - 2)
+                            bpc = start_pc + (bi << 2)
+                            bop = cv[bpc]
+                            if cv[bpc + 1] == ridx && bop != 26 && bop != 27 && bop != 28 && bop != 30 && bop != 32 && bop != 33 && bop != 38 && bop != 40 && bop != 42 && bop != 44 && bop != 47 && bop != 54 && bop != 58
+                              iv_clean = 0; break
+                            end
+                            bi += 1
+                          end
+                          if iv_clean != 0
+                            idx_ok = 1
+                            break
+                          end
+                        end
+                      end
+                    end
+                  end
+                end
+              end
+              lh -= 1
+            end
+          end
+        end
+        if idx_ok != 0
+          insn_nonnull[ri] = 1
+          if dst_r >= ar && dst_r < nl && def_cnt[dst_r] == 1 && (first_def_bb[dst_r] == 0 || slot_dom[dst_r] != 0)
+            is_nonnull[dst_r] = 1
+          end
+        end
+      end
+    end
+  end
   return 0
 
 # A mark uses downward RBP offsets: entry CUR, entry END, then saved return value.
@@ -9498,7 +9952,7 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) # @effects(read,write,alloc,trap)
     end
   end
 
-  # Sound whole-function `is_nonnull[s]` proof (single-def dominated allocator/literal pointers + MOV propagation).
+  # Sound whole-function `is_nonnull[s]` proof (single-def dominated allocator/literal pointers + MOV propagation + pointer-array elements).
   is_nonnull = array i64 nl_sz
   for si in ar..nl
     if def_cnt[si] == 1 && first_def_idx[si] >= 0 && (first_def_bb[si] == 0 || slot_dom[si] != 0)
@@ -9507,11 +9961,27 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) # @effects(read,write,alloc,trap)
       da = cv[dpc + 2]
       if dop == 34 || dop == 46
         is_nonnull[si] = 1
-      elif dop == 45 && (da == 0 || da == 10 || da == 20 || da == 37 || da == 44)
+      elif dop == 45 && (da == 0 || da == 1 || da == 10 || da == 20 || da == 37 || da == 44)
         is_nonnull[si] = 1
       end
     end
   end
+  for _mp in 0..3
+    for si in ar..nl
+      if is_nonnull[si] == 0 && def_cnt[si] == 1 && first_def_idx[si] >= 0 && (first_def_bb[si] == 0 || slot_dom[si] != 0)
+        dpc = start_pc + (first_def_idx[si] << 2)
+        if cv[dpc] == 2
+          da = cv[dpc + 2]
+          if da >= 0 && da < nl && is_nonnull[da] != 0
+            is_nonnull[si] = 1
+          end
+        end
+      end
+    end
+  end
+  insn_nonnull = array i64 (if n_insns > 0 then n_insns else 1 end)
+  bb_guard_nn = array i64 (if n_insns > 0 then n_insns else 1 end)
+  __nx_analyze_nonnull_ext cv start_pc n_insns nl ar is_target def_cnt first_def_idx first_def_bb slot_dom is_nonnull insn_nonnull bb_guard_nn
   for si in ar..nl
     if is_nonnull[si] == 0 && def_cnt[si] == 1 && first_def_idx[si] >= 0 && (first_def_bb[si] == 0 || slot_dom[si] != 0)
       dpc = start_pc + (first_def_idx[si] << 2)
@@ -10108,6 +10578,7 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) # @effects(read,write,alloc,trap)
     end
   end
   const_gen = 1
+  nn_gen = array i64 nl_sz
   cache_slot = -1
   last_was_term = 0
   __nx_st_clear nx
@@ -10181,6 +10652,9 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) # @effects(read,write,alloc,trap)
       const_gen += 1
       __nx_st_clear nx
     end
+    if bb_guard_nn[idx] >= 0
+      nn_gen[bb_guard_nn[idx]] = const_gen
+    end
     if em_phase == 0
       if !(n_lp_promo > 0 && (lp_hdr_off[idx] >= 0 || lp_wb_done[idx] != 0))
         pc_offs[idx] = bytes_len code
@@ -10193,11 +10667,27 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) # @effects(read,write,alloc,trap)
       idx += 1
       continue
     end
+    pre_idx = idx
     op = cv[pc]
     dst = cv[pc + 1]
     a = cv[pc + 2]
     b = cv[pc + 3]
     last_was_term = 0
+
+    res_nn = 0
+    if insn_nonnull[idx] != 0 || op == 34 || op == 46
+      res_nn = 1
+    elif op == 45 && (a == 0 || a == 1 || a == 10 || a == 20 || a == 37 || a == 44)
+      res_nn = 1
+    elif op == 2 && a >= 0 && a < nl && (is_nonnull[a] != 0 || nn_gen[a] == const_gen)
+      res_nn = 1
+    elif op == 3 && a >= 0 && a < nl && b >= 0 && b < nl
+      if (is_nonnull[a] != 0 || nn_gen[a] == const_gen) && (const_seen[b] == const_gen || const_seen[b] == (-1)) && const_val[b] >= 0 && const_val[b] <= 1073741824
+        res_nn = 1
+      elif (is_nonnull[b] != 0 || nn_gen[b] == const_gen) && (const_seen[a] == const_gen || const_seen[a] == (-1)) && const_val[a] >= 0 && const_val[a] <= 1073741824
+        res_nn = 1
+      end
+    end
 
     # Check if next non-dead_sc instruction is a fused JZ for CMP or NOT
     nx_jz_i = idx + 1
@@ -11774,39 +12264,51 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) # @effects(read,write,alloc,trap)
         end
       end
     elif op == 37 || op == 39 || op == 41
-      # ARR_GET_{I64,U8,I32}: fold constant i32 index directly into `[base + disp]`! Uses ONLY `RAX, RCX, RDX`.
+      # ARR_GET_{I64,U8,I32}: fold constant i32 index directly into `[base + disp]`; elide null guard when proven non-null!
       sh = if op == 37 then 3 else (if op == 41 then 2 else 0 end) end
       dreg = if fuse_ret != 0 then (-1) else reg_of_slot[eff_dst] end
+      a_nn = if a >= 0 && a < nl && (is_nonnull[a] != 0 || nn_gen[a] == const_gen) then 1 else 0 end
       if (const_seen[b] == const_gen || const_seen[b] == (-1)) && const_val[b] >= (-268435456) && const_val[b] <= 268435455
         disp = const_val[b] << sh
         pr = __nx_load_op_ro nx a (X64_RDX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
         out_reg = if dreg >= 0 then dreg else X64_RAX end
-        if out_reg != pr
-          __nx_zero_reg code out_reg
+        j0 = -1
+        if a_nn == 0
+          if out_reg != pr
+            __nx_zero_reg code out_reg
+          end
+          x64_test_rr code pr pr
+          j0 = __nx_jcc_rel8 code (X64_CC_E)
         end
-        x64_test_rr code pr pr
-        j0 = __nx_jcc_rel8 code (X64_CC_E)
         if op == 37; x64_load_i64 code out_reg pr disp; end
         if op == 39; x64_load_u8 code out_reg pr disp; end
         if op == 41; x64_load_i32 code out_reg pr disp; end
-        __nx_patch_rel8 code j0 (bytes_len code)
+        if j0 >= 0; __nx_patch_rel8 code j0 (bytes_len code); end
+      elif op == 39 && a_nn != 0
+        pr = __nx_load_op_ro nx a (X64_RDX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        ir = __nx_load_op_ro nx b (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        out_reg = if dreg >= 0 then dreg else X64_RAX end
+        x64_load_u8_idx code out_reg pr ir
       else
         pr = __nx_load_op_ro nx a (X64_RDX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
         ir = __nx_load_op_ro nx b (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
         out_reg = if dreg >= 0 then dreg else X64_RAX end
-        if out_reg == ir && out_reg != pr
-          x64_mov_rr code (X64_RCX) ir
-          ir = X64_RCX
+        j0 = -1
+        if a_nn == 0
+          if out_reg == ir && out_reg != pr
+            x64_mov_rr code (X64_RCX) ir
+            ir = X64_RCX
+          end
+          if out_reg != pr
+            __nx_zero_reg code out_reg
+          end
+          x64_test_rr code pr pr
+          j0 = __nx_jcc_rel8 code (X64_CC_E)
         end
-        if out_reg != pr
-          __nx_zero_reg code out_reg
-        end
-        x64_test_rr code pr pr
-        j0 = __nx_jcc_rel8 code (X64_CC_E)
         if op == 37; x64_load_i64_sib code out_reg pr ir 3; end
         if op == 39; x64_load_u8_idx code out_reg pr ir; end
         if op == 41; x64_load_i32_sib code out_reg pr ir 2; end
-        __nx_patch_rel8 code j0 (bytes_len code)
+        if j0 >= 0; __nx_patch_rel8 code j0 (bytes_len code); end
       end
       if fuse_ret != 0
         __nx_mov_rr code (X64_RAX) out_reg
@@ -11831,38 +12333,57 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) # @effects(read,write,alloc,trap)
         end
       end
     elif op == 38 || op == 40 || op == 42
-      # ARR_SET_{I64,U8,I32}: fold constant i32 index directly into `[base + disp]`! Uses ONLY `RAX, RCX, RDX`.
+      # ARR_SET_{I64,U8,I32}: fold constant i32 index directly into `[base + disp]`; elide null guard when proven non-null!
       sh = if op == 38 then 3 else (if op == 42 then 2 else 0 end) end
+      d_nn = if dst >= 0 && dst < nl && (is_nonnull[dst] != 0 || nn_gen[dst] == const_gen) then 1 else 0 end
       if (const_seen[a] == const_gen || const_seen[a] == (-1)) && const_val[a] >= (-268435456) && const_val[a] <= 268435455
         disp = const_val[a] << sh
         pr = __nx_load_op_ro nx dst (X64_RDX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
         vr = __nx_load_op_ro nx b (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
-        x64_test_rr code pr pr
-        j0 = __nx_jcc_rel8 code (X64_CC_E)
+        j0 = -1
+        if d_nn == 0
+          x64_test_rr code pr pr
+          j0 = __nx_jcc_rel8 code (X64_CC_E)
+        end
         if op == 38; x64_store_i64 code pr disp vr; end
         if op == 40; x64_store_u8 code pr disp vr; end
         if op == 42; x64_store_i32 code pr disp vr; end
-        __nx_patch_rel8 code j0 (bytes_len code)
-      else
-        pr = __nx_load_op nx dst (X64_RDX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
-        ir = __nx_load_op nx a (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        if j0 >= 0; __nx_patch_rel8 code j0 (bytes_len code); end
+      elif op == 40 && d_nn != 0
+        pr = __nx_load_op_ro nx dst (X64_RDX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        ir = __nx_load_op_ro nx a (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        if pr == (X64_RAX); x64_mov_rr code (X64_RDX) (X64_RAX); pr = X64_RDX; end
+        if ir == (X64_RAX); x64_mov_rr code (X64_RCX) (X64_RAX); ir = X64_RCX; end
         vr = __nx_load_op nx b (X64_RAX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
         if vr == (X64_RAX) && b != cache_slot
           cache_slot = -1
         end
-        x64_test_rr code pr pr
-        j0 = __nx_jcc_rel8 code (X64_CC_E)
+        x64_store_u8_idx code pr ir vr
+      else
+        pr = __nx_load_op nx dst (X64_RDX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        ir = __nx_load_op nx a (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        if pr == (X64_RAX); x64_mov_rr code (X64_RDX) (X64_RAX); pr = X64_RDX; end
+        if ir == (X64_RAX); x64_mov_rr code (X64_RCX) (X64_RAX); ir = X64_RCX; end
+        vr = __nx_load_op nx b (X64_RAX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        if vr == (X64_RAX) && b != cache_slot
+          cache_slot = -1
+        end
+        j0 = -1
+        if d_nn == 0
+          x64_test_rr code pr pr
+          j0 = __nx_jcc_rel8 code (X64_CC_E)
+        end
         if op == 38; x64_store_i64_sib code pr ir 3 vr; end
         if op == 40; x64_store_u8_idx code pr ir vr; end
         if op == 42; x64_store_i32_sib code pr ir 2 vr; end
-        __nx_patch_rel8 code j0 (bytes_len code)
+        if j0 >= 0; __nx_patch_rel8 code j0 (bytes_len code); end
       end
     elif op == 43
       # FIELD_GET dst, ptr_slot=a, byte_off=b — direct `[pr + b]` into `dreg`! Uses ONLY `RDX` + `out_reg`.
       dreg = if fuse_ret != 0 then (-1) else reg_of_slot[eff_dst] end
       pr = __nx_load_op_ro nx a (X64_RDX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
       out_reg = if dreg >= 0 then dreg else X64_RAX end
-      f_nn = if a >= 0 && a < nl && is_nonnull[a] != 0 then 1 else 0 end
+      f_nn = if a >= 0 && a < nl && (is_nonnull[a] != 0 || nn_gen[a] == const_gen) then 1 else 0 end
       j0 = -1
       if f_nn == 0
         if out_reg != pr
@@ -11899,7 +12420,7 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) # @effects(read,write,alloc,trap)
       # FIELD_SET ptr_slot=dst, byte_off=a, val_slot=b — uses ONLY `RCX, RDX`.
       pr = __nx_load_op_ro nx dst (X64_RDX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
       vr = __nx_load_op_ro nx b (X64_RCX) cache_slot const_seen const_val const_gen reg_of_slot slot_off
-      f_nn = if dst >= 0 && dst < nl && is_nonnull[dst] != 0 then 1 else 0 end
+      f_nn = if dst >= 0 && dst < nl && (is_nonnull[dst] != 0 || nn_gen[dst] == const_gen) then 1 else 0 end
       j0 = -1
       if f_nn == 0
         x64_test_rr code pr pr
@@ -11910,7 +12431,7 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) # @effects(read,write,alloc,trap)
     elif op == 45
       need_bres = if fuse_ret != 0 || use_cnt[eff_dst] != 0 then 1 else 0 end
       off_nn = if has_mod_or_buf != 0 && b >= 2 && arg_slots[1] >= 0 && arg_slots[1] < nl && is_nonneg[arg_slots[1]] != 0 then 1 else 0 end
-      ptr_nn = if b >= 1 && arg_slots[0] >= 0 && arg_slots[0] < nl && is_nonnull[arg_slots[0]] != 0 then 1 else 0 end
+      ptr_nn = if b >= 1 && arg_slots[0] >= 0 && arg_slots[0] < nl && (is_nonnull[arg_slots[0]] != 0 || nn_gen[arg_slots[0]] == const_gen) then 1 else 0 end
       __nx_emit_builtin nx a b (need_bres | (off_nn << 1) | (ptr_nn << 2)) arg_slots cache_slot const_seen const_val const_gen reg_of_slot slot_off
       __nx_st_clear nx
       if fuse_ret != 0
@@ -12000,6 +12521,23 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) # @effects(read,write,alloc,trap)
       x64_mov_ri code (X64_RAX) nx.image_target
       cache_slot = __nx_store_res nx eff_dst (X64_RAX) use_cnt skip_slot reg_of_slot slot_off
       const_seen[eff_dst] = 0
+    end
+
+    if idx == pre_idx || (fuse_mov != 0 && idx == pre_idx + 1)
+      if eff_dst >= 0 && eff_dst < nl && op != 26 && op != 27 && op != 28 && op != 30 && op != 32 && op != 33 && op != 38 && op != 40 && op != 42 && op != 44 && op != 47 && op != 54 && op != 58
+        nn_gen[eff_dst] = if res_nn != 0 then const_gen else 0 end
+      end
+    else
+      ki_nn = pre_idx
+      while ki_nn <= idx && ki_nn < n_insns
+        kpc_nn = start_pc + (ki_nn << 2)
+        kop_nn = cv[kpc_nn]
+        kdst_nn = cv[kpc_nn + 1]
+        if kdst_nn >= 0 && kdst_nn < nl && kop_nn != 26 && kop_nn != 27 && kop_nn != 28 && kop_nn != 30 && kop_nn != 32 && kop_nn != 33 && kop_nn != 38 && kop_nn != 40 && kop_nn != 42 && kop_nn != 44 && kop_nn != 47 && kop_nn != 54 && kop_nn != 58
+          nn_gen[kdst_nn] = 0
+        end
+        ki_nn += 1
+      end
     end
 
     pc += 4
