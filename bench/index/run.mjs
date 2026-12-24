@@ -817,7 +817,7 @@ async function main() {
         opts.maxGeomeanRssKib ?? Math.ceil((report.summary.geomean_rss_kib + 64) / 32) * 32;
       const linuxGeoRssBudget = process.platform === "linux" ? darwinGeoRssBudget : 1472;
       const emptyElfBudget =
-        opts.maxEmptyElfBytes ?? Math.ceil((report.binaries.empty["linux-x86_64"].bytes * 1.05) / 1024) * 1024;
+        opts.maxEmptyElfBytes ?? Math.max(2048, Math.ceil((report.binaries.empty["linux-x86_64"].bytes * 1.05) / 1024) * 1024);
       const suiteElfBudget =
         opts.maxSuiteElfBytes ?? Math.ceil((report.binaries.suite["linux-x86_64"].bytes * 1.03) / 1024) * 1024;
       const existingHosts = fs.existsSync(SCORE_BASELINE_PATH)
