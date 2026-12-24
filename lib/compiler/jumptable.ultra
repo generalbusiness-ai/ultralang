@@ -1,0 +1,445 @@
+// UltraLang Self-Hosting Compiler: Dense Integer `match` Jump-Table Recognizer
+// Read-only CFG pattern pass shared across ARM64, x86-64, RISC-V 64, Wasm, and C99.
+//
+// Recognizes linear chains of >= 8 dense integer-literal equality comparisons
+// (`OP_CONST` + `OP_EQ` [+ `OP_OR` for `a | b =>`] + `OP_JZ`) against the same
+// scrutinee slot, with:
+//   - No side effects, guards, payload loads, or escaping temps in any test block
+//   - Unique predecessor for every intermediate test block `b_1 .. b_{m-1}`
+//     (proves no fallthrough from prior arm body and no external jump into chain)
+//   - Overflow-safe span `max_val - min_val <= 2048` and `span + 1 <= 2 * distinct`
+//   - Exact first-match-wins semantics for duplicate literals and default target
+//
+// Never mutates `u.code`, preserves IR/regalloc verifier invariants and `S2 == S3`.
+
+struct JumpTablePlan
+  n_tables: i64
+  jt_head: i64[]
+  jt_skip: i64[]
+  jt_is_tgt: i64[]
+  jt_skip_end: vec
+  jt_scrut: vec
+  jt_min: vec
+  jt_len: vec
+  jt_def: vec
+  jt_off: vec
+  jt_targets: vec
+end
+
+fn __jt_lookup_const (cv:vec, start_pc, head_idx, def_cnt:i64[], first_def_idx:i64[], blk_c_slot:i64[], blk_c_val:i64[], blk_c_n, s, out_val:i64[]) -> i64 effects(read,write)
+  for ci in 0..blk_c_n
+    if blk_c_slot[ci] == s
+      out_val[0] = blk_c_val[ci]
+      return 1
+    end
+  end
+  if s >= 0 && def_cnt[s] == 1
+    di = first_def_idx[s]
+    if di >= 0 && di < head_idx
+      dpc = start_pc + (di << 2)
+      if cv[dpc] == 1
+        out_val[0] = cv[dpc + 2]
+        return 1
+      end
+    end
+  end
+  return 0
+end
+
+// Match a single test block starting at `b_start`:
+//   (OP_CONST | OP_EQ(scrut, const) | OP_OR(eq, eq))* OP_JZ(acc, next_pc)
+// Returns `jz_idx` on match, or `-1` on mismatch.
+// Outputs:
+//   out_meta[0] = scrutinee slot
+//   out_meta[1] = next_idx (OP_JZ branch target)
+//   out_meta[2] = count of case values appended into `out_vals[0..]`
+fn __jt_match_block (cv:vec, start_pc, n_insns, nl, head_idx, b_start, want_scrut, pred_cnt:i64[], def_cnt:i64[], first_def_idx:i64[], last_use_idx:i64[], has_dead_sc, dead_sc:i64[], out_meta:i64[], out_vals:i64[]) -> i64 effects(read,write,alloc)
+  blk_c_slot = array i64 32
+  blk_c_val = array i64 32
+  blk_c_n = 0
+  blk_def = array i64 64
+  blk_def_n = 0
+  blk_eq = array i64 32
+  blk_eq_n = 0
+  val_cnt = 0
+  or_cnt = 0
+  eq_cnt = 0
+  cur_scrut = want_scrut
+  cval_box = array i64 1
+
+  lim = b_start + 64
+  if lim > n_insns; lim = n_insns; end
+  p = b_start
+  while p < lim
+    if p > b_start && pred_cnt[p] != 1
+      return -1
+    end
+    if has_dead_sc != 0 && dead_sc[p] != 0
+      return -1
+    end
+    pc = start_pc + (p << 2)
+    op = cv[pc]
+    dst = cv[pc + 1]
+    a = cv[pc + 2]
+    b = cv[pc + 3]
+
+    if op == 1
+      if dst < 0 || dst >= nl || def_cnt[dst] != 1 || first_def_idx[dst] != p
+        return -1
+      end
+      if blk_c_n >= 32 || blk_def_n >= 64
+        return -1
+      end
+      blk_c_slot[blk_c_n] = dst
+      blk_c_val[blk_c_n] = a
+      blk_c_n += 1
+      blk_def[blk_def_n] = dst
+      blk_def_n += 1
+    elif op == 8
+      if dst < 0 || dst >= nl || def_cnt[dst] != 1 || first_def_idx[dst] != p
+        return -1
+      end
+      if a < 0 || a >= nl || b < 0 || b >= nl
+        return -1
+      end
+      if blk_eq_n >= 32 || val_cnt >= 32 || blk_def_n >= 64
+        return -1
+      end
+      // Check (a == scrut, b == const) or (b == scrut, a == const)
+      found_c = 0
+      sc = -1
+      if (__jt_lookup_const cv start_pc head_idx def_cnt first_def_idx blk_c_slot blk_c_val blk_c_n b cval_box) != 0
+        // Ensure `a` is not itself a block-local constant slot
+        a_is_bc = 0
+        for ci in 0..blk_c_n
+          if blk_c_slot[ci] == a; a_is_bc = 1; end
+        end
+        if a_is_bc == 0
+          found_c = 1
+          sc = a
+        end
+      end
+      if found_c == 0 && (__jt_lookup_const cv start_pc head_idx def_cnt first_def_idx blk_c_slot blk_c_val blk_c_n a cval_box) != 0
+        b_is_bc = 0
+        for ci in 0..blk_c_n
+          if blk_c_slot[ci] == b; b_is_bc = 1; end
+        end
+        if b_is_bc == 0
+          found_c = 1
+          sc = b
+        end
+      end
+      if found_c == 0 || sc < 0 || sc == dst
+        return -1
+      end
+      if cur_scrut < 0
+        cur_scrut = sc
+      elif sc != cur_scrut
+        return -1
+      end
+      out_vals[val_cnt] = cval_box[0]
+      val_cnt += 1
+      eq_cnt += 1
+      blk_eq[blk_eq_n] = dst
+      blk_eq_n += 1
+      blk_def[blk_def_n] = dst
+      blk_def_n += 1
+    elif op == 15 || op == 20
+      if dst < 0 || dst >= nl || def_cnt[dst] != 1 || first_def_idx[dst] != p
+        return -1
+      end
+      if blk_eq_n >= 32 || blk_def_n >= 64
+        return -1
+      end
+      // Both operands must be eq/or results produced in this block
+      ha = 0; hb = 0
+      for ei in 0..blk_eq_n
+        if blk_eq[ei] == a; ha = 1; end
+        if blk_eq[ei] == b; hb = 1; end
+      end
+      if ha == 0 || hb == 0 || a == b
+        return -1
+      end
+      or_cnt += 1
+      blk_eq[blk_eq_n] = dst
+      blk_eq_n += 1
+      blk_def[blk_def_n] = dst
+      blk_def_n += 1
+    elif op == 27
+      if eq_cnt == 0 || or_cnt != eq_cnt - 1 || blk_eq_n == 0
+        return -1
+      end
+      if dst != blk_eq[blk_eq_n - 1]
+        return -1
+      end
+      // Verify no block-local temp escapes past this OP_JZ
+      for di in 0..blk_def_n
+        ds = blk_def[di]
+        if last_use_idx[ds] > p
+          return -1
+        end
+      end
+      next_idx = (a - start_pc) >> 2
+      if next_idx <= p || next_idx > n_insns
+        return -1
+      end
+      out_meta[0] = cur_scrut
+      out_meta[1] = next_idx
+      out_meta[2] = val_cnt
+      return p
+    else
+      return -1
+    end
+    p += 1
+  end
+  return -1
+end
+
+fn jt_analyze_fn (cv:vec, start_pc, n_insns, nl, min_head_idx, def_cnt:i64[], first_def_idx:i64[], last_use_idx:i64[], has_dead_sc, dead_sc:i64[]) -> JumpTablePlan effects(read,write,alloc)
+  sz = if n_insns > 0 then n_insns + 1 else 2 end
+  jt_head = array i64 sz
+  jt_skip = array i64 sz
+  jt_is_tgt = array i64 sz
+  for i in 0..sz
+    jt_head[i] = (-1)
+  end
+
+  plan = alloc JumpTablePlan
+  plan.n_tables = 0
+  plan.jt_head = jt_head
+  plan.jt_skip = jt_skip
+  plan.jt_is_tgt = jt_is_tgt
+  plan.jt_skip_end = vec_new 4
+  plan.jt_scrut = vec_new 4
+  plan.jt_min = vec_new 4
+  plan.jt_len = vec_new 4
+  plan.jt_def = vec_new 4
+  plan.jt_off = vec_new 4
+  plan.jt_targets = vec_new 16
+
+  if n_insns < 24 || nl <= 0
+    return plan
+  end
+
+  // Compute exact CFG predecessor counts (branches + fallthrough)
+  pred_cnt = array i64 sz
+  for i in 0..n_insns
+    pc = start_pc + (i << 2)
+    op = cv[pc]
+    if op == 26
+      t = (cv[pc + 2] - start_pc) >> 2
+      if t >= 0 && t <= n_insns; pred_cnt[t] = pred_cnt[t] + 1; end
+    elif op == 27
+      t = (cv[pc + 2] - start_pc) >> 2
+      if t >= 0 && t <= n_insns; pred_cnt[t] = pred_cnt[t] + 1; end
+      pred_cnt[i + 1] = pred_cnt[i + 1] + 1
+    elif op != 30
+      pred_cnt[i + 1] = pred_cnt[i + 1] + 1
+    end
+  end
+
+  meta = array i64 4
+  bvals = array i64 32
+  c_vals = vec_new 32
+  c_tgts = vec_new 32
+  b_starts = vec_new 32
+  b_jzs = vec_new 32
+
+  hi = if min_head_idx > 0 then min_head_idx else 0 end
+  while hi < n_insns
+    if jt_skip[hi] != 0
+      hi += 1
+      continue
+    end
+    // Quick filter: test block must begin with OP_CONST (1) or OP_EQ (8)
+    hop = cv[start_pc + (hi << 2)]
+    if hop != 1 && hop != 8
+      hi += 1
+      continue
+    end
+    jz0 = __jt_match_block cv start_pc n_insns nl hi hi (-1) pred_cnt def_cnt first_def_idx last_use_idx has_dead_sc dead_sc meta bvals
+    if jz0 < 0
+      hi += 1
+      continue
+    end
+    scrut = meta[0]
+    next_i = meta[1]
+    nv0 = meta[2]
+
+    vec_clear c_vals
+    vec_clear c_tgts
+    vec_clear b_starts
+    vec_clear b_jzs
+    vec_push b_starts hi
+    vec_push b_jzs jz0
+    for vi in 0..nv0
+      vec_push c_vals bvals[vi]
+      vec_push c_tgts (jz0 + 1)
+    end
+
+    // Follow chain of subsequent test blocks b_1 .. b_{m-1}
+    cur = next_i
+    blocks = 1
+    while cur < n_insns && blocks < 2048
+      if pred_cnt[cur] != 1 || jt_skip[cur] != 0
+        break
+      end
+      jzk = __jt_match_block cv start_pc n_insns nl hi cur scrut pred_cnt def_cnt first_def_idx last_use_idx has_dead_sc dead_sc meta bvals
+      if jzk < 0
+        break
+      end
+      vec_push b_starts cur
+      vec_push b_jzs jzk
+      nvk = meta[2]
+      for vi in 0..nvk
+        vec_push c_vals bvals[vi]
+        vec_push c_tgts (jzk + 1)
+      end
+      cur = meta[1]
+      blocks += 1
+    end
+
+    def_idx = cur
+    total_pairs = vec_len c_vals
+    if total_pairs >= 8
+      min_v = c_vals[0]
+      max_v = c_vals[0]
+      for pi in 1..total_pairs
+        v = c_vals[pi]
+        if v < min_v; min_v = v; end
+        if v > max_v; max_v = v; end
+      end
+
+      // Overflow-safe span check for full signed i64 range (including MIN_I64/MAX_I64)
+      span_ok = 1
+      if min_v < 0 && max_v > 0 && (max_v > 2048 || min_v < (-2048))
+        span_ok = 0
+      end
+      span = 0
+      if span_ok != 0
+        span = max_v - min_v
+        if span < 0 || span > 2048
+          span_ok = 0
+        end
+      end
+
+      if span_ok != 0
+        tlen = span + 1
+        seen = array i64 tlen
+        tgts = array i64 tlen
+        for ti in 0..tlen
+          tgts[ti] = def_idx
+        end
+        distinct = 0
+        for pi in 0..total_pairs
+          off = c_vals[pi] - min_v
+          if seen[off] == 0
+            seen[off] = 1
+            tgts[off] = c_tgts[pi]
+            distinct += 1
+          end
+        end
+
+        if distinct >= 8 && tlen <= (distinct << 1)
+          // Commit jump table!
+          jid = plan.n_tables
+          plan.n_tables = jid + 1
+          jt_head[hi] = jid
+          sk_end:vec = plan.jt_skip_end
+          j_sc:vec = plan.jt_scrut
+          j_mn:vec = plan.jt_min
+          j_ln:vec = plan.jt_len
+          j_df:vec = plan.jt_def
+          j_of:vec = plan.jt_off
+          j_tg:vec = plan.jt_targets
+          vec_push sk_end (jz0 + 1)
+          vec_push j_sc scrut
+          vec_push j_mn min_v
+          vec_push j_ln tlen
+          vec_push j_df def_idx
+          vec_push j_of (vec_len j_tg)
+          for ti in 0..tlen
+            tt = tgts[ti]
+            vec_push j_tg tt
+            if tt >= 0 && tt <= n_insns
+              jt_is_tgt[tt] = 1
+            end
+          end
+          if def_idx >= 0 && def_idx <= n_insns
+            jt_is_tgt[def_idx] = 1
+          end
+          // Mark all test-block instructions b_0..b_{m-1} as replaced
+          nb = vec_len b_starts
+          for bi in 0..nb
+            bs = b_starts[bi]
+            be = b_jzs[bi]
+            for ki in bs..(be + 1)
+              jt_skip[ki] = 1
+            end
+          end
+          hi = jz0 + 1
+          continue
+        end
+      end
+    end
+
+    hi += 1
+  end
+
+  return plan
+end
+
+// Standalone wrapper that computes def/use metadata internally (for C99 and tests).
+fn jt_analyze_fn_simple (cv:vec, start_pc, n_insns, nl) -> JumpTablePlan effects(read,write,alloc)
+  nl_sz = if nl > 0 then nl else 1 end
+  def_cnt = array i64 nl_sz
+  first_def_idx = array i64 nl_sz
+  last_use_idx = array i64 nl_sz
+  for i in 0..nl_sz
+    first_def_idx[i] = (-1)
+    last_use_idx[i] = (-1)
+  end
+  for si in 0..n_insns
+    pc = start_pc + (si << 2)
+    sop = cv[pc]
+    sdst = cv[pc + 1]
+    sa = cv[pc + 2]
+    sb = cv[pc + 3]
+    u0 = (-1); u1 = (-1); u2 = (-1); d0 = (-1)
+    if (sop >= 1 && sop <= 25) || (sop >= 48 && sop <= 52) || sop == 62 || sop == 63 || (sop >= 65 && sop <= 78)
+      d0 = sdst
+      if sop >= 2; u0 = sa; end
+      if (sop >= 3 && sop <= 22) || (sop >= 48 && sop <= 52) || sop == 62 || (sop >= 65 && sop <= 74); u1 = sb; end
+    elif sop == 27 || sop == 30 || sop == 33
+      u0 = sdst
+    elif sop == 28 || sop == 32
+      u0 = sa
+    elif sop == 29 || sop == 31 || sop == 34 || sop == 36 || sop == 45 || sop == 46 || sop == 55 || sop == 60 || sop == 61 || sop == 64
+      if sop == 64; u0 = sa; end
+      d0 = sdst
+    elif sop == 35
+      u0 = sb
+      d0 = sdst
+    elif sop == 37 || sop == 39 || sop == 41 || sop == 43 || sop == 53 || sop == 56 || sop == 57
+      u0 = sa
+      if sop != 43; u1 = sb; end
+      d0 = sdst
+    elif sop == 38 || sop == 40 || sop == 42 || sop == 44 || sop == 54 || sop == 58
+      u0 = sdst
+      if sop != 44; u1 = sa; end
+      u2 = sb
+    elif sop == 47
+      if sa >= 0; u0 = sa; end
+      if sb >= 0; u1 = sb; end
+    end
+    if u0 >= 0 && u0 < nl; last_use_idx[u0] = si; end
+    if u1 >= 0 && u1 < nl; last_use_idx[u1] = si; end
+    if u2 >= 0 && u2 < nl; last_use_idx[u2] = si; end
+    if d0 >= 0 && d0 < nl
+      def_cnt[d0] = def_cnt[d0] + 1
+      if first_def_idx[d0] < 0; first_def_idx[d0] = si; end
+    end
+  end
+  empty_dsc = array i64 1
+  return jt_analyze_fn cv start_pc n_insns nl 0 def_cnt first_def_idx last_use_idx 0 empty_dsc
+end

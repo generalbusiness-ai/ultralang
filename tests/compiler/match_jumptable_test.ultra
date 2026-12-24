@@ -1,0 +1,455 @@
+// Dense integer `match` jump-table regression & codegen verification suite
+// Verifies:
+//   - PC-relative jump table emission on ARM64 (`adr`+`ldrsw`+`add`+`br`),
+//     x86-64 (`lea [rip+...]`+`movsxd`+`add`+`jmp`), RV64 (`auipc`+`lw`+`add`+`jalr`),
+//     and C99 (`switch`).
+//   - Non-emission for sparse matches, <8 arms, and guarded arms.
+//   - Exhaustive runtime coverage: 0-based dense, negative keys, spanning-zero with holes,
+//     large positive offset (>4095), MIN_I64/MAX_I64 edge ranges, 2^32 truncation traps,
+//     OR patterns, duplicate keys (first-arm-wins), no-default fallthrough, nested dense
+//     match, guarded arms, sparse fallback, and payload enum match.
+
+use compiler/ir
+use compiler/arm64
+use compiler/x86_64
+use compiler/riscv64
+use compiler/c99
+
+enum _JtOpt
+  JtNone
+  JtVal(v: i64)
+  JtPair(a: i64, b: i64)
+end
+
+fn _jt_dense_16 (k:i64) -> i64 effects(pure)
+  return match k
+    0 => 100
+    1 => 101
+    2 => 104
+    3 => 109
+    4 => 116
+    5 => 125
+    6 => 136
+    7 => 149
+    8 => 164
+    9 => 181
+    10 => 200
+    11 => 221
+    12 => 244
+    13 => 269
+    14 => 296
+    15 => 325
+    _ => -999
+  end
+
+fn _jt_neg_10 (k:i64) -> i64 effects(pure)
+  return match k
+    -10 => 10
+    -9 => 9
+    -8 => 8
+    -7 => 7
+    -6 => 6
+    -5 => 5
+    -4 => 4
+    -3 => 3
+    -2 => 2
+    -1 => 1
+    _ => -1
+  end
+
+fn _jt_span_zero_holes (k:i64) -> i64 effects(pure)
+  // 9 distinct cases in [-5..5] (span=10, len=11 <= 18); holes at -2 and 3 must hit default!
+  return match k
+    -5 => 50
+    -4 => 40
+    -3 => 30
+    -1 => 10
+    0 => 0
+    1 => 11
+    2 => 22
+    4 => 44
+    5 => 55
+    _ => 777
+  end
+
+fn _jt_large_offset (k:i64) -> i64 effects(pure)
+  // min_v = 100000 (> 4095, exercises full 64-bit imm subtraction path)
+  return match k
+    100000 => 1
+    100001 => 2
+    100002 => 3
+    100003 => 4
+    100004 => 5
+    100005 => 6
+    100006 => 7
+    100007 => 8
+    100008 => 9
+    100009 => 10
+    _ => -7
+  end
+
+fn _jt_near_min_i64 (k:i64) -> i64 effects(pure)
+  return match k
+    -9223372036854775808 => 11
+    -9223372036854775807 => 12
+    -9223372036854775806 => 13
+    -9223372036854775805 => 14
+    -9223372036854775804 => 15
+    -9223372036854775803 => 16
+    -9223372036854775802 => 17
+    -9223372036854775801 => 18
+    -9223372036854775800 => 19
+    _ => -11
+  end
+
+fn _jt_near_max_i64 (k:i64) -> i64 effects(pure)
+  return match k
+    9223372036854775799 => 21
+    9223372036854775800 => 22
+    9223372036854775801 => 23
+    9223372036854775802 => 24
+    9223372036854775803 => 25
+    9223372036854775804 => 26
+    9223372036854775805 => 27
+    9223372036854775806 => 28
+    9223372036854775807 => 29
+    _ => -21
+  end
+
+fn _jt_or_and_dup (k:i64) -> i64 effects(pure)
+  return match k
+    0 | 1 => 10
+    2 => 20
+    3 | 4 | 5 => 35
+    2 => 9999
+    6 => 60
+    7 => 70
+    8 => 80
+    _ => -5
+  end
+
+fn _jt_no_default (k:i64) -> i64 effects(pure)
+  acc = 500
+  match k
+    0 => acc = 10
+    1 => acc = 11
+    2 => acc = 12
+    3 => acc = 13
+    4 => acc = 14
+    5 => acc = 15
+    6 => acc = 16
+    7 => acc = 17
+  end
+  return acc
+
+fn _jt_nested (a:i64, b:i64) -> i64 effects(pure)
+  return match a
+    0 => 1
+    1 => 2
+    2 => 3
+    3 => match b
+      10 => 100
+      11 => 110
+      12 => 120
+      13 => 130
+      14 => 140
+      15 => 150
+      16 => 160
+      17 => 170
+      _ => 199
+    end
+    4 => 5
+    5 => 6
+    6 => 7
+    7 => 8
+    _ => -1
+  end
+
+fn _jt_sparse (k:i64) -> i64 effects(pure)
+  return match k
+    0 => 1
+    100 => 2
+    200 => 3
+    300 => 4
+    400 => 5
+    500 => 6
+    600 => 7
+    700 => 8
+    800 => 9
+    900 => 10
+    _ => -42
+  end
+
+fn _jt_guarded (k:i64, flag:i64) -> i64 effects(pure)
+  if k == 0 && flag != 0; return 10
+  elif k == 1 && flag != 0; return 11
+  elif k == 2 && flag != 0; return 12
+  elif k == 3 && flag != 0; return 13
+  elif k == 4 && flag != 0; return 14
+  elif k == 5 && flag != 0; return 15
+  elif k == 6 && flag != 0; return 16
+  elif k == 7 && flag != 0; return 17
+  elif k == 8 && flag != 0; return 18
+  elif k == 9 && flag != 0; return 19
+  else; return -88
+  end
+
+fn _jt_payload (o: _JtOpt) -> i64 effects(read)
+  match o
+    JtNone => return 0
+    JtVal(v) => return v + 10
+    JtPair(a, b) => return a * 100 + b
+  end
+end
+
+fn _jt_has_u32_le (b:bytes, needle) -> i64 effects(read)
+  n = bytes_len b
+  i = 0
+  while i + 4 <= n
+    w = b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)
+    if w == needle
+      return 1
+    end
+    i += 4
+  end
+  return 0
+
+fn _jt_has_x64_seq (b:bytes) -> i64 effects(read)
+  // `movsxd rax, dword ptr [rcx + rax*4]; add rcx, rax; jmp rcx`
+  // bytes: 48 63 04 81 48 01 C1 FF E1
+  n = bytes_len b
+  i = 0
+  while i + 9 <= n
+    if b[i] == 0x48 && b[i + 1] == 0x63 && b[i + 2] == 0x04 && b[i + 3] == 0x81 && b[i + 4] == 0x48 && b[i + 5] == 0x01 && b[i + 6] == 0xC1 && b[i + 7] == 0xFF && b[i + 8] == 0xE1
+      return 1
+    end
+    i += 1
+  end
+  return 0
+
+fn _jt_has_substr (b:bytes, sub:bytes) -> i64 effects(read)
+  n = bytes_len b
+  m = bytes_len sub
+  if m == 0 || n < m; return 0; end
+  i = 0
+  while i + m <= n
+    ok = 1
+    for j in 0..m
+      if b[i + j] != sub[j]
+        ok = 0
+        break
+      end
+    end
+    if ok != 0; return 1; end
+    i += 1
+  end
+  return 0
+
+test match_jumptable_runtime_semantics
+  min_i64 = (-9223372036854775807) - 1
+  max_i64 = 9223372036854775807
+
+  // Dense 0..15 + boundaries + 2^32 truncation trap
+  for k in 0..16
+    assert_eq (_jt_dense_16 k) (100 + k * k)
+  end
+  assert_eq (_jt_dense_16 (-1)) (-999)
+  assert_eq (_jt_dense_16 16) (-999)
+  assert_eq (_jt_dense_16 min_i64) (-999)
+  assert_eq (_jt_dense_16 max_i64) (-999)
+  assert_eq (_jt_dense_16 (1 << 32)) (-999)
+  assert_eq (_jt_dense_16 ((1 << 32) + 5)) (-999)
+
+  // Negative keys -10..-1
+  for k in -10..0
+    assert_eq (_jt_neg_10 k) (0 - k)
+  end
+  assert_eq (_jt_neg_10 (-11)) (-1)
+  assert_eq (_jt_neg_10 0) (-1)
+  assert_eq (_jt_neg_10 min_i64) (-1)
+  assert_eq (_jt_neg_10 max_i64) (-1)
+
+  // Spanning zero with holes
+  assert_eq (_jt_span_zero_holes (-6)) 777
+  assert_eq (_jt_span_zero_holes (-5)) 50
+  assert_eq (_jt_span_zero_holes (-4)) 40
+  assert_eq (_jt_span_zero_holes (-3)) 30
+  assert_eq (_jt_span_zero_holes (-2)) 777
+  assert_eq (_jt_span_zero_holes (-1)) 10
+  assert_eq (_jt_span_zero_holes 0) 0
+  assert_eq (_jt_span_zero_holes 1) 11
+  assert_eq (_jt_span_zero_holes 2) 22
+  assert_eq (_jt_span_zero_holes 3) 777
+  assert_eq (_jt_span_zero_holes 4) 44
+  assert_eq (_jt_span_zero_holes 5) 55
+  assert_eq (_jt_span_zero_holes 6) 777
+
+  // Large positive offset > 4095
+  for k in 0..10
+    assert_eq (_jt_large_offset (100000 + k)) (k + 1)
+  end
+  assert_eq (_jt_large_offset 99999) (-7)
+  assert_eq (_jt_large_offset 100010) (-7)
+  assert_eq (_jt_large_offset 0) (-7)
+  assert_eq (_jt_large_offset min_i64) (-7)
+  assert_eq (_jt_large_offset max_i64) (-7)
+
+  // MIN_I64 edge range
+  for d in 0..9
+    assert_eq (_jt_near_min_i64 (min_i64 + d)) (11 + d)
+  end
+  assert_eq (_jt_near_min_i64 (min_i64 + 9)) (-11)
+  assert_eq (_jt_near_min_i64 0) (-11)
+  assert_eq (_jt_near_min_i64 max_i64) (-11)
+
+  // MAX_I64 edge range
+  for d in 0..9
+    assert_eq (_jt_near_max_i64 ((max_i64 - 8) + d)) (21 + d)
+  end
+  assert_eq (_jt_near_max_i64 (max_i64 - 9)) (-21)
+  assert_eq (_jt_near_max_i64 0) (-21)
+  assert_eq (_jt_near_max_i64 min_i64) (-21)
+
+  // OR patterns and duplicate literal (first-arm-wins: 2 => 20, NOT 9999)
+  assert_eq (_jt_or_and_dup 0) 10
+  assert_eq (_jt_or_and_dup 1) 10
+  assert_eq (_jt_or_and_dup 2) 20
+  assert_eq (_jt_or_and_dup 3) 35
+  assert_eq (_jt_or_and_dup 4) 35
+  assert_eq (_jt_or_and_dup 5) 35
+  assert_eq (_jt_or_and_dup 6) 60
+  assert_eq (_jt_or_and_dup 7) 70
+  assert_eq (_jt_or_and_dup 8) 80
+  assert_eq (_jt_or_and_dup (-1)) (-5)
+  assert_eq (_jt_or_and_dup 9) (-5)
+
+  // No default fallthrough
+  for k in 0..8
+    assert_eq (_jt_no_default k) (10 + k)
+  end
+  assert_eq (_jt_no_default (-1)) 500
+  assert_eq (_jt_no_default 8) 500
+
+  // Nested dense match
+  assert_eq (_jt_nested 0 12) 1
+  assert_eq (_jt_nested 3 10) 100
+  assert_eq (_jt_nested 3 15) 150
+  assert_eq (_jt_nested 3 99) 199
+  assert_eq (_jt_nested 7 10) 8
+  assert_eq (_jt_nested 99 10) (-1)
+
+  // Sparse fallback
+  assert_eq (_jt_sparse 0) 1
+  assert_eq (_jt_sparse 500) 6
+  assert_eq (_jt_sparse 900) 10
+  assert_eq (_jt_sparse 50) (-42)
+
+  // Guarded fallback
+  assert_eq (_jt_guarded 5 1) 15
+  assert_eq (_jt_guarded 5 0) (-88)
+  assert_eq (_jt_guarded 99 1) (-88)
+
+  // Payload enum match unaffected
+  assert_eq (_jt_payload _JtOpt.JtNone) 0
+  assert_eq (_jt_payload (_JtOpt.JtVal(7))) 17
+  assert_eq (_jt_payload (_JtOpt.JtPair(3, 4))) 304
+end
+
+test match_jumptable_codegen_dense_emits
+  src = bytes_new 1024
+  bytes_push src "fn disp (k:i64) -> i64 effects(pure)\n"
+  bytes_push src "  return match k\n"
+  bytes_push src "    0 => 10\n    1 => 20\n    2 => 30\n    3 => 40\n"
+  bytes_push src "    4 => 50\n    5 => 60\n    6 => 70\n    7 => 80\n"
+  bytes_push src "    8 => 90\n    9 => 100\n    10 => 110\n    11 => 120\n"
+  bytes_push src "    _ => -1\n"
+  bytes_push src "  end\n"
+  bytes_push src "fn main () -> i64 effects(pure)\n"
+  bytes_push src "  return disp 7\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  // ARM64: must emit `br x10` (0xD61F0140)
+  a64:bytes = ultra_emit_native_arm64 u
+  assert_eq (_jt_has_u32_le a64 0xD61F0140) 1
+
+  // x86-64: must emit `movsxd rax, [rcx+rax*4]; add rcx, rax; jmp rcx`
+  x64:bytes = ultra_emit_native_x86_64 u
+  assert_eq (_jt_has_x64_seq x64) 1
+
+  // RISC-V 64: single-fn emitter must emit `jalr zero, 0(t1)` (0x00030067)
+  rv64:bytes = ultra_emit_riscv64 u 0
+  assert_eq (_jt_has_u32_le rv64 0x00030067) 1
+
+  // C99: must emit `switch (`
+  c_out:bytes = ultra_emit_c u
+  sw = bytes_new 16
+  bytes_push sw "switch ("
+  assert_eq (_jt_has_substr c_out sw) 1
+end
+
+test match_jumptable_codegen_sparse_small_guarded_no_emit
+  // 1. Sparse 10-arm match (span=900 > 2*10): must NOT emit jump table
+  s_sparse = bytes_new 1024
+  bytes_push s_sparse "fn sp (k:i64) -> i64 effects(pure)\n"
+  bytes_push s_sparse "  return match k\n"
+  bytes_push s_sparse "    0 => 1\n    100 => 2\n    200 => 3\n    300 => 4\n    400 => 5\n"
+  bytes_push s_sparse "    500 => 6\n    600 => 7\n    700 => 8\n    800 => 9\n    900 => 10\n"
+  bytes_push s_sparse "    _ => 0\n"
+  bytes_push s_sparse "  end\n"
+  bytes_push s_sparse "fn main () -> i64 effects(pure)\n"
+  bytes_push s_sparse "  return sp 300\n"
+
+  u1:UltraEnv = ultra_new
+  assert_eq (ultra_compile u1 (bytes_ptr s_sparse) (bytes_len s_sparse)) 1
+  assert_eq (_jt_has_u32_le (ultra_emit_native_arm64 u1) 0xD61F0140) 0
+  assert_eq (_jt_has_x64_seq (ultra_emit_native_x86_64 u1)) 0
+  assert_eq (_jt_has_u32_le (ultra_emit_riscv64 u1 0) 0x00030067) 0
+  c1:bytes = ultra_emit_c u1
+  sw1 = bytes_new 16
+  bytes_push sw1 "switch ("
+  assert_eq (_jt_has_substr c1 sw1) 0
+
+  // 2. Small 7-arm dense match (< 8 threshold): must NOT emit jump table
+  s_small = bytes_new 1024
+  bytes_push s_small "fn sm (k:i64) -> i64 effects(pure)\n"
+  bytes_push s_small "  return match k\n"
+  bytes_push s_small "    0 => 1\n    1 => 2\n    2 => 3\n    3 => 4\n    4 => 5\n    5 => 6\n    6 => 7\n"
+  bytes_push s_small "    _ => 0\n"
+  bytes_push s_small "  end\n"
+  bytes_push s_small "fn main () -> i64 effects(pure)\n"
+  bytes_push s_small "  return sm 3\n"
+
+  u2:UltraEnv = ultra_new
+  assert_eq (ultra_compile u2 (bytes_ptr s_small) (bytes_len s_small)) 1
+  assert_eq (_jt_has_u32_le (ultra_emit_native_arm64 u2) 0xD61F0140) 0
+  assert_eq (_jt_has_x64_seq (ultra_emit_native_x86_64 u2)) 0
+  assert_eq (_jt_has_u32_le (ultra_emit_riscv64 u2 0) 0x00030067) 0
+  assert_eq (_jt_has_substr (ultra_emit_c u2) sw1) 0
+
+  // 3. Guarded 10-arm chain: must NOT emit jump table
+  s_guard = bytes_new 1024
+  bytes_push s_guard "fn gd (k:i64, f:i64) -> i64 effects(pure)\n"
+  bytes_push s_guard "  if k == 0 && f != 0; return 1\n"
+  bytes_push s_guard "  elif k == 1 && f != 0; return 2\n"
+  bytes_push s_guard "  elif k == 2 && f != 0; return 3\n"
+  bytes_push s_guard "  elif k == 3 && f != 0; return 4\n"
+  bytes_push s_guard "  elif k == 4 && f != 0; return 5\n"
+  bytes_push s_guard "  elif k == 5 && f != 0; return 6\n"
+  bytes_push s_guard "  elif k == 6 && f != 0; return 7\n"
+  bytes_push s_guard "  elif k == 7 && f != 0; return 8\n"
+  bytes_push s_guard "  elif k == 8 && f != 0; return 9\n"
+  bytes_push s_guard "  elif k == 9 && f != 0; return 10\n"
+  bytes_push s_guard "  else; return 0\n"
+  bytes_push s_guard "  end\n"
+  bytes_push s_guard "fn main () -> i64 effects(pure)\n"
+  bytes_push s_guard "  return gd 3 1\n"
+
+  u3:UltraEnv = ultra_new
+  assert_eq (ultra_compile u3 (bytes_ptr s_guard) (bytes_len s_guard)) 1
+  assert_eq (_jt_has_u32_le (ultra_emit_native_arm64 u3) 0xD61F0140) 0
+  assert_eq (_jt_has_x64_seq (ultra_emit_native_x86_64 u3)) 0
+  assert_eq (_jt_has_u32_le (ultra_emit_riscv64 u3 0) 0x00030067) 0
+  assert_eq (_jt_has_substr (ultra_emit_c u3) sw1) 0
+end

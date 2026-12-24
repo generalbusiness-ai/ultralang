@@ -7,6 +7,7 @@ use ./ir
 use ./float_lit
 use ./range
 use ./divmagic
+use ./jumptable
 use ./lifetime
 use binfmt/macho
 use binfmt/x86_64
@@ -12835,6 +12836,20 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
   if nx.enable_loop_idiom_vec != 0
     target_pass_analyze_loop_idioms tp cv start_pc n_insns nl ar is_target tgt_min_src tgt_max_src def_cnt use_cnt const_seen const_val skip_const const_def_idx dead_sc 1
   end
+  jt_plan:JumpTablePlan = jt_analyze_fn cv start_pc n_insns nl sw_end def_cnt first_def_idx last_use_idx 1 dead_sc
+  jt_n = jt_plan.n_tables
+  jt_head = jt_plan.jt_head
+  jt_skip = jt_plan.jt_skip
+  jt_is_tgt = jt_plan.jt_is_tgt
+  jt_skip_end:vec = jt_plan.jt_skip_end
+  jt_scrut_v:vec = jt_plan.jt_scrut
+  jt_min_v:vec = jt_plan.jt_min
+  jt_len_v:vec = jt_plan.jt_len
+  jt_def_v:vec = jt_plan.jt_def
+  jt_off_v:vec = jt_plan.jt_off
+  jt_tgts_v:vec = jt_plan.jt_targets
+  jt_lea_disp = vec_new 4
+  jt_emit_id = vec_new 4
   tp_li_kind = tp.li_kind
   tp_li_exit = tp.li_exit
   tp_li_op = tp.li_op
@@ -12922,7 +12937,7 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
         end
       end
     end
-    if is_target[idx] != 0
+    if is_target[idx] != 0 || (jt_n > 0 && jt_is_tgt[idx] != 0)
       cache_slot = -1
       const_gen += 1
       __nx_st_clear nx
@@ -12937,7 +12952,38 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
     elif cold_pres[cold_idx] == 0 || idx != cold_lo[cold_idx]
       pc_offs[idx] = bytes_len code
     end
-    if dead_sc[idx] != 0
+    if jt_n > 0 && em_phase == 0 && jt_head[idx] >= 0
+      jid = jt_head[idx]
+      j_sc = jt_scrut_v[jid]
+      j_min = jt_min_v[jid]
+      j_len = jt_len_v[jid]
+      j_def = jt_def_v[jid]
+      __nx_load_into nx (X64_RAX) j_sc cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      if j_min != 0
+        x64_mov_ri code (X64_RCX) j_min
+        x64_sub_rr code (X64_RAX) (X64_RCX)
+      end
+      x64_cmp_ri32 code (X64_RAX) j_len
+      j_def_disp = x64_jcc_rel32 code (X64_CC_AE) 0
+      vec_push fix_disp j_def_disp
+      vec_push fix_tgt j_def
+      vec_push fix_src idx
+      l_disp = x64_lea_rip_rel32 code (X64_RCX) 0
+      vec_push jt_lea_disp l_disp
+      vec_push jt_emit_id jid
+      x64_movsxd_sib4 code (X64_RAX) (X64_RCX) (X64_RAX)
+      x64_add_rr code (X64_RCX) (X64_RAX)
+      x64_jmp_r code (X64_RCX)
+      cache_slot = -1
+      const_gen += 1
+      __nx_st_clear nx
+      last_was_term = 1
+      next_i = jt_skip_end[jid]
+      idx = next_i
+      pc = start_pc + (idx << 2)
+      continue
+    end
+    if (jt_n > 0 && em_phase == 0 && jt_skip[idx] != 0) || dead_sc[idx] != 0
       pc += 4
       idx += 1
       continue
@@ -16172,6 +16218,23 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
   nret = vec_len ret_fix
   for ri in 0..nret
     x64_patch_rel32 code ret_fix[ri] epilogue_off
+  end
+  // Emit PC-relative int32 jump tables at end of function (4-byte aligned, 100% PIC, S2 == S3)
+  njt_e = vec_len jt_emit_id
+  if njt_e > 0
+    while ((bytes_len code) & 3) != 0
+      x64_nop code
+    end
+    for ji in 0..njt_e
+      jid = jt_emit_id[ji]
+      tbl_off = bytes_len code
+      x64_patch_rel32 code jt_lea_disp[ji] tbl_off
+      j_len = jt_len_v[jid]
+      j_off = jt_off_v[jid]
+      for ti in 0..j_len
+        x64_emit_i32_le code (pc_offs[jt_tgts_v[j_off + ti]] - tbl_off)
+      end
+    end
   end
   return 0
 

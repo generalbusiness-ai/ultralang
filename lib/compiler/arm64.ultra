@@ -7,6 +7,7 @@ use ./ir
 use ./float_lit
 use ./range
 use ./divmagic
+use ./jumptable
 use ./lifetime
 use ./native_execv
 use ./native_temp_artifact
@@ -13804,6 +13805,20 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
   if na.enable_loop_idiom_vec != 0
     target_pass_analyze_loop_idioms tp cv start_pc n_insns nl ar is_target tgt_min_src tgt_max_src def_cnt use_cnt const_seen const_val skip_const const_def_idx dead_sc 0
   end
+  jt_plan:JumpTablePlan = if n_insns < 16000 then (jt_analyze_fn cv start_pc n_insns nl sw_end def_cnt first_def_idx last_use_idx 1 dead_sc) else (jt_analyze_fn cv start_pc 0 0 0 def_cnt first_def_idx last_use_idx 0 dead_sc) end
+  jt_n = jt_plan.n_tables
+  jt_head = jt_plan.jt_head
+  jt_skip = jt_plan.jt_skip
+  jt_is_tgt = jt_plan.jt_is_tgt
+  jt_skip_end:vec = jt_plan.jt_skip_end
+  jt_scrut_v:vec = jt_plan.jt_scrut
+  jt_min_v:vec = jt_plan.jt_min
+  jt_len_v:vec = jt_plan.jt_len
+  jt_def_v:vec = jt_plan.jt_def
+  jt_off_v:vec = jt_plan.jt_off
+  jt_tgts_v:vec = jt_plan.jt_targets
+  jt_adr_off = vec_new 4
+  jt_emit_id = vec_new 4
   tp_li_kind = tp.li_kind
   tp_li_exit = tp.li_exit
   tp_li_op = tp.li_op
@@ -13828,7 +13843,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
   while em_phase < 2
    while pc < em_end_pc
     cur_bb = bb_of_idx[idx]
-    if is_target[idx] != 0
+    if is_target[idx] != 0 || (jt_n > 0 && jt_is_tgt[idx] != 0)
       const_gen += 1
       cache_slot = (-1)
       __na_st_clear na
@@ -13839,7 +13854,51 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
     if em_phase == 0 || cold_pres[cold_idx] == 0 || idx != cold_lo[cold_idx]
       pc_offs[idx] = bytes_len code
     end
-    if dead_sc[idx] != 0
+    if jt_n > 0 && em_phase == 0 && jt_head[idx] >= 0
+      jid = jt_head[idx]
+      j_sc = jt_scrut_v[jid]
+      j_min = jt_min_v[jid]
+      j_len = jt_len_v[jid]
+      j_def = jt_def_v[jid]
+      r_sc = __na_load_op na j_sc 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      if r_sc == 10 || r_sc == 11
+        arm64_add_imm code 9 r_sc 0
+        r_sc = 9
+      end
+      r_idx = r_sc
+      if j_min != 0
+        if j_min > 0 && j_min <= 4095
+          arm64_sub_imm code 9 r_sc j_min
+        elif j_min < 0 && j_min >= (-4095)
+          arm64_add_imm code 9 r_sc (0 - j_min)
+        else
+          arm64_mov_imm64 code 10 j_min
+          arm64_sub code 9 r_sc 10
+        end
+        r_idx = 9
+      end
+      arm64_cmp_imm code r_idx j_len
+      vec_push fix_off (bytes_len code)
+      vec_push fix_tgt j_def
+      vec_push fix_kind 12
+      vec_push fix_reg 0
+      arm64_b_cond code 2 0
+      vec_push jt_adr_off (bytes_len code)
+      vec_push jt_emit_id jid
+      arm64_adr code 10 0
+      arm64_ldrsw_reg_lsl2 code 11 10 r_idx
+      arm64_add code 10 10 11
+      arm64_br code 10
+      cache_slot = (-1)
+      const_gen += 1
+      __na_st_clear na
+      last_was_term = 1
+      next_i = jt_skip_end[jid]
+      idx = next_i
+      pc = start_pc + (idx << 2)
+      continue
+    end
+    if (jt_n > 0 && em_phase == 0 && jt_skip[idx] != 0) || dead_sc[idx] != 0
       pc += 4
       idx += 1
       continue
@@ -17061,6 +17120,18 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
   nret = vec_len ret_fix
   for ri in 0..nret
     arm64_patch_b code ret_fix[ri] epilogue_off
+  end
+  // Emit PC-relative int32 jump tables at end of function (4-byte aligned, 100% PIC, S2 == S3)
+  njt_e = vec_len jt_emit_id
+  for ji in 0..njt_e
+    jid = jt_emit_id[ji]
+    tbl_off = bytes_len code
+    arm64_patch_adr code jt_adr_off[ji] tbl_off
+    j_len = jt_len_v[jid]
+    j_off = jt_off_v[jid]
+    for ti in 0..j_len
+      arm64_emit code (pc_offs[jt_tgts_v[j_off + ti]] - tbl_off)
+    end
   end
   return 0
 

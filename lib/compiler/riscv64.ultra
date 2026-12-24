@@ -8,6 +8,7 @@
 use ./target_desc
 use ./target_passes
 use ./divmagic
+use ./jumptable
 use ./ir
 use ./range
 use ./lifetime
@@ -5578,16 +5579,65 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) // @effects(read,write,alloc)
   arg_slots = array i64 32
   for ai in 0..32; arg_slots[ai] = 0; end
 
+  rv_dsc_z = array i64 1
+  jt_plan:JumpTablePlan = jt_analyze_fn cv start_pc n_insns nl 0 def_cnt first_def_idx last_use_idx 0 rv_dsc_z
+  jt_n = jt_plan.n_tables
+  jt_head = jt_plan.jt_head
+  jt_skip = jt_plan.jt_skip
+  jt_is_tgt = jt_plan.jt_is_tgt
+  jt_skip_end:vec = jt_plan.jt_skip_end
+  jt_scrut_v:vec = jt_plan.jt_scrut
+  jt_min_v:vec = jt_plan.jt_min
+  jt_len_v:vec = jt_plan.jt_len
+  jt_def_v:vec = jt_plan.jt_def
+  jt_off_v:vec = jt_plan.jt_off
+  jt_tgts_v:vec = jt_plan.jt_targets
+  jt_auipc_off = vec_new 4
+  jt_emit_id = vec_new 4
+
   pc = start_pc
   idx = 0
   while pc < end_pc
-    if is_target[idx] != 0
+    if is_target[idx] != 0 || (jt_n > 0 && jt_is_tgt[idx] != 0)
       const_gen += 1
     end
     if bb_guard_nn[idx] >= 0
       nn_gen[bb_guard_nn[idx]] = const_gen
     end
     pc_offs[idx] = bytes_len code
+    if jt_n > 0 && jt_head[idx] >= 0
+      jid = jt_head[idx]
+      j_sc = jt_scrut_v[jid]
+      j_min = jt_min_v[jid]
+      j_len = jt_len_v[jid]
+      j_def = jt_def_v[jid]
+      _rv_load_slot code j_sc (RV_T0) reg_of_slot slot_off 0
+      if j_min != 0
+        rv64_mov_imm64 code (RV_T1) j_min
+        rv64_sub code (RV_T0) (RV_T0) (RV_T1)
+      end
+      rv64_mov_imm64 code (RV_T1) j_len
+      rv64_bltu code (RV_T0) (RV_T1) 8
+      vec_push fix_off (bytes_len code)
+      vec_push fix_tgt j_def
+      rv64_jal code (RV_ZERO) 0
+      vec_push jt_auipc_off (rv64_emit_auipc_addi code (RV_T1))
+      vec_push jt_emit_id jid
+      rv64_slli code (RV_T0) (RV_T0) 2
+      rv64_add code (RV_T2) (RV_T1) (RV_T0)
+      rv64_lw code (RV_T0) (RV_T2) 0
+      rv64_add code (RV_T1) (RV_T1) (RV_T0)
+      rv64_jalr code (RV_ZERO) (RV_T1) 0
+      const_gen += 1
+      idx = jt_skip_end[jid]
+      pc = start_pc + (idx << 2)
+      continue
+    end
+    if jt_n > 0 && jt_skip[idx] != 0
+      pc += 4
+      idx += 1
+      continue
+    end
     op = cv[pc]
     dst = cv[pc + 1]
     a = cv[pc + 2]
@@ -6289,6 +6339,22 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) // @effects(read,write,alloc)
   nret = vec_len ret_fix
   for ri in 0..nret
     rv64_patch_jal code ret_fix[ri] epilogue_off
+  end
+  // Emit PC-relative int32 jump tables at end of function (4-byte aligned, 100% PIC, S2 == S3)
+  njt_e = vec_len jt_emit_id
+  for ji in 0..njt_e
+    jid = jt_emit_id[ji]
+    tbl_off = bytes_len code
+    rv64_patch_auipc_addi code jt_auipc_off[ji] tbl_off
+    j_len = jt_len_v[jid]
+    j_off = jt_off_v[jid]
+    for ti in 0..j_len
+      d_off = pc_offs[jt_tgts_v[j_off + ti]] - tbl_off
+      bytes_push_u8 code (d_off & 0xFF)
+      bytes_push_u8 code ((d_off >> 8) & 0xFF)
+      bytes_push_u8 code ((d_off >> 16) & 0xFF)
+      bytes_push_u8 code ((d_off >> 24) & 0xFF)
+    end
   end
   return 0
 
