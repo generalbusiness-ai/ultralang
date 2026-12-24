@@ -83,6 +83,14 @@ Concurrency in UltraLang lives in the pure-Ultra standard library rather than a 
 
 Work is distributed across OS threads through 128-byte cache-line-isolated work-stealing rings, scaling to 9.0× on 12 cores while automatically falling back to deterministic single-threaded execution under simulation or single-core targets like WebAssembly.
 
+### Changing the rules while others rely on them
+
+Suppose that a client has been given a lease until tick 10, and you then shorten the length of a lease to five ticks. Both versions of the program pass `ultra check`. The new version can still give the same lease to another client at tick 5, because it doesn't know that the first client was promised ten ticks.
+
+The [`chain`](docs/rfds/RFD0037-one-rule.md) and [`study`](docs/rfds/RFD0038-testing-across-time.md) libraries help with changes like this one. You write each decision as an ordinary function. The library records every accepted request and identifies the version of the function that decided it, so that anyone can replay the history and check it. Before a new version takes over, it is tried on the state that it would inherit. You can also search for problems starting from any state, including the one that a running program is in now.
+
+Everything runs in one process today. The participants communicate only through data that could be sent between machines, so people, agents and services can each try out changes and check the history for themselves. The [examples](examples/chain/) include a lease, a loan that involves two services, and a tool library whose members can change its booking rules.
+
 ### Live schema evolution and self-describing binaries
 
 Pure-Ultra `std/live` tracks scalar-register checkpoints (`ULIV` files) with schema compatibility checks, state-preserving migrations, and O(1) rollback across a bounded epoch history via `ultra live init`, `inspect`, `swap`, and `rollback`. Alongside checkpoints, every compiled artifact embeds its authenticated `UPUL` source capsule, making any binary inspectable and reproducibly rebuildable with `ultra pull`.
