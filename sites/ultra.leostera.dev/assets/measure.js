@@ -1,7 +1,7 @@
 import { col, row, solveLayout } from './cosmic.js'
 import { ruler, instrument, flow } from './bench-scenes.js'
 
-// Named-file times in ms, self-hosted S3. docs/benchmarks/c84c86e.md §4.
+// Named-file times in ms, self-hosted S3 (measured at commit c84c86e).
 function explorer(root) {
   const controls = root.querySelector('.measure-controls')
   const buttons = [...controls.querySelectorAll('button')]

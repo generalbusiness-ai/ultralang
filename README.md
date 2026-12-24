@@ -114,7 +114,7 @@ A single invocation of `ultra build <path> --target all -o <prefix>` emits all t
 
 ## Performance at a glance
 
-Numbers below come from the audited Mac Studio benchmark suite at `c84c86e` (122 gated cells, 5.9M timed replies + 7.5M soak replies, zero errors, `S2 == S3` fixed-point binaries, and empty `nm -u`) plus the 12-core `lib/actor` scaling suite. Full methodology and interactive charts live at [ultra.leostera.dev/benchmark](https://ultra.leostera.dev/benchmark) and in [`docs/benchmarks/c84c86e.md`](docs/benchmarks/c84c86e.md).
+Numbers below come from the audited Mac Studio benchmark suite at `c84c86e` (122 gated cells, 5.9M timed replies + 7.5M soak replies, zero errors, `S2 == S3` fixed-point binaries, and empty `nm -u`) plus the 12-core `lib/actor` scaling suite. Full methodology and interactive charts live at [ultra.leostera.dev/benchmark](https://ultra.leostera.dev/benchmark) (commit [`c84c86e`](https://github.com/leostera/ultralang/commit/c84c86e)).
 
 | Benchmark | Audited result | Context |
 | --- | --- | --- |
@@ -128,7 +128,7 @@ Numbers below come from the audited Mac Studio benchmark suite at `c84c86e` (122
 | 10-target cross-compile (`--target all`) | `15.96–16.5 ms` | All 10 targets emitted in one pass under `env -i PATH=""` |
 | 5-task `o200k_base` token footprint | `1,717` tokens | #1 of 8 languages (ahead of Python `1,731`, TS `1,792`, Go `1,968`, C `4,146`) |
 
-*Honest gaps:* `ultragzip -6` S3 currently produces archives 23.9% larger than Apple `gzip`; Go leads tight integer-division loops such as `sum_primes(1M)` (`58.7 ms` vs `68.2 ms`); and single-core `ultragrep` trails multi-threaded `ripgrep` when scanning large multi-file directory trees. See [`docs/benchmarks/c84c86e.md`](docs/benchmarks/c84c86e.md) for the complete gap table.
+*Honest gaps:* `ultragzip -6` S3 currently produces archives 23.9% larger than Apple `gzip`; Go leads tight integer-division loops such as `sum_primes(1M)` (`58.7 ms` vs `68.2 ms`); and single-core `ultragrep` trails multi-threaded `ripgrep` when scanning large multi-file directory trees. See [ultra.leostera.dev/benchmark](https://ultra.leostera.dev/benchmark) and [`bench/`](bench/) for the benchmark suites and methodology.
 
 ---
 
@@ -174,7 +174,7 @@ export ULTRA_LIB_PATH="$PWD/lib"
 "$ULTRA" pull /tmp/ultradb -o /tmp/ultradb_recovered.ultra
 ```
 
-See [`docs/cli.md`](docs/cli.md) for the complete `ultra` / `ultrac` command reference and intentional retirements from the pre-bootstrap Rust CLI. For Linux ARM64 / x86_64 confinement details (`bubblewrap`, Landlock, and seccomp) and CI reproduction, see [`tools/ultraboot/README.md`](tools/ultraboot/README.md) and [`tools/ultraboot/ci/README.md`](tools/ultraboot/ci/README.md). If you want to explore the language immediately without building locally, the browser playground at [ultra.leostera.dev](https://ultra.leostera.dev) runs the real WebAssembly model checker and compiler client-side.
+Run `ultra --help` / `ultra spec` (or see [`docs/rfds/RFD0013-native-cli-contract.md`](docs/rfds/RFD0013-native-cli-contract.md)) for the `ultra` / `ultrac` command reference. For Linux ARM64 / x86_64 confinement details (`bubblewrap`, Landlock, and seccomp) and CI reproduction, see [`tools/ultraboot/README.md`](tools/ultraboot/README.md) and [`tools/ultraboot/ci/README.md`](tools/ultraboot/ci/README.md). If you want to explore the language immediately without building locally, the browser playground at [ultra.leostera.dev](https://ultra.leostera.dev) runs the real WebAssembly model checker and compiler client-side.
 
 ---
 

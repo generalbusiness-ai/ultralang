@@ -45,4 +45,4 @@ ultrac build --target metal --lib-dir lib examples/gpu_nbody/main.ultra -o /tmp/
 | **1024 × 10** | **4.87 ms** | 16.27 ms | 128.22 ms | **26.3×** | `2.38e-6` |
 | **4096 × 5** | **6.14 ms** | 20.80 ms | 1,011.67 ms | **164.8×** | `5.72e-6` |
 
-See [`docs/gpu-v0.88.0.md`](../../docs/gpu-v0.88.0.md) for the full 17-op accuracy audit, 1M-element math throughput benchmark (`0.317 ms` / `142.6×` on Metal), and PTX interpreter measurements.
+See [`docs/rfds/RFD0031-gpu-backends.md`](../../docs/rfds/RFD0031-gpu-backends.md) and [`tests/compiler/gpu_nbody_accuracy_test.ultra`](../../tests/compiler/gpu_nbody_accuracy_test.ultra) for the GPU backend design and 17-op accuracy / PTX interpreter audit suite.

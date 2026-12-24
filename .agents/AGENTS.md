@@ -130,7 +130,7 @@ foreign artifact is not executing it or proving its full runtime capabilities.
 | `tests/fixtures/`, `tests/native_cli/fixtures/` | Mixed deliberate negative inputs and retained audit fixtures, never blanket positive roots |
 | `tests/cli_harness.ultra`, `examples/*/tests/suite.ultra` | Pure native application/differential tests |
 | `sites/ultra.leostera.dev/` | Pure-Ultra site generation and browser Wasm assets |
-| `eval/`, `evals/`, `docs/benchmarks/` | Historical evidence and independent evaluation tools; not the bootstrap runtime |
+| `eval/`, `evals/`, `bench/` | Benchmark suites, historical evidence, and independent evaluation tools; not the bootstrap runtime |
 
 Primary CI discovers every positive declaration: currently 377 library +11
 language +8 compiler +39 example tests =435, separately through ultrac and native
@@ -138,5 +138,5 @@ ultra. This is an observed baseline, never a discovery cap. Negative fixture
 trees are not positive roots. CLI protocol-parser tests run separately.
 
 Historical benchmark/release records remain historical: consult
-[the audited scorecard](../docs/benchmarks/c84c86e.md), RFDs and Git history,
+RFDs, `bench/`, and Git history,
 rather than treating retired commands as current instructions.
