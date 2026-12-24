@@ -1,0 +1,191 @@
+// Native reference host. The browser runs the emitted WebAssembly directly.
+use ./office
+use chain/compile
+use storage/kv
+use compiler/loader
+
+struct Show
+  before:bytes
+  after:bytes
+  gate:bytes
+  office:bytes
+  entrance:bytes
+  office_id:bytes
+  door_id:bytes
+end
+
+fn show_open (show:Show, actor:i64) -> Chain effects(read,write,alloc,trap)
+  if actor == OFFICE
+    return chain_open (chain_start (booth_id OFFICE) show.before show.office)
+  end
+  if actor == DOOR
+    return chain_open (chain_start (booth_id DOOR) show.gate show.entrance)
+  end
+  return 0
+
+struct Session
+  show:Show
+  compiler:bytes
+  app:bytes
+  models:map
+end
+
+fn _read (path) -> bytes effects(read,write,alloc,io)
+  return file_read path (str_len path)
+
+// Bind the complete source loaded for each native role, including transitive
+// imports. The native demo trusts its installed evaluator and local sources.
+fn _closure (path) -> bytes effects(read,write,alloc,io)
+  ld:UltracLoader = uc_loader_new "lib" 3
+  out = bytes_new 4096
+  if (uc_load_target ld path (str_len path) out) == 0
+    return 0
+  end
+  return chain_hash out
+
+// The native interpreter uses the complete loaded source closure in place
+// of a portable adapter. Keep this profile distinct from the browser.
+fn _identity (s:Session, m:ChainModel) -> bytes effects(read,write,alloc)
+  return chain_hash (chain_module s.app m.source m.wasm m.layout.encoded s.compiler)
+
+fn register_model (s:Session, m:ChainModel) -> bytes effects(read,write,alloc,trap)
+  if m == 0 || (chain_check m m.initial 500) != 1
+    return 0
+  end
+  id = _identity s m
+  map_set_i64 s.models (bytes_ptr id) 32 m
+  return id
+
+fn resolve_model (s:Session, id:bytes) -> ChainModel effects(read,write,alloc)
+  if id == 0 || (bytes_len id) != 32
+    return 0
+  end
+  m:ChainModel = map_get_i64 s.models (bytes_ptr id) 32 0
+  if m == 0 || (bytes_eq (_identity s m) id) == 0
+    return 0
+  end
+  return m
+
+fn session () -> Session effects(read,write,alloc,io,trap)
+  s = alloc Session
+  s.app = _closure "examples/chain/session.ultra"
+  s.compiler = _closure "examples/chain/compiler/main.ultra"
+  if s.app == 0 || s.compiler == 0
+    return 0
+  end
+  s.models = map_new
+  two = chain_compile (_read "examples/chain/models/two.ultra")
+  door = chain_compile (_read "examples/chain/models/door.ultra")
+  show = alloc Show
+  show.before = register_model s two
+  show.gate = register_model s door
+  show.after = register_model s (chain_compile (_read "examples/chain/models/three.ultra"))
+  if show.before == 0 || show.gate == 0 || show.after == 0
+    return 0
+  end
+  show.office = two.initial
+  show.entrance = door.initial
+  office = show_open show OFFICE
+  gate = show_open show DOOR
+  show.office_id = office.tip.actor
+  show.door_id = gate.tip.actor
+  s.show = show
+  return s
+
+// Bind the selected executable and role when decoding a state. Only data
+// is saved. The VM reloads all registers and arguments before each call.
+// Its trap effect requires an ordinary direct call instead of fn_ref.
+struct OfficeState
+  model:ChainModel
+  role:i64
+  data:bytes
+end
+
+fn office_rule (state:OfficeState, q:ChainInput, peer:bytes) -> ChainDecision effects(read,write,alloc,trap)
+  if (chain_digest peer) == 0
+    return chain_need OFFICE_PEER
+  end
+  call = office_prepare state.data q peer state.model.layout state.role 'S'
+  if call == 0
+    return chain_refuse OFFICE_INPUT
+  end
+  decision = chain_run state.model call.registers call.tag call.args
+  if decision == 0; return 0; end
+  post = chain_change decision
+  if post == 0; return chain_refuse OFFICE_GUARD; end
+  return office_finish call post.state post.reply
+
+// Approval comes from the old rule. Only then resolve the requested
+// successor, carry registers by name and check the actual inherited state.
+fn office_transfer (s:Session, source:ChainModel, d:ChainDecision) -> ChainDecision effects(read,write,alloc,trap)
+  change = chain_change d
+  if change == 0 || change.next == 0
+    return d
+  end
+  next = resolve_model s change.next
+  if next == 0
+    return 0
+  end
+  carried = chain_preserve change.state source.layout next.layout
+  if carried == 0 || (chain_check next carried 500) != 1
+    return chain_refuse OFFICE_TRANSFER
+  end
+  change.state = carried
+  return d
+
+fn decide (s:Session, turn:ChainTurn) -> ChainEffect effects(read,write,alloc,trap)
+  if turn == 0; return 0; end
+  prev = turn.previous
+  m = resolve_model s prev.rules
+  if m == 0
+    return chain_bind turn 0
+  end
+  state = alloc OfficeState
+  state.model = m
+  state.role = if (bytes_eq prev.actor s.show.office_id) then OFFICE else DOOR end
+  state.data = chain_copy prev.state
+  peer = if state.role == OFFICE then s.show.door_id else s.show.office_id end
+  if (bytes_eq turn.observed peer) == 0 || (state.role == DOOR && (bytes_eq prev.actor s.show.door_id) == 0)
+    return chain_bind turn (chain_refuse OFFICE_INPUT)
+  end
+  d = office_rule state (chain_copy_request turn.request) (chain_copy turn.observed)
+  if d == 0; return 0; end
+  return chain_bind turn (office_transfer s m d)
+
+fn submit (s:Session, c:Chain, q:ChainInput) -> ChainResult effects(read,write,alloc,trap)
+  found = chain_lookup c q
+  if found.code != CHAIN_READY
+    return found
+  end
+  peer = if (bytes_eq found.entry.actor s.show.office_id) then s.show.door_id else s.show.office_id end
+  turn = chain_turn found.entry q peer
+  return chain_commit c (decide s turn)
+
+// Any store of opaque bytes works. Use a separate, trusted receipt to notice a
+// torn tail, even when the WAL has recovered a perfectly valid shorter prefix.
+fn archive (book:Chain) -> bytes effects(read,write,alloc,trap)
+  db = kv_open
+  for i in 0..(vec_len book.rows)
+    row:ChainEntry = vec_get book.rows i
+    if row.state != 0
+      kv_put db (fmt "state-{i}") row.state
+    end
+    kv_put db (fmt "{i}") row.frame
+  end
+  return kv_wal_bytes db
+
+fn recover (book:Chain, raw:bytes, through:i64, expected:bytes) -> ChainResult effects(read,write,alloc,trap)
+  db = kv_recover raw
+  rows = vec_new 8
+  for i in 0..(kv_count db)
+    frame = kv_get db (fmt "{i}")
+    if frame == 0
+      break
+    end
+    vec_push rows frame
+  end
+  checkpoint = kv_get db (fmt "state-{through}")
+  return chain_restore book rows through expected checkpoint
+
+fn approve (s:Session, key:i64) -> ChainInput effects(read,write,alloc)
+  return change 7 key s.show.after

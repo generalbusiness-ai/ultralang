@@ -1,0 +1,157 @@
+// Policy for one actor turn. A decision can change the handler for the next
+// request. The two-person proposal is local to this office.
+use chain/owner
+use chain/layout
+
+const OFFICE = 10
+const DOOR = 20
+
+// Numbers are local labels for the checked transactions. Chain callers use
+// the complete digest and the two chain addresses come from their genesis.
+fn booth_id (label) -> bytes effects(read,write,alloc)
+  b = bytes_new 24
+  bytes_push b "third-seat"
+  chain_word b label
+  return chain_hash b
+
+fn booth_label (id:bytes) effects(read,write,alloc)
+  for i in 1..10
+    if bytes_eq id (booth_id i)
+      return i
+    end
+  end
+  return 0
+
+fn accounts () -> bytes effects(read,write,alloc,trap)
+  root = chain_start (booth_id 30) (booth_id 31) (bytes_new 0)
+  return root.actor
+
+fn sell (desk:i64, key:i64) -> ChainInput effects(read,write,alloc)
+  body = bytes_new 1
+  bytes_push_u8 body 'S'
+  return chain_request (booth_id desk) key body
+
+fn _target (tag, who:i64, key:i64, target:bytes) -> ChainInput effects(read,write,alloc)
+  if target == 0 || (bytes_len target) != 32
+    return 0
+  end
+  body = bytes_new 33
+  bytes_push_u8 body tag
+  bytes_push body (bytes_ptr target) 32
+  return chain_request (booth_id who) key body
+
+fn propose (who:i64, key:i64, target:bytes) -> ChainInput effects(read,write,alloc)
+  return _target 'P' who key target
+
+fn change (who:i64, key:i64, target:bytes) -> ChainInput effects(read,write,alloc)
+  return _target 'A' who key target
+
+const OFFICE_INPUT = 1
+const OFFICE_GUARD = 2
+const OFFICE_OUTPUT = 3
+const OFFICE_TRANSFER = 4
+const OFFICE_PEER = 1
+
+// A checked transaction owns the scalar prefix. While pending is set,
+// the office also retains the proposed digest, outside the scalar domain.
+struct Turn
+  registers:bytes
+  peer:bytes
+  tag:i64
+  args:vec
+  proposal:bytes
+  adopt:bytes
+  pending:i64
+  sold:i64
+  sale:i64
+end
+
+// No register or operation has an application-defined slot number.
+fn office_prepare (state:bytes, q:ChainInput, peer:bytes, layout:ChainLayout, actor:i64, sale_tag:i64) -> Turn effects(read,write,alloc)
+  if state == 0 || layout == 0 || q == 0 || q.body == 0 || (chain_digest peer) == 0
+    return 0
+  end
+  width = bytes_len layout.initial
+  size = bytes_len state
+  if size != width && size != width + 32
+    return 0
+  end
+  call = alloc Turn
+  call.registers = bytes_slice_copy state 0 width
+  call.peer = peer
+  call.args = vec_new 2
+  call.proposal = 0
+  call.adopt = 0
+  call.pending = -1
+  call.sold = -1
+  call.sale = 0
+  ops = layout.actions
+  body:bytes = q.body
+  n = bytes_len body
+  if actor == DOOR
+    if size != width || (bytes_eq q.who peer) == 0 || q.ordinal != 0 || n != 8
+      return 0
+    end
+    call.tag = chain_slot ops "ADMIT"
+    vec_push call.args (ptr_read_i64 (bytes_ptr body) 0)
+  elif actor == OFFICE && q.ordinal == -1 && n > 0
+    call.sold = chain_slot layout.fields "sold"
+    call.pending = chain_slot layout.fields "pending"
+    if call.sold < 0 || call.pending < 0 || (ptr_read_i64 (bytes_ptr state) (8 * call.pending)) != (size > width)
+      return 0
+    end
+    vec_push call.args (booth_label q.who)
+    if body[0] == sale_tag && n == 1
+      call.tag = chain_slot ops "SELL"
+      call.sale = 1
+    elif body[0] == 'P' && n == 33
+      call.tag = chain_slot ops "PROPOSE"
+      call.proposal = bytes_slice_copy body 1 32
+    elif body[0] == 'A' && n == 33 && size == width + 32
+      call.tag = chain_slot ops "ADOPT"
+      call.adopt = bytes_slice_copy body 1 32
+      vec_push call.args (mem_eq ((bytes_ptr body) + 1) ((bytes_ptr state) + width) 32)
+    else
+      return 0
+    end
+  else
+    return 0
+  end
+  if call.tag < 0
+    return 0
+  end
+  return call
+
+// Only the transaction supplies register values. An accepted sale or
+// adoption clears the proposal. A refused turn leaves it intact.
+fn office_finish (call:Turn, post:bytes, reply:i64) -> ChainDecision effects(read,write,alloc)
+  if call == 0 || post == 0 || (bytes_len post) != (bytes_len call.registers)
+    return chain_refuse OFFICE_OUTPUT
+  end
+  state = chain_copy post
+  if call.sold >= 0
+    off = 8 * call.sold
+    count = ptr_read_i64 (bytes_ptr post) off
+    if count != (ptr_read_i64 (bytes_ptr call.registers) off) + call.sale
+      return chain_refuse OFFICE_OUTPUT
+    end
+    if (ptr_read_i64 (bytes_ptr post) (8 * call.pending)) != (call.proposal != 0)
+      return chain_refuse OFFICE_OUTPUT
+    end
+    if call.sale && (reply != count || reply < 1 || reply > 3)
+      return chain_refuse OFFICE_OUTPUT
+    end
+    if call.proposal != 0
+      bytes_push state (bytes_ptr call.proposal) 32
+    end
+  end
+  d = chain_accept state reply
+  if call.adopt != 0
+    chain_adopt d call.adopt
+  end
+  if call.sale
+    ticket = bytes_new 8
+    chain_word ticket reply
+    chain_send d call.peer ticket
+  end
+  return d

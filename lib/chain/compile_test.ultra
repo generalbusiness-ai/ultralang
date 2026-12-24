@@ -1,0 +1,178 @@
+use ./compile
+
+fn _test_booth (guard_line:bytes) -> bytes effects(read,write,alloc)
+  s = bytes_new 256
+  bytes_push s "state TicketBooth\nreg sold 0..4 0\ninv capacity expr sold <= 2\n"
+  bytes_push s "tx SELL () effects(state)\n"
+  bytes_push s (bytes_ptr guard_line) (bytes_len guard_line)
+  bytes_push s "  sold += 1\n"
+  bytes_push s "tx REFUND (counter:1..2) effects(state)\n  guard sold > 0\n  sold -= 1\n  0\n"
+  return s
+
+test chain_compiles_and_checks_the_actual_start
+  cond = bytes_new 32
+  bytes_push cond "  guard sold < 2\n"
+  m = chain_compile (_test_booth cond)
+  if m.source == 0
+    why:bytes = m.why
+    println "{why:s}"
+  end
+  assert (m.source != 0)
+  assert_eq (chain_check m m.initial 500) 1
+  assert_eq (checker_states m.schema) 3
+  three = bytes_new 8
+  chain_word three 3
+  assert_eq (chain_check m three 500) 0
+  assert_eq (chain_check m m.initial 1) 0
+  assert_eq (chain_check m m.initial 500) 1
+  args = vec_new 1
+  one = chain_change (chain_run m m.initial 0 args)
+  assert_eq one.reply 1
+  two = chain_change (chain_run m one.state 0 args)
+  assert_eq two.reply 2
+  assert_eq (chain_outcome (chain_run m two.state 0 args)) CHAIN_REFUSED
+  assert_eq (chain_outcome (chain_run m two.state 1 args)) CHAIN_INVALID
+  vec_push args 0
+  assert_eq (chain_outcome (chain_run m two.state 1 args)) CHAIN_REFUSED
+  vec_set args 0 2
+  answer = chain_run m two.state 1 args
+  assert_eq (chain_outcome answer) CHAIN_OK
+  refund = chain_change answer
+  assert (refund != 0)
+  assert_eq refund.reply 0
+  assert_eq (bytes_eq refund.state one.state) 1
+  assert_eq (chain_outcome (chain_run m m.initial 1 args)) CHAIN_REFUSED
+end
+
+test chain_bad_guard_has_a_counterexample
+  cond = bytes_new 32
+  bytes_push cond "  guard sold <= 2\n"
+  m = chain_compile (_test_booth cond)
+  assert (m.source != 0)
+  assert_eq (chain_check m m.initial 200) 0
+  assert ((mem_find (bytes_ptr m.why) (bytes_len m.why) "capacity" 8) >= 0)
+  assert ((mem_find (bytes_ptr m.why) (bytes_len m.why) "SELL" 4) >= 0)
+end
+
+test chain_rejects_ambient_inputs_and_nested_transactions
+  s = bytes_new 256
+  bytes_push s "state Office\nreg n 0..3 0\ninv count expr n <= 2\ntx MOVE () effects(state,io)\n  println 42\n  n += 1\n"
+  a = chain_compile s
+  assert_eq a.source 0
+  bytes_clear s
+  bytes_push s "state Office\nreg n 0..3 0\ninv count expr n <= 2\ntx MOVE () effects(state)\n  guard n < 2\n  n += 1\ntx NEXT () effects(state)\n  MOVE\n  0\n"
+  b = chain_compile s
+  assert_eq b.source 0
+  bytes_clear s
+  bytes_push s "#@mod 1\nstate A\n"
+  d = chain_compile s
+  assert_eq d.source 0
+end
+
+test a_refused_checked_turn_cannot_leave_a_partial_sale
+  // The observed transaction compiler rejects even a conditional guard
+  // after a write. No such program can become a rule for the office.
+  source = bytes_new 160
+  bytes_push source "state Booth\nreg sold 0..2 0\ninv cap expr sold <= 2\n"
+  bytes_push source "tx SELL (ok:0..1) effects(state)\n  sold += 1\n  guard ok\n  sold\n"
+  model = chain_compile source
+  assert_eq model.source 0
+end
+
+test chain_checks_registers_outside_the_invariant
+  s = bytes_new 256
+  bytes_push s "state Counter\nreg sold 0..4 0\nreg extra 0..1 0\ninv capacity expr sold <= 3\n"
+  bytes_push s "tx SELL () effects(state)\n  guard sold < 3\n  extra += 1\n  sold += 1\n  sold\n"
+  m = chain_compile s
+  assert (m.source != 0)
+  assert_eq (chain_check m m.initial 100) 0
+  assert ((mem_find (bytes_ptr m.why) (bytes_len m.why) "reg_range_safety" 16) >= 0)
+  bytes_clear s
+  bytes_push s "state Counter\nreg sold 0..3 0\nreg extra 0..2 0\ninv bound reg_bound sold <= 3\n"
+  bytes_push s "tx BUMP () effects(state)\n  extra += 1\n"
+  m = chain_compile s
+  assert (m.source != 0)
+  assert_eq (chain_check m m.initial 100) 0
+end
+test observation_does_not_change_a_checked_state_or_enlarge_its_domain
+  cond = bytes_new 32
+  bytes_push cond "  guard sold < 2\n"
+  m = chain_compile (_test_booth cond)
+  rule = chain_hash m.source
+  root = chain_start (chain_hash m.initial) rule m.initial
+  facts = bytes_new 80
+  chain_word facts 1767182400
+  chain_word facts 1000000
+  bytes_push facts (bytes_ptr root.head) 32
+  bytes_push facts (bytes_ptr rule) 32
+  q = chain_request rule 1 (bytes_new 0)
+  out = chain_run m root.state 0 (vec_new 1)
+  row = chain_step (chain_bind (chain_turn root q facts) out)
+  assert_eq (bytes_len row.state) 8
+  assert_eq (bytes_len row.observed) 80
+  assert_eq (chain_check m row.state 500) 1
+  assert_eq (checker_states m.schema) 3
+  restored = chain_fold root row.frame
+  assert_eq (bytes_eq restored.observed facts) 1
+end
+
+// The pool in CHECKED.md is safe from its declared defaults. With three leases
+// carried forward, the new free counter still claims four leases are available.
+test pool_upgrade_must_check_the_reachable_states_after_migration
+  text = bytes_new 400
+  bytes_push text "state Pool\nreg active 0..4 0\nreg closed 0..1 0\ninv active_bounded reg_bound active <= 4\n"
+  bytes_push text "tx ACQUIRE () effects(state)\n  guard closed == 0 && active < 4\n  active += 1\n"
+  old = chain_compile text
+  assert (old.source != 0)
+  carried = bytes_new 16
+  chain_word carried 3
+  chain_word carried 0
+  source = bytes_new 400
+  bytes_push source "state Pool\nreg active 0..4 0\nreg closed 0..1 0\nreg free 0..4 4\n"
+  bytes_push source "inv active_bounded reg_bound active <= 4\n"
+  bytes_push source "tx ACQUIRE () effects(state)\n  guard closed == 0 && free > 0\n  free -= 1\n  active += 1\n"
+  bytes_push source "tx RELEASE () effects(state)\n  guard active > 0\n  active -= 1\n  free += 1\n"
+  next = chain_compile source
+  assert (next.source != 0)
+  assert_eq (chain_check next next.initial 500) 1
+  actual = chain_preserve carried old.layout next.layout
+  assert (actual != 0)
+  assert_eq (ptr_read_i64 (bytes_ptr actual) 0) 3
+  assert_eq (ptr_read_i64 (bytes_ptr actual) 16) 4
+  assert_eq (chain_check next actual 500) 0
+  assert ((mem_find (bytes_ptr next.why) (bytes_len next.why) "RELEASE" 7) >= 0)
+  args = vec_new 1
+  assert_eq (chain_outcome (chain_run next actual 1 args)) CHAIN_INVALID
+  fourth = chain_change (chain_run next actual 0 args)
+  assert (fourth != 0)
+  assert_eq (ptr_read_i64 (bytes_ptr fourth.state) 0) 4
+  assert_eq (chain_outcome (chain_run next fourth.state 0 args)) CHAIN_INVALID
+end
+
+fn _lease_model (term:i64) -> bytes effects(read,write,alloc)
+  s = bytes_new 512
+  bytes_push s "state Lease\nreg now 0..24 0\nreg holder 0..2 0\nreg granted 0..24 0\nreg told_a 0..34 0\nreg told_b 0..34 0\n"
+  bytes_push s "inv one_client expr told_a <= now || told_b <= now\ntx TICK () effects(state)\n  guard now < 24\n  now = now + 1\n"
+  a = fmt "tx ACQUIRE_A () effects(state)\n  guard holder == 0 || now >= granted + {term}\n  holder = 1\n  granted = now\n  told_a = now + {term}\n"
+  bytes_push s (bytes_ptr a) (bytes_len a)
+  b = fmt "tx ACQUIRE_B () effects(state)\n  guard holder == 0 || now >= granted + {term}\n  holder = 2\n  granted = now\n  told_b = now + {term}\n"
+  bytes_push s (bytes_ptr b) (bytes_len b)
+  return s
+
+// The models in examples/chain/lease/models. Both terms are correct from the
+// defaults. The shorter one fails from a lease granted under the longer one.
+test a_shorter_lease_fails_from_the_lease_it_inherits
+  long = chain_compile (_lease_model 10)
+  assert_eq (chain_check long long.initial 100000) 1
+  short = chain_compile (_lease_model 5)
+  assert_eq (chain_check short short.initial 100000) 1
+  held = bytes_new 40
+  chain_word held 4
+  chain_word held 1
+  chain_word held 0
+  chain_word held 10
+  chain_word held 0
+  assert_eq (chain_check long held 100000) 1
+  assert_eq (chain_check short held 100000) 0
+  assert ((mem_find (bytes_ptr short.why) (bytes_len short.why) "ACQUIRE_B" 9) >= 0)
+end

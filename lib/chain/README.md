@@ -20,7 +20,8 @@ without the rest.
 | `chain/rules` | Connecting an ID to each rule with `fn_ref`, and trying a rule or a change of rule without recording anything. |
 | `chain/record` | Building a new entry, and reading saved entries. |
 | `chain/owner` | Recognizing repeated requests, adding entries to a chain, and restoring or checking a saved chain. It works with rules that are run outside Ultra. |
-| `chain` | Everything above, plus calls that submit or replay a request in one step using rules written in Ultra. |
+| `chain/compile` | Using a [`tx` as a rule](CHECKED.md), and checking each new version of it from the current state. |
+| `chain` | Everything from the first four modules, plus calls that submit or replay a request in one step using rules written in Ultra. |
 | [`study`](../study/) | [Searching](../../docs/rfds/RFD0038-testing-across-time.md) the requests that could follow, using the same rules. |
 
 Because a rule is an ordinary function, there are several ways to call it:

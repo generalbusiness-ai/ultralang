@@ -1,0 +1,155 @@
+// A scalar layout carries the names and bounds that std/live needs.
+use ./record
+use std/live
+
+struct ChainLayout
+  schema:LiveSchema
+  fields:vec
+  actions:vec
+  initial:bytes
+  encoded:bytes
+end
+
+fn chain_words (v:vec) -> bytes effects(read,write,alloc)
+  b = bytes_new (8 * (vec_len v))
+  for i in 0..(vec_len v)
+    chain_word b (vec_get v i)
+  end
+  return b
+
+fn _find (names:vec, p, n) effects(read)
+  for i in 0..(vec_len names)
+    field:bytes = vec_get names i
+    if (bytes_len field) == n && (mem_eq (bytes_ptr field) p n) != 0
+      return i
+    end
+  end
+  return -1
+
+fn chain_slot (names:vec, name) effects(read)
+  return _find names name (str_len name)
+
+fn chain_name (out:bytes, p, n) effects(read,write,alloc)
+  chain_word out n
+  if n > 0
+    bytes_push out p n
+  end
+  return 1
+
+struct _Names
+  buf:bytes
+  at:i64
+end
+
+fn _name (c:_Names) -> bytes effects(read,write,alloc)
+  if (bytes_len c.buf) - c.at < 8
+    return 0
+  end
+  n = ptr_read_i64 (bytes_ptr c.buf) c.at
+  c.at += 8
+  if n < 0 || n > (bytes_len c.buf) - c.at
+    return 0
+  end
+  s = bytes_slice_copy c.buf c.at n
+  c.at += n
+  return s
+
+// Defaults, a name and bounds for each register, then transaction names.
+fn chain_layout (encoded:bytes) -> ChainLayout effects(read,write,alloc)
+  if encoded == 0
+    return 0
+  end
+  c = alloc _Names
+  c.buf = encoded
+  c.at = 0
+  l = alloc ChainLayout
+  l.initial = _name c
+  if l.initial == 0 || (bytes_len l.initial) == 0 || ((bytes_len l.initial) & 7) != 0
+    return 0
+  end
+  l.schema = live_schema_new
+  l.fields = vec_new 4
+  l.actions = vec_new 4
+  l.encoded = encoded
+  n = (bytes_len l.initial) >> 3
+  while c.at < (bytes_len encoded)
+    s = _name c
+    if s == 0 || (bytes_len s) == 0
+      return 0
+    end
+    names:vec = l.fields
+    i = vec_len names
+    if i == n
+      names = l.actions
+    else
+      if (bytes_len encoded) - c.at < 16
+        return 0
+      end
+      lo = ptr_read_i64 (bytes_ptr encoded) c.at
+      hi = ptr_read_i64 (bytes_ptr encoded) (c.at + 8)
+      c.at += 16
+      init = ptr_read_i64 (bytes_ptr l.initial) (i * 8)
+      if (live_schema_add_reg l.schema (bytes_ptr s) (bytes_len s) lo hi init) != i
+        return 0
+      end
+    end
+    if (_find names (bytes_ptr s) (bytes_len s)) >= 0
+      return 0
+    end
+    vec_push names s
+  end
+  if (vec_len l.fields) != n || (vec_len l.actions) == 0
+    return 0
+  end
+  return l
+
+// Use a fresh LiveHost as scratch. The caller must still check the new
+// invariant from this exact state before accepting the change.
+fn chain_preserve (state:bytes, src:ChainLayout, dst:ChainLayout) -> bytes effects(read,write,alloc)
+  if src == 0 || dst == 0 || state == 0 || (bytes_len state) != (bytes_len src.initial)
+    return 0
+  end
+  h:LiveHost = live_new (bytes_ptr src.encoded) (bytes_len src.encoded)
+  if (live_swap h src.schema (bytes_ptr src.encoded) (bytes_len src.encoded) 1) == 0
+    return 0
+  end
+  for i in 0..(vec_len src.fields)
+    if (live_set h i (ptr_read_i64 (bytes_ptr state) (i * 8))) == 0
+      return 0
+    end
+  end
+  if (live_swap h dst.schema (bytes_ptr dst.encoded) (bytes_len dst.encoded) 1) == 0
+    return 0
+  end
+  return chain_words h.reg_val
+
+// One portable handler. The application is the executable outer module.
+// Custom sections retain the checked scalar code, source, layout and build
+// provenance. The content address is the digest of all of these bytes.
+fn _uleb (out:bytes, n) effects(read,write,alloc)
+  while n >= 128
+    bytes_push_u8 out ((n & 127) | 128)
+    n = n >> 7
+  end
+  return bytes_push_u8 out n
+
+fn _section (out:bytes, name, data:bytes) effects(read,write,alloc)
+  n = str_len name
+  // All four section names have single-byte lengths.
+  bytes_push_u8 out 0
+  _uleb out (1 + n + (bytes_len data))
+  bytes_push_u8 out n
+  bytes_push out name n
+  bytes_push out (bytes_ptr data) (bytes_len data)
+  return 1
+
+fn chain_module (application:bytes, source:bytes, code:bytes, layout:bytes, compiler:bytes) -> bytes effects(read,write,alloc)
+  if application == 0 || source == 0 || code == 0 || layout == 0 || compiler == 0 || (bytes_len compiler) != 32
+    return 0
+  end
+  out = bytes_slice_copy application 0 (bytes_len application)
+  _section out "chain.source" source
+  _section out "chain.code" code
+  _section out "chain.layout" layout
+  _section out "chain.compiler" compiler
+  return out

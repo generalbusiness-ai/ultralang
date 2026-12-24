@@ -1,0 +1,249 @@
+// Build-time adapter for a closed scalar state machine. The ordinary compiler
+// lowers guards. The checker supplies names, ranges and argument ordering.
+// The application and a reader of the resulting log need no compiler.
+use ./layout
+use compiler/wasm
+use std/checker
+
+struct ChainModel
+  why:bytes
+  schema:UltraChecker
+  env:UltraEnv
+  initial:bytes
+  layout:ChainLayout
+  wasm:bytes
+  source:bytes
+end
+
+fn _emit_text (out:bytes, s:bytes) effects(read,write,alloc)
+  bytes_push out (bytes_ptr s) (bytes_len s)
+  return 0
+
+fn _reg (out:bytes, ch:UltraChecker, i:i64) effects(read,write,alloc)
+  bytes_push out ((bytes_ptr ch.reg_name_buf) + (vec_get ch.reg_name_off i)) (vec_get ch.reg_name_len i)
+  return 0
+
+fn _tx (out:bytes, ch:UltraChecker, i:i64) effects(read,write,alloc)
+  bytes_push out ((bytes_ptr ch.tx_name_buf) + (vec_get ch.tx_name_off i)) (vec_get ch.tx_name_len i)
+  return 0
+
+// The adapter has three scalar exports. Load every register and argument with
+// set, call step(tag, arity), and only on acceptance read get(-1) (the reply)
+// and get(0)..get(n-1). get(-2) gives the exact register count.
+fn _adapter (ch:UltraChecker, g:bytes) effects(read,write,alloc,trap)
+  nr = ch.reg_count
+  width = 0
+  for i in 0..(ch.tx_count)
+    width = max width (vec_get ch.tx_param_count i)
+  end
+  bytes_push g "\nreg turn__ok 0..1 0\nreg turn__reply 0\n"
+  for j in 0..width
+    _emit_text g (fmt "reg turn__a{j} 0\n")
+  end
+  bytes_push g "fn turn__set (turn__i, turn__v) effects(state)\n"
+  for i in 0..nr
+    lo = vec_get ch.reg_lo i
+    hi = vec_get ch.reg_hi i
+    _emit_text g (fmt "  if turn__i == {i}\n    if turn__v < {lo} || turn__v > {hi}; return 0; end\n    reg_set ")
+    _reg g ch i
+    bytes_push g " turn__v; return 1; end\n"
+  end
+  for j in 0..width
+    slot = nr + j
+    _emit_text g (fmt "  if turn__i == {slot}; reg_set turn__a{j} turn__v; return 1; end\n")
+  end
+  bytes_push g "  return 0\nend\nfn turn__get (turn__i) effects(state)\n"
+  for i in 0..nr
+    _emit_text g (fmt "  if turn__i == {i}; return reg_get ")
+    _reg g ch i
+    bytes_push g "; end\n"
+  end
+  _emit_text g (fmt "  if turn__i == -2; return {nr}; end\n")
+  bytes_push g "  return reg_get turn__reply\nend\n"
+  bytes_push g "fn turn__step (turn__tag, turn__n) effects(read,state,trap)\n"
+  bytes_push g "  reg_set turn__ok 0\n"
+  for i in 0..(ch.tx_count)
+    count = vec_get ch.tx_param_count i
+    start = vec_get ch.tx_param_start i
+    _emit_text g (fmt "  if turn__tag == {i} && turn__n == {count}\n")
+    for j in 0..count
+      lo = vec_get ch.param_lo (start + j)
+      hi = vec_get ch.param_hi (start + j)
+      _emit_text g (fmt "    if turn__a{j} < {lo} || turn__a{j} > {hi}; return 0; end\n")
+    end
+    bytes_push g "    turn__r = "
+    _tx g ch i
+    for j in 0..count
+      _emit_text g (fmt " turn__a{j}")
+    end
+    bytes_push g "\n    reg_set turn__reply turn__r\n  end\n"
+  end
+  bytes_push g "  if (reg_get turn__ok) == 0; return 0; end\n"
+  for i in 0..nr
+    lo = vec_get ch.reg_lo i
+    hi = vec_get ch.reg_hi i
+    _emit_text g (fmt "  turn__r{i} = reg_get ")
+    _reg g ch i
+    _emit_text g (fmt "\n  if turn__r{i} < {lo} || turn__r{i} > {hi}; return -1; end\n")
+  end
+  bytes_push g "  return 1\nend\n"
+  return width
+
+fn chain_compile (source:bytes) -> ChainModel effects(read,write,alloc,trap)
+  m = alloc ChainModel
+  why = bytes_new 96
+  m.why = why
+  m.schema = 0
+  m.env = 0
+  m.initial = 0
+  m.layout = 0
+  m.wasm = 0
+  m.source = 0
+  if source == 0
+    bytes_push why "missing rule source"
+    return m
+  end
+  p = bytes_ptr source
+  n = bytes_len source
+  if (mem_find p n "turn__" 6) >= 0 || (mem_find p n "#@mod" 5) >= 0
+    bytes_push why "reserved turn adapter or module directive"
+    return m
+  end
+  ch:UltraChecker = checker_parse p n
+  if ch.status < 0
+    checker_err ch why
+    return m
+  end
+  if ch.has_state == 0 || ch.reg_count == 0 || ch.tx_count == 0 || ch.inv_count == 0 || ch.tbl_count != 0 || ch.rel_count != 0 || ch.q_count != 0
+    bytes_push why "expected a scalar model with registers, transactions and an invariant"
+    return m
+  end
+  for i in 0..(ch.tx_count)
+    if (vec_get ch.tx_param_count i) > 16
+      bytes_push why "a turn accepts at most 16 arguments"
+      return m
+    end
+  end
+  g = bytes_new (n + 512)
+  bytes_push g p n
+  width = _adapter ch g
+  u:UltraEnv = ultra_new
+  if (ultra_compile_observed u (bytes_ptr g) (bytes_len g) "turn__ok" 8) != 1
+    bytes_push why (ultra_err_ptr u) (ultra_err_len u)
+    return m
+  end
+  if u.reg_count != ch.reg_count + 2 + width || u.fn_count != ch.tx_count + 3
+    bytes_push why "only scalar transactions are supported"
+    return m
+  end
+  for i in 0..(ch.tx_count)
+    np = (bytes_ptr ch.tx_name_buf) + (vec_get ch.tx_name_off i)
+    fid = map_get_i64 u.fn_map np (vec_get ch.tx_name_len i) -1
+    if fid < 0 || (vec_get u.fn_arity fid) != (vec_get ch.tx_param_count i)
+      bytes_push why "transaction schema differs"
+      return m
+    end
+  end
+  m.schema = ch
+  m.env = u
+  m.initial = chain_words ch.reg_init
+  m.wasm = ultra_emit_native_wasm_opts u 0 1
+  if m.wasm == 0 || (bytes_len m.wasm) == 0
+    bytes_push why "could not emit WebAssembly"
+    return m
+  end
+  abi = bytes_new 128
+  chain_name abi (bytes_ptr m.initial) (bytes_len m.initial)
+  for i in 0..(ch.reg_count)
+    chain_word abi (vec_get ch.reg_name_len i)
+    _reg abi ch i
+    chain_word abi (vec_get ch.reg_lo i)
+    chain_word abi (vec_get ch.reg_hi i)
+  end
+  for i in 0..(ch.tx_count)
+    chain_word abi (vec_get ch.tx_name_len i)
+    _tx abi ch i
+  end
+  m.layout = chain_layout abi
+  if m.layout == 0
+    bytes_push why "invalid scalar layout"
+    return m
+  end
+  m.source = source
+  return m
+
+// Check from the actual proposed starting state. A bounded result is not
+// sufficient to authorize installation. Keep the original schema intact.
+fn chain_check (m:ChainModel, state:bytes, budget:i64) effects(read,write,alloc,trap)
+  if m == 0 || m.source == 0 || state == 0
+    return 0
+  end
+  why:bytes = m.why
+  bytes_clear why
+  ch:UltraChecker = m.schema
+  if (bytes_len state) != 8 * ch.reg_count
+    bytes_push why "wrong state width"
+    return 0
+  end
+  mapped = vec_new ch.reg_count
+  for i in 0..(ch.reg_count)
+    v = ptr_read_i64 (bytes_ptr state) (8 * i)
+    if v < (vec_get ch.reg_lo i) || v > (vec_get ch.reg_hi i)
+      bytes_push why "state outside declared range"
+      return 0
+    end
+    vec_push mapped v
+  end
+  saved = ch.reg_init
+  ch.reg_init = mapped
+  ok = checker_run_full ch budget
+  ch.reg_init = saved
+  if ok == 0
+    checker_violated_inv ch why
+    bytes_push why "  "
+    trace = bytes_new 64
+    checker_trace ch trace
+    bytes_push why (bytes_ptr trace) (bytes_len trace)
+    return 0
+  end
+  if ok != 1 || (checker_exhaustive ch) != 1
+    bytes_push why "incomplete model check"
+    return 0
+  end
+  return 1
+
+// Native reference execution of the same lowered adapter. Reload all inputs
+// for every turn. Refused calls can leave scratch registers behind.
+// A guard or argument range check gives Refuse. An invalid dispatch,
+// a malformed state or an invalid post-state gives no decision.
+fn chain_run (m:ChainModel, state:bytes, tag:i64, args:vec) -> ChainDecision effects(read,write,alloc,trap)
+  if m == 0 || m.source == 0 || state == 0 || args == 0
+    return 0
+  end
+  ch:UltraChecker = m.schema
+  nr = ch.reg_count
+  if (bytes_len state) != nr * 8 || tag < 0 || tag >= ch.tx_count || (vec_len args) != (vec_get ch.tx_param_count tag)
+    return 0
+  end
+  for i in 0..nr
+    v = ptr_read_i64 (bytes_ptr state) (8 * i)
+    if (ultra_call2 m.env "turn__set" 9 i v) != 1
+      return 0
+    end
+  end
+  for j in 0..(vec_len args)
+    if (ultra_call2 m.env "turn__set" 9 (nr + j) (vec_get args j)) != 1
+      return 0
+    end
+  end
+  status = ultra_call2 m.env "turn__step" 10 tag (vec_len args)
+  if status == 0
+    return chain_refuse 0
+  elif status != 1
+    return 0
+  end
+  post = bytes_new (8 * nr)
+  for i in 0..nr
+    chain_word post (ultra_call1 m.env "turn__get" 9 i)
+  end
+  return chain_accept post (ultra_call1 m.env "turn__get" 9 -1)

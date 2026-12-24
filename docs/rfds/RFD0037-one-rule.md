@@ -463,7 +463,9 @@ The second is that a `tx` can't be used as a rule. A `tx` changes the live
 registers of the program, and `fn_ref` correctly excludes it, because trying out
 a decision shouldn't change anything. If Ultra had a way to run a `tx` on a set
 of registers supplied by the caller, `ultra check` could be applied to a rule
-directly.
+directly. In the meantime, the [`chain/compile`](../../lib/chain/CHECKED.md)
+module makes this possible for a small `state` block, by adding generated
+functions to its source.
 
 ## How this relates to TLA+, Erlang and Smalltalk
 

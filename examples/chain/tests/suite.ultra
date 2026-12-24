@@ -1,8 +1,177 @@
 use study
+use ../session
 use ../loan/desk
 use ../lease/futures as lease
 use ../lease/lease as shard
 use ../lease/models/five as model
+
+test third_seat_requires_the_authorized_change
+  s = session
+  assert (s != 0)
+  desk = show_open s.show OFFICE
+  root = desk.tip
+  pending = decide s (chain_turn root (sell 2 1) s.show.door_id)
+  first = submit s desk (sell 1 1)
+  assert_eq first.entry.reply 1
+  race = chain_commit desk pending
+  assert_eq race.code CHAIN_STALE
+  second = submit s desk (sell 2 1)
+  assert_eq second.entry.reply 2
+  full = submit s desk (sell 1 2)
+  assert_eq full.code CHAIN_REFUSED
+  early = submit s desk (approve s 1)
+  assert_eq early.code CHAIN_REFUSED
+  impostor = submit s desk (propose 7 1 s.show.after)
+  assert_eq impostor.code CHAIN_REFUSED
+  offer = submit s desk (propose 9 1 s.show.after)
+  assert_eq offer.code CHAIN_OK
+  assert_eq (vec_len offer.entry.sends) 0
+  sold_out = desk.tip.head
+
+  other = submit s desk (change 7 1 s.show.gate)
+  assert_eq other.code CHAIN_REFUSED
+  stranger = submit s desk (change 8 1 s.show.after)
+  assert_eq stranger.code CHAIN_REFUSED
+  assert_eq desk.tip.seq 3
+  assert_eq (bytes_eq desk.tip.head sold_out) 1
+
+  ok = submit s desk (approve s 1)
+  assert_eq ok.code CHAIN_OK
+  assert_eq ok.entry.reply 0
+  assert_eq (bytes_eq offer.entry.rules s.show.before) 1
+  assert_eq (bytes_eq ok.entry.rules s.show.after) 1
+  active = resolve_model s desk.tip.rules
+  sold = chain_slot active.layout.fields "sold"
+  assert_eq (ptr_read_i64 (bytes_ptr desk.tip.state) (8 * sold)) 2
+  third = submit s desk (sell 1 2)
+  assert_eq third.entry.reply 3
+  fourth = submit s desk (sell 1 3)
+  assert_eq fourth.code CHAIN_REFUSED
+  duplicate = submit s desk (sell 1 1)
+  assert_eq duplicate.code CHAIN_REPEAT
+  assert_eq duplicate.entry.reply 1
+  changed = submit s desk (change 1 1 s.show.after)
+  assert_eq changed.code CHAIN_CONFLICT
+  assert_eq desk.tip.seq 5
+end
+
+test third_seat_replays_both_eras_and_detects_a_validly_linked_wrong_reply
+  s = session
+  desk = show_open s.show OFFICE
+  submit s desk (sell 1 1)
+  submit s desk (sell 1 2)
+  submit s desk (propose 9 1 s.show.after)
+  submit s desk (approve s 1)
+  submit s desk (sell 1 3)
+  assert_eq desk.tip.seq 5
+  audit = show_open s.show OFFICE
+  for i in 1..6
+    row:ChainEntry = vec_get desk.rows i
+    effect = decide s (chain_turn audit.tip row.input row.observed)
+    check = chain_verify audit row effect
+    assert_eq check.code CHAIN_OK
+  end
+  assert_eq (bytes_eq audit.tip.head desk.tip.head) 1
+  // A fork can have internally consistent links and still claim a false reply.
+  view = show_open s.show OFFICE
+  prev:ChainEntry = vec_get desk.rows 4
+  before_sale = recover view (archive desk) 4 prev.head
+  assert_eq before_sale.code CHAIN_OK
+  q = desk.tip.input
+  lie = decide s (chain_turn view.tip q desk.tip.observed)
+  forged_change = chain_change lie.decision
+  forged_change.reply = 91
+  forged = chain_step lie
+  assert (forged != 0)
+  wrong = chain_verify view forged (decide s (chain_turn view.tip q desk.tip.observed))
+  assert_eq wrong.code CHAIN_MISMATCH
+  assert_eq view.tip.seq 4
+  assert_eq desk.tip.seq 5
+end
+
+test door_recovers_causes_from_a_wal_and_notices_a_torn_tail
+  s = session
+  desk = show_open s.show OFFICE
+  gate = show_open s.show DOOR
+  one = submit s desk (sell 1 1)
+  submit s desk (propose 9 1 s.show.after)
+  submit s desk (approve s 1)
+  two = submit s desk (sell 2 1)
+  b = chain_message two.entry 0 gate.tip.actor
+  a = chain_message one.entry 0 gate.tip.actor
+  first = submit s gate b
+  second = submit s gate a
+  assert_eq first.code CHAIN_OK
+  assert_eq second.code CHAIN_OK
+  assert_eq first.entry.reply 0
+  fake = submit s gate (chain_request desk.tip.actor 1 a.body)
+  assert_eq fake.code CHAIN_REFUSED
+  raw = archive gate
+  cut = bytes_slice_copy raw 0 ((bytes_len raw) - 1)
+  restart = show_open s.show DOOR
+  short = recover restart cut 2 gate.tip.head
+  assert_eq short.code CHAIN_INCOMPLETE
+  assert_eq short.entry.seq 1
+  assert_eq restart.tip.seq 0
+  ok = recover restart raw 2 gate.tip.head
+  assert_eq ok.code CHAIN_OK
+  again = submit s restart b
+  assert_eq again.code CHAIN_REPEAT
+  assert_eq again.entry.seq 1
+  assert_eq restart.tip.seq 2
+end
+
+test only_the_pending_exact_proposal_can_change_the_program
+  s = session
+  desk = show_open s.show OFFICE
+  // The manager cannot substitute a different proposal.
+  offer = submit s desk (propose 9 1 s.show.gate)
+  assert_eq offer.code CHAIN_OK
+  wrong = submit s desk (approve s 1)
+  assert_eq wrong.code CHAIN_REFUSED
+  // An intervening sale changes the state on which approval would rely.
+  submit s desk (propose 9 2 s.show.after)
+  submit s desk (sell 1 1)
+  stale = submit s desk (approve s 1)
+  assert_eq stale.code CHAIN_REFUSED
+  submit s desk (propose 9 3 s.show.after)
+  right = submit s desk (approve s 1)
+  assert_eq right.code CHAIN_OK
+  active = resolve_model s desk.tip.rules
+  sold = chain_slot active.layout.fields "sold"
+  assert_eq (ptr_read_i64 (bytes_ptr right.entry.state) (8 * sold)) 1
+end
+
+test missing_or_substituted_native_rules_stop_at_the_last_supported_decision
+  s = session
+  desk = show_open s.show OFFICE
+  one = submit s desk (sell 1 1)
+  offer = submit s desk (propose 9 1 s.show.after)
+  ok = submit s desk (approve s 1)
+  assert_eq ok.code CHAIN_OK
+  view = show_open s.show OFFICE
+  saved = resolve_model s s.show.before
+  map_set_i64 s.models (bytes_ptr s.show.before) 32 0
+  live = submit s view one.entry.input
+  assert_eq live.code CHAIN_UNSUPPORTED
+  check = chain_verify view one.entry (decide s (chain_turn view.tip one.entry.input one.entry.observed))
+  assert_eq check.code CHAIN_UNSUPPORTED
+  assert_eq view.tip.seq 0
+  map_set_i64 s.models (bytes_ptr s.show.before) 32 (resolve_model s s.show.after)
+  swapped = submit s view one.entry.input
+  assert_eq swapped.code CHAIN_UNSUPPORTED
+  map_set_i64 s.models (bytes_ptr s.show.before) 32 saved
+  chain_verify view one.entry (decide s (chain_turn view.tip one.entry.input one.entry.observed))
+  chain_verify view offer.entry (decide s (chain_turn view.tip offer.entry.input offer.entry.observed))
+  map_set_i64 s.models (bytes_ptr s.show.after) 32 0
+  stop = chain_verify view ok.entry (decide s (chain_turn view.tip ok.entry.input ok.entry.observed))
+  assert_eq stop.code CHAIN_UNSUPPORTED
+  assert_eq view.tip.seq 2
+  retry = submit s desk (sell 1 1)
+  assert_eq retry.code CHAIN_REPEAT
+  missing = submit s desk (sell 1 2)
+  assert_eq missing.code CHAIN_UNSUPPORTED
+end
 
 test the_sender_records_only_a_report_about_the_exact_outstanding_send
   rule = loan_id 99
@@ -69,6 +238,64 @@ test the_deadline_includes_the_last_tick_and_a_late_retry_returns_the_first_answ
   assert_eq (bytes_eq copy.tip.head locker.tip.head) 1
 end
 
+test the_native_host_can_publish_and_replay_several_successive_models
+  s = session
+  desk = show_open s.show OFFICE
+  submit s desk (sell 1 1)
+  original = resolve_model s s.show.after
+  for i in 1..5
+    src = bytes_slice_copy original.source 0 (bytes_len original.source)
+    for j in 0..i
+      bytes_push src "\n"
+    end
+    id = register_model s (chain_compile src)
+    assert (id != 0)
+    assert_eq (bytes_eq id desk.tip.rules) 0
+    offer = submit s desk (propose 9 i id)
+    assert_eq offer.code CHAIN_OK
+    adopted = submit s desk (change 7 i id)
+    assert_eq adopted.code CHAIN_OK
+    assert_eq (bytes_eq id desk.tip.rules) 1
+  end
+  next = submit s desk (sell 2 1)
+  assert_eq next.entry.reply 2
+  audit = show_open s.show OFFICE
+  for i in 1..(vec_len desk.rows)
+    row:ChainEntry = vec_get desk.rows i
+    verified = chain_verify audit row (decide s (chain_turn audit.tip row.input row.observed))
+    assert_eq verified.code CHAIN_OK
+  end
+  assert_eq (bytes_eq audit.tip.head desk.tip.head) 1
+end
+
+test an_office_decision_keeps_its_own_parent_request_and_observation
+  s = session
+  desk = show_open s.show OFFICE
+  buyer = sell 2 1
+  pending = decide s (chain_turn desk.tip buyer s.show.door_id)
+  proposed = chain_change pending.decision
+  assert_eq proposed.reply 1
+  first = submit s desk (sell 1 1)
+  assert_eq first.entry.reply 1
+  late = chain_commit desk pending
+  assert_eq late.code CHAIN_STALE
+  assert_eq desk.tip.seq 1
+  assert (bytes_eq desk.tip.head first.entry.head)
+  assert (bytes_eq desk.tip.observed s.show.door_id)
+  second = submit s desk buyer
+  assert_eq second.entry.reply 2
+  audit = show_open s.show OFFICE
+  for i in 1..3
+    saved:ChainEntry = vec_get desk.rows i
+    row = chain_fold audit.tip saved.frame
+    assert (bytes_eq row.observed s.show.door_id)
+    judged = decide s (chain_turn audit.tip row.input row.observed)
+    checked = chain_verify audit row judged
+    assert_eq checked.code CHAIN_OK
+  end
+  assert (bytes_eq audit.tip.head desk.tip.head)
+end
+
 test a_new_desk_rule_keeps_the_original_locker_address
   desk = chain_open (loan_root DESK (loan_id 99))
   locker = chain_open (loan_root LOCKER (loan_id 98))
@@ -89,6 +316,34 @@ test a_new_desk_rule_keeps_the_original_locker_address
   assert_eq ok.code CHAIN_OK
 end
 
+test approval_runs_from_the_checkpoint_without_a_proposal_request
+  s = session
+  book = show_open s.show OFFICE
+  offer = submit s book (propose 9 1 s.show.after)
+  assert_eq offer.code CHAIN_OK
+  m = resolve_model s offer.entry.rules
+  at = alloc OfficeState
+  at.model = m
+  at.role = OFFICE
+  at.data = chain_copy offer.entry.state
+  assert_eq (bytes_len at.data) ((bytes_len m.initial) + 32)
+  approval = approve s 1
+  d = office_rule at approval s.show.door_id
+  approved = chain_change d
+  assert (bytes_eq approved.next s.show.after)
+  assert_eq (bytes_len approved.state) (bytes_len m.initial)
+  approval.based_on = offer.entry.head
+  replacement = submit s book (propose 9 2 s.show.after)
+  assert (bytes_eq offer.entry.state replacement.entry.state)
+  stale = submit s book approval
+  assert_eq stale.code CHAIN_STALE
+  approval.based_on = replacement.entry.head
+  ok = submit s book approval
+  assert_eq ok.code CHAIN_OK
+  again = submit s book approval
+  assert_eq again.code CHAIN_REPEAT
+end
+
 test a_missing_peer_is_a_question_and_an_unbound_report_cannot_release_a_loan
   module_id = loan_id 99
   rules = loan_rules module_id
@@ -107,6 +362,22 @@ test a_missing_peer_is_a_question_and_an_unbound_report_cannot_release_a_loan
   assert_eq denied.code CHAIN_REFUSED
   assert_eq denied.reason BAD_REPORT
   assert_eq book.tip.seq 1
+end
+
+test a_broken_transaction_dispatch_is_distinct_from_a_guard
+  s = session
+  desk = show_open s.show OFFICE
+  t = chain_turn desk.tip (sell 1 1) s.show.door_id
+  ptr_write_i64 (bytes_ptr t.previous.state) 0 99
+  invalid = chain_commit desk (decide s t)
+  assert_eq invalid.code CHAIN_INVALID
+  assert_eq desk.tip.seq 0
+  denied = submit s desk (sell 3 1)
+  assert_eq denied.code CHAIN_REFUSED
+  assert_eq denied.reason OFFICE_GUARD
+  allowed = submit s desk (sell 1 1)
+  assert_eq allowed.code CHAIN_OK
+  assert_eq allowed.entry.reply 1
 end
 
 fn _applicants (p:StudyPoint) -> vec effects(read,write,alloc)
