@@ -1,0 +1,301 @@
+# RFD0038 - Test the past and rehearse the future
+
+- Feature Name — `study`
+- Status — Draft, with a working library in [`lib/study`](../../lib/study/)
+- Start Date — 2026-12-24
+- Builds on — [RFD0037](RFD0037-one-rule.md) (one rule)
+
+## Summary
+
+`ultra check` takes a model, starts from its declared defaults, and works out
+whether any sequence of transactions can break an invariant. This RFD describes a
+library, `study`, that asks the same kind of question from other starting points.
+You can start from the state that a program is in now, from a state that it was in
+last month, or from the state that a new version would take over.
+
+The library works with the rules described in [RFD0037](RFD0037-one-rule.md). A
+rule is an ordinary Ultra function that decides one request. You give `study` a
+rule, a starting point, a list of the requests that people might make, and a
+condition to test. It tries those requests in every order, by calling the same
+function that makes the real decisions. If it finds that the condition can be
+broken, it returns a shortest sequence of requests that breaks it. If one of the
+requests replaces the rule, the search carries on with the new rule.
+
+The library is about 270 lines of Ultra, and it adds no new syntax.
+
+## Why we need more than `ultra check`
+
+RFD0037 begins with [an example](RFD0037-one-rule.md#example-shortening-a-lease-that-someone-holds)
+in which client A holds a lease on a shard until tick 10. An operator then
+shortens the length of a lease from ten ticks to five. Both versions pass `ultra
+check`, which explores every state that can be reached from their defaults. We
+want to know something different: could the new version take the shard away from A
+before tick 10?
+
+To answer this with `study`, we start the search from the lease that A holds:
+
+```ultra
+start = lease_point FIVE owner.tip.state 3 first.entry.reply
+answer = study rules start (fn_ref(next_requests)) STUDY_ALWAYS (fn_ref(a_is_never_cut_short)) 4000
+```
+
+The search finds a problem that takes only one request. If client B asks for the
+shard at tick 5, the new version gives it to B. `ultra check` couldn't find this,
+because it had no way to know that a lease already existed, or that A had been
+told it would last until tick 10. The search was given both of these facts.
+
+There are three common situations in which this kind of search is useful:
+
+- **People already rely on the program.** Their expectations come from decisions
+  that have already been made, so the search has to start from the current state
+  instead of the defaults.
+- **The rule itself is about to change.** The search needs to follow the change
+  into the new rule. In the lease example, we allow the operator to ask for either
+  of two edits at any tick. The owner's check refuses the bad edit, and the search
+  confirms that A is never cut short in any of the 90 states that can be reached.
+  If we remove the check, the search finds a failure that takes two requests.
+- **Someone might be slow, or might leave.** The program can't see this for
+  itself, so whoever runs the search has to say what to assume.
+
+You can also ask these questions long after a decision was made. A test that
+somebody writes today can be run on a state that was recorded last month.
+
+### When to use each tool
+
+`ultra check` is the better choice for a machine that is written as a `state`
+block and always starts from its defaults. It finds every possible transition by
+reading the source, whereas `study` tries only the requests that you list.
+
+`study` is useful in these cases:
+
+| What you have | Where the search starts | What it can tell you |
+| --- | --- | --- |
+| A rule that is still being designed | Its initial state | Whether a lock, a handshake or a commit protocol can go wrong |
+| A state captured from a running program | That state | How an incident could have developed, and which requests would resolve it |
+| A current rule and a proposed replacement | The state that the replacement would take over | Whether a new quota, time limit or storage format would harm anyone |
+| A chain of recorded decisions | Any entry in the chain | The answer to a question that nobody thought to ask at the time |
+
+## How to describe a search
+
+A search needs a starting point, a scenario and a claim:
+
+```ultra
+point = study_point rule_id state world
+answer = study rules point (fn_ref(next_requests)) STUDY_CAN (fn_ref(b_holds_the_shard)) 4000
+```
+
+The **starting point** combines three things. The first two are the rule that is
+in force and the state that it has reached. The third, `world`, holds anything
+else that affects what happens next but that the rule doesn't store, such as the
+current time, the list of members or a message that hasn't arrived yet. The search
+needs this because two identical states can have different futures. If client A has
+crashed, for example, nobody will renew its lease, although the owner's state
+looks exactly the same.
+
+The **scenario** is a function that lists the requests that could be made next
+from a given point. For each request it also supplies the facts that the owner
+would observe, such as the time.
+
+The **claim** is a function that tests a condition. There are three kinds:
+
+| Kind of claim | What it says | Example | How it is settled |
+| --- | --- | --- | --- |
+| `STUDY_ALWAYS` | Every state that can be reached meets the condition. | Client A is never cut short. | One state that fails the condition disproves it. |
+| `STUDY_STEP` | Every accepted request meets the condition, comparing the state before and after it. | A member who already has more bookings than a new limit allows never gets any more. | One request that fails the condition disproves it. |
+| `STUDY_CAN` | At least one state that can be reached meets the condition. | Client B can still get the shard eventually. | One sequence of requests that gets there proves it. |
+
+The last argument, 4000 in this example, limits how many requests the search will
+try.
+
+### What the answers mean
+
+A search gives one of three answers. The claim **holds**, it is **broken**, or it
+is **unsettled**. The third answer matters because a search can stop before it has
+looked at everything. It might reach its limit, or the rule might need a fact that
+the scenario didn't supply, or it might reach a rule that isn't available. In each
+case the search reports that the question is unsettled, and gives the reason.
+
+The answer also includes the number of states that were reached, the number of
+requests that were tried and the number that were accepted. It's worth looking at
+these. A claim can hold simply because the rule refused every request in the
+scenario, which usually means that the scenario has a mistake in it.
+
+None of these claims can say that something **will** eventually happen.
+`STUDY_CAN` shows that a sequence of requests exists, but nobody is obliged to
+make those requests. If something has to happen by a certain time, you can give
+the rule a deadline and test what it does when the deadline passes.
+
+### Including other machines in the scenario
+
+A rule knows only about its own state and the request in front of it. If the
+system includes other machines, the scenario has to represent what they might do.
+
+For example, the scenario for the lease tries each request at every tick from now
+until tick 12. This covers the case in which a request is delayed on its way to
+the owner. `world` can record that a message has been sent and hasn't arrived, or
+that a client is paused. The search also considers sequences in which a message
+never arrives, because it doesn't require any particular request to be made. You
+don't need to include repeated requests, since the owner recognizes those before
+it runs the rule.
+
+Each search follows a single owner. If you need to test how several owners
+interact, Ultra's [deterministic fiber scheduler](../../lib/fiber/dst.ultra) can
+run them together and vary the order in which they act.
+
+## Finding the right claim
+
+The first condition that you write down is often slightly wrong, and a search can
+help you to discover that. [Lending](../../examples/chain/lending/) is an example
+of a tool library with one drill, which its members can book by the day. One of
+the members, Rita, is a steward and can change how many days each person may
+book. Our [scenario](../../examples/chain/lending/scenario.ultra) has three
+members and three days.
+
+We begin with a limit of two days each that can't be changed. The search reaches
+61 states. It tries 1,098 requests, of which 270 are accepted, and it confirms
+that nobody ever has more bookings than the limit allows.
+
+Next, we let Rita change the limit. The same claim now fails after three requests:
+Una books Monday, Una books Tuesday, and Rita reduces the limit to one. Una has
+two bookings under a limit of one, although the program has done nothing wrong.
+She made both bookings when they were allowed, and the club should honor them. It
+was our claim that needed to change.
+
+What we want to know is whether anyone who is over the limit can go
+further over it. To test that, we compare each member's bookings before and after
+every accepted request, and require that `after ≤ max(before, limit)`. The search
+now reaches 183 combinations of rule and bookings. It tries 3,843 requests, of
+which 1,233 are accepted, and the claim holds for all of them.
+
+You can see this by running `ultra run examples/chain/lending/main.ultra`. The
+program finds the three requests, submits them to a real owner, and then replays
+the entries. The result applies only to this scenario, with three members who all
+stay in the club and three days that can be booked. A larger scenario would be
+needed to say anything about a fourth day or about a member who leaves.
+
+## Asking questions about the past
+
+Each entry in a chain records the request, the facts that the owner used and a
+digest of the state that resulted. With a saved copy of that state, or by
+replaying the chain up to that point, you can start from any entry. This allows
+you to ask several kinds of question:
+
+| Question | Where to start | What to do |
+| --- | --- | --- |
+| Is this record correct? | The first entry | Replay every request, using the rule that was in force at the time. |
+| Did we keep a promise that we made? | Any part of the chain that has been replayed | Test a claim on each recorded request. |
+| What would have been different under a new rule? | The state before each request, taken one at a time | Give that request and its original facts to the new rule. |
+| What could happen next? | Any entry, including an old one | Run a search with a scenario of your choice. |
+
+As an experiment, we generated [a chain of 300
+entries](../../examples/chain/lending/tests/history.mjs) and used it to evaluate a
+proposed limit. Four of the entries are changes of rule, and the other 296 are
+bookings and releases. The proposed rule would have refused 33 of those 296
+requests. It would also have accepted 516 of the 894 requests that had been
+refused at the time. A chain contains only accepted requests, so we had to keep a
+separate list of the refused ones in order to calculate the second figure.
+
+### An example: could every booking still be released?
+
+In the first version of Lending, only the person who booked a day could release
+it. We used the same chain to ask whether that could cause a problem. For every
+entry, and for every day that was booked at that point, we searched for a sequence
+of requests that would free the day. The scenario allowed members to release their
+own bookings, and to try to reclaim a day from someone who had left the club.
+
+| Assumption | Booked days that could be freed | Booked days that could not |
+| --- | ---: | ---: |
+| Everyone stays in the club | 2,024 | 0 |
+| The person who booked the day has left for good | 0 | 2,024 |
+
+This shows that the problem existed from the very first booking. If Una had left
+the club while she had the drill booked for a day, nobody could ever have freed
+it. We couldn't have learned this from the chain alone, because it doesn't say who
+might leave. It was also important for the scenario to say that the person had
+left permanently. If the search had been allowed to bring Una back, it would have
+reported that she could release the day herself.
+
+We fixed this by allowing another member to reclaim a day, once the owner has
+confirmed that the person who booked it has left.
+
+## Using searches to approve a change
+
+A search can take a long time, and its result depends on the scenario that
+somebody chose. We therefore recommend using searches to inform people who are
+considering a change, and using a smaller, fixed check to decide whether the
+change is allowed.
+
+Lending works in this way. When someone asks to change the rule, the current rule
+provides [a short list of
+examples](../../examples/chain/lending/promises.ultra) for each day that is
+booked. The new rule has to let the person who booked that day release it, and it
+has to let another member reclaim the day if that person has left. Each example is
+run on a copy of the state, and must free that day without affecting any other
+booking.
+
+The new rule must also agree to apply the same examples when it is replaced in
+turn. Otherwise, a new rule could behave well now and still allow the rule after
+it to ignore the existing bookings.
+
+These examples are intended to catch honest mistakes. They can't protect against
+an author who writes a rule that recognizes the examples and treats them
+differently from real requests.
+
+If a group's decision depends on the result of a wider search, the result should
+be kept with the proposal. It should say which entry the search started from,
+which rule was tested, what was claimed, what was assumed, how far the search went
+and what it found. Including a digest of this report in the proposal shows which
+version of it people were looking at when they voted. Replaying the chain later
+doesn't repeat the search.
+
+## What this needs from Ultra
+
+`study` relies on `fn_ref` in order to call the rule, the scenario and the claim.
+At present these references are plain integers, so the compiler can't detect a
+scenario or claim that has the wrong arguments. An optional type for function
+references would solve this. [RFD0036](RFD0036-typed-pointers.md) decided against
+making typed pointers the default, because this would have affected hundreds of
+existing files. A type that applies only where a library asks for it would leave
+existing code as it is.
+
+It may eventually be possible to generate some requests automatically from the
+types of a request and its facts. A type can't express everything that a scenario
+does, however. It can't say that someone who has left the club stays away, or how
+Una is likely to react when her request is refused.
+
+We considered adding a `spec` syntax or an option to `ultra check`. A library is
+enough for now, and it leaves the language unchanged.
+
+## Prior work
+
+**Starting from a real state.** [CrystalBall][crystalball] explored possible
+failures starting from snapshots of a running distributed system.
+[Foundry][foundry] can run the tests for a smart contract against a copy of a
+blockchain at a chosen block. [Arvo][arvo], the kernel of Urbit, calculates its
+state from a log of events.
+
+**Checking recorded events.** [PObserve][pobserve] checks the events that a
+service has logged against a specification written in P. [CCF][ccf] checks traces
+of its implementation against a TLA+ model. In our approach, the recorded program
+itself determines what can happen next, and a separate claim says what is
+desirable.
+
+**Reasoning about incomplete information.** [Schneider][schneider] explains which
+properties can be enforced by watching a program and stopping it when it is about
+to do something wrong. [Bauer, Leucker and Schallhart][bauer] use three possible
+answers when only part of a program's behavior has been observed. We also use
+three, and a search that reaches its limit is one more reason for an answer to be
+unsettled.
+
+**Keeping a record of decisions.** The [decision logs][opa] in Open Policy Agent
+show how useful it is to keep the inputs and results of each decision. They also
+show that such records can contain private information, which has to be protected.
+
+[arvo]: https://docs.urbit.org/urbit-os/kernel/arvo
+[bauer]: https://www.isp.uni-luebeck.de/sites/default/files/publications/TUM-I0724_1.pdf
+[ccf]: https://ccf.dev/main/architecture/verification.html
+[crystalball]: https://www.usenix.org/legacy/events/nsdi09/tech/full_papers/yabandeh/yabandeh_html/
+[foundry]: https://www.getfoundry.sh/guides/fork-testing
+[opa]: https://www.openpolicyagent.org/docs/management-decision-logs
+[pobserve]: https://p-org.github.io/P/advanced/pobserve/gettingstarted/
+[schneider]: https://www.cs.cornell.edu/fbs/publications/EnfSecPols.pdf

@@ -1,0 +1,153 @@
+// Breadth-first search shared by native callers and Wasm hosts. Values and
+// moves are opaque handles. Only the supplied byte keys determine equality.
+const STUDY_HOLDS = 1
+const STUDY_BROKEN = 0
+const STUDY_UNSETTLED = -1
+
+const STUDY_EXHAUSTED = 1
+const STUDY_WITNESS = 2
+const STUDY_STATE_FAILURE = 3
+const STUDY_STEP_FAILURE = 4
+const STUDY_BUDGET = 5
+const STUDY_DEPTH = 6
+const STUDY_MISSING = 7
+const STUDY_UNSUPPORTED = 8
+const STUDY_INVALID = 9
+
+struct StudyNode
+  value:i64
+  parent:StudyNode
+  move:i64
+  depth:i64
+end
+
+struct Study
+  verdict:i64
+  why:i64
+  states:i64
+  attempts:i64
+  accepted:i64
+  path:vec
+  question:i64
+  goal:i64
+  budget:i64
+  depth:i64
+  gap:i64
+  queue:vec
+  seen:map
+  at:i64
+  current:StudyNode
+end
+
+fn study_open (goal:i64, budget:i64, depth:i64) -> Study effects(read,write,alloc)
+  s = alloc Study
+  s.verdict = STUDY_UNSETTLED
+  s.why = 0
+  s.states = 0
+  s.attempts = 0
+  s.accepted = 0
+  s.path = vec_new 4
+  s.question = 0
+  s.goal = goal
+  s.budget = budget
+  s.depth = depth
+  s.gap = 0
+  s.queue = vec_new 64
+  s.seen = map_new
+  s.at = 0
+  s.current = 0
+  if budget < 0 || depth < -1
+    s.why = STUDY_INVALID
+  end
+  return s
+
+// The first witness or counterexample has a shortest path in the explored
+// graph. A step can fail even when its destination was visited before.
+fn _settle (s:Study, node:StudyNode, why:i64) effects(read,write,alloc)
+  s.why = why
+  s.question = 0
+  s.verdict = why == STUDY_WITNESS
+  reverse = vec_new 4
+  p = node
+  while p.parent != 0
+    vec_push reverse p.move
+    p = p.parent
+  end
+  for i in 0..(vec_len reverse)
+    vec_push s.path (vec_get reverse ((vec_len reverse) - 1 - i))
+  end
+  return 0
+
+// A gap prevents a verdict by exhaustion. Keep looking for a concrete
+// path that settles the question independently of the missing branch.
+fn study_gap (s:Study, why:i64, question:i64) effects(read,write)
+  if s.gap == 0
+    s.gap = why
+    s.question = question
+  end
+  return 0
+
+fn study_take (s:Study) effects(read,write)
+  if s.why != 0; return 0; end
+  if s.at >= s.states
+    if s.gap != 0
+      s.why = s.gap
+    else
+      s.why = STUDY_EXHAUSTED
+      s.verdict = s.goal == 0
+    end
+    return 0
+  end
+  s.current = vec_get s.queue s.at
+  s.at += 1
+  return s.current.value
+
+// Count actual calls, including refusals. Reaching the exact limit on
+// the last available move is still a complete search.
+fn study_attempt (s:Study) effects(read,write)
+  if s.why != 0; return 0; end
+  if s.depth >= 0 && s.current.depth >= s.depth
+    return study_gap s STUDY_DEPTH 0
+  end
+  if s.attempts >= s.budget
+    s.why = STUDY_BUDGET
+    return 0
+  end
+  s.attempts += 1
+  return 1
+
+// Offer the initial point once, then only accepted successors. A fresh
+// point needs a state test. Self-loops count even though they add no point.
+fn study_offer (s:Study, key:bytes, value:i64, move:i64, step_ok:i64) effects(read,write,alloc)
+  if s.why != 0; return 0; end
+  if key == 0 || value == 0
+    s.why = STUDY_INVALID
+    return 0
+  end
+  if s.current != 0
+    s.accepted += 1
+  end
+  if step_ok && (map_get_i64 s.seen (bytes_ptr key) (bytes_len key) 0) != 0
+    return 0
+  end
+  n = alloc StudyNode
+  n.parent = s.current
+  n.move = move
+  n.value = value
+  n.depth = if s.current == 0 then 0 else s.current.depth + 1 end
+  if step_ok == 0
+    return _settle s n STUDY_STEP_FAILURE
+  end
+  map_set_i64 s.seen (bytes_ptr key) (bytes_len key) 1
+  vec_push s.queue n
+  s.states += 1
+  return 1
+
+fn study_test (s:Study, holds:i64) effects(read,write,alloc)
+  if holds != 0 && holds != 1
+    s.why = STUDY_INVALID
+  elif holds == s.goal
+    n:StudyNode = vec_get s.queue (s.states - 1)
+    return _settle s n (if s.goal then STUDY_WITNESS else STUDY_STATE_FAILURE end)
+  end
+  return 0

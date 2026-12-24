@@ -1,0 +1,118 @@
+// A scenario chooses possible requests and facts. Only the actual rule
+// changes application state. A claim asks one question of the resulting
+// graph. No log, compiler, storage or clock is involved.
+use ./walk
+use chain/rules
+
+const STUDY_ALWAYS = 1
+const STUDY_STEP = 2
+const STUDY_CAN = 3
+
+struct StudyPoint
+  rule_id:bytes
+  state:bytes
+  world:bytes
+end
+
+struct StudyMove
+  request:ChainInput
+  facts:bytes
+  world:bytes
+end
+
+fn study_point (id:bytes, state:bytes, world:bytes) -> StudyPoint effects(write,alloc)
+  p = alloc StudyPoint
+  p.rule_id = id
+  p.state = state
+  p.world = world
+  return p
+
+// world is the successor's scenario state. Pass 0 to leave it alone.
+fn study_move (q:ChainInput, facts:bytes, world:bytes) -> StudyMove effects(write,alloc)
+  m = alloc StudyMove
+  m.request = q
+  m.facts = facts
+  m.world = world
+  return m
+
+fn _point_copy (p:StudyPoint) -> StudyPoint effects(read,write,alloc)
+  return study_point (chain_copy p.rule_id) (chain_copy p.state) (chain_copy p.world)
+
+// A clock, membership or other assumption which can change belongs in
+// world. The fixed digest and length prefix make the key unambiguous.
+fn _point_key (p:StudyPoint) -> bytes effects(read,write,alloc)
+  key = chain_copy p.rule_id
+  chain_word key (bytes_len p.state)
+  bytes_push key (bytes_ptr p.state) (bytes_len p.state)
+  bytes_push key (bytes_ptr p.world) (bytes_len p.world)
+  return key
+
+fn _visit (s:Study, p:StudyPoint, move:StudyMove, kind:i64, claim:i64, ok:i64) effects(read,write,alloc)
+  if ok != 0 && ok != 1
+    s.why = STUDY_INVALID
+    return 0
+  end
+  if (study_offer s (_point_key p) p move ok) && kind != STUDY_STEP
+    study_test s (call_ind(claim, _point_copy p))
+  end
+  return 1
+
+// choices(point) -> vec of StudyMove. A state claim takes a point.
+// A step claim takes (before, move, after, result). The fourth argument
+// exposes the reply and sends, even on a self-loop.
+fn study (rules:ChainRules, start:StudyPoint, choices:i64, kind:i64, claim:i64, budget:i64) -> Study effects(read,write,alloc)
+  s = study_open (kind == STUDY_CAN) budget -1
+  if start == 0 || start.state == 0 || start.world == 0 || choices == 0 || claim == 0 || kind < STUDY_ALWAYS || kind > STUDY_CAN
+    s.why = STUDY_INVALID
+    return s
+  end
+  if (chain_resolve rules start.rule_id) == 0
+    s.why = STUDY_UNSUPPORTED
+    return s
+  end
+  _visit s (_point_copy start) 0 kind claim 1
+  while s.why == 0
+    before:StudyPoint = study_take s
+    if before == 0; break; end
+    moves:vec = call_ind(choices, _point_copy before)
+    if moves == 0
+      s.why = STUDY_INVALID
+      break
+    end
+    for i in 0..(vec_len moves)
+      if (study_attempt s) == 0; break; end
+      m:StudyMove = vec_get moves i
+      if m == 0 || m.request == 0 || m.facts == 0 || (chain_valid m.request m.request.to) == 0
+        s.why = STUDY_INVALID
+        break
+      end
+      d = chain_trial rules before.rule_id before.state m.request m.facts
+      if d == 0
+        study_gap s STUDY_UNSUPPORTED 0
+        continue
+      end
+      match d.answer
+        Refuse(_) => continue
+        Need(fact) =>
+          study_gap s STUDY_MISSING fact
+          continue
+        Accept(c) =>
+          if (chain_recordable c) == 0
+            s.why = STUDY_INVALID
+            break
+          end
+          id = if c.next == 0 then before.rule_id else c.next end
+          world = if m.world == 0 then before.world else m.world end
+          after = study_point id c.state world
+          ok = 1
+          if kind == STUDY_STEP
+            // A claim can edit its private arguments, never a queued point.
+            sample = study_move (chain_copy_request m.request) (chain_copy m.facts) (chain_copy m.world)
+            after = _point_copy after
+            ok = call_ind(claim, _point_copy before, sample, _point_copy after, c)
+          end
+          _visit s after m kind claim ok
+      end
+    end
+  end
+  return s
