@@ -1,15 +1,14 @@
-// UltraLang Native IEEE-754 binary64 (`f64`) Literal Parser & Constant/VM Evaluator
+// UltraLang Native IEEE-754 binary64 (`f64`) & binary32 (`f32`) Literal Parser & Evaluator
 //
 // Provides:
 //   - `f64_lit_parse(p, l) -> i64`: exact 0-ULP round-to-nearest-even decimal->binary64
 //     parser supporting `_` separators, scientific notation (`1e9`, `1.5e-3`), subnormals
 //     (`5e-324`), `-0.0`, overflow to `±inf`, and exact halfway ties (up to 768 digits + sticky).
-//   - `f64_eval_binop(op, a, b) -> i64`: pure IEEE-754 evaluator for IR opcodes 65..74
-//     (FADD/FSUB/FMUL/FDIV/FEQ/FNE/FLT/FLE/FGT/FGE), shared by const-folding and VM.
-//   - `f64_eval_unop(op, a) -> i64`: pure IEEE-754 evaluator for IR opcodes 75..78
-//     (FNEG/F64_FROM_I64/I64_FROM_F64/FSQRT), shared by const-folding and VM.
-//   - `soft_f64_*`: pure-i64 software IEEE-754 reference core (keeps compiler bootstrap S0->S1
-//     independent of native-rebased `std/float64` and serves as non-circular oracle in tests).
+//   - `f32_lit_parse(p, l) -> i64`: exact 0-ULP round-to-nearest-even decimal->binary32
+//     parser returning zero-extended 32-bit IEEE-754 bits (no double-rounding through f64).
+//   - `f64_eval_binop(op, a, b)` / `f64_eval_unop(op, a)`: pure IEEE-754 evaluators for ops 65..78.
+//   - `f32_eval_binop(op, a, b)` / `f32_eval_unop(op, a)`: pure IEEE-754 evaluators for ops 79..94.
+//   - `soft_f64_*` / `soft_f32_*`: pure-i64 software IEEE-754 reference cores (bootstrap & VM oracle).
 
 // -----------------------------------------------------------------------------
 // Pure-i64 Software IEEE-754 binary64 Reference Core (bootstrap & VM oracle)
@@ -643,6 +642,545 @@ fn f64_eval_unop (op, a) -> i64 effects(pure)
   return 0
 
 // -----------------------------------------------------------------------------
+// Pure-i64 Software IEEE-754 binary32 (`f32`) Reference Core (bootstrap & VM)
+// All f32 bit patterns are stored zero-extended in the low 32 bits of i64.
+// -----------------------------------------------------------------------------
+
+fn soft_f32_round_pack (sign, exp, mant27) -> i64 effects(pure)
+  sgn_bit = if sign != 0 then 0x80000000 else 0 end
+  e = exp
+  m = mant27
+  if e <= 0
+    shift = 1 - e
+    if shift >= 27
+      return sgn_bit
+    end
+    mask = (1 << shift) - 1
+    sticky = if (m & mask) != 0 then 1 else 0 end
+    m = (m >> shift) | sticky
+    e = 0
+  end
+  low3 = m & 7
+  q = m >> 3
+  if low3 > 4 || (low3 == 4 && (q & 1) != 0)
+    q += 1
+    if e == 0
+      if q >= 0x00800000
+        e = 1
+      end
+    else
+      if q >= 0x01000000
+        q = q >> 1
+        e += 1
+      end
+    end
+  end
+  if e >= 255
+    return sgn_bit | 0x7F800000
+  end
+  if e == 0 && q == 0
+    return sgn_bit
+  end
+  return sgn_bit | (e << 23) | (q & 0x007FFFFF)
+
+fn soft_f32_is_nan (x) -> i64 effects(pure)
+  return (x & 0x7FFFFFFF) > 0x7F800000
+
+fn soft_f32_is_inf (x) -> i64 effects(pure)
+  return (x & 0x7FFFFFFF) == 0x7F800000
+
+fn soft_f32_neg (x) -> i64 effects(pure)
+  return (x & 0xFFFFFFFF) ^ 0x80000000
+
+fn soft_f32_abs (x) -> i64 effects(pure)
+  return x & 0x7FFFFFFF
+
+fn soft_f32_from_i64 (v) -> i64 effects(pure)
+  if v == 0; return 0; end
+  if v == (1 << 63); return 0xDF000000; end
+  sign = 0
+  u = v
+  if u < 0; sign = 1; u = 0 - u; end
+  b = 0
+  t = u
+  if (t >> 32) != 0; t = t >> 32; b += 32; end
+  if (t >> 16) != 0; t = t >> 16; b += 16; end
+  if (t >> 8) != 0; t = t >> 8; b += 8; end
+  if (t >> 4) != 0; t = t >> 4; b += 4; end
+  if (t >> 2) != 0; t = t >> 2; b += 2; end
+  if (t >> 1) != 0; b += 1; end
+  exp = 127 + b
+  if b <= 26
+    return soft_f32_round_pack sign exp (u << (26 - b))
+  end
+  sh = b - 26
+  mask = (1 << sh) - 1
+  sticky = if (u & mask) != 0 then 1 else 0 end
+  return soft_f32_round_pack sign exp ((u >> sh) | sticky)
+
+fn soft_f32_trunc_i64 (x) -> i64 effects(pure)
+  u = x & 0xFFFFFFFF
+  ax = u & 0x7FFFFFFF
+  if ax == 0 || ax > 0x7F800000; return 0; end
+  sign = (u >> 31) & 1
+  exp = ((ax >> 23) & 0xFF) - 127
+  if exp < 0; return 0; end
+  if exp >= 63
+    return if sign != 0 then (1 << 63) else 0x7FFFFFFFFFFFFFFF end
+  end
+  mant = (ax & 0x007FFFFF) | 0x00800000
+  val = if exp >= 23 then mant << (exp - 23) else mant >> (23 - exp) end
+  return if sign != 0 then 0 - val else val end
+
+fn soft_f32_from_f64 (x) -> i64 effects(pure)
+  sign = if x < 0 then 1 else 0 end
+  sgn_bit = if sign != 0 then 0x80000000 else 0 end
+  ax = x & 0x7FFFFFFFFFFFFFFF
+  if ax > 0x7FF0000000000000; return 0x7FC00000; end
+  if ax == 0x7FF0000000000000; return sgn_bit | 0x7F800000; end
+  if ax == 0; return sgn_bit; end
+  ea = (ax >> 52) & 0x7FF
+  if ea == 0; return sgn_bit; end
+  ma = (ax & 0x000FFFFFFFFFFFFF) | 0x0010000000000000
+  exp = ea - 896
+  sticky = if (ma & 0x03FFFFFF) != 0 then 1 else 0 end
+  mant27 = (ma >> 26) | sticky
+  return soft_f32_round_pack sign exp mant27
+
+fn soft_f64_from_f32 (x) -> i64 effects(pure)
+  u = x & 0xFFFFFFFF
+  sign = (u >> 31) & 1
+  sgn_bit = if sign != 0 then (1 << 63) else 0 end
+  ax = u & 0x7FFFFFFF
+  if ax > 0x7F800000; return 0x7FF8000000000000; end
+  if ax == 0x7F800000; return sgn_bit | 0x7FF0000000000000; end
+  if ax == 0; return sgn_bit; end
+  ea = (ax >> 23) & 0xFF
+  ma = ax & 0x007FFFFF
+  if ea == 0
+    ea = 1
+    while (ma & 0x00800000) == 0
+      ma = ma << 1
+      ea -= 1
+    end
+    ma = ma & 0x007FFFFF
+  end
+  e64 = ea + 896
+  return sgn_bit | (e64 << 52) | (ma << 29)
+
+fn soft_f32_cmp (a, b) -> i64 effects(pure)
+  ua = a & 0xFFFFFFFF
+  ub = b & 0xFFFFFFFF
+  if (soft_f32_is_nan ua) != 0 || (soft_f32_is_nan ub) != 0; return 2; end
+  aa = ua & 0x7FFFFFFF
+  bb = ub & 0x7FFFFFFF
+  if aa == 0 && bb == 0; return 0; end
+  sa = (ua >> 31) & 1
+  sb = (ub >> 31) & 1
+  if sa != sb; return if sa != 0 then -1 else 1 end; end
+  if aa == bb; return 0; end
+  if sa == 0; return if aa < bb then -1 else 1 end; end
+  return if aa < bb then 1 else -1 end
+
+fn soft_f32_add (a, b) -> i64 effects(pure)
+  ua = a & 0xFFFFFFFF
+  ub = b & 0xFFFFFFFF
+  if (soft_f32_is_nan ua) != 0 || (soft_f32_is_nan ub) != 0; return 0x7FC00000; end
+  sa = (ua >> 31) & 1
+  sb = (ub >> 31) & 1
+  aa = ua & 0x7FFFFFFF
+  bb = ub & 0x7FFFFFFF
+  if aa == 0x7F800000
+    if bb == 0x7F800000 && sa != sb; return 0x7FC00000; end
+    return ua
+  end
+  if bb == 0x7F800000; return ub; end
+  if aa == 0
+    if bb == 0; return if sa != 0 && sb != 0 then 0x80000000 else 0 end; end
+    return ub
+  end
+  if bb == 0; return ua; end
+  ea = (aa >> 23) & 0xFF
+  eb = (bb >> 23) & 0xFF
+  ma = aa & 0x007FFFFF
+  mb = bb & 0x007FFFFF
+  if ea == 0; ea = 1; else; ma = ma | 0x00800000; end
+  if eb == 0; eb = 1; else; mb = mb | 0x00800000; end
+  if ea < eb || (ea == eb && ma < mb)
+    ts = sa; sa = sb; sb = ts
+    te = ea; ea = eb; eb = te
+    tm = ma; ma = mb; mb = tm
+  end
+  diff = ea - eb
+  ma3 = ma << 3
+  mb3 = 0
+  if diff == 0
+    mb3 = mb << 3
+  elif diff < 27
+    mbf = mb << 3
+    mask = (1 << diff) - 1
+    mb3 = (mbf >> diff) | (if (mbf & mask) != 0 then 1 else 0 end)
+  else
+    mb3 = if mb != 0 then 1 else 0 end
+  end
+  if sa == sb
+    sum = ma3 + mb3
+    if sum >= 0x08000000
+      sticky = sum & 1
+      sum = (sum >> 1) | sticky
+      ea += 1
+    elif sum < 0x04000000
+      while sum < 0x04000000
+        sum = sum << 1
+        ea -= 1
+      end
+    end
+    return soft_f32_round_pack sa ea sum
+  end
+  sum = ma3 - mb3
+  if sum == 0; return 0; end
+  while sum < 0x04000000
+    sum = sum << 1
+    ea -= 1
+  end
+  return soft_f32_round_pack sa ea sum
+
+fn soft_f32_sub (a, b) -> i64 effects(pure)
+  return soft_f32_add a (soft_f32_neg b)
+
+fn soft_f32_mul (a, b) -> i64 effects(pure)
+  ua = a & 0xFFFFFFFF
+  ub = b & 0xFFFFFFFF
+  if (soft_f32_is_nan ua) != 0 || (soft_f32_is_nan ub) != 0; return 0x7FC00000; end
+  sa = (ua >> 31) & 1
+  sb = (ub >> 31) & 1
+  sign = sa ^ sb
+  sgn_bit = if sign != 0 then 0x80000000 else 0 end
+  aa = ua & 0x7FFFFFFF
+  bb = ub & 0x7FFFFFFF
+  if aa == 0x7F800000 || bb == 0x7F800000
+    if aa == 0 || bb == 0; return 0x7FC00000; end
+    return sgn_bit | 0x7F800000
+  end
+  if aa == 0 || bb == 0; return sgn_bit; end
+  ea = (aa >> 23) & 0xFF
+  eb = (bb >> 23) & 0xFF
+  ma = aa & 0x007FFFFF
+  mb = bb & 0x007FFFFF
+  if ea == 0
+    ea = 1
+    while (ma & 0x00800000) == 0; ma = ma << 1; ea -= 1; end
+  else
+    ma = ma | 0x00800000
+  end
+  if eb == 0
+    eb = 1
+    while (mb & 0x00800000) == 0; mb = mb << 1; eb -= 1; end
+  else
+    mb = mb | 0x00800000
+  end
+  exp = ea + eb - 127
+  prod = ma * mb
+  mant27 = 0
+  if prod >= 0x0000800000000000
+    exp += 1
+    mant27 = (prod >> 21) | (if (prod & 0x1FFFFF) != 0 then 1 else 0 end)
+  else
+    mant27 = (prod >> 20) | (if (prod & 0xFFFFF) != 0 then 1 else 0 end)
+  end
+  return soft_f32_round_pack sign exp mant27
+
+fn soft_f32_div (a, b) -> i64 effects(pure)
+  ua = a & 0xFFFFFFFF
+  ub = b & 0xFFFFFFFF
+  if (soft_f32_is_nan ua) != 0 || (soft_f32_is_nan ub) != 0; return 0x7FC00000; end
+  sa = (ua >> 31) & 1
+  sb = (ub >> 31) & 1
+  sign = sa ^ sb
+  sgn_bit = if sign != 0 then 0x80000000 else 0 end
+  aa = ua & 0x7FFFFFFF
+  bb = ub & 0x7FFFFFFF
+  if aa == 0x7F800000
+    if bb == 0x7F800000; return 0x7FC00000; end
+    return sgn_bit | 0x7F800000
+  end
+  if bb == 0x7F800000; return sgn_bit; end
+  if bb == 0
+    if aa == 0; return 0x7FC00000; end
+    return sgn_bit | 0x7F800000
+  end
+  if aa == 0; return sgn_bit; end
+  ea = (aa >> 23) & 0xFF
+  eb = (bb >> 23) & 0xFF
+  ma = aa & 0x007FFFFF
+  mb = bb & 0x007FFFFF
+  if ea == 0
+    ea = 1
+    while (ma & 0x00800000) == 0; ma = ma << 1; ea -= 1; end
+  else
+    ma = ma | 0x00800000
+  end
+  if eb == 0
+    eb = 1
+    while (mb & 0x00800000) == 0; mb = mb << 1; eb -= 1; end
+  else
+    mb = mb | 0x00800000
+  end
+  exp = ea - eb + 127
+  if ma < mb
+    ma = ma << 1
+    exp -= 1
+  end
+  q = 0
+  for _i in 0..26
+    q = q << 1
+    if ma >= mb
+      ma -= mb
+      q = q | 1
+    end
+    ma = ma << 1
+  end
+  mant27 = (q << 1) | (if ma != 0 then 1 else 0 end)
+  return soft_f32_round_pack sign exp mant27
+
+// Exact 0-ULP IEEE-754 binary32 square root via 25-bit integer restoring sqrt.
+fn soft_f32_sqrt (x) -> i64 effects(pure)
+  u = x & 0xFFFFFFFF
+  if (soft_f32_is_nan u) != 0; return 0x7FC00000; end
+  ax = u & 0x7FFFFFFF
+  if ax == 0; return u; end
+  if (u & 0x80000000) != 0; return 0x7FC00000; end
+  if ax == 0x7F800000; return u; end
+  ea = (ax >> 23) & 0xFF
+  ma = ax & 0x007FFFFF
+  if ea == 0
+    ea = 1
+    while (ma & 0x00800000) == 0; ma = ma << 1; ea -= 1; end
+  else
+    ma = ma | 0x00800000
+  end
+  e_unb = ea - 127
+  ma = ma << 1
+  if (e_unb & 1) != 0
+    ma = ma << 1
+    e_unb -= 1
+  end
+  exp = (e_unb >> 1) + 127
+  rem = 0
+  root = 0
+  for i in 0..25
+    next2 = if i < 13 then ((ma >> (24 - (i << 1))) & 3) else 0 end
+    rem = (rem << 2) | next2
+    trial = (root << 2) | 1
+    if rem >= trial
+      rem -= trial
+      root = (root << 1) | 1
+    else
+      root = root << 1
+    end
+  end
+  mant27 = (root << 2) | (if rem != 0 then 1 else 0 end)
+  return soft_f32_round_pack 0 exp mant27
+
+// Exact 0-ULP IEEE-754 Decimal-to-Binary32 Literal Parser (no double rounding).
+fn f32_lit_parse (p, l) -> i64 effects(read,write,alloc)
+  i = 0
+  neg = 0
+  if i < l
+    c0 = ptr_read_u8 p i
+    if c0 == '-'
+      neg = 1
+      i += 1
+    elif c0 == '+'
+      i += 1
+    end
+  end
+  sgn_bit = if neg != 0 then 0x80000000 else 0 end
+  digs = array u8 768
+  ndigs = 0
+  dec_exp = 0
+  sticky = 0
+  in_frac = 0
+  while i < l
+    c = ptr_read_u8 p i
+    if c == '_'
+      i += 1
+      continue
+    end
+    if c == '.'
+      in_frac = 1
+      i += 1
+      continue
+    end
+    if c == 'e' || c == 'E'
+      i += 1
+      eneg = 0
+      if i < l
+        ec = ptr_read_u8 p i
+        if ec == '-'
+          eneg = 1
+          i += 1
+        elif ec == '+'
+          i += 1
+        end
+      end
+      ev = 0
+      while i < l
+        ed = ptr_read_u8 p i
+        if ed == '_'
+          i += 1
+        elif ed >= '0' && ed <= '9'
+          if ev < 100000
+            ev = ev * 10 + (ed - '0')
+          end
+          i += 1
+        else
+          break
+        end
+      end
+      dec_exp += if eneg != 0 then (0 - ev) else ev end
+      break
+    end
+    if c >= '0' && c <= '9'
+      d = c - '0'
+      if d != 0 || ndigs > 0
+        if ndigs < 768
+          digs[ndigs] = d
+          ndigs += 1
+          if in_frac != 0
+            dec_exp -= 1
+          end
+        else
+          if d != 0
+            sticky = 1
+          end
+          if in_frac == 0
+            dec_exp += 1
+          end
+        end
+      else
+        if in_frac != 0
+          dec_exp -= 1
+        end
+      end
+      i += 1
+    else
+      break
+    end
+  end
+  while ndigs > 0 && digs[ndigs - 1] == 0
+    ndigs -= 1
+    dec_exp += 1
+  end
+  if ndigs == 0
+    return sgn_bit
+  end
+  top_exp10 = dec_exp + ndigs - 1
+  if top_exp10 > 39
+    return sgn_bit | 0x7F800000
+  end
+  if top_exp10 < -46
+    return sgn_bit
+  end
+  num = array i64 160
+  nlen = 0
+  for di in 0..ndigs
+    nlen = __fl_bi_mul_add num nlen 10 digs[di]
+  end
+  denom = array i64 160
+  denom[0] = 1
+  dlen = 1
+  if dec_exp >= 0
+    for _k in 0..dec_exp
+      nlen = __fl_bi_mul_add num nlen 5 0
+    end
+  else
+    neg_e = 0 - dec_exp
+    for _k in 0..neg_e
+      dlen = __fl_bi_mul_add denom dlen 5 0
+    end
+  end
+  pow2 = dec_exp
+  e2 = (__fl_bi_bitlen num nlen) - (__fl_bi_bitlen denom dlen) + pow2
+  s_exp = e2 - 23
+  shift = pow2 - s_exp
+  if shift > 0
+    nlen = __fl_bi_shl num nlen shift
+  elif shift < 0
+    dlen = __fl_bi_shl denom dlen (0 - shift)
+  end
+  tmp = array i64 160
+  tlen = __fl_bi_copy tmp denom dlen
+  tlen = __fl_bi_shl tmp tlen 24
+  while (__fl_bi_cmp num nlen tmp tlen) >= 0
+    dlen = __fl_bi_shl denom dlen 1
+    tlen = __fl_bi_shl tmp tlen 1
+    s_exp += 1
+  end
+  tlen = __fl_bi_copy tmp denom dlen
+  tlen = __fl_bi_shl tmp tlen 23
+  while (__fl_bi_cmp num nlen tmp tlen) < 0
+    nlen = __fl_bi_shl num nlen 1
+    s_exp -= 1
+  end
+  if s_exp < -149
+    dlen = __fl_bi_shl denom dlen (-149 - s_exp)
+    s_exp = -149
+  end
+  dsh = array i64 160
+  dsh_len = __fl_bi_copy dsh denom dlen
+  dsh_len = __fl_bi_shl dsh dsh_len 23
+  q = 0
+  bit = 23
+  while bit >= 0
+    if (__fl_bi_cmp num nlen dsh dsh_len) >= 0
+      nlen = __fl_bi_sub num nlen dsh dsh_len
+      q = q | (1 << bit)
+    end
+    if bit > 0
+      dsh_len = __fl_bi_shr1 dsh dsh_len
+    end
+    bit -= 1
+  end
+  nlen = __fl_bi_shl num nlen 1
+  cmp = __fl_bi_cmp num nlen denom dlen
+  if cmp > 0 || (cmp == 0 && (sticky != 0 || (q & 1) != 0))
+    q += 1
+    if s_exp > -149 && q == (1 << 24)
+      q = q >> 1
+      s_exp += 1
+    end
+  end
+  e_biased = if s_exp == -149 && q < (1 << 23) then 0 else (s_exp + 150) end
+  if e_biased >= 255
+    return sgn_bit | 0x7F800000
+  end
+  return sgn_bit | (e_biased << 23) | (q & 0x007FFFFF)
+
+fn f32_eval_binop (op, a, b) -> i64 effects(pure)
+  if op == 79; return soft_f32_add a b; end
+  if op == 80; return soft_f32_sub a b; end
+  if op == 81; return soft_f32_mul a b; end
+  if op == 82; return soft_f32_div a b; end
+  c = soft_f32_cmp a b
+  if op == 83; return if c == 0 then 1 else 0 end; end
+  if op == 84; return if c != 0 then 1 else 0 end; end
+  if op == 85; return if c == -1 then 1 else 0 end; end
+  if op == 86; return if c == -1 || c == 0 then 1 else 0 end; end
+  if op == 87; return if c == 1 then 1 else 0 end; end
+  if op == 88; return if c == 1 || c == 0 then 1 else 0 end; end
+  return 0
+
+fn f32_eval_unop (op, a) -> i64 effects(pure)
+  if op == 89; return soft_f32_neg a; end
+  if op == 90; return soft_f32_from_i64 a; end
+  if op == 91; return soft_f32_trunc_i64 a; end
+  if op == 92; return soft_f32_sqrt a; end
+  if op == 93; return soft_f32_from_f64 a; end
+  if op == 94; return soft_f64_from_f32 a; end
+  return 0
+
+// -----------------------------------------------------------------------------
 // Self-Tests (0-ULP Boundary Literals & IEEE-754 Eval Parity)
 // -----------------------------------------------------------------------------
 
@@ -685,3 +1223,40 @@ test f64_eval_ops_ieee
   assert_eq (f64_eval_unop 76 -42) 0xC045000000000000
   assert_eq (f64_eval_unop 77 (f64_lit_parse "-3.9" 4)) -3
   assert_eq (f64_eval_unop 77 nan) 0
+
+test f32_lit_parse_exact_boundaries
+  assert_eq (f32_lit_parse "0.0" 3) 0
+  assert_eq (f32_lit_parse "-0.0" 4) 0x80000000
+  assert_eq (f32_lit_parse "0.5" 3) 0x3F000000
+  assert_eq (f32_lit_parse "1.5" 3) 0x3FC00000
+  assert_eq (f32_lit_parse "0.1" 3) 0x3DCCCCCD
+  assert_eq (f32_lit_parse "0.2" 3) 0x3E4CCCCD
+  assert_eq (f32_lit_parse "1e9" 3) 0x4E6E6B28
+  assert_eq (f32_lit_parse "1.5e-3" 6) 0x3AC49BA6
+  assert_eq (f32_lit_parse "3.4028234663852886e38" 21) 0x7F7FFFFF
+  assert_eq (f32_lit_parse "3.4028236e38" 12) 0x7F800000
+  assert_eq (f32_lit_parse "1.17549435e-38" 14) 0x00800000
+  assert_eq (f32_lit_parse "1.1754942e-38" 13) 0x007FFFFF
+  assert_eq (f32_lit_parse "1.401298464e-45" 15) 1
+  assert_eq (f32_lit_parse "7e-46" 5) 0
+  assert_eq (f32_lit_parse "16777217.0" 10) 0x4B800000
+  assert_eq (f32_lit_parse "16777219.0" 10) 0x4B800002
+
+test f32_eval_ops_ieee
+  p01 = f32_lit_parse "0.1" 3
+  p02 = f32_lit_parse "0.2" 3
+  assert_eq (f32_eval_binop 79 p01 p02) 0x3E99999A
+  assert_eq (f32_eval_binop 81 (f32_lit_parse "1e38" 4) (f32_lit_parse "10.0" 4)) 0x7F800000
+  nan = f32_eval_binop 82 0 0
+  assert_eq (f32_eval_binop 83 nan nan) 0
+  assert_eq (f32_eval_binop 84 nan nan) 1
+  assert_eq (f32_eval_binop 85 nan p01) 0
+  assert_eq (f32_eval_binop 83 0 0x80000000) 1
+  assert_eq (f32_eval_unop 90 -42) 0xC2280000
+  assert_eq (f32_eval_unop 90 (1 << 63)) 0xDF000000
+  assert_eq (f32_eval_unop 91 (f32_lit_parse "-3.9" 4)) -3
+  assert_eq (f32_eval_unop 91 nan) 0
+  assert_eq (f32_eval_unop 92 (f32_lit_parse "2.0" 3)) 0x3FB504F3
+  assert_eq (f32_eval_unop 93 (f64_lit_parse "0.1" 3)) 0x3DCCCCCD
+  assert_eq (f32_eval_unop 94 0x3FC00000) 0x3FF8000000000000
+  assert_eq (f32_eval_unop 94 1) 0x36A0000000000000
