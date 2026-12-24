@@ -1,0 +1,197 @@
+// RFD0032 Dynamic FFI (`dl_open`, `dl_sym`, `dl_close`, `ffi_call`) Compiler & Runtime Tests
+// Tests live dynamic library loading + C/ObjC calls (including Metal GPU compute when available)
+// and negative compile-time validation (arity, effect contracts).
+
+use std/compiler/ir
+
+struct C FfiMtlSize
+  width:  u64
+  height: u64
+  depth:  u64
+end
+
+fn __ffi_f64_to_f32_bits (x: f64) -> i64 effects(pure)
+  b = f64_bits x
+  sign = (b >> 63) & 1
+  exp64 = (b >> 52) & 0x7ff
+  frac64 = b & 0xfffffffffffff
+  if exp64 == 0
+    return sign << 31
+  end
+  exp32 = exp64 - 1023 + 127
+  if exp32 <= 0
+    return sign << 31
+  end
+  if exp32 >= 255
+    return (sign << 31) | 0x7f800000
+  end
+  mant = frac64 >> 29
+  rem  = frac64 & 0x1fffffff
+  if rem > 0x10000000 || (rem == 0x10000000 && (mant & 1) != 0)
+    mant = mant + 1
+    if mant >= 0x800000
+      mant = 0
+      exp32 = exp32 + 1
+    end
+  end
+  return (sign << 31) | (exp32 << 23) | mant
+
+fn __ffi_must_fail (src, len) -> i64 effects(read,write,alloc,trap)
+  u = ultra_new
+  ok = ultra_compile u src len
+  return if ok == 0 then 1 else 0 end
+
+test ffi_null_call_is_safe
+  assert_eq (ffi_call(0)) 0
+  assert_eq (ffi_call(0, 1, 2, 3)) 0
+
+test ffi_libsystem_strlen_and_bytes_path
+  // Only active on macOS ARM64 native (dl_open returns 0 on unsupported targets)
+  h = dl_open "/usr/lib/libSystem.B.dylib"
+  if h == 0
+    return 0
+  end
+  fn_strlen = dl_sym h "strlen"
+  assert (fn_strlen != 0)
+  assert_eq (ffi_call(fn_strlen, "ultralang")) 9
+  assert_eq (ffi_call(fn_strlen, "")) 0
+
+  // Test bytes-handle path & symbol auto-extraction (NUL-terminated bytes)
+  pbuf = bytes_new 32
+  bytes_push pbuf "/usr/lib/libSystem.B.dylib" 26
+  bytes_push_u8 pbuf 0
+  h2 = dl_open pbuf
+  assert (h2 != 0)
+
+  sbuf = bytes_new 16
+  bytes_push sbuf "memcmp" 6
+  bytes_push_u8 sbuf 0
+  fn_memcmp = dl_sym h2 sbuf
+  assert (fn_memcmp != 0)
+  assert_eq (ffi_call(fn_memcmp, "abcd", "abcd", 4)) 0
+  assert ((ffi_call(fn_memcmp, "abce", "abcd", 4)) > 0)
+
+  assert_eq (dl_close h2) 0
+  assert_eq (dl_close h) 0
+
+test ffi_objc_runtime_and_metal_compute
+  h_objc  = dl_open "/usr/lib/libobjc.A.dylib"
+  h_found = dl_open "/System/Library/Frameworks/Foundation.framework/Foundation"
+  h_metal = dl_open "/System/Library/Frameworks/Metal.framework/Metal"
+  if h_objc == 0 || h_found == 0 || h_metal == 0
+    return 0
+  end
+
+  fn_get_class = dl_sym h_objc  "objc_getClass"
+  fn_reg_sel   = dl_sym h_objc  "sel_registerName"
+  fn_msg_send  = dl_sym h_objc  "objc_msgSend"
+  fn_pool_push = dl_sym h_objc  "objc_autoreleasePoolPush"
+  fn_pool_pop  = dl_sym h_objc  "objc_autoreleasePoolPop"
+  fn_mtl_dev   = dl_sym h_metal "MTLCreateSystemDefaultDevice"
+  assert (fn_get_class != 0 && fn_reg_sel != 0 && fn_msg_send != 0 && fn_mtl_dev != 0)
+
+  pool = ffi_call(fn_pool_push)
+  dev = ffi_call(fn_mtl_dev)
+  if dev == 0
+    ffi_call(fn_pool_pop, pool)
+    return 0
+  end
+
+  cls_nsstring = ffi_call(fn_get_class, "NSString")
+  sel_str_utf8 = ffi_call(fn_reg_sel, "stringWithUTF8String:")
+  sel_new_lib  = ffi_call(fn_reg_sel, "newLibraryWithSource:options:error:")
+  sel_new_fn   = ffi_call(fn_reg_sel, "newFunctionWithName:")
+  sel_new_pso  = ffi_call(fn_reg_sel, "newComputePipelineStateWithFunction:error:")
+  sel_new_buf  = ffi_call(fn_reg_sel, "newBufferWithLength:options:")
+  sel_contents = ffi_call(fn_reg_sel, "contents")
+  sel_new_q    = ffi_call(fn_reg_sel, "newCommandQueue")
+  sel_cmd_buf  = ffi_call(fn_reg_sel, "commandBuffer")
+  sel_comp_enc = ffi_call(fn_reg_sel, "computeCommandEncoder")
+  sel_set_pso  = ffi_call(fn_reg_sel, "setComputePipelineState:")
+  sel_set_buf  = ffi_call(fn_reg_sel, "setBuffer:offset:atIndex:")
+  sel_dispatch = ffi_call(fn_reg_sel, "dispatchThreadgroups:threadsPerThreadgroup:")
+  sel_end_enc  = ffi_call(fn_reg_sel, "endEncoding")
+  sel_commit   = ffi_call(fn_reg_sel, "commit")
+  sel_wait     = ffi_call(fn_reg_sel, "waitUntilCompleted")
+  sel_release  = ffi_call(fn_reg_sel, "release")
+
+  src = "#include <metal_stdlib>\nusing namespace metal;\nkernel void fma2(device const float* a [[buffer(0)]], device const float* b [[buffer(1)]], device float* out [[buffer(2)]], uint id [[thread_position_in_grid]]) { out[id] = a[id] * 2.0f + b[id]; }\n"
+  ns_src = ffi_call(fn_msg_send, cls_nsstring, sel_str_utf8, src)
+  err_box = array i64 1
+  err_box[0] = 0
+  lib = ffi_call(fn_msg_send, dev, sel_new_lib, ns_src, 0, err_box)
+  assert (lib != 0)
+
+  ns_fn = ffi_call(fn_msg_send, cls_nsstring, sel_str_utf8, "fma2")
+  kfn = ffi_call(fn_msg_send, lib, sel_new_fn, ns_fn)
+  assert (kfn != 0)
+  pso = ffi_call(fn_msg_send, dev, sel_new_pso, kfn, err_box)
+  assert (pso != 0)
+
+  n = 4096
+  nbytes = n * 4
+  buf_a   = ffi_call(fn_msg_send, dev, sel_new_buf, nbytes, 0)
+  buf_b   = ffi_call(fn_msg_send, dev, sel_new_buf, nbytes, 0)
+  buf_out = ffi_call(fn_msg_send, dev, sel_new_buf, nbytes, 0)
+  assert (buf_a != 0 && buf_b != 0 && buf_out != 0)
+
+  a_u32:   u32[] = ffi_call(fn_msg_send, buf_a,   sel_contents)
+  b_u32:   u32[] = ffi_call(fn_msg_send, buf_b,   sel_contents)
+  out_u32: u32[] = ffi_call(fn_msg_send, buf_out, sel_contents)
+  for i in 0..n
+    a_u32[i] = __ffi_f64_to_f32_bits ((f64_from_i64 (i & 255)) + 0.5)
+    b_u32[i] = __ffi_f64_to_f32_bits ((f64_from_i64 ((i * 3) & 127)) + 0.25)
+    out_u32[i] = 0
+  end
+
+  queue = ffi_call(fn_msg_send, dev, sel_new_q)
+  cb    = ffi_call(fn_msg_send, queue, sel_cmd_buf)
+  enc   = ffi_call(fn_msg_send, cb, sel_comp_enc)
+  grid = alloc FfiMtlSize
+  grid.width = 16; grid.height = 1; grid.depth = 1
+  tg = alloc FfiMtlSize
+  tg.width = 256; tg.height = 1; tg.depth = 1
+
+  ffi_call(fn_msg_send, enc, sel_set_pso, pso)
+  ffi_call(fn_msg_send, enc, sel_set_buf, buf_a,   0, 0)
+  ffi_call(fn_msg_send, enc, sel_set_buf, buf_b,   0, 1)
+  ffi_call(fn_msg_send, enc, sel_set_buf, buf_out, 0, 2)
+  ffi_call(fn_msg_send, enc, sel_dispatch, grid, tg)
+  ffi_call(fn_msg_send, enc, sel_end_enc)
+  ffi_call(fn_msg_send, cb, sel_commit)
+  ffi_call(fn_msg_send, cb, sel_wait)
+
+  for i in 0..n
+    af = (f64_from_i64 (i & 255)) + 0.5
+    bf = (f64_from_i64 ((i * 3) & 127)) + 0.25
+    exp_bits = __ffi_f64_to_f32_bits (af * 2.0 + bf)
+    assert_eq out_u32[i] exp_bits
+  end
+
+  ffi_call(fn_msg_send, queue,   sel_release)
+  ffi_call(fn_msg_send, buf_out, sel_release)
+  ffi_call(fn_msg_send, buf_b,   sel_release)
+  ffi_call(fn_msg_send, buf_a,   sel_release)
+  ffi_call(fn_msg_send, pso,     sel_release)
+  ffi_call(fn_msg_send, kfn,     sel_release)
+  ffi_call(fn_msg_send, lib,     sel_release)
+  ffi_call(fn_msg_send, dev,     sel_release)
+  ffi_call(fn_pool_pop, pool)
+
+test ffi_compile_time_negative_checks
+  // Effect contract: pure function cannot call dl_open or ffi_call
+  s1 = "fn f () -> i64 effects(pure)\n  return dl_open \"/usr/lib/libSystem.B.dylib\"\n"
+  assert_eq (__ffi_must_fail s1 75) 1
+  s2 = "fn f (p) -> i64 effects(pure)\n  return ffi_call(p)\n"
+  assert_eq (__ffi_must_fail s2 51) 1
+  // Arity errors: dl_open(0 or 3 args), dl_sym(1 arg), ffi_call(0 or 10 args)
+  s3 = "fn f () -> i64 effects(read,write,alloc,io)\n  return dl_open()\n"
+  assert_eq (__ffi_must_fail s3 63) 1
+  s4 = "fn f () -> i64 effects(read,write,alloc,io)\n  return dl_open(\"a\", 2, 3)\n"
+  assert_eq (__ffi_must_fail s4 72) 1
+  s5 = "fn f (h) -> i64 effects(read,write,alloc,io)\n  return dl_sym(h)\n"
+  assert_eq (__ffi_must_fail s5 64) 1
+  s6 = "fn f () -> i64 effects(read,write,alloc,io)\n  return ffi_call()\n"
+  assert_eq (__ffi_must_fail s6 64) 1
+  s7 = "fn f (p) -> i64 effects(read,write,alloc,io)\n  return ffi_call(p, 1, 2, 3, 4, 5, 6, 7, 8, 9)\n"
+  assert_eq (__ffi_must_fail s7 92) 1

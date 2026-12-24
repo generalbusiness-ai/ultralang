@@ -56,6 +56,7 @@ struct __UNative
   got_fix_rd: i64
   got_fix_slot: i64
   uses_threads: i64
+  uses_ffi: i64
   thread_tbl_off: i64
   hdr_sz: i64
   heap_unmap_nr: i64 // Zero keeps unsupported wrappers on same-slab reclamation.
@@ -10661,6 +10662,25 @@ fn __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
     __na_emit_exit_reg na 0
     return 1
   end
+  if bid == 253
+    // Dynamic C/ObjC FFI call: arg[0]=fn_ptr -> x12, arg[1..argc-1] -> x0..x7 (AAPCS64)
+    __na_load_arg na 12 0 arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+    n_cargs = if argc - 1 < 8 then (argc - 1) else 8 end
+    ci = n_cargs - 1
+    while ci >= 0
+      __na_load_arg na ci (ci + 1) arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
+      ci -= 1
+    end
+    j_ffi_null = bytes_len code
+    arm64_cbz code 12 0
+    arm64_blr code 12
+    j_ffi_done = bytes_len code
+    arm64_b code 0
+    arm64_patch_cbz code j_ffi_null 12 (bytes_len code)
+    arm64_movz code 0 0 0
+    arm64_patch_b code j_ffi_done (bytes_len code)
+    return 1
+  end
 
   // Load arguments into x0..x<argc-1> in reverse order so x0 (cache_slot) stays live until x0 is loaded!
   nreg = if argc < 8 then argc else 8 end
@@ -10790,6 +10810,39 @@ fn __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   if bid == 232; __na_emit_bl na (-110); return 1; end
   if bid == 233; __na_emit_bl na (-111); return 1; end
   if bid == 246; __na_emit_bl na (-112); return 1; end
+  if bid == 250
+    // dl_open(path_cstr, mode) via __DATA_CONST __got[2] (_dlopen) on macOS ARM64
+    if na.target_os == 0
+      __na_emit_got_addr na 16 2
+      arm64_ldr code 16 16 0
+      arm64_blr code 16
+    else
+      arm64_movz code 0 0 0
+    end
+    return 1
+  end
+  if bid == 251
+    // dl_sym(handle, sym_cstr) via __DATA_CONST __got[3] (_dlsym) on macOS ARM64
+    if na.target_os == 0
+      __na_emit_got_addr na 16 3
+      arm64_ldr code 16 16 0
+      arm64_blr code 16
+    else
+      arm64_movz code 0 0 0
+    end
+    return 1
+  end
+  if bid == 252
+    // dl_close(handle) via __DATA_CONST __got[4] (_dlclose) on macOS ARM64
+    if na.target_os == 0
+      __na_emit_got_addr na 16 4
+      arm64_ldr code 16 16 0
+      arm64_blr code 16
+    else
+      arm64_movz code 0 0 0
+    end
+    return 1
+  end
   arm64_movz code 0 0 0
   return 1
 
@@ -17039,6 +17092,7 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
   na.got_fix_rd = vec_new 8
   na.got_fix_slot = vec_new 8
   na.uses_threads = 0
+  na.uses_ffi = 0
   na.trace_mode = if is_test == 0 && trace_mode != 0 then 1 else 0 end
   na.trace_off = 64 + (u.reg_count << 3)
   na.trace_dump_fid = (-1)
@@ -17057,9 +17111,13 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
   sc_len = vec_len sc_cv
   sc_p = 0
   while sc_p < sc_len
-    if sc_cv[sc_p] == 45 && (sc_cv[sc_p + 2] == 117 || sc_cv[sc_p + 2] == 118)
-      na.uses_threads = 1
-      break
+    if sc_cv[sc_p] == 45
+      sc_bid = sc_cv[sc_p + 2]
+      if sc_bid == 117 || sc_bid == 118
+        na.uses_threads = 1
+      elif sc_bid >= 250 && sc_bid <= 253
+        na.uses_ffi = 1
+      end
     end
     sc_p += 4
   end
@@ -17443,8 +17501,8 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
     end
   end
 
-  // 8b. Patch macOS __DATA_CONST __got fixups (ONLY when uses_threads != 0) AFTER UPUL capsule finalizes text_size!
-  if target_os == 0 && na.uses_threads != 0
+  // 8b. Patch macOS __DATA_CONST __got fixups (ONLY when uses_threads != 0 || uses_ffi != 0) AFTER UPUL capsule finalizes text_size!
+  if target_os == 0 && (na.uses_threads != 0 || na.uses_ffi != 0)
     final_text_end = 1024 + code_len + (bytes_len data)
     final_text_sz = ((final_text_end + 16383) >> 14) << 14
     if final_text_sz < 16384; final_text_sz = 16384; end
@@ -17460,11 +17518,13 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
 
   // 9. Wrap into complete target executable:
   //    - macOS ARM64 Mach-O: includes `LC_SYMTAB` (`nlist_64` + `_sym` strtab) + valid ad-hoc `LC_CODE_SIGNATURE`
-  //      (or `__DATA_CONST __got` + `LC_DYLD_CHAINED_FIXUPS` when OS threads are used!)
+  //      (or `__DATA_CONST __got` + `LC_DYLD_CHAINED_FIXUPS` when OS threads or dynamic FFI are used!)
   //    - Linux ARM64 ELF64 : includes `.note.stapsdt` (`NT_STAPSDT = 3`, provider `"ultra"`) USDT section
   exe = bytes_new (code_len + (bytes_len data) + 49152)
   if target_os == 0
-    if na.uses_threads != 0
+    if na.uses_ffi != 0
+      macho_build_arm64_exe_dyn code data exe
+    elif na.uses_threads != 0
       macho_build_arm64_exe_pthreads code data exe
     else
       sym_nb = bytes_new 512
