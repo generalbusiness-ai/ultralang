@@ -1,33 +1,129 @@
 name: Release (verified pure-Ultra artifacts)
 
-# Explicit dispatch builds and stages verified 32-asset release bundles.
-# Tagging and GitHub Release publication remain separate manual steps.
+# Explicit dispatch validates candidate_sha (must be an ancestor of event SHA or
+# origin/main with green 3-host CI + green Evals), then builds and stages verified
+# 32-asset release bundles. Tagging and GitHub Release publication remain separate
+# manual steps (dry-run only; never tags or publishes).
 on:
   workflow_dispatch:
     inputs:
       candidate_sha:
-        description: 'Exact 40-character HEAD SHA of the selected revision'
+        description: 'Exact 40-character commit SHA (must be an ancestor of main with green CI + Evals)'
         required: true
         type: string
       release_notes:
-        description: 'Optional release notes path to verify (e.g. docs/releases/v0.88.0.md)'
+        description: 'Optional release notes path to verify (e.g. docs/releases/v0.89.0.md)'
         required: false
-        default: 'docs/releases/v0.88.0.md'
+        default: ''
         type: string
 
 permissions:
   contents: read
+  checks: read
+  actions: read
 
 jobs:
+  validate-candidate:
+    name: Validate Candidate SHA (ancestry + green 3-host CI & Evals)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository history (no saved credentials)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify ancestry and green 3-host CI + Evals checks (fail closed)
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          EVENT_SHA: ${{ github.sha }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # 1. Exact 40-char hex SHA required
+          if [[ ! "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::candidate_sha must be a 40-character lowercase hex commit SHA (got: '$CANDIDATE_SHA')"
+            exit 1
+          fi
+
+          # 2. Candidate must exist and be an ancestor of EVENT_SHA or origin/main
+          if ! git cat-file -e "${CANDIDATE_SHA}^{commit}" 2>/dev/null; then
+            echo "::error::candidate_sha $CANDIDATE_SHA is not a valid commit in this repository"
+            exit 1
+          fi
+          is_anc=0
+          if git merge-base --is-ancestor "$CANDIDATE_SHA" "$EVENT_SHA" 2>/dev/null; then
+            is_anc=1
+            echo "ancestry: $CANDIDATE_SHA is an ancestor of event SHA $EVENT_SHA"
+          elif git rev-parse --verify origin/main >/dev/null 2>&1 && \
+               git merge-base --is-ancestor "$CANDIDATE_SHA" origin/main 2>/dev/null; then
+            is_anc=1
+            echo "ancestry: $CANDIDATE_SHA is an ancestor of origin/main"
+          fi
+          if [[ "$is_anc" -ne 1 ]]; then
+            echo "::error::candidate_sha $CANDIDATE_SHA is NOT an ancestor of event SHA ($EVENT_SHA) or origin/main"
+            exit 1
+          fi
+
+          # 3. Verify release_notes exists and is non-empty at candidate_sha if provided
+          if [[ -n "$RELEASE_NOTES" ]]; then
+            if ! sz="$(git cat-file -s "${CANDIDATE_SHA}:${RELEASE_NOTES}" 2>/dev/null)" || [[ "$sz" -le 0 ]]; then
+              echo "::error::release_notes '$RELEASE_NOTES' missing or empty at $CANDIDATE_SHA"
+              exit 1
+            fi
+            echo "notes: $RELEASE_NOTES exists at $CANDIDATE_SHA ($sz bytes)"
+          fi
+
+          # 4. Require green 3-host CI + green Evals check-runs on exact candidate_sha (fail closed)
+          runs_json="$(gh api --paginate "repos/${REPO}/commits/${CANDIDATE_SHA}/check-runs?per_page=100" --jq '.check_runs' | jq -s 'add')"
+
+          required_checks=(
+            "Pure Ultra (macos-arm64)"
+            "Pure Ultra (linux-x86_64)"
+            "Pure Ultra (linux-arm64)"
+            "Token Regression Gate (o200k_base)"
+            "Canonical Agent Token Tasks (native)"
+          )
+
+          failed=0
+          for check_name in "${required_checks[@]}"; do
+            latest="$(printf '%s' "$runs_json" | jq -r --arg name "$check_name" '
+              [ .[] | select(.name == $name) ]
+              | sort_by(.id)
+              | last
+              | if . == null then "MISSING\tMISSING" else "\(.status)\t\(.conclusion // "null")" end
+            ')"
+            status="${latest%%$'\t'*}"
+            conclusion="${latest#*$'\t'}"
+            printf 'check: %-42s status=%-11s conclusion=%s\n' "$check_name" "$status" "$conclusion"
+            if [[ "$status" != "completed" || "$conclusion" != "success" ]]; then
+              echo "::error::Required check '$check_name' on $CANDIDATE_SHA is not green (status=$status, conclusion=$conclusion)"
+              failed=1
+            fi
+          done
+
+          if [[ "$failed" -ne 0 ]]; then
+            echo "::error::Refusing to stage release assets for $CANDIDATE_SHA: required CI/Evals checks are not all green"
+            exit 1
+          fi
+          echo "validate-candidate: PASS ($CANDIDATE_SHA is a valid ancestor with 3/3 green CI + 2/2 green Evals)"
+
   artifacts:
-    # Reuses CI at this caller revision, never an implicit default-branch revision.
+    needs: validate-candidate
+    # Reuses CI at this caller revision, building exact candidate_sha after validation.
     uses: ./.github/workflows/ci.yml
     with:
       candidate_sha: ${{ inputs.candidate_sha }}
+      allow_ancestor: true
 
   stage-release-assets:
     name: Stage & Verify 32 Release Assets (dry-run)
-    needs: artifacts
+    needs: [validate-candidate, artifacts]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
