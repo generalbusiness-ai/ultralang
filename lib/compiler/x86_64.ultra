@@ -346,6 +346,14 @@ fn __nx_movd_rdx (code:bytes, xmm, is_store) // @effects(read,write,alloc)
   bytes_push_u8 code (((xmm & 7) << 3) | 2)
   return 0
 
+fn __nx_lea_disp8 (code:bytes, dst, base, disp8) // @effects(read,write,alloc)
+  bytes_push_u8 code (0x48 | (((dst >> 3) & 1) << 2) | ((base >> 3) & 1))
+  bytes_push_u8 code 0x8D
+  bytes_push_u8 code (0x40 | ((dst & 7) << 3) | (base & 7))
+  if (base & 7) == 4; bytes_push_u8 code 0x24; end
+  bytes_push_u8 code (disp8 & 255)
+  return 0
+
 fn __nx_emit_runtime (nx:__UX64) // @effects(read,write,alloc)
   code:bytes = nx.code
   rto:vec = nx.rt_offs
@@ -13479,7 +13487,7 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
           rj2 = __nx_load_op_ro nx j_s (X64_RAX) (-1) const_seen const_val const_gen reg_of_slot slot_off
           x64_add_rr code (X64_RDX) rj2
 
-          if skip_const[val_s] != 0 && const_def_idx[val_s] >= 0 && cv[start_pc + (const_def_idx[val_s] << 2)] == 1
+          if (skip_const[val_s] != 0 || (def_cnt[val_s] == 1 && use_cnt[val_s] == 1)) && const_def_idx[val_s] >= 0 && cv[start_pc + (const_def_idx[val_s] << 2)] == 1
             __nx_mov_ri code (X64_RAX) cv[start_pc + (const_def_idx[val_s] << 2) + 2]
           else
             __nx_load_into nx (X64_RAX) val_s (-1) const_seen const_val const_gen reg_of_slot slot_off
@@ -13599,12 +13607,28 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
           __nx_zero_reg code (X64_RAX)
           j_bc_z_add = x64_jmp_rel32 code 0
 
+          // Null `u8[]` landing: `OP_ARR_GET_U8(0, j)` yields `0`, so count is `rem` iff `0 <cmp_op> val`, else `0`.
+          j_bc_null_z = (-1)
+          if j_bc_null >= 0
+            x64_patch_rel32 code j_bc_null (bytes_len code)
+            if (skip_const[val_s] != 0 || (def_cnt[val_s] == 1 && use_cnt[val_s] == 1)) && const_def_idx[val_s] >= 0 && cv[start_pc + (const_def_idx[val_s] << 2)] == 1
+              __nx_mov_ri code (X64_RDX) cv[start_pc + (const_def_idx[val_s] << 2) + 2]
+            else
+              __nx_load_into nx (X64_RDX) val_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            end
+            __nx_zero_reg code (X64_RAX)
+            x64_cmp_rr code (X64_RAX) (X64_RDX)
+            cc_n = if cmp_op == 8 then (X64_CC_E) elif cmp_op == 9 then (X64_CC_NE) elif cmp_op == 10 then (X64_CC_L) elif cmp_op == 11 then (X64_CC_LE) elif cmp_op == 12 then (X64_CC_G) else (X64_CC_GE) end
+            j_bc_null_z = x64_jcc_rel32 code (cc_n ^ 1) 0
+          end
+
           bc_all = bytes_len code
           x64_mov_rr code (X64_RAX) (X64_RCX)
 
           bc_add = bytes_len code
           x64_patch_rel32 code j_bc_to_add bc_add
           x64_patch_rel32 code j_bc_z_add bc_add
+          if j_bc_null_z >= 0; x64_patch_rel32 code j_bc_null_z bc_add; end
           if cmp_op == 9 || cmp_op == 12 || cmp_op == 13
             x64_patch_rel32 code j_bc_neg bc_all
           else
@@ -13615,7 +13639,6 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
           else
             x64_patch_rel32 code j_bc_hi bc_zero
           end
-          if j_bc_null >= 0; x64_patch_rel32 code j_bc_null bc_zero; end
 
           if reg_of_slot[acc_s] >= 0
             x64_add_rr code reg_of_slot[acc_s] (X64_RAX)
@@ -13671,7 +13694,7 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
             x64_cmp_ri32 code (X64_RDX) 0
             j_dm_done = x64_jcc_rel32 code (X64_CC_LE) 0
 
-            if skip_const[val_s] != 0 && const_def_idx[val_s] >= 0 && cv[start_pc + (const_def_idx[val_s] << 2)] == 1
+            if (skip_const[val_s] != 0 || (def_cnt[val_s] == 1 && use_cnt[val_s] == 1)) && const_def_idx[val_s] >= 0 && cv[start_pc + (const_def_idx[val_s] << 2)] == 1
               __nx_mov_ri code (X64_RAX) cv[start_pc + (const_def_idx[val_s] << 2) + 2]
             else
               __nx_load_into nx (X64_RAX) val_s (-1) const_seen const_val const_gen reg_of_slot slot_off
@@ -13701,12 +13724,13 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
             x64_cmp_ri32 code (X64_RAX) dp_max_el
             j_dm_oob = x64_jcc_rel32 code (X64_CC_G) 0
 
+            // Compare dp[j] >= vv before adding 1 via flag-preserving lea so MAX_I64 wraps cleanly.
             dm_flp = bytes_len code
             x64_load_u8 code (X64_RAX) (X64_R9) 0
             x64_load_i64 code (X64_RCX) (X64_R8) 0
-            x64_add_ri32 code (X64_RCX) 1
             x64_cmp_rr code (X64_RCX) (X64_R11)
-            x64_cmovcc code (X64_CC_LE) (X64_RCX) (X64_R11)
+            __nx_lea_disp8 code (X64_RCX) (X64_RCX) 1
+            x64_cmovcc code (X64_CC_L) (X64_RCX) (X64_R11)
             x64_cmp_rr code (X64_RAX) (X64_R10)
             x64_cmovcc code cc_s (X64_R11) (X64_RCX)
             x64_add_ri32 code (X64_R9) 1
@@ -13724,9 +13748,9 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
             x64_cmp_rr code (X64_RAX) (X64_R10)
             j_dm_skip = x64_jcc_rel32 code inv_cc 0
             x64_load_i64 code (X64_RCX) (X64_R8) 0
-            x64_add_ri32 code (X64_RCX) 1
             x64_cmp_rr code (X64_RCX) (X64_R11)
-            x64_cmovcc code (X64_CC_G) (X64_R11) (X64_RCX)
+            __nx_lea_disp8 code (X64_RCX) (X64_RCX) 1
+            x64_cmovcc code (X64_CC_GE) (X64_R11) (X64_RCX)
             x64_patch_rel32 code j_dm_skip (bytes_len code)
             x64_add_ri32 code (X64_R9) 1
             x64_add_ri32 code (X64_R8) 8
