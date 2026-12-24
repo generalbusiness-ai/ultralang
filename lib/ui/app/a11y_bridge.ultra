@@ -1,0 +1,79 @@
+// UltraLang UI Toolkit — Scene <-> Native Accessibility Bridge (`lib/ui/app/a11y_bridge.ultra`, RFD0033 M4)
+// Connects the strictly-headless semantic log (`lib/ui/sem.ultra`) populated automatically
+// by `UiScene` + `lib/ui/kit/*` into `lib/ui/a11y.ultra`'s `UiSemTree` / `UiTreeUpdate`
+// and macOS `NSAccessibility` (`ui_macos_a11y_sync_window`) without leaking OS FFI into
+// headless modules.
+
+use ui/core
+use ui/sem
+use ui/a11y
+use ui/app/scene
+use ui/platform/macos
+
+// Convert the scene's current `UiSemLog` (with resolved `UiShown` bounds) into a `UiSemTree`
+// suitable for `ui_sem_tree_diff`, `ui_sem_tree_pack_nodes`, and native AT bridges.
+fn ui_scene_sem_tree (sc: UiScene) -> UiSemTree effects(read,write,alloc)
+  t = ui_sem_tree_new (ui_id_root)
+  if sc == 0 || sc.ui == 0; return t; end
+  // Root window semantic node
+  w_f = f32_from_f64 (f64_from_i64 sc.width)
+  h_f = f32_from_f64 (f64_from_i64 sc.height)
+  ui_sem_tree_push t (ui_id_root) 0 UI_ROLE_WINDOW 0 0.0f32 0.0f32 w_f h_f "Window" 6
+
+  s = ui_scene_sem sc
+  if s == 0; return t; end
+  ids:vec = s.node_id; pids:vec = s.parent_id; roles:vec = s.role; flags:vec = s.flags
+  xs:vec = s.x_fp; ys:vec = s.y_fp; ws:vec = s.w_fp; hs:vec = s.h_fp
+  lo:vec = s.lbl_off; ll:vec = s.lbl_len
+  lbp = bytes_ptr s.lbl_buf
+
+  for i in 0..(s.count)
+    // Mask off pure-headless FOCUSABLE bit (256) when projecting to native `UI_A11Y_*` flags
+    a11y_fl = flags[i] & 255
+    xf = f32_from_f64 ((f64_from_i64 xs[i]) / 64.0)
+    yf = f32_from_f64 ((f64_from_i64 ys[i]) / 64.0)
+    wf = f32_from_f64 ((f64_from_i64 ws[i]) / 64.0)
+    hf = f32_from_f64 ((f64_from_i64 hs[i]) / 64.0)
+    lp = if ll[i] > 0 then (lbp + lo[i]) else 0 end
+    ui_sem_tree_push t ids[i] pids[i] roles[i] a11y_fl xf yf wf hf lp ll[i]
+  end
+  return t
+end
+
+// Build a live `UiSemTree` from `sc` and push a descriptive label reflecting the real
+// populated semantic nodes onto a macOS `UiMacWindow` via `setAccessibilityLabel:`.
+// Returns the total number of semantic nodes synced (including root Window).
+fn ui_macos_sync_scene_a11y (win: UiMacWindow, sc: UiScene) -> i64 effects(read,write,alloc,io)
+  if win == 0 || sc == 0; return 0; end
+  t = ui_scene_sem_tree sc
+  // Pick focused node label if present, otherwise first labeled control
+  s = ui_scene_sem sc
+  picked_p = 0; picked_l = 0
+  if s != 0
+    fl:vec = s.flags; lo:vec = s.lbl_off; ll:vec = s.lbl_len
+    lbp = bytes_ptr s.lbl_buf
+    for i in 0..(s.count)
+      if (fl[i] & UI_SEM_FLAG_FOCUSED) != 0 && ll[i] > 0
+        picked_p = lbp + lo[i]; picked_l = ll[i]; break
+      end
+    end
+    if picked_l == 0
+      for i in 0..(s.count)
+        if ll[i] > 0
+          picked_p = lbp + lo[i]; picked_l = ll[i]; break
+        end
+      end
+    end
+  end
+  summary = bytes_new 96
+  bytes_push summary "UltraUI [" 9
+  if picked_l > 0
+    cap = if picked_l > 48 then 48 else picked_l end
+    for i in 0..cap; bytes_push_u8 summary (ptr_read_u8 picked_p i); end
+  else
+    bytes_push summary "Window" 6
+  end
+  bytes_push summary "]" 1
+  ui_macos_a11y_sync_window win (bytes_ptr summary) (bytes_len summary)
+  return t.count
+end

@@ -54,14 +54,14 @@ ultrac build --native --lib-dir lib -o app main.ultra && ./app
 
 ## 2. Module Map (`lib/ui/`)
 
-You can import `use ui` for the full 45-module facade, or import only the headless modules you need (which emits static `extern=0` ELF/Wasm binaries with zero OS FFI):
+You can import `use ui` for the full 50-module facade, or import only the headless modules you need (which emits static `extern=0` ELF/Wasm binaries with zero OS FFI):
 
 | Layer | Modules | Purpose |
 |---|---|---|
 | **Core & Layout** | `ui/core`, `ui/layout`, `ui/ui`, `ui/slab/memo` | Retained 4-phase SoA slab (`Decl`→`Laid`→`Shown`), 64-bit hierarchical `Id`, frame-scoped `StyleId` interner, flex/row/col/stack/scroll/grid solver (`1/64 pt`), Fenwick `UiVList`, `UiRev` / `UiRegionMemo` zero-alloc subtree memoization |
 | **Tokens & Text** | `ui/tokens/theme`, `ui/tokens/text_wrap`, `ui/tokens/bidi`, `ui/tokens/rich_text`, `ui/text/bitmap`, `ui/text/metrics`, `ui/text/field`, `ui/text/document` | Dark/Light `UiThemeSpec`, WCAG 2.1 contrast (`ui_contrast_ratio`, `ui_wcag_aa`/`aaa`), DTCG JSON export, UTF-8 grapheme segmentation + word wrap + ellipsis, UAX #9 Bidi, `UiRichDoc`, measurement cache + `SoftBreaks`, single-line `UiTextField` (1 MiB undo/redo, IME), multi-line `UiDocument` (multi-pane selection remapping) |
 | **Motion** | `ui/motion/spring`, `ui/motion/morph` | Exact closed-form damped harmonic springs (`UiSpring`/`UiSpringSegment`), 12 motion tokens (`UI_MOTION_INSTANT..CAMERA`), virtual `UiClock`, `UiMotionBook` FLIP tracks, cross-window `UiMorphSnapshot` (`"UMRP"` binary handoff) |
-| **Routing & App** | `ui/routing`, `ui/app/scene`, `ui/app/runner`, `ui/app/driver_macos`, `ui/app/driver_linux`, `ui/a11y`, `ui/menu` | ABA-safe generational `UiControlRegistry`, `UiEphemera`, 7-tier `UiLayerPlan` modal `HitFloor`, `UiKeyRouter`, 4-phase `UiScene`, multi-window `UiRunner` + `UiMacRunner` (AppKit) + `UiLinuxRunner` (X11 + `UiX11MockOps`) + `UiFakeRunner`, `UiSemTree`/`UiTreeUpdate`, declarative `UiNativeMenu` |
+| **Routing & App** | `ui/routing`, `ui/sem`, `ui/app/scene`, `ui/app/runner`, `ui/app/tape`, `ui/app/driver_macos`, `ui/app/driver_linux`, `ui/app/a11y_bridge`, `ui/a11y`, `ui/menu` | ABA-safe generational `UiControlRegistry`, `UiEphemera`, 7-tier `UiLayerPlan`, auto-emitted `UiSemLog` + `ui_lint_a11y` + `UiSemTree` / macOS `NSAccessibility` sync, 4-phase `UiScene`, multi-window `UiRunner` + AppKit/X11/Fake drivers, `"UTAP"` v1 binary `UiEventTape` record/replay/diff, `UiNativeMenu` |
 | **Widget Kit (25)** | `ui/kit/kit`, `ui/kit/controls`, `ui/kit/display`, `ui/kit/overlays` | Complete 25-widget library (see §3 below) |
 | **2D & Renderers** | `ui/gpu_abi`, `ui/framebuffer`, `ui/canvas`, `ui/render/sw`, `ui/render/metal`, `ui/render/shaders_msl` | Shared `@repr(C, nopad)` GPU ABI structs, 2D vector canvas (`UiCanvasCtx` lines/Béziers/arcs/paths/drift/icons), pure-Ultra RGBA8 SW rasterizer (`ui_sw_render_backend`), Apple Metal 2D instanced GPU backend (`ui_metal_render_backend`) |
 | **Testing & Lint** | `ui/inspect/fake_shell`, `ui/inspect/png`, `ui/inspect/audit`, `ui/inspect/lint`, `ui/inspect/metrics` | `UiFakeShell`/`UiTape`, pure-Ultra PNG encoder/decoder, post-encode `ui_audit_frame_panes`, `ui_lint_layout` (overlap/overflow/concentric radii), `ui_lint_contrast_pixels` (WCAG AA/AAA), `ui_lint_layout_invariance`, `UiHisto`/`UiFrameMetrics` |
@@ -124,6 +124,7 @@ Run any showcase headless with `--headless-render`:
 
 | Example | What It Demonstrates |
 |---|---|
+| `examples/ui_gallery/main.ultra` | Complete **25-widget** `ui.kit` showcase in Dark & Light themes with `audit` + `layout` + `a11y` self-lint and `--headless-render` |
 | `examples/ui_todo/main.ultra` | Full Todo app: `UiTextField`, checkboxes, scrolling list, `UiRegionMemo`, `UiOdometer`, filter tabs, toast stack, and disk persistence with `ResultI64`/`StdErr` |
 | `examples/ui_runner_demo/main.ultra` | Multi-window app (Main List + Inspector): live macOS `UiMacRunner` / Linux `UiLinuxRunner` / headless `UiFakeRunner`, `MorphSnapshot` handoff, repeating timer, Window-2 modal, `--screenshot <prefix>` |
 | `examples/ui_counter/main.ultra` | Counter app with Dark/Light theme switch, spring `UiOdometer`, and zero-issue self-lint |

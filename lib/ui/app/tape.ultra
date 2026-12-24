@@ -1,0 +1,295 @@
+// UltraLang UI Toolkit — Deterministic Binary Event Tape Record / Replay / Diff (`lib/ui/app/tape.ultra`, RFD0033 M4)
+// Strictly headless (zero OS FFI, zero libm):
+//   - Records timestamped multi-window `UiEvent` sequences into `UiEventTape`
+//   - Encodes/decodes deterministic little-endian `"UTAP"` v1 binary blobs (corrupt-blob rejection)
+//   - Replays into single-window `UiScene` or multi-window `UiRunner`/`UiFakeRunner` for
+//     bit-identical golden-frame regression testing
+//   - Compares two tapes via `ui_tape_diff` (`UiTapeDiff`)
+
+use ui/core
+use ui/event
+use ui/app/scene
+use ui/app/runner
+
+const UI_TAPE_VERSION = 1
+const UI_TAPE_HEADER_BYTES = 12
+const UI_TAPE_ENTRY_BYTES  = 44
+
+struct UiEventTape
+  count:  i64
+  t_ms:   vec
+  win_id: vec
+  kind:   vec
+  x_fp:   vec
+  y_fp:   vec
+  a:      vec
+  b:      vec
+  c:      vec
+  dx_fp:  vec
+  dy_fp:  vec
+end
+
+struct UiTapeDiff
+  equal:         i64
+  first_diff_ix: i64   // -1 if equal
+  count_a:       i64
+  count_b:       i64
+  diff_entries:  i64
+end
+
+fn __tp_push_u32 (b: bytes, v: i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 b (v & 255)
+  bytes_push_u8 b ((v >> 8) & 255)
+  bytes_push_u8 b ((v >> 16) & 255)
+  bytes_push_u8 b ((v >> 24) & 255)
+  return 0
+end
+
+fn __tp_push_i64 (b: bytes, v: i64) -> i64 effects(read,write,alloc)
+  __tp_push_u32 b (v & 4294967295)
+  __tp_push_u32 b ((v >> 32) & 4294967295)
+  return 0
+end
+
+fn __tp_read_i32 (p: i64, off: i64) -> i64 effects(read)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b2 = ptr_read_u8 p (off + 2)
+  b3 = ptr_read_u8 p (off + 3)
+  u = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+  if (u & 2147483648) != 0; return u - 4294967296; end
+  return u
+end
+
+fn __tp_read_i64 (p: i64, off: i64) -> i64 effects(read)
+  lo = (ptr_read_u8 p off) | ((ptr_read_u8 p (off + 1)) << 8) | ((ptr_read_u8 p (off + 2)) << 16) | ((ptr_read_u8 p (off + 3)) << 24)
+  hi = (ptr_read_u8 p (off + 4)) | ((ptr_read_u8 p (off + 5)) << 8) | ((ptr_read_u8 p (off + 6)) << 16) | ((ptr_read_u8 p (off + 7)) << 24)
+  return lo | (hi << 32)
+end
+
+fn ui_event_tape_new () -> UiEventTape effects(read,write,alloc)
+  t = alloc UiEventTape
+  t.count  = 0
+  t.t_ms   = vec_new 32
+  t.win_id = vec_new 32
+  t.kind   = vec_new 32
+  t.x_fp   = vec_new 32
+  t.y_fp   = vec_new 32
+  t.a      = vec_new 32
+  t.b      = vec_new 32
+  t.c      = vec_new 32
+  t.dx_fp  = vec_new 32
+  t.dy_fp  = vec_new 32
+  return t
+end
+
+fn ui_event_tape_record (t: UiEventTape, t_ms: i64, win_id: i64, ev: UiEvent) -> i64 effects(read,write,alloc)
+  if t == 0 || ev == 0; return 0; end
+  k = ev.kind
+  x_fp = i64_from_f64 (ev.x * 64.0)
+  y_fp = i64_from_f64 (ev.y * 64.0)
+  dx_fp = i64_from_f64 (ev.dx * 64.0)
+  dy_fp = i64_from_f64 (ev.dy * 64.0)
+  av = 0; bv = 0; cv = 0
+  if k == UI_EVT_MOUSE_DOWN || k == UI_EVT_MOUSE_UP || k == UI_EVT_MOUSE_MOVE || k == UI_EVT_MOUSE_DRAG
+    av = ev.button; bv = ev.modifiers; cv = 0
+  elif k == UI_EVT_KEY_DOWN || k == UI_EVT_KEY_UP
+    av = ev.key; bv = ev.modifiers
+    cv = if ev.text != 0 && (bytes_len ev.text) > 0 then (bytes_get ev.text 0) else 0 end
+  elif k == UI_EVT_RESIZE
+    av = ev.width; bv = ev.height; cv = 0
+  elif k == UI_EVT_SCROLL
+    av = 0; bv = ev.modifiers; cv = 0
+  else
+    av = ev.key; bv = ev.modifiers; cv = 0
+  end
+  vec_push t.t_ms t_ms
+  vec_push t.win_id win_id
+  vec_push t.kind k
+  vec_push t.x_fp x_fp
+  vec_push t.y_fp y_fp
+  vec_push t.a av
+  vec_push t.b bv
+  vec_push t.c cv
+  vec_push t.dx_fp dx_fp
+  vec_push t.dy_fp dy_fp
+  t.count = t.count + 1
+  return t.count - 1
+end
+
+fn ui_event_tape_record_click (t: UiEventTape, t_ms: i64, win_id: i64, x_px: i64, y_px: i64) -> i64 effects(read,write,alloc)
+  fx = f64_from_i64 x_px; fy = f64_from_i64 y_px
+  ui_event_tape_record t t_ms win_id (ui_event_mouse UI_EVT_MOUSE_MOVE fx fy 0 0)
+  ui_event_tape_record t t_ms win_id (ui_event_mouse UI_EVT_MOUSE_DOWN fx fy 0 0)
+  ui_event_tape_record t (t_ms + 1) win_id (ui_event_mouse UI_EVT_MOUSE_UP fx fy 0 0)
+  return 3
+end
+
+fn ui_event_tape_record_text (t: UiEventTape, t_ms: i64, win_id: i64, txt_p: i64, txt_l: i64) -> i64 effects(read,write,alloc)
+  for i in 0..txt_l
+    tb = bytes_new 1
+    bytes_push_u8 tb (ptr_read_u8 txt_p i)
+    ev = ui_event_key UI_EVT_KEY_DOWN 0 0 (bytes_ptr tb) 1
+    ui_event_tape_record t (t_ms + i) win_id ev
+  end
+  return txt_l
+end
+
+// Deterministic `"UTAP"` v1 binary encoding
+fn ui_event_tape_encode (t: UiEventTape) -> bytes effects(read,write,alloc)
+  n = if t != 0 then t.count else 0 end
+  b = bytes_new (UI_TAPE_HEADER_BYTES + n * UI_TAPE_ENTRY_BYTES)
+  bytes_push b "UTAP" 4
+  __tp_push_u32 b UI_TAPE_VERSION
+  __tp_push_u32 b n
+  if t == 0; return b; end
+  tms:vec = t.t_ms; wids:vec = t.win_id; ks:vec = t.kind
+  xs:vec = t.x_fp; ys:vec = t.y_fp
+  av:vec = t.a; bv:vec = t.b; cv:vec = t.c
+  dxs:vec = t.dx_fp; dys:vec = t.dy_fp
+  for i in 0..n
+    __tp_push_i64 b tms[i]
+    __tp_push_u32 b wids[i]
+    __tp_push_u32 b ks[i]
+    __tp_push_u32 b xs[i]
+    __tp_push_u32 b ys[i]
+    __tp_push_u32 b av[i]
+    __tp_push_u32 b bv[i]
+    __tp_push_u32 b cv[i]
+    __tp_push_u32 b dxs[i]
+    __tp_push_u32 b dys[i]
+  end
+  return b
+end
+
+// Decode `"UTAP"` v1 blob. Returns `0` on bad magic, unsupported version, or truncated payload.
+fn ui_event_tape_decode (blob: bytes) -> UiEventTape effects(read,write,alloc)
+  if blob == 0; return 0; end
+  blen = bytes_len blob
+  if blen < UI_TAPE_HEADER_BYTES; return 0; end
+  p = bytes_ptr blob
+  if (mem_eq p "UTAP" 4) == 0; return 0; end
+  ver = __tp_read_i32 p 4
+  if ver != UI_TAPE_VERSION; return 0; end
+  n = __tp_read_i32 p 8
+  if n < 0 || blen != (UI_TAPE_HEADER_BYTES + n * UI_TAPE_ENTRY_BYTES)
+    return 0
+  end
+  t = ui_event_tape_new
+  off = UI_TAPE_HEADER_BYTES
+  for i in 0..n
+    vec_push t.t_ms   (__tp_read_i64 p off)
+    vec_push t.win_id (__tp_read_i32 p (off + 8))
+    vec_push t.kind   (__tp_read_i32 p (off + 12))
+    vec_push t.x_fp   (__tp_read_i32 p (off + 16))
+    vec_push t.y_fp   (__tp_read_i32 p (off + 20))
+    vec_push t.a      (__tp_read_i32 p (off + 24))
+    vec_push t.b      (__tp_read_i32 p (off + 28))
+    vec_push t.c      (__tp_read_i32 p (off + 32))
+    vec_push t.dx_fp  (__tp_read_i32 p (off + 36))
+    vec_push t.dy_fp  (__tp_read_i32 p (off + 40))
+    off += UI_TAPE_ENTRY_BYTES
+  end
+  t.count = n
+  return t
+end
+
+fn ui_event_tape_event_at (t: UiEventTape, idx: i64) -> UiEvent effects(read,write,alloc)
+  if t == 0 || idx < 0 || idx >= t.count; return 0; end
+  ks:vec = t.kind; xs:vec = t.x_fp; ys:vec = t.y_fp
+  av:vec = t.a; bv:vec = t.b; cv:vec = t.c
+  dxs:vec = t.dx_fp; dys:vec = t.dy_fp
+  k = ks[idx]
+  fx = (f64_from_i64 xs[idx]) / 64.0
+  fy = (f64_from_i64 ys[idx]) / 64.0
+  if k == UI_EVT_MOUSE_DOWN || k == UI_EVT_MOUSE_UP || k == UI_EVT_MOUSE_MOVE || k == UI_EVT_MOUSE_DRAG
+    return ui_event_mouse k fx fy av[idx] bv[idx]
+  elif k == UI_EVT_KEY_DOWN || k == UI_EVT_KEY_UP
+    if cv[idx] > 0
+      tb = bytes_new 1; bytes_push_u8 tb (cv[idx] & 255)
+      return ui_event_key k av[idx] bv[idx] (bytes_ptr tb) 1
+    end
+    return ui_event_key k av[idx] bv[idx] 0 0
+  elif k == UI_EVT_RESIZE
+    return ui_event_resize av[idx] bv[idx]
+  elif k == UI_EVT_SCROLL
+    return ui_event_scroll fx fy ((f64_from_i64 dxs[idx]) / 64.0) ((f64_from_i64 dys[idx]) / 64.0) bv[idx]
+  end
+  ev = ui_event_new k
+  ev.key = av[idx]; ev.modifiers = bv[idx]
+  return ev
+end
+
+// Replay all entries in `[start_ix..count)` with `t_ms <= upto_ms` into a single `UiScene`.
+// Returns the updated cursor index.
+fn ui_event_tape_replay_scene (t: UiEventTape, sc: UiScene, start_ix: i64, upto_ms: i64) -> i64 effects(read,write,alloc)
+  if t == 0 || sc == 0; return start_ix; end
+  tms:vec = t.t_ms
+  ix = start_ix
+  while ix < t.count && tms[ix] <= upto_ms
+    ev = ui_event_tape_event_at t ix
+    if ev != 0
+      ui_scene_ingest_event sc ev
+    end
+    ix += 1
+  end
+  return ix
+end
+
+// Replay all entries in `[start_ix..count)` with `t_ms <= upto_ms` into a multi-window `UiRunner`.
+// Returns the updated cursor index.
+fn ui_event_tape_replay_runner (t: UiEventTape, r: UiRunner, start_ix: i64, upto_ms: i64) -> i64 effects(read,write,alloc)
+  if t == 0 || r == 0; return start_ix; end
+  tms:vec = t.t_ms; wids:vec = t.win_id
+  ix = start_ix
+  while ix < t.count && tms[ix] <= upto_ms
+    wid = wids[ix]
+    if wid == 0; wid = r.active_win_id; end
+    slot = ui_runner_find_window r wid
+    if slot != 0
+      ev = ui_event_tape_event_at t ix
+      if ev != 0
+        ui_event_queue_push slot.pending_events ev
+      end
+    end
+    ix += 1
+  end
+  return ix
+end
+
+fn ui_tape_diff (a: UiEventTape, b: UiEventTape) -> UiTapeDiff effects(read,write,alloc)
+  d = alloc UiTapeDiff
+  na = if a != 0 then a.count else 0 end
+  nb = if b != 0 then b.count else 0 end
+  d.count_a = na
+  d.count_b = nb
+  d.first_diff_ix = -1
+  d.diff_entries = 0
+  mn = if na < nb then na else nb end
+  if a != 0 && b != 0
+    at:vec = a.t_ms; bt:vec = b.t_ms
+    aw:vec = a.win_id; bw:vec = b.win_id
+    ak:vec = a.kind; bk:vec = b.kind
+    ax:vec = a.x_fp; bx:vec = b.x_fp
+    ay:vec = a.y_fp; by:vec = b.y_fp
+    aa:vec = a.a; ba:vec = b.a
+    ab:vec = a.b; bb:vec = b.b
+    ac:vec = a.c; bc:vec = b.c
+    adx:vec = a.dx_fp; bdx:vec = b.dx_fp
+    ady:vec = a.dy_fp; bdy:vec = b.dy_fp
+    for i in 0..mn
+      same = (at[i] == bt[i]) && (aw[i] == bw[i]) && (ak[i] == bk[i]) && (ax[i] == bx[i]) && (ay[i] == by[i]) && (aa[i] == ba[i]) && (ab[i] == bb[i]) && (ac[i] == bc[i]) && (adx[i] == bdx[i]) && (ady[i] == bdy[i])
+      if !same
+        if d.first_diff_ix < 0; d.first_diff_ix = i; end
+        d.diff_entries = d.diff_entries + 1
+      end
+    end
+  end
+  if na != nb
+    if d.first_diff_ix < 0; d.first_diff_ix = mn; end
+    extra = if na > nb then (na - nb) else (nb - na) end
+    d.diff_entries = d.diff_entries + extra
+  end
+  d.equal = if d.diff_entries == 0 then 1 else 0 end
+  return d
+end

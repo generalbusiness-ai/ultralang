@@ -1,0 +1,191 @@
+// Deterministic Event Tape Record / Replay / Diff & Full-Flow Golden Test
+// (`tests/compiler/ui_tape_test.ultra`, RFD0033 M4)
+// Strictly headless (`extern=0`, zero OS FFI) — runs bit-identically on macOS ARM64 & Linux x86-64.
+
+use ui/core
+use ui/sem
+use ui/event
+use ui/ui
+use ui/routing
+use ui/tokens/theme
+use ui/motion/spring
+use ui/text/field
+use ui/kit/kit
+use ui/kit/controls
+use ui/kit/display
+use ui/kit/overlays
+use ui/app/scene
+use ui/app/runner
+use ui/app/tape
+
+struct FlowApp
+  fld:       UiTextField
+  sw_on:     i64
+  sl_val:    f64
+  dlg_open:  i64
+  confirmed: i64
+  toasts:    UiToastQueue
+end
+
+fn __flow_app_new () -> FlowApp effects(read,write,alloc)
+  a = alloc FlowApp
+  a.fld       = ui_field_new
+  a.sw_on     = 0
+  a.sl_val    = 0.2
+  a.dlg_open  = 0
+  a.confirmed = 0
+  a.toasts    = ui_toast_queue_new
+  return a
+end
+
+fn __flow_render (sc: UiScene, a: FlowApp) -> i64 effects(read,write,alloc,trap)
+  th = ui_scene_theme sc
+  sl_spec = ui_slider_spec 0.0 1.0 0.05
+  u = ui_scene_begin_frame sc
+  s_r = ui_style_tmp u; ui_style_set_pad s_r 12; s_r.gap = ui_pt 8
+  ui_stack_begin u "vp" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_col_begin u "root" 4 (ui_style u s_r) UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      ui_kit_text u "hd" 2 "Flow Replay" 11 th.fg
+      ui_kit_field u th sc.cmds "inp" 3 a.fld "Type..." 7 180 10
+      a.sw_on = ui_kit_switch u sc.motion sc.clock sc.cmds "tog" 3 a.sw_on 11
+      a.sl_val = ui_kit_slider u sc.cmds "sld" 3 sl_spec a.sl_val 180 12
+      if (ui_kit_button u sc.cmds "go" 2 "Open Dialog" 11 UI_BTN_PRIMARY UI_KIT_SM 13 0) != 0
+        a.dlg_open = 1
+      end
+      ui_kit_toast_stack u th sc.layers sc.cmds a.toasts "tst" 3 14
+    ui_col_end u
+    if a.dlg_open != 0
+      dres = ui_kit_dialog u sc.layers sc.cmds "dlg" 3 1 "Confirm" 7 "Ship release?" 13 20 21
+      if dres == 1
+        a.dlg_open = 0
+        a.confirmed = 1
+        ui_toast_push a.toasts "Confirmed!" 10 UI_TONE_SUCCESS 5000 0
+      elif dres == -1
+        a.dlg_open = 0
+      end
+    end
+  ui_stack_end u
+  ui_scene_end_frame sc
+  return 0
+end
+
+// Find center (px) of a shown widget by id
+fn __center_of (u: Ui, target_id: i64, out_xy: vec) -> i64 effects(read,write)
+  sh:UiShown = u.shown
+  sids:vec = sh.id; sx:vec = sh.x; sy:vec = sh.y; sw:vec = sh.w; shv:vec = sh.h
+  for i in 0..(sh.count)
+    if sids[i] == target_id
+      out_xy[0] = (sx[i] + (sw[i] / 2)) >> 6
+      out_xy[1] = (sy[i] + (shv[i] / 2)) >> 6
+      return 1
+    end
+  end
+  return 0
+end
+
+// Run a recorded tape step-by-step against a fresh FlowApp + UiScene and return final BLAKE3 hex!
+fn __run_flow_from_tape (tape: UiEventTape, out_app_state: vec) -> bytes effects(read,write,alloc,trap)
+  sc = ui_scene_new 320 240
+  a = __flow_app_new
+  __flow_render sc a
+
+  ix = 0
+  // Step times: 10 (focus+type), 30 (toggle switch), 50 (slider click), 70 (open dialog), 90 (confirm dialog)
+  ts = vec_new 5
+  vec_push ts 20; vec_push ts 40; vec_push ts 60; vec_push ts 80; vec_push ts 100
+  for step in 0..5
+    upto = ts[step]
+    while ix < tape.count
+      tms:vec = tape.t_ms
+      if tms[ix] > upto; break; end
+      ev = ui_event_tape_event_at tape ix
+      if ev.kind == UI_EVT_KEY_DOWN && ev.text != 0 && (bytes_len ev.text) > 0
+        ui_field_insert a.fld (bytes_ptr ev.text) (bytes_len ev.text)
+      else
+        ui_scene_ingest_event sc ev
+      end
+      ix += 1
+    end
+    ui_scene_tick_ms sc 20
+    __flow_render sc a
+  end
+  ui_scene_render_sw sc
+  vec_push out_app_state (bytes_len a.fld.text)
+  vec_push out_app_state a.sw_on
+  vec_push out_app_state (i64_from_f64 (a.sl_val * 100.0))
+  vec_push out_app_state a.confirmed
+  vec_push out_app_state a.toasts.count
+  return ui_scene_checksum_hex sc
+end
+
+test ui_event_tape_binary_roundtrip_diff_and_full_flow_replay
+  // 1. Discover exact widget hit coordinates on a reference scene and record a full user flow!
+  ref_sc = ui_scene_new 320 240
+  ref_a = __flow_app_new
+  __flow_render ref_sc ref_a
+  vp_id   = ui_id_child (ui_id_root) "vp" 2
+  root_id = ui_id_child vp_id "root" 4
+  xy = vec_new 2; vec_push xy 0; vec_push xy 0
+
+  tape = ui_event_tape_new
+  // t=10: click field & type "Ship"
+  assert (__center_of ref_sc.ui (ui_id_child root_id "inp" 3) xy) == 1
+  ui_event_tape_record_click tape 10 1 xy[0] xy[1]
+  ui_event_tape_record_text  tape 12 1 "Ship" 4
+  // t=30: click switch
+  assert (__center_of ref_sc.ui (ui_id_child root_id "tog" 3) xy) == 1
+  ui_event_tape_record_click tape 30 1 xy[0] xy[1]
+  // t=50: click right side of slider track (~80%)
+  assert (__center_of ref_sc.ui (ui_id_child root_id "sld" 3) xy) == 1
+  ui_event_tape_record_click tape 50 1 (xy[0] + 55) xy[1]
+  // t=70: click Open Dialog button
+  assert (__center_of ref_sc.ui (ui_id_child root_id "go" 2) xy) == 1
+  ui_event_tape_record_click tape 70 1 xy[0] xy[1]
+  // Open dialog on ref_sc to get OK button coordinates for t=90
+  ref_a.dlg_open = 1
+  __flow_render ref_sc ref_a
+  dlg_ok = ui_id_child (ui_id_child (ui_id_child (ui_id_child vp_id "dlg" 3) "box" 3) "acts" 4) "ok" 2
+  assert (__center_of ref_sc.ui dlg_ok xy) == 1
+  ui_event_tape_record_click tape 90 1 xy[0] xy[1]
+
+  // 2. Encode to deterministic "UTAP" v1 blob & reject corrupt blobs
+  blob = ui_event_tape_encode tape
+  assert (bytes_len blob) == UI_TAPE_HEADER_BYTES + tape.count * UI_TAPE_ENTRY_BYTES
+  bad_blob = bytes_new 8; bytes_push bad_blob "NOPE1234" 8
+  assert (ui_event_tape_decode bad_blob) == 0
+  trunc = bytes_new 16; for i in 0..16; bytes_push_u8 trunc (bytes_get blob i); end
+  assert (ui_event_tape_decode trunc) == 0
+
+  // 3. Decode & verify ui_tape_diff exact match + mutation detection
+  dec = ui_event_tape_decode blob
+  assert dec != 0 && dec.count == tape.count
+  d_same = ui_tape_diff tape dec
+  assert d_same.equal == 1 && d_same.first_diff_ix == -1 && d_same.diff_entries == 0
+
+  mut_t = ui_event_tape_decode blob
+  mk:vec = mut_t.kind
+  mk[3] = UI_EVT_CLOSE
+  d_mut = ui_tape_diff tape mut_t
+  assert d_mut.equal == 0 && d_mut.first_diff_ix == 3 && d_mut.diff_entries == 1
+
+  // 4. Replay into TWO independent fresh scenes -> bit-identical BLAKE3 frames + full state!
+  st1 = vec_new 8; st2 = vec_new 8
+  h1 = __run_flow_from_tape tape st1
+  h2 = __run_flow_from_tape dec  st2
+  assert (mem_eq (bytes_ptr h1) (bytes_ptr h2) 64) != 0
+  assert st1[0] == 4     // typed "Ship"
+  assert st1[1] == 1     // switch toggled ON
+  assert st1[2] >= 70    // slider dragged >= 0.70
+  assert st1[3] == 1     // modal dialog confirmed
+  assert st1[4] == 1     // "Confirmed!" toast pushed!
+
+  // 5. Verify multi-window `ui_event_tape_replay_runner` routes events to the target window!
+  fr = ui_fake_runner_new
+  w1 = ui_runner_open_window fr.runner "W1" 2 160 120
+  w2 = ui_runner_open_window fr.runner "W2" 2 160 120
+  rt = ui_event_tape_new
+  ui_event_tape_record_click rt 10 w2 40 40
+  next_ix = ui_event_tape_replay_runner rt fr.runner 0 20
+  assert next_ix == 3
+  assert (ui_runner_step fr.runner 20) >= 3
+end

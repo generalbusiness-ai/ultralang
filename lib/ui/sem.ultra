@@ -1,0 +1,386 @@
+// UltraLang UI Toolkit — Headless Semantic Accessibility Log & Linter (`lib/ui/sem.ultra`, RFD0033 M4)
+// Strictly headless (zero OS FFI, zero libm):
+//   - Records semantic nodes emitted automatically by `lib/ui/kit/*` & `lib/ui/text/field.ultra`
+//     into `u.sem: UiSemLog` (reused across frames for 0 warm-frame heap allocations).
+//   - Resolves post-layout `UiShown` bounds onto every semantic node in `ui_sem_resolve_bounds`.
+//   - Computes incremental `UiSemUpdate` diffs (added / changed / removed node IDs).
+//   - Provides `ui_lint_a11y` auditing missing labels, duplicate IDs, unreachable focus targets,
+//     and WCAG 2.1 AA contrast violations against rendered pixels.
+//   - Bridges directly to `lib/ui/a11y.ultra` (`UiSemTree` + macOS `NSAccessibility`) via
+//     `lib/ui/app/a11y_bridge.ultra` without pulling OS FFI into headless binaries.
+
+use ui/core
+use ui/framebuffer
+use ui/tokens/theme
+
+// Role constants aligned 1-for-1 with `lib/ui/a11y.ultra` (`UI_ROLE_*`)
+const UI_SEM_ROLE_NONE        = 0
+const UI_SEM_ROLE_WINDOW      = 1
+const UI_SEM_ROLE_GROUP       = 2
+const UI_SEM_ROLE_BUTTON      = 3
+const UI_SEM_ROLE_CHECKBOX    = 4
+const UI_SEM_ROLE_RADIO       = 5
+const UI_SEM_ROLE_SWITCH      = 6
+const UI_SEM_ROLE_SLIDER      = 7
+const UI_SEM_ROLE_TEXT_FIELD  = 8
+const UI_SEM_ROLE_STATIC_TEXT = 9
+const UI_SEM_ROLE_HEADING     = 10
+const UI_SEM_ROLE_LIST        = 11
+const UI_SEM_ROLE_LIST_ITEM   = 12
+const UI_SEM_ROLE_TAB_LIST    = 13
+const UI_SEM_ROLE_TAB         = 14
+const UI_SEM_ROLE_DIALOG      = 15
+const UI_SEM_ROLE_MENU        = 16
+const UI_SEM_ROLE_MENU_ITEM   = 17
+const UI_SEM_ROLE_PROGRESS    = 18
+
+// Flag bitmask aligned with `lib/ui/a11y.ultra` (`UI_A11Y_*`) + FOCUSABLE bit
+const UI_SEM_FLAG_FOCUSED     = 1
+const UI_SEM_FLAG_DISABLED    = 2
+const UI_SEM_FLAG_CHECKED     = 4
+const UI_SEM_FLAG_SELECTED    = 8
+const UI_SEM_FLAG_EXPANDED    = 16
+const UI_SEM_FLAG_MODAL       = 32
+const UI_SEM_FLAG_LIVE_POLITE = 64
+const UI_SEM_FLAG_LIVE_ASSERT = 128
+const UI_SEM_FLAG_FOCUSABLE   = 256
+
+const UI_A11Y_LINT_MISSING_LABEL     = 1
+const UI_A11Y_LINT_DUPLICATE_ID      = 2
+const UI_A11Y_LINT_UNREACHABLE_FOCUS = 3
+const UI_A11Y_LINT_CONTRAST          = 4
+
+struct UiSemLog
+  count:       i64
+  next_focus:  i64
+  node_id:     vec   // i64
+  parent_id:   vec   // i64
+  role:        vec   // UI_SEM_ROLE_*
+  flags:       vec   // UI_SEM_FLAG_*
+  focus_order: vec   // 1-based focus index (0 if not focusable)
+  x_fp:        vec   // 1/64 pt (resolved from UiShown)
+  y_fp:        vec
+  w_fp:        vec
+  h_fp:        vec
+  lbl_off:     vec   // byte offset into lbl_buf
+  lbl_len:     vec
+  val_off:     vec   // byte offset into val_buf
+  val_len:     vec
+  lbl_buf:     bytes
+  val_buf:     bytes
+end
+
+struct UiSemUpdate
+  added:   vec  // node_id
+  changed: vec  // node_id
+  removed: vec  // node_id
+end
+
+struct UiA11yLintReport
+  missing_labels:    i64
+  duplicate_ids:     i64
+  unreachable_focus: i64
+  contrast_issues:   i64
+  total_issues:      i64
+  issue_kind:        vec
+  issue_node_id:     vec
+end
+
+fn ui_sem_log_new () -> UiSemLog effects(read,write,alloc)
+  s = alloc UiSemLog
+  s.count       = 0
+  s.next_focus  = 0
+  s.node_id     = vec_new 64
+  s.parent_id   = vec_new 64
+  s.role        = vec_new 64
+  s.flags       = vec_new 64
+  s.focus_order = vec_new 64
+  s.x_fp        = vec_new 64
+  s.y_fp        = vec_new 64
+  s.w_fp        = vec_new 64
+  s.h_fp        = vec_new 64
+  s.lbl_off     = vec_new 64
+  s.lbl_len     = vec_new 64
+  s.val_off     = vec_new 64
+  s.val_len     = vec_new 64
+  s.lbl_buf     = bytes_new 512
+  s.val_buf     = bytes_new 256
+  return s
+end
+
+fn ui_sem_log_clear (s: UiSemLog) -> i64 effects(read,write)
+  if s == 0; return 0; end
+  s.count = 0
+  s.next_focus = 0
+  vec_clear s.node_id; vec_clear s.parent_id; vec_clear s.role
+  vec_clear s.flags; vec_clear s.focus_order
+  vec_clear s.x_fp; vec_clear s.y_fp; vec_clear s.w_fp; vec_clear s.h_fp
+  vec_clear s.lbl_off; vec_clear s.lbl_len
+  vec_clear s.val_off; vec_clear s.val_len
+  bytes_clear s.lbl_buf
+  bytes_clear s.val_buf
+  return 0
+end
+
+fn ui_sem_ensure (u: Ui) -> UiSemLog effects(read,write,alloc)
+  if u == 0; return 0; end
+  if u.sem == 0
+    u.sem = ui_sem_log_new
+  end
+  s:UiSemLog = u.sem
+  return s
+end
+
+fn ui_sem_begin_frame (u: Ui) -> UiSemLog effects(read,write,alloc)
+  s = ui_sem_ensure u
+  ui_sem_log_clear s
+  return s
+end
+
+// Emit a semantic node for a widget on `u`. Safe to call inside any widget builder.
+fn ui_sem_emit (u: Ui, node_id: i64, role: i64, flags: i64, lbl_p: i64, lbl_l: i64, val_p: i64, val_l: i64) -> i64 effects(read,write,alloc)
+  if u == 0; return -1; end
+  s = ui_sem_ensure u
+  pid = ui_id_cur u
+  if pid == node_id; pid = UI_ROOT_KEY; end
+  eff_flags = flags
+  if node_id != 0 && u.focus_id == node_id
+    eff_flags = eff_flags | UI_SEM_FLAG_FOCUSED
+  end
+  fo = 0
+  if (eff_flags & UI_SEM_FLAG_FOCUSABLE) != 0 && (eff_flags & UI_SEM_FLAG_DISABLED) == 0
+    s.next_focus = s.next_focus + 1
+    fo = s.next_focus
+  end
+  lo = bytes_len s.lbl_buf
+  ll = if lbl_p != 0 && lbl_l > 0 then lbl_l else 0 end
+  for i in 0..ll; bytes_push_u8 s.lbl_buf (ptr_read_u8 lbl_p i); end
+  vo = bytes_len s.val_buf
+  vl = if val_p != 0 && val_l > 0 then val_l else 0 end
+  for i in 0..vl; bytes_push_u8 s.val_buf (ptr_read_u8 val_p i); end
+
+  vec_push s.node_id node_id
+  vec_push s.parent_id pid
+  vec_push s.role role
+  vec_push s.flags eff_flags
+  vec_push s.focus_order fo
+  vec_push s.x_fp 0; vec_push s.y_fp 0; vec_push s.w_fp 0; vec_push s.h_fp 0
+  vec_push s.lbl_off lo; vec_push s.lbl_len ll
+  vec_push s.val_off vo; vec_push s.val_len vl
+  s.count = s.count + 1
+  return s.count - 1
+end
+
+// Populate resolved `x_fp/y_fp/w_fp/h_fp` from `u.shown` after layout & commit!
+fn ui_sem_resolve_bounds (u: Ui) -> i64 effects(read,write)
+  if u == 0 || u.sem == 0; return 0; end
+  s:UiSemLog = u.sem
+  sh:UiShown = u.shown
+  if sh == 0; return 0; end
+  sn = sh.count
+  sids:vec = sh.id; sx:vec = sh.x; sy:vec = sh.y; sw:vec = sh.w; shv:vec = sh.h
+  nids:vec = s.node_id; pids:vec = s.parent_id
+  ox:vec = s.x_fp; oy:vec = s.y_fp; ow:vec = s.w_fp; oh:vec = s.h_fp
+  resolved = 0
+  for i in 0..(s.count)
+    tid = nids[i]
+    found = 0
+    for j in 0..sn
+      if sids[j] == tid
+        ox[i] = sx[j]; oy[i] = sy[j]; ow[i] = sw[j]; oh[i] = shv[j]
+        found = 1
+        resolved += 1
+        break
+      end
+    end
+    // Fallback: if composite widget emitted parent/container id, try parent_id
+    if found == 0
+      pid = pids[i]
+      for j in 0..sn
+        if sids[j] == pid
+          ox[i] = sx[j]; oy[i] = sy[j]; ow[i] = sw[j]; oh[i] = shv[j]
+          resolved += 1
+          break
+        end
+      end
+    end
+  end
+  return resolved
+end
+
+fn ui_sem_find (s: UiSemLog, node_id: i64) -> i64 effects(read)
+  if s == 0; return -1; end
+  ids:vec = s.node_id
+  for i in 0..(s.count)
+    if ids[i] == node_id; return i; end
+  end
+  return -1
+end
+
+fn ui_sem_snapshot (dst: UiSemLog, src: UiSemLog) -> i64 effects(read,write,alloc)
+  ui_sem_log_clear dst
+  if src == 0; return 0; end
+  s_id:vec = src.node_id; s_pid:vec = src.parent_id; s_r:vec = src.role
+  s_fl:vec = src.flags; s_fo:vec = src.focus_order
+  s_x:vec = src.x_fp; s_y:vec = src.y_fp; s_w:vec = src.w_fp; s_h:vec = src.h_fp
+  s_lo:vec = src.lbl_off; s_ll:vec = src.lbl_len
+  s_vo:vec = src.val_off; s_vl:vec = src.val_len
+  for i in 0..(src.count)
+    vec_push dst.node_id s_id[i]
+    vec_push dst.parent_id s_pid[i]
+    vec_push dst.role s_r[i]
+    vec_push dst.flags s_fl[i]
+    vec_push dst.focus_order s_fo[i]
+    vec_push dst.x_fp s_x[i]; vec_push dst.y_fp s_y[i]
+    vec_push dst.w_fp s_w[i]; vec_push dst.h_fp s_h[i]
+    vec_push dst.lbl_off s_lo[i]; vec_push dst.lbl_len s_ll[i]
+    vec_push dst.val_off s_vo[i]; vec_push dst.val_len s_vl[i]
+  end
+  lp = bytes_ptr src.lbl_buf; lsz = bytes_len src.lbl_buf
+  for i in 0..lsz; bytes_push_u8 dst.lbl_buf (ptr_read_u8 lp i); end
+  vp = bytes_ptr src.val_buf; vsz = bytes_len src.val_buf
+  for i in 0..vsz; bytes_push_u8 dst.val_buf (ptr_read_u8 vp i); end
+  dst.count = src.count
+  dst.next_focus = src.next_focus
+  return src.count
+end
+
+fn __sem_slice_eq (b1: bytes, o1: i64, l1: i64, b2: bytes, o2: i64, l2: i64) -> i64 effects(read)
+  if l1 != l2; return 0; end
+  if l1 == 0; return 1; end
+  return mem_eq ((bytes_ptr b1) + o1) ((bytes_ptr b2) + o2) l1
+end
+
+fn ui_sem_diff (prev: UiSemLog, next: UiSemLog) -> UiSemUpdate effects(read,write,alloc)
+  up = alloc UiSemUpdate
+  up.added   = vec_new 16
+  up.changed = vec_new 16
+  up.removed = vec_new 16
+  if next != 0
+    n_id:vec = next.node_id; n_r:vec = next.role; n_fl:vec = next.flags
+    n_x:vec = next.x_fp; n_y:vec = next.y_fp; n_w:vec = next.w_fp; n_h:vec = next.h_fp
+    n_lo:vec = next.lbl_off; n_ll:vec = next.lbl_len
+    n_vo:vec = next.val_off; n_vl:vec = next.val_len
+    for i in 0..(next.count)
+      id = n_id[i]
+      pi = if prev != 0 then (ui_sem_find prev id) else -1 end
+      if pi < 0
+        vec_push up.added id
+      else
+        p_r:vec = prev.role; p_fl:vec = prev.flags
+        p_x:vec = prev.x_fp; p_y:vec = prev.y_fp; p_w:vec = prev.w_fp; p_h:vec = prev.h_fp
+        p_lo:vec = prev.lbl_off; p_ll:vec = prev.lbl_len
+        p_vo:vec = prev.val_off; p_vl:vec = prev.val_len
+        same = (p_r[pi] == n_r[i]) && (p_fl[pi] == n_fl[i]) && (p_x[pi] == n_x[i]) && (p_y[pi] == n_y[i]) && (p_w[pi] == n_w[i]) && (p_h[pi] == n_h[i]) && ((__sem_slice_eq prev.lbl_buf p_lo[pi] p_ll[pi] next.lbl_buf n_lo[i] n_ll[i]) != 0) && ((__sem_slice_eq prev.val_buf p_vo[pi] p_vl[pi] next.val_buf n_vo[i] n_vl[i]) != 0)
+        if !same
+          vec_push up.changed id
+        end
+      end
+    end
+  end
+  if prev != 0
+    p_id:vec = prev.node_id
+    for i in 0..(prev.count)
+      id = p_id[i]
+      if next == 0 || (ui_sem_find next id) < 0
+        vec_push up.removed id
+      end
+    end
+  end
+  return up
+end
+
+fn __sem_role_needs_label (r: i64) -> i64 effects(pure)
+  if r == UI_SEM_ROLE_BUTTON || r == UI_SEM_ROLE_CHECKBOX || r == UI_SEM_ROLE_RADIO || r == UI_SEM_ROLE_SWITCH || r == UI_SEM_ROLE_SLIDER || r == UI_SEM_ROLE_TEXT_FIELD || r == UI_SEM_ROLE_TAB || r == UI_SEM_ROLE_MENU_ITEM || r == UI_SEM_ROLE_DIALOG
+    return 1
+  end
+  return 0
+end
+
+// Accessibility linter:
+//   1. Missing labels on interactive roles
+//   2. Duplicate non-zero node IDs
+//   3. Focusable non-disabled nodes with zero/negative size or outside viewport
+//   4. WCAG 2.1 AA (4.5:1) contrast inside interactive node bounds when `fb != 0`
+fn ui_lint_a11y (s: UiSemLog, u: Ui, fb: UiFramebuffer, bg_rgba: i64) -> UiA11yLintReport effects(read,write,alloc)
+  rep = alloc UiA11yLintReport
+  rep.missing_labels    = 0
+  rep.duplicate_ids     = 0
+  rep.unreachable_focus = 0
+  rep.contrast_issues   = 0
+  rep.total_issues      = 0
+  rep.issue_kind        = vec_new 16
+  rep.issue_node_id     = vec_new 16
+  if s == 0; return rep; end
+
+  vp_w = if u != 0 then u.viewport_w else (if fb != 0 then (fb.width * 64) else 65536 end) end
+  vp_h = if u != 0 then u.viewport_h else (if fb != 0 then (fb.height * 64) else 65536 end) end
+  ids:vec = s.node_id; roles:vec = s.role; flags:vec = s.flags
+  ll:vec = s.lbl_len
+  xs:vec = s.x_fp; ys:vec = s.y_fp; ws:vec = s.w_fp; hs:vec = s.h_fp
+  n = s.count
+
+  for i in 0..n
+    id = ids[i]; r = roles[i]; fl = flags[i]
+    // 1. Missing label check
+    if (__sem_role_needs_label r) != 0 && ll[i] <= 0
+      rep.missing_labels = rep.missing_labels + 1
+      rep.total_issues = rep.total_issues + 1
+      vec_push rep.issue_kind UI_A11Y_LINT_MISSING_LABEL
+      vec_push rep.issue_node_id id
+    end
+    // 2. Duplicate ID check
+    if id != 0
+      for j in (i + 1)..n
+        if ids[j] == id
+          rep.duplicate_ids = rep.duplicate_ids + 1
+          rep.total_issues = rep.total_issues + 1
+          vec_push rep.issue_kind UI_A11Y_LINT_DUPLICATE_ID
+          vec_push rep.issue_node_id id
+          break
+        end
+      end
+    end
+    // 3. Focusable-but-unreachable check (zero size or completely clipped outside viewport)
+    if (fl & UI_SEM_FLAG_FOCUSABLE) != 0 && (fl & UI_SEM_FLAG_DISABLED) == 0
+      x = xs[i]; y = ys[i]; w = ws[i]; h = hs[i]
+      if w <= 0 || h <= 0 || (x + w) <= 0 || (y + h) <= 0 || x >= vp_w || y >= vp_h
+        rep.unreachable_focus = rep.unreachable_focus + 1
+        rep.total_issues = rep.total_issues + 1
+        vec_push rep.issue_kind UI_A11Y_LINT_UNREACHABLE_FOCUS
+        vec_push rep.issue_node_id id
+      end
+    end
+    // 4. Optional pixel contrast check for text-bearing visible non-disabled controls
+    if fb != 0 && (fl & UI_SEM_FLAG_DISABLED) == 0 && (r == UI_SEM_ROLE_BUTTON || r == UI_SEM_ROLE_STATIC_TEXT || r == UI_SEM_ROLE_HEADING || r == UI_SEM_ROLE_TAB) && ws[i] >= 256 && hs[i] >= 256
+      x0 = ui_clamp_i64 (xs[i] >> 6) 0 (fb.width - 1)
+      y0 = ui_clamp_i64 (ys[i] >> 6) 0 (fb.height - 1)
+      x1 = ui_clamp_i64 ((xs[i] + ws[i]) >> 6) (x0 + 1) fb.width
+      y1 = ui_clamp_i64 ((ys[i] + hs[i]) >> 6) (y0 + 1) fb.height
+      // Sample corner (interior fill) + scan box for max luminance contrast pixel
+      fill_px = ui_fb_get_pixel fb (ui_clamp_i64 (x0 + 2) x0 (x1 - 1)) (ui_clamp_i64 (y0 + 2) y0 (y1 - 1))
+      ref_bg = if r == UI_SEM_ROLE_BUTTON || r == UI_SEM_ROLE_TAB then fill_px else bg_rgba end
+      best_cr = 1.0
+      py = y0 + 1
+      while py < y1 - 1
+        px = x0 + 1
+        while px < x1 - 1
+          c = ui_fb_get_pixel fb px py
+          if c != ref_bg
+            cr = ui_contrast_ratio c ref_bg
+            if cr > best_cr; best_cr = cr; end
+          end
+          px += 2
+        end
+        py += 2
+      end
+      if best_cr > 1.05 && best_cr < 4.5
+        rep.contrast_issues = rep.contrast_issues + 1
+        rep.total_issues = rep.total_issues + 1
+        vec_push rep.issue_kind UI_A11Y_LINT_CONTRAST
+        vec_push rep.issue_node_id id
+      end
+    end
+  end
+  return rep
+end
