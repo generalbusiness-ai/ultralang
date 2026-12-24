@@ -1,32 +1,32 @@
-# UltraLang Pure Standard Library: lib/actor/mt_runtime
-# 100% pure UltraLang (`ext:0`, ZERO new compiler builtins, ZERO C runtime changes).
-# RFD0019: Multithreaded-by-Default Ultra-OTP Actor Runtime built directly over RFD0018
-# hardware atomics (`atomic_load/store/cas/fetch_add_i64`, `atomic_fence`) and OS threads
-# (`thread_spawn`, `thread_join`, `cpu_count`).
-#
-# Architecture:
-#   - Single 128-byte cache-line-aligned flat memory arena (`bytes_new`) addressed by raw
-#     `rt:i64` pointer: 100% thread-safe across Self-Hosted S3 (macOS/Linux), Rust JIT/AOT, VM,
-#     eliminating false sharing on both 64-byte (x86-64) and 128-byte (Apple Silicon) CPUs.
-#   - Zero global atomic RMWs on the message hot path: per-actor producer (`mb_tail`/`rmb_tail`)
-#     and consumer (`mb_head`/`rmb_head`) live on separate 128-byte cache lines; `mt_sys_msg_count`
-#     and `mt_sys_in_flight` derive exact totals from monotonic per-actor ring cursors.
-#   - Per-worker 128-byte-isolated sharded lock-free ready rings (`aid % nw` home affinity) with
-#     rotating work-stealing across idle workers, zero-RMW idle peeking, and pure-CPU backoff.
-#   - Strict per-actor mutual exclusion via 4-state atomic `sched_state`
-#     (`IDLE -> QUEUED -> RUNNING <-> RESCHED`), guaranteeing strict FIFO delivery, batch mailbox
-#     draining per quantum, and zero lost wakeups across concurrent OS worker threads.
-#   - Deadlock-free OTP supervision (`ONE_FOR_ONE`, `ONE_FOR_ALL`, `REST_FOR_ONE`, sliding
-#     window escalation), bidirectional links (`trap_exit`/`MT_MSG_EXIT`), monitors (`MT_MSG_DOWN`),
-#     linearizable 3-phase quiescent shutdown, WASM/WASI single-thread fallback, and bit-identical
-#     deterministic DST (`mt_sys_new_deterministic`) with FNV-1a execution digest.
+// UltraLang Pure Standard Library: lib/actor/mt_runtime
+// 100% pure UltraLang (`ext:0`, ZERO new compiler builtins, ZERO C runtime changes).
+// RFD0019: Multithreaded-by-Default Ultra-OTP Actor Runtime built directly over RFD0018
+// hardware atomics (`atomic_load/store/cas/fetch_add_i64`, `atomic_fence`) and OS threads
+// (`thread_spawn`, `thread_join`, `cpu_count`).
+//
+// Architecture:
+//   - Single 128-byte cache-line-aligned flat memory arena (`bytes_new`) addressed by raw
+//     `rt:i64` pointer: 100% thread-safe across Self-Hosted S3 (macOS/Linux), Rust JIT/AOT, VM,
+//     eliminating false sharing on both 64-byte (x86-64) and 128-byte (Apple Silicon) CPUs.
+//   - Zero global atomic RMWs on the message hot path: per-actor producer (`mb_tail`/`rmb_tail`)
+//     and consumer (`mb_head`/`rmb_head`) live on separate 128-byte cache lines; `mt_sys_msg_count`
+//     and `mt_sys_in_flight` derive exact totals from monotonic per-actor ring cursors.
+//   - Per-worker 128-byte-isolated sharded lock-free ready rings (`aid % nw` home affinity) with
+//     rotating work-stealing across idle workers, zero-RMW idle peeking, and pure-CPU backoff.
+//   - Strict per-actor mutual exclusion via 4-state atomic `sched_state`
+//     (`IDLE -> QUEUED -> RUNNING <-> RESCHED`), guaranteeing strict FIFO delivery, batch mailbox
+//     draining per quantum, and zero lost wakeups across concurrent OS worker threads.
+//   - Deadlock-free OTP supervision (`ONE_FOR_ONE`, `ONE_FOR_ALL`, `REST_FOR_ONE`, sliding
+//     window escalation), bidirectional links (`trap_exit`/`MT_MSG_EXIT`), monitors (`MT_MSG_DOWN`),
+//     linearizable 3-phase quiescent shutdown, WASM/WASI single-thread fallback, and bit-identical
+//     deterministic DST (`mt_sys_new_deterministic`) with FNV-1a execution digest.
 
 use ./mailbox
 use ./supervise
 
-# =============================================================================
-# 0. Public Constants
-# =============================================================================
+// =============================================================================
+// 0. Public Constants
+// =============================================================================
 
 const MT_MODE_SINGLE = 0
 const MT_MODE_MULTITHREADED = 1
@@ -51,37 +51,37 @@ const MT_MAX_SUP_CHILDREN = 32
 const MT_MAX_SIGNALS = 256
 const MT_DEFAULT_BUDGET = 64
 
-# =============================================================================
-# 1. Flat Arena Layout (128-Byte Cache-Line Aligned for ARM64 & x86-64)
-# =============================================================================
-# Header (0..767, 6 x 128B cache lines):
-#   CL0 (0..127):   immutable config: magic, max_actors, mb_cap, mb_mask, state_words,
-#                   num_workers, mode, red_budget, rq_off, rq_cap, rq_mask, rq_stride,
-#                   actors_off, actor_stride, sups_off, workers_off
-#   CL1 (128..255): immutable offsets: links_off, arena, mb_ring_off, rmb_ring_off
-#   CL2 (256..383): cold admin counters: next_aid, live_count, next_reply_id, next_wid,
-#                   workers_alive, next_sup_id
-#   CL3 (384..511): isolated dead_letters
-#   CL4 (512..639): isolated shutdown (0=running, 1=graceful, 2=immediate)
-#   CL5 (640..767): cold signals & DST: signal_lock, signal_count, dst_rng, dst_digest
-#
-# Per-Worker Block (workers_off + wid * 256, 2 x 128B CLs):
-#   CL0 (+0..127):   tid, turns, msgs, cur_aid, msg_tag, msg_arg0, msg_arg1,
-#                    msg_reply_actor, msg_reply_id, steal_cursor
-#   CL1 (+128..255): active (0=idle, 1=active; isolated for zero-contention quiescence)
-#
-# Per-Worker Ready Ring (rq_off + w * rq_stride, 128B aligned):
-#   CL0 (+0..127):   tail
-#   CL1 (+128..255): head
-#   Slots (+256..):  rq_cap x 16B (seq, aid)
-#
-# Per-Actor Block (actors_off + aid * actor_stride, 128B aligned):
-#   CL0 (+0..127):   lifecycle, sched_state, generation, exit_code, kind, sup_id,
-#                    sup_idx, trap_exit, closed, restarts, home_wid
-#   CL1 (+128..255): producer cursors: mb_tail, rmb_tail
-#   CL2 (+256..383): consumer cursors: mb_head, rmb_head, recv_count
-#   State (+384..):  state_words x 8B
-#   Rings (+mb_ring_off, +rmb_ring_off): 128B-aligned mc x 48B Vyukov MPSC rings
+// =============================================================================
+// 1. Flat Arena Layout (128-Byte Cache-Line Aligned for ARM64 & x86-64)
+// =============================================================================
+// Header (0..767, 6 x 128B cache lines):
+//   CL0 (0..127):   immutable config: magic, max_actors, mb_cap, mb_mask, state_words,
+//                   num_workers, mode, red_budget, rq_off, rq_cap, rq_mask, rq_stride,
+//                   actors_off, actor_stride, sups_off, workers_off
+//   CL1 (128..255): immutable offsets: links_off, arena, mb_ring_off, rmb_ring_off
+//   CL2 (256..383): cold admin counters: next_aid, live_count, next_reply_id, next_wid,
+//                   workers_alive, next_sup_id
+//   CL3 (384..511): isolated dead_letters
+//   CL4 (512..639): isolated shutdown (0=running, 1=graceful, 2=immediate)
+//   CL5 (640..767): cold signals & DST: signal_lock, signal_count, dst_rng, dst_digest
+//
+// Per-Worker Block (workers_off + wid * 256, 2 x 128B CLs):
+//   CL0 (+0..127):   tid, turns, msgs, cur_aid, msg_tag, msg_arg0, msg_arg1,
+//                    msg_reply_actor, msg_reply_id, steal_cursor
+//   CL1 (+128..255): active (0=idle, 1=active; isolated for zero-contention quiescence)
+//
+// Per-Worker Ready Ring (rq_off + w * rq_stride, 128B aligned):
+//   CL0 (+0..127):   tail
+//   CL1 (+128..255): head
+//   Slots (+256..):  rq_cap x 16B (seq, aid)
+//
+// Per-Actor Block (actors_off + aid * actor_stride, 128B aligned):
+//   CL0 (+0..127):   lifecycle, sched_state, generation, exit_code, kind, sup_id,
+//                    sup_idx, trap_exit, closed, restarts, home_wid
+//   CL1 (+128..255): producer cursors: mb_tail, rmb_tail
+//   CL2 (+256..383): consumer cursors: mb_head, rmb_head, recv_count
+//   State (+384..):  state_words x 8B
+//   Rings (+mb_ring_off, +rmb_ring_off): 128B-aligned mc x 48B Vyukov MPSC rings
 
 const _MT_MAGIC = 6146372459922011441
 
@@ -131,8 +131,8 @@ fn _mt_mb_base (rt:i64, abase:i64) -> i64 effects(read)
 fn _mt_rmb_base (rt:i64, abase:i64) -> i64 effects(read)
   return abase + (ptr_read_i64 rt 152)
 
-# Lightweight TTAS spinlock with pure-CPU exponential backoff for cold admin paths
-# (supervision restarts, link/monitor registration). Never used on message/schedule hot paths.
+// Lightweight TTAS spinlock with pure-CPU exponential backoff for cold admin paths
+// (supervision restarts, link/monitor registration). Never used on message/schedule hot paths.
 fn _mt_spin_lock (addr:i64) -> i64 effects(read,write,io)
   backoff = 4
   while (atomic_cas_i64 addr 0 0 1) != 0
@@ -154,7 +154,7 @@ fn _mt_spin_unlock (addr:i64) -> i64 effects(read,write,io)
   atomic_store_i64 addr 0 0
   return 0
 
-# Deterministic PRNG step & FNV-1a trace mixer (used ONLY in MT_MODE_DETERMINISTIC).
+// Deterministic PRNG step & FNV-1a trace mixer (used ONLY in MT_MODE_DETERMINISTIC).
 fn _mt_dst_next_rand (rt:i64) -> i64 effects(read,write)
   s = ptr_read_i64 rt 656
   ns = (s * 6364136223846793005 + 1442695040888963407) & 9223372036854775807
@@ -170,15 +170,15 @@ fn _mt_dst_mix (rt:i64, val:i64) -> i64 effects(read,write)
   ptr_write_i64 rt 664 h
   return h
 
-# =============================================================================
-# 2. Runtime Construction & Mode Selection (Multithreaded by Default!)
-# =============================================================================
+// =============================================================================
+// 2. Runtime Construction & Mode Selection (Multithreaded by Default!)
+// =============================================================================
 
-# Resolves default worker count:
-#   1. If `ULTRA_ACTOR_THREADS` env var is set to a positive integer, uses that (clamped 1..64).
-#   2. Otherwise uses `cpu_count()` (clamped 1..64).
-# On multi-core macOS/Linux hosts this defaults to `cpu_count() > 1` (multithreaded);
-# on WASM/WASI `cpu_count()` returns `1` (automatic single-threaded fallback).
+// Resolves default worker count:
+//   1. If `ULTRA_ACTOR_THREADS` env var is set to a positive integer, uses that (clamped 1..64).
+//   2. Otherwise uses `cpu_count()` (clamped 1..64).
+// On multi-core macOS/Linux hosts this defaults to `cpu_count() > 1` (multithreaded);
+// on WASM/WASI `cpu_count()` returns `1` (automatic single-threaded fallback).
 fn mt_default_workers () -> i64 effects(read,write,alloc,io)
   ev = env_get "ULTRA_ACTOR_THREADS" 19
   if ev != 0 && (bytes_len ev) > 0
@@ -238,7 +238,7 @@ fn _mt_sys_init (max_actors:i64, mb_cap:i64, state_words:i64, workers:i64, mode:
   rt = bytes_ptr arena
   mem_set rt 0 total_bytes
 
-  # CL0 (0..127): immutable config & offsets
+  // CL0 (0..127): immutable config & offsets
   ptr_write_i64 rt 0 _MT_MAGIC
   ptr_write_i64 rt 8 ma
   ptr_write_i64 rt 16 mc
@@ -256,16 +256,16 @@ fn _mt_sys_init (max_actors:i64, mb_cap:i64, state_words:i64, workers:i64, mode:
   ptr_write_i64 rt 112 sups_off
   ptr_write_i64 rt 120 workers_off
 
-  # CL1 (128..255): immutable secondary offsets + backing arena handle
+  // CL1 (128..255): immutable secondary offsets + backing arena handle
   ptr_write_i64 rt 128 links_off
   ptr_write_i64 rt 136 arena
   ptr_write_i64 rt 144 mb_ring_off
   ptr_write_i64 rt 152 rmb_ring_off
 
-  # CL2 (256..383): cold admin counters (next_reply_id starts at 1)
+  // CL2 (256..383): cold admin counters (next_reply_id starts at 1)
   ptr_write_i64 rt 272 1
 
-  # CL5 (640..767): deterministic seed & FNV-1a offset basis
+  // CL5 (640..767): deterministic seed & FNV-1a offset basis
   ds = if seed == 0 then 918273645 else (seed & 9223372036854775807) end
   if ds == 0
     ds = 918273645
@@ -273,7 +273,7 @@ fn _mt_sys_init (max_actors:i64, mb_cap:i64, state_words:i64, workers:i64, mode:
   ptr_write_i64 rt 656 ds
   ptr_write_i64 rt 664 1469598103934665603
 
-  # Initialize each per-worker ready ring sequence numbers: slot[i].seq = i
+  // Initialize each per-worker ready ring sequence numbers: slot[i].seq = i
   for w in 0..nw
     q_slots = (_mt_rq_base rt w) + 256
     for i in 0..rq_cap
@@ -281,7 +281,7 @@ fn _mt_sys_init (max_actors:i64, mb_cap:i64, state_words:i64, workers:i64, mode:
     end
   end
 
-  # Initialize worker cur_aid = -1 & rotating steal cursor
+  // Initialize worker cur_aid = -1 & rotating steal cursor
   for w in 0..MT_MAX_WORKERS
     wb = _mt_worker_base rt w
     ptr_write_i64 wb 24 -1
@@ -291,13 +291,13 @@ fn _mt_sys_init (max_actors:i64, mb_cap:i64, state_words:i64, workers:i64, mode:
   atomic_fence
   return rt
 
-# Creates a new Multithreaded-by-Default Ultra-OTP Actor Runtime.
+// Creates a new Multithreaded-by-Default Ultra-OTP Actor Runtime.
 fn mt_sys_new (max_actors:i64, mb_cap:i64, state_words:i64) -> i64 effects(read,write,alloc,io,trap)
   nw = mt_default_workers
   mode = if nw > 1 then MT_MODE_MULTITHREADED else MT_MODE_SINGLE end
   return _mt_sys_init max_actors mb_cap state_words nw mode 0
 
-# Creates a runtime with an explicit worker count (`1` = single-threaded, `2..64` = multithreaded).
+// Creates a runtime with an explicit worker count (`1` = single-threaded, `2..64` = multithreaded).
 fn mt_sys_new_with_workers (max_actors:i64, mb_cap:i64, state_words:i64, workers:i64) -> i64 effects(read,write,alloc,io,trap)
   nw = if workers <= 1 then 1 else workers end
   if nw > MT_MAX_WORKERS
@@ -306,8 +306,8 @@ fn mt_sys_new_with_workers (max_actors:i64, mb_cap:i64, state_words:i64, workers
   mode = if nw > 1 then MT_MODE_MULTITHREADED else MT_MODE_SINGLE end
   return _mt_sys_init max_actors mb_cap state_words nw mode 0
 
-# Creates a 100% deterministic single-threaded DST runtime with seeded PRNG scheduling
-# and FNV-1a execution trace digest (`mt_sys_digest`). Zero OS threads are spawned.
+// Creates a 100% deterministic single-threaded DST runtime with seeded PRNG scheduling
+// and FNV-1a execution trace digest (`mt_sys_digest`). Zero OS threads are spawned.
 fn mt_sys_new_deterministic (max_actors:i64, mb_cap:i64, state_words:i64, seed:i64) -> i64 effects(read,write,alloc,io,trap)
   return _mt_sys_init max_actors mb_cap state_words 1 MT_MODE_DETERMINISTIC seed
 
@@ -361,9 +361,9 @@ fn mt_sys_digest (rt:i64) -> i64 effects(read,io)
   end
   return ptr_read_i64 rt 664
 
-# =============================================================================
-# 3. Per-Worker Sharded Work-Stealing Ready Rings & Deterministic Picker
-# =============================================================================
+// =============================================================================
+// 3. Per-Worker Sharded Work-Stealing Ready Rings & Deterministic Picker
+// =============================================================================
 
 fn _mt_rq_push_w (rt:i64, w:i64, aid:i64) -> i64 effects(read,write,io)
   rq = _mt_rq_base rt w
@@ -382,7 +382,7 @@ fn _mt_rq_push_w (rt:i64, w:i64, aid:i64) -> i64 effects(read,write,io)
         return 1
       end
     elif dif < 0
-      # Ring full only transiently during concurrent pop handoff; short pure-CPU pause
+      // Ring full only transiently during concurrent pop handoff; short pure-CPU pause
       p = 0
       while p < 8
         p += 1
@@ -391,8 +391,8 @@ fn _mt_rq_push_w (rt:i64, w:i64, aid:i64) -> i64 effects(read,write,io)
   end
   return 0
 
-# Zero-RMW read-only slot peek: returns 1 if worker `w`'s ring has a ready item.
-# Reads ONLY consumer-side `head` and next slot `seq` — NEVER invalidates producer's `tail` CL!
+// Zero-RMW read-only slot peek: returns 1 if worker `w`'s ring has a ready item.
+// Reads ONLY consumer-side `head` and next slot `seq` — NEVER invalidates producer's `tail` CL!
 fn _mt_rq_peek_w (rt:i64, w:i64) -> i64 effects(read,io)
   rq = _mt_rq_base rt w
   rq_mask = ptr_read_i64 rt 80
@@ -403,7 +403,7 @@ fn _mt_rq_peek_w (rt:i64, w:i64) -> i64 effects(read,io)
   end
   return 0
 
-# Cold quiescence check: returns 1 if any entry is reserved or published in worker `w`'s ring.
+// Cold quiescence check: returns 1 if any entry is reserved or published in worker `w`'s ring.
 fn _mt_rq_has_any_w (rt:i64, w:i64) -> i64 effects(read,io)
   rq = _mt_rq_base rt w
   h = atomic_load_i64 rq 128
@@ -413,7 +413,7 @@ fn _mt_rq_has_any_w (rt:i64, w:i64) -> i64 effects(read,io)
   end
   return 0
 
-# Lock-free pop from worker `w`'s sharded ready ring (used for local pop and stealing).
+// Lock-free pop from worker `w`'s sharded ready ring (used for local pop and stealing).
 fn _mt_rq_pop_w (rt:i64, w:i64) -> i64 effects(read,write,io)
   rq = _mt_rq_base rt w
   rq_cap = ptr_read_i64 rt 72
@@ -438,8 +438,8 @@ fn _mt_rq_pop_w (rt:i64, w:i64) -> i64 effects(read,write,io)
   end
   return -1
 
-# Deterministic PRNG picker over worker 0's ring (single-threaded MT_MODE_DETERMINISTIC only):
-# swaps a seeded random ready element to head and pops it with zero heap allocations.
+// Deterministic PRNG picker over worker 0's ring (single-threaded MT_MODE_DETERMINISTIC only):
+// swaps a seeded random ready element to head and pops it with zero heap allocations.
 fn _mt_rq_pop_deterministic (rt:i64) -> i64 effects(read,write,io,trap)
   rq = _mt_rq_base rt 0
   rq_cap = ptr_read_i64 rt 72
@@ -471,8 +471,8 @@ fn _mt_rq_pop_deterministic (rt:i64) -> i64 effects(read,write,io,trap)
   ptr_write_i64 head_addr 0 (head + 1)
   return aid
 
-# Schedules actor `aid` if IDLE (into its home worker ring `aid % nw`), or flags RESCHED
-# if RUNNING. Fast-path zero-RMW return when already QUEUED or RESCHED!
+// Schedules actor `aid` if IDLE (into its home worker ring `aid % nw`), or flags RESCHED
+// if RUNNING. Fast-path zero-RMW return when already QUEUED or RESCHED!
 fn _mt_schedule_actor (rt:i64, aid:i64) -> i64 effects(read,write,io)
   abase = _mt_actor_base rt aid
   st_addr = abase + 8
@@ -498,9 +498,9 @@ fn _mt_schedule_actor (rt:i64, aid:i64) -> i64 effects(read,write,io)
   end
   return 0
 
-# =============================================================================
-# 4. Lock-Free Vyukov Bounded MPSC Ring Operations (Zero Global Counter RMWs!)
-# =============================================================================
+// =============================================================================
+// 4. Lock-Free Vyukov Bounded MPSC Ring Operations (Zero Global Counter RMWs!)
+// =============================================================================
 
 fn _mt_ring_init (ring_base:i64, cap:i64) -> i64 effects(read,write,io)
   for i in 0..cap
@@ -508,8 +508,8 @@ fn _mt_ring_init (ring_base:i64, cap:i64) -> i64 effects(read,write,io)
   end
   return 0
 
-# Lock-free multi-producer enqueue into a Vyukov MPSC ring (`tail_addr`, `ring_base`).
-# Zero global cache-line writes! Returns `MB_OK (0)` or `MB_FULL (-1)`.
+// Lock-free multi-producer enqueue into a Vyukov MPSC ring (`tail_addr`, `ring_base`).
+// Zero global cache-line writes! Returns `MB_OK (0)` or `MB_FULL (-1)`.
 fn _mt_ring_enqueue (tail_addr:i64, ring_base:i64, mask:i64, tag:i64, arg0:i64, arg1:i64, reply_actor:i64, reply_id:i64) -> i64 effects(read,write,io)
   while 1 == 1
     pos = atomic_load_i64 tail_addr 0
@@ -532,17 +532,17 @@ fn _mt_ring_enqueue (tail_addr:i64, ring_base:i64, mask:i64, tag:i64, arg0:i64, 
   end
   return MB_FULL
 
-# Single-consumer dequeue from Vyukov MPSC ring into worker `wid`'s private scratch envelope.
-# Fast path reads ONLY consumer-owned `head_addr` and ring slot (ZERO producer cache-line reads,
-# ZERO global counter RMWs!). When `nw > 1` and worker `wid` has no other queued actor and
-# shutdown has not started, performs a brief bounded read-only spin on `slot.seq` so bursty
-# producers coalesce batches into a single turn instead of triggering per-message wakeups.
+// Single-consumer dequeue from Vyukov MPSC ring into worker `wid`'s private scratch envelope.
+// Fast path reads ONLY consumer-owned `head_addr` and ring slot (ZERO producer cache-line reads,
+// ZERO global counter RMWs!). When `nw > 1` and worker `wid` has no other queued actor and
+// shutdown has not started, performs a brief bounded read-only spin on `slot.seq` so bursty
+// producers coalesce batches into a single turn instead of triggering per-message wakeups.
 fn _mt_ring_dequeue (rt:i64, abase:i64, head_addr:i64, tail_addr:i64, ring_base:i64, cap:i64, mask:i64, wid:i64) -> i64 effects(read,write,io)
   pos = ptr_read_i64 head_addr 0
   slot = ring_base + (pos & mask) * 48
   seq = atomic_load_i64 slot 0
   if seq != pos + 1
-    # 1. If a producer already reserved `pos` and is mid-write (2-3 insns), spin briefly.
+    // 1. If a producer already reserved `pos` and is mid-write (2-3 insns), spin briefly.
     if (atomic_load_i64 tail_addr 0) > pos
       spins = 0
       while spins < 64
@@ -553,8 +553,8 @@ fn _mt_ring_dequeue (rt:i64, abase:i64, head_addr:i64, tail_addr:i64, ring_base:
         spins += 1
       end
     end
-    # 2. Speculative batch coalescing: if multithreaded, running, not shutting down, and no
-    #    other actor is waiting on this worker's ring, wait briefly for next burst message.
+    // 2. Speculative batch coalescing: if multithreaded, running, not shutting down, and no
+    //    other actor is waiting on this worker's ring, wait briefly for next burst message.
     if seq != pos + 1 && (ptr_read_i64 rt 40) > 1 && (atomic_load_i64 rt 512) == 0
       if (_mt_rq_peek_w rt wid) == 0 && (atomic_load_i64 abase 0) == MT_STATE_RUNNING
         c = 0
@@ -594,7 +594,7 @@ fn _mt_ring_has_work (head_addr:i64, tail_addr:i64) -> i64 effects(read,io)
   end
   return 0
 
-# Drains all queued envelopes in a closed ring buffer into `dead_letters`.
+// Drains all queued envelopes in a closed ring buffer into `dead_letters`.
 fn _mt_ring_drain_closed (rt:i64, head_addr:i64, tail_addr:i64, ring_base:i64, cap:i64, mask:i64) -> i64 effects(read,write,io)
   dropped = 0
   while 1 == 1
@@ -604,7 +604,7 @@ fn _mt_ring_drain_closed (rt:i64, head_addr:i64, tail_addr:i64, ring_base:i64, c
       break
     end
     slot = ring_base + (pos & mask) * 48
-    # Wait for in-progress producer to publish `slot.seq = pos + 1`
+    // Wait for in-progress producer to publish `slot.seq = pos + 1`
     while (atomic_load_i64 slot 0) != pos + 1
       atomic_fence
     end
@@ -617,9 +617,9 @@ fn _mt_ring_drain_closed (rt:i64, head_addr:i64, tail_addr:i64, ring_base:i64, c
   end
   return dropped
 
-# =============================================================================
-# 5. Actor Spawning, Inspection & Message Passing API
-# =============================================================================
+// =============================================================================
+// 5. Actor Spawning, Inspection & Message Passing API
+// =============================================================================
 
 fn mt_spawn (rt:i64, kind:i64) -> i64 effects(read,write,io,trap)
   if (_mt_valid_rt rt) == 0
@@ -637,7 +637,7 @@ fn mt_spawn (rt:i64, kind:i64) -> i64 effects(read,write,io,trap)
   sw = ptr_read_i64 rt 32
   nw = ptr_read_i64 rt 40
 
-  # CL0: lifecycle & scheduler header
+  // CL0: lifecycle & scheduler header
   ptr_write_i64 abase 0 MT_STATE_RUNNING
   ptr_write_i64 abase 8 MT_SCHED_IDLE
   ptr_write_i64 abase 16 1
@@ -650,7 +650,7 @@ fn mt_spawn (rt:i64, kind:i64) -> i64 effects(read,write,io,trap)
   ptr_write_i64 abase 72 0
   ptr_write_i64 abase 80 (aid % nw)
 
-  # CL1 (producer tails) & CL2 (consumer heads)
+  // CL1 (producer tails) & CL2 (consumer heads)
   ptr_write_i64 abase 128 0
   ptr_write_i64 abase 136 0
   ptr_write_i64 abase 256 0
@@ -715,7 +715,7 @@ fn mt_actor_set_trap_exit (rt:i64, aid:i64, enabled:i64) -> i64 effects(read,wri
   atomic_store_i64 (_mt_actor_base rt aid) 56 v
   return 1
 
-# Lock-free fire-and-forget bounded send to `target_aid` from ANY thread!
+// Lock-free fire-and-forget bounded send to `target_aid` from ANY thread!
 fn mt_send (rt:i64, target_aid:i64, tag:i64, arg0:i64, arg1:i64) -> i64 effects(read,write,io)
   if (_mt_valid_rt rt) == 0
     return MB_CLOSED
@@ -738,7 +738,7 @@ fn mt_send (rt:i64, target_aid:i64, tag:i64, arg0:i64, arg1:i64) -> i64 effects(
   _ = atomic_fetch_add_i64 rt 384 1
   return rc
 
-# Lock-free request/response RPC send: allocates unique correlation ID >= 1 and schedules target.
+// Lock-free request/response RPC send: allocates unique correlation ID >= 1 and schedules target.
 fn mt_call (rt:i64, caller_aid:i64, target_aid:i64, tag:i64, arg0:i64, arg1:i64) -> i64 effects(read,write,io)
   if (_mt_valid_rt rt) == 0
     return MB_CLOSED
@@ -764,7 +764,7 @@ fn mt_call (rt:i64, caller_aid:i64, target_aid:i64, tag:i64, arg0:i64, arg1:i64)
   _ = atomic_fetch_add_i64 rt 384 1
   return rc
 
-# Lock-free RPC reply directly into `reply_actor`'s dedicated MPSC reply mailbox!
+// Lock-free RPC reply directly into `reply_actor`'s dedicated MPSC reply mailbox!
 fn mt_reply (rt:i64, reply_actor:i64, reply_id:i64, tag:i64, arg0:i64, arg1:i64) -> i64 effects(read,write,io)
   if (_mt_valid_rt rt) == 0
     return MB_CLOSED
@@ -787,7 +787,7 @@ fn mt_reply (rt:i64, reply_actor:i64, reply_id:i64, tag:i64, arg0:i64, arg1:i64)
   _ = atomic_fetch_add_i64 rt 384 1
   return rc
 
-# Pops oldest FIFO primary message for `aid` into worker `wid`'s zero-alloc scratch envelope.
+// Pops oldest FIFO primary message for `aid` into worker `wid`'s zero-alloc scratch envelope.
 fn mt_actor_recv (rt:i64, aid:i64, wid:i64) -> i64 effects(read,write,io)
   if (_mt_valid_rt rt) == 0 || aid < 0 || aid >= (ptr_read_i64 rt 8)
     return MB_CLOSED
@@ -813,7 +813,7 @@ fn mt_actor_recv (rt:i64, aid:i64, wid:i64) -> i64 effects(read,write,io)
   end
   return MB_EMPTY
 
-# Pops oldest FIFO RPC reply for `aid` into worker `wid`'s zero-alloc scratch envelope.
+// Pops oldest FIFO RPC reply for `aid` into worker `wid`'s zero-alloc scratch envelope.
 fn mt_actor_recv_reply (rt:i64, aid:i64, wid:i64) -> i64 effects(read,write,io)
   if (_mt_valid_rt rt) == 0 || aid < 0 || aid >= (ptr_read_i64 rt 8)
     return MB_CLOSED
@@ -837,7 +837,7 @@ fn mt_actor_recv_reply (rt:i64, aid:i64, wid:i64) -> i64 effects(read,write,io)
   end
   return MB_EMPTY
 
-# Zero-alloc per-worker scratch envelope accessors:
+// Zero-alloc per-worker scratch envelope accessors:
 fn mt_msg_tag (rt:i64, wid:i64) -> i64 effects(read)
   return ptr_read_i64 (_mt_worker_base rt wid) 32
 
@@ -853,9 +853,9 @@ fn mt_msg_reply_actor (rt:i64, wid:i64) -> i64 effects(read)
 fn mt_msg_reply_id (rt:i64, wid:i64) -> i64 effects(read)
   return ptr_read_i64 (_mt_worker_base rt wid) 64
 
-# =============================================================================
-# 6. Links, Monitors & Deadlock-Free Multithreaded OTP Supervision
-# =============================================================================
+// =============================================================================
+// 6. Links, Monitors & Deadlock-Free Multithreaded OTP Supervision
+// =============================================================================
 
 fn mt_link (rt:i64, aid_a:i64, aid_b:i64) -> i64 effects(read,write,io)
   if (_mt_valid_aid rt aid_a) == 0 || (_mt_valid_aid rt aid_b) == 0 || aid_a == aid_b
@@ -905,7 +905,7 @@ fn mt_monitor (rt:i64, watcher_aid:i64, target_aid:i64) -> i64 effects(read,writ
   _ = _mt_spin_unlock (rt + 640)
   return ref_id
 
-# Delivers MT_MSG_DOWN to monitors and MT_MSG_EXIT (or crash propagation) to links of `aid`.
+// Delivers MT_MSG_DOWN to monitors and MT_MSG_EXIT (or crash propagation) to links of `aid`.
 fn _mt_deliver_exit_signals (rt:i64, aid:i64, reason:i64) -> i64 effects(read,write,io,trap)
   _ = _mt_spin_lock (rt + 640)
   cnt = ptr_read_i64 rt 648
@@ -953,7 +953,7 @@ fn _mt_deliver_exit_signals (rt:i64, aid:i64, reason:i64) -> i64 effects(read,wr
   _ = _mt_spin_unlock (rt + 640)
   return delivered
 
-# Supervisor creation & child registration:
+// Supervisor creation & child registration:
 fn mt_sup_new (rt:i64, strategy:i64, max_restarts:i64, window_ms:i64) -> i64 effects(read,write,io)
   if (_mt_valid_rt rt) == 0
     return -1
@@ -1036,8 +1036,8 @@ fn mt_sup_escalation_count (rt:i64, sid:i64) -> i64 effects(read,io)
   end
   return atomic_load_i64 (_mt_sup_base rt sid) 72
 
-# Exclusively claims an actor slot `cid` for clean stop or supervision restart.
-# Strictly deadlock-free: NEVER called while caller holds any actor's turn (`sched_state`).
+// Exclusively claims an actor slot `cid` for clean stop or supervision restart.
+// Strictly deadlock-free: NEVER called while caller holds any actor's turn (`sched_state`).
 fn _mt_claim_actor_exclusive (rt:i64, cid:i64) -> i64 effects(read,write,io,trap)
   abase = _mt_actor_base rt cid
   st_addr = abase + 8
@@ -1082,7 +1082,7 @@ fn _mt_release_actor_after_admin (rt:i64, cid:i64) -> i64 effects(read,write,io,
   end
   return 0
 
-# Restarts a single child `cid` cleanly (caller holds `sup_lock` and NO actor turns).
+// Restarts a single child `cid` cleanly (caller holds `sup_lock` and NO actor turns).
 fn _mt_sup_restart_child (rt:i64, cid:i64) -> i64 effects(read,write,io,trap)
   abase = _mt_actor_base rt cid
   was_running = 0
@@ -1095,16 +1095,16 @@ fn _mt_sup_restart_child (rt:i64, cid:i64) -> i64 effects(read,write,io,trap)
 
   _ = _mt_claim_actor_exclusive rt cid
 
-  # Drain pending envelopes into dead_letters
+  // Drain pending envelopes into dead_letters
   mc = ptr_read_i64 rt 16
   mask = ptr_read_i64 rt 24
   _ = _mt_ring_drain_closed rt (abase + 256) (abase + 128) (_mt_mb_base rt abase) mc mask
   _ = _mt_ring_drain_closed rt (abase + 264) (abase + 136) (_mt_rmb_base rt abase) mc mask
 
-  # Clean-slate actor state reset: commit ALL visible restart effects and mark
-  # `MT_STATE_RUNNING` BEFORE bumping `generation` (`abase + 16`), so any thread
-  # observing the new generation is guaranteed to see `is_alive == 1`, cleared state,
-  # reopened mailbox, and updated restart/live counters (release-acquire publication).
+  // Clean-slate actor state reset: commit ALL visible restart effects and mark
+  // `MT_STATE_RUNNING` BEFORE bumping `generation` (`abase + 16`), so any thread
+  // observing the new generation is guaranteed to see `is_alive == 1`, cleared state,
+  // reopened mailbox, and updated restart/live counters (release-acquire publication).
   sw = ptr_read_i64 rt 32
   mem_set (abase + 384) 0 (sw * 8)
   atomic_store_i64 abase 24 0
@@ -1147,7 +1147,7 @@ fn _mt_sup_now_ns (rt:i64) -> i64 effects(read,io)
   end
   return clock_ns
 
-# Prunes supervisor sliding window & counts restarts within `window_ns`. Caller holds `sup_lock`.
+// Prunes supervisor sliding window & counts restarts within `window_ns`. Caller holds `sup_lock`.
 fn _mt_sup_prune_count (sbase:i64, now_ns:i64) -> i64 effects(read,write,io)
   win_ns = ptr_read_i64 sbase 24
   wc = ptr_read_i64 sbase 88
@@ -1286,7 +1286,7 @@ fn _mt_sup_on_child_escalation (rt:i64, parent_sid:i64, child_sid:i64) -> i64 ef
   _ = _mt_spin_unlock pbase
   return SUP_ACT_RESTARTED
 
-# Executes exactly-once crash finalization AFTER the worker has released `aid`'s turn!
+// Executes exactly-once crash finalization AFTER the worker has released `aid`'s turn!
 fn _mt_handle_actor_crash (rt:i64, aid:i64) -> i64 effects(read,write,io,trap)
   abase = _mt_actor_base rt aid
   if (atomic_cas_i64 abase 0 MT_STATE_CRASHED MT_STATE_HANDLING_CRASH) != MT_STATE_CRASHED
@@ -1312,7 +1312,7 @@ fn _mt_handle_actor_crash (rt:i64, aid:i64) -> i64 effects(read,write,io,trap)
   end
   return 1
 
-# Marks actor `aid` as gracefully stopped (`exit_code = 0`).
+// Marks actor `aid` as gracefully stopped (`exit_code = 0`).
 fn mt_actor_stop (rt:i64, aid:i64) -> i64 effects(read,write,io,trap)
   if (_mt_valid_aid rt aid) == 0
     return 0
@@ -1341,7 +1341,7 @@ fn mt_actor_stop (rt:i64, aid:i64) -> i64 effects(read,write,io,trap)
   end
   return 1
 
-# Marks actor `aid` as abnormally crashed (`err_code < 0`).
+// Marks actor `aid` as abnormally crashed (`err_code < 0`).
 fn mt_actor_crash (rt:i64, aid:i64, err_code:i64) -> i64 effects(read,write,io,trap)
   if (_mt_valid_aid rt aid) == 0
     return 0
@@ -1362,9 +1362,9 @@ fn mt_actor_crash (rt:i64, aid:i64, err_code:i64) -> i64 effects(read,write,io,t
   end
   return 1
 
-# =============================================================================
-# 7. Worker Pool Lifecycle, Work-Stealing Claim/Release & Quiescent Shutdown
-# =============================================================================
+// =============================================================================
+// 7. Worker Pool Lifecycle, Work-Stealing Claim/Release & Quiescent Shutdown
+// =============================================================================
 
 fn mt_register_thread (rt:i64, idx:i64, tid:i64) -> i64 effects(read,write,io)
   if (_mt_valid_rt rt) == 0 || idx < 0 || idx >= MT_MAX_WORKERS
@@ -1393,8 +1393,8 @@ fn mt_worker_exit (rt:i64, wid:i64) -> i64 effects(read,write,io)
   _ = atomic_fetch_add_i64 rt 288 -1
   return 0
 
-# Cold helper (called ONLY during graceful shutdown `shutdown == 1`):
-# Returns 1 if any worker ready ring or actor mailbox has pending work.
+// Cold helper (called ONLY during graceful shutdown `shutdown == 1`):
+// Returns 1 if any worker ready ring or actor mailbox has pending work.
 fn _mt_has_any_pending_work (rt:i64) -> i64 effects(read,io)
   nw = ptr_read_i64 rt 40
   for w in 0..nw
@@ -1411,10 +1411,10 @@ fn _mt_has_any_pending_work (rt:i64) -> i64 effects(read,io)
   end
   return 0
 
-# Linearizable 3-phase quiescence check (reverse of producer/worker handoff order):
-#   Phase 1: all ready rings & actor mailboxes empty
-#   Phase 2 (after fence): all per-worker `wb.active == 0`
-#   Phase 3 (after fence): all ready rings & actor mailboxes STILL empty
+// Linearizable 3-phase quiescence check (reverse of producer/worker handoff order):
+//   Phase 1: all ready rings & actor mailboxes empty
+//   Phase 2 (after fence): all per-worker `wb.active == 0`
+//   Phase 3 (after fence): all ready rings & actor mailboxes STILL empty
 fn _mt_is_quiescent (rt:i64) -> i64 effects(read,io)
   if (_mt_has_any_pending_work rt) != 0
     return 0
@@ -1432,8 +1432,8 @@ fn _mt_is_quiescent (rt:i64) -> i64 effects(read,io)
   end
   return 1
 
-# Attempts to finalize claim of popped `aid` (with `wb.active == 1` already set).
-# Returns `aid >= 0` on exclusive `MT_SCHED_RUNNING` ownership, or `-1` on stale/admin cleanup.
+// Attempts to finalize claim of popped `aid` (with `wb.active == 1` already set).
+// Returns `aid >= 0` on exclusive `MT_SCHED_RUNNING` ownership, or `-1` on stale/admin cleanup.
 fn _mt_try_acquire_actor (rt:i64, wb:i64, aid:i64) -> i64 effects(read,write,io,trap)
   abase = _mt_actor_base rt aid
   if (atomic_cas_i64 abase 8 MT_SCHED_QUEUED MT_SCHED_RUNNING) == MT_SCHED_QUEUED
@@ -1466,9 +1466,9 @@ fn _mt_try_acquire_actor (rt:i64, wb:i64, aid:i64) -> i64 effects(read,write,io,
   end
   return -1
 
-# Claims the next ready actor with exclusive `MT_SCHED_RUNNING` ownership.
-# Checks worker's own sharded ready ring first (L1 cache affinity), then steals from
-# rotating victim workers with zero-RMW idle peeking and pure-CPU backoff.
+// Claims the next ready actor with exclusive `MT_SCHED_RUNNING` ownership.
+// Checks worker's own sharded ready ring first (L1 cache affinity), then steals from
+// rotating victim workers with zero-RMW idle peeking and pure-CPU backoff.
 fn mt_worker_claim (rt:i64, wid:i64) -> i64 effects(read,write,io,trap)
   mode = ptr_read_i64 rt 48
   nw = ptr_read_i64 rt 40
@@ -1481,7 +1481,7 @@ fn mt_worker_claim (rt:i64, wid:i64) -> i64 effects(read,write,io,trap)
       return -1
     end
 
-    # 1. Local sharded ring fast path (zero cross-worker traffic!)
+    // 1. Local sharded ring fast path (zero cross-worker traffic!)
     if (_mt_rq_peek_w rt wid) != 0
       atomic_store_i64 wb 128 1
       atomic_fence
@@ -1498,7 +1498,7 @@ fn mt_worker_claim (rt:i64, wid:i64) -> i64 effects(read,write,io,trap)
       atomic_store_i64 wb 128 0
     end
 
-    # 2. Work-stealing across rotating victim workers (zero-RMW peek before setting active)
+    // 2. Work-stealing across rotating victim workers (zero-RMW peek before setting active)
     if nw > 1
       cur = ptr_read_i64 wb 72
       stole = -1
@@ -1539,11 +1539,11 @@ fn mt_worker_claim (rt:i64, wid:i64) -> i64 effects(read,write,io,trap)
         continue
       end
     else
-      # Single-threaded / deterministic mode: empty local ring returns immediately
+      // Single-threaded / deterministic mode: empty local ring returns immediately
       return -1
     end
 
-    # 3. All rings empty: check shutdown / linearizable quiescence
+    // 3. All rings empty: check shutdown / linearizable quiescence
     sh = atomic_load_i64 rt 512
     if sh == 2
       return -1
@@ -1554,7 +1554,7 @@ fn mt_worker_claim (rt:i64, wid:i64) -> i64 effects(read,write,io,trap)
       end
     end
 
-    # 4. Pure-CPU bounded exponential backoff (zero interconnect/bus traffic!)
+    // 4. Pure-CPU bounded exponential backoff (zero interconnect/bus traffic!)
     p = 0
     acc = 0
     while p < backoff
@@ -1567,8 +1567,8 @@ fn mt_worker_claim (rt:i64, wid:i64) -> i64 effects(read,write,io,trap)
   end
   return -1
 
-# Releases exclusive turn ownership of `aid`, re-queues locally on `wid` if work remains
-# or `RESCHED`, finalizes any stop/crash deadlock-free, and clears `wb.active` LAST!
+// Releases exclusive turn ownership of `aid`, re-queues locally on `wid` if work remains
+// or `RESCHED`, finalizes any stop/crash deadlock-free, and clears `wb.active` LAST!
 fn mt_worker_release (rt:i64, wid:i64, aid:i64) -> i64 effects(read,write,io,trap)
   wb = _mt_worker_base rt wid
   ptr_write_i64 wb 24 -1
@@ -1600,21 +1600,21 @@ fn mt_worker_release (rt:i64, wid:i64, aid:i64) -> i64 effects(read,write,io,tra
     return 0
   end
 
-  # Check if actor still has pending primary or reply messages (e.g. hit reduction_budget)
+  // Check if actor still has pending primary or reply messages (e.g. hit reduction_budget)
   more = 0
   if (_mt_ring_has_work (abase + 256) (abase + 128)) != 0 || (_mt_ring_has_work (abase + 264) (abase + 136)) != 0
     more = 1
   end
 
   if more != 0
-    # Re-enqueue onto worker `wid`'s own L1-hot ring BEFORE clearing `wb.active`!
+    // Re-enqueue onto worker `wid`'s own L1-hot ring BEFORE clearing `wb.active`!
     atomic_store_i64 abase 8 MT_SCHED_QUEUED
     _ = _mt_rq_push_w rt wid aid
     atomic_store_i64 wb 128 0
     return 1
   end
 
-  # Try atomic RUNNING (2) -> IDLE (0); if a sender set RESCHED (3), re-queue immediately!
+  // Try atomic RUNNING (2) -> IDLE (0); if a sender set RESCHED (3), re-queue immediately!
   prev = atomic_cas_i64 abase 8 MT_SCHED_RUNNING MT_SCHED_IDLE
   if prev != MT_SCHED_RUNNING
     atomic_store_i64 abase 8 MT_SCHED_QUEUED
@@ -1640,7 +1640,7 @@ fn mt_sys_shutdown_now (rt:i64) -> i64 effects(read,write,io)
   atomic_store_i64 rt 512 2
   return 1
 
-# Joins all registered OS worker threads via `thread_join` (no-op in single-thread/DST mode).
+// Joins all registered OS worker threads via `thread_join` (no-op in single-thread/DST mode).
 fn mt_join_all (rt:i64) -> i64 effects(read,write,io)
   if (_mt_valid_rt rt) == 0
     return 0
@@ -1658,7 +1658,7 @@ fn mt_join_all (rt:i64) -> i64 effects(read,write,io)
   end
   return joined
 
-# --- Telemetry Accessors (Derived from Monotonic Per-Actor Cursors: Zero Hot-Path RMW!) ---
+// --- Telemetry Accessors (Derived from Monotonic Per-Actor Cursors: Zero Hot-Path RMW!) ---
 
 fn mt_worker_turns (rt:i64, wid:i64) -> i64 effects(read,io)
   if (_mt_valid_rt rt) == 0 || wid < 0 || wid >= MT_MAX_WORKERS
@@ -1717,17 +1717,17 @@ fn mt_sys_in_flight (rt:i64) -> i64 effects(read,io)
   end
   return total
 
-# =============================================================================
-# 8. Inline Tests (Multithreaded Fan-Out/Fan-In, FIFO, RPC, OTP Supervision,
-#    Links/Monitors, Graceful Quiescence, Work-Stealing & Deterministic DST)
-# =============================================================================
+// =============================================================================
+// 8. Inline Tests (Multithreaded Fan-Out/Fan-In, FIFO, RPC, OTP Supervision,
+//    Links/Monitors, Graceful Quiescence, Work-Stealing & Deterministic DST)
+// =============================================================================
 
-# Shared worker for inline tests:
-#   kind 1 = Accumulator/FIFO checker (verifies strict FIFO seq on arg0, sums arg1, forwards to reply_actor or collector)
-#   kind 2 = RPC echo/compute server (replies with `arg0 * 3 + arg1`)
-#   kind 3 = RPC client (receives replies into state[0]=count, state[1]=sum)
-#   kind 4 = Crashable supervised worker (crashes on tag==99, else adds arg0 to state[0] and forwards to arg1)
-#   kind 5 = Collector / Monitor watcher (state[0]=count, state[1]=sum, state[2]=down_count, state[3]=exit_count)
+// Shared worker for inline tests:
+//   kind 1 = Accumulator/FIFO checker (verifies strict FIFO seq on arg0, sums arg1, forwards to reply_actor or collector)
+//   kind 2 = RPC echo/compute server (replies with `arg0 * 3 + arg1`)
+//   kind 3 = RPC client (receives replies into state[0]=count, state[1]=sum)
+//   kind 4 = Crashable supervised worker (crashes on tag==99, else adds arg0 to state[0] and forwards to arg1)
+//   kind 5 = Collector / Monitor watcher (state[0]=count, state[1]=sum, state[2]=down_count, state[3]=exit_count)
 fn _mt_test_worker (rt:i64) -> i64 effects(read,write,alloc,io,trap)
   wid = mt_worker_enter rt
   budget = mt_reduction_budget rt
@@ -2116,13 +2116,13 @@ test mt_actor_multithreaded_chained_pipeline_quiescence
 end
 
 test mt_actor_work_stealing_and_fifo_stress_1_4_12_workers
-  # Verifies strict FIFO, zero lost messages, and work-stealing across 1, 4, and 12 workers!
+  // Verifies strict FIFO, zero lost messages, and work-stealing across 1, 4, and 12 workers!
   for cfg in 0..3
     nw = if cfg == 0 then 1 elif cfg == 1 then 4 else 12 end
     rt = mt_sys_new_with_workers 32 512 8 nw
     _ = mt_sys_set_reduction_budget rt 64
 
-    # 8 FIFO actors receiving 250 ordered messages each (2,000 total msgs per config)
+    // 8 FIFO actors receiving 250 ordered messages each (2,000 total msgs per config)
     for a in 0..8
       assert_eq (mt_spawn rt 1) a
     end
@@ -2154,7 +2154,7 @@ test mt_actor_work_stealing_and_fifo_stress_1_4_12_workers
       _ = _mt_test_worker rt
     end
 
-    # Exact sum(1..250) = 250 * 251 / 2 = 31375; 0 FIFO violations on every actor!
+    // Exact sum(1..250) = 250 * 251 / 2 = 31375; 0 FIFO violations on every actor!
     for a in 0..8
       sp = mt_actor_state_ptr rt a
       assert_eq (ptr_read_i64 sp 0) 250
@@ -2167,9 +2167,9 @@ test mt_actor_work_stealing_and_fifo_stress_1_4_12_workers
 end
 
 test mt_actor_supervision_restart_publication_visibility_stress
-  # Regression guard: 25 back-to-back multithreaded crash/restart cycles verifying that
-  # once `mt_actor_generation` advances, `mt_actor_is_alive == 1`, `mt_actor_restart_count`,
-  # `mt_sup_total_restarts`, and immediate post-restart `mt_send == MB_OK` are already visible.
+  // Regression guard: 25 back-to-back multithreaded crash/restart cycles verifying that
+  // once `mt_actor_generation` advances, `mt_actor_is_alive == 1`, `mt_actor_restart_count`,
+  // `mt_sup_total_restarts`, and immediate post-restart `mt_send == MB_OK` are already visible.
   rt = mt_sys_new 32 64 8
   sup = mt_sup_new rt SUP_ONE_FOR_ONE 64 60000
   watcher = mt_spawn rt 5
