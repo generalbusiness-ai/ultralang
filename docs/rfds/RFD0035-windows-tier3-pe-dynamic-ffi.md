@@ -1,6 +1,6 @@
 # RFD 0035: Windows Tier 3 — PE32+ Dynamic FFI (`dl_open`, `dl_sym`, `dl_close`, `ffi_call`, `ffi_call_fp`, `ffi_callback_ref`)
 
-- **Status:** Draft (post-`v0.88.0` milestone)
+- **Status:** Slices 1 & 2 landed on `main` (post-`v0.88.1`); Slice 3 (Windows Tier 3 UI host `lib/ui/platform/windows.ultra`) planned next
 - **Targets:** `windows-x86_64` (PE32+); `windows-arm64` noted as follow-up
 - **Related:** `RFD0032` (Dynamic FFI), `RFD0033` (Native GUI Toolkit), `docs/ui-parity.md` (§9 Windows Tier 3)
 - **Zero-Toolchain Contract:** 100% pure UltraLang (`link.exe`-free, zero `.lib` files, zero C shims, `extern = 0`, zero overhead on non-FFI binaries)
@@ -198,7 +198,7 @@ Reuses the exact static 64-slot W^X trampoline architecture already proven on Li
 
 | Topic | Decision & Rationale |
 |---|---|
-| **Architecture Scope** | **PE32+ (`windows-x86_64`)** in Slices 1–3. `windows-arm64` (`lib/compiler/win_arm64.ultra`, 1,626 lines, separate emitter) stays untouched in Slices 1–3 and is deferred to Slice 4 (AAPCS64 + Windows ARM64 `.idata` table). |
+| **Architecture Scope** | **PE32+ (`windows-x86_64`)** in Slices 1–3. `windows-arm64` (`lib/compiler/win_arm64.ultra`, 1,626 lines, separate emitter) stays untouched in Slices 1–3 and is deferred to Slice 4 (AAPCS64 + Windows ARM64 `.idata` table). **Windows ARM64 / PE hardening backlog (from Round 12 audit):** (1) `SizeOfStackCommit = 0x1000` (4 KiB) without `__chkstk` probing can fault on Windows ARM64 when a single stack frame exceeds 4 KiB (`sub sp, sp, #N` skips the single `PAGE_GUARD`) — raise `SizeOfStackCommit` or emit inline stack probes before Slice 4; (2) `PE_DLL_CHARS = 0x8160` (`DYNAMIC_BASE \| HIGH_ENTROPY_VA`) with an empty Base Relocation Directory (`DataDirectory[5] = 0`) is only safe while `.text`/`.rdata` remain 100% PIC with zero absolute VAs — add a static PIC check in `pe_validate_x86_64`/PE verifier. |
 | **SEH / `.pdata` / `.xdata` Unwind Tables** | **Not required** for normal execution: UltraLang never throws C++/SEH exceptions, and traps terminate via `ExitProcess`. Stack-walking debuggers / `RtlVirtualUnwind` crash handlers would need `.pdata` later (tracked as non-blocking follow-up). |
 | **DLL Search Order & CWD Hijacking** | `dl_open` uses `LoadLibraryExA` with `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS (0x1000)` for bare DLL names (explicitly **excluding the current working directory**), and `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR \| LOAD_LIBRARY_SEARCH_DEFAULT_DIRS (0x1100)` for paths containing `\`, `/`, or `:`. `dl_open(0)` calls `GetModuleHandleA(NULL)`. |
 | **`GetProcAddress` Ordinal vs Name** | Passed directly in `RDX`: values `< 0x10000` are treated by Windows as 16-bit ordinals (`MAKEINTRESOURCEA`); values `>= 0x10000` are NUL-terminated ASCII symbol pointers. `_ultra_pe_dlsym` handles both without dereferencing ordinals. |

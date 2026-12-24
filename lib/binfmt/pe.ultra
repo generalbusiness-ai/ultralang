@@ -105,12 +105,28 @@ fn PE_IMP_QUERY_PERF_COUNTER () effects(pure)
 fn PE_IMP_QUERY_PERF_FREQ () effects(pure)
   return 12
 
-fn PE_DEFAULT_IMPORT_COUNT () effects(pure)
+fn PE_IMP_LOAD_LIBRARY_EX_A () effects(pure)
   return 13
 
-// Bitmask enabling all 13 default kernel32.dll imports (bits 0..12)
+fn PE_IMP_GET_PROC_ADDRESS () effects(pure)
+  return 14
+
+fn PE_IMP_FREE_LIBRARY () effects(pure)
+  return 15
+
+fn PE_IMP_GET_MODULE_HANDLE_A () effects(pure)
+  return 16
+
+fn PE_DEFAULT_IMPORT_COUNT () effects(pure)
+  return 17
+
+// Bitmask enabling the 13 core kernel32.dll imports (bits 0..12; non-FFI binaries stay byte-identical!)
 fn PE_DEFAULT_IMPORTS_MASK () effects(pure)
   return 0x1FFF
+
+// Opt-in bitmask adding dynamic FFI imports 13..16 (LoadLibraryExA, GetProcAddress, FreeLibrary, GetModuleHandleA)
+fn PE_FFI_IMPORTS_MASK () effects(pure)
+  return 0x1FFFF
 
 // =============================================================================
 // 2. Alignment, RVA & IAT Layout Helpers
@@ -286,6 +302,7 @@ struct PeImportSpec
   data_ptr:i64
   data_len:i64
   bss_size:i64
+  subsystem:i64
 end
 
 // Creates a new `PeImportSpec` for the given ASCII DLL name.
@@ -304,7 +321,44 @@ fn pe_import_spec_new (dll_ptr, dll_len) effects(read,write,alloc)
   s.data_ptr = 0
   s.data_len = 0
   s.bss_size = 0
+  s.subsystem = 0
   return s
+
+fn pe_import_spec_set_subsystem (spec:PeImportSpec, subsystem) effects(write)
+  if spec == 0 || subsystem < 1 || subsystem > 16; return -1; end
+  spec.subsystem = subsystem
+  return 0
+end
+
+// Computes the exact `.data` section RVA for `code_len`, `rodata_len`, and `spec`.
+fn pe_data_rva (code_len, rodata_len, spec:PeImportSpec) effects(read)
+  rdata_rva = pe_rdata_rva code_len
+  imp_count = if spec != 0 then spec.count else 0 end
+  rdata_vsize = if rodata_len > 0 then rodata_len else 1 end
+  if imp_count > 0
+    dll_b:bytes = spec.dll_name
+    dll_len = bytes_len dll_b
+    names_b:bytes = spec.names_buf
+    nb_len = bytes_len names_b
+    iat_rel = pe_iat_rel_off rodata_len
+    iat_size = (imp_count + 1) * 8
+    dll_name_rel = iat_rel + iat_size + iat_size + 40
+    hnt_rel = pe_align_up (dll_name_rel + dll_len + 1) 2
+    hnt_len = 0
+    pos = 0
+    for i in 0..imp_count
+      hnt_len += 2
+      while pos < nb_len && names_b[pos] != 0
+        pos += 1; hnt_len += 1
+      end
+      hnt_len += 1
+      if pos < nb_len && names_b[pos] == 0; pos += 1; end
+      if (hnt_len & 1) != 0; hnt_len += 1; end
+    end
+    rdata_vsize = hnt_rel + hnt_len
+  end
+  return rdata_rva + (pe_align_up rdata_vsize (PE_SECT_ALIGN))
+end
 
 // Configures optional `.data` section (initialized data + zero-init BSS via `VirtualSize`)
 // on `spec`. When both `data_len == 0` and `bss_size == 0`, only 2 sections (`.text`, `.rdata`)
@@ -332,6 +386,7 @@ fn pe_import_spec_kernel32 () effects(read,write,alloc)
   s.data_ptr = 0
   s.data_len = 0
   s.bss_size = 0
+  s.subsystem = 0
   return s
 
 // Appends an imported function name `name_ptr[0..name_len]` to `spec`.
@@ -366,6 +421,7 @@ fn pe_import_spec_from_mask (imports_mask) effects(read,write,alloc)
   s.data_ptr = 0
   s.data_len = 0
   s.bss_size = 0
+  s.subsystem = 0
   if (imports_mask & (1 << 0)) != 0
     pe_import_spec_add s "ExitProcess" 11
   end
@@ -404,6 +460,18 @@ fn pe_import_spec_from_mask (imports_mask) effects(read,write,alloc)
   end
   if (imports_mask & (1 << 12)) != 0
     pe_import_spec_add s "QueryPerformanceFrequency" 25
+  end
+  if (imports_mask & (1 << 13)) != 0
+    pe_import_spec_add s "LoadLibraryExA" 14
+  end
+  if (imports_mask & (1 << 14)) != 0
+    pe_import_spec_add s "GetProcAddress" 14
+  end
+  if (imports_mask & (1 << 15)) != 0
+    pe_import_spec_add s "FreeLibrary" 11
+  end
+  if (imports_mask & (1 << 16)) != 0
+    pe_import_spec_add s "GetModuleHandleA" 16
   end
   return s
 
@@ -623,7 +691,7 @@ fn pe_build_x86_64_with_imports (code_ptr, code_len, rodata_ptr, rodata_len, ent
   __pe_u32_le out_exe size_of_image        // SizeOfImage
   __pe_u32_le out_exe hdr_size             // SizeOfHeaders = 0x200
   __pe_u32_le out_exe 0                    // CheckSum
-  __pe_u16_le out_exe (PE_SUBSYSTEM_CUI)   // Subsystem = 3 (Windows CUI)
+  __pe_u16_le out_exe (if spec != 0 && spec.subsystem > 0 then spec.subsystem else (PE_SUBSYSTEM_CUI) end)
   __pe_u16_le out_exe (PE_DLL_CHARS)       // DllCharacteristics = 0x8160
   __pe_u64_le out_exe 0x100000             // SizeOfStackReserve (1 MiB)
   __pe_u64_le out_exe 0x1000               // SizeOfStackCommit (4 KiB)

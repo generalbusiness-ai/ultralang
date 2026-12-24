@@ -1,0 +1,214 @@
+// RFD0035 Windows Tier 3 — PE32+ Dynamic FFI Static Structural & Win64 ABI Micro-Verifier Tests
+// (`tests/compiler/pe_ffi_test.ultra`)
+// Verifies:
+//   1. Non-FFI Windows PE32+ binaries remain opt-in (2 sections, 13 kernel32 imports, 0 B overhead).
+//   2. FFI PE32+ binaries emit 17 kernel32 imports (LoadLibraryExA, GetProcAddress, FreeLibrary,
+//      GetModuleHandleA), valid ILT/IAT/Hint-Name tables, 3rd RW `.data` BSS section (1536 B cache,
+//      2576 B with callbacks), and valid RIP-relative IAT/BSS fixups.
+//   3. Win64 ABI instruction-sequence micro-verifier: 32B shadow space + 16B stack alignment,
+//      XMM0..3 loads in ffi_call_fp, all 10 XMM6..XMM15 movdqu store+load pairs in ffi_callback_ref,
+//      lock xadd atomic slot allocation, and PE_SUBSYSTEM_GUI support.
+
+use binfmt/pe
+use compiler/ir
+use compiler/x86_64
+
+fn __pft_u16 (p: i64, off: i64) -> i64 effects(read)
+  return (ptr_read_u8 p off) | ((ptr_read_u8 p (off + 1)) << 8)
+end
+
+fn __pft_u32 (p: i64, off: i64) -> i64 effects(read)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b2 = ptr_read_u8 p (off + 2)
+  b3 = ptr_read_u8 p (off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+fn __pft_i32 (p: i64, off: i64) -> i64 effects(read)
+  v = __pft_u32 p off
+  return if (v & 0x80000000) != 0 then (v - 0x100000000) else v end
+end
+
+fn __pft_cstr_len (p: i64) -> i64 effects(read)
+  n = 0
+  while (ptr_read_u8 p n) != 0; n += 1; end
+  return n
+end
+
+fn __pft_compile_win64 (src: i64) -> bytes effects(read,write,alloc,io,trap)
+  u = ultra_new
+  assert_eq (ultra_compile u src (__pft_cstr_len src)) 1
+  exe = ultra_emit_native_pe_x86_64 u
+  assert (exe != 0 && (bytes_len exe) >= 0x400)
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) (bytes_len exe)) 1
+  return exe
+end
+
+fn __pft_has_bytes (hay: i64, hlen: i64, pat: i64, plen: i64) -> i64 effects(read)
+  if plen <= 0 || hlen < plen; return 0; end
+  for i in 0..(hlen - plen + 1)
+    if (mem_eq (hay + i) pat plen) != 0; return 1; end
+  end
+  return 0
+end
+
+// Scan `.text` for `FF 15 <rel32>` IAT calls and verify every target RVA lands on a valid IAT slot.
+// Returns bitmask of hit IAT slot indices (0..31).
+fn __pft_scan_iat_calls (exe: bytes, iat_rva: i64, imp_count: i64) -> i64 effects(read)
+  p = bytes_ptr exe
+  sect_base = 0x80 + 4 + 20 + 0xF0
+  text_vsize = __pft_u32 p (sect_base + 8)
+  text_rva   = __pft_u32 p (sect_base + 12)
+  text_raw   = __pft_u32 p (sect_base + 20)
+  hit_mask = 0
+  i = 0
+  while i + 6 <= text_vsize
+    if (ptr_read_u8 p (text_raw + i)) == 0xFF && (ptr_read_u8 p (text_raw + i + 1)) == 0x15
+      rel = __pft_i32 p (text_raw + i + 2)
+      tgt = text_rva + i + 6 + rel
+      if tgt >= iat_rva && tgt < iat_rva + (imp_count * 8) && ((tgt - iat_rva) & 7) == 0
+        slot = (tgt - iat_rva) >> 3
+        if slot >= 0 && slot < 32
+          hit_mask = hit_mask | (1 << slot)
+        end
+      end
+    end
+    i += 1
+  end
+  return hit_mask
+end
+
+// Count RIP-relative `lea reg, [rip + rel32]` (`48/4C 8D modrm rel32`) targeting `target_rva`.
+fn __pft_count_lea_rva (exe: bytes, target_rva: i64) -> i64 effects(read)
+  p = bytes_ptr exe
+  sect_base = 0x80 + 4 + 20 + 0xF0
+  text_vsize = __pft_u32 p (sect_base + 8)
+  text_rva   = __pft_u32 p (sect_base + 12)
+  text_raw   = __pft_u32 p (sect_base + 20)
+  cnt = 0
+  i = 0
+  while i + 7 <= text_vsize
+    b0 = ptr_read_u8 p (text_raw + i)
+    b1 = ptr_read_u8 p (text_raw + i + 1)
+    b2 = ptr_read_u8 p (text_raw + i + 2)
+    if (b0 == 0x48 || b0 == 0x4C) && b1 == 0x8D && (b2 & 0xC7) == 0x05
+      rel = __pft_i32 p (text_raw + i + 3)
+      if (text_rva + i + 7 + rel) == target_rva
+        cnt += 1
+      end
+    end
+    i += 1
+  end
+  return cnt
+end
+
+test pe_ffi_non_ffi_binary_has_zero_overhead
+  src = "fn main () -> i64 effects(pure)\n  return 42\nend\n"
+  exe = __pft_compile_win64 src
+  p = bytes_ptr exe
+  n = bytes_len exe
+  // Must remain 2 sections (.text, .rdata) with 13 default kernel32 imports and NO LoadLibraryExA!
+  assert_eq (__pft_u16 p (0x80 + 4 + 2)) 2
+  iat_size = __pft_u32 p (0x80 + 4 + 20 + 112 + 12 * 8 + 4)
+  assert_eq iat_size ((13 + 1) * 8)
+  assert_eq (__pft_has_bytes p n "LoadLibraryExA" 14) 0
+  assert_eq (__pft_has_bytes p n "GetProcAddress" 14) 0
+  return 0
+end
+
+test pe_ffi_imports_bss_cache_and_dl_close_invalidation
+  src = "fn main () -> i64 effects(read,write,alloc,io)\n  h0 = dl_open(0)\n  h1 = dl_open(\"kernel32.dll\")\n  f  = dl_sym(h1, \"GetTickCount64\")\n  r  = ffi_call(f)\n  c  = dl_close(h1)\n  return r + c + h0\nend\n"
+  exe = __pft_compile_win64 src
+  p = bytes_ptr exe
+  n = bytes_len exe
+
+  // 3 sections (.text, .rdata, .data RW BSS), 17 kernel32 imports
+  assert_eq (__pft_u16 p (0x80 + 4 + 2)) 3
+  iat_rva  = __pft_u32 p (0x80 + 4 + 20 + 112 + 12 * 8)
+  iat_size = __pft_u32 p (0x80 + 4 + 20 + 112 + 12 * 8 + 4)
+  assert_eq iat_size ((17 + 1) * 8)
+  assert_eq (__pft_has_bytes p n "LoadLibraryExA" 14) 1
+  assert_eq (__pft_has_bytes p n "GetProcAddress" 14) 1
+  assert_eq (__pft_has_bytes p n "FreeLibrary" 11) 1
+  assert_eq (__pft_has_bytes p n "GetModuleHandleA" 16) 1
+
+  // Verify 3rd section `.data` is pure zero-init BSS (SizeOfRawData == 0, VirtualSize == 1536, chars == 0xC0000040)
+  sh2 = 0x80 + 4 + 20 + 0xF0 + 80
+  assert_eq (__pft_u32 p (sh2 + 8)) 1536
+  data_rva = __pft_u32 p (sh2 + 12)
+  assert_eq (__pft_u32 p (sh2 + 16)) 0
+  assert_eq (__pft_u32 p (sh2 + 20)) 0
+  assert_eq (__pft_u32 p (sh2 + 36)) (PE_SCN_DATA)
+
+  // Every FFI IAT slot (13=LoadLibraryExA, 14=GetProcAddress, 15=FreeLibrary, 16=GetModuleHandleA) is called!
+  hits = __pft_scan_iat_calls exe iat_rva 17
+  assert ((hits & (1 << 13)) != 0)
+  assert ((hits & (1 << 14)) != 0)
+  assert ((hits & (1 << 15)) != 0)
+  assert ((hits & (1 << 16)) != 0)
+
+  // Both `_ultra_pe_dlsym` (-118) AND `dl_close` invalidation must reference `.data + 0`!
+  assert ((__pft_count_lea_rva exe data_rva) >= 2)
+  return 0
+end
+
+test pe_ffi_win64_abi_micro_verifier_fp_and_callbacks
+  src = "fn my_cb (a, b, c, d) -> i64 effects(pure)\n  return a + b + c + d\nend\nfn main () -> i64 effects(read,write,alloc,io)\n  h = dl_open(\"msvcrt.dll\")\n  f = dl_sym(h, \"sin\")\n  ia = array i64 2; fa = array i64 2; oa = array i64 4\n  r0 = ffi_call(f, 1, 2, 3, 4, 5, 6)\n  r1 = ffi_call_fp(f, ia, 1, fa, 1, oa)\n  cb = ffi_callback_ref(fn_ref(my_cb))\n  return r0 + r1 + cb\nend\n"
+  exe = __pft_compile_win64 src
+  p = bytes_ptr exe
+  sect_base = 0x80 + 4 + 20 + 0xF0
+  text_vsize = __pft_u32 p (sect_base + 8)
+  text_raw   = __pft_u32 p (sect_base + 20)
+
+  // `.data` BSS expands from 1536 -> 2576 when ffi_callback_ref is used!
+  sh2 = sect_base + 80
+  assert_eq (__pft_u32 p (sh2 + 8)) 2576
+  data_rva = __pft_u32 p (sh2 + 12)
+  assert_eq (__pft_u32 p (sh2 + 16)) 0
+
+  // Callback registration & Win64 dispatcher both target `.data + 1536`!
+  assert ((__pft_count_lea_rva exe (data_rva + 1536)) >= 2)
+
+  // Micro-verify Win64 ABI instruction sequences in `.text`:
+  //   1. `sub rsp, 168` (`48 81 EC A8 00 00 00`) in callback dispatcher (160B XMM6..15 + 8B align)
+  //   2. `lock xadd [rcx], rax` (`F0 48 0F C1 01`) in callback slot registration
+  //   3. All 10 `movdqu [rsp+disp], xmm6..15` stores (F3 [44] 0F 7F) AND 10 loads (F3 [44] 0F 6F)
+  //   4. `movq xmm0..3, reg` (`66 48/49 0F 6E`) in Win64 ffi_call_fp
+  //   5. 16-byte aligned `sub rsp, >= 0x20` before ffi_call (6 args -> 48 + 16 = 64 = 0x40)
+  movdqu_st = 0; movdqu_ld = 0; lock_xadd = 0; movq_xmm = 0; sub_168 = 0; sub_64 = 0
+  i = 0
+  while i + 7 <= text_vsize
+    b0 = ptr_read_u8 p (text_raw + i)
+    b1 = ptr_read_u8 p (text_raw + i + 1)
+    b2 = ptr_read_u8 p (text_raw + i + 2)
+    b3 = ptr_read_u8 p (text_raw + i + 3)
+    b4 = ptr_read_u8 p (text_raw + i + 4)
+    if b0 == 0xF3 && b1 == 0x0F && b2 == 0x7F; movdqu_st += 1; end
+    if b0 == 0xF3 && b1 == 0x44 && b2 == 0x0F && b3 == 0x7F; movdqu_st += 1; end
+    if b0 == 0xF3 && b1 == 0x0F && b2 == 0x6F; movdqu_ld += 1; end
+    if b0 == 0xF3 && b1 == 0x44 && b2 == 0x0F && b3 == 0x6F; movdqu_ld += 1; end
+    if b0 == 0xF0 && b1 == 0x48 && b2 == 0x0F && b3 == 0xC1 && b4 == 0x01; lock_xadd += 1; end
+    if b0 == 0x66 && (b1 == 0x48 || b1 == 0x49) && b2 == 0x0F && b3 == 0x6E; movq_xmm += 1; end
+    if b0 == 0x48 && b1 == 0x81 && b2 == 0xEC && b3 == 0xA8 && b4 == 0x00; sub_168 += 1; end
+    if b0 == 0x48 && b1 == 0x83 && b2 == 0xEC && b3 == 0x40; sub_64 += 1; end
+    i += 1
+  end
+  assert (movdqu_st >= 10)
+  assert (movdqu_ld >= 10)
+  assert (lock_xadd >= 1)
+  assert (movq_xmm >= 4)
+  assert (sub_168 >= 1)
+  assert (sub_64 >= 1)
+
+  // Verify PE_SUBSYSTEM_GUI support on PeImportSpec
+  g_spec = pe_import_spec_from_mask (PE_FFI_IMPORTS_MASK)
+  assert_eq (pe_import_spec_set_subsystem g_spec (PE_SUBSYSTEM_GUI)) 0
+  g_code = bytes_new 16; bytes_push_u8 g_code 0xC3
+  g_exe = bytes_new 2048
+  g_sz = pe_build_x86_64_with_imports (bytes_ptr g_code) 1 0 0 0 g_spec g_exe
+  assert (g_sz >= 0x400)
+  assert_eq (pe_validate_x86_64 (bytes_ptr g_exe) g_sz) 1
+  assert_eq (__pft_u16 (bytes_ptr g_exe) (0x80 + 4 + 20 + 68)) (PE_SUBSYSTEM_GUI)
+  return 0
+end
