@@ -30,7 +30,7 @@ const SUITES: Record<string, EvalSuite> = {
 const RECOMMENDED_MODELS = [
   { tier: "Browser WebGPU Default (1.5B, 1.1 GB)", id: "qwen2.5-coder:1.5b", note: "80% Pass@1 (~1.5-2.0 s/task); best tiny coding model" },
   { tier: "Browser WebGPU Pro (3B, 2.1 GB)", id: "qwen2.5-coder:3b", note: "80% Pass@3 w/ V2 Spock self-repair" },
-  { tier: "Gemini Nano Proxy (4B, 2.5 GB)", id: "gemma3:4b", note: "100% (2/2) Spock protocols, weaker on io compute" },
+  { tier: "Gemini Nano Proxy (4B, 2.5 GB)", id: "gemma3:4b", note: "100% (2/2) Spock protocols, weaker on fn compute" },
   { tier: "Cloudflare Workers AI (Tiny)", id: "@cf/meta/llama-3.2-3b-instruct", note: "Requires CF_ACCOUNT_ID + CF_API_TOKEN" },
   { tier: "Cloud Reference Baseline", id: "@cf/deepseek-ai/deepseek-v4.1-flash-1214", note: "100% (5/5) Pass@1 via opencode-cf / pi" },
 ];
@@ -99,12 +99,15 @@ function resolveUltraBin(flagVal?: string): string {
   const candidates = [
     flagVal,
     process.env.ULTRA_BIN,
-    join(REPO_ROOT, "target/release/ultra"),
-    join(REPO_ROOT, "target/debug/ultra"),
+    process.env.ULTRAC_BIN,
+    Bun.which("ultra") ?? undefined,
+    Bun.which("ultrac") ?? undefined,
   ].filter(Boolean) as string[];
   const found = candidates.find((p) => existsSync(p));
   if (!found) {
-    throw new Error(`Could not find \`ultra\` binary. Build it via \`cargo gc build --release\` or pass --ultra-bin <path>.`);
+    throw new Error(
+      `Could not find \`ultra\` or \`ultrac\` binary. Set ULTRA_BIN/ULTRAC_BIN, add \`ultra\` to PATH, or pass --ultra-bin <path>.`,
+    );
   }
   return resolve(found);
 }

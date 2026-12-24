@@ -6,14 +6,15 @@ import type { ChatMessage, EvalContext, EvalSuite, LLMClient, TrialResult, TurnL
 
 export const MODULES_SPEC = `UltraLang Hierarchical Module Spec (zero-ceremony modules):
 - Library directory entry point: \`lib.ultra\` (\`ultra check mylib/\` and \`ultra test mylib/\` work with NO \`main.ultra\`).
-- Executable directory entry point: \`main.ultra\` with \`io main ()\`.
+- Executable directory entry point: \`main.ultra\` with \`fn main () effects(read,write,alloc,io,trap)\`.
+- Every function uses \`fn name (params) effects(...)\` — NO \`io\` keyword! Pure arithmetic uses \`effects(pure)\`; reading a \`const\` array uses \`effects(read,trap)\`; \`bytes_*\` + \`io_write\` + \`exit\` uses \`effects(read,write,alloc,io,trap)\`.
 - Imports:
   - \`use ./sub\` or \`use ../shared\` (relative path from importing file)
   - \`use ./mylib as ml\` or \`use std/math as m\` (aliased import: call \`ml.fn_name x\`, \`m.abs_i64 x\`)
   - Diamond imports (two modules importing the same shared module) deduplicate automatically.
-- 0-token file-private visibility: ANY symbol starting with \`_\` (\`const _K = [7]\`, \`fn _f (x:i64) -> i64\`, \`io _helper (x)\`, \`struct _Box\`) is file-private and mangled per file — two files can define identical \`_FACTOR\` / \`_scale\` names with different values without colliding, and external callers (\`a._scale\`) are rejected at compile time.
+- 0-token file-private visibility: ANY symbol starting with \`_\` (\`const _K = [7]\`, \`fn _f (x) effects(pure)\`, \`struct _Box\`) is file-private and mangled per file — two files can define identical \`_FACTOR\` / \`_scale\` names with different values without colliding, and external callers (\`a._scale\`) are rejected at compile time.
 - Optional explicit \`export sym1\` lines restrict a file's public API exclusively to listed symbols (non-listed symbols become private to external callers, while inline \`test\` blocks in the same file can still call them).
-- Syntax rules: NO \`{}\` braces; NO \`f(x)\` call parens (space-separated calls; parens only to group nested expressions like \`(run_a x) + (run_b x)\`); \`const C = [10]\` read via \`const_get C 0\`; \`io name (x)\` / \`test name\` blocks end with \`end\` (or EOF for \`io\`); \`assert_eq a b\`; \`bytes_new 32\`, \`bytes_push_i64 out v\`, \`bytes_push_u8 out '\\n'\`, \`io_write 1 (bytes_ptr out) (bytes_len out)\`, \`exit 0\`.
+- Syntax rules: NO \`{}\` braces; NO \`f(x)\` call parens (space-separated calls; parens only to group nested expressions like \`(run_a x) + (run_b x)\`); \`const C = [10]\` read via \`const_get C 0\`; \`test name\` blocks end with \`end\` (do NOT put \`end\` at the end of \`fn\`); \`assert_eq a b\`; \`bytes_new 32\`, \`bytes_push_i64 out v\`, \`bytes_push_u8 out '\\n'\`, \`io_write 1 (bytes_ptr out) (bytes_len out)\`, \`exit 0\`.
 
 Output format: Return EACH file in its own fenced block with \`path=<relative/path.ultra>\`:
 \`\`\`ultra path=pkg/alpha.ultra
@@ -26,11 +27,12 @@ interface ModuleTask {
   title: string;
   requiredFiles: string[];
   prompt: string;
-  grade(rootDir: string, files: Map<string, string>, ultraBin: string): { passed: boolean; failureMode: string | null; feedback: string; verifyMs: number };
+  grade(rootDir: string, files: Map<string, string>, ultraBin: string, repoRoot: string): { passed: boolean; failureMode: string | null; feedback: string; verifyMs: number };
 }
 
-function runUltra(ultraBin: string, args: string[], cwd: string) {
-  return spawnSync(ultraBin, args, { cwd, encoding: "utf8", timeout: 15_000 });
+function runUltra(ultraBin: string, args: string[], cwd: string, repoRoot: string) {
+  const env = { ...process.env, ULTRA_LIB_PATH: process.env.ULTRA_LIB_PATH ?? join(repoRoot, "lib") };
+  return spawnSync(ultraBin, args, { cwd, env, encoding: "utf8", timeout: 15_000 });
 }
 
 const TASKS: ModuleTask[] = [
@@ -40,21 +42,21 @@ const TASKS: ModuleTask[] = [
     requiredFiles: ["pkg/alpha.ultra", "pkg/beta.ultra", "pkg/lib.ultra", "app/main.ultra"],
     prompt: `Build a 4-file hierarchical UltraLang project:
 1. \`pkg/alpha.ultra\`:
-   - File-private \`const _FACTOR = [3]\` and file-private \`io _scale (x)\` returning \`x * (const_get _FACTOR 0)\`.
-   - Public \`io alpha_val (x)\` returning \`(_scale x) + 10\`.
+   - File-private \`const _FACTOR = [3]\` and file-private \`fn _scale (x) effects(read,trap)\` returning \`x * (const_get _FACTOR 0)\`.
+   - Public \`fn alpha_val (x) effects(read,trap)\` returning \`(_scale x) + 10\`.
 2. \`pkg/beta.ultra\`:
-   - Identical file-private names \`const _FACTOR = [7]\` and \`io _scale (x)\` returning \`x * (const_get _FACTOR 0)\` (must NOT collide with \`pkg/alpha.ultra\`!).
-   - Public \`io beta_val (x)\` returning \`(_scale x) + 100\`.
+   - Identical file-private names \`const _FACTOR = [7]\` and \`fn _scale (x) effects(read,trap)\` returning \`x * (const_get _FACTOR 0)\` (must NOT collide with \`pkg/alpha.ultra\`!).
+   - Public \`fn beta_val (x) effects(read,trap)\` returning \`(_scale x) + 100\`.
 3. \`pkg/lib.ultra\`:
    - Imports \`use ./alpha\` and \`use ./beta\`.
-   - Defines \`io total (x)\` returning \`(alpha_val x) + (beta_val x)\`.
+   - Defines \`fn total (x) effects(read,trap)\` returning \`(alpha_val x) + (beta_val x)\`.
    - Includes an inline \`test pkg_smoke\` asserting \`assert_eq (alpha_val 5) 25\`, \`assert_eq (beta_val 5) 135\`, and \`assert_eq (total 5) 160\`.
 4. \`app/main.ultra\`:
    - Imports \`use ../pkg as p\`.
-   - \`io main ()\` computes \`res = p.total 5\`, prints \`160\` followed by \`'\\n'\` to fd 1 using \`bytes_new\` + \`bytes_push_i64\` + \`bytes_push_u8\` + \`io_write 1\`, and calls \`exit 0\`.
+   - \`fn main () effects(read,write,alloc,io,trap)\` computes \`res = p.total 5\`, prints \`160\` followed by \`'\\n'\` to fd 1 using \`bytes_new\` + \`bytes_push_i64\` + \`bytes_push_u8\` + \`io_write 1\`, and calls \`exit 0\`.
 
 Return ONLY the 4 fenced blocks with \`path=...\`.`,
-    grade(rootDir, files, ultraBin) {
+    grade(rootDir, files, ultraBin, repoRoot) {
       const t0 = performance.now();
       for (const req of this.requiredFiles) {
         if (!files.has(req)) {
@@ -73,32 +75,32 @@ Return ONLY the 4 fenced blocks with \`path=...\`.`,
       }
 
       // 1. `ultra check pkg/`
-      const cPkg = runUltra(ultraBin, ["check", join(rootDir, "pkg")], rootDir);
+      const cPkg = runUltra(ultraBin, ["check", join(rootDir, "pkg")], rootDir, repoRoot);
       if (cPkg.status !== 0) {
         return { passed: false, failureMode: "check_lib_failed", feedback: `ultra check pkg/ failed:\n${(cPkg.stderr || cPkg.stdout).trim().slice(0, 500)}`, verifyMs: +(performance.now() - t0).toFixed(2) };
       }
       // 2. `ultra test pkg/`
-      const tPkg = runUltra(ultraBin, ["test", join(rootDir, "pkg")], rootDir);
+      const tPkg = runUltra(ultraBin, ["test", join(rootDir, "pkg")], rootDir, repoRoot);
       if (tPkg.status !== 0) {
         return { passed: false, failureMode: "test_lib_failed", feedback: `ultra test pkg/ failed:\n${(tPkg.stderr || tPkg.stdout).trim().slice(0, 500)}`, verifyMs: +(performance.now() - t0).toFixed(2) };
       }
       // 3. `ultra check app/` + `ultra run app/`
-      const cApp = runUltra(ultraBin, ["check", join(rootDir, "app")], rootDir);
+      const cApp = runUltra(ultraBin, ["check", join(rootDir, "app")], rootDir, repoRoot);
       if (cApp.status !== 0) {
         return { passed: false, failureMode: "check_app_failed", feedback: `ultra check app/ failed:\n${(cApp.stderr || cApp.stdout).trim().slice(0, 500)}`, verifyMs: +(performance.now() - t0).toFixed(2) };
       }
-      const rApp = runUltra(ultraBin, ["run", join(rootDir, "app")], rootDir);
+      const rApp = runUltra(ultraBin, ["run", join(rootDir, "app")], rootDir, repoRoot);
       const out = (rApp.stdout ?? "").trim();
       if (rApp.status !== 0 || out !== "160") {
         return { passed: false, failureMode: "wrong_output", feedback: `ultra run app/ expected stdout "160" (rc=0), got rc=${rApp.status}, stdout="${out}", stderr="${(rApp.stderr ?? "").trim().slice(0, 200)}"`, verifyMs: +(performance.now() - t0).toFixed(2) };
       }
       // 4. Negative privacy check: external caller accessing `a._scale` MUST be rejected
       const probePath = join(rootDir, "privacy_probe.ultra");
-      writeFileSync(probePath, "use ./pkg/alpha as a\nio main ()\n  x = a._scale 5\n  exit 0\nend\n");
-      const neg = runUltra(ultraBin, ["check", probePath], rootDir);
+      writeFileSync(probePath, "use ./pkg/alpha as a\nfn main () effects(read,write,alloc,io,trap)\n  x = a._scale 5\n  exit 0\n");
+      const neg = runUltra(ultraBin, ["check", probePath], rootDir, repoRoot);
       const negErr = `${neg.stdout}\n${neg.stderr}`;
-      if (neg.status === 0 || !/does not export `_scale`/.test(negErr)) {
-        return { passed: false, failureMode: "privacy_not_enforced", feedback: `Expected external access to a._scale to fail with "does not export \`_scale\`", got rc=${neg.status}: ${negErr.slice(0, 200)}`, verifyMs: +(performance.now() - t0).toFixed(2) };
+      if (neg.status === 0 || !/(?:does not export `_scale`|cannot access private symbol:\s*_scale)/.test(negErr)) {
+        return { passed: false, failureMode: "privacy_not_enforced", feedback: `Expected external access to a._scale to fail as private, got rc=${neg.status}: ${negErr.slice(0, 200)}`, verifyMs: +(performance.now() - t0).toFixed(2) };
       }
       return { passed: true, failureMode: null, feedback: "OK", verifyMs: +(performance.now() - t0).toFixed(2) };
     },
@@ -111,15 +113,15 @@ Return ONLY the 4 fenced blocks with \`path=...\`.`,
 1. \`calc/lib.ultra\`:
    - Imports \`use std/math as m\`.
    - Declares \`export score\` (so ONLY \`score\` is exported!).
-   - Defines an internal helper \`io internal_bonus (x)\` returning \`(m.abs_i64 x) * 2\`.
-   - Defines exported \`io score (x)\` returning \`(internal_bonus x) + 1\`.
+   - Defines an internal helper \`fn internal_bonus (x) effects(pure)\` returning \`(m.abs_i64 x) * 2\`.
+   - Defines exported \`fn score (x) effects(pure)\` returning \`(internal_bonus x) + 1\`.
    - Includes an inline \`test calc_internal\` that tests BOTH \`assert_eq (internal_bonus -4) 8\` and \`assert_eq (score -4) 9\`.
 2. \`app/main.ultra\`:
    - Imports \`use ../calc as c\`.
-   - \`io main ()\` calls \`c.score -10\`, prints \`21\` + \`'\\n'\` to fd 1, and exits 0.
+   - \`fn main () effects(read,write,alloc,io,trap)\` calls \`c.score -10\`, prints \`21\` + \`'\\n'\` to fd 1, and exits 0.
 
 Return ONLY the 2 fenced blocks with \`path=...\`.`,
-    grade(rootDir, files, ultraBin) {
+    grade(rootDir, files, ultraBin, repoRoot) {
       const t0 = performance.now();
       for (const req of this.requiredFiles) {
         if (!files.has(req)) {
@@ -130,25 +132,25 @@ Return ONLY the 2 fenced blocks with \`path=...\`.`,
       if (!/use\s+std\/math\s+as\s+m\b/.test(libSrc) || !/^\s*export\s+score\b/m.test(libSrc)) {
         return { passed: false, failureMode: "missing_export_req", feedback: "calc/lib.ultra must use `use std/math as m` and `export score`.", verifyMs: +(performance.now() - t0).toFixed(2) };
       }
-      const cLib = runUltra(ultraBin, ["check", join(rootDir, "calc")], rootDir);
+      const cLib = runUltra(ultraBin, ["check", join(rootDir, "calc")], rootDir, repoRoot);
       if (cLib.status !== 0) {
         return { passed: false, failureMode: "check_lib_failed", feedback: `ultra check calc/ failed:\n${(cLib.stderr || cLib.stdout).trim().slice(0, 500)}`, verifyMs: +(performance.now() - t0).toFixed(2) };
       }
-      const tLib = runUltra(ultraBin, ["test", join(rootDir, "calc")], rootDir);
+      const tLib = runUltra(ultraBin, ["test", join(rootDir, "calc")], rootDir, repoRoot);
       if (tLib.status !== 0) {
         return { passed: false, failureMode: "test_lib_failed", feedback: `ultra test calc/ failed:\n${(tLib.stderr || tLib.stdout).trim().slice(0, 500)}`, verifyMs: +(performance.now() - t0).toFixed(2) };
       }
-      const rApp = runUltra(ultraBin, ["run", join(rootDir, "app")], rootDir);
+      const rApp = runUltra(ultraBin, ["run", join(rootDir, "app")], rootDir, repoRoot);
       const out = (rApp.stdout ?? "").trim();
       if (rApp.status !== 0 || out !== "21") {
         return { passed: false, failureMode: "wrong_output", feedback: `ultra run app/ expected "21", got rc=${rApp.status}, stdout="${out}", stderr="${(rApp.stderr ?? "").trim().slice(0, 200)}"`, verifyMs: +(performance.now() - t0).toFixed(2) };
       }
       // Negative export whitelist check
       const probePath = join(rootDir, "export_probe.ultra");
-      writeFileSync(probePath, "use ./calc as c\nio main ()\n  x = c.internal_bonus 3\n  exit 0\nend\n");
-      const neg = runUltra(ultraBin, ["check", probePath], rootDir);
+      writeFileSync(probePath, "use ./calc as c\nfn main () effects(read,write,alloc,io,trap)\n  x = c.internal_bonus 3\n  exit 0\n");
+      const neg = runUltra(ultraBin, ["check", probePath], rootDir, repoRoot);
       const negErr = `${neg.stdout}\n${neg.stderr}`;
-      if (neg.status === 0 || !/does not export `internal_bonus`/.test(negErr)) {
+      if (neg.status === 0 || !/(?:does not export `internal_bonus`|symbol not exported:\s*internal_bonus)/.test(negErr)) {
         return { passed: false, failureMode: "export_whitelist_not_enforced", feedback: `Expected c.internal_bonus to be rejected, got rc=${neg.status}: ${negErr.slice(0, 200)}`, verifyMs: +(performance.now() - t0).toFixed(2) };
       }
       return { passed: true, failureMode: null, feedback: "OK", verifyMs: +(performance.now() - t0).toFixed(2) };
@@ -159,24 +161,24 @@ Return ONLY the 2 fenced blocks with \`path=...\`.`,
     title: "4-file diamond import deduplication + aliases",
     requiredFiles: ["shared/core.ultra", "left/lib.ultra", "right/lib.ultra", "app/main.ultra"],
     prompt: `Build a 4-file diamond-import UltraLang project:
-1. \`shared/core.ultra\`: defines \`io base_val (x)\` returning \`x + 1\`.
-2. \`left/lib.ultra\`: imports \`use ../shared/core as c\`, defines \`io left_fn (x)\` returning \`(c.base_val x) * 2\`.
-3. \`right/lib.ultra\`: imports \`use ../shared/core as c\`, defines \`io right_fn (x)\` returning \`(c.base_val x) * 3\`.
-4. \`app/main.ultra\`: imports \`use ../left as l\` and \`use ../right as r\`, computes \`res = (l.left_fn 9) + (r.right_fn 9)\` (= 20 + 30 = 50), prints \`50\` + \`'\\n'\` to fd 1, and exits 0.
+1. \`shared/core.ultra\`: defines \`fn base_val (x) effects(pure)\` returning \`x + 1\`.
+2. \`left/lib.ultra\`: imports \`use ../shared/core as c\`, defines \`fn left_fn (x) effects(pure)\` returning \`(c.base_val x) * 2\`.
+3. \`right/lib.ultra\`: imports \`use ../shared/core as c\`, defines \`fn right_fn (x) effects(pure)\` returning \`(c.base_val x) * 3\`.
+4. \`app/main.ultra\`: imports \`use ../left as l\` and \`use ../right as r\`, defines \`fn main () effects(read,write,alloc,io,trap)\` that computes \`res = (l.left_fn 9) + (r.right_fn 9)\` (= 20 + 30 = 50), prints \`50\` + \`'\\n'\` to fd 1, and exits 0.
 
 Return ONLY the 4 fenced blocks with \`path=...\`.`,
-    grade(rootDir, files, ultraBin) {
+    grade(rootDir, files, ultraBin, repoRoot) {
       const t0 = performance.now();
       for (const req of this.requiredFiles) {
         if (!files.has(req)) {
           return { passed: false, failureMode: "missing_file", feedback: `Missing \`${req}\`.`, verifyMs: +(performance.now() - t0).toFixed(2) };
         }
       }
-      const cApp = runUltra(ultraBin, ["check", join(rootDir, "app")], rootDir);
+      const cApp = runUltra(ultraBin, ["check", join(rootDir, "app")], rootDir, repoRoot);
       if (cApp.status !== 0) {
         return { passed: false, failureMode: "check_app_failed", feedback: `ultra check app/ failed:\n${(cApp.stderr || cApp.stdout).trim().slice(0, 500)}`, verifyMs: +(performance.now() - t0).toFixed(2) };
       }
-      const rApp = runUltra(ultraBin, ["run", join(rootDir, "app")], rootDir);
+      const rApp = runUltra(ultraBin, ["run", join(rootDir, "app")], rootDir, repoRoot);
       const out = (rApp.stdout ?? "").trim();
       if (rApp.status !== 0 || out !== "50") {
         return { passed: false, failureMode: "wrong_output", feedback: `ultra run app/ expected "50", got rc=${rApp.status}, stdout="${out}", stderr="${(rApp.stderr ?? "").trim().slice(0, 200)}"`, verifyMs: +(performance.now() - t0).toFixed(2) };
@@ -239,7 +241,7 @@ export const modulesSuite: EvalSuite = {
             mkdirSync(dirname(abs), { recursive: true });
             writeFileSync(abs, body);
           }
-          v = task.grade(workdir, files, ctx.ultraBin);
+          v = task.grade(workdir, files, ctx.ultraBin, ctx.repoRoot);
         } finally {
           rmSync(workdir, { recursive: true, force: true });
         }

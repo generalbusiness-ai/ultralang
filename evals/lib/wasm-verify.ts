@@ -9,12 +9,12 @@ export interface WasmTooling {
 
 /**
  * Ensures `checker.wasm` and `ultrac_compiler.wasm` are available for live
- * in-browser WASM verification. Checks `--wasm-dir`, `evals/.cache/`, and
- * `/tmp/browser_llm_eval/`, and auto-builds via `ultrac` if available.
+ * in-browser WASM verification. Checks `--wasm-dir` / `evals/.cache/`,
+ * and auto-builds via `ultrac` (from ULTRAC_BIN, ULTRA_BIN, or PATH) if available.
  */
-export function ensureWasmTooling(repoRoot: string, wasmDir: string): WasmTooling {
+export function ensureWasmTooling(repoRoot: string, wasmDir: string, ultraBin?: string): WasmTooling {
   mkdirSync(wasmDir, { recursive: true });
-  const searchDirs = [wasmDir, "/tmp/browser_llm_eval"];
+  const searchDirs = [wasmDir];
   let checkerWasm: string | null = null;
   let compilerWasm: string | null = null;
 
@@ -25,24 +25,35 @@ export function ensureWasmTooling(repoRoot: string, wasmDir: string): WasmToolin
 
   if (checkerWasm && compilerWasm) return { checkerWasm, compilerWasm };
 
-  // Try to auto-build using self-hosted `ultrac` if present
+  // Auto-build using self-hosted `ultrac` (or `ultra`) from env, PATH, or `--ultra-bin`.
   const ultracCandidates = [
     process.env.ULTRAC_BIN,
-    "/tmp/ultrac_native_s3",
-    join(repoRoot, "target/release/ultrac"),
+    Bun.which("ultrac") ?? undefined,
+    ultraBin,
+    process.env.ULTRA_BIN,
+    Bun.which("ultra") ?? undefined,
   ].filter(Boolean) as string[];
   const ultrac = ultracCandidates.find((p) => existsSync(p));
-  const stdDir = join(repoRoot, "std");
+  const libDir = join(repoRoot, "lib");
 
-  if (ultrac && existsSync(stdDir)) {
+  if (ultrac && existsSync(libDir)) {
+    const env = { ...process.env, ULTRA_LIB_PATH: process.env.ULTRA_LIB_PATH ?? libDir };
     if (!checkerWasm) {
       const out = join(wasmDir, "checker.wasm");
-      const r = spawnSync(ultrac, ["build", "--native", "--target", "wasm", join(stdDir, "checker.ultra"), "-o", out, "--std-dir", stdDir], { encoding: "utf8", timeout: 30_000 });
+      const r = spawnSync(
+        ultrac,
+        ["build", "--native", "--target", "wasm", join(libDir, "std/checker.ultra"), "-o", out, "--lib-dir", libDir],
+        { encoding: "utf8", env, timeout: 30_000 },
+      );
       if (r.status === 0 && existsSync(out)) checkerWasm = out;
     }
     if (!compilerWasm) {
       const out = join(wasmDir, "ultrac_compiler.wasm");
-      const r = spawnSync(ultrac, ["build", "--native", "--target", "wasm", join(stdDir, "ultra.ultra"), "-o", out, "--std-dir", stdDir], { encoding: "utf8", timeout: 60_000 });
+      const r = spawnSync(
+        ultrac,
+        ["build", "--native", "--target", "wasm", join(libDir, "compiler/lib.ultra"), "-o", out, "--lib-dir", libDir],
+        { encoding: "utf8", env, timeout: 60_000 },
+      );
       if (r.status === 0 && existsSync(out)) compilerWasm = out;
     }
   }

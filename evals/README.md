@@ -23,12 +23,12 @@ bun evals/run.ts all @cf/deepseek-ai/deepseek-v4.1-flash-1214
 
 ## Suites
 
-1. **`browser-llm`** (`evals/suites/browser-llm.ts`) — **5 real playground tasks** using a `<= 500`-token micro-spec (`473–499` tokens across Llama/Qwen/Gemma tokenizers) in a 4K-token context budget, measuring **Pass@1 vs Pass@3** with live `ultra check`, `std/checker.wasm`, and `ultrac_compiler.wasm` → `WebAssembly.instantiate()`:
-   - `T1_collatz_steps` — `io collatz_steps (n:i64)` compiled to WASM & live-executed (`27→111`, `1→0`, `6→8`, + hidden cases)
-   - `T2_count_primes` — `io count_primes (limit:i64)` compiled to WASM & live-executed (`100→25`, `10→4`, + hidden cases)
-   - `T3_spock_door_lock` — `state DoorLock` verified by `checker.wasm` (`exhaustive:true`, `>= 3` states) + REPL transitions
+1. **`browser-llm`** (`evals/suites/browser-llm.ts`) — **5 real playground tasks** using a `<= 500`-token micro-spec (`473–499` tokens across Llama/Qwen/Gemma tokenizers) in a 4K-token context budget, measuring **Pass@1 vs Pass@3** with live `ultra check`, `lib/std/checker.ultra` (`checker.wasm`), and `lib/compiler/lib.ultra` (`ultrac_compiler.wasm`) → `WebAssembly.instantiate()`:
+   - `T1_collatz_steps` — `fn collatz_steps (n:i64) effects(pure)` compiled to WASM & live-executed (`27→111`, `1→0`, `6→8`, + hidden cases)
+   - `T2_count_primes` — `fn count_primes (limit:i64) effects(trap)` compiled to WASM & live-executed (`100→25`, `10→4`, + hidden cases)
+   - `T3_spock_door_lock` — `state DoorLock` verified by `checker.wasm` (`exhaustive:true`, `>= 3` states) + native transition behavior tests
    - `T4_spock_bug_repair` — Repair buggy `AuthProto` from exact Spock counterexample `init -> SKIP_AUTH -> ACCESS_SECRET`
-   - `T5_sum_digits_bytes` — `io sum_digits (n:i64)` using `bytes_new` + `bytes_push_i64` compiled LIVE by `ultrac_compiler.wasm`
+   - `T5_sum_digits_bytes` — `fn sum_digits (n:i64) effects(read,write,alloc,trap)` using `bytes_new` + `bytes_push_i64` compiled LIVE by `ultrac_compiler.wasm`
 2. **`modules`** (`evals/suites/modules.ts`) — **3 hierarchical module tasks** testing `lib.ultra` library directories, zero-token `_private` collision-freedom, `use ... as alias`, explicit `export` whitelists, and diamond import deduplication (`ultra check`, `ultra test`, `ultra run`, plus automated negative privacy enforcement checks).
 3. **`all`** — Runs every suite and prints a combined Markdown table + writes gitignored JSON output to `evals/results/`.
 
@@ -39,14 +39,14 @@ bun evals/run.ts all @cf/deepseek-ai/deepseek-v4.1-flash-1214
 | **Local OpenAI-compatible** (Ollama, vLLM, LM Studio, `llama-server`) | `--base-url http://127.0.0.1:11434/v1` (or `EVAL_BASE_URL=...`) + optional `--api-key` |
 | **Direct Local GGUF** (`llama-server` on PATH) | Pass a `.gguf` path as `<model>` or `--gguf /path/to/model.gguf` (auto-starts `-c 4096 -ngl 99` and cleans up) |
 | **Cloudflare Workers AI** | Export `CF_ACCOUNT_ID` and `CF_API_TOKEN`, then pass any `@cf/...` model ID |
-| **`pi` CLI provider** (`eval/run-eval.ts` convention) | Default fallback when no `--base-url` / `CF_API_TOKEN` is set (`--provider opencode-cf`) |
+| **`pi` CLI provider** | Default fallback when no `--base-url` / `CF_API_TOKEN` is set (`--provider opencode-cf`) |
 
 ### Useful Flags
 - `--turns <N>` — Max attempts per task (default: `3`, reporting both Pass@1 and Pass@3)
 - `--repair-mode <v1|v2>` — `v2` (default) escalates repair temperature (`0.0 → 0.35 → 0.50`) + `<1 ms` generic hints to escape tiny-LLM greedy echo loops; `v1` holds `temp=0.0`
 - `--tasks <id1,id2>` — Run a subset of task IDs
-- `--ultra-bin <path>` — Path to `ultra` CLI (auto-detects `target/release/ultra`)
-- `--wasm-dir <path>` — Directory containing or caching `checker.wasm` and `ultrac_compiler.wasm` (defaults to `evals/.cache/`, auto-built via `ultrac` if available)
+- `--ultra-bin <path>` — Path to `ultra` / `ultrac` CLI (auto-detects `ULTRA_BIN`, `ULTRAC_BIN`, or `PATH`)
+- `--wasm-dir <path>` — Directory containing or caching `checker.wasm` and `ultrac_compiler.wasm` (defaults to `evals/.cache/`, auto-built from `lib/std/checker.ultra` and `lib/compiler/lib.ultra` via `ultrac` if available)
 
 ## Reference Browser-LLM Benchmark Results (2026-12-19, 4K Context, Q4_K_M)
 

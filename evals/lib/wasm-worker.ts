@@ -64,7 +64,7 @@ if (mode === "compute") {
     console.log(JSON.stringify({
       ok: false,
       stage: "missing_export",
-      error: `Missing exported io function '${fnName}'. Exports: ${exportsList}`,
+      error: `Missing exported fn function '${fnName}'. Exports: ${exportsList}`,
       wasmBytes: synth.length,
       wasmMs: compileMs,
     }));

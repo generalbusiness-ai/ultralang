@@ -127,7 +127,11 @@ class PiCliClient implements LLMClient {
       ],
       { stdin: new Response(prompt), stdout: "pipe", stderr: "pipe" },
     );
-    const timer = setTimeout(() => p.kill(), 60_000);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      p.kill();
+    }, 180_000);
     const stdout = await new Response(p.stdout).text();
     const stderr = await new Response(p.stderr).text();
     await p.exited;
@@ -151,8 +155,13 @@ class PiCliClient implements LLMClient {
         }
       } catch {}
     }
-    if (!content && stderr.trim()) {
-      throw new Error(`pi CLI failed (${this.provider}/${this.model}): ${stderr.trim().slice(0, 300)}`);
+    if (!content) {
+      if (timedOut) {
+        throw new Error(`pi CLI timed out after 180s (${this.provider}/${this.model})`);
+      }
+      if (stderr.trim()) {
+        throw new Error(`pi CLI failed (${this.provider}/${this.model}): ${stderr.trim().slice(0, 300)}`);
+      }
     }
     return { content, promptTokens, outputTokens, latencyMs };
   }
@@ -208,6 +217,6 @@ export async function createClient(opts: ClientOptions): Promise<LLMClient> {
     return new OpenAICompatClient("cloudflare-ai", opts.model, cfUrl, cfToken);
   }
 
-  // Fallback to `pi` CLI (matching eval/run-eval.ts)
+  // Fallback to `pi` CLI
   return new PiCliClient(provider, opts.model);
 }

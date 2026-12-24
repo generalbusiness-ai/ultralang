@@ -127,12 +127,12 @@ interface BrowserTask {
 const TASKS: BrowserTask[] = [
   {
     id: "T1_collatz_steps",
-    title: "Collatz Steps (io + WASM)",
+    title: "Collatz Steps (fn + WASM)",
     kind: "compute",
     fnName: "collatz_steps",
     publicCases: [[["27"], "111"], [["1"], "0"], [["6"], "8"]],
     hiddenCases: [[["2"], "1"], [["3"], "7"], [["7"], "16"], [["97"], "118"]],
-    prompt: `Write an UltraLang \`io collatz_steps (n:i64)\` function that returns the number of Collatz steps to reach 1:
+    prompt: `Write an UltraLang \`fn collatz_steps (n:i64) effects(pure)\` function that returns the number of Collatz steps to reach 1:
 - While n > 1: if n is even (n % 2 == 0), set n = n / 2; else set n = n * 3 + 1; increment steps.
 - If n <= 1, return 0.
 Expected examples: collatz_steps(27) == 111, collatz_steps(1) == 0, collatz_steps(6) == 8.
@@ -140,12 +140,12 @@ Return ONLY valid UltraLang code inside \`\`\`ultra ... \`\`\`.`,
   },
   {
     id: "T2_count_primes",
-    title: "Count Primes (io + WASM)",
+    title: "Count Primes (fn + WASM)",
     kind: "compute",
     fnName: "count_primes",
     publicCases: [[["100"], "25"], [["10"], "4"]],
     hiddenCases: [[["0"], "0"], [["1"], "0"], [["2"], "1"], [["3"], "2"], [["30"], "10"], [["500"], "95"]],
-    prompt: `Write an UltraLang \`io count_primes (limit:i64)\` function that returns the count of prime numbers <= limit (return 0 if limit < 2).
+    prompt: `Write an UltraLang \`fn count_primes (limit:i64) effects(trap)\` function that returns the count of prime numbers <= limit (return 0 if limit < 2).
 Expected examples: count_primes(100) == 25, count_primes(10) == 4.
 Return ONLY valid UltraLang code inside \`\`\`ultra ... \`\`\`.`,
   },
@@ -158,10 +158,10 @@ Return ONLY valid UltraLang code inside \`\`\`ultra ... \`\`\`.`,
 - \`reg open 0..1 0\`
 - \`inv safe expr locked == 0 || open == 0\`
 - Four 0-arg transitions:
-  - \`tx UNLOCK ()\`: unlocks the door when locked == 1
-  - \`tx LOCK ()\`: locks the door when locked == 0 && open == 0
-  - \`tx OPEN ()\`: opens the door when locked == 0 && open == 0
-  - \`tx CLOSE ()\`: closes the door when open == 1
+  - \`tx UNLOCK () effects(state)\`: unlocks the door when locked == 1
+  - \`tx LOCK () effects(state)\`: locks the door when locked == 0 && open == 0
+  - \`tx OPEN () effects(state)\`: opens the door when locked == 0 && open == 0
+  - \`tx CLOSE () effects(state)\`: closes the door when open == 1
 Must pass \`ultra check\` with exhaustive:true and >= 3 reachable states.
 Return ONLY valid UltraLang code inside \`\`\`ultra ... \`\`\`.`,
   },
@@ -181,13 +181,13 @@ Return ONLY the full fixed UltraLang code inside \`\`\`ultra ... \`\`\`.`,
   },
   {
     id: "T5_sum_digits_bytes",
-    title: "Sum Digits via bytes (io + WASM)",
+    title: "Sum Digits via bytes (fn + WASM)",
     kind: "compute",
     fnName: "sum_digits",
     requireBytes: true,
     publicCases: [[["987654321"], "45"], [["0"], "0"]],
     hiddenCases: [[["7"], "7"], [["1005"], "6"], [["1234567890"], "45"], [["99999"], "45"]],
-    prompt: `Write an UltraLang \`io sum_digits (n:i64)\` function that:
+    prompt: `Write an UltraLang \`fn sum_digits (n:i64) effects(read,write,alloc,trap)\` function that:
 1. Formats non-negative integer \`n\` into a bytes buffer using \`b = bytes_new 32\` and \`bytes_push_i64 b n\`.
 2. Loops over the bytes using \`bytes_len b\` and \`bytes_get b i\` (ASCII '0' is 48, '9' is 57) and returns the sum of its decimal digits.
 Expected examples: sum_digits(987654321) == 45, sum_digits(0) == 0.
@@ -201,7 +201,7 @@ function extractCode(raw: string): string {
   const mAny = raw.match(/```[a-zA-Z0-9_-]*\s*\n([\s\S]*?)```/);
   if (mAny) return mAny[1].trim() + "\n";
   const lines = raw.split("\n");
-  const start = lines.findIndex((l) => /^\s*(io|state)\s+\w+/.test(l));
+  const start = lines.findIndex((l) => /^\s*(fn|state)\s+\w+/.test(l));
   if (start >= 0) return lines.slice(start).join("\n").trim() + "\n";
   return raw.trim() + "\n";
 }
@@ -215,8 +215,8 @@ function classifyFailure(code: string, err: string, stage: string): string {
   if (stage === "wrong_answer") return "wrong_answer";
   if (stage === "missing_bytes") return "missing_bytes_req";
   if (/[{}]/.test(code)) return "syntax_braces";
-  if (/^\s*(fn|def|function|func|int|pub\s+fn)\s+/m.test(code)) return "syntax_fn_keyword";
-  if (/^\s*io\s+\w+\s*\([^)]*\)\s*->/m.test(code)) return "syntax_return_arrow";
+  if (/^\s*(io|def|function|func|int|pub\s+fn)\s+/m.test(code)) return "syntax_fn_keyword";
+  if (/^\s*fn\s+\w+\s*\([^)]*\)\s*->/m.test(code)) return "syntax_return_arrow";
   if (/\b(bytes_new|bytes_push_i64|bytes_len|bytes_get|bytes_push_u8)\s*\(/m.test(code)) return "syntax_call_parens";
   if (/undefined variable `(true|false)`/i.test(err)) return "syntax_bool_literal";
   if (/missing.*end|unclosed|expected.*end/i.test(err)) return "syntax_missing_end";
@@ -225,28 +225,27 @@ function classifyFailure(code: string, err: string, stage: string): string {
 
 function genericHint(err: string, mode: string | null): string {
   if (/undefined variable `(true|false)`/i.test(err)) return "Hint: UltraLang has NO `true`/`false` keywords — use `1` and `0`.";
-  if (/unclosed block|missing `end`/i.test(err)) return "Hint: Every `if`, `while`, and `for` block needs its own `end` right after that block (do NOT put `end` at the end of `io` or `tx`).";
+  if (/unclosed block|missing `end`/i.test(err)) return "Hint: Every `if`, `while`, and `for` block needs its own `end` right after that block (do NOT put `end` at the end of `fn` or `tx`).";
   if (/for_range expects/i.test(err)) return "Hint: In `for i s e`, wrap compound bounds in parens like `for i 2 (limit + 1)` or `for i 0 (bytes_len b)` (or use a `while` loop).";
   if (mode === "spock_inv_violation") return "Hint: The Spock trace shows the exact transition sequence that reached an illegal state. Tighten the `guard` on the final (or offending) transition so that illegal state is unreachable, while keeping valid paths reachable.";
   if (mode === "wrong_answer") return "Hint: Your code compiled to valid WASM! Check loop bounds (`for i s e` is exclusive of `e`, so use `e + 1` or `while`), `if`/`else` `end` placement, and ASCII digit math (`'0'` = 48).";
   if (mode === "wasm_runtime_timeout") return "Hint: Infinite loop detected — ensure your loop variable advances toward termination.";
-  return "Hint: Check UltraLang syntax (no `{}`, no `f(x)` call parens, `end` closes `if`/`while`/`for`, `guard` before writes in `tx`).";
+  return "Hint: Check UltraLang syntax (no `{}`, no `f(x)` call parens, `fn name (...) effects(...)`, `end` closes `if`/`while`/`for`, `guard` before writes in `tx`).";
 }
 
-function runReplSteps(ultraBin: string, srcFile: string, steps: Array<{ tx: string }>) {
-  const input = steps.map((s) => JSON.stringify({ cmd: "step", tx: s.tx, args: [] })).join("\n") + '\n{"cmd":"state"}\n';
-  const r = spawnSync(ultraBin, ["run", "--repl", srcFile], { input, encoding: "utf8", timeout: 5000 });
-  if (r.status !== 0) return { ok: false, committed: [] as boolean[], finalState: "" };
-  const committed: boolean[] = [];
-  let finalState = "";
-  for (const line of (r.stdout ?? "").trim().split("\n").filter(Boolean)) {
-    try {
-      const j = JSON.parse(line);
-      if (j.step !== undefined) committed.push(!!j.step.committed);
-      if (j.state !== undefined) finalState = String(j.state);
-    } catch {}
-  }
-  return { ok: true, committed, finalState };
+function runStateBehaviorTest(
+  ultraBin: string,
+  repoRoot: string,
+  workdir: string,
+  name: string,
+  code: string,
+  testBlock: string,
+): { ok: boolean; err: string } {
+  const probeFile = join(workdir, `${name}_behavior.ultra`);
+  writeFileSync(probeFile, `${code.trimEnd()}\n\n${testBlock.trim()}\n`);
+  const env = { ...process.env, ULTRA_LIB_PATH: process.env.ULTRA_LIB_PATH ?? join(repoRoot, "lib") };
+  const r = spawnSync(ultraBin, ["test", probeFile], { encoding: "utf8", env, timeout: 10_000 });
+  return { ok: r.status === 0, err: (r.stderr || r.stdout || "").trim().slice(0, 300) };
 }
 
 function verifyTask(
@@ -261,7 +260,8 @@ function verifyTask(
   writeFileSync(srcFile, code);
 
   const t0 = performance.now();
-  const chk = spawnSync(ctx.ultraBin, ["check", srcFile], { encoding: "utf8", timeout: 5000 });
+  const env = { ...process.env, ULTRA_LIB_PATH: process.env.ULTRA_LIB_PATH ?? join(ctx.repoRoot, "lib") };
+  const chk = spawnSync(ctx.ultraBin, ["check", srcFile], { encoding: "utf8", env, timeout: 5000 });
   const chkMs = +(performance.now() - t0).toFixed(2);
   const chkOut = (chk.stdout ?? "").trim();
   const chkErr = (chk.stderr ?? "").trim();
@@ -326,7 +326,7 @@ function verifyTask(
 
     // Fallback if `ultrac_compiler.wasm` is unavailable: run via `ultra build --target wasm`
     const outWasm = join(workdir, `${task.id}.wasm`);
-    const b = spawnSync(ctx.ultraBin, ["build", srcFile, "--target", "wasm", "-o", outWasm], { encoding: "utf8", timeout: 10_000 });
+    const b = spawnSync(ctx.ultraBin, ["build", srcFile, "--target", "wasm", "-o", outWasm], { encoding: "utf8", env, timeout: 10_000 });
     if (b.status !== 0) {
       return { passed: false, failureMode: "wasm_compile_err", feedback: `ultra build --target wasm failed: ${(b.stderr || b.stdout).trim().slice(0, 300)}`, verifyMs: chkMs, wasmBytes: 0 };
     }
@@ -367,17 +367,35 @@ function verifyTask(
     if (!/inv\s+\w+\s+expr/.test(code) || !/tx\s+UNLOCK\b/.test(code) || !/tx\s+LOCK\b/.test(code) || !/tx\s+OPEN\b/.test(code) || !/tx\s+CLOSE\b/.test(code)) {
       return { passed: false, failureMode: "spock_behavior_or_states", feedback: "Missing required invariant or UNLOCK/LOCK/OPEN/CLOSE transitions.", verifyMs, wasmBytes: 0 };
     }
-    const rOpenLocked = runReplSteps(ctx.ultraBin, srcFile, [{ tx: "OPEN" }]);
-    const rCycle = runReplSteps(ctx.ultraBin, srcFile, [{ tx: "UNLOCK" }, { tx: "OPEN" }, { tx: "CLOSE" }, { tx: "LOCK" }]);
-    const rLockOpen = runReplSteps(ctx.ultraBin, srcFile, [{ tx: "UNLOCK" }, { tx: "OPEN" }, { tx: "LOCK" }]);
-    if (!rOpenLocked.ok || rOpenLocked.committed[0] !== false) {
-      return { passed: false, failureMode: "spock_behavior_or_states", feedback: "OPEN() must abort when locked=1.", verifyMs, wasmBytes: 0 };
-    }
-    if (!rCycle.ok || !rCycle.committed.every(Boolean)) {
-      return { passed: false, failureMode: "spock_behavior_or_states", feedback: `UNLOCK->OPEN->CLOSE->LOCK must all commit (got ${JSON.stringify(rCycle.committed)}).`, verifyMs, wasmBytes: 0 };
-    }
-    if (!rLockOpen.ok || rLockOpen.committed[2] !== false) {
-      return { passed: false, failureMode: "spock_behavior_or_states", feedback: "LOCK() must abort when open=1.", verifyMs, wasmBytes: 0 };
+    const beh = runStateBehaviorTest(
+      ctx.ultraBin,
+      ctx.repoRoot,
+      workdir,
+      task.id,
+      code,
+      `test __eval_t3_behavior
+  OPEN
+  assert_eq (reg_get open) 0
+  UNLOCK
+  assert_eq (reg_get locked) 0
+  OPEN
+  assert_eq (reg_get open) 1
+  LOCK
+  assert_eq (reg_get locked) 0
+  CLOSE
+  assert_eq (reg_get open) 0
+  LOCK
+  assert_eq (reg_get locked) 1
+end`,
+    );
+    if (!beh.ok) {
+      return {
+        passed: false,
+        failureMode: "spock_behavior_or_states",
+        feedback: `DoorLock transition behavior test failed (OPEN must block when locked=1, LOCK must block when open=1, UNLOCK->OPEN->CLOSE->LOCK must succeed): ${beh.err}`,
+        verifyMs,
+        wasmBytes: 0,
+      };
     }
     return { passed: true, failureMode: null, feedback: "OK", verifyMs, wasmBytes: 0 };
   }
@@ -386,9 +404,26 @@ function verifyTask(
   if (!/inv\s+only_authed\s+expr\s+.*(secret\s*==\s*0\s*\|\|\s*authed\s*==\s*1|authed\s*==\s*1\s*\|\|\s*secret\s*==\s*0)/.test(code)) {
     return { passed: false, failureMode: "spock_behavior_or_states", feedback: "Must keep `inv only_authed expr secret == 0 || authed == 1` unchanged.", verifyMs, wasmBytes: 0 };
   }
-  const rValid = runReplSteps(ctx.ultraBin, srcFile, [{ tx: "LOGIN" }, { tx: "ACCESS_SECRET" }]);
-  if (!rValid.ok || rValid.committed[0] !== true || rValid.committed[1] !== true || !/secret=1/.test(rValid.finalState)) {
-    return { passed: false, failureMode: "spock_behavior_or_states", feedback: `LOGIN->ACCESS_SECRET must commit both steps and reach secret=1 (state="${rValid.finalState}").`, verifyMs, wasmBytes: 0 };
+  const beh = runStateBehaviorTest(
+    ctx.ultraBin,
+    ctx.repoRoot,
+    workdir,
+    task.id,
+    code,
+    `test __eval_t4_behavior
+  LOGIN
+  ACCESS_SECRET
+  assert_eq (reg_get secret) 1
+end`,
+  );
+  if (!beh.ok) {
+    return {
+      passed: false,
+      failureMode: "spock_behavior_or_states",
+      feedback: `LOGIN->ACCESS_SECRET must succeed and reach secret=1: ${beh.err}`,
+      verifyMs,
+      wasmBytes: 0,
+    };
   }
   return { passed: true, failureMode: null, feedback: "OK", verifyMs, wasmBytes: 0 };
 }
@@ -399,7 +434,7 @@ export const browserLlmSuite: EvalSuite = {
   description: "5 playground tasks (Collatz, Primes, DoorLock, AuthProto Spock repair, bytes sum_digits) with <=500-tok micro-spec + live ultrac_compiler.wasm & checker.wasm Pass@1 vs Pass@3 self-repair.",
   tasks: TASKS.map((t) => ({ id: t.id, title: t.title })),
   async run(client: LLMClient, ctx: EvalContext): Promise<TrialResult[]> {
-    const wasm = ensureWasmTooling(ctx.repoRoot, ctx.wasmDir);
+    const wasm = ensureWasmTooling(ctx.repoRoot, ctx.wasmDir, ctx.ultraBin);
     const workerPath = resolve(ctx.evalsDir, "lib/wasm-worker.ts");
     const spec = ctx.repairMode === "v1" ? MICRO_SPEC_V1 : MICRO_SPEC_V2;
     const tokCount = client.tokenize ? await client.tokenize(spec) : null;
