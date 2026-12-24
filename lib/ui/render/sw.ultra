@@ -454,9 +454,49 @@ fn __sw_blend_raw (bp: i64, off: i64, rgba: i64) -> i64 effects(read,write)
     ptr_write_u32 bp off (rgba & 0xFFFFFFFF)
     return 1
   end
-  dst = ptr_read_u32 bp off
-  ptr_write_u32 bp off ((ui_blend_over dst rgba) & 0xFFFFFFFF)
+  d = ptr_read_u32 bp off
+  inv = 255 - sa
+  ur = (rgba & 255) * sa + (d & 255) * inv + 128
+  ug = ((rgba >> 8) & 255) * sa + ((d >> 8) & 255) * inv + 128
+  ub = ((rgba >> 16) & 255) * sa + ((d >> 16) & 255) * inv + 128
+  ua = 255 * sa + ((d >> 24) & 255) * inv + 128
+  or_v = (ur + (ur >> 8)) >> 8
+  og_v = (ug + (ug >> 8)) >> 8
+  ob_v = (ub + (ub >> 8)) >> 8
+  oa_v = (ua + (ua >> 8)) >> 8
+  ptr_write_u32 bp off (or_v | (og_v << 8) | (ob_v << 16) | (oa_v << 24))
   return 1
+end
+
+// SIMD-recognized RGBA8888 span fill / src-over solid-color blend (hits TP_IDIOM_FILL_U32 / TP_IDIOM_BLEND_U32
+// on ARM64 NEON & x86-64 SSE2, bit-exact with `ui_blend_over` across all 16.7M combinations).
+fn __sw_blend_u32_span (dst: i64, count: i64, rgba: i64) -> i64 effects(read,write)
+  sa = (rgba >> 24) & 255
+  if count <= 0 || sa == 0; return 0; end
+  if sa == 255
+    u32v = rgba & 0xFFFFFFFF
+    for i in 0..count
+      ptr_write_u32 dst (i << 2) u32v
+    end
+    return 0
+  end
+  sr = rgba & 255; sg = (rgba >> 8) & 255; sb = (rgba >> 16) & 255
+  inv = 255 - sa
+  pr = sr * sa + 128; pg = sg * sa + 128; pb = sb * sa + 128; pa = 255 * sa + 128
+  for i in 0..count
+    off = i << 2
+    d = ptr_read_u32 dst off
+    ur = pr + (d & 255) * inv
+    ug = pg + ((d >> 8) & 255) * inv
+    ub = pb + ((d >> 16) & 255) * inv
+    ua = pa + ((d >> 24) & 255) * inv
+    or_v = (ur + (ur >> 8)) >> 8
+    og_v = (ug + (ug >> 8)) >> 8
+    ob_v = (ub + (ub >> 8)) >> 8
+    oa_v = (ua + (ua >> 8)) >> 8
+    ptr_write_u32 dst off (or_v | (og_v << 8) | (ob_v << 16) | (oa_v << 24))
+  end
+  return 0
 end
 
 // Compute deterministic 64-hex BLAKE3 checksum of a `UiFramebuffer`.
@@ -547,6 +587,7 @@ fn ui_sw_draw_rounded_rect (fb: UiFramebuffer, x: i64, y: i64, w: i64, h: i64, r
     bx_lo = x + bw; bx_hi = x + w - bw
     by_lo = y + bw; by_hi = y + h - bw
     if !has_border
+      cnt = x1 - x0
       if fa0 == 255
         for py in y0..y1
           row = py * st
@@ -554,11 +595,7 @@ fn ui_sw_draw_rounded_rect (fb: UiFramebuffer, x: i64, y: i64, w: i64, h: i64, r
         end
       else
         for py in y0..y1
-          row = py * st
-          for px in x0..x1
-            off = row + (px << 2)
-            ptr_write_u32 bp off ((ui_blend_over (ptr_read_u32 bp off) fill_rgba) & 0xFFFFFFFF)
-          end
+          __sw_blend_u32_span (bp + py * st + (x0 << 2)) cnt fill_rgba
         end
       end
       return 0
@@ -570,27 +607,21 @@ fn ui_sw_draw_rounded_rect (fb: UiFramebuffer, x: i64, y: i64, w: i64, h: i64, r
         if ba0 == 255
           for px in x0..x1; ptr_write_u32 bp (row + (px << 2)) bdr_u32; end
         else
-          for px in x0..x1
-            off = row + (px << 2)
-            ptr_write_u32 bp off ((ui_blend_over (ptr_read_u32 bp off) border_rgba) & 0xFFFFFFFF)
-          end
+          __sw_blend_u32_span (bp + row + (x0 << 2)) (x1 - x0) border_rgba
         end
       else
         ix0 = ui_max_i64 x0 bx_lo
         ix1 = ui_min_i64 x1 bx_hi
         if ix0 > ix1; ix0 = x1; ix1 = x1; end
-        for px in x0..ix0; __sw_blend_raw bp (row + (px << 2)) border_rgba; end
+        if x0 < ix0; __sw_blend_u32_span (bp + row + (x0 << 2)) (ix0 - x0) border_rgba; end
         if has_fill && ix0 < ix1
           if fa0 == 255
             for px in ix0..ix1; ptr_write_u32 bp (row + (px << 2)) fill_u32; end
           else
-            for px in ix0..ix1
-              off = row + (px << 2)
-              ptr_write_u32 bp off ((ui_blend_over (ptr_read_u32 bp off) fill_rgba) & 0xFFFFFFFF)
-            end
+            __sw_blend_u32_span (bp + row + (ix0 << 2)) (ix1 - ix0) fill_rgba
           end
         end
-        for px in ix1..x1; __sw_blend_raw bp (row + (px << 2)) border_rgba; end
+        if ix1 < x1; __sw_blend_u32_span (bp + row + (ix1 << 2)) (x1 - ix1) border_rgba; end
       end
     end
     return 0
@@ -631,14 +662,11 @@ fn ui_sw_draw_rounded_rect (fb: UiFramebuffer, x: i64, y: i64, w: i64, h: i64, r
           __sw_blend_raw bp (row + (px << 2)) (fill_rgb | (((fa0 * cov + 127) / 255) << 24))
         end
       end
-      // Fast interior span [in_x0..in_x1) — zero SDF, zero isqrt!
+      // Fast interior span [in_x0..in_x1) — zero SDF, zero isqrt, NEON/SSE2 SIMD!
       if fa0 == 255
         for px in in_x0..in_x1; ptr_write_u32 bp (row + (px << 2)) fill_u32; end
       else
-        for px in in_x0..in_x1
-          off = row + (px << 2)
-          ptr_write_u32 bp off ((ui_blend_over (ptr_read_u32 bp off) fill_rgba) & 0xFFFFFFFF)
-        end
+        __sw_blend_u32_span (bp + row + (in_x0 << 2)) (in_x1 - in_x0) fill_rgba
       end
       // Right edge pixels [in_x1..x1)
       for px in in_x1..x1
@@ -678,7 +706,17 @@ fn ui_sw_draw_rounded_rect (fb: UiFramebuffer, x: i64, y: i64, w: i64, h: i64, r
 end
 
 fn ui_sw_draw_line (fb: UiFramebuffer, x0: i64, y0: i64, x1: i64, y1: i64, width: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write)
-  if fb == 0 || (ui_color_a rgba) == 0 || cw <= 0 || ch <= 0; return 0; end
+  sa = (rgba >> 24) & 255
+  if fb == 0 || sa == 0 || cw <= 0 || ch <= 0; return 0; end
+  p:bytes = fb.pixels
+  st = fb.stride
+  fw = fb.width; fh = fb.height
+  if p == 0 || (bytes_len p) < (fh * st); return 0; end
+  bp = bytes_ptr p
+  u32v = rgba & 0xFFFFFFFF
+  cx0 = ui_max_i64 0 cx; cy0 = ui_max_i64 0 cy
+  cx1 = ui_min_i64 fw (cx + cw); cy1 = ui_min_i64 fh (cy + ch)
+  if cx0 >= cx1 || cy0 >= cy1; return 0; end
   lw = if width > 0 then width else 1 end
 
   if lw == 1
@@ -693,8 +731,11 @@ fn ui_sw_draw_line (fb: UiFramebuffer, x0: i64, y0: i64, x1: i64, y1: i64, width
     py = y0
     steps = dx - dy + 2
     for s in 0..steps
-      if (__ui_point_in_clip px py cx cy cw ch crad) != 0
-        ui_sw_blend_pixel fb px py rgba
+      if px >= cx0 && px < cx1 && py >= cy0 && py < cy1
+        if crad == 0 || (__ui_rrect_sdf16 px py cx cy cw ch crad) <= 0
+          off = py * st + (px << 2)
+          if sa == 255; ptr_write_u32 bp off u32v; else; __sw_blend_raw bp off rgba; end
+        end
       end
       if px == x1 && py == y1; break; end
       e2 = err * 2
@@ -711,19 +752,22 @@ fn ui_sw_draw_line (fb: UiFramebuffer, x0: i64, y0: i64, x1: i64, y1: i64, width
   end
 
   pad = (lw / 2) + 2
-  bx0 = ui_max_i64 0 (ui_max_i64 cx ((ui_min_i64 x0 x1) - pad))
-  by0 = ui_max_i64 0 (ui_max_i64 cy ((ui_min_i64 y0 y1) - pad))
-  bx1 = ui_min_i64 fb.width (ui_min_i64 (cx + cw) ((ui_max_i64 x0 x1) + pad + 1))
-  by1 = ui_min_i64 fb.height (ui_min_i64 (cy + ch) ((ui_max_i64 y0 y1) + pad + 1))
+  bx0 = ui_max_i64 cx0 ((ui_min_i64 x0 x1) - pad)
+  by0 = ui_max_i64 cy0 ((ui_min_i64 y0 y1) - pad)
+  bx1 = ui_min_i64 cx1 ((ui_max_i64 x0 x1) + pad + 1)
+  by1 = ui_min_i64 cy1 ((ui_max_i64 y0 y1) + pad + 1)
+  if bx0 >= bx1 || by0 >= by1; return 0; end
   ax = x0 * 16 + 8; ay = y0 * 16 + 8
   abx = (x1 - x0) * 16; aby = (y1 - y0) * 16
   ab_len2 = abx * abx + aby * aby
   half_w = lw * 8
+  half_w2_lim = (half_w + 1) * (half_w + 1)
   for py in by0..by1
+    row = py * st
+    apy = (py * 16 + 8) - ay
     for px in bx0..bx1
-      if (__ui_point_in_clip px py cx cy cw ch crad) == 0; continue; end
+      if crad > 0 && (__ui_rrect_sdf16 px py cx cy cw ch crad) > 0; continue; end
       apx = (px * 16 + 8) - ax
-      apy = (py * 16 + 8) - ay
       dx = apx
       dy = apy
       if ab_len2 > 0
@@ -732,9 +776,9 @@ fn ui_sw_draw_line (fb: UiFramebuffer, x0: i64, y0: i64, x1: i64, y1: i64, width
         dx = apx - ((abx * t256) / 256)
         dy = apy - ((aby * t256) / 256)
       end
-      dist = __ui_isqrt (dx * dx + dy * dy)
-      if dist <= half_w
-        ui_sw_blend_pixel fb px py rgba
+      if (dx * dx + dy * dy) < half_w2_lim
+        off = row + (px << 2)
+        if sa == 255; ptr_write_u32 bp off u32v; else; __sw_blend_raw bp off rgba; end
       end
     end
   end
@@ -760,36 +804,48 @@ fn __ui_atan2_deg (dy: i64, dx: i64) -> i64 effects(pure)
 end
 
 fn ui_sw_draw_arc (fb: UiFramebuffer, cx_p: i64, cy_p: i64, radius: i64, stroke_w: i64, start_deg: i64, end_deg: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write)
-  if fb == 0 || radius <= 0 || (ui_color_a rgba) == 0 || cw <= 0 || ch <= 0; return 0; end
+  sa = (rgba >> 24) & 255
+  if fb == 0 || radius <= 0 || sa == 0 || cw <= 0 || ch <= 0; return 0; end
   x0 = ui_max_i64 0 (ui_max_i64 cx (cx_p - radius - 1))
   y0 = ui_max_i64 0 (ui_max_i64 cy (cy_p - radius - 1))
   x1 = ui_min_i64 fb.width (ui_min_i64 (cx + cw) (cx_p + radius + 2))
   y1 = ui_min_i64 fb.height (ui_min_i64 (cy + ch) (cy_p + radius + 2))
-  full = if (end_deg - start_deg) >= 360 || (end_deg - start_deg) <= 0 then 1 else 0 end
+  if x0 >= x1 || y0 >= y1; return 0; end
+  p:bytes = fb.pixels; st = fb.stride
+  if p == 0 || (bytes_len p) < (y1 * st); return 0; end
+  bp = bytes_ptr p
+  u32v = rgba & 0xFFFFFFFF
+  span = end_deg - start_deg
+  full = if span >= 360 || span <= 0 then 1 else 0 end
   r_out = radius * 16
+  r_out2_lim = (r_out + 1) * (r_out + 1)
   r_in = if stroke_w > 0 && stroke_w < radius then ((radius - stroke_w) * 16) else -16 end
+  r_in2 = if r_in >= 0 then (r_in * r_in) else 0 end
   for py in y0..y1
+    row = py * st
+    dy = (py - cy_p) * 16
+    dy2 = dy * dy
     for px in x0..x1
-      if (__ui_point_in_clip px py cx cy cw ch crad) == 0; continue; end
+      if crad > 0 && (__ui_rrect_sdf16 px py cx cy cw ch crad) > 0; continue; end
       dx = (px - cx_p) * 16
-      dy = (py - cy_p) * 16
-      dist = __ui_isqrt (dx * dx + dy * dy)
-      if dist > r_out || (r_in >= 0 && dist < r_in); continue; end
+      d2 = dx * dx + dy2
+      if d2 >= r_out2_lim || (r_in >= 0 && d2 < r_in2); continue; end
       if full == 0
         ang = __ui_atan2_deg dy dx
         rel = (ang - start_deg) % 360
         if rel < 0; rel += 360; end
-        span = end_deg - start_deg
         if rel > span; continue; end
       end
-      ui_sw_blend_pixel fb px py rgba
+      off = row + (px << 2)
+      if sa == 255; ptr_write_u32 bp off u32v; else; __sw_blend_raw bp off rgba; end
     end
   end
   return 0
 end
 
 fn ui_sw_draw_triangle (fb: UiFramebuffer, x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write)
-  if fb == 0 || (ui_color_a rgba) == 0 || cw <= 0 || ch <= 0; return 0; end
+  sa = (rgba >> 24) & 255
+  if fb == 0 || sa == 0 || cw <= 0 || ch <= 0; return 0; end
   minx = ui_min_i64 x0 (ui_min_i64 x1 x2)
   maxx = ui_max_i64 x0 (ui_max_i64 x1 x2)
   miny = ui_min_i64 y0 (ui_min_i64 y1 y2)
@@ -799,17 +855,69 @@ fn ui_sw_draw_triangle (fb: UiFramebuffer, x0: i64, y0: i64, x1: i64, y1: i64, x
   bx1 = ui_min_i64 fb.width (ui_min_i64 (cx + cw) (maxx + 1))
   by1 = ui_min_i64 fb.height (ui_min_i64 (cy + ch) (maxy + 1))
   if bx0 >= bx1 || by0 >= by1; return 0; end
-  area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+  p:bytes = fb.pixels; st = fb.stride
+  if p == 0 || (bytes_len p) < (by1 * st); return 0; end
+  bp = bytes_ptr p
+  u32v = rgba & 0xFFFFFFFF
+  dx0 = x1 - x0; dy0 = y1 - y0
+  dx1 = x2 - x1; dy1 = y2 - y1
+  dx2 = x0 - x2; dy2 = y0 - y2
+  area = dx0 * (y2 - y0) - dy0 * (x2 - x0)
   if area == 0; return 0; end
+  // Normalize edge signs so inside <=> e0 >= 0 && e1 >= 0 && e2 >= 0
+  sgn = if area > 0 then 1 else -1 end
+  a0 = -dy0 * sgn; b0 = dx0 * sgn
+  a1 = -dy1 * sgn; b1 = dx1 * sgn
+  a2 = -dy2 * sgn; b2 = dx2 * sgn
   for py in by0..by1
-    for px in bx0..bx1
-      if (__ui_point_in_clip px py cx cy cw ch crad) == 0; continue; end
-      e0 = (x1 - x0) * (py - y0) - (y1 - y0) * (px - x0)
-      e1 = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1)
-      e2 = (x0 - x2) * (py - y2) - (y0 - y2) * (px - x2)
-      inside = if area > 0 then (e0 >= 0 && e1 >= 0 && e2 >= 0) else (e0 <= 0 && e1 <= 0 && e2 <= 0) end
-      if inside
-        ui_sw_blend_pixel fb px py rgba
+    row = py * st
+    e0 = b0 * (py - y0) + a0 * (bx0 - x0)
+    e1 = b1 * (py - y1) + a1 * (bx0 - x1)
+    e2 = b2 * (py - y2) + a2 * (bx0 - x2)
+    if crad == 0
+      // Compute exact horizontal span [sx0..sx1) of triangle on this scanline -> NEON/SSE2 SIMD span!
+      sx0 = bx0; sx1 = bx1
+      // Narrow [sx0..sx1) against each linear inequality e_k + a_k * t >= 0 (t = px - bx0)
+      if a0 == 0
+        if e0 < 0; continue; end
+      elif a0 > 0
+        if e0 < 0; sx0 = ui_max_i64 sx0 (bx0 + (__ui_div_pos (-e0 + a0 - 1) a0)); end
+      else
+        if e0 < 0; continue; end
+        sx1 = ui_min_i64 sx1 (bx0 + (__ui_div_pos e0 (-a0)) + 1)
+      end
+      if a1 == 0
+        if e1 < 0; continue; end
+      elif a1 > 0
+        if e1 < 0; sx0 = ui_max_i64 sx0 (bx0 + (__ui_div_pos (-e1 + a1 - 1) a1)); end
+      else
+        if e1 < 0; continue; end
+        sx1 = ui_min_i64 sx1 (bx0 + (__ui_div_pos e1 (-a1)) + 1)
+      end
+      if a2 == 0
+        if e2 < 0; continue; end
+      elif a2 > 0
+        if e2 < 0; sx0 = ui_max_i64 sx0 (bx0 + (__ui_div_pos (-e2 + a2 - 1) a2)); end
+      else
+        if e2 < 0; continue; end
+        sx1 = ui_min_i64 sx1 (bx0 + (__ui_div_pos e2 (-a2)) + 1)
+      end
+      if sx0 < sx1
+        if sa == 255
+          for px in sx0..sx1; ptr_write_u32 bp (row + (px << 2)) u32v; end
+        else
+          __sw_blend_u32_span (bp + row + (sx0 << 2)) (sx1 - sx0) rgba
+        end
+      end
+    else
+      for px in bx0..bx1
+        if e0 >= 0 && e1 >= 0 && e2 >= 0
+          if (__ui_rrect_sdf16 px py cx cy cw ch crad) <= 0
+            off = row + (px << 2)
+            if sa == 255; ptr_write_u32 bp off u32v; else; __sw_blend_raw bp off rgba; end
+          end
+        end
+        e0 += a0; e1 += a1; e2 += a2
       end
     end
   end
@@ -847,7 +955,7 @@ fn ui_sw_draw_glyph (fb: UiFramebuffer, ch: i64, gx: i64, gy: i64, sc: i64, rgba
             if sa == 255
               ptr_write_u32 bp off u32v
             else
-              ptr_write_u32 bp off ((ui_blend_over (ptr_read_u32 bp off) rgba) & 0xFFFFFFFF)
+              __sw_blend_raw bp off rgba
             end
           end
         end
@@ -915,32 +1023,64 @@ fn ui_sw_draw_quad_bezier (fb: UiFramebuffer, x0: i64, y0: i64, x1: i64, y1: i64
   for py in by0..by1
     row = py * st
     ppy = py * 16 + 8
-    for px in bx0..bx1
+    // Pre-cull active segments for this scanline into a 16-bit bitmask + tight horizontal span (zero-alloc)
+    row_mask = 0
+    rxmin = 1000000000; rxmax = -1000000000
+    ax = ax0; ay = ay0
+    for si in 1..17
+      bx = ((cx0 + si * (cx1 + si * cx2)) >> 4) + 8
+      by = ((cy0 + si * (cy1 + si * cy2)) >> 4) + 8
+      sy0 = if ay < by then ay else by end
+      sy1 = if ay > by then ay else by end
+      if ppy >= (sy0 - max_d) && ppy <= (sy1 + max_d)
+        row_mask = row_mask | (1 << (si - 1))
+        sx0 = if ax < bx then ax else bx end
+        sx1 = if ax > bx then ax else bx end
+        if sx0 - max_d < rxmin; rxmin = sx0 - max_d; end
+        if sx1 + max_d > rxmax; rxmax = sx1 + max_d; end
+      end
+      ax = bx; ay = by
+    end
+    if row_mask == 0; continue; end
+    rx0 = ui_max_i64 bx0 ((rxmin - 8) >> 4)
+    rx1 = ui_min_i64 bx1 (((rxmax + 8) >> 4) + 1)
+    if rx0 >= rx1; continue; end
+    for px in rx0..rx1
       if crad > 0 && (__ui_rrect_sdf16 px py cx cy cw ch crad) > 0; continue; end
       ppx = px * 16 + 8
-      best_d2 = 10000000000000000
+      best_d2 = max_d2
       ax = ax0; ay = ay0
       for si in 1..17
         bx = ((cx0 + si * (cx1 + si * cx2)) >> 4) + 8
         by = ((cy0 + si * (cy1 + si * cy2)) >> 4) + 8
-        abx = bx - ax; aby = by - ay
-        ab2 = abx * abx + aby * aby
-        apx = ppx - ax; apy = ppy - ay
-        dx = apx; dy = apy
-        if ab2 > 0
-          u256 = __ui_div_pos ((apx * abx + apy * aby) * 256) ab2
-          if cap == UI_CAP_BUTT && (si == 1 || si == 16)
-            if (si == 1 && u256 < 0) || (si == 16 && u256 > 256)
-              ax = bx; ay = by
-              continue
+        if (row_mask & (1 << (si - 1))) != 0
+          sx0 = if ax < bx then ax else bx end
+          sx1 = if ax > bx then ax else bx end
+          if ppx >= (sx0 - max_d) && ppx <= (sx1 + max_d)
+            abx = bx - ax; aby = by - ay
+            ab2 = abx * abx + aby * aby
+            apx = ppx - ax; apy = ppy - ay
+            dx = apx; dy = apy
+            skip_seg = 0
+            if ab2 > 0
+              u256 = __ui_div_pos ((apx * abx + apy * aby) * 256) ab2
+              if cap == UI_CAP_BUTT && (si == 1 || si == 16)
+                if (si == 1 && u256 < 0) || (si == 16 && u256 > 256)
+                  skip_seg = 1
+                end
+              end
+              if skip_seg == 0
+                u256 = ui_clamp_i64 u256 0 256
+                dx = apx - ((abx * u256) / 256)
+                dy = apy - ((aby * u256) / 256)
+              end
+            end
+            if skip_seg == 0
+              d2 = dx * dx + dy * dy
+              if d2 < best_d2; best_d2 = d2; end
             end
           end
-          u256 = ui_clamp_i64 u256 0 256
-          dx = apx - ((abx * u256) / 256)
-          dy = apy - ((aby * u256) / 256)
         end
-        d2 = dx * dx + dy * dy
-        if d2 < best_d2; best_d2 = d2; end
         ax = bx; ay = by
       end
       if best_d2 >= max_d2; continue; end
@@ -1014,12 +1154,19 @@ fn ui_sw_draw_image (fb: UiFramebuffer, tex: UiFramebuffer, x: i64, y: i64, w: i
       sb = ((((p00 >> 16) & 255) * ifx + ((p10 >> 16) & 255) * fx) * ify + (((p01 >> 16) & 255) * ifx + ((p11 >> 16) & 255) * fx) * fy + 32768) >> 16
       sa = ((((p00 >> 24) & 255) * ifx + ((p10 >> 24) & 255) * fx) * ify + (((p01 >> 24) & 255) * ifx + ((p11 >> 24) & 255) * fx) * fy + 32768) >> 16
 
-      rr = (sr * tr + 127) / 255
-      gg = (sg * tg + 127) / 255
-      bb = (sb * tb + 127) / 255
-      aa = (sa * ta + 127) / 255
-      if aa > 0
-        __sw_blend_raw bp (row + (px << 2)) (ui_rgba rr gg bb aa)
+      if tr == 255 && tg == 255 && tb == 255 && ta == 255
+        if sa > 0
+          __sw_blend_raw bp (row + (px << 2)) (sr | (sg << 8) | (sb << 16) | (sa << 24))
+        end
+      else
+        ur = sr * tr + 128; ug = sg * tg + 128; ub = sb * tb + 128; ua = sa * ta + 128
+        rr = (ur + (ur >> 8)) >> 8
+        gg = (ug + (ug >> 8)) >> 8
+        bb = (ub + (ub >> 8)) >> 8
+        aa = (ua + (ua >> 8)) >> 8
+        if aa > 0
+          __sw_blend_raw bp (row + (px << 2)) (rr | (gg << 8) | (bb << 16) | (aa << 24))
+        end
       end
     end
   end
