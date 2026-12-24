@@ -252,7 +252,9 @@ code artifacts can never be linked or hot-swapped across versions.
      input + output BPE tokens (including spec overhead), wall-clock time to
      green, and native execution latency.
 4. **Vertical slice 4 (Metal GPU backend):** Lower pure fused array kernels to
-   Apple Silicon Metal shaders directly from `ultra-ir`.
+   Apple Silicon Metal shaders directly from `ultra-ir`. *(Superseded and
+   specified in full — covering dependency-free Metal MSL and CUDA PTX backends —
+   by [RFD0031](RFD0031-gpu-backends.md).)*
 
 ## Drawbacks
 
@@ -326,7 +328,7 @@ high token burn, silent UB/protocol bugs, and cold-restart deployments.
   Metal GPU before running the first eval?
   - *Recommendation:* Run the first eval on CPU native + model checker + live
     hot-swap first to validate the language hypothesis before investing in GPU
-    tiling.
+    tiling. *(Deferred during v0; now designed in [RFD0031](RFD0031-gpu-backends.md).)*
 - **Q3 (Wire syntax encoding):** Should the initial wire format use explicit
   `@n` refs (`sub @3 @0`) or purely positional/letter refs (`sub d a`) to save
   ~1 BPE token per ref?
