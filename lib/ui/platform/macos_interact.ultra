@@ -1,0 +1,711 @@
+// UltraLang UI Toolkit: macOS Native Interaction Layer (`ui/platform/macos_interact`, RFD0033 M4)
+//
+// 100% pure UltraLang (`dl_open`/`dl_sym`/`ffi_call`/`ffi_call_fp`/`ffi_callback_ref`, zero `.m`/`.c`).
+// Wires four native macOS desktop interaction pillars onto `UiScene`, `UiMacWindow`, `UiMetalRenderer`,
+// `UiTextField`, `UiKeyRouter`, and `UiMacWindowDelegate`:
+//   1. Throttled Live Resize (`UiMacLiveResize`): `windowDidResize:` -> display-refresh throttle ->
+//      `UI_EVT_RESIZE` -> `UiScene` relayout -> CG/SW `ui_macos_present` and/or Metal `CAMetalLayer` present.
+//   2. Automatic Cursor Rects & `NSTrackingArea` (`UiCursorMap`, `UiMacCursorState`,
+//      `ui_macos_cursor_for_scene`, `ui_macos_view_install_tracking_area`, `ui_macos_cursor_apply_tracked`).
+//   3. Complete Keyboard Plumbing (`ui_macos_perform_key_equivalent`, `ui_macos_focus_traverse`,
+//      `ui_macos_field_handle_key` with Cmd+A/C/V/X/Z/Shift+Cmd+Z -> live `NSPasteboard` + undo/redo,
+//      `ui_macos_dispatch_key` across `UiKeyRouter` -> menu equivalents -> focus ring -> widgets).
+//   4. Precise Trackpad Scroll & Momentum Phases (`UiScrollMomentum`, `ui_macos_scroll_apply`).
+
+use ui/core
+use ui/sem
+use ui/event
+use ui/framebuffer
+use ui/gpu_abi
+use ui/routing
+use ui/text/field
+use ui/app/scene
+use ui/platform/macos
+use ui/platform/macos_ext
+use ui/render/metal
+
+// =============================================================================
+// 1. Throttled Live Resize (`windowDidResize:` -> Relayout -> CG/SW & Metal Present)
+// =============================================================================
+
+struct UiMacLiveResize
+  plat:            UiMacPlatform
+  win:             UiMacWindow
+  scene:           UiScene
+  metal:           UiMetalRenderer // optional (0 for SW/CG-only)
+  metal_fl:        UiFrameBuffers  // optional Metal display list rebuilt on resize
+  delegate:        UiMacWindowDelegate
+  build_fn:        i64             // pure fn_ref (user_ctx, scene) -> i64
+  metal_build_fn:  i64             // optional pure fn_ref (user_ctx, fl, w, h) -> i64
+  user_ctx:        i64
+  min_interval_ns: i64             // throttle interval (default 16_666_666 ns = 60 Hz)
+  last_present_ns: i64
+  pending_w:       i64
+  pending_h:       i64
+  has_pending:     i64
+  resize_events:   i64             // total windowDidResize: notifications seen
+  presents_done:   i64             // actual throttled relayout+presents executed
+  throttled_skips: i64             // intermediate bursts coalesced by throttle
+end
+
+reg _uimi_active_lr = 0
+
+// Pure callback invoked synchronously by `UiMacWindowDelegate`'s `windowDidResize:`.
+// Records the latest size immediately and flags `has_pending = 1` (never does heavy I/O inside pure fn_ref).
+fn __uimi_on_win_resize (ctx:i64, new_w:i64, new_h:i64) -> i64 effects(read,write)
+  lr:UiMacLiveResize = ctx
+  if lr == 0 || new_w <= 0 || new_h <= 0; return 0; end
+  lr.resize_events = lr.resize_events + 1
+  lr.pending_w     = new_w
+  lr.pending_h     = new_h
+  lr.has_pending   = 1
+  return 0
+end
+
+fn ui_macos_live_resize_new (win:UiMacWindow, sc:UiScene, build_fn:i64, user_ctx:i64) -> UiMacLiveResize effects(read,write,alloc)
+  lr = alloc UiMacLiveResize
+  lr.plat            = if win != 0 then win.plat else 0 end
+  lr.win             = win
+  lr.scene           = sc
+  lr.metal           = 0
+  lr.metal_fl        = 0
+  lr.delegate        = 0
+  lr.build_fn        = build_fn
+  lr.metal_build_fn  = 0
+  lr.user_ctx        = user_ctx
+  lr.min_interval_ns = 16666666 // 60 Hz display refresh throttle
+  lr.last_present_ns = 0
+  lr.pending_w       = if sc != 0 then sc.width else 0 end
+  lr.pending_h       = if sc != 0 then sc.height else 0 end
+  lr.has_pending     = 0
+  lr.resize_events   = 0
+  lr.presents_done   = 0
+  lr.throttled_skips = 0
+  return lr
+end
+
+fn ui_macos_live_resize_attach_metal (lr:UiMacLiveResize, mr:UiMetalRenderer, fl:UiFrameBuffers, metal_build_fn:i64) -> i64 effects(read,write)
+  if lr == 0; return UI_ERR_INVALID_ARG; end
+  lr.metal          = mr
+  lr.metal_fl       = fl
+  lr.metal_build_fn = metal_build_fn
+  return UI_OK
+end
+
+// Install the live `NSWindowDelegate` on `lr.win` wired to `lr`.
+fn ui_macos_live_resize_install (lr:UiMacLiveResize) -> i64 effects(read,write,alloc,io,state)
+  if lr == 0 || lr.win == 0; return UI_ERR_INVALID_ARG; end
+  del:UiMacWindowDelegate = ui_macos_window_install_delegate lr.win (fn_ref(__uimi_on_win_resize)) 0 lr
+  lr.delegate = del
+  reg_set _uimi_active_lr lr
+  return if del != 0 then UI_OK else UI_ERR_UNSUPPORTED end
+end
+
+// Phase A of throttled live resize: checks for pending `windowDidResize:` (or window size delta)
+// and enforces display-refresh throttling (`min_interval_ns`, bypass with `force != 0`).
+// When ready, ingests `UI_EVT_RESIZE` into `lr.scene` and returns `1` so the caller can rebuild
+// the declarative scene (with any effects, including `trap`/`io`) and call `ui_macos_live_resize_finish_step`.
+// Returns `0` when no resize is pending or throttled.
+fn ui_macos_live_resize_begin_step (lr:UiMacLiveResize, force:i64) -> i64 effects(read,write,alloc,io)
+  if lr == 0 || lr.scene == 0; return 0; end
+  if lr.win != 0 && (lr.has_pending == 0 || lr.delegate == 0)
+    if lr.win.width > 0 && lr.win.height > 0 && (lr.win.width != lr.scene.width || lr.win.height != lr.scene.height)
+      if lr.has_pending == 0 || lr.pending_w != lr.win.width || lr.pending_h != lr.win.height
+        lr.pending_w     = lr.win.width
+        lr.pending_h     = lr.win.height
+        lr.has_pending   = 1
+        lr.resize_events = lr.resize_events + 1
+      end
+    end
+  end
+  if lr.has_pending == 0; return 0; end
+
+  now_ns = clock_ns
+  if force == 0 && lr.last_present_ns != 0 && lr.min_interval_ns > 0
+    if (now_ns - lr.last_present_ns) < lr.min_interval_ns
+      lr.throttled_skips = lr.throttled_skips + 1
+      return 0
+    end
+  end
+
+  nw = lr.pending_w
+  nh = lr.pending_h
+  lr.has_pending = 0
+  lr.last_present_ns = now_ns
+
+  ev:UiEvent = ui_event_resize nw nh
+  ui_scene_ingest_event lr.scene ev
+  return 1
+end
+
+// Phase B of throttled live resize: SW-rasterizes `lr.scene` and presents onto CG/SW `CALayer`
+// and/or Retina Metal `CAMetalLayer` at native backing scale.
+fn ui_macos_live_resize_finish_step (lr:UiMacLiveResize) -> i64 effects(read,write,alloc,io)
+  if lr == 0 || lr.scene == 0; return 0; end
+  nw = lr.scene.width
+  nh = lr.scene.height
+  ui_scene_render_sw lr.scene
+
+  if lr.win != 0 && lr.win.ns_window != 0
+    if lr.metal != 0 && lr.metal_fl != 0 && lr.metal.metal_layer != 0
+      wsc = ui_macos_window_backing_scale lr.win
+      ui_frame_buffers_clear lr.metal_fl nw nh 0.08f32 0.10f32 0.14f32 1.0f32
+      lr.metal_fl.scale = f32_from_f64 wsc
+      if lr.metal_build_fn != 0
+        call_ind lr.metal_build_fn lr.user_ctx lr.metal_fl nw nh
+      end
+      ui_metal_present_window lr.metal lr.metal_fl 0
+    else
+      ui_macos_present lr.win lr.scene.fb
+    end
+  end
+
+  lr.presents_done = lr.presents_done + 1
+  return 1
+end
+
+// Convenience single-call step when `lr.build_fn` is a pure `fn_ref`.
+fn ui_macos_live_resize_step (lr:UiMacLiveResize, force:i64) -> i64 effects(read,write,alloc,io)
+  if (ui_macos_live_resize_begin_step lr force) == 0; return 0; end
+  if lr.build_fn != 0
+    call_ind lr.build_fn lr.user_ctx lr.scene
+  end
+  return ui_macos_live_resize_finish_step lr
+end
+
+fn ui_macos_live_resize_destroy (lr:UiMacLiveResize) -> i64 effects(read,write,alloc,io,state)
+  if lr == 0; return 0; end
+  if lr.delegate != 0 && lr.win != 0
+    ui_macos_window_remove_delegate lr.win lr.delegate
+    lr.delegate = 0
+  end
+  if (reg_get _uimi_active_lr) == lr
+    reg_set _uimi_active_lr 0
+  end
+  return 0
+end
+
+// =============================================================================
+// 2. Automatic Cursor Rects & AppKit `NSTrackingArea`
+// =============================================================================
+
+struct UiCursorMap
+  x:      vec // logical px
+  y:      vec
+  w:      vec
+  h:      vec
+  cursor: vec // UI_CURSOR_*
+  count:  i64
+end
+
+struct UiMacCursorState
+  current_cursor: i64 // active UI_CURSOR_*
+  stack_depth:    i64 // pushed NSCursor count
+  updates:        i64 // total cursor transitions applied
+end
+
+fn ui_cursor_map_new () -> UiCursorMap effects(read,write,alloc)
+  m = alloc UiCursorMap
+  m.x = vec_new 8; m.y = vec_new 8; m.w = vec_new 8; m.h = vec_new 8; m.cursor = vec_new 8
+  m.count = 0
+  return m
+end
+
+fn ui_cursor_map_clear (m:UiCursorMap) -> i64 effects(read,write)
+  if m == 0; return 0; end
+  vec_clear m.x; vec_clear m.y; vec_clear m.w; vec_clear m.h; vec_clear m.cursor
+  m.count = 0
+  return 0
+end
+
+fn ui_cursor_map_add (m:UiCursorMap, x:i64, y:i64, w:i64, h:i64, cursor_kind:i64) -> i64 effects(read,write,alloc)
+  if m == 0 || w <= 0 || h <= 0; return -1; end
+  vec_push m.x x; vec_push m.y y; vec_push m.w w; vec_push m.h h; vec_push m.cursor cursor_kind
+  m.count = m.count + 1
+  return m.count - 1
+end
+
+fn ui_macos_cursor_state_new () -> UiMacCursorState effects(read,write,alloc)
+  st = alloc UiMacCursorState
+  st.current_cursor = UI_CURSOR_ARROW
+  st.stack_depth    = 0
+  st.updates        = 0
+  return st
+end
+
+// Resolve the appropriate `UI_CURSOR_*` at logical `(x, y)` from explicit `cmap` (splitters,
+// drag handles, custom regions), `sc.ui.sem` semantic roles, and `sc.ui.shown` widgets.
+fn ui_macos_cursor_for_scene (sc:UiScene, cmap:UiCursorMap, x:f64, y:f64, is_dragging:i64) -> i64 effects(read)
+  ix = i64_from_f64 x
+  iy = i64_from_f64 y
+
+  // 1. Explicit cursor regions (topmost wins: splitters, drag handles, custom rects)
+  if cmap != 0 && cmap.count > 0
+    mx:vec = cmap.x; my:vec = cmap.y; mw:vec = cmap.w; mh:vec = cmap.h; mc:vec = cmap.cursor
+    i = cmap.count - 1
+    while i >= 0
+      if ix >= mx[i] && ix < (mx[i] + mw[i]) && iy >= my[i] && iy < (my[i] + mh[i])
+        ck = mc[i]
+        if is_dragging != 0 && ck == UI_CURSOR_OPEN_HAND
+          return UI_CURSOR_CLOSED_HAND
+        end
+        return ck
+      end
+      i -= 1
+    end
+  end
+
+  if sc == 0 || sc.ui == 0; return UI_CURSOR_ARROW; end
+  x_fp = ui_pt ix
+  y_fp = ui_pt iy
+
+  // 2. Semantic tree roles (resolved bounds in 1/64 pt) — topmost wins!
+  if sc.ui.sem != 0
+    sm:UiSemLog = sc.ui.sem
+    sx:vec = sm.x_fp; sy:vec = sm.y_fp; sw:vec = sm.w_fp; sh:vec = sm.h_fp
+    sr:vec = sm.role; sf:vec = sm.flags
+    i = sm.count - 1
+    while i >= 0
+      if sw[i] > 0 && sh[i] > 0 && x_fp >= sx[i] && x_fp < (sx[i] + sw[i]) && y_fp >= sy[i] && y_fp < (sy[i] + sh[i])
+        if (sf[i] & UI_SEM_FLAG_DISABLED) != 0
+          return UI_CURSOR_NOT_ALLOWED
+        end
+        r = sr[i]
+        if r == UI_SEM_ROLE_TEXT_FIELD
+          return UI_CURSOR_IBEAM
+        elif r == UI_SEM_ROLE_SLIDER
+          return if is_dragging != 0 then UI_CURSOR_CLOSED_HAND else UI_CURSOR_OPEN_HAND end
+        elif r == UI_SEM_ROLE_BUTTON || r == UI_SEM_ROLE_CHECKBOX || r == UI_SEM_ROLE_RADIO || r == UI_SEM_ROLE_SWITCH || r == UI_SEM_ROLE_TAB || r == UI_SEM_ROLE_MENU_ITEM
+          return UI_CURSOR_POINTER
+        end
+      end
+      i -= 1
+    end
+  end
+
+  // 3. Fallback: UiShown button geometry
+  shn:UiShown = sc.ui.shown
+  if shn != 0 && shn.count > 0
+    sk:vec = shn.kind; sx:vec = shn.x; sy:vec = shn.y; sw:vec = shn.w; shv:vec = shn.h
+    i = shn.count - 1
+    while i >= 0
+      if sk[i] == UI_NODE_BUTTON && x_fp >= sx[i] && x_fp < (sx[i] + sw[i]) && y_fp >= sy[i] && y_fp < (sy[i] + shv[i])
+        return UI_CURSOR_POINTER
+      end
+      i -= 1
+    end
+  end
+
+  return UI_CURSOR_ARROW
+end
+
+// Install an AppKit `NSTrackingArea` (`NSTrackingMouseMoved | NSTrackingCursorUpdate |
+// NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect`) on `win.content_view`.
+// Returns the live `NSTrackingArea*` handle (or 0 if AppKit/window unavailable).
+fn ui_macos_view_install_tracking_area (win:UiMacWindow) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.content_view == 0 || win.plat == 0; return 0; end
+  p:UiMacPlatform = win.plat
+  if p.has_appkit == 0; return 0; end
+  cls_ta = ffi_call(p.fn_get_class, "NSTrackingArea")
+  if cls_ta == 0; return 0; end
+
+  pool = ffi_call(p.fn_pool_push)
+  raw = ffi_call(p.fn_msg_send, cls_ta, p.sel_alloc)
+  ta = 0
+  if raw != 0
+    // Options: MouseMoved(0x20) | CursorUpdate(0x04) | ActiveInKeyWindow(0x40) | InVisibleRect(0x200) = 0x264
+    ia = p.iargs; fa = p.fargs
+    ia[0] = raw
+    ia[1] = ffi_call(p.fn_reg_sel, "initWithRect:options:owner:userInfo:")
+    ia[2] = 0x264
+    ia[3] = win.content_view
+    ia[4] = 0
+    fa[0] = f64_bits 0.0
+    fa[1] = f64_bits 0.0
+    fa[2] = f64_bits (f64_from_i64 win.width)
+    fa[3] = f64_bits (f64_from_i64 win.height)
+    ta = ffi_call_fp(p.fn_msg_send, ia, 5, fa, 4, 0)
+    if ta != 0
+      ffi_call(p.fn_msg_send, win.content_view, (ffi_call(p.fn_reg_sel, "addTrackingArea:")), ta)
+    end
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return ta
+end
+
+// Resolve cursor for `(x, y)` and apply it to macOS `NSCursor` using push/pop/set when changed.
+// Returns the resolved `UI_CURSOR_*` kind.
+fn ui_macos_cursor_apply_tracked (p:UiMacPlatform, st:UiMacCursorState, sc:UiScene, cmap:UiCursorMap, x:f64, y:f64, is_dragging:i64) -> i64 effects(read,write,alloc,io)
+  ck = ui_macos_cursor_for_scene sc cmap x y is_dragging
+  if st != 0 && ck == st.current_cursor
+    return ck
+  end
+  if p != 0 && p.has_appkit != 0 && (ui_macos_has_window_server p) != 0
+    cls_cur = ffi_call(p.fn_get_class, "NSCursor")
+    if cls_cur != 0 && st != 0
+      if st.stack_depth > 0
+        ffi_call(p.fn_msg_send, cls_cur, (ffi_call(p.fn_reg_sel, "pop")))
+        st.stack_depth = st.stack_depth - 1
+      end
+      if ck != UI_CURSOR_ARROW
+        // Select & push non-default cursor cleanly
+        if (ui_macos_set_cursor p ck) == UI_OK
+          cur = ffi_call(p.fn_msg_send, cls_cur, (ffi_call(p.fn_reg_sel, "currentCursor")))
+          if cur != 0
+            ffi_call(p.fn_msg_send, cur, (ffi_call(p.fn_reg_sel, "push")))
+            st.stack_depth = st.stack_depth + 1
+          end
+        end
+      else
+        ui_macos_set_cursor p UI_CURSOR_ARROW
+      end
+    end
+  end
+  if st != 0
+    st.current_cursor = ck
+    st.updates        = st.updates + 1
+  end
+  return ck
+end
+
+// =============================================================================
+// 3. Keyboard Plumbing, Focus Traversal, Clipboard/Undo & `performKeyEquivalent:`
+// =============================================================================
+
+const UI_KEY_ACT_NONE         = 0
+const UI_KEY_ACT_ROUTER       = 1
+const UI_KEY_ACT_CMD_QUIT     = 2
+const UI_KEY_ACT_CMD_CLOSE    = 3
+const UI_KEY_ACT_CMD_MINIMIZE = 4
+const UI_KEY_ACT_CMD_HIDE     = 5
+const UI_KEY_ACT_FOCUS_NEXT   = 6
+const UI_KEY_ACT_FOCUS_PREV   = 7
+const UI_KEY_ACT_FIELD_EDIT   = 8
+const UI_KEY_ACT_ACTIVATE     = 9
+const UI_KEY_ACT_NAV          = 10
+const UI_KEY_ACT_ESCAPE       = 11
+
+// Check and dispatch standard macOS Cmd-key equivalents (`⌘Q`, `⌘W`, `⌘M`, `⌘H`) so they
+// work reliably even while a `UiTextField` owns keyboard focus.
+// Returns `UI_KEY_ACT_CMD_*`, or `UI_KEY_ACT_NONE` if not a window/app key equivalent.
+fn ui_macos_perform_key_equivalent (p:UiMacPlatform, ev:UiEvent) -> i64 effects(read,write,alloc,io)
+  if ev == 0 || ev.kind != UI_EVT_KEY_DOWN; return UI_KEY_ACT_NONE; end
+  if (ev.modifiers & UI_MOD_META) == 0; return UI_KEY_ACT_NONE; end
+  // Do not hijack Shift+Cmd+Z (redo) or text-editing Cmd+A/C/V/X/Z
+  if ev.key == UI_KEY_Q; return UI_KEY_ACT_CMD_QUIT; end
+  if ev.key == UI_KEY_W; return UI_KEY_ACT_CMD_CLOSE; end
+  if ev.key == UI_KEY_M; return UI_KEY_ACT_CMD_MINIMIZE; end
+  if ev.key == UI_KEY_H; return UI_KEY_ACT_CMD_HIDE; end
+  return UI_KEY_ACT_NONE
+end
+
+// Traverse focusable controls in `sc` (`backwards == 0` -> Tab, `backwards != 0` -> Shift+Tab).
+// Updates `sc.ephemera.focus_h`, `sc.ui.focus_id`, and enables keyboard focus-ring visuals
+// (`sc.ephemera.focus_visible = 1`). Returns the newly focused node id (or 0 if none).
+fn ui_macos_focus_traverse (sc:UiScene, backwards:i64) -> i64 effects(read,write,alloc)
+  if sc == 0 || sc.ui == 0; return 0; end
+  ids = vec_new 16
+
+  // Prefer semantic tree focusables (includes buttons, checkboxes, switches, sliders, text fields, tabs!)
+  if sc.ui.sem != 0
+    sm:UiSemLog = sc.ui.sem
+    sn:vec = sm.node_id; sf:vec = sm.flags
+    for i in 0..(sm.count)
+      if (sf[i] & UI_SEM_FLAG_FOCUSABLE) != 0 && (sf[i] & UI_SEM_FLAG_DISABLED) == 0
+        vec_push ids sn[i]
+      end
+    end
+  end
+
+  // Fallback to UiShown buttons if sem log has no focusables
+  if (vec_len ids) == 0 && sc.ui.shown != 0
+    sh:UiShown = sc.ui.shown
+    sk:vec = sh.kind; sids:vec = sh.id
+    for i in 0..(sh.count)
+      if sk[i] == UI_NODE_BUTTON
+        vec_push ids sids[i]
+      end
+    end
+  end
+
+  n = vec_len ids
+  if n <= 0; return 0; end
+
+  cur = sc.ephemera.focus_h
+  cur_ix = -1
+  for i in 0..n
+    if ids[i] == cur; cur_ix = i; break; end
+  end
+
+  next_ix = 0
+  if cur_ix < 0
+    next_ix = if backwards != 0 then (n - 1) else 0 end
+  elif backwards != 0
+    next_ix = if cur_ix == 0 then (n - 1) else (cur_ix - 1) end
+  else
+    next_ix = if (cur_ix + 1) >= n then 0 else (cur_ix + 1) end
+  end
+
+  nid = ids[next_ix]
+  sc.ephemera.focus_h       = nid
+  sc.ephemera.focus_visible = 1
+  sc.ui.focus_id            = nid
+  return nid
+end
+
+// Route macOS text-field editing shortcuts & keys onto `UiTextField`, wired directly to
+// live `NSPasteboard` clipboard (`opt_pb_p == 0` uses general pasteboard; non-zero uses isolated named board)
+// and `UiTextField`'s built-in undo/redo stack.
+// Handles: Cmd+A, Cmd+C, Cmd+V, Cmd+X, Cmd+Z, Shift+Cmd+Z, Left/Right (+Shift/+Opt/+Cmd),
+// Backspace/Delete, and printable UTF-8 text (`ev.text`). Returns 1 if consumed, 0 otherwise.
+fn ui_macos_field_handle_key (p:UiMacPlatform, f:UiTextField, ev:UiEvent, opt_pb_p:i64, opt_pb_l:i64) -> i64 effects(read,write,alloc,io)
+  if f == 0 || ev == 0 || ev.kind != UI_EVT_KEY_DOWN; return 0; end
+  k = ev.key
+  m = ev.modifiers
+  has_cmd   = if (m & UI_MOD_META)  != 0 then 1 else 0 end
+  has_shift = if (m & UI_MOD_SHIFT) != 0 then 1 else 0 end
+  has_opt   = if (m & UI_MOD_ALT)   != 0 then 1 else 0 end
+
+  // Cmd shortcuts
+  if has_cmd != 0
+    if k == UI_KEY_A
+      ui_field_select_all f
+      return 1
+    elif k == UI_KEY_Z
+      if has_shift != 0
+        ui_field_redo f
+      else
+        ui_field_undo f
+      end
+      return 1
+    elif k == UI_KEY_C
+      clip = bytes_new 64
+      if (ui_field_copy f clip) > 0 && p != 0
+        if opt_pb_p != 0 && opt_pb_l > 0
+          pb = ui_macos_pasteboard_named p opt_pb_p opt_pb_l
+          if pb != 0; ui_macos_pasteboard_set_text p pb (bytes_ptr clip) (bytes_len clip); end
+        else
+          ui_macos_clipboard_set_text p (bytes_ptr clip) (bytes_len clip)
+        end
+      end
+      return 1
+    elif k == UI_KEY_X
+      clip = bytes_new 64
+      if (ui_field_cut f clip) > 0 && p != 0
+        if opt_pb_p != 0 && opt_pb_l > 0
+          pb = ui_macos_pasteboard_named p opt_pb_p opt_pb_l
+          if pb != 0; ui_macos_pasteboard_set_text p pb (bytes_ptr clip) (bytes_len clip); end
+        else
+          ui_macos_clipboard_set_text p (bytes_ptr clip) (bytes_len clip)
+        end
+      end
+      return 1
+    elif k == UI_KEY_V
+      if p != 0
+        clip = bytes_new 128
+        n = 0
+        if opt_pb_p != 0 && opt_pb_l > 0
+          pb = ui_macos_pasteboard_named p opt_pb_p opt_pb_l
+          n = if pb != 0 then (ui_macos_pasteboard_get_text p pb clip) else 0 end
+        else
+          n = ui_macos_clipboard_get_text p clip
+        end
+        if n > 0
+          ui_field_paste f (bytes_ptr clip) n
+        end
+      end
+      return 1
+    end
+    return 0
+  end
+
+  // Caret navigation & deletion
+  unit = UI_CARET_GRAPHEME
+  if has_opt != 0; unit = UI_CARET_WORD; end
+  if k == UI_KEY_LEFT
+    ui_field_move_left f unit has_shift
+    return 1
+  elif k == UI_KEY_RIGHT
+    ui_field_move_right f unit has_shift
+    return 1
+  elif k == UI_KEY_DELETE
+    ui_field_backspace f unit
+    return 1
+  end
+
+  // Printable UTF-8 characters (ignore control chars < 0x20 and DEL 0x7F)
+  if ev.text != 0 && (bytes_len ev.text) > 0
+    b0 = ev.text[0] & 255
+    if b0 >= 32 && b0 != 127
+      ui_field_insert f (bytes_ptr ev.text) (bytes_len ev.text)
+      return 1
+    end
+  end
+  return 0
+end
+
+// Unified macOS keyboard dispatcher for a `UiScene`:
+//   1. `UiKeyRouter` registered shortcuts (`sc.keys`)
+//   2. Standard macOS Cmd key equivalents (`⌘Q`/`⌘W`/`⌘M`/`⌘H`) — works even with focused text field!
+//   3. `Tab` / `Shift+Tab` focus traversal (with focus-ring visibility)
+//   4. Active `UiTextField` editing (`⌘A/C/V/X/Z/⇧⌘Z`, arrows, backspace, UTF-8 text)
+//   5. Focused widget activation (`Space`/`Return` -> enqueues `msg_tag`), arrow nav, `Escape` focus clear.
+// Returns `UI_KEY_ACT_*` and writes matched tag/id into `out_detail[0]` if non-zero.
+fn ui_macos_dispatch_key (p:UiMacPlatform, sc:UiScene, active_field:UiTextField, ev:UiEvent, opt_pb_p:i64, opt_pb_l:i64, out_detail:i64[]) -> i64 effects(read,write,alloc,io)
+  if out_detail != 0; out_detail[0] = 0; end
+  if ev == 0 || ev.kind != UI_EVT_KEY_DOWN; return UI_KEY_ACT_NONE; end
+
+  // 1. UiKeyRouter shortcuts
+  if sc != 0 && sc.keys != 0
+    out_tag = array i64 1
+    out_tag[0] = 0
+    disp = ui_key_router_dispatch sc.keys sc.layers sc.ephemera.focus_h ev.key ev.modifiers out_tag
+    if disp != UI_INPUT_PASS && out_tag[0] != 0
+      vec_push sc.pending_msgs out_tag[0]
+      vec_push sc.pending_arg ev.key
+      if out_detail != 0; out_detail[0] = out_tag[0]; end
+      return UI_KEY_ACT_ROUTER
+    end
+  end
+
+  // 2. App/Window Cmd key equivalents (always honored, even while a text field has focus!)
+  cmd_act = ui_macos_perform_key_equivalent p ev
+  if cmd_act != UI_KEY_ACT_NONE
+    if cmd_act == UI_KEY_ACT_CMD_QUIT && sc != 0
+      sc.quit_requested = 1
+    end
+    return cmd_act
+  end
+
+  // 3. Tab / Shift+Tab focus ring traversal
+  if ev.key == UI_KEY_TAB && (ev.modifiers & UI_MOD_META) == 0 && (ev.modifiers & UI_MOD_CTRL) == 0
+    back = if (ev.modifiers & UI_MOD_SHIFT) != 0 then 1 else 0 end
+    nid = ui_macos_focus_traverse sc back
+    if out_detail != 0; out_detail[0] = nid; end
+    return if back != 0 then UI_KEY_ACT_FOCUS_PREV else UI_KEY_ACT_FOCUS_NEXT end
+  end
+
+  // 4. Escape dismisses focus ring
+  if ev.key == UI_KEY_ESCAPE
+    if sc != 0
+      sc.ephemera.focus_h       = 0
+      sc.ephemera.focus_visible = 0
+      sc.ui.focus_id            = 0
+    end
+    return UI_KEY_ACT_ESCAPE
+  end
+
+  // 5. Focused UiTextField editing (before Space/Arrows reach non-text widgets)
+  if active_field != 0
+    if (ui_macos_field_handle_key p active_field ev opt_pb_p opt_pb_l) != 0
+      return UI_KEY_ACT_FIELD_EDIT
+    end
+  end
+
+  // 6. Space / Return activates focused widget (button / checkbox / switch) by emitting its msg_tag!
+  if (ev.key == UI_KEY_SPACE || ev.key == UI_KEY_RETURN) && sc != 0 && sc.ephemera.focus_h != 0
+    fid = sc.ephemera.focus_h
+    sh:UiShown = sc.ui.shown
+    if sh != 0
+      sids:vec = sh.id; smt:vec = sh.msg_tag
+      for i in 0..(sh.count)
+        if sids[i] == fid && smt[i] != 0
+          vec_push sc.pending_msgs smt[i]
+          vec_push sc.pending_arg ev.key
+          if out_detail != 0; out_detail[0] = smt[i]; end
+          return UI_KEY_ACT_ACTIVATE
+        end
+      end
+    end
+    if out_detail != 0; out_detail[0] = fid; end
+    return UI_KEY_ACT_ACTIVATE
+  end
+
+  // 7. Arrow navigation for lists / menus / segmented controls
+  if ev.key == UI_KEY_UP || ev.key == UI_KEY_DOWN || ev.key == UI_KEY_LEFT || ev.key == UI_KEY_RIGHT
+    if out_detail != 0; out_detail[0] = ev.key; end
+    return UI_KEY_ACT_NAV
+  end
+
+  return UI_KEY_ACT_NONE
+end
+
+// =============================================================================
+// 4. Trackpad Precise Scrolling & Momentum Phases (`UiScrollMomentum`)
+// =============================================================================
+
+struct UiScrollMomentum
+  scroll_x:         f64 // logical px offset
+  scroll_y:         f64 // logical px offset (>= 0, clamped to max_y)
+  max_x:            f64
+  max_y:            f64
+  overscroll_y:     f64
+  line_px:          f64 // discrete wheel line height (default 16.0)
+  in_gesture:       i64 // 1 between PhaseBegan..PhaseEnded
+  in_momentum:      i64 // 1 between MomentumBegan..MomentumEnded
+  events_seen:      i64
+  momentum_events:  i64
+end
+
+fn ui_scroll_momentum_new (max_y:f64) -> UiScrollMomentum effects(read,write,alloc)
+  sm = alloc UiScrollMomentum
+  sm.scroll_x        = 0.0
+  sm.scroll_y        = 0.0
+  sm.max_x           = 0.0
+  sm.max_y           = if max_y > 0.0 then max_y else 0.0 end
+  sm.overscroll_y    = 0.0
+  sm.line_px         = 16.0
+  sm.in_gesture      = 0
+  sm.in_momentum     = 0
+  sm.events_seen     = 0
+  sm.momentum_events = 0
+  return sm
+end
+
+// Apply a macOS `UI_EVT_SCROLL` event (trackpad fractional pixel deltas + momentum phases,
+// or discrete mouse wheel ticks) to `sm` and optionally forward to `sc` (`ui_scene_ingest_event`).
+// Preserves exact sub-pixel fractional deltas across momentum frames!
+fn ui_macos_scroll_apply (sm:UiScrollMomentum, sc:UiScene, ev:UiEvent) -> i64 effects(read,write,alloc)
+  if sm == 0 || ev == 0 || ev.kind != UI_EVT_SCROLL; return 0; end
+  sm.events_seen = sm.events_seen + 1
+
+  // Track gesture & momentum lifecycle phases
+  ph  = ev.scroll_phase
+  mph = ev.momentum_phase
+  if (ph & UI_SCROLL_PHASE_BEGAN) != 0;     sm.in_gesture = 1; end
+  if (ph & (UI_SCROLL_PHASE_ENDED | UI_SCROLL_PHASE_CANCELLED)) != 0; sm.in_gesture = 0; end
+  if (mph & UI_SCROLL_PHASE_BEGAN) != 0;    sm.in_momentum = 1; end
+  if mph != 0;                              sm.momentum_events = sm.momentum_events + 1; end
+  if (mph & (UI_SCROLL_PHASE_ENDED | UI_SCROLL_PHASE_CANCELLED)) != 0
+    sm.in_momentum  = 0
+    sm.overscroll_y = 0.0
+  end
+
+  // Scale discrete wheel ticks by `line_px`; keep trackpad `hasPreciseScrollingDeltas` at exact 1:1 fractional px!
+  scale = if ev.scroll_precise != 0 then 1.0 else sm.line_px end
+  dx = ev.dx * scale
+  dy = ev.dy * scale
+
+  // Natural scrolling convention: negative dy scrolls down (increases scroll_y)
+  ny = sm.scroll_y - dy
+  if ny < 0.0
+    sm.overscroll_y = ny
+    sm.scroll_y = 0.0
+  elif ny > sm.max_y
+    sm.overscroll_y = ny - sm.max_y
+    sm.scroll_y = sm.max_y
+  else
+    sm.overscroll_y = 0.0
+    sm.scroll_y = ny
+  end
+
+  nx = sm.scroll_x - dx
+  if nx < 0.0; nx = 0.0; end
+  if nx > sm.max_x; nx = sm.max_x; end
+  sm.scroll_x = nx
+
+  if sc != 0
+    ui_scene_ingest_event sc ev
+  end
+  return 1
+end

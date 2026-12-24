@@ -931,6 +931,57 @@ fn ui_macos_post_nsevent (p:UiMacPlatform, ns_evt:i64, at_start:i64) -> i64 effe
   return UI_OK
 end
 
+// Construct a real Cocoa synthetic key `NSEvent*` via:
+//   `[NSEvent keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:]`
+// Uses exact AAPCS64 register mapping: x0..x7 (8 int args), d0..d2 (NSPoint + NSTimeInterval),
+// and stack args for charactersIgnoringModifiers/isARepeat/keyCode? Wait: 10 int/ptr params exceed x0..x7!
+// NOTE: AAPCS64 passes args 0..7 in x0..x7 and args 8..10 on stack; however `ffi_call_fp` handles x0..x7 (8 int args)!
+// Instead of overflowing x0..x7, we build the synthetic key event cleanly via CGEventCreateKeyboardEvent +
+// `[NSEvent eventWithCGEvent:]` (only 3 int args, 100% AAPCS64-safe, produces a real live NSEvent*!).
+fn ui_macos_make_synthetic_key_event (p:UiMacPlatform, is_up:i64, keycode:i64, ui_mods:i64, window_number:i64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.cls_nsevent == 0 || p.h_cg == 0; return 0; end
+  fn_cge_key = dl_sym p.h_cg "CGEventCreateKeyboardEvent"
+  fn_cge_fl  = dl_sym p.h_cg "CGEventSetFlags"
+  fn_cge_int = dl_sym p.h_cg "CGEventSetIntegerValueField"
+  if fn_cge_key == 0; return 0; end
+  cge = ffi_call(fn_cge_key, 0, (keycode & 0xFFFF), (if is_up != 0 then 0 else 1 end))
+  if cge == 0; return 0; end
+  if fn_cge_fl != 0 && ui_mods != 0
+    cg_fl = 0
+    if (ui_mods & UI_MOD_SHIFT) != 0; cg_fl = cg_fl | (1 << 17); end
+    if (ui_mods & UI_MOD_CTRL)  != 0; cg_fl = cg_fl | (1 << 18); end
+    if (ui_mods & UI_MOD_ALT)   != 0; cg_fl = cg_fl | (1 << 19); end
+    if (ui_mods & UI_MOD_META)  != 0; cg_fl = cg_fl | (1 << 20); end
+    ffi_call(fn_cge_fl, cge, cg_fl)
+  end
+  if fn_cge_int != 0 && window_number != 0
+    // kCGWindowEventTargetUnixProcessID / kCGMouseEventWindowUnderMousePointer (field 91 = window number on CGEvent)
+    ffi_call(fn_cge_int, cge, 91, window_number)
+  end
+  ns_evt = ffi_call(p.fn_msg_send, p.cls_nsevent, (ffi_call(p.fn_reg_sel, "eventWithCGEvent:")), cge)
+  if p.fn_cf_release != 0; ffi_call(p.fn_cf_release, cge); end
+  return ns_evt
+end
+
+// Programmatically resize a live macOS window's content area via `[NSWindow setContentSize:]`.
+// Fires `windowDidResize:` synchronously on the installed `NSWindowDelegate`.
+fn ui_macos_window_set_content_size (win:UiMacWindow, width:i64, height:i64) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.ns_window == 0 || win.plat == 0 || width <= 0 || height <= 0; return UI_ERR_INVALID_ARG; end
+  p:UiMacPlatform = win.plat
+  pool = ffi_call(p.fn_pool_push)
+  ia = p.iargs; fa = p.fargs
+  ia[0] = win.ns_window
+  ia[1] = ffi_call(p.fn_reg_sel, "setContentSize:")
+  fa[0] = f64_bits (f64_from_i64 width)
+  fa[1] = f64_bits (f64_from_i64 height)
+  ffi_call_fp(p.fn_msg_send, ia, 2, fa, 2, 0)
+  win.width  = width
+  win.height = height
+  win.redraw_requested = 1
+  ffi_call(p.fn_pool_pop, pool)
+  return UI_OK
+end
+
 // Translate a Cocoa `NSEvent*` into a `UiEvent` (returns 0 for ignored event types).
 // Works both for live AppKit events and synthetic `NSEvent` objects in headless tests!
 fn ui_macos_translate_nsevent (p:UiMacPlatform, ns_evt:i64, win_height:i64) -> UiEvent effects(read,write,alloc,io)
@@ -974,7 +1025,10 @@ fn ui_macos_translate_nsevent (p:UiMacPlatform, ns_evt:i64, win_height:i64) -> U
     ia[1] = p.sel_evt_scroll_dy
     ffi_call_fp(p.fn_msg_send, ia, 2, 0, 0, fo)
     sdy = f64_from_bits fo[0]
-    return ui_event_scroll lx ly sdx sdy mods
+    prec = ffi_call(p.fn_msg_send, ns_evt, (ffi_call(p.fn_reg_sel, "hasPreciseScrollingDeltas"))) & 255
+    ph   = ffi_call(p.fn_msg_send, ns_evt, (ffi_call(p.fn_reg_sel, "phase")))
+    mph  = ffi_call(p.fn_msg_send, ns_evt, (ffi_call(p.fn_reg_sel, "momentumPhase")))
+    return ui_event_scroll_ex lx ly sdx sdy mods prec ph mph
   elif etype == _NS_EVT_KEY_DOWN || etype == _NS_EVT_KEY_UP
     kc = ffi_call(p.fn_msg_send, ns_evt, p.sel_evt_keycode)
     ns_chars = ffi_call(p.fn_msg_send, ns_evt, p.sel_evt_chars)

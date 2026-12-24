@@ -1,0 +1,322 @@
+// UltraLang UI Toolkit: macOS Native Interaction Tests (`tests/compiler/ui_macos_interaction_test.ultra`)
+//
+// Headless (all platforms) + Live Apple Silicon M4 Pro verification:
+//   1. Live resize (`setContentSize:` -> `windowDidResize:` -> display-refresh throttle -> `UiScene`
+//      relayout -> CG/SW + Metal Retina `CAMetalLayer.drawableSize` + bit-identical golden BLAKE3)
+//   2. Automatic cursor rects (`UiCursorMap`, semantic roles, `NSTrackingArea`, `NSCursor` push/pop)
+//   3. Keyboard plumbing (real Cocoa synthetic `NSEvent` posted via `ui_macos_post_nsevent` + polled
+//      via `ui_macos_poll_events_window`: Tab/Shift-Tab focus ring, Space/Return widget activation,
+//      Arrows, Escape, Cmd+A/C/V/X/Z/Shift+Cmd+Z on `UiTextField` + live `NSPasteboard`, and
+//      Cmd+Q/W/M `performKeyEquivalent:` working while a text field has focus!)
+//   4. Precise trackpad scroll & momentum phase sequence (`Began -> Changed(fractional) -> Ended ->
+//      MomentumBegan -> MomentumChanged* -> MomentumEnded`).
+
+use crypto/blake3
+use std/gpu/metal
+use ui/core
+use ui/sem
+use ui/event
+use ui/framebuffer
+use ui/gpu_abi
+use ui/routing
+use ui/ui
+use ui/kit/kit
+use ui/kit/controls
+use ui/kit/display
+use ui/text/field
+use ui/app/scene
+use ui/platform/macos
+use ui/platform/macos_ext
+use ui/platform/macos_interact
+use ui/render/metal
+
+const _IT_MSG_SAVE   = 101
+const _IT_MSG_TOGGLE = 102
+const _IT_MSG_SHORT  = 103
+
+struct _InteractBuildCtx
+  checked: i64
+  fld:     UiTextField
+end
+
+// Deterministic interactive scene used for BOTH live resize & headless golden verification!
+fn _build_interact_scene (ctx_raw:i64, sc:UiScene) -> i64 effects(read,write,alloc,trap)
+  ctx:_InteractBuildCtx = ctx_raw
+  th = ui_scene_theme sc
+  u = ui_scene_begin_frame sc
+  s_root = ui_style_tmp u; ui_style_set_pad s_root 16; s_root.gap = ui_pt 12
+  sid_r = ui_style u s_root
+  ui_col_begin u "root" 4 sid_r UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_kit_text u "hdr" 3 "macOS Interaction" 17 th.fg
+    ui_kit_button u sc.cmds "btn_save" 8 "Save" 4 UI_BTN_PRIMARY UI_KIT_MD _IT_MSG_SAVE 0
+    ui_kit_checkbox u sc.cmds "chk_ok" 6 "Enable" 6 (if ctx != 0 then ctx.checked else 0 end) _IT_MSG_TOGGLE
+    if ctx != 0 && ctx.fld != 0
+      ui_kit_field u th sc.cmds "fld_in" 6 ctx.fld "Type here" 9 200 0
+    end
+  ui_col_end u
+  ui_scene_end_frame sc
+  return 0
+end
+
+fn _build_interact_metal (ctx_raw:i64, fl:UiFrameBuffers, w:i64, h:i64) -> i64 effects(read,write,alloc)
+  ui_frame_push_quad fl 0.0f32 0.0f32 (f32_from_i64 w) 36.0f32 0.0f32 0.14f32 0.18f32 0.26f32 1.0f32 0 1 (-1)
+  ui_frame_push_quad fl 16.0f32 52.0f32 (f32_from_i64 (w - 32)) (f32_from_i64 (h - 68)) 8.0f32 0.23f32 0.51f32 0.96f32 1.0f32 0 2 (-1)
+  return 0
+end
+
+// Helper: find center (x, y) in logical px of first semantic node with `role`
+fn _find_sem_center (sc:UiScene, want_role:i64, out_xy:i64[]) -> i64 effects(read,write)
+  sm:UiSemLog = sc.ui.sem
+  sr:vec = sm.role; sx:vec = sm.x_fp; sy:vec = sm.y_fp; sw:vec = sm.w_fp; sh:vec = sm.h_fp
+  for i in 0..(sm.count)
+    if sr[i] == want_role && sw[i] > 0 && sh[i] > 0
+      out_xy[0] = ui_pt_to_px (sx[i] + (sw[i] >> 1))
+      out_xy[1] = ui_pt_to_px (sy[i] + (sh[i] >> 1))
+      return 1
+    end
+  end
+  return 0
+end
+
+test ui_macos_interaction_cursors_keyboard_and_momentum_headless
+  sc = ui_scene_new 400 280
+  ctx = alloc _InteractBuildCtx
+  ctx.checked = 0
+  ctx.fld = ui_field_new
+  ui_field_insert ctx.fld "Hello" 5
+  _build_interact_scene ctx sc
+
+  // 1. Automatic cursor hit-testing across widgets + explicit splitter & drag handles
+  cmap = ui_cursor_map_new
+  ui_cursor_map_add cmap 380 0 12 280 UI_CURSOR_RESIZE_EW
+  ui_cursor_map_add cmap 10 240 40 24 UI_CURSOR_OPEN_HAND
+
+  xy = array i64 2
+  assert_eq (_find_sem_center sc UI_SEM_ROLE_BUTTON xy) 1
+  assert_eq (ui_macos_cursor_for_scene sc cmap (f64_from_i64 xy[0]) (f64_from_i64 xy[1]) 0) UI_CURSOR_POINTER
+
+  assert_eq (_find_sem_center sc UI_SEM_ROLE_TEXT_FIELD xy) 1
+  assert_eq (ui_macos_cursor_for_scene sc cmap (f64_from_i64 xy[0]) (f64_from_i64 xy[1]) 0) UI_CURSOR_IBEAM
+
+  assert_eq (ui_macos_cursor_for_scene sc cmap 385.0 100.0 0) UI_CURSOR_RESIZE_EW
+  assert_eq (ui_macos_cursor_for_scene sc cmap 20.0 250.0 0) UI_CURSOR_OPEN_HAND
+  assert_eq (ui_macos_cursor_for_scene sc cmap 20.0 250.0 1) UI_CURSOR_CLOSED_HAND
+  assert_eq (ui_macos_cursor_for_scene sc cmap 2.0 2.0 0) UI_CURSOR_ARROW
+
+  // 2. Focus traversal (Tab / Shift+Tab) + Space/Return activation + Escape + Cmd equivalents!
+  det = array i64 1
+  ev_tab = ui_event_key UI_EVT_KEY_DOWN UI_KEY_TAB 0 0 0
+  assert_eq (ui_macos_dispatch_key 0 sc 0 ev_tab 0 0 det) UI_KEY_ACT_FOCUS_NEXT
+  f1 = det[0]
+  assert f1 != 0
+  assert_eq sc.ephemera.focus_visible 1
+
+  assert_eq (ui_macos_dispatch_key 0 sc 0 ev_tab 0 0 det) UI_KEY_ACT_FOCUS_NEXT
+  f2 = det[0]
+  assert f2 != 0 && f2 != f1
+
+  ev_stab = ui_event_key UI_EVT_KEY_DOWN UI_KEY_TAB UI_MOD_SHIFT 0 0
+  assert_eq (ui_macos_dispatch_key 0 sc 0 ev_stab 0 0 det) UI_KEY_ACT_FOCUS_PREV
+  assert_eq det[0] f1
+
+  // Return activates focused Save button -> enqueues _IT_MSG_SAVE!
+  ev_ret = ui_event_key UI_EVT_KEY_DOWN UI_KEY_RETURN 0 0 0
+  assert_eq (ui_macos_dispatch_key 0 sc 0 ev_ret 0 0 det) UI_KEY_ACT_ACTIVATE
+  assert_eq det[0] _IT_MSG_SAVE
+
+  // Tab to checkbox -> Space toggles it -> enqueues _IT_MSG_TOGGLE!
+  assert_eq (ui_macos_dispatch_key 0 sc 0 ev_tab 0 0 det) UI_KEY_ACT_FOCUS_NEXT
+  ev_spc = ui_event_key UI_EVT_KEY_DOWN UI_KEY_SPACE 0 0 0
+  assert_eq (ui_macos_dispatch_key 0 sc 0 ev_spc 0 0 det) UI_KEY_ACT_ACTIVATE
+  assert_eq det[0] _IT_MSG_TOGGLE
+
+  // Cmd+Q/W/M work EVEN WHILE ctx.fld has focus!
+  ev_cmd_w = ui_event_key UI_EVT_KEY_DOWN UI_KEY_W UI_MOD_META 0 0
+  assert_eq (ui_macos_dispatch_key 0 sc ctx.fld ev_cmd_w 0 0 det) UI_KEY_ACT_CMD_CLOSE
+  ev_cmd_m = ui_event_key UI_EVT_KEY_DOWN UI_KEY_M UI_MOD_META 0 0
+  assert_eq (ui_macos_dispatch_key 0 sc ctx.fld ev_cmd_m 0 0 det) UI_KEY_ACT_CMD_MINIMIZE
+  ev_cmd_q = ui_event_key UI_EVT_KEY_DOWN UI_KEY_Q UI_MOD_META 0 0
+  assert_eq (ui_macos_dispatch_key 0 sc ctx.fld ev_cmd_q 0 0 det) UI_KEY_ACT_CMD_QUIT
+  assert_eq sc.quit_requested 1
+
+  // UiKeyRouter shortcut takes highest priority
+  ui_key_router_bind sc.keys UI_KEY_S UI_MOD_META 0 0 _IT_MSG_SHORT
+  ev_cmd_s = ui_event_key UI_EVT_KEY_DOWN UI_KEY_S UI_MOD_META 0 0
+  assert_eq (ui_macos_dispatch_key 0 sc ctx.fld ev_cmd_s 0 0 det) UI_KEY_ACT_ROUTER
+  assert_eq det[0] _IT_MSG_SHORT
+
+  // Field editing (text insert, undo Cmd+Z, redo Shift+Cmd+Z)
+  ev_txt = ui_event_key UI_EVT_KEY_DOWN 0 0 "!" 1
+  assert_eq (ui_macos_dispatch_key 0 sc ctx.fld ev_txt 0 0 det) UI_KEY_ACT_FIELD_EDIT
+  assert_eq (bytes_len ctx.fld.text) 6
+  ev_undo = ui_event_key UI_EVT_KEY_DOWN UI_KEY_Z UI_MOD_META 0 0
+  assert_eq (ui_macos_dispatch_key 0 sc ctx.fld ev_undo 0 0 det) UI_KEY_ACT_FIELD_EDIT
+  assert_eq (bytes_len ctx.fld.text) 5
+  ev_redo = ui_event_key UI_EVT_KEY_DOWN UI_KEY_Z (UI_MOD_META | UI_MOD_SHIFT) 0 0
+  assert_eq (ui_macos_dispatch_key 0 sc ctx.fld ev_redo 0 0 det) UI_KEY_ACT_FIELD_EDIT
+  assert_eq (bytes_len ctx.fld.text) 6
+
+  // Escape clears focus ring
+  ev_esc = ui_event_key UI_EVT_KEY_DOWN UI_KEY_ESCAPE 0 0 0
+  assert_eq (ui_macos_dispatch_key 0 sc ctx.fld ev_esc 0 0 det) UI_KEY_ACT_ESCAPE
+  assert_eq sc.ephemera.focus_h 0
+  assert_eq sc.ephemera.focus_visible 0
+
+  // 3. Trackpad precise fractional scroll + momentum phase sequence!
+  sm:UiScrollMomentum = ui_scroll_momentum_new 500.0
+  // Gesture Began -> fractional Changed(-0.4, -0.7, -10.5) -> Ended
+  ui_macos_scroll_apply sm sc (ui_event_scroll_ex 100.0 100.0 0.0 (-0.4) 0 1 UI_SCROLL_PHASE_BEGAN 0)
+  assert_eq sm.in_gesture 1
+  ui_macos_scroll_apply sm sc (ui_event_scroll_ex 100.0 100.0 0.0 (-0.7) 0 1 UI_SCROLL_PHASE_CHANGED 0)
+  ui_macos_scroll_apply sm sc (ui_event_scroll_ex 100.0 100.0 0.0 (-10.5) 0 1 UI_SCROLL_PHASE_CHANGED 0)
+  ui_macos_scroll_apply sm sc (ui_event_scroll_ex 100.0 100.0 0.0 0.0 0 1 UI_SCROLL_PHASE_ENDED 0)
+  assert_eq sm.in_gesture 0
+  // Exact fractional sum: 0.4 + 0.7 + 10.5 = 11.6 px!
+  assert_eq (i64_from_f64 (sm.scroll_y * 10.0 + 0.5)) 116
+
+  // Momentum phase: MomentumBegan(-15.0) -> MomentumChanged(-8.2) -> MomentumChanged(-2.2) -> MomentumEnded
+  ui_macos_scroll_apply sm sc (ui_event_scroll_ex 100.0 100.0 0.0 (-15.0) 0 1 0 UI_SCROLL_PHASE_BEGAN)
+  assert_eq sm.in_momentum 1
+  ui_macos_scroll_apply sm sc (ui_event_scroll_ex 100.0 100.0 0.0 (-8.2) 0 1 0 UI_SCROLL_PHASE_CHANGED)
+  ui_macos_scroll_apply sm sc (ui_event_scroll_ex 100.0 100.0 0.0 (-2.2) 0 1 0 UI_SCROLL_PHASE_CHANGED)
+  ui_macos_scroll_apply sm sc (ui_event_scroll_ex 100.0 100.0 0.0 0.0 0 1 0 UI_SCROLL_PHASE_ENDED)
+  assert_eq sm.in_momentum 0
+  assert_eq sm.momentum_events 4
+  // Total: 11.6 + 15.0 + 8.2 + 2.2 = 37.0 px!
+  assert_eq (i64_from_f64 (sm.scroll_y * 10.0 + 0.5)) 370
+end
+
+test ui_macos_live_resize_cursors_and_keyboard_m4_pro
+  if (ui_macos_available) == 0; return; end
+  p:UiMacPlatform = ui_macos_open
+  assert p != 0
+  if (ui_macos_has_window_server p) == 0
+    ui_macos_close p
+    return
+  end
+
+  win:UiMacWindow = ui_macos_window_create p "Live Interact M4" 16 320 200 1
+  assert win != 0
+  wsc = ui_macos_window_backing_scale win
+
+  // 1. Live NSTrackingArea + tracked NSCursor push/pop transitions
+  ta = ui_macos_view_install_tracking_area win
+  assert ta != 0
+  sc = ui_scene_new 320 200
+  ctx = alloc _InteractBuildCtx
+  ctx.checked = 0
+  ctx.fld = ui_field_new
+  ui_field_insert ctx.fld "Ultra" 5
+  _build_interact_scene ctx sc
+
+  cst = ui_macos_cursor_state_new
+  cmap = ui_cursor_map_new
+  ui_cursor_map_add cmap 300 0 12 200 UI_CURSOR_RESIZE_EW
+  xy = array i64 2
+  assert_eq (_find_sem_center sc UI_SEM_ROLE_BUTTON xy) 1
+  assert_eq (ui_macos_cursor_apply_tracked p cst sc cmap (f64_from_i64 xy[0]) (f64_from_i64 xy[1]) 0) UI_CURSOR_POINTER
+  assert_eq cst.stack_depth 1
+  assert_eq (_find_sem_center sc UI_SEM_ROLE_TEXT_FIELD xy) 1
+  assert_eq (ui_macos_cursor_apply_tracked p cst sc cmap (f64_from_i64 xy[0]) (f64_from_i64 xy[1]) 0) UI_CURSOR_IBEAM
+  assert_eq (ui_macos_cursor_apply_tracked p cst sc cmap 305.0 50.0 0) UI_CURSOR_RESIZE_EW
+  assert_eq (ui_macos_cursor_apply_tracked p cst sc cmap 1.0 1.0 0) UI_CURSOR_ARROW
+  assert_eq cst.stack_depth 0
+  assert cst.updates >= 4
+
+  // 2. Live Resize (CG/SW + Retina Metal CAMetalLayer + display-refresh throttle + golden parity!)
+  lr:UiMacLiveResize = ui_macos_live_resize_new win sc 0 ctx
+  lr.min_interval_ns = 16666666 // 60 Hz throttle
+  ui_macos_live_resize_install lr
+
+  // Resize #1 (480x300): immediate first present runs (CG/SW)
+  assert_eq (ui_macos_window_set_content_size win 480 300) UI_OK
+  assert_eq (ui_macos_live_resize_begin_step lr 0) 1
+  _build_interact_scene ctx sc
+  assert_eq (ui_macos_live_resize_finish_step lr) 1
+  assert_eq sc.fb.width 480
+  assert_eq sc.fb.height 300
+
+  // Rapid burst within <16ms: Resize #2 (560x360) is coalesced by throttle!
+  assert_eq (ui_macos_window_set_content_size win 560 360) UI_OK
+  assert_eq (ui_macos_live_resize_begin_step lr 0) 0
+  assert lr.throttled_skips >= 1
+
+  // Resize #3 (400x280) + forced flush: relayouts & presents at 400x280 -> matches headless golden bit-for-bit!
+  assert_eq (ui_macos_window_set_content_size win 400 280) UI_OK
+  assert_eq (ui_macos_live_resize_begin_step lr 1) 1
+  _build_interact_scene ctx sc
+  assert_eq (ui_macos_live_resize_finish_step lr) 1
+  assert_eq sc.fb.width 400
+  assert_eq sc.fb.height 280
+
+  ref_sc = ui_scene_new 400 280
+  _build_interact_scene ctx ref_sc
+  ui_scene_render_sw ref_sc
+  h_live:bytes = blake3_bytes_hex sc.fb.pixels
+  h_ref:bytes  = blake3_bytes_hex ref_sc.fb.pixels
+  assert (mem_eq (bytes_ptr h_live) (bytes_ptr h_ref) 64) != 0
+
+  // Attach live Metal CAMetalLayer and resize to 440x300 -> drawableSize follows at 2x Retina!
+  if (metal_available) != 0
+    mr:UiMetalRenderer = ui_metal_render_open
+    assert mr != 0
+    assert_eq (ui_metal_attach_window mr win) UI_OK
+    fl:UiFrameBuffers = ui_frame_buffers_new 400 280
+    ui_macos_live_resize_attach_metal lr mr fl (fn_ref(_build_interact_metal))
+    assert_eq (ui_macos_window_set_content_size win 440 300) UI_OK
+    assert_eq (ui_macos_live_resize_begin_step lr 1) 1
+    _build_interact_scene ctx sc
+    assert_eq (ui_macos_live_resize_finish_step lr) 1
+    assert_eq sc.fb.width 440
+    assert_eq sc.fb.height 300
+    dsz = array i64 2
+    assert_eq (ui_metal_layer_get_drawable_size mr dsz) UI_OK
+    assert_eq dsz[0] (i64_from_f64 (440.0 * wsc + 0.5))
+    assert_eq dsz[1] (i64_from_f64 (300.0 * wsc + 0.5))
+    ui_metal_render_close mr
+  end
+  ui_macos_live_resize_destroy lr
+
+  // 3. Live Cocoa synthetic key NSEvent posted via ui_macos_post_nsevent + polled via ui_macos_poll_events_window
+  //    wired to live isolated NSPasteboard clipboard (Cmd+A -> Cmd+C -> Right -> Cmd+V -> Cmd+Z -> Cmd+X)!
+  wn = ui_macos_window_number win
+  q:UiEventQueue = ui_event_queue_new
+  ui_macos_poll_events win q 0.0 // drain any startup events
+
+  ek_a = ui_macos_make_synthetic_key_event p 0 UI_KEY_A UI_MOD_META wn
+  ek_c = ui_macos_make_synthetic_key_event p 0 UI_KEY_C UI_MOD_META wn
+  ek_r = ui_macos_make_synthetic_key_event p 0 UI_KEY_RIGHT 0 wn
+  ek_v = ui_macos_make_synthetic_key_event p 0 UI_KEY_V UI_MOD_META wn
+  ek_z = ui_macos_make_synthetic_key_event p 0 UI_KEY_Z UI_MOD_META wn
+  assert ek_a != 0 && ek_c != 0 && ek_r != 0 && ek_v != 0 && ek_z != 0
+
+  assert_eq (ui_macos_post_nsevent p ek_a 0) UI_OK
+  assert_eq (ui_macos_post_nsevent p ek_c 0) UI_OK
+  assert_eq (ui_macos_post_nsevent p ek_r 0) UI_OK
+  assert_eq (ui_macos_post_nsevent p ek_v 0) UI_OK
+  assert_eq (ui_macos_post_nsevent p ek_z 0) UI_OK
+
+  ui_macos_poll_events_window win q win.ns_window 0.0
+  pb_name = "com.ultralang.ui.interact.test.pb"
+  det = array i64 1
+  key_cnt = 0
+  // Verify live round-trip through real Cocoa NSEvent queue -> NSPasteboard -> UiTextField!
+  while (ui_event_queue_len q) > 0
+    ev:UiEvent = ui_event_queue_pop q
+    if ev.kind == UI_EVT_KEY_DOWN
+      key_cnt += 1
+      ui_macos_dispatch_key p sc ctx.fld ev pb_name 33 det
+    end
+  end
+  assert key_cnt >= 5
+  // Sequence: "Ultra" -> Cmd+A -> Cmd+C -> Right -> Cmd+V ("UltraUltra") -> Cmd+Z ("Ultra")!
+  assert_eq (bytes_len ctx.fld.text) 5
+  assert (mem_eq (bytes_ptr ctx.fld.text) "Ultra" 5) != 0
+  // Redo restores "UltraUltra" from clipboard paste!
+  ui_field_redo ctx.fld
+  assert_eq (bytes_len ctx.fld.text) 10
+  assert (mem_eq (bytes_ptr ctx.fld.text) "UltraUltra" 10) != 0
+
+  ui_macos_window_destroy win
+  ui_macos_close p
+end
