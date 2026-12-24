@@ -39,6 +39,9 @@ use ui/kit/overlays
 use ui/app/scene
 use ui/app/runner
 use ui/app/driver_macos
+use ui/app/a11y_bridge
+use ui/app/bundle
+use ui/menu
 use ui/platform/macos
 use ui/platform/macos_ext
 use ui/platform/macos_interact
@@ -752,6 +755,10 @@ fn main () -> i64 effects(read,write,alloc,io,trap)
   want_dump_a11y = 0
   want_stats = 0
   want_bench = 0
+  want_live  = 0
+  live_ms    = 0 // 0 = run until window close / Cmd+Q
+  bndl_dir_p = 0; bndl_dir_l = 0
+  bndl_bin_p = 0; bndl_bin_l = 0
   shot_p = 0; shot_l = 0
   sec = SEC_OVERVIEW
   thm = UI_THEME_DARK
@@ -783,8 +790,102 @@ fn main () -> i64 effects(read,write,alloc,io,trap)
       want_stats = 1
     elif al == 7 && (mem_eq ap "--bench" 7) != 0
       want_bench = 1
+    elif al == 6 && (mem_eq ap "--live" 6) != 0
+      want_live = 1
+    elif al == 9 && (mem_eq ap "--live-ms" 9) != 0 && (ai + 1) < ac
+      ai += 1; want_live = 1; live_ms = __st_parse_i64 (arg_ptr ai) (arg_len ai)
+    elif al == 8 && (mem_eq ap "--bundle" 8) != 0 && (ai + 2) < ac
+      ai += 1; bndl_dir_p = arg_ptr ai; bndl_dir_l = arg_len ai
+      ai += 1; bndl_bin_p = arg_ptr ai; bndl_bin_l = arg_len ai
     end
     ai += 1
+  end
+
+  // --- Native macOS .app Bundle Packager (--bundle <UltraLangStudio.app> <binary>) ---
+  if bndl_dir_p != 0 && bndl_dir_l > 0 && bndl_bin_p != 0 && bndl_bin_l > 0
+    spec = ui_app_bundle_spec_new "dev.ultralang.Studio" 20 "UltraLang Studio" 16 "ui_studio" 9
+    spec.binary_path = __st_bytes bndl_bin_p bndl_bin_l
+    log_b = bytes_new 512
+    rc_b = ui_app_bundle_write bndl_dir_p bndl_dir_l spec log_b
+    if rc_b != UI_OK
+      println "ui_studio --bundle failed: rc={rc_b} {log_b}"
+      return 1
+    end
+    v_log = bytes_new 512
+    rc_v = ui_app_bundle_verify_codesign bndl_dir_p bndl_dir_l v_log
+    println "ui_studio_bundle: ok=1 codesign_verify={if rc_v == UI_OK then 1 else 0 end}"
+    return if rc_v == UI_OK then 0 else 1 end
+  end
+
+  // --- Interactive Live macOS Metal 2x Event-Driven Desktop Loop (--live [--live-ms N]) ---
+  if want_live != 0
+    if (ui_macos_available) == 0
+      println "ui_studio --live: macOS AppKit unavailable on this host (use --headless-render)"
+      return 0
+    end
+    rm:UiMacRunner = ui_mac_runner_new
+    if rm == 0
+      println "ui_studio --live: no WindowServer session"
+      return 0
+    end
+    ui_macos_menu_install_standard_app rm.plat "UltraLang Studio" 16
+    wid = ui_mac_runner_open_window rm "UltraLang Studio" 16 960 620 1
+    if wid <= 0
+      ui_mac_runner_free rm
+      return 1
+    end
+    slot = ui_runner_find_window rm.runner wid
+    mw:UiMacWindow = ui_mac_runner_window rm wid
+    ui_macos_view_install_tracking_area mw
+    cur_st = ui_macos_cursor_state_new
+
+    st_l = studio_state_new slot.scene.clock
+    st_l.section = sec; st_l.prev_section = sec
+    st_l.theme_mode = if use_sys != 0 then (if (ui_macos_is_dark_appearance rm.plat) != 0 then UI_THEME_DARK else UI_THEME_LIGHT end) else thm end
+    st_l.reduce_motion = rm.reduce_motion
+
+    studio_render slot.scene st_l
+    if rm.metal_bridge != 0; studio_apply_metal_glass rm.metal_bridge st_l; end
+    slot.dirty = 1
+    ui_mac_runner_present_all rm
+    ui_macos_sync_scene_a11y mw slot.scene
+
+    t_start = clock_ns
+    limit_ns = if live_ms > 0 then (live_ms * 1000000) else 0 end
+    running = 1
+    while running != 0 && (ui_runner_alive_count rm.runner) > 0 && rm.runner.quit_requested == 0
+      if limit_ns > 0 && (clock_ns - t_start) >= limit_ns; break; end
+      // Animate via CVDisplayLink only on Overview/Motion (spinner) or while scroll momentum coasts
+      want_anim = if (st_l.section == SEC_OVERVIEW || st_l.section == SEC_MOTION || st_l.momentum.in_momentum != 0) && st_l.reduce_motion == 0 then 1 else 0 end
+      ui_mac_runner_set_animating rm want_anim
+
+      max_w = if limit_ns > 0 then ((f64_from_i64 (limit_ns - (clock_ns - t_start))) * 1.0e-9) else -1.0 end
+      if limit_ns > 0 && max_w <= 0.0; break; end
+
+      // Drain queued events through event-driven runner (0.068% idle CPU when static!)
+      ev_n = ui_mac_runner_step_event_driven rm max_w
+      dirty = slot.dirty
+      if ev_n > 0
+        dirty = 1
+      end
+      st_l.scroll_y = st_l.momentum.scroll_y
+      if (studio_drain_cmds slot.scene st_l) > 0; dirty = 1; end
+      if want_anim != 0 && slot.dirty != 0
+        ui_clock_step slot.scene.clock (1.0 / 60.0)
+        dirty = 1
+      end
+      if dirty != 0
+        studio_render slot.scene st_l
+        if rm.metal_bridge != 0; studio_apply_metal_glass rm.metal_bridge st_l; end
+        slot.dirty = 1
+        ui_mac_runner_present_all rm
+        ui_macos_sync_scene_a11y mw slot.scene
+      end
+    end
+    ui_mac_runner_set_animating rm 0
+    ui_mac_runner_print_stats rm
+    ui_mac_runner_free rm
+    return 0
   end
 
   if use_sys != 0 && (ui_macos_available) != 0

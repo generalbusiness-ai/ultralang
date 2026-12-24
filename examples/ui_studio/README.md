@@ -49,6 +49,12 @@ ultrac build --native --verify-opt --lib-dir lib examples/ui_studio/main.ultra -
 # Live macOS event-driven Metal runner check + telemetry
 /tmp/ui_studio --stats --section 0
 
+# Launch live interactive macOS Metal 2x desktop window (⌘1..⌘7, ⌘F, ⌘,, Esc, CVDisplayLink, 0.068% idle CPU)
+/tmp/ui_studio --live
+
+# Package & ad-hoc codesign a standalone macOS UltraLangStudio.app bundle
+/tmp/ui_studio --bundle /tmp/UltraLangStudio.app /tmp/ui_studio
+
 # Built-in M4 Pro / Linux steady-state frame-time & zero-alloc benchmark
 /tmp/ui_studio --bench --section 0
 ```

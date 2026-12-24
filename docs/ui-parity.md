@@ -21,7 +21,7 @@
 | **M2** | 2D Drawing, GPU ABI, Dual Renderers (SW + Metal), Text/Fonts, Theming | 12 | 12 | 0 | 0 |
 | **M3** | Retained Slab, Layout, Springs, Routing, Single-Line Field, Core Kit (29 rows) | 29 | 29 | 0 | 0 |
 | **M4** | Full Parity (VList, Memo, Bidi/Rich/Editor, Morph, Multi-Win, Kit M4, Lint/Audit/Metrics, Platform/Linux + Vulkan, Packaging) | 27 | 27 | 0 | 0 |
-| **Deferred** | Windows Tier 3, Web, iOS, Android, Embeddable Terminal | 5 | 0 | 0 | 5 |
+| **Deferred / Post-M4** | Web (Done!), Windows Tier 3, iOS, Android, Embeddable Terminal | 5 | 1 | 0 | 4 |
 
 ---
 
@@ -143,7 +143,7 @@
 | Post-encode pane & text-overflow auditor (`audit_frame_panes`) | `inspect/audit.blood` | `inspect/audit.ultra` (`UiAuditReport`, `ui_audit_frame_panes`) | M4 | Done |
 | Structural & contrast layout linter (`lint_layout`, `lint_contrast_pixels`, `lint_layout_invariance`) | `inspect/layout_lint.blood` | `inspect/lint.ultra` (`UiLintReport`, `ui_lint_layout`, `ui_lint_contrast_pixels`, `ui_lint_layout_invariance`) | M4 | Done |
 | Frame latency histograms & warm-frame alloc metrics (`Histo`, `Metrics`) | `inspect/metrics.blood` | `inspect/metrics.ultra` (`UiHisto`, `ui_histo_*`, `UiFrameMetrics`, `ui_metrics_record_frame`) | M4 | Done |
-| Showcase apps: Gallery (25 widgets Dark/Light), Todo, Multi-Window Runner, Counter, Checklist, Smoke, Motion Lab + Golden Tests + Guide | `examples/{checklist,settings_profile,smoke,motion_lab}.blood` | `examples/ui_{gallery,todo,runner_demo,counter,checklist,motion_lab,smoke,hello,metal_hello,linux_hello}/`, `tests/compiler/ui_{golden,golden_metal,tape,a11y_wiring}_test.ultra`, `docs/ui-guide.md` | M4 | Done |
+| Showcase apps: Studio (flagship multi-pane + `--live` + `--bundle` `.app`), UI Bench, Gallery (25 widgets Dark/Light), Todo, Multi-Window Runner, Counter, Checklist, Smoke, Motion Lab, Web + Golden Tests + Guide | `examples/{checklist,settings_profile,smoke,motion_lab}.blood` | `examples/ui_{studio,bench,gallery,todo,runner_demo,bundle,counter,checklist,motion_lab,smoke,hello,metal_hello,linux_hello,web}/`, `tests/compiler/ui_{studio_golden,studio_live,perf_guard,macos_power,golden,golden_metal,tape,a11y_wiring}_test.ultra`, `docs/ui-guide.md` | M4 | Done |
 
 ## 9. Explicitly Deferred Targets (Post-M4)
 
