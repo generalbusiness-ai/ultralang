@@ -10,6 +10,10 @@ use ui/event
 use ui/framebuffer
 use ui/caps
 use ui/platform/macos
+use ui/platform/linux
+
+const UI_HOST_BACKEND_MACOS = 0
+const UI_HOST_BACKEND_LINUX = 1
 
 // Exact 24-byte C-ABI wire event struct (RFD0033 §2.3 & §6):
 //   offset 0..2:   kind (UI_EVT_*)
@@ -96,10 +100,13 @@ fn ui_host_event_unpack (h:UiHostEvent) -> UiEvent effects(read,write,alloc)
   return ev
 end
 
-// Callback-free polling host event loop driver (macOS M1; extensible to Linux/FakeShell)
+// Callback-free polling host event loop driver (macOS Cocoa + Linux X11; extensible to FakeShell)
 struct UiHost
+  backend:       i64
   plat:          UiMacPlatform
   win:           UiMacWindow
+  linux_plat:    UiLinuxPlatform
+  linux_win:     UiLinuxWindow
   fb:            UiFramebuffer
   queue:         UiEventQueue
   caps:          UiCaps
@@ -127,8 +134,11 @@ fn ui_host_open_macos (title_p:i64, title_len:i64, width:i64, height:i64, resiza
   fb.scale = win.scale
 
   h = alloc UiHost
+  h.backend       = UI_HOST_BACKEND_MACOS
   h.plat          = p
   h.win           = win
+  h.linux_plat    = 0
+  h.linux_win     = 0
   h.fb            = fb
   h.queue         = ui_event_queue_new
   h.caps          = caps
@@ -141,9 +151,58 @@ fn ui_host_open_macos (title_p:i64, title_len:i64, width:i64, height:i64, resiza
   return h
 end
 
+fn __ui_host_wrap_linux (p:UiLinuxPlatform, title_p:i64, title_len:i64, width:i64, height:i64, resizable:i64) -> UiHost effects(read,write,alloc,io)
+  if p == 0; return 0; end
+  caps:UiCaps = ui_caps_detect_linux p
+  win:UiLinuxWindow = ui_linux_window_create p title_p title_len width height resizable
+  if win == 0
+    ui_linux_close p
+    return 0
+  end
+  fb:UiFramebuffer = ui_fb_new win.width win.height
+  fb.scale = caps.scale
+
+  h = alloc UiHost
+  h.backend       = UI_HOST_BACKEND_LINUX
+  h.plat          = 0
+  h.win           = 0
+  h.linux_plat    = p
+  h.linux_win     = win
+  h.fb            = fb
+  h.queue         = ui_event_queue_new
+  h.caps          = caps
+  h.running       = 1
+  h.dirty         = 1
+  h.frame_count   = 0
+  h.max_frames    = 0
+  h.target_dt_sec = 0.016
+  h.last_status   = UI_OK
+  return h
+end
+
+// Open a live Linux X11 host window and detect platform capabilities.
+// Returns 0 if `DISPLAY` is unset or `libX11.so.6` is unavailable (non-blocking fail-closed).
+fn ui_host_open_linux (title_p:i64, title_len:i64, width:i64, height:i64, resizable:i64) -> UiHost effects(read,write,alloc,io)
+  if (ui_linux_available) == 0; return 0; end
+  p:UiLinuxPlatform = ui_linux_open
+  return __ui_host_wrap_linux p title_p title_len width height resizable
+end
+
+// Open a headless/mock Linux X11 host backed by an injectable `UiX11MockOps` vtable.
+fn ui_host_open_linux_with_ops (ops:UiX11MockOps, title_p:i64, title_len:i64, width:i64, height:i64, resizable:i64) -> UiHost effects(read,write,alloc,io)
+  p:UiLinuxPlatform = ui_linux_open_with_ops ops
+  return __ui_host_wrap_linux p title_p title_len width height resizable
+end
+
 fn ui_host_request_redraw (h:UiHost) -> i64 effects(read,write,alloc,io)
   if h == 0; return UI_ERR_INVALID_ARG; end
   h.dirty = 1
+  if h.backend == UI_HOST_BACKEND_LINUX
+    if h.linux_win != 0
+      return ui_linux_post_redraw h.linux_win
+    end
+    return UI_OK
+  end
   if h.win != 0
     return ui_macos_post_redraw h.win
   end
@@ -161,15 +220,27 @@ end
 // Returns 1 if a frame redraw is needed, 0 otherwise.
 fn ui_host_poll (h:UiHost) -> i64 effects(read,write,alloc,io)
   if h == 0 || h.running == 0; return 0; end
-  ui_macos_poll_events h.win h.queue h.target_dt_sec
+  if h.backend == UI_HOST_BACKEND_LINUX
+    ui_linux_poll_events h.linux_win h.queue
+  else
+    ui_macos_poll_events h.win h.queue h.target_dt_sec
+  end
   return if h.dirty != 0 then 1 else 0 end
 end
 
-// Present `h.fb` to the live macOS window and update frame counter/limit.
+// Present `h.fb` to the live platform window and update frame counter/limit.
 fn ui_host_present (h:UiHost) -> i64 effects(read,write,alloc,io)
-  if h == 0 || h.win == 0; return UI_ERR_INVALID_ARG; end
+  if h == 0; return UI_ERR_INVALID_ARG; end
   h.dirty = 0
-  rc = ui_macos_present h.win h.fb
+  rc = UI_ERR_INVALID_ARG
+  if h.backend == UI_HOST_BACKEND_LINUX
+    if h.linux_win == 0; return UI_ERR_INVALID_ARG; end
+    rc = ui_linux_present h.linux_win h.fb
+  else
+    if h.win == 0; return UI_ERR_INVALID_ARG; end
+    rc = ui_macos_present h.win h.fb
+  end
+  h.last_status = rc
   h.frame_count = h.frame_count + 1
   if h.max_frames > 0 && h.frame_count >= h.max_frames
     h.running = 0
@@ -178,11 +249,15 @@ fn ui_host_present (h:UiHost) -> i64 effects(read,write,alloc,io)
 end
 
 // Pump one polling iteration: drains OS events into `h.queue`, dispatches `on_event_fn(user_ctx, ev)`,
-// and on redraw invokes `on_draw_fn(user_ctx, h.fb)` then presents to `CALayer.contents`.
+// and on redraw invokes `on_draw_fn(user_ctx, h.fb)` then presents to the active window surface.
 // Both callbacks are optional (pass `0` to skip; must satisfy `fn_ref` pure/read/write/alloc bounds).
 fn ui_host_step (h:UiHost, user_ctx:i64, on_event_fn:i64, on_draw_fn:i64) -> i64 effects(read,write,alloc,io)
   if h == 0 || h.running == 0; return 0; end
-  ui_macos_poll_events h.win h.queue h.target_dt_sec
+  if h.backend == UI_HOST_BACKEND_LINUX
+    ui_linux_poll_events h.linux_win h.queue
+  else
+    ui_macos_poll_events h.win h.queue h.target_dt_sec
+  end
 
   q:UiEventQueue = h.queue
   while (ui_event_queue_len q) > 0
@@ -205,7 +280,11 @@ fn ui_host_step (h:UiHost, user_ctx:i64, on_event_fn:i64, on_draw_fn:i64) -> i64
     if on_draw_fn != 0
       call_ind on_draw_fn user_ctx h.fb
     end
-    ui_macos_present h.win h.fb
+    if h.backend == UI_HOST_BACKEND_LINUX
+      h.last_status = ui_linux_present h.linux_win h.fb
+    else
+      h.last_status = ui_macos_present h.win h.fb
+    end
     h.frame_count = h.frame_count + 1
     if h.max_frames > 0 && h.frame_count >= h.max_frames
       h.running = 0
@@ -225,6 +304,17 @@ end
 fn ui_host_close (h:UiHost) -> i64 effects(read,write,alloc,io)
   if h == 0; return 0; end
   h.running = 0
+  if h.backend == UI_HOST_BACKEND_LINUX
+    if h.linux_win != 0
+      ui_linux_window_destroy h.linux_win
+      h.linux_win = 0
+    end
+    if h.linux_plat != 0
+      ui_linux_close h.linux_plat
+      h.linux_plat = 0
+    end
+    return 0
+  end
   if h.win != 0
     ui_macos_window_destroy h.win
     h.win = 0

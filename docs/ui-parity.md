@@ -20,7 +20,7 @@
 | **M1** | Window, Events, Framebuffer, Headless Core, PNG | 12 | 12 | 0 | 0 |
 | **M2** | 2D Drawing, GPU ABI, Dual Renderers (SW + Metal), Text/Fonts, Theming | 12 | 11 | 1 | 0 |
 | **M3** | Retained Slab, Layout, Springs, Routing, Single-Line Field, Core Kit (29 rows) | 29 | 29 | 0 | 0 |
-| **M4** | Full Parity (VList, Memo, Bidi/Rich/Editor, Kit M4, Lint/Audit/Metrics, Platform/Linux) | 25 | 15 | 3 | 7 |
+| **M4** | Full Parity (VList, Memo, Bidi/Rich/Editor, Kit M4, Lint/Audit/Metrics, Platform/Linux) | 25 | 16 | 3 | 6 |
 | **Deferred** | Windows Tier 3, Web, iOS, Android, Embeddable Terminal | 5 | 0 | 0 | 5 |
 
 ---
@@ -47,8 +47,8 @@
 | macOS live-resize modal relayout callback & `NSWindowDelegate` trampoline | `window/shell.blood`, `mac/shell_mac.m` | `platform/macos_ext.ultra` (`UltraUiWindowDelegate` via W^X `ffi_callback_ref`) | M3 | Done |
 | macOS clipboard (text), cursor shapes, fullscreen toggle, global hotkeys, haptics | `mac/shell_mac.m`, `slab/field.blood` | `platform/macos_ext.ultra` (`NSPasteboard`, `NSCursor`, `toggleFullScreen:`, Carbon `RegisterEventHotKey`, `NSHapticFeedbackManager`) | M3 | Done |
 | macOS `SurfaceMode` (`FloatingPanel`, `OverlayHud`, `WindowLevel`, `set_overlay_hits`) | `host/abi.blood`, `mac/shell_mac.m` | `platform/macos_ext.ultra` (`ui_macos_window_set_surface_mode`, `set_overlay_hits`) | M4 | Done |
-| Linux X11/XCB window + event loop + software framebuffer (`XPutImage`/SHM) | `linux/x11_linux.c`, `linux/shell_linux.c` | `platform/linux.ultra` (dynamic ELF64 `bd04f3d`) | M4 | Not Started |
-| Linux Wayland (`xdg-shell`, `wlr-layer-shell`, `xkbcommon`) + Vulkan/wgpu | `linux/wayland_linux.c`, `linux/wgpu_linux.c` | `platform/linux.ultra` | M4 | Not Started |
+| Linux X11/XCB window + event loop + software framebuffer (`XPutImage`/SHM) | `linux/x11_linux.c`, `linux/shell_linux.c` | `platform/linux.ultra` + `platform/host.ultra` (`ui_host_open_linux`, `libX11.so.6` polling + RGBA->BGRA `XPutImage`, live Xvfb + mock vtable verified, `examples/ui_linux_hello`) | M4 | Done |
+| Linux Wayland (`xdg-shell`, `wlr-layer-shell`, `xkbcommon`) + Vulkan/wgpu | `linux/wayland_linux.c`, `linux/wgpu_linux.c` | `platform/linux.ultra` (`libwayland-client.so.0` + `xdg-shell` deferred to follow-up slice) | M4 | Not Started |
 
 ## 3. GPU Draw-List ABI, 2D Canvas & Renderers
 

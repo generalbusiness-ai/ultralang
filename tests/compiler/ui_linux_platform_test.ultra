@@ -1,0 +1,549 @@
+// Headless + Live X11 platform backend tests (`ui/platform/linux` + `ui/platform/host`)
+//
+// Always runs deterministic unit & injectable-mock-vtable tests on every host (macOS, Linux,
+// headless CI). When `DISPLAY` + `libX11.so.6` are available (e.g. Docker Xvfb or Linux desktop),
+// also executes a live X11 window creation, `XPutImage` present, `XGetImage` server pixel readback,
+// and `XSendEvent` -> `XPending`/`XNextEvent` wire event translation test.
+
+use ui/event
+use ui/framebuffer
+use ui/caps
+use ui/platform/linux
+use ui/platform/host
+
+// --- Helpers to build raw 192-byte LP64 XEvent structs ---
+
+fn _xl_new_ev_buf () -> bytes effects(read,write,alloc)
+  b = bytes_new UI_X11_XEVENT_SIZE
+  for i in 0..UI_X11_XEVENT_SIZE
+    bytes_push_u8 b 0
+  end
+  return b
+end
+
+fn _xl_put_u32 (p:i64, off:i64, v:i64) -> i64 effects(write)
+  ptr_write_u8 p off (v & 255)
+  ptr_write_u8 p (off + 1) ((v >> 8) & 255)
+  ptr_write_u8 p (off + 2) ((v >> 16) & 255)
+  ptr_write_u8 p (off + 3) ((v >> 24) & 255)
+  return 0
+end
+
+// --- Injectable Mock X11 Server State & Callbacks (zero FFI, pure read/write/alloc) ---
+
+struct MockX11Server
+  display_open:  i64
+  win_created:   i64
+  win_mapped:    i64
+  win_destroyed: i64
+  display_closed: i64
+  title_len:     i64
+  event_mask:    i64
+  wm_proto_atom: i64
+  put_count:     i64
+  last_put_w:    i64
+  last_put_h:    i64
+  last_put_px0:  i64 // first 4 bytes of BGRA buffer packed LE
+  resize_w:      i64
+  resize_h:      i64
+  flush_count:   i64
+  ev_queue:      vec // vec of `bytes` (192-byte XEvent buffers)
+  ev_head:       i64
+  // Host callback counters
+  seen_events:   i64
+  seen_resizes:  i64
+  seen_closes:   i64
+  seen_keys:     i64
+  seen_clicks:   i64
+  draw_count:    i64
+end
+
+fn _mx_new () -> MockX11Server effects(read,write,alloc)
+  s = alloc MockX11Server
+  s.display_open   = 0
+  s.win_created    = 0
+  s.win_mapped     = 0
+  s.win_destroyed  = 0
+  s.display_closed = 0
+  s.title_len      = 0
+  s.event_mask     = 0
+  s.wm_proto_atom  = 0
+  s.put_count      = 0
+  s.last_put_w     = 0
+  s.last_put_h     = 0
+  s.last_put_px0   = 0
+  s.resize_w       = 0
+  s.resize_h       = 0
+  s.flush_count    = 0
+  s.ev_queue       = vec_new 16
+  s.ev_head        = 0
+  s.seen_events    = 0
+  s.seen_resizes   = 0
+  s.seen_closes    = 0
+  s.seen_keys      = 0
+  s.seen_clicks    = 0
+  s.draw_count     = 0
+  return s
+end
+
+fn _mx_open_display (ctx:i64) -> i64 effects(read,write)
+  s:MockX11Server = ctx
+  s.display_open = 1
+  return 777
+end
+
+fn _mx_display_metrics (ctx:i64, out_arr:i64) -> i64 effects(read,write)
+  ptr_write_i64 out_arr 0 0
+  ptr_write_i64 out_arr 8 42
+  ptr_write_i64 out_arr 16 1920
+  ptr_write_i64 out_arr 24 1080
+  ptr_write_i64 out_arr 32 24
+  return 0
+end
+
+fn _mx_create_window (ctx:i64, w:i64, h:i64, resizable:i64) -> i64 effects(read,write)
+  s:MockX11Server = ctx
+  s.win_created = 1
+  s.resize_w = w
+  s.resize_h = h
+  return 2048
+end
+
+fn _mx_store_name (ctx:i64, xwin:i64, np:i64, nl:i64) -> i64 effects(read,write)
+  s:MockX11Server = ctx
+  s.title_len = nl
+  return 0
+end
+
+fn _mx_map_window (ctx:i64, xwin:i64) -> i64 effects(read,write)
+  s:MockX11Server = ctx
+  s.win_mapped = 1
+  return 0
+end
+
+fn _mx_select_input (ctx:i64, xwin:i64, mask:i64) -> i64 effects(read,write)
+  s:MockX11Server = ctx
+  s.event_mask = mask
+  return 0
+end
+
+fn _mx_intern_atom (ctx:i64, np:i64, nl:i64) -> i64 effects(read)
+  if nl == 16 && (mem_eq np "WM_DELETE_WINDOW" 16) != 0
+    return 9001
+  end
+  return 9000
+end
+
+fn _mx_set_wm_protocols (ctx:i64, xwin:i64, atom:i64) -> i64 effects(read,write)
+  s:MockX11Server = ctx
+  s.wm_proto_atom = atom
+  return 0
+end
+
+fn _mx_pending (ctx:i64) -> i64 effects(read)
+  s:MockX11Server = ctx
+  n = (vec_len s.ev_queue) - s.ev_head
+  return if n > 0 then n else 0 end
+end
+
+fn _mx_next_event (ctx:i64, ev_ptr:i64) -> i64 effects(read,write)
+  s:MockX11Server = ctx
+  q:vec = s.ev_queue
+  if s.ev_head >= (vec_len q); return 0; end
+  b:bytes = q[s.ev_head]
+  s.ev_head = s.ev_head + 1
+  mem_copy ev_ptr (bytes_ptr b) UI_X11_XEVENT_SIZE
+  return 1
+end
+
+fn _mx_lookup_keysym (ctx:i64, xcode:i64, shift_idx:i64) -> i64 effects(pure)
+  if xcode == 9;  return UI_X11_XK_ESCAPE; end
+  if xcode == 36; return UI_X11_XK_RETURN; end
+  if xcode == 38; return if shift_idx != 0 then 65 else 97 end; end // 'A' / 'a'
+  return xcode
+end
+
+fn _mx_put_image (ctx:i64, xwin:i64, req_ptr:i64) -> i64 effects(read,write)
+  s:MockX11Server = ctx
+  bgra_ptr = ptr_read_i64 req_ptr 0
+  w        = ptr_read_i64 req_ptr 8
+  h        = ptr_read_i64 req_ptr 16
+  s.put_count  = s.put_count + 1
+  s.last_put_w = w
+  s.last_put_h = h
+  b0 = ptr_read_u8 bgra_ptr 0
+  b1 = ptr_read_u8 bgra_ptr 1
+  b2 = ptr_read_u8 bgra_ptr 2
+  b3 = ptr_read_u8 bgra_ptr 3
+  s.last_put_px0 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+  return 0
+end
+
+fn _mx_resize_window (ctx:i64, xwin:i64, w:i64, h:i64) -> i64 effects(read,write)
+  s:MockX11Server = ctx
+  s.resize_w = w
+  s.resize_h = h
+  return 0
+end
+
+fn _mx_flush (ctx:i64) -> i64 effects(read,write)
+  s:MockX11Server = ctx
+  s.flush_count = s.flush_count + 1
+  return 0
+end
+
+fn _mx_destroy_window (ctx:i64, xwin:i64) -> i64 effects(read,write)
+  s:MockX11Server = ctx
+  s.win_destroyed = 1
+  return 0
+end
+
+fn _mx_close_display (ctx:i64) -> i64 effects(read,write)
+  s:MockX11Server = ctx
+  s.display_closed = 1
+  return 0
+end
+
+fn _mx_build_ops (s:MockX11Server) -> UiX11MockOps effects(read,write,alloc)
+  ops = alloc UiX11MockOps
+  ops.ctx                 = s
+  ops.fn_open_display     = fn_ref _mx_open_display
+  ops.fn_display_metrics  = fn_ref _mx_display_metrics
+  ops.fn_create_window    = fn_ref _mx_create_window
+  ops.fn_store_name       = fn_ref _mx_store_name
+  ops.fn_map_window       = fn_ref _mx_map_window
+  ops.fn_select_input     = fn_ref _mx_select_input
+  ops.fn_intern_atom      = fn_ref _mx_intern_atom
+  ops.fn_set_wm_protocols = fn_ref _mx_set_wm_protocols
+  ops.fn_pending          = fn_ref _mx_pending
+  ops.fn_next_event       = fn_ref _mx_next_event
+  ops.fn_lookup_keysym    = fn_ref _mx_lookup_keysym
+  ops.fn_put_image        = fn_ref _mx_put_image
+  ops.fn_resize_window    = fn_ref _mx_resize_window
+  ops.fn_flush            = fn_ref _mx_flush
+  ops.fn_destroy_window   = fn_ref _mx_destroy_window
+  ops.fn_close_display    = fn_ref _mx_close_display
+  return ops
+end
+
+fn _mx_host_on_event (ctx:i64, ev:UiEvent) -> i64 effects(read,write)
+  s:MockX11Server = ctx
+  s.seen_events = s.seen_events + 1
+  if ev.kind == UI_EVT_RESIZE;     s.seen_resizes = s.seen_resizes + 1; end
+  if ev.kind == UI_EVT_CLOSE;      s.seen_closes  = s.seen_closes + 1;  end
+  if ev.kind == UI_EVT_KEY_DOWN;   s.seen_keys    = s.seen_keys + 1;    end
+  if ev.kind == UI_EVT_MOUSE_DOWN; s.seen_clicks  = s.seen_clicks + 1;  end
+  return 0
+end
+
+fn _mx_host_on_draw (ctx:i64, fb:UiFramebuffer) -> i64 effects(read,write)
+  s:MockX11Server = ctx
+  s.draw_count = s.draw_count + 1
+  // Clear with distinctive RGBA (R=0x12, G=0x34, B=0x56, A=0xFF)
+  ui_fb_clear fb (ui_rgba 18 52 86 255)
+  return 0
+end
+
+// --- Tests ---
+
+test ui_linux_swizzle_rgba_to_bgra
+  fb = ui_fb_new 2 2
+  ui_fb_set_pixel fb 0 0 (ui_rgba 255 16 32 255)
+  ui_fb_set_pixel fb 1 0 (ui_rgba 10 200 40 128)
+  ui_fb_set_pixel fb 0 1 (ui_rgba 0 0 250 255)
+  ui_fb_set_pixel fb 1 1 (ui_rgba 1 2 3 4)
+
+  dst = bytes_new 16
+  for i in 0..16; bytes_push_u8 dst 0; end
+  n = ui_linux_swizzle_rgba_to_bgra fb dst
+  assert n == 16
+  // Pixel (0,0): RGBA [255, 16, 32, 255] -> BGRA [32, 16, 255, 255]
+  assert dst[0] == 32 && dst[1] == 16 && dst[2] == 255 && dst[3] == 255
+  // Pixel (1,0): RGBA [10, 200, 40, 128] -> BGRA [40, 200, 10, 128]
+  assert dst[4] == 40 && dst[5] == 200 && dst[6] == 10 && dst[7] == 128
+  // Pixel (0,1): RGBA [0, 0, 250, 255] -> BGRA [250, 0, 0, 255]
+  assert dst[8] == 250 && dst[9] == 0 && dst[10] == 0 && dst[11] == 255
+  // Pixel (1,1): RGBA [1, 2, 3, 4] -> BGRA [3, 2, 1, 4]
+  assert dst[12] == 3 && dst[13] == 2 && dst[14] == 1 && dst[15] == 4
+
+  // Fail-closed on null or undersized destination
+  small = bytes_new 4
+  for i in 0..4; bytes_push_u8 small 0; end
+  assert (ui_linux_swizzle_rgba_to_bgra 0 dst) < 0
+  assert (ui_linux_swizzle_rgba_to_bgra fb 0) < 0
+  assert (ui_linux_swizzle_rgba_to_bgra fb small) < 0
+end
+
+test ui_linux_event_translation_all_kinds
+  q = ui_event_queue_new
+  win = alloc UiLinuxWindow
+  win.width          = 640
+  win.height         = 480
+  win.wm_delete_atom = 9001
+  win.closed         = 0
+
+  // 1. KeyPress ('A' with Shift + Ctrl)
+  b1 = _xl_new_ev_buf
+  p1 = bytes_ptr b1
+  _xl_put_u32 p1 UI_X11_OFF_TYPE UI_X11_EVT_KEY_PRESS
+  _xl_put_u32 p1 UI_X11_OFF_INPUT_STATE (UI_X11_MOD_SHIFT | UI_X11_MOD_CONTROL)
+  _xl_put_u32 p1 UI_X11_OFF_INPUT_DETAIL 38
+  assert (ui_linux_translate_xevent win p1 65 q) == 1
+  ev1:UiEvent = ui_event_queue_pop q
+  assert ev1.kind == UI_EVT_KEY_DOWN
+  assert ev1.key == UI_KEY_A
+  assert ev1.modifiers == (UI_MOD_SHIFT | UI_MOD_CTRL)
+  assert (bytes_len ev1.text) == 1 && ev1.text[0] == 65
+
+  // 2. KeyRelease (Escape)
+  b2 = _xl_new_ev_buf
+  p2 = bytes_ptr b2
+  _xl_put_u32 p2 UI_X11_OFF_TYPE UI_X11_EVT_KEY_RELEASE
+  _xl_put_u32 p2 UI_X11_OFF_INPUT_DETAIL 9
+  assert (ui_linux_translate_xevent win p2 UI_X11_XK_ESCAPE q) == 1
+  ev2:UiEvent = ui_event_queue_pop q
+  assert ev2.kind == UI_EVT_KEY_UP && ev2.key == UI_KEY_ESCAPE && (bytes_len ev2.text) == 0
+
+  // 3. ButtonPress (right mouse button = X11 button 3)
+  b3 = _xl_new_ev_buf
+  p3 = bytes_ptr b3
+  _xl_put_u32 p3 UI_X11_OFF_TYPE UI_X11_EVT_BUTTON_PRESS
+  _xl_put_u32 p3 UI_X11_OFF_INPUT_X 120
+  _xl_put_u32 p3 UI_X11_OFF_INPUT_Y 85
+  _xl_put_u32 p3 UI_X11_OFF_INPUT_STATE UI_X11_MOD_MOD1
+  _xl_put_u32 p3 UI_X11_OFF_INPUT_DETAIL 3
+  assert (ui_linux_translate_xevent win p3 0 q) == 1
+  ev3:UiEvent = ui_event_queue_pop q
+  assert ev3.kind == UI_EVT_MOUSE_DOWN && ev3.button == UI_BTN_RIGHT
+  assert ev3.modifiers == UI_MOD_ALT
+  assert (i64_from_f64 ev3.x) == 120 && (i64_from_f64 ev3.y) == 85
+
+  // 4. Scroll wheel (X11 button 5 = scroll down; release ignored)
+  b4 = _xl_new_ev_buf
+  p4 = bytes_ptr b4
+  _xl_put_u32 p4 UI_X11_OFF_TYPE UI_X11_EVT_BUTTON_PRESS
+  _xl_put_u32 p4 UI_X11_OFF_INPUT_X 50
+  _xl_put_u32 p4 UI_X11_OFF_INPUT_Y 60
+  _xl_put_u32 p4 UI_X11_OFF_INPUT_DETAIL 5
+  assert (ui_linux_translate_xevent win p4 0 q) == 1
+  ev4:UiEvent = ui_event_queue_pop q
+  assert ev4.kind == UI_EVT_SCROLL && ev4.dy < 0.0
+  _xl_put_u32 p4 UI_X11_OFF_TYPE UI_X11_EVT_BUTTON_RELEASE
+  assert (ui_linux_translate_xevent win p4 0 q) == 0
+
+  // 5. MotionNotify: bare move vs drag with Button1Mask
+  b5 = _xl_new_ev_buf
+  p5 = bytes_ptr b5
+  _xl_put_u32 p5 UI_X11_OFF_TYPE UI_X11_EVT_MOTION_NOTIFY
+  _xl_put_u32 p5 UI_X11_OFF_INPUT_X 200
+  _xl_put_u32 p5 UI_X11_OFF_INPUT_Y 150
+  assert (ui_linux_translate_xevent win p5 0 q) == 1
+  ev5:UiEvent = ui_event_queue_pop q
+  assert ev5.kind == UI_EVT_MOUSE_MOVE && (i64_from_f64 ev5.x) == 200
+  _xl_put_u32 p5 UI_X11_OFF_INPUT_STATE UI_X11_MOD_BTN1
+  assert (ui_linux_translate_xevent win p5 0 q) == 1
+  ev6:UiEvent = ui_event_queue_pop q
+  assert ev6.kind == UI_EVT_MOUSE_DRAG && ev6.button == UI_BTN_LEFT
+
+  // 6. Expose coalescing: count > 0 ignored, count == 0 emits UI_EVT_REDRAW
+  b7 = _xl_new_ev_buf
+  p7 = bytes_ptr b7
+  _xl_put_u32 p7 UI_X11_OFF_TYPE UI_X11_EVT_EXPOSE
+  _xl_put_u32 p7 UI_X11_OFF_EXPOSE_COUNT 2
+  assert (ui_linux_translate_xevent win p7 0 q) == 0
+  _xl_put_u32 p7 UI_X11_OFF_EXPOSE_COUNT 0
+  assert (ui_linux_translate_xevent win p7 0 q) == 1
+  ev7:UiEvent = ui_event_queue_pop q
+  assert ev7.kind == UI_EVT_REDRAW
+
+  // 7. ConfigureNotify: same size deduped, changed size updates win & emits UI_EVT_RESIZE
+  b8 = _xl_new_ev_buf
+  p8 = bytes_ptr b8
+  _xl_put_u32 p8 UI_X11_OFF_TYPE UI_X11_EVT_CONFIGURE
+  _xl_put_u32 p8 UI_X11_OFF_CONFIG_W 640
+  _xl_put_u32 p8 UI_X11_OFF_CONFIG_H 480
+  assert (ui_linux_translate_xevent win p8 0 q) == 0
+  _xl_put_u32 p8 UI_X11_OFF_CONFIG_W 800
+  _xl_put_u32 p8 UI_X11_OFF_CONFIG_H 600
+  assert (ui_linux_translate_xevent win p8 0 q) == 1
+  assert win.width == 800 && win.height == 600
+  ev8:UiEvent = ui_event_queue_pop q
+  assert ev8.kind == UI_EVT_RESIZE && ev8.width == 800 && ev8.height == 600
+
+  // 8. ClientMessage: unrelated atom ignored, WM_DELETE_WINDOW emits UI_EVT_CLOSE
+  b9 = _xl_new_ev_buf
+  p9 = bytes_ptr b9
+  _xl_put_u32 p9 UI_X11_OFF_TYPE UI_X11_EVT_CLIENT_MESSAGE
+  ptr_write_i64 p9 UI_X11_OFF_CLIENT_L0 1234
+  assert (ui_linux_translate_xevent win p9 0 q) == 0
+  assert win.closed == 0
+  ptr_write_i64 p9 UI_X11_OFF_CLIENT_L0 9001
+  assert (ui_linux_translate_xevent win p9 0 q) == 1
+  assert win.closed == 1
+  ev9:UiEvent = ui_event_queue_pop q
+  assert ev9.kind == UI_EVT_CLOSE
+end
+
+test ui_linux_caps_headless_fallback
+  hc:UiCaps = ui_caps_detect_linux 0
+  assert hc != 0
+  assert hc.os == UI_OS_LINUX
+  assert hc.has_window_server == 0
+  assert (ui_caps_has hc UI_CAP_WINDOW) == 0
+  assert (ui_caps_has hc UI_CAP_SW_RASTER) == 1
+  assert hc.display.width_px == 800 && hc.display.height_px == 600
+end
+
+test ui_linux_mock_host_lifecycle_present_and_events
+  srv = _mx_new
+  ops = _mx_build_ops srv
+  host:UiHost = ui_host_open_linux_with_ops ops "Mock X11 Window" 15 320 240 1
+  assert host != 0
+  assert host.backend == UI_HOST_BACKEND_LINUX
+  assert srv.display_open == 1 && srv.win_created == 1 && srv.win_mapped == 1
+  assert srv.title_len == 15
+  assert srv.event_mask == UI_X11_DEFAULT_EVENT_MASK
+  assert srv.wm_proto_atom == 9001
+  assert host.caps.os == UI_OS_LINUX
+  assert host.caps.has_window_server == 1
+  assert (ui_caps_has host.caps UI_CAP_WINDOW) == 1
+  assert host.caps.display.width_px == 1920 && host.caps.display.height_px == 1080
+
+  // Step 1: initial dirty frame draws RGBA (18, 52, 86, 255) -> BGRA [86, 52, 18, 255]
+  rc1 = ui_host_step host srv (fn_ref _mx_host_on_event) (fn_ref _mx_host_on_draw)
+  assert rc1 == 1
+  assert srv.draw_count == 1 && srv.put_count == 1
+  assert srv.last_put_w == 320 && srv.last_put_h == 240
+  expected_bgra = 86 | (52 << 8) | (18 << 16) | (255 << 24)
+  assert srv.last_put_px0 == expected_bgra
+
+  // Queue KeyPress + ButtonPress + ConfigureNotify(400x300) into mock X11 server
+  ek = _xl_new_ev_buf
+  _xl_put_u32 (bytes_ptr ek) UI_X11_OFF_TYPE UI_X11_EVT_KEY_PRESS
+  _xl_put_u32 (bytes_ptr ek) UI_X11_OFF_INPUT_DETAIL 38
+  vec_push srv.ev_queue ek
+
+  eb = _xl_new_ev_buf
+  _xl_put_u32 (bytes_ptr eb) UI_X11_OFF_TYPE UI_X11_EVT_BUTTON_PRESS
+  _xl_put_u32 (bytes_ptr eb) UI_X11_OFF_INPUT_X 40
+  _xl_put_u32 (bytes_ptr eb) UI_X11_OFF_INPUT_Y 50
+  _xl_put_u32 (bytes_ptr eb) UI_X11_OFF_INPUT_DETAIL 1
+  vec_push srv.ev_queue eb
+
+  ec = _xl_new_ev_buf
+  _xl_put_u32 (bytes_ptr ec) UI_X11_OFF_TYPE UI_X11_EVT_CONFIGURE
+  _xl_put_u32 (bytes_ptr ec) UI_X11_OFF_CONFIG_W 400
+  _xl_put_u32 (bytes_ptr ec) UI_X11_OFF_CONFIG_H 300
+  vec_push srv.ev_queue ec
+
+  rc2 = ui_host_step host srv (fn_ref _mx_host_on_event) (fn_ref _mx_host_on_draw)
+  assert rc2 == 1
+  assert srv.seen_events == 3 && srv.seen_keys == 1 && srv.seen_clicks == 1 && srv.seen_resizes == 1
+  assert host.fb.width == 400 && host.fb.height == 300
+  assert srv.draw_count == 2 && srv.put_count == 2
+  assert srv.last_put_w == 400 && srv.last_put_h == 300
+
+  // Programmatic resize helper
+  assert (ui_linux_resize host.linux_win 512 384) == UI_LINUX_OK
+  assert srv.resize_w == 512 && srv.resize_h == 384
+
+  // Queue WM_DELETE_WINDOW ClientMessage -> host stops running cleanly
+  ed = _xl_new_ev_buf
+  _xl_put_u32 (bytes_ptr ed) UI_X11_OFF_TYPE UI_X11_EVT_CLIENT_MESSAGE
+  ptr_write_i64 (bytes_ptr ed) UI_X11_OFF_CLIENT_L0 9001
+  vec_push srv.ev_queue ed
+
+  rc3 = ui_host_step host srv (fn_ref _mx_host_on_event) (fn_ref _mx_host_on_draw)
+  assert rc3 == 0
+  assert host.running == 0
+  assert srv.seen_closes == 1
+
+  ui_host_close host
+  assert srv.win_destroyed == 1 && srv.display_closed == 1
+end
+
+test ui_linux_live_x11_or_fail_closed
+  if (ui_linux_available) == 0
+    // On macOS or headless Linux without DISPLAY/libX11, host open must fail closed cleanly.
+    h0:UiHost = ui_host_open_linux "No X11" 6 320 240 0
+    assert h0 == 0
+    return 0
+  end
+
+  // Live X11 server detected (e.g. Xvfb :99 in Docker or Linux Xorg desktop)
+  host:UiHost = ui_host_open_linux "UltraLang Live X11 Test" 23 160 120 1
+  assert host != 0
+  assert host.backend == UI_HOST_BACKEND_LINUX
+  assert host.caps.os == UI_OS_LINUX
+  assert host.caps.has_window_server == 1
+  assert (ui_caps_has host.caps UI_CAP_WINDOW) == 1
+  assert host.caps.display.width_px > 0 && host.caps.display.height_px > 0
+
+  // Wait for XMapWindow to reach server before drawing
+  p:UiLinuxPlatform = host.linux_plat
+  w:UiLinuxWindow   = host.linux_win
+  if p.fn_sync != 0
+    ffi_call(p.fn_sync, p.display, 0)
+  end
+
+  // Draw 3 distinct RGB color bands into UiFramebuffer and present via XPutImage
+  ui_fb_fill_rect host.fb 0 0 160 40 (ui_rgba 255 32 64 255)
+  ui_fb_fill_rect host.fb 0 40 160 40 (ui_rgba 16 224 80 255)
+  ui_fb_fill_rect host.fb 0 80 160 40 (ui_rgba 34 102 255 255)
+  assert (ui_host_present host) == UI_LINUX_OK
+
+  // Verify live server-side X11 pixel readback via XGetImage + XGetPixel (0x00RRGGBB)
+  px_r = ui_linux_readback_pixel w 20 20
+  px_g = ui_linux_readback_pixel w 20 60
+  px_b = ui_linux_readback_pixel w 20 100
+  assert px_r == ((255 << 16) | (32 << 8) | 64)
+  assert px_g == ((16 << 16) | (224 << 8) | 80)
+  assert px_b == ((34 << 16) | (102 << 8) | 255)
+
+  // Send live wire X11 events (KeyPress + ButtonPress + WM_DELETE_WINDOW ClientMessage) via XSendEvent
+  if p.fn_send_event != 0
+    if p.fn_keysym_to_keycode != 0
+      kc_esc = ffi_call(p.fn_keysym_to_keycode, p.display, UI_X11_XK_ESCAPE)
+      if kc_esc > 0
+        ek = _xl_new_ev_buf
+        kp = bytes_ptr ek
+        _xl_put_u32 kp UI_X11_OFF_TYPE UI_X11_EVT_KEY_PRESS
+        ptr_write_i64 kp UI_X11_OFF_WINDOW w.xwin
+        _xl_put_u32 kp UI_X11_OFF_INPUT_DETAIL kc_esc
+        ffi_call(p.fn_send_event, p.display, w.xwin, 0, UI_X11_MASK_KEY_PRESS, kp)
+      end
+    end
+
+    eb = _xl_new_ev_buf
+    ep = bytes_ptr eb
+    _xl_put_u32 ep UI_X11_OFF_TYPE UI_X11_EVT_BUTTON_PRESS
+    ptr_write_i64 ep UI_X11_OFF_WINDOW w.xwin
+    _xl_put_u32 ep UI_X11_OFF_INPUT_X 42
+    _xl_put_u32 ep UI_X11_OFF_INPUT_Y 77
+    _xl_put_u32 ep UI_X11_OFF_INPUT_DETAIL 1
+    ffi_call(p.fn_send_event, p.display, w.xwin, 0, UI_X11_MASK_BUTTON_PRESS, ep)
+
+    ec = _xl_new_ev_buf
+    cp = bytes_ptr ec
+    _xl_put_u32 cp UI_X11_OFF_TYPE UI_X11_EVT_CLIENT_MESSAGE
+    ptr_write_i64 cp UI_X11_OFF_WINDOW w.xwin
+    ptr_write_i64 cp UI_X11_OFF_CLIENT_TYPE p.wm_protocols
+    _xl_put_u32 cp UI_X11_OFF_CLIENT_FORMAT 32
+    ptr_write_i64 cp UI_X11_OFF_CLIENT_L0 w.wm_delete_atom
+    ffi_call(p.fn_send_event, p.display, w.xwin, 0, 0, cp)
+
+    if p.fn_sync != 0
+      ffi_call(p.fn_sync, p.display, 0)
+    end
+
+    srv = _mx_new
+    rc = ui_host_step host srv (fn_ref _mx_host_on_event) 0
+    assert rc == 0
+    assert host.running == 0
+    assert srv.seen_keys >= 1
+    assert srv.seen_clicks >= 1
+    assert srv.seen_closes == 1
+  end
+
+  ui_host_close host
+end

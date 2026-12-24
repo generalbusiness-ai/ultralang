@@ -1,0 +1,905 @@
+// UltraLang UI Toolkit: Linux X11 Platform Backend (`ui/platform/linux`, RFD0033 M4)
+//
+// Zero external toolchain (`ext:0`): loads `libX11.so.6` dynamically via
+// `dl_open`, `dl_sym`, and `ffi_call` on dynamic ELF64 targets (Linux x86-64 / ARM64).
+// Zero bytes added to binaries that do not import `ui/platform/linux`.
+//
+// Architecture:
+//   - Callback-free polling X11 client (`XPending` + `XNextEvent`), matching macOS M1.
+//   - Software RGBA8888 `UiFramebuffer` swizzled into 32-bit little-endian BGRA ZPixmap
+//     and presented via `XCreateImage` + `XPutImage` + `XFlush` (works on 24-bit & 32-bit
+//     TrueColor visuals; clears `XImage->data` before `XDestroyImage` so Xlib never frees
+//     UltraLang slab memory).
+//   - Translates X11 wire `XEvent` (192-byte LP64 union) into platform-independent `UiEvent`:
+//     `KeyPress`, `KeyRelease`, `ButtonPress` (buttons + scroll wheel 4..7), `ButtonRelease`,
+//     `MotionNotify` (move vs drag), `Expose`, `ConfigureNotify`, `ClientMessage` (`WM_DELETE_WINDOW`).
+//   - Injectable `UiX11MockOps` vtable (`fn_ref`/`call_ind`, pure `read,write,alloc`) enables
+//     100% deterministic headless testing of window lifecycle, event translation, resize, close,
+//     and RGBA->BGRA presentation on any host (macOS, Linux without X11, CI) alongside live Xvfb.
+//   - Fails closed (`ui_linux_available() == 0`, `ui_caps_detect_linux` -> `ui_caps_headless`)
+//     whenever `DISPLAY` is unset or `libX11.so.6` is unavailable.
+//   - Wayland (`libwayland-client.so.0` + `xdg-shell`) is tracked separately as deferred/not started.
+
+use ui/event
+use ui/framebuffer
+use ui/caps
+
+// Status codes (shared values with `ui/platform/macos`)
+const UI_LINUX_OK               = 0
+const UI_LINUX_ERR_UNSUPPORTED  = -1
+const UI_LINUX_ERR_NO_DISPLAY   = -2
+const UI_LINUX_ERR_WINDOW       = -3
+const UI_LINUX_ERR_INVALID_ARG  = -4
+
+// X11 Event Types (<X11/X.h>)
+const UI_X11_EVT_KEY_PRESS      = 2
+const UI_X11_EVT_KEY_RELEASE    = 3
+const UI_X11_EVT_BUTTON_PRESS   = 4
+const UI_X11_EVT_BUTTON_RELEASE = 5
+const UI_X11_EVT_MOTION_NOTIFY  = 6
+const UI_X11_EVT_EXPOSE         = 12
+const UI_X11_EVT_CONFIGURE      = 22
+const UI_X11_EVT_CLIENT_MESSAGE = 33
+
+// X11 Event Masks (<X11/X.h>)
+const UI_X11_MASK_KEY_PRESS        = 1
+const UI_X11_MASK_KEY_RELEASE      = 2
+const UI_X11_MASK_BUTTON_PRESS     = 4
+const UI_X11_MASK_BUTTON_RELEASE   = 8
+const UI_X11_MASK_POINTER_MOTION   = 64
+const UI_X11_MASK_EXPOSURE         = 32768
+const UI_X11_MASK_STRUCTURE_NOTIFY = 131072
+const UI_X11_DEFAULT_EVENT_MASK    = 163919 // Key|Button|Motion|Expose|StructureNotify
+
+// X11 State / Modifier Bitmasks (<X11/X.h>)
+const UI_X11_MOD_SHIFT   = 1
+const UI_X11_MOD_LOCK    = 2
+const UI_X11_MOD_CONTROL = 4
+const UI_X11_MOD_MOD1    = 8     // Alt
+const UI_X11_MOD_MOD4    = 64    // Super / Meta
+const UI_X11_MOD_BTN1    = 256
+const UI_X11_MOD_BTN2    = 512
+const UI_X11_MOD_BTN3    = 1024
+
+// X11 Image format & plane mask
+const UI_X11_ZPIXMAP     = 2
+const UI_X11_XEVENT_SIZE = 192
+
+// LP64 Linux x86-64 / ARM64 byte offsets inside `union _XEvent` (verified against `<X11/Xlib.h>`)
+const UI_X11_OFF_TYPE          = 0
+const UI_X11_OFF_WINDOW        = 32
+const UI_X11_OFF_EXPOSE_X      = 40
+const UI_X11_OFF_EXPOSE_Y      = 44
+const UI_X11_OFF_EXPOSE_W      = 48
+const UI_X11_OFF_EXPOSE_H      = 52
+const UI_X11_OFF_EXPOSE_COUNT  = 56
+const UI_X11_OFF_CONFIG_X      = 48
+const UI_X11_OFF_CONFIG_Y      = 52
+const UI_X11_OFF_CONFIG_W      = 56
+const UI_X11_OFF_CONFIG_H      = 60
+const UI_X11_OFF_INPUT_X       = 64
+const UI_X11_OFF_INPUT_Y       = 68
+const UI_X11_OFF_INPUT_STATE   = 80
+const UI_X11_OFF_INPUT_DETAIL  = 84 // XKeyEvent.keycode / XButtonEvent.button
+const UI_X11_OFF_CLIENT_TYPE   = 40 // XClientMessageEvent.message_type
+const UI_X11_OFF_CLIENT_FORMAT = 48 // XClientMessageEvent.format
+const UI_X11_OFF_CLIENT_L0     = 56 // XClientMessageEvent.data.l[0]
+
+// LP64 byte offsets inside `struct _XImage` (sizeof == 136)
+const UI_X11_XIMG_OFF_DATA     = 16
+
+// Common X11 KeySyms (<X11/keysymdef.h>)
+const UI_X11_XK_BACKSPACE = 65288 // 0xFF08
+const UI_X11_XK_TAB       = 65289 // 0xFF09
+const UI_X11_XK_RETURN    = 65293 // 0xFF0D
+const UI_X11_XK_ESCAPE    = 65307 // 0xFF1B
+const UI_X11_XK_LEFT      = 65361 // 0xFF51
+const UI_X11_XK_UP        = 65362 // 0xFF52
+const UI_X11_XK_RIGHT     = 65363 // 0xFF53
+const UI_X11_XK_DOWN      = 65364 // 0xFF54
+
+// Injectable mock vtable for headless testing (all callbacks are `fn_ref`, no `io` effect required).
+// Signatures:
+//   fn_open_display(ctx) -> display_id (!= 0)
+//   fn_display_metrics(ctx, out_arr_ptr) -> 0  // writes i64[5]: screen, root, disp_w, disp_h, depth
+//   fn_create_window(ctx, width, height, resizable) -> win_id (!= 0)
+//   fn_store_name(ctx, win_id, name_p, name_len) -> 0
+//   fn_map_window(ctx, win_id) -> 0
+//   fn_select_input(ctx, win_id, mask) -> 0
+//   fn_intern_atom(ctx, name_p, name_len) -> atom
+//   fn_set_wm_protocols(ctx, win_id, atom) -> 0
+//   fn_pending(ctx) -> count
+//   fn_next_event(ctx, ev_buf_ptr) -> ok
+//   fn_lookup_keysym(ctx, keycode, shift_idx) -> keysym
+//   fn_put_image(ctx, win_id, req_arr_ptr) -> status // req i64[4]: bgra_ptr, width, height, stride
+//   fn_resize_window(ctx, win_id, width, height) -> status
+//   fn_flush(ctx) -> 0
+//   fn_destroy_window(ctx, win_id) -> 0
+//   fn_close_display(ctx) -> 0
+struct UiX11MockOps
+  ctx:                 i64
+  fn_open_display:     i64
+  fn_display_metrics:  i64
+  fn_create_window:    i64
+  fn_store_name:       i64
+  fn_map_window:       i64
+  fn_select_input:     i64
+  fn_intern_atom:      i64
+  fn_set_wm_protocols: i64
+  fn_pending:          i64
+  fn_next_event:       i64
+  fn_lookup_keysym:    i64
+  fn_put_image:        i64
+  fn_resize_window:    i64
+  fn_flush:            i64
+  fn_destroy_window:   i64
+  fn_close_display:    i64
+end
+
+struct UiLinuxPlatform
+  // Dynamic library handle & display connection
+  h_x11:         i64
+  display:       i64
+  screen:        i64
+  root_win:      i64
+  visual:        i64
+  depth:         i64
+  gc:            i64
+  display_w:     i64
+  display_h:     i64
+  wm_protocols:  i64
+  wm_delete:     i64
+  // Optional injectable mock vtable (0 = live libX11.so.6)
+  mock_ops:      UiX11MockOps
+  // Resolved libX11.so.6 function pointers
+  fn_open_display:        i64
+  fn_close_display:       i64
+  fn_default_screen:      i64
+  fn_root_window:         i64
+  fn_default_visual:      i64
+  fn_default_depth:       i64
+  fn_default_gc:          i64
+  fn_display_width:       i64
+  fn_display_height:      i64
+  fn_create_simple_win:   i64
+  fn_destroy_window:      i64
+  fn_store_name:          i64
+  fn_map_window:          i64
+  fn_flush:               i64
+  fn_sync:                i64
+  fn_select_input:        i64
+  fn_pending:             i64
+  fn_next_event:          i64
+  fn_create_image:        i64
+  fn_destroy_image:       i64
+  fn_put_image:           i64
+  fn_get_image:           i64
+  fn_get_pixel:           i64
+  fn_intern_atom:         i64
+  fn_set_wm_protocols:    i64
+  fn_free:                i64
+  fn_lookup_keysym:       i64
+  fn_send_event:          i64
+  fn_resize_window:       i64
+  fn_keysym_to_keycode:   i64
+end
+
+struct UiLinuxWindow
+  plat:           UiLinuxPlatform
+  xwin:           i64
+  width:          i64
+  height:         i64
+  resizable:      i64
+  closed:         i64
+  wm_delete_atom: i64
+  bgra_buf:       bytes
+  ev_buf:         bytes
+  proto_buf:      bytes
+end
+
+// --- Low-level little-endian pointer helpers (pure read/write on raw LP64 buffers) ---
+
+fn __ux_read_u32 (p:i64, off:i64) -> i64 effects(read)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b2 = ptr_read_u8 p (off + 2)
+  b3 = ptr_read_u8 p (off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+fn __ux_read_i32 (p:i64, off:i64) -> i64 effects(read)
+  v = __ux_read_u32 p off
+  if (v & 2147483648) != 0
+    return v - 4294967296
+  end
+  return v
+end
+
+fn __ux_write_u32 (p:i64, off:i64, v:i64) -> i64 effects(write)
+  ptr_write_u8 p off (v & 255)
+  ptr_write_u8 p (off + 1) ((v >> 8) & 255)
+  ptr_write_u8 p (off + 2) ((v >> 16) & 255)
+  ptr_write_u8 p (off + 3) ((v >> 24) & 255)
+  return 0
+end
+
+fn __ux_cstr (s_p:i64, s_len:i64) -> bytes effects(read,write,alloc)
+  n = if s_p != 0 && s_len > 0 then s_len else 0 end
+  b = bytes_new (n + 1)
+  if n > 0
+    bytes_push b s_p n
+  end
+  bytes_push_u8 b 0
+  return b
+end
+
+fn __ux_zero_buf (b:bytes) -> i64 effects(read,write)
+  if b == 0; return 0; end
+  n = bytes_len b
+  for i in 0..n
+    b[i] = 0
+  end
+  return 0
+end
+
+// --- Pure Pixel Swizzle & Event Translation (100% Headlessly Testable) ---
+
+// Swizzle RGBA8888 (`[R, G, B, A]`) from `fb` into 32-bit little-endian X11 ZPixmap BGRA
+// (`[B, G, R, A]`, i.e., `0xAARRGGBB` word on little-endian) inside `dst`.
+// Returns total written bytes (>= 0) on success, or negative error code on invalid args.
+fn ui_linux_swizzle_rgba_to_bgra (fb:UiFramebuffer, dst:bytes) -> i64 effects(read,write)
+  if fb == 0 || dst == 0 || fb.pixels == 0; return UI_LINUX_ERR_INVALID_ARG; end
+  total = fb.width * fb.height * 4
+  if total <= 0; return 0; end
+  if (bytes_len fb.pixels) < total || (bytes_len dst) < total
+    return UI_LINUX_ERR_INVALID_ARG
+  end
+  src:bytes = fb.pixels
+  i = 0
+  while i + 4 <= total
+    r = src[i]
+    g = src[i + 1]
+    b = src[i + 2]
+    a = src[i + 3]
+    dst[i]     = b
+    dst[i + 1] = g
+    dst[i + 2] = r
+    dst[i + 3] = a
+    i += 4
+  end
+  return total
+end
+
+// Translate X11 event `state` bitmask to `UI_MOD_*` flags.
+fn ui_linux_translate_mods (xstate:i64) -> i64 effects(pure)
+  m = 0
+  if (xstate & UI_X11_MOD_SHIFT)   != 0; m = m | UI_MOD_SHIFT; end
+  if (xstate & UI_X11_MOD_CONTROL) != 0; m = m | UI_MOD_CTRL;  end
+  if (xstate & UI_X11_MOD_MOD1)    != 0; m = m | UI_MOD_ALT;   end
+  if (xstate & UI_X11_MOD_MOD4)    != 0; m = m | UI_MOD_META;  end
+  if (xstate & UI_X11_MOD_LOCK)    != 0; m = m | UI_MOD_CAPS;  end
+  return m
+end
+
+// Map an X11 KeySym to platform-independent `UI_KEY_*` codes (falling back to the keysym).
+fn ui_linux_keysym_to_key (ks:i64) -> i64 effects(pure)
+  if ks == UI_X11_XK_ESCAPE;    return UI_KEY_ESCAPE; end
+  if ks == UI_X11_XK_RETURN;    return UI_KEY_RETURN; end
+  if ks == UI_X11_XK_TAB;       return UI_KEY_TAB;    end
+  if ks == UI_X11_XK_BACKSPACE; return UI_KEY_DELETE; end
+  if ks == 32;                  return UI_KEY_SPACE;  end
+  if ks == UI_X11_XK_LEFT;      return UI_KEY_LEFT;   end
+  if ks == UI_X11_XK_RIGHT;     return UI_KEY_RIGHT;  end
+  if ks == UI_X11_XK_DOWN;      return UI_KEY_DOWN;   end
+  if ks == UI_X11_XK_UP;        return UI_KEY_UP;     end
+  if ks == 97 || ks == 65;      return UI_KEY_A;      end
+  if ks == 113 || ks == 81;     return UI_KEY_Q;      end
+  if ks == 119 || ks == 87;     return UI_KEY_W;      end
+  return ks
+end
+
+// Return printable ASCII byte (32..126) for an X11 KeySym, or 0 for non-printable keys.
+fn ui_linux_keysym_to_ascii (ks:i64) -> i64 effects(pure)
+  if ks >= 32 && ks <= 126
+    return ks
+  end
+  return 0
+end
+
+// Map X11 button number (1=left, 2=middle, 3=right) to `UI_BTN_*`, or -1 for non-click buttons.
+fn ui_linux_button_to_ui (xbtn:i64) -> i64 effects(pure)
+  if xbtn == 1; return UI_BTN_LEFT;   end
+  if xbtn == 2; return UI_BTN_MIDDLE; end
+  if xbtn == 3; return UI_BTN_RIGHT;  end
+  return -1
+end
+
+// Decode one raw 192-byte LP64 `XEvent` buffer at `ev_ptr` into `UiEvent`(s) in `q`.
+// `keysym` is pre-resolved by the caller for KeyPress/KeyRelease (0 otherwise).
+// Returns 1 if an event was emitted, 0 if ignored/coalesced.
+fn ui_linux_translate_xevent (win:UiLinuxWindow, ev_ptr:i64, keysym:i64, q:UiEventQueue) -> i64 effects(read,write,alloc)
+  if ev_ptr == 0 || q == 0; return 0; end
+  etype = __ux_read_i32 ev_ptr UI_X11_OFF_TYPE
+
+  if etype == UI_X11_EVT_KEY_PRESS || etype == UI_X11_EVT_KEY_RELEASE
+    xstate = __ux_read_u32 ev_ptr UI_X11_OFF_INPUT_STATE
+    xcode  = __ux_read_u32 ev_ptr UI_X11_OFF_INPUT_DETAIL
+    mods   = ui_linux_translate_mods xstate
+    ks     = if keysym != 0 then keysym else xcode end
+    key    = ui_linux_keysym_to_key ks
+    kind   = if etype == UI_X11_EVT_KEY_PRESS then UI_EVT_KEY_DOWN else UI_EVT_KEY_UP end
+    ch     = if etype == UI_X11_EVT_KEY_PRESS then (ui_linux_keysym_to_ascii ks) else 0 end
+    if ch != 0
+      tb = bytes_new 1
+      bytes_push_u8 tb ch
+      ui_event_queue_push q (ui_event_key kind key mods (bytes_ptr tb) 1)
+    else
+      ui_event_queue_push q (ui_event_key kind key mods 0 0)
+    end
+    return 1
+  end
+
+  if etype == UI_X11_EVT_BUTTON_PRESS || etype == UI_X11_EVT_BUTTON_RELEASE
+    xx     = __ux_read_i32 ev_ptr UI_X11_OFF_INPUT_X
+    xy     = __ux_read_i32 ev_ptr UI_X11_OFF_INPUT_Y
+    xstate = __ux_read_u32 ev_ptr UI_X11_OFF_INPUT_STATE
+    xbtn   = __ux_read_u32 ev_ptr UI_X11_OFF_INPUT_DETAIL
+    mods   = ui_linux_translate_mods xstate
+    fx     = __f64_from_i64 xx
+    fy     = __f64_from_i64 xy
+
+    // X11 scroll wheel: buttons 4=up, 5=down, 6=left, 7=right (press only)
+    if xbtn >= 4 && xbtn <= 7
+      if etype == UI_X11_EVT_BUTTON_PRESS
+        dx = 0.0
+        dy = 0.0
+        if xbtn == 4; dy = 1.0;  end
+        if xbtn == 5; dy = -1.0; end
+        if xbtn == 6; dx = 1.0;  end
+        if xbtn == 7; dx = -1.0; end
+        ui_event_queue_push q (ui_event_scroll fx fy dx dy mods)
+        return 1
+      end
+      return 0
+    end
+
+    btn = ui_linux_button_to_ui xbtn
+    if btn < 0; return 0; end
+    kind = if etype == UI_X11_EVT_BUTTON_PRESS then UI_EVT_MOUSE_DOWN else UI_EVT_MOUSE_UP end
+    ui_event_queue_push q (ui_event_mouse kind fx fy btn mods)
+    return 1
+  end
+
+  if etype == UI_X11_EVT_MOTION_NOTIFY
+    xx     = __ux_read_i32 ev_ptr UI_X11_OFF_INPUT_X
+    xy     = __ux_read_i32 ev_ptr UI_X11_OFF_INPUT_Y
+    xstate = __ux_read_u32 ev_ptr UI_X11_OFF_INPUT_STATE
+    mods   = ui_linux_translate_mods xstate
+    fx     = __f64_from_i64 xx
+    fy     = __f64_from_i64 xy
+    if (xstate & (UI_X11_MOD_BTN1 | UI_X11_MOD_BTN2 | UI_X11_MOD_BTN3)) != 0
+      btn = UI_BTN_LEFT
+      if (xstate & UI_X11_MOD_BTN1) != 0
+        btn = UI_BTN_LEFT
+      elif (xstate & UI_X11_MOD_BTN3) != 0
+        btn = UI_BTN_RIGHT
+      elif (xstate & UI_X11_MOD_BTN2) != 0
+        btn = UI_BTN_MIDDLE
+      end
+      ui_event_queue_push q (ui_event_mouse UI_EVT_MOUSE_DRAG fx fy btn mods)
+    else
+      ui_event_queue_push q (ui_event_mouse UI_EVT_MOUSE_MOVE fx fy 0 mods)
+    end
+    return 1
+  end
+
+  if etype == UI_X11_EVT_EXPOSE
+    cnt = __ux_read_i32 ev_ptr UI_X11_OFF_EXPOSE_COUNT
+    if cnt == 0
+      ui_event_queue_push q (ui_event_new UI_EVT_REDRAW)
+      return 1
+    end
+    return 0
+  end
+
+  if etype == UI_X11_EVT_CONFIGURE
+    nw = __ux_read_i32 ev_ptr UI_X11_OFF_CONFIG_W
+    nh = __ux_read_i32 ev_ptr UI_X11_OFF_CONFIG_H
+    if nw > 0 && nh > 0
+      if win == 0 || nw != win.width || nh != win.height
+        if win != 0
+          win.width  = nw
+          win.height = nh
+        end
+        ui_event_queue_push q (ui_event_resize nw nh)
+        return 1
+      end
+    end
+    return 0
+  end
+
+  if etype == UI_X11_EVT_CLIENT_MESSAGE
+    atom0 = ptr_read_i64 ev_ptr UI_X11_OFF_CLIENT_L0
+    del_atom = if win != 0 then win.wm_delete_atom else 0 end
+    if del_atom != 0 && atom0 == del_atom
+      win.closed = 1
+      ui_event_queue_push q (ui_event_new UI_EVT_CLOSE)
+      return 1
+    end
+    return 0
+  end
+
+  return 0
+end
+
+// --- Availability, Platform Open/Close, and Capability Detection ---
+
+// Returns 1 iff `DISPLAY` is set and `libX11.so.6` is loadable with `XOpenDisplay`.
+// Non-blocking fail-closed on macOS, headless Linux, Windows, and Wasm.
+fn ui_linux_available () -> i64 effects(read,write,alloc,io)
+  disp_env = env_get "DISPLAY"
+  if disp_env == 0 || (bytes_len disp_env) == 0
+    return 0
+  end
+  h = dl_open "libX11.so.6"
+  if h == 0; return 0; end
+  fn_open = dl_sym h "XOpenDisplay"
+  dl_close h
+  return if fn_open != 0 then 1 else 0 end
+end
+
+// Open a headless/mock Linux X11 platform backed by an injectable `UiX11MockOps` vtable.
+fn ui_linux_open_with_ops (ops:UiX11MockOps) -> UiLinuxPlatform effects(read,write,alloc)
+  if ops == 0; return 0; end
+  dpy = 1
+  if ops.fn_open_display != 0
+    dpy = call_ind ops.fn_open_display ops.ctx
+  end
+  if dpy == 0; return 0; end
+
+  p = alloc UiLinuxPlatform
+  p.h_x11     = 0
+  p.display   = dpy
+  p.screen    = 0
+  p.root_win  = 1
+  p.visual    = 1
+  p.depth     = 24
+  p.gc        = 1
+  p.display_w = 1280
+  p.display_h = 800
+  p.mock_ops  = ops
+
+  if ops.fn_display_metrics != 0
+    metrics = array i64 5
+    metrics[0] = 0; metrics[1] = 1; metrics[2] = 1280; metrics[3] = 800; metrics[4] = 24
+    call_ind ops.fn_display_metrics ops.ctx metrics
+    p.screen    = metrics[0]
+    p.root_win  = metrics[1]
+    p.display_w = metrics[2]
+    p.display_h = metrics[3]
+    p.depth     = metrics[4]
+  end
+
+  if ops.fn_intern_atom != 0
+    p.wm_protocols = call_ind ops.fn_intern_atom ops.ctx "WM_PROTOCOLS" 12
+    p.wm_delete    = call_ind ops.fn_intern_atom ops.ctx "WM_DELETE_WINDOW" 16
+  else
+    p.wm_protocols = 301
+    p.wm_delete    = 302
+  end
+  return p
+end
+
+// Open a live Linux X11 platform via `libX11.so.6` (`XOpenDisplay(NULL)`).
+// Returns 0 cleanly (fail-closed) when `DISPLAY` is unset, `libX11.so.6` is missing,
+// or the X server refuses the connection.
+fn ui_linux_open () -> UiLinuxPlatform effects(read,write,alloc,io)
+  disp_env = env_get "DISPLAY"
+  if disp_env == 0 || (bytes_len disp_env) == 0
+    return 0
+  end
+  h = dl_open "libX11.so.6"
+  if h == 0; return 0; end
+
+  p = alloc UiLinuxPlatform
+  p.h_x11                = h
+  p.mock_ops             = 0
+  p.fn_open_display      = dl_sym h "XOpenDisplay"
+  p.fn_close_display     = dl_sym h "XCloseDisplay"
+  p.fn_default_screen    = dl_sym h "XDefaultScreen"
+  p.fn_root_window       = dl_sym h "XRootWindow"
+  p.fn_default_visual    = dl_sym h "XDefaultVisual"
+  p.fn_default_depth     = dl_sym h "XDefaultDepth"
+  p.fn_default_gc        = dl_sym h "XDefaultGC"
+  p.fn_display_width     = dl_sym h "XDisplayWidth"
+  p.fn_display_height    = dl_sym h "XDisplayHeight"
+  p.fn_create_simple_win = dl_sym h "XCreateSimpleWindow"
+  p.fn_destroy_window    = dl_sym h "XDestroyWindow"
+  p.fn_store_name        = dl_sym h "XStoreName"
+  p.fn_map_window        = dl_sym h "XMapWindow"
+  p.fn_flush             = dl_sym h "XFlush"
+  p.fn_sync              = dl_sym h "XSync"
+  p.fn_select_input      = dl_sym h "XSelectInput"
+  p.fn_pending           = dl_sym h "XPending"
+  p.fn_next_event        = dl_sym h "XNextEvent"
+  p.fn_create_image      = dl_sym h "XCreateImage"
+  p.fn_destroy_image     = dl_sym h "XDestroyImage"
+  p.fn_put_image         = dl_sym h "XPutImage"
+  p.fn_get_image         = dl_sym h "XGetImage"
+  p.fn_get_pixel         = dl_sym h "XGetPixel"
+  p.fn_intern_atom       = dl_sym h "XInternAtom"
+  p.fn_set_wm_protocols  = dl_sym h "XSetWMProtocols"
+  p.fn_free              = dl_sym h "XFree"
+  p.fn_lookup_keysym     = dl_sym h "XLookupKeysym"
+  p.fn_send_event        = dl_sym h "XSendEvent"
+  p.fn_resize_window     = dl_sym h "XResizeWindow"
+  p.fn_keysym_to_keycode = dl_sym h "XKeysymToKeycode"
+
+  // Verify core symbols exist before opening display
+  if p.fn_open_display == 0 || p.fn_close_display == 0 || p.fn_create_simple_win == 0 || p.fn_put_image == 0 || p.fn_create_image == 0 || p.fn_next_event == 0 || p.fn_pending == 0
+    dl_close h
+    return 0
+  end
+
+  dpy = ffi_call(p.fn_open_display, 0)
+  if dpy == 0
+    dl_close h
+    return 0
+  end
+
+  scr = ffi_call(p.fn_default_screen, dpy)
+  p.display   = dpy
+  p.screen    = scr
+  p.root_win  = ffi_call(p.fn_root_window, dpy, scr)
+  p.visual    = ffi_call(p.fn_default_visual, dpy, scr)
+  p.depth     = ffi_call(p.fn_default_depth, dpy, scr)
+  p.gc        = ffi_call(p.fn_default_gc, dpy, scr)
+  p.display_w = if p.fn_display_width != 0 then ffi_call(p.fn_display_width, dpy, scr) else 1280 end
+  p.display_h = if p.fn_display_height != 0 then ffi_call(p.fn_display_height, dpy, scr) else 800 end
+  if p.display_w <= 0; p.display_w = 1280; end
+  if p.display_h <= 0; p.display_h = 800;  end
+
+  if p.fn_intern_atom != 0
+    p.wm_protocols = ffi_call(p.fn_intern_atom, dpy, "WM_PROTOCOLS", 0)
+    p.wm_delete    = ffi_call(p.fn_intern_atom, dpy, "WM_DELETE_WINDOW", 0)
+  end
+  return p
+end
+
+fn ui_linux_close (p:UiLinuxPlatform) -> i64 effects(read,write,alloc,io)
+  if p == 0; return 0; end
+  ops:UiX11MockOps = p.mock_ops
+  if ops != 0
+    if p.display != 0 && ops.fn_close_display != 0
+      call_ind ops.fn_close_display ops.ctx
+    end
+    p.display = 0
+    return 0
+  end
+  if p.display != 0 && p.fn_close_display != 0
+    ffi_call(p.fn_close_display, p.display)
+    p.display = 0
+  end
+  if p.h_x11 != 0
+    dl_close p.h_x11
+    p.h_x11 = 0
+  end
+  return 0
+end
+
+// Detect Linux X11 platform capabilities; falls back cleanly to `ui_caps_headless` when
+// no X11 display connection is active (`p == 0 || p.display == 0`).
+fn ui_caps_detect_linux (p:UiLinuxPlatform) -> UiCaps effects(read,write,alloc)
+  if p == 0 || p.display == 0
+    hc:UiCaps = ui_caps_headless 800 600 1.0
+    hc.os = UI_OS_LINUX
+    return hc
+  end
+  dw = if p.display_w > 0 then p.display_w else 1280 end
+  dh = if p.display_h > 0 then p.display_h else 800 end
+
+  dm = alloc UiDisplayMetrics
+  dm.width_px     = dw
+  dm.height_px    = dh
+  dm.logical_w    = __f64_from_i64 dw
+  dm.logical_h    = __f64_from_i64 dh
+  dm.scale        = 1.0
+  dm.refresh_hz   = 60.0
+  dm.dark_mode    = 0
+  dm.a11y_enabled = 0
+
+  c = alloc UiCaps
+  c.os                = UI_OS_LINUX
+  c.flags             = UI_CAP_WINDOW | UI_CAP_SW_RASTER | UI_CAP_TIMERS | UI_CAP_CURSORS
+  c.has_window_server = 1
+  c.has_metal         = 0
+  c.has_coretext      = 0
+  c.has_clipboard     = 0
+  c.dark_mode         = 0
+  c.a11y_enabled      = 0
+  c.scale             = 1.0
+  c.display           = dm
+  return c
+end
+
+// --- Window Lifecycle, Presentation, Event Polling & Live Readback ---
+
+fn __ux_ensure_bgra_buf (win:UiLinuxWindow, width:i64, height:i64) -> bytes effects(read,write,alloc)
+  need = width * height * 4
+  if need <= 0; need = 4; end
+  if win.bgra_buf != 0 && (bytes_len win.bgra_buf) >= need
+    return win.bgra_buf
+  end
+  b = bytes_new need
+  for i in 0..need
+    bytes_push_u8 b 0
+  end
+  win.bgra_buf = b
+  return b
+end
+
+fn ui_linux_window_create (p:UiLinuxPlatform, title_p:i64, title_len:i64, width:i64, height:i64, resizable:i64) -> UiLinuxWindow effects(read,write,alloc,io)
+  if p == 0 || p.display == 0; return 0; end
+  w = if width > 0 then width else 640 end
+  h = if height > 0 then height else 420 end
+
+  xwin = 0
+  ops:UiX11MockOps = p.mock_ops
+  if ops != 0
+    if ops.fn_create_window != 0
+      xwin = call_ind ops.fn_create_window ops.ctx w h resizable
+    else
+      xwin = 1001
+    end
+    if xwin == 0; return 0; end
+    if ops.fn_store_name != 0 && title_p != 0 && title_len > 0
+      call_ind ops.fn_store_name ops.ctx xwin title_p title_len
+    end
+    if ops.fn_select_input != 0
+      call_ind ops.fn_select_input ops.ctx xwin UI_X11_DEFAULT_EVENT_MASK
+    end
+    if ops.fn_set_wm_protocols != 0 && p.wm_delete != 0
+      call_ind ops.fn_set_wm_protocols ops.ctx xwin p.wm_delete
+    end
+    if ops.fn_map_window != 0
+      call_ind ops.fn_map_window ops.ctx xwin
+    end
+    if ops.fn_flush != 0
+      call_ind ops.fn_flush ops.ctx
+    end
+  else
+    xwin = ffi_call(p.fn_create_simple_win, p.display, p.root_win, 0, 0, w, h, 0, 0, 0)
+    if xwin == 0; return 0; end
+    if p.fn_store_name != 0 && title_p != 0 && title_len > 0
+      ct = __ux_cstr title_p title_len
+      ffi_call(p.fn_store_name, p.display, xwin, (bytes_ptr ct))
+    end
+    if p.fn_select_input != 0
+      ffi_call(p.fn_select_input, p.display, xwin, UI_X11_DEFAULT_EVENT_MASK)
+    end
+    if p.fn_set_wm_protocols != 0 && p.wm_delete != 0
+      pb = bytes_new 8
+      for pi in 0..8; bytes_push_u8 pb 0; end
+      ptr_write_i64 (bytes_ptr pb) 0 p.wm_delete
+      ffi_call(p.fn_set_wm_protocols, p.display, xwin, (bytes_ptr pb), 1)
+    end
+    if p.fn_map_window != 0
+      ffi_call(p.fn_map_window, p.display, xwin)
+    end
+    if p.fn_flush != 0
+      ffi_call(p.fn_flush, p.display)
+    end
+  end
+
+  evb = bytes_new UI_X11_XEVENT_SIZE
+  for ei in 0..UI_X11_XEVENT_SIZE
+    bytes_push_u8 evb 0
+  end
+  prb = bytes_new 8
+  for pi in 0..8
+    bytes_push_u8 prb 0
+  end
+
+  win = alloc UiLinuxWindow
+  win.plat           = p
+  win.xwin           = xwin
+  win.width          = w
+  win.height         = h
+  win.resizable      = if resizable != 0 then 1 else 0 end
+  win.closed         = 0
+  win.wm_delete_atom = p.wm_delete
+  win.bgra_buf       = 0
+  win.ev_buf         = evb
+  win.proto_buf      = prb
+  __ux_ensure_bgra_buf win w h
+  return win
+end
+
+// Present RGBA8888 `UiFramebuffer` to the X11 window via ZPixmap 32-bit BGRA `XPutImage`.
+fn ui_linux_present (win:UiLinuxWindow, fb:UiFramebuffer) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.plat == 0 || win.xwin == 0 || fb == 0; return UI_LINUX_ERR_INVALID_ARG; end
+  p:UiLinuxPlatform = win.plat
+  if p.display == 0; return UI_LINUX_ERR_NO_DISPLAY; end
+  w = fb.width
+  h = fb.height
+  if w <= 0 || h <= 0; return UI_LINUX_ERR_INVALID_ARG; end
+
+  bgra = __ux_ensure_bgra_buf win w h
+  sw = ui_linux_swizzle_rgba_to_bgra fb bgra
+  if sw < 0; return sw; end
+  stride = w * 4
+
+  ops:UiX11MockOps = p.mock_ops
+  if ops != 0
+    rc = 0
+    if ops.fn_put_image != 0
+      req = array i64 4
+      req[0] = bytes_ptr bgra
+      req[1] = w
+      req[2] = h
+      req[3] = stride
+      rc = call_ind ops.fn_put_image ops.ctx win.xwin req
+    end
+    if ops.fn_flush != 0
+      call_ind ops.fn_flush ops.ctx
+    end
+    return rc
+  end
+
+  ximg = ffi_call(p.fn_create_image, p.display, p.visual, p.depth, UI_X11_ZPIXMAP, 0, (bytes_ptr bgra), w, h, 32, stride)
+  if ximg == 0; return UI_LINUX_ERR_WINDOW; end
+  ffi_call(p.fn_put_image, p.display, win.xwin, p.gc, ximg, 0, 0, 0, 0, w, h)
+  // Critical: clear XImage->data before XDestroyImage so Xlib does NOT free UltraLang slab memory.
+  ptr_write_i64 ximg UI_X11_XIMG_OFF_DATA 0
+  if p.fn_destroy_image != 0
+    ffi_call(p.fn_destroy_image, ximg)
+  elif p.fn_free != 0
+    ffi_call(p.fn_free, ximg)
+  end
+  if p.fn_flush != 0
+    ffi_call(p.fn_flush, p.display)
+  end
+  return UI_LINUX_OK
+end
+
+// Drain pending X11 events (`XPending` + `XNextEvent`) and translate into `q`.
+// Returns number of X11 events polled (0..256).
+fn ui_linux_poll_events (win:UiLinuxWindow, q:UiEventQueue) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.plat == 0 || q == 0; return 0; end
+  p:UiLinuxPlatform = win.plat
+  if p.display == 0; return 0; end
+  ev_ptr = bytes_ptr win.ev_buf
+  polled = 0
+  ops:UiX11MockOps = p.mock_ops
+
+  while polled < 256
+    pend = 0
+    if ops != 0
+      if ops.fn_pending != 0
+        pend = call_ind ops.fn_pending ops.ctx
+      end
+    else
+      pend = ffi_call(p.fn_pending, p.display)
+    end
+    if pend <= 0; break; end
+
+    __ux_zero_buf win.ev_buf
+    if ops != 0
+      if ops.fn_next_event != 0
+        ok = call_ind ops.fn_next_event ops.ctx ev_ptr
+        if ok == 0; break; end
+      else
+        break
+      end
+    else
+      ffi_call(p.fn_next_event, p.display, ev_ptr)
+    end
+
+    etype = __ux_read_i32 ev_ptr UI_X11_OFF_TYPE
+    ks = 0
+    if etype == UI_X11_EVT_KEY_PRESS || etype == UI_X11_EVT_KEY_RELEASE
+      xstate = __ux_read_u32 ev_ptr UI_X11_OFF_INPUT_STATE
+      shift_idx = if (xstate & UI_X11_MOD_SHIFT) != 0 then 1 else 0 end
+      if ops != 0
+        if ops.fn_lookup_keysym != 0
+          xcode = __ux_read_u32 ev_ptr UI_X11_OFF_INPUT_DETAIL
+          ks = call_ind ops.fn_lookup_keysym ops.ctx xcode shift_idx
+        end
+      elif p.fn_lookup_keysym != 0
+        ks = ffi_call(p.fn_lookup_keysym, ev_ptr, shift_idx)
+      end
+    end
+
+    ui_linux_translate_xevent win ev_ptr ks q
+    polled = polled + 1
+  end
+  return polled
+end
+
+fn ui_linux_resize (win:UiLinuxWindow, width:i64, height:i64) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.plat == 0 || win.xwin == 0 || width <= 0 || height <= 0
+    return UI_LINUX_ERR_INVALID_ARG
+  end
+  p:UiLinuxPlatform = win.plat
+  if p.display == 0; return UI_LINUX_ERR_NO_DISPLAY; end
+  win.width  = width
+  win.height = height
+  ops:UiX11MockOps = p.mock_ops
+  if ops != 0
+    if ops.fn_resize_window != 0
+      call_ind ops.fn_resize_window ops.ctx win.xwin width height
+    end
+    if ops.fn_flush != 0
+      call_ind ops.fn_flush ops.ctx
+    end
+    return UI_LINUX_OK
+  end
+  if p.fn_resize_window != 0
+    ffi_call(p.fn_resize_window, p.display, win.xwin, width, height)
+  end
+  if p.fn_flush != 0
+    ffi_call(p.fn_flush, p.display)
+  end
+  return UI_LINUX_OK
+end
+
+fn ui_linux_post_redraw (win:UiLinuxWindow) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.plat == 0; return UI_LINUX_ERR_INVALID_ARG; end
+  p:UiLinuxPlatform = win.plat
+  ops:UiX11MockOps = p.mock_ops
+  if ops != 0
+    if ops.fn_flush != 0; call_ind ops.fn_flush ops.ctx; end
+    return UI_LINUX_OK
+  end
+  if p.display != 0 && p.fn_flush != 0
+    ffi_call(p.fn_flush, p.display)
+  end
+  return UI_LINUX_OK
+end
+
+fn ui_linux_window_destroy (win:UiLinuxWindow) -> i64 effects(read,write,alloc,io)
+  if win == 0; return 0; end
+  p:UiLinuxPlatform = win.plat
+  if p != 0 && p.display != 0 && win.xwin != 0
+    ops:UiX11MockOps = p.mock_ops
+    if ops != 0
+      if ops.fn_destroy_window != 0
+        call_ind ops.fn_destroy_window ops.ctx win.xwin
+      end
+      if ops.fn_flush != 0
+        call_ind ops.fn_flush ops.ctx
+      end
+    else
+      if p.fn_destroy_window != 0
+        ffi_call(p.fn_destroy_window, p.display, win.xwin)
+      end
+      if p.fn_flush != 0
+        ffi_call(p.fn_flush, p.display)
+      end
+    end
+    win.xwin = 0
+  end
+  win.closed = 1
+  return 0
+end
+
+// Live X11 server readback helper: syncs display, reads a single pixel via `XGetImage`,
+// and returns packed `0x00RRGGBB` (or -1 on error / mock mode).
+fn ui_linux_readback_pixel (win:UiLinuxWindow, x:i64, y:i64) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.plat == 0 || win.xwin == 0; return -1; end
+  p:UiLinuxPlatform = win.plat
+  if p.mock_ops != 0 || p.display == 0 || p.fn_get_image == 0 || p.fn_get_pixel == 0
+    return -1
+  end
+  if x < 0 || y < 0 || x >= win.width || y >= win.height; return -1; end
+  if p.fn_sync != 0
+    ffi_call(p.fn_sync, p.display, 0)
+  end
+  ximg = ffi_call(p.fn_get_image, p.display, win.xwin, x, y, 1, 1, (-1), UI_X11_ZPIXMAP)
+  if ximg == 0; return -1; end
+  px = ffi_call(p.fn_get_pixel, ximg, 0, 0)
+  if p.fn_destroy_image != 0
+    ffi_call(p.fn_destroy_image, ximg)
+  end
+  return px & 16777215
+end
