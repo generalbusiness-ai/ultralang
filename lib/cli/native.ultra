@@ -40,6 +40,7 @@ struct NativeCliCommand
   layout_flt_l:i64
   print_pipeline:i64
   profile_id:i64
+  strip_capsule:i64
 end
 
 fn native_cli_usage_error (message_p, message_l) effects(read,io,trap)
@@ -60,6 +61,17 @@ fn native_cli_arg_is (index, literal_p, literal_l) effects(read,io)
   return str_eq (arg_ptr index) (arg_len index) literal_p literal_l
 end
 
+fn native_cli_subcommand_help (kind) effects(read,io,trap)
+  if kind == 1
+    io_write 1 "usage: ultra check <path> [--lib-dir <dir>] [-q|--summary] [--verify-opt] [--max-stack-bytes <N>] [--stack-report] [--ct-audit] [--print-layout [Struct]]\n"
+  elif kind == 2
+    io_write 1 "usage: ultra build <path> [-o <out>] [--target <t|all>] [--target-profile <prof>] [--print-pipeline] [--strip|--no-capsule] [--verify-opt] [--max-stack-bytes <N>] [--stack-report] [--ct-audit] [--lib-dir <dir>]\n"
+  elif kind == 3
+    io_write 1 "usage: ultra run <path> [--lib-dir <dir>] [--verify-opt] [--bench [N]] [-- args...]\n"
+  end
+  exit 0
+end
+
 // check follows Rust's last-path-wins parser, including option-looking paths.
 // --lib-dir remains an explicit native extension; --against is still unsupported.
 fn native_cli_parse_check () effects(read,write,alloc,io,trap)
@@ -70,6 +82,9 @@ fn native_cli_parse_check () effects(read,write,alloc,io,trap)
   against = 0
   i = 1
   while i < (arg_count)
+    if (native_cli_arg_is i "--help" 6) != 0 || (native_cli_arg_is i "-h" 2) != 0
+      native_cli_subcommand_help 1
+    end
     if (native_cli_arg_is i "--against" 9) != 0 && i + 1 < (arg_count)
       against = 1
       i += 2
@@ -144,7 +159,23 @@ fn native_cli_parse_check () effects(read,write,alloc,io,trap)
       i += 2
       continue
     end
-    if (native_cli_arg_is i "--lib-dir" 9) != 0
+    if (arg_len i) > 18 && (mem_eq (arg_ptr i) "--max-stack-bytes=" 18) != 0
+      vp = (arg_ptr i) + 18
+      vl = (arg_len i) - 18
+      val = 0
+      for j in 0..vl
+        ch = ptr_read_u8 vp j
+        if ch < '0' || ch > '9'
+          native_cli_usage_error "invalid --max-stack-bytes value" 31
+        end
+        val = val * 10 + (ch - '0')
+      end
+      cmd.max_stack_bytes = val
+      cmd.stack_report = 1
+      i += 1
+      continue
+    end
+    if (native_cli_arg_is i "--lib-dir" 9) != 0 || (native_cli_arg_is i "--std-dir" 9) != 0
       if i + 1 >= (arg_count)
         native_cli_usage_error "option requires a value" 23
       end
@@ -158,6 +189,19 @@ fn native_cli_parse_check () effects(read,write,alloc,io,trap)
       end
       bytes_push libraries vp vl
       i += 2
+      continue
+    end
+    if (arg_len i) > 10 && ((mem_eq (arg_ptr i) "--lib-dir=" 10) != 0 || (mem_eq (arg_ptr i) "--std-dir=" 10) != 0)
+      vp = (arg_ptr i) + 10
+      vl = (arg_len i) - 10
+      if vl == 0 || (ptr_read_u8 vp 0) == '-'
+        native_cli_usage_error "option requires a nonempty value not starting with -" 52
+      end
+      if (bytes_len libraries) != 0
+        native_cli_usage_error "duplicate option" 16
+      end
+      bytes_push libraries vp vl
+      i += 1
       continue
     end
     bytes_clear source
@@ -196,6 +240,7 @@ fn native_cli_command_new (kind) effects(read,write,alloc,io)
   cmd.layout_flt_l = 0
   cmd.print_pipeline = 0
   cmd.profile_id = TD_PROF_DEFAULT
+  cmd.strip_capsule = 0
   return cmd
 end
 
@@ -220,12 +265,20 @@ fn native_cli_parse (kind) effects(read,write,alloc,io,trap)
       cmd.argv_start = i + 1
       break
     end
+    if (native_cli_arg_is i "--help" 6) != 0 || (native_cli_arg_is i "-h" 2) != 0
+      native_cli_subcommand_help kind
+    end
     if kind == 2 && (native_cli_arg_is i "--native" 8) != 0
       i += 1
       continue
     end
-    if kind == 2 && (native_cli_arg_is i "--verify-opt" 12) != 0
+    if (native_cli_arg_is i "--verify-opt" 12) != 0
       cmd.verify_opt = 1
+      i += 1
+      continue
+    end
+    if kind == 2 && ((native_cli_arg_is i "--strip" 7) != 0 || (native_cli_arg_is i "--no-capsule" 12) != 0)
+      cmd.strip_capsule = 1
       i += 1
       continue
     end
@@ -266,6 +319,22 @@ fn native_cli_parse (kind) effects(read,write,alloc,io,trap)
       i += 2
       continue
     end
+    if kind == 2 && al > 18 && (mem_eq ap "--max-stack-bytes=" 18) != 0
+      vp = ap + 18
+      vl = al - 18
+      val = 0
+      for j in 0..vl
+        ch = ptr_read_u8 vp j
+        if ch < '0' || ch > '9'
+          native_cli_usage_error "invalid --max-stack-bytes value" 31
+        end
+        val = val * 10 + (ch - '0')
+      end
+      cmd.max_stack_bytes = val
+      cmd.stack_report = 1
+      i += 1
+      continue
+    end
     if kind == 2 && (native_cli_arg_is i "--target" 8) != 0
       if target_seen != 0 || i + 1 >= (arg_count)
         native_cli_usage_error "target requires one value" 25
@@ -274,6 +343,16 @@ fn native_cli_parse (kind) effects(read,write,alloc,io,trap)
       if cmd.target < 0; native_cli_usage_error "unknown native target" 21; end
       target_seen = 1
       i += 2
+      continue
+    end
+    if kind == 2 && al > 9 && (mem_eq ap "--target=" 9) != 0
+      if target_seen != 0
+        native_cli_usage_error "target requires one value" 25
+      end
+      cmd.target = native_target_parse (ap + 9) (al - 9)
+      if cmd.target < 0; native_cli_usage_error "unknown native target" 21; end
+      target_seen = 1
+      i += 1
       continue
     end
     if kind == 2 && (native_cli_arg_is i "--target-profile" 16) != 0
@@ -315,7 +394,7 @@ fn native_cli_parse (kind) effects(read,write,alloc,io,trap)
       end
       continue
     end
-    if (native_cli_arg_is i "-o" 2) != 0 || (native_cli_arg_is i "--lib-dir" 9) != 0
+    if (native_cli_arg_is i "-o" 2) != 0 || (native_cli_arg_is i "--lib-dir" 9) != 0 || (native_cli_arg_is i "--std-dir" 9) != 0
       is_output = native_cli_arg_is i "-o" 2
       if is_output != 0 && kind != 2
         native_cli_usage_error "-o is only supported by build" 29
@@ -334,6 +413,19 @@ fn native_cli_parse (kind) effects(read,write,alloc,io,trap)
       end
       bytes_push destination vp vl
       i += 2
+      continue
+    end
+    if al > 10 && ((mem_eq ap "--lib-dir=" 10) != 0 || (mem_eq ap "--std-dir=" 10) != 0)
+      vp = ap + 10
+      vl = al - 10
+      if vl == 0 || (ptr_read_u8 vp 0) == '-'
+        native_cli_usage_error "option requires a nonempty value not starting with -" 52
+      end
+      if (bytes_len libraries) != 0
+        native_cli_usage_error "duplicate option" 16
+      end
+      bytes_push libraries vp vl
+      i += 1
       continue
     end
     if al == 0
@@ -519,7 +611,7 @@ fn native_cli_write_image (exe:bytes, output:bytes) effects(read,write,alloc,io,
   return 0
 end
 
-fn native_cli_build_profile (u:UltraEnv, output:bytes, target, profile_id) effects(read,write,alloc,io,trap)
+fn native_cli_build_profile_ex (u:UltraEnv, output:bytes, target, profile_id, strip_capsule) effects(read,write,alloc,io,trap)
   paths = vec_new 10
   images = vec_new 10
   first = if target == 10 then 0 else target end
@@ -537,7 +629,7 @@ fn native_cli_build_profile (u:UltraEnv, output:bytes, target, profile_id) effec
     vec_push paths path
   end
   for id in first..last
-    image:bytes = native_target_emit_profile u id profile_id
+    image:bytes = native_target_emit_profile_ex u id profile_id strip_capsule
     if image == 0
       io_write 2 "ultra-native: native build failed: "
       io_write 2 (ultra_err_ptr u) (ultra_err_len u)
@@ -550,6 +642,10 @@ fn native_cli_build_profile (u:UltraEnv, output:bytes, target, profile_id) effec
     native_cli_write_image (vec_get images i) (vec_get paths i)
   end
   return 0
+end
+
+fn native_cli_build_profile (u:UltraEnv, output:bytes, target, profile_id) effects(read,write,alloc,io,trap)
+  return native_cli_build_profile_ex u output target profile_id 0
 end
 
 fn native_cli_build (u:UltraEnv, output:bytes, target) effects(read,write,alloc,io,trap)
@@ -596,10 +692,24 @@ fn native_cli_test () effects(read,write,alloc,io,trap)
   paths:vec = targets.paths
   multi_target = (vec_len paths) > 1
   totals:NativeTestTotals = native_test_totals_new
+  lib_dir:bytes = options.lib_dir
+  vo = options.verify_opt
+  if vo == 0
+    ev_vo = env_get "ULTRA_VERIFY_OPT" 16
+    if ev_vo != 0 && (bytes_len ev_vo) > 0 && (str_eq (bytes_ptr ev_vo) (bytes_len ev_vo) "0") == 0
+      vo = 1
+    end
+  end
+  if vo == 0
+    ev_ci = env_get "CI" 2
+    if ev_ci != 0 && (bytes_len ev_ci) > 0 && (str_eq (bytes_ptr ev_ci) (bytes_len ev_ci) "0") == 0
+      vo = 1
+    end
+  end
   started = clock_ns
   for i in 0..(vec_len paths)
     label:bytes = paths[i]
-    loader:UltracLoader = uc_loader_new "" 0
+    loader:UltracLoader = uc_loader_new (bytes_ptr lib_dir) (bytes_len lib_dir)
     project = bytes_new 4096
     if (native_test_load_target loader label project) == 0
       io_write 2 "ERR load `"
@@ -619,12 +729,90 @@ fn native_cli_test () effects(read,write,alloc,io,trap)
       return 1
     end
     u:UltraEnv = ultra_new
+    ultra_set_verify_opt u vo
     native_cli_verify loader project u
     if (native_test_execute_catalog catalog u totals multi_target) == 0
       return 1
     end
   end
   return native_test_report_totals totals options.backend ((clock_ns) - started)
+end
+
+fn native_cli_effects () effects(read,write,alloc,io,trap)
+  source = bytes_new 64
+  libraries = bytes_new 64
+  i = 1
+  while i < (arg_count)
+    ap = arg_ptr i
+    al = arg_len i
+    if (native_cli_arg_is i "--help" 6) != 0 || (native_cli_arg_is i "-h" 2) != 0
+      io_write 1 "usage: ultra effects <file.ultra | dir> [--lib-dir <dir>]\n"
+      return 0
+    end
+    if (native_cli_arg_is i "--lib-dir" 9) != 0 || (native_cli_arg_is i "--std-dir" 9) != 0
+      if i + 1 >= (arg_count)
+        native_cli_usage_error "option requires a value" 23
+      end
+      vp = arg_ptr (i + 1)
+      vl = arg_len (i + 1)
+      if vl == 0 || (ptr_read_u8 vp 0) == '-'
+        native_cli_usage_error "option requires a nonempty value not starting with -" 52
+      end
+      if (bytes_len libraries) != 0
+        native_cli_usage_error "duplicate option" 16
+      end
+      bytes_push libraries vp vl
+      i += 2
+      continue
+    end
+    if al > 10 && ((mem_eq ap "--lib-dir=" 10) != 0 || (mem_eq ap "--std-dir=" 10) != 0)
+      vp = ap + 10
+      vl = al - 10
+      if vl == 0 || (ptr_read_u8 vp 0) == '-'
+        native_cli_usage_error "option requires a nonempty value not starting with -" 52
+      end
+      if (bytes_len libraries) != 0
+        native_cli_usage_error "duplicate option" 16
+      end
+      bytes_push libraries vp vl
+      i += 1
+      continue
+    end
+    if al == 0
+      native_cli_usage_error "empty source path" 17
+    end
+    if (ptr_read_u8 ap 0) == '-'
+      io_write 2 "ultra-native: unsupported option `"
+      io_write 2 ap al
+      io_write 2 "`\n"
+      exit 2
+    end
+    if (bytes_len source) != 0
+      native_cli_usage_error "unexpected positional argument" 30
+    end
+    bytes_push source ap al
+    i += 1
+  end
+  if (bytes_len source) == 0
+    native_cli_usage_error "missing <file.ultra | dir> argument" 35
+  end
+  loader:UltracLoader = uc_loader_new (bytes_ptr libraries) (bytes_len libraries)
+  project = bytes_new 4096
+  if (uc_load_target loader (bytes_ptr source) (bytes_len source) project) == 0
+    error:bytes = loader.err_buf
+    native_cli_operation_error (bytes_ptr error) (bytes_len error)
+  end
+  u:UltraEnv = ultra_new
+  msrc:bytes = loader.merged
+  effects = bytes_new 1024
+  if (ultra_effect_report u (bytes_ptr msrc) (bytes_len msrc) effects) == 0
+    io_write 2 "ultra-native: compile error: "
+    io_write 2 (ultra_err_ptr u) (ultra_err_len u)
+    io_write 2 "\n"
+    return 1
+  end
+  io_write 1 (bytes_ptr effects) (bytes_len effects)
+  return 0
 end
 
 fn native_cli_live () effects(read,write,alloc,io,trap)
@@ -657,15 +845,19 @@ end
 
 fn native_cli_main () effects(read,write,alloc,io,trap)
   if (arg_count) == 0
-    io_write 2 "usage: ultra <spec|check|test|run|build|pull|reconstruct|live> [args...]\n"
+    io_write 2 "usage: ultra <spec|version|effects|check|test|run|build|pull|reconstruct|live> [args...]\n"
     return 2
   end
   if (native_cli_arg_is 0 "--help" 6) != 0 || (native_cli_arg_is 0 "-h" 2) != 0 || (native_cli_arg_is 0 "help" 4) != 0
     return native_cli_usage
   end
+  if (native_cli_arg_is 0 "version" 7) != 0 || (native_cli_arg_is 0 "--version" 9) != 0 || (native_cli_arg_is 0 "-V" 2) != 0
+    return native_cli_version
+  end
   if (native_cli_arg_is 0 "spec" 4) != 0
     return native_cli_spec
   end
+  if (native_cli_arg_is 0 "effects" 7) != 0; return native_cli_effects; end
   if (native_cli_arg_is 0 "pull" 4) != 0; return native_cli_pull; end
   if (native_cli_arg_is 0 "reconstruct" 11) != 0; return native_cli_reconstruct; end
   if (native_cli_arg_is 0 "live" 4) != 0; return native_cli_live; end
@@ -784,5 +976,5 @@ fn native_cli_main () effects(read,write,alloc,io,trap)
   if (target_profile_valid_for cmd.target cmd.profile_id) == 0
     native_cli_usage_error "--target-profile is incompatible with target" 44
   end
-  return native_cli_build_profile u output cmd.target cmd.profile_id
+  return native_cli_build_profile_ex u output cmd.target cmd.profile_id cmd.strip_capsule
 end

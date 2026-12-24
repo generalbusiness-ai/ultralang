@@ -145,17 +145,22 @@ The primary source bootstrapper lives in [`tools/ultraboot/`](tools/ultraboot/).
   --seed /private/tmp/ultralang-bootstrap-v083-seed \
   --out /private/tmp/ultraboot-proof
 
-# 2. Use the verified native `ultra` binary produced by Stage 3
-export ULTRA_LIB_PATH="$PWD/lib"
-ULTRA=/private/tmp/ultraboot-proof/current-s3/native-cli/ultra-S3
+# 2. Build the native `ultra` user CLI from Stage 3 `ultrac` (zero external tools)
+S3=/private/tmp/ultraboot-proof/stages/S3
+ULTRA=/private/tmp/ultraboot-proof/ultra
+"$S3" build --native examples/ultra --lib-dir "$PWD/lib" -o "$ULTRA"
 
+# 3. Use the verified native `ultra` CLI (or run `tools/ultraboot/ci/run-candidate.sh`
+#    for the full proof including `current-s3/native-cli/ultra-S3`)
+export ULTRA_LIB_PATH="$PWD/lib"
+"$ULTRA" version
 "$ULTRA" check examples/ultradb
 "$ULTRA" test examples/ultradb/tests/suite.ultra
 "$ULTRA" build examples/ultradb -o /tmp/ultradb
 "$ULTRA" pull /tmp/ultradb -o /tmp/ultradb_recovered.ultra
 ```
 
-For Linux ARM64 / x86_64 confinement details (`bubblewrap`, Landlock, and seccomp) and CI reproduction, see [`tools/ultraboot/README.md`](tools/ultraboot/README.md) and [`tools/ultraboot/ci/README.md`](tools/ultraboot/ci/README.md). If you want to explore the language immediately without building locally, the browser playground at [ultra.leostera.dev](https://ultra.leostera.dev) runs the real WebAssembly model checker and compiler client-side.
+See [`docs/cli.md`](docs/cli.md) for the complete `ultra` / `ultrac` command reference and intentional retirements from the pre-bootstrap Rust CLI. For Linux ARM64 / x86_64 confinement details (`bubblewrap`, Landlock, and seccomp) and CI reproduction, see [`tools/ultraboot/README.md`](tools/ultraboot/README.md) and [`tools/ultraboot/ci/README.md`](tools/ultraboot/ci/README.md). If you want to explore the language immediately without building locally, the browser playground at [ultra.leostera.dev](https://ultra.leostera.dev) runs the real WebAssembly model checker and compiler client-side.
 
 ---
 
