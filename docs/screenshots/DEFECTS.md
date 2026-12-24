@@ -87,9 +87,7 @@ Defects in example files were fixed and re-captured; defects inside `lib/ui/**` 
 - **Linux Vulkan (`shaders_spirv.ultra`, `vulkan.ultra`, `scene_vulkan.ultra`)**: Implemented 2-pass separable Gaussian blur (`step_uv = 2.25f * scale / viewport`, matching Metal's HiDPI LIB-4 radius at 1× and 2×) + Liquid Glass (`QUAD_FROST`/`QUAD_GLASS`) + proportional FreeType/HarfBuzz dynamic glyph atlas (`12.5pt * fscale * scale`, open-addressed cache + eviction, automatic bitmap fallback, `Alloc B/f = 0`, `warm_uploads = 0`).
 - **LIB-3 & LIB-4 verified live** on Linux x86-64 (`debian:bookworm-slim` + Mesa Lavapipe + `VK_LAYER_KHRONOS_validation`, 0 validation errors) in `docs/screenshots/linux_gallery_vulkan_{dark,light,modal-glass}_{1x,2x}.png`: pre-modal overlays stay dimmed behind the fullscreen scrim; glass applies only to dialog/sheet panels.
 
-### STUDIO-1 (Low — Routed to `examples/ui_studio/main.ultra` owner): Minor layout & version-label polish in `ui_studio` SW renders
-- **Visible in**: `docs/screenshots/reference/ui_studio-dark-sw-1x.png`, `docs/screenshots/reference/ui_studio-light-sw-1x.png`
-- **Findings**:
-  1. Top-left version badge still reads `"v0.87"` (stale for v0.88.0).
-  2. The `"Pure UltraLang GUI"` callout box uses `HUG` width and stops ~80px short of the right edge of the 3-card KPI row (`PARITY M1-M4`), `Quick Actions`, and `M4 Pro Renderer Latency` cards directly below it; `UI_SIZE_FILL` would align the right column edge cleanly.
-  3. Header badge reads `"METAL 2X"` and toast reads `"Studio ready (Metal 2x)"` even when rendered via `--headless-render` SW mode (cosmetic label).
+### STUDIO-1 (Low) — **FIXED (`f901eb7`)**: Minor layout & version-label polish in `ui_studio` SW renders
+- **Location**: `examples/ui_studio/main.ultra`
+- **Before**: Top-left badge read `"v0.87"`, `"Pure UltraLang GUI"` callout stopped ~80px short of right edge (`HUG`), and SW mode still showed `"METAL 2X"` / `"Studio ready (Metal 2x)"`.
+- **After (`docs/screenshots/reference/ui_studio-{dark,light}-sw-1x.png`, BLAKE3 `cf4e7736e71c...` / `62a7cf8ebea9...`)**: Visually verified — top-left badge reads `"v0.88"`, callout fills width cleanly flush with `Quick Actions` & `M4 Pro Renderer Latency`, header badge reads `"SW 1X"`, and toast reads `"Studio ready (SW 1x)  x"`. 100% byte-identical across macOS arm64 and Linux x86-64.
