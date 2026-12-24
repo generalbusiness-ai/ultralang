@@ -6,6 +6,7 @@
 
 import fs from "node:fs";
 import zlib from "node:zlib";
+import { pathToFileURL } from "node:url";
 
 // ---- Minimal standard BLAKE3 (exact match with UltraLang crypto/blake3) ----
 const IV = new Uint32Array([
@@ -47,7 +48,7 @@ function bytesToWords(buf, off, len) {
   for (let i = 0; i < len; i++) w[i >> 2] |= buf[off + i] << ((i & 3) * 8);
   return w;
 }
-function blake3Hex(buf) {
+export function blake3Hex(buf) {
   const stack = [];
   let chunkCounter = 0;
   let pos = 0;
@@ -208,7 +209,7 @@ export function writePng(filePath, width, height, rgba) {
   fs.writeFileSync(filePath, out);
 }
 
-function meanLum(rgba) {
+export function meanLum(rgba) {
   const tot = rgba.length / 4;
   let sum = 0;
   for (let i = 0; i < rgba.length; i += 4) {
@@ -301,7 +302,9 @@ export function compareImages(imgA, imgB, tol = 3, outPath = null) {
   };
 }
 
-// ---- CLI Entry ----
+// ---- CLI Entry (only when invoked directly, not when imported by report.mjs) ----
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) {
 const args = process.argv.slice(2);
 if (args.length === 0 || args.includes("-h") || args.includes("--help")) {
   console.log(`Usage:
@@ -368,4 +371,5 @@ try {
 } catch (err) {
   console.error(`ERROR: ${err.message}`);
   process.exit(2);
+}
 }

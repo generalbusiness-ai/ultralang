@@ -55,29 +55,34 @@ See [`DEFECTS.md`](DEFECTS.md) for the complete visual QA defect log (all 5 exam
 
 ## Automated Visual Regression Gate (`docs/screenshots/reference/` + `tools/visual-diff/`)
 
-Every SW headless reference example is byte-for-byte identical across **macOS arm64** and **Linux x86-64** (0/10 cross-host diffs). The 10 checked-in reference PNGs and their BLAKE3 manifest live under `docs/screenshots/reference/`:
+See [`docs/visual-testing.md`](../visual-testing.md) for the full visual-testing strategy (exact SW goldens in CI vs tolerant GPU diffs).
 
-- **Manifest**: `docs/screenshots/reference/reference.json` (10 entries: `ui_gallery` Dark+Light, `ui_todo`, `ui_checklist`, `ui_counter`, `ui_motion_lab`, `ui_smoke`, `ui_runner_demo` win1+win2, `ui_metal_hello` SW fallback).
-- **CI Test (auto-discovered, zero Node dependency)**:
+Every SW headless reference example is byte-for-byte identical across **macOS arm64** and **Linux x86-64** (0/16 cross-host diffs), and `ui_web_gallery` rendered via zero-import browser Wasm (`ui_web_init`/`ui_web_frame(0)`) matches native SW bit-for-bit (`exact=100.00%`, `max_delta=0`). The 16 checked-in reference PNGs and their BLAKE3 manifest live under `docs/screenshots/reference/`:
+
+- **Manifest**: `docs/screenshots/reference/reference.json` (16 entries: `ui_gallery` Dark+Light, `ui_gallery --kit2` Dark+Light+CommandPalette, `ui_studio` Dark+Light, `ui_web/gallery` 640×460, `ui_todo`, `ui_checklist`, `ui_counter`, `ui_motion_lab`, `ui_smoke`, `ui_runner_demo` win1+win2, `ui_metal_hello` SW fallback).
+- **CI Test (auto-discovered, zero Node dependency required)**:
   ```sh
   ultrac test --native --lib-dir lib tests/compiler/ui_visual_reference_test.ultra
   ```
-  Compiles and runs all 8 examples' `--headless-render` SW paths in-process (macOS Seatbelt + Linux Landlock safe, ~2.6s on Linux Docker / ~4.7s on macOS) and asserts exact RGBA BLAKE3, PNG file BLAKE3, byte-for-byte disk match, dimensions, and luminance/histogram sanity.
+  Compiles and runs all 10 examples' `--headless-render` SW paths in-process (macOS Seatbelt + Linux Landlock safe) and asserts exact RGBA BLAKE3, PNG file BLAKE3, byte-for-byte disk match, dimensions, and luminance/histogram sanity, plus zero-import Wasm `ui_web_frame(0)` parity when `node` is present.
 - **Updating reference goldens intentionally** (local dev only, never in CI):
   ```sh
   # Option A (pure UltraLang, zero Node):
   UI_VISUAL_UPDATE=1 ultrac test --native --lib-dir lib tests/compiler/ui_visual_reference_test.ultra
 
-  # Option B (Node visual-diff harness — regenerates PNGs + reference.json):
+  # Option B (Node visual-diff harness — regenerates all 16 PNGs + reference.json + Wasm check):
   sh tools/visual-diff/render-all.sh --ultrac /path/to/ultrac --update
   ```
-- **Visual Diff & Heat-Map CLI** (`tools/visual-diff/diff.mjs`, zero external Node dependencies):
+- **Visual Diff CLI & Self-Contained HTML Report** (`tools/visual-diff/{diff,report}.mjs`, zero external Node deps):
   ```sh
   # Compare any two PNGs with optional heat-map image (exits non-zero if any pixel > --tol):
   node tools/visual-diff/diff.mjs a.png b.png --tol 3 --out /tmp/diff.png
 
-  # Re-render all 10 SW references and diff against docs/screenshots/reference/:
+  # Re-render all 16 SW references + Wasm parity and diff against docs/screenshots/reference/:
   sh tools/visual-diff/render-all.sh --ultrac /path/to/ultrac --tol 0 --diff-dir /tmp/vdiff
+
+  # Generate a self-contained side-by-side HTML + JSON triage report (Reference | Actual | Heat-Map):
+  sh tools/visual-diff/render-all.sh --ultrac /path/to/ultrac --tol 0 --report /tmp/visual-report
   ```
 
 ## Reproduction Commands
