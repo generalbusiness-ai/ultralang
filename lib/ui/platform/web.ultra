@@ -1,0 +1,299 @@
+// UltraLang UI Toolkit: Browser / WebAssembly Host (`ui/platform/web`, RFD0033)
+// Pure UltraLang (`ext:0`, zero OS FFI, zero JS imports):
+// Owns a `UiScene` + RGBA8888 `UiFramebuffer` rendered via `render/sw.ultra`,
+// exposes damage tracking, pointer/key/wheel/resize ingestion, text-field key
+// routing, and linear-memory framebuffer pointer + BLAKE3 checksum readout for
+// a thin JS `<canvas>` (Canvas 2D or WebGL2) presenter.
+
+use ui/core
+use ui/event
+use ui/framebuffer
+use ui/text/field
+use ui/app/scene
+
+const UI_WEB_PTR_MOVE = 0
+const UI_WEB_PTR_DOWN = 1
+const UI_WEB_PTR_UP   = 2
+
+struct UiWebHost
+  scene:        UiScene
+  width:        i64
+  height:       i64
+  dirty:        i64
+  last_ms:      i64
+  has_ms:       i64
+  ptr_down:     i64
+  ptr_x:        i64
+  ptr_y:        i64
+  ptr_buttons:  i64
+  key_buf:      bytes
+  last_key:     i64
+  last_mods:    i64
+  has_key:      i64
+  scroll_dx:    i64
+  scroll_dy:    i64
+  checksum_buf: bytes
+end
+
+fn ui_web_host_new (w: i64, h: i64) -> UiWebHost effects(read,write,alloc)
+  cw = ui_clamp_i64 w 1 4096
+  ch = ui_clamp_i64 h 1 4096
+  host = alloc UiWebHost
+  host.scene        = ui_scene_new cw ch
+  host.width        = cw
+  host.height       = ch
+  host.dirty        = 1
+  host.last_ms      = 0
+  host.has_ms       = 0
+  host.ptr_down     = 0
+  host.ptr_x        = 0
+  host.ptr_y        = 0
+  host.ptr_buttons  = 0
+  host.key_buf      = bytes_new 32
+  host.last_key     = 0
+  host.last_mods    = 0
+  host.has_key      = 0
+  host.scroll_dx    = 0
+  host.scroll_dy    = 0
+  host.checksum_buf = bytes_new 72
+  return host
+end
+
+fn ui_web_host_mark_dirty (h: UiWebHost) -> i64 effects(read,write)
+  if h == 0; return 0; end
+  h.dirty = 1
+  return 1
+end
+
+fn ui_web_host_damage (h: UiWebHost) -> i64 effects(read)
+  if h == 0; return 0; end
+  if h.dirty != 0 || h.scene.animate_requested != 0; return 1; end
+  return 0
+end
+
+fn ui_web_host_width (h: UiWebHost) -> i64 effects(read)
+  if h == 0; return 0; end
+  return h.width
+end
+
+fn ui_web_host_height (h: UiWebHost) -> i64 effects(read)
+  if h == 0; return 0; end
+  return h.height
+end
+
+fn ui_web_host_resize (h: UiWebHost, w: i64, h_px: i64) -> i64 effects(read,write,alloc)
+  if h == 0; return 0; end
+  cw = ui_clamp_i64 w 1 4096
+  ch = ui_clamp_i64 h_px 1 4096
+  if cw == h.width && ch == h.height; return 0; end
+  ev = ui_event_resize cw ch
+  ui_scene_ingest_event h.scene ev
+  h.width  = cw
+  h.height = ch
+  h.dirty  = 1
+  return 1
+end
+
+// Feed pointer state from JS:
+//   `down`: 0 = move, 1 = pointerdown, 2 = pointerup
+//   `x`, `y`: logical pixels relative to canvas top-left
+//   `buttons`: DOM bitmask (bit0=left, bit1=right, bit2=middle)
+//   `mods`: UI_MOD_* bitmask (1=shift, 2=ctrl, 4=alt, 8=meta)
+fn ui_web_host_pointer (h: UiWebHost, down: i64, x: i64, y: i64, buttons: i64, mods: i64) -> i64 effects(read,write,alloc)
+  if h == 0; return 0; end
+  fx = f64_from_i64 x
+  fy = f64_from_i64 y
+  btn = if (buttons & 2) != 0 then UI_BTN_RIGHT elif (buttons & 4) != 0 then UI_BTN_MIDDLE else UI_BTN_LEFT end
+  if down == UI_WEB_PTR_DOWN
+    ui_scene_ingest_event h.scene (ui_event_mouse UI_EVT_MOUSE_MOVE fx fy btn mods)
+    ui_scene_ingest_event h.scene (ui_event_mouse UI_EVT_MOUSE_DOWN fx fy btn mods)
+    h.ptr_down = 1
+    h.dirty = 1
+  elif down == UI_WEB_PTR_UP
+    ui_scene_ingest_event h.scene (ui_event_mouse UI_EVT_MOUSE_MOVE fx fy btn mods)
+    ui_scene_ingest_event h.scene (ui_event_mouse UI_EVT_MOUSE_UP fx fy btn mods)
+    h.ptr_down = 0
+    h.dirty = 1
+  else
+    kind = if buttons != 0 then UI_EVT_MOUSE_DRAG else UI_EVT_MOUSE_MOVE end
+    if h.ptr_down != 0 && buttons == 0
+      ui_scene_ingest_event h.scene (ui_event_mouse UI_EVT_MOUSE_UP fx fy btn mods)
+      h.ptr_down = 0
+      h.dirty = 1
+    end
+    prev_hover = h.scene.ui.hover_id
+    ui_scene_ingest_event h.scene (ui_event_mouse kind fx fy btn mods)
+    if h.scene.ui.hover_id != prev_hover || buttons != 0 || buttons != h.ptr_buttons
+      h.dirty = 1
+    end
+  end
+  h.ptr_x = x
+  h.ptr_y = y
+  h.ptr_buttons = buttons
+  return h.dirty
+end
+
+// Translate common DOM keyCode / ASCII codepoints into UltraLang UI_KEY_* codes.
+fn __ui_web_norm_key (code: i64) -> i64 effects(pure)
+  if code == 8;  return UI_KEY_DELETE; end // Backspace
+  if code == 9;  return UI_KEY_TAB; end
+  if code == 13; return UI_KEY_RETURN; end
+  if code == 27; return UI_KEY_ESCAPE; end
+  if code == 37; return UI_KEY_LEFT; end
+  if code == 38; return UI_KEY_UP; end
+  if code == 39; return UI_KEY_RIGHT; end
+  if code == 40; return UI_KEY_DOWN; end
+  return code
+end
+
+// Feed keyboard event from JS:
+//   `code`: printable ASCII (32..126) or DOM control code (8=Backspace, 9=Tab, 13=Enter, 27=Esc, 37..40=Arrows)
+//   `down`: 1 = keydown, 0 = keyup
+//   `mods`: UI_MOD_* bitmask
+fn ui_web_host_key (h: UiWebHost, code: i64, down: i64, mods: i64) -> i64 effects(read,write,alloc)
+  if h == 0; return 0; end
+  nk = __ui_web_norm_key code
+  ek = if down != 0 then UI_EVT_KEY_DOWN else UI_EVT_KEY_UP end
+  is_char = if down != 0 && code >= 32 && code <= 126 && (mods & (UI_MOD_CTRL | UI_MOD_META)) == 0 then 1 else 0 end
+  ch_arr = array u8 1
+  if is_char != 0
+    ch_arr[0] = code & 127
+    bytes_push_u8 h.key_buf (code & 127)
+    ui_scene_ingest_event h.scene (ui_event_key ek nk mods ch_arr 1)
+  else
+    ui_scene_ingest_event h.scene (ui_event_key ek nk mods 0 0)
+  end
+  if down != 0
+    h.last_key  = nk
+    h.last_mods = mods
+    h.has_key   = 1
+  end
+  h.dirty = 1
+  return 1
+end
+
+// Apply queued keyboard input to a `UiTextField`. Returns 1 when Return/Enter was pressed.
+fn ui_web_host_apply_key_to_field (h: UiWebHost, fld: UiTextField) -> i64 effects(read,write,alloc)
+  if h == 0 || fld == 0; return 0; end
+  submitted = 0
+  if (bytes_len h.key_buf) > 0
+    ui_field_insert fld (bytes_ptr h.key_buf) (bytes_len h.key_buf)
+    bytes_clear h.key_buf
+    h.dirty = 1
+  end
+  if h.has_key != 0
+    k = h.last_key
+    m = h.last_mods
+    h.has_key = 0
+    if k == UI_KEY_DELETE
+      ui_field_backspace fld UI_CARET_GRAPHEME
+      h.dirty = 1
+    elif k == UI_KEY_LEFT
+      ui_field_move_left fld UI_CARET_GRAPHEME (if (m & UI_MOD_SHIFT) != 0 then 1 else 0 end)
+      h.dirty = 1
+    elif k == UI_KEY_RIGHT
+      ui_field_move_right fld UI_CARET_GRAPHEME (if (m & UI_MOD_SHIFT) != 0 then 1 else 0 end)
+      h.dirty = 1
+    elif k == UI_KEY_RETURN
+      submitted = 1
+      h.dirty = 1
+    end
+  end
+  return submitted
+end
+
+fn ui_web_host_wheel (h: UiWebHost, dx: i64, dy: i64) -> i64 effects(read,write,alloc)
+  if h == 0; return 0; end
+  ev = ui_event_scroll (f64_from_i64 h.ptr_x) (f64_from_i64 h.ptr_y) (f64_from_i64 dx) (f64_from_i64 dy) 0
+  ui_scene_ingest_event h.scene ev
+  h.scroll_dx = h.scroll_dx + dx
+  h.scroll_dy = h.scroll_dy + dy
+  h.dirty = 1
+  return 1
+end
+
+// Advance the scene clock using browser `performance.now()` milliseconds (clamped dt 0..100ms).
+fn ui_web_host_step_clock (h: UiWebHost, now_ms: i64) -> i64 effects(read,write,alloc)
+  if h == 0; return 0; end
+  if h.has_ms == 0
+    h.last_ms = now_ms
+    h.has_ms  = 1
+    return 0
+  end
+  dt = now_ms - h.last_ms
+  h.last_ms = now_ms
+  if dt <= 0; return 0; end
+  if dt > 100; dt = 100; end
+  fired = ui_scene_tick_ms h.scene dt
+  if fired > 0 || h.scene.animate_requested != 0
+    h.dirty = 1
+  end
+  return fired
+end
+
+// Rasterize the completed scene frame to the RGBA8888 framebuffer and return its byte pointer.
+// Clears `dirty` once rendered unless an animation requested another frame.
+fn ui_web_host_present_ptr (h: UiWebHost) -> i64 effects(read,write,alloc)
+  if h == 0; return 0; end
+  fb = ui_scene_render_sw h.scene
+  if h.scene.animate_requested == 0
+    h.dirty = 0
+  else
+    h.dirty = 1
+  end
+  return bytes_ptr fb.pixels
+end
+
+// Return pointer to NUL-terminated 64-char BLAKE3 hex checksum of the current framebuffer.
+fn ui_web_host_checksum_ptr (h: UiWebHost) -> i64 effects(read,write,alloc)
+  if h == 0; return 0; end
+  hx = ui_scene_checksum_hex h.scene
+  bytes_clear h.checksum_buf
+  bytes_push h.checksum_buf (bytes_ptr hx) (bytes_len hx)
+  bytes_push_u8 h.checksum_buf 0
+  return bytes_ptr h.checksum_buf
+end
+
+test ui_web_host_lifecycle_damage_input_and_resize
+  h = ui_web_host_new 320 200
+  assert_eq (ui_web_host_width h) 320
+  assert_eq (ui_web_host_height h) 200
+  assert_eq (ui_web_host_damage h) 1
+
+  // Render frame 0 -> clears damage when no animation is active
+  u = ui_scene_begin_frame h.scene
+  ui_scene_end_frame h.scene
+  ptr0 = ui_web_host_present_ptr h
+  assert (ptr0 != 0)
+  assert_eq (ui_web_host_damage h) 0
+
+  // Pointer down & up mark dirty
+  ui_web_host_pointer h UI_WEB_PTR_DOWN 40 50 1 0
+  assert_eq (ui_web_host_damage h) 1
+  ui_web_host_pointer h UI_WEB_PTR_UP 40 50 0 0
+
+  // Key typing + backspace + enter into a UiTextField
+  fld = ui_field_new
+  ui_web_host_key h 'H' 1 0
+  ui_web_host_key h 'i' 1 0
+  ui_web_host_key h '!' 1 0
+  assert_eq (ui_web_host_apply_key_to_field h fld) 0
+  ui_web_host_key h 8 1 0
+  assert_eq (ui_web_host_apply_key_to_field h fld) 0
+  ui_web_host_key h 13 1 0
+  assert_eq (ui_web_host_apply_key_to_field h fld) 1
+  out = bytes_new 16
+  ui_field_composed_text fld out
+  assert_eq (bytes_len out) 2
+  assert_eq (bytes_get out 0) 'H'
+  assert_eq (bytes_get out 1) 'i'
+
+  // Wheel & resize mark dirty and update dimensions
+  ui_web_host_wheel h 0 24
+  assert_eq h.scroll_dy 24
+  assert_eq (ui_web_host_resize h 480 300) 1
+  assert_eq (ui_web_host_width h) 480
+  assert_eq (ui_web_host_height h) 300
+  assert_eq (ui_web_host_damage h) 1
+  // Same-size resize is a no-op
+  assert_eq (ui_web_host_resize h 480 300) 0
