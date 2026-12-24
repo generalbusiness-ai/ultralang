@@ -212,13 +212,65 @@ end
 test first_class_effects_preserve_scalar_check_and_model_checker
   # Regression: trailing `effects(...)` and top-level `effect <name>` must not
   # cause `checker_parse` or `scalar_check` to reject or silently skip `fn`s.
-  src = "effect audit\nstate Vault\nreg bal 0..10 0\ninv ok reg_bound bal <= 10\nfn bump (x:0..5) -> 0..6 effects(pure)\n  x + 1\ntx ADD (d:0..5) effects(state)\n  guard bal + d <= 10\n  bal += d\n"
+  src = "effect audit\nstate Vault\nreg bal 0..10 0\ninv ok reg_bound bal <= 10\nfn bump (x:0..5) -> 0..6 effects(pure)\n  x + 1\nfn safe_div (x:0..10, d:1..5) -> 0..10 effects(trap)\n  div x d\nfn main () effects(read,write,alloc,io)\n  b = bytes_new 16\n  io_write 1 b\n  return 0\nend\ntx ADD (d:0..5) effects(state)\n  guard bal + d <= 10\n  bal += d\n"
   ch:UltraChecker = checker_parse src (str_len src)
   assert_eq ch.status 2
   assert_eq (checker_run ch 1024) 1
   assert_eq (checker_ok ch) 1
   sc:ScalarFnCheck = scalar_check ch
   assert_eq (bytes_len sc.error) 0
-  assert_eq sc.checked_count 1
+  assert_eq sc.checked_count 2
   assert_eq sc.skipped_count 0
+  # Possible-zero div in `fn ... effects(trap)` is still caught by `scalar_check`!
+  bad_div = "fn oops (x:0..10, d:0..5) -> 0..10 effects(trap)\n  div x d\n"
+  ch_bad:UltraChecker = checker_parse bad_div (str_len bad_div)
+  sc_bad:ScalarFnCheck = scalar_check ch_bad
+  assert ((bytes_len sc_bad.error) > 0)
+end
+
+test unified_fn_derives_purity_state_io_and_deprecated_io_alias
+  u1:UltraEnv = ultra_new
+  u2:UltraEnv = ultra_new
+  # 1. `fn` and deprecated `io` (+ `call` and `io_call`) canonicalize to `fn ` with identical hash
+  s_fn = "fn helper (x) effects(read,write)\n  return x + 1\nend\nfn entry (x) effects(read,write)\n  return call helper x\nend\n"
+  s_io = "io helper (x) effects(read,write)\n  return x + 1\nend\nio entry (x) effects(read,write)\n  return io_call helper x\nend\n"
+  assert_eq (ultra_compile u1 s_fn (str_len s_fn)) 1
+  assert_eq (ultra_compile u2 s_io (str_len s_io)) 1
+  h1:bytes = ultra_hash u1
+  h2:bytes = ultra_hash u2
+  assert_eq (bytes_len h1) (bytes_len h2)
+  assert_eq (mem_eq (bytes_ptr h1) (bytes_ptr h2) (bytes_len h1)) 1
+  fmt1:bytes = ultra_format u1
+  fn_hdr = "fn helper (v0) effects(read,write)\n"
+  assert ((mem_find (bytes_ptr fmt1) (bytes_len fmt1) fn_hdr (str_len fn_hdr)) >= 0)
+
+  # 2. Bare `reg` visibility is gated on `effects(..., state, ...)`; explicit `reg_get` still requires `state`
+  u_reg:UltraEnv = ultra_new
+  reg_src = "state S\nreg r 0..100 7\nfn local_r () effects(read,write)\n  r = 99\n  return r\nend\nfn bump_r () effects(state)\n  r = r + 3\n  return r\nend\nfn read_r () effects(state)\n  return reg_get r\nend\n"
+  assert_eq (ultra_compile u_reg reg_src (str_len reg_src)) 1
+  assert_eq (ultra_call0 u_reg "local_r" 7) 99
+  assert_eq (ultra_call0 u_reg "read_r" 6) 7
+  assert_eq (ultra_call0 u_reg "bump_r" 6) 10
+  assert_eq (ultra_call0 u_reg "read_r" 6) 10
+
+  u_no_state:UltraEnv = ultra_new
+  bad_reg = "state S\nreg r 0..100 7\nfn peek () effects(read)\n  return reg_get r\nend\n"
+  assert_eq (ultra_compile u_no_state bad_reg (str_len bad_reg)) 0
+
+  # 3. `native_image_target` requires `effects(io)` (rejected in `pure` and `read`)
+  u_nit:UltraEnv = ultra_new
+  nit_pure = "fn f () effects(pure)\n  return native_image_target\nend\n"
+  assert_eq (ultra_compile u_nit nit_pure (str_len nit_pure)) 0
+  nit_read = "fn f () effects(read)\n  return native_image_target\nend\n"
+  assert_eq (ultra_compile u_nit nit_read (str_len nit_read)) 0
+  nit_io = "fn f () effects(io)\n  return native_image_target\nend\n"
+  assert_eq (ultra_compile u_nit nit_io (str_len nit_io)) 1
+
+  # 4. `comptime const` allows `fn ... effects(pure)` and rejects non-pure `fn`
+  u_ct:UltraEnv = ultra_new
+  ct_ok = "fn sq (x) effects(pure)\n  return x * x\nend\ncomptime const C = sq 6\nfn get () effects(pure)\n  return C\nend\n"
+  assert_eq (ultra_compile u_ct ct_ok (str_len ct_ok)) 1
+  assert_eq (ultra_call0 u_ct "get" 3) 36
+  ct_bad = "fn sq (x) effects(read)\n  return x * x\nend\ncomptime const C = sq 6\nfn get () effects(pure)\n  return C\nend\n"
+  assert_eq (ultra_compile u_ct ct_bad (str_len ct_bad)) 0
 end

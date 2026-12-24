@@ -107,9 +107,9 @@ end
 struct __UComp
   code: i64
   fn_map: i64
-  # Header-owned target sets: canonical call/io_call must not mix pure and IO.
+  # Derived from Pass 1b effect_bounds: `pure_fn_map` holds `effects(pure)` fns
+  # for `comptime const`; `call` and deprecated `io_call` resolve via `fn_map`.
   pure_fn_map: i64
-  io_fn_map: i64
   fn_names: i64
   fn_name_off: i64
   fn_name_len: i64
@@ -195,6 +195,8 @@ struct __UComp
   fn_ret_kind: i64
   cur_fn_ret_kind: i64
   cur_fn_is_pure: i64
+  cur_fn_bound: i64
+  cur_fn_id: i64
   # Struct field type metadata
   field_kind: i64
   # Protocol schema & variant metadata
@@ -604,7 +606,7 @@ io __u_reg_sym_set (c:__UComp, np, nl, rid) effects(read,write,alloc)
   return 0
 
 io __u_reg_local_get (c:__UComp, np, nl) effects(read,write,alloc)
-  if c.cur_fn_is_pure != 0
+  if (c.cur_fn_bound & 16) == 0
     return -1
   end
   mid = c.cur_mod
@@ -3128,7 +3130,9 @@ io __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
   nl = __u_tok_len c callee_pos
   fip:vec = c.fn_is_pure
   if c.cur_fn_is_pure != 0 && (fid >= (vec_len fip) || fip[fid] == 0)
-    __u_err c "pure fn cannot call a non-pure target" 37
+    bounds_ce:vec = c.effect_bounds
+    req_ce = if bounds_ce != 0 && fid < (vec_len bounds_ce) && bounds_ce[fid] > 0 then (bounds_ce[fid] - 1) else -1 end
+    __u_effect_error c c.cur_fn_id 0 req_ce fid
     return 0
   end
   fa:vec = c.fn_arity
@@ -3549,11 +3553,8 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
       return res
     end
     named_call_head = expression_head != 0 && pos + 1 < end_pos && (__u_tok_kind c (pos + 1)) == 1 && (__u_inline_boundary c (pos + 1) inline_stop) == 0
-    if (__u_tok_eq c pos "call" 4) != 0 && (named_call_head != 0 || (map_has c.loc_map np nl) == 0)
-      return __u_parse_explicit_call c end_pos (pos + 1) c.pure_fn_map
-    end
-    if (__u_tok_eq c pos "io_call" 7) != 0 && (named_call_head != 0 || (map_has c.loc_map np nl) == 0)
-      return __u_parse_explicit_call c end_pos (pos + 1) c.io_fn_map
+    if ((__u_tok_eq c pos "call" 4) != 0 || (__u_tok_eq c pos "io_call" 7) != 0) && (named_call_head != 0 || (map_has c.loc_map np nl) == 0)
+      return __u_parse_explicit_call c end_pos (pos + 1) c.fn_map
     end
     if (__u_tok_eq c pos "actor_ref" 9) != 0 && (map_has c.loc_map np nl) == 0
       c.tpos = pos + 1
@@ -4545,10 +4546,10 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
       return 0
     end
     # Slot-free emitted-image ABI metadata. Locals/functions keep their names;
-    # this native-only I/O expression is not a runtime builtin or trust marker.
+    # this native-only expression requires `effects(io)` (not a runtime builtin).
     if (__u_tok_eq c pos "native_image_target" 19) != 0 && (map_has c.fn_map np nl) == 0
-      if c.cur_fn_is_pure != 0
-        __u_err c "native_image_target is IO-only" 30
+      if (c.cur_fn_bound & 8) == 0
+        __u_err c "native_image_target requires effects(io)" 40
         return 0
       end
       c.tpos = pos + 1
@@ -8390,7 +8391,7 @@ io __u_build_canon (c:__UComp) effects(read,write,alloc)
   cv:vec = c.code
   _lim_f = c.fn_count
   for f in 0.._lim_f
-    bytes_push out "io "
+    bytes_push out "fn "
     bytes_push out ((bytes_ptr fn_b) + fno[f]) fnl[f]
     bytes_push out " ("
     ar = far[f]
@@ -10987,9 +10988,9 @@ io __uf_emit_fiber (g:__UFiberCfg, fn_p, fn_l, fh_p, fh_l, kind_id, out:bytes, h
     end
   end
   frame_bytes = ((40 + (slot_cnt << 3) + 15) >> 4) << 4
-  # Emit `io __finit_<name> (<params>)`
+  # Emit `fn __finit_<name> (<params>)`
   __uf_mark_header headers out g.owner
-  bytes_push out "io __finit_" 11
+  bytes_push out "fn __finit_" 11
   bytes_push out fn_p fn_l
   bytes_push_u8 out ' '
   bytes_push out fh_p fh_l
@@ -11009,9 +11010,9 @@ io __uf_emit_fiber (g:__UFiberCfg, fn_p, fn_l, fh_p, fh_l, kind_id, out:bytes, h
     end
   end
   bytes_push out "  return __ff_frame\nend\n" 24
-  # Emit `io __fstep_<name> (__ff_frame, __ff_resume)`
+  # Emit `fn __fstep_<name> (__ff_frame, __ff_resume)`
   __uf_mark_header headers out g.owner
-  bytes_push out "io __fstep_" 11
+  bytes_push out "fn __fstep_" 11
   bytes_push out fn_p fn_l
   bytes_push out " (__ff_frame, __ff_resume) "
   ec:bytes = g.effect_clause
@@ -11329,7 +11330,7 @@ io __uf_lower_scoped (src_p, src_l, out:bytes, err_buf, headers:vec) effects(rea
     h.offset += bytes_len out
   end
   bytes_push out (bytes_ptr gen_buf) (bytes_len gen_buf)
-  bytes_push out "io __fiber_dispatch (__ff_frame, __ff_resume) effects(read,write,alloc,io,state,trap)\n  if __ff_frame == 0; return 0; end\n  __ff_kind = ptr_read_i64 __ff_frame 32\n  if __ff_kind < 0 || __ff_kind >= "
+  bytes_push out "fn __fiber_dispatch (__ff_frame, __ff_resume) effects(read,write,alloc,io,state,trap)\n  if __ff_frame == 0; return 0; end\n  __ff_kind = ptr_read_i64 __ff_frame 32\n  if __ff_kind < 0 || __ff_kind >= "
   bytes_push_i64 out f_cnt
   bytes_push out "; return 0; end\n" 16
   __uf_emit_dispatch_fn out f_names f_no f_nl 0 (f_cnt - 1)
@@ -11929,7 +11930,6 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
   c.code = vec_new 256
   c.fn_map = map_new
   c.pure_fn_map = map_new
-  c.io_fn_map = map_new
   c.fn_names = bytes_new 256
   c.fn_name_off = vec_new 32
   c.fn_name_len = vec_new 32
@@ -12100,6 +12100,8 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
   c.fn_ret_kind = vec_new 32
   c.cur_fn_ret_kind = 0
   c.cur_fn_is_pure = 0
+  c.cur_fn_bound = 0
+  c.cur_fn_id = -1
   c.field_kind = map_new
   c.proto_map = map_new
   c.proto_names = bytes_new 64
@@ -12829,12 +12831,6 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
       if fnl == 4 && (mem_eq fnp "main" 4) != 0; need_fn_mangle = 0; end
       fid = c.fn_count
       __u_sym_set c c.fn_map fnp fnl fid
-      is_p_fn = __u_tok_eq c 0 "fn" 2
-      if is_p_fn != 0
-        __u_sym_set c c.pure_fn_map fnp fnl fid
-      else
-        __u_sym_set c c.io_fn_map fnp fnl fid
-      end
       fm_f:vec = c.fn_mod; fip_f:vec = c.fn_is_pure
       body_mod = c.cur_mod
       if next_header < (vec_len fiber_headers)
@@ -12844,7 +12840,7 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
           next_header += 1
         end
       end
-      vec_push fm_f body_mod; vec_push fip_f is_p_fn
+      vec_push fm_f body_mod; vec_push fip_f 0
       fb:bytes = c.fn_names
       fo:vec = c.fn_name_off
       fl:vec = c.fn_name_len
@@ -12909,6 +12905,7 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
     return c
   end
   fm_1b:vec = c.fn_mod
+  fip_1b:vec = c.fn_is_pure
   _lim_f1b = c.fn_count
   # Zero marks a missing declaration. Pure is explicitly encoded as one.
   declared = vec_new (_lim_f1b + 1)
@@ -12944,6 +12941,10 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
       if (__u_tok_eq c 0 "tx" 2) != 0 && (bound & 16) == 0
         __u_effect_error c f1b bound 16 -1
         return c
+      end
+      if bound == 0 && (__u_tok_eq c 0 "tx" 2) == 0
+        fip_1b[f1b] = 1
+        __u_sym_set c c.pure_fn_map (__u_tok_ptr c 1) (__u_tok_len c 1) f1b
       end
       __u_parse_fn_sig c f1b
       if c.had_err != 0; return c; end
@@ -13216,6 +13217,8 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
       __u_lin_reset c
       c.cur_fn_ret_kind = 0
       c.cur_fn_is_pure = 0
+      c.cur_fn_bound = 63
+      c.cur_fn_id = -1
       c.next_slot = 0
       c.last_slot = __u_alloc_tmp c
       fpc[cur_fn] = vec_len cv
@@ -13269,7 +13272,10 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
       __u_lin_reset c
       frk_p2:vec = c.fn_ret_kind
       c.cur_fn_ret_kind = frk_p2[cur_fn]
-      c.cur_fn_is_pure = __u_tok_eq c 0 "fn" 2
+      b_p2 = if declared[cur_fn] > 0 then (declared[cur_fn] - 1) else 0 end
+      c.cur_fn_bound = b_p2
+      c.cur_fn_is_pure = if b_p2 == 0 then 1 else 0 end
+      c.cur_fn_id = cur_fn
       ar = __u_parse_fn_hdr c 1
       if c.had_err != 0; return c; end
       c.next_slot = ar
