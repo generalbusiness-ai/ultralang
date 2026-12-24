@@ -1,0 +1,183 @@
+// UltraLang UI Toolkit — Multi-Window macOS Platform Driver Adapter (`lib/ui/app/driver_macos.ultra`, RFD0033 M4)
+// Bridges `UiRunner` (`lib/ui/app/runner.ultra`) onto live macOS AppKit windows
+// (`lib/ui/platform/macos.ultra`) without modifying `platform/macos.ultra`.
+//
+// Each open window owns:
+//   - a `UiWindowSlot` (independent `UiScene`, modal `UiLayerPlan`, `UiClock`, `UiMotionBook`)
+//   - a live `UiMacWindow` (`NSWindow` + `CALayer` presentation) on a shared `UiMacPlatform`
+// Events are drained per-window via `ui_macos_poll_events` into `slot.pending_events`
+// and processed through `ui_runner_step` (timers, focus, close/quit, handoff).
+//
+// Note for `platform/macos.ultra`: adding a `[ns_evt window]` filter inside
+// `ui_macos_poll_events` will make simultaneous non-active window event routing
+// exact when multiple macOS windows receive interleaved Cocoa events.
+
+use ui/core
+use ui/event
+use ui/framebuffer
+use ui/app/scene
+use ui/app/runner
+use ui/platform/macos
+
+struct UiMacRunner
+  plat:          UiMacPlatform
+  runner:        UiRunner
+  win_ids:       vec      // parallel i64 win_id
+  mac_wins:      vec      // parallel UiMacWindow
+  sel_set_title: i64      // cached ObjC selector "setTitle:"
+  presented_cnt: i64
+end
+
+fn ui_mac_runner_new () -> UiMacRunner effects(read,write,alloc,io)
+  p = ui_macos_open
+  if p == 0 || (ui_macos_has_window_server p) == 0
+    if p != 0; ui_macos_close p; end
+    return 0
+  end
+  mr = alloc UiMacRunner
+  mr.plat          = p
+  mr.runner        = ui_runner_new 0
+  mr.win_ids       = vec_new 8
+  mr.mac_wins      = vec_new 8
+  mr.sel_set_title = if p.fn_reg_sel != 0 then (ffi_call(p.fn_reg_sel, "setTitle:")) else 0 end
+  mr.presented_cnt = 0
+  return mr
+end
+
+fn __mr_find_idx (mr: UiMacRunner, win_id: i64) -> i64 effects(read)
+  ids:vec = mr.win_ids
+  for i in 0..(vec_len ids)
+    if ids[i] == win_id; return i; end
+  end
+  return -1
+end
+
+fn ui_mac_runner_window (mr: UiMacRunner, win_id: i64) -> UiMacWindow effects(read)
+  if mr == 0; return 0; end
+  idx = __mr_find_idx mr win_id
+  if idx < 0; return 0; end
+  mws:vec = mr.mac_wins
+  return mws[idx]
+end
+
+// Open a real macOS NSWindow registered inside `mr.runner`. Returns `win_id` (>= 1) or 0 on error.
+fn ui_mac_runner_open_window (mr: UiMacRunner, title_p: i64, title_l: i64, w: i64, h: i64, resizable: i64) -> i64 effects(read,write,alloc,io)
+  if mr == 0 || mr.plat == 0; return 0; end
+  mw = ui_macos_window_create mr.plat title_p title_l w h resizable
+  if mw == 0; return 0; end
+  wid = ui_runner_open_window mr.runner title_p title_l w h
+  vec_push mr.win_ids wid
+  vec_push mr.mac_wins mw
+  return wid
+end
+
+fn ui_mac_runner_set_title (mr: UiMacRunner, win_id: i64, title_p: i64, title_l: i64) -> i64 effects(read,write,alloc,io)
+  if mr == 0; return 0; end
+  ui_runner_set_title mr.runner win_id title_p title_l
+  mw = ui_mac_runner_window mr win_id
+  if mw != 0 && mw.ns_window != 0 && mr.sel_set_title != 0 && mr.plat.fn_msg_send != 0
+    ns_str = ui_macos_nsstring mr.plat title_p title_l
+    if ns_str != 0
+      ffi_call(mr.plat.fn_msg_send, mw.ns_window, mr.sel_set_title, ns_str)
+    end
+  end
+  return 1
+end
+
+fn ui_mac_runner_close_window (mr: UiMacRunner, win_id: i64) -> i64 effects(read,write,alloc,io)
+  if mr == 0; return 0; end
+  idx = __mr_find_idx mr win_id
+  if idx >= 0
+    mws:vec = mr.mac_wins
+    mw:UiMacWindow = mws[idx]
+    if mw != 0
+      ui_macos_window_destroy mw
+      mws[idx] = 0
+    end
+  end
+  return ui_runner_close_window mr.runner win_id
+end
+
+// Pump Cocoa events for all alive macOS windows into their `UiRunner` queues, then step `UiRunner`.
+fn ui_mac_runner_step (mr: UiMacRunner, dt_ms: i64, timeout_sec: f64) -> i64 effects(read,write,alloc,io)
+  if mr == 0; return 0; end
+  ids:vec = mr.win_ids
+  mws:vec = mr.mac_wins
+  n = vec_len ids
+  first_alive = 1
+  for i in 0..n
+    mw:UiMacWindow = mws[i]
+    if mw == 0; continue; end
+    slot = ui_runner_find_window mr.runner ids[i]
+    if slot == 0; continue; end
+    t_wait = if first_alive != 0 then timeout_sec else 0.0 end
+    first_alive = 0
+    ui_macos_poll_events mw slot.pending_events t_wait
+    if mw.closed != 0
+      ui_event_queue_push slot.pending_events (ui_event_new UI_EVT_CLOSE)
+    end
+  end
+  ev_n = ui_runner_step mr.runner dt_ms
+  // Destroy macOS windows whose runner slots just closed
+  for i in 0..n
+    mw:UiMacWindow = mws[i]
+    if mw != 0 && (ui_runner_find_window mr.runner ids[i]) == 0
+      ui_macos_window_destroy mw
+      mws[i] = 0
+    end
+  end
+  return ev_n
+end
+
+// Render every dirty window's `UiScene` into its `UiFramebuffer` and present via `ui_macos_present`.
+fn ui_mac_runner_present_all (mr: UiMacRunner) -> i64 effects(read,write,alloc,io)
+  if mr == 0; return 0; end
+  ids:vec = mr.win_ids
+  mws:vec = mr.mac_wins
+  presented = 0
+  for i in 0..(vec_len ids)
+    mw:UiMacWindow = mws[i]
+    if mw == 0; continue; end
+    slot = ui_runner_find_window mr.runner ids[i]
+    if slot == 0 || slot.dirty == 0; continue; end
+    ui_scene_render_sw slot.scene
+    ui_macos_present mw slot.scene.fb
+    slot.dirty = 0
+    slot.frames_drawn = slot.frames_drawn + 1
+    mr.presented_cnt = mr.presented_cnt + 1
+    presented += 1
+  end
+  return presented
+end
+
+fn ui_mac_runner_wake (mr: UiMacRunner) -> i64 effects(read,write,alloc,io)
+  if mr == 0; return 0; end
+  mws:vec = mr.mac_wins
+  woke = 0
+  for i in 0..(vec_len mws)
+    mw:UiMacWindow = mws[i]
+    if mw != 0
+      ui_macos_post_redraw mw
+      woke += 1
+    end
+  end
+  return woke
+end
+
+fn ui_mac_runner_free (mr: UiMacRunner) -> i64 effects(read,write,alloc,io)
+  if mr == 0; return 0; end
+  ids:vec = mr.win_ids
+  mws:vec = mr.mac_wins
+  for i in 0..(vec_len ids)
+    mw:UiMacWindow = mws[i]
+    if mw != 0
+      ui_macos_window_destroy mw
+      mws[i] = 0
+    end
+  end
+  if mr.plat != 0
+    ui_macos_close mr.plat
+    mr.plat = 0
+  end
+  return 1
+end

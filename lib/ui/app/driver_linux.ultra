@@ -1,0 +1,172 @@
+// UltraLang UI Toolkit — Multi-Window Linux X11 Platform Driver Adapter (`lib/ui/app/driver_linux.ultra`, RFD0033 M4)
+// Bridges `UiRunner` (`lib/ui/app/runner.ultra`) onto Linux X11 (`lib/ui/platform/linux.ultra`)
+// without modifying `platform/linux.ultra`.
+//
+// Supports BOTH:
+//   - Live X11 (`ui_linux_runner_new`, fails closed returning 0 when libX11 / DISPLAY unavailable)
+//   - Injectable `UiX11MockOps` (`ui_linux_runner_new_with_ops`) for deterministic headless
+//     multi-window testing on macOS, Linux, and CI without an X server!
+
+use ui/core
+use ui/event
+use ui/framebuffer
+use ui/app/scene
+use ui/app/runner
+use ui/platform/linux
+
+struct UiLinuxRunner
+  plat:          UiLinuxPlatform
+  runner:        UiRunner
+  win_ids:       vec      // parallel i64 win_id
+  lin_wins:      vec      // parallel UiLinuxWindow
+  presented_cnt: i64
+end
+
+fn ui_linux_runner_new_with_ops (ops: UiX11MockOps) -> UiLinuxRunner effects(read,write,alloc)
+  p = ui_linux_open_with_ops ops
+  if p == 0; return 0; end
+  lr = alloc UiLinuxRunner
+  lr.plat          = p
+  lr.runner        = ui_runner_new 0
+  lr.win_ids       = vec_new 8
+  lr.lin_wins      = vec_new 8
+  lr.presented_cnt = 0
+  return lr
+end
+
+fn ui_linux_runner_new () -> UiLinuxRunner effects(read,write,alloc,io)
+  p = ui_linux_open
+  if p == 0; return 0; end
+  lr = alloc UiLinuxRunner
+  lr.plat          = p
+  lr.runner        = ui_runner_new 0
+  lr.win_ids       = vec_new 8
+  lr.lin_wins      = vec_new 8
+  lr.presented_cnt = 0
+  return lr
+end
+
+fn __lr_find_idx (lr: UiLinuxRunner, win_id: i64) -> i64 effects(read)
+  ids:vec = lr.win_ids
+  for i in 0..(vec_len ids)
+    if ids[i] == win_id; return i; end
+  end
+  return -1
+end
+
+fn ui_linux_runner_window (lr: UiLinuxRunner, win_id: i64) -> UiLinuxWindow effects(read)
+  if lr == 0; return 0; end
+  idx = __lr_find_idx lr win_id
+  if idx < 0; return 0; end
+  lws:vec = lr.lin_wins
+  return lws[idx]
+end
+
+fn ui_linux_runner_open_window (lr: UiLinuxRunner, title_p: i64, title_l: i64, w: i64, h: i64, resizable: i64) -> i64 effects(read,write,alloc,io)
+  if lr == 0 || lr.plat == 0; return 0; end
+  lw = ui_linux_window_create lr.plat title_p title_l w h resizable
+  if lw == 0; return 0; end
+  wid = ui_runner_open_window lr.runner title_p title_l w h
+  vec_push lr.win_ids wid
+  vec_push lr.lin_wins lw
+  return wid
+end
+
+fn ui_linux_runner_set_title (lr: UiLinuxRunner, win_id: i64, title_p: i64, title_l: i64) -> i64 effects(read,write,alloc)
+  if lr == 0; return 0; end
+  return ui_runner_set_title lr.runner win_id title_p title_l
+end
+
+fn ui_linux_runner_close_window (lr: UiLinuxRunner, win_id: i64) -> i64 effects(read,write,alloc,io)
+  if lr == 0; return 0; end
+  idx = __lr_find_idx lr win_id
+  if idx >= 0
+    lws:vec = lr.lin_wins
+    lw:UiLinuxWindow = lws[idx]
+    if lw != 0
+      ui_linux_window_destroy lw
+      lws[idx] = 0
+    end
+  end
+  return ui_runner_close_window lr.runner win_id
+end
+
+// Pump X11 events for all alive windows into `UiRunner`, then run `ui_runner_step`.
+fn ui_linux_runner_step (lr: UiLinuxRunner, dt_ms: i64) -> i64 effects(read,write,alloc,io)
+  if lr == 0; return 0; end
+  ids:vec = lr.win_ids
+  lws:vec = lr.lin_wins
+  n = vec_len ids
+  for i in 0..n
+    lw:UiLinuxWindow = lws[i]
+    if lw == 0; continue; end
+    slot = ui_runner_find_window lr.runner ids[i]
+    if slot == 0; continue; end
+    ui_linux_poll_events lw slot.pending_events
+    if lw.closed != 0
+      ui_event_queue_push slot.pending_events (ui_event_new UI_EVT_CLOSE)
+    end
+  end
+  ev_n = ui_runner_step lr.runner dt_ms
+  for i in 0..n
+    lw:UiLinuxWindow = lws[i]
+    if lw != 0 && (ui_runner_find_window lr.runner ids[i]) == 0
+      ui_linux_window_destroy lw
+      lws[i] = 0
+    end
+  end
+  return ev_n
+end
+
+// Render every dirty window's `UiScene` and present via `ui_linux_present` (RGBA->BGRA XPutImage).
+fn ui_linux_runner_present_all (lr: UiLinuxRunner) -> i64 effects(read,write,alloc,io)
+  if lr == 0; return 0; end
+  ids:vec = lr.win_ids
+  lws:vec = lr.lin_wins
+  presented = 0
+  for i in 0..(vec_len ids)
+    lw:UiLinuxWindow = lws[i]
+    if lw == 0; continue; end
+    slot = ui_runner_find_window lr.runner ids[i]
+    if slot == 0 || slot.dirty == 0; continue; end
+    ui_scene_render_sw slot.scene
+    ui_linux_present lw slot.scene.fb
+    slot.dirty = 0
+    slot.frames_drawn = slot.frames_drawn + 1
+    lr.presented_cnt = lr.presented_cnt + 1
+    presented += 1
+  end
+  return presented
+end
+
+fn ui_linux_runner_wake (lr: UiLinuxRunner) -> i64 effects(read,write,alloc,io)
+  if lr == 0; return 0; end
+  lws:vec = lr.lin_wins
+  woke = 0
+  for i in 0..(vec_len lws)
+    lw:UiLinuxWindow = lws[i]
+    if lw != 0
+      ui_linux_post_redraw lw
+      woke += 1
+    end
+  end
+  return woke
+end
+
+fn ui_linux_runner_free (lr: UiLinuxRunner) -> i64 effects(read,write,alloc,io)
+  if lr == 0; return 0; end
+  ids:vec = lr.win_ids
+  lws:vec = lr.lin_wins
+  for i in 0..(vec_len ids)
+    lw:UiLinuxWindow = lws[i]
+    if lw != 0
+      ui_linux_window_destroy lw
+      lws[i] = 0
+    end
+  end
+  if lr.plat != 0
+    ui_linux_close lr.plat
+    lr.plat = 0
+  end
+  return 1
+end

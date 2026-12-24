@@ -54,14 +54,14 @@ ultrac build --native --lib-dir lib -o app main.ultra && ./app
 
 ## 2. Module Map (`lib/ui/`)
 
-You can import `use ui` for the full 43-module facade, or import only the headless modules you need (which emits static `extern=0` ELF/Wasm binaries with zero OS FFI):
+You can import `use ui` for the full 45-module facade, or import only the headless modules you need (which emits static `extern=0` ELF/Wasm binaries with zero OS FFI):
 
 | Layer | Modules | Purpose |
 |---|---|---|
 | **Core & Layout** | `ui/core`, `ui/layout`, `ui/ui`, `ui/slab/memo` | Retained 4-phase SoA slab (`Decl`→`Laid`→`Shown`), 64-bit hierarchical `Id`, frame-scoped `StyleId` interner, flex/row/col/stack/scroll/grid solver (`1/64 pt`), Fenwick `UiVList`, `UiRev` / `UiRegionMemo` zero-alloc subtree memoization |
 | **Tokens & Text** | `ui/tokens/theme`, `ui/tokens/text_wrap`, `ui/tokens/bidi`, `ui/tokens/rich_text`, `ui/text/bitmap`, `ui/text/metrics`, `ui/text/field`, `ui/text/document` | Dark/Light `UiThemeSpec`, WCAG 2.1 contrast (`ui_contrast_ratio`, `ui_wcag_aa`/`aaa`), DTCG JSON export, UTF-8 grapheme segmentation + word wrap + ellipsis, UAX #9 Bidi, `UiRichDoc`, measurement cache + `SoftBreaks`, single-line `UiTextField` (1 MiB undo/redo, IME), multi-line `UiDocument` (multi-pane selection remapping) |
 | **Motion** | `ui/motion/spring`, `ui/motion/morph` | Exact closed-form damped harmonic springs (`UiSpring`/`UiSpringSegment`), 12 motion tokens (`UI_MOTION_INSTANT..CAMERA`), virtual `UiClock`, `UiMotionBook` FLIP tracks, cross-window `UiMorphSnapshot` (`"UMRP"` binary handoff) |
-| **Routing & App** | `ui/routing`, `ui/app/scene`, `ui/app/runner`, `ui/a11y`, `ui/menu` | ABA-safe generational `UiControlRegistry`, `UiEphemera`, 7-tier `UiLayerPlan` modal `HitFloor`, `UiKeyRouter`, 4-phase `UiScene`, multi-window `UiRunner` + `UiPlatformDriver` + `UiFakeRunner`, `UiSemTree`/`UiTreeUpdate`, declarative `UiMenuBar` wire format |
+| **Routing & App** | `ui/routing`, `ui/app/scene`, `ui/app/runner`, `ui/app/driver_macos`, `ui/app/driver_linux`, `ui/a11y`, `ui/menu` | ABA-safe generational `UiControlRegistry`, `UiEphemera`, 7-tier `UiLayerPlan` modal `HitFloor`, `UiKeyRouter`, 4-phase `UiScene`, multi-window `UiRunner` + `UiMacRunner` (AppKit) + `UiLinuxRunner` (X11 + `UiX11MockOps`) + `UiFakeRunner`, `UiSemTree`/`UiTreeUpdate`, declarative `UiNativeMenu` |
 | **Widget Kit (25)** | `ui/kit/kit`, `ui/kit/controls`, `ui/kit/display`, `ui/kit/overlays` | Complete 25-widget library (see §3 below) |
 | **2D & Renderers** | `ui/gpu_abi`, `ui/framebuffer`, `ui/canvas`, `ui/render/sw`, `ui/render/metal`, `ui/render/shaders_msl` | Shared `@repr(C, nopad)` GPU ABI structs, 2D vector canvas (`UiCanvasCtx` lines/Béziers/arcs/paths/drift/icons), pure-Ultra RGBA8 SW rasterizer (`ui_sw_render_backend`), Apple Metal 2D instanced GPU backend (`ui_metal_render_backend`) |
 | **Testing & Lint** | `ui/inspect/fake_shell`, `ui/inspect/png`, `ui/inspect/audit`, `ui/inspect/lint`, `ui/inspect/metrics` | `UiFakeShell`/`UiTape`, pure-Ultra PNG encoder/decoder, post-encode `ui_audit_frame_panes`, `ui_lint_layout` (overlap/overflow/concentric radii), `ui_lint_contrast_pixels` (WCAG AA/AAA), `ui_lint_layout_invariance`, `UiHisto`/`UiFrameMetrics` |
@@ -114,7 +114,7 @@ Every UI app can be tested deterministically with **zero OS window** and **zero 
 - **Region memoization**: wrap expensive subtrees in `ui_col_rev_begin` / `ui_row_rev_begin` keyed on `UiRev` cells and assert `u.frame_allocs == 0` and `rm.stats.hits > 0`.
 - **Post-encode audit**: `ui_audit_frame_panes u dl` flags text overflow, out-of-bounds panes, and invalid clip indices.
 - **Structural & WCAG contrast lint**: `ui_lint_layout u` flags sibling overlap, unclipped child overflow, and non-concentric corner radii; `ui_lint_contrast_pixels u fb bg 4.5 lr` verifies WCAG 2.1 AA contrast directly against rendered pixels.
-- **Golden PNG & checksums**: `ui_scene_checksum_hex sc` produces a cross-architecture bit-identical BLAKE3 hex digest (verified identical across macOS ARM64 and Linux x86-64); `ui_png_save_fb` writes a standard 8-bit RGBA PNG (`--headless-render out.png`).
+- **Golden PNG & checksums**: `ui_scene_checksum_hex sc` produces a cross-architecture bit-identical BLAKE3 hex digest (verified identical across macOS ARM64 and Linux x86-64); `ui_png_save_fb` writes a standard 8-bit RGBA PNG (`--headless-render out.png`). Run `tests/compiler/ui_golden_test.ultra` (or build & run with `--update` to print refreshed golden hashes) and `tests/compiler/ui_golden_metal_test.ultra` for live Metal determinism & parity.
 
 ---
 
@@ -125,6 +125,7 @@ Run any showcase headless with `--headless-render`:
 | Example | What It Demonstrates |
 |---|---|
 | `examples/ui_todo/main.ultra` | Full Todo app: `UiTextField`, checkboxes, scrolling list, `UiRegionMemo`, `UiOdometer`, filter tabs, toast stack, and disk persistence with `ResultI64`/`StdErr` |
+| `examples/ui_runner_demo/main.ultra` | Multi-window app (Main List + Inspector): live macOS `UiMacRunner` / Linux `UiLinuxRunner` / headless `UiFakeRunner`, `MorphSnapshot` handoff, repeating timer, Window-2 modal, `--screenshot <prefix>` |
 | `examples/ui_counter/main.ultra` | Counter app with Dark/Light theme switch, spring `UiOdometer`, and zero-issue self-lint |
 | `examples/ui_checklist/main.ultra` | Release checklist app exercising tabs, progress bar, badges, and toasts |
 | `examples/ui_motion_lab/main.ultra` | Closed-form spring trajectories plotted on `UiCanvasCtx` across all 12 motion tokens |
