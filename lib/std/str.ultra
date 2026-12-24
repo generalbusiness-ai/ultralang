@@ -1,8 +1,13 @@
 // UltraLang Pure Standard Library: std/str
-// 100% pure UltraLang string & byte-slice helpers (zero extern, zero C).
+// 100% pure UltraLang UTF-8-aware string & byte-slice helpers (zero extern, zero C).
 // Uses memory-safe bounds-checked `b[i]` / `b[i] = c` with provable loop BCE.
 
-fn str_lower_in_place (b:bytes) effects(read,write)
+use ./utf8
+
+// ASCII-only in-place case conversion. UTF-8 boundary-safe: bytes 0x41..0x5A and
+// 0x61..0x7A never occur inside multi-byte UTF-8 sequences, so non-ASCII UTF-8
+// bytes are preserved untouched. For Unicode case mapping, use `str_to_lower` / `str_to_upper`.
+fn str_ascii_lower_in_place (b:bytes) effects(read,write)
   n = bytes_len b
   for i in 0..n
     c = b[i]
@@ -11,7 +16,7 @@ fn str_lower_in_place (b:bytes) effects(read,write)
     end
   end
 
-fn str_upper_in_place (b:bytes) effects(read,write)
+fn str_ascii_upper_in_place (b:bytes) effects(read,write)
   n = bytes_len b
   for i in 0..n
     c = b[i]
@@ -19,6 +24,107 @@ fn str_upper_in_place (b:bytes) effects(read,write)
       b[i] = c - 32
     end
   end
+
+fn str_lower_in_place (b:bytes) effects(read,write)
+  str_ascii_lower_in_place b
+
+fn str_upper_in_place (b:bytes) effects(read,write)
+  str_ascii_upper_in_place b
+
+// Simple 1:1 Unicode code-point lowercase mapping (ASCII fast path + Latin-1
+// Supplement, Greek, and Cyrillic). Non-cased and CJK/emoji scalars pass through.
+fn __str_cp_lower (cp) -> i64 effects(pure)
+  if cp < 128
+    return if cp >= 'A' && cp <= 'Z' then (cp + 32) else cp end
+  end
+  if (cp >= 0x00C0 && cp <= 0x00D6) || (cp >= 0x00D8 && cp <= 0x00DE)
+    return cp + 32
+  end
+  if (cp >= 0x0391 && cp <= 0x03A1) || (cp >= 0x03A3 && cp <= 0x03AB)
+    return cp + 32
+  end
+  if cp >= 0x0410 && cp <= 0x042F
+    return cp + 32
+  end
+  return cp
+
+fn __str_cp_upper (cp) -> i64 effects(pure)
+  if cp < 128
+    return if cp >= 'a' && cp <= 'z' then (cp - 32) else cp end
+  end
+  if (cp >= 0x00E0 && cp <= 0x00F6) || (cp >= 0x00F8 && cp <= 0x00FE)
+    return cp - 32
+  end
+  if (cp >= 0x03B1 && cp <= 0x03C1) || (cp >= 0x03C3 && cp <= 0x03CB)
+    return cp - 32
+  end
+  if cp >= 0x0430 && cp <= 0x044F
+    return cp - 32
+  end
+  return cp
+
+// UTF-8-aware lowercase into `dst` (clears `dst`, ASCII fast path, decodes/encodes
+// full Unicode scalar values; invalid UTF-8 bytes emit U+FFFD).
+fn str_to_lower (src:bytes, dst:bytes) effects(read,write,alloc)
+  bytes_clear dst
+  p = bytes_ptr src
+  n = bytes_len src
+  i = 0
+  while i < n
+    b0 = ptr_read_u8 p i
+    if b0 < 128
+      bytes_push_u8 dst (if b0 >= 'A' && b0 <= 'Z' then (b0 + 32) else b0 end)
+      i += 1
+    else
+      dec = utf8_decode_at p n i
+      w = dec & 7
+      if w == 0
+        utf8_encode dst 0xFFFD
+        i += 1
+      else
+        utf8_encode dst (__str_cp_lower (dec >> 3))
+        i += w
+      end
+    end
+  end
+
+// UTF-8-aware uppercase into `dst` (clears `dst`, ASCII fast path, decodes/encodes
+// full Unicode scalar values; invalid UTF-8 bytes emit U+FFFD).
+fn str_to_upper (src:bytes, dst:bytes) effects(read,write,alloc)
+  bytes_clear dst
+  p = bytes_ptr src
+  n = bytes_len src
+  i = 0
+  while i < n
+    b0 = ptr_read_u8 p i
+    if b0 < 128
+      bytes_push_u8 dst (if b0 >= 'a' && b0 <= 'z' then (b0 - 32) else b0 end)
+      i += 1
+    else
+      dec = utf8_decode_at p n i
+      w = dec & 7
+      if w == 0
+        utf8_encode dst 0xFFFD
+        i += 1
+      else
+        utf8_encode dst (__str_cp_upper (dec >> 3))
+        i += w
+      end
+    end
+  end
+
+// UTF-8-aware length & validity helpers (re-exported for ergonomic `use std/str`).
+fn str_char_count (s) -> i64 effects(read)
+  return utf8_len_str s
+
+fn str_is_valid_utf8 (s) -> i64 effects(read)
+  return utf8_is_valid_str s
+
+fn str_slice_char_count (p, n) -> i64 effects(read)
+  return utf8_len_slice p n
+
+fn str_slice_is_valid_utf8 (p, n) -> i64 effects(read)
+  return utf8_is_valid_slice p n
 
 fn str_starts_with (p, n, pp, pn) effects(read)
   if pn == 0
@@ -120,4 +226,31 @@ test str_trim_cases
   assert_eq (str_trim_start 0 5) 0
   assert_eq (str_trim_len 0 5) 0
   assert_eq (str_trim_len "abc" 0) 0
+end
+
+test str_utf8_case_and_char_count
+  // ASCII in-place case preserves multi-byte UTF-8 untouched
+  b = bytes_new 32
+  bytes_push b "CafÉ 日本 🦀"
+  str_lower_in_place b
+  assert (str_eq (bytes_ptr b) (bytes_len b) "cafÉ 日本 🦀")
+  str_upper_in_place b
+  assert (str_eq (bytes_ptr b) (bytes_len b) "CAFÉ 日本 🦀")
+
+  // Full UTF-8 code-point case conversion (ASCII + Latin-1 + Greek + Cyrillic + CJK/emoji)
+  src = bytes_new 64
+  dst = bytes_new 64
+  bytes_push src "Héllo ΩMEGA ПРИВЕТ 日本 🦀!"
+  str_to_lower src dst
+  assert (str_eq (bytes_ptr dst) (bytes_len dst) "héllo ωmega привет 日本 🦀!")
+  assert_eq (utf8_is_valid dst) 1
+  str_to_upper dst src
+  assert (str_eq (bytes_ptr src) (bytes_len src) "HÉLLO ΩMEGA ПРИВЕТ 日本 🦀!")
+  assert_eq (utf8_is_valid src) 1
+
+  // UTF-8 char count & validity helpers on std/str
+  assert_eq (str_char_count "café 日本 🦀") 9
+  assert_eq (str_is_valid_utf8 "café 日本 🦀") 1
+  assert_eq (str_slice_char_count "hello" 5) 5
+  assert_eq (str_slice_is_valid_utf8 "hello" 5) 1
 end

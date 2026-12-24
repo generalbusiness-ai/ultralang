@@ -1,87 +1,171 @@
 // UltraLang Pure Standard Library: std/utf8
 // 100% pure UltraLang memory-safe UTF-8 helpers (zero extern, zero C).
-// Uses bounds-checked `b[i]` with provable loop BCE; full RFC 3629 validation.
+// Full RFC 3629 validation with 8-byte SWAR ASCII fast path: rejects overlong
+// encodings, UTF-16 surrogates (U+D800..U+DFFF), code points > U+10FFFF,
+// truncated sequences, and stray continuation bytes.
 
-fn utf8_char_count (b:bytes) effects(read)
-  n = bytes_len b
+// Returns UTF-8 byte length (1..4) for a valid Unicode scalar value, or 0 if invalid.
+fn utf8_char_len (cp) -> i64 effects(pure)
+  if cp < 0 || cp > 0x10FFFF; return 0; end
+  if cp >= 0xD800 && cp <= 0xDFFF; return 0; end
+  if cp <= 0x7F; return 1; end
+  if cp <= 0x7FF; return 2; end
+  if cp <= 0xFFFF; return 3; end
+  return 4
+
+// Encodes a valid Unicode scalar value into `dst`. Returns byte count (1..4) or 0 if invalid.
+fn utf8_encode (dst:bytes, cp) -> i64 effects(read,write,alloc)
+  if cp < 0 || cp > 0x10FFFF; return 0; end
+  if cp >= 0xD800 && cp <= 0xDFFF; return 0; end
+  if cp <= 0x7F
+    bytes_push_u8 dst cp
+    return 1
+  end
+  if cp <= 0x7FF
+    bytes_push_u8 dst (0xC0 | (cp >> 6))
+    bytes_push_u8 dst (0x80 | (cp & 0x3F))
+    return 2
+  end
+  if cp <= 0xFFFF
+    bytes_push_u8 dst (0xE0 | (cp >> 12))
+    bytes_push_u8 dst (0x80 | ((cp >> 6) & 0x3F))
+    bytes_push_u8 dst (0x80 | (cp & 0x3F))
+    return 3
+  end
+  bytes_push_u8 dst (0xF0 | (cp >> 18))
+  bytes_push_u8 dst (0x80 | ((cp >> 12) & 0x3F))
+  bytes_push_u8 dst (0x80 | ((cp >> 6) & 0x3F))
+  bytes_push_u8 dst (0x80 | (cp & 0x3F))
+  return 4
+
+// Decodes one UTF-8 code point at byte offset `pos` in `(p, n)`.
+// Returns `(cp << 3) | width` (width in 1..4) on valid UTF-8, or 0 on OOB / invalid UTF-8.
+fn utf8_decode_at (p, n, pos) -> i64 effects(read)
+  if p == 0 || pos < 0 || pos >= n
+    return 0
+  end
+  b0 = ptr_read_u8 p pos
+  if b0 < 0x80
+    return (b0 << 3) | 1
+  end
+  if b0 < 0xC2 || b0 > 0xF4
+    return 0
+  end
+  if b0 <= 0xDF
+    if pos + 1 >= n; return 0; end
+    b1 = ptr_read_u8 p (pos + 1)
+    if (b1 & 0xC0) != 0x80; return 0; end
+    cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+    return (cp << 3) | 2
+  end
+  if b0 <= 0xEF
+    if pos + 2 >= n; return 0; end
+    b1 = ptr_read_u8 p (pos + 1)
+    b2 = ptr_read_u8 p (pos + 2)
+    if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80; return 0; end
+    if b0 == 0xE0 && b1 < 0xA0; return 0; end
+    if b0 == 0xED && b1 >= 0xA0; return 0; end
+    cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+    return (cp << 3) | 3
+  end
+  if pos + 3 >= n; return 0; end
+  b1 = ptr_read_u8 p (pos + 1)
+  b2 = ptr_read_u8 p (pos + 2)
+  b3 = ptr_read_u8 p (pos + 3)
+  if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80; return 0; end
+  if b0 == 0xF0 && b1 < 0x90; return 0; end
+  if b0 == 0xF4 && b1 >= 0x90; return 0; end
+  cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+  return (cp << 3) | 4
+
+// Returns 1 if `idx` is a UTF-8 code-point boundary in `(p, n)` (including 0 and n), else 0.
+fn utf8_is_char_boundary (p, n, idx) -> i64 effects(read)
+  if n < 0 || idx < 0 || idx > n; return 0; end
+  if idx == 0 || idx == n; return 1; end
+  if p == 0; return 0; end
+  b = ptr_read_u8 p idx
+  return if (b & 0xC0) != 0x80 then 1 else 0 end
+
+// Returns the number of Unicode scalar values in `(p, n)`, or -1 if invalid UTF-8.
+// Uses an 8-byte SWAR ASCII fast path when all 8 bytes have bit 7 clear.
+fn utf8_len_slice (p, n) -> i64 effects(read)
+  if n <= 0
+    return if n == 0 then 0 else -1 end
+  end
+  if p == 0
+    return -1
+  end
+  i = 0
   cnt = 0
-  for i in 0..n
-    if (b[i] & 192) != 128
+  hi_mask = (0x80808080 << 32) | 0x80808080
+  while i < n
+    if i + 8 <= n
+      w = ptr_read_i64 p i
+      if (w & hi_mask) == 0
+        i += 8
+        cnt += 8
+        continue
+      end
+    end
+    b0 = ptr_read_u8 p i
+    if b0 < 128
+      i += 1
       cnt += 1
+    elif b0 < 194
+      return -1
+    elif b0 <= 223
+      if i + 1 >= n; return -1; end
+      b1 = ptr_read_u8 p (i + 1)
+      if (b1 & 192) != 128; return -1; end
+      i += 2
+      cnt += 1
+    elif b0 <= 239
+      if i + 2 >= n; return -1; end
+      b1 = ptr_read_u8 p (i + 1)
+      b2 = ptr_read_u8 p (i + 2)
+      if (b1 & 192) != 128 || (b2 & 192) != 128; return -1; end
+      if b0 == 224 && b1 < 160; return -1; end
+      if b0 == 237 && b1 >= 160; return -1; end
+      i += 3
+      cnt += 1
+    elif b0 <= 244
+      if i + 3 >= n; return -1; end
+      b1 = ptr_read_u8 p (i + 1)
+      b2 = ptr_read_u8 p (i + 2)
+      b3 = ptr_read_u8 p (i + 3)
+      if (b1 & 192) != 128 || (b2 & 192) != 128 || (b3 & 192) != 128; return -1; end
+      if b0 == 240 && b1 < 144; return -1; end
+      if b0 == 244 && b1 >= 144; return -1; end
+      i += 4
+      cnt += 1
+    else
+      return -1
     end
   end
   return cnt
 
-fn utf8_is_valid (b:bytes) effects(read)
-  n = bytes_len b
-  i = 0
-  while i < n
-    b0 = b[i]
-    if b0 < 128
-      i += 1
-    elif b0 < 194
-      return 0
-    elif b0 <= 223
-      if i + 1 >= n
-        return 0
-      end
-      b1 = b[i + 1]
-      if (b1 & 192) != 128
-        return 0
-      end
-      i += 2
-    elif b0 <= 239
-      if i + 2 >= n
-        return 0
-      end
-      b1 = b[i + 1]
-      b2 = b[i + 2]
-      if (b2 & 192) != 128
-        return 0
-      end
-      if b0 == 224
-        if b1 < 160 || b1 > 191
-          return 0
-        end
-      elif b0 == 237
-        if b1 < 128 || b1 > 159
-          return 0
-        end
-      else
-        if (b1 & 192) != 128
-          return 0
-        end
-      end
-      i += 3
-    elif b0 <= 244
-      if i + 3 >= n
-        return 0
-      end
-      b1 = b[i + 1]
-      b2 = b[i + 2]
-      b3 = b[i + 3]
-      if (b2 & 192) != 128 || (b3 & 192) != 128
-        return 0
-      end
-      if b0 == 240
-        if b1 < 144 || b1 > 191
-          return 0
-        end
-      elif b0 == 244
-        if b1 < 128 || b1 > 143
-          return 0
-        end
-      else
-        if (b1 & 192) != 128
-          return 0
-        end
-      end
-      i += 4
-    else
-      return 0
-    end
-  end
-  return 1
+fn utf8_is_valid_slice (p, n) -> i64 effects(read)
+  return if (utf8_len_slice p n) >= 0 then 1 else 0 end
+
+// Returns the number of UTF-8 code points in `b`, or -1 if `b` contains invalid UTF-8.
+fn utf8_len (b:bytes) -> i64 effects(read)
+  return utf8_len_slice (bytes_ptr b) (bytes_len b)
+
+// Strict UTF-8 code-point count for `b` (returns -1 on invalid UTF-8).
+fn utf8_char_count (b:bytes) -> i64 effects(read)
+  return utf8_len_slice (bytes_ptr b) (bytes_len b)
+
+fn utf8_is_valid (b:bytes) -> i64 effects(read)
+  return if (utf8_len_slice (bytes_ptr b) (bytes_len b)) >= 0 then 1 else 0 end
+
+// NUL-terminated string helpers (for string literals / C-string pointers).
+fn utf8_len_str (s) -> i64 effects(read)
+  if s == 0; return 0; end
+  return utf8_len_slice s (str_len s)
+
+fn utf8_is_valid_str (s) -> i64 effects(read)
+  if s == 0; return 1; end
+  return utf8_is_valid_slice s (str_len s)
 
 test utf8_ascii_and_empty
   empty = bytes_new 0
@@ -187,8 +271,65 @@ test utf8_rejects_truncated_and_bad_cont
   bytes_clear b
   bytes_push_u8 b 0xC3; bytes_push_u8 b 0x20
   assert_eq (utf8_is_valid b) 0
+  assert_eq (utf8_len b) -1
 
   bytes_clear b
   bytes_push_u8 b 0xE2; bytes_push_u8 b 0x82; bytes_push_u8 b 0xC0
   assert_eq (utf8_is_valid b) 0
+  assert_eq (utf8_char_count b) -1
+end
+
+test utf8_swar_encode_decode_and_boundaries
+  // >= 16 bytes pure ASCII exercises 8-byte SWAR fast path
+  s_asc = "0123456789abcdefghijklmnopqrstuvwxyz"
+  assert_eq (utf8_is_valid_str s_asc) 1
+  assert_eq (utf8_len_str s_asc) 36
+
+  // Mixed ASCII + 2B Latin + 3B CJK + 4B Emoji
+  s_mix = "Hello café 日本 🦀!"
+  assert_eq (utf8_is_valid_str s_mix) 1
+  assert_eq (utf8_len_str s_mix) 16
+
+  // utf8_encode + utf8_decode_at + utf8_char_len + utf8_is_char_boundary roundtrip
+  assert_eq (utf8_char_len 0x41) 1
+  assert_eq (utf8_char_len 0xE9) 2
+  assert_eq (utf8_char_len 0x65E5) 3
+  assert_eq (utf8_char_len 0x1F980) 4
+  assert_eq (utf8_char_len 0xD800) 0
+  assert_eq (utf8_char_len 0xDFFF) 0
+  assert_eq (utf8_char_len 0x110000) 0
+  assert_eq (utf8_char_len -1) 0
+
+  out = bytes_new 16
+  assert_eq (utf8_encode out 0x41) 1
+  assert_eq (utf8_encode out 0xE9) 2
+  assert_eq (utf8_encode out 0x65E5) 3
+  assert_eq (utf8_encode out 0x1F980) 4
+  assert_eq (utf8_encode out 0xD800) 0
+  assert_eq (utf8_encode out 0x110000) 0
+  assert_eq (bytes_len out) 10
+  assert_eq (utf8_len out) 4
+
+  p = bytes_ptr out
+  n = bytes_len out
+  assert_eq (utf8_is_char_boundary p n 0) 1
+  assert_eq (utf8_is_char_boundary p n 1) 1
+  assert_eq (utf8_is_char_boundary p n 2) 0
+  assert_eq (utf8_is_char_boundary p n 3) 1
+  assert_eq (utf8_is_char_boundary p n 4) 0
+  assert_eq (utf8_is_char_boundary p n 6) 1
+  assert_eq (utf8_is_char_boundary p n 9) 0
+  assert_eq (utf8_is_char_boundary p n 10) 1
+  assert_eq (utf8_is_char_boundary p n 11) 0
+
+  d0 = utf8_decode_at p n 0
+  assert_eq (d0 >> 3) 0x41; assert_eq (d0 & 7) 1
+  d1 = utf8_decode_at p n 1
+  assert_eq (d1 >> 3) 0xE9; assert_eq (d1 & 7) 2
+  d2 = utf8_decode_at p n 3
+  assert_eq (d2 >> 3) 0x65E5; assert_eq (d2 & 7) 3
+  d3 = utf8_decode_at p n 6
+  assert_eq (d3 >> 3) 0x1F980; assert_eq (d3 & 7) 4
+  assert_eq (utf8_decode_at p n 2) 0
+  assert_eq (utf8_decode_at p n 10) 0
 end
