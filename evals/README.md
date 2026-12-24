@@ -72,15 +72,15 @@ Zero-Python, zero-Rust, zero-C Bun/TypeScript evaluator measuring exact `o200k_b
 # Full repo + canonical agent-task report (~2.3s)
 bun evals/token-eval.ts
 
-# Compare current tree against the v0.87.0 baseline (default when --compare omits path)
-bun evals/token-eval.ts --compare evals/token-baseline-v0.87.0.json
+# Compare current tree against the v0.88.0 baseline (default when --compare omits path)
+bun evals/token-eval.ts --compare evals/token-baseline-v0.88.0.json
 
 # CI regression gate (exit 1 if canonical tasks or same-file corpus tokens grow > 2%)
-bun evals/token-eval.ts --compare evals/token-baseline-v0.87.0.json --fail-on-regression 2
+bun evals/token-eval.ts --compare evals/token-baseline-v0.88.0.json --fail-on-regression 2
 
 # Emit or save raw JSON snapshot
 bun evals/token-eval.ts --out /tmp/phase-a-tokens.json
 bun evals/token-eval.ts --json
 ```
 
-Baselines recorded at `evals/token-baseline-v0.87.0.json` (current `v0.87.0` release: pure-UltraLang UI toolkit 80/80 M1–M4 parity with Metal & Vulkan GPU renderers, SIMD SW rasterizer, compiler perf wave, and Issue #10–#16 fixes; default `--compare` target), `evals/token-baseline-v0.86.0.json` (historical post-GPU-backends snapshot), `evals/token-baseline-v0.85.0.json` (historical pre-GPU snapshot), and `evals/token-baseline-v0.84.0.json` (`36dfc4c4`, historical pre-migration snapshot).
+Baselines recorded at `evals/token-baseline-v0.88.0.json` (current `v0.88.0` release: UI parity across SW/Metal/Vulkan/WebGPU/Canvas 2D, Kit 2.0, GPU Slice 3a 2D/3D grids & 17 math intrinsics, Perf Rounds #6–#7, Adversarial Rounds 5–10, and 32-asset zero-config packaging; default `--compare` target), `evals/token-baseline-v0.87.0.json` (historical `v0.87.0` snapshot), `evals/token-baseline-v0.86.0.json` (historical post-GPU-backends snapshot), `evals/token-baseline-v0.85.0.json` (historical pre-GPU snapshot), and `evals/token-baseline-v0.84.0.json` (`36dfc4c4`, historical pre-migration snapshot).

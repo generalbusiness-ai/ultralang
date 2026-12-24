@@ -15,9 +15,9 @@
  *
  * Usage:
  *   bun evals/token-eval.ts
- *   bun evals/token-eval.ts --out evals/token-baseline-v0.87.0.json
- *   bun evals/token-eval.ts --compare [evals/token-baseline-v0.87.0.json]
- *   bun evals/token-eval.ts --compare evals/token-baseline-v0.87.0.json --fail-on-regression 2
+ *   bun evals/token-eval.ts --out evals/token-baseline-v0.88.0.json
+ *   bun evals/token-eval.ts --compare [evals/token-baseline-v0.88.0.json]
+ *   bun evals/token-eval.ts --compare evals/token-baseline-v0.88.0.json --fail-on-regression 2
  *   bun evals/token-eval.ts --json
  */
 
@@ -79,7 +79,7 @@ export interface TokenReport {
   };
 }
 
-const DEFAULT_BASELINE_REL = "evals/token-baseline-v0.87.0.json";
+const DEFAULT_BASELINE_REL = "evals/token-baseline-v0.88.0.json";
 
 const ORDERED_BUCKETS = [
   "lib/compiler/",
