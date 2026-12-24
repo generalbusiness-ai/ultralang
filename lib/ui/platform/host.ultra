@@ -12,10 +12,12 @@ use ui/caps
 use ui/platform/macos
 use ui/platform/linux
 use ui/platform/linux_wayland
+use ui/platform/windows
 
 const UI_HOST_BACKEND_MACOS   = 0
 const UI_HOST_BACKEND_LINUX   = 1
 const UI_HOST_BACKEND_WAYLAND = 2
+const UI_HOST_BACKEND_WINDOWS = 3
 
 // Exact 24-byte C-ABI wire event struct (RFD0033 §2.3 & §6):
 //   offset 0..2:   kind (UI_EVT_*)
@@ -111,6 +113,8 @@ struct UiHost
   linux_win:     UiLinuxWindow
   wl_plat:       UiWaylandPlatform
   wl_win:        UiWaylandWindow
+  win_plat:      UiWinPlatform
+  win_win:       UiWinWindow
   fb:            UiFramebuffer
   queue:         UiEventQueue
   caps:          UiCaps
@@ -247,9 +251,44 @@ fn ui_host_open_wayland_with_ops (ops:UiWaylandMockOps, title_p:i64, title_len:i
   return __ui_host_wrap_wayland p title_p title_len width height resizable
 end
 
+// Open a live Windows Win32 host window (`ui/platform/windows`, RFD0035 Slice 3a).
+// Returns 0 (fail-closed) on non-Windows or headless/no-desktop sessions.
+fn ui_host_open_windows (title_p:i64, title_len:i64, width:i64, height:i64, resizable:i64) -> UiHost effects(read,write,alloc,io,state)
+  if (ui_win_available) == 0; return 0; end
+  p:UiWinPlatform = ui_win_open
+  if p == 0; return 0; end
+  caps:UiCaps = ui_caps_detect_windows p
+  win:UiWinWindow = ui_win_window_create p title_p title_len width height resizable
+  if win == 0
+    ui_win_close p
+    return 0
+  end
+  fb:UiFramebuffer = ui_fb_new win.width win.height
+  fb.scale = win.scale
+  h = alloc UiHost
+  h.backend       = UI_HOST_BACKEND_WINDOWS
+  h.plat          = 0; h.win = 0
+  h.linux_plat    = 0; h.linux_win = 0
+  h.wl_plat       = 0; h.wl_win = 0
+  h.win_plat      = p; h.win_win = win
+  h.fb            = fb
+  h.queue         = ui_event_queue_new
+  h.caps          = caps
+  h.running       = 1
+  h.dirty         = 1
+  h.frame_count   = 0
+  h.max_frames    = 0
+  h.target_dt_sec = 0.016
+  h.last_status   = UI_OK
+  return h
+end
+
 fn ui_host_request_redraw (h:UiHost) -> i64 effects(read,write,alloc,io)
   if h == 0; return UI_ERR_INVALID_ARG; end
   h.dirty = 1
+  if h.backend == UI_HOST_BACKEND_WINDOWS
+    return if h.win_win != 0 then (ui_win_post_redraw h.win_win) else UI_OK end
+  end
   if h.backend == UI_HOST_BACKEND_WAYLAND
     return UI_OK
   end
@@ -276,7 +315,9 @@ end
 // Returns 1 if a frame redraw is needed, 0 otherwise.
 fn ui_host_poll (h:UiHost) -> i64 effects(read,write,alloc,io)
   if h == 0 || h.running == 0; return 0; end
-  if h.backend == UI_HOST_BACKEND_WAYLAND
+  if h.backend == UI_HOST_BACKEND_WINDOWS
+    ui_win_poll_events h.win_win h.queue
+  elif h.backend == UI_HOST_BACKEND_WAYLAND
     ui_wayland_poll_events h.wl_win h.queue
   elif h.backend == UI_HOST_BACKEND_LINUX
     ui_linux_poll_events h.linux_win h.queue
@@ -291,7 +332,10 @@ fn ui_host_present (h:UiHost) -> i64 effects(read,write,alloc,io)
   if h == 0; return UI_ERR_INVALID_ARG; end
   h.dirty = 0
   rc = UI_ERR_INVALID_ARG
-  if h.backend == UI_HOST_BACKEND_WAYLAND
+  if h.backend == UI_HOST_BACKEND_WINDOWS
+    if h.win_win == 0; return UI_ERR_INVALID_ARG; end
+    rc = ui_win_present h.win_win h.fb
+  elif h.backend == UI_HOST_BACKEND_WAYLAND
     if h.wl_win == 0; return UI_ERR_INVALID_ARG; end
     rc = ui_wayland_present h.wl_win h.fb
   elif h.backend == UI_HOST_BACKEND_LINUX
@@ -314,7 +358,9 @@ end
 // Both callbacks are optional (pass `0` to skip; must satisfy `fn_ref` pure/read/write/alloc bounds).
 fn ui_host_step (h:UiHost, user_ctx:i64, on_event_fn:i64, on_draw_fn:i64) -> i64 effects(read,write,alloc,io)
   if h == 0 || h.running == 0; return 0; end
-  if h.backend == UI_HOST_BACKEND_WAYLAND
+  if h.backend == UI_HOST_BACKEND_WINDOWS
+    ui_win_poll_events h.win_win h.queue
+  elif h.backend == UI_HOST_BACKEND_WAYLAND
     ui_wayland_poll_events h.wl_win h.queue
   elif h.backend == UI_HOST_BACKEND_LINUX
     ui_linux_poll_events h.linux_win h.queue
@@ -343,7 +389,9 @@ fn ui_host_step (h:UiHost, user_ctx:i64, on_event_fn:i64, on_draw_fn:i64) -> i64
     if on_draw_fn != 0
       call_ind on_draw_fn user_ctx h.fb
     end
-    if h.backend == UI_HOST_BACKEND_WAYLAND
+    if h.backend == UI_HOST_BACKEND_WINDOWS
+      h.last_status = ui_win_present h.win_win h.fb
+    elif h.backend == UI_HOST_BACKEND_WAYLAND
       h.last_status = ui_wayland_present h.wl_win h.fb
     elif h.backend == UI_HOST_BACKEND_LINUX
       h.last_status = ui_linux_present h.linux_win h.fb
@@ -369,6 +417,11 @@ end
 fn ui_host_close (h:UiHost) -> i64 effects(read,write,alloc,io)
   if h == 0; return 0; end
   h.running = 0
+  if h.backend == UI_HOST_BACKEND_WINDOWS
+    if h.win_win != 0; ui_win_window_destroy h.win_win; h.win_win = 0; end
+    if h.win_plat != 0; ui_win_close h.win_plat; h.win_plat = 0; end
+    return 0
+  end
   if h.backend == UI_HOST_BACKEND_WAYLAND
     if h.wl_win != 0
       ui_wayland_window_destroy h.wl_win

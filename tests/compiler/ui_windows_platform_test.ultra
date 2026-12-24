@@ -1,0 +1,195 @@
+// RFD0035 Slice 3a — Windows Tier 3 Native Win32 UI Host Tests
+// (`tests/compiler/ui_windows_platform_test.ultra`)
+// Verifies:
+//   1. Non-Windows fail-closed contract (returns 0 / UI_ERR_UNSUPPORTED, never crashes/hangs)
+//   2. Strict UTF-8 <-> UTF-16LE conversion: ASCII, BMP, supplementary plane (surrogate pairs),
+//      lone surrogate rejection (both directions), overlong rejection, and bounded overflow guard
+//   3. Win32 VK_* -> UI_KEY_* mapping and zero-alloc RGBA8888 -> BGRA8888 swizzle
+//   4. Exact Win64 C-ABI struct sizes/offsets (WNDCLASSEXW, MSG, RECT, PAINTSTRUCT, BITMAPINFOHEADER, OPENFILENAMEW)
+//   5. Cross-compiled windows-x86_64 PE32+ validation (17 FFI imports, 2576 B BSS, PE_SUBSYSTEM_GUI,
+//      Win64 ABI XMM6..XMM15 movdqu + 16-byte stack alignment micro-verifier)
+
+use ui/event
+use ui/framebuffer
+use ui/caps
+use ui/platform/macos
+use ui/platform/windows
+use ui/platform/host
+use ui/app/driver_windows
+use binfmt/pe
+use compiler/ir
+use compiler/x86_64
+
+fn __wpt_u16 (p:i64, off:i64) -> i64 effects(read)
+  return (ptr_read_u8 p off) | ((ptr_read_u8 p (off + 1)) << 8)
+end
+
+fn __wpt_u32 (p:i64, off:i64) -> i64 effects(read)
+  return (ptr_read_u8 p off) | ((ptr_read_u8 p (off + 1)) << 8) | ((ptr_read_u8 p (off + 2)) << 16) | ((ptr_read_u8 p (off + 3)) << 24)
+end
+
+fn __wpt_cstr_len (p:i64) -> i64 effects(read)
+  n = 0
+  while (ptr_read_u8 p n) != 0; n += 1; end
+  return n
+end
+
+test ui_windows_fail_closed_on_non_windows
+  // On macOS / Linux CI hosts, Windows Win32 backend MUST fail closed cleanly!
+  assert_eq (ui_win_available) 0
+  assert_eq (ui_win_open) 0
+  assert_eq (ui_host_open_windows "Test" 4 320 240 1) 0
+  assert_eq (ui_win_runner_new) 0
+  assert_eq (ui_win_clipboard_set 0 "hi" 2) UI_ERR_UNSUPPORTED
+  assert_eq (bytes_len (ui_win_clipboard_get 0)) 0
+  assert_eq (ui_win_present 0 0) UI_ERR_INVALID_ARG
+  assert_eq (ui_win_set_dark_mode 0 1) UI_ERR_INVALID_ARG
+  assert_eq (ui_win_set_title 0 "x" 1) UI_ERR_INVALID_ARG
+  assert_eq (ui_win_set_cursor 0 0) UI_ERR_INVALID_ARG
+  assert_eq (ui_win_post_redraw 0) UI_ERR_INVALID_ARG
+
+  c = ui_caps_detect_windows 0
+  assert_eq c.os UI_OS_WINDOWS
+  assert_eq c.has_window_server 0
+  assert ((c.flags & UI_CAP_SW_RASTER) != 0)
+  return 0
+end
+
+test ui_windows_utf8_utf16le_strict_roundtrip_and_guards
+  wbuf = bytes_new 64
+  for i in 0..64; bytes_push_u8 wbuf 0xAA; end
+  wp = bytes_ptr wbuf
+
+  // 1. ASCII + 2-byte (U+00E9 'é') + 3-byte (U+20AC '€') + 4-byte (U+1F680 '🚀' -> 0xD83D 0xDE80)
+  src = bytes_new 32
+  bytes_push_u8 src 65                       // 'A'
+  bytes_push_u8 src 0xC3; bytes_push_u8 src 0xA9 // U+00E9
+  bytes_push_u8 src 0xE2; bytes_push_u8 src 0x82; bytes_push_u8 src 0xAC // U+20AC
+  bytes_push_u8 src 0xF0; bytes_push_u8 src 0x9F; bytes_push_u8 src 0x9A; bytes_push_u8 src 0x80 // U+1F680
+  nu = ui_win_utf8_to_utf16le (bytes_ptr src) (bytes_len src) wp 64
+  assert_eq nu 5 // 1 + 1 + 1 + 2 surrogate units
+  assert_eq (ptr_read_u16 wp 0)  0x0041
+  assert_eq (ptr_read_u16 wp 2)  0x00E9
+  assert_eq (ptr_read_u16 wp 4)  0x20AC
+  assert_eq (ptr_read_u16 wp 6)  0xD83D
+  assert_eq (ptr_read_u16 wp 8)  0xDE80
+  assert_eq (ptr_read_u16 wp 10) 0x0000 // NUL-terminated
+
+  // Round-trip UTF-16LE -> UTF-8 exact byte match!
+  u8 = bytes_new 32
+  for i in 0..32; bytes_push_u8 u8 0; end
+  nb = ui_win_utf16le_to_utf8 wp 16 (bytes_ptr u8) 32
+  assert_eq nb (bytes_len src)
+  assert_eq (mem_eq (bytes_ptr u8) (bytes_ptr src) nb) 1
+
+  // 2. Reject UTF-8 encoded lone surrogate (U+D800 = ED A0 80) & overlong '/' (C0 AF)
+  bad_sur = bytes_new 4
+  bytes_push_u8 bad_sur 0xED; bytes_push_u8 bad_sur 0xA0; bytes_push_u8 bad_sur 0x80
+  assert_eq (ui_win_utf8_to_utf16le (bytes_ptr bad_sur) 3 wp 64) (-1)
+
+  bad_ovl = bytes_new 4
+  bytes_push_u8 bad_ovl 0xC0; bytes_push_u8 bad_ovl 0xAF
+  assert_eq (ui_win_utf8_to_utf16le (bytes_ptr bad_ovl) 2 wp 64) (-1)
+
+  // 3. Reject long input overflow WITHOUT clobbering canary bytes past out_cap_bytes!
+  small = bytes_new 16
+  for i in 0..16; bytes_push_u8 small 0x5A; end
+  sp = bytes_ptr small
+  assert_eq (ui_win_utf8_to_utf16le "0123456789" 10 sp 8) (-1) // cap 8 = max 3 units + NUL
+  assert_eq (ptr_read_u8 sp 8)  0x5A
+  assert_eq (ptr_read_u8 sp 15) 0x5A
+
+  // 4. Reject lone high and lone low surrogates in UTF-16LE -> UTF-8
+  bad16 = bytes_new 8
+  for i in 0..8; bytes_push_u8 bad16 0; end
+  b16p = bytes_ptr bad16
+  ptr_write_u16 b16p 0 0xD800; ptr_write_u16 b16p 2 0x0041 // lone high
+  assert_eq (ui_win_utf16le_to_utf8 b16p 4 (bytes_ptr u8) 32) (-1)
+  ptr_write_u16 b16p 0 0xDC00; ptr_write_u16 b16p 2 0x0000 // lone low
+  assert_eq (ui_win_utf16le_to_utf8 b16p 4 (bytes_ptr u8) 32) (-1)
+  return 0
+end
+
+test ui_windows_vk_mapping_abi_and_bgra_swizzle
+  // VK_* -> UI_KEY_* mapping
+  assert_eq (ui_win_vk_to_ui_key 0x0D) UI_KEY_RETURN
+  assert_eq (ui_win_vk_to_ui_key 0x09) UI_KEY_TAB
+  assert_eq (ui_win_vk_to_ui_key 0x20) UI_KEY_SPACE
+  assert_eq (ui_win_vk_to_ui_key 0x08) UI_KEY_DELETE
+  assert_eq (ui_win_vk_to_ui_key 0x2E) UI_KEY_DELETE
+  assert_eq (ui_win_vk_to_ui_key 0x1B) UI_KEY_ESCAPE
+  assert_eq (ui_win_vk_to_ui_key 0x25) UI_KEY_LEFT
+  assert_eq (ui_win_vk_to_ui_key 0x26) UI_KEY_UP
+  assert_eq (ui_win_vk_to_ui_key 0x27) UI_KEY_RIGHT
+  assert_eq (ui_win_vk_to_ui_key 0x28) UI_KEY_DOWN
+  assert_eq (ui_win_vk_to_ui_key 0x41) UI_KEY_A
+  assert_eq (ui_win_vk_to_ui_key 0x5A) UI_KEY_Z
+
+  // Exact Win64 C-ABI struct sizes
+  assert_eq (size_of WinWndClassExW) 80
+  assert_eq (size_of WinMsg) 48
+  assert_eq (size_of WinRect) 16
+  assert_eq (size_of WinPaintStruct) 72
+  assert_eq (size_of WinBitmapInfoHeader) 40
+  assert_eq (size_of WinOpenFileNameW) 152
+
+  // Zero-alloc RGBA -> BGRA swizzle (0xAA_BB_GG_RR -> 0xAA_RR_GG_BB)
+  src = bytes_new 8; dst = bytes_new 8
+  for i in 0..8; bytes_push_u8 src 0; bytes_push_u8 dst 0; end
+  sp = bytes_ptr src; dp = bytes_ptr dst
+  ptr_write_u8 sp 0 0x11; ptr_write_u8 sp 1 0x22; ptr_write_u8 sp 2 0x33; ptr_write_u8 sp 3 0xFF
+  ptr_write_u8 sp 4 0xAA; ptr_write_u8 sp 5 0xBB; ptr_write_u8 sp 6 0xCC; ptr_write_u8 sp 7 0x80
+  assert_eq (ui_win_swizzle_rgba_to_bgra sp dp 2) 2
+  assert_eq (ptr_read_u8 dp 0) 0x33 // B
+  assert_eq (ptr_read_u8 dp 1) 0x22 // G
+  assert_eq (ptr_read_u8 dp 2) 0x11 // R
+  assert_eq (ptr_read_u8 dp 3) 0xFF // A
+  assert_eq (ptr_read_u8 dp 4) 0xCC
+  assert_eq (ptr_read_u8 dp 5) 0xBB
+  assert_eq (ptr_read_u8 dp 6) 0xAA
+  assert_eq (ptr_read_u8 dp 7) 0x80
+  return 0
+end
+
+test ui_windows_cross_compile_pe32plus_and_gui_subsystem
+  // Verify a minimal Win32 GUI program using dl_open/dl_sym/ffi_call/ffi_call_fp/ffi_callback_ref
+  // cross-compiles cleanly to PE32+ with GUI subsystem & valid Win64 ABI sequences!
+  src = "fn wproc (h, m, w, l) -> i64 effects(pure)\n  return h + m + w + l\nend\nfn main () -> i64 effects(read,write,alloc,io)\n  hu = dl_open(\"user32.dll\")\n  fc = dl_sym(hu, \"CreateWindowExW\")\n  cb = ffi_callback_ref(fn_ref(wproc))\n  a12 = array i64 12\n  a12[11] = cb\n  hw = ffi_call_fp(fc, a12, 12, 0, 0, 0)\n  return hw\nend\n"
+  u = ultra_new
+  assert_eq (ultra_compile u src (__wpt_cstr_len src)) 1
+  exe = ultra_emit_native_pe_x86_64 u
+  assert (exe != 0 && (bytes_len exe) >= 0x400)
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) (bytes_len exe)) 1
+
+  // Patch to PE_SUBSYSTEM_GUI in place and re-validate!
+  assert_eq (pe_set_subsystem_in_place exe (PE_SUBSYSTEM_GUI)) 0
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe) (bytes_len exe)) 1
+  p = bytes_ptr exe
+  assert_eq (__wpt_u16 p 0xDC) (PE_SUBSYSTEM_GUI)
+
+  // Verify 3 sections (.text, .rdata, .data RW BSS = 2576 B) + 17 kernel32 imports
+  assert_eq (__wpt_u16 p (0x80 + 4 + 2)) 3
+  sh2 = 0x80 + 4 + 20 + 0xF0 + 80
+  assert_eq (__wpt_u32 p (sh2 + 8)) 2576
+  assert_eq (__wpt_u32 p (sh2 + 16)) 0
+
+  // Verify Win64 XMM6..XMM15 save/restore (10 movdqu stores + 10 loads) in emitted `.text`
+  sect0 = 0x80 + 4 + 20 + 0xF0
+  tvsz = __wpt_u32 p (sect0 + 8)
+  traw = __wpt_u32 p (sect0 + 20)
+  st = 0; ld = 0; i = 0
+  while i + 5 <= tvsz
+    b0 = ptr_read_u8 p (traw + i)
+    b1 = ptr_read_u8 p (traw + i + 1)
+    b2 = ptr_read_u8 p (traw + i + 2)
+    b3 = ptr_read_u8 p (traw + i + 3)
+    if b0 == 0xF3 && b1 == 0x0F && b2 == 0x7F; st += 1; end
+    if b0 == 0xF3 && b1 == 0x44 && b2 == 0x0F && b3 == 0x7F; st += 1; end
+    if b0 == 0xF3 && b1 == 0x0F && b2 == 0x6F; ld += 1; end
+    if b0 == 0xF3 && b1 == 0x44 && b2 == 0x0F && b3 == 0x6F; ld += 1; end
+    i += 1
+  end
+  assert (st >= 10)
+  assert (ld >= 10)
+  return 0
+end

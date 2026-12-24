@@ -1,0 +1,158 @@
+// UltraLang UI Toolkit — Multi-Window Windows Platform Driver Adapter (`lib/ui/app/driver_windows.ultra`, RFD0035 Slice 3a)
+// Mirrors `lib/ui/app/driver_macos.ultra` & `lib/ui/app/driver_linux.ultra`:
+// Bridges `UiRunner` (`lib/ui/app/runner.ultra`) + `UiScene` (`lib/ui/app/scene.ultra`)
+// onto native Win32 (`lib/ui/platform/windows.ultra`) with event-driven `MsgWaitForMultipleObjects`
+// idle sleeping and zero-alloc top-down BGRA32 DIB presentation (`ui_win_present`).
+
+use ui/core
+use ui/event
+use ui/framebuffer
+use ui/app/scene
+use ui/app/runner
+use ui/platform/windows
+
+const UI_WIN_RENDERER_AUTO = 0
+const UI_WIN_RENDERER_SW   = 1
+
+struct UiWinRunner
+  plat:             UiWinPlatform
+  runner:           UiRunner
+  win_ids:          vec // parallel i64 win_id
+  win_handles:      vec // parallel UiWinWindow
+  win_fbs:          vec // parallel UiFramebuffer
+  renderer_mode:    i64
+  anim_requested:   i64
+  refresh_hz:       i64
+  last_step_ns:     i64
+  presented_cnt:    i64
+  sw_presents_cnt:  i64
+  idle_blocks_cnt:  i64
+end
+
+fn ui_win_runner_new () -> UiWinRunner effects(read,write,alloc,io,state)
+  p = ui_win_open
+  if p == 0; return 0; end
+  wr = alloc UiWinRunner
+  wr.plat            = p
+  wr.runner          = ui_runner_new 0
+  wr.win_ids         = vec_new 8
+  wr.win_handles     = vec_new 8
+  wr.win_fbs         = vec_new 8
+  wr.renderer_mode   = UI_WIN_RENDERER_AUTO
+  wr.anim_requested  = 0
+  wr.refresh_hz      = 60
+  wr.last_step_ns    = 0
+  wr.presented_cnt   = 0
+  wr.sw_presents_cnt = 0
+  wr.idle_blocks_cnt = 0
+  return wr
+end
+
+fn ui_win_runner_add_window (wr:UiWinRunner, title_p:i64, title_len:i64, w:i64, h:i64, resizable:i64) -> i64 effects(read,write,alloc,io)
+  if wr == 0 || wr.plat == 0; return -1; end
+  ww = ui_win_window_create wr.plat title_p title_len w h resizable
+  if ww == 0; return -1; end
+  wid = ui_runner_open_window wr.runner title_p title_len ww.width ww.height
+  if wid <= 0
+    ui_win_window_destroy ww
+    return -1
+  end
+  fb = ui_fb_new ww.width ww.height
+  fb.scale = ww.scale
+  vec_push wr.win_ids wid
+  vec_push wr.win_handles ww
+  vec_push wr.win_fbs fb
+  return wid
+end
+
+fn ui_win_runner_window_at (wr:UiWinRunner, idx:i64) -> UiWinWindow effects(read)
+  if wr == 0 || idx < 0 || idx >= (vec_len wr.win_handles); return 0; end
+  return wr.win_handles[idx]
+end
+
+fn ui_win_runner_set_anim (wr:UiWinRunner, active:i64) -> i64 effects(read,write)
+  if wr == 0; return 0; end
+  wr.anim_requested = if active != 0 then 1 else 0 end
+  return wr.anim_requested
+end
+
+// Pump events for all managed Windows windows, feed into `UiRunner`, and present dirty frames.
+// Zero per-frame allocations on the warm path when no events are queued.
+fn ui_win_runner_step (wr:UiWinRunner, build_fn:i64, user_ctx:i64, timeout_ms:i64) -> i64 effects(read,write,alloc,io,trap)
+  if wr == 0 || wr.runner == 0; return 0; end
+  r:UiRunner = wr.runner
+  if r.quit_requested != 0; return 0; end
+
+  nw = vec_len wr.win_handles
+  ev_total = 0
+  for i in 0..nw
+    ww:UiWinWindow = wr.win_handles[i]
+    wid = wr.win_ids[i]
+    rw:UiWindowSlot = ui_runner_find_window r wid
+    if ww != 0 && rw != 0
+      ev_total += ui_win_poll_events ww rw.pending_events
+    end
+  end
+
+  if ev_total == 0 && wr.anim_requested == 0 && timeout_ms > 0 && nw > 0
+    ww0:UiWinWindow = wr.win_handles[0]
+    rw0:UiWindowSlot = ui_runner_find_window r wr.win_ids[0]
+    if ww0 != 0 && rw0 != 0 && ww0.dirty == 0
+      wr.idle_blocks_cnt += 1
+      ui_win_wait_events ww0 rw0.pending_events timeout_ms
+    end
+  end
+
+  now_ns = clock_ns
+  dt_ms = if wr.last_step_ns > 0 then ((now_ns - wr.last_step_ns) / 1000000) else 16 end
+  if dt_ms < 0; dt_ms = 0; end
+  if dt_ms > 100; dt_ms = 100; end
+  wr.last_step_ns = now_ns
+
+  ui_runner_step r dt_ms
+
+  for i in 0..nw
+    ww:UiWinWindow = wr.win_handles[i]
+    wid = wr.win_ids[i]
+    fb:UiFramebuffer = wr.win_fbs[i]
+    rw:UiWindowSlot = ui_runner_find_window r wid
+    if ww != 0 && rw != 0
+      if ww.close_req != 0
+        r.quit_requested = 1
+      end
+      if rw.dirty != 0 || ww.dirty != 0 || wr.anim_requested != 0
+        if fb != 0 && (fb.width != ww.width || fb.height != ww.height)
+          ui_fb_resize fb ww.width ww.height
+          fb.scale = ww.scale
+        end
+        if build_fn != 0
+          call_ind build_fn user_ctx wid rw.scene fb
+        elif rw.scene != 0
+          fb = ui_scene_render_sw rw.scene
+        end
+        if fb != 0
+          ui_win_present ww fb
+          wr.presented_cnt += 1
+          wr.sw_presents_cnt += 1
+        end
+        rw.dirty = 0
+        ww.dirty = 0
+      end
+    end
+  end
+  return if r.quit_requested != 0 then 0 else 1 end
+end
+
+fn ui_win_runner_close (wr:UiWinRunner) -> i64 effects(read,write,alloc,io)
+  if wr == 0; return 0; end
+  nw = vec_len wr.win_handles
+  for i in 0..nw
+    ww:UiWinWindow = wr.win_handles[i]
+    if ww != 0; ui_win_window_destroy ww; end
+  end
+  if wr.plat != 0
+    ui_win_close wr.plat
+    wr.plat = 0
+  end
+  return UI_OK
+end

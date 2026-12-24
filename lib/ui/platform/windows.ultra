@@ -1,0 +1,1313 @@
+// UltraLang UI Toolkit: Native Windows Win32 Platform Backend (`ui/platform/windows`, RFD0035 Slice 3a)
+//
+// 100% pure UltraLang (`dl_open`/`dl_sym`/`ffi_call`/`ffi_call_fp`/`ffi_callback_ref`, zero `.c`/`.h`,
+// `ext:0`, 0 bytes added to binaries that do not import it).
+// Dynamically binds `kernel32.dll`, `user32.dll`, `gdi32.dll`, `shcore.dll`, `dwmapi.dll`, and
+// `comdlg32.dll` via RFD0035 PE32+ dynamic FFI (`windows-x86_64`):
+//   - Fail-closed with `UI_ERR_UNSUPPORTED` on non-Windows and headless/no-desktop sessions
+//   - Single-init Per-Monitor-V2 DPI awareness (`SetProcessDpiAwarenessContext`, called at most once)
+//   - Strict UTF-8 <-> UTF-16LE conversion (rejects lone surrogates, bounded scratch, NUL-terminated)
+//   - Zero-alloc, non-trapping `WNDPROC` via Win64 `ffi_callback_ref` (`effects(read,write,io,state)`)
+//   - Event-driven `MsgWaitForMultipleObjects` + `PeekMessageW`/`TranslateMessage`/`DispatchMessageW`
+//   - Zero-alloc top-down BGRA32 `CreateDIBSection` + `BitBlt`/`StretchBlt` present from `UiFramebuffer`
+//   - DWM dark-mode titlebar (`DWMWA_USE_IMMERSIVE_DARK_MODE`), Win32 clipboard (`CF_UNICODETEXT`),
+//     standard Win32 cursors (`IDC_*`), and native Open/Save file dialogs (`GetOpenFileNameW`/`GetSaveFileNameW`).
+
+use ui/event
+use ui/framebuffer
+use ui/caps
+use ui/platform/macos
+use ui/platform/macos_ext
+
+// ---- Win32 Window Messages ----
+const _WM_DESTROY       = 0x0002
+const _WM_SIZE          = 0x0005
+const _WM_SETFOCUS      = 0x0007
+const _WM_KILLFOCUS     = 0x0008
+const _WM_PAINT         = 0x000F
+const _WM_CLOSE         = 0x0010
+const _WM_QUIT          = 0x0012
+const _WM_ERASEBKGND    = 0x0014
+const _WM_SETCURSOR     = 0x0020
+const _WM_NCCREATE      = 0x0081
+const _WM_KEYDOWN       = 0x0100
+const _WM_KEYUP         = 0x0101
+const _WM_CHAR          = 0x0102
+const _WM_SYSKEYDOWN    = 0x0104
+const _WM_SYSKEYUP      = 0x0105
+const _WM_MOUSEMOVE     = 0x0200
+const _WM_LBUTTONDOWN   = 0x0201
+const _WM_LBUTTONUP     = 0x0202
+const _WM_RBUTTONDOWN   = 0x0204
+const _WM_RBUTTONUP     = 0x0205
+const _WM_MBUTTONDOWN   = 0x0207
+const _WM_MBUTTONUP     = 0x0208
+const _WM_MOUSEWHEEL    = 0x020A
+const _WM_MOUSEHWHEEL   = 0x020E
+const _WM_DPICHANGED    = 0x02E0
+const _WM_APP_REDRAW    = 0x8001
+
+// ---- Win32 Window Styles / Constants ----
+const _CS_OWNDC                 = 0x0020
+const _CS_HREDRAW               = 0x0002
+const _CS_VREDRAW               = 0x0001
+const _WS_OVERLAPPEDWINDOW      = 0x00CF0000
+const _WS_FIXED_WINDOW          = 0x00CA0000 // OVERLAPPED | CAPTION | SYSMENU | MINIMIZEBOX
+const _WS_VISIBLE               = 0x10000000
+const _CW_USEDEFAULT            = -2147483648 // 0x80000000 as i32
+const _SW_SHOW                  = 5
+const _PM_REMOVE                = 1
+const _GWLP_USERDATA            = -21
+const _QS_ALLINPUT              = 0x04FF
+const _HTCLIENT                 = 1
+const _BI_RGB                   = 0
+const _DIB_RGB_COLORS           = 0
+const _SRCCOPY                  = 0x00CC0020
+const _HALFTONE                 = 4
+const _CF_UNICODETEXT           = 13
+const _GMEM_MOVEABLE            = 0x0002
+const _DWMWA_USE_IMMERSIVE_DARK = 20
+const _DPI_AWARENESS_PMV2       = -4 // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+const _OFN_PATHMUSTEXIST        = 0x00000800
+const _OFN_FILEMUSTEXIST        = 0x00001000
+const _OFN_OVERWRITEPROMPT      = 0x00000002
+const _OFN_NOCHANGEDIR          = 0x00000008
+
+// ---- Win32 Standard Cursor Resource IDs (MAKEINTRESOURCEW) ----
+const _IDC_ARROW    = 32512
+const _IDC_IBEAM    = 32513
+const _IDC_CROSS    = 32515
+const _IDC_SIZEWE   = 32644
+const _IDC_SIZENS   = 32645
+const _IDC_NO       = 32648
+const _IDC_HAND     = 32649
+const _IDC_SIZEALL  = 32646
+
+// ---- Win32 Virtual Key Codes ----
+const _VK_BACK      = 0x08
+const _VK_TAB       = 0x09
+const _VK_RETURN    = 0x0D
+const _VK_SHIFT     = 0x10
+const _VK_CONTROL   = 0x11
+const _VK_MENU      = 0x12
+const _VK_CAPITAL   = 0x14
+const _VK_ESCAPE    = 0x1B
+const _VK_SPACE     = 0x20
+const _VK_LEFT      = 0x25
+const _VK_UP        = 0x26
+const _VK_RIGHT     = 0x27
+const _VK_DOWN      = 0x28
+const _VK_DELETE    = 0x2E
+const _VK_LWIN      = 0x5B
+const _VK_RWIN      = 0x5C
+
+// ---- Exact Win64 C-ABI Struct Layouts (comptime verified) ----
+
+struct C WinWndClassExW
+  cbSize:        u32
+  style:         u32
+  lpfnWndProc:   i64
+  cbClsExtra:    i32
+  cbWndExtra:    i32
+  hInstance:     i64
+  hIcon:         i64
+  hCursor:       i64
+  hbrBackground: i64
+  lpszMenuName:  i64
+  lpszClassName: i64
+  hIconSm:       i64
+end
+
+comptime assert size_of(WinWndClassExW) == 80 && align_of(WinWndClassExW) == 8
+comptime assert offset_of(WinWndClassExW, lpfnWndProc) == 8
+comptime assert offset_of(WinWndClassExW, hInstance) == 24
+comptime assert offset_of(WinWndClassExW, lpszClassName) == 64
+
+struct C WinMsg
+  hwnd:    i64
+  message: u32
+  _pad0:   u32
+  wParam:  i64
+  lParam:  i64
+  time:    u32
+  pt_x:    i32
+  pt_y:    i32
+  _pad1:   u32
+end
+
+comptime assert size_of(WinMsg) == 48 && align_of(WinMsg) == 8
+comptime assert offset_of(WinMsg, message) == 8
+comptime assert offset_of(WinMsg, wParam) == 16
+comptime assert offset_of(WinMsg, lParam) == 24
+
+struct C WinRect
+  left:   i32
+  top:    i32
+  right:  i32
+  bottom: i32
+end
+
+comptime assert size_of(WinRect) == 16 && align_of(WinRect) == 4
+
+struct C WinPaintStruct
+  hdc:        i64
+  fErase:     i32
+  rc_left:    i32
+  rc_top:     i32
+  rc_right:   i32
+  rc_bottom:  i32
+  fRestore:   i32
+  fIncUpdate: i32
+  rgbRes:     [u8; 32]
+  _pad:       u32
+end
+
+comptime assert size_of(WinPaintStruct) == 72 && align_of(WinPaintStruct) == 8
+comptime assert offset_of(WinPaintStruct, hdc) == 0
+
+struct C WinBitmapInfoHeader
+  biSize:          u32
+  biWidth:         i32
+  biHeight:        i32
+  biPlanes:        u16
+  biBitCount:      u16
+  biCompression:   u32
+  biSizeImage:     u32
+  biXPelsPerMeter: i32
+  biYPelsPerMeter: i32
+  biClrUsed:       u32
+  biClrImportant:  u32
+end
+
+comptime assert size_of(WinBitmapInfoHeader) == 40 && align_of(WinBitmapInfoHeader) == 4
+comptime assert offset_of(WinBitmapInfoHeader, biHeight) == 8
+comptime assert offset_of(WinBitmapInfoHeader, biBitCount) == 14
+
+struct C WinOpenFileNameW
+  lStructSize:       u32
+  _pad0:             u32
+  hwndOwner:         i64
+  hInstance:         i64
+  lpstrFilter:       i64
+  lpstrCustomFilter: i64
+  nMaxCustFilter:    u32
+  nFilterIndex:      u32
+  lpstrFile:         i64
+  nMaxFile:          u32
+  _pad1:             u32
+  lpstrFileTitle:    i64
+  nMaxFileTitle:     u32
+  _pad2:             u32
+  lpstrInitialDir:   i64
+  lpstrTitle:        i64
+  Flags:             u32
+  nFileOffset:       u16
+  nFileExtension:    u16
+  lpstrDefExt:       i64
+  lCustData:         i64
+  lpfnHook:          i64
+  lpTemplateName:    i64
+  pvReserved:        i64
+  dwReserved:        u32
+  FlagsEx:           u32
+end
+
+comptime assert size_of(WinOpenFileNameW) == 152 && align_of(WinOpenFileNameW) == 8
+comptime assert offset_of(WinOpenFileNameW, lpstrFile) == 48
+comptime assert offset_of(WinOpenFileNameW, Flags) == 96
+
+// ---- Zero-Alloc WNDPROC Event Ring (256 x 32 B = 8,192 B per window) ----
+// Each slot: [0]=kind, [8]=mods_or_btn, [16]=a, [24]=b
+const _WIN_RING_CAP  = 256
+const _WIN_RING_MASK = 255
+const _WIN_SLOT_SZ   = 32
+
+// Process-scoped WNDPROC dispatch & single-init DPI guard registers
+reg _uiwin_defwndproc = 0
+reg _uiwin_getwlptr   = 0
+reg _uiwin_setwlptr   = 0
+reg _uiwin_beginpaint = 0
+reg _uiwin_endpaint   = 0
+reg _uiwin_setcursor  = 0
+reg _uiwin_getkeyst   = 0
+reg _uiwin_dpi_init   = 0
+reg _uiwin_wndproc_cb = 0
+reg _uiwin_cls_regd   = 0
+
+struct UiWinPlatform
+  h_kernel32: i64
+  h_user32:   i64
+  h_gdi32:    i64
+  h_shcore:   i64
+  h_dwmapi:   i64
+  h_comdlg32: i64
+  hinstance:  i64
+  wndproc_cb: i64
+  class_name: bytes // UTF-16LE "UltraLangUiWin32\0"
+  // user32.dll
+  fn_RegisterClassExW:            i64
+  fn_UnregisterClassW:            i64
+  fn_CreateWindowExW:             i64
+  fn_DestroyWindow:               i64
+  fn_ShowWindow:                  i64
+  fn_UpdateWindow:                i64
+  fn_SetWindowTextW:              i64
+  fn_DefWindowProcW:              i64
+  fn_GetWindowLongPtrW:           i64
+  fn_SetWindowLongPtrW:           i64
+  fn_PeekMessageW:                i64
+  fn_GetMessageW:                 i64
+  fn_TranslateMessage:            i64
+  fn_DispatchMessageW:            i64
+  fn_PostMessageW:                i64
+  fn_SendMessageW:                i64
+  fn_MsgWaitForMultipleObjects:   i64
+  fn_InvalidateRect:              i64
+  fn_BeginPaint:                  i64
+  fn_EndPaint:                    i64
+  fn_GetDC:                       i64
+  fn_ReleaseDC:                   i64
+  fn_GetClientRect:               i64
+  fn_AdjustWindowRectEx:          i64
+  fn_GetDesktopWindow:            i64
+  fn_GetProcessWindowStation:     i64
+  fn_GetKeyState:                 i64
+  fn_LoadCursorW:                 i64
+  fn_SetCursor:                   i64
+  fn_GetDpiForWindow:             i64
+  fn_GetDpiForSystem:             i64
+  fn_SetProcessDpiAwarenessCtx:   i64
+  fn_OpenClipboard:               i64
+  fn_CloseClipboard:              i64
+  fn_EmptyClipboard:              i64
+  fn_GetClipboardData:            i64
+  fn_SetClipboardData:            i64
+  // kernel32.dll
+  fn_GlobalAlloc:                 i64
+  fn_GlobalLock:                  i64
+  fn_GlobalUnlock:                i64
+  fn_GlobalFree:                  i64
+  // gdi32.dll
+  fn_CreateCompatibleDC:          i64
+  fn_DeleteDC:                    i64
+  fn_CreateDIBSection:            i64
+  fn_SelectObject:                i64
+  fn_DeleteObject:                i64
+  fn_BitBlt:                      i64
+  fn_StretchBlt:                  i64
+  fn_SetStretchBltMode:           i64
+  // dwmapi.dll & comdlg32.dll (optional)
+  fn_DwmSetWindowAttribute:       i64
+  fn_GetOpenFileNameW:            i64
+  fn_GetSaveFileNameW:            i64
+  // Reusable scratch buffers (zero per-frame allocs)
+  w16_scratch: bytes // 4096 B UTF-16LE scratch
+  msg_buf:     bytes // 48 B WinMsg scratch
+  args12:      i64[] // 12-slot scratch for CreateWindowExW via ffi_call_fp
+  cursors:     i64[] // 9 cached HCURSOR handles (UI_CURSOR_*)
+  dpi_scale:   f64
+  dark_mode:   i64
+  is_mock:     i64
+end
+
+struct UiWinWindow
+  plat:        UiWinPlatform
+  hwnd:        i64
+  width:       i64
+  height:      i64
+  dpi:         i64
+  scale:       f64
+  focused:     i64
+  dirty:       i64
+  close_req:   i64
+  cur_hcursor: i64
+  // Zero-alloc WNDPROC ring buffer + PAINTSTRUCT scratch
+  ring_buf:    bytes // 256 * 32 B
+  ring_head:   i64
+  ring_tail:   i64
+  ps_buf:      bytes // 72 B WinPaintStruct
+  // Zero-alloc GDI DIB section present cache (recreated ONLY on size change)
+  mem_dc:      i64
+  hbitmap:     i64
+  old_obj:     i64
+  dib_bits:    i64
+  dib_w:       i64
+  dib_h:       i64
+  bmi_buf:     bytes // 40 B WinBitmapInfoHeader
+  bits_out:    i64[] // 1-slot out pointer for CreateDIBSection
+  present_cnt: i64
+  // Reusable event-pop scratch
+  tmp_utf8:    bytes // 8 B
+end
+
+// ---- Pure Helper: Strict UTF-8 -> UTF-16LE (rejects lone surrogates, bounded, NUL-terminated) ----
+// Writes UTF-16LE code units + trailing 0x0000 into `out` (byte capacity `out_cap_bytes`, >= 2).
+// Returns number of UTF-16 code units written (excluding NUL), or -1 on invalid UTF-8 / lone surrogate / overflow.
+fn ui_win_utf8_to_utf16le (src_p:i64, src_len:i64, out_p:i64, out_cap_bytes:i64) -> i64 effects(read,write)
+  if out_p == 0 || out_cap_bytes < 2; return -1; end
+  if src_len < 0; return -1; end
+  if src_len == 0 || src_p == 0
+    ptr_write_u16 out_p 0 0
+    return 0
+  end
+  max_units = (out_cap_bytes >> 1) - 1
+  u_out = 0
+  i = 0
+  while i < src_len
+    b0 = ptr_read_u8 src_p i
+    cp = 0
+    if b0 < 0x80
+      cp = b0
+      i += 1
+    elif (b0 & 0xE0) == 0xC0
+      if i + 1 >= src_len; return -1; end
+      b1 = ptr_read_u8 src_p (i + 1)
+      if (b1 & 0xC0) != 0x80; return -1; end
+      cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+      if cp < 0x80; return -1; end // overlong
+      i += 2
+    elif (b0 & 0xF0) == 0xE0
+      if i + 2 >= src_len; return -1; end
+      b1 = ptr_read_u8 src_p (i + 1)
+      b2 = ptr_read_u8 src_p (i + 2)
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80; return -1; end
+      cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      if cp < 0x800; return -1; end // overlong
+      if cp >= 0xD800 && cp <= 0xDFFF; return -1; end // reject UTF-16 surrogates in UTF-8!
+      i += 3
+    elif (b0 & 0xF8) == 0xF0
+      if i + 3 >= src_len; return -1; end
+      b1 = ptr_read_u8 src_p (i + 1)
+      b2 = ptr_read_u8 src_p (i + 2)
+      b3 = ptr_read_u8 src_p (i + 3)
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80; return -1; end
+      cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+      if cp < 0x10000 || cp > 0x10FFFF; return -1; end
+      i += 4
+    else
+      return -1
+    end
+
+    if cp <= 0xFFFF
+      if u_out >= max_units; return -1; end
+      ptr_write_u16 out_p (u_out << 1) cp
+      u_out += 1
+    else
+      if u_out + 1 >= max_units; return -1; end
+      v = cp - 0x10000
+      hi = 0xD800 | ((v >> 10) & 0x3FF)
+      lo = 0xDC00 | (v & 0x3FF)
+      ptr_write_u16 out_p (u_out << 1) hi
+      ptr_write_u16 out_p ((u_out + 1) << 1) lo
+      u_out += 2
+    end
+  end
+  ptr_write_u16 out_p (u_out << 1) 0
+  return u_out
+end
+
+// Strict UTF-16LE -> UTF-8 (stops at `src_units` or NUL unit; rejects lone surrogates).
+// Returns bytes written, or -1 on lone surrogate / invalid args / overflow.
+fn ui_win_utf16le_to_utf8 (src_p:i64, max_units:i64, out_p:i64, out_cap:i64) -> i64 effects(read,write)
+  if out_p == 0 || out_cap < 0 || max_units < 0; return -1; end
+  if src_p == 0 || max_units == 0; return 0; end
+  o = 0
+  i = 0
+  while i < max_units
+    u = ptr_read_u16 src_p (i << 1)
+    if u == 0; break; end
+    cp = u
+    if u >= 0xDC00 && u <= 0xDFFF
+      return -1 // lone low surrogate
+    elif u >= 0xD800 && u <= 0xDBFF
+      if i + 1 >= max_units; return -1; end // truncated high surrogate
+      u2 = ptr_read_u16 src_p ((i + 1) << 1)
+      if u2 < 0xDC00 || u2 > 0xDFFF; return -1; end // lone high surrogate
+      cp = 0x10000 + (((u - 0xD800) << 10) | (u2 - 0xDC00))
+      i += 2
+    else
+      i += 1
+    end
+    if cp < 0x80
+      if o + 1 > out_cap; return -1; end
+      ptr_write_u8 out_p o cp
+      o += 1
+    elif cp < 0x800
+      if o + 2 > out_cap; return -1; end
+      ptr_write_u8 out_p o (0xC0 | (cp >> 6))
+      ptr_write_u8 out_p (o + 1) (0x80 | (cp & 0x3F))
+      o += 2
+    elif cp < 0x10000
+      if o + 3 > out_cap; return -1; end
+      ptr_write_u8 out_p o (0xE0 | (cp >> 12))
+      ptr_write_u8 out_p (o + 1) (0x80 | ((cp >> 6) & 0x3F))
+      ptr_write_u8 out_p (o + 2) (0x80 | (cp & 0x3F))
+      o += 3
+    else
+      if o + 4 > out_cap; return -1; end
+      ptr_write_u8 out_p o (0xF0 | (cp >> 18))
+      ptr_write_u8 out_p (o + 1) (0x80 | ((cp >> 12) & 0x3F))
+      ptr_write_u8 out_p (o + 2) (0x80 | ((cp >> 6) & 0x3F))
+      ptr_write_u8 out_p (o + 3) (0x80 | (cp & 0x3F))
+      o += 4
+    end
+  end
+  return o
+end
+
+// Pure Win32 VK_* -> UltraLang UI_KEY_* translator (matches macOS/Linux normalized keycodes).
+fn ui_win_vk_to_ui_key (vk:i64) -> i64 effects(pure)
+  if vk == _VK_RETURN; return UI_KEY_RETURN; end
+  if vk == _VK_TAB;    return UI_KEY_TAB; end
+  if vk == _VK_SPACE;  return UI_KEY_SPACE; end
+  if vk == _VK_BACK || vk == _VK_DELETE; return UI_KEY_DELETE; end
+  if vk == _VK_ESCAPE; return UI_KEY_ESCAPE; end
+  if vk == _VK_LEFT;   return UI_KEY_LEFT; end
+  if vk == _VK_RIGHT;  return UI_KEY_RIGHT; end
+  if vk == _VK_DOWN;   return UI_KEY_DOWN; end
+  if vk == _VK_UP;     return UI_KEY_UP; end
+  if vk == 0x41; return UI_KEY_A; end
+  if vk == 0x53; return UI_KEY_S; end
+  if vk == 0x48; return UI_KEY_H; end
+  if vk == 0x5A; return UI_KEY_Z; end
+  if vk == 0x58; return UI_KEY_X; end
+  if vk == 0x43; return UI_KEY_C; end
+  if vk == 0x56; return UI_KEY_V; end
+  if vk == 0x51; return UI_KEY_Q; end
+  if vk == 0x57; return UI_KEY_W; end
+  if vk == 0x4D; return UI_KEY_M; end
+  return vk
+end
+
+fn __uiwin_s16 (v:i64) -> i64 effects(pure)
+  x = v & 0xFFFF
+  return if (x & 0x8000) != 0 then (x - 65536) else x end
+end
+
+fn __uiwin_mods_now () -> i64 effects(read,write,alloc,io,state)
+  fk = _uiwin_getkeyst
+  if fk == 0; return 0; end
+  m = 0
+  if ((ffi_call(fk, _VK_SHIFT)) & 0x8000) != 0;   m = m | UI_MOD_SHIFT; end
+  if ((ffi_call(fk, _VK_CONTROL)) & 0x8000) != 0; m = m | UI_MOD_CTRL; end
+  if ((ffi_call(fk, _VK_MENU)) & 0x8000) != 0;    m = m | UI_MOD_ALT; end
+  if (((ffi_call(fk, _VK_LWIN)) | (ffi_call(fk, _VK_RWIN))) & 0x8000) != 0; m = m | UI_MOD_META; end
+  if ((ffi_call(fk, _VK_CAPITAL)) & 1) != 0;      m = m | UI_MOD_CAPS; end
+  return m
+end
+
+// Zero-alloc, non-trapping ring push called ONLY from WNDPROC.
+fn __uiwin_ring_push (w:UiWinWindow, kind:i64, mods_btn:i64, a:i64, b:i64) -> i64 effects(read,write)
+  if w == 0 || w.ring_buf == 0; return 0; end
+  next_t = (w.ring_tail + 1) & _WIN_RING_MASK
+  if next_t == w.ring_head; return 0; end // ring full: drop cleanly without trapping/allocating
+  rp = bytes_ptr w.ring_buf
+  off = w.ring_tail << 5 // * 32
+  ptr_write_i64 rp off       kind
+  ptr_write_i64 rp (off + 8) mods_btn
+  ptr_write_i64 rp (off + 16) a
+  ptr_write_i64 rp (off + 24) b
+  w.ring_tail = next_t
+  return 1
+end
+
+// Win64 WNDPROC callback (invoked via Win64 ffi_callback_ref trampoline).
+// Zero UltraLang heap allocations and compiler-enforced ZERO trap across the Win32 FFI boundary!
+fn ui_win_wndproc (hwnd:i64, msg:i64, wp:i64, lp:i64) -> i64 effects(read,write,alloc,io,state)
+  if msg == _WM_NCCREATE
+    if lp != 0 && hwnd != 0 && _uiwin_setwlptr != 0
+      wptr = ptr_read_i64 lp 0
+      if wptr != 0
+        ffi_call(_uiwin_setwlptr, hwnd, _GWLP_USERDATA, wptr)
+      end
+    end
+    if _uiwin_defwndproc != 0
+      return ffi_call(_uiwin_defwndproc, hwnd, msg, wp, lp)
+    end
+    return 1
+  end
+
+  w:UiWinWindow = 0
+  if hwnd != 0 && _uiwin_getwlptr != 0
+    w = ffi_call(_uiwin_getwlptr, hwnd, _GWLP_USERDATA)
+  end
+
+  if msg == _WM_ERASEBKGND
+    return 1
+  end
+
+  if w != 0
+    if msg == _WM_PAINT
+      if _uiwin_beginpaint != 0 && _uiwin_endpaint != 0 && w.ps_buf != 0
+        psp = bytes_ptr w.ps_buf
+        ffi_call(_uiwin_beginpaint, hwnd, psp)
+        ffi_call(_uiwin_endpaint, hwnd, psp)
+      end
+      w.dirty = 1
+      __uiwin_ring_push w UI_EVT_REDRAW 0 0 0
+      return 0
+    elif msg == _WM_APP_REDRAW
+      w.dirty = 1
+      __uiwin_ring_push w UI_EVT_REDRAW 0 0 0
+      return 0
+    elif msg == _WM_CLOSE
+      w.close_req = 1
+      __uiwin_ring_push w UI_EVT_CLOSE 0 0 0
+      return 0
+    elif msg == _WM_SIZE
+      nw = lp & 0xFFFF
+      nh = (lp >> 16) & 0xFFFF
+      if nw > 0 && nh > 0
+        w.width = nw
+        w.height = nh
+        w.dirty = 1
+        __uiwin_ring_push w UI_EVT_RESIZE 0 nw nh
+      end
+      return 0
+    elif msg == _WM_DPICHANGED
+      ndpi = wp & 0xFFFF
+      if ndpi >= 48 && ndpi <= 960
+        w.dpi = ndpi
+        w.scale = (f64_from_i64 ndpi) / 96.0
+        w.dirty = 1
+      end
+      __uiwin_ring_push w UI_EVT_REDRAW 0 w.width w.height
+      return 0
+    elif msg == _WM_SETFOCUS
+      w.focused = 1
+      return 0
+    elif msg == _WM_KILLFOCUS
+      w.focused = 0
+      return 0
+    elif msg == _WM_SETCURSOR
+      if (lp & 0xFFFF) == _HTCLIENT && w.cur_hcursor != 0 && _uiwin_setcursor != 0
+        ffi_call(_uiwin_setcursor, w.cur_hcursor)
+        return 1
+      end
+    elif msg == _WM_MOUSEMOVE
+      mx = __uiwin_s16 lp
+      my = __uiwin_s16 (lp >> 16)
+      __uiwin_ring_push w UI_EVT_MOUSE_MOVE (__uiwin_mods_now) mx my
+      return 0
+    elif msg == _WM_LBUTTONDOWN || msg == _WM_RBUTTONDOWN || msg == _WM_MBUTTONDOWN
+      mx = __uiwin_s16 lp
+      my = __uiwin_s16 (lp >> 16)
+      btn = if msg == _WM_LBUTTONDOWN then UI_BTN_LEFT elif msg == _WM_RBUTTONDOWN then UI_BTN_RIGHT else UI_BTN_MIDDLE end
+      mb = ((__uiwin_mods_now) << 4) | btn
+      __uiwin_ring_push w UI_EVT_MOUSE_DOWN mb mx my
+      return 0
+    elif msg == _WM_LBUTTONUP || msg == _WM_RBUTTONUP || msg == _WM_MBUTTONUP
+      mx = __uiwin_s16 lp
+      my = __uiwin_s16 (lp >> 16)
+      btn = if msg == _WM_LBUTTONUP then UI_BTN_LEFT elif msg == _WM_RBUTTONUP then UI_BTN_RIGHT else UI_BTN_MIDDLE end
+      mb = ((__uiwin_mods_now) << 4) | btn
+      __uiwin_ring_push w UI_EVT_MOUSE_UP mb mx my
+      return 0
+    elif msg == _WM_MOUSEWHEEL
+      dy = __uiwin_s16 (wp >> 16)
+      __uiwin_ring_push w UI_EVT_SCROLL (__uiwin_mods_now) 0 dy
+      return 0
+    elif msg == _WM_MOUSEHWHEEL
+      dx = __uiwin_s16 (wp >> 16)
+      __uiwin_ring_push w UI_EVT_SCROLL (__uiwin_mods_now) dx 0
+      return 0
+    elif msg == _WM_KEYDOWN || msg == _WM_SYSKEYDOWN
+      uk = ui_win_vk_to_ui_key (wp & 0xFFFF)
+      __uiwin_ring_push w UI_EVT_KEY_DOWN (__uiwin_mods_now) uk 0
+      return 0
+    elif msg == _WM_KEYUP || msg == _WM_SYSKEYUP
+      uk = ui_win_vk_to_ui_key (wp & 0xFFFF)
+      __uiwin_ring_push w UI_EVT_KEY_UP (__uiwin_mods_now) uk 0
+      return 0
+    elif msg == _WM_CHAR
+      ch = wp & 0xFFFF
+      if ch >= 32 && ch != 127 && (ch < 0xD800 || ch > 0xDFFF)
+        __uiwin_ring_push w UI_EVT_KEY_DOWN (__uiwin_mods_now) 0 ch
+      end
+      return 0
+    end
+  end
+
+  if _uiwin_defwndproc != 0
+    return ffi_call(_uiwin_defwndproc, hwnd, msg, wp, lp)
+  end
+  return 0
+end
+
+// ---- Availability & Fail-Closed Desktop Session Probe ----
+
+// Returns 1 ONLY on Windows with live user32/gdi32 and an active window station/desktop; 0 otherwise.
+fn ui_win_available () -> i64 effects(read,write,alloc,io)
+  hk = dl_open("kernel32.dll")
+  if hk == 0; return 0; end
+  hu = dl_open("user32.dll")
+  if hu == 0; return 0; end
+  hg = dl_open("gdi32.dll")
+  if hg == 0; return 0; end
+  f_ws = dl_sym(hu, "GetProcessWindowStation")
+  if f_ws != 0
+    if (ffi_call(f_ws)) == 0; return 0; end
+  end
+  f_dw = dl_sym(hu, "GetDesktopWindow")
+  if f_dw != 0
+    if (ffi_call(f_dw)) == 0; return 0; end
+  end
+  return 1
+end
+
+fn ui_caps_detect_windows (p:UiWinPlatform) -> UiCaps effects(read,write,alloc)
+  c = alloc UiCaps
+  c.os                = UI_OS_WINDOWS
+  c.flags             = UI_CAP_SW_RASTER | UI_CAP_TIMERS
+  c.has_window_server = if p != 0 then 1 else 0 end
+  c.has_metal         = 0
+  c.has_coretext      = 0
+  c.has_clipboard     = if p != 0 && p.fn_OpenClipboard != 0 then 1 else 0 end
+  c.dark_mode         = if p != 0 then p.dark_mode else 0 end
+  c.a11y_enabled      = 0
+  c.scale             = if p != 0 && p.dpi_scale > 0.0 then p.dpi_scale else 1.0 end
+  c.dpi               = c.scale * 96.0
+  if p != 0
+    c.flags = c.flags | UI_CAP_WINDOW | UI_CAP_HIDPI | UI_CAP_CLIPBOARD | UI_CAP_CURSORS
+    if c.dark_mode != 0; c.flags = c.flags | UI_CAP_DARK_MODE; end
+  end
+  dm = alloc UiDisplayMetrics
+  dm.width_px     = 1920
+  dm.height_px    = 1080
+  dm.logical_w    = 1920.0 / c.scale
+  dm.logical_h    = 1080.0 / c.scale
+  dm.scale        = c.scale
+  dm.refresh_hz   = 60.0
+  dm.dark_mode    = c.dark_mode
+  dm.a11y_enabled = 0
+  c.display       = dm
+  return c
+end
+
+// Open Windows Win32 platform backend. Fails closed (returns 0) on non-Windows or headless sessions.
+fn ui_win_open () -> UiWinPlatform effects(read,write,alloc,io,state)
+  if (ui_win_available) == 0; return 0; end
+  hk = dl_open("kernel32.dll")
+  hu = dl_open("user32.dll")
+  hg = dl_open("gdi32.dll")
+  if hk == 0 || hu == 0 || hg == 0; return 0; end
+
+  p = alloc UiWinPlatform
+  p.h_kernel32 = hk
+  p.h_user32   = hu
+  p.h_gdi32    = hg
+  p.h_shcore   = dl_open("shcore.dll")
+  p.h_dwmapi   = dl_open("dwmapi.dll")
+  p.h_comdlg32 = dl_open("comdlg32.dll")
+  p.hinstance  = dl_open(0)
+  p.is_mock    = 0
+
+  p.fn_RegisterClassExW          = dl_sym(hu, "RegisterClassExW")
+  p.fn_UnregisterClassW          = dl_sym(hu, "UnregisterClassW")
+  p.fn_CreateWindowExW           = dl_sym(hu, "CreateWindowExW")
+  p.fn_DestroyWindow             = dl_sym(hu, "DestroyWindow")
+  p.fn_ShowWindow                = dl_sym(hu, "ShowWindow")
+  p.fn_UpdateWindow              = dl_sym(hu, "UpdateWindow")
+  p.fn_SetWindowTextW            = dl_sym(hu, "SetWindowTextW")
+  p.fn_DefWindowProcW            = dl_sym(hu, "DefWindowProcW")
+  p.fn_GetWindowLongPtrW         = dl_sym(hu, "GetWindowLongPtrW")
+  p.fn_SetWindowLongPtrW         = dl_sym(hu, "SetWindowLongPtrW")
+  p.fn_PeekMessageW              = dl_sym(hu, "PeekMessageW")
+  p.fn_GetMessageW               = dl_sym(hu, "GetMessageW")
+  p.fn_TranslateMessage          = dl_sym(hu, "TranslateMessage")
+  p.fn_DispatchMessageW          = dl_sym(hu, "DispatchMessageW")
+  p.fn_PostMessageW              = dl_sym(hu, "PostMessageW")
+  p.fn_SendMessageW              = dl_sym(hu, "SendMessageW")
+  p.fn_MsgWaitForMultipleObjects = dl_sym(hu, "MsgWaitForMultipleObjects")
+  p.fn_InvalidateRect            = dl_sym(hu, "InvalidateRect")
+  p.fn_BeginPaint                = dl_sym(hu, "BeginPaint")
+  p.fn_EndPaint                  = dl_sym(hu, "EndPaint")
+  p.fn_GetDC                     = dl_sym(hu, "GetDC")
+  p.fn_ReleaseDC                 = dl_sym(hu, "ReleaseDC")
+  p.fn_GetClientRect             = dl_sym(hu, "GetClientRect")
+  p.fn_AdjustWindowRectEx        = dl_sym(hu, "AdjustWindowRectEx")
+  p.fn_GetDesktopWindow          = dl_sym(hu, "GetDesktopWindow")
+  p.fn_GetProcessWindowStation   = dl_sym(hu, "GetProcessWindowStation")
+  p.fn_GetKeyState               = dl_sym(hu, "GetKeyState")
+  p.fn_LoadCursorW               = dl_sym(hu, "LoadCursorW")
+  p.fn_SetCursor                 = dl_sym(hu, "SetCursor")
+  p.fn_GetDpiForWindow           = dl_sym(hu, "GetDpiForWindow")
+  p.fn_GetDpiForSystem           = dl_sym(hu, "GetDpiForSystem")
+  p.fn_SetProcessDpiAwarenessCtx = dl_sym(hu, "SetProcessDpiAwarenessContext")
+  p.fn_OpenClipboard             = dl_sym(hu, "OpenClipboard")
+  p.fn_CloseClipboard            = dl_sym(hu, "CloseClipboard")
+  p.fn_EmptyClipboard            = dl_sym(hu, "EmptyClipboard")
+  p.fn_GetClipboardData          = dl_sym(hu, "GetClipboardData")
+  p.fn_SetClipboardData          = dl_sym(hu, "SetClipboardData")
+
+  p.fn_GlobalAlloc  = dl_sym(hk, "GlobalAlloc")
+  p.fn_GlobalLock   = dl_sym(hk, "GlobalLock")
+  p.fn_GlobalUnlock = dl_sym(hk, "GlobalUnlock")
+  p.fn_GlobalFree   = dl_sym(hk, "GlobalFree")
+
+  p.fn_CreateCompatibleDC = dl_sym(hg, "CreateCompatibleDC")
+  p.fn_DeleteDC           = dl_sym(hg, "DeleteDC")
+  p.fn_CreateDIBSection   = dl_sym(hg, "CreateDIBSection")
+  p.fn_SelectObject       = dl_sym(hg, "SelectObject")
+  p.fn_DeleteObject       = dl_sym(hg, "DeleteObject")
+  p.fn_BitBlt             = dl_sym(hg, "BitBlt")
+  p.fn_StretchBlt         = dl_sym(hg, "StretchBlt")
+  p.fn_SetStretchBltMode  = dl_sym(hg, "SetStretchBltMode")
+
+  p.fn_DwmSetWindowAttribute = if p.h_dwmapi != 0 then dl_sym(p.h_dwmapi, "DwmSetWindowAttribute") else 0 end
+  p.fn_GetOpenFileNameW      = if p.h_comdlg32 != 0 then dl_sym(p.h_comdlg32, "GetOpenFileNameW") else 0 end
+  p.fn_GetSaveFileNameW      = if p.h_comdlg32 != 0 then dl_sym(p.h_comdlg32, "GetSaveFileNameW") else 0 end
+
+  if p.fn_RegisterClassExW == 0 || p.fn_CreateWindowExW == 0 || p.fn_DefWindowProcW == 0
+    return 0
+  end
+
+  // Single-init Per-Monitor-V2 DPI awareness (never called twice!)
+  if _uiwin_dpi_init == 0
+    _uiwin_dpi_init = 1
+    if p.fn_SetProcessDpiAwarenessCtx != 0
+      ffi_call(p.fn_SetProcessDpiAwarenessCtx, _DPI_AWARENESS_PMV2)
+    end
+  end
+
+  // Publish non-trapping WNDPROC dispatch pointers once
+  _uiwin_defwndproc = p.fn_DefWindowProcW
+  _uiwin_getwlptr   = p.fn_GetWindowLongPtrW
+  _uiwin_setwlptr   = p.fn_SetWindowLongPtrW
+  _uiwin_beginpaint = p.fn_BeginPaint
+  _uiwin_endpaint   = p.fn_EndPaint
+  _uiwin_setcursor  = p.fn_SetCursor
+  _uiwin_getkeyst   = p.fn_GetKeyState
+  if _uiwin_wndproc_cb == 0
+    _uiwin_wndproc_cb = ffi_callback_ref(ui_win_wndproc)
+  end
+  p.wndproc_cb = _uiwin_wndproc_cb
+  if p.wndproc_cb == 0; return 0; end
+
+  p.w16_scratch = bytes_new 4096
+  for i in 0..4096; bytes_push_u8 p.w16_scratch 0; end
+  p.msg_buf = bytes_new 48
+  for i in 0..48; bytes_push_u8 p.msg_buf 0; end
+  p.args12 = array i64 12
+
+  p.class_name = bytes_new 64
+  for i in 0..64; bytes_push_u8 p.class_name 0; end
+  ui_win_utf8_to_utf16le "UltraLangUiWin32" 16 (bytes_ptr p.class_name) 64
+
+  // Preload standard Win32 cursors
+  p.cursors = array i64 9
+  if p.fn_LoadCursorW != 0
+    p.cursors[UI_CURSOR_ARROW]       = ffi_call(p.fn_LoadCursorW, 0, _IDC_ARROW)
+    p.cursors[UI_CURSOR_IBEAM]       = ffi_call(p.fn_LoadCursorW, 0, _IDC_IBEAM)
+    p.cursors[UI_CURSOR_POINTER]     = ffi_call(p.fn_LoadCursorW, 0, _IDC_HAND)
+    p.cursors[UI_CURSOR_CROSSHAIR]   = ffi_call(p.fn_LoadCursorW, 0, _IDC_CROSS)
+    p.cursors[UI_CURSOR_RESIZE_EW]   = ffi_call(p.fn_LoadCursorW, 0, _IDC_SIZEWE)
+    p.cursors[UI_CURSOR_RESIZE_NS]   = ffi_call(p.fn_LoadCursorW, 0, _IDC_SIZENS)
+    p.cursors[UI_CURSOR_OPEN_HAND]   = ffi_call(p.fn_LoadCursorW, 0, _IDC_HAND)
+    p.cursors[UI_CURSOR_CLOSED_HAND] = ffi_call(p.fn_LoadCursorW, 0, _IDC_SIZEALL)
+    p.cursors[UI_CURSOR_NOT_ALLOWED] = ffi_call(p.fn_LoadCursorW, 0, _IDC_NO)
+  end
+
+  // Register WNDCLASSEXW once per process
+  if _uiwin_cls_regd == 0
+    wc = bytes_new 80
+    for i in 0..80; bytes_push_u8 wc 0; end
+    wcp = bytes_ptr wc
+    ptr_write_u32 wcp 0  80
+    ptr_write_u32 wcp 4  (_CS_OWNDC | _CS_HREDRAW | _CS_VREDRAW)
+    ptr_write_i64 wcp 8  p.wndproc_cb
+    ptr_write_i64 wcp 24 p.hinstance
+    ptr_write_i64 wcp 40 p.cursors[UI_CURSOR_ARROW]
+    ptr_write_i64 wcp 64 (bytes_ptr p.class_name)
+    atom = ffi_call(p.fn_RegisterClassExW, wcp)
+    if atom != 0
+      _uiwin_cls_regd = 1
+    end
+  end
+
+  sys_dpi = 96
+  if p.fn_GetDpiForSystem != 0
+    d = ffi_call(p.fn_GetDpiForSystem)
+    if d >= 48 && d <= 960; sys_dpi = d; end
+  end
+  p.dpi_scale = (f64_from_i64 sys_dpi) / 96.0
+  p.dark_mode = 1
+  return p
+end
+
+fn ui_win_close (p:UiWinPlatform) -> i64 effects(read,write,alloc,io)
+  if p == 0; return 0; end
+  return UI_OK
+end
+
+// ---- Window Lifecycle ----
+
+fn ui_win_window_create (p:UiWinPlatform, title_p:i64, title_len:i64, width:i64, height:i64, resizable:i64) -> UiWinWindow effects(read,write,alloc,io)
+  if p == 0; return 0; end
+  if width <= 0 || height <= 0; return 0; end
+
+  // Convert UTF-8 title into reusable UTF-16LE scratch (strict validation, falls back to "UltraLang")
+  w16p = bytes_ptr p.w16_scratch
+  tu = ui_win_utf8_to_utf16le title_p title_len w16p 4096
+  if tu < 0
+    ui_win_utf8_to_utf16le "UltraLang" 9 w16p 4096
+  end
+
+  w = alloc UiWinWindow
+  w.plat        = p
+  w.hwnd        = 0
+  w.width       = width
+  w.height      = height
+  w.dpi         = i64_from_f64 (p.dpi_scale * 96.0)
+  if w.dpi < 48; w.dpi = 96; end
+  w.scale       = (f64_from_i64 w.dpi) / 96.0
+  w.focused     = 1
+  w.dirty       = 1
+  w.close_req   = 0
+  w.cur_hcursor = p.cursors[UI_CURSOR_ARROW]
+  w.ring_buf    = bytes_new (_WIN_RING_CAP * _WIN_SLOT_SZ)
+  for i in 0..(_WIN_RING_CAP * _WIN_SLOT_SZ); bytes_push_u8 w.ring_buf 0; end
+  w.ring_head   = 0
+  w.ring_tail   = 0
+  w.ps_buf      = bytes_new 72
+  for i in 0..72; bytes_push_u8 w.ps_buf 0; end
+  w.mem_dc      = 0
+  w.hbitmap     = 0
+  w.old_obj     = 0
+  w.dib_bits    = 0
+  w.dib_w       = 0
+  w.dib_h       = 0
+  w.bmi_buf     = bytes_new 40
+  for i in 0..40; bytes_push_u8 w.bmi_buf 0; end
+  w.bits_out    = array i64 1
+  w.present_cnt = 0
+  w.tmp_utf8    = bytes_new 8
+
+  style = if resizable != 0 then _WS_OVERLAPPEDWINDOW else _WS_FIXED_WINDOW end
+  win_w = width
+  win_h = height
+  if p.fn_AdjustWindowRectEx != 0
+    rcb = bytes_new 16
+    for i in 0..16; bytes_push_u8 rcb 0; end
+    rcp = bytes_ptr rcb
+    ptr_write_i32 rcp 0  0
+    ptr_write_i32 rcp 4  0
+    ptr_write_i32 rcp 8  width
+    ptr_write_i32 rcp 12 height
+    if (ffi_call(p.fn_AdjustWindowRectEx, rcp, style, 0, 0)) != 0
+      win_w = (ptr_read_i32 rcp 8) - (ptr_read_i32 rcp 0)
+      win_h = (ptr_read_i32 rcp 12) - (ptr_read_i32 rcp 4)
+    end
+  end
+
+  // CreateWindowExW takes 12 args -> dispatch via Win64 ffi_call_fp(fn, args12, 12, 0, 0, 0)!
+  a = p.args12
+  a[0]  = 0                       // dwExStyle
+  a[1]  = bytes_ptr p.class_name  // lpClassName
+  a[2]  = w16p                    // lpWindowName
+  a[3]  = style                   // dwStyle
+  a[4]  = _CW_USEDEFAULT          // X
+  a[5]  = _CW_USEDEFAULT          // Y
+  a[6]  = win_w                   // nWidth
+  a[7]  = win_h                   // nHeight
+  a[8]  = 0                       // hWndParent
+  a[9]  = 0                       // hMenu
+  a[10] = p.hinstance             // hInstance
+  a[11] = w                       // lpParam -> stored via GWLP_USERDATA in WM_NCCREATE
+  hwnd = ffi_call_fp(p.fn_CreateWindowExW, a, 12, 0, 0, 0)
+  if hwnd == 0; return 0; end
+  w.hwnd = hwnd
+
+  if p.fn_SetWindowLongPtrW != 0
+    ffi_call(p.fn_SetWindowLongPtrW, hwnd, _GWLP_USERDATA, w)
+  end
+  if p.fn_GetDpiForWindow != 0
+    wd = ffi_call(p.fn_GetDpiForWindow, hwnd)
+    if wd >= 48 && wd <= 960
+      w.dpi = wd
+      w.scale = (f64_from_i64 wd) / 96.0
+    end
+  end
+  // Opt into Windows 10/11 immersive dark titlebar if requested
+  if p.fn_DwmSetWindowAttribute != 0 && p.dark_mode != 0
+    ui_win_set_dark_mode w 1
+  end
+  if p.fn_ShowWindow != 0
+    ffi_call(p.fn_ShowWindow, hwnd, _SW_SHOW)
+  end
+  if p.fn_UpdateWindow != 0
+    ffi_call(p.fn_UpdateWindow, hwnd)
+  end
+  return w
+end
+
+fn ui_win_set_dark_mode (w:UiWinWindow, enabled:i64) -> i64 effects(read,write,alloc,io)
+  if w == 0 || w.hwnd == 0 || w.plat == 0; return UI_ERR_INVALID_ARG; end
+  p:UiWinPlatform = w.plat
+  if p.fn_DwmSetWindowAttribute == 0; return UI_ERR_UNSUPPORTED; end
+  val_b = bytes_new 4
+  v = if enabled != 0 then 1 else 0 end
+  bytes_push_u8 val_b v; bytes_push_u8 val_b 0; bytes_push_u8 val_b 0; bytes_push_u8 val_b 0
+  ffi_call(p.fn_DwmSetWindowAttribute, w.hwnd, _DWMWA_USE_IMMERSIVE_DARK, (bytes_ptr val_b), 4)
+  return UI_OK
+end
+
+fn ui_win_set_title (w:UiWinWindow, title_p:i64, title_len:i64) -> i64 effects(read,write,alloc,io)
+  if w == 0 || w.hwnd == 0 || w.plat == 0; return UI_ERR_INVALID_ARG; end
+  p:UiWinPlatform = w.plat
+  if p.fn_SetWindowTextW == 0; return UI_ERR_UNSUPPORTED; end
+  w16p = bytes_ptr p.w16_scratch
+  if (ui_win_utf8_to_utf16le title_p title_len w16p 4096) < 0; return UI_ERR_INVALID_ARG; end
+  ffi_call(p.fn_SetWindowTextW, w.hwnd, w16p)
+  return UI_OK
+end
+
+fn ui_win_set_cursor (w:UiWinWindow, cursor_id:i64) -> i64 effects(read,write,alloc,io)
+  if w == 0 || w.plat == 0; return UI_ERR_INVALID_ARG; end
+  p:UiWinPlatform = w.plat
+  cid = if cursor_id >= 0 && cursor_id < 9 then cursor_id else UI_CURSOR_ARROW end
+  hc = p.cursors[cid]
+  w.cur_hcursor = hc
+  if hc != 0 && p.fn_SetCursor != 0
+    ffi_call(p.fn_SetCursor, hc)
+  end
+  return UI_OK
+end
+
+fn ui_win_post_redraw (w:UiWinWindow) -> i64 effects(read,write,alloc,io)
+  if w == 0 || w.hwnd == 0 || w.plat == 0; return UI_ERR_INVALID_ARG; end
+  w.dirty = 1
+  p:UiWinPlatform = w.plat
+  if p.fn_PostMessageW != 0
+    ffi_call(p.fn_PostMessageW, w.hwnd, _WM_APP_REDRAW, 0, 0)
+  elif p.fn_InvalidateRect != 0
+    ffi_call(p.fn_InvalidateRect, w.hwnd, 0, 0)
+  end
+  return UI_OK
+end
+
+fn __uiwin_release_dib (w:UiWinWindow) -> i64 effects(read,write,alloc,io)
+  if w == 0 || w.plat == 0; return 0; end
+  p:UiWinPlatform = w.plat
+  if w.mem_dc != 0 && w.old_obj != 0 && p.fn_SelectObject != 0
+    ffi_call(p.fn_SelectObject, w.mem_dc, w.old_obj)
+    w.old_obj = 0
+  end
+  if w.hbitmap != 0 && p.fn_DeleteObject != 0
+    ffi_call(p.fn_DeleteObject, w.hbitmap)
+    w.hbitmap = 0
+  end
+  if w.mem_dc != 0 && p.fn_DeleteDC != 0
+    ffi_call(p.fn_DeleteDC, w.mem_dc)
+    w.mem_dc = 0
+  end
+  w.dib_bits = 0
+  w.dib_w = 0
+  w.dib_h = 0
+  return 0
+end
+
+fn ui_win_window_destroy (w:UiWinWindow) -> i64 effects(read,write,alloc,io)
+  if w == 0; return 0; end
+  __uiwin_release_dib w
+  if w.hwnd != 0 && w.plat != 0
+    p:UiWinPlatform = w.plat
+    if p.fn_SetWindowLongPtrW != 0
+      ffi_call(p.fn_SetWindowLongPtrW, w.hwnd, _GWLP_USERDATA, 0)
+    end
+    if p.fn_DestroyWindow != 0
+      ffi_call(p.fn_DestroyWindow, w.hwnd)
+    end
+    w.hwnd = 0
+  end
+  return UI_OK
+end
+
+// ---- Zero-Alloc Event Pumping & Event-Driven Wait ----
+
+fn __uiwin_drain_ring (w:UiWinWindow, q:UiEventQueue) -> i64 effects(read,write,alloc)
+  if w == 0 || q == 0 || w.ring_buf == 0; return 0; end
+  rp = bytes_ptr w.ring_buf
+  cnt = 0
+  while w.ring_head != w.ring_tail
+    off = w.ring_head << 5
+    kind = ptr_read_i64 rp off
+    mb   = ptr_read_i64 rp (off + 8)
+    a    = ptr_read_i64 rp (off + 16)
+    b    = ptr_read_i64 rp (off + 24)
+    w.ring_head = (w.ring_head + 1) & _WIN_RING_MASK
+    cnt += 1
+    if kind == UI_EVT_MOUSE_MOVE
+      ui_event_queue_push q (ui_event_mouse UI_EVT_MOUSE_MOVE (f64_from_i64 a) (f64_from_i64 b) 0 mb)
+    elif kind == UI_EVT_MOUSE_DOWN || kind == UI_EVT_MOUSE_UP
+      btn  = mb & 15
+      mods = mb >> 4
+      ui_event_queue_push q (ui_event_mouse kind (f64_from_i64 a) (f64_from_i64 b) btn mods)
+    elif kind == UI_EVT_SCROLL
+      // Win32 WHEEL_DELTA = 120 -> normalize to line units (* 1.0 / 40.0)
+      ui_event_queue_push q (ui_event_scroll 0.0 0.0 ((f64_from_i64 a) / 40.0) ((f64_from_i64 b) / 40.0) mb)
+    elif kind == UI_EVT_KEY_DOWN || kind == UI_EVT_KEY_UP
+      if b > 0 && a == 0
+        // WM_CHAR BMP codepoint -> UTF-8 into reusable scratch
+        bytes_clear w.tmp_utf8
+        if b < 0x80
+          bytes_push_u8 w.tmp_utf8 b
+        elif b < 0x800
+          bytes_push_u8 w.tmp_utf8 (0xC0 | (b >> 6))
+          bytes_push_u8 w.tmp_utf8 (0x80 | (b & 0x3F))
+        else
+          bytes_push_u8 w.tmp_utf8 (0xE0 | (b >> 12))
+          bytes_push_u8 w.tmp_utf8 (0x80 | ((b >> 6) & 0x3F))
+          bytes_push_u8 w.tmp_utf8 (0x80 | (b & 0x3F))
+        end
+        ui_event_queue_push q (ui_event_key kind 0 mb (bytes_ptr w.tmp_utf8) (bytes_len w.tmp_utf8))
+      else
+        ui_event_queue_push q (ui_event_key kind a mb 0 0)
+      end
+    elif kind == UI_EVT_RESIZE
+      ui_event_queue_push q (ui_event_resize a b)
+    elif kind == UI_EVT_CLOSE || kind == UI_EVT_REDRAW || kind == UI_EVT_QUIT
+      ui_event_queue_push q (ui_event_new kind)
+    end
+  end
+  return cnt
+end
+
+// Non-blocking message pump (zero per-frame allocs when queue is idle!).
+fn ui_win_poll_events (w:UiWinWindow, q:UiEventQueue) -> i64 effects(read,write,alloc,io)
+  if w == 0 || w.plat == 0; return 0; end
+  p:UiWinPlatform = w.plat
+  if p.fn_PeekMessageW != 0 && p.fn_DispatchMessageW != 0
+    mp = bytes_ptr p.msg_buf
+    guard = 0
+    while guard < 128
+      has = ffi_call(p.fn_PeekMessageW, mp, w.hwnd, 0, 0, _PM_REMOVE)
+      if has == 0; break; end
+      guard += 1
+      m_id = ptr_read_u32 mp 8
+      if m_id == _WM_QUIT
+        w.close_req = 1
+        __uiwin_ring_push w UI_EVT_QUIT 0 0 0
+        break
+      end
+      if p.fn_TranslateMessage != 0
+        ffi_call(p.fn_TranslateMessage, mp)
+      end
+      ffi_call(p.fn_DispatchMessageW, mp)
+    end
+  end
+  return __uiwin_drain_ring w q
+end
+
+// Event-driven power-friendly wait up to `timeout_ms` (uses MsgWaitForMultipleObjects).
+fn ui_win_wait_events (w:UiWinWindow, q:UiEventQueue, timeout_ms:i64) -> i64 effects(read,write,alloc,io)
+  if w == 0 || w.plat == 0; return 0; end
+  n = ui_win_poll_events w q
+  if n > 0; return n; end
+  p:UiWinPlatform = w.plat
+  if p.fn_MsgWaitForMultipleObjects != 0 && timeout_ms > 0
+    ffi_call(p.fn_MsgWaitForMultipleObjects, 0, 0, 0, timeout_ms, _QS_ALLINPUT)
+  end
+  return ui_win_poll_events w q
+end
+
+// ---- Zero-Alloc BGRA32 Top-Down DIB Present (CreateDIBSection + BitBlt/StretchBlt) ----
+
+fn __uiwin_ensure_dib (w:UiWinWindow, hdc:i64, fw:i64, fh:i64) -> i64 effects(read,write,alloc,io)
+  if w.hbitmap != 0 && w.dib_bits != 0 && w.dib_w == fw && w.dib_h == fh
+    return 1
+  end
+  __uiwin_release_dib w
+  p:UiWinPlatform = w.plat
+  if p.fn_CreateCompatibleDC == 0 || p.fn_CreateDIBSection == 0 || p.fn_SelectObject == 0
+    return 0
+  end
+  mdc = ffi_call(p.fn_CreateCompatibleDC, hdc)
+  if mdc == 0; return 0; end
+  bp = bytes_ptr w.bmi_buf
+  mem_set bp 0 40
+  ptr_write_u32 bp 0  40
+  ptr_write_i32 bp 4  fw
+  ptr_write_i32 bp 8  (0 - fh) // negative biHeight = top-down DIB!
+  ptr_write_u16 bp 12 1        // biPlanes = 1
+  ptr_write_u16 bp 14 32       // biBitCount = 32 (BGRA)
+  ptr_write_u32 bp 16 _BI_RGB
+  w.bits_out[0] = 0
+  hbmp = ffi_call(p.fn_CreateDIBSection, mdc, bp, _DIB_RGB_COLORS, w.bits_out, 0, 0)
+  if hbmp == 0 || w.bits_out[0] == 0
+    if p.fn_DeleteDC != 0; ffi_call(p.fn_DeleteDC, mdc); end
+    return 0
+  end
+  old = ffi_call(p.fn_SelectObject, mdc, hbmp)
+  w.mem_dc   = mdc
+  w.hbitmap  = hbmp
+  w.old_obj  = old
+  w.dib_bits = w.bits_out[0]
+  w.dib_w    = fw
+  w.dib_h    = fh
+  return 1
+end
+
+// Zero-alloc RGBA8888 -> BGRA8888 swizzle directly into DIB section memory.
+fn ui_win_swizzle_rgba_to_bgra (src_p:i64, dst_p:i64, npx:i64) -> i64 effects(read,write)
+  if src_p == 0 || dst_p == 0 || npx <= 0; return 0; end
+  i = 0
+  while i < npx
+    off = i << 2
+    px = ptr_read_u32 src_p off
+    // RGBA (R=0..7, G=8..15, B=16..23, A=24..31) -> BGRA (B=0..7, G=8..15, R=16..23, A=24..31)
+    bgra = (px & 0xFF00FF00) | ((px & 0x00FF0000) >> 16) | ((px & 0x000000FF) << 16)
+    ptr_write_u32 dst_p off bgra
+    i += 1
+  end
+  return npx
+end
+
+// Present `fb` (RGBA8888) to `w`'s Win32 client area (zero per-frame heap allocations!).
+fn ui_win_present (w:UiWinWindow, fb:UiFramebuffer) -> i64 effects(read,write,alloc,io)
+  if w == 0 || fb == 0 || w.hwnd == 0 || w.plat == 0; return UI_ERR_INVALID_ARG; end
+  if fb.width <= 0 || fb.height <= 0 || fb.pixels == 0; return UI_ERR_INVALID_ARG; end
+  p:UiWinPlatform = w.plat
+  if p.fn_GetDC == 0 || p.fn_ReleaseDC == 0 || p.fn_BitBlt == 0; return UI_ERR_UNSUPPORTED; end
+
+  hdc = ffi_call(p.fn_GetDC, w.hwnd)
+  if hdc == 0; return UI_ERR_WINDOW_CREATE; end
+  ok = __uiwin_ensure_dib w hdc fb.width fb.height
+  if ok == 0
+    ffi_call(p.fn_ReleaseDC, w.hwnd, hdc)
+    return UI_ERR_WINDOW_CREATE
+  end
+
+  ui_win_swizzle_rgba_to_bgra (bytes_ptr fb.pixels) w.dib_bits (fb.width * fb.height)
+
+  dw = if w.width > 0 then w.width else fb.width end
+  dh = if w.height > 0 then w.height else fb.height end
+  if dw == fb.width && dh == fb.height
+    ffi_call(p.fn_BitBlt, hdc, 0, 0, dw, dh, w.mem_dc, 0, 0, _SRCCOPY)
+  elif p.fn_StretchBlt != 0
+    if p.fn_SetStretchBltMode != 0
+      ffi_call(p.fn_SetStretchBltMode, hdc, _HALFTONE)
+    end
+    ffi_call(p.fn_StretchBlt, hdc, 0, 0, dw, dh, w.mem_dc, 0, 0, fb.width, fb.height, _SRCCOPY)
+  else
+    ffi_call(p.fn_BitBlt, hdc, 0, 0, fb.width, fb.height, w.mem_dc, 0, 0, _SRCCOPY)
+  end
+  ffi_call(p.fn_ReleaseDC, w.hwnd, hdc)
+  w.dirty = 0
+  w.present_cnt += 1
+  return UI_OK
+end
+
+// ---- Win32 Clipboard (CF_UNICODETEXT) ----
+
+fn ui_win_clipboard_set (p:UiWinPlatform, text_p:i64, text_len:i64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.fn_OpenClipboard == 0 || p.fn_SetClipboardData == 0 || p.fn_GlobalAlloc == 0
+    return UI_ERR_UNSUPPORTED
+  end
+  if text_len < 0; return UI_ERR_INVALID_ARG; end
+  wcap = (text_len + 2) * 4
+  tmp = bytes_new wcap
+  for i in 0..wcap; bytes_push_u8 tmp 0; end
+  nu = ui_win_utf8_to_utf16le text_p text_len (bytes_ptr tmp) wcap
+  if nu < 0; return UI_ERR_INVALID_ARG; end
+  nbytes = (nu + 1) << 1
+  if (ffi_call(p.fn_OpenClipboard, 0)) == 0; return UI_ERR_UNSUPPORTED; end
+  if p.fn_EmptyClipboard != 0; ffi_call(p.fn_EmptyClipboard); end
+  hmem = ffi_call(p.fn_GlobalAlloc, _GMEM_MOVEABLE, nbytes)
+  if hmem == 0
+    ffi_call(p.fn_CloseClipboard)
+    return UI_ERR_UNSUPPORTED
+  end
+  dst = ffi_call(p.fn_GlobalLock, hmem)
+  if dst != 0
+    mem_copy dst (bytes_ptr tmp) nbytes
+    ffi_call(p.fn_GlobalUnlock, hmem)
+    if (ffi_call(p.fn_SetClipboardData, _CF_UNICODETEXT, hmem)) == 0
+      if p.fn_GlobalFree != 0; ffi_call(p.fn_GlobalFree, hmem); end
+    end
+  else
+    if p.fn_GlobalFree != 0; ffi_call(p.fn_GlobalFree, hmem); end
+  end
+  ffi_call(p.fn_CloseClipboard)
+  return UI_OK
+end
+
+fn ui_win_clipboard_get (p:UiWinPlatform) -> bytes effects(read,write,alloc,io)
+  out = bytes_new 64
+  if p == 0 || p.fn_OpenClipboard == 0 || p.fn_GetClipboardData == 0 || p.fn_GlobalLock == 0
+    return out
+  end
+  if (ffi_call(p.fn_OpenClipboard, 0)) == 0; return out; end
+  hmem = ffi_call(p.fn_GetClipboardData, _CF_UNICODETEXT)
+  if hmem != 0
+    src = ffi_call(p.fn_GlobalLock, hmem)
+    if src != 0
+      // Scan NUL-terminated UTF-16LE (bounded to 65536 units)
+      u_len = 0
+      while u_len < 65536 && (ptr_read_u16 src (u_len << 1)) != 0
+        u_len += 1
+      end
+      if u_len > 0
+        cap = (u_len * 3) + 4
+        tmp = bytes_new cap
+        for i in 0..cap; bytes_push_u8 tmp 0; end
+        nb = ui_win_utf16le_to_utf8 src u_len (bytes_ptr tmp) cap
+        if nb > 0
+          bytes_push out (bytes_ptr tmp) nb
+        end
+      end
+      ffi_call(p.fn_GlobalUnlock, hmem)
+    end
+  end
+  ffi_call(p.fn_CloseClipboard)
+  return out
+end
+
+// ---- Win32 Native File Dialogs (comdlg32!GetOpenFileNameW / GetSaveFileNameW) ----
+
+fn __uiwin_file_dialog (w:UiWinWindow, is_save:i64, title_p:i64, title_len:i64) -> bytes effects(read,write,alloc,io)
+  out = bytes_new 0
+  if w == 0 || w.plat == 0; return out; end
+  p:UiWinPlatform = w.plat
+  fn_dlg = if is_save != 0 then p.fn_GetSaveFileNameW else p.fn_GetOpenFileNameW end
+  if fn_dlg == 0; return out; end
+  ofn = bytes_new 152
+  for i in 0..152; bytes_push_u8 ofn 0; end
+  fbuf = bytes_new 1024 // 512 UTF-16LE code units
+  for i in 0..1024; bytes_push_u8 fbuf 0; end
+  tbuf = bytes_new 512
+  for i in 0..512; bytes_push_u8 tbuf 0; end
+  has_t = 0
+  if title_p != 0 && title_len > 0
+    if (ui_win_utf8_to_utf16le title_p title_len (bytes_ptr tbuf) 512) > 0
+      has_t = 1
+    end
+  end
+  op = bytes_ptr ofn
+  ptr_write_u32 op 0  152
+  ptr_write_i64 op 8  w.hwnd
+  ptr_write_i64 op 16 p.hinstance
+  ptr_write_i64 op 48 (bytes_ptr fbuf)
+  ptr_write_u32 op 56 512
+  if has_t != 0; ptr_write_i64 op 88 (bytes_ptr tbuf); end
+  flags = if is_save != 0 then (_OFN_OVERWRITEPROMPT | _OFN_NOCHANGEDIR) else (_OFN_PATHMUSTEXIST | _OFN_FILEMUSTEXIST | _OFN_NOCHANGEDIR) end
+  ptr_write_u32 op 96 flags
+  ok = ffi_call(fn_dlg, op)
+  if ok != 0
+    u8buf = bytes_new 1536
+    for i in 0..1536; bytes_push_u8 u8buf 0; end
+    nb = ui_win_utf16le_to_utf8 (bytes_ptr fbuf) 512 (bytes_ptr u8buf) 1536
+    if nb > 0
+      bytes_push out (bytes_ptr u8buf) nb
+    end
+  end
+  return out
+end
+
+fn ui_win_open_file_dialog (w:UiWinWindow, title_p:i64, title_len:i64) -> bytes effects(read,write,alloc,io)
+  return __uiwin_file_dialog w 0 title_p title_len
+end
+
+fn ui_win_save_file_dialog (w:UiWinWindow, title_p:i64, title_len:i64) -> bytes effects(read,write,alloc,io)
+  return __uiwin_file_dialog w 1 title_p title_len
+end
