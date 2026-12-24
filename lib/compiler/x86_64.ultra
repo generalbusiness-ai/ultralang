@@ -9158,6 +9158,306 @@ fn ultra_x64_verify_regalloc (u:UltraEnv, fid, reg_of_slot:i64[], skip_slot:i64[
   end
   return 0
 
+# Independent post-pass verifier for coalesced x86-64 spill-slot offsets (O(n_insns + nl)).
+# Re-derives conservative loop-extended live intervals `[v_lo, v_hi]` from IR and fails closed if:
+#   (a) any live spilled slot offset is misaligned or outside `[-(k_saved + n_spill)*8, -(k_saved + 1)*8]`, or
+#   (b) any two live spilled slots sharing a stack offset have overlapping intervals (`v_lo2 <= v_hi1`).
+fn ultra_x64_verify_spill_slots (u:UltraEnv, fid, reg_of_slot:i64[], skip_slot:i64[], slot_off:i64[], k_saved, n_spill) # @effects(read,write,alloc)
+  if fid < 0 || fid >= u.fn_count
+    eb:bytes = u.err_buf
+    bytes_clear eb
+    bytes_push eb "regalloc verify [x86_64]: invalid fid "
+    bytes_push_i64 eb fid
+    return 1
+  end
+  if n_spill < 0
+    eb:bytes = u.err_buf
+    bytes_clear eb
+    bytes_push eb "regalloc verify [x86_64] fn "
+    __nx_v_push_fn_name u fid eb
+    bytes_push eb ": invalid n_spill="
+    bytes_push_i64 eb n_spill
+    return 1
+  end
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  far:vec = u.fn_arity
+  floc:vec = u.fn_locals
+  start_pc = fpc[fid]
+  end_pc = fepc[fid]
+  n_insns = (end_pc - start_pc) >> 2
+  ar = far[fid]
+  nl = floc[fid]
+  if nl < ar; nl = ar; end
+  nl_sz = if nl > 0 then nl else 1 end
+
+  # 1. Independently re-derive jump targets and loop back-edges from IR.
+  v_is_tgt = array i64 (n_insns + 1)
+  v_back_end = array i64 (n_insns + 1)
+  v_tgt_min = array i64 (n_insns + 1)
+  v_tgt_max = array i64 (n_insns + 1)
+  for ti in 0..(n_insns + 1)
+    v_tgt_min[ti] = n_insns + 1
+    v_tgt_max[ti] = (-1)
+  end
+  scan = start_pc
+  s_idx = 0
+  while scan < end_pc
+    sop = cv[scan]
+    if sop == 26 || sop == 27
+      ti = (cv[scan + 2] - start_pc) >> 2
+      if ti >= 0 && ti <= n_insns
+        v_is_tgt[ti] = 1
+        if s_idx < v_tgt_min[ti]; v_tgt_min[ti] = s_idx; end
+        if s_idx > v_tgt_max[ti]; v_tgt_max[ti] = s_idx; end
+        if ti <= s_idx && (s_idx + 1) > v_back_end[ti]
+          v_back_end[ti] = s_idx + 1
+        end
+      end
+    end
+    scan += 4
+    s_idx += 1
+  end
+  v_n_loops = 0
+  for ti in 0..n_insns
+    if v_back_end[ti] > 0; v_n_loops += 1; end
+  end
+  v_lp_s = array i64 (if v_n_loops > 0 then v_n_loops else 1 end)
+  v_lp_e = array i64 (if v_n_loops > 0 then v_n_loops else 1 end)
+  if v_n_loops > 0
+    lpi = 0
+    for ti in 0..n_insns
+      be = v_back_end[ti]
+      if be > 0
+        v_lp_s[lpi] = ti
+        v_lp_e[lpi] = be
+        lpi += 1
+      end
+    end
+  end
+
+  # 2. Independently scan def/use indices per slot from IR.
+  v_first_def = array i64 nl_sz
+  v_last_def = array i64 nl_sz
+  v_first_use = array i64 nl_sz
+  v_last_use = array i64 nl_sz
+  v_def_cnt = array i64 nl_sz
+  v_use_cnt = array i64 nl_sz
+  for si in 0..nl
+    v_first_def[si] = (-1)
+    v_last_def[si] = (-1)
+    v_first_use[si] = (-1)
+    v_last_use[si] = (-1)
+  end
+  for a in 0..ar
+    v_def_cnt[a] = 1
+  end
+  v_pend = array i64 32
+  for ai in 0..32
+    v_pend[ai] = (-1)
+  end
+  scan = start_pc
+  s_idx = 0
+  while scan < end_pc
+    sop = cv[scan]
+    sdst = cv[scan + 1]
+    sa = cv[scan + 2]
+    sb = cv[scan + 3]
+    if sop == 1 || sop == 36 || sop == 31 || sop == 34 || sop == 46 || sop == 60 || sop == 61
+      __nx_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+    elif sop == 2
+      __nx_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      if sdst >= 0 && sdst < nl && sdst != sa
+        eff_d = s_idx
+        if s_idx > 0 && v_is_tgt[s_idx] == 0 && sa >= 0 && sa < nl && skip_slot[sa] != 0
+          prev_op = cv[scan - 4]
+          if cv[scan - 3] == sa && (prev_op == 1 || (prev_op >= 3 && prev_op <= 25) || (prev_op >= 48 && prev_op <= 52) || prev_op == 29 || prev_op == 31 || prev_op == 34 || prev_op == 35 || prev_op == 36 || prev_op == 37 || prev_op == 39 || prev_op == 41 || prev_op == 43 || prev_op == 45 || prev_op == 46 || prev_op == 62 || prev_op == 63 || prev_op == 64)
+            eff_d = s_idx - 1
+          end
+        end
+        __nx_v_mark_def sdst eff_d nl v_first_def v_last_def v_def_cnt
+      end
+    elif (sop >= 23 && sop <= 25) || sop == 43 || sop == 63
+      __nx_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      __nx_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+    elif (sop >= 3 && sop <= 22) || (sop >= 48 && sop <= 52) || sop == 37 || sop == 39 || sop == 41 || sop == 53 || sop == 56 || sop == 57 || sop == 62
+      __nx_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      __nx_v_mark_use sb s_idx nl v_first_use v_last_use v_use_cnt
+      __nx_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+    elif sop == 27 || sop == 30 || sop == 33
+      __nx_v_mark_use sdst s_idx nl v_first_use v_last_use v_use_cnt
+    elif sop == 28
+      __nx_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      if sdst >= 0 && sdst < 32; v_pend[sdst] = sa; end
+    elif sop == 32
+      __nx_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+    elif sop == 29 || sop == 45 || sop == 64
+      if sop == 64
+        __nx_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      end
+      pa_lim = if sb < 32 then sb else 32 end
+      for ai in 0..pa_lim
+        ps = v_pend[ai]
+        if ps >= 0 && ps < nl
+          if s_idx > v_last_use[ps]; v_last_use[ps] = s_idx; end
+        end
+        v_pend[ai] = (-1)
+      end
+      __nx_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+    elif sop == 35
+      __nx_v_mark_use sb s_idx nl v_first_use v_last_use v_use_cnt
+      __nx_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+    elif sop == 38 || sop == 40 || sop == 42 || sop == 54 || sop == 58
+      __nx_v_mark_use sdst s_idx nl v_first_use v_last_use v_use_cnt
+      __nx_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      __nx_v_mark_use sb s_idx nl v_first_use v_last_use v_use_cnt
+    elif sop == 44
+      __nx_v_mark_use sdst s_idx nl v_first_use v_last_use v_use_cnt
+      __nx_v_mark_use sb s_idx nl v_first_use v_last_use v_use_cnt
+    elif sop == 55
+      for ai in 0..3
+        ps = v_pend[ai]
+        if ps >= 0 && ps < nl
+          if s_idx > v_last_use[ps]; v_last_use[ps] = s_idx; end
+        end
+        v_pend[ai] = (-1)
+      end
+      __nx_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+    end
+    scan += 4
+    s_idx += 1
+  end
+
+  # 3. Compute conservative intervals for spilled slots, check bounds, and count-sort by v_lo.
+  v_lo = array i64 nl_sz
+  v_hi = array i64 nl_sz
+  bcnt = array i64 (n_insns + 2)
+  n_live_sp = 0
+  hi_off = 0 - ((k_saved + 1) << 3)
+  lo_off = 0 - ((k_saved + n_spill) << 3)
+  for si in 0..nl
+    if skip_slot[si] != 0 || reg_of_slot[si] >= 0
+      continue
+    end
+    off = slot_off[si]
+    if n_spill <= 0 || off > hi_off || off < lo_off || ((0 - off) & 7) != 0
+      eb:bytes = u.err_buf
+      bytes_clear eb
+      bytes_push eb "regalloc verify [x86_64] fn "
+      __nx_v_push_fn_name u fid eb
+      bytes_push eb ": spilled slot "
+      bytes_push_i64 eb si
+      bytes_push eb " has invalid stack offset "
+      bytes_push_i64 eb off
+      return 1
+    end
+    lo = 0
+    hi = v_last_use[si]
+    if v_last_def[si] > hi; hi = v_last_def[si]; end
+    if hi < 0; hi = 0; end
+    ok_d = 0
+    if si >= ar
+      di = v_first_def[si]
+      if di >= 0 && (v_first_use[si] < 0 || v_first_use[si] > di)
+        ok_d = 1
+        lo = di
+        for li in 0..v_n_loops
+          if di < v_lp_s[li] && hi >= v_lp_s[li] && (v_lp_e[li] - 1) > hi
+            hi = v_lp_e[li] - 1
+          end
+        end
+        ti = di + 1
+        while ti <= hi
+          if v_is_tgt[ti] != 0
+            if v_tgt_min[ti] <= di
+              ok_d = 0
+              break
+            end
+            if v_tgt_max[ti] > hi
+              hi = v_tgt_max[ti]
+            end
+          end
+          ti += 1
+        end
+        if ok_d == 0; lo = 0; end
+      end
+    end
+    def_pt = if si < ar || ok_d == 0 then (-1) else lo end
+    for lp_pass in 0..2
+      for li in 0..v_n_loops
+        ls = v_lp_s[li]
+        le = v_lp_e[li]
+        if def_pt < ls && hi >= ls && (le - 1) > hi
+          hi = le - 1
+        end
+        if lo >= ls && lo < le && hi >= le
+          lo = ls
+          if def_pt > ls; def_pt = ls; end
+        end
+      end
+    end
+    if lo != v_first_def[si] || si < ar; ok_d = 0; end
+    if ok_d == 0; lo = 0; end
+    if lo < 0; lo = 0; end
+    if lo > n_insns; lo = n_insns; end
+    v_lo[si] = lo
+    v_hi[si] = hi
+    bcnt[lo + 1] += 1
+    n_live_sp += 1
+  end
+  if n_live_sp == 0
+    return 0
+  end
+  for bi in 1..(n_insns + 2)
+    bcnt[bi] += bcnt[bi - 1]
+  end
+  sorted = array i64 n_live_sp
+  for si in 0..nl
+    if skip_slot[si] != 0 || reg_of_slot[si] >= 0; continue; end
+    b = v_lo[si]
+    sorted[bcnt[b]] = si
+    bcnt[b] += 1
+  end
+  # 4. Verify pairwise strict disjointness per stack slot in O(n_live_sp).
+  p_sz = if n_spill > 0 then n_spill else 1 end
+  owner = array i64 p_sz
+  owner_hi = array i64 p_sz
+  for pi in 0..p_sz
+    owner[pi] = (-1)
+    owner_hi[pi] = (-1)
+  end
+  for ki in 0..n_live_sp
+    si = sorted[ki]
+    p = ((0 - slot_off[si]) >> 3) - k_saved - 1
+    if owner[p] >= 0 && v_lo[si] <= owner_hi[p]
+      prev = owner[p]
+      eb:bytes = u.err_buf
+      bytes_clear eb
+      bytes_push eb "regalloc verify [x86_64] fn "
+      __nx_v_push_fn_name u fid eb
+      bytes_push eb ": overlapping spill slots share offset "
+      bytes_push_i64 eb slot_off[si]
+      bytes_push eb ": slot "
+      bytes_push_i64 eb prev
+      bytes_push eb " ["
+      bytes_push_i64 eb v_lo[prev]
+      bytes_push eb ".."
+      bytes_push_i64 eb owner_hi[p]
+      bytes_push eb "] vs slot "
+      bytes_push_i64 eb si
+      bytes_push eb " ["
+      bytes_push_i64 eb v_lo[si]
+      bytes_push eb ".."
+      bytes_push_i64 eb v_hi[si]
+      bytes_push eb "]"
+      return 1
+    end
+    owner[p] = si
+    owner_hi[p] = v_hi[si]
+  end
+  return 0
+
 # Compiles a single function `fid` into System V AMD64 machine code in `nx.code` with:
 #   1. Multi-tier loop-weighted (1 / 8 / 64) register allocation:
 #      - Leaf fns (`has_call == 0`): up to 10 regs — 6 zero-spill caller-saved (`r10, r11, r8, r9, rsi, rdi`
@@ -10313,12 +10613,67 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) # @effects(read,write,alloc,trap)
     end
   end
 
-  # Assign compact stack offsets below saved callee-saved registers: `[rbp - (k_saved + 1 + spill_i)*8]`
+  # Assign coalesced stack offsets below saved callee-saved registers: `[rbp - (k_saved + 1 + p)*8]`
+  # using O(n_insns + nl) linear-scan stack-slot reuse across disjoint spill intervals.
+  sp_pool_end = array i64 nl_sz
   n_spill = 0
-  for si in 0..nl
-    if skip_slot[si] == 0 && reg_of_slot[si] < 0
+  for a in 0..ar
+    if skip_slot[a] == 0 && reg_of_slot[a] < 0
+      slot_off[a] = 0 - ((k_saved + n_spill + 1) << 3)
+      sp_pool_end[n_spill] = iv_hi[a]
       n_spill += 1
-      slot_off[si] = 0 - ((k_saved + n_spill) << 3)
+    end
+  end
+  sp_cnt = array i64 (n_insns + 2)
+  n_sp_cand = 0
+  for si in ar..nl
+    if skip_slot[si] == 0 && reg_of_slot[si] < 0
+      slo = if slot_dom[si] != 0 then iv_lo[si] else 0 end
+      if slo < 0; slo = 0; end
+      if slo > n_insns; slo = n_insns; end
+      sp_cnt[slo + 1] += 1
+      n_sp_cand += 1
+    end
+  end
+  if n_sp_cand > 0
+    for bi in 1..(n_insns + 2)
+      sp_cnt[bi] += sp_cnt[bi - 1]
+    end
+    sp_ord = array i64 n_sp_cand
+    for si in ar..nl
+      if skip_slot[si] == 0 && reg_of_slot[si] < 0
+        slo = if slot_dom[si] != 0 then iv_lo[si] else 0 end
+        if slo < 0; slo = 0; end
+        if slo > n_insns; slo = n_insns; end
+        sp_ord[sp_cnt[slo]] = si
+        sp_cnt[slo] += 1
+      end
+    end
+    for ki in 0..n_sp_cand
+      si = sp_ord[ki]
+      slo = if slot_dom[si] != 0 then iv_lo[si] else 0 end
+      shi = iv_hi[si]
+      chosen = (-1)
+      if slo > 0
+        for pi in 0..n_spill
+          if sp_pool_end[pi] < slo
+            chosen = pi
+            break
+          end
+        end
+      end
+      if chosen < 0
+        chosen = n_spill
+        n_spill += 1
+      end
+      slot_off[si] = 0 - ((k_saved + chosen + 1) << 3)
+      sp_pool_end[chosen] = shi
+    end
+  end
+
+  if nx.verify_opt != 0
+    if (ultra_x64_verify_spill_slots u fid reg_of_slot skip_slot slot_off k_saved n_spill) != 0
+      return -1
     end
   end
 
@@ -10544,7 +10899,7 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) # @effects(read,write,alloc,trap)
           if slot_dom[si] == 0
             reg_z[r] = 1
           end
-        else
+        elif slot_dom[si] == 0
           if zeroed_rax == 0
             __nx_zero_reg code (X64_RAX)
             zeroed_rax = 1
