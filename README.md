@@ -89,7 +89,7 @@ Suppose that a client has been given a lease until tick 10, and you then shorten
 
 The [`chain`](docs/rfds/RFD0037-one-rule.md) and [`study`](docs/rfds/RFD0038-testing-across-time.md) libraries help with changes like this one. You write each decision as an ordinary function. The library records every accepted request and identifies the version of the function that decided it, so that anyone can replay the history and check it. Before a new version takes over, it is tried on the state that it would inherit. You can also search for problems starting from any state, including the one that a running program is in now.
 
-Everything runs in one process today. The participants communicate only through data that could be sent between machines, so people, agents and services can each try out changes and check the history for themselves. The [examples](examples/chain/) include a lease, a loan that involves two services, and a tool library whose members can change its booking rules.
+Everything runs in one process today. The participants communicate only through data that could be sent between machines, so people, agents and services can each try out changes and check the history for themselves. The [examples](examples/chain/) include a lease, a loan that involves two services, a tool library whose members can change its booking rules, and a box office that adds a seat after it has sold out.
 
 ### Live schema evolution and self-describing binaries
 

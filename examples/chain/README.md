@@ -10,6 +10,7 @@ use the libraries described in [RFD0037](../../docs/rfds/RFD0037-one-rule.md) an
 | [Lease](lease/) | Gives one client at a time exclusive use of some data, until a deadline | How a rule, a record, a change of rule and a search work together. This is the best one to read first, at about 220 lines. |
 | [Loan](loan/) | Reserves a drill at one service and hands it over at another | How two owners exchange messages, and what happens when a message is late or arrives twice |
 | [Lending](lending/) | Lets the members of a club book a drill, and change the rules for booking it | How to change a policy while people have bookings under the old one |
+| [Box office](office.md) | Sells the seats in a theatre, and adds another seat after it has sold out | How to use a `tx` as a rule, and check a new version of it completely before adopting it |
 
 ## Lease: shorten a lease that somebody holds
 
@@ -69,6 +70,14 @@ problem, submits those requests to a real owner, and replays the result. [The
 guide](lending/GUIDE.md) discusses how to change a program that people are already
 relying on.
 
+## Box office: add a seat after the show has sold out
+
+[The box office](office.md) sells two seats, changes its rule to allow three, and then
+sells one more. Each rule is a `state` block with `tx` declarations, so the box office can
+[explore the new one completely](../../lib/chain/CHECKED.md), starting from the seats that
+have already been sold, before it adopts it. The theatre's door has its own chain, and it
+admits each ticket only once, even after a restart.
+
 ## Run the examples
 
 Run these commands from the root of the repository, using the verified native tools from
@@ -80,6 +89,7 @@ export ULTRA_LIB_PATH="$PWD/lib"
 ULTRA="$PROOF/current-s3/native-cli/ultra-S3"
 "$ULTRA" run examples/chain/lease
 "$ULTRA" run examples/chain/loan
+"$ULTRA" run examples/chain
 "$ULTRA" run examples/chain/lending/main.ultra
 "$ULTRA" check examples/chain/lease/models/ten.ultra --summary
 "$ULTRA" check examples/chain/lease/models/five.ultra --summary
@@ -87,8 +97,8 @@ ULTRA="$PROOF/current-s3/native-cli/ultra-S3"
 "$ULTRA" test examples/chain/lending/lending_test.ultra examples/chain/lending/study_test.ultra
 ```
 
-[Lending](lending/#build-the-web-page) also has a web page and WebAssembly tests, which
-are built separately.
+[Lending](lending/#build-the-web-page) and [the box office](office.md#build-the-web-page)
+also have web pages and WebAssembly tests, which are built separately.
 
 ## Write your own
 
