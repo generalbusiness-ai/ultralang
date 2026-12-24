@@ -4856,7 +4856,7 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) // @effects(read,write,alloc)
     elif sop == 26 || sop == 27
       ti = (sa - start_pc) >> 2
       if ti >= 0 && ti <= n_insns
-        is_target[ti] = 1
+        is_target[ti] = is_target[ti] + 1
       end
       if ti >= 0 && ti < si
         for li in ti..(si + 1)
@@ -5306,12 +5306,104 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) // @effects(read,write,alloc)
       vec_push fix_tgt ((a - start_pc) >> 2)
       rv64_jal code (RV_ZERO) 0
     elif op == 27
-      // JZ cond=dst, target=a (safe +-1 MiB 2-insn long branch: bne cond, zero, +8; jal x0, target)
-      rc = _rv_load_slot code dst (RV_T0) reg_of_slot slot_off 1
-      rv64_bne code rc (RV_ZERO) 8
-      vec_push fix_off (bytes_len code)
-      vec_push fix_tgt ((a - start_pc) >> 2)
-      rv64_jal code (RV_ZERO) 0
+      // JZ cond=dst, target=a: try branchless mask-select for pure 1-insn single-arm / if-then-else diamond.
+      rv_ic = 0
+      jtgt = (a - start_pc) >> 2
+      if jtgt == (idx + 2) && (idx + 1) < n_insns && is_target[idx + 1] == 0
+        bpc = start_pc + ((idx + 1) << 2)
+        bop = cv[bpc]; bdst = cv[bpc + 1]; ba = cv[bpc + 2]; bb2 = cv[bpc + 3]
+        if bdst >= 0 && bdst < nl && bdst != dst && (bop == 1 || bop == 2 || bop == 3 || bop == 4 || bop == 14 || bop == 15 || bop == 16 || bop == 23)
+          // Compute pure candidate value into RV_T1 using RV_T3/RV_T4 as scratch.
+          if bop == 1
+            rv64_mov_imm64 code (RV_T1) ba
+          elif bop == 2
+            _rv_load_slot code ba (RV_T1) reg_of_slot slot_off 0
+          elif bop == 23
+            r1 = _rv_load_slot code ba (RV_T3) reg_of_slot slot_off 1
+            rv64_neg code (RV_T1) r1
+          else
+            r1 = _rv_load_slot code ba (RV_T3) reg_of_slot slot_off 1
+            r2 = _rv_load_slot code bb2 (RV_T4) reg_of_slot slot_off 1
+            if bop == 3; rv64_add code (RV_T1) r1 r2
+            elif bop == 4; rv64_sub code (RV_T1) r1 r2
+            elif bop == 14; rv64_and code (RV_T1) r1 r2
+            elif bop == 15; rv64_or code (RV_T1) r1 r2
+            else; rv64_xor code (RV_T1) r1 r2
+            end
+          end
+          _rv_load_slot code bdst (RV_T2) reg_of_slot slot_off 0
+          rc = _rv_load_slot code dst (RV_T0) reg_of_slot slot_off 1
+          rv64_snez code (RV_T0) rc
+          rv64_sub code (RV_T0) (RV_ZERO) (RV_T0)
+          rv64_xor code (RV_T1) (RV_T1) (RV_T2)
+          rv64_and code (RV_T1) (RV_T1) (RV_T0)
+          rv64_xor code (RV_T2) (RV_T2) (RV_T1)
+          _rv_store_slot code bdst (RV_T2) reg_of_slot slot_off
+          if const_seen[bdst] != (-1); const_seen[bdst] = 0; end
+          pc += 4; idx += 1
+          pc_offs[idx] = bytes_len code
+          rv_ic = 1
+        end
+      elif jtgt == (idx + 3) && (jtgt + 1) <= n_insns && is_target[idx + 1] == 0 && is_target[idx + 2] == 0 && is_target[jtgt] == 1 && cv[start_pc + ((idx + 2) << 2)] == 26
+        dm_join = (cv[start_pc + ((idx + 2) << 2) + 2] - start_pc) >> 2
+        if dm_join == (jtgt + 1)
+          tpc = start_pc + ((idx + 1) << 2); top = cv[tpc]; tdst = cv[tpc + 1]; ta = cv[tpc + 2]; tb = cv[tpc + 3]
+          epc = start_pc + (jtgt << 2); eop = cv[epc]; edst = cv[epc + 1]; ea = cv[epc + 2]; eb = cv[epc + 3]
+          if tdst == edst && tdst >= 0 && tdst < nl && tdst != dst && (top == 1 || top == 2 || top == 3 || top == 4 || top == 14 || top == 15 || top == 16 || top == 23) && (eop == 1 || eop == 2 || eop == 3 || eop == 4 || eop == 14 || eop == 15 || eop == 16 || eop == 23)
+            if top == 1; rv64_mov_imm64 code (RV_T1) ta
+            elif top == 2; _rv_load_slot code ta (RV_T1) reg_of_slot slot_off 0
+            elif top == 23
+              r1 = _rv_load_slot code ta (RV_T3) reg_of_slot slot_off 1
+              rv64_neg code (RV_T1) r1
+            else
+              r1 = _rv_load_slot code ta (RV_T3) reg_of_slot slot_off 1
+              r2 = _rv_load_slot code tb (RV_T4) reg_of_slot slot_off 1
+              if top == 3; rv64_add code (RV_T1) r1 r2
+              elif top == 4; rv64_sub code (RV_T1) r1 r2
+              elif top == 14; rv64_and code (RV_T1) r1 r2
+              elif top == 15; rv64_or code (RV_T1) r1 r2
+              else; rv64_xor code (RV_T1) r1 r2
+              end
+            end
+            if eop == 1; rv64_mov_imm64 code (RV_T2) ea
+            elif eop == 2; _rv_load_slot code ea (RV_T2) reg_of_slot slot_off 0
+            elif eop == 23
+              r1 = _rv_load_slot code ea (RV_T3) reg_of_slot slot_off 1
+              rv64_neg code (RV_T2) r1
+            else
+              r1 = _rv_load_slot code ea (RV_T3) reg_of_slot slot_off 1
+              r2 = _rv_load_slot code eb (RV_T4) reg_of_slot slot_off 1
+              if eop == 3; rv64_add code (RV_T2) r1 r2
+              elif eop == 4; rv64_sub code (RV_T2) r1 r2
+              elif eop == 14; rv64_and code (RV_T2) r1 r2
+              elif eop == 15; rv64_or code (RV_T2) r1 r2
+              else; rv64_xor code (RV_T2) r1 r2
+              end
+            end
+            rc = _rv_load_slot code dst (RV_T0) reg_of_slot slot_off 1
+            rv64_snez code (RV_T0) rc
+            rv64_sub code (RV_T0) (RV_ZERO) (RV_T0)
+            rv64_xor code (RV_T1) (RV_T1) (RV_T2)
+            rv64_and code (RV_T1) (RV_T1) (RV_T0)
+            rv64_xor code (RV_T2) (RV_T2) (RV_T1)
+            _rv_store_slot code tdst (RV_T2) reg_of_slot slot_off
+            if const_seen[tdst] != (-1); const_seen[tdst] = 0; end
+            while idx < jtgt
+              pc += 4; idx += 1
+              pc_offs[idx] = bytes_len code
+            end
+            rv_ic = 1
+          end
+        end
+      end
+      if rv_ic == 0
+        // Safe +-1 MiB 2-insn long branch: bne cond, zero, +8; jal x0, target
+        rc = _rv_load_slot code dst (RV_T0) reg_of_slot slot_off 1
+        rv64_bne code rc (RV_ZERO) 8
+        vec_push fix_off (bytes_len code)
+        vec_push fix_tgt jtgt
+        rv64_jal code (RV_ZERO) 0
+      end
     elif op == 28
       if dst >= 0 && dst < 32
         arg_slots[dst] = a

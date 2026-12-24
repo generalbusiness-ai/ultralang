@@ -1,0 +1,191 @@
+// Native branchless if-conversion regression suite (ARM64 csel/csinc/cset, x86-64 cmov, RV64 mask-select)
+// Verifies runtime semantics (single-arm pure ops, if-then-else diamonds, chained &&,
+// shared-else soundness, and fail-closed non-speculation of div/store/call) plus machine-code emission.
+
+use compiler/ir
+use compiler/arm64
+use compiler/x86_64
+use compiler/riscv64
+
+fn _nic_bump (ctr:i64[]) -> i64 effects(read,write)
+  ctr[0] = ctr[0] + 1
+  return 777
+
+fn _nic_single_arm (a:i64, b:i64, c:i64) -> i64 effects(pure)
+  x = c
+  if a < b; x = a; end
+  if a >= x; x = a + 1; end
+  if a < b; x = a - 5; end
+  if a == b; x = -c; end
+  if a > b; x = a & b; end
+  if (a & 1) != 0; x = x | b; end
+  if (b & 1) != 0; x = x ^ a; end
+  if a == 77; x = 1; end
+  if b == 88; x = 0; end
+  return x
+
+fn _nic_diamond (a:i64, b:i64, c:i64) -> i64 effects(pure)
+  x = 0
+  if a < b
+    x = a + 3
+  else
+    x = b - 2
+  end
+  y = 0
+  if a == b
+    y = 10
+  else
+    y = 20
+  end
+  // Shared-ELSE target via `&&`: outer false MUST execute `else` (must NOT skip via inner diamond fold!).
+  z = 5
+  if c != 0 && a < b
+    z = 11
+  else
+    z = 22
+  end
+  return (x * 1000) + (y * 10) + z
+
+fn _nic_chained_and (a:i64, b:i64, c:i64, d:i64, e:i64) -> i64 effects(pure)
+  x = 5
+  if a < b && c < d
+    x = c + 1
+  end
+  if a < b && c == 0
+    x = 42
+  end
+  if a < b && c < d && e > 0
+    x = x + 100
+  end
+  return x
+
+fn _nic_fail_closed (flag:i64, n:i64, d:i64, arr:i64[], idx:i64, ctr:i64[]) -> i64 effects(read,write,trap)
+  q = 13
+  if d != 0
+    q = n / d
+  end
+  if flag != 0
+    arr[idx] = 99
+  end
+  if flag != 0
+    q = _nic_bump ctr
+  end
+  return q
+
+fn _nic_find_u32_le (b:bytes, needle:i64, start:i64) -> i64 effects(read)
+  bl = bytes_len b
+  b0 = needle & 0xFF
+  b1 = (needle >> 8) & 0xFF
+  b2 = (needle >> 16) & 0xFF
+  b3 = (needle >> 24) & 0xFF
+  i = start
+  while i + 4 <= bl
+    if b[i] == b0 && b[i + 1] == b1 && b[i + 2] == b2 && b[i + 3] == b3
+      return i
+    end
+    i += 1
+  end
+  return -1
+
+test native_ifconv_runtime_semantics
+  // Single-arm pure ops
+  assert_eq (_nic_single_arm 3 10 9) ((3 - 5) | 10)
+  assert_eq (_nic_single_arm 10 3 9) ((10 & 3) ^ 10)
+  assert_eq (_nic_single_arm 4 4 9) (-9)
+  assert_eq (_nic_single_arm 77 10 2) 1
+  assert_eq (_nic_single_arm 10 88 2) 0
+
+  // If-then-else diamond + shared-ELSE soundness
+  // a=2, b=5, c=1 -> x=5, y=20, z=11 => 5211
+  assert_eq (_nic_diamond 2 5 1) 5211
+  // a=2, b=5, c=0 -> x=5, y=20, z=22 (outer c!=0 false MUST hit else!) => 5222
+  assert_eq (_nic_diamond 2 5 0) 5222
+  // a=5, b=5, c=1 -> x=3, y=10, z=22 => 3122
+  assert_eq (_nic_diamond 5 5 1) 3122
+  // a=8, b=5, c=0 -> x=3, y=20, z=22 => 3222
+  assert_eq (_nic_diamond 8 5 0) 3222
+
+  // Chained pure && (2-way and 3-way)
+  assert_eq (_nic_chained_and 1 5 2 8 0) 3
+  assert_eq (_nic_chained_and 1 5 2 8 1) 103
+  assert_eq (_nic_chained_and 1 5 0 8 0) 42
+  assert_eq (_nic_chained_and 1 5 0 8 1) 142
+  assert_eq (_nic_chained_and 9 5 0 8 1) 5
+  assert_eq (_nic_chained_and 1 5 9 8 1) 5
+
+  // Fail-closed: div-by-zero, guarded store, guarded call MUST NOT speculate!
+  arr = array i64 4
+  ctr = array i64 1
+  arr[0] = 7
+  ctr[0] = 0
+  // d == 0 and flag == 0 (with out-of-bounds idx = 999) MUST NOT trap, write, or call!
+  assert_eq (_nic_fail_closed 0 100 0 arr 999 ctr) 13
+  assert_eq ctr[0] 0
+  assert_eq arr[0] 7
+  // d == 4 and flag == 1 (in-bounds idx = 2) executes all three normally.
+  assert_eq (_nic_fail_closed 1 100 4 arr 2 ctr) 777
+  assert_eq ctr[0] 1
+  assert_eq arr[2] 99
+end
+
+test native_ifconv_codegen_arm64_x64_rv64
+  src = bytes_new 2048
+  bytes_push src "fn probe (a:i64, b:i64, c:i64, d:i64) -> i64 effects(pure)\n"
+  bytes_push src "  x = c\n"
+  bytes_push src "  if a >= x; x = a + 1; end\n"
+  bytes_push src "  if a < b; x = a - 3; end\n"
+  bytes_push src "  if a == b; x = -c; end\n"
+  bytes_push src "  if a > b; x = a & b; end\n"
+  bytes_push src "  y = 0\n"
+  bytes_push src "  if a < b\n"
+  bytes_push src "    y = a + 7\n"
+  bytes_push src "  else\n"
+  bytes_push src "    y = b - 4\n"
+  bytes_push src "  end\n"
+  bytes_push src "  if a < b && c < d\n"
+  bytes_push src "    y = c + 2\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return x + y\n"
+  bytes_push src "fn main () -> i64 effects(pure)\n"
+  bytes_push src "  return probe 2 5 3 9\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  // 1. ARM64: must emit `csel`/`csinc`/`cset` (opcode mask 0x7FE00800 == 0x1A800000 for 64-bit 0x9A800000/0x9A800400)
+  a64:bytes = ultra_emit_native_arm64 u
+  assert (bytes_len a64) > 256
+  csel_cnt = 0
+  csinc_cnt = 0
+  ai = 0
+  al = bytes_len a64
+  while ai + 4 <= al
+    w = a64[ai] | (a64[ai + 1] << 8) | (a64[ai + 2] << 16) | (a64[ai + 3] << 24)
+    if (w & 0xFFE00C00) == 0x9A800000; csel_cnt += 1; end
+    if (w & 0xFFE00C00) == 0x9A800400; csinc_cnt += 1; end
+    ai += 4
+  end
+  // Expect at least 5 csel (sub-imm, neg, and, diamond, chained &&) and at least 2 csinc (a+1 and cset in &&)!
+  assert csel_cnt >= 5
+  assert csinc_cnt >= 2
+
+  // 2. x86-64: must emit `cmovcc` (`0x4x 0x0F 0x40..0x4F`) for all 6 branchless selects!
+  x64:bytes = ultra_emit_native_x86_64 u
+  assert (bytes_len x64) > 256
+  cmov_cnt = 0
+  xi = 0
+  xl = bytes_len x64
+  while xi + 3 <= xl
+    if (x64[xi] & 0xF0) == 0x40 && x64[xi + 1] == 0x0F && x64[xi + 2] >= 0x40 && x64[xi + 2] <= 0x4F
+      cmov_cnt += 1
+    end
+    xi += 1
+  end
+  assert cmov_cnt >= 6
+
+  // 3. RISC-V 64: must emit valid ELF containing branchless `sltu t0, zero, rs2` (snez) + `sub t0, zero, t0`
+  rv:bytes = ultra_emit_native_riscv64 u
+  assert (bytes_len rv) > 256
+  // `sub t0, zero, t0` is 0x405002B3
+  assert (_nic_find_u32_le rv 0x405002B3 0) >= 0
+end
