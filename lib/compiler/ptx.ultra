@@ -80,6 +80,206 @@ fn __ptx_is_mem_builtin (bid, arity) -> i64 effects(pure)
   end
   return 0
 
+// Return expected arity (1..3) if `bid` is a GPU f32 math builtin (280..295), else 0.
+fn __ptx_f32_math_arity (bid) -> i64 effects(pure)
+  if (bid >= 280 && bid <= 288) || bid == 295; return 1; end
+  if bid >= 289 && bid <= 292; return 2; end
+  if bid == 293 || bid == 294; return 3; end
+  return 0
+end
+
+// Return expected arity (1..3) if `bid` is a PTX-supported GPU f64 math builtin, else 0.
+// (f64 transcendentals 303..308, 311, 312 are not native PTX ISA instructions and fail closed.)
+fn __ptx_f64_math_arity (bid) -> i64 effects(pure)
+  if bid == 300 || bid == 301 || bid == 302 || bid == 315; return 1; end
+  if bid == 309 || bid == 310; return 2; end
+  if bid == 313 || bid == 314; return 3; end
+  return 0
+end
+
+fn __ptx_push_axis (out:bytes, ax) -> i64 effects(read,write,alloc)
+  if ax == 0; bytes_push out ".x"
+  elif ax == 1; bytes_push out ".y"
+  else; bytes_push out ".z"
+  end
+  return 0
+end
+
+// Emit 1D/2D/3D GPU grid intrinsic (`260..264` for X, `270..279` for Y/Z).
+fn __ptx_emit_grid_intr (out:bytes, bid, dst) -> i64 effects(read,write,alloc)
+  kind = 0
+  ax = 0
+  if bid >= 260 && bid <= 264
+    kind = bid - 259
+    ax = 0
+  else
+    off = bid - 270
+    kind = (off >> 1) + 1
+    ax = if (off & 1) == 0 then 1 else 2 end
+  end
+  if kind == 1
+    bytes_push out "    mov.u32 %r0, %ctaid"; __ptx_push_axis out ax; bytes_push out ";\n"
+    bytes_push out "    mov.u32 %r1, %ntid"; __ptx_push_axis out ax; bytes_push out ";\n"
+    bytes_push out "    mov.u32 %r2, %tid"; __ptx_push_axis out ax; bytes_push out ";\n"
+    bytes_push out "    mad.lo.u32 %r3, %r0, %r1, %r2;\n"
+    bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r3;\n"
+  elif kind == 2
+    bytes_push out "    mov.u32 %r0, %tid"; __ptx_push_axis out ax; bytes_push out ";\n"
+    bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+  elif kind == 3
+    bytes_push out "    mov.u32 %r0, %ctaid"; __ptx_push_axis out ax; bytes_push out ";\n"
+    bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+  elif kind == 4
+    bytes_push out "    mov.u32 %r0, %ntid"; __ptx_push_axis out ax; bytes_push out ";\n"
+    bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+  else
+    bytes_push out "    mov.u32 %r0, %nctaid"; __ptx_push_axis out ax; bytes_push out ";\n"
+    bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+  end
+  return 0
+end
+
+// Load f32 constant bit pattern into `%f<reg>` via `%r3` (`mov.b32 %r3, 0x...; mov.b32 %f<reg>, %r3;`).
+fn __ptx_mov_f32_imm (out:bytes, freg, hex_p, hex_l) -> i64 effects(read,write,alloc)
+  bytes_push out "    mov.b32 %r3, "
+  bytes_push out hex_p hex_l
+  bytes_push out ";\n    mov.b32 %f"
+  bytes_push_i64 out freg
+  bytes_push out ", %r3;\n"
+  return 0
+end
+
+// Emit GPU f32 math builtin (`280..295`, RFD0031 Slice 3a).
+// Precision notes: `floor`/`ceil`/`min`/`max`/`abs`/`fma`/`clamp` are IEEE-754 exact;
+// `rsqrt`/`sin`/`cos`/`tan`/`exp`/`log`/`pow`/`tanh` use PTX SFU `.approx.f32` (~1-2 ULP);
+// `atan2` uses a branchless 4-quadrant degree-7 minimax polynomial (< 2e-5 max error).
+fn __ptx_emit_f32_math (out:bytes, bid, arity, dst, arg_s:i64[]) -> i64 effects(read,write,alloc)
+  for mi in 0..arity
+    bytes_push out "    cvt.u32.u64 %r"; bytes_push_i64 out mi; bytes_push out ", "; __ptx_push_rd out arg_s[mi]; bytes_push out ";\n"
+    bytes_push out "    mov.b32 %f"; bytes_push_i64 out mi; bytes_push out ", %r"; bytes_push_i64 out mi; bytes_push out ";\n"
+  end
+  if bid == 280
+    bytes_push out "    rsqrt.approx.f32 %f0, %f0;\n"
+  elif bid == 281
+    bytes_push out "    cvt.rmi.f32.f32 %f0, %f0;\n"
+  elif bid == 282
+    bytes_push out "    cvt.rpi.f32.f32 %f0, %f0;\n"
+  elif bid == 283
+    bytes_push out "    sin.approx.f32 %f0, %f0;\n"
+  elif bid == 284
+    bytes_push out "    cos.approx.f32 %f0, %f0;\n"
+  elif bid == 285
+    bytes_push out "    sin.approx.f32 %f1, %f0;\n"
+    bytes_push out "    cos.approx.f32 %f2, %f0;\n"
+    bytes_push out "    div.rn.f32 %f0, %f1, %f2;\n"
+  elif bid == 286
+    __ptx_mov_f32_imm out 1 "0x3fb8aa3b" 10
+    bytes_push out "    mul.rn.f32 %f0, %f0, %f1;\n"
+    bytes_push out "    ex2.approx.f32 %f0, %f0;\n"
+  elif bid == 287
+    bytes_push out "    lg2.approx.f32 %f0, %f0;\n"
+    __ptx_mov_f32_imm out 1 "0x3f317218" 10
+    bytes_push out "    mul.rn.f32 %f0, %f0, %f1;\n"
+  elif bid == 288
+    __ptx_mov_f32_imm out 1 "0xc1200000" 10
+    bytes_push out "    max.f32 %f0, %f0, %f1;\n"
+    __ptx_mov_f32_imm out 1 "0x41200000" 10
+    bytes_push out "    min.f32 %f0, %f0, %f1;\n"
+    __ptx_mov_f32_imm out 1 "0x4038aa3b" 10
+    bytes_push out "    mul.rn.f32 %f0, %f0, %f1;\n"
+    bytes_push out "    ex2.approx.f32 %f0, %f0;\n"
+    __ptx_mov_f32_imm out 1 "0x3f800000" 10
+    bytes_push out "    sub.rn.f32 %f2, %f0, %f1;\n"
+    bytes_push out "    add.rn.f32 %f3, %f0, %f1;\n"
+    bytes_push out "    div.rn.f32 %f0, %f2, %f3;\n"
+  elif bid == 289
+    bytes_push out "    min.f32 %f0, %f0, %f1;\n"
+  elif bid == 290
+    bytes_push out "    max.f32 %f0, %f0, %f1;\n"
+  elif bid == 291
+    bytes_push out "    lg2.approx.f32 %f0, %f0;\n"
+    bytes_push out "    mul.rn.f32 %f0, %f0, %f1;\n"
+    bytes_push out "    ex2.approx.f32 %f0, %f0;\n"
+  elif bid == 292
+    // Branchless 4-quadrant atan2(%f0 = y, %f1 = x):
+    bytes_push out "    abs.f32 %f2, %f0;\n"
+    bytes_push out "    abs.f32 %f3, %f1;\n"
+    bytes_push out "    min.f32 %f4, %f2, %f3;\n"
+    bytes_push out "    max.f32 %f5, %f2, %f3;\n"
+    __ptx_mov_f32_imm out 2 "0x00000000" 10
+    bytes_push out "    setp.eq.f32 %p0, %f5, %f2;\n"
+    __ptx_mov_f32_imm out 3 "0x3f800000" 10
+    bytes_push out "    selp.f32 %f5, %f3, %f5, %p0;\n"
+    bytes_push out "    div.rn.f32 %f4, %f4, %f5;\n"
+    bytes_push out "    selp.f32 %f4, %f2, %f4, %p0;\n"
+    bytes_push out "    mul.rn.f32 %f5, %f4, %f4;\n"
+    __ptx_mov_f32_imm out 2 "0x3caab007" 10
+    __ptx_mov_f32_imm out 3 "0xbdae6607" 10
+    bytes_push out "    fma.rn.f32 %f2, %f5, %f2, %f3;\n"
+    __ptx_mov_f32_imm out 3 "0x3e387481" 10
+    bytes_push out "    fma.rn.f32 %f2, %f5, %f2, %f3;\n"
+    __ptx_mov_f32_imm out 3 "0xbea91c64" 10
+    bytes_push out "    fma.rn.f32 %f2, %f5, %f2, %f3;\n"
+    __ptx_mov_f32_imm out 3 "0x3f7ff738" 10
+    bytes_push out "    fma.rn.f32 %f2, %f5, %f2, %f3;\n"
+    bytes_push out "    mul.rn.f32 %f4, %f4, %f2;\n"
+    bytes_push out "    abs.f32 %f2, %f0;\n"
+    bytes_push out "    abs.f32 %f3, %f1;\n"
+    bytes_push out "    setp.gt.f32 %p0, %f2, %f3;\n"
+    __ptx_mov_f32_imm out 5 "0x3fc90fdb" 10
+    bytes_push out "    sub.rn.f32 %f5, %f5, %f4;\n"
+    bytes_push out "    selp.f32 %f4, %f5, %f4, %p0;\n"
+    __ptx_mov_f32_imm out 2 "0x00000000" 10
+    bytes_push out "    setp.lt.f32 %p0, %f1, %f2;\n"
+    __ptx_mov_f32_imm out 5 "0x40490fdb" 10
+    bytes_push out "    sub.rn.f32 %f5, %f5, %f4;\n"
+    bytes_push out "    selp.f32 %f4, %f5, %f4, %p0;\n"
+    bytes_push out "    setp.lt.f32 %p0, %f0, %f2;\n"
+    bytes_push out "    neg.f32 %f5, %f4;\n"
+    bytes_push out "    selp.f32 %f0, %f5, %f4, %p0;\n"
+  elif bid == 293
+    bytes_push out "    fma.rn.f32 %f0, %f0, %f1, %f2;\n"
+  elif bid == 294
+    bytes_push out "    max.f32 %f0, %f0, %f1;\n"
+    bytes_push out "    min.f32 %f0, %f0, %f2;\n"
+  else
+    bytes_push out "    abs.f32 %f0, %f0;\n"
+  end
+  bytes_push out "    mov.b32 %r0, %f0;\n"
+  bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+  return 0
+end
+
+// Emit native PTX 7.5 f64 math builtins (rsqrt/floor/ceil/min/max/fma/clamp/abs).
+fn __ptx_emit_f64_math (out:bytes, bid, arity, dst, t0, arg_s:i64[]) -> i64 effects(read,write,alloc)
+  for mi in 0..arity
+    bytes_push out "    mov.b64 %fd"; bytes_push_i64 out mi; bytes_push out ", "; __ptx_push_rd out arg_s[mi]; bytes_push out ";\n"
+  end
+  if bid == 300
+    bytes_push out "    sqrt.rn.f64 %fd0, %fd0;\n"
+    bytes_push out "    mov.b64 "; __ptx_push_rd out t0; bytes_push out ", 0x3ff0000000000000;\n"
+    bytes_push out "    mov.b64 %fd1, "; __ptx_push_rd out t0; bytes_push out ";\n"
+    bytes_push out "    div.rn.f64 %fd0, %fd1, %fd0;\n"
+  elif bid == 301
+    bytes_push out "    cvt.rmi.f64.f64 %fd0, %fd0;\n"
+  elif bid == 302
+    bytes_push out "    cvt.rpi.f64.f64 %fd0, %fd0;\n"
+  elif bid == 309
+    bytes_push out "    min.f64 %fd0, %fd0, %fd1;\n"
+  elif bid == 310
+    bytes_push out "    max.f64 %fd0, %fd0, %fd1;\n"
+  elif bid == 313
+    bytes_push out "    fma.rn.f64 %fd0, %fd0, %fd1, %fd2;\n"
+  elif bid == 314
+    bytes_push out "    max.f64 %fd0, %fd0, %fd1;\n"
+    bytes_push out "    min.f64 %fd0, %fd0, %fd2;\n"
+  else
+    bytes_push out "    abs.f64 %fd0, %fd0;\n"
+  end
+  bytes_push out "    mov.b64 "; __ptx_push_rd out dst; bytes_push out ", %fd0;\n"
+  return 0
+end
+
 // Emit PTX module header (default: `.version 7.5`, `.target sm_75`, `.address_size 64`).
 // `ptx_ver` is encoded as major*10 + minor (e.g. 75 -> 7.5, 80 -> 8.0); `sm_arch` as 75/80/90.
 fn ultra_ptx_emit_header (out:bytes, ptx_ver, sm_arch) -> i64 effects(read,write,alloc)
@@ -127,12 +327,17 @@ fn ultra_emit_ptx_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:bytes)
   // Pass 1: validate all opcodes fail-closed, track f32-typed slots, and collect branch targets.
   is_tgt = array i64 (n_insns + 1)
   is_f32_slot = array i64 nl
+  p1_args = array i64 8
+  uses_ext_f32 = 0
   pc = start_pc
   while pc < end_pc
     op = cv[pc]
     dst = cv[pc + 1]
     a = cv[pc + 2]
     b = cv[pc + 3]
+    if op == 28
+      if dst >= 0 && dst < 8; p1_args[dst] = a; end
+    end
     if op == 26 || op == 27
       ti = (a - start_pc) >> 2
       if ti < 0 || ti > n_insns
@@ -153,9 +358,29 @@ fn ultra_emit_ptx_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:bytes)
         __ptx_set_err err "ptx: unsupported function call inside GPU kernel" 48
         return 0
       end
-    elif op == 45 && a >= 260 && a <= 264 && b == 0
-      // Built-in 1D GPU grid/thread intrinsic (`gpu_*_x`, RFD0031).
+    elif op == 45 && ((a >= 260 && a <= 264) || (a >= 270 && a <= 279)) && b == 0
+      // Built-in 1D/2D/3D GPU grid/thread intrinsic (`gpu_*_{x,y,z}`, RFD0031).
       op = op
+    elif op == 45 && a >= 280 && a <= 295
+      if (__ptx_f32_math_arity a) != b
+        __ptx_set_err err "ptx: invalid GPU f32 math builtin arity" 39
+        return 0
+      end
+      if a == 288 || a == 292; uses_ext_f32 = 1; end
+      if dst >= 0 && dst < nl; is_f32_slot[dst] = 1; end
+      for mi1 in 0..b
+        if mi1 < 8 && p1_args[mi1] >= 0 && p1_args[mi1] < nl; is_f32_slot[p1_args[mi1]] = 1; end
+      end
+    elif op == 45 && a >= 300 && a <= 315
+      f64_ar = __ptx_f64_math_arity a
+      if f64_ar == 0
+        __ptx_set_err err "ptx: f64 transcendental math is not supported in PTX ISA; use f32" 65
+        return 0
+      end
+      if f64_ar != b
+        __ptx_set_err err "ptx: invalid GPU f64 math builtin arity" 39
+        return 0
+      end
     elif op == 45
       if (__ptx_is_mem_builtin a b) == 0
         __ptx_set_err err "ptx: host runtime/alloc/IO builtin is not supported in GPU kernel" 65
@@ -226,7 +451,11 @@ fn ultra_emit_ptx_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:bytes)
   bytes_push out "    .reg .b64 %rd<"
   bytes_push_i64 out rd_cnt
   bytes_push out ">;\n"
-  bytes_push out "    .reg .f32 %f<3>;\n"
+  if uses_ext_f32 != 0
+    bytes_push out "    .reg .f32 %f<6>;\n"
+  else
+    bytes_push out "    .reg .f32 %f<3>;\n"
+  end
   bytes_push out "    .reg .f64 %fd<3>;\n"
 
   // Load parameters into `%rd0..%rd<ar-1>`.
@@ -370,26 +599,12 @@ fn ultra_emit_ptx_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:bytes)
         bytes_push out "    mov.u32 %r0, %nctaid.x;\n"
         bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
       end
-    elif op == 45 && a >= 260 && a <= 264 && b == 0
-      if a == 260
-        bytes_push out "    mov.u32 %r0, %ctaid.x;\n"
-        bytes_push out "    mov.u32 %r1, %ntid.x;\n"
-        bytes_push out "    mov.u32 %r2, %tid.x;\n"
-        bytes_push out "    mad.lo.u32 %r3, %r0, %r1, %r2;\n"
-        bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r3;\n"
-      elif a == 261
-        bytes_push out "    mov.u32 %r0, %tid.x;\n"
-        bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
-      elif a == 262
-        bytes_push out "    mov.u32 %r0, %ctaid.x;\n"
-        bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
-      elif a == 263
-        bytes_push out "    mov.u32 %r0, %ntid.x;\n"
-        bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
-      else
-        bytes_push out "    mov.u32 %r0, %nctaid.x;\n"
-        bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
-      end
+    elif op == 45 && ((a >= 260 && a <= 264) || (a >= 270 && a <= 279)) && b == 0
+      __ptx_emit_grid_intr out a dst
+    elif op == 45 && a >= 280 && a <= 295
+      __ptx_emit_f32_math out a b dst arg_s
+    elif op == 45 && a >= 300 && a <= 315
+      __ptx_emit_f64_math out a b dst t0 arg_s
     elif op == 30
       bytes_push out "    ret;\n"
     elif op == 37

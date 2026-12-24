@@ -6,6 +6,7 @@
 use compiler/ir
 use compiler/ptx
 use compiler/ptx_verify
+use std/float64 as sf
 
 // --- Minimal PTX CPU Grid Interpreter (pinned PTX 7.5 subset) ---
 
@@ -70,12 +71,21 @@ fn _pi_tokenize (p, ls, le, ts:i64[], te:i64[]) -> i64 effects(read,write)
   end
   return cnt
 
-// Read an operand value (register `%rdN`/`%rN`/`%fN`/`%fdN`/`%pN`, special reg, or integer immediate).
-fn _pi_read_val (p, s, e, rd:i64[], r32:i64[], f32r:i64[], fd:i64[], pr:i64[], tid_x, ctaid_x, ntid_x, nctaid_x) -> i64 effects(read)
-  if (_pi_eq p s e "%tid.x" 6) != 0; return tid_x; end
-  if (_pi_eq p s e "%ctaid.x" 8) != 0; return ctaid_x; end
-  if (_pi_eq p s e "%ntid.x" 7) != 0; return ntid_x; end
-  if (_pi_eq p s e "%nctaid.x" 9) != 0; return nctaid_x; end
+// Read an operand value (register `%rdN`/`%rN`/`%fN`/`%fdN`/`%pN`, special reg `.x/.y/.z`, or integer immediate).
+// `gc[0..11]` = `[tid_x, tid_y, tid_z, cta_x, cta_y, cta_z, ntid_x, ntid_y, ntid_z, ncta_x, ncta_y, ncta_z]`.
+fn _pi_read_val (p, s, e, rd:i64[], r32:i64[], f32r:i64[], fd:i64[], pr:i64[], gc:i64[]) -> i64 effects(read)
+  if (_pi_eq p s e "%tid.x" 6) != 0; return gc[0]; end
+  if (_pi_eq p s e "%tid.y" 6) != 0; return gc[1]; end
+  if (_pi_eq p s e "%tid.z" 6) != 0; return gc[2]; end
+  if (_pi_eq p s e "%ctaid.x" 8) != 0; return gc[3]; end
+  if (_pi_eq p s e "%ctaid.y" 8) != 0; return gc[4]; end
+  if (_pi_eq p s e "%ctaid.z" 8) != 0; return gc[5]; end
+  if (_pi_eq p s e "%ntid.x" 7) != 0; return gc[6]; end
+  if (_pi_eq p s e "%ntid.y" 7) != 0; return gc[7]; end
+  if (_pi_eq p s e "%ntid.z" 7) != 0; return gc[8]; end
+  if (_pi_eq p s e "%nctaid.x" 9) != 0; return gc[9]; end
+  if (_pi_eq p s e "%nctaid.y" 9) != 0; return gc[10]; end
+  if (_pi_eq p s e "%nctaid.z" 9) != 0; return gc[11]; end
   if (_pi_starts p s e "%rd" 3) != 0
     return rd[_pi_parse_int p (s + 3) e]
   end
@@ -127,9 +137,9 @@ fn _pi_read_addr (p, s, e, rd:i64[]) -> i64 effects(read)
   end
   return 0
 
-// Simulate a 1D PTX `.entry` launch `(grid_x, block_x)` with parameter values `pvals[0..nparams-1]`.
-// Returns total threads executed (`grid_x * block_x`) on success, -1 on error.
-fn _ptx_run_grid_1d (ptx:bytes, pvals:i64[], grid_x, block_x) -> i64 effects(read,write,alloc,trap)
+// Simulate a 3D PTX `.entry` launch `(grid_x, grid_y, grid_z)` x `(block_x, block_y, block_z)`
+// with parameter values `pvals[0..nparams-1]`. Returns total threads executed on success, -1 on error.
+fn _ptx_run_grid_3d (ptx:bytes, pvals:i64[], grid_x, grid_y, grid_z, block_x, block_y, block_z) -> i64 effects(read,write,alloc,trap)
   p = bytes_ptr ptx
   n = bytes_len ptx
 
@@ -174,249 +184,343 @@ fn _ptx_run_grid_1d (ptx:bytes, pvals:i64[], grid_x, block_x) -> i64 effects(rea
   pr = array i64 8
   ts = array i64 8
   te = array i64 8
+  gc = array i64 12
+  gc[6] = block_x; gc[7] = block_y; gc[8] = block_z
+  gc[9] = grid_x;  gc[10] = grid_y; gc[11] = grid_z
 
   ran = 0
-  for cta in 0..grid_x
-    for tid in 0..block_x
-      for k in 0..256; rd[k] = 0; end
-      for k in 0..16; r32[k] = 0; f32r[k] = 0; fd[k] = 0; end
-      for k in 0..8; pr[k] = 0; end
-      ip = 0
-      steps = 0
-      while ip < n_lines && steps < 100000
-        steps += 1
-        nt = _pi_tokenize p line_s[ip] line_e[ip] ts te
-        ip += 1
-        if nt == 0; continue; end
+  for cta_z in 0..grid_z
+   for cta_y in 0..grid_y
+    for cta_x in 0..grid_x
+     for tid_z in 0..block_z
+      for tid_y in 0..block_y
+       for tid_x in 0..block_x
+        gc[0] = tid_x; gc[1] = tid_y; gc[2] = tid_z
+        gc[3] = cta_x; gc[4] = cta_y; gc[5] = cta_z
+        for k in 0..256; rd[k] = 0; end
+        for k in 0..16; r32[k] = 0; f32r[k] = 0; fd[k] = 0; end
+        for k in 0..8; pr[k] = 0; end
+        ip = 0
+        steps = 0
+        while ip < n_lines && steps < 100000
+          steps += 1
+          nt = _pi_tokenize p line_s[ip] line_e[ip] ts te
+          ip += 1
+          if nt == 0; continue; end
 
-        ti = 0
-        // Optional predicate guard `@%pK`
-        if (ptr_read_u8 p ts[0]) == 64
-          pv = _pi_read_val p (ts[0] + 1) te[0] rd r32 f32r fd pr tid cta block_x grid_x
-          if pv == 0; continue; end
-          ti = 1
-        end
-        if ti >= nt; continue; end
+          ti = 0
+          // Optional predicate guard `@%pK`
+          if (ptr_read_u8 p ts[0]) == 64
+            pv = _pi_read_val p (ts[0] + 1) te[0] rd r32 f32r fd pr gc
+            if pv == 0; continue; end
+            ti = 1
+          end
+          if ti >= nt; continue; end
 
-        os = ts[ti]; oe = te[ti]
-        if (_pi_eq p os oe "ret" 3) != 0
-          break
-        elif (_pi_eq p os oe "bra" 3) != 0
-          tgt = map_get_i64 labels (p + ts[ti + 1]) (te[ti + 1] - ts[ti + 1]) -1
-          if tgt < 0; return -1; end
-          ip = tgt
-        elif (_pi_eq p os oe "ld.param.u64" 12) != 0
-          // `[pK]`
-          ps = ts[ti + 2] + 2
-          pe = te[ti + 2] - 1
-          pidx = _pi_parse_int p ps pe
-          _pi_write_reg p ts[ti + 1] te[ti + 1] pvals[pidx] rd r32 f32r fd pr
-        elif (_pi_eq p os oe "mov.b64" 7) != 0 || (_pi_eq p os oe "mov.b32" 7) != 0 || (_pi_eq p os oe "mov.u32" 7) != 0 || (_pi_eq p os oe "cvt.u64.u32" 11) != 0 || (_pi_eq p os oe "cvt.u32.u64" 11) != 0
-          v = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          if (_pi_eq p os oe "mov.b32" 7) != 0 || (_pi_eq p os oe "cvt.u64.u32" 11) != 0 || (_pi_eq p os oe "cvt.u32.u64" 11) != 0
-            v = v & 0xFFFFFFFF
+          os = ts[ti]; oe = te[ti]
+          if (_pi_eq p os oe "ret" 3) != 0
+            break
+          elif (_pi_eq p os oe "bra" 3) != 0
+            tgt = map_get_i64 labels (p + ts[ti + 1]) (te[ti + 1] - ts[ti + 1]) -1
+            if tgt < 0; return -1; end
+            ip = tgt
+          elif (_pi_eq p os oe "ld.param.u64" 12) != 0
+            ps = ts[ti + 2] + 2
+            pe = te[ti + 2] - 1
+            pidx = _pi_parse_int p ps pe
+            _pi_write_reg p ts[ti + 1] te[ti + 1] pvals[pidx] rd r32 f32r fd pr
+          elif (_pi_eq p os oe "mov.b64" 7) != 0 || (_pi_eq p os oe "mov.b32" 7) != 0 || (_pi_eq p os oe "mov.u32" 7) != 0 || (_pi_eq p os oe "cvt.u64.u32" 11) != 0 || (_pi_eq p os oe "cvt.u32.u64" 11) != 0
+            v = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            if (_pi_eq p os oe "mov.b32" 7) != 0 || (_pi_eq p os oe "cvt.u64.u32" 11) != 0 || (_pi_eq p os oe "cvt.u32.u64" 11) != 0
+              v = v & 0xFFFFFFFF
+            end
+            _pi_write_reg p ts[ti + 1] te[ti + 1] v rd r32 f32r fd pr
+          elif (_pi_eq p os oe "cvt.s64.s32" 11) != 0
+            v = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v = (v << 32) >> 32
+            _pi_write_reg p ts[ti + 1] te[ti + 1] v rd r32 f32r fd pr
+          elif (_pi_eq p os oe "mad.lo.u32" 10) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            v3 = _pi_read_val p ts[ti + 4] te[ti + 4] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (((v1 * v2) + v3) & 0xFFFFFFFF) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "add.s64" 7) != 0 || (_pi_eq p os oe "add.u64" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 + v2) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "sub.s64" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 - v2) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "mul.lo.s64" 10) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 * v2) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "div.s64" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (if v2 == 0 then 0 else (v1 / v2) end) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "rem.s64" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (if v2 == 0 then 0 else (v1 % v2) end) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "and.b64" 7) != 0 || (_pi_eq p os oe "and.b32" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 & v2) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "or.b64" 6) != 0 || (_pi_eq p os oe "or.pred" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 | v2) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "xor.b64" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 ^ v2) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "shl.b64" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 << (v2 & 63)) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "shr.s64" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 >> (v2 & 63)) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "shr.u64" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            sh = v2 & 63
+            res = if sh == 0 then v1 else ((v1 >> sh) & ((1 << (64 - sh)) - 1)) end
+            _pi_write_reg p ts[ti + 1] te[ti + 1] res rd r32 f32r fd pr
+          elif (_pi_eq p os oe "min.s64" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (if v1 < v2 then v1 else v2 end) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "max.s64" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (if v1 > v2 then v1 else v2 end) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "neg.s64" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (0 - v1) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "abs.s64" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (if v1 < 0 then (0 - v1) else v1 end) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "selp.b64" 8) != 0 || (_pi_eq p os oe "selp.f32" 8) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            vp = _pi_read_val p ts[ti + 4] te[ti + 4] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (if vp != 0 then v1 else v2 end) rd r32 f32r fd pr
+          elif (_pi_starts p os oe "setp." 5) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            res = 0
+            if (_pi_eq p os oe "setp.eq.s64" 11) != 0 || (_pi_eq p os oe "setp.eq.b64" 11) != 0; res = if v1 == v2 then 1 else 0 end
+            elif (_pi_eq p os oe "setp.ne.s64" 11) != 0; res = if v1 != v2 then 1 else 0 end
+            elif (_pi_eq p os oe "setp.lt.s64" 11) != 0; res = if v1 < v2 then 1 else 0 end
+            elif (_pi_eq p os oe "setp.le.s64" 11) != 0; res = if v1 <= v2 then 1 else 0 end
+            elif (_pi_eq p os oe "setp.gt.s64" 11) != 0; res = if v1 > v2 then 1 else 0 end
+            elif (_pi_eq p os oe "setp.ge.s64" 11) != 0; res = if v1 >= v2 then 1 else 0 end
+            elif (_pi_eq p os oe "setp.eq.f64" 11) != 0; res = f64_eval_binop 69 v1 v2
+            elif (_pi_eq p os oe "setp.neu.f64" 12) != 0; res = f64_eval_binop 70 v1 v2
+            elif (_pi_eq p os oe "setp.lt.f64" 11) != 0; res = f64_eval_binop 71 v1 v2
+            elif (_pi_eq p os oe "setp.le.f64" 11) != 0; res = f64_eval_binop 72 v1 v2
+            elif (_pi_eq p os oe "setp.gt.f64" 11) != 0; res = f64_eval_binop 73 v1 v2
+            elif (_pi_eq p os oe "setp.ge.f64" 11) != 0; res = f64_eval_binop 74 v1 v2
+            elif (_pi_eq p os oe "setp.eq.f32" 11) != 0; res = f32_eval_binop 83 v1 v2
+            elif (_pi_eq p os oe "setp.neu.f32" 12) != 0; res = f32_eval_binop 84 v1 v2
+            elif (_pi_eq p os oe "setp.lt.f32" 11) != 0; res = f32_eval_binop 85 v1 v2
+            elif (_pi_eq p os oe "setp.le.f32" 11) != 0; res = f32_eval_binop 86 v1 v2
+            elif (_pi_eq p os oe "setp.gt.f32" 11) != 0; res = f32_eval_binop 87 v1 v2
+            elif (_pi_eq p os oe "setp.ge.f32" 11) != 0; res = f32_eval_binop 88 v1 v2
+            else; return -1
+            end
+            _pi_write_reg p ts[ti + 1] te[ti + 1] res rd r32 f32r fd pr
+          elif (_pi_eq p os oe "add.rn.f64" 10) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_binop 65 v1 v2) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "sub.rn.f64" 10) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_binop 66 v1 v2) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "mul.rn.f64" 10) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_binop 67 v1 v2) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "div.rn.f64" 10) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_binop 68 v1 v2) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "neg.f64" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_unop 75 v1) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "abs.f64" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 & 0x7FFFFFFFFFFFFFFF) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "min.f64" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            x1 = f64_from_bits v1; x2 = f64_from_bits v2
+            res = if (isnan x1) != 0 then v2 elif (isnan x2) != 0 then v1 elif x1 < x2 then v1 else v2 end
+            _pi_write_reg p ts[ti + 1] te[ti + 1] res rd r32 f32r fd pr
+          elif (_pi_eq p os oe "max.f64" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            x1 = f64_from_bits v1; x2 = f64_from_bits v2
+            res = if (isnan x1) != 0 then v2 elif (isnan x2) != 0 then v1 elif x1 > x2 then v1 else v2 end
+            _pi_write_reg p ts[ti + 1] te[ti + 1] res rd r32 f32r fd pr
+          elif (_pi_eq p os oe "fma.rn.f64" 10) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            v3 = _pi_read_val p ts[ti + 4] te[ti + 4] rd r32 f32r fd pr gc
+            r_d = ((f64_from_bits v1) * (f64_from_bits v2)) + (f64_from_bits v3)
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_bits r_d) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "cvt.rmi.f64.f64" 15) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (sf.f64_floor v1) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "cvt.rpi.f64.f64" 15) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_bits (0.0 - (f64_from_bits (sf.f64_floor (f64_bits (0.0 - (f64_from_bits v1))))))) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "cvt.rn.f64.s64" 14) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_unop 76 v1) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "cvt.rzi.s64.f64" 15) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_unop 77 v1) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "sqrt.rn.f64" 11) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_unop 78 v1) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "add.rn.f32" 10) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_binop 79 v1 v2) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "sub.rn.f32" 10) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_binop 80 v1 v2) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "mul.rn.f32" 10) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_binop 81 v1 v2) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "div.rn.f32" 10) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_binop 82 v1 v2) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "neg.f32" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_unop 89 v1) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "abs.f32" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 & 0x7FFFFFFF) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "min.f32" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            x1 = f32_from_bits v1; x2 = f32_from_bits v2
+            res = if (isnan x1) != 0 then v2 elif (isnan x2) != 0 then v1 elif x1 < x2 then v1 else v2 end
+            _pi_write_reg p ts[ti + 1] te[ti + 1] res rd r32 f32r fd pr
+          elif (_pi_eq p os oe "max.f32" 7) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            x1 = f32_from_bits v1; x2 = f32_from_bits v2
+            res = if (isnan x1) != 0 then v2 elif (isnan x2) != 0 then v1 elif x1 > x2 then v1 else v2 end
+            _pi_write_reg p ts[ti + 1] te[ti + 1] res rd r32 f32r fd pr
+          elif (_pi_eq p os oe "fma.rn.f32" 10) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr gc
+            v3 = _pi_read_val p ts[ti + 4] te[ti + 4] rd r32 f32r fd pr gc
+            r_d = ((f64_from_f32 (f32_from_bits v1)) * (f64_from_f32 (f32_from_bits v2))) + (f64_from_f32 (f32_from_bits v3))
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_bits (f32_from_f64 r_d)) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "rsqrt.approx.f32" 16) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            r_d = 1.0 / (sqrt (f64_from_f32 (f32_from_bits v1)))
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_bits (f32_from_f64 r_d)) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "cvt.rmi.f32.f32" 15) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            r_d = f64_from_bits (sf.f64_floor (f64_bits (f64_from_f32 (f32_from_bits v1))))
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_bits (f32_from_f64 r_d)) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "cvt.rpi.f32.f32" 15) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            r_d = 0.0 - (f64_from_bits (sf.f64_floor (f64_bits (0.0 - (f64_from_f32 (f32_from_bits v1))))))
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_bits (f32_from_f64 r_d)) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "sin.approx.f32" 14) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            r_d = f64_from_bits (sf.f64_sin (f64_bits (f64_from_f32 (f32_from_bits v1))))
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_bits (f32_from_f64 r_d)) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "cos.approx.f32" 14) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            r_d = f64_from_bits (sf.f64_cos (f64_bits (f64_from_f32 (f32_from_bits v1))))
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_bits (f32_from_f64 r_d)) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "ex2.approx.f32" 14) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            r_d = f64_from_bits (sf.f64_exp (f64_bits ((f64_from_f32 (f32_from_bits v1)) * 0.6931471805599453)))
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_bits (f32_from_f64 r_d)) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "lg2.approx.f32" 14) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            r_d = (f64_from_bits (sf.f64_log (f64_bits (f64_from_f32 (f32_from_bits v1))))) * 1.4426950408889634
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_bits (f32_from_f64 r_d)) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "cvt.rn.f32.s64" 14) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_unop 90 v1) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "cvt.rzi.s64.f32" 15) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_unop 91 v1) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "sqrt.rn.f32" 11) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_unop 92 v1) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "cvt.rn.f32.f64" 14) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_unop 93 v1) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "cvt.f64.f32" 11) != 0
+            v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_unop 94 v1) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "ld.global.b64" 13) != 0
+            addr = _pi_read_addr p ts[ti + 2] te[ti + 2] rd
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (ptr_read_i64 addr 0) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "st.global.b64" 13) != 0
+            addr = _pi_read_addr p ts[ti + 1] te[ti + 1] rd
+            v = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            ptr_write_i64 addr 0 v
+          elif (_pi_eq p os oe "ld.global.u8" 12) != 0
+            addr = _pi_read_addr p ts[ti + 2] te[ti + 2] rd
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (ptr_read_u8 addr 0) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "st.global.u8" 12) != 0
+            addr = _pi_read_addr p ts[ti + 1] te[ti + 1] rd
+            v = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            ptr_write_u8 addr 0 (v & 255)
+          elif (_pi_eq p os oe "ld.global.u16" 13) != 0
+            addr = _pi_read_addr p ts[ti + 2] te[ti + 2] rd
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (ptr_read_u16 addr 0) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "st.global.u16" 13) != 0
+            addr = _pi_read_addr p ts[ti + 1] te[ti + 1] rd
+            v = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            ptr_write_u16 addr 0 (v & 65535)
+          elif (_pi_eq p os oe "ld.global.s32" 13) != 0
+            addr = _pi_read_addr p ts[ti + 2] te[ti + 2] rd
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (ptr_read_i32 addr 0) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "ld.global.u32" 13) != 0 || (_pi_eq p os oe "ld.global.f32" 13) != 0
+            addr = _pi_read_addr p ts[ti + 2] te[ti + 2] rd
+            _pi_write_reg p ts[ti + 1] te[ti + 1] (ptr_read_u32 addr 0) rd r32 f32r fd pr
+          elif (_pi_eq p os oe "st.global.u32" 13) != 0 || (_pi_eq p os oe "st.global.f32" 13) != 0
+            addr = _pi_read_addr p ts[ti + 1] te[ti + 1] rd
+            v = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr gc
+            ptr_write_u32 addr 0 (v & 0xFFFFFFFF)
+          else
+            return -1
           end
-          _pi_write_reg p ts[ti + 1] te[ti + 1] v rd r32 f32r fd pr
-        elif (_pi_eq p os oe "cvt.s64.s32" 11) != 0
-          v = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v = (v << 32) >> 32
-          _pi_write_reg p ts[ti + 1] te[ti + 1] v rd r32 f32r fd pr
-        elif (_pi_eq p os oe "mad.lo.u32" 10) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          v3 = _pi_read_val p ts[ti + 4] te[ti + 4] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (((v1 * v2) + v3) & 0xFFFFFFFF) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "add.s64" 7) != 0 || (_pi_eq p os oe "add.u64" 7) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 + v2) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "sub.s64" 7) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 - v2) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "mul.lo.s64" 10) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 * v2) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "div.s64" 7) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (if v2 == 0 then 0 else (v1 / v2) end) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "rem.s64" 7) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (if v2 == 0 then 0 else (v1 % v2) end) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "and.b64" 7) != 0 || (_pi_eq p os oe "and.b32" 7) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 & v2) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "or.b64" 6) != 0 || (_pi_eq p os oe "or.pred" 7) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 | v2) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "xor.b64" 7) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 ^ v2) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "shl.b64" 7) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 << (v2 & 63)) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "shr.s64" 7) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 >> (v2 & 63)) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "shr.u64" 7) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          sh = v2 & 63
-          res = if sh == 0 then v1 else ((v1 >> sh) & ((1 << (64 - sh)) - 1)) end
-          _pi_write_reg p ts[ti + 1] te[ti + 1] res rd r32 f32r fd pr
-        elif (_pi_eq p os oe "min.s64" 7) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (if v1 < v2 then v1 else v2 end) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "max.s64" 7) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (if v1 > v2 then v1 else v2 end) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "neg.s64" 7) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (0 - v1) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "abs.s64" 7) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (if v1 < 0 then (0 - v1) else v1 end) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "selp.b64" 8) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          vp = _pi_read_val p ts[ti + 4] te[ti + 4] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (if vp != 0 then v1 else v2 end) rd r32 f32r fd pr
-        elif (_pi_starts p os oe "setp." 5) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          res = 0
-          if (_pi_eq p os oe "setp.eq.s64" 11) != 0 || (_pi_eq p os oe "setp.eq.b64" 11) != 0; res = if v1 == v2 then 1 else 0 end
-          elif (_pi_eq p os oe "setp.ne.s64" 11) != 0; res = if v1 != v2 then 1 else 0 end
-          elif (_pi_eq p os oe "setp.lt.s64" 11) != 0; res = if v1 < v2 then 1 else 0 end
-          elif (_pi_eq p os oe "setp.le.s64" 11) != 0; res = if v1 <= v2 then 1 else 0 end
-          elif (_pi_eq p os oe "setp.gt.s64" 11) != 0; res = if v1 > v2 then 1 else 0 end
-          elif (_pi_eq p os oe "setp.ge.s64" 11) != 0; res = if v1 >= v2 then 1 else 0 end
-          elif (_pi_eq p os oe "setp.eq.f64" 11) != 0; res = f64_eval_binop 69 v1 v2
-          elif (_pi_eq p os oe "setp.neu.f64" 12) != 0; res = f64_eval_binop 70 v1 v2
-          elif (_pi_eq p os oe "setp.lt.f64" 11) != 0; res = f64_eval_binop 71 v1 v2
-          elif (_pi_eq p os oe "setp.le.f64" 11) != 0; res = f64_eval_binop 72 v1 v2
-          elif (_pi_eq p os oe "setp.gt.f64" 11) != 0; res = f64_eval_binop 73 v1 v2
-          elif (_pi_eq p os oe "setp.ge.f64" 11) != 0; res = f64_eval_binop 74 v1 v2
-          elif (_pi_eq p os oe "setp.eq.f32" 11) != 0; res = f32_eval_binop 83 v1 v2
-          elif (_pi_eq p os oe "setp.neu.f32" 12) != 0; res = f32_eval_binop 84 v1 v2
-          elif (_pi_eq p os oe "setp.lt.f32" 11) != 0; res = f32_eval_binop 85 v1 v2
-          elif (_pi_eq p os oe "setp.le.f32" 11) != 0; res = f32_eval_binop 86 v1 v2
-          elif (_pi_eq p os oe "setp.gt.f32" 11) != 0; res = f32_eval_binop 87 v1 v2
-          elif (_pi_eq p os oe "setp.ge.f32" 11) != 0; res = f32_eval_binop 88 v1 v2
-          else; return -1
-          end
-          _pi_write_reg p ts[ti + 1] te[ti + 1] res rd r32 f32r fd pr
-        elif (_pi_eq p os oe "add.rn.f64" 10) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_binop 65 v1 v2) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "sub.rn.f64" 10) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_binop 66 v1 v2) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "mul.rn.f64" 10) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_binop 67 v1 v2) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "div.rn.f64" 10) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_binop 68 v1 v2) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "neg.f64" 7) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_unop 75 v1) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "cvt.rn.f64.s64" 14) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_unop 76 v1) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "cvt.rzi.s64.f64" 15) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_unop 77 v1) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "sqrt.rn.f64" 11) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_unop 78 v1) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "add.rn.f32" 10) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_binop 79 v1 v2) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "sub.rn.f32" 10) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_binop 80 v1 v2) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "mul.rn.f32" 10) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_binop 81 v1 v2) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "div.rn.f32" 10) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_binop 82 v1 v2) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "neg.f32" 7) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_unop 89 v1) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "cvt.rn.f32.s64" 14) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_unop 90 v1) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "cvt.rzi.s64.f32" 15) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_unop 91 v1) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "sqrt.rn.f32" 11) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_unop 92 v1) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "cvt.rn.f32.f64" 14) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_unop 93 v1) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "cvt.f64.f32" 11) != 0
-          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (f32_eval_unop 94 v1) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "ld.global.b64" 13) != 0
-          addr = _pi_read_addr p ts[ti + 2] te[ti + 2] rd
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (ptr_read_i64 addr 0) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "st.global.b64" 13) != 0
-          addr = _pi_read_addr p ts[ti + 1] te[ti + 1] rd
-          v = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          ptr_write_i64 addr 0 v
-        elif (_pi_eq p os oe "ld.global.u8" 12) != 0
-          addr = _pi_read_addr p ts[ti + 2] te[ti + 2] rd
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (ptr_read_u8 addr 0) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "st.global.u8" 12) != 0
-          addr = _pi_read_addr p ts[ti + 1] te[ti + 1] rd
-          v = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          ptr_write_u8 addr 0 (v & 255)
-        elif (_pi_eq p os oe "ld.global.u16" 13) != 0
-          addr = _pi_read_addr p ts[ti + 2] te[ti + 2] rd
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (ptr_read_u16 addr 0) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "st.global.u16" 13) != 0
-          addr = _pi_read_addr p ts[ti + 1] te[ti + 1] rd
-          v = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          ptr_write_u16 addr 0 (v & 65535)
-        elif (_pi_eq p os oe "ld.global.s32" 13) != 0
-          addr = _pi_read_addr p ts[ti + 2] te[ti + 2] rd
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (ptr_read_i32 addr 0) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "ld.global.u32" 13) != 0 || (_pi_eq p os oe "ld.global.f32" 13) != 0
-          addr = _pi_read_addr p ts[ti + 2] te[ti + 2] rd
-          _pi_write_reg p ts[ti + 1] te[ti + 1] (ptr_read_u32 addr 0) rd r32 f32r fd pr
-        elif (_pi_eq p os oe "st.global.u32" 13) != 0 || (_pi_eq p os oe "st.global.f32" 13) != 0
-          addr = _pi_read_addr p ts[ti + 1] te[ti + 1] rd
-          v = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 f32r fd pr tid cta block_x grid_x
-          ptr_write_u32 addr 0 (v & 0xFFFFFFFF)
-        else
-          return -1
         end
+        ran += 1
+       end
       end
-      ran += 1
+     end
     end
+   end
   end
   return ran
+
+fn _ptx_run_grid_2d (ptx:bytes, pvals:i64[], grid_x, grid_y, block_x, block_y) -> i64 effects(read,write,alloc,trap)
+  return _ptx_run_grid_3d ptx pvals grid_x grid_y 1 block_x block_y 1
+
+fn _ptx_run_grid_1d (ptx:bytes, pvals:i64[], grid_x, block_x) -> i64 effects(read,write,alloc,trap)
+  return _ptx_run_grid_3d ptx pvals grid_x 1 1 block_x 1 1
 
 // --- End-to-End Tests ---
 
@@ -781,5 +885,210 @@ test ptx_f32_ops_nan_cmp_and_all_casts_emit_verify_and_sim
       assert_eq (f64_bits out_d[i]) (f64_bits ed)
     end
     assert_eq out_i[i] ei
+  end
+end
+
+test ptx_2d_3d_grid_and_math_ops_verify_and_sim
+  // 1) 3D grid intrinsic packing across all 15 `gpu_*_{x,y,z}` intrinsics.
+  src3 = bytes_new 1024
+  bytes_push src3 "kernel fn pack3d (out:i64[], w:i64, h:i64, d:i64) effects(read,write)\n"
+  bytes_push src3 "  x = gpu_global_id_x\n"
+  bytes_push src3 "  y = gpu_global_id_y\n"
+  bytes_push src3 "  z = gpu_global_id_z\n"
+  bytes_push src3 "  if x < w && y < h && z < d\n"
+  bytes_push src3 "    idx = ((z * h) + y) * w + x\n"
+  bytes_push src3 "    v = (gpu_tid_x) + (gpu_tid_y << 4) + (gpu_tid_z << 8)\n"
+  bytes_push src3 "    v = v + (gpu_gid_x << 12) + (gpu_gid_y << 16) + (gpu_gid_z << 20)\n"
+  bytes_push src3 "    v = v + (gpu_gsize_x << 24) + (gpu_gsize_y << 28) + (gpu_gsize_z << 32)\n"
+  bytes_push src3 "    v = v + (gpu_grid_x << 36) + (gpu_grid_y << 40) + (gpu_grid_z << 44)\n"
+  bytes_push src3 "    out[idx] = v\n"
+  bytes_push src3 "  end\n"
+  bytes_push src3 "end\n"
+
+  u3:UltraEnv = ultra_new
+  assert_eq (ultra_compile u3 (bytes_ptr src3) (bytes_len src3)) 1
+  ptx3 = bytes_new 8192
+  err3 = bytes_new 256
+  assert_eq (ultra_emit_ptx_kernel u3 "pack3d" 6 ptx3 err3) 1
+  assert_eq (ultra_verify_ptx ptx3 err3) 1
+  assert ((mem_find (bytes_ptr ptx3) (bytes_len ptx3) "%tid.y" 6) >= 0)
+  assert ((mem_find (bytes_ptr ptx3) (bytes_len ptx3) "%tid.z" 6) >= 0)
+  assert ((mem_find (bytes_ptr ptx3) (bytes_len ptx3) "%ctaid.y" 8) >= 0)
+  assert ((mem_find (bytes_ptr ptx3) (bytes_len ptx3) "%ctaid.z" 8) >= 0)
+  assert ((mem_find (bytes_ptr ptx3) (bytes_len ptx3) "%ntid.y" 7) >= 0)
+  assert ((mem_find (bytes_ptr ptx3) (bytes_len ptx3) "%ntid.z" 7) >= 0)
+  assert ((mem_find (bytes_ptr ptx3) (bytes_len ptx3) "%nctaid.y" 9) >= 0)
+  assert ((mem_find (bytes_ptr ptx3) (bytes_len ptx3) "%nctaid.z" 9) >= 0)
+
+  w = 6; h = 5; d = 4
+  out3 = array i64 120
+  pv3 = array i64 4
+  pv3[0] = out3; pv3[1] = w; pv3[2] = h; pv3[3] = d
+  // Launch (2, 3, 2) blocks of (4, 2, 2) = 192 threads covering 6x5x4 = 120 valid cells.
+  assert_eq (_ptx_run_grid_3d ptx3 pv3 2 3 2 4 2 2) 192
+  for z in 0..d
+    for y in 0..h
+      for x in 0..w
+        idx = ((z * h) + y) * w + x
+        tx = x % 4; ty = y % 2; tz = z % 2
+        cx = x / 4; cy = y / 2; cz = z / 2
+        exp = tx + (ty << 4) + (tz << 8) + (cx << 12) + (cy << 16) + (cz << 20) + (4 << 24) + (2 << 28) + (2 << 32) + (2 << 36) + (3 << 40) + (2 << 44)
+        assert_eq out3[idx] exp
+      end
+    end
+  end
+
+  // 2) 2D grid + ALL 17 f32 math ops executed via PTX interpreter.
+  srcm = bytes_new 2048
+  bytes_push srcm "kernel fn math2d (out:f32[], a:f32[], b:f32[], w:i64, h:i64) effects(read,write)\n"
+  bytes_push srcm "  x = gpu_global_id_x\n"
+  bytes_push srcm "  y = gpu_global_id_y\n"
+  bytes_push srcm "  if x < w && y < h\n"
+  bytes_push srcm "    idx = (y * w) + x\n"
+  bytes_push srcm "    va = a[idx]; vb = b[idx]\n"
+  bytes_push srcm "    r = sqrt(abs(va) + 1.0f32) + rsqrt(abs(vb) + 1.0f32)\n"
+  bytes_push srcm "    r = r + floor(va) + ceil(vb) + min(va, vb) + max(va, vb)\n"
+  bytes_push srcm "    r = r + sin(va) + cos(vb) + tan(va * 0.25f32) + exp(va * 0.1f32) + log(abs(vb) + 1.0f32)\n"
+  bytes_push srcm "    r = r + pow(abs(va) + 1.0f32, 0.5f32) + tanh(va * 0.5f32) + atan2(va, vb + 1.0f32)\n"
+  bytes_push srcm "    out[idx] = clamp(fma(r, 0.5f32, vb), -100.0f32, 100.0f32)\n"
+  bytes_push srcm "  end\n"
+  bytes_push srcm "end\n"
+
+  um:UltraEnv = ultra_new
+  assert_eq (ultra_compile um (bytes_ptr srcm) (bytes_len srcm)) 1
+  ptxm = bytes_new 16384
+  errm = bytes_new 256
+  assert_eq (ultra_emit_ptx_kernel um "math2d" 6 ptxm errm) 1
+  assert_eq (ultra_verify_ptx ptxm errm) 1
+  assert ((mem_find (bytes_ptr ptxm) (bytes_len ptxm) "rsqrt.approx.f32" 16) >= 0)
+  assert ((mem_find (bytes_ptr ptxm) (bytes_len ptxm) "sin.approx.f32" 14) >= 0)
+  assert ((mem_find (bytes_ptr ptxm) (bytes_len ptxm) "cos.approx.f32" 14) >= 0)
+  assert ((mem_find (bytes_ptr ptxm) (bytes_len ptxm) "ex2.approx.f32" 14) >= 0)
+  assert ((mem_find (bytes_ptr ptxm) (bytes_len ptxm) "lg2.approx.f32" 14) >= 0)
+  assert ((mem_find (bytes_ptr ptxm) (bytes_len ptxm) "fma.rn.f32" 10) >= 0)
+
+  mw = 4; mh = 4
+  oa = array f32 16; ia = array f32 16; ib = array f32 16
+  for i in 0..16
+    ia[i] = f32_from_f64 ((f64_from_i64 (i - 7)) * 0.35)
+    ib[i] = f32_from_f64 ((f64_from_i64 ((i % 5) - 2)) * 0.4)
+  end
+  pvm = array i64 5
+  pvm[0] = oa; pvm[1] = ia; pvm[2] = ib; pvm[3] = mw; pvm[4] = mh
+  assert_eq (_ptx_run_grid_2d ptxm pvm 2 2 2 2) 16
+  // Verify finite non-trivial outputs and exact spot-check at i=7 (va=0, vb=0):
+  // sqrt(1)+rsqrt(1)+floor(0)+ceil(0)+0+0+sin(0)+cos(0)+tan(0)+exp(0)+log(1)+pow(1,0.5)+tanh(0)+atan2(0,1)
+  // = 1 + 1 + 0 + 0 + 0 + 0 + 0 + 1 + 0 + 1 + 0 + 1 + 0 + 0 = 5.0; clamp(fma(5.0, 0.5, 0), -100, 100) = 2.5
+  d7 = (f64_from_f32 oa[7]) - 2.5
+  if d7 < 0.0; d7 = 0.0 - d7; end
+  assert (d7 < 0.001)
+
+  // 3) Native PTX f64 math ops (rsqrt/floor/ceil/min/max/fma/clamp/abs) + fail-closed on f64 sin.
+  srcd = bytes_new 1024
+  bytes_push srcd "kernel fn math_f64 (out:f64[], x:f64[], n:i64) effects(read,write)\n"
+  bytes_push srcd "  i = gpu_global_id_x\n"
+  bytes_push srcd "  if i < n\n"
+  bytes_push srcd "    v = x[i]\n"
+  bytes_push srcd "    r = fma(rsqrt(abs(v) + 1.0), 2.0, floor(v) + ceil(v))\n"
+  bytes_push srcd "    out[i] = clamp(min(r, max(v, 10.0)), -50.0, 50.0)\n"
+  bytes_push srcd "  end\n"
+  bytes_push srcd "end\n"
+
+  ud:UltraEnv = ultra_new
+  assert_eq (ultra_compile ud (bytes_ptr srcd) (bytes_len srcd)) 1
+  ptxd = bytes_new 8192
+  errd = bytes_new 256
+  assert_eq (ultra_emit_ptx_kernel ud "math_f64" 8 ptxd errd) 1
+  assert_eq (ultra_verify_ptx ptxd errd) 1
+  od = array f64 4; xd = array f64 4
+  xd[0] = 3.0; xd[1] = -3.0; xd[2] = 0.0; xd[3] = 8.25
+  pvd = array i64 3
+  pvd[0] = od; pvd[1] = xd; pvd[2] = 4
+  assert_eq (_ptx_run_grid_1d ptxd pvd 1 4) 4
+  // x[0] = 3.0: rsqrt(4)*2 + 3 + 3 = 7.0; min(7.0, 10.0) = 7.0
+  assert_eq (f64_bits od[0]) (f64_bits 7.0)
+  // x[2] = 0.0: rsqrt(1)*2 + 0 + 0 = 2.0
+  assert_eq (f64_bits od[2]) (f64_bits 2.0)
+
+  // Fail-closed: f64 sin in PTX must fail cleanly.
+  src_bad = bytes_new 512
+  bytes_push src_bad "kernel fn bad_f64_sin (out:f64[], x:f64[], n:i64) effects(read,write)\n"
+  bytes_push src_bad "  i = gpu_global_id_x\n"
+  bytes_push src_bad "  if i < n; out[i] = sin(x[i]); end\n"
+  bytes_push src_bad "end\n"
+  ub:UltraEnv = ultra_new
+  assert_eq (ultra_compile ub (bytes_ptr src_bad) (bytes_len src_bad)) 1
+  ptxb = bytes_new 4096
+  errb = bytes_new 256
+  assert_eq (ultra_emit_ptx_kernel ub "bad_f64_sin" 11 ptxb errb) 0
+  assert ((bytes_len errb) > 0)
+end
+
+test ptx_nbody_2d_example_executes_against_cpu
+  // Compile the actual flagship `examples/gpu_nbody/main.ultra` kernels to PTX 7.5
+  // and execute 1 full step (N=16, tile=4, tiles=4 -> 2D 16x4 force grid + 1D 16 integrate grid)
+  // via `_ptx_run_grid_2d` / `_ptx_run_grid_1d` against a CPU reference.
+  full:bytes = file_read "examples/gpu_nbody/main.ultra" 29
+  assert (full != 0 && (bytes_len full) > 0)
+  fp = bytes_ptr full; fl = bytes_len full
+  ks = mem_find fp fl "kernel fn nbody_tile_force" 26
+  ke = mem_find fp fl "// Deterministic initial galaxy" 31
+  assert (ks >= 0 && ke > ks)
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (fp + ks) (ke - ks)) 1
+  ptx_f = bytes_new 16384; ptx_i = bytes_new 16384; err = bytes_new 256
+  assert_eq (ultra_emit_ptx_kernel u "nbody_tile_force" 16 ptx_f err) 1
+  assert_eq (ultra_verify_ptx ptx_f err) 1
+  assert_eq (ultra_emit_ptx_kernel u "nbody_integrate" 15 ptx_i err) 1
+  assert_eq (ultra_verify_ptx ptx_i err) 1
+
+  n = 16; tile = 4; tiles = 4
+  eps2:f32 = 0.05f32; dt:f32 = 0.01f32; vmax:f32 = 25.0f32
+  pos = array f32 64; vel = array f32 64; acc = array f32 256
+  cpos = array f32 64; cvel = array f32 64
+  for i in 0..n
+    fi = f64_from_i64 i
+    x = 0.5 + (0.2 * fi); y = (f64_from_bits (sf.f64_sin (f64_bits (fi * 0.5)))) * 1.2; z = 0.1 * (f64_from_bits (sf.f64_cos (f64_bits fi))); m = 1.0
+    bi = i * 4
+    pos[bi] = f32_from_f64 x; pos[bi + 1] = f32_from_f64 y; pos[bi + 2] = f32_from_f64 z; pos[bi + 3] = f32_from_f64 m
+    vel[bi] = 0.1f32; vel[bi + 1] = -0.05f32; vel[bi + 2] = 0.0f32; vel[bi + 3] = 0.0f32
+    cpos[bi] = pos[bi]; cpos[bi + 1] = pos[bi + 1]; cpos[bi + 2] = pos[bi + 2]; cpos[bi + 3] = pos[bi + 3]
+    cvel[bi] = vel[bi]; cvel[bi + 1] = vel[bi + 1]; cvel[bi + 2] = vel[bi + 2]; cvel[bi + 3] = vel[bi + 3]
+  end
+
+  pvf = array i64 6
+  pvf[0] = acc; pvf[1] = pos; pvf[2] = n; pvf[3] = tile; pvf[4] = tiles; pvf[5] = f32_bits eps2
+  assert_eq (_ptx_run_grid_2d ptx_f pvf 4 2 4 2) 64
+
+  pvi = array i64 7
+  pvi[0] = pos; pvi[1] = vel; pvi[2] = acc; pvi[3] = n; pvi[4] = tiles; pvi[5] = f32_bits dt; pvi[6] = f32_bits vmax
+  assert_eq (_ptx_run_grid_1d ptx_i pvi 1 16) 16
+
+  // CPU reference for body 0..n
+  for i in 0..n
+    bi = i * 4
+    xi = f64_from_f32 cpos[bi]; yi = f64_from_f32 cpos[bi + 1]; zi = f64_from_f32 cpos[bi + 2]
+    ax = 0.0; ay = 0.0; az = 0.0
+    for j in 0..n
+      bj = j * 4
+      dx = (f64_from_f32 cpos[bj]) - xi
+      dy = (f64_from_f32 cpos[bj + 1]) - yi
+      dz = (f64_from_f32 cpos[bj + 2]) - zi
+      r2 = (dx * dx) + (dy * dy) + (dz * dz) + (f64_from_f32 eps2)
+      ir = 1.0 / (sqrt r2)
+      s = (f64_from_f32 cpos[bj + 3]) * ir * ir * ir
+      ax = ax + (dx * s); ay = ay + (dy * s); az = az + (dz * s)
+    end
+    nvx = (f64_from_f32 cvel[bi]) + (ax * (f64_from_f32 dt))
+    nvy = (f64_from_f32 cvel[bi + 1]) + (ay * (f64_from_f32 dt))
+    nvz = (f64_from_f32 cvel[bi + 2]) + (az * (f64_from_f32 dt))
+    ex = xi + (nvx * (f64_from_f32 dt))
+    ey = yi + (nvy * (f64_from_f32 dt))
+    ez = zi + (nvz * (f64_from_f32 dt))
+    dx = (f64_from_f32 pos[bi]) - ex; if dx < 0.0; dx = 0.0 - dx; end
+    dy = (f64_from_f32 pos[bi + 1]) - ey; if dy < 0.0; dy = 0.0 - dy; end
+    dz = (f64_from_f32 pos[bi + 2]) - ez; if dz < 0.0; dz = 0.0 - dz; end
+    assert (dx < 0.0005 && dy < 0.0005 && dz < 0.0005)
   end
 end

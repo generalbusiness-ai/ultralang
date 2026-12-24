@@ -66,19 +66,33 @@ end
 - A `kernel fn` may call `effects(pure)` helper functions defined in the same compilation unit (lowered as device helper functions in MSL/PTX, or inlined by Tier 1 IR inlining).
 - Effect contract: `kernel fn` permits only `pure`, `read`, and `write` (and `trap` for checked integer div/mod); `alloc`, `io`, `state`, and custom host effects are rejected fail-closed at compile time.
 
-### 3.2 Grid & Thread Intrinsics (Slice 1)
+### 3.2 Grid & Thread Intrinsics (Slices 1 & 3a)
 
-Pure `i64`-returning built-ins valid only inside `kernel fn` (rejected on CPU targets fail-closed):
+Pure `i64`-returning built-ins valid only inside `kernel fn` (rejected on CPU targets fail-closed). All five axes are supported in 1D (`_x`), 2D (`_y`), and 3D (`_z`):
 
-| Intrinsic | Meaning | Metal MSL | CUDA PTX |
-|---|---|---|---|
-| `gpu_global_id_x` | Global 1D thread index | `uint _gid [[thread_position_in_grid]]` | `mad.lo.u32` (`%ctaid.x * %ntid.x + %tid.x`) |
-| `gpu_tid_x` | Thread index within block/threadgroup | `uint _tid [[thread_position_in_threadgroup]]` | `%tid.x` |
-| `gpu_gid_x` | Block / threadgroup index in grid | `uint _bid [[threadgroup_position_in_grid]]` | `%ctaid.x` |
-| `gpu_gsize_x` | Threads per block / threadgroup | `uint _bsz [[threads_per_threadgroup]]` | `%ntid.x` |
-| `gpu_grid_x` | Number of blocks / threadgroups in grid | `uint _grd [[threadgroups_per_grid]]` | `%nctaid.x` |
+| Intrinsic (`a` ∈ `{x, y, z}`) | Meaning | Metal MSL | CUDA PTX | WebGPU WGSL |
+|---|---|---|---|---|
+| `gpu_global_id_a` | Global thread index | `_gid.a` (`[[thread_position_in_grid]]`, `uint` for 1D, `uint3` for 2D/3D) | `mad.lo.u32` (`%ctaid.a * %ntid.a + %tid.a`) | `_gid.a` (`@builtin(global_invocation_id)`) |
+| `gpu_tid_a` | Thread index within block/workgroup | `_tid.a` (`[[thread_position_in_threadgroup]]`) | `%tid.a` | `_lid.a` (`@builtin(local_invocation_id)`) |
+| `gpu_gid_a` | Block / workgroup index in grid | `_bid.a` (`[[threadgroup_position_in_grid]]`) | `%ctaid.a` | `_wid.a` (`@builtin(workgroup_id)`) |
+| `gpu_gsize_a` | Threads per block / workgroup | `_bsz.a` (`[[threads_per_threadgroup]]`) | `%ntid.a` | `_uk_wg_size_x` (`64i`) for 1D; `8i`/`8i`/`1i` for 2D; `4i` for 3D |
+| `gpu_grid_a` | Number of blocks / workgroups in grid | `_grd.a` (`[[threadgroups_per_grid]]`) | `%nctaid.a` | `_nwg.a` (`@builtin(num_workgroups)`) |
 
-Slice 1 exposes 1D (`_x`) intrinsics; Slice 3 adds `_y` and `_z`.
+### 3.2.1 GPU Math Intrinsics (Slice 3a)
+
+Inside `kernel fn`, standard math intrinsics (bare names or `gpu_*`-prefixed aliases, e.g., `rsqrt(x)` / `gpu_rsqrt(x)`) lower directly to native GPU instructions on `f32` (and native `f64` subset on PTX):
+
+| Intrinsic | Arity | Metal MSL (`f32`) | WebGPU WGSL (`f32`) | CUDA PTX (`f32` / `f64`) |
+|---|---|---|---|---|
+| `sqrt` | 1 | `metal::precise::sqrt` | `sqrt` | `sqrt.rn.f32` / `sqrt.rn.f64` |
+| `rsqrt` | 1 | `metal::precise::rsqrt` | `inverseSqrt` | `rsqrt.approx.f32` / `1.0 / sqrt.rn.f64` |
+| `floor`, `ceil` | 1 | `metal::floor`, `metal::ceil` | `floor`, `ceil` | `cvt.rmi.*`, `cvt.rpi.*` (`f32` & `f64`) |
+| `abs`, `min`, `max` | 1 / 2 | `metal::abs`, `metal::min`, `metal::max` | `abs`, `min`, `max` | `abs.*`, `min.*`, `max.*` (`f32` & `f64`) |
+| `fma` / `mad`, `clamp` | 3 | `metal::fma`, `metal::clamp` | `fma`, `clamp` | `fma.rn.*`, `max+min` (`f32` & `f64`) |
+| `sin`, `cos`, `tan`, `exp`, `log`, `pow`, `tanh`, `atan2` | 1 / 2 | `metal::precise::*` | WGSL built-in `*` | `f32` SFU `.approx` / branchless minimax `atan2`; `f64` rejected fail-closed |
+
+- Non-float arguments, mixed `f32`/`f64` arguments, wrong arity, or `gpu_*` calls outside `kernel fn` fail closed at compile time.
+- `f64` math is rejected fail-closed on Metal and WGSL (no hardware `double`), and `f64` transcendentals are rejected fail-closed on PTX (no native PTX ISA instruction).
 
 ### 3.3 Allowed vs. Forbidden Inside GPU Kernels (Fail-Closed)
 
@@ -287,7 +301,7 @@ Extend `lib/compiler/target_desc.ultra` cleanly without disturbing existing targ
 
 ### 6.1.1 WebGPU WGSL Compute Backend (`--target wgsl`, ID `13`)
 `lib/compiler/wgsl.ultra` + `lib/compiler/wgsl_verify.ultra` mirror `metal.ultra` using the same 4-mode zero-goto structured CFG (Mode 0 linear, Mode 1 DAG `if`/`else`, Mode 1.5 single natural loop `loop { ... }`, Mode 2 `switch (_pc)` inside `loop`) and emit deterministic WGSL 1.0 compute shaders:
-- **Entry point & workgroup size:** `@compute @workgroup_size(64) fn <name>(...)` with `const _uk_wg_size_x: i32 = 64i;`. `gpu_global_id_x` → `_gid.x` (`@builtin(global_invocation_id)`), `gpu_tid_x` → `_lid.x` (`@builtin(local_invocation_id)`), `gpu_gid_x` → `_wid.x` (`@builtin(workgroup_id)`), `gpu_grid_x` → `_nwg.x` (`@builtin(num_workgroups)`), and `gpu_gsize_x` → `_uk_wg_size_x` (`64i`).
+- **Entry point & workgroup size:** `@compute @workgroup_size(64) fn <name>(...)` for 1D kernels (`const _uk_wg_size_x: i32 = 64i;`), `@workgroup_size(8, 8, 1)` when any `_y` grid intrinsic is used, and `@workgroup_size(4, 4, 4)` when any `_z` grid intrinsic is used (all 64 invocations/workgroup). Grid intrinsics map to `_gid.{x,y,z}` (`@builtin(global_invocation_id)`), `_lid.{x,y,z}` (`@builtin(local_invocation_id)`), `_wid.{x,y,z}` (`@builtin(workgroup_id)`), `_nwg.{x,y,z}` (`@builtin(num_workgroups)`), and constant workgroup extents (`gpu_gsize_*`).
 - **Bindings & alignment:** Storage buffers as `@group(0) @binding(k) var<storage, read_write> p<k>: array<T>` (`T` ∈ `i32`, `u32`, `f32`); scalar parameters packed into a 16-byte-aligned `@group(0) @binding(N) var<uniform> _a: _uk_args_<name>` struct (explicit `_pad*: u32` words pad to multiples of 16 bytes; identifiers use single leading `_` per WGSL 1.0 §3.3).
 - **Strict 32-bit fail-closed types:** Core WebGPU WGSL has no 64-bit `i64`/`f64`; `wgsl.ultra` rejects `f64`, `i64[]`, `i64` scalar parameters, out-of-range 64-bit integer constants, and sub-32-bit storage buffers (`u8[]`/`u16[]`) fail-closed with clear diagnostics.
 - **Verification & example:** `ultra_verify_wgsl` checks `@compute`/`@workgroup_size`, balanced delimiters, zero `goto`/`i64`/`u64`/`f64`/`double`/`__*`, unique `@group`/`@binding`, and declared-before-use `var<storage`/`var<uniform`. `examples/wgsl_compute/` provides a single-source `vec_fma_f32` kernel, checked-in golden `vec_fma.wgsl`, and zero-dependency browser/Deno WebGPU runner (`web/index.html`, `web/run.js`).
@@ -329,9 +343,13 @@ Extend `lib/compiler/target_desc.ultra` cleanly without disturbing existing targ
 - **Validation:** Pinned-subset PTX CPU grid interpreter in `tests/compiler/ptx_test.ultra` (runs on every CI host) + optional `ptxas` oracle check.
 - **Linux Runtime:** Opt-in dynamic ELF64 emission (`PT_INTERP` + `DT_NEEDED libc.so.6` + `dlopen`/`dlsym` GOT) in `lib/binfmt/elf.ultra` + `lib/compiler/x86_64.ultra`; `lib/std/gpu/cuda.ultra` loading `libcuda.so.1` (`cuModuleLoadDataEx`, `cuLaunchKernel`); live `saxpy` + `daxpy` (`f64`) verification on NVIDIA Linux.
 
-### Slice 3 — Broader Types, Shared Memory, Barriers & Atomics
-- 2D/3D grid intrinsics (`_y`, `_z`), `struct C` (RFD0028) uniform/storage buffer parameters, `u8`/`i16`/`u16` buffer indexing, GPU math intrinsics (`sqrt`, `fma`, `min`, `max`, `abs`, `sin`/`cos`/`exp`/`log` mapped to MSL/PTX builtins).
-- Workgroup/block shared memory (`shared array f32 N` → MSL `threadgroup`, PTX `.shared`), workgroup barrier (`gpu_barrier` → `threadgroup_barrier(mem_flags::mem_threadgroup)` / `bar.sync 0`), and device atomics (`atomic_add`/`atomic_cas` on `device`/`.global` buffers).
+### Slice 3a — 2D/3D Grids + GPU Math Intrinsics + Flagship N-Body Example *(Landed)*
+- **2D/3D grid intrinsics** (`gpu_{global_id,tid,gid,gsize,grid}_{y,z}`) across IR, Metal (`uint3` attributes + `metal_launch_2d`/`metal_launch_3d` in `lib/std/gpu/metal.ultra`), CUDA PTX (`%tid`/`%ctaid`/`%ntid`/`%nctaid` `.y/.z` + 2D/3D PTX CPU grid interpreter in `tests/compiler/ptx_test.ultra`), and WebGPU WGSL (`@workgroup_size(8, 8, 1)` / `(4, 4, 4)`).
+- **17 GPU math intrinsics** (`sqrt`, `rsqrt`, `floor`, `ceil`, `abs`, `min`, `max`, `fma`/`mad`, `sin`, `cos`, `tan`, `exp`, `log`, `pow`, `tanh`, `clamp`, `atan2`, bare or `gpu_*`-prefixed) across Metal, PTX, and WGSL with fail-closed arity/type/`f64` diagnostics.
+- **Flagship example `examples/gpu_nbody/`:** Single-source 2D tiled gravitational N-body simulation (`nbody_tile_force` on a `256x16` 2D grid + `nbody_integrate`), verified live on Apple Metal, Deno WebGPU (`examples/gpu_nbody/nbody.wgsl` + `web/run.js` / `web/index.html`), and the PTX 2D CPU interpreter, alongside cross-backend `tests/compiler/gpu_grid_math_test.ultra`.
+
+### Slice 3b — Shared Memory, Barriers, Atomics & `struct C` Uniforms *(Planned)*
+- `struct C` (RFD0028) uniform/storage buffer parameters, workgroup/block shared memory (`shared array f32 N` → MSL `threadgroup`, PTX `.shared`, WGSL `var<workgroup>`), workgroup barrier (`gpu_barrier` → `threadgroup_barrier` / `bar.sync 0` / `workgroupBarrier()`), and device atomics (`atomic_add`/`atomic_cas`).
 
 ### Slice 4 — Unified `std/gpu` Ergonomics & Embedded Multi-Target Kernels
 - Unified cross-platform `std/gpu` linear `GpuBuf<T>` / `GpuStream` API dispatching transparently to Metal on macOS and CUDA on Linux/Windows.

@@ -111,8 +111,52 @@ fn ultra_metal_emit_header (out:bytes) -> i64 effects(read,write,alloc)
   bytes_push out "#include <metal_stdlib>\nusing namespace metal;\n"
   return 0
 
+// Return expected arity (1..3) if `bid` is a GPU f32 math builtin (280..295), else 0.
+fn __msl_f32_math_arity (bid) -> i64 effects(pure)
+  if (bid >= 280 && bid <= 288) || bid == 295; return 1; end
+  if bid >= 289 && bid <= 292; return 2; end
+  if bid == 293 || bid == 294; return 3; end
+  return 0
+end
+
+// Map GPU grid builtin ID (`260..264` for X, `270..279` for Y/Z) to attribute slot `1..5` (0 if none)
+// and axis bit `1=x, 2=y, 4=z` in `out_ax[0]`.
+fn __msl_grid_bid_info (bid, out_ax:i64[]) -> i64 effects(write)
+  if bid >= 260 && bid <= 264
+    out_ax[0] = 1
+    return bid - 259
+  end
+  if bid >= 270 && bid <= 279
+    off = bid - 270
+    out_ax[0] = if (off & 1) == 0 then 2 else 4 end
+    return (off >> 1) + 1
+  end
+  return 0
+end
+
+fn __msl_push_f32_math_name (out:bytes, bid) -> i64 effects(read,write,alloc)
+  if bid == 280; bytes_push out "metal::precise::rsqrt"
+  elif bid == 281; bytes_push out "metal::floor"
+  elif bid == 282; bytes_push out "metal::ceil"
+  elif bid == 283; bytes_push out "metal::precise::sin"
+  elif bid == 284; bytes_push out "metal::precise::cos"
+  elif bid == 285; bytes_push out "metal::precise::tan"
+  elif bid == 286; bytes_push out "metal::precise::exp"
+  elif bid == 287; bytes_push out "metal::precise::log"
+  elif bid == 288; bytes_push out "metal::precise::tanh"
+  elif bid == 289; bytes_push out "metal::fmin"
+  elif bid == 290; bytes_push out "metal::fmax"
+  elif bid == 291; bytes_push out "metal::precise::pow"
+  elif bid == 292; bytes_push out "metal::precise::atan2"
+  elif bid == 293; bytes_push out "metal::fma"
+  elif bid == 294; bytes_push out "metal::clamp"
+  else; bytes_push out "metal::fabs"
+  end
+  return 0
+end
+
 // Emit one non-branch IR instruction at `pc` inside the structured MSL body.
-fn __msl_emit_insn (u:UltraEnv, cv:vec, pc, slot_pk:i64[], arg_s:i64[], const_val:i64[], out:bytes, depth) -> i64 effects(read,write,alloc)
+fn __msl_emit_insn (u:UltraEnv, cv:vec, pc, slot_pk:i64[], arg_s:i64[], const_val:i64[], used_intr:i64[], out:bytes, depth) -> i64 effects(read,write,alloc)
   op = cv[pc]
   dst = cv[pc + 1]
   a = cv[pc + 2]
@@ -213,20 +257,43 @@ fn __msl_emit_insn (u:UltraEnv, cv:vec, pc, slot_pk:i64[], arg_s:i64[], const_va
     fnl:vec = u.fn_name_len
     ik = __msl_match_intrinsic ((bytes_ptr fnb) + fno[a]) fnl[a]
     __msl_push_v out dst
-    if ik == 1; bytes_push out " = (long)_gid;\n"
-    elif ik == 2; bytes_push out " = (long)_tid;\n"
-    elif ik == 3; bytes_push out " = (long)_bid;\n"
-    elif ik == 4; bytes_push out " = (long)_bsz;\n"
-    else; bytes_push out " = (long)_grd;\n"
+    bytes_push out " = (long)"
+    if ik == 1; bytes_push out "_gid"
+    elif ik == 2; bytes_push out "_tid"
+    elif ik == 3; bytes_push out "_bid"
+    elif ik == 4; bytes_push out "_bsz"
+    else; bytes_push out "_grd"
     end
-  elif op == 45 && a >= 260 && a <= 264 && b == 0
+    if (used_intr[ik] & 6) != 0; bytes_push out ".x"; end
+    bytes_push out ";\n"
+  elif op == 45 && ((a >= 260 && a <= 264) || (a >= 270 && a <= 279)) && b == 0
+    ax_b = array i64 1
+    ik = __msl_grid_bid_info a ax_b
     __msl_push_v out dst
-    if a == 260; bytes_push out " = (long)_gid;\n"
-    elif a == 261; bytes_push out " = (long)_tid;\n"
-    elif a == 262; bytes_push out " = (long)_bid;\n"
-    elif a == 263; bytes_push out " = (long)_bsz;\n"
-    else; bytes_push out " = (long)_grd;\n"
+    bytes_push out " = (long)"
+    if ik == 1; bytes_push out "_gid"
+    elif ik == 2; bytes_push out "_tid"
+    elif ik == 3; bytes_push out "_bid"
+    elif ik == 4; bytes_push out "_bsz"
+    else; bytes_push out "_grd"
     end
+    if (used_intr[ik] & 6) != 0
+      if ax_b[0] == 1; bytes_push out ".x"
+      elif ax_b[0] == 2; bytes_push out ".y"
+      else; bytes_push out ".z"
+      end
+    end
+    bytes_push out ";\n"
+  elif op == 45 && a >= 280 && a <= 295
+    // GPU f32 math intrinsic (RFD0031 Slice 3a; fast-math-safe `metal::precise::*` / `metal::*`).
+    __msl_push_v out dst; bytes_push out " = (long)(ulong)as_type<uint>("
+    __msl_push_f32_math_name out a
+    bytes_push out "("
+    for mi in 0..b
+      if mi != 0; bytes_push out ", "; end
+      bytes_push out "as_type<float>((uint)"; __msl_push_v out arg_s[mi]; bytes_push out ")"
+    end
+    bytes_push out "));\n"
   elif op == 30
     bytes_push out "return;\n"
   elif op == 37
@@ -388,14 +455,14 @@ fn __msl_emit_insn (u:UltraEnv, cv:vec, pc, slot_pk:i64[], arg_s:i64[], const_va
   return 0
 
 // Emit all non-branch body instructions of basic block `bb` (stopping before trailing JMP/JZ/RET).
-fn __msl_emit_bb_body (u:UltraEnv, cv:vec, start_pc, bs, be, slot_pk:i64[], arg_s:i64[], const_val:i64[], out:bytes, depth) -> i64 effects(read,write,alloc)
+fn __msl_emit_bb_body (u:UltraEnv, cv:vec, start_pc, bs, be, slot_pk:i64[], arg_s:i64[], const_val:i64[], used_intr:i64[], out:bytes, depth) -> i64 effects(read,write,alloc)
   for idx in bs..be
     pc = start_pc + (idx << 2)
     op = cv[pc]
     if op == 26 || op == 27 || op == 30
       break
     end
-    __msl_emit_insn u cv pc slot_pk arg_s const_val out depth
+    __msl_emit_insn u cv pc slot_pk arg_s const_val used_intr out depth
   end
   return 0
 
@@ -458,10 +525,10 @@ fn __msl_can_struct_region (bb_term_op:i64[], bb_tgt:i64[], lo, hi, n_bb, loop_h
   return 1
 
 // Emit a validated structured region `[lo .. hi)` using native MSL `if`/`else`/`break`/`continue`/`return`.
-fn __msl_emit_struct_region (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_end:i64[], bb_term_op:i64[], bb_cond:i64[], bb_tgt:i64[], slot_pk:i64[], arg_s:i64[], const_val:i64[], lo, hi, n_bb, loop_hdr, loop_exit, out:bytes, depth) -> i64 effects(read,write,alloc)
+fn __msl_emit_struct_region (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_end:i64[], bb_term_op:i64[], bb_cond:i64[], bb_tgt:i64[], slot_pk:i64[], arg_s:i64[], const_val:i64[], used_intr:i64[], lo, hi, n_bb, loop_hdr, loop_exit, out:bytes, depth) -> i64 effects(read,write,alloc)
   b = lo
   while b < hi
-    __msl_emit_bb_body u cv start_pc bb_start[b] bb_end[b] slot_pk arg_s const_val out depth
+    __msl_emit_bb_body u cv start_pc bb_start[b] bb_end[b] slot_pk arg_s const_val used_intr out depth
     top = bb_term_op[b]
     cond = bb_cond[b]
     tgt = bb_tgt[b]
@@ -499,18 +566,18 @@ fn __msl_emit_struct_region (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_en
           join_b = bb_tgt[prev]
           __msl_indent out depth
           bytes_push out "if ("; __msl_push_v out cond; bytes_push out " != 0L) {\n"
-          __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val (b + 1) prev n_bb loop_hdr loop_exit out (depth + 1)
-          __msl_emit_bb_body u cv start_pc bb_start[prev] bb_end[prev] slot_pk arg_s const_val out (depth + 1)
+          __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val used_intr (b + 1) prev n_bb loop_hdr loop_exit out (depth + 1)
+          __msl_emit_bb_body u cv start_pc bb_start[prev] bb_end[prev] slot_pk arg_s const_val used_intr out (depth + 1)
           __msl_indent out depth
           bytes_push out "} else {\n"
-          __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val tgt join_b n_bb loop_hdr loop_exit out (depth + 1)
+          __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val used_intr tgt join_b n_bb loop_hdr loop_exit out (depth + 1)
           __msl_indent out depth
           bytes_push out "}\n"
           b = join_b
         else
           __msl_indent out depth
           bytes_push out "if ("; __msl_push_v out cond; bytes_push out " != 0L) {\n"
-          __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val (b + 1) tgt n_bb loop_hdr loop_exit out (depth + 1)
+          __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val used_intr (b + 1) tgt n_bb loop_hdr loop_exit out (depth + 1)
           __msl_indent out depth
           bytes_push out "}\n"
           b = tgt
@@ -524,7 +591,7 @@ fn __msl_emit_struct_region (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_en
 
 // Emit Mode 2 general CFG fallback: `int __pc = 0; while (true) { switch (__pc) { ... } }`.
 // Handles arbitrary nested loops, multiple loops, and irreducible CFGs with zero `goto`/labels.
-fn __msl_emit_switch_cfg (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_end:i64[], bb_term_op:i64[], bb_cond:i64[], bb_tgt:i64[], slot_pk:i64[], arg_s:i64[], const_val:i64[], n_bb, out:bytes) -> i64 effects(read,write,alloc)
+fn __msl_emit_switch_cfg (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_end:i64[], bb_term_op:i64[], bb_cond:i64[], bb_tgt:i64[], slot_pk:i64[], arg_s:i64[], const_val:i64[], used_intr:i64[], n_bb, out:bytes) -> i64 effects(read,write,alloc)
   bytes_push out "  int __pc = 0;\n"
   bytes_push out "  while (true) {\n"
   bytes_push out "    switch (__pc) {\n"
@@ -532,7 +599,7 @@ fn __msl_emit_switch_cfg (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_end:i
     bytes_push out "      case "
     bytes_push_i64 out b
     bytes_push out ":\n"
-    __msl_emit_bb_body u cv start_pc bb_start[b] bb_end[b] slot_pk arg_s const_val out 4
+    __msl_emit_bb_body u cv start_pc bb_start[b] bb_end[b] slot_pk arg_s const_val used_intr out 4
     top = bb_term_op[b]
     cond = bb_cond[b]
     tgt = bb_tgt[b]
@@ -626,6 +693,7 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
   def_is_const = array i64 nl
   const_val = array i64 nl
   is_f32_slot = array i64 nl
+  p0_args = array i64 8
   for pi_0 in 0..ar
     def_cnt[pi_0] = 1
   end
@@ -635,6 +703,9 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
     dst = cv[pc + 1]
     a = cv[pc + 2]
     b = cv[pc + 3]
+    if op == 28
+      if dst >= 0 && dst < 8; p0_args[dst] = a; end
+    end
     if op == 1
       if dst >= 0 && dst < nl
         def_cnt[dst] = def_cnt[dst] + 1
@@ -647,7 +718,12 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
         def_is_const[dst] = 0
       end
     end
-    if op >= 79 && op <= 82
+    if op == 45 && a >= 280 && a <= 295
+      if dst >= 0 && dst < nl; is_f32_slot[dst] = 1; end
+      for mi0 in 0..b
+        if mi0 < 8 && p0_args[mi0] >= 0 && p0_args[mi0] < nl; is_f32_slot[p0_args[mi0]] = 1; end
+      end
+    elif op >= 79 && op <= 82
       if dst >= 0 && dst < nl; is_f32_slot[dst] = 1; end
       if a >= 0 && a < nl; is_f32_slot[a] = 1; end
       if b >= 0 && b < nl; is_f32_slot[b] = 1; end
@@ -716,8 +792,18 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
       if dst >= 0 && dst < 8
         arg_s[dst] = a
       end
-    elif op == 45 && a >= 260 && a <= 264 && b == 0
-      used_intr[a - 259] = 1
+    elif op == 45 && ((a >= 260 && a <= 264) || (a >= 270 && a <= 279)) && b == 0
+      ax_1 = array i64 1
+      ik_1 = __msl_grid_bid_info a ax_1
+      used_intr[ik_1] = used_intr[ik_1] | ax_1[0]
+    elif op == 45 && a >= 300 && a <= 315
+      __msl_set_err err "metal: f64 is not supported on Metal GPUs; use f32" 50
+      return 0
+    elif op == 45 && a >= 280 && a <= 295
+      if (__msl_f32_math_arity a) != b
+        __msl_set_err err "metal: invalid GPU math builtin arity" 37
+        return 0
+      end
     elif op == 45
       if (__msl_is_mem_builtin a b) == 0
         __msl_set_err err "metal: host runtime/alloc/IO builtin is not supported in GPU kernel" 67
@@ -769,7 +855,7 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
         __msl_set_err err "metal: unsupported function call or recursion inside GPU kernel" 63
         return 0
       end
-      used_intr[ik] = 1
+      used_intr[ik] = used_intr[ik] | 1
     elif op == 37
       if a >= 0 && a < nl; slot_pk[a] = __msl_merge_ptr_kind slot_pk[a] 8; end
     elif op == 38
@@ -978,27 +1064,37 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
   end
   if used_intr[1] != 0
     if emitted_param != 0; bytes_push out ",\n"; end
-    bytes_push out "    uint _gid [[thread_position_in_grid]]"
+    if (used_intr[1] & 6) != 0; bytes_push out "    uint3 _gid [[thread_position_in_grid]]"
+    else; bytes_push out "    uint _gid [[thread_position_in_grid]]"
+    end
     emitted_param += 1
   end
   if used_intr[2] != 0
     if emitted_param != 0; bytes_push out ",\n"; end
-    bytes_push out "    uint _tid [[thread_position_in_threadgroup]]"
+    if (used_intr[2] & 6) != 0; bytes_push out "    uint3 _tid [[thread_position_in_threadgroup]]"
+    else; bytes_push out "    uint _tid [[thread_position_in_threadgroup]]"
+    end
     emitted_param += 1
   end
   if used_intr[3] != 0
     if emitted_param != 0; bytes_push out ",\n"; end
-    bytes_push out "    uint _bid [[threadgroup_position_in_grid]]"
+    if (used_intr[3] & 6) != 0; bytes_push out "    uint3 _bid [[threadgroup_position_in_grid]]"
+    else; bytes_push out "    uint _bid [[threadgroup_position_in_grid]]"
+    end
     emitted_param += 1
   end
   if used_intr[4] != 0
     if emitted_param != 0; bytes_push out ",\n"; end
-    bytes_push out "    uint _bsz [[threads_per_threadgroup]]"
+    if (used_intr[4] & 6) != 0; bytes_push out "    uint3 _bsz [[threads_per_threadgroup]]"
+    else; bytes_push out "    uint _bsz [[threads_per_threadgroup]]"
+    end
     emitted_param += 1
   end
   if used_intr[5] != 0
     if emitted_param != 0; bytes_push out ",\n"; end
-    bytes_push out "    uint _grd [[threadgroups_per_grid]]"
+    if (used_intr[5] & 6) != 0; bytes_push out "    uint3 _grd [[threadgroups_per_grid]]"
+    else; bytes_push out "    uint _grd [[threadgroups_per_grid]]"
+    end
     emitted_param += 1
   end
   if emitted_param != 0
@@ -1039,7 +1135,7 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
   emitted_cfg = 0
   if n_bb == 1 && has_any_br == 0
     // Mode 0: Linear single basic block
-    __msl_emit_bb_body u cv start_pc bb_start[0] bb_end[0] slot_pk arg_s const_val out 1
+    __msl_emit_bb_body u cv start_pc bb_start[0] bb_end[0] slot_pk arg_s const_val used_intr out 1
     if bb_term_op[0] == 30
       bytes_push out "  return;\n"
     end
@@ -1047,7 +1143,7 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
   elif is_dag != 0
     // Mode 1: Forward acyclic DAG -> native structured `if` / `if-else`
     if (__msl_can_struct_region bb_term_op bb_tgt 0 n_bb n_bb -1 -1 0) != 0
-      __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val 0 n_bb n_bb -1 -1 out 1
+      __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val used_intr 0 n_bb n_bb -1 -1 out 1
       emitted_cfg = 1
     end
   else
@@ -1087,14 +1183,14 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
         end
         if pre_jumps_past == 0
           if (__msl_can_struct_region bb_term_op bb_tgt 0 h n_bb -1 -1 0) != 0 && (__msl_can_struct_region bb_term_op bb_tgt lend n_bb n_bb -1 -1 0) != 0
-            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val 0 h n_bb -1 -1 out 1
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val used_intr 0 h n_bb -1 -1 out 1
             bytes_push out "  while (true) {\n"
-            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val h lend n_bb h lend out 2
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val used_intr h lend n_bb h lend out 2
             if bb_term_op[lend - 1] == 0
               bytes_push out "    break;\n"
             end
             bytes_push out "  }\n"
-            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val lend n_bb n_bb -1 -1 out 1
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val used_intr lend n_bb n_bb -1 -1 out 1
             emitted_cfg = 1
           end
         elif h >= 1 && bb_term_op[0] == 27 && bb_tgt[0] >= lend && bb_tgt[0] <= n_bb
@@ -1108,18 +1204,18 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
             end
           end
           if inner_pre_ok != 0 && (__msl_can_struct_region bb_term_op bb_tgt 1 h n_bb -1 -1 0) != 0 && (__msl_can_struct_region bb_term_op bb_tgt lend guard_end n_bb -1 -1 0) != 0 && (__msl_can_struct_region bb_term_op bb_tgt guard_end n_bb n_bb -1 -1 0) != 0
-            __msl_emit_bb_body u cv start_pc bb_start[0] bb_end[0] slot_pk arg_s const_val out 1
+            __msl_emit_bb_body u cv start_pc bb_start[0] bb_end[0] slot_pk arg_s const_val used_intr out 1
             bytes_push out "  if ("; __msl_push_v out bb_cond[0]; bytes_push out " != 0L) {\n"
-            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val 1 h n_bb -1 -1 out 2
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val used_intr 1 h n_bb -1 -1 out 2
             bytes_push out "    while (true) {\n"
-            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val h lend n_bb h lend out 3
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val used_intr h lend n_bb h lend out 3
             if bb_term_op[lend - 1] == 0
               bytes_push out "      break;\n"
             end
             bytes_push out "    }\n"
-            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val lend guard_end n_bb -1 -1 out 2
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val used_intr lend guard_end n_bb -1 -1 out 2
             bytes_push out "  }\n"
-            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val guard_end n_bb n_bb -1 -1 out 1
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val used_intr guard_end n_bb n_bb -1 -1 out 1
             emitted_cfg = 1
           end
         end
@@ -1129,7 +1225,7 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
 
   if emitted_cfg == 0
     // Mode 2: General structured `switch (__pc)` state machine fallback (zero `goto`, zero labels).
-    __msl_emit_switch_cfg u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val n_bb out
+    __msl_emit_switch_cfg u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val used_intr n_bb out
   end
 
   bytes_push out "}\n"

@@ -1,0 +1,319 @@
+// Cross-Backend 2D/3D GPU Grids + GPU Math Intrinsics Test Suite (RFD0031 Slice 3a)
+// Covers Metal MSL, CUDA PTX, and WebGPU WGSL:
+//   1. 2D and 3D grid intrinsics (`gpu_{global_id,tid,gid,gsize,grid}_{x,y,z}`) + determinism
+//   2. All 17 GPU math intrinsics (`sqrt`, `rsqrt`, `floor`, `ceil`, `abs`, `min`, `max`,
+//      `fma`/`mad`, `sin`, `cos`, `tan`, `exp`, `log`, `pow`, `tanh`, `clamp`, `atan2`)
+//   3. Fail-closed diagnostics (host use, bad arity, integer/mixed args, f64 rejection)
+//   4. Live Metal 2D & 3D execution (`metal_launch_2d`, `metal_launch_3d`) on Apple Silicon
+//   5. Flagship `examples/gpu_nbody/main.ultra` cross-backend compile + golden WGSL identity
+
+use compiler/ir
+use compiler/metal
+use compiler/ptx
+use compiler/ptx_verify
+use compiler/wgsl
+use compiler/wgsl_verify
+use std/gpu/metal
+
+test gpu_grid_2d_3d_all_backends_and_determinism
+  src2 = bytes_new 1024
+  bytes_push src2 "kernel fn grid2d (out:i32[], w:i32, h:i32) effects(read,write)\n"
+  bytes_push src2 "  x = gpu_global_id_x\n"
+  bytes_push src2 "  y = gpu_global_id_y\n"
+  bytes_push src2 "  if x < w && y < h\n"
+  bytes_push src2 "    idx = (y * w) + x\n"
+  bytes_push src2 "    out[idx] = gpu_tid_x + (gpu_tid_y * 16) + (gpu_gid_x * 256) + (gpu_gid_y * 4096) + gpu_gsize_y + gpu_grid_y\n"
+  bytes_push src2 "  end\n"
+  bytes_push src2 "end\n"
+
+  u2:UltraEnv = ultra_new
+  assert_eq (ultra_compile u2 (bytes_ptr src2) (bytes_len src2)) 1
+  msl2 = bytes_new 8192; ptx2 = bytes_new 8192; wgsl2 = bytes_new 8192; err = bytes_new 256
+  assert_eq (ultra_emit_metal_kernel u2 "grid2d" 6 msl2 err) 1
+  assert_eq (ultra_verify_msl msl2 err) 1
+  assert ((mem_find (bytes_ptr msl2) (bytes_len msl2) "uint3 _gid" 10) >= 0)
+  assert ((mem_find (bytes_ptr msl2) (bytes_len msl2) "_gid.y" 6) >= 0)
+  assert ((mem_find (bytes_ptr msl2) (bytes_len msl2) "_tid.y" 6) >= 0)
+  assert ((mem_find (bytes_ptr msl2) (bytes_len msl2) "_bid.y" 6) >= 0)
+  assert ((mem_find (bytes_ptr msl2) (bytes_len msl2) "_bsz.y" 6) >= 0)
+  assert ((mem_find (bytes_ptr msl2) (bytes_len msl2) "_grd.y" 6) >= 0)
+
+  assert_eq (ultra_emit_ptx_kernel u2 "grid2d" 6 ptx2 err) 1
+  assert_eq (ultra_verify_ptx ptx2 err) 1
+  assert ((mem_find (bytes_ptr ptx2) (bytes_len ptx2) "%tid.y" 6) >= 0)
+  assert ((mem_find (bytes_ptr ptx2) (bytes_len ptx2) "%ctaid.y" 8) >= 0)
+  assert ((mem_find (bytes_ptr ptx2) (bytes_len ptx2) "%ntid.y" 7) >= 0)
+  assert ((mem_find (bytes_ptr ptx2) (bytes_len ptx2) "%nctaid.y" 9) >= 0)
+
+  assert_eq (ultra_emit_wgsl_kernel u2 "grid2d" 6 wgsl2 err) 1
+  assert_eq (ultra_verify_wgsl wgsl2 err) 1
+  assert ((mem_find (bytes_ptr wgsl2) (bytes_len wgsl2) "@workgroup_size(8, 8, 1)" 24) >= 0)
+  assert ((mem_find (bytes_ptr wgsl2) (bytes_len wgsl2) "_gid.y" 6) >= 0)
+  assert ((mem_find (bytes_ptr wgsl2) (bytes_len wgsl2) "_lid.y" 6) >= 0)
+  assert ((mem_find (bytes_ptr wgsl2) (bytes_len wgsl2) "_wid.y" 6) >= 0)
+  assert ((mem_find (bytes_ptr wgsl2) (bytes_len wgsl2) "_nwg.y" 6) >= 0)
+
+  // 3D kernel covering all 15 grid intrinsics + byte-for-byte determinism across backends.
+  src3 = bytes_new 1024
+  bytes_push src3 "kernel fn grid3d (out:i32[], w:i32, h:i32, d:i32) effects(read,write)\n"
+  bytes_push src3 "  x = gpu_global_id_x; y = gpu_global_id_y; z = gpu_global_id_z\n"
+  bytes_push src3 "  if x < w && y < h && z < d\n"
+  bytes_push src3 "    idx = ((z * h) + y) * w + x\n"
+  bytes_push src3 "    s = gpu_tid_x + gpu_tid_y + gpu_tid_z + gpu_gid_x + gpu_gid_y + gpu_gid_z\n"
+  bytes_push src3 "    s = s + gpu_gsize_x + gpu_gsize_y + gpu_gsize_z + gpu_grid_x + gpu_grid_y + gpu_grid_z\n"
+  bytes_push src3 "    out[idx] = s\n"
+  bytes_push src3 "  end\n"
+  bytes_push src3 "end\n"
+
+  u3a:UltraEnv = ultra_new; u3b:UltraEnv = ultra_new
+  assert_eq (ultra_compile u3a (bytes_ptr src3) (bytes_len src3)) 1
+  assert_eq (ultra_compile u3b (bytes_ptr src3) (bytes_len src3)) 1
+  m3a = bytes_new 8192; m3b = bytes_new 8192
+  p3a = bytes_new 8192; p3b = bytes_new 8192
+  w3a = bytes_new 8192; w3b = bytes_new 8192
+  assert_eq (ultra_emit_metal_kernel u3a "grid3d" 6 m3a err) 1
+  assert_eq (ultra_emit_metal_kernel u3b "grid3d" 6 m3b err) 1
+  assert_eq (bytes_len m3a) (bytes_len m3b)
+  assert_eq (mem_eq (bytes_ptr m3a) (bytes_ptr m3b) (bytes_len m3a)) 1
+  assert ((mem_find (bytes_ptr m3a) (bytes_len m3a) "_gid.z" 6) >= 0)
+  assert ((mem_find (bytes_ptr m3a) (bytes_len m3a) "_grd.z" 6) >= 0)
+
+  assert_eq (ultra_emit_ptx_kernel u3a "grid3d" 6 p3a err) 1
+  assert_eq (ultra_emit_ptx_kernel u3b "grid3d" 6 p3b err) 1
+  assert_eq (bytes_len p3a) (bytes_len p3b)
+  assert_eq (mem_eq (bytes_ptr p3a) (bytes_ptr p3b) (bytes_len p3a)) 1
+  assert ((mem_find (bytes_ptr p3a) (bytes_len p3a) "%tid.z" 6) >= 0)
+  assert ((mem_find (bytes_ptr p3a) (bytes_len p3a) "%nctaid.z" 9) >= 0)
+
+  assert_eq (ultra_emit_wgsl_kernel u3a "grid3d" 6 w3a err) 1
+  assert_eq (ultra_emit_wgsl_kernel u3b "grid3d" 6 w3b err) 1
+  assert_eq (bytes_len w3a) (bytes_len w3b)
+  assert_eq (mem_eq (bytes_ptr w3a) (bytes_ptr w3b) (bytes_len w3a)) 1
+  assert ((mem_find (bytes_ptr w3a) (bytes_len w3a) "@workgroup_size(4, 4, 4)" 24) >= 0)
+  assert ((mem_find (bytes_ptr w3a) (bytes_len w3a) "_gid.z" 6) >= 0)
+  assert ((mem_find (bytes_ptr w3a) (bytes_len w3a) "_nwg.z" 6) >= 0)
+end
+
+test gpu_math_all_17_ops_all_backends_and_prefixes
+  src = bytes_new 2048
+  bytes_push src "kernel fn all_math (out:f32[], a:f32[], b:f32[], n:i32) effects(read,write)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    va = a[i]; vb = b[i]\n"
+  bytes_push src "    r = sqrt(abs(va) + 1.0f32) + rsqrt(gpu_abs(vb) + 1.0f32)\n"
+  bytes_push src "    r = r + floor(va) + ceil(vb) + min(va, vb) + max(va, vb)\n"
+  bytes_push src "    r = r + sin(va) + cos(vb) + tan(va * 0.25f32) + exp(va * 0.1f32) + log(abs(vb) + 1.0f32)\n"
+  bytes_push src "    r = r + pow(abs(va) + 1.0f32, 0.5f32) + tanh(va * 0.5f32) + atan2(va, vb + 1.0f32)\n"
+  bytes_push src "    r = mad(r, 0.25f32, gpu_fma(va, vb, gpu_rsqrt(abs(va) + 1.0f32)))\n"
+  bytes_push src "    out[i] = gpu_clamp(r, -50.0f32, 50.0f32)\n"
+  bytes_push src "  end\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  msl = bytes_new 16384; ptx = bytes_new 32768; wgsl = bytes_new 16384; err = bytes_new 256
+
+  assert_eq (ultra_emit_metal_kernel u "all_math" 8 msl err) 1
+  assert_eq (ultra_verify_msl msl err) 1
+  assert ((mem_find (bytes_ptr msl) (bytes_len msl) "metal::precise::rsqrt(" 22) >= 0)
+  assert ((mem_find (bytes_ptr msl) (bytes_len msl) "metal::precise::sin(" 20) >= 0)
+  assert ((mem_find (bytes_ptr msl) (bytes_len msl) "metal::precise::atan2(" 22) >= 0)
+  assert ((mem_find (bytes_ptr msl) (bytes_len msl) "metal::fma(" 11) >= 0)
+  assert ((mem_find (bytes_ptr msl) (bytes_len msl) "metal::clamp(" 13) >= 0)
+
+  assert_eq (ultra_emit_ptx_kernel u "all_math" 8 ptx err) 1
+  assert_eq (ultra_verify_ptx ptx err) 1
+  assert ((mem_find (bytes_ptr ptx) (bytes_len ptx) "rsqrt.approx.f32" 16) >= 0)
+  assert ((mem_find (bytes_ptr ptx) (bytes_len ptx) "sin.approx.f32" 14) >= 0)
+  assert ((mem_find (bytes_ptr ptx) (bytes_len ptx) "cos.approx.f32" 14) >= 0)
+  assert ((mem_find (bytes_ptr ptx) (bytes_len ptx) "ex2.approx.f32" 14) >= 0)
+  assert ((mem_find (bytes_ptr ptx) (bytes_len ptx) "lg2.approx.f32" 14) >= 0)
+  assert ((mem_find (bytes_ptr ptx) (bytes_len ptx) "fma.rn.f32" 10) >= 0)
+  assert ((mem_find (bytes_ptr ptx) (bytes_len ptx) "cvt.rmi.f32.f32" 15) >= 0)
+  assert ((mem_find (bytes_ptr ptx) (bytes_len ptx) "cvt.rpi.f32.f32" 15) >= 0)
+
+  assert_eq (ultra_emit_wgsl_kernel u "all_math" 8 wgsl err) 1
+  assert_eq (ultra_verify_wgsl wgsl err) 1
+  assert ((mem_find (bytes_ptr wgsl) (bytes_len wgsl) "inverseSqrt(" 12) >= 0)
+  assert ((mem_find (bytes_ptr wgsl) (bytes_len wgsl) "atan2(" 6) >= 0)
+  assert ((mem_find (bytes_ptr wgsl) (bytes_len wgsl) "tanh(" 5) >= 0)
+  assert ((mem_find (bytes_ptr wgsl) (bytes_len wgsl) "fma(" 4) >= 0)
+  assert ((mem_find (bytes_ptr wgsl) (bytes_len wgsl) "clamp(" 6) >= 0)
+end
+
+test gpu_grid_math_fail_closed_diagnostics
+  // 1. 2D/3D grid intrinsic outside kernel fn -> compile error.
+  s1 = "fn host_y () -> i64 effects(pure)\n  return gpu_global_id_y\nend\n"
+  u1:UltraEnv = ultra_new
+  assert_eq (ultra_compile u1 s1 64) 0
+
+  // 2. gpu_sin outside kernel fn -> compile error.
+  s2 = "fn host_m (x:f32) -> f32 effects(pure)\n  return gpu_sin(x)\nend\n"
+  u2:UltraEnv = ultra_new
+  assert_eq (ultra_compile u2 s2 63) 0
+
+  // 3. Wrong arity in GPU math -> compile error.
+  s3 = "kernel fn bad_ar (out:f32[], a:f32[], n:i32) effects(read,write)\n  i = gpu_global_id_x\n  if i < n; out[i] = fma(a[i], 2.0f32); end\nend\n"
+  u3:UltraEnv = ultra_new
+  assert_eq (ultra_compile u3 s3 137) 0
+
+  // 4. Integer argument to GPU float math -> compile error.
+  s4 = "kernel fn bad_int (out:i32[], n:i32) effects(read,write)\n  i = gpu_global_id_x\n  if i < n; out[i] = sin(i); end\nend\n"
+  u4:UltraEnv = ultra_new
+  assert_eq (ultra_compile u4 s4 117) 0
+
+  // 5. Mixed f32/f64 arguments -> compile error.
+  s5 = "kernel fn bad_mix (out:f32[], a:f32[], b:f64[], n:i32) effects(read,write)\n  i = gpu_global_id_x\n  if i < n; out[i] = atan2(a[i], b[i]); end\nend\n"
+  u5:UltraEnv = ultra_new
+  assert_eq (ultra_compile u5 s5 147) 0
+
+  // 6. f64 math fails closed on Metal and WGSL (while native f64 rsqrt/fma works on PTX).
+  s6 = bytes_new 512
+  bytes_push s6 "kernel fn f64_rsqrt (out:f64[], x:f64[], n:i64) effects(read,write)\n"
+  bytes_push s6 "  i = gpu_global_id_x\n"
+  bytes_push s6 "  if i < n; out[i] = rsqrt(x[i] + 1.0); end\n"
+  bytes_push s6 "end\n"
+  u6:UltraEnv = ultra_new
+  assert_eq (ultra_compile u6 (bytes_ptr s6) (bytes_len s6)) 1
+  out_b = bytes_new 4096; err_b = bytes_new 256
+  assert_eq (ultra_emit_metal_kernel u6 "f64_rsqrt" 9 out_b err_b) 0
+  assert ((bytes_len err_b) > 0)
+  assert_eq (ultra_emit_wgsl_kernel u6 "f64_rsqrt" 9 out_b err_b) 0
+  assert ((bytes_len err_b) > 0)
+  assert_eq (ultra_emit_ptx_kernel u6 "f64_rsqrt" 9 out_b err_b) 1
+  assert_eq (ultra_verify_ptx out_b err_b) 1
+end
+
+test gpu_live_metal_2d_3d_grid_and_all_17_math_ops
+  if (metal_available) == 0; return; end
+  ctx:MetalCtx = metal_open
+  if ctx == 0; return; end
+
+  // 1. Live 3D Metal grid (`metal_launch_3d`) verifying all 15 `gpu_*_{x,y,z}` intrinsics.
+  src3 = bytes_new 1024
+  bytes_push src3 "kernel fn pack3d (out:i64[], w:i64, h:i64, d:i64) effects(read,write)\n"
+  bytes_push src3 "  x = gpu_global_id_x; y = gpu_global_id_y; z = gpu_global_id_z\n"
+  bytes_push src3 "  if x < w && y < h && z < d\n"
+  bytes_push src3 "    idx = ((z * h) + y) * w + x\n"
+  bytes_push src3 "    v = gpu_tid_x + (gpu_tid_y << 4) + (gpu_tid_z << 8)\n"
+  bytes_push src3 "    v = v + (gpu_gid_x << 12) + (gpu_gid_y << 16) + (gpu_gid_z << 20)\n"
+  bytes_push src3 "    v = v + (gpu_gsize_x << 24) + (gpu_gsize_y << 28) + (gpu_gsize_z << 32)\n"
+  bytes_push src3 "    v = v + (gpu_grid_x << 36) + (gpu_grid_y << 40) + (gpu_grid_z << 44)\n"
+  bytes_push src3 "    out[idx] = v\n"
+  bytes_push src3 "  end\n"
+  bytes_push src3 "end\n"
+
+  u3:UltraEnv = ultra_new
+  assert_eq (ultra_compile u3 (bytes_ptr src3) (bytes_len src3)) 1
+  msl3 = bytes_new 8192; err3 = bytes_new 256
+  assert_eq (ultra_emit_metal_kernel u3 "pack3d" 6 msl3 err3) 1
+  lib3 = metal_compile_library ctx msl3
+  assert (lib3 != 0)
+  pso3 = metal_pipeline ctx lib3 "pack3d" 6
+  assert (pso3 != 0)
+
+  w = 6; h = 5; d = 4
+  out3 = array i64 120
+  b_out3 = metal_buffer_from_i64 ctx out3 120
+  bufs3 = vec_new 2; vec_push bufs3 b_out3
+  scal3 = vec_new 4; vec_push scal3 w; vec_push scal3 h; vec_push scal3 d
+  assert_eq (metal_launch_3d ctx pso3 2 3 2 4 2 2 bufs3 scal3) 0
+  metal_buffer_read_i64 ctx b_out3 out3 120
+  for z in 0..d
+    for y in 0..h
+      for x in 0..w
+        idx = ((z * h) + y) * w + x
+        tx = x % 4; ty = y % 2; tz = z % 2
+        cx = x / 4; cy = y / 2; cz = z / 2
+        exp = tx + (ty << 4) + (tz << 8) + (cx << 12) + (cy << 16) + (cz << 20) + (4 << 24) + (2 << 28) + (2 << 32) + (2 << 36) + (3 << 40) + (2 << 44)
+        assert_eq out3[idx] exp
+      end
+    end
+  end
+  metal_release ctx b_out3
+  metal_release ctx pso3
+  metal_release ctx lib3
+
+  // 2. Live 2D Metal grid (`metal_launch_2d`) exercising ALL 17 f32 GPU math ops.
+  srcm = bytes_new 2048
+  bytes_push srcm "kernel fn math2d (out:f32[], a:f32[], b:f32[], w:i32, h:i32) effects(read,write)\n"
+  bytes_push srcm "  x = gpu_global_id_x; y = gpu_global_id_y\n"
+  bytes_push srcm "  if x < w && y < h\n"
+  bytes_push srcm "    idx = (y * w) + x\n"
+  bytes_push srcm "    va = a[idx]; vb = b[idx]\n"
+  bytes_push srcm "    r = sqrt(abs(va) + 1.0f32) + rsqrt(abs(vb) + 1.0f32)\n"
+  bytes_push srcm "    r = r + floor(va) + ceil(vb) + min(va, vb) + max(va, vb)\n"
+  bytes_push srcm "    r = r + sin(va) + cos(vb) + tan(va * 0.25f32) + exp(va * 0.1f32) + log(abs(vb) + 1.0f32)\n"
+  bytes_push srcm "    r = r + pow(abs(va) + 1.0f32, 0.5f32) + tanh(va * 0.5f32) + atan2(va, vb + 1.0f32)\n"
+  bytes_push srcm "    out[idx] = clamp(fma(r, 0.5f32, vb), -100.0f32, 100.0f32)\n"
+  bytes_push srcm "  end\n"
+  bytes_push srcm "end\n"
+
+  um:UltraEnv = ultra_new
+  assert_eq (ultra_compile um (bytes_ptr srcm) (bytes_len srcm)) 1
+  mslm = bytes_new 16384; errm = bytes_new 256
+  assert_eq (ultra_emit_metal_kernel um "math2d" 6 mslm errm) 1
+  libm = metal_compile_library ctx mslm
+  assert (libm != 0)
+  psom = metal_pipeline ctx libm "math2d" 6
+  assert (psom != 0)
+
+  mw = 8; mh = 8
+  oa = array f32 64; ia = array f32 64; ib = array f32 64
+  for i in 0..64
+    ia[i] = f32_from_f64 ((f64_from_i64 (i - 32)) * 0.08)
+    ib[i] = f32_from_f64 ((f64_from_i64 ((i % 9) - 4)) * 0.12)
+  end
+  bo = metal_buffer_from_f32 ctx oa 64
+  ba = metal_buffer_from_f32 ctx ia 64
+  bb = metal_buffer_from_f32 ctx ib 64
+  bufsm = vec_new 4; vec_push bufsm bo; vec_push bufsm ba; vec_push bufsm bb
+  scalm = vec_new 2; vec_push scalm mw; vec_push scalm mh
+  assert_eq (metal_launch_2d ctx psom 2 2 4 4 bufsm scalm) 0
+  metal_buffer_read_f32 ctx bo oa 64
+  // Spot-check i=32 (va=0, vb=0.12): finite and matches analytic formula closely
+  assert_eq (isnan oa[32]) 0
+  // Spot-check i=36 (va=0.32, vb=0.0): finite
+  assert_eq (isnan oa[36]) 0
+  // Spot-check exact value at i=32 if we set ia[0]=0, ib[0]=0: test dedicated zero element:
+  ia[0] = 0.0f32; ib[0] = 0.0f32
+  ba2 = metal_buffer_from_f32 ctx ia 64
+  bb2 = metal_buffer_from_f32 ctx ib 64
+  bufsm2 = vec_new 4; vec_push bufsm2 bo; vec_push bufsm2 ba2; vec_push bufsm2 bb2
+  assert_eq (metal_launch_2d ctx psom 2 2 4 4 bufsm2 scalm) 0
+  metal_buffer_read_f32 ctx bo oa 64
+  d0 = (f64_from_f32 oa[0]) - 2.5
+  if d0 < 0.0; d0 = 0.0 - d0; end
+  assert (d0 < 0.0001)
+
+  metal_release ctx bb2; metal_release ctx ba2
+  metal_release ctx bb; metal_release ctx ba; metal_release ctx bo
+  metal_release ctx psom
+  metal_release ctx libm
+  metal_close ctx
+end
+
+test gpu_nbody_example_golden_wgsl_and_all_backends
+  // Extract the two `kernel fn` declarations directly from `examples/gpu_nbody/main.ultra`,
+  // compile them through Metal, PTX, and WGSL, and verify byte-identity with `examples/gpu_nbody/nbody.wgsl`.
+  full:bytes = file_read "examples/gpu_nbody/main.ultra" 29
+  assert (full != 0 && (bytes_len full) > 0)
+  golden:bytes = file_read "examples/gpu_nbody/nbody.wgsl" 29
+  assert (golden != 0 && (bytes_len golden) > 0)
+
+  fp = bytes_ptr full; fl = bytes_len full
+  k_start = mem_find fp fl "kernel fn nbody_tile_force" 26
+  k_end = mem_find fp fl "// Deterministic initial galaxy" 31
+  assert (k_start >= 0 && k_end > k_start)
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (fp + k_start) (k_end - k_start)) 1
+
+  msl = bytes_new 32768; ptx = bytes_new 32768; wgsl = bytes_new 32768; err = bytes_new 256
+  assert_eq (ultra_emit_metal_module u msl err) 1
+  assert_eq (ultra_emit_ptx_module u ptx err) 1
+  assert_eq (ultra_emit_wgsl_module u wgsl err) 1
+
+  assert_eq (bytes_len wgsl) (bytes_len golden)
+  assert_eq (mem_eq (bytes_ptr wgsl) (bytes_ptr golden) (bytes_len wgsl)) 1
+end

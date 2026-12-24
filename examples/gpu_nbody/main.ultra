@@ -1,0 +1,304 @@
+// Flagship Single-Source 2D GPU N-Body Gravitational Simulation (RFD0031 Slice 3a)
+//
+// Demonstrates 2D GPU grids (`gpu_global_id_x`, `gpu_global_id_y`) and GPU math
+// intrinsics (`rsqrt`, `sqrt`, `fma`, `clamp`) compiling from ONE `.ultra` source
+// to all three GPU backends:
+//
+//   1. Native Apple Metal (single-source embedded MSL, live GPU vs CPU check):
+//        ultra run examples/gpu_nbody/main.ultra
+//   2. WebGPU WGSL (emit `.wgsl`, then run in Deno or browser):
+//        ultrac build --target wgsl examples/gpu_nbody/main.ultra -o examples/gpu_nbody/nbody.wgsl
+//        deno run --unstable-webgpu --allow-read examples/gpu_nbody/web/run.js
+//   3. CUDA PTX (emit verified PTX 7.5 / sm_75):
+//        ultrac build --target ptx examples/gpu_nbody/main.ultra -o /tmp/nbody.ptx
+//
+// Buffer layouts (4-float stride for cache locality and minimal bindings):
+//   pos[4*i + 0..3]              = (x, y, z, mass)
+//   vel[4*i + 0..3]              = (vx, vy, vz, speed)
+//   acc_part[4*(i*tiles + t)+0..2] = partial (ax, ay, az) on body i from tile t
+
+use std/gpu/metal
+use std/float64 as sf
+
+// Pass 1 (2D grid: x = body i in 0..n, y = tile t in 0..tiles):
+// Computes the partial gravitational acceleration on body `i` from tile `t`.
+kernel fn nbody_tile_force (acc_part: f32[], pos: f32[], n: i32, tile: i32, tiles: i32, eps2: f32) effects(read, write)
+  i = gpu_global_id_x
+  t = gpu_global_id_y
+  if i < n && t < tiles
+    bi = i * 4
+    xi = pos[bi]
+    yi = pos[bi + 1]
+    zi = pos[bi + 2]
+    j_start = t * tile
+    j_end = j_start + tile
+    if j_end > n
+      j_end = n
+    end
+    ax = 0.0f32
+    ay = 0.0f32
+    az = 0.0f32
+    j = j_start
+    while j < j_end
+      bj = j * 4
+      dx = pos[bj] - xi
+      dy = pos[bj + 1] - yi
+      dz = pos[bj + 2] - zi
+      r2 = fma(dx, dx, fma(dy, dy, fma(dz, dz, eps2)))
+      inv_r = rsqrt(r2)
+      s = pos[bj + 3] * (inv_r * inv_r * inv_r)
+      ax = fma(dx, s, ax)
+      ay = fma(dy, s, ay)
+      az = fma(dz, s, az)
+      j += 1
+    end
+    oi = ((i * tiles) + t) * 4
+    acc_part[oi] = ax
+    acc_part[oi + 1] = ay
+    acc_part[oi + 2] = az
+    acc_part[oi + 3] = 0.0f32
+  end
+end
+
+// Pass 2 (1D grid: x = body i in 0..n):
+// Reduces the `tiles` partial accelerations for body `i` and steps velocity & position.
+kernel fn nbody_integrate (pos: f32[], vel: f32[], acc_part: f32[], n: i32, tiles: i32, dt: f32, vmax: f32) effects(read, write)
+  i = gpu_global_id_x
+  if i < n
+    ax = 0.0f32
+    ay = 0.0f32
+    az = 0.0f32
+    t = 0
+    while t < tiles
+      oi = ((i * tiles) + t) * 4
+      ax = ax + acc_part[oi]
+      ay = ay + acc_part[oi + 1]
+      az = az + acc_part[oi + 2]
+      t += 1
+    end
+    bi = i * 4
+    nvx = clamp(fma(ax, dt, vel[bi]), 0.0f32 - vmax, vmax)
+    nvy = clamp(fma(ay, dt, vel[bi + 1]), 0.0f32 - vmax, vmax)
+    nvz = clamp(fma(az, dt, vel[bi + 2]), 0.0f32 - vmax, vmax)
+    vel[bi] = nvx
+    vel[bi + 1] = nvy
+    vel[bi + 2] = nvz
+    vel[bi + 3] = sqrt(fma(nvx, nvx, fma(nvy, nvy, nvz * nvz)))
+    pos[bi] = fma(nvx, dt, pos[bi])
+    pos[bi + 1] = fma(nvy, dt, pos[bi + 1])
+    pos[bi + 2] = fma(nvz, dt, pos[bi + 2])
+  end
+end
+
+// Deterministic initial galaxy state (matches `web/run.js` bit-for-bit in f64->f32).
+fn init_bodies (pos: f32[], vel: f32[], n: i64) -> i64 effects(write, trap)
+  for i in 0..n
+    fi = f64_from_i64 i
+    fn_f = f64_from_i64 n
+    angle = (fi * 2.399963229728653) // golden angle
+    radius = 0.5 + (3.5 * (fi / fn_f))
+    z = 0.25 * (f64_from_bits (sf.f64_sin (f64_bits (fi * 0.37))))
+    x = radius * (f64_from_bits (sf.f64_cos (f64_bits angle)))
+    y = radius * (f64_from_bits (sf.f64_sin (f64_bits angle)))
+    mass = 0.5 + (0.01 * (f64_from_i64 (i % 17)))
+    // Tangential orbital velocity
+    v_orb = 0.65 / (sqrt (radius + 0.25))
+    vx = (0.0 - v_orb) * (f64_from_bits (sf.f64_sin (f64_bits angle)))
+    vy = v_orb * (f64_from_bits (sf.f64_cos (f64_bits angle)))
+    vz = 0.02 * (f64_from_bits (sf.f64_cos (f64_bits (fi * 0.19))))
+    bi = i * 4
+    pos[bi] = f32_from_f64 x
+    pos[bi + 1] = f32_from_f64 y
+    pos[bi + 2] = f32_from_f64 z
+    pos[bi + 3] = f32_from_f64 mass
+    vel[bi] = f32_from_f64 vx
+    vel[bi + 1] = f32_from_f64 vy
+    vel[bi + 2] = f32_from_f64 vz
+    vel[bi + 3] = f32_from_f64 (sqrt ((vx * vx) + (vy * vy) + (vz * vz)))
+  end
+  return 0
+end
+
+// CPU reference matching the 2D tiled force reduction + symplectic Euler step.
+fn cpu_step (pos: f32[], vel: f32[], acc_part: f32[], n: i64, tile: i64, tiles: i64, eps2: f32, dt: f32, vmax: f32) -> i64 effects(read, write)
+  eps2_d = f64_from_f32 eps2
+  dt_d = f64_from_f32 dt
+  vmax_d = f64_from_f32 vmax
+  for i in 0..n
+    bi = i * 4
+    xi = f64_from_f32 pos[bi]
+    yi = f64_from_f32 pos[bi + 1]
+    zi = f64_from_f32 pos[bi + 2]
+    for t in 0..tiles
+      j_start = t * tile
+      j_end = j_start + tile
+      if j_end > n; j_end = n; end
+      ax = 0.0; ay = 0.0; az = 0.0
+      for j in j_start..j_end
+        bj = j * 4
+        dx = (f64_from_f32 pos[bj]) - xi
+        dy = (f64_from_f32 pos[bj + 1]) - yi
+        dz = (f64_from_f32 pos[bj + 2]) - zi
+        r2 = (dx * dx) + (dy * dy) + (dz * dz) + eps2_d
+        inv_r = 1.0 / (sqrt r2)
+        s = (f64_from_f32 pos[bj + 3]) * inv_r * inv_r * inv_r
+        ax = ax + (dx * s)
+        ay = ay + (dy * s)
+        az = az + (dz * s)
+      end
+      oi = ((i * tiles) + t) * 4
+      acc_part[oi] = f32_from_f64 ax
+      acc_part[oi + 1] = f32_from_f64 ay
+      acc_part[oi + 2] = f32_from_f64 az
+      acc_part[oi + 3] = 0.0f32
+    end
+  end
+  for i in 0..n
+    ax = 0.0; ay = 0.0; az = 0.0
+    for t in 0..tiles
+      oi = ((i * tiles) + t) * 4
+      ax = ax + (f64_from_f32 acc_part[oi])
+      ay = ay + (f64_from_f32 acc_part[oi + 1])
+      az = az + (f64_from_f32 acc_part[oi + 2])
+    end
+    bi = i * 4
+    nvx = (f64_from_f32 vel[bi]) + (ax * dt_d)
+    nvy = (f64_from_f32 vel[bi + 1]) + (ay * dt_d)
+    nvz = (f64_from_f32 vel[bi + 2]) + (az * dt_d)
+    if nvx < (0.0 - vmax_d); nvx = 0.0 - vmax_d; elif nvx > vmax_d; nvx = vmax_d; end
+    if nvy < (0.0 - vmax_d); nvy = 0.0 - vmax_d; elif nvy > vmax_d; nvy = vmax_d; end
+    if nvz < (0.0 - vmax_d); nvz = 0.0 - vmax_d; elif nvz > vmax_d; nvz = vmax_d; end
+    vel[bi] = f32_from_f64 nvx
+    vel[bi + 1] = f32_from_f64 nvy
+    vel[bi + 2] = f32_from_f64 nvz
+    vel[bi + 3] = f32_from_f64 (sqrt ((nvx * nvx) + (nvy * nvy) + (nvz * nvz)))
+    pos[bi] = f32_from_f64 ((f64_from_f32 pos[bi]) + (nvx * dt_d))
+    pos[bi + 1] = f32_from_f64 ((f64_from_f32 pos[bi + 1]) + (nvy * dt_d))
+    pos[bi + 2] = f32_from_f64 ((f64_from_f32 pos[bi + 2]) + (nvz * dt_d))
+  end
+  return 0
+end
+
+fn main () -> i64 effects(read, write, alloc, io, trap)
+  n = 256
+  tile = 16
+  tiles = 16
+  steps = 4
+  eps2: f32 = 0.05f32
+  dt: f32 = 0.01f32
+  vmax: f32 = 25.0f32
+
+  c_pos = array f32 1024
+  c_vel = array f32 1024
+  c_acc = array f32 16384
+  init_bodies c_pos c_vel n
+  for s in 0..steps
+    cpu_step c_pos c_vel c_acc n tile tiles eps2 dt vmax
+  end
+
+  if (metal_available) == 0
+    io_write 1 "gpu_nbody: CPU 256-body x 4-step reference complete (Apple Metal unavailable on this host)\n" 91
+    return 0
+  end
+
+  ctx:MetalCtx = metal_open
+  if ctx == 0
+    io_write 2 "gpu_nbody: metal_open failed\n" 29
+    return 1
+  end
+
+  dname = bytes_new 128
+  metal_device_name ctx dname
+  io_write 1 "gpu_nbody: device = " 20
+  io_write 1 (bytes_ptr dname) (bytes_len dname)
+  io_write 1 "\n" 1
+
+  pso_force = metal_pipeline_embedded ctx "nbody_tile_force"
+  pso_int = metal_pipeline_embedded ctx "nbody_integrate"
+  if pso_force == 0 || pso_int == 0
+    eb:bytes = metal_last_error ctx
+    io_write 2 "gpu_nbody: pipeline failed: " 28
+    io_write 2 (bytes_ptr eb) (bytes_len eb)
+    io_write 2 "\n" 1
+    metal_close ctx
+    return 1
+  end
+
+  g_pos = array f32 1024
+  g_vel = array f32 1024
+  g_acc = array f32 16384
+  init_bodies g_pos g_vel n
+
+  b_pos = metal_buffer_from_f32 ctx g_pos 1024
+  b_vel = metal_buffer_from_f32 ctx g_vel 1024
+  b_acc = metal_buffer_from_f32 ctx g_acc 16384
+
+  bufs_f = vec_new 4
+  vec_push bufs_f b_acc
+  vec_push bufs_f b_pos
+  scal_f = vec_new 4
+  vec_push scal_f n
+  vec_push scal_f tile
+  vec_push scal_f tiles
+  vec_push scal_f (f32_bits eps2)
+
+  bufs_i = vec_new 4
+  vec_push bufs_i b_pos
+  vec_push bufs_i b_vel
+  vec_push bufs_i b_acc
+  scal_i = vec_new 4
+  vec_push scal_i n
+  vec_push scal_i tiles
+  vec_push scal_i (f32_bits dt)
+  vec_push scal_i (f32_bits vmax)
+
+  for s in 0..steps
+    // 2D launch: 32 x 2 threadgroups of 8 x 8 threads = 256 x 16 = 4,096 threads
+    if (metal_launch_2d ctx pso_force 32 2 8 8 bufs_f scal_f) != 0
+      io_write 2 "gpu_nbody: nbody_tile_force launch failed\n" 42
+      metal_close ctx
+      return 1
+    end
+    // 1D launch: 4 threadgroups of 64 threads = 256 threads
+    if (metal_launch ctx pso_int 4 64 bufs_i scal_i) != 0
+      io_write 2 "gpu_nbody: nbody_integrate launch failed\n" 41
+      metal_close ctx
+      return 1
+    end
+  end
+
+  metal_buffer_read_f32 ctx b_pos g_pos 1024
+  metal_buffer_read_f32 ctx b_vel g_vel 1024
+
+  metal_release ctx b_acc
+  metal_release ctx b_vel
+  metal_release ctx b_pos
+  metal_release ctx pso_int
+  metal_release ctx pso_force
+  metal_close ctx
+
+  // Compare every body's (x, y, z, mass, vx, vy, vz, speed) CPU vs Metal GPU.
+  max_err = 0.0
+  bad = 0
+  for k in 0..1024
+    dp = (f64_from_f32 g_pos[k]) - (f64_from_f32 c_pos[k])
+    if dp < 0.0; dp = 0.0 - dp; end
+    if dp > max_err; max_err = dp; end
+    if dp > 0.001; bad += 1; end
+    dv = (f64_from_f32 g_vel[k]) - (f64_from_f32 c_vel[k])
+    if dv < 0.0; dv = 0.0 - dv; end
+    if dv > max_err; max_err = dv; end
+    if dv > 0.001; bad += 1; end
+  end
+
+  if bad != 0
+    io_write 2 "gpu_nbody: FAIL — CPU vs Metal mismatch\n" 40
+    return 1
+  end
+  out_msg = bytes_new 128
+  bytes_push out_msg "gpu_nbody: PASS — 256 bodies x 4 steps (2D 256x16 Metal grid), max_err = "
+  sf.f64_fmt (f64_bits max_err) out_msg
+  bytes_push out_msg "\n"
+  io_write 1 (bytes_ptr out_msg) (bytes_len out_msg)
+  return 0
+end

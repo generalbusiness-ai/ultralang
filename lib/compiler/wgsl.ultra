@@ -102,9 +102,12 @@ end
 
 // Merge two inferred storage-buffer element kinds for a slot:
 // 0=scalar, 4=array<i32>, 5=array<f32>, 6=array<u32>, 9=incompatible mixed kinds (rejected).
+// Note: f32[] and u32[] share IR builtins 201/203; a constant like 0.0f32 stored into f32[]
+// initially looks like 6 and promotes cleanly to 5 (loads/stores bitcast through i32).
 fn __wgsl_merge_ptr_kind (cur, req) -> i64 effects(pure)
   if cur == 0; return req; end
   if cur == req; return cur; end
+  if (cur == 5 && req == 6) || (cur == 6 && req == 5); return 5; end
   return 9
 end
 
@@ -137,8 +140,52 @@ fn ultra_wgsl_emit_header (out:bytes) -> i64 effects(read,write,alloc)
   return 0
 end
 
+// Return expected arity (1..3) if `bid` is a GPU f32 math builtin (280..295), else 0.
+fn __wgsl_f32_math_arity (bid) -> i64 effects(pure)
+  if (bid >= 280 && bid <= 288) || bid == 295; return 1; end
+  if bid >= 289 && bid <= 292; return 2; end
+  if bid == 293 || bid == 294; return 3; end
+  return 0
+end
+
+// Map GPU grid builtin ID (`260..264` for X, `270..279` for Y/Z) to attribute slot `1..5` (0 if none)
+// and axis bit `1=x, 2=y, 4=z` in `out_ax[0]`.
+fn __wgsl_grid_bid_info (bid, out_ax:i64[]) -> i64 effects(write)
+  if bid >= 260 && bid <= 264
+    out_ax[0] = 1
+    return bid - 259
+  end
+  if bid >= 270 && bid <= 279
+    off = bid - 270
+    out_ax[0] = if (off & 1) == 0 then 2 else 4 end
+    return (off >> 1) + 1
+  end
+  return 0
+end
+
+fn __wgsl_push_f32_math_name (out:bytes, bid) -> i64 effects(read,write,alloc)
+  if bid == 280; bytes_push out "inverseSqrt"
+  elif bid == 281; bytes_push out "floor"
+  elif bid == 282; bytes_push out "ceil"
+  elif bid == 283; bytes_push out "sin"
+  elif bid == 284; bytes_push out "cos"
+  elif bid == 285; bytes_push out "tan"
+  elif bid == 286; bytes_push out "exp"
+  elif bid == 287; bytes_push out "log"
+  elif bid == 288; bytes_push out "tanh"
+  elif bid == 289; bytes_push out "min"
+  elif bid == 290; bytes_push out "max"
+  elif bid == 291; bytes_push out "pow"
+  elif bid == 292; bytes_push out "atan2"
+  elif bid == 293; bytes_push out "fma"
+  elif bid == 294; bytes_push out "clamp"
+  else; bytes_push out "abs"
+  end
+  return 0
+end
+
 // Emit one non-branch IR instruction at `pc` inside the structured WGSL body.
-fn __wgsl_emit_insn (u:UltraEnv, cv:vec, pc, slot_pk:i64[], slot_buf_root:i64[], buf_bind_id:i64[], arg_s:i64[], const_val:i64[], skip_const:i64[], out:bytes, depth) -> i64 effects(read,write,alloc)
+fn __wgsl_emit_insn (u:UltraEnv, cv:vec, pc, slot_pk:i64[], slot_buf_root:i64[], buf_bind_id:i64[], arg_s:i64[], const_val:i64[], skip_const:i64[], k_dim, out:bytes, depth) -> i64 effects(read,write,alloc)
   op = cv[pc]
   dst = cv[pc + 1]
   a = cv[pc + 2]
@@ -230,17 +277,50 @@ fn __wgsl_emit_insn (u:UltraEnv, cv:vec, pc, slot_pk:i64[], slot_buf_root:i64[],
     if ik == 1; bytes_push out " = bitcast<i32>(_gid.x);\n"
     elif ik == 2; bytes_push out " = bitcast<i32>(_lid.x);\n"
     elif ik == 3; bytes_push out " = bitcast<i32>(_wid.x);\n"
-    elif ik == 4; bytes_push out " = _uk_wg_size_x;\n"
+    elif ik == 4
+      if k_dim == 1; bytes_push out " = _uk_wg_size_x;\n"
+      elif k_dim == 2; bytes_push out " = 8i;\n"
+      else; bytes_push out " = 4i;\n"
+      end
     else; bytes_push out " = bitcast<i32>(_nwg.x);\n"
     end
-  elif op == 45 && a >= 260 && a <= 264 && b == 0
+  elif op == 45 && ((a >= 260 && a <= 264) || (a >= 270 && a <= 279)) && b == 0
+    ax_w = array i64 1
+    ik = __wgsl_grid_bid_info a ax_w
     __wgsl_push_v out dst
-    if a == 260; bytes_push out " = bitcast<i32>(_gid.x);\n"
-    elif a == 261; bytes_push out " = bitcast<i32>(_lid.x);\n"
-    elif a == 262; bytes_push out " = bitcast<i32>(_wid.x);\n"
-    elif a == 263; bytes_push out " = _uk_wg_size_x;\n"
-    else; bytes_push out " = bitcast<i32>(_nwg.x);\n"
+    if ik == 4
+      if k_dim == 1
+        if ax_w[0] == 1; bytes_push out " = _uk_wg_size_x;\n"
+        else; bytes_push out " = 1i;\n"
+        end
+      elif k_dim == 2
+        if ax_w[0] == 4; bytes_push out " = 1i;\n"
+        else; bytes_push out " = 8i;\n"
+        end
+      else
+        bytes_push out " = 4i;\n"
+      end
+    else
+      if ik == 1; bytes_push out " = bitcast<i32>(_gid"
+      elif ik == 2; bytes_push out " = bitcast<i32>(_lid"
+      elif ik == 3; bytes_push out " = bitcast<i32>(_wid"
+      else; bytes_push out " = bitcast<i32>(_nwg"
+      end
+      if ax_w[0] == 1; bytes_push out ".x);\n"
+      elif ax_w[0] == 2; bytes_push out ".y);\n"
+      else; bytes_push out ".z);\n"
+      end
     end
+  elif op == 45 && a >= 280 && a <= 295
+    // GPU f32 math intrinsic (RFD0031 Slice 3a; standard WGSL 1.0 built-ins).
+    __wgsl_push_v out dst; bytes_push out " = bitcast<i32>("
+    __wgsl_push_f32_math_name out a
+    bytes_push out "("
+    for mi in 0..b
+      if mi != 0; bytes_push out ", "; end
+      bytes_push out "bitcast<f32>("; __wgsl_push_v out arg_s[mi]; bytes_push out ")"
+    end
+    bytes_push out "));\n"
   elif op == 30
     bytes_push out "return;\n"
   elif op == 41
@@ -328,14 +408,14 @@ fn __wgsl_emit_insn (u:UltraEnv, cv:vec, pc, slot_pk:i64[], slot_buf_root:i64[],
 end
 
 // Emit all non-branch body instructions of basic block `bb`.
-fn __wgsl_emit_bb_body (u:UltraEnv, cv:vec, start_pc, bs, be, slot_pk:i64[], slot_buf_root:i64[], buf_bind_id:i64[], arg_s:i64[], const_val:i64[], skip_const:i64[], out:bytes, depth) -> i64 effects(read,write,alloc)
+fn __wgsl_emit_bb_body (u:UltraEnv, cv:vec, start_pc, bs, be, slot_pk:i64[], slot_buf_root:i64[], buf_bind_id:i64[], arg_s:i64[], const_val:i64[], skip_const:i64[], k_dim, out:bytes, depth) -> i64 effects(read,write,alloc)
   for idx in bs..be
     pc = start_pc + (idx << 2)
     op = cv[pc]
     if op == 26 || op == 27 || op == 30
       break
     end
-    __wgsl_emit_insn u cv pc slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const out depth
+    __wgsl_emit_insn u cv pc slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const k_dim out depth
   end
   return 0
 end
@@ -386,10 +466,10 @@ fn __wgsl_can_struct_region (bb_term_op:i64[], bb_tgt:i64[], lo, hi, n_bb, loop_
 end
 
 // Emit a validated structured region `[lo .. hi)` using native WGSL `if`/`else`/`break`/`continue`/`return`.
-fn __wgsl_emit_struct_region (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_end:i64[], bb_term_op:i64[], bb_cond:i64[], bb_tgt:i64[], slot_pk:i64[], slot_buf_root:i64[], buf_bind_id:i64[], arg_s:i64[], const_val:i64[], skip_const:i64[], lo, hi, n_bb, loop_hdr, loop_exit, out:bytes, depth) -> i64 effects(read,write,alloc)
+fn __wgsl_emit_struct_region (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_end:i64[], bb_term_op:i64[], bb_cond:i64[], bb_tgt:i64[], slot_pk:i64[], slot_buf_root:i64[], buf_bind_id:i64[], arg_s:i64[], const_val:i64[], skip_const:i64[], k_dim, lo, hi, n_bb, loop_hdr, loop_exit, out:bytes, depth) -> i64 effects(read,write,alloc)
   b = lo
   while b < hi
-    __wgsl_emit_bb_body u cv start_pc bb_start[b] bb_end[b] slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const out depth
+    __wgsl_emit_bb_body u cv start_pc bb_start[b] bb_end[b] slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const k_dim out depth
     top = bb_term_op[b]
     cond = bb_cond[b]
     tgt = bb_tgt[b]
@@ -427,18 +507,18 @@ fn __wgsl_emit_struct_region (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_e
           join_b = bb_tgt[prev]
           __wgsl_indent out depth
           bytes_push out "if ("; __wgsl_push_v out cond; bytes_push out " != 0i) {\n"
-          __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const (b + 1) prev n_bb loop_hdr loop_exit out (depth + 1)
-          __wgsl_emit_bb_body u cv start_pc bb_start[prev] bb_end[prev] slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const out (depth + 1)
+          __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const k_dim (b + 1) prev n_bb loop_hdr loop_exit out (depth + 1)
+          __wgsl_emit_bb_body u cv start_pc bb_start[prev] bb_end[prev] slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const k_dim out (depth + 1)
           __wgsl_indent out depth
           bytes_push out "} else {\n"
-          __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const tgt join_b n_bb loop_hdr loop_exit out (depth + 1)
+          __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const k_dim tgt join_b n_bb loop_hdr loop_exit out (depth + 1)
           __wgsl_indent out depth
           bytes_push out "}\n"
           b = join_b
         else
           __wgsl_indent out depth
           bytes_push out "if ("; __wgsl_push_v out cond; bytes_push out " != 0i) {\n"
-          __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const (b + 1) tgt n_bb loop_hdr loop_exit out (depth + 1)
+          __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const k_dim (b + 1) tgt n_bb loop_hdr loop_exit out (depth + 1)
           __wgsl_indent out depth
           bytes_push out "}\n"
           b = tgt
@@ -453,7 +533,7 @@ end
 
 // Emit Mode 2 general CFG fallback: `var _pc: i32 = 0i; loop { switch (_pc) { ... } }`.
 // Handles arbitrary nested loops, multiple loops, and irreducible CFGs with zero `goto`/labels.
-fn __wgsl_emit_switch_cfg (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_end:i64[], bb_term_op:i64[], bb_cond:i64[], bb_tgt:i64[], slot_pk:i64[], slot_buf_root:i64[], buf_bind_id:i64[], arg_s:i64[], const_val:i64[], skip_const:i64[], n_bb, out:bytes) -> i64 effects(read,write,alloc)
+fn __wgsl_emit_switch_cfg (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_end:i64[], bb_term_op:i64[], bb_cond:i64[], bb_tgt:i64[], slot_pk:i64[], slot_buf_root:i64[], buf_bind_id:i64[], arg_s:i64[], const_val:i64[], skip_const:i64[], k_dim, n_bb, out:bytes) -> i64 effects(read,write,alloc)
   bytes_push out "  var _pc: i32 = 0i;\n"
   bytes_push out "  loop {\n"
   bytes_push out "    switch (_pc) {\n"
@@ -461,7 +541,7 @@ fn __wgsl_emit_switch_cfg (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_end:
     bytes_push out "      case "
     bytes_push_i64 out b
     bytes_push out "i: {\n"
-    __wgsl_emit_bb_body u cv start_pc bb_start[b] bb_end[b] slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const out 4
+    __wgsl_emit_bb_body u cv start_pc bb_start[b] bb_end[b] slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const k_dim out 4
     top = bb_term_op[b]
     cond = bb_cond[b]
     tgt = bb_tgt[b]
@@ -559,6 +639,7 @@ fn ultra_emit_wgsl_fn_at (u:UltraEnv, fid, entry_p, entry_len, k_idx, next_bind_
   const_use_other = array i64 nl
   skip_const = array i64 nl
   is_f32_slot = array i64 nl
+  p0_args = array i64 8
   for pi_0 in 0..ar
     def_cnt[pi_0] = 1
   end
@@ -568,6 +649,9 @@ fn ultra_emit_wgsl_fn_at (u:UltraEnv, fid, entry_p, entry_len, k_idx, next_bind_
     dst = cv[pc + 1]
     a = cv[pc + 2]
     b = cv[pc + 3]
+    if op == 28
+      if dst >= 0 && dst < 8; p0_args[dst] = a; end
+    end
     if op == 1
       if dst >= 0 && dst < nl
         def_cnt[dst] = def_cnt[dst] + 1
@@ -601,7 +685,12 @@ fn ultra_emit_wgsl_fn_at (u:UltraEnv, fid, entry_p, entry_len, k_idx, next_bind_
       if dst >= 0 && dst < nl; const_use_other[dst] = 1; end
     end
 
-    if op >= 79 && op <= 82
+    if op == 45 && a >= 280 && a <= 295
+      if dst >= 0 && dst < nl; is_f32_slot[dst] = 1; end
+      for mi0 in 0..b
+        if mi0 < 8 && p0_args[mi0] >= 0 && p0_args[mi0] < nl; is_f32_slot[p0_args[mi0]] = 1; end
+      end
+    elif op >= 79 && op <= 82
       if dst >= 0 && dst < nl; is_f32_slot[dst] = 1; end
       if a >= 0 && a < nl; is_f32_slot[a] = 1; end
       if b >= 0 && b < nl; is_f32_slot[b] = 1; end
@@ -745,8 +834,16 @@ fn ultra_emit_wgsl_fn_at (u:UltraEnv, fid, entry_p, entry_len, k_idx, next_bind_
       if dst >= 0 && dst < 8
         arg_s[dst] = a
       end
-    elif op == 45 && a >= 260 && a <= 264 && b == 0
-      used_intr[a - 259] = 1
+    elif op == 45 && ((a >= 260 && a <= 264) || (a >= 270 && a <= 279)) && b == 0
+      ax_1 = array i64 1
+      ik_1 = __wgsl_grid_bid_info a ax_1
+      used_intr[ik_1] = used_intr[ik_1] | ax_1[0]
+    elif op == 45 && a >= 300 && a <= 315
+      return __wgsl_set_err err "wgsl: f64 is not supported in WGSL; use f32" 43
+    elif op == 45 && a >= 280 && a <= 295
+      if (__wgsl_f32_math_arity a) != b
+        return __wgsl_set_err err "wgsl: invalid GPU math builtin arity" 36
+      end
     elif op == 45
       if a == 33 || a == 36
         return __wgsl_set_err err "wgsl: i64 is not supported in WGSL; use i32, u32, or f32" 56
@@ -792,7 +889,7 @@ fn ultra_emit_wgsl_fn_at (u:UltraEnv, fid, entry_p, entry_len, k_idx, next_bind_
       if ik == 0 || b != 0
         return __wgsl_set_err err "wgsl: unsupported function call or recursion inside GPU kernel" 62
       end
-      used_intr[ik] = 1
+      used_intr[ik] = used_intr[ik] | 1
     elif op == 41
       if a >= 0 && a < nl; slot_pk[a] = __wgsl_merge_ptr_kind slot_pk[a] 4; end
     elif op == 42
@@ -1045,8 +1142,28 @@ fn ultra_emit_wgsl_fn_at (u:UltraEnv, fid, entry_p, entry_len, k_idx, next_bind_
   end
   next_bind_io[0] = bidx
 
-  // Emit `@compute @workgroup_size(64) fn <entry>(...)`.
-  bytes_push out "\n@compute @workgroup_size(64)\nfn "
+  // Select workgroup dimensions cleanly from referenced axes:
+  //   1D (X only): @workgroup_size(64)       (64 invocations; byte-identical to 1D golden)
+  //   2D (Y used): @workgroup_size(8, 8, 1)  (64 invocations, 8x8 tile)
+  //   3D (Z used): @workgroup_size(4, 4, 4)  (64 invocations, 4x4x4 cube)
+  k_dim = 1
+  for ii in 1..6
+    if (used_intr[ii] & 4) != 0
+      k_dim = 3
+      break
+    elif (used_intr[ii] & 2) != 0 && k_dim < 2
+      k_dim = 2
+    end
+  end
+
+  // Emit `@compute @workgroup_size(...) fn <entry>(...)`.
+  if k_dim == 1
+    bytes_push out "\n@compute @workgroup_size(64)\nfn "
+  elif k_dim == 2
+    bytes_push out "\n@compute @workgroup_size(8, 8, 1)\nfn "
+  else
+    bytes_push out "\n@compute @workgroup_size(4, 4, 4)\nfn "
+  end
   bytes_push out entry_p entry_len
   bytes_push out "("
   emitted_param = 0
@@ -1106,7 +1223,7 @@ fn ultra_emit_wgsl_fn_at (u:UltraEnv, fid, entry_p, entry_len, k_idx, next_bind_
   emitted_cfg = 0
   if n_bb == 1 && has_any_br == 0
     // Mode 0: Linear single basic block
-    __wgsl_emit_bb_body u cv start_pc bb_start[0] bb_end[0] slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const out 1
+    __wgsl_emit_bb_body u cv start_pc bb_start[0] bb_end[0] slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const k_dim out 1
     if bb_term_op[0] == 30
       bytes_push out "  return;\n"
     end
@@ -1114,7 +1231,7 @@ fn ultra_emit_wgsl_fn_at (u:UltraEnv, fid, entry_p, entry_len, k_idx, next_bind_
   elif is_dag != 0
     // Mode 1: Forward acyclic DAG -> native structured `if` / `else`
     if (__wgsl_can_struct_region bb_term_op bb_tgt 0 n_bb n_bb -1 -1 0) != 0
-      __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const 0 n_bb n_bb -1 -1 out 1
+      __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const k_dim 0 n_bb n_bb -1 -1 out 1
       emitted_cfg = 1
     end
   else
@@ -1152,14 +1269,14 @@ fn ultra_emit_wgsl_fn_at (u:UltraEnv, fid, entry_p, entry_len, k_idx, next_bind_
         end
         if pre_jumps_past == 0
           if (__wgsl_can_struct_region bb_term_op bb_tgt 0 h n_bb -1 -1 0) != 0 && (__wgsl_can_struct_region bb_term_op bb_tgt lend n_bb n_bb -1 -1 0) != 0
-            __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const 0 h n_bb -1 -1 out 1
+            __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const k_dim 0 h n_bb -1 -1 out 1
             bytes_push out "  loop {\n"
-            __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const h lend n_bb h lend out 2
+            __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const k_dim h lend n_bb h lend out 2
             if bb_term_op[lend - 1] == 0
               bytes_push out "    break;\n"
             end
             bytes_push out "  }\n"
-            __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const lend n_bb n_bb -1 -1 out 1
+            __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const k_dim lend n_bb n_bb -1 -1 out 1
             emitted_cfg = 1
           end
         elif h >= 1 && bb_term_op[0] == 27 && bb_tgt[0] >= lend && bb_tgt[0] <= n_bb
@@ -1173,18 +1290,18 @@ fn ultra_emit_wgsl_fn_at (u:UltraEnv, fid, entry_p, entry_len, k_idx, next_bind_
             end
           end
           if inner_pre_ok != 0 && (__wgsl_can_struct_region bb_term_op bb_tgt 1 h n_bb -1 -1 0) != 0 && (__wgsl_can_struct_region bb_term_op bb_tgt lend guard_end n_bb -1 -1 0) != 0 && (__wgsl_can_struct_region bb_term_op bb_tgt guard_end n_bb n_bb -1 -1 0) != 0
-            __wgsl_emit_bb_body u cv start_pc bb_start[0] bb_end[0] slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const out 1
+            __wgsl_emit_bb_body u cv start_pc bb_start[0] bb_end[0] slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const k_dim out 1
             bytes_push out "  if ("; __wgsl_push_v out bb_cond[0]; bytes_push out " != 0i) {\n"
-            __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const 1 h n_bb -1 -1 out 2
+            __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const k_dim 1 h n_bb -1 -1 out 2
             bytes_push out "    loop {\n"
-            __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const h lend n_bb h lend out 3
+            __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const k_dim h lend n_bb h lend out 3
             if bb_term_op[lend - 1] == 0
               bytes_push out "      break;\n"
             end
             bytes_push out "    }\n"
-            __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const lend guard_end n_bb -1 -1 out 2
+            __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const k_dim lend guard_end n_bb -1 -1 out 2
             bytes_push out "  }\n"
-            __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const guard_end n_bb n_bb -1 -1 out 1
+            __wgsl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const k_dim guard_end n_bb n_bb -1 -1 out 1
             emitted_cfg = 1
           end
         end
@@ -1194,7 +1311,7 @@ fn ultra_emit_wgsl_fn_at (u:UltraEnv, fid, entry_p, entry_len, k_idx, next_bind_
 
   if emitted_cfg == 0
     // Mode 2: General structured `switch (_pc)` inside `loop` fallback (zero `goto`, zero labels).
-    __wgsl_emit_switch_cfg u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const n_bb out
+    __wgsl_emit_switch_cfg u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk slot_buf_root buf_bind_id arg_s const_val skip_const k_dim n_bb out
   end
 
   bytes_push out "}\n"
