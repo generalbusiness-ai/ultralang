@@ -583,6 +583,202 @@ fn ultra_fn_stack_arrays (u:UltraEnv, fid, max_fn_bytes, out_sz:i64[]) -> i64 ef
   return n_ok
 end
 
+// Conservative write-before-read zeroing-elision pass for stack-promoted arrays.
+// Sets `out_nozero[ii] = 1` ONLY when a stack array at `ii` (size `stack_arr_sz[ii]`)
+// is immediately followed in straight-line code by a canonical single-block counted loop
+// `iv = 0; while iv < N { arr[iv] = val; iv += 1 }` that overwrites ALL `stack_arr_sz[ii]`
+// bytes before any read of `arr`, call, branch, or escape. Fail-closed (0) otherwise.
+fn ultra_fn_stack_arr_nozero (u:UltraEnv, fid, stack_arr_sz:i64[], out_nozero:i64[]) -> i64 effects(read,write,alloc)
+  if fid < 0 || fid >= u.fn_count
+    return 0
+  end
+  cv:vec = u.code
+  fp:vec = u.fn_pc
+  fe:vec = u.fn_end_pc
+  fl:vec = u.fn_locals
+  fa:vec = u.fn_arity
+  lo = fp[fid]
+  hi = fe[fid]
+  n_insns = (hi - lo) >> 2
+  if n_insns <= 0; return 0; end
+  ar = fa[fid]
+  nl = fl[fid]
+  if nl < ar; nl = ar; end
+  if nl <= 0; return 0; end
+
+  for i in 0..n_insns; out_nozero[i] = 0; end
+
+  is_tgt = array i64 (n_insns + 1)
+  def_cnt = array i64 nl
+  gconst_ok = array i64 nl
+  gconst_val = array i64 nl
+  for ai in 0..ar; def_cnt[ai] = 1; end
+  for ii in 0..n_insns
+    pc = lo + (ii << 2)
+    op = cv[pc]; dst = cv[pc + 1]; a = cv[pc + 2]
+    if op == 26 || op == 27
+      ti = (a - lo) >> 2
+      if ti >= 0 && ti <= n_insns; is_tgt[ti] = 1; end
+    end
+    if dst >= 0 && dst < nl && ((op >= 1 && op <= 25) || (op >= 48 && op <= 52) || op == 29 || op == 31 || op == 34 || op == 35 || op == 36 || op == 37 || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || op == 53 || op == 55 || op == 56 || op == 57 || op == 60 || op == 61 || op == 62 || op == 63 || op == 64 || (op >= 65 && op <= 94))
+      def_cnt[dst] += 1
+      if op == 1; gconst_ok[dst] = 1; gconst_val[dst] = a; end
+    end
+  end
+  for s in 0..nl
+    if def_cnt[s] != 1; gconst_ok[s] = 0; end
+  end
+
+  n_elided = 0
+  loc_c_ok = array i64 nl
+  loc_c_val = array i64 nl
+  inc_slot = array i64 nl
+  for ii in 0..n_insns
+    asz = stack_arr_sz[ii]
+    if asz <= 0; continue; end
+    arr_slot = cv[lo + (ii << 2) + 1]
+    if arr_slot < ar || arr_slot >= nl; continue; end
+    scan_i = ii + 1
+    // Follow optional immediate `OP_MOV owner, tmp` from `arr = array T N`
+    if scan_i < n_insns && is_tgt[scan_i] == 0
+      npc = lo + (scan_i << 2)
+      if cv[npc] == 2 && cv[npc + 2] == arr_slot && cv[npc + 1] >= ar && cv[npc + 1] < nl
+        arr_slot = cv[npc + 1]
+        scan_i += 1
+      end
+    end
+    // Require straight-line setup to loop header `hdr` with zero reads/writes of `arr_slot`
+    for s in 0..nl
+      loc_c_ok[s] = gconst_ok[s]
+      loc_c_val[s] = gconst_val[s]
+    end
+    setup_ok = 1
+    while scan_i < n_insns && is_tgt[scan_i] == 0
+      spc = lo + (scan_i << 2)
+      sop = cv[spc]; sdst = cv[spc + 1]; sa = cv[spc + 2]; sb = cv[spc + 3]
+      if sop == 1
+        if sdst == arr_slot; setup_ok = 0; break; end
+        if sdst >= 0 && sdst < nl; loc_c_ok[sdst] = 1; loc_c_val[sdst] = sa; end
+      elif sop == 2
+        if sdst == arr_slot || sa == arr_slot; setup_ok = 0; break; end
+        if sdst >= 0 && sdst < nl
+          if sa >= 0 && sa < nl && loc_c_ok[sa] != 0
+            loc_c_ok[sdst] = 1; loc_c_val[sdst] = loc_c_val[sa]
+          else
+            loc_c_ok[sdst] = 0
+          end
+        end
+      elif sop == 26 || sop == 27 || sop == 29 || sop == 30 || sop == 33 || sop == 35 || sop == 44 || sop == 45 || sop == 47 || sop == 55 || sop == 64
+        setup_ok = 0; break
+      else
+        if sdst == arr_slot || sa == arr_slot || sb == arr_slot; setup_ok = 0; break; end
+        if sdst >= 0 && sdst < nl; loc_c_ok[sdst] = 0; end
+      end
+      scan_i += 1
+    end
+    if setup_ok == 0 || scan_i + 4 >= n_insns || is_tgt[scan_i] == 0; continue; end
+
+    // Parse loop header `hdr = scan_i`: optional OP_CONST lim, then OP_LT cond, iv, lim; OP_JZ cond, exit_pc
+    hdr = scan_i
+    hi_i = hdr
+    // Allow at most 2 OP_CONST loads at top of header (e.g. loop bound constant)
+    while hi_i < hdr + 2 && hi_i < n_insns
+      hpc = lo + (hi_i << 2)
+      if cv[hpc] == 1 && cv[hpc + 1] != arr_slot && cv[hpc + 1] >= 0 && cv[hpc + 1] < nl
+        if hi_i > hdr && is_tgt[hi_i] != 0; break; end
+        loc_c_ok[cv[hpc + 1]] = 1
+        loc_c_val[cv[hpc + 1]] = cv[hpc + 2]
+        hi_i += 1
+      else
+        break
+      end
+    end
+    if hi_i + 2 >= n_insns; continue; end
+    if hi_i > hdr && is_tgt[hi_i] != 0; continue; end
+    lt_pc = lo + (hi_i << 2)
+    jz_pc = lo + ((hi_i + 1) << 2)
+    if is_tgt[hi_i + 1] != 0; continue; end
+    if cv[lt_pc] != 10 || cv[jz_pc] != 27; continue; end
+    cond_s = cv[lt_pc + 1]
+    iv = cv[lt_pc + 2]
+    lim = cv[lt_pc + 3]
+    if cv[jz_pc + 1] != cond_s; continue; end
+    if iv < ar || iv >= nl || iv == arr_slot || lim < 0 || lim >= nl || lim == arr_slot; continue; end
+    if loc_c_ok[iv] == 0 || loc_c_val[iv] != 0; continue; end
+    if loc_c_ok[lim] == 0 || loc_c_val[lim] <= 0; continue; end
+    n_elem = loc_c_val[lim]
+    exit_idx = (cv[jz_pc + 2] - lo) >> 2
+    if exit_idx <= hi_i + 2 || exit_idx > n_insns; continue; end
+    back_idx = exit_idx - 1
+    back_pc = lo + (back_idx << 2)
+    if cv[back_pc] != 26 || ((cv[back_pc + 2] - lo) >> 2) != hdr; continue; end
+
+    // Scan loop body `(hi_i + 2) .. back_idx` for exact single full-width store `arr[iv] = v` + `iv += 1`
+    for s in 0..nl; inc_slot[s] = 0; end
+    body_ok = 1
+    saw_store = 0
+    saw_inc = 0
+    store_es = 0
+    for bi in (hi_i + 2)..back_idx
+      if is_tgt[bi] != 0; body_ok = 0; break; end
+      bpc = lo + (bi << 2)
+      bop = cv[bpc]; bdst = cv[bpc + 1]; ba = cv[bpc + 2]; bb = cv[bpc + 3]
+      if bop == 38 || bop == 40 || bop == 42
+        if bdst == arr_slot
+          if saw_store != 0 || saw_inc != 0 || ba != iv || bb == arr_slot
+            body_ok = 0; break
+          end
+          saw_store = 1
+          store_es = if bop == 38 then 8 elif bop == 42 then 4 else 1 end
+        else
+          if ba == arr_slot || bb == arr_slot; body_ok = 0; break; end
+        end
+      elif bop == 1
+        if bdst == arr_slot || bdst == iv || bdst == lim; body_ok = 0; break; end
+        if bdst >= 0 && bdst < nl; loc_c_ok[bdst] = 1; loc_c_val[bdst] = ba; inc_slot[bdst] = 0; end
+      elif bop == 3 && bdst == iv
+        if saw_store == 0 || saw_inc != 0; body_ok = 0; break; end
+        ok_inc = 0
+        if ba == iv && bb >= 0 && bb < nl && loc_c_ok[bb] != 0 && loc_c_val[bb] == 1; ok_inc = 1; end
+        if bb == iv && ba >= 0 && ba < nl && loc_c_ok[ba] != 0 && loc_c_val[ba] == 1; ok_inc = 1; end
+        if ok_inc == 0; body_ok = 0; break; end
+        saw_inc = 1
+      elif bop == 3
+        if bdst == arr_slot || bdst == lim || ba == arr_slot || bb == arr_slot; body_ok = 0; break; end
+        if bdst >= 0 && bdst < nl
+          loc_c_ok[bdst] = 0
+          ok_is = 0
+          if saw_inc == 0
+            if ba == iv && bb >= 0 && bb < nl && loc_c_ok[bb] != 0 && loc_c_val[bb] == 1; ok_is = 1; end
+            if bb == iv && ba >= 0 && ba < nl && loc_c_ok[ba] != 0 && loc_c_val[ba] == 1; ok_is = 1; end
+          end
+          inc_slot[bdst] = ok_is
+        end
+      elif bop == 2 && bdst == iv
+        if saw_store == 0 || saw_inc != 0 || ba < 0 || ba >= nl || inc_slot[ba] == 0; body_ok = 0; break; end
+        saw_inc = 1
+      elif bop == 26 || bop == 27 || bop == 29 || bop == 30 || bop == 33 || bop == 35 || bop == 37 || bop == 39 || bop == 41 || bop == 43 || bop == 44 || bop == 45 || bop == 47 || bop == 55 || bop == 64
+        // Fail closed on any branch, call, builtin, or memory read in the init loop (except pure array reads of OTHER arrays)
+        if (bop == 37 || bop == 39 || bop == 41) && bdst != arr_slot && ba != arr_slot && bb != arr_slot && bdst != iv && bdst != lim
+          if bdst >= 0 && bdst < nl; loc_c_ok[bdst] = 0; inc_slot[bdst] = 0; end
+        else
+          body_ok = 0; break
+        end
+      else
+        if bdst == arr_slot || bdst == iv || bdst == lim || ba == arr_slot || bb == arr_slot
+          body_ok = 0; break
+        end
+        if bdst >= 0 && bdst < nl; loc_c_ok[bdst] = 0; inc_slot[bdst] = 0; end
+      end
+    end
+    if body_ok != 0 && saw_store != 0 && saw_inc != 0 && (n_elem * store_es) == asz
+      out_nozero[ii] = 1
+      n_elided += 1
+    end
+  end
+  return n_elided
+end
+
 fn ultra_fn_reclaims_heap (u:UltraEnv, fid) effects(read,write,alloc)
   cv:vec = u.code
   fp:vec = u.fn_pc

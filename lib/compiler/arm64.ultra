@@ -11008,9 +11008,10 @@ fn __na_mark_use (s, bb, idx, nl, w, use_cnt:i64[], use_bb:i64[], first_use_idx:
 
 // Only a proven call-local frame may release its overflow mappings. Every footer
 // is read before munmap; the return value and predecessor live outside that mapping.
-// Emit inline zero-initialized stack-array address into `dest_reg` using ONLY scratch regs x9..x11.
+// Emit inline stack-array address into `dest_reg` using ONLY scratch regs x9..x11 (and scratch v0 when zeroing >64B).
 // `arr_off` is 8-byte aligned offset from SP; `arr_sz` is 8-byte aligned byte size >= 8.
-fn __na_emit_stack_arr (code:bytes, dest_reg, arr_off, arr_sz) // @effects(read,write,alloc)
+// When `nozero != 0` (provably overwritten before any read), skips zero-initialization entirely.
+fn __na_emit_stack_arr (code:bytes, dest_reg, arr_off, arr_sz, nozero) // @effects(read,write,alloc)
   if arr_off == 0
     arm64_add_imm code 9 31 0
   elif arr_off < 4096
@@ -11023,26 +11024,40 @@ fn __na_emit_stack_arr (code:bytes, dest_reg, arr_off, arr_sz) // @effects(read,
       arm64_add_imm code 9 9 ao_lo
     end
   end
-  if arr_sz <= 64
-    zoff = 0
-    while zoff + 16 <= arr_sz
-      __na_stp_off code 31 31 9 zoff
-      zoff += 16
-    end
-    if zoff < arr_sz
-      arm64_str code 31 9 zoff
-    end
-  else
-    arm64_mov_reg code 10 9
-    n16 = arr_sz >> 4
-    arm64_movz code 11 n16 0
-    loop_pos = bytes_len code
-    __na_stp_off code 31 31 10 0
-    arm64_add_imm code 10 10 16
-    arm64_sub_imm code 11 11 1
-    arm64_cbnz code 11 (loop_pos - (bytes_len code))
-    if (arr_sz & 8) != 0
-      arm64_str code 31 10 0
+  if nozero == 0
+    if arr_sz <= 64
+      zoff = 0
+      while zoff + 16 <= arr_sz
+        __na_stp_off code 31 31 9 zoff
+        zoff += 16
+      end
+      if zoff < arr_sz
+        arm64_str code 31 9 zoff
+      end
+    else
+      _na_eor_16b code 0 0 0
+      arm64_mov_reg code 10 9
+      n64 = arr_sz >> 6
+      arm64_movz code 11 n64 0
+      loop_pos = bytes_len code
+      _na_stp_q code 0 0 10 0
+      _na_stp_q code 0 0 10 32
+      arm64_add_imm code 10 10 64
+      arm64_sub_imm code 11 11 1
+      arm64_cbnz code 11 (loop_pos - (bytes_len code))
+      rem = arr_sz & 63
+      toff = 0
+      if rem >= 32
+        _na_stp_q code 0 0 10 0
+        toff = 32
+      end
+      if (rem - toff) >= 16
+        _na_str_q code 0 10 toff
+        toff += 16
+      end
+      if (rem - toff) >= 8
+        arm64_str code 31 10 toff
+      end
     end
   end
   if dest_reg != 9
@@ -13533,9 +13548,13 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
 
   stack_arr_sz = array i64 (if n_insns > 0 then n_insns else 1 end)
   stack_arr_off = array i64 (if n_insns > 0 then n_insns else 1 end)
+  stack_arr_nozero = array i64 (if n_insns > 0 then n_insns else 1 end)
   for sai in 0..n_insns; stack_arr_off[sai] = -1; end
   stack_arr_budget = if na.os_abi == (TD_OS_WINDOWS) then (ULTRA_STACK_ARRAY_WIN_MAX_BYTES) else (ULTRA_STACK_ARRAY_MAX_BYTES) end
   n_stack_arr = ultra_fn_stack_arrays u fid stack_arr_budget stack_arr_sz
+  if n_stack_arr > 0
+    ultra_fn_stack_arr_nozero u fid stack_arr_sz stack_arr_nozero
+  end
   need_reclaim_check = 1
   if n_stack_arr > 0
     need_reclaim_check = 0
@@ -13563,6 +13582,114 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
       end
     end
   end
+
+  // Loop-invariant DivMagic constant hoisting: hoist hottest loop constant divisor & 64-bit magic multiplier
+  // into unused registers once after prologue (eliminating 4-6 mov/movk insns per inner-loop iteration!).
+  dm_hoist_d_val = 0
+  dm_hoist_m_val = 0
+  dm_hoist_m_reg = (-1)
+  dm_hoist_d_reg = (-1)
+  if has_mod_or_buf != 0 && na.div_strategy != (TD_DIV_NONE) && tp.has_loop_idiom == 0 && n_loops > 0
+    dm_cval = array i64 nl_sz
+    dm_cgen = array i64 nl_sz
+    dm_g = 1
+    best_d = 0
+    best_wt = 0
+    best_want_m = 0
+    best_want_d = 0
+    for ii in 0..n_insns
+      if is_target[ii] != 0; dm_g += 1; end
+      ipc = start_pc + (ii << 2)
+      iop = cv[ipc]; idst = cv[ipc + 1]; ia = cv[ipc + 2]; ib = cv[ipc + 3]
+      if iop == 1 && idst >= 0 && idst < nl
+        dm_cval[idst] = ia
+        dm_cgen[idst] = dm_g
+      elif (iop == 6 || iop == 7) && loop_wt[ii] > 1 && ib >= 0 && ib < nl
+        ib_ok = 0
+        ib_v = 0
+        if dm_cgen[ib] == dm_g
+          ib_ok = 1; ib_v = dm_cval[ib]
+        elif glob_const[ib] != 0 && const_def_idx[ib] >= 0
+          ib_ok = 1; ib_v = cv[start_pc + (const_def_idx[ib] << 2) + 2]
+        elif ib >= ar && skip_const[ib] != 0 && const_def_idx[ib] >= 0
+          ib_ok = 1; ib_v = cv[start_pc + (const_def_idx[ib] << 2) + 2]
+        end
+        if ib_ok != 0 && ib_v > 1 && ib_v <= 0x7FFFFFFF && (ib_v & (ib_v - 1)) != 0
+          ia_ub = if ia >= 0 && ia < nl then slot_ub[ia] else (-1) end
+          imode = divmagic_select_mode na.div_strategy na.bounded_mod_max_k iop ib_v ia_ub
+          wm = if imode == (DM_MODE_MULHI64) then 1 else 0 end
+          wd = if (imode == (DM_MODE_MULHI64) && iop == 7) || (imode == (DM_MODE_BOUNDED_MOD) && ib_v > 4095 && ia_ub >= ib_v) then 1 else 0 end
+          if (wm != 0 || wd != 0) && loop_wt[ii] > best_wt
+            best_wt = loop_wt[ii]
+            best_d = ib_v
+            best_want_m = wm
+            best_want_d = wd
+          end
+        end
+      elif idst >= 0 && idst < nl && dm_cgen[idst] == dm_g && ((iop >= 2 && iop <= 25) || (iop >= 48 && iop <= 52) || iop == 29 || iop == 31 || iop == 34 || iop == 35 || iop == 36 || iop == 37 || iop == 39 || iop == 41 || iop == 43 || iop == 45 || iop == 46 || iop == 53 || iop == 55 || iop == 56 || iop == 57 || iop == 60 || iop == 61 || iop == 62 || iop == 63 || iop == 64 || (iop >= 65 && iop <= 94))
+        dm_cgen[idst] = 0
+      end
+      if iop == 26 || iop == 27 || iop == 30; dm_g += 1; end
+    end
+    if best_d > 0
+      dm_h = divmagic_plan best_d 0
+      if dm_h.valid != 0
+        // Determine whether any real call/runtime call exists (stack-promoted `array` is inline, NOT a call).
+        dm_has_call = 0
+        for ii in 0..n_insns
+          ipc = start_pc + (ii << 2)
+          iop = cv[ipc]; ia = cv[ipc + 2]
+          if iop == 29 || iop == 33 || iop == 35 || iop == 44 || iop == 55 || iop == 60 || iop == 61 || iop == 64
+            dm_has_call = 1; break
+          elif iop == 47 && fn_sym_id >= 0
+            dm_has_call = 1; break
+          elif iop == 45
+            if !(ia == 2 || ia == 3 || ia == 4 || ia == 5 || ia == 9 || ia == 11 || ia == 12 || ia == 13 || ia == 14 || ia == 17 || (ia >= 30 && ia <= 36) || (ia >= 38 && ia <= 43) || (ia == 44 && stack_arr_sz[ii] > 0) || ia == 51)
+              dm_has_call = 1; break
+            end
+          end
+        end
+        dm_rused = array i64 32
+        for si in 0..nl
+          rr = reg_of_slot[si]
+          if rr >= 0 && rr < 32; dm_rused[rr] = 1; end
+        end
+        dm_hoist_d_val = best_d
+        dm_hoist_m_val = dm_h.multiplier
+        if dm_has_call == 0
+          // Call-free function: pick from free caller-saved regs `{7, 6, 5, 4, 3, 2, 1}` (zero prologue cost!).
+          dm_cand = array i64 7
+          dm_cand[0] = 7; dm_cand[1] = 6; dm_cand[2] = 5; dm_cand[3] = 4
+          dm_cand[4] = 3; dm_cand[5] = 2; dm_cand[6] = 1
+          for ci in 0..7
+            cr = dm_cand[ci]
+            if dm_rused[cr] == 0
+              if best_want_m != 0 && dm_hoist_m_reg < 0
+                dm_hoist_m_reg = cr; dm_rused[cr] = 1
+              elif best_want_d != 0 && dm_hoist_d_reg < 0
+                dm_hoist_d_reg = cr; dm_rused[cr] = 1
+              end
+            end
+          end
+        else
+          // Function with calls: allocate unused callee-saved regs `x19 + n_callee` (up to x27).
+          if best_want_m != 0 && n_callee < 9
+            cr = 19 + n_callee
+            if dm_rused[cr] == 0
+              dm_hoist_m_reg = cr; dm_rused[cr] = 1; n_callee += 1
+            end
+          end
+          if best_want_d != 0 && n_callee < 9
+            cr = 19 + n_callee
+            if dm_rused[cr] == 0
+              dm_hoist_d_reg = cr; dm_rused[cr] = 1; n_callee += 1
+            end
+          end
+        end
+      end
+    end
+  end
+
   raw_frame = arr_cur_off
   frame = if raw_frame > 0 then ((raw_frame + 15) & (-16)) else 0 end
   n_pairs = (n_callee + 1) >> 1
@@ -13914,6 +14041,12 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
     if reg_z[r] != 0
       arm64_movz code r 0 0
     end
+  end
+  if dm_hoist_m_reg >= 0
+    arm64_mov_imm64 code dm_hoist_m_reg dm_hoist_m_val
+  end
+  if dm_hoist_d_reg >= 0
+    arm64_mov_imm64 code dm_hoist_d_reg dm_hoist_d_val
   end
 
   pc_offs = array i64 (n_insns + 65)
@@ -15790,12 +15923,15 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
                   si += 1
                 end
               else
-                arm64_mov_imm64 code 11 vb
-                arm64_subs code 10 ra 11
+                d_hreg = if dm_hoist_d_reg >= 0 && vb == dm_hoist_d_val then dm_hoist_d_reg else 11 end
+                if d_hreg == 11
+                  arm64_mov_imm64 code 11 vb
+                end
+                arm64_subs code 10 ra d_hreg
                 arm64_csel code dest_reg ra 10 3
                 si = 1
                 while si < steps
-                  arm64_subs code 10 dest_reg 11
+                  arm64_subs code 10 dest_reg d_hreg
                   arm64_csel code dest_reg dest_reg 10 3
                   si += 1
                 end
@@ -15803,19 +15939,25 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
             end
           else
             qreg = if op == 7 then 10 else dest_reg end
-            arm64_mov_imm64 code 10 dm.multiplier
+            m_hreg = if dm_hoist_m_reg >= 0 && vb == dm_hoist_d_val then dm_hoist_m_reg else 10 end
+            if m_hreg == 10
+              arm64_mov_imm64 code 10 dm.multiplier
+            end
             if a_nn != 0
-              arm64_umulh code 10 ra 10
+              arm64_umulh code 10 ra m_hreg
               arm64_lsr_imm code qreg 10 dm.shift
             else
-              arm64_smulh code 10 ra 10
+              arm64_smulh code 10 ra m_hreg
               arm64_add code 10 10 ra
               arm64_asr_imm code 10 10 dm.shift
               arm64_add_sh code qreg 10 ra 1 63
             end
             if op == 7
-              arm64_mov_imm64 code 11 vb
-              arm64_msub code dest_reg 10 11 ra
+              d_hreg = if dm_hoist_d_reg >= 0 && vb == dm_hoist_d_val then dm_hoist_d_reg else 11 end
+              if d_hreg == 11
+                arm64_mov_imm64 code 11 vb
+              end
+              arm64_msub code dest_reg 10 d_hreg ra
             end
           end
         else
@@ -16891,7 +17033,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
       end
       if did_prmw == 0
         if a == 44 && stack_arr_off[idx] >= 0
-          __na_emit_stack_arr code dest_reg stack_arr_off[idx] stack_arr_sz[idx]
+          __na_emit_stack_arr code dest_reg stack_arr_off[idx] stack_arr_sz[idx] stack_arr_nozero[idx]
           if dest_reg == 0
             cache_slot = (-1)
             __na_st_clear na

@@ -10058,31 +10058,59 @@ fn __nx_store_u8_imm_idx (code:bytes, base, idx, imm8) // @effects(read,write,al
 
 // A mark uses downward RBP offsets: entry CUR, entry END, then saved return value.
 // No syscall-clobbered register or unmapped footer is read across munmap.
-// Emit inline zero-initialized stack-array address into RAX using ONLY scratch regs RAX, RCX, RDX.
+// Emit inline stack-array address into RAX using ONLY scratch regs RAX, RCX, RDX (and scratch XMM0 when zeroing >=32B).
 // `arr_off` is negative 8-byte-aligned offset from RBP; `arr_sz` is 8-byte-aligned byte size >= 8.
-fn __nx_emit_stack_arr (code:bytes, arr_off, arr_sz) // @effects(read,write,alloc)
+// When `nozero != 0` (provably overwritten before any read), skips zero-initialization entirely.
+fn __nx_emit_stack_arr (code:bytes, arr_off, arr_sz, nozero) // @effects(read,write,alloc)
   pos_off = 0 - arr_off
+  if nozero != 0
+    x64_mov_rr code (X64_RAX) (X64_RBP)
+    x64_sub_ri32 code (X64_RAX) pos_off
+    return 0
+  end
   x64_mov_rr code (X64_RCX) (X64_RBP)
   x64_sub_ri32 code (X64_RCX) pos_off
-  __nx_zero_reg code (X64_RAX)
-  if arr_sz <= 64
+  if arr_sz < 32
+    __nx_zero_reg code (X64_RAX)
     zoff = 0
     while zoff < arr_sz
       x64_store_i64 code (X64_RCX) zoff (X64_RAX)
       zoff += 8
     end
     x64_mov_rr code (X64_RAX) (X64_RCX)
+  elif arr_sz <= 64
+    x64_pxor_xmm code 0 0
+    zoff = 0
+    while zoff + 16 <= arr_sz
+      __nx_movdqu_store code (X64_RCX) zoff 0
+      zoff += 16
+    end
+    if zoff < arr_sz
+      __nx_zero_reg code (X64_RAX)
+      x64_store_i64 code (X64_RCX) zoff (X64_RAX)
+    end
+    x64_mov_rr code (X64_RAX) (X64_RCX)
   else
-    n16 = arr_sz >> 4
-    x64_mov_ri32 code (X64_RDX) n16
+    x64_pxor_xmm code 0 0
+    n64 = arr_sz >> 6
+    x64_mov_ri32 code (X64_RDX) n64
     loop_pos = bytes_len code
-    x64_store_i64 code (X64_RCX) 0 (X64_RAX)
-    x64_store_i64 code (X64_RCX) 8 (X64_RAX)
-    x64_add_ri32 code (X64_RCX) 16
+    __nx_movdqu_store code (X64_RCX) 0 0
+    __nx_movdqu_store code (X64_RCX) 16 0
+    __nx_movdqu_store code (X64_RCX) 32 0
+    __nx_movdqu_store code (X64_RCX) 48 0
+    x64_add_ri32 code (X64_RCX) 64
     x64_sub_ri32 code (X64_RDX) 1
     x64_jcc_rel32 code (X64_CC_NE) (loop_pos - ((bytes_len code) + 6))
-    if (arr_sz & 8) != 0
-      x64_store_i64 code (X64_RCX) 0 (X64_RAX)
+    rem = arr_sz & 63
+    toff = 0
+    while toff + 16 <= rem
+      __nx_movdqu_store code (X64_RCX) toff 0
+      toff += 16
+    end
+    if toff < rem
+      __nx_zero_reg code (X64_RAX)
+      x64_store_i64 code (X64_RCX) toff (X64_RAX)
     end
     x64_mov_rr code (X64_RAX) (X64_RBP)
     x64_sub_ri32 code (X64_RAX) pos_off
@@ -12493,9 +12521,13 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
 
   stack_arr_sz = array i64 (if n_insns > 0 then n_insns else 1 end)
   stack_arr_off = array i64 (if n_insns > 0 then n_insns else 1 end)
+  stack_arr_nozero = array i64 (if n_insns > 0 then n_insns else 1 end)
   for sai in 0..n_insns; stack_arr_off[sai] = 0; end
   stack_arr_budget = if nx.is_windows != 0 then (ULTRA_STACK_ARRAY_WIN_MAX_BYTES) else (ULTRA_STACK_ARRAY_MAX_BYTES) end
   n_stack_arr = ultra_fn_stack_arrays u fid stack_arr_budget stack_arr_sz
+  if n_stack_arr > 0
+    ultra_fn_stack_arr_nozero u fid stack_arr_sz stack_arr_nozero
+  end
   need_reclaim_check = 1
   if n_stack_arr > 0
     need_reclaim_check = 0
@@ -13018,6 +13050,89 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
   cache_slot = -1
   last_was_term = 0
   __nx_st_clear nx
+
+  // Loop-invariant DivMagic multiplier hoisting (call-free functions): hoist hottest loop 64-bit
+  // magic multiplier into a free caller-saved register once after prologue (eliminating 10-byte movabsq per iter!).
+  dm_hoist_d_val = 0
+  dm_hoist_m_val = 0
+  dm_hoist_m_reg = (-1)
+  if has_mod_or_buf != 0 && nx.div_strategy != (TD_DIV_NONE) && tp.has_loop_idiom == 0 && n_loops > 0
+    dm_has_call = 0
+    for ii in 0..n_insns
+      ipc = start_pc + (ii << 2)
+      iop = cv[ipc]; ia = cv[ipc + 2]
+      if iop == 29 || iop == 33 || iop == 35 || iop == 44 || iop == 55 || iop == 60 || iop == 61 || iop == 64
+        dm_has_call = 1; break
+      elif iop == 45
+        if !(ia == 2 || ia == 3 || ia == 9 || ia == 11 || ia == 12 || ia == 17 || (ia >= 30 && ia <= 36) || (ia >= 38 && ia <= 43) || (ia == 44 && stack_arr_sz[ii] > 0) || ia == 51)
+          dm_has_call = 1; break
+        end
+      end
+    end
+    if dm_has_call == 0
+      dm_cval = array i64 nl_sz
+      dm_cgen = array i64 nl_sz
+      dm_g = 1
+      best_d = 0
+      best_wt = 0
+      for ii in 0..n_insns
+        if is_target[ii] != 0; dm_g += 1; end
+        ipc = start_pc + (ii << 2)
+        iop = cv[ipc]; idst = cv[ipc + 1]; ia = cv[ipc + 2]; ib = cv[ipc + 3]
+        if iop == 1 && idst >= 0 && idst < nl
+          dm_cval[idst] = ia; dm_cgen[idst] = dm_g
+        elif (iop == 6 || iop == 7) && loop_wt[ii] > 1 && ib >= 0 && ib < nl
+          ib_ok = 0; ib_v = 0
+          if dm_cgen[ib] == dm_g
+            ib_ok = 1; ib_v = dm_cval[ib]
+          elif glob_const[ib] != 0 && const_def_idx[ib] >= 0
+            ib_ok = 1; ib_v = cv[start_pc + (const_def_idx[ib] << 2) + 2]
+          elif ib >= ar && skip_const[ib] != 0 && const_def_idx[ib] >= 0
+            ib_ok = 1; ib_v = cv[start_pc + (const_def_idx[ib] << 2) + 2]
+          end
+          if ib_ok != 0 && ib_v > 1 && ib_v <= 0x7FFFFFFF && (ib_v & (ib_v - 1)) != 0
+            ia_ub = if ia >= 0 && ia < nl then slot_ub[ia] else (-1) end
+            imode = divmagic_select_mode nx.div_strategy nx.bounded_mod_max_k iop ib_v ia_ub
+            if imode == (DM_MODE_MULHI64) && loop_wt[ii] > best_wt
+              best_wt = loop_wt[ii]
+              best_d = ib_v
+            end
+          end
+        elif idst >= 0 && idst < nl && dm_cgen[idst] == dm_g && ((iop >= 2 && iop <= 25) || (iop >= 48 && iop <= 52) || iop == 29 || iop == 31 || iop == 34 || iop == 35 || iop == 36 || iop == 37 || iop == 39 || iop == 41 || iop == 43 || iop == 45 || iop == 46 || iop == 53 || iop == 55 || iop == 56 || iop == 57 || iop == 60 || iop == 61 || iop == 62 || iop == 63 || iop == 64 || (iop >= 65 && iop <= 94))
+          dm_cgen[idst] = 0
+        end
+        if iop == 26 || iop == 27 || iop == 30; dm_g += 1; end
+      end
+      if best_d > 0
+        dm_h = divmagic_plan best_d 0
+        if dm_h.valid != 0
+          dm_rused = array i64 16
+          for si in 0..nl
+            rr = reg_of_slot[si]
+            if rr >= 0 && rr < 16; dm_rused[rr] = 1; end
+          end
+          for pi in 0..n_lp_promo
+            pr = lp_p_reg[pi]
+            if pr >= 0 && pr < 16; dm_rused[pr] = 1; end
+          end
+          // SysV caller-saved free pool: r11, r10, r9, r8, rsi, rdi. Win64: r11, r10, r9, r8 only (rsi/rdi callee-saved!).
+          dm_cand = array i64 6
+          dm_cand[0] = 11; dm_cand[1] = 10; dm_cand[2] = 9; dm_cand[3] = 8; dm_cand[4] = 6; dm_cand[5] = 7
+          dm_nc = if nx.is_windows != 0 then 4 else 6 end
+          for ci in 0..dm_nc
+            cr = dm_cand[ci]
+            if dm_rused[cr] == 0
+              dm_hoist_d_val = best_d
+              dm_hoist_m_val = dm_h.multiplier
+              dm_hoist_m_reg = cr
+              x64_mov_ri64 code dm_hoist_m_reg dm_hoist_m_val
+              break
+            end
+          end
+        end
+      end
+    end
+  end
 
   epilogue_off = 0
   em_phase = 0
@@ -14698,12 +14813,15 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
               end
             end
           else
+            m_hreg = if dm_hoist_m_reg >= 0 && dv == dm_hoist_d_val then dm_hoist_m_reg else (X64_RDX) end
             if a_nn != 0
               if op == 7
                 x64_mov_rr code (X64_RCX) (X64_RAX)
               end
-              x64_mov_ri64 code (X64_RDX) dm.multiplier
-              x64_mul_r code (X64_RDX)
+              if m_hreg == (X64_RDX)
+                x64_mov_ri64 code (X64_RDX) dm.multiplier
+              end
+              x64_mul_r code m_hreg
               x64_shr_imm code (X64_RDX) dm.shift
               if op == 6
                 x64_mov_rr code (X64_RAX) (X64_RDX)
@@ -14713,8 +14831,10 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
               end
             else
               x64_mov_rr code (X64_RCX) (X64_RAX)
-              x64_mov_ri64 code (X64_RDX) dm.multiplier
-              x64_imul_r code (X64_RDX)
+              if m_hreg == (X64_RDX)
+                x64_mov_ri64 code (X64_RDX) dm.multiplier
+              end
+              x64_imul_r code m_hreg
               x64_add_rr code (X64_RDX) (X64_RCX)
               x64_sar_imm code (X64_RDX) dm.shift
               x64_mov_rr code (X64_RAX) (X64_RCX)
@@ -16243,7 +16363,7 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
       end
       if did_prmw == 0
         if a == 44 && stack_arr_off[idx] < 0
-          __nx_emit_stack_arr code stack_arr_off[idx] stack_arr_sz[idx]
+          __nx_emit_stack_arr code stack_arr_off[idx] stack_arr_sz[idx] stack_arr_nozero[idx]
         else
           __nx_emit_builtin nx a b (need_bres | (off_nn << 1) | (ptr_nn << 2)) arg_slots cache_slot const_seen const_val const_gen reg_of_slot slot_off
         end
