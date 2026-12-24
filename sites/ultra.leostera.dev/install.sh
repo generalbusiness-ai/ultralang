@@ -159,10 +159,15 @@ pick_archive_from_sums() {
 
   # Build prioritized candidate glob patterns.
   if [ "$os" = "darwin" ]; then
+    if [ "$arch" = "arm64" ]; then
+      triple_arch="aarch64"
+    else
+      triple_arch="x86_64"
+    fi
     set -- \
       "ultralang-darwin-${arch}.tar.gz" \
       "ultralang-macos-${arch}.tar.gz" \
-      "ultralang-*-aarch64-apple-darwin.tar.gz"
+      "ultralang-*-${triple_arch}-apple-darwin.tar.gz"
   else
     if [ "$arch" = "arm64" ]; then
       triple_arch="aarch64"
@@ -319,8 +324,6 @@ main() {
     PLATFORM_DESC="${OS}/${ARCH}"
   fi
 
-  SHARE_DIR="$(resolve_share_dir)"
-
   TMPDIR_WORK="$(mktemp -d "${TMPDIR:-/tmp}/ultralang-install.XXXXXX")"
   trap 'rm -rf "$TMPDIR_WORK"' EXIT INT TERM
 
@@ -389,6 +392,7 @@ main() {
 
   mkdir -p "$INSTALL_DIR"
   INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
+  SHARE_DIR="$(resolve_share_dir)"
 
   FOUND_LIB="$(find "$EXTRACT_DIR" -type d -path "*/share/ultralang/lib" | head -n 1 || true)"
   INSTALLED_LIB=""

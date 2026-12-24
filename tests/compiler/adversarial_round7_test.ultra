@@ -1,0 +1,150 @@
+// Round 7 Adversarial Regression Suite:
+// - UiStyleTable dynamic rehash (> 1024 distinct styles, zero silent aliasing to style 0)
+// - Nested ui_begin_memo recording stack (miss-in-miss preserves outer + inner memos & styles by value)
+// - WebGPU instance emitter dirty_mask (clear_rgba & clip rect invalidation), stress counts, glyph bounds & border AA WGSL
+// - Metal gauss_sep scale clamp against overflow
+// - Web ARIA bridge disabled guards (focus_node / activate / set_value) & value-only sem_diff
+
+use ui/core
+use ui/sem
+use ui/render/sw
+use ui/render/webgpu
+use ui/render/shaders_wgsl
+use ui/render/shaders_msl
+use ui/platform/web
+
+test r7_style_table_rehash_over_1024
+  st = ui_style_table_new
+  s = ui_style_new
+  for i in 0..1400
+    s.bg = 0xFF000000 | (i + 100)
+    s.radius = i & 15
+    assert_eq (ui_style_intern st s) i
+  end
+  // Verify re-lookup and read-back for every style across rehash boundary (1024)
+  out = ui_style_new
+  for i in 0..1400
+    s.bg = 0xFF000000 | (i + 100)
+    s.radius = i & 15
+    assert_eq (ui_style_intern st s) i
+    assert_eq (ui_style_read_into st i out) 1
+    assert_eq out.bg (0xFF000000 | (i + 100))
+    assert_eq out.radius (i & 15)
+  end
+end
+
+test r7_nested_memo_miss_and_hit
+  u = ui_core_new 400 300
+  ui_core_begin_frame u 400 300
+  s1 = ui_style_new; s1.bg = 0xFF112233; sid1 = ui_core_intern_style u s1
+  s2 = ui_style_new; s2.bg = 0xFF445566; sid2 = ui_core_intern_style u s2
+  assert_eq (ui_begin_memo u "outer" 5 1) 1
+  n0 = ui_core_push_node u UI_NODE_COL 10 sid1 UI_SIZE_FILL 0 UI_SIZE_FILL 0 0 0 0 0
+  vec_push u.parent_stk n0
+  assert_eq (ui_begin_memo u "inner" 5 1) 1
+  _ = ui_core_push_node u UI_NODE_TEXT 11 sid2 0 0 0 0 "nested" 6 0 0
+  ui_end_memo u
+  vec_pop u.parent_stk
+  ui_end_memo u
+
+  // Frame 2: outer rev=1 MUST HIT (returns 0), replaying both nodes with preserved styles by value!
+  ui_core_begin_frame u 400 300
+  s_dummy = ui_style_new; s_dummy.bg = 0xFFABCDEF; _ = ui_core_intern_style u s_dummy
+  assert_eq (ui_begin_memo u "outer" 5 1) 0
+  d:UiDecl = u.decl
+  assert_eq d.count 2
+  dsi:vec = d.style_id
+  chk = ui_style_new
+  assert_eq (ui_style_read_into u.styles dsi[0] chk) 1
+  assert_eq chk.bg 0xFF112233
+  assert_eq (ui_style_read_into u.styles dsi[1] chk) 1
+  assert_eq chk.bg 0xFF445566
+end
+
+test r7_webgpu_dirty_mask_and_stress
+  wg = ui_webgpu_new
+  dl = ui_sw_dl_new 320 200
+  tb = bytes_new 256
+  // Frame 1
+  ui_sw_dl_reset dl 320 200 0xFF101010
+  c0 = ui_sw_dl_intern_clip dl 10 10 100 100 4
+  ui_sw_dl_emit_quad dl 0 0 c0 20 20 50 50 4 0xFFCC4422 2 0xFFFFFFFF
+  _ = ui_webgpu_emit_dl wg dl tb 320 200 64 0xFF101010
+  assert ((ui_webgpu_dirty_mask wg) != 0)
+  // Frame 2: only clear_rgba changes -> dirty_mask MUST be non-zero
+  _ = ui_webgpu_emit_dl wg dl tb 320 200 64 0xFFF0F0F0
+  assert ((ui_webgpu_dirty_mask wg) != 0)
+  // Frame 3: only clip rect changes (same clip_ix 0) -> dirty_mask MUST be non-zero
+  ui_sw_dl_reset dl 320 200 0xFFF0F0F0
+  c1 = ui_sw_dl_intern_clip dl 10 10 50 50 8
+  ui_sw_dl_emit_quad dl 0 0 c1 20 20 50 50 4 0xFFCC4422 2 0xFFFFFFFF
+  _ = ui_webgpu_emit_dl wg dl tb 320 200 64 0xFFF0F0F0
+  assert ((ui_webgpu_dirty_mask wg) != 0)
+  // Frame 4: identical -> dirty_mask MUST be 0
+  _ = ui_webgpu_emit_dl wg dl tb 320 200 64 0xFFF0F0F0
+  assert_eq (ui_webgpu_dirty_mask wg) 0
+
+  // Stress: 1200 quads + 80 clips + out-of-range glyph bytes (0, 10, 13, 31, 32, 126, 127, 130, 131, 255)
+  ui_sw_dl_reset dl 640 480 0xFF101010
+  bytes_clear tb
+  bytes_push_u8 tb 0; bytes_push_u8 tb 10; bytes_push_u8 tb 13; bytes_push_u8 tb 31
+  bytes_push_u8 tb 32; bytes_push_u8 tb 126; bytes_push_u8 tb 127; bytes_push_u8 tb 130
+  bytes_push_u8 tb 131; bytes_push_u8 tb 255
+  for ci in 0..80
+    _ = ui_sw_dl_intern_clip dl ci ci 100 100 (ci & 7)
+  end
+  for qi in 0..1200
+    ui_sw_dl_emit_quad dl (qi & 1) (qi & 255) (qi % 80) (qi & 255) ((qi >> 2) & 255) 16 12 2 0xFF336699 0 0
+  end
+  ui_sw_dl_emit_text dl 0 5 0 10 10 200 40 0 (bytes_len tb) 1 0xFFFFFFFF
+  _ = ui_webgpu_emit_dl wg dl tb 640 480 128 0xFF101010
+  assert_eq (ui_webgpu_quads_len wg) (1200 * 64)
+  assert_eq (ui_webgpu_clips_len wg) (80 * 32)
+  assert_eq ((ui_webgpu_glyphs_len wg) % 64) 0
+  assert ((ui_webgpu_glyphs_len wg) > 0)
+  assert_eq ((ui_webgpu_runs_len wg) % 16) 0
+end
+
+test r7_shader_wgsl_border_and_msl_scale_clamp
+  qw = ui_webgpu_shader_quad_wgsl
+  msl = ui_metal_shaders_msl
+  // Verify premultiplied border/fill blend in WGSL quad_fs & clamped scale in MSL gauss_sep
+  q_has = 0
+  qp = bytes_ptr qw; qn = bytes_len qw
+  for i in 0..(qn - 16)
+    if (mem_eq (qp + i) "out_a = w_b + w_f" 17) != 0; q_has = 1; break; end
+  end
+  assert_eq q_has 1
+
+  m_has = 0
+  mp = bytes_ptr msl; mn = bytes_len msl
+  for i in 0..(mn - 20)
+    if (mem_eq (mp + i) "clamp(scale, 1.0f, 4.0f)" 24) != 0; m_has = 1; break; end
+  end
+  assert_eq m_has 1
+end
+
+test r7_web_a11y_disabled_and_value_diff
+  h = ui_web_host_new 320 200
+  u = ui_scene_begin_frame h.scene
+  _ = ui_sem_emit u 1001 UI_SEM_ROLE_BUTTON (UI_SEM_FLAG_FOCUSABLE | UI_SEM_FLAG_DISABLED) "Disabled<\"&>" 12 "" 0
+  _ = ui_sem_emit u 1002 UI_SEM_ROLE_SLIDER UI_SEM_FLAG_FOCUSABLE "Vol" 3 "10" 2
+  ui_scene_end_frame h.scene
+  _ = ui_web_host_present_ptr h
+
+  // Disabled node (idx 0) MUST reject focus_node, activate, and set_value!
+  assert_eq (ui_web_host_a11y_focus_node h 0) 0
+  assert_eq (ui_web_host_a11y_activate h 0) 0
+  assert_eq (ui_web_host_a11y_set_value h 0 "hack" 4) 0
+
+  // Enabled node (idx 1) accepts focus_node; value-only mutation bumps a11y_gen!
+  assert_eq (ui_web_host_a11y_focus_node h 1) 1
+  g1 = ui_web_host_a11y_gen h
+  u2 = ui_scene_begin_frame h.scene
+  _ = ui_sem_emit u2 1001 UI_SEM_ROLE_BUTTON (UI_SEM_FLAG_FOCUSABLE | UI_SEM_FLAG_DISABLED) "Disabled<\"&>" 12 "" 0
+  _ = ui_sem_emit u2 1002 UI_SEM_ROLE_SLIDER UI_SEM_FLAG_FOCUSABLE "Vol" 3 "75" 2
+  ui_scene_end_frame h.scene
+  _ = ui_web_host_present_ptr h
+  assert ((ui_web_host_a11y_gen h) > g1)
+  assert_eq (ui_web_host_a11y_changed h) 1
+end

@@ -390,7 +390,7 @@ async function createWebGPUPresenter(canvas, ex) {
   if (!adapter) return null;
   const device = await adapter.requestDevice();
   const ctx = canvas.getContext('webgpu');
-  if (!ctx) return null;
+  if (!ctx) { device.destroy(); return null; }
   const format = navigator.gpu.getPreferredCanvasFormat();
   ctx.configure({ device, format, alphaMode: 'opaque' });
   const renderer = await createWebGPURenderer({ device, format, ex });
@@ -748,6 +748,8 @@ export async function mountUltraUi({
       const t0 = performance.now();
       if (presenter.isGpu) {
         if (typeof ex.ui_web_gpu_tick === 'function') ex.ui_web_gpu_tick(BigInt(Math.floor(ts)));
+        w = Number(ex.ui_web_width());
+        h = Number(ex.ui_web_height());
         ex.ui_web_gpu_frame(BigInt(w), BigInt(h), scaleFp);
         const tWasm = performance.now();
         w = Number(ex.ui_web_width());
