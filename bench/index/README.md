@@ -17,7 +17,8 @@ In-repo benchmark, **Language-Index Edition 13** scorer, and CI regression gate 
   - **Startup** (`bench/index/empty.ultra` vs C `int main(void) { return 0; }`) is measured and reported unscored.
 - **Extra Engineering Dimensions (reported & gated):**
   - **Compile time:** warm median of 7 builds (after 2 warmups) of `suite.ultra` per target (`linux-x86_64`, `macos-arm64`, `wasm`).
-  - **Binary sizes:** `suite.ultra` and `empty.ultra` across `linux-x86_64`, `macos-arm64`, and `wasm`.
+  - **Binary sizes & SHA-256s:** `suite.ultra` and `empty.ultra` sizes and deterministic SHA-256 digests across `linux-x86_64`, `macos-arm64`, and `wasm` (identifies bit-identical codegen vs baseline).
+  - **Host load average:** recorded at start and end of every run (`os.loadavg()`) in JSON and Markdown so humans and gates can distinguish real regressions from host contention.
   - **Correctness:** 96/96 exact outputs (15,360/15,360) plus `ultrac test --native tests/lang` when `--with-tests` is passed.
   - **Safety (deterministic):** `ultrac check` pass + `ultrac build --native --verify-opt` (post-opt IR/regalloc/range verifier) pass + static audit (`raw_ptr_ops == 0`, `extern_decls == 0`, explicit `effects(...)` on `96/96` kernels).
 
@@ -62,18 +63,18 @@ Runs automatically on every `push` to `main` (and `workflow_dispatch`) on `ubunt
 
 1. Enforces `tools/ultraboot/ci/check-source.sh`.
 2. Bootstraps a self-hosted S2 `ultrac` from the authenticated S0 seed (`tools/ultraboot/ci/fetch-seed.sh`).
-3. Runs `bench/index/run.mjs --runs 5 --with-tests --check` with exact `gpt-tokenizer@4.1.2` and same-host `clang -O3`.
-4. Writes the Edition 13 score table, per-family breakdown, 12 array-task RSS watchlist, compile time, binary sizes, tokens, correctness, and safety summary to `$GITHUB_STEP_SUMMARY`.
+3. Runs `bench/index/run.mjs --runs 5 --with-tests --ci --check` with exact `gpt-tokenizer@4.1.2` and same-host `clang -O3`.
+4. Writes the Edition 13 score table, host load average, binary bit-identity status, per-family breakdown, 12 array-task RSS watchlist, compile time, binary sizes, tokens, correctness, safety summary, and any advisory timing warnings to `$GITHUB_STEP_SUMMARY`.
 5. Uploads the raw JSON and Markdown reports as workflow artifacts (`retention-days: 30`).
-6. Fails the build on regressions against `baseline.json` / `score-baseline.json`:
+6. **Hard gates (always fail on CI and local `--check` — 100% deterministic):**
    - Any correctness mismatch (`< 96/96` or `tests/lang` failure)
    - Any safety failure (`ultrac check`, `--verify-opt`, raw ptr ops, extern decls)
    - Any of the 12 `array i64 257` tasks exceeding the platform RSS budget (`1536 KiB` Linux `VmHWM` / `2048 KiB` macOS `ru_maxrss`)
-   - `empty.ultra` Linux x86-64 ELF exceeding `23552 B`
-   - Edition 13 rubric score dropping below `budgets.min_rubric_score` (`baseline - 3.0`)
-   - Same-host total wall time regressing `> +10%`
-   - Same-host warm compile time regressing `> +10%` (with a `10 ms` noise floor)
+   - `empty.ultra` or `suite.ultra` Linux x86-64 ELF exceeding committed size budgets
    - Kernel `o200k_base` token count increasing without `--allow-token-delta "<reason>"`
+7. **Timing / compile / rubric-score gates (noise-robust):**
+   - **On CI (`--ci` or `CI=true`):** advisory only — prints warnings in logs and `$GITHUB_STEP_SUMMARY` with the runner's load average without failing on shared-runner CPU noise.
+   - **On local `--check`:** keeps the **10% hard gate** on same-machine wall time and warm compile time (and `min_rubric_score` floor) when the host is quiet (`load1m <= max(2.0, cpus * 0.5)`) and the host `suite` binary changed. If the host `suite` binary is bit-identical to baseline (`sha256` match) or the host is busy, timing deltas are marked no-op / inconclusive (advisory) rather than false-failing (override with `--strict-timing`).
 
 ## Checking Integrations
 

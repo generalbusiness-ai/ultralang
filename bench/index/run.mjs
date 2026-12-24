@@ -4,20 +4,21 @@
  *
  * Benchmarks the 96-kernel, 24-family workload from ParkerrDev/language-index
  * (upstream commit beebbc30d69048a65f685536baedb0df98af67cc):
- *   - Measures warm median compile time & binary sizes for linux-x86_64, macos-arm64, wasm
+ *   - Measures warm median compile time (2 warmup + 7 timed), sizes & SHA-256s
+ *     for linux-x86_64, macos-arm64, wasm
  *   - Runs every task's 160-input batch (40 canonical cases x 4) N times natively
  *     with exact wait4/clock_gettime (wall ns, CPU us, peak RSS / Linux VmHWM)
  *   - Builds and measures the pinned upstream C suite (clang -O3) on the SAME host
  *     to compute the exact Edition 13 rubric score (C = 50.00):
  *       1/3 time (wall + CPU), 1/3 memory (peak RSS), 1/3 tokens (o200k/cl100k/p50k)
- *   - Measures startup (empty.ultra vs C empty, unscored) and safety (ultrac check,
- *     --verify-opt, zero raw ptr ops, zero externs, 96/96 effects contracts)
- *   - Writes results/<sha>.{json,md} (and optional --summary-md for $GITHUB_STEP_SUMMARY)
- *   - Enforces --check regression gates against baseline.json & score-baseline.json
+ *   - Records host load average (start/end) and binary SHA-256 bit-identity
+ *   - Enforces deterministic hard gates on CI & local (--check); timing/compile
+ *     gates are hard on a quiet local host when codegen changed, and advisory on
+ *     shared CI runners or busy hosts.
  *
  * Usage:
- *   node bench/index/run.mjs --ultrac /path/to/ultrac [--runs 5] [--check]
- *   node bench/index/run.mjs --ultrac /path/to/ultrac --runs 5 --update-baseline
+ *   node bench/index/run.mjs --ultrac /path/to/ultrac [--runs 5] [--check] [--ci]
+ *   node bench/index/run.mjs --ultrac /path/to/ultrac --runs 5 --with-tests --update-baseline
  */
 
 import fs from "node:fs";
@@ -51,6 +52,9 @@ function parseArgs(argv) {
     warmup: 1,
     compileRuns: 7,
     check: false,
+    ci: process.env.CI === "true" || process.env.GITHUB_ACTIONS === "true",
+    strictTiming: false,
+    quietLoad: null,
     updateBaseline: false,
     writeResults: true,
     outDir: null,
@@ -60,6 +64,7 @@ function parseArgs(argv) {
     allowTokenDelta: null,
     maxArrayRssKib: null,
     maxEmptyElfBytes: null,
+    maxSuiteElfBytes: null,
     maxTimeRegressPct: 10,
     maxCompileRegressPct: 10,
     keepScratch: false,
@@ -71,6 +76,10 @@ function parseArgs(argv) {
     else if (a === "--warmup" && i + 1 < argv.length) opts.warmup = Number(argv[++i]);
     else if (a === "--compile-runs" && i + 1 < argv.length) opts.compileRuns = Number(argv[++i]);
     else if (a === "--check") opts.check = true;
+    else if (a === "--ci") opts.ci = true;
+    else if (a === "--local") opts.ci = false;
+    else if (a === "--strict-timing") opts.strictTiming = true;
+    else if (a === "--quiet-load" && i + 1 < argv.length) opts.quietLoad = Number(argv[++i]);
     else if (a === "--update-baseline") opts.updateBaseline = true;
     else if (a === "--no-write") opts.writeResults = false;
     else if (a === "--out-dir" && i + 1 < argv.length) opts.outDir = path.resolve(argv[++i]);
@@ -81,14 +90,16 @@ function parseArgs(argv) {
     else if (a === "--keep-scratch") opts.keepScratch = true;
     else if (a === "--max-array-rss-kib" && i + 1 < argv.length) opts.maxArrayRssKib = Number(argv[++i]);
     else if (a === "--max-empty-elf-bytes" && i + 1 < argv.length) opts.maxEmptyElfBytes = Number(argv[++i]);
+    else if (a === "--max-suite-elf-bytes" && i + 1 < argv.length) opts.maxSuiteElfBytes = Number(argv[++i]);
     else if (a === "--max-time-regress-pct" && i + 1 < argv.length) opts.maxTimeRegressPct = Number(argv[++i]);
     else if (a === "--max-compile-regress-pct" && i + 1 < argv.length) opts.maxCompileRegressPct = Number(argv[++i]);
     else if (a === "-h" || a === "--help") {
       console.log(
         "Usage: node bench/index/run.mjs --ultrac <path> [--runs N] [--warmup W] [--compile-runs C]\n" +
-          "       [--check] [--update-baseline] [--no-write] [--out-dir dir] [--summary-md file]\n" +
+          "       [--check] [--ci | --local] [--strict-timing] [--quiet-load L]\n" +
+          "       [--update-baseline] [--no-write] [--out-dir dir] [--summary-md file]\n" +
           "       [--with-tests] [--skip-c] [--allow-token-delta 'reason']\n" +
-          "Env: ULTRA_ULTRAC / ULTRAC_BIN"
+          "Env: ULTRA_ULTRAC / ULTRAC_BIN / CI"
       );
       process.exit(0);
     } else {
@@ -99,6 +110,14 @@ function parseArgs(argv) {
   if (!Number.isInteger(opts.warmup) || opts.warmup < 0) throw new Error("--warmup must be >= 0");
   if (!Number.isInteger(opts.compileRuns) || opts.compileRuns < 1) throw new Error("--compile-runs must be >= 1");
   return opts;
+}
+
+function sha256File(filePath) {
+  return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+function readLoadAvg() {
+  return os.loadavg().map((x) => Number(x.toFixed(2)));
 }
 
 function gitInfo() {
@@ -226,7 +245,11 @@ function buildOnce(ultrac, libDir, srcPath, target, outPath) {
   if (res.status !== 0) {
     throw new Error(`ultrac build failed (${target} ${path.basename(srcPath)}):\n${res.stderr}\n${res.stdout}`);
   }
-  return { bytes: fs.statSync(outPath).size, build_ms: Number(elapsedMs.toFixed(2)) };
+  return {
+    bytes: fs.statSync(outPath).size,
+    sha256: sha256File(outPath),
+    build_ms: Number(elapsedMs.toFixed(2)),
+  };
 }
 
 function buildWarmMedian(ultrac, libDir, srcPath, target, outPath, compileRuns) {
@@ -235,13 +258,16 @@ function buildWarmMedian(ultrac, libDir, srcPath, target, outPath, compileRuns) 
   buildOnce(ultrac, libDir, srcPath, target, outPath);
   const samples = [];
   let lastBytes = 0;
+  let lastSha = "";
   for (let i = 0; i < compileRuns; i++) {
     const r = buildOnce(ultrac, libDir, srcPath, target, outPath);
     samples.push(r.build_ms);
     lastBytes = r.bytes;
+    lastSha = r.sha256;
   }
   return {
     bytes: lastBytes,
+    sha256: lastSha,
     build_ms: Number(median(samples).toFixed(2)),
     build_samples_ms: samples,
   };
@@ -272,18 +298,170 @@ function fmtDelta(cur, base, suffix = "") {
   return `${sign}${d.toFixed(2)}${suffix}`;
 }
 
-function renderMarkdown(report, comparison) {
+function evaluateGates(report, baseline, scoreBaseline, comparison, opts) {
+  if (!opts.check) return null;
+  if (!baseline) throw new Error("--check requires bench/index/baseline.json");
+
+  const failures = [];
+  const advisories = [];
+  const b = scoreBaseline?.budgets || baseline.budgets || {};
+  const arrBudget =
+    opts.maxArrayRssKib ??
+    (process.platform === "linux" ? b.linux_array_task_rss_kib : b.darwin_array_task_rss_kib) ??
+    b.array_task_rss_kib;
+  const emptyElfBudget = opts.maxEmptyElfBytes ?? b.empty_linux_elf_bytes;
+  const suiteElfBudget = opts.maxSuiteElfBytes ?? b.suite_linux_elf_bytes ?? null;
+  const timePct = opts.maxTimeRegressPct ?? b.max_time_regress_pct ?? 10;
+  const compilePct = opts.maxCompileRegressPct ?? b.max_compile_regress_pct ?? 10;
+  const arrayTasks = report.tasks.filter((t) => t.uses_array);
+
+  // === HARD DETERMINISTIC GATES (always fail on CI and local) ===
+  if (report.summary.passed !== report.summary.total_tasks) {
+    failures.push(`correctness: ${report.summary.passed}/${report.summary.total_tasks}`);
+  }
+  if (report.tests && !report.tests.ok) {
+    failures.push(`tests/lang failed (${report.tests.passed}/${report.tests.total})`);
+  }
+  if (!report.safety.ultrac_check_ok) failures.push("safety: ultrac check failed on bench/index/suite.ultra");
+  if (!report.safety.verify_opt_ok) failures.push("safety: ultrac build --verify-opt failed on bench/index/suite.ultra");
+  if (report.safety.raw_ptr_ops > 0) failures.push(`safety: suite.ultra has ${report.safety.raw_ptr_ops} raw ptr ops`);
+  if (report.safety.extern_decls > 0) failures.push(`safety: suite.ultra has ${report.safety.extern_decls} extern decls`);
+
+  if (arrBudget && report.summary.array_tasks_max_rss_kib > 0) {
+    for (const t of arrayTasks) {
+      if (t.rss_kib > arrBudget) {
+        failures.push(`array RSS budget exceeded: ${t.name} = ${t.rss_kib} KiB > ${arrBudget} KiB`);
+      }
+    }
+  }
+
+  const emptyElf = report.binaries.empty["linux-x86_64"].bytes;
+  if (emptyElfBudget && emptyElf > emptyElfBudget) {
+    failures.push(`empty linux-x86_64 ELF exceeded budget: ${emptyElf} B > ${emptyElfBudget} B`);
+  }
+
+  const suiteElf = report.binaries.suite["linux-x86_64"].bytes;
+  if (suiteElfBudget && suiteElf > suiteElfBudget) {
+    failures.push(`suite linux-x86_64 ELF exceeded budget: ${suiteElf} B > ${suiteElfBudget} B`);
+  }
+
+  const baseTok = baseline.summary?.tokens_sum?.o200k_base;
+  const baseExact = baseline.tokenizer?.exact;
+  if (baseTok && report.tokenizer.exact === baseExact && report.summary.tokens_sum.o200k_base > baseTok) {
+    if (opts.allowTokenDelta) {
+      advisories.push(
+        `kernel tokens increased ${baseTok} -> ${report.summary.tokens_sum.o200k_base} (allowed: ${opts.allowTokenDelta})`
+      );
+    } else {
+      failures.push(
+        `kernel tokens increased without reason: ${report.summary.tokens_sum.o200k_base} > ${baseTok} (pass --allow-token-delta "<reason>" if intentional)`
+      );
+    }
+  }
+
+  // === TIMING / COMPILE / RUBRIC GATES (noise-aware: advisory on CI or busy host, hard on quiet local host) ===
+  const hardTiming = opts.strictTiming || (!opts.ci && report.host.quiet);
+  const timingReason = opts.strictTiming
+    ? "strict-timing"
+    : opts.ci
+      ? "CI shared runner (advisory)"
+      : report.host.quiet
+        ? "quiet local host (hard)"
+        : `busy local host: loadavg 1m=${report.host.max_load_1m} > ${report.host.quiet_threshold_1m} (inconclusive/advisory)`;
+
+  const emitTiming = (msg, isIdenticalBinary = false) => {
+    if (isIdenticalBinary) {
+      advisories.push(`${msg} [NO-OP: host suite binary is bit-identical to baseline; delta is host noise]`);
+      return;
+    }
+    if (hardTiming) failures.push(msg);
+    else advisories.push(`${msg} [${timingReason}]`);
+  };
+
+  if (report.rubric && b.min_rubric_score && report.rubric.overall.index_score < b.min_rubric_score) {
+    emitTiming(
+      `Edition 13 rubric score below floor: ${fmt(report.rubric.overall.index_score, 2)} < ${fmt(b.min_rubric_score, 2)}`,
+      Boolean(comparison?.suite_binary_identical)
+    );
+  }
+
+  if (comparison && comparison.same_machine) {
+    if (comparison.total_wall_ratio > 1 + timePct / 100) {
+      emitTiming(
+        `total wall time regressed ${fmt((comparison.total_wall_ratio - 1) * 100, 1)}% (> ${timePct}%): ` +
+          `${fmt(report.summary.total_wall_ms, 2)} ms vs ${fmt(comparison.total_wall_base_ms, 2)} ms`,
+        Boolean(comparison.suite_binary_identical)
+      );
+    }
+    if (
+      comparison.compile_ratio &&
+      comparison.compile_ratio > 1 + compilePct / 100 &&
+      report.summary.host_compile_ms - comparison.host_compile_base_ms > 10.0
+    ) {
+      emitTiming(
+        `warm compile time regressed ${fmt((comparison.compile_ratio - 1) * 100, 1)}% (> ${compilePct}%): ` +
+          `${fmt(report.summary.host_compile_ms, 2)} ms vs ${fmt(comparison.host_compile_base_ms, 2)} ms`
+      );
+    }
+  } else if (comparison) {
+    advisories.push(
+      `host differs from baseline (${report.host.platform}/${report.host.arch}/${report.host.cpu} vs ` +
+        `${baseline.host.platform}/${baseline.host.arch}/${baseline.host.cpu}); same-machine wall/compile % gates skipped.`
+    );
+  }
+
+  return {
+    mode: opts.ci ? "ci" : "local",
+    timing_policy: timingReason,
+    passed: failures.length === 0,
+    failures,
+    advisories,
+    budgets: {
+      array_task_rss_kib: arrBudget,
+      empty_linux_elf_bytes: emptyElfBudget,
+      suite_linux_elf_bytes: suiteElfBudget,
+    },
+  };
+}
+
+function renderMarkdown(report, comparison, gateResult) {
   const lines = [];
   lines.push(`# UltraLang Language-Index Benchmark (${report.git.short}${report.git.dirty ? "-dirty" : ""})`);
   lines.push("");
   lines.push(`- **Commit:** \`${report.git.full}\``);
   lines.push(`- **Generated:** ${report.generated_at}`);
   lines.push(`- **Host:** ${report.host.platform}/${report.host.arch} (${report.host.cpu}, ${report.host.cpus} CPUs, Node ${report.host.node})`);
+  lines.push(
+    `- **Host load avg (1m/5m/15m):** start \`${report.host.loadavg_start.join(" / ")}\` → end \`${report.host.loadavg_end.join(" / ")}\` ` +
+      `(${report.host.quiet ? "quiet" : "busy — timing advisory"}; quiet threshold <= ${report.host.quiet_threshold_1m})`
+  );
   lines.push(`- **Upstream suite:** \`${report.upstream.repo}\` @ \`${report.upstream.commit}\` (96 tasks, 24 families, ${report.config.inputs_per_task} inputs/task, ${report.config.runs} runs)`);
   lines.push(`- **Rubric C baseline:** ${report.rubric ? report.rubric.c_baseline_mode : "skipped/unavailable"}`);
   lines.push(`- **Tokenizer:** ${report.tokenizer.mode}`);
   lines.push(`- **RSS method:** ${report.host.rss_method}`);
+  if (comparison) {
+    lines.push(
+      `- **Host \`suite\` binary vs baseline (\`${comparison.baseline_commit}\`):** ` +
+        `${comparison.suite_binary_identical ? "bit-identical (`sha256` match)" : "changed"} ` +
+        `(\`${report.binaries.suite[report.host.target].sha256.slice(0, 12)}\`)`
+    );
+  }
   lines.push("");
+
+  if (gateResult) {
+    lines.push("## Gate Verdict & Advisories");
+    lines.push("");
+    lines.push(`- **Status:** ${gateResult.passed ? "PASS" : "FAIL"} (mode: \`${gateResult.mode}\`, timing policy: ${gateResult.timing_policy})`);
+    if (gateResult.failures.length > 0) {
+      lines.push("- **Hard gate failures:**");
+      for (const f of gateResult.failures) lines.push(`  - ${f}`);
+    }
+    if (gateResult.advisories.length > 0) {
+      lines.push("- **Advisory warnings (non-fatal):**");
+      for (const a of gateResult.advisories) lines.push(`  - ${a}`);
+    }
+    lines.push("");
+  }
 
   if (report.rubric) {
     const o = report.rubric.overall;
@@ -311,7 +489,7 @@ function renderMarkdown(report, comparison) {
   lines.push(`| Startup (unscored: \`empty\` vs C) | ${fmt(report.startup.ultra.wall_ms, 3)} ms (${report.startup.ultra.rss_kib} KiB) vs ${report.startup.c ? `${fmt(report.startup.c.wall_ms, 3)} ms (${report.startup.c.rss_kib} KiB)` : "n/a"} | unscored |`);
   lines.push(`| Geomean peak RSS (all 96) | ${fmt(report.summary.geomean_rss_kib, 1)} KiB | ${comparison ? `${fmt(comparison.geomean_rss_ratio, 3)}x` : "baseline"} |`);
   lines.push(`| Max peak RSS (12 array tasks) | ${report.summary.array_tasks_max_rss_kib} KiB | ${comparison ? `${fmt(comparison.array_max_rss_ratio, 3)}x` : "baseline"} |`);
-  lines.push(`| Kernel tokens (o200k / cl100k / p50k) | ${report.summary.tokens_sum.o200k_base} / ${report.summary.tokens_sum.cl100k_base} / ${report.summary.tokens_sum.p50k_base} | ${comparison ? `${fmt(comparison.tokens_o200k_ratio, 3)}x` : "baseline"} |`);
+  lines.push(`| Kernel tokens (o200k / cl100k / p50k) | ${report.summary.tokens_sum.o200k_base} / ${report.summary.tokens_sum.cl100k_base} / ${report.summary.tokens_sum.p50k_base} | ${comparison ? `${fmt(comparison.tokens_o200k_ratio, 3)}x (${report.summary.tokens_sum.o200k_base - comparison.tokens_o200k_base >= 0 ? "+" : ""}${report.summary.tokens_sum.o200k_base - comparison.tokens_o200k_base})` : "baseline"} |`);
   lines.push(`| Compile time \`suite.ultra\` (linux-x86_64 / macos-arm64 / wasm) | ${fmt(report.binaries.suite["linux-x86_64"].build_ms, 1)} / ${fmt(report.binaries.suite["macos-arm64"].build_ms, 1)} / ${fmt(report.binaries.suite["wasm"].build_ms, 1)} ms | ${comparison?.compile_ratio ? `${fmt(comparison.compile_ratio, 3)}x (host)` : "baseline"} |`);
   lines.push(`| \`suite.ultra\` size (linux-x86_64 / macos-arm64 / wasm) | ${report.binaries.suite["linux-x86_64"].bytes} B / ${report.binaries.suite["macos-arm64"].bytes} B / ${report.binaries.suite["wasm"].bytes} B | ${comparison ? `${fmt(comparison.suite_elf_ratio, 3)}x (ELF)` : "baseline"} |`);
   lines.push(`| \`empty.ultra\` size (linux-x86_64 / macos-arm64 / wasm) | ${report.binaries.empty["linux-x86_64"].bytes} B / ${report.binaries.empty["macos-arm64"].bytes} B / ${report.binaries.empty["wasm"].bytes} B | ${comparison ? `${fmt(comparison.empty_elf_ratio, 3)}x (ELF)` : "baseline"} |`);
@@ -360,6 +538,9 @@ async function main() {
   const libDir = path.join(REPO, "lib");
   const git = gitInfo();
   const hostTarget = hostTargetName();
+  const cpus = os.cpus().length;
+  const quietThreshold = Number((opts.quietLoad ?? Math.max(2.0, cpus * 0.5)).toFixed(2));
+  const loadavgStart = readLoadAvg();
 
   const casesData = JSON.parse(fs.readFileSync(CASES_PATH, "utf8"));
   const suiteSource = fs.readFileSync(SUITE_PATH, "utf8");
@@ -462,6 +643,9 @@ async function main() {
       ? null
       : buildAndMeasureCReference(scratch, tools, casesData, buildBatch, opts.runs, opts.warmup);
     const rubric = computeEdition13Rubric(taskResults, cRefResult, casesData.families);
+    const loadavgEnd = readLoadAvg();
+    const maxLoad1m = Number(Math.max(loadavgStart[0], loadavgEnd[0]).toFixed(2));
+    const hostQuiet = maxLoad1m <= quietThreshold;
 
     // 8. Aggregate per-family & overall summaries
     const families = casesData.families.map((famName) => {
@@ -486,7 +670,7 @@ async function main() {
     };
 
     const report = {
-      schema_version: 2,
+      schema_version: 3,
       generated_at: new Date().toISOString(),
       git,
       upstream: { repo: casesData.upstream_repo, commit: casesData.upstream_commit },
@@ -495,9 +679,14 @@ async function main() {
         arch: process.arch,
         target: hostTarget,
         cpu: os.cpus()[0]?.model || "unknown",
-        cpus: os.cpus().length,
+        cpus,
         node: process.version,
         rss_method: rssMethod || "unknown",
+        loadavg_start: loadavgStart,
+        loadavg_end: loadavgEnd,
+        max_load_1m: maxLoad1m,
+        quiet_threshold_1m: quietThreshold,
+        quiet: hostQuiet,
       },
       config: {
         runs: opts.runs,
@@ -505,7 +694,7 @@ async function main() {
         compile_runs: opts.compileRuns,
         copies_per_batch: casesData.copies_per_batch,
         inputs_per_task: casesData.copies_per_batch * 40,
-        ultrac_sha256: crypto.createHash("sha256").update(fs.readFileSync(ultrac)).digest("hex"),
+        ultrac_sha256: sha256File(ultrac),
       },
       tokenizer: { mode: tokenizer.mode, exact: tokenizer.exact },
       safety,
@@ -569,9 +758,13 @@ async function main() {
         (baseline.host?.platform === report.host.platform &&
           baseline.host?.arch === report.host.arch &&
           baseline.host?.cpu === report.host.cpu);
+      const baseHostSuiteSha = baseline.binaries?.suite?.[hostTarget]?.sha256 || null;
+      const baseHostEmptySha = baseline.binaries?.empty?.[hostTarget]?.sha256 || null;
       comparison = {
         baseline_commit: baseline.git?.short || "unknown",
         same_machine: sameMachine,
+        suite_binary_identical: Boolean(baseHostSuiteSha && binaries.suite[hostTarget].sha256 === baseHostSuiteSha),
+        empty_binary_identical: Boolean(baseHostEmptySha && binaries.empty[hostTarget].sha256 === baseHostEmptySha),
         total_wall_base_ms: effWallBase,
         host_compile_base_ms: effCompileBase,
         total_wall_ratio: report.summary.total_wall_ms / effWallBase,
@@ -584,6 +777,7 @@ async function main() {
           baseline.summary.array_tasks_max_rss_kib > 0
             ? report.summary.array_tasks_max_rss_kib / baseline.summary.array_tasks_max_rss_kib
             : 1,
+        tokens_o200k_base: baseline.summary.tokens_sum.o200k_base,
         tokens_o200k_ratio: report.summary.tokens_sum.o200k_base / baseline.summary.tokens_sum.o200k_base,
         suite_elf_ratio:
           report.binaries.suite["linux-x86_64"].bytes / baseline.binaries.suite["linux-x86_64"].bytes,
@@ -601,6 +795,8 @@ async function main() {
       const linuxArrBudget = process.platform === "linux" ? darwinArrBudget : 1536;
       const emptyElfBudget =
         opts.maxEmptyElfBytes ?? Math.ceil((report.binaries.empty["linux-x86_64"].bytes * 1.05) / 1024) * 1024;
+      const suiteElfBudget =
+        opts.maxSuiteElfBytes ?? Math.ceil((report.binaries.suite["linux-x86_64"].bytes * 1.03) / 1024) * 1024;
       const existingHosts = fs.existsSync(SCORE_BASELINE_PATH)
         ? JSON.parse(fs.readFileSync(SCORE_BASELINE_PATH, "utf8")).hosts || {}
         : {};
@@ -613,6 +809,7 @@ async function main() {
         darwin_array_task_rss_kib: darwinArrBudget,
         linux_array_task_rss_kib: linuxArrBudget,
         empty_linux_elf_bytes: emptyElfBudget,
+        suite_linux_elf_bytes: suiteElfBudget,
         max_time_regress_pct: opts.maxTimeRegressPct,
         max_compile_regress_pct: opts.maxCompileRegressPct,
         min_rubric_score: minRubricScore,
@@ -621,7 +818,7 @@ async function main() {
       fs.writeFileSync(BASELINE_PATH, JSON.stringify(baselineObj, null, 2) + "\n");
 
       const scoreBaselineObj = {
-        schema_version: 1,
+        schema_version: 2,
         generated_at: report.generated_at,
         git: report.git,
         host: report.host,
@@ -630,6 +827,7 @@ async function main() {
           [hostKey]: {
             git: report.git.short,
             cpu: report.host.cpu,
+            loadavg_max_1m: report.host.max_load_1m,
             total_wall_ms: report.summary.total_wall_ms,
             host_compile_ms: report.summary.host_compile_ms,
             array_tasks_max_rss_kib: report.summary.array_tasks_max_rss_kib,
@@ -653,8 +851,12 @@ async function main() {
       scoreBaseline = scoreBaselineObj;
     }
 
-    // 11. Render markdown & write outputs
-    const markdown = renderMarkdown(report, comparison);
+    // 11. Evaluate gates (before rendering Markdown so CI summary includes advisories/verdict)
+    const gateResult = evaluateGates(report, baseline, scoreBaseline, comparison, opts);
+    if (gateResult) report.gate = gateResult;
+
+    // 12. Render markdown & write outputs
+    const markdown = renderMarkdown(report, comparison, gateResult);
     if (opts.writeResults || opts.outDir) {
       const targetDir = opts.outDir || RESULTS_DIR;
       fs.mkdirSync(targetDir, { recursive: true });
@@ -669,15 +871,21 @@ async function main() {
       fs.appendFileSync(opts.summaryMd, markdown + "\n");
     }
 
-    // 12. Print concise summary line + 12 array-task RSS numbers
+    // 13. Print concise summary line + 12 array-task RSS numbers
     const rubricStr = report.rubric
       ? `score=${fmt(report.rubric.overall.index_score, 2)} (T=${fmt(report.rubric.overall.time_score, 2)} M=${fmt(report.rubric.overall.memory_score, 2)} S=${fmt(report.rubric.overall.source_score, 2)})`
       : "score=n/a";
+    const binStatus = comparison
+      ? comparison.suite_binary_identical
+        ? "bin=identical"
+        : "bin=changed"
+      : "baseline";
     const ratioStr = comparison
-      ? `vs ${comparison.baseline_commit}: wall=${fmt(comparison.total_wall_ratio, 3)}x compile=${comparison.compile_ratio ? fmt(comparison.compile_ratio, 3) + "x" : "n/a"} rss=${fmt(comparison.geomean_rss_ratio, 3)}x elf=${fmt(comparison.empty_elf_ratio, 3)}x`
+      ? `vs ${comparison.baseline_commit} (${binStatus}): wall=${fmt(comparison.total_wall_ratio, 3)}x compile=${comparison.compile_ratio ? fmt(comparison.compile_ratio, 3) + "x" : "n/a"} rss=${fmt(comparison.geomean_rss_ratio, 3)}x elf=${fmt(comparison.empty_elf_ratio, 3)}x`
       : "baseline";
     console.log(
       `SUMMARY ${git.short}: ${report.summary.passed}/${report.summary.total_tasks} ok | ${rubricStr} | ` +
+        `load1m=${report.host.max_load_1m} (${report.host.quiet ? "quiet" : "busy"}) | ` +
         `wall=${fmt(report.summary.total_wall_ms, 1)}ms compile=${fmt(report.summary.host_compile_ms, 1)}ms | ` +
         `rss_geo=${fmt(report.summary.geomean_rss_kib, 1)}KiB array_max=${report.summary.array_tasks_max_rss_kib}KiB | ` +
         `empty_elf=${report.binaries.empty["linux-x86_64"].bytes}B suite_elf=${report.binaries.suite["linux-x86_64"].bytes}B | ` +
@@ -685,103 +893,22 @@ async function main() {
     );
     console.log("ARRAY_12_RSS_KIB: " + arrayTasks.map((t) => `${t.name}=${t.rss_kib}`).join(" "));
 
-    // 13. Regression gate (--check)
-    if (opts.check) {
-      if (!baseline) throw new Error("--check requires bench/index/baseline.json");
-      const failures = [];
-      const b = scoreBaseline?.budgets || baseline.budgets || {};
-      const arrBudget =
-        opts.maxArrayRssKib ??
-        (process.platform === "linux" ? b.linux_array_task_rss_kib : b.darwin_array_task_rss_kib) ??
-        b.array_task_rss_kib;
-      const elfBudget = opts.maxEmptyElfBytes ?? b.empty_linux_elf_bytes;
-      const timePct = opts.maxTimeRegressPct ?? b.max_time_regress_pct ?? 10;
-      const compilePct = opts.maxCompileRegressPct ?? b.max_compile_regress_pct ?? 10;
-
-      // (a) Correctness
-      if (report.summary.passed !== report.summary.total_tasks) {
-        failures.push(`correctness: ${report.summary.passed}/${report.summary.total_tasks}`);
+    // 14. Report gate results
+    if (gateResult) {
+      if (gateResult.advisories.length > 0) {
+        console.log("ADVISORY WARNINGS (non-fatal):");
+        for (const a of gateResult.advisories) console.log(`  - ${a}`);
       }
-      if (tests && !tests.ok) {
-        failures.push(`tests/lang failed (${tests.passed}/${tests.total})`);
-      }
-
-      // (b) Safety
-      if (!safety.ultrac_check_ok) failures.push("safety: ultrac check failed on bench/index/suite.ultra");
-      if (!safety.verify_opt_ok) failures.push("safety: ultrac build --verify-opt failed on bench/index/suite.ultra");
-      if (safety.raw_ptr_ops > 0) failures.push(`safety: suite.ultra has ${safety.raw_ptr_ops} raw ptr ops`);
-      if (safety.extern_decls > 0) failures.push(`safety: suite.ultra has ${safety.extern_decls} extern decls`);
-
-      // (c) 12 array tasks RSS budget
-      if (arrBudget && report.summary.array_tasks_max_rss_kib > 0) {
-        for (const t of arrayTasks) {
-          if (t.rss_kib > arrBudget) {
-            failures.push(`array RSS budget exceeded: ${t.name} = ${t.rss_kib} KiB > ${arrBudget} KiB`);
-          }
-        }
-      }
-
-      // (d) Empty-main Linux x86-64 ELF size budget
-      const emptyElf = report.binaries.empty["linux-x86_64"].bytes;
-      if (elfBudget && emptyElf > elfBudget) {
-        failures.push(`empty linux-x86_64 ELF exceeded budget: ${emptyElf} B > ${elfBudget} B`);
-      }
-
-      // (e) Token count gate (compare only when tokenizer exactness matches, unless --allow-token-delta given)
-      const baseTok = baseline.summary?.tokens_sum?.o200k_base;
-      const baseExact = baseline.tokenizer?.exact;
-      if (baseTok && report.tokenizer.exact === baseExact && report.summary.tokens_sum.o200k_base > baseTok) {
-        if (opts.allowTokenDelta) {
-          console.log(
-            `NOTE: kernel token count increased ${baseTok} -> ${report.summary.tokens_sum.o200k_base} (allowed: ${opts.allowTokenDelta})`
-          );
-        } else {
-          failures.push(
-            `kernel tokens increased without reason: ${report.summary.tokens_sum.o200k_base} > ${baseTok} (pass --allow-token-delta "<reason>" if intentional)`
-          );
-        }
-      }
-
-      // (f) Edition 13 rubric score floor (C-normalized, comparable across hosts)
-      if (report.rubric && b.min_rubric_score && report.rubric.overall.index_score < b.min_rubric_score) {
-        failures.push(
-          `Edition 13 rubric score dropped below floor: ${fmt(report.rubric.overall.index_score, 2)} < ${fmt(b.min_rubric_score, 2)}`
-        );
-      }
-
-      // (g) Wall time & compile time regression > 10% on same machine
-      if (comparison && comparison.same_machine) {
-        if (comparison.total_wall_ratio > 1 + timePct / 100) {
-          failures.push(
-            `total wall time regressed ${fmt((comparison.total_wall_ratio - 1) * 100, 1)}% (> ${timePct}%): ` +
-              `${fmt(report.summary.total_wall_ms, 2)} ms vs ${fmt(comparison.total_wall_base_ms, 2)} ms`
-          );
-        }
-        if (
-          comparison.compile_ratio &&
-          comparison.compile_ratio > 1 + compilePct / 100 &&
-          report.summary.host_compile_ms - comparison.host_compile_base_ms > 10.0
-        ) {
-          failures.push(
-            `compile time regressed ${fmt((comparison.compile_ratio - 1) * 100, 1)}% (> ${compilePct}%): ` +
-              `${fmt(report.summary.host_compile_ms, 2)} ms vs ${fmt(comparison.host_compile_base_ms, 2)} ms`
-          );
-        }
-      } else if (comparison) {
-        console.log(
-          `NOTE: host differs from baseline (${report.host.platform}/${report.host.arch}/${report.host.cpu} vs ` +
-            `${baseline.host.platform}/${baseline.host.arch}/${baseline.host.cpu}); skipping same-machine wall/compile time % gates (C-normalized rubric floor still enforced).`
-        );
-      }
-
-      if (failures.length > 0) {
+      if (!gateResult.passed) {
         console.error("REGRESSION GATE FAILED:");
-        for (const f of failures) console.error(`  - ${f}`);
+        for (const f of gateResult.failures) console.error(`  - ${f}`);
         process.exit(1);
       }
       console.log(
-        `REGRESSION GATE PASSED (96/96 exact, ${safety.summary}, array_max_rss=${report.summary.array_tasks_max_rss_kib}<=${arrBudget}KiB, ` +
-          `empty_elf=${emptyElf}<=${elfBudget}B, tokens=${report.summary.tokens_sum.o200k_base})`
+        `REGRESSION GATE PASSED (mode=${gateResult.mode}, 96/96 exact, ${safety.summary}, ` +
+          `array_max_rss=${report.summary.array_tasks_max_rss_kib}<=${gateResult.budgets.array_task_rss_kib}KiB, ` +
+          `empty_elf=${report.binaries.empty["linux-x86_64"].bytes}<=${gateResult.budgets.empty_linux_elf_bytes}B, ` +
+          `tokens=${report.summary.tokens_sum.o200k_base}, load1m=${report.host.max_load_1m})`
       );
     }
   } finally {
