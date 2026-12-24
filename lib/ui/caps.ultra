@@ -1,0 +1,236 @@
+// UltraLang UI Toolkit: Platform Capabilities & Display Metrics (`ui/caps`, RFD0033 M1)
+//
+// 18 platform capability flags (15 active + 3 reserved, aligned with Blood `window/caps.blood`),
+// C-ABI 64-byte `UiDisplayMetrics`, and live macOS detection (OS, WindowServer, Metal,
+// Retina backingScaleFactor, clipboard, Dark Mode, Accessibility/VoiceOver, CoreText).
+// Safe on non-macOS and headless hosts (returns software-only capabilities cleanly).
+
+use ui/platform/macos
+
+const UI_OS_UNKNOWN = 0
+const UI_OS_MACOS   = 1
+const UI_OS_LINUX   = 2
+const UI_OS_WINDOWS = 3
+const UI_OS_WASM    = 4
+
+// 15 active + 3 reserved capability bits (RFD0033 §2.4 & §6)
+const UI_CAP_WINDOW      = 1          // 1 << 0: live window server available
+const UI_CAP_METAL       = 2          // 1 << 1: Apple Metal GPU available
+const UI_CAP_SW_RASTER   = 4          // 1 << 2: software RGBA8888 framebuffer
+const UI_CAP_HIDPI       = 8          // 1 << 3: HiDPI / Retina scale factor
+const UI_CAP_CLIPBOARD   = 16         // 1 << 4: system clipboard available
+const UI_CAP_DARK_MODE   = 32         // 1 << 5: dark mode appearance active
+const UI_CAP_A11Y        = 64         // 1 << 6: assistive tech / VoiceOver enabled
+const UI_CAP_CORETEXT    = 128        // 1 << 7: native CoreText font shaping/rendering
+const UI_CAP_TIMERS      = 256        // 1 << 8: run-loop monotonic timers
+const UI_CAP_CURSORS     = 512        // 1 << 9: native cursor shapes
+const UI_CAP_FULLSCREEN  = 1024       // 1 << 10: fullscreen window toggle
+const UI_CAP_MENUS       = 2048       // 1 << 11: native menu bar
+const UI_CAP_IME         = 4096       // 1 << 12: IME text composition
+const UI_CAP_HAPTICS     = 8192       // 1 << 13: haptic feedback
+const UI_CAP_GLASS       = 16384      // 1 << 14: frosted/Liquid Glass surfaces
+const UI_CAP_RESERVED_15 = 32768      // 1 << 15
+const UI_CAP_RESERVED_16 = 65536      // 1 << 16
+const UI_CAP_RESERVED_17 = 131072     // 1 << 17
+
+// 64-byte C-ABI display metrics struct (RFD0033 §2.3)
+struct C UiDisplayMetrics
+  width_px:     i64
+  height_px:    i64
+  logical_w:    f64
+  logical_h:    f64
+  scale:        f64
+  refresh_hz:   f64
+  dark_mode:    i64
+  a11y_enabled: i64
+end
+
+comptime assert size_of(UiDisplayMetrics) == 64 && align_of(UiDisplayMetrics) == 8
+
+struct UiCaps
+  os:                i64
+  flags:             i64
+  has_window_server: i64
+  has_metal:         i64
+  has_coretext:      i64
+  has_clipboard:     i64
+  dark_mode:         i64
+  a11y_enabled:      i64
+  scale:             f64
+  display:           UiDisplayMetrics
+end
+
+fn ui_caps_has (c:UiCaps, bit:i64) -> i64 effects(read)
+  if c == 0; return 0; end
+  return if (c.flags & bit) != 0 then 1 else 0 end
+end
+
+// Construct deterministic headless / software-only capabilities (zero FFI, pure alloc).
+fn ui_caps_headless (width:i64, height:i64, scale:f64) -> UiCaps effects(read,write,alloc)
+  w = if width > 0 then width else 800 end
+  h = if height > 0 then height else 600 end
+  sc = if scale > 0.0 then scale else 1.0 end
+  dm = alloc UiDisplayMetrics
+  dm.logical_w    = f64_from_i64 w
+  dm.logical_h    = f64_from_i64 h
+  dm.scale        = sc
+  dm.width_px     = i64_from_f64 (dm.logical_w * sc)
+  dm.height_px    = i64_from_f64 (dm.logical_h * sc)
+  dm.refresh_hz   = 60.0
+  dm.dark_mode    = 1
+  dm.a11y_enabled = 0
+
+  c = alloc UiCaps
+  c.os                = UI_OS_UNKNOWN
+  c.flags             = UI_CAP_SW_RASTER | UI_CAP_TIMERS | UI_CAP_DARK_MODE
+  c.has_window_server = 0
+  c.has_metal         = 0
+  c.has_coretext      = 0
+  c.has_clipboard     = 0
+  c.dark_mode         = 1
+  c.a11y_enabled      = 0
+  c.scale             = sc
+  c.display           = dm
+  return c
+end
+
+fn __uic_probe_metal (p:UiMacPlatform) -> i64 effects(read,write,alloc,io)
+  if p == 0; return 0; end
+  hm = dl_open "/System/Library/Frameworks/Metal.framework/Metal"
+  if hm == 0; return 0; end
+  fn_dev = dl_sym hm "MTLCreateSystemDefaultDevice"
+  ok = 0
+  if fn_dev != 0
+    pool = ffi_call(p.fn_pool_push)
+    dev = ffi_call(fn_dev)
+    if dev != 0
+      ffi_call(p.fn_msg_send, dev, p.sel_release)
+      ok = 1
+    end
+    ffi_call(p.fn_pool_pop, pool)
+  end
+  dl_close hm
+  return ok
+end
+
+// Live capability & display detection on macOS (gracefully falls back on headless or non-macOS).
+fn ui_caps_detect_macos (p:UiMacPlatform) -> UiCaps effects(read,write,alloc,io)
+  if p == 0
+    return ui_caps_headless 800 600 1.0
+  end
+
+  dm = alloc UiDisplayMetrics
+  dm.logical_w    = 1280.0
+  dm.logical_h    = 800.0
+  dm.scale        = 1.0
+  dm.width_px     = 1280
+  dm.height_px    = 800
+  dm.refresh_hz   = 60.0
+  dm.dark_mode    = 0
+  dm.a11y_enabled = 0
+
+  ws = ui_macos_has_window_server p
+  mt = __uic_probe_metal p
+  ct = p.has_ct
+  cb = 0
+  dark = 0
+  a11y = 0
+
+  pool = ffi_call(p.fn_pool_push)
+
+  // 1. Dark Mode: [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleInterfaceStyle"] == "Dark"
+  cls_ud = ffi_call(p.fn_get_class, "NSUserDefaults")
+  if cls_ud != 0
+    sel_std = ffi_call(p.fn_reg_sel, "standardUserDefaults")
+    sel_sfk = ffi_call(p.fn_reg_sel, "stringForKey:")
+    ud = ffi_call(p.fn_msg_send, cls_ud, sel_std)
+    if ud != 0
+      k_style = ui_macos_nsstring p "AppleInterfaceStyle" 19
+      val = if k_style != 0 then ffi_call(p.fn_msg_send, ud, sel_sfk, k_style) else 0 end
+      if val != 0
+        cs = ffi_call(p.fn_msg_send, val, p.sel_utf8)
+        if cs != 0 && (str_len cs) == 4 && (mem_eq cs "Dark" 4) != 0
+          dark = 1
+        end
+      end
+    end
+  end
+
+  // 2. Display scale & bounds via [NSScreen mainScreen] (only when WindowServer is active)
+  if ws != 0 && p.has_appkit != 0
+    cls_scr = ffi_call(p.fn_get_class, "NSScreen")
+    if cls_scr != 0
+      sel_main = ffi_call(p.fn_reg_sel, "mainScreen")
+      scr = ffi_call(p.fn_msg_send, cls_scr, sel_main)
+      if scr != 0
+        ia = p.iargs; fo = p.fout
+        ia[0] = scr
+        ia[1] = p.sel_backing_scale
+        ffi_call_fp(p.fn_msg_send, ia, 2, 0, 0, fo)
+        sc = f64_from_bits fo[0]
+        if sc >= 1.0; dm.scale = sc; end
+
+        sel_frame = ffi_call(p.fn_reg_sel, "frame")
+        ia[1] = sel_frame
+        ffi_call_fp(p.fn_msg_send, ia, 2, 0, 0, fo)
+        fw = f64_from_bits fo[2]
+        fh = f64_from_bits fo[3]
+        if fw > 0.0 && fh > 0.0
+          dm.logical_w = fw
+          dm.logical_h = fh
+          dm.width_px  = i64_from_f64 (fw * dm.scale)
+          dm.height_px = i64_from_f64 (fh * dm.scale)
+        end
+      end
+    end
+
+    // 3. Clipboard availability: [NSPasteboard generalPasteboard] != nil
+    cls_pb = ffi_call(p.fn_get_class, "NSPasteboard")
+    if cls_pb != 0
+      sel_gpb = ffi_call(p.fn_reg_sel, "generalPasteboard")
+      if ffi_call(p.fn_msg_send, cls_pb, sel_gpb) != 0
+        cb = 1
+      end
+    end
+
+    // 4. Accessibility / VoiceOver enabled: [[NSWorkspace sharedWorkspace] isVoiceOverEnabled]
+    cls_ws = ffi_call(p.fn_get_class, "NSWorkspace")
+    if cls_ws != 0
+      sel_sws = ffi_call(p.fn_reg_sel, "sharedWorkspace")
+      sel_vo  = ffi_call(p.fn_reg_sel, "isVoiceOverEnabled")
+      wsp = ffi_call(p.fn_msg_send, cls_ws, sel_sws)
+      if wsp != 0
+        if (ffi_call(p.fn_msg_send, wsp, sel_vo) & 255) != 0
+          a11y = 1
+        end
+      end
+    end
+  end
+
+  ffi_call(p.fn_pool_pop, pool)
+
+  dm.dark_mode    = dark
+  dm.a11y_enabled = a11y
+
+  flags = UI_CAP_SW_RASTER | UI_CAP_TIMERS
+  if ws != 0; flags = flags | UI_CAP_WINDOW | UI_CAP_CURSORS | UI_CAP_FULLSCREEN | UI_CAP_MENUS; end
+  if mt != 0; flags = flags | UI_CAP_METAL; end
+  if ct != 0; flags = flags | UI_CAP_CORETEXT; end
+  if cb != 0; flags = flags | UI_CAP_CLIPBOARD; end
+  if dark != 0; flags = flags | UI_CAP_DARK_MODE; end
+  if a11y != 0; flags = flags | UI_CAP_A11Y; end
+  if dm.scale > 1.0; flags = flags | UI_CAP_HIDPI; end
+
+  c = alloc UiCaps
+  c.os                = UI_OS_MACOS
+  c.flags             = flags
+  c.has_window_server = ws
+  c.has_metal         = mt
+  c.has_coretext      = ct
+  c.has_clipboard     = cb
+  c.dark_mode         = dark
+  c.a11y_enabled      = a11y
+  c.scale             = dm.scale
+  c.display           = dm
+  return c
+end

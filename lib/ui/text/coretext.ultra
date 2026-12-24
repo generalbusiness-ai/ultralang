@@ -1,0 +1,271 @@
+// UltraLang UI Toolkit: Swappable `UiTextVtable` Seam & macOS CoreText Backend (`ui/text/coretext`, RFD0033 M2)
+//
+// Defines the platform-independent `UiTextVtable` interface (allowing seamless hot-swap between
+// pure-Ultra bitmap fallback fonts and native macOS CoreText via `fn_ref`/`call_ind`) and
+// implements the live macOS CoreText + AppKit NSFont backend using `ffi_call` + `ffi_call_fp`:
+//   - `CTFontCreateWithName`, `CTFontGetAscent`/`Descent`/`Leading`
+//   - `CTLineCreateWithAttributedString`, `CTLineGetTypographicBounds`, `CTLineDraw`
+//   - `CTLineGetGlyphRuns`, `CTRunGetGlyphCount`, `CTRunGetGlyphs`, `CTRunGetPositions` (glyph shaping)
+//   - `NSFont` + `NSString sizeWithAttributes:` measurement helper
+
+use ui/framebuffer
+use ui/platform/macos
+
+// Request structs keep every `UiTextVtable` slot within UltraLang's 0..4 `call_ind` arg limit
+// and cleanly pass `f64` fields without FP-varargs issues.
+struct UiTextOpenReq
+  family_p:   i64
+  family_len: i64
+  size_pt:    f64
+end
+
+struct UiTextMeasureReq
+  font:     i64
+  text_p:   i64
+  text_len: i64
+  out:      UiTextMetrics
+end
+
+struct UiTextDrawReq
+  font:       i64
+  fb:         UiFramebuffer
+  text_p:     i64
+  text_len:   i64
+  x:          f64
+  baseline_y: f64
+  r:          f64
+  g:          f64
+  b:          f64
+  a:          f64
+end
+
+const UI_TEXT_BACKEND_VTABLE   = 0
+const UI_TEXT_BACKEND_CORETEXT = 1
+
+// Swappable text-system vtable (RFD0033 §3.1 & §6).
+// Pure/software backends (e.g. `ui/text/bitmap`) register `fn_ref` callbacks
+// (`effects(read,write,alloc)`) with `kind == UI_TEXT_BACKEND_VTABLE`; native
+// CoreText (`effects(read,write,alloc,io)`) uses `kind == UI_TEXT_BACKEND_CORETEXT`
+// so UltraLang's `fn_ref` no-io effect bound stays strictly preserved.
+struct UiTextVtable
+  kind:          i64
+  ctx:           i64
+  fn_open_font:  i64 // (ctx, UiTextOpenReq) -> font_handle
+  fn_close_font: i64 // (ctx, font_handle) -> i64
+  fn_measure:    i64 // (ctx, UiTextMeasureReq) -> status
+  fn_draw:       i64 // (ctx, UiTextDrawReq) -> status
+end
+
+// Shaped glyph run output from CoreText (`CTLineGetGlyphRuns` -> glyph IDs & positions)
+struct UiShapedRun
+  count:   i64
+  glyphs:  vec // i64 glyph IDs (CGGlyph u16 values)
+  pos_x:   vec // f64 bits (use f64_from_bits)
+  pos_y:   vec // f64 bits (use f64_from_bits)
+  advance: f64
+end
+
+// CoreText extended symbol cache (built on top of `UiMacPlatform`)
+struct UiCoreTextCtx
+  plat:               UiMacPlatform
+  fn_cf_arr_cnt:      i64
+  fn_cf_arr_get:      i64
+  fn_ct_line_runs:    i64
+  fn_ct_run_cnt:      i64
+  fn_ct_run_glyphs:   i64
+  fn_ct_run_pos:      i64
+  cls_nsfont:         i64
+  cls_nsdict:         i64
+  sel_sys_font:       i64
+  sel_dict_obj_key:   i64
+  sel_size_with_attr: i64
+  sym_ns_font_attr:   i64
+end
+
+// ---- Generic UiTextVtable dispatch helpers ----
+
+fn ui_text_vtable_open (vt:UiTextVtable, family_p:i64, family_len:i64, size_pt:f64) -> i64 effects(read,write,alloc,io)
+  if vt == 0; return 0; end
+  if vt.kind == UI_TEXT_BACKEND_CORETEXT
+    ct:UiCoreTextCtx = vt.ctx
+    if ct == 0; return 0; end
+    f:UiFont = ui_macos_font_open ct.plat family_p family_len size_pt
+    return f
+  end
+  if vt.fn_open_font == 0; return 0; end
+  req = alloc UiTextOpenReq
+  req.family_p   = family_p
+  req.family_len = family_len
+  req.size_pt    = size_pt
+  return call_ind vt.fn_open_font vt.ctx req
+end
+
+fn ui_text_vtable_close (vt:UiTextVtable, font:i64) -> i64 effects(read,write,alloc,io)
+  if vt == 0 || font == 0; return 0; end
+  if vt.kind == UI_TEXT_BACKEND_CORETEXT
+    f:UiFont = font
+    return ui_macos_font_close f
+  end
+  if vt.fn_close_font == 0; return 0; end
+  return call_ind vt.fn_close_font vt.ctx font
+end
+
+fn ui_text_vtable_measure (vt:UiTextVtable, font:i64, text_p:i64, text_len:i64, out:UiTextMetrics) -> i64 effects(read,write,alloc,io)
+  if vt == 0 || out == 0; return UI_ERR_INVALID_ARG; end
+  if vt.kind == UI_TEXT_BACKEND_CORETEXT
+    f:UiFont = font
+    return ui_macos_text_measure f text_p text_len out
+  end
+  if vt.fn_measure == 0; return UI_ERR_INVALID_ARG; end
+  req = alloc UiTextMeasureReq
+  req.font     = font
+  req.text_p   = text_p
+  req.text_len = text_len
+  req.out      = out
+  return call_ind vt.fn_measure vt.ctx req
+end
+
+fn ui_text_vtable_draw (vt:UiTextVtable, req:UiTextDrawReq) -> i64 effects(read,write,alloc,io)
+  if vt == 0 || req == 0; return UI_ERR_INVALID_ARG; end
+  if vt.kind == UI_TEXT_BACKEND_CORETEXT
+    f:UiFont = req.font
+    return ui_macos_text_draw f req.fb req.text_p req.text_len req.x req.baseline_y req.r req.g req.b req.a
+  end
+  if vt.fn_draw == 0; return UI_ERR_INVALID_ARG; end
+  return call_ind vt.fn_draw vt.ctx req
+end
+
+// Build a `UiCoreTextCtx` over an opened `UiMacPlatform`. Returns 0 if CoreText is unavailable.
+fn ui_coretext_new (p:UiMacPlatform) -> UiCoreTextCtx effects(read,write,alloc,io)
+  if p == 0 || p.has_ct == 0; return 0; end
+  ct = alloc UiCoreTextCtx
+  ct.plat            = p
+  ct.fn_cf_arr_cnt   = dl_sym p.h_cf "CFArrayGetCount"
+  ct.fn_cf_arr_get   = dl_sym p.h_cf "CFArrayGetValueAtIndex"
+  ct.fn_ct_line_runs = dl_sym p.h_ct "CTLineGetGlyphRuns"
+  ct.fn_ct_run_cnt   = dl_sym p.h_ct "CTRunGetGlyphCount"
+  ct.fn_ct_run_glyphs = dl_sym p.h_ct "CTRunGetGlyphs"
+  ct.fn_ct_run_pos   = dl_sym p.h_ct "CTRunGetPositions"
+
+  ct.cls_nsfont         = if p.has_appkit != 0 then ffi_call(p.fn_get_class, "NSFont") else 0 end
+  ct.cls_nsdict         = ffi_call(p.fn_get_class, "NSDictionary")
+  ct.sel_sys_font       = ffi_call(p.fn_reg_sel, "systemFontOfSize:")
+  ct.sel_dict_obj_key   = ffi_call(p.fn_reg_sel, "dictionaryWithObject:forKey:")
+  ct.sel_size_with_attr = ffi_call(p.fn_reg_sel, "sizeWithAttributes:")
+  sym_nfa               = if p.h_appkit != 0 then (dl_sym p.h_appkit "NSFontAttributeName") else 0 end
+  ct.sym_ns_font_attr   = if sym_nfa != 0 then (ptr_read_i64 sym_nfa 0) else 0 end
+  return ct
+end
+
+// Create a swappable `UiTextVtable` backed by live macOS CoreText.
+fn ui_coretext_vtable (ct:UiCoreTextCtx) -> UiTextVtable effects(read,write,alloc)
+  if ct == 0; return 0; end
+  vt = alloc UiTextVtable
+  vt.kind          = UI_TEXT_BACKEND_CORETEXT
+  vt.ctx           = ct
+  vt.fn_open_font  = 0
+  vt.fn_close_font = 0
+  vt.fn_measure    = 0
+  vt.fn_draw       = 0
+  return vt
+end
+
+// Shape UTF-8 text into glyph IDs (`CGGlyph`) and `(x, y)` positions via `CTLineGetGlyphRuns`.
+// Enables M2 Metal glyph-atlas rendering from exact CoreText shaping.
+fn ui_coretext_shape (ct:UiCoreTextCtx, f:UiFont, text_p:i64, text_len:i64) -> UiShapedRun effects(read,write,alloc,io)
+  sr = alloc UiShapedRun
+  sr.count   = 0
+  sr.glyphs  = vec_new 16
+  sr.pos_x   = vec_new 16
+  sr.pos_y   = vec_new 16
+  sr.advance = 0.0
+  if ct == 0 || f == 0 || text_p == 0 || text_len <= 0; return sr; end
+  p:UiMacPlatform = ct.plat
+  if ct.fn_ct_line_runs == 0 || ct.fn_ct_run_cnt == 0 || ct.fn_ct_run_glyphs == 0 || ct.fn_ct_run_pos == 0
+    return sr
+  end
+
+  line = ui_macos_make_ct_line p f text_p text_len
+  if line == 0; return sr; end
+
+  // Measure total typographic advance
+  ia = p.iargs; fo = p.fout
+  ia[0] = line; ia[1] = 0; ia[2] = 0; ia[3] = 0
+  ffi_call_fp(p.fn_ct_line_bounds, ia, 4, 0, 0, fo)
+  sr.advance = f64_from_bits fo[0]
+
+  runs = ffi_call(ct.fn_ct_line_runs, line)
+  if runs != 0
+    n_runs = ffi_call(ct.fn_cf_arr_cnt, runs)
+    for ri in 0..n_runs
+      run = ffi_call(ct.fn_cf_arr_get, runs, ri)
+      if run == 0; continue; end
+      gc = ffi_call(ct.fn_ct_run_cnt, run)
+      if gc <= 0; continue; end
+
+      // CFRange { location = 0, length = 0 } (16 bytes -> passed in x1=0, x2=0 on ARM64 AAPCS64!)
+      gbuf = bytes_new (gc * 2)
+      for gi in 0..(gc * 2); bytes_push_u8 gbuf 0; end
+      pbuf = bytes_new (gc * 16)
+      for pi in 0..(gc * 16); bytes_push_u8 pbuf 0; end
+
+      ffi_call(ct.fn_ct_run_glyphs, run, 0, 0, (bytes_ptr gbuf))
+      ffi_call(ct.fn_ct_run_pos, run, 0, 0, (bytes_ptr pbuf))
+
+      gp = bytes_ptr gbuf
+      pp = bytes_ptr pbuf
+      for k in 0..gc
+        gid = ptr_read_u8 gp (k * 2) | ((ptr_read_u8 gp (k * 2 + 1)) << 8)
+        px_bits = ptr_read_i64 pp (k * 16)
+        py_bits = ptr_read_i64 pp (k * 16 + 8)
+        vec_push sr.glyphs gid
+        vec_push sr.pos_x px_bits
+        vec_push sr.pos_y py_bits
+        sr.count = sr.count + 1
+      end
+    end
+  end
+
+  ffi_call(p.fn_cf_release, line)
+  return sr
+end
+
+// Measure UTF-8 string via AppKit `+[NSFont systemFontOfSize:]` + `-[NSString sizeWithAttributes:]`.
+// Stores width in `out.width` and height in `out.ascent`. Returns UI_OK on success.
+fn ui_coretext_ns_measure (ct:UiCoreTextCtx, size_pt:f64, text_p:i64, text_len:i64, out:UiTextMetrics) -> i64 effects(read,write,alloc,io)
+  if ct == 0 || out == 0 || ct.cls_nsfont == 0 || ct.sym_ns_font_attr == 0
+    return UI_ERR_UNSUPPORTED
+  end
+  p:UiMacPlatform = ct.plat
+  pool = ffi_call(p.fn_pool_push)
+
+  ia = p.iargs; fa = p.fargs; fo = p.fout
+  ia[0] = ct.cls_nsfont
+  ia[1] = ct.sel_sys_font
+  fa[0] = f64_bits (if size_pt > 1.0 then size_pt else 14.0 end)
+  ns_font = ffi_call_fp(p.fn_msg_send, ia, 2, fa, 1, 0)
+  if ns_font == 0
+    ffi_call(p.fn_pool_pop, pool)
+    return UI_ERR_UNSUPPORTED
+  end
+
+  attrs = ffi_call(p.fn_msg_send, ct.cls_nsdict, ct.sel_dict_obj_key, ns_font, ct.sym_ns_font_attr)
+  ns_str = ui_macos_nsstring p text_p text_len
+  if attrs == 0 || ns_str == 0
+    ffi_call(p.fn_pool_pop, pool)
+    return UI_ERR_UNSUPPORTED
+  end
+
+  // -[NSString sizeWithAttributes:] returns NSSize { CGFloat width, height } in d0, d1!
+  ia[0] = ns_str
+  ia[1] = ct.sel_size_with_attr
+  ia[2] = attrs
+  ffi_call_fp(p.fn_msg_send, ia, 3, 0, 0, fo)
+  out.width   = f64_from_bits fo[0]
+  out.ascent  = f64_from_bits fo[1]
+  out.descent = 0.0
+  out.leading = 0.0
+
+  ffi_call(p.fn_pool_pop, pool)
+  return UI_OK
+end

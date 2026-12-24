@@ -1,0 +1,237 @@
+// UltraLang UI Toolkit: Packed Wire Event ABI & Polling Host Driver (`ui/platform/host`, RFD0033 M1)
+//
+// Provides:
+//   - `UiHostEvent` (exact 24-byte C-ABI struct matching RFD0033 §2.3 & Blood `HostEvent`)
+//   - Bidirectional pack/unpack between `UiEvent` and `UiHostEvent` (1/64-pt fixed-point coords)
+//   - Callback-free polling `UiHost` driver that pumps `ui/platform/macos` into `UiEventQueue`,
+//     dispatches events + frame draw via `fn_ref`/`call_ind`, and presents `UiFramebuffer`.
+
+use ui/event
+use ui/framebuffer
+use ui/caps
+use ui/platform/macos
+
+// Exact 24-byte C-ABI wire event struct (RFD0033 §2.3 & §6):
+//   offset 0..2:   kind (UI_EVT_*)
+//   offset 2..4:   mods (UI_MOD_*)
+//   offset 4..8:   a    (mouse x*64 | keycode | resize width)
+//   offset 8..12:  b    (mouse y*64 | button  | resize height)
+//   offset 12..16: c    (scroll dx*64 | mouse button | text utf8 first 4 bytes)
+//   offset 16..24: t_ns (monotonic timestamp in nanoseconds)
+struct C UiHostEvent
+  kind: u16
+  mods: u16
+  a:    i32
+  b:    i32
+  c:    i32
+  t_ns: i64
+end
+
+comptime assert size_of(UiHostEvent) == 24 && align_of(UiHostEvent) == 8
+comptime assert offset_of(UiHostEvent, kind) == 0
+comptime assert offset_of(UiHostEvent, mods) == 2
+comptime assert offset_of(UiHostEvent, a) == 4
+comptime assert offset_of(UiHostEvent, b) == 8
+comptime assert offset_of(UiHostEvent, c) == 12
+comptime assert offset_of(UiHostEvent, t_ns) == 16
+
+fn ui_host_event_pack (ev:UiEvent, t_ns:i64, out:UiHostEvent) -> i64 effects(read,write)
+  if ev == 0 || out == 0; return -1; end
+  out.kind = ev.kind & 65535
+  out.mods = ev.modifiers & 65535
+  out.a    = 0
+  out.b    = 0
+  out.c    = 0
+  out.t_ns = t_ns
+  k = ev.kind
+  if k == UI_EVT_MOUSE_DOWN || k == UI_EVT_MOUSE_UP || k == UI_EVT_MOUSE_MOVE || k == UI_EVT_MOUSE_DRAG
+    out.a = i64_from_f64 (ev.x * 64.0)
+    out.b = i64_from_f64 (ev.y * 64.0)
+    out.c = ev.button
+  elif k == UI_EVT_SCROLL
+    out.a = i64_from_f64 (ev.dx * 64.0)
+    out.b = i64_from_f64 (ev.dy * 64.0)
+    out.c = i64_from_f64 ev.x
+  elif k == UI_EVT_KEY_DOWN || k == UI_EVT_KEY_UP
+    out.a = ev.key
+    tb:bytes = ev.text
+    tn = if tb != 0 then (bytes_len tb) else 0 end
+    if tn > 4; tn = 4; end
+    out.b = tn
+    packed = 0
+    for ti in 0..tn
+      packed = packed | ((tb[ti] & 255) << (ti * 8))
+    end
+    out.c = packed
+  elif k == UI_EVT_RESIZE
+    out.a = ev.width
+    out.b = ev.height
+  end
+  return 0
+end
+
+fn ui_host_event_unpack (h:UiHostEvent) -> UiEvent effects(read,write,alloc)
+  if h == 0; return 0; end
+  k = h.kind
+  mods = h.mods
+  if k == UI_EVT_MOUSE_DOWN || k == UI_EVT_MOUSE_UP || k == UI_EVT_MOUSE_MOVE || k == UI_EVT_MOUSE_DRAG
+    return ui_event_mouse k ((f64_from_i64 h.a) / 64.0) ((f64_from_i64 h.b) / 64.0) h.c mods
+  elif k == UI_EVT_SCROLL
+    return ui_event_scroll (f64_from_i64 h.c) 0.0 ((f64_from_i64 h.a) / 64.0) ((f64_from_i64 h.b) / 64.0) mods
+  elif k == UI_EVT_KEY_DOWN || k == UI_EVT_KEY_UP
+    tn = h.b
+    if tn < 0; tn = 0; end
+    if tn > 4; tn = 4; end
+    tmp = bytes_new 4
+    packed = h.c
+    for ti in 0..tn
+      bytes_push_u8 tmp ((packed >> (ti * 8)) & 255)
+    end
+    return ui_event_key k h.a mods (bytes_ptr tmp) tn
+  elif k == UI_EVT_RESIZE
+    return ui_event_resize h.a h.b
+  end
+  ev = ui_event_new k
+  ev.modifiers = mods
+  return ev
+end
+
+// Callback-free polling host event loop driver (macOS M1; extensible to Linux/FakeShell)
+struct UiHost
+  plat:          UiMacPlatform
+  win:           UiMacWindow
+  fb:            UiFramebuffer
+  queue:         UiEventQueue
+  caps:          UiCaps
+  running:       i64
+  dirty:         i64
+  frame_count:   i64
+  max_frames:    i64
+  target_dt_sec: f64
+  last_status:   i64
+end
+
+// Open a live macOS host window and detect platform capabilities.
+// Returns 0 if macOS or WindowServer is unavailable (non-blocking fail-closed).
+fn ui_host_open_macos (title_p:i64, title_len:i64, width:i64, height:i64, resizable:i64) -> UiHost effects(read,write,alloc,io)
+  if (ui_macos_available) == 0; return 0; end
+  p:UiMacPlatform = ui_macos_open
+  if p == 0; return 0; end
+  caps:UiCaps = ui_caps_detect_macos p
+  win:UiMacWindow = ui_macos_window_create p title_p title_len width height resizable
+  if win == 0
+    ui_macos_close p
+    return 0
+  end
+  fb:UiFramebuffer = ui_fb_new win.width win.height
+  fb.scale = win.scale
+
+  h = alloc UiHost
+  h.plat          = p
+  h.win           = win
+  h.fb            = fb
+  h.queue         = ui_event_queue_new
+  h.caps          = caps
+  h.running       = 1
+  h.dirty         = 1
+  h.frame_count   = 0
+  h.max_frames    = 0
+  h.target_dt_sec = 0.016
+  h.last_status   = UI_OK
+  return h
+end
+
+fn ui_host_request_redraw (h:UiHost) -> i64 effects(read,write,alloc,io)
+  if h == 0; return UI_ERR_INVALID_ARG; end
+  h.dirty = 1
+  if h.win != 0
+    return ui_macos_post_redraw h.win
+  end
+  return UI_OK
+end
+
+fn ui_host_stop (h:UiHost) -> i64 effects(read,write)
+  if h == 0; return 0; end
+  h.running = 0
+  return 0
+end
+
+// Pump OS events into `h.queue` without invoking indirect callbacks (for callers performing `io`
+// during drawing, e.g. CoreText). Handles CLOSE/QUIT/RESIZE/REDRAW flags automatically.
+// Returns 1 if a frame redraw is needed, 0 otherwise.
+fn ui_host_poll (h:UiHost) -> i64 effects(read,write,alloc,io)
+  if h == 0 || h.running == 0; return 0; end
+  ui_macos_poll_events h.win h.queue h.target_dt_sec
+  return if h.dirty != 0 then 1 else 0 end
+end
+
+// Present `h.fb` to the live macOS window and update frame counter/limit.
+fn ui_host_present (h:UiHost) -> i64 effects(read,write,alloc,io)
+  if h == 0 || h.win == 0; return UI_ERR_INVALID_ARG; end
+  h.dirty = 0
+  rc = ui_macos_present h.win h.fb
+  h.frame_count = h.frame_count + 1
+  if h.max_frames > 0 && h.frame_count >= h.max_frames
+    h.running = 0
+  end
+  return rc
+end
+
+// Pump one polling iteration: drains OS events into `h.queue`, dispatches `on_event_fn(user_ctx, ev)`,
+// and on redraw invokes `on_draw_fn(user_ctx, h.fb)` then presents to `CALayer.contents`.
+// Both callbacks are optional (pass `0` to skip; must satisfy `fn_ref` pure/read/write/alloc bounds).
+fn ui_host_step (h:UiHost, user_ctx:i64, on_event_fn:i64, on_draw_fn:i64) -> i64 effects(read,write,alloc,io)
+  if h == 0 || h.running == 0; return 0; end
+  ui_macos_poll_events h.win h.queue h.target_dt_sec
+
+  q:UiEventQueue = h.queue
+  while (ui_event_queue_len q) > 0
+    ev:UiEvent = ui_event_queue_pop q
+    if ev.kind == UI_EVT_CLOSE || ev.kind == UI_EVT_QUIT
+      h.running = 0
+    elif ev.kind == UI_EVT_RESIZE
+      ui_fb_resize h.fb ev.width ev.height
+      h.dirty = 1
+    elif ev.kind == UI_EVT_REDRAW
+      h.dirty = 1
+    end
+    if on_event_fn != 0
+      call_ind on_event_fn user_ctx ev
+    end
+  end
+
+  if h.running != 0 && h.dirty != 0
+    h.dirty = 0
+    if on_draw_fn != 0
+      call_ind on_draw_fn user_ctx h.fb
+    end
+    ui_macos_present h.win h.fb
+    h.frame_count = h.frame_count + 1
+    if h.max_frames > 0 && h.frame_count >= h.max_frames
+      h.running = 0
+    end
+  end
+  return h.running
+end
+
+fn ui_host_run (h:UiHost, user_ctx:i64, on_event_fn:i64, on_draw_fn:i64) -> i64 effects(read,write,alloc,io)
+  if h == 0; return UI_ERR_INVALID_ARG; end
+  while h.running != 0
+    ui_host_step h user_ctx on_event_fn on_draw_fn
+  end
+  return UI_OK
+end
+
+fn ui_host_close (h:UiHost) -> i64 effects(read,write,alloc,io)
+  if h == 0; return 0; end
+  h.running = 0
+  if h.win != 0
+    ui_macos_window_destroy h.win
+    h.win = 0
+  end
+  if h.plat != 0
+    ui_macos_close h.plat
+    h.plat = 0
+  end
+  return 0
+end

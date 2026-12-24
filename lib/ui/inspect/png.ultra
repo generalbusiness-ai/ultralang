@@ -1,0 +1,177 @@
+// UltraLang UI Toolkit: Pure-UltraLang PNG Encoder & Decoder (`ui/inspect/png`, RFD0033 M1)
+//
+// Zero external dependencies: encodes RGBA8888 `UiFramebuffer` into RFC-2083 PNG using
+// `lib/encoding/zlib.ultra` (`zlib_compress`, `zlib_decompress`, `crc32_ieee`) with
+// valid 8-byte PNG signature, IHDR (8-bit truecolor+alpha), compressed IDAT, and IEND.
+// Also provides a strict round-trip decoder (`ui_png_decode_rgba`) verifying signature,
+// IHDR, chunk IEEE CRC32s, zlib stream + Adler32, and filter-0 scanline unpacking.
+
+use encoding/zlib
+use ui/framebuffer
+
+fn __upng_push_be32 (out:bytes, v:i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 out ((v >> 24) & 255)
+  bytes_push_u8 out ((v >> 16) & 255)
+  bytes_push_u8 out ((v >> 8) & 255)
+  bytes_push_u8 out (v & 255)
+  return 0
+end
+
+fn __upng_read_be32 (b:bytes, off:i64) -> i64 effects(read)
+  return ((b[off] & 255) << 24) | ((b[off + 1] & 255) << 16) | ((b[off + 2] & 255) << 8) | (b[off + 3] & 255)
+end
+
+fn __upng_push_chunk (out:bytes, t0:i64, t1:i64, t2:i64, t3:i64, data_p:i64, data_len:i64) -> i64 effects(read,write,alloc)
+  __upng_push_be32 out data_len
+  type_off = bytes_len out
+  bytes_push_u8 out t0
+  bytes_push_u8 out t1
+  bytes_push_u8 out t2
+  bytes_push_u8 out t3
+  if data_p != 0 && data_len > 0
+    bytes_push out data_p data_len
+  end
+  crc = crc32_ieee ((bytes_ptr out) + type_off) (4 + data_len)
+  __upng_push_be32 out crc
+  return 0
+end
+
+// Encode raw RGBA8888 pixels into an RFC-2083 PNG image in `out` (clears `out` first).
+// Returns 1 on success, 0 on invalid arguments or compression error.
+fn ui_png_encode_rgba (pixels_p:i64, width:i64, height:i64, stride:i64, out:bytes) -> i64 effects(read,write,alloc,trap)
+  if out == 0 || pixels_p == 0 || width <= 0 || height <= 0 || stride < width * 4
+    return 0
+  end
+  bytes_clear out
+
+  // 1. 8-byte PNG signature: 89 50 4E 47 0D 0A 1A 0A
+  bytes_push_u8 out 0x89
+  bytes_push_u8 out 0x50
+  bytes_push_u8 out 0x4E
+  bytes_push_u8 out 0x47
+  bytes_push_u8 out 0x0D
+  bytes_push_u8 out 0x0A
+  bytes_push_u8 out 0x1A
+  bytes_push_u8 out 0x0A
+
+  // 2. IHDR chunk (13 bytes): width, height, bit_depth=8, color_type=6 (RGBA), comp=0, filt=0, interlace=0
+  ihdr = bytes_new 13
+  __upng_push_be32 ihdr width
+  __upng_push_be32 ihdr height
+  bytes_push_u8 ihdr 8
+  bytes_push_u8 ihdr 6
+  bytes_push_u8 ihdr 0
+  bytes_push_u8 ihdr 0
+  bytes_push_u8 ihdr 0
+  __upng_push_chunk out 73 72 68 82 (bytes_ptr ihdr) 13
+
+  // 3. Build filtered scanlines (filter byte 0 = None per row) and zlib-compress into IDAT
+  row_bytes = width * 4
+  raw = bytes_new ((row_bytes + 1) * height)
+  for y in 0..height
+    bytes_push_u8 raw 0
+    bytes_push raw (pixels_p + y * stride) row_bytes
+  end
+
+  zbuf = bytes_new (((bytes_len raw) >> 1) + 64)
+  if (zlib_compress (bytes_ptr raw) (bytes_len raw) zbuf) == 0
+    return 0
+  end
+  __upng_push_chunk out 73 68 65 84 (bytes_ptr zbuf) (bytes_len zbuf)
+
+  // 4. IEND chunk (0 bytes)
+  __upng_push_chunk out 73 69 78 68 0 0
+  return 1
+end
+
+fn ui_png_encode_fb (fb:UiFramebuffer, out:bytes) -> i64 effects(read,write,alloc,trap)
+  if fb == 0 || out == 0; return 0; end
+  return ui_png_encode_rgba (bytes_ptr fb.pixels) fb.width fb.height fb.stride out
+end
+
+// Encode `fb` as PNG and write to filesystem path `path_p[0..path_len)`. Returns 0 on success, <0 on error.
+fn ui_png_save_fb (fb:UiFramebuffer, path_p:i64, path_len:i64) -> i64 effects(read,write,alloc,io,trap)
+  if fb == 0 || path_p == 0 || path_len <= 0; return -1; end
+  png = bytes_new ((fb.width * fb.height * 2) + 128)
+  if (ui_png_encode_fb fb png) == 0; return -2; end
+  rc = file_write path_p path_len (bytes_ptr png) (bytes_len png)
+  return if rc < 0 then -3 else 0 end
+end
+
+// Strict PNG decoder & CRC/Adler verifier for RGBA8888 filter-0 PNGs.
+// Writes `[width, height]` to `out_meta[0..1]` and raw RGBA pixels to `out_pixels`.
+// Returns 1 on valid PNG, 0 on any structural, CRC, or zlib error.
+fn ui_png_decode_rgba (png:bytes, out_meta:i64[], out_pixels:bytes) -> i64 effects(read,write,alloc,trap)
+  if png == 0 || out_meta == 0 || out_pixels == 0; return 0; end
+  n = bytes_len png
+  if n < 33; return 0; end
+  if png[0] != 0x89 || png[1] != 0x50 || png[2] != 0x4E || png[3] != 0x47 || png[4] != 0x0D || png[5] != 0x0A || png[6] != 0x1A || png[7] != 0x0A
+    return 0
+  end
+
+  pos = 8
+  got_ihdr = 0
+  got_iend = 0
+  w = 0
+  h = 0
+  idat = bytes_new 256
+
+  while pos + 12 <= n
+    clen = __upng_read_be32 png pos
+    if clen < 0 || pos + 12 + clen > n; return 0; end
+    t0 = png[pos + 4]; t1 = png[pos + 5]; t2 = png[pos + 6]; t3 = png[pos + 7]
+    want_crc = __upng_read_be32 png (pos + 8 + clen)
+    got_crc = crc32_ieee ((bytes_ptr png) + pos + 4) (4 + clen)
+    if (got_crc & 0xFFFFFFFF) != (want_crc & 0xFFFFFFFF)
+      return 0
+    end
+
+    data_off = pos + 8
+    if t0 == 73 && t1 == 72 && t2 == 68 && t3 == 82
+      // IHDR
+      if clen != 13 || got_ihdr != 0; return 0; end
+      w = __upng_read_be32 png data_off
+      h = __upng_read_be32 png (data_off + 4)
+      if w <= 0 || h <= 0 || png[data_off + 8] != 8 || png[data_off + 9] != 6 || png[data_off + 10] != 0 || png[data_off + 11] != 0 || png[data_off + 12] != 0
+        return 0
+      end
+      got_ihdr = 1
+    elif t0 == 73 && t1 == 68 && t2 == 65 && t3 == 84
+      // IDAT
+      if got_ihdr == 0; return 0; end
+      if clen > 0
+        bytes_push idat ((bytes_ptr png) + data_off) clen
+      end
+    elif t0 == 73 && t1 == 69 && t2 == 78 && t3 == 68
+      // IEND
+      if clen != 0; return 0; end
+      got_iend = 1
+      break
+    end
+    pos = pos + 12 + clen
+  end
+
+  if got_ihdr == 0 || got_iend == 0 || (bytes_len idat) == 0
+    return 0
+  end
+
+  raw = bytes_new ((w * 4 + 1) * h)
+  if (zlib_decompress (bytes_ptr idat) (bytes_len idat) raw) == 0
+    return 0
+  end
+  row_bytes = w * 4
+  if (bytes_len raw) != (row_bytes + 1) * h
+    return 0
+  end
+
+  bytes_clear out_pixels
+  for y in 0..h
+    roff = y * (row_bytes + 1)
+    if raw[roff] != 0; return 0; end
+    bytes_push out_pixels ((bytes_ptr raw) + roff + 1) row_bytes
+  end
+
+  out_meta[0] = w
+  out_meta[1] = h
+  return 1
+end

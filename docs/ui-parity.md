@@ -17,7 +17,7 @@
 
 | Milestone | Scope | Total Items | Done | In Progress | Not Started |
 |---|---|---:|---:|---:|---:|
-| **M1** | Window, Events, Framebuffer, Headless Core, PNG | 10 | 4 | 1 | 5 |
+| **M1** | Window, Events, Framebuffer, Headless Core, PNG | 12 | 8 | 0 | 4 |
 | **M2** | 2D Drawing, GPU ABI, Dual Renderers (SW + Metal), Text/Fonts | 12 | 0 | 1 | 11 |
 | **M3** | Retained Slab, Layout, Springs, Routing, Single-Line Field, Core Kit | 24 | 0 | 0 | 24 |
 | **M4** | Full Parity (VList, Memo, Editor/IME/Bidi, A11y, Menus, Multi-Win, Desktop, Linux, Lint) | 26 | 0 | 0 | 26 |
@@ -40,8 +40,8 @@
 | Feature | Blood Reference (`pkg/ui/...`) | UltraLang Target (`lib/ui/...`) | Milestone | Status |
 |---|---|---|---|---|
 | Wire event types (`EV_TICK`..`EV_REOPEN`, key codes `0xF700..`, mods, wheel phases) | `window/core.blood`, `ui_host_abi.h` | `event.ultra` (`UiEvent`, `UiEventQueue`, `UI_EVT_*`, `UI_MOD_*`, `UI_KEY_*`) | M1 | Done |
-| Capability bitmask (15 active + 3 reserved `CAP_*`) & `DisplayMetrics` | `window/caps.blood`, `window/display.blood` | `caps.ultra` (`UiCaps`, `UiDisplayMetrics`) | M1 | Not Started |
-| Unified `WindowHost` vtable (open/close/visible/title/theme/cursor/poll/present/readback) | `host/abi.blood`, `window/shell.blood` | `platform/host.ultra` (`UiBackendVtable`, `ui_window_*`) | M1 | In Progress |
+| Capability bitmask (15 active + 3 reserved `CAP_*`) & `DisplayMetrics` | `window/caps.blood`, `window/display.blood` | `caps.ultra` (`UiCaps`, `UiDisplayMetrics`, `ui_caps_detect_macos`, `ui_caps_headless`) | M1 | Done |
+| Unified `WindowHost` vtable (open/close/visible/title/theme/cursor/poll/present/readback) | `host/abi.blood`, `window/shell.blood` | `platform/host.ultra` (`UiHostEvent` 24B C-ABI, `UiHost` polling driver) | M1 | Done |
 | macOS AppKit window, event loop, Retina scale & framebuffer present (pure FFI) | `mac/shell_mac.m` | `platform/macos.ultra` (`ui_macos_*`: AppKit window, event loop, timer, CALayer present, offscreen CG) | M1 | Done |
 | Compiler FP/HFA FFI (`ffi_call_fp`) for `NSRect`/`CGFloat`/CoreText calls | *(native `.m` in Blood)* | `lib/compiler/{ir,arm64,x86_64,c99}.ultra` (`ffi_call_fp`, RFD0032 Slice 2) | M1 | Done |
 | macOS live-resize modal relayout callback & `NSWindowDelegate` trampoline | `window/shell.blood`, `mac/shell_mac.m` | `platform/macos.ultra` + `ffi_callback_ref` | M3 | Not Started |
@@ -70,7 +70,7 @@
 |---|---|---|---|---|
 | `Font` spec (`size`, `face`, `weight`, `line_height`, `trim_line_height`, `letter_spacing`, `tabular_digits`) & `FontMetrics` | `text/metrics.blood`, `slab/slab.blood` | `style.ultra`, `text/metrics.ultra` | M2 | Not Started |
 | Built-in deterministic bitmap/SDF fallback font (headless & zero-FFI) | `inspect/tape.blood` (`OutlineText`) | `render/sw.ultra`, `inspect/fake_shell.ultra` | M2 | Not Started |
-| Native macOS CoreText measurement, glyph atlas rasterization, & OpenType font features | `host/text.blood`, `mac/metal_mac.m` | `platform/macos.ultra` (`ui_macos_font_open`, `ui_macos_text_measure`, `ui_macos_text_draw`) | M2 | Partial |
+| Native macOS CoreText measurement, glyph atlas rasterization, & OpenType font features | `host/text.blood`, `mac/metal_mac.m` | `text/coretext.ultra` (`UiTextVtable`, `CTFont`/`CTLine`/`CTLineGetGlyphRuns`/`NSFont`) | M2 | Partial |
 | UTF-8 grapheme cluster stepping (`next`/`prev`/`snap_utf8_cluster`), width calc, line wrap, ellipsis fit | `tokens/text.blood`, `tokens/measure.blood`, `host/text.blood` | `tokens/text_wrap.ultra` | M2 | Not Started |
 | Width measurement cache (≤ 4096 B keys, up to 3 resolve retries) & `SoftBreaks` | `text/measure_cache.blood`, `text/soft_breaks.blood` | `text/metrics.ultra` | M3 | Not Started |
 | Shared editing core (`CaretUnit.{Grapheme,Word,Line}`, `edit_key`, `edit_step`, UTF-16 mapping) | `text/edit_core.blood` | `text/edit_core.ultra` | M3 | Not Started |
@@ -136,8 +136,8 @@
 
 | Feature | Blood Reference (`pkg/ui/...`) | UltraLang Target (`lib/ui/...`) | Milestone | Status |
 |---|---|---|---|---|
-| `UiFakeShell`, `UiOutlineText` / `UiTestText`, `UiTape` deterministic input replay | `inspect/tape.blood`, `inspect/test.blood` | `inspect/fake_shell.ultra` | M1 | Not Started |
-| Pure-UltraLang PNG encoder (`--headless-render out.png`) & pixel checksum assertions | `examples/smoke.blood` | `inspect/png.ultra`, `framebuffer.ultra` | M1 | Not Started |
+| `UiFakeShell`, `UiOutlineText` / `UiTestText`, `UiTape` deterministic input replay | `inspect/tape.blood`, `inspect/test.blood` | `inspect/fake_shell.ultra` (`UiFakeShell`, `UiTape`, virtual clock, BLAKE3 frame capture) | M1 | Done |
+| Pure-UltraLang PNG encoder (`--headless-render out.png`) & pixel checksum assertions | `examples/smoke.blood` | `inspect/png.ultra` (`ui_png_encode_*`, `ui_png_decode_rgba`, `ui_png_save_fb`) | M1 | Done |
 | Post-encode pane & text-overflow auditor (`audit_frame_panes`) | `inspect/audit.blood` | `inspect/audit.ultra` | M4 | Not Started |
 | Structural & contrast layout linter (`lint_layout`, `lint_contrast_pixels`, `lint_layout_invariance`) | `inspect/layout_lint.blood` | `inspect/lint.ultra` | M4 | Not Started |
 | Frame latency histograms & warm-frame alloc metrics (`Histo`, `Metrics`) | `inspect/metrics.blood` | `inspect/metrics.ultra` | M4 | Not Started |

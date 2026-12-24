@@ -1,0 +1,181 @@
+// UltraLang UI Toolkit: Headless `UiFakeShell` & `UiTape` Replay Harness (`ui/inspect/fake_shell`, RFD0033 M1)
+//
+// 100% pure headless testing harness (`effects(read,write,alloc)` — zero `io`, zero OS window):
+//   - Virtual monotonic clock (`now_ns`, `ui_fake_advance_ms`)
+//   - Synthetic `UiEvent` injection into `UiEventQueue`
+//   - Scripted `UiTape` deterministic replay driving `on_event_fn` + `on_draw_fn`
+//   - Deterministic BLAKE3 frame capture (`lib/crypto/blake3.ultra`) per presented frame
+
+use crypto/blake3
+use ui/event
+use ui/framebuffer
+use ui/caps
+
+struct UiFakeShell
+  fb:               UiFramebuffer
+  queue:            UiEventQueue
+  caps:             UiCaps
+  now_ns:           i64
+  dirty:            i64
+  closed:           i64
+  frames_presented: i64
+  events_processed: i64
+  last_frame_hash:  bytes
+  frame_hashes:     vec
+end
+
+struct UiTapeStep
+  dt_ns: i64
+  ev:    UiEvent
+end
+
+struct UiTape
+  steps: vec
+end
+
+fn ui_fake_shell_new (width:i64, height:i64) -> UiFakeShell effects(read,write,alloc)
+  w = if width > 0 then width else 320 end
+  h = if height > 0 then height else 240 end
+  sh = alloc UiFakeShell
+  sh.fb               = ui_fb_new w h
+  sh.queue            = ui_event_queue_new
+  sh.caps             = ui_caps_headless w h 1.0
+  sh.now_ns           = 0
+  sh.dirty            = 1
+  sh.closed           = 0
+  sh.frames_presented = 0
+  sh.events_processed = 0
+  sh.last_frame_hash  = bytes_new 64
+  sh.frame_hashes     = vec_new 16
+  return sh
+end
+
+fn ui_fake_advance_ns (sh:UiFakeShell, dt_ns:i64) -> i64 effects(read,write)
+  if sh == 0 || dt_ns <= 0; return 0; end
+  sh.now_ns = sh.now_ns + dt_ns
+  return sh.now_ns
+end
+
+fn ui_fake_advance_ms (sh:UiFakeShell, dt_ms:i64) -> i64 effects(read,write)
+  return ui_fake_advance_ns sh (dt_ms * 1000000)
+end
+
+fn ui_fake_inject (sh:UiFakeShell, ev:UiEvent) -> i64 effects(read,write,alloc)
+  if sh == 0 || ev == 0; return -1; end
+  return ui_event_queue_push sh.queue ev
+end
+
+fn ui_fake_request_redraw (sh:UiFakeShell) -> i64 effects(read,write)
+  if sh == 0; return 0; end
+  sh.dirty = 1
+  return 0
+end
+
+// Capture deterministic BLAKE3 hex digest of `sh.fb.pixels` and append to `sh.frame_hashes`.
+fn ui_fake_capture_frame (sh:UiFakeShell) -> bytes effects(read,write,alloc)
+  if sh == 0; return bytes_new 0; end
+  digest:bytes = blake3_bytes_hex sh.fb.pixels
+  sh.last_frame_hash = digest
+  vec_push sh.frame_hashes digest
+  sh.frames_presented = sh.frames_presented + 1
+  return digest
+end
+
+// Drain queued events through `on_event_fn(user_ctx, ev)` and if dirty invoke `on_draw_fn(user_ctx, sh.fb)`
+// then capture the frame's BLAKE3 digest. Returns number of events processed in this step.
+fn ui_fake_step (sh:UiFakeShell, user_ctx:i64, on_event_fn:i64, on_draw_fn:i64) -> i64 effects(read,write,alloc)
+  if sh == 0 || sh.closed != 0; return 0; end
+  processed = 0
+  q:UiEventQueue = sh.queue
+  while (ui_event_queue_len q) > 0
+    ev:UiEvent = ui_event_queue_pop q
+    processed += 1
+    sh.events_processed = sh.events_processed + 1
+    if ev.kind == UI_EVT_CLOSE || ev.kind == UI_EVT_QUIT
+      sh.closed = 1
+    elif ev.kind == UI_EVT_RESIZE
+      ui_fb_resize sh.fb ev.width ev.height
+      sh.dirty = 1
+    elif ev.kind == UI_EVT_REDRAW
+      sh.dirty = 1
+    end
+    if on_event_fn != 0
+      call_ind on_event_fn user_ctx ev
+    end
+  end
+
+  if sh.closed == 0 && sh.dirty != 0
+    sh.dirty = 0
+    if on_draw_fn != 0
+      call_ind on_draw_fn user_ctx sh.fb
+    end
+    ui_fake_capture_frame sh
+  end
+  return processed
+end
+
+fn ui_tape_new () -> UiTape effects(read,write,alloc)
+  t = alloc UiTape
+  t.steps = vec_new 16
+  return t
+end
+
+fn ui_tape_push (t:UiTape, dt_ms:i64, ev:UiEvent) -> i64 effects(read,write,alloc)
+  if t == 0 || ev == 0; return -1; end
+  st = alloc UiTapeStep
+  st.dt_ns = if dt_ms > 0 then (dt_ms * 1000000) else 0 end
+  st.ev    = ev
+  vec_push t.steps st
+  return vec_len t.steps
+end
+
+fn ui_tape_move (t:UiTape, dt_ms:i64, x:f64, y:f64) -> i64 effects(read,write,alloc)
+  return ui_tape_push t dt_ms (ui_event_mouse UI_EVT_MOUSE_MOVE x y 0 0)
+end
+
+fn ui_tape_down (t:UiTape, dt_ms:i64, x:f64, y:f64, btn:i64, mods:i64) -> i64 effects(read,write,alloc)
+  return ui_tape_push t dt_ms (ui_event_mouse UI_EVT_MOUSE_DOWN x y btn mods)
+end
+
+fn ui_tape_up (t:UiTape, dt_ms:i64, x:f64, y:f64, btn:i64, mods:i64) -> i64 effects(read,write,alloc)
+  return ui_tape_push t dt_ms (ui_event_mouse UI_EVT_MOUSE_UP x y btn mods)
+end
+
+fn ui_tape_scroll (t:UiTape, dt_ms:i64, x:f64, y:f64, dx:f64, dy:f64) -> i64 effects(read,write,alloc)
+  return ui_tape_push t dt_ms (ui_event_scroll x y dx dy 0)
+end
+
+fn ui_tape_key (t:UiTape, dt_ms:i64, key:i64, mods:i64, text_p:i64, text_len:i64) -> i64 effects(read,write,alloc)
+  return ui_tape_push t dt_ms (ui_event_key UI_EVT_KEY_DOWN key mods text_p text_len)
+end
+
+fn ui_tape_resize (t:UiTape, dt_ms:i64, w:i64, h:i64) -> i64 effects(read,write,alloc)
+  return ui_tape_push t dt_ms (ui_event_resize w h)
+end
+
+fn ui_tape_tick (t:UiTape, dt_ms:i64) -> i64 effects(read,write,alloc)
+  return ui_tape_push t dt_ms (ui_event_new UI_EVT_TIMER)
+end
+
+fn ui_tape_close (t:UiTape, dt_ms:i64) -> i64 effects(read,write,alloc)
+  return ui_tape_push t dt_ms (ui_event_new UI_EVT_CLOSE)
+end
+
+// Deterministically replay every step in `tape` against `sh`. Returns frames presented.
+fn ui_tape_replay (sh:UiFakeShell, tape:UiTape, user_ctx:i64, on_event_fn:i64, on_draw_fn:i64) -> i64 effects(read,write,alloc)
+  if sh == 0 || tape == 0; return 0; end
+  // Render initial frame if dirty before first input
+  if sh.dirty != 0 && sh.closed == 0
+    ui_fake_step sh user_ctx on_event_fn on_draw_fn
+  end
+  steps:vec = tape.steps
+  n = vec_len steps
+  for i in 0..n
+    if sh.closed != 0; break; end
+    st:UiTapeStep = steps[i]
+    ui_fake_advance_ns sh st.dt_ns
+    ui_fake_inject sh st.ev
+    ui_fake_step sh user_ctx on_event_fn on_draw_fn
+  end
+  return sh.frames_presented
+end
