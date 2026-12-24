@@ -6,10 +6,311 @@
 //     (`5e-324`), `-0.0`, overflow to `±inf`, and exact halfway ties (up to 768 digits + sticky).
 //   - `f64_eval_binop(op, a, b) -> i64`: pure IEEE-754 evaluator for IR opcodes 65..74
 //     (FADD/FSUB/FMUL/FDIV/FEQ/FNE/FLT/FLE/FGT/FGE), shared by const-folding and VM.
-//   - `f64_eval_unop(op, a) -> i64`: pure IEEE-754 evaluator for IR opcodes 75..77
-//     (FNEG/F64_FROM_I64/I64_FROM_F64), shared by const-folding and VM.
+//   - `f64_eval_unop(op, a) -> i64`: pure IEEE-754 evaluator for IR opcodes 75..78
+//     (FNEG/F64_FROM_I64/I64_FROM_F64/FSQRT), shared by const-folding and VM.
+//   - `soft_f64_*`: pure-i64 software IEEE-754 reference core (keeps compiler bootstrap S0->S1
+//     independent of native-rebased `std/float64` and serves as non-circular oracle in tests).
 
-use std/float64 as sf
+// -----------------------------------------------------------------------------
+// Pure-i64 Software IEEE-754 binary64 Reference Core (bootstrap & VM oracle)
+// -----------------------------------------------------------------------------
+
+fn soft_f64_round_pack (sign, exp, mant56) -> i64 effects(pure)
+  sgn_bit = if sign != 0 then (1 << 63) else 0 end
+  e = exp
+  m = mant56
+  if e <= 0
+    shift = 1 - e
+    if shift >= 56
+      return sgn_bit
+    end
+    mask = (1 << shift) - 1
+    sticky = if (m & mask) != 0 then 1 else 0 end
+    m = (m >> shift) | sticky
+    e = 0
+  end
+  low3 = m & 7
+  q = m >> 3
+  if low3 > 4 || (low3 == 4 && (q & 1) != 0)
+    q += 1
+    if e == 0
+      if q >= 0x0010000000000000
+        e = 1
+      end
+    else
+      if q >= 0x0020000000000000
+        q = q >> 1
+        e += 1
+      end
+    end
+  end
+  if e >= 2047
+    return sgn_bit | 0x7FF0000000000000
+  end
+  if e == 0 && q == 0
+    return sgn_bit
+  end
+  return sgn_bit | (e << 52) | (q & 0x000FFFFFFFFFFFFF)
+
+fn soft_f64_is_nan (x) -> i64 effects(pure)
+  return (x & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000
+
+fn soft_f64_is_inf (x) -> i64 effects(pure)
+  return (x & 0x7FFFFFFFFFFFFFFF) == 0x7FF0000000000000
+
+fn soft_f64_neg (x) -> i64 effects(pure)
+  return x ^ (1 << 63)
+
+fn soft_f64_from_i64 (v) -> i64 effects(pure)
+  if v == 0; return 0; end
+  if v == (1 << 63); return (1 << 63) | (1086 << 52); end
+  sign = 0
+  u = v
+  if u < 0; sign = 1; u = 0 - u; end
+  b = 0
+  t = u
+  if (t >> 32) != 0; t = t >> 32; b += 32; end
+  if (t >> 16) != 0; t = t >> 16; b += 16; end
+  if (t >> 8) != 0; t = t >> 8; b += 8; end
+  if (t >> 4) != 0; t = t >> 4; b += 4; end
+  if (t >> 2) != 0; t = t >> 2; b += 2; end
+  if (t >> 1) != 0; b += 1; end
+  exp = 1023 + b
+  if b <= 55
+    return soft_f64_round_pack sign exp (u << (55 - b))
+  end
+  sh = b - 55
+  mask = (1 << sh) - 1
+  sticky = if (u & mask) != 0 then 1 else 0 end
+  return soft_f64_round_pack sign exp ((u >> sh) | sticky)
+
+fn soft_f64_trunc_i64 (x) -> i64 effects(pure)
+  ax = x & 0x7FFFFFFFFFFFFFFF
+  if ax == 0 || ax > 0x7FF0000000000000; return 0; end
+  sign = if x < 0 then 1 else 0 end
+  exp = ((ax >> 52) & 0x7FF) - 1023
+  if exp < 0; return 0; end
+  if exp >= 63
+    return if sign != 0 then (1 << 63) else 0x7FFFFFFFFFFFFFFF end
+  end
+  mant = (ax & 0x000FFFFFFFFFFFFF) | 0x0010000000000000
+  val = if exp >= 52 then mant << (exp - 52) else mant >> (52 - exp) end
+  return if sign != 0 then 0 - val else val end
+
+fn soft_f64_cmp (a, b) -> i64 effects(pure)
+  if (soft_f64_is_nan a) != 0 || (soft_f64_is_nan b) != 0; return 2; end
+  aa = a & 0x7FFFFFFFFFFFFFFF
+  bb = b & 0x7FFFFFFFFFFFFFFF
+  if aa == 0 && bb == 0; return 0; end
+  sa = if a < 0 then 1 else 0 end
+  sb = if b < 0 then 1 else 0 end
+  if sa != sb; return if sa != 0 then -1 else 1 end; end
+  if aa == bb; return 0; end
+  if sa == 0; return if aa < bb then -1 else 1 end; end
+  return if aa < bb then 1 else -1 end
+
+fn soft_f64_add (a, b) -> i64 effects(pure)
+  if (soft_f64_is_nan a) != 0 || (soft_f64_is_nan b) != 0; return 0x7FF8000000000000; end
+  sa = if a < 0 then 1 else 0 end
+  sb = if b < 0 then 1 else 0 end
+  aa = a & 0x7FFFFFFFFFFFFFFF
+  bb = b & 0x7FFFFFFFFFFFFFFF
+  if aa == 0x7FF0000000000000
+    if bb == 0x7FF0000000000000 && sa != sb; return 0x7FF8000000000000; end
+    return a
+  end
+  if bb == 0x7FF0000000000000; return b; end
+  if aa == 0
+    if bb == 0; return if sa != 0 && sb != 0 then (1 << 63) else 0 end; end
+    return b
+  end
+  if bb == 0; return a; end
+  ea = (aa >> 52) & 0x7FF
+  eb = (bb >> 52) & 0x7FF
+  ma = aa & 0x000FFFFFFFFFFFFF
+  mb = bb & 0x000FFFFFFFFFFFFF
+  if ea == 0; ea = 1; else; ma = ma | 0x0010000000000000; end
+  if eb == 0; eb = 1; else; mb = mb | 0x0010000000000000; end
+  if ea < eb || (ea == eb && ma < mb)
+    ts = sa; sa = sb; sb = ts
+    te = ea; ea = eb; eb = te
+    tm = ma; ma = mb; mb = tm
+  end
+  diff = ea - eb
+  ma3 = ma << 3
+  mb3 = 0
+  if diff == 0
+    mb3 = mb << 3
+  elif diff < 56
+    mbf = mb << 3
+    mask = (1 << diff) - 1
+    mb3 = (mbf >> diff) | (if (mbf & mask) != 0 then 1 else 0 end)
+  else
+    mb3 = if mb != 0 then 1 else 0 end
+  end
+  if sa == sb
+    sum = ma3 + mb3
+    if sum >= 0x0100000000000000
+      sticky = sum & 1
+      sum = (sum >> 1) | sticky
+      ea += 1
+    elif sum < 0x0080000000000000
+      while sum < 0x0080000000000000
+        sum = sum << 1
+        ea -= 1
+      end
+    end
+    return soft_f64_round_pack sa ea sum
+  end
+  sum = ma3 - mb3
+  if sum == 0; return 0; end
+  while sum < 0x0080000000000000
+    sum = sum << 1
+    ea -= 1
+  end
+  return soft_f64_round_pack sa ea sum
+
+fn soft_f64_sub (a, b) -> i64 effects(pure)
+  return soft_f64_add a (soft_f64_neg b)
+
+fn soft_f64_mul (a, b) -> i64 effects(pure)
+  if (soft_f64_is_nan a) != 0 || (soft_f64_is_nan b) != 0; return 0x7FF8000000000000; end
+  sa = if a < 0 then 1 else 0 end
+  sb = if b < 0 then 1 else 0 end
+  sign = sa ^ sb
+  sgn_bit = if sign != 0 then (1 << 63) else 0 end
+  aa = a & 0x7FFFFFFFFFFFFFFF
+  bb = b & 0x7FFFFFFFFFFFFFFF
+  if aa == 0x7FF0000000000000 || bb == 0x7FF0000000000000
+    if aa == 0 || bb == 0; return 0x7FF8000000000000; end
+    return sgn_bit | 0x7FF0000000000000
+  end
+  if aa == 0 || bb == 0; return sgn_bit; end
+  ea = (aa >> 52) & 0x7FF
+  eb = (bb >> 52) & 0x7FF
+  ma = aa & 0x000FFFFFFFFFFFFF
+  mb = bb & 0x000FFFFFFFFFFFFF
+  if ea == 0
+    ea = 1
+    while (ma & 0x0010000000000000) == 0; ma = ma << 1; ea -= 1; end
+  else
+    ma = ma | 0x0010000000000000
+  end
+  if eb == 0
+    eb = 1
+    while (mb & 0x0010000000000000) == 0; mb = mb << 1; eb -= 1; end
+  else
+    mb = mb | 0x0010000000000000
+  end
+  exp = ea + eb - 1023
+  ah = ma >> 26
+  al = ma & 0x3FFFFFF
+  bh = mb >> 26
+  bl = mb & 0x3FFFFFF
+  p0 = al * bl
+  p1 = ah * bl + al * bh
+  p2 = ah * bh
+  mid = p1 + (p0 >> 26)
+  hi = p2 + (mid >> 26)
+  rem = ((mid & 0x3FFFFFF) << 26) | (p0 & 0x3FFFFFF)
+  mant56 = 0
+  if hi >= 0x0020000000000000
+    exp += 1
+    mant56 = (hi << 2) | (rem >> 50)
+    if (rem & 0x0003FFFFFFFFFFFF) != 0; mant56 = mant56 | 1; end
+  else
+    mant56 = (hi << 3) | (rem >> 49)
+    if (rem & 0x0001FFFFFFFFFFFF) != 0; mant56 = mant56 | 1; end
+  end
+  return soft_f64_round_pack sign exp mant56
+
+fn soft_f64_div (a, b) -> i64 effects(pure)
+  if (soft_f64_is_nan a) != 0 || (soft_f64_is_nan b) != 0; return 0x7FF8000000000000; end
+  sa = if a < 0 then 1 else 0 end
+  sb = if b < 0 then 1 else 0 end
+  sign = sa ^ sb
+  sgn_bit = if sign != 0 then (1 << 63) else 0 end
+  aa = a & 0x7FFFFFFFFFFFFFFF
+  bb = b & 0x7FFFFFFFFFFFFFFF
+  if aa == 0x7FF0000000000000
+    if bb == 0x7FF0000000000000; return 0x7FF8000000000000; end
+    return sgn_bit | 0x7FF0000000000000
+  end
+  if bb == 0x7FF0000000000000; return sgn_bit; end
+  if bb == 0
+    if aa == 0; return 0x7FF8000000000000; end
+    return sgn_bit | 0x7FF0000000000000
+  end
+  if aa == 0; return sgn_bit; end
+  ea = (aa >> 52) & 0x7FF
+  eb = (bb >> 52) & 0x7FF
+  ma = aa & 0x000FFFFFFFFFFFFF
+  mb = bb & 0x000FFFFFFFFFFFFF
+  if ea == 0
+    ea = 1
+    while (ma & 0x0010000000000000) == 0; ma = ma << 1; ea -= 1; end
+  else
+    ma = ma | 0x0010000000000000
+  end
+  if eb == 0
+    eb = 1
+    while (mb & 0x0010000000000000) == 0; mb = mb << 1; eb -= 1; end
+  else
+    mb = mb | 0x0010000000000000
+  end
+  exp = ea - eb + 1023
+  if ma < mb
+    ma = ma << 1
+    exp -= 1
+  end
+  q = 0
+  for _i in 0..55
+    q = q << 1
+    if ma >= mb
+      ma -= mb
+      q = q | 1
+    end
+    ma = ma << 1
+  end
+  mant56 = (q << 1) | (if ma != 0 then 1 else 0 end)
+  return soft_f64_round_pack sign exp mant56
+
+// Exact 0-ULP IEEE-754 binary64 square root via 54-bit integer restoring sqrt.
+fn soft_f64_sqrt (x) -> i64 effects(pure)
+  if (soft_f64_is_nan x) != 0; return 0x7FF8000000000000; end
+  ax = x & 0x7FFFFFFFFFFFFFFF
+  if ax == 0; return x; end
+  if x < 0; return 0x7FF8000000000000; end
+  if ax == 0x7FF0000000000000; return x; end
+  ea = (ax >> 52) & 0x7FF
+  ma = ax & 0x000FFFFFFFFFFFFF
+  if ea == 0
+    ea = 1
+    while (ma & 0x0010000000000000) == 0; ma = ma << 1; ea -= 1; end
+  else
+    ma = ma | 0x0010000000000000
+  end
+  e_unb = ea - 1023
+  if (e_unb & 1) != 0
+    ma = ma << 1
+    e_unb -= 1
+  end
+  exp = (e_unb >> 1) + 1023
+  rem = 0
+  root = 0
+  for i in 0..54
+    next2 = if i < 27 then ((ma >> (52 - (i << 1))) & 3) else 0 end
+    rem = (rem << 2) | next2
+    trial = (root << 2) | 1
+    if rem >= trial
+      rem -= trial
+      root = (root << 1) | 1
+    else
+      root = root << 1
+    end
+  end
+  mant56 = (root << 2) | (if rem != 0 then 1 else 0 end)
+  return soft_f64_round_pack 0 exp mant56
 
 // -----------------------------------------------------------------------------
 // Base-2^30 Big-Integer Helpers (trap-free, max 160 limbs = 4800 bits)
@@ -321,11 +622,11 @@ fn f64_lit_parse (p, l) -> i64 effects(read,write,alloc)
 // -----------------------------------------------------------------------------
 
 fn f64_eval_binop (op, a, b) -> i64 effects(pure)
-  if op == 65; return sf.f64_add a b; end
-  if op == 66; return sf.f64_sub a b; end
-  if op == 67; return sf.f64_mul a b; end
-  if op == 68; return sf.f64_div a b; end
-  c = sf.f64_cmp a b
+  if op == 65; return soft_f64_add a b; end
+  if op == 66; return soft_f64_sub a b; end
+  if op == 67; return soft_f64_mul a b; end
+  if op == 68; return soft_f64_div a b; end
+  c = soft_f64_cmp a b
   if op == 69; return if c == 0 then 1 else 0 end; end
   if op == 70; return if c != 0 then 1 else 0 end; end
   if op == 71; return if c == -1 then 1 else 0 end; end
@@ -335,9 +636,10 @@ fn f64_eval_binop (op, a, b) -> i64 effects(pure)
   return 0
 
 fn f64_eval_unop (op, a) -> i64 effects(pure)
-  if op == 75; return sf.f64_neg a; end
-  if op == 76; return sf.f64_from_i64 a; end
-  if op == 77; return sf.f64_trunc_i64 a; end
+  if op == 75; return soft_f64_neg a; end
+  if op == 76; return soft_f64_from_i64 a; end
+  if op == 77; return soft_f64_trunc_i64 a; end
+  if op == 78; return soft_f64_sqrt a; end
   return 0
 
 // -----------------------------------------------------------------------------
