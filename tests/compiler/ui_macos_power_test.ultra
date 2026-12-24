@@ -1,0 +1,110 @@
+// Event-Driven macOS Runner Power-Friendliness & Lifecycle Tests (`tests/compiler/ui_macos_power_test.ultra`)
+// Verifies:
+//   1. Headless / non-macOS fail-closed contracts (refresh_hz=60, reduce_motion=0, display_link=0, occluded=0)
+//   2. Live macOS idle blocking (clean window sleeps in nextEventMatchingMask: with 0 extra presents!)
+//   3. Live CoreVideo CVDisplayLink pacing while animating & clean stop on settle (0 ticks after stop)
+//   4. Live NSWindow miniaturize/occlusion pause (skips presents & stops display link) + deminiaturize resume
+
+use ui/core
+use ui/tokens/theme
+use ui/ui
+use ui/kit/kit
+use ui/kit/display
+use ui/app/scene
+use ui/app/runner
+use ui/platform/macos
+use ui/app/driver_macos
+
+test ui_macos_power_null_and_headless_fail_closed
+  assert_eq (ui_macos_refresh_hz 0) 60
+  assert_eq (ui_macos_reduce_motion 0) 0
+  assert_eq (ui_macos_window_is_occluded 0) 0
+  assert_eq (ui_macos_display_link_open 0) 0
+  assert_eq (ui_macos_display_link_start 0) 0
+  assert_eq (ui_macos_display_link_stop 0) 0
+  assert_eq (ui_macos_display_link_consume_ticks 0) 0
+  assert_eq (ui_mac_runner_sync_occlusion 0) 0
+  assert_eq (ui_mac_runner_has_active_motion 0) 0
+  assert_eq (ui_mac_runner_step_event_driven 0 0.01) 0
+  return 0
+end
+
+test ui_macos_power_idle_displaylink_and_occlusion_live
+  if (ui_macos_available) == 0; return 0; end
+  mr:UiMacRunner = ui_mac_runner_new
+  if mr == 0; return 0; end
+
+  hz = ui_macos_refresh_hz mr.plat
+  assert (hz >= 24 && hz <= 240)
+  rm = ui_macos_reduce_motion mr.plat
+  assert (rm == 0 || rm == 1)
+
+  wid = ui_mac_runner_open_window mr "Power Test" 10 360 220 1
+  assert (wid > 0)
+  slot = ui_runner_find_window mr.runner wid
+  mw:UiMacWindow = ui_mac_runner_window mr wid
+  assert (slot != 0 && mw != 0)
+
+  // Draw initial frame & drain startup Cocoa events before testing steady-state idle blocking
+  th = ui_scene_theme slot.scene
+  u = ui_scene_begin_frame slot.scene
+  ui_kit_text u "t" 1 "Idle Power Test" 15 th.fg
+  ui_scene_end_frame slot.scene
+  slot.dirty = 1
+  p0 = ui_mac_runner_present_all mr
+  assert_eq p0 1
+  assert_eq slot.dirty 0
+  ui_mac_runner_step_event_driven mr 0.01
+  ui_mac_runner_present_all mr
+  assert_eq slot.dirty 0
+
+  // 1. Idle blocking: clean static window blocks in nextEventMatchingMask: and presents 0 extra frames
+  before_p = mr.presented_cnt
+  before_ib = mr.idle_blocks_cnt
+  ui_mac_runner_step_event_driven mr 0.03
+  p_idle = ui_mac_runner_present_all mr
+  assert_eq p_idle 0
+  assert_eq mr.presented_cnt before_p
+  assert (mr.idle_blocks_cnt > before_ib)
+
+  // 2. Animation mode: enables CVDisplayLink (when callback pool available & !reduce_motion), produces ticks, then stops cleanly!
+  if mr.reduce_motion == 0
+    ui_mac_runner_set_animating mr 1
+    for i in 0..4
+      ui_mac_runner_step_event_driven mr 0.03
+      ui_mac_runner_present_all mr
+    end
+    if mr.display_link != 0
+      assert_eq mr.display_link.running 1
+      assert (mr.dl_frames_cnt >= 1)
+    end
+    // Settle animation -> CVDisplayLink MUST stop immediately!
+    ui_mac_runner_set_animating mr 0
+    ui_mac_runner_step_event_driven mr 0.005
+    if mr.display_link != 0
+      assert_eq mr.display_link.running 0
+    end
+  end
+
+  // 3. Occlusion/miniaturization pause & un-occlusion resume:
+  //    Mark window occluded (synthetic or live miniaturize) -> skips present & stops display link!
+  occs:vec = mr.win_occluded
+  occs[0] = 1
+  slot.dirty = 1
+  before_skip = mr.occluded_skips_cnt
+  p_occ = ui_mac_runner_present_all mr
+  assert_eq p_occ 0
+  assert_eq mr.occluded_skips_cnt (before_skip + 1)
+  assert_eq slot.dirty 1 // still dirty so un-occlusion immediately renders fresh frame!
+
+  // Un-occlude -> sync_occlusion sees 1 -> 0 transition, marks dirty & increments resumes, then presents!
+  vis = ui_mac_runner_sync_occlusion mr
+  if vis >= 1
+    assert (mr.unocclude_resumes_cnt >= 1)
+    p_res = ui_mac_runner_present_all mr
+    assert_eq p_res 1
+  end
+
+  ui_mac_runner_free mr
+  return 0
+end

@@ -23,18 +23,31 @@ use ui/render/metal
 use ui/render/scene_metal
 
 struct UiMacRunner
-  plat:             UiMacPlatform
-  runner:           UiRunner
-  win_ids:          vec      // parallel i64 win_id
-  mac_wins:         vec      // parallel UiMacWindow
-  metal_layers:     vec      // parallel CAMetalLayer* (0 if SW fallback)
-  metal_renderer:   UiMetalRenderer
-  metal_bridge:     UiSceneMetalBridge
-  use_metal:        i64      // 1 = Metal GPU default active, 0 = CG/SW fallback
-  sel_set_title:    i64      // cached ObjC selector "setTitle:"
-  presented_cnt:    i64
-  gpu_presents_cnt: i64
-  sw_presents_cnt:  i64
+  plat:                  UiMacPlatform
+  runner:                UiRunner
+  win_ids:               vec      // parallel i64 win_id
+  mac_wins:              vec      // parallel UiMacWindow
+  metal_layers:          vec      // parallel CAMetalLayer* (0 if SW fallback)
+  win_occluded:          vec      // parallel i64 (1 if miniaturized or fully occluded)
+  metal_renderer:        UiMetalRenderer
+  metal_bridge:          UiSceneMetalBridge
+  display_link:          UiMacDisplayLink
+  use_metal:             i64      // 1 = Metal GPU default active, 0 = CG/SW fallback
+  reduce_motion:         i64      // 1 = macOS Accessibility Reduce Motion enabled
+  anim_requested:        i64      // 1 = caller requested continuous animation (e.g. spinner)
+  sel_set_title:         i64      // cached ObjC selector "setTitle:"
+  last_step_ns:          i64
+  // Pre-allocated multi-window dispatch scratch (zero per-step allocations)
+  poll_wins:             UiMacWindow[]
+  poll_qs:               UiEventQueue[]
+  // Power & presentation telemetry (--stats)
+  presented_cnt:         i64
+  gpu_presents_cnt:      i64
+  sw_presents_cnt:       i64
+  idle_blocks_cnt:       i64
+  dl_frames_cnt:         i64
+  occluded_skips_cnt:    i64
+  unocclude_resumes_cnt: i64
 end
 
 fn ui_mac_runner_new () -> UiMacRunner effects(read,write,alloc,io)
@@ -44,14 +57,18 @@ fn ui_mac_runner_new () -> UiMacRunner effects(read,write,alloc,io)
     return 0
   end
   mr = alloc UiMacRunner
-  mr.plat             = p
-  mr.runner           = ui_runner_new 0
-  mr.win_ids          = vec_new 8
-  mr.mac_wins         = vec_new 8
-  mr.metal_layers     = vec_new 8
-  mr.metal_renderer   = 0
-  mr.metal_bridge     = 0
-  mr.use_metal        = 0
+  mr.plat                  = p
+  mr.runner                = ui_runner_new 0
+  mr.win_ids               = vec_new 8
+  mr.mac_wins              = vec_new 8
+  mr.metal_layers          = vec_new 8
+  mr.win_occluded          = vec_new 8
+  mr.metal_renderer        = 0
+  mr.metal_bridge          = 0
+  mr.display_link          = 0
+  mr.use_metal             = 0
+  mr.reduce_motion         = ui_macos_reduce_motion p
+  mr.anim_requested        = 0
   if (metal_available) != 0
     mtl:UiMetalRenderer = ui_metal_render_open
     if mtl != 0
@@ -66,10 +83,17 @@ fn ui_mac_runner_new () -> UiMacRunner effects(read,write,alloc,io)
       end
     end
   end
-  mr.sel_set_title    = if p.fn_reg_sel != 0 then (ffi_call(p.fn_reg_sel, "setTitle:")) else 0 end
-  mr.presented_cnt    = 0
-  mr.gpu_presents_cnt = 0
-  mr.sw_presents_cnt  = 0
+  mr.sel_set_title         = if p.fn_reg_sel != 0 then (ffi_call(p.fn_reg_sel, "setTitle:")) else 0 end
+  mr.last_step_ns          = clock_ns
+  mr.poll_wins             = array UiMacWindow 16
+  mr.poll_qs               = array UiEventQueue 16
+  mr.presented_cnt         = 0
+  mr.gpu_presents_cnt      = 0
+  mr.sw_presents_cnt       = 0
+  mr.idle_blocks_cnt       = 0
+  mr.dl_frames_cnt         = 0
+  mr.occluded_skips_cnt    = 0
+  mr.unocclude_resumes_cnt = 0
   return mr
 end
 
@@ -100,6 +124,7 @@ fn ui_mac_runner_open_window (mr: UiMacRunner, title_p: i64, title_l: i64, w: i6
   vec_push mr.win_ids wid
   vec_push mr.mac_wins mw
   vec_push mr.metal_layers ml
+  vec_push mr.win_occluded 0
   return wid
 end
 
@@ -165,19 +190,222 @@ fn ui_mac_runner_step (mr: UiMacRunner, dt_ms: i64, timeout_sec: f64) -> i64 eff
   return ev_n
 end
 
-// Render every dirty window's `UiScene` via Apple Metal GPU (at native Retina backing scale)
-// by default, with automatic fail-safe fallback to CG/SW `ui_macos_present`.
+// Sync `NSWindowOcclusionState` & `isMiniaturized` for every alive window.
+// When a window transitions from occluded -> visible, marks `slot.dirty = 1` and re-syncs
+// its native Retina backing scale so the very next present draws a fresh, crisp frame.
+// Returns the count of currently visible (non-occluded) windows.
+fn ui_mac_runner_sync_occlusion (mr: UiMacRunner) -> i64 effects(read,write,alloc,io)
+  if mr == 0; return 0; end
+  ids:vec = mr.win_ids; mws:vec = mr.mac_wins; occs:vec = mr.win_occluded
+  n = vec_len ids
+  visible = 0
+  for i in 0..n
+    mw:UiMacWindow = mws[i]
+    if mw == 0; continue; end
+    slot = ui_runner_find_window mr.runner ids[i]
+    if slot == 0; continue; end
+    is_occ = ui_macos_window_is_occluded mw
+    prev_occ = occs[i]
+    occs[i] = is_occ
+    if is_occ == 0
+      visible += 1
+      if prev_occ != 0
+        ui_macos_window_backing_scale mw
+        slot.dirty = 1
+        mr.unocclude_resumes_cnt = mr.unocclude_resumes_cnt + 1
+      end
+    end
+  end
+  return visible
+end
+
+// Returns 1 if any visible window has active animations/springs (respects `reduce_motion`).
+fn ui_mac_runner_has_active_motion (mr: UiMacRunner) -> i64 effects(read)
+  if mr == 0 || mr.reduce_motion != 0; return 0; end
+  if mr.anim_requested != 0; return 1; end
+  ids:vec = mr.win_ids; mws:vec = mr.mac_wins; occs:vec = mr.win_occluded
+  n = vec_len ids
+  for i in 0..n
+    if mws[i] == 0 || occs[i] != 0; continue; end
+    slot = ui_runner_find_window mr.runner ids[i]
+    if slot != 0 && slot.scene != 0 && slot.scene.motion != 0 && slot.scene.motion.active > 0
+      return 1
+    end
+  end
+  return 0
+end
+
+// Enable/disable continuous animation mode (starts/stops `CVDisplayLink` automatically).
+fn ui_mac_runner_set_animating (mr: UiMacRunner, active: i64) -> i64 effects(read,write,alloc,io)
+  if mr == 0; return 0; end
+  mr.anim_requested = if active != 0 then 1 else 0 end
+  if mr.anim_requested == 0 && mr.display_link != 0
+    ui_macos_display_link_stop mr.display_link
+  end
+  return mr.anim_requested
+end
+
+// Compute milliseconds until the next active `UiRunnerTimer` fires, or -1 if no timers are armed.
+fn __mr_next_timer_ms (r: UiRunner) -> i64 effects(read)
+  if r == 0; return -1; end
+  ts:vec = r.timers
+  nt = vec_len ts
+  best = -1
+  for i in 0..nt
+    tm:UiRunnerTimer = ts[i]
+    if tm != 0 && tm.active != 0
+      rem = tm.due_ms - r.now_ms
+      if rem < 0; rem = 0; end
+      if best < 0 || rem < best; best = rem; end
+    end
+  end
+  return best
+end
+
+// Power-friendly event-driven step:
+//   - Syncs `NSWindowOcclusionState` / miniaturization (pauses display link & rendering while occluded)
+//   - Starts CoreVideo `CVDisplayLink` ONLY while animating & visible (stops when settled so idle = 0% CPU!)
+//   - Blocks in `[NSApp nextEventMatchingMask:untilDate:inMode:dequeue:]` with `[NSDate distantFuture]`
+//     (or `max_wait_sec` / next `UiRunnerTimer` deadline) instead of busy-polling!
+//   - Wakes immediately on input, `windowDidResize:`, screen parameter change, timers, or vsync.
+// Pass `max_wait_sec <= 0.0` for indefinite distant-future idle sleep, or `> 0.0` to bound one step.
+fn ui_mac_runner_step_event_driven (mr: UiMacRunner, max_wait_sec: f64) -> i64 effects(read,write,alloc,io)
+  if mr == 0; return 0; end
+  visible = ui_mac_runner_sync_occlusion mr
+  anim = if visible > 0 then (ui_mac_runner_has_active_motion mr) else 0 end
+
+  // Manage CVDisplayLink lifecycle: run ONLY while animating & visible; stop immediately when settled/occluded!
+  if anim != 0
+    if mr.display_link == 0
+      mr.display_link = ui_macos_display_link_open mr.plat
+    end
+    if mr.display_link != 0
+      ui_macos_display_link_start mr.display_link
+    end
+  else
+    if mr.display_link != 0
+      ui_macos_display_link_stop mr.display_link
+    end
+  end
+
+  // Check if any visible window is already dirty (needs immediate present without blocking)
+  ids:vec = mr.win_ids; mws:vec = mr.mac_wins; occs:vec = mr.win_occluded
+  n = vec_len ids
+  any_dirty = 0
+  pw = mr.poll_wins; pq = mr.poll_qs
+  nw = 0
+  for i in 0..n
+    mw:UiMacWindow = mws[i]
+    if mw == 0; continue; end
+    slot = ui_runner_find_window mr.runner ids[i]
+    if slot == 0; continue; end
+    if occs[i] == 0 && slot.dirty != 0; any_dirty = 1; end
+    if nw < 16
+      pw[nw] = mw; pq[nw] = slot.pending_events
+      nw += 1
+    end
+  end
+
+  // Compute optimal blocking deadline:
+  //   - dirty visible window -> 0.0 (non-blocking drain, present immediately)
+  //   - CVDisplayLink running -> distantFuture (or max_wait_sec), woken directly by CoreVideo vsync!
+  //   - animating w/o CVDisplayLink -> 1 / refresh_hz
+  //   - fully idle or occluded -> next timer deadline or distantFuture (-1.0) -> 0% CPU Mach sleep!
+  wait_sec = 0.0
+  if any_dirty == 0
+    if anim != 0
+      if mr.display_link != 0 && mr.display_link.running != 0
+        wait_sec = if max_wait_sec > 0.0 then max_wait_sec else -1.0 end
+      else
+        hz = ui_macos_refresh_hz mr.plat
+        wait_sec = 1.0 / (f64_from_i64 (if hz > 0 then hz else 60 end))
+        if max_wait_sec > 0.0 && max_wait_sec < wait_sec; wait_sec = max_wait_sec; end
+      end
+    else
+      t_ms = __mr_next_timer_ms mr.runner
+      if t_ms >= 0
+        wait_sec = (f64_from_i64 t_ms) * 0.001
+        if max_wait_sec > 0.0 && max_wait_sec < wait_sec; wait_sec = max_wait_sec; end
+      else
+        wait_sec = if max_wait_sec > 0.0 then max_wait_sec else -1.0 end
+      end
+    end
+  end
+
+  if wait_sec != 0.0
+    mr.idle_blocks_cnt = mr.idle_blocks_cnt + 1
+  end
+
+  // Single-pass kernel-blocking Cocoa event dispatch across all open windows
+  if nw > 0
+    ui_macos_dispatch_events_multi mr.plat pw pq nw wait_sec
+  end
+
+  // Re-sync occlusion in case miniaturize / deminiaturize / occlusion event just arrived
+  visible = ui_mac_runner_sync_occlusion mr
+
+  // Check if CVDisplayLink fired a vsync frame while we slept
+  if mr.display_link != 0
+    dl_ticks = ui_macos_display_link_consume_ticks mr.display_link
+    if dl_ticks > 0 && anim != 0 && visible > 0
+      mr.dl_frames_cnt = mr.dl_frames_cnt + 1
+      for i in 0..n
+        if mws[i] != 0 && occs[i] == 0
+          slot = ui_runner_find_window mr.runner ids[i]
+          if slot != 0; slot.dirty = 1; end
+        end
+      end
+    end
+  end
+
+  // Compute real elapsed milliseconds for UiRunner timers & motion clocks
+  now_ns = clock_ns
+  dt_ms = (now_ns - mr.last_step_ns) / 1000000
+  if dt_ms < 0; dt_ms = 0; end
+  if dt_ms > 250; dt_ms = 250; end
+  mr.last_step_ns = now_ns
+
+  for i in 0..n
+    mw:UiMacWindow = mws[i]
+    if mw != 0 && mw.closed != 0
+      slot = ui_runner_find_window mr.runner ids[i]
+      if slot != 0; ui_event_queue_push slot.pending_events (ui_event_new UI_EVT_CLOSE); end
+    end
+  end
+
+  ev_n = ui_runner_step mr.runner dt_ms
+  mls:vec = mr.metal_layers
+  for i in 0..n
+    mw:UiMacWindow = mws[i]
+    if mw != 0 && (ui_runner_find_window mr.runner ids[i]) == 0
+      ui_macos_window_destroy mw
+      mws[i] = 0
+      mls[i] = 0
+    end
+  end
+  return ev_n
+end
+
+// Render every dirty, visible (non-occluded) window's `UiScene` via Apple Metal GPU (at native Retina
+// backing scale) by default, with automatic fail-safe fallback to CG/SW `ui_macos_present`.
+// Skips occluded/minimized windows (`occluded_skips_cnt += 1`, keeping `slot.dirty = 1` for instant resume).
 fn ui_mac_runner_present_all (mr: UiMacRunner) -> i64 effects(read,write,alloc,io)
   if mr == 0; return 0; end
   ids:vec = mr.win_ids
   mws:vec = mr.mac_wins
   mls:vec = mr.metal_layers
+  occs:vec = mr.win_occluded
   presented = 0
   for i in 0..(vec_len ids)
     mw:UiMacWindow = mws[i]
     if mw == 0; continue; end
     slot = ui_runner_find_window mr.runner ids[i]
     if slot == 0 || slot.dirty == 0; continue; end
+    if occs[i] != 0 || (ui_macos_window_is_occluded mw) != 0
+      occs[i] = 1
+      mr.occluded_skips_cnt = mr.occluded_skips_cnt + 1
+      continue
+    end
     ml = if mr.use_metal != 0 then mls[i] else 0 end
     mode = ui_scene_present_gpu mr.metal_renderer mr.metal_bridge mw ml slot.scene
     if mode == 1
@@ -191,6 +419,13 @@ fn ui_mac_runner_present_all (mr: UiMacRunner) -> i64 effects(read,write,alloc,i
     presented += 1
   end
   return presented
+end
+
+fn ui_mac_runner_print_stats (mr: UiMacRunner) -> i64 effects(read,write,alloc,io)
+  if mr == 0; return 0; end
+  dl_run = if mr.display_link != 0 then mr.display_link.running else 0 end
+  println "ui_macos_stats: presented={mr.presented_cnt} gpu={mr.gpu_presents_cnt} sw={mr.sw_presents_cnt} idle_blocks={mr.idle_blocks_cnt} dl_frames={mr.dl_frames_cnt} occluded_skips={mr.occluded_skips_cnt} resumes={mr.unocclude_resumes_cnt} reduce_motion={mr.reduce_motion} dl_running={dl_run}"
+  return 1
 end
 
 fn ui_mac_runner_wake (mr: UiMacRunner) -> i64 effects(read,write,alloc,io)
@@ -217,6 +452,10 @@ fn ui_mac_runner_free (mr: UiMacRunner) -> i64 effects(read,write,alloc,io)
       ui_macos_window_destroy mw
       mws[i] = 0
     end
+  end
+  if mr.display_link != 0
+    ui_macos_display_link_close mr.display_link
+    mr.display_link = 0
   end
   if mr.metal_bridge != 0
     ui_scene_metal_close mr.metal_bridge

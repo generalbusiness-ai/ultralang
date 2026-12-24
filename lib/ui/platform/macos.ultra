@@ -123,10 +123,12 @@ struct UiMacPlatform
   sym_default_mode:     i64
   sel_alloc:            i64
   sel_init:             i64
+  sel_retain:           i64
   sel_release:          i64
   sel_str_utf8:         i64
   sel_utf8:             i64
   sel_distant_past:     i64
+  sel_distant_future:   i64
   sel_date_since_now:   i64
   sel_shared_app:       i64
   sel_set_act_policy:   i64
@@ -145,6 +147,8 @@ struct UiMacPlatform
   sel_order_out:        i64
   sel_close:            i64
   sel_is_visible:       i64
+  sel_is_miniaturized:  i64
+  sel_occlusion_state:  i64
   sel_content_view:     i64
   sel_set_wants_layer:  i64
   sel_layer:            i64
@@ -161,6 +165,8 @@ struct UiMacPlatform
   sel_evt_delta_x:      i64
   sel_evt_delta_y:      i64
   sel_evt_mouse_make:   i64
+  sel_evt_other_make:   i64
+  wake_evt:             i64 // retained reusable NSEventTypeApplicationDefined for thread-safe wakeups
   // App state
   ns_app:               i64
   app_ready:            i64
@@ -355,10 +361,12 @@ fn ui_macos_open () -> UiMacPlatform effects(read,write,alloc,io)
   rs = p.fn_reg_sel
   p.sel_alloc           = ffi_call(rs, "alloc")
   p.sel_init            = ffi_call(rs, "init")
+  p.sel_retain          = ffi_call(rs, "retain")
   p.sel_release         = ffi_call(rs, "release")
   p.sel_str_utf8        = ffi_call(rs, "stringWithUTF8String:")
   p.sel_utf8            = ffi_call(rs, "UTF8String")
   p.sel_distant_past    = ffi_call(rs, "distantPast")
+  p.sel_distant_future  = ffi_call(rs, "distantFuture")
   p.sel_date_since_now  = ffi_call(rs, "dateWithTimeIntervalSinceNow:")
   p.sel_shared_app      = ffi_call(rs, "sharedApplication")
   p.sel_set_act_policy  = ffi_call(rs, "setActivationPolicy:")
@@ -377,6 +385,8 @@ fn ui_macos_open () -> UiMacPlatform effects(read,write,alloc,io)
   p.sel_order_out       = ffi_call(rs, "orderOut:")
   p.sel_close           = ffi_call(rs, "close")
   p.sel_is_visible      = ffi_call(rs, "isVisible")
+  p.sel_is_miniaturized = ffi_call(rs, "isMiniaturized")
+  p.sel_occlusion_state = ffi_call(rs, "occlusionState")
   p.sel_content_view    = ffi_call(rs, "contentView")
   p.sel_set_wants_layer = ffi_call(rs, "setWantsLayer:")
   p.sel_layer           = ffi_call(rs, "layer")
@@ -393,6 +403,8 @@ fn ui_macos_open () -> UiMacPlatform effects(read,write,alloc,io)
   p.sel_evt_delta_x     = ffi_call(rs, "deltaX")
   p.sel_evt_delta_y     = ffi_call(rs, "deltaY")
   p.sel_evt_mouse_make  = ffi_call(rs, "mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
+  p.sel_evt_other_make  = ffi_call(rs, "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
+  p.wake_evt            = 0
 
   p.ns_app      = 0
   p.app_ready   = 0
@@ -407,6 +419,10 @@ end
 
 fn ui_macos_close (p:UiMacPlatform) -> i64 effects(read,write,alloc,io)
   if p == 0; return 0; end
+  if p.wake_evt != 0 && p.fn_msg_send != 0 && p.sel_release != 0
+    ffi_call(p.fn_msg_send, p.wake_evt, p.sel_release)
+    p.wake_evt = 0
+  end
   if p.cg_colorspace != 0 && p.fn_cg_cs_release != 0
     ffi_call(p.fn_cg_cs_release, p.cg_colorspace)
     p.cg_colorspace = 0
@@ -877,16 +893,54 @@ fn ui_macos_set_timer (win:UiMacWindow, interval_ms:i64) -> i64 effects(read,wri
   return UI_OK
 end
 
+// Lazily create & retain a reusable `NSEventTypeApplicationDefined` wake event (zero per-wake alloc!).
+fn __uim_ensure_wake_event (p:UiMacPlatform) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.cls_nsevent == 0 || p.sel_evt_other_make == 0; return 0; end
+  if p.wake_evt != 0; return p.wake_evt; end
+  pool = ffi_call(p.fn_pool_push)
+  ia = p.iargs; fa = p.fargs
+  ia[0] = p.cls_nsevent
+  ia[1] = p.sel_evt_other_make
+  ia[2] = _NS_EVT_APP_DEFINED
+  ia[3] = 0       // modifierFlags
+  ia[4] = 0       // windowNumber
+  ia[5] = 0       // context
+  ia[6] = 0x5653  // subtype ("VS")
+  ia[7] = 0x444C  // data1 ("DL")
+  fa[0] = f64_bits 0.0
+  fa[1] = f64_bits 0.0
+  fa[2] = f64_bits 0.0
+  ev = ffi_call_fp(p.fn_msg_send, ia, 8, fa, 3, 0)
+  if ev != 0 && p.sel_retain != 0
+    ffi_call(p.fn_msg_send, ev, p.sel_retain)
+    p.wake_evt = ev
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return p.wake_evt
+end
+
+// Wake `[NSApp nextEventMatchingMask:untilDate:distantFuture]` immediately (safe from main or worker thread).
+fn ui_macos_post_wake (p:UiMacPlatform) -> i64 effects(read,write,alloc,io)
+  if p == 0; return UI_ERR_INVALID_ARG; end
+  if p.ns_app != 0 && p.sel_post_event != 0
+    wev = __uim_ensure_wake_event p
+    if wev != 0
+      ffi_call(p.fn_msg_send, p.ns_app, p.sel_post_event, wev, 0)
+    end
+  end
+  if p.fn_cf_rl_main != 0 && p.fn_cf_rl_wake != 0
+    rl = ffi_call(p.fn_cf_rl_main)
+    if rl != 0; ffi_call(p.fn_cf_rl_wake, rl); end
+  end
+  return UI_OK
+end
+
 // Wake the main run loop and enqueue a redraw on the next poll.
 fn ui_macos_post_redraw (win:UiMacWindow) -> i64 effects(read,write,alloc,io)
   if win == 0; return UI_ERR_INVALID_ARG; end
   win.redraw_requested = 1
-  p:UiMacPlatform = win.plat
-  if p != 0 && p.fn_cf_rl_main != 0 && p.fn_cf_rl_wake != 0
-    rl = ffi_call(p.fn_cf_rl_main)
-    if rl != 0
-      ffi_call(p.fn_cf_rl_wake, rl)
-    end
+  if win.plat != 0
+    ui_macos_post_wake win.plat
   end
   return UI_OK
 end
@@ -1130,13 +1184,18 @@ fn ui_macos_poll_events_window (win:UiMacWindow, queue:UiEventQueue, filter_ns_w
     end
   end
   first_date = distant_past
-  if eff_timeout > 0.0 && win.redraw_requested == 0
-    ia = p.iargs; fa = p.fargs
-    ia[0] = p.cls_nsdate
-    ia[1] = p.sel_date_since_now
-    fa[0] = f64_bits eff_timeout
-    d = ffi_call_fp(p.fn_msg_send, ia, 2, fa, 1, 0)
-    if d != 0; first_date = d; end
+  if win.redraw_requested == 0
+    if eff_timeout < 0.0 && p.sel_distant_future != 0
+      df = ffi_call(p.fn_msg_send, p.cls_nsdate, p.sel_distant_future)
+      if df != 0; first_date = df; end
+    elif eff_timeout > 0.0
+      ia = p.iargs; fa = p.fargs
+      ia[0] = p.cls_nsdate
+      ia[1] = p.sel_date_since_now
+      fa[0] = f64_bits eff_timeout
+      d = ffi_call_fp(p.fn_msg_send, ia, 2, fa, 1, 0)
+      if d != 0; first_date = d; end
+    end
   end
 
   sel_win  = if filter_ns_window != 0 then ffi_call(p.fn_reg_sel, "window") else 0 end
@@ -1205,7 +1264,10 @@ fn ui_macos_dispatch_events_multi (p:UiMacPlatform, wins:UiMacWindow[], queues:U
   pool = ffi_call(p.fn_pool_push)
   distant_past = ffi_call(p.fn_msg_send, p.cls_nsdate, p.sel_distant_past)
   first_date = distant_past
-  if timeout_sec > 0.0
+  if timeout_sec < 0.0 && p.sel_distant_future != 0
+    df = ffi_call(p.fn_msg_send, p.cls_nsdate, p.sel_distant_future)
+    if df != 0; first_date = df; end
+  elif timeout_sec > 0.0
     ia = p.iargs; fa = p.fargs
     ia[0] = p.cls_nsdate
     ia[1] = p.sel_date_since_now
@@ -1274,4 +1336,237 @@ fn ui_macos_dispatch_events_multi (p:UiMacPlatform, wins:UiMacWindow[], queues:U
   end
   ffi_call(p.fn_pool_pop, pool)
   return pushed
+end
+
+// =============================================================================
+// 4. Display Refresh Rate, Accessibility Reduce Motion, Occlusion & CVDisplayLink
+// =============================================================================
+
+// Query main display nominal refresh rate in Hz (`[[NSScreen mainScreen] maximumFramesPerSecond]`).
+// Returns 60..120 on Apple displays, 60 fallback when headless or unavailable.
+fn ui_macos_refresh_hz (p:UiMacPlatform) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.has_appkit == 0 || (ui_macos_has_window_server p) == 0; return 60; end
+  pool = ffi_call(p.fn_pool_push)
+  hz = 60
+  cls_scr = ffi_call(p.fn_get_class, "NSScreen")
+  if cls_scr != 0
+    scr = ffi_call(p.fn_msg_send, cls_scr, (ffi_call(p.fn_reg_sel, "mainScreen")))
+    if scr != 0
+      sel_fps = ffi_call(p.fn_reg_sel, "maximumFramesPerSecond")
+      sel_rsp = ffi_call(p.fn_reg_sel, "respondsToSelector:")
+      if (ffi_call(p.fn_msg_send, scr, sel_rsp, sel_fps)) != 0
+        v = ffi_call(p.fn_msg_send, scr, sel_fps)
+        if v >= 24 && v <= 240; hz = v; end
+      end
+    end
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return hz
+end
+
+// Query macOS Accessibility "Reduce Motion" preference (`[[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion]`).
+// Returns 1 if Reduce Motion is enabled, 0 otherwise or when headless.
+fn ui_macos_reduce_motion (p:UiMacPlatform) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.has_appkit == 0 || (ui_macos_has_window_server p) == 0; return 0; end
+  pool = ffi_call(p.fn_pool_push)
+  rm = 0
+  cls_ws = ffi_call(p.fn_get_class, "NSWorkspace")
+  if cls_ws != 0
+    ws = ffi_call(p.fn_msg_send, cls_ws, (ffi_call(p.fn_reg_sel, "sharedWorkspace")))
+    if ws != 0
+      sel_rm  = ffi_call(p.fn_reg_sel, "accessibilityDisplayShouldReduceMotion")
+      sel_rsp = ffi_call(p.fn_reg_sel, "respondsToSelector:")
+      if (ffi_call(p.fn_msg_send, ws, sel_rsp, sel_rm)) != 0
+        rm = if (ffi_call(p.fn_msg_send, ws, sel_rm)) != 0 then 1 else 0 end
+      end
+    end
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return rm
+end
+
+// Returns 1 if `win` is currently miniaturized or fully occluded (`NSWindowOcclusionStateVisible == 0`), 0 if visible.
+fn ui_macos_window_is_occluded (win:UiMacWindow) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.ns_window == 0 || win.plat == 0; return 0; end
+  if win.closed != 0; return 1; end
+  p:UiMacPlatform = win.plat
+  if p.sel_is_miniaturized != 0
+    if (ffi_call(p.fn_msg_send, win.ns_window, p.sel_is_miniaturized)) != 0
+      return 1
+    end
+  end
+  if p.sel_occlusion_state != 0
+    occ = ffi_call(p.fn_msg_send, win.ns_window, p.sel_occlusion_state)
+    // NSWindowOcclusionStateVisible = 1 << 13 = 8192 (0x2000)
+    if (occ & 8192) == 0; return 1; end
+  end
+  return 0
+end
+
+// Programmatically miniaturize / deminiaturize an NSWindow (useful for occlusion pause/resume tests).
+fn ui_macos_window_miniaturize (win:UiMacWindow) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.ns_window == 0 || win.plat == 0; return UI_ERR_INVALID_ARG; end
+  p:UiMacPlatform = win.plat
+  ffi_call(p.fn_msg_send, win.ns_window, (ffi_call(p.fn_reg_sel, "miniaturize:")), 0)
+  return UI_OK
+end
+
+fn ui_macos_window_deminiaturize (win:UiMacWindow) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.ns_window == 0 || win.plat == 0; return UI_ERR_INVALID_ARG; end
+  p:UiMacPlatform = win.plat
+  ffi_call(p.fn_msg_send, win.ns_window, (ffi_call(p.fn_reg_sel, "deminiaturize:")), 0)
+  return UI_OK
+end
+
+// CoreVideo `CVDisplayLink` handle for zero-spin vsync-paced animation on macOS.
+// `state_buf` layout (48 bytes, lock-free raw memory shared with CoreVideo callback thread):
+//   [0]  ticks (i64 counter incremented on every vsync while active)
+//   [8]  fn_msg_send
+//   [16] ns_app
+//   [24] sel_post_event
+//   [32] wake_evt (retained NSEventTypeApplicationDefined)
+//   [40] active (1 while running, 0 when stopped)
+struct UiMacDisplayLink
+  plat:          UiMacPlatform
+  h_cv:          i64
+  fn_cv_start:   i64
+  fn_cv_stop:    i64
+  fn_cv_release: i64
+  dl_ref:        i64
+  cb_ptr:        i64
+  state_buf:     i64
+  running:       i64
+  refresh_hz:    i64
+  last_consumed: i64
+end
+
+// Lock-free, zero-allocation CoreVideo display-link output callback (runs on CoreVideo vsync thread!).
+fn __uim_cvdl_callback (dl_ref:i64, in_now:i64, in_out:i64, fl_in:i64, fl_out:i64, ctx:i64) -> i64 effects(read,write,alloc,io)
+  if ctx != 0 && (ptr_read_i64 ctx 40) != 0
+    t = (ptr_read_i64 ctx 0) + 1
+    ptr_write_i64 ctx 0 t
+    ms   = ptr_read_i64 ctx 8
+    app  = ptr_read_i64 ctx 16
+    sel  = ptr_read_i64 ctx 24
+    wev  = ptr_read_i64 ctx 32
+    if ms != 0 && app != 0 && sel != 0 && wev != 0
+      ffi_call(ms, app, sel, wev, 0)
+    end
+  end
+  return 0 // kCVReturnSuccess
+end
+
+// Open a CoreVideo `CVDisplayLink` (starts stopped; call `ui_macos_display_link_start` when animating).
+// Returns 0 cleanly on non-macOS, headless sessions, or if CoreVideo / callback pool is unavailable.
+fn ui_macos_display_link_open (p:UiMacPlatform) -> UiMacDisplayLink effects(read,write,alloc,io)
+  if p == 0 || p.has_appkit == 0 || (ui_macos_has_window_server p) == 0; return 0; end
+  if (__uim_ensure_app p) != UI_OK; return 0; end
+  h_cv = dl_open "/System/Library/Frameworks/CoreVideo.framework/CoreVideo"
+  if h_cv == 0; return 0; end
+  fn_create_cg = dl_sym h_cv "CVDisplayLinkCreateWithCGDisplay"
+  fn_create  = dl_sym h_cv "CVDisplayLinkCreateWithActiveCGDisplays"
+  fn_set_cb  = dl_sym h_cv "CVDisplayLinkSetOutputCallback"
+  fn_start   = dl_sym h_cv "CVDisplayLinkStart"
+  fn_stop    = dl_sym h_cv "CVDisplayLinkStop"
+  fn_release = dl_sym h_cv "CVDisplayLinkRelease"
+  if (fn_create_cg == 0 && fn_create == 0) || fn_set_cb == 0 || fn_start == 0 || fn_stop == 0 || fn_release == 0
+    dl_close h_cv
+    return 0
+  end
+  cb = ffi_callback_ref(__uim_cvdl_callback)
+  if cb == 0
+    dl_close h_cv
+    return 0
+  end
+  wev = __uim_ensure_wake_event p
+  out_dl = buf_alloc 8
+  ptr_write_i64 out_dl 0 0
+  rc = -1
+  if fn_create_cg != 0 && p.fn_cg_main_display != 0
+    did = ffi_call(p.fn_cg_main_display)
+    if did != 0
+      rc = ffi_call(fn_create_cg, did, out_dl)
+    end
+  end
+  if (rc != 0 || (ptr_read_i64 out_dl 0) == 0) && fn_create != 0
+    rc = ffi_call(fn_create, out_dl)
+  end
+  dl_ref = ptr_read_i64 out_dl 0
+  if rc != 0 || dl_ref == 0
+    dl_close h_cv
+    return 0
+  end
+  st = buf_alloc 48
+  ptr_write_i64 st 0  0
+  ptr_write_i64 st 8  p.fn_msg_send
+  ptr_write_i64 st 16 p.ns_app
+  ptr_write_i64 st 24 p.sel_post_event
+  ptr_write_i64 st 32 wev
+  ptr_write_i64 st 40 0
+
+  rc2 = ffi_call(fn_set_cb, dl_ref, cb, st)
+  if rc2 != 0
+    ffi_call(fn_release, dl_ref)
+    dl_close h_cv
+    return 0
+  end
+
+  dl = alloc UiMacDisplayLink
+  dl.plat          = p
+  dl.h_cv          = h_cv
+  dl.fn_cv_start   = fn_start
+  dl.fn_cv_stop    = fn_stop
+  dl.fn_cv_release = fn_release
+  dl.dl_ref        = dl_ref
+  dl.cb_ptr        = cb
+  dl.state_buf     = st
+  dl.running       = 0
+  dl.refresh_hz    = ui_macos_refresh_hz p
+  dl.last_consumed = 0
+  return dl
+end
+
+fn ui_macos_display_link_start (dl:UiMacDisplayLink) -> i64 effects(read,write,alloc,io)
+  if dl == 0 || dl.dl_ref == 0; return 0; end
+  if dl.running != 0; return 1; end
+  ptr_write_i64 dl.state_buf 40 1
+  rc = ffi_call(dl.fn_cv_start, dl.dl_ref)
+  if rc == 0
+    dl.running = 1
+    return 1
+  end
+  ptr_write_i64 dl.state_buf 40 0
+  return 0
+end
+
+fn ui_macos_display_link_stop (dl:UiMacDisplayLink) -> i64 effects(read,write,alloc,io)
+  if dl == 0 || dl.dl_ref == 0; return 0; end
+  ptr_write_i64 dl.state_buf 40 0
+  if dl.running == 0; return 1; end
+  ffi_call(dl.fn_cv_stop, dl.dl_ref)
+  dl.running = 0
+  return 1
+end
+
+// Consume any pending vsync ticks accumulated since the last call (returns delta >= 0).
+fn ui_macos_display_link_consume_ticks (dl:UiMacDisplayLink) -> i64 effects(read,write)
+  if dl == 0 || dl.state_buf == 0; return 0; end
+  cur = ptr_read_i64 dl.state_buf 0
+  delta = cur - dl.last_consumed
+  dl.last_consumed = cur
+  return if delta > 0 then delta else 0 end
+end
+
+fn ui_macos_display_link_close (dl:UiMacDisplayLink) -> i64 effects(read,write,alloc,io)
+  if dl == 0; return 0; end
+  ui_macos_display_link_stop dl
+  if dl.dl_ref != 0 && dl.fn_cv_release != 0
+    ffi_call(dl.fn_cv_release, dl.dl_ref)
+    dl.dl_ref = 0
+  end
+  if dl.h_cv != 0
+    dl_close dl.h_cv
+    dl.h_cv = 0
+  end
+  return 0
 end
