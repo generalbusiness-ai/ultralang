@@ -1,0 +1,358 @@
+// Custom Allocator Tests (Stage 1):
+// - Default global arena unchanged & alloc_default()
+// - Explicit-allocator container overloads: bytes_new(a, n), vec_new(a, n), map_new(a), buf_alloc(a, n)
+// - Arena bump, mark, reset, reset_to, reuse (re-zeroed)
+// - Scoped `prev = alloc_set(a); defer alloc_set(prev)` including early returns
+// - Nested arenas (implicit via alloc_set and explicit via arena_new_in)
+// - Fail-closed OOM paths (raw alloc, container init, container grow, map rehash/upsert)
+// - Custom user Alloc struct (counting wrapper with alloc_fn/free_fn/mark_fn/reset_fn)
+// - Escape analysis (`lifetime.ultra`) call-local leaf safety under active custom arena
+// - Cross-target parity: IR VM execution + Wasm validation
+
+use std/alloc
+use compiler/ir
+use compiler/wasm
+use binfmt/wasm
+
+struct CountingCtx
+  inner: i64
+  alloc_calls: i64
+  free_calls: i64
+  reset_calls: i64
+  bytes_req: i64
+end
+
+fn _counting_alloc (ctx, size, align) effects(read,write,alloc)
+  c:CountingCtx = ctx
+  c.alloc_calls += 1
+  c.bytes_req += size
+  return alloc_raw c.inner size align
+
+fn _counting_free (ctx, ptr, size) effects(read,write)
+  c:CountingCtx = ctx
+  c.free_calls += 1
+  return 0
+
+fn _counting_mark (ctx) effects(read,write,alloc)
+  c:CountingCtx = ctx
+  return alloc_mark c.inner
+
+fn _counting_reset (ctx, mark) effects(read,write,alloc)
+  c:CountingCtx = ctx
+  c.reset_calls += 1
+  return alloc_reset c.inner mark
+
+// Helper testing `defer alloc_set(prev)` restoration across both normal and early returns.
+fn _scoped_early_return_helper (a:Alloc, take_early) effects(read,write,alloc)
+  prev = alloc_set a
+  defer alloc_set prev
+  b = bytes_new 32
+  bytes_push b "hello" 5
+  if take_early != 0
+    return bytes_len b
+  end
+  bytes_push b "-world" 6
+  return bytes_len b
+
+// Call-local leaf eligible for `lifetime.ultra` slab reclamation.
+fn _transient_leaf_sum (n) effects(read,write,alloc)
+  v = vec_new 16
+  for i in 0..n
+    vec_push v (i * 3)
+  end
+  s = 0
+  for i in 0..(vec_len v)
+    s += vec_get v i
+  end
+  return s
+
+test custom_alloc_default_and_arena_containers_and_reset
+  assert_eq (alloc_get) 0
+
+  // Default global arena unchanged
+  db = bytes_new 32
+  bytes_push db "default" 7
+  assert_eq (bytes_len db) 7
+  dv = vec_new 8
+  vec_push dv 11; vec_push dv 22
+  assert_eq (vec_len dv) 2
+  dm = map_new
+  map_set_i64 dm "k" 1 99
+  assert_eq (map_get_i64 dm "k" 1 0) 99
+
+  // Backing-buffer arena_init has exact cap usable bytes
+  raw_buf = buf_alloc 4096
+  ar:Arena = arena_init raw_buf 4096
+  assert_ne ar 0
+  assert_eq (arena_used ar) 0
+  assert_eq (arena_remaining ar) 4096
+  a:Alloc = arena_alloc ar
+  assert_ne a 0
+
+  // Explicit-allocator container overloads (default active allocator stays 0!)
+  b = bytes_new a 32
+  assert_ne b 0
+  assert_eq (alloc_get) 0
+  assert (b >= raw_buf && b < raw_buf + 4096)
+  bp = bytes_ptr b
+  assert (bp >= raw_buf && bp < raw_buf + 4096)
+
+  v = vec_new a 8
+  assert_ne v 0
+  assert (v >= raw_buf && v < raw_buf + 4096)
+
+  m = map_new a
+  assert_ne m 0
+  assert (m >= raw_buf && m < raw_buf + 4096)
+
+  p = buf_alloc a 64
+  assert_ne p 0
+  assert (p >= raw_buf && p < raw_buf + 4096)
+
+  // Grow containers AFTER active allocator is still 0: growth MUST still come from `ar`!
+  used_before_grow = arena_used ar
+  for i in 0..80
+    bytes_push_u8 b (65 + (i & 15))
+  end
+  assert_eq (bytes_len b) 80
+  bp2 = bytes_ptr b
+  assert (bp2 >= raw_buf && bp2 < raw_buf + 4096)
+  assert ((arena_used ar) > used_before_grow)
+
+  for i in 0..20
+    vec_push v (i * 10)
+  end
+  assert_eq (vec_len v) 20
+  assert_eq (vec_get v 19) 190
+  vp2 = vec_ptr v
+  assert (vp2 >= raw_buf && vp2 < raw_buf + 4096)
+
+  map_set_i64 m "alpha" 5 101
+  map_set_i64 m "beta" 4 202
+  map_set m "msg" 3 "ok!" 3
+  assert_eq (map_get_i64 m "alpha" 5 0) 101
+  assert_eq (map_get_i64 m "beta" 4 0) 202
+  assert_eq (map_get_len m "msg" 3) 3
+
+  // alloc_raw(alloc_default(), ...) bypasses active arena and hits default slab
+  prev = alloc_set a
+  def_p = alloc_raw (alloc_default) 64 16
+  assert_ne def_p 0
+  assert (def_p < raw_buf || def_p >= raw_buf + 4096)
+  alloc_set prev
+  assert_eq (alloc_get) 0
+
+  // Mark, partial reset_to, full reset, and zero-filled reuse
+  mk = arena_mark ar
+  p1 = alloc_raw a 48 16
+  assert_ne p1 0
+  ptr_write_i64 p1 0 0x12345678
+  arena_reset_to ar mk
+  assert_eq (arena_used ar) mk
+  p2 = alloc_raw a 48 16
+  assert_eq p2 p1
+  // Reused memory must be re-zeroed!
+  assert_eq (ptr_read_i64 p2 0) 0
+
+  arena_reset ar
+  assert_eq (arena_used ar) 0
+  assert_eq (arena_remaining ar) 4096
+  p3 = alloc_raw a 32 16
+  assert_eq p3 raw_buf
+
+test custom_alloc_defer_early_return_and_nested_arenas
+  outer:Arena = arena_new 8192
+  assert_ne outer 0
+  oa:Alloc = arena_alloc outer
+
+  // defer alloc_set(prev) restores active_alloc on BOTH early and normal returns
+  assert_eq (alloc_get) 0
+  r1 = _scoped_early_return_helper oa 1
+  assert_eq r1 5
+  assert_eq (alloc_get) 0
+  u1 = arena_used outer
+  assert (u1 > 0)
+
+  r2 = _scoped_early_return_helper oa 0
+  assert_eq r2 11
+  assert_eq (alloc_get) 0
+  assert ((arena_used outer) > u1)
+
+  // Nested arena carved explicitly from outer via arena_new_in
+  inner:Arena = arena_new_in oa 1024
+  assert_ne inner 0
+  assert (inner.base >= outer.base && inner.base + 1024 <= outer.base + 8192)
+  ia:Alloc = arena_alloc inner
+
+  vb = vec_new ia 8
+  assert_ne vb 0
+  assert (vb >= inner.base && vb < inner.base + 1024)
+  for i in 0..10
+    vec_push vb (i + 1)
+  end
+  assert_eq (vec_len vb) 10
+  assert_eq (vec_get vb 9) 10
+
+  // Resetting inner reclaims inner without disturbing outer's bump cursor
+  outer_pos_before = arena_used outer
+  arena_reset inner
+  assert_eq (arena_used inner) 0
+  assert_eq (arena_used outer) outer_pos_before
+
+  // Resetting outer reclaims everything
+  arena_reset outer
+  assert_eq (arena_used outer) 0
+
+test custom_alloc_oom_fail_closed_and_custom_vtable_and_lifetime
+  // 1. Raw + container init OOM in a 96B arena
+  tiny:Arena = arena_new 96
+  assert_ne tiny 0
+  ta:Alloc = arena_alloc tiny
+  assert_eq (alloc_raw ta 256 16) 0
+  assert_eq (buf_alloc ta 256) 0
+  assert_eq (arena_used tiny) 0
+  assert_eq (bytes_new ta 256) 0
+  assert_eq (vec_new ta 64) 0
+  assert_eq (map_new ta) 0
+
+  // 2. bytes_push growth OOM fails closed & preserves existing bytes
+  b_ar:Arena = arena_new 80
+  ba:Alloc = arena_alloc b_ar
+  b = bytes_new ba 16
+  assert_ne b 0
+  bytes_push b "0123456789abcdef" 16
+  assert_eq (bytes_len b) 16
+  // Growing requires 32->64->128 bytes (> 32B remaining): must fail closed!
+  bytes_push b "overflow_payload_that_cannot_fit_in_tiny_arena" 46
+  assert_eq (bytes_len b) 16
+  assert_eq (bytes_get b 0) '0'
+  assert_eq (bytes_get b 15) 'f'
+  bytes_push_u8 b 'Z'
+  assert_eq (bytes_len b) 16
+
+  // 3. vec_push growth OOM fails closed & preserves existing elements
+  v_ar:Arena = arena_new 112
+  va:Alloc = arena_alloc v_ar
+  v = vec_new va 8
+  assert_ne v 0
+  for i in 0..8
+    vec_push v (100 + i)
+  end
+  assert_eq (vec_len v) 8
+  // Next push needs 16*8 = 128B (> 16B remaining): must fail closed!
+  vec_push v 999
+  assert_eq (vec_len v) 8
+  assert_eq (vec_get v 0) 100
+  assert_eq (vec_get v 7) 107
+
+  // 4. map_set_i64 OOM fails closed when entries allocation doesn't fit
+  m_ar:Arena = arena_new 384
+  ma:Alloc = arena_alloc m_ar
+  m = map_new ma
+  assert_ne m 0
+  // First insert needs 16 * 64B = 1024B entries table (> remaining): must fail closed!
+  map_set_i64 m "k" 1 42
+  assert_eq (map_len m) 0
+  assert_eq (map_get_i64 m "k" 1 (-1)) (-1)
+
+  // 5. Custom user-defined Alloc vtable (counting wrapper)
+  base_ar:Arena = arena_new 4096
+  cctx = alloc CountingCtx
+  cctx.inner = arena_alloc base_ar
+  cctx.alloc_calls = 0
+  cctx.free_calls = 0
+  cctx.reset_calls = 0
+  cctx.bytes_req = 0
+
+  ca = alloc Alloc
+  ca.alloc_fn = fn_ref _counting_alloc
+  ca.free_fn = fn_ref _counting_free
+  ca.mark_fn = fn_ref _counting_mark
+  ca.reset_fn = fn_ref _counting_reset
+  ca.ctx = cctx
+
+  mk = alloc_mark ca
+  assert_eq mk 0
+  cv = vec_new ca 8
+  assert_ne cv 0
+  for i in 0..12
+    vec_push cv i
+  end
+  assert_eq (vec_len cv) 12
+  assert (cctx.alloc_calls >= 3)
+  assert (cctx.bytes_req >= 32 + 64 + 128)
+  alloc_free ca cv 32
+  assert_eq cctx.free_calls 1
+  alloc_reset ca mk
+  assert_eq cctx.reset_calls 1
+  assert_eq (arena_used base_ar) 0
+
+  // 6. lifetime.ultra call-local leaf works cleanly both outside and inside custom arena
+  s_out = _transient_leaf_sum 10
+  assert_eq s_out 135
+  l_ar:Arena = arena_new 4096
+  prev = alloc_set (arena_alloc l_ar)
+  s_in = _transient_leaf_sum 10
+  alloc_set prev
+  assert_eq s_in 135
+  assert_eq (alloc_get) 0
+  assert ((arena_used l_ar) > 0)
+
+test custom_alloc_vm_and_wasm_parity
+  // Self-contained UltraLang source exercising alloc_get/alloc_set, fn_ref, bytes_new(a, n),
+  // vec_new(a, n), map_new(a), container growth, OOM fail-closed, and defer restore.
+  src = bytes_new 2048
+  bytes_push src "struct Al\n  af: i64\n  ff: i64\n  mf: i64\n  rf: i64\n  ctx: i64\nend\n"
+  bytes_push src "struct Ar\n  base: i64\n  pos: i64\n  cap: i64\nend\n"
+  bytes_push src "fn bump (ctx, sz, al) effects(read,write)\n"
+  bytes_push src "  ar:Ar = ctx\n"
+  bytes_push src "  s = if sz <= 0 then 16 else ((sz + 15) & (-16)) end\n"
+  bytes_push src "  if ar.pos + s > ar.cap; return 0; end\n"
+  bytes_push src "  p = ar.base + ar.pos\n"
+  bytes_push src "  mem_set p 0 s\n"
+  bytes_push src "  ar.pos += s\n"
+  bytes_push src "  return p\n"
+  bytes_push src "fn scoped (a:Al, early) effects(read,write,alloc,trap)\n"
+  bytes_push src "  prev = alloc_set a\n"
+  bytes_push src "  defer alloc_set prev\n"
+  bytes_push src "  b = bytes_new 16\n"
+  bytes_push src "  bytes_push b \"abcd\" 4\n"
+  bytes_push src "  if early != 0; return bytes_len b; end\n"
+  bytes_push src "  return 99\n"
+  bytes_push src "fn main () effects(read,write,alloc,trap)\n"
+  bytes_push src "  ar = alloc Ar\n"
+  bytes_push src "  ar.base = buf_alloc 4096\n"
+  bytes_push src "  ar.pos = 0\n"
+  bytes_push src "  ar.cap = 4096\n"
+  bytes_push src "  a = alloc Al\n"
+  bytes_push src "  a.af = fn_ref bump\n"
+  bytes_push src "  a.ctx = ar\n"
+  bytes_push src "  r1 = scoped a 1\n"
+  bytes_push src "  if (alloc_get) != 0; return 1; end\n"
+  bytes_push src "  v = vec_new a 8\n"
+  bytes_push src "  for i in 0..12; vec_push v (i + 1); end\n"
+  bytes_push src "  m = map_new a\n"
+  bytes_push src "  map_set_i64 m \"x\" 1 40\n"
+  bytes_push src "  // Tiny OOM arena\n"
+  bytes_push src "  tar = alloc Ar\n"
+  bytes_push src "  tar.base = buf_alloc 64\n"
+  bytes_push src "  tar.pos = 0\n"
+  bytes_push src "  tar.cap = 64\n"
+  bytes_push src "  ta = alloc Al\n"
+  bytes_push src "  ta.af = fn_ref bump\n"
+  bytes_push src "  ta.ctx = tar\n"
+  bytes_push src "  if (bytes_new ta 256) != 0; return 2; end\n"
+  bytes_push src "  return r1 + (vec_get v 11) + (map_get_i64 m \"x\" 1 0)\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  // 1. IR VM execution: 4 + 12 + 40 = 56
+  fid = map_get_i64 u.fn_map "main" 4 (-1)
+  assert (fid >= 0)
+  vm_res = __u_vm_call u fid 0 0 0 0
+  assert_eq vm_res 56
+
+  // 2. Wasm binary emission + validator
+  wb = ultra_emit_native_wasm u
+  assert ((bytes_len wb) > 0)
+  assert_eq (wasm_validate_basic (bytes_ptr wb) (bytes_len wb)) 1

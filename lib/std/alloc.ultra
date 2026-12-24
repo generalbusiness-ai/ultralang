@@ -1,0 +1,177 @@
+// UltraLang Standard Library: std/alloc
+// Explicit, user-controllable allocators and bump arenas (`ext:0`, zero C calls).
+//
+// Struct layout contract with compiler runtime (`__rt_alloc` across all backends):
+//   Alloc (40B): [0]=alloc_fn, [8]=free_fn, [16]=mark_fn, [24]=reset_fn, [32]=ctx
+//   - alloc_fn(ctx, size, align) -> ptr | 0 (must return zero-initialized memory or 0 on OOM)
+//   - free_fn(ctx, ptr, size) -> 0          (optional; 0 = no-op)
+//   - mark_fn(ctx) -> mark                  (optional; 0 = unsupported)
+//   - reset_fn(ctx, mark) -> 0              (optional; 0 = no-op)
+
+struct Alloc
+  alloc_fn: i64
+  free_fn: i64
+  mark_fn: i64
+  reset_fn: i64
+  ctx: i64
+end
+
+struct Arena
+  base: i64
+  pos: i64
+  cap: i64
+  parent: i64
+  alloc: i64
+end
+
+// Returns an Alloc descriptor targeting the runtime's default global bump slab (`alloc_fn == 0`).
+fn alloc_default () effects(read,write,alloc)
+  prev = alloc_set 0
+  defer alloc_set prev
+  a = alloc Alloc
+  if a == 0; return 0; end
+  a.alloc_fn = 0
+  a.free_fn = 0
+  a.mark_fn = 0
+  a.reset_fn = 0
+  a.ctx = 0
+  return a
+
+// Allocates `size` zero-initialized bytes with power-of-two alignment `align` from `a`.
+// Returns 0 on OOM or invalid arguments.
+fn alloc_raw (a:Alloc, size, align) effects(read,write,alloc)
+  if size < 0; return 0; end
+  sz = if size == 0 then 16 else size end
+  al = if align < 16 then 16 else align end
+  if a == 0 || a.alloc_fn == 0
+    prev = alloc_set 0
+    defer alloc_set prev
+    return buf_alloc sz
+  end
+  return call_ind a.alloc_fn a.ctx sz al
+
+// Frees a block allocated from `a` if `a.free_fn` is provided (no-op for bump arenas).
+fn alloc_free (a:Alloc, ptr, size) effects(read,write,alloc)
+  if a == 0 || a.free_fn == 0 || ptr == 0; return 0; end
+  return call_ind a.free_fn a.ctx ptr size
+
+// Captures a rewind mark for `a` if `a.mark_fn` is provided, else 0.
+fn alloc_mark (a:Alloc) effects(read,write,alloc)
+  if a == 0 || a.mark_fn == 0; return 0; end
+  return call_ind a.mark_fn a.ctx
+
+// Rewinds `a` to `mark` if `a.reset_fn` is provided.
+fn alloc_reset (a:Alloc, mark) effects(read,write,alloc)
+  if a == 0 || a.reset_fn == 0; return 0; end
+  return call_ind a.reset_fn a.ctx mark
+
+// Internal Arena Alloc vtable callbacks (effects <= {read, write, alloc}).
+fn _arena_cb_alloc (ctx, size, align) effects(read,write)
+  if ctx == 0 || size < 0; return 0; end
+  ar:Arena = ctx
+  if ar.base == 0 || ar.cap <= 0; return 0; end
+  sz = if size == 0 then 16 else size end
+  al = if align < 8 then 8 else align end
+  // Round `al` up to a power of two if needed (fast path for power-of-two).
+  if (al & (al - 1)) != 0
+    p2 = 8
+    while p2 < al && p2 < 4096
+      p2 = p2 << 1
+    end
+    al = p2
+  end
+  rem = ar.pos & (al - 1)
+  pad = if rem == 0 then 0 else (al - rem) end
+  if pad > ar.cap - ar.pos; return 0; end
+  start = ar.pos + pad
+  if sz > ar.cap - start; return 0; end
+  ptr = ar.base + start
+  mem_set ptr 0 sz
+  ar.pos = start + sz
+  return ptr
+
+fn _arena_cb_mark (ctx) effects(read)
+  if ctx == 0; return 0; end
+  ar:Arena = ctx
+  return ar.pos
+
+fn _arena_cb_reset (ctx, mark) effects(read,write)
+  if ctx == 0; return 0; end
+  ar:Arena = ctx
+  if mark <= 0
+    ar.pos = 0
+  elif mark < ar.pos
+    ar.pos = mark
+  end
+  return 0
+
+// Wraps a caller-supplied `[backing_ptr .. backing_ptr + cap)` buffer as an Arena.
+// Allocates the Arena + Alloc descriptors from the current active allocator (or default slab).
+fn arena_init (backing_ptr, cap) effects(read,write,alloc)
+  if backing_ptr == 0 || cap <= 0; return 0; end
+  ar = alloc Arena
+  if ar == 0; return 0; end
+  al = alloc Alloc
+  if al == 0; return 0; end
+  ar.base = backing_ptr
+  ar.pos = 0
+  ar.cap = cap
+  ar.parent = alloc_get
+  ar.alloc = al
+  al.alloc_fn = fn_ref _arena_cb_alloc
+  al.free_fn = 0
+  al.mark_fn = fn_ref _arena_cb_mark
+  al.reset_fn = fn_ref _arena_cb_reset
+  al.ctx = ar
+  return ar
+
+// Allocates a `cap`-byte Arena from the current active allocator (supports nesting when
+// called while a parent Arena's Alloc is active via `alloc_set`).
+fn arena_new (cap) effects(read,write,alloc)
+  if cap <= 0; return 0; end
+  backing = buf_alloc cap
+  if backing == 0; return 0; end
+  return arena_init backing cap
+
+// Allocates a `cap`-byte nested Arena explicitly from `parent:Alloc` (or default slab if 0).
+fn arena_new_in (parent:Alloc, cap) effects(read,write,alloc)
+  if cap <= 0; return 0; end
+  prev = alloc_set parent
+  defer alloc_set prev
+  return arena_new cap
+
+// Returns the `Alloc*` handle backed by `ar`.
+fn arena_alloc (ar:Arena) effects(read)
+  if ar == 0; return 0; end
+  return ar.alloc
+
+// Returns the current bump offset (`bytes used`) of `ar`.
+fn arena_mark (ar:Arena) effects(read)
+  if ar == 0; return 0; end
+  return ar.pos
+
+// Resets `ar` to empty (`pos = 0`) in O(1); subsequent allocations reuse and zero the backing buffer.
+fn arena_reset (ar:Arena) effects(read,write)
+  if ar == 0; return 0; end
+  ar.pos = 0
+  return 0
+
+// Rewinds `ar` back to a previously captured `mark` (`0 <= mark <= pos`).
+fn arena_reset_to (ar:Arena, mark) effects(read,write)
+  if ar == 0; return 0; end
+  if mark <= 0
+    ar.pos = 0
+  elif mark < ar.pos
+    ar.pos = mark
+  end
+  return 0
+
+// Returns bytes currently used in `ar`.
+fn arena_used (ar:Arena) effects(read)
+  if ar == 0; return 0; end
+  return ar.pos
+
+// Returns remaining capacity in `ar`.
+fn arena_remaining (ar:Arena) effects(read)
+  if ar == 0; return 0; end
+  return ar.cap - ar.pos
