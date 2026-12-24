@@ -1,0 +1,420 @@
+// UltraLang UI Toolkit: Pure-UltraLang macOS `.app` Bundle & Linux `.desktop` Packager (`ui/app/bundle`, RFD0033 M4)
+//
+// Zero external Python/Ruby/iconutil/Xcode dependencies:
+//   - Deterministic XML-escaped `Contents/Info.plist` + `Contents/PkgInfo` (`APPL????`)
+//   - Pure-UltraLang Apple `.icns` container encoder (`icns` + `ic07`/`ic08`/`ic09`/`ic10` PNG chunk)
+//     built directly on `ui/inspect/png` + procedural `128x128` UltraLang emblem fallback icon
+//   - End-to-end macOS `.app` bundle writer (`ui_app_bundle_write`) + ad-hoc `codesign --force --sign -`
+//     + verification (`ui_app_bundle_verify_codesign`: `codesign --verify --verbose=4`)
+//   - Pure-UltraLang Linux Freedesktop `.desktop` entry + `hicolor` PNG icon writer (`ui_app_bundle_write_linux`)
+
+use ui/framebuffer
+use ui/inspect/png
+
+struct UiAppBundleSpec
+  bundle_id:        bytes // e.g. "dev.ultralang.MetalHello"
+  name:             bytes // display name, e.g. "UltraLang Metal Hello"
+  exec_name:        bytes // executable filename inside Contents/MacOS/
+  version:          bytes // CFBundleVersion, e.g. "1"
+  short_version:    bytes // CFBundleShortVersionString, e.g. "1.0.0"
+  min_macos:        bytes // LSMinimumSystemVersion, default "13.0"
+  category:         bytes // LSApplicationCategoryType
+  principal_class:  bytes // NSPrincipalClass, default "NSApplication"
+  icon_name:        bytes // CFBundleIconFile, default "AppIcon"
+  comment:          bytes // Linux .desktop Comment=
+  linux_categories: bytes // Linux .desktop Categories=
+  binary_path:      bytes // Built executable path to copy into bundle
+  icon_src_path:    bytes // Optional existing .icns or .png path
+  icon_fb:          UiFramebuffer // Optional RGBA framebuffer for pure .icns/PNG encoding
+  high_dpi:         i64   // NSHighResolutionCapable (default 1)
+  auto_gpu_switch:  i64   // NSSupportsAutomaticGraphicsSwitching (default 1)
+  ad_hoc_sign:      i64   // Run `codesign --force --sign -` (default 1)
+end
+
+fn __ubnd_bytes (p:i64, n:i64) -> bytes effects(read,write,alloc)
+  b = bytes_new (if n > 0 then n else 8 end)
+  if p != 0 && n > 0; bytes_push b p n; end
+  return b
+end
+
+fn ui_app_bundle_spec_new (id_p:i64, id_l:i64, name_p:i64, name_l:i64, exec_p:i64, exec_l:i64) -> UiAppBundleSpec effects(read,write,alloc)
+  s = alloc UiAppBundleSpec
+  s.bundle_id        = __ubnd_bytes id_p id_l
+  s.name             = __ubnd_bytes name_p name_l
+  s.exec_name        = __ubnd_bytes exec_p exec_l
+  s.version          = __ubnd_bytes "1" 1
+  s.short_version    = __ubnd_bytes "1.0.0" 5
+  s.min_macos        = __ubnd_bytes "13.0" 4
+  s.category         = __ubnd_bytes "public.app-category.developer-tools" 35
+  s.principal_class  = __ubnd_bytes "NSApplication" 13
+  s.icon_name        = __ubnd_bytes "AppIcon" 7
+  s.comment          = __ubnd_bytes "Built with UltraLang UI" 23
+  s.linux_categories = __ubnd_bytes "Development;Utility;" 20
+  s.binary_path      = bytes_new 0
+  s.icon_src_path    = bytes_new 0
+  s.icon_fb          = 0
+  s.high_dpi         = 1
+  s.auto_gpu_switch  = 1
+  s.ad_hoc_sign      = 1
+  return s
+end
+
+// =============================================================================
+// 1. Pure-UltraLang `Info.plist` XML & Linux `.desktop` Generators
+// =============================================================================
+
+fn __ubnd_push_xml_esc (out:bytes, src:bytes) -> i64 effects(read,write,alloc)
+  if src == 0; return 0; end
+  n = bytes_len src
+  for i in 0..n
+    ch = src[i] & 255
+    if ch == 38      // '&'
+      bytes_push out "&amp;" 5
+    elif ch == 60    // '<'
+      bytes_push out "&lt;" 4
+    elif ch == 62    // '>'
+      bytes_push out "&gt;" 4
+    elif ch == 34    // '"'
+      bytes_push out "&quot;" 6
+    elif ch == 39    // '\''
+      bytes_push out "&apos;" 6
+    else
+      bytes_push_u8 out ch
+    end
+  end
+  return 0
+end
+
+fn __ubnd_plist_str (out:bytes, kp:i64, kl:i64, val:bytes) -> i64 effects(read,write,alloc)
+  bytes_push out "  <key>" 7
+  bytes_push out kp kl
+  bytes_push out "</key>\n  <string>" 17
+  __ubnd_push_xml_esc out val
+  bytes_push out "</string>\n" 10
+  return 0
+end
+
+fn __ubnd_plist_bool (out:bytes, kp:i64, kl:i64, v:i64) -> i64 effects(read,write,alloc)
+  bytes_push out "  <key>" 7
+  bytes_push out kp kl
+  if v != 0
+    bytes_push out "</key>\n  <true/>\n" 17
+  else
+    bytes_push out "</key>\n  <false/>\n" 18
+  end
+  return 0
+end
+
+// Render deterministic, XML-escaped Apple `Contents/Info.plist` bytes.
+fn ui_app_bundle_plist_xml (s:UiAppBundleSpec) -> bytes effects(read,write,alloc)
+  out = bytes_new 1024
+  if s == 0; return out; end
+  bytes_push out "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" 39
+  bytes_push out "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n" 102
+  bytes_push out "<plist version=\"1.0\">\n<dict>\n" 29
+  __ubnd_plist_str out "CFBundleDevelopmentRegion" 25 (__ubnd_bytes "en" 2)
+  __ubnd_plist_str out "CFBundleDisplayName" 19 s.name
+  __ubnd_plist_str out "CFBundleExecutable" 18 s.exec_name
+  if s.icon_name != 0 && (bytes_len s.icon_name) > 0
+    __ubnd_plist_str out "CFBundleIconFile" 16 s.icon_name
+  end
+  __ubnd_plist_str out "CFBundleIdentifier" 18 s.bundle_id
+  __ubnd_plist_str out "CFBundleInfoDictionaryVersion" 29 (__ubnd_bytes "6.0" 3)
+  __ubnd_plist_str out "CFBundleName" 12 s.name
+  __ubnd_plist_str out "CFBundlePackageType" 19 (__ubnd_bytes "APPL" 4)
+  __ubnd_plist_str out "CFBundleShortVersionString" 26 s.short_version
+  __ubnd_plist_str out "CFBundleVersion" 15 s.version
+  if s.category != 0 && (bytes_len s.category) > 0
+    __ubnd_plist_str out "LSApplicationCategoryType" 25 s.category
+  end
+  __ubnd_plist_str out "LSMinimumSystemVersion" 22 s.min_macos
+  __ubnd_plist_bool out "NSHighResolutionCapable" 23 s.high_dpi
+  __ubnd_plist_str out "NSPrincipalClass" 16 s.principal_class
+  __ubnd_plist_bool out "NSSupportsAutomaticGraphicsSwitching" 36 s.auto_gpu_switch
+  bytes_push out "</dict>\n</plist>\n" 17
+  return out
+end
+
+// Render a Freedesktop `.desktop` entry for Linux application menus (100% pure text, zero FFI).
+fn ui_app_bundle_desktop_entry (s:UiAppBundleSpec, exec_path_p:i64, exec_path_l:i64) -> bytes effects(read,write,alloc)
+  out = bytes_new 512
+  if s == 0; return out; end
+  bytes_push out "[Desktop Entry]\nType=Application\nVersion=1.0\n" 45
+  bytes_push out "Name=" 5; bytes_push out (bytes_ptr s.name) (bytes_len s.name); bytes_push_u8 out 10
+  if s.comment != 0 && (bytes_len s.comment) > 0
+    bytes_push out "Comment=" 8; bytes_push out (bytes_ptr s.comment) (bytes_len s.comment); bytes_push_u8 out 10
+  end
+  bytes_push out "Exec=" 5
+  if exec_path_p != 0 && exec_path_l > 0
+    bytes_push out exec_path_p exec_path_l
+  else
+    bytes_push out (bytes_ptr s.exec_name) (bytes_len s.exec_name)
+  end
+  bytes_push_u8 out 10
+  bytes_push out "Icon=" 5; bytes_push out (bytes_ptr s.bundle_id) (bytes_len s.bundle_id); bytes_push_u8 out 10
+  bytes_push out "Terminal=false\n" 15
+  if s.linux_categories != 0 && (bytes_len s.linux_categories) > 0
+    bytes_push out "Categories=" 11; bytes_push out (bytes_ptr s.linux_categories) (bytes_len s.linux_categories); bytes_push_u8 out 10
+  end
+  bytes_push out "StartupWMClass=" 15; bytes_push out (bytes_ptr s.bundle_id) (bytes_len s.bundle_id); bytes_push_u8 out 10
+  return out
+end
+
+// =============================================================================
+// 2. Pure-UltraLang Apple `.icns` Container Encoder (Zero `iconutil`)
+// =============================================================================
+
+fn __ubnd_push_be32 (out:bytes, v:i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 out ((v >> 24) & 255)
+  bytes_push_u8 out ((v >> 16) & 255)
+  bytes_push_u8 out ((v >> 8) & 255)
+  bytes_push_u8 out (v & 255)
+  return 0
+end
+
+// Wrap a PNG byte stream into an Apple `.icns` container with 4-byte OSType `tag4_p`
+// (e.g. "ic07"=128x128, "ic08"=256x256, "ic09"=512x512, "ic10"=1024x1024).
+fn ui_icns_encode_png (png_bytes:bytes, tag4_p:i64, out_icns:bytes) -> i64 effects(read,write,alloc)
+  if png_bytes == 0 || tag4_p == 0 || out_icns == 0 || (bytes_len png_bytes) < 8; return -1; end
+  bytes_clear out_icns
+  plen = bytes_len png_bytes
+  chunk_len = 8 + plen
+  total_len = 8 + chunk_len
+  bytes_push out_icns "icns" 4
+  __ubnd_push_be32 out_icns total_len
+  bytes_push out_icns tag4_p 4
+  __ubnd_push_be32 out_icns chunk_len
+  bytes_push out_icns (bytes_ptr png_bytes) plen
+  return total_len
+end
+
+// Encode a `UiFramebuffer` directly to an Apple `.icns` container using pure-UltraLang PNG encoding.
+fn ui_icns_encode_fb (fb:UiFramebuffer, out_icns:bytes) -> i64 effects(read,write,alloc,trap)
+  if fb == 0 || out_icns == 0; return -1; end
+  png = bytes_new 4096
+  ui_png_encode_fb fb png
+  tag = "ic07" // 128x128 PNG default
+  if fb.width >= 1024;    tag = "ic10"
+  elif fb.width >= 512;   tag = "ic09"
+  elif fb.width >= 256;   tag = "ic08"
+  end
+  return ui_icns_encode_png png tag out_icns
+end
+
+// Generate a crisp procedural `size_px x size_px` rounded-squircle UltraLang app icon (`128x128` recommended).
+fn ui_app_bundle_default_icon (size_px:i64) -> UiFramebuffer effects(read,write,alloc,trap)
+  sz = if size_px >= 32 && size_px <= 512 then size_px else 128 end
+  fb:UiFramebuffer = ui_fb_new sz sz
+  ui_fb_clear fb (ui_rgba 0 0 0 0)
+  pad = sz / 12
+  w = sz - pad * 2
+  rad = sz / 5
+  r2 = rad * rad
+  cx = sz >> 1
+  cy = sz >> 1
+  for y in pad..(pad + w)
+    dy = y - pad
+    for x in pad..(pad + w)
+      dx = x - pad
+      inside = 1; qx = 0; qy = 0; ic = 0
+      if dx < rad && dy < rad; qx = rad - dx; qy = rad - dy; ic = 1
+      elif dx >= w - rad && dy < rad; qx = dx - (w - rad - 1); qy = rad - dy; ic = 1
+      elif dx < rad && dy >= w - rad; qx = rad - dx; qy = dy - (w - rad - 1); ic = 1
+      elif dx >= w - rad && dy >= w - rad; qx = dx - (w - rad - 1); qy = dy - (w - rad - 1); ic = 1
+      end
+      if ic != 0 && (qx * qx + qy * qy) > r2; inside = 0; end
+      if inside == 0; continue; end
+      // Subtle vertical dark-slate -> navy gradient + electric-blue diamond emblem
+      t = (dy * 100) / w
+      br = 18 + (t * 14) / 100
+      bg = 24 + (t * 22) / 100
+      bb = 42 + (t * 36) / 100
+      adx = if x < cx then (cx - x) else (x - cx) end
+      ady = if y < cy then (cy - y) else (y - cy) end
+      if (adx + ady) <= (sz * 28) / 100
+        if (adx + ady) <= (sz * 13) / 100
+          ui_fb_set_pixel fb x y (ui_rgba 240 248 255 255)
+        else
+          ui_fb_set_pixel fb x y (ui_rgba 59 130 246 255)
+        end
+      else
+        ui_fb_set_pixel fb x y (ui_rgba br bg bb 255)
+      end
+    end
+  end
+  return fb
+end
+
+// =============================================================================
+// 3. Filesystem `.app` Bundle & Linux `.desktop` Writers + `codesign`
+// =============================================================================
+
+fn __ubnd_join2 (a_p:i64, a_l:i64, b_p:i64, b_l:i64) -> bytes effects(read,write,alloc)
+  out = bytes_new (a_l + b_l + 2)
+  if a_p != 0 && a_l > 0; bytes_push out a_p a_l; end
+  if (bytes_len out) > 0 && out[(bytes_len out) - 1] != 47; bytes_push_u8 out 47; end
+  if b_p != 0 && b_l > 0; bytes_push out b_p b_l; end
+  return out
+end
+
+fn __ubnd_push_sh_quoted (cmd:bytes, p:i64, n:i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 cmd 39 // '\''
+  for i in 0..n
+    ch = ptr_read_u8 p i
+    if ch == 39
+      bytes_push cmd "'\\''" 4
+    else
+      bytes_push_u8 cmd ch
+    end
+  end
+  bytes_push_u8 cmd 39
+  return 0
+end
+
+fn __ubnd_mkdir_p (p:bytes) -> i64 effects(read,write,alloc,io)
+  // Walk path components and call dir_create (ignoring already-exists errors)
+  n = bytes_len p
+  if n <= 0; return -1; end
+  bp = bytes_ptr p
+  for i in 1..n
+    if (ptr_read_u8 bp i) == 47
+      _ = dir_create bp i
+    end
+  end
+  _ = dir_create bp n
+  return 0
+end
+
+// Verify a macOS `.app` bundle's code signature via `codesign --verify --verbose=4`.
+// Returns 0 when signature is valid, non-zero otherwise.
+fn ui_app_bundle_verify_codesign (app_dir_p:i64, app_dir_l:i64, out_log:bytes) -> i64 effects(read,write,alloc,io)
+  if app_dir_p == 0 || app_dir_l <= 0; return -1; end
+  cmd = bytes_new (app_dir_l + 64)
+  bytes_push cmd "codesign --verify --verbose=4 " 30
+  __ubnd_push_sh_quoted cmd app_dir_p app_dir_l
+  bytes_push cmd " 2>&1" 5
+  log = if out_log != 0 then out_log else (bytes_new 128) end
+  bytes_clear log
+  return proc_exec (bytes_ptr cmd) (bytes_len cmd) log
+end
+
+// Create a complete macOS `Foo.app` bundle at `app_dir`:
+//   - `Contents/Info.plist` (XML-escaped, deterministic)
+//   - `Contents/PkgInfo` (`APPL????`)
+//   - `Contents/MacOS/<exec_name>` (copied from `spec.binary_path` + `chmod +x`)
+//   - `Contents/Resources/<icon_name>.icns` (from `spec.icon_fb`, `spec.icon_src_path`, or procedural emblem)
+//   - Ad-hoc codesign (`codesign --force --sign - <Foo.app>`) when `spec.ad_hoc_sign != 0`
+// Returns 0 on success, negative error code on failure.
+fn ui_app_bundle_write (app_dir_p:i64, app_dir_l:i64, spec:UiAppBundleSpec, out_log:bytes) -> i64 effects(read,write,alloc,io,trap)
+  if app_dir_p == 0 || app_dir_l <= 0 || spec == 0 || (bytes_len spec.exec_name) <= 0
+    return -1
+  end
+  contents  = __ubnd_join2 app_dir_p app_dir_l "Contents" 8
+  macos_dir = __ubnd_join2 (bytes_ptr contents) (bytes_len contents) "MacOS" 5
+  res_dir   = __ubnd_join2 (bytes_ptr contents) (bytes_len contents) "Resources" 9
+  __ubnd_mkdir_p macos_dir
+  __ubnd_mkdir_p res_dir
+
+  // 1. Contents/Info.plist
+  plist_p = __ubnd_join2 (bytes_ptr contents) (bytes_len contents) "Info.plist" 10
+  plist_b:bytes = ui_app_bundle_plist_xml spec
+  if (file_write (bytes_ptr plist_p) (bytes_len plist_p) (bytes_ptr plist_b) (bytes_len plist_b)) != 0
+    return -2
+  end
+
+  // 2. Contents/PkgInfo ("APPL????")
+  pkg_p = __ubnd_join2 (bytes_ptr contents) (bytes_len contents) "PkgInfo" 7
+  if (file_write (bytes_ptr pkg_p) (bytes_len pkg_p) "APPL????" 8) != 0
+    return -3
+  end
+
+  // 3. Contents/MacOS/<exec_name> (copy binary + chmod +x)
+  if spec.binary_path != 0 && (bytes_len spec.binary_path) > 0
+    bin_bytes:bytes = file_read (bytes_ptr spec.binary_path) (bytes_len spec.binary_path)
+    if bin_bytes == 0 || (bytes_len bin_bytes) <= 0; return -4; end
+    dst_bin = __ubnd_join2 (bytes_ptr macos_dir) (bytes_len macos_dir) (bytes_ptr spec.exec_name) (bytes_len spec.exec_name)
+    if (file_write (bytes_ptr dst_bin) (bytes_len dst_bin) (bytes_ptr bin_bytes) (bytes_len bin_bytes)) != 0
+      return -5
+    end
+    ch_cmd = bytes_new ((bytes_len dst_bin) + 32)
+    bytes_push ch_cmd "chmod +x " 9
+    __ubnd_push_sh_quoted ch_cmd (bytes_ptr dst_bin) (bytes_len dst_bin)
+    ch_out = bytes_new 32
+    if (proc_exec (bytes_ptr ch_cmd) (bytes_len ch_cmd) ch_out) != 0
+      return -6
+    end
+  end
+
+  // 4. Contents/Resources/<icon_name>.icns
+  if spec.icon_name != 0 && (bytes_len spec.icon_name) > 0
+    icns_fn = bytes_new ((bytes_len spec.icon_name) + 6)
+    bytes_push icns_fn (bytes_ptr spec.icon_name) (bytes_len spec.icon_name)
+    bytes_push icns_fn ".icns" 5
+    icns_p = __ubnd_join2 (bytes_ptr res_dir) (bytes_len res_dir) (bytes_ptr icns_fn) (bytes_len icns_fn)
+    icns_b = bytes_new 4096
+    wrote_icon = 0
+    if spec.icon_fb != 0
+      if (ui_icns_encode_fb spec.icon_fb icns_b) > 0; wrote_icon = 1; end
+    elif spec.icon_src_path != 0 && (bytes_len spec.icon_src_path) > 0
+      src_b:bytes = file_read (bytes_ptr spec.icon_src_path) (bytes_len spec.icon_src_path)
+      if src_b != 0 && (bytes_len src_b) >= 8
+        if (mem_eq (bytes_ptr src_b) "icns" 4) != 0
+          bytes_push icns_b (bytes_ptr src_b) (bytes_len src_b)
+          wrote_icon = 1
+        elif (src_b[0] & 255) == 137 && (src_b[1] & 255) == 80 && (src_b[2] & 255) == 78 && (src_b[3] & 255) == 71
+          if (ui_icns_encode_png src_b "ic07" icns_b) > 0; wrote_icon = 1; end
+        end
+      end
+    end
+    if wrote_icon == 0
+      def_fb:UiFramebuffer = ui_app_bundle_default_icon 128
+      ui_icns_encode_fb def_fb icns_b
+    end
+    if (file_write (bytes_ptr icns_p) (bytes_len icns_p) (bytes_ptr icns_b) (bytes_len icns_b)) != 0
+      return -7
+    end
+  end
+
+  // 5. Ad-hoc code signing (`codesign --force --sign - <Foo.app>`)
+  if spec.ad_hoc_sign != 0
+    cs_cmd = bytes_new (app_dir_l + 64)
+    bytes_push cs_cmd "codesign --force --sign - " 26
+    __ubnd_push_sh_quoted cs_cmd app_dir_p app_dir_l
+    bytes_push cs_cmd " 2>&1" 5
+    log = if out_log != 0 then out_log else (bytes_new 128) end
+    bytes_clear log
+    rc = proc_exec (bytes_ptr cs_cmd) (bytes_len cs_cmd) log
+    if rc != 0; return -8; end
+  end
+
+  return 0
+end
+
+// Write Linux Freedesktop `.desktop` file + `hicolor` PNG icon under `prefix`
+// (e.g. `<prefix>/share/applications/<id>.desktop` & `<prefix>/share/icons/hicolor/128x128/apps/<id>.png`).
+fn ui_app_bundle_write_linux (prefix_p:i64, prefix_l:i64, spec:UiAppBundleSpec, exec_path_p:i64, exec_path_l:i64) -> i64 effects(read,write,alloc,io,trap)
+  if prefix_p == 0 || prefix_l <= 0 || spec == 0 || (bytes_len spec.bundle_id) <= 0; return -1; end
+  apps_dir = __ubnd_join2 prefix_p prefix_l "share/applications" 18
+  icon_dir = __ubnd_join2 prefix_p prefix_l "share/icons/hicolor/128x128/apps" 32
+  __ubnd_mkdir_p apps_dir
+  __ubnd_mkdir_p icon_dir
+
+  dfn = bytes_new ((bytes_len spec.bundle_id) + 10)
+  bytes_push dfn (bytes_ptr spec.bundle_id) (bytes_len spec.bundle_id)
+  bytes_push dfn ".desktop" 8
+  dp = __ubnd_join2 (bytes_ptr apps_dir) (bytes_len apps_dir) (bytes_ptr dfn) (bytes_len dfn)
+  db:bytes = ui_app_bundle_desktop_entry spec exec_path_p exec_path_l
+  if (file_write (bytes_ptr dp) (bytes_len dp) (bytes_ptr db) (bytes_len db)) != 0
+    return -2
+  end
+
+  ifn = bytes_new ((bytes_len spec.bundle_id) + 6)
+  bytes_push ifn (bytes_ptr spec.bundle_id) (bytes_len spec.bundle_id)
+  bytes_push ifn ".png" 4
+  ip = __ubnd_join2 (bytes_ptr icon_dir) (bytes_len icon_dir) (bytes_ptr ifn) (bytes_len ifn)
+  fb:UiFramebuffer = if spec.icon_fb != 0 then spec.icon_fb else (ui_app_bundle_default_icon 128) end
+  if (ui_png_save_fb fb (bytes_ptr ip) (bytes_len ip)) != 0
+    return -3
+  end
+  return 0
+end

@@ -20,7 +20,7 @@
 | **M1** | Window, Events, Framebuffer, Headless Core, PNG | 12 | 12 | 0 | 0 |
 | **M2** | 2D Drawing, GPU ABI, Dual Renderers (SW + Metal), Text/Fonts, Theming | 12 | 12 | 0 | 0 |
 | **M3** | Retained Slab, Layout, Springs, Routing, Single-Line Field, Core Kit (29 rows) | 29 | 29 | 0 | 0 |
-| **M4** | Full Parity (VList, Memo, Bidi/Rich/Editor, Morph, Multi-Win, Kit M4, Lint/Audit/Metrics, Platform/Linux) | 25 | 24 | 0 | 1 |
+| **M4** | Full Parity (VList, Memo, Bidi/Rich/Editor, Morph, Multi-Win, Kit M4, Lint/Audit/Metrics, Platform/Linux, Packaging) | 26 | 25 | 0 | 1 |
 | **Deferred** | Windows Tier 3, Web, iOS, Android, Embeddable Terminal | 5 | 0 | 0 | 5 |
 
 ---
@@ -111,6 +111,7 @@
 | Accessibility tree (`Role`, `SemTree`, incremental `TreeUpdate`, `A11yNode` packing, macOS `NSAccessibility`) | `a11y.blood`, `mac/a11y_mac.m` | `a11y.ultra` (`UiSemTree`, 48B `UiA11yNode`, `ui_sem_tree_diff`, `NSAccessibility` bridge) | M4 | Done |
 | Declarative native menu bar & context menus (`Menu`, wire encoder, macOS `NSMenu`) | `menu.blood`, `mac/shell_mac.m` | `menu.ultra` (`UiNativeMenu`, wire encode/decode, live `NSMenu` + `ffi_callback_ref` action dispatch) | M4 | Done |
 | Optional desktop services (open/save file dialogs, dock badge, `open_url`, `reveal_file`, notifications, clipboard files/PNG, Keychain) | `desktop/{desktop,cred,system,memory}.blood`, `desktop/mac/` | `platform/desktop.ultra` (`NSOpenPanel`/`NSSavePanel`, dock badge, `open_url`, `reveal_file`, clipboard PNG, `UNUserNotificationCenter`/`NSUserNotificationCenter`, live Keychain `SecItem*` CRUD) | M4 | Done |
+| Native app packaging (macOS `.app` bundle, `Info.plist`/`PkgInfo`, pure `.icns` encoder, ad-hoc `codesign`, Linux `.desktop` + `hicolor` PNG) | _(UltraLang extension)_ | `app/bundle.ultra` (`UiAppBundleSpec`, `ui_icns_encode_*`, `ui_app_bundle_write`, `ui_app_bundle_verify_codesign`, `ui_app_bundle_write_linux`), `examples/ui_bundle/main.ultra` | M4 | Done |
 
 ## 7. `ui.kit` Widget Library (25 Widgets)
 

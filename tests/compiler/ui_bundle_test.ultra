@@ -1,0 +1,142 @@
+// UltraLang UI Toolkit: Pure-UltraLang macOS `.app` Bundle & Linux `.desktop` Tests (`tests/compiler/ui_bundle_test.ultra`)
+//
+// Headless & CI safe:
+//   - Info.plist XML generation & XML entity escaping (all targets)
+//   - Pure-UltraLang Apple `.icns` container encoding (`icns` + `ic07` PNG chunk round-trip decode) (all targets)
+//   - Linux Freedesktop `.desktop` entry + `hicolor` PNG icon writer (all targets)
+//   - Complete `.app` bundle layout (`Info.plist`, `PkgInfo == "APPL????"`, `MacOS/<exec>`, `Resources/AppIcon.icns`)
+//   - Live macOS ad-hoc `codesign --force --sign -` + `codesign --verify --verbose=4` (on macOS only)
+
+use ui/framebuffer
+use ui/inspect/png
+use ui/platform/macos
+use ui/app/bundle
+
+test ui_bundle_plist_icns_and_desktop_headless
+  // 1. Info.plist XML escaping & required Apple keys
+  sp:UiAppBundleSpec = ui_app_bundle_spec_new "dev.ultralang.TestApp" 21 "Ultra & <UI> \"App\"" 18 "UltraTest" 9
+  plist:bytes = ui_app_bundle_plist_xml sp
+  assert (bytes_len plist) > 400
+  // Verify XML escaping of '&', '<', '>', '"'
+  pp = bytes_ptr plist; pl = bytes_len plist
+  found_esc = 0; found_id = 0; found_hidpi = 0
+  for i in 0..pl
+    if i + 26 <= pl && (mem_eq (pp + i) "Ultra &amp; &lt;UI&gt; &quot;" 29) != 0; found_esc = 1; end
+    if i + 21 <= pl && (mem_eq (pp + i) "dev.ultralang.TestApp" 21) != 0; found_id = 1; end
+    if i + 23 <= pl && (mem_eq (pp + i) "NSHighResolutionCapable" 23) != 0; found_hidpi = 1; end
+  end
+  assert_eq found_esc 1
+  assert_eq found_id 1
+  assert_eq found_hidpi 1
+
+  // 2. Pure-UltraLang .icns container encoding + embedded PNG decode round-trip!
+  icon_fb:UiFramebuffer = ui_app_bundle_default_icon 128
+  assert_eq icon_fb.width 128
+  assert_eq icon_fb.height 128
+  // Center of diamond emblem is opaque white
+  assert_eq (ui_fb_get_pixel icon_fb 64 64) (ui_rgba 240 248 255 255)
+  // Corner outside rounded squircle is transparent
+  assert_eq (ui_color_a (ui_fb_get_pixel icon_fb 0 0)) 0
+
+  icns = bytes_new 4096
+  tot = ui_icns_encode_fb icon_fb icns
+  assert tot > 64
+  assert_eq (bytes_len icns) tot
+  // Header: "icns" + big-endian total length + "ic07" + big-endian chunk length + PNG magic
+  assert (mem_eq (bytes_ptr icns) "icns" 4) != 0
+  hdr_len = ((icns[4] & 255) << 24) | ((icns[5] & 255) << 16) | ((icns[6] & 255) << 8) | (icns[7] & 255)
+  assert_eq hdr_len tot
+  assert (mem_eq ((bytes_ptr icns) + 8) "ic07" 4) != 0
+  chk_len = ((icns[12] & 255) << 24) | ((icns[13] & 255) << 16) | ((icns[14] & 255) << 8) | (icns[15] & 255)
+  assert_eq chk_len (tot - 8)
+  // Decode the embedded PNG payload back to RGBA8 and verify center pixel!
+  png_sub = bytes_new (chk_len - 8)
+  bytes_push png_sub ((bytes_ptr icns) + 16) (chk_len - 8)
+  dec_px = bytes_new (128 * 128 * 4)
+  dims = array i64 2
+  assert_eq (ui_png_decode_rgba png_sub dims dec_px) 1
+  assert_eq dims[0] 128
+  assert_eq dims[1] 128
+  co = (64 * 128 + 64) * 4
+  assert_eq (dec_px[co] & 255) 240
+  assert_eq (dec_px[co + 1] & 255) 248
+  assert_eq (dec_px[co + 2] & 255) 255
+  assert_eq (dec_px[co + 3] & 255) 255
+
+  // 3. Linux Freedesktop .desktop entry generation
+  desk:bytes = ui_app_bundle_desktop_entry sp "/usr/local/bin/UltraTest" 24
+  assert (bytes_len desk) > 100
+  assert (mem_eq (bytes_ptr desk) "[Desktop Entry]\n" 16) != 0
+end
+
+test ui_bundle_write_layout_linux_and_macos_codesign
+  // Create isolated temp root under /tmp
+  ts = clock_ns
+  root = bytes_new 96
+  bytes_push root "/tmp/ul_bnd_test_" 17
+  // Push hex digits of ts
+  for k in 0..8
+    nib = (ts >> (k * 4)) & 15
+    bytes_push_u8 root (if nib < 10 then (48 + nib) else (87 + nib) end)
+  end
+  _ = dir_create (bytes_ptr root) (bytes_len root)
+
+  sp:UiAppBundleSpec = ui_app_bundle_spec_new "dev.ultralang.BundleSmoke" 25 "Bundle Smoke" 12 "BundleSmoke" 11
+  // Write Linux .desktop + hicolor PNG layout (works on all POSIX hosts!)
+  lin_dir = bytes_new 128
+  bytes_push lin_dir (bytes_ptr root) (bytes_len root)
+  bytes_push lin_dir "/linux_prefix" 13
+  assert_eq (ui_app_bundle_write_linux (bytes_ptr lin_dir) (bytes_len lin_dir) sp "/usr/bin/BundleSmoke" 20) 0
+
+  desk_p = bytes_new 160
+  bytes_push desk_p (bytes_ptr lin_dir) (bytes_len lin_dir)
+  bytes_push desk_p "/share/applications/dev.ultralang.BundleSmoke.desktop" 53
+  assert (path_stat (bytes_ptr desk_p) (bytes_len desk_p)) > 80
+
+  png_p = bytes_new 160
+  bytes_push png_p (bytes_ptr lin_dir) (bytes_len lin_dir)
+  bytes_push png_p "/share/icons/hicolor/128x128/apps/dev.ultralang.BundleSmoke.png" 65
+  assert (path_stat (bytes_ptr png_p) (bytes_len png_p)) > 100
+
+  // Write macOS .app bundle layout (sign & verify live on macOS with a real Mach-O binary!)
+  app_dir = bytes_new 128
+  bytes_push app_dir (bytes_ptr root) (bytes_len root)
+  bytes_push app_dir "/BundleSmoke.app" 16
+  is_mac = ui_macos_available
+  if is_mac != 0 && (path_stat "/usr/bin/true" 13) > 0
+    bytes_push sp.binary_path "/usr/bin/true" 13
+    sp.ad_hoc_sign = 1
+  else
+    sp.ad_hoc_sign = 0
+  end
+
+  log = bytes_new 256
+  assert_eq (ui_app_bundle_write (bytes_ptr app_dir) (bytes_len app_dir) sp log) 0
+
+  // Verify PkgInfo == "APPL????" (exact 8 bytes), Info.plist, and AppIcon.icns
+  pkg_p = bytes_new 160
+  bytes_push pkg_p (bytes_ptr app_dir) (bytes_len app_dir)
+  bytes_push pkg_p "/Contents/PkgInfo" 17
+  pkg_b:bytes = file_read (bytes_ptr pkg_p) (bytes_len pkg_p)
+  assert_eq (bytes_len pkg_b) 8
+  assert (mem_eq (bytes_ptr pkg_b) "APPL????" 8) != 0
+
+  icns_p = bytes_new 160
+  bytes_push icns_p (bytes_ptr app_dir) (bytes_len app_dir)
+  bytes_push icns_p "/Contents/Resources/AppIcon.icns" 32
+  icns_b:bytes = file_read (bytes_ptr icns_p) (bytes_len icns_p)
+  assert (bytes_len icns_b) > 64
+  assert (mem_eq (bytes_ptr icns_b) "icns" 4) != 0
+
+  if is_mac != 0 && sp.ad_hoc_sign != 0
+    vlog = bytes_new 256
+    assert_eq (ui_app_bundle_verify_codesign (bytes_ptr app_dir) (bytes_len app_dir) vlog) 0
+  end
+
+  // Clean up temp test directory
+  rm_cmd = bytes_new 128
+  bytes_push rm_cmd "rm -rf " 7
+  __ubnd_push_sh_quoted rm_cmd (bytes_ptr root) (bytes_len root)
+  rm_out = bytes_new 16
+  _ = proc_exec (bytes_ptr rm_cmd) (bytes_len rm_cmd) rm_out
+end
