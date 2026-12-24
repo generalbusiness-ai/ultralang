@@ -74,32 +74,66 @@ fi
 
 TARGETS="macos-arm64 macos-x86_64 macos-universal linux-arm64 linux-x86_64 linux-riscv64 windows-x86_64 windows-arm64 wasm wasi"
 
+verify_sum() {
+  file="$1"
+  key1="$2"
+  key2="$3"
+  [ -s "$file" ] || { printf 'error: missing or empty release asset %s\n' "$file" >&2; exit 1; }
+  expected="$(awk -v a="$key1" -v b="$key2" '
+    { f=$2; sub(/^\*/, "", f); if (f == a || f == b) { print $1; exit } }
+  ' "$SUMS_FILE")"
+  [ -n "$expected" ] || { printf 'error: %s missing from %s\n' "$key1" "$SUMS_FILE" >&2; exit 1; }
+  actual="$(sha256_file "$file")"
+  if [ "$actual" != "$expected" ]; then
+    printf 'error: SHA-256 mismatch for %s (expected %s, actual %s)\n' "$key1" "$expected" "$actual" >&2
+    exit 1
+  fi
+}
+
+MANIFEST_FILE="${PROOF_DIR}/manifest.json"
+[ -s "$MANIFEST_FILE" ] || { printf 'error: missing or empty %s\n' "$MANIFEST_FILE" >&2; exit 1; }
+grep -F '"targets":[' "$MANIFEST_FILE" >/dev/null || { printf 'error: manifest.json missing targets array\n' >&2; exit 1; }
+grep -F '"cli_targets":[' "$MANIFEST_FILE" >/dev/null || { printf 'error: manifest.json missing cli_targets array\n' >&2; exit 1; }
+
+TARGETS_DIR="${PROOF_DIR}/targets"
+[ -d "$TARGETS_DIR" ] || TARGETS_DIR="$PROOF_DIR"
+CLI_TARGETS_DIR="${PROOF_DIR}/cli-targets"
+[ -d "$CLI_TARGETS_DIR" ] || CLI_TARGETS_DIR="$PROOF_DIR"
+
 for target in $TARGETS; do
   pkg="ultralang-${target}.tar.gz"
   archive="${PACKAGES_DIR}/${pkg}"
-  [ -f "$archive" ] || { printf 'error: missing package archive %s\n' "$archive" >&2; exit 1; }
-
-  expected="$(awk -v a="$pkg" -v b="packages/${pkg}" '
-    { f=$2; sub(/^\*/, "", f); if (f == a || f == b) { print $1; exit } }
-  ' "$SUMS_FILE")"
-  [ -n "$expected" ] || { printf 'error: %s missing from %s\n' "$pkg" "$SUMS_FILE" >&2; exit 1; }
-
-  actual="$(sha256_file "$archive")"
-  if [ "$actual" != "$expected" ]; then
-    printf 'error: SHA-256 mismatch for %s (expected %s, actual %s)\n' "$pkg" "$expected" "$actual" >&2
-    exit 1
-  fi
+  verify_sum "$archive" "$pkg" "packages/${pkg}"
 
   case "$target" in
+    wasm)
+      uc_bin="ultrac.wasm"
+      u_bin="ultra.wasm"
+      ultrac_entry="ultralang-${target}/bin/ultrac"
+      ultra_entry="ultralang-${target}/bin/ultra"
+      ;;
+    wasi)
+      uc_bin="ultrac.wasi.wasm"
+      u_bin="ultra.wasi.wasm"
+      ultrac_entry="ultralang-${target}/bin/ultrac"
+      ultra_entry="ultralang-${target}/bin/ultra"
+      ;;
     windows-*)
+      uc_bin="ultrac-${target}.exe"
+      u_bin="ultra-${target}.exe"
       ultrac_entry="ultralang-${target}/bin/ultrac.exe"
       ultra_entry="ultralang-${target}/bin/ultra.exe"
       ;;
     *)
+      uc_bin="ultrac-${target}"
+      u_bin="ultra-${target}"
       ultrac_entry="ultralang-${target}/bin/ultrac"
       ultra_entry="ultralang-${target}/bin/ultra"
       ;;
   esac
+
+  verify_sum "${TARGETS_DIR}/${uc_bin}" "$uc_bin" "targets/${uc_bin}"
+  verify_sum "${CLI_TARGETS_DIR}/${u_bin}" "$u_bin" "cli-targets/${u_bin}"
 
   listing="$(tar -tzf "$archive")"
   for req in \
@@ -122,7 +156,7 @@ ${req}
     esac
   done
 done
-printf 'packaging: 10/10 tarballs verified (SHA-256 + bin/ultrac + bin/ultra + share/ultralang/lib)\n'
+printf 'packaging: 32/32 release assets verified (10 tarballs + 10 ultrac-* + 10 ultra-* + SHA256SUMS + manifest.json)\n'
 
 TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/ultralang-pkg-verify.XXXXXX")"
 trap 'rm -rf "$TMP_WORK"' EXIT INT TERM

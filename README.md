@@ -144,7 +144,7 @@ curl -fsSL https://ultra.leostera.dev/install.sh | sh
 irm https://ultra.leostera.dev/install.ps1 | iex
 ```
 
-`install.sh` verifies `SHA256SUMS.txt` and installs the standard library alongside the binaries so `ultra` and `ultrac` work outside a repository checkout with no `--lib-dir` flag.
+Both installers verify `SHA256SUMS.txt` and install the standard library alongside the binaries so `ultra` and `ultrac` work outside a repository checkout with no `--lib-dir` flag (`ULTRA_LIB_PATH` uses `:` or `;` on POSIX and `;` on Windows, preserving drive colons like `C:\...`).
 
 ### Bootstrapping from source
 

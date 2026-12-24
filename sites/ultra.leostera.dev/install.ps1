@@ -179,7 +179,30 @@ try {
   Write-Info ("Installed: " + ($Installed -join ", ") + " -> $InstallDir")
   if ($InstalledLib) {
     Write-Info "Stdlib:    $InstalledLib"
-    Write-Info "Pass '--lib-dir `"$InstalledLib`"' when compiling outside a repository checkout."
+    if ($env:ULTRA_NO_MODIFY_PATH -ne "1") {
+      $userLib = [Environment]::GetEnvironmentVariable("ULTRA_LIB_PATH", "User")
+      $libSegs = @()
+      if ($userLib) {
+        $libSegs = $userLib -split ';' | Where-Object { $_ -and $_.Trim() -ne "" }
+      }
+      $hasLib = $false
+      foreach ($seg in $libSegs) {
+        if ($seg.TrimEnd('\', '/').Equals($InstalledLib.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase)) {
+          $hasLib = $true
+          break
+        }
+      }
+      if (-not $hasLib) {
+        $newLib = if ($userLib) { "$userLib;$InstalledLib" } else { $InstalledLib }
+        [Environment]::SetEnvironmentVariable("ULTRA_LIB_PATH", $newLib, "User")
+        if ($env:ULTRA_LIB_PATH) {
+          if ($env:ULTRA_LIB_PATH -notlike "*$InstalledLib*") { $env:ULTRA_LIB_PATH = "$($env:ULTRA_LIB_PATH);$InstalledLib" }
+        } else {
+          $env:ULTRA_LIB_PATH = $InstalledLib
+        }
+        Write-Info "Added $InstalledLib to User ULTRA_LIB_PATH (restart new terminals to pick it up)."
+      }
+    }
   }
 
   if ($env:ULTRA_NO_MODIFY_PATH -ne "1") {

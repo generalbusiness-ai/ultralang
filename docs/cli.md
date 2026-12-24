@@ -17,6 +17,14 @@ irm https://ultra.leostera.dev/install.ps1 | iex
 
 `install.sh` verifies `SHA256SUMS.txt`, extracts `share/ultralang/lib` into `<prefix>/share/ultralang/lib` (default `~/.local/share/ultralang/lib`), installs `ultra` and `ultrac` into `$ULTRA_INSTALL_DIR` (default `~/.local/bin`), and configures them so standalone builds and tests outside a repository checkout find the installed standard library automatically without passing `--lib-dir`. Explicit `--lib-dir`/`--std-dir`, user-set `ULTRA_LIB_PATH` entries, and local repository `lib/` checkouts continue to take precedence. Set `ULTRA_ARCHIVE=/path/to/ultralang-<target>.tar.gz` (and optional `ULTRA_SHA256SUMS=...`) to install offline from a local tarball.
 
+`install.ps1` similarly verifies `SHA256SUMS.txt`, extracts `share\ultralang\lib`, installs `ultra.exe` and `ultrac.exe` (x86_64 and ARM64), and appends `<prefix>\share\ultralang\lib` to `ULTRA_LIB_PATH` (`;`-separated on Windows, preserving drive-letter colons such as `C:\...`; `:` and `;` are both supported on POSIX).
+
+Each GitHub Release publishes **32 verified assets**:
+- 10 `.tar.gz` bundles (`ultralang-<target>.tar.gz`, each containing `bin/ultrac`, `bin/ultra`, and `share/ultralang/lib/...`)
+- 10 standalone compiler binaries (`ultrac-<target>`, `.exe` on Windows, `ultrac.wasm`, `ultrac.wasi.wasm`)
+- 10 standalone native CLI binaries (`ultra-<target>`, `.exe` on Windows, `ultra.wasm`, `ultra.wasi.wasm`)
+- `SHA256SUMS.txt` and `manifest.json` (listing both `targets` and `cli_targets` with exact sizes and SHA-256 hashes)
+
 ## Bootstrap Pipeline
 
 1. **Seed authentication**: `tools/ultraboot/ci/fetch-seed.sh` downloads the host-specific pinned v0.83.0 `ultrac` seed from `bootstrap/seed.json` and verifies its size and SHA-256 before execution.
