@@ -1,0 +1,448 @@
+# Declared Integer Width Semantics & Parity Tests
+#
+# Semantics:
+# - Declared narrow scalar types (`u8`, `i8`, `u16`, `i16`, `u32`, `i32`) hold
+#   canonical extended values in 64-bit IR slots:
+#     unsigned (`u8`/`u16`/`u32`): zero-extended (`val & mask`)
+#     signed   (`i8`/`i16`/`i32`): sign-extended (`(val << sh) >> sh`, arithmetic)
+# - Arithmetic, comparisons, and bitwise/shift ops compute in 64-bit on the
+#   canonical extended values and truncate on store/assignment/boundary:
+#     `u8(200) + u8(100)` evaluates to `300` as `i64` and `44` when assigned to `u8`;
+#     `u8(200) * u8(100)` evaluates to `20000` as `i64`/`u32` and `32` as `u8`;
+#     shifts mask count mod 64 (preserving `(hi << 8) | lo` bit packing).
+# - Untyped locals remain `i64` (even when initialized from a narrow local);
+#   reassigning or compound-assigning an explicitly narrow local preserves its width.
+# - Narrow params and returns truncate at call/callee/return boundaries.
+# - Default structs retain 8-byte layout slots (`struct C` / `struct C packed`
+#   control layout only), while declared narrow fields enforce their value width
+#   on read and write.
+# - Dynamic typed arrays (`u8[]`/`i8[]`/`u16[]`/`i16[]`/`u32[]`/`i32[]`) and
+#   `struct C` inline arrays (`[T; N]`) enforce width-exact storage and extension.
+# - Statically knowable out-of-range integer constants (literals, unary `+/-`,
+#   scalar `const`s) fail at compile time for locals, params, returns, fields,
+#   and typed arrays.
+
+use compiler/ir
+use compiler/arm64
+use compiler/x86_64
+use compiler/wasm
+use compiler/riscv64
+use compiler/c99
+
+struct DefaultWidths
+  a: u8
+  b: i8
+  c: u16
+  d: i16
+  e: u32
+  f: i32
+end
+
+struct C packed PackedWidths
+  a: u8
+  b: i8
+  c: u16
+  d: i16
+  e: u32
+  f: i32
+  arr8: [i8; 2]
+  arr16: [u16; 2]
+  arr32: [u32; 2]
+end
+
+io _iw_trunc_u8 (v: i64) -> u8 effects(pure)
+  x: u8 = v
+  return x
+end
+
+io _iw_trunc_i8 (v: i64) -> i8 effects(pure)
+  x: i8 = v
+  return x
+end
+
+io _iw_trunc_u16 (v: i64) -> u16 effects(pure)
+  x: u16 = v
+  return x
+end
+
+io _iw_trunc_i16 (v: i64) -> i16 effects(pure)
+  x: i16 = v
+  return x
+end
+
+io _iw_trunc_u32 (v: i64) -> u32 effects(pure)
+  x: u32 = v
+  return x
+end
+
+io _iw_trunc_i32 (v: i64) -> i32 effects(pure)
+  x: i32 = v
+  return x
+end
+
+io _iw_param_sum (a: u8, b: i8, c: u16, d: i16, e: u32, f: i32) -> i64 effects(pure)
+  return a + b + c + d + e + f
+end
+
+io _iw_ret_if (flag: i64, a: i64, b: i64) -> i8 effects(pure)
+  return if flag != 0
+    a
+  else
+    b
+  end
+end
+
+io _iw_ret_match (k: i64, a: i64, b: i64) -> u16 effects(pure)
+  return match k
+    0 => a
+    _ => b
+  end
+end
+
+io _iw_ret_implicit (v: i64) -> u8 effects(pure)
+  v + 1
+end
+
+io _iw_arr_i8_sum (xs: i8[], n: i64) -> i64 effects(read)
+  acc = 0
+  for i in 0..n
+    acc += xs[i]
+  end
+  return acc
+end
+
+io _iw_arr_u32_get (xs: u32[], i: i64) -> i64 effects(read)
+  return xs[i]
+end
+
+io _iw_expect_err (src, needle) effects(read,write,alloc,io,trap)
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u src (str_len src)) 0
+  assert ((mem_find (bytes_ptr u.err_buf) (bytes_len u.err_buf) needle (str_len needle)) >= 0)
+end
+
+test int_widths_truncation_and_extension_tables
+  # Table inputs covering boundaries, high bits, and negatives.
+  inputs = array i64 11
+  inputs[0] = 0
+  inputs[1] = 127
+  inputs[2] = 128
+  inputs[3] = 255
+  inputs[4] = 256
+  inputs[5] = -1
+  inputs[6] = -129
+  inputs[7] = 32768
+  inputs[8] = 65535
+  inputs[9] = 2147483648
+  inputs[10] = 0x11223344800000FF
+
+  exp_u8 = array i64 11
+  exp_u8[0] = 0; exp_u8[1] = 127; exp_u8[2] = 128; exp_u8[3] = 255; exp_u8[4] = 0
+  exp_u8[5] = 255; exp_u8[6] = 127; exp_u8[7] = 0; exp_u8[8] = 255; exp_u8[9] = 0; exp_u8[10] = 255
+
+  exp_i8 = array i64 11
+  exp_i8[0] = 0; exp_i8[1] = 127; exp_i8[2] = -128; exp_i8[3] = -1; exp_i8[4] = 0
+  exp_i8[5] = -1; exp_i8[6] = 127; exp_i8[7] = 0; exp_i8[8] = -1; exp_i8[9] = 0; exp_i8[10] = -1
+
+  exp_u16 = array i64 11
+  exp_u16[0] = 0; exp_u16[1] = 127; exp_u16[2] = 128; exp_u16[3] = 255; exp_u16[4] = 256
+  exp_u16[5] = 65535; exp_u16[6] = 65407; exp_u16[7] = 32768; exp_u16[8] = 65535; exp_u16[9] = 0; exp_u16[10] = 255
+
+  exp_i16 = array i64 11
+  exp_i16[0] = 0; exp_i16[1] = 127; exp_i16[2] = 128; exp_i16[3] = 255; exp_i16[4] = 256
+  exp_i16[5] = -1; exp_i16[6] = -129; exp_i16[7] = -32768; exp_i16[8] = -1; exp_i16[9] = 0; exp_i16[10] = 255
+
+  exp_u32 = array i64 11
+  exp_u32[0] = 0; exp_u32[1] = 127; exp_u32[2] = 128; exp_u32[3] = 255; exp_u32[4] = 256
+  exp_u32[5] = 4294967295; exp_u32[6] = 4294967167; exp_u32[7] = 32768; exp_u32[8] = 65535
+  exp_u32[9] = 2147483648; exp_u32[10] = 2147483903
+
+  exp_i32 = array i64 11
+  exp_i32[0] = 0; exp_i32[1] = 127; exp_i32[2] = 128; exp_i32[3] = 255; exp_i32[4] = 256
+  exp_i32[5] = -1; exp_i32[6] = -129; exp_i32[7] = 32768; exp_i32[8] = 65535
+  exp_i32[9] = -2147483648; exp_i32[10] = -2147483393
+
+  for i in 0..11
+    v = inputs[i]
+    lu8: u8 = v
+    li8: i8 = v
+    lu16: u16 = v
+    li16: i16 = v
+    lu32: u32 = v
+    li32: i32 = v
+    assert_eq lu8 exp_u8[i]
+    assert_eq li8 exp_i8[i]
+    assert_eq lu16 exp_u16[i]
+    assert_eq li16 exp_i16[i]
+    assert_eq lu32 exp_u32[i]
+    assert_eq li32 exp_i32[i]
+    assert_eq (_iw_trunc_u8 v) exp_u8[i]
+    assert_eq (_iw_trunc_i8 v) exp_i8[i]
+    assert_eq (_iw_trunc_u16 v) exp_u16[i]
+    assert_eq (_iw_trunc_i16 v) exp_i16[i]
+    assert_eq (_iw_trunc_u32 v) exp_u32[i]
+    assert_eq (_iw_trunc_i32 v) exp_i32[i]
+  end
+end
+
+test int_widths_arithmetic_shifts_reassignment_and_blocks
+  # 64-bit intermediate compute, truncate on narrow store/assignment.
+  a: u8 = 200
+  b: u8 = 100
+  assert_eq (a + b) 300
+  assert_eq (a * b) 20000
+  sum8: u8 = a + b
+  mul8: u8 = a * b
+  mul32: u32 = a * b
+  assert_eq sum8 44
+  assert_eq mul8 32
+  assert_eq mul32 20000
+
+  # Untyped reassignment preserves declared narrow width; compound assigns wrap.
+  a += 100
+  assert_eq a 44
+  a -= 50
+  assert_eq a 250
+  a = a * 2
+  assert_eq a 244
+
+  # Untyped local initialized from a narrow local remains full 64-bit i64.
+  wide = a
+  wide += 1000
+  assert_eq wide 1244
+
+  # Signed wraparound and comparisons on extended values.
+  s: i8 = 127
+  s += 1
+  assert_eq s (-128)
+  s -= 1
+  assert_eq s 127
+  big_u32: u32 = 0xFFFFFFFF
+  one_u32: u32 = 1
+  neg_i32: i32 = -1
+  assert (big_u32 > one_u32)
+  assert (big_u32 > neg_i32)
+  assert (neg_i32 < one_u32)
+  u8_max: u8 = 255
+  i8_neg: i8 = -1
+  assert (u8_max > i8_neg)
+
+  # Bitwise & shift ops compute in 64-bit (count & 63), truncate on narrow store.
+  hi: u8 = 0xAB
+  lo: u8 = 0xCD
+  packed16: u16 = (hi << 8) | lo
+  assert_eq packed16 0xABCD
+  sh_u8: u8 = 0x81
+  sh_u8 <<= 1
+  assert_eq sh_u8 2
+  sh_zero: u8 = 0xFF
+  sh_zero <<= 8
+  assert_eq sh_zero 0
+  rsh_u8: u8 = 0xF0
+  rsh_u8 >>= 4
+  assert_eq rsh_u8 0x0F
+  rsh_i8: i8 = -16
+  rsh_i8 >>= 2
+  assert_eq rsh_i8 (-4)
+  inv_u8: u8 = 0
+  inv_u8 ^= -1
+  assert_eq inv_u8 255
+  inv_i8: i8 = 0
+  inv_i8 ^= -1
+  assert_eq inv_i8 (-1)
+
+  # Block expression assignments (`if` / `match`) narrow into declared narrow locals.
+  v300 = 300
+  vm1 = -1
+  bif: u8 = if v300 > 0
+    v300
+  else
+    0
+  end
+  assert_eq bif 44
+  bm: i8 = match 1
+    0 => 1
+    _ => v300
+  end
+  assert_eq bm 44
+  bif = if v300 > 0
+    vm1
+  else
+    0
+  end
+  assert_eq bif 255
+end
+
+test int_widths_params_returns_structs_and_arrays
+  # Boundary truncation on narrow params and returns.
+  v300 = 300
+  v200 = 200
+  v70000 = 70000
+  v40000 = 40000
+  v5g = 5000000000
+  v3g = 3000000000
+  # u8(300)=44, i8(200)=-56, u16(70000)=4464, i16(40000)=-25536,
+  # u32(5000000000)=705032704, i32(3000000000)=-1294967296
+  got_sum = _iw_param_sum v300 v200 v70000 v40000 v5g v3g
+  assert_eq got_sum (44 - 56 + 4464 - 25536 + 705032704 - 1294967296)
+  assert_eq (_iw_ret_if 1 v200 0) (-56)
+  assert_eq (_iw_ret_if 0 v200 v300) 44
+  assert_eq (_iw_ret_match 0 v70000 0) 4464
+  assert_eq (_iw_ret_match 1 0 (-1)) 65535
+  assert_eq (_iw_ret_implicit 255) 0
+
+  # Default struct: 8-byte slots preserved, narrow field value semantics enforced.
+  assert_eq (sizeof DefaultWidths) 48
+  assert_eq (offsetof DefaultWidths b) 8
+  assert_eq (offsetof DefaultWidths f) 40
+  ds = alloc DefaultWidths
+  ds.a = v300
+  ds.b = v200
+  ds.c = v70000
+  ds.d = v40000
+  ds.e = v5g
+  ds.f = v3g
+  assert_eq ds.a 44
+  assert_eq ds.b (-56)
+  assert_eq ds.c 4464
+  assert_eq ds.d (-25536)
+  assert_eq ds.e 705032704
+  assert_eq ds.f (-1294967296)
+  ds.a += 220
+  ds.b -= 100
+  assert_eq ds.a 8
+  assert_eq ds.b 100
+
+  # `struct C packed`: exact byte layout + narrow value semantics + inline arrays.
+  assert_eq (sizeof PackedWidths) (1 + 1 + 2 + 2 + 4 + 4 + 2 + 4 + 8)
+  ps = alloc PackedWidths
+  ps.a = v300
+  ps.b = v200
+  ps.c = v70000
+  ps.d = v40000
+  ps.e = v5g
+  ps.f = v3g
+  ps.arr8[0] = v200
+  ps.arr8[1] = 127
+  ps.arr8[1] += 1
+  vm1_p = -1
+  ps.arr16[0] = vm1_p
+  ps.arr32[0] = v3g
+  assert_eq ps.a 44
+  assert_eq ps.b (-56)
+  assert_eq ps.c 4464
+  assert_eq ps.d (-25536)
+  assert_eq ps.e 705032704
+  assert_eq ps.f (-1294967296)
+  assert_eq ps.arr8[0] (-56)
+  assert_eq ps.arr8[1] (-128)
+  assert_eq ps.arr16[0] 65535
+  assert_eq ps.arr32[0] 3000000000
+
+  # Dynamic typed arrays for all 6 narrow widths (`u8[]`, `i8[]`, `u16[]`, `i16[]`, `u32[]`, `i32[]`).
+  au8 = array u8 2
+  ai8 = array i8 2
+  au16 = array u16 2
+  ai16 = array i16 2
+  au32 = array u32 2
+  ai32 = array i32 2
+
+  au8[0] = v300; au8[1] = 250; au8[1] += 10
+  ai8[0] = v200; ai8[1] = 127; ai8[1] += 1
+  au16[0] = v70000; au16[1] = 65530; au16[1] += 10
+  ai16[0] = v40000; ai16[1] = 32767; ai16[1] += 1
+  au32[0] = v3g; au32[1] = v5g
+  ai32[0] = v3g; ai32[1] = 2147483647; ai32[1] += 1
+
+  assert_eq au8[0] 44
+  assert_eq au8[1] 4
+  assert_eq ai8[0] (-56)
+  assert_eq ai8[1] (-128)
+  assert_eq (_iw_arr_i8_sum ai8 2) (-184)
+  assert_eq au16[0] 4464
+  assert_eq au16[1] 4
+  assert_eq ai16[0] (-25536)
+  assert_eq ai16[1] (-32768)
+  assert_eq au32[0] 3000000000
+  assert_eq (_iw_arr_u32_get au32 0) 3000000000
+  assert_eq au32[1] 705032704
+  assert_eq ai32[0] (-1294967296)
+  assert_eq ai32[1] (-2147483648)
+end
+
+test int_widths_rejects_static_out_of_range_constants
+  # Out-of-range literals on locals for every narrow width.
+  _iw_expect_err "io f () effects(pure)\n  x: u8 = 256\n  return x\nend\n" "constant 256 out of range for u8 (0..255)"
+  _iw_expect_err "io f () effects(pure)\n  x: u8 = -1\n  return x\nend\n" "constant -1 out of range for u8 (0..255)"
+  _iw_expect_err "io f () effects(pure)\n  x: i8 = 128\n  return x\nend\n" "constant 128 out of range for i8 (-128..127)"
+  _iw_expect_err "io f () effects(pure)\n  x: i8 = -129\n  return x\nend\n" "constant -129 out of range for i8 (-128..127)"
+  _iw_expect_err "io f () effects(pure)\n  x: u16 = 65536\n  return x\nend\n" "constant 65536 out of range for u16 (0..65535)"
+  _iw_expect_err "io f () effects(pure)\n  x: u16 = -1\n  return x\nend\n" "constant -1 out of range for u16 (0..65535)"
+  _iw_expect_err "io f () effects(pure)\n  x: i16 = 32768\n  return x\nend\n" "constant 32768 out of range for i16 (-32768..32767)"
+  _iw_expect_err "io f () effects(pure)\n  x: i16 = -32769\n  return x\nend\n" "constant -32769 out of range for i16 (-32768..32767)"
+  _iw_expect_err "io f () effects(pure)\n  x: u32 = 4294967296\n  return x\nend\n" "constant 4294967296 out of range for u32 (0..4294967295)"
+  _iw_expect_err "io f () effects(pure)\n  x: u32 = -1\n  return x\nend\n" "constant -1 out of range for u32 (0..4294967295)"
+  _iw_expect_err "io f () effects(pure)\n  x: i32 = 2147483648\n  return x\nend\n" "constant 2147483648 out of range for i32 (-2147483648..2147483647)"
+  _iw_expect_err "io f () effects(pure)\n  x: i32 = -2147483649\n  return x\nend\n" "constant -2147483649 out of range for i32 (-2147483648..2147483647)"
+
+  # Scalar const, reassignment, call args (space & paren), return, struct fields, arrays.
+  _iw_expect_err "const BIG = 300\nio f () effects(pure)\n  x: u8 = BIG\n  return x\nend\n" "constant 300 out of range for u8"
+  _iw_expect_err "io f () effects(pure)\n  x: u8 = 10\n  x = 300\n  return x\nend\n" "constant 300 out of range for u8"
+  _iw_expect_err "io g (a: u8) -> u8 effects(pure)\n  return a\nend\nio f () effects(pure)\n  return g 300\nend\n" "constant 300 out of range for u8"
+  _iw_expect_err "io g (a: i8) -> i8 effects(pure)\n  return a\nend\nio f () effects(pure)\n  return g(-129)\nend\n" "constant -129 out of range for i8"
+  _iw_expect_err "io f () -> u16 effects(pure)\n  return 70000\nend\n" "constant 70000 out of range for u16"
+  _iw_expect_err "struct S (b: u8)\nio f () effects(read,write,alloc)\n  s = alloc S\n  s.b = 256\n  return s.b\nend\n" "constant 256 out of range for u8"
+  _iw_expect_err "struct C C1 (d: i16)\nio f () effects(read,write,alloc)\n  s = alloc C1\n  s.d = 40000\n  return s.d\nend\n" "constant 40000 out of range for i16"
+  _iw_expect_err "io f () effects(read,write,alloc)\n  a = array u8 2\n  a[0] = -1\n  return a[0]\nend\n" "constant -1 out of range for u8"
+  _iw_expect_err "io f () effects(read,write,alloc)\n  a = array u32 2\n  a[0] = -1\n  return a[0]\nend\n" "constant -1 out of range for u32"
+  _iw_expect_err "struct C A (v: [i8; 2])\nio f () effects(read,write,alloc)\n  s = alloc A\n  s.v[0] = 200\n  return s.v[0]\nend\n" "constant 200 out of range for i8"
+  _iw_expect_err "io f () effects(read,write,alloc)\n  x: u8 = bytes_new 4\n  return x\nend\n" "expected u8, got bytes"
+end
+
+test int_widths_vm_interpreter_and_backend_emission_parity
+  src = bytes_new 2048
+  bytes_push src "struct DS (a: u8, b: i8, c: u32, d: i32)\n"
+  bytes_push src "struct C packed PS (a: u8, b: i16, c: u32)\n"
+  bytes_push src "io boundary (x: u8, y: i16) -> i8 effects(pure)\n  t: u8 = x + 200\n  return t + y\nend\n"
+  bytes_push src "io checksum () -> i64 effects(read,write,alloc)\n"
+  bytes_push src "  v300 = 300; v200 = 200; v40000 = 40000; v3g = 3000000000\n"
+  bytes_push src "  a: u8 = v300; b: i8 = v200; c: u16 = 70000 - 0; d: i16 = v40000; e: u32 = v3g; f: i32 = v3g\n"
+  bytes_push src "  ds = alloc DS\n  ds.a = v300; ds.b = v200; ds.c = v3g; ds.d = v3g\n"
+  bytes_push src "  ps = alloc PS\n  ps.a = v300; ps.b = v40000; ps.c = v3g\n"
+  bytes_push src "  au8 = array u8 2; au8[0] = v300\n"
+  bytes_push src "  ai8 = array i8 2; ai8[0] = v200\n"
+  bytes_push src "  au16 = array u16 2; au16[0] = v40000 + 30000\n"
+  bytes_push src "  ai16 = array i16 2; ai16[0] = v40000\n"
+  bytes_push src "  au32 = array u32 2; au32[0] = v3g\n"
+  bytes_push src "  ai32 = array i32 2; ai32[0] = v3g\n"
+  bytes_push src "  r = boundary v300 v40000\n"
+  bytes_push src "  return a + b + c + d + e + f + ds.a + ds.b + ds.c + ds.d + ps.a + ps.b + ps.c + au8[0] + ai8[0] + au16[0] + ai16[0] + au32[0] + ai32[0] + r\n"
+  bytes_push src "end\n"
+  bytes_push src "io main () -> i64 effects(read,write,alloc)\n  return checksum\nend\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  # Verify VM interpreter produces exact expected checksum (matching native arithmetic).
+  # a=44, b=-56, c=4464, d=-25536, e=3000000000, f=-1294967296
+  # ds: 44 - 56 + 3000000000 - 1294967296
+  # ps: 44 - 25536 + 3000000000
+  # arrays: 44 - 56 + 4464 - 25536 + 3000000000 - 1294967296
+  # boundary(300, 40000): x=44, y=-25536, t=u8(244)=244, i8(244 - 25536)=i8(-25292)=52
+  expected = (44 - 56 + 4464 - 25536 + 3000000000 - 1294967296) + (44 - 56 + 3000000000 - 1294967296) + (44 - 25536 + 3000000000) + (44 - 56 + 4464 - 25536 + 3000000000 - 1294967296) + 52
+  assert_eq (ultra_call0 u "checksum" 8) expected
+
+  # Direct VM boundary call with out-of-range host arg truncates in callee prologue!
+  assert_eq (ultra_call2 u "boundary" 8 300 40000) 52
+
+  # Verify every backend emits cleanly for narrow-width IR (ARM64, x86-64, Wasm, RV64, C99).
+  out_arm64:bytes = ultra_emit_native_arm64 u
+  assert ((bytes_len out_arm64) > 0)
+  out_x64:bytes = ultra_emit_native_x86_64 u
+  assert ((bytes_len out_x64) > 0)
+  out_wasm:bytes = ultra_emit_native_wasi u
+  assert ((bytes_len out_wasm) > 0)
+  out_rv64:bytes = ultra_emit_native_riscv64 u
+  assert ((bytes_len out_rv64) > 0)
+  out_c99:bytes = ultra_emit_c u
+  assert ((bytes_len out_c99) > 0)
+end

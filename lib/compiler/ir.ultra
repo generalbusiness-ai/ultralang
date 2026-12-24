@@ -158,6 +158,7 @@ struct __UComp
   # Current function local state
   loc_map: i64
   loc_kind: i64
+  slot_narrow_kind: i64
   next_slot: i64
   last_slot: i64
   last_expr_kind: i64
@@ -1314,6 +1315,133 @@ io __u_emit_width_store (c:__UComp, base_s, off_s, val_s, w) effects(read,write,
   __u_emit c 45 d bid 3
   return d
 
+# Declared narrow scalar integer kind codes (0 = i64/u64/untyped):
+#   10=u8 (w=1), 11=i8 (w=2), 12=u16 (w=3), 13=i16 (w=4), 14=u32 (w=5), 15=i32 (w=6)
+# Dynamic typed array kinds:
+#   4=i64[]/u64[], 5=u8[], 6=i32[], 7=i8[], 8=u16[], 9=i16[], 16=u32[]
+fn __u_is_narrow_int_kind (k) effects(pure)
+  return if k >= 10 && k <= 15 then 1 else 0 end
+
+fn __u_narrow_kind_to_width (k) effects(pure)
+  if k >= 10 && k <= 15; return k - 9; end
+  return 0
+
+fn __u_width_to_narrow_kind (w) effects(pure)
+  if w >= 1 && w <= 6; return w + 9; end
+  return 0
+
+fn __u_arr_kind_to_width (k) effects(pure)
+  if k == 5; return 1; end
+  if k == 7; return 2; end
+  if k == 8; return 3; end
+  if k == 9; return 4; end
+  if k == 16; return 5; end
+  if k == 6; return 6; end
+  return 0
+
+io __u_set_slot_narrow (c:__UComp, slot, k) effects(read,write,alloc)
+  if slot < 0; return 0; end
+  nk = if (__u_is_narrow_int_kind k) != 0 then k else 0 end
+  sv:vec = c.slot_narrow_kind
+  while (vec_len sv) <= slot
+    vec_push sv 0
+  end
+  sv[slot] = nk
+  return 0
+
+io __u_get_slot_narrow (c:__UComp, slot) effects(read)
+  if slot < 0; return 0; end
+  sv:vec = c.slot_narrow_kind
+  if slot < (vec_len sv); return sv[slot]; end
+  return 0
+
+# Emit canonical narrow truncation+extension for `val_s` to narrow integer kind `k`:
+#   unsigned (u8/u16/u32): zero-extended (`val & mask`)
+#   signed   (i8/i16/i32): sign-extended (`(val << sh) >> sh`, arithmetic)
+io __u_emit_narrow (c:__UComp, val_s, k) effects(read,write,alloc)
+  w = __u_narrow_kind_to_width k
+  if w == 0; return val_s; end
+  if w == 1 || w == 3 || w == 5
+    mask = if w == 1 then 255 elif w == 3 then 65535 else 4294967295 end
+    m_s = __u_alloc_tmp c; __u_emit c 1 m_s mask 0
+    dst = __u_alloc_tmp c; __u_emit c 14 dst val_s m_s
+    return dst
+  end
+  sh = if w == 2 then 56 elif w == 4 then 48 else 32 end
+  sh_s = __u_alloc_tmp c; __u_emit c 1 sh_s sh 0
+  t1 = __u_alloc_tmp c; __u_emit c 17 t1 val_s sh_s
+  dst = __u_alloc_tmp c; __u_emit c 18 dst t1 sh_s
+  return dst
+
+# Extract a statically knowable integer constant from tokens [s_idx..e_idx).
+# Recognizes integer/char literals, scalar `const`s, parenthesized forms, and unary `+/-`.
+io __u_try_static_int_const (c:__UComp, s_idx, e_idx, out_val:i64[]) effects(read,write,alloc)
+  s = s_idx
+  e = e_idx
+  while s < e && (__u_tok_kind c s) == 3
+    mp = __u_find_matching c s e 3 4
+    if mp == e - 1
+      s += 1
+      e -= 1
+    else
+      break
+    end
+  end
+  if s >= e; return 0; end
+  if s + 1 == e
+    tk = __u_tok_kind c s
+    if tk == 2
+      out_val[0] = __u_tok_val c s
+      return 1
+    end
+    if tk == 1
+      np = __u_tok_ptr c s
+      nl = __u_tok_len c s
+      if (map_has c.loc_map np nl) == 0 && (__u_sym_has c c.sconst_map np nl) != 0
+        out_val[0] = __u_sym_get c c.sconst_map np nl 0
+        return 1
+      end
+    end
+    return 0
+  end
+  if (__u_tok_kind c s) == 5 && ((__u_tok_eq c s "-" 1) != 0 || (__u_tok_eq c s "+" 1) != 0)
+    is_neg = __u_tok_eq c s "-" 1
+    if (__u_try_static_int_const c (s + 1) e out_val) != 0
+      if is_neg != 0; out_val[0] = 0 - out_val[0]; end
+      return 1
+    end
+  end
+  return 0
+
+# Reject statically knowable out-of-range integer constants for narrow width `w` (1..6).
+io __u_check_const_width (c:__UComp, s_idx, e_idx, w) effects(read,write,alloc)
+  if w < 1 || w > 6; return 1; end
+  cv = array i64 1
+  if (__u_try_static_int_const c s_idx e_idx cv) == 0; return 1; end
+  v = cv[0]
+  lo = 0
+  hi = 255
+  if w == 1; lo = 0; hi = 255
+  elif w == 2; lo = -128; hi = 127
+  elif w == 3; lo = 0; hi = 65535
+  elif w == 4; lo = -32768; hi = 32767
+  elif w == 5; lo = 0; hi = 4294967295
+  elif w == 6; lo = -2147483648; hi = 2147483647
+  end
+  if v >= lo && v <= hi; return 1; end
+  em = bytes_new 96
+  bytes_push em "constant "
+  bytes_push_i64 em v
+  bytes_push em " out of range for "
+  __u_append_kind_name c em (__u_width_to_narrow_kind w)
+  bytes_push em " ("
+  bytes_push_i64 em lo
+  bytes_push em ".."
+  bytes_push_i64 em hi
+  bytes_push em ")"
+  __u_err_bytes c em
+  return 0
+
 io __u_field_width (c:__UComp, sid, fp, fl) effects(read,write,alloc)
   fk = bytes_new 32
   bytes_push_i64 fk sid
@@ -1328,6 +1456,7 @@ io __u_kinds_compat (c:__UComp, exp_k, got_k) effects(read)
   if (__u_is_aref_kind exp_k) != 0; return 0; end
   if (__u_is_aref_kind got_k) != 0; return 0; end
   if exp_k == 0 || got_k == 0; return 1; end
+  if (__u_is_narrow_int_kind exp_k) != 0 && (__u_is_narrow_int_kind got_k) != 0; return 1; end
   if (__u_is_vec_kind exp_k) != 0 && (__u_is_vec_kind got_k) != 0; return 1; end
   if (__u_is_map_kind exp_k) != 0 && (__u_is_map_kind got_k) != 0; return 1; end
   if (__u_is_result_kind exp_k) != 0 && (__u_is_result_kind got_k) != 0; return 1; end
@@ -1364,6 +1493,16 @@ io __u_append_kind_name (c:__UComp, out:bytes, k) effects(read,write,alloc)
   if k == 4; bytes_push out "i64[]"; return 0; end
   if k == 5; bytes_push out "u8[]"; return 0; end
   if k == 6; bytes_push out "i32[]"; return 0; end
+  if k == 7; bytes_push out "i8[]"; return 0; end
+  if k == 8; bytes_push out "u16[]"; return 0; end
+  if k == 9; bytes_push out "i16[]"; return 0; end
+  if k == 10; bytes_push out "u8"; return 0; end
+  if k == 11; bytes_push out "i8"; return 0; end
+  if k == 12; bytes_push out "u16"; return 0; end
+  if k == 13; bytes_push out "i16"; return 0; end
+  if k == 14; bytes_push out "u32"; return 0; end
+  if k == 15; bytes_push out "i32"; return 0; end
+  if k == 16; bytes_push out "u32[]"; return 0; end
   bytes_push out "i64"
   return 0
 
@@ -1528,8 +1667,18 @@ io __u_parse_type (c:__UComp, s_idx, e_idx) effects(read,write,alloc,trap)
   if (__u_tok_eq c s_idx "map" 3) != 0; return 3; end
   if s_idx + 2 < e_idx && (__u_tok_kind c (s_idx + 1)) == 6 && (__u_tok_kind c (s_idx + 2)) == 7
     if (__u_tok_eq c s_idx "u8" 2) != 0; return 5; end
-    if (__u_tok_eq c s_idx "i32" 3) != 0 || (__u_tok_eq c s_idx "u32" 3) != 0; return 6; end
+    if (__u_tok_eq c s_idx "i8" 2) != 0; return 7; end
+    if (__u_tok_eq c s_idx "u16" 3) != 0; return 8; end
+    if (__u_tok_eq c s_idx "i16" 3) != 0; return 9; end
+    if (__u_tok_eq c s_idx "u32" 3) != 0; return 16; end
+    if (__u_tok_eq c s_idx "i32" 3) != 0; return 6; end
     return 4
+  end
+  if s_idx + 1 == e_idx
+    sw_t = __u_scalar_width_tok c s_idx
+    if sw_t >= 1 && sw_t <= 6
+      return __u_width_to_narrow_kind sw_t
+    end
   end
   tp = __u_tok_ptr c s_idx
   tl = __u_tok_len c s_idx
@@ -2608,6 +2757,7 @@ io __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
         if fw == 0
           dst = __u_alloc_tmp c
           __u_emit c 43 dst cur_s foff
+          dst = __u_emit_narrow c dst fk
         elif fw == 8
           if foff == 0
             dst = cur_s
@@ -2737,15 +2887,25 @@ io __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
           off_i = __u_alloc_tmp c; __u_emit c 5 off_i idx_s esz_s
         end
         cur_s = __u_emit_width_load c cur_s off_i ew_i
-        cur_k = 0; cur_sid = -1
+        cur_k = __u_width_to_narrow_kind ew_i; cur_sid = -1
       elif cur_k == 5
         dst = __u_alloc_tmp c
         __u_emit c 39 dst cur_s idx_s
-        cur_s = dst; cur_k = 0; cur_sid = -1
+        cur_s = dst; cur_k = 10; cur_sid = -1
       elif cur_k == 6
         dst = __u_alloc_tmp c
         __u_emit c 41 dst cur_s idx_s
-        cur_s = dst; cur_k = 0; cur_sid = -1
+        cur_s = dst; cur_k = 15; cur_sid = -1
+      elif cur_k == 7 || cur_k == 8 || cur_k == 9 || cur_k == 16
+        aw_i = __u_arr_kind_to_width cur_k
+        aesz_i = __u_width_size aw_i
+        aoff_i = idx_s
+        if aesz_i > 1
+          aesz_s = __u_alloc_tmp c; __u_emit c 1 aesz_s aesz_i 0
+          aoff_i = __u_alloc_tmp c; __u_emit c 5 aoff_i idx_s aesz_s
+        end
+        cur_s = __u_emit_width_load c cur_s aoff_i aw_i
+        cur_k = __u_width_to_narrow_kind aw_i; cur_sid = -1
       else
         dst = __u_alloc_tmp c
         __u_emit c 37 dst cur_s idx_s
@@ -2983,12 +3143,16 @@ io __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
   asids = vec_new 8
   avp = vec_new 8
   avl = vec_new 8
+  a_ts = vec_new 8
+  a_te = vec_new 8
   if self_slot >= 0
     vec_push args self_slot
     vec_push akinds self_kind
     vec_push asids -1
     vec_push avp c.last_var_ptr
     vec_push avl c.last_var_len
+    vec_push a_ts -1
+    vec_push a_te -1
   end
   if (__u_is_call_paren c (callee_pos + 1) end_pos) != 0
     # Parse comma-separated args, preserving bare linear variable names for `consume` param tracking!
@@ -3024,6 +3188,8 @@ io __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
           vec_push asids c.last_str_id
           vec_push avp c.last_var_ptr
           vec_push avl c.last_var_len
+          vec_push a_ts seg_s
+          vec_push a_te ti_c
           seg_s = ti_c + 1
         end
         ti_c += 1
@@ -3043,6 +3209,7 @@ io __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
         return 0
       end
       c.last_var_ptr = 0; c.last_var_len = 0
+      ts_a = c.tpos
       aslot = __u_parse_atom c end_pos
       if c.had_err != 0
         return 0
@@ -3052,6 +3219,8 @@ io __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
       vec_push asids c.last_str_id
       vec_push avp c.last_var_ptr
       vec_push avl c.last_var_len
+      vec_push a_ts ts_a
+      vec_push a_te c.tpos
     end
   end
   for ai in 0..arity
@@ -3081,6 +3250,13 @@ io __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
         __u_emit c 45 bp_a 3 1
         args[ai] = bp_a
       end
+    end
+    exp_w = __u_narrow_kind_to_width exp_k
+    if exp_w != 0
+      if a_ts[ai] >= 0 && (__u_check_const_width c a_ts[ai] a_te[ai] exp_w) == 0
+        return 0
+      end
+      args[ai] = __u_emit_narrow c args[ai] exp_k
     end
   end
   for ai in 0..arity
@@ -3698,7 +3874,15 @@ io __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
       akind = 4
       if (__u_tok_eq c c.tpos "u8" 2) != 0
         esz = 1; akind = 5
-      elif (__u_tok_eq c c.tpos "i32" 3) != 0 || (__u_tok_eq c c.tpos "u32" 3) != 0
+      elif (__u_tok_eq c c.tpos "i8" 2) != 0
+        esz = 1; akind = 7
+      elif (__u_tok_eq c c.tpos "u16" 3) != 0
+        esz = 2; akind = 8
+      elif (__u_tok_eq c c.tpos "i16" 3) != 0
+        esz = 2; akind = 9
+      elif (__u_tok_eq c c.tpos "u32" 3) != 0
+        esz = 4; akind = 16
+      elif (__u_tok_eq c c.tpos "i32" 3) != 0
         esz = 4; akind = 6
       end
       c.tpos = c.tpos + 1
@@ -6489,6 +6673,7 @@ io __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           map_set_i64 c.loc_map lp ll lslot
         end
         map_set_i64 c.loc_kind lp ll lkind
+        __u_set_slot_narrow c lslot lkind
         __u_open_match c (eq_pos + 2) lslot
         return 0
       end
@@ -6499,6 +6684,7 @@ io __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           map_set_i64 c.loc_map lp ll lslot
         end
         map_set_i64 c.loc_kind lp ll lkind
+        __u_set_slot_narrow c lslot lkind
         __u_open_if c (eq_pos + 2) lslot 0
         return 0
       end
@@ -6540,12 +6726,18 @@ io __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           rhs = bp_ta
         end
       end
+      lk_w = __u_narrow_kind_to_width lkind
+      if lk_w != 0
+        if (__u_check_const_width c (eq_pos + 1) c.tcnt lk_w) == 0; return 0; end
+        rhs = __u_emit_narrow c rhs lkind
+      end
       lslot = map_get_i64 c.loc_map lp ll -1
       if lslot < 0
         lslot = __u_alloc_tmp c
         map_set_i64 c.loc_map lp ll lslot
       end
       map_set_i64 c.loc_kind lp ll lkind
+      __u_set_slot_narrow c lslot lkind
       __u_emit c 2 lslot rhs 0
       c.last_slot = lslot
       return 0
@@ -6626,12 +6818,19 @@ io __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             rhs = bp_fw
           end
         end
+        if asgn_cop == 0
+          fw_chk = if fw >= 1 && fw <= 6 then fw else (__u_narrow_kind_to_width fk) end
+          if fw_chk != 0 && (__u_check_const_width c (asgn_pos + 1) c.tcnt fw_chk) == 0
+            return 0
+          end
+        end
         val_w = rhs
         if asgn_cop != 0
           old_s = 0
           if fw == 0
             old_s = __u_alloc_tmp c
             __u_emit c 43 old_s base_s foff
+            old_s = __u_emit_narrow c old_s fk
           else
             off_s = __u_alloc_tmp c; __u_emit c 1 off_s foff 0
             old_s = __u_emit_width_load c base_s off_s fw
@@ -6640,10 +6839,12 @@ io __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           __u_emit c asgn_cop val_w old_s rhs
         end
         if fw == 0
+          val_w = __u_emit_narrow c val_w fk
           __u_emit c 44 base_s foff val_w
         else
           off_w = __u_alloc_tmp c; __u_emit c 1 off_w foff 0
           __u_emit_width_store c base_s off_w val_w fw
+          val_w = __u_emit_narrow c val_w fk
         end
         c.last_slot = val_w
         return 0
@@ -6713,6 +6914,9 @@ io __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             aid_w = base_k - 4000000
             few_w:vec = c.farr_elem_w
             ew_w = few_w[aid_w]
+            if asgn_cop == 0 && (__u_check_const_width c (asgn_pos + 1) c.tcnt ew_w) == 0
+              return 0
+            end
             esz_w = __u_width_size ew_w
             off_w = idx_s
             if esz_w > 1
@@ -6725,7 +6929,27 @@ io __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
               __u_emit c asgn_cop val_s old_a rhs
             end
             __u_emit_width_store c base_s off_w val_s ew_w
-            c.last_slot = val_s
+            c.last_slot = __u_emit_narrow c val_s (__u_width_to_narrow_kind ew_w)
+            return 0
+          end
+          aw_arr = __u_arr_kind_to_width base_k
+          if asgn_cop == 0 && aw_arr != 0 && (__u_check_const_width c (asgn_pos + 1) c.tcnt aw_arr) == 0
+            return 0
+          end
+          if base_k == 7 || base_k == 8 || base_k == 9 || base_k == 16
+            aesz_w = __u_width_size aw_arr
+            aoff_w = idx_s
+            if aesz_w > 1
+              aesz_ws = __u_alloc_tmp c; __u_emit c 1 aesz_ws aesz_w 0
+              aoff_w = __u_alloc_tmp c; __u_emit c 5 aoff_w idx_s aesz_ws
+            end
+            if asgn_cop != 0
+              old_aw = __u_emit_width_load c base_s aoff_w aw_arr
+              val_s = __u_alloc_tmp c
+              __u_emit c asgn_cop val_s old_aw rhs
+            end
+            __u_emit_width_store c base_s aoff_w val_s aw_arr
+            c.last_slot = __u_emit_narrow c val_s (__u_width_to_narrow_kind aw_arr)
             return 0
           end
           if asgn_cop != 0
@@ -6839,6 +7063,8 @@ io __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       end
       upd = __u_alloc_tmp c
       __u_emit c cop upd lslot rhs
+      old_lk_c = map_get_i64 c.loc_kind lp ll 0
+      upd = __u_emit_narrow c upd old_lk_c
       __u_emit c 2 lslot upd 0
       c.last_slot = lslot
       return 0
@@ -6857,8 +7083,22 @@ io __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       map_set_i64 c.loc_map lp ll lslot
     end
     old_lk = map_get_i64 c.loc_kind lp ll 0
-    if inferred_k != 0
-      if !(inferred_k == 2 && old_lk >= 2000000 && old_lk < 3000000) && !(inferred_k == 3 && old_lk >= 3000000 && old_lk < 4000000)
+    if (__u_is_narrow_int_kind old_lk) != 0
+      if (__u_kinds_compat c old_lk inferred_k) == 0
+        em = bytes_new 128
+        bytes_push em "type mismatch in assignment: expected "
+        __u_append_kind_name c em old_lk
+        bytes_push em ", got "
+        __u_append_kind_name c em inferred_k
+        __u_err_bytes c em
+        return 0
+      end
+      if (__u_check_const_width c 2 c.tcnt (__u_narrow_kind_to_width old_lk)) == 0
+        return 0
+      end
+      rhs = __u_emit_narrow c rhs old_lk
+    elif inferred_k != 0
+      if (__u_is_narrow_int_kind inferred_k) == 0 && !(inferred_k == 2 && old_lk >= 2000000 && old_lk < 3000000) && !(inferred_k == 3 && old_lk >= 3000000 && old_lk < 4000000)
         map_set_i64 c.loc_kind lp ll inferred_k
       end
     elif (__u_is_aref_kind old_lk) != 0
@@ -6908,8 +7148,15 @@ io __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         if c.had_err != 0; return 0; end
         __u_emit_defers c 0 0
         if c.had_err != 0; return 0; end
+        vs = __u_emit_narrow c vs c.cur_fn_ret_kind
         __u_emit c 30 vs 0 0
         c.cf_term = 1
+      elif vs >= 0
+        nk_if = __u_get_slot_narrow c vs
+        if nk_if != 0
+          nv_if = __u_emit_narrow c vs nk_if
+          __u_emit c 2 vs nv_if 0
+        end
       end
       c.last_slot = vs
       return 0
@@ -7009,6 +7256,10 @@ io __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         __u_patch_jmp c jp end_pc
       end
       if mret >= 0
+        nk_m = __u_get_slot_narrow c mret
+        if nk_m != 0
+          lpc = __u_emit_narrow c lpc nk_m
+        end
         __u_emit c 2 mret lpc 0
         c.last_slot = mret
       elif mret == -2
@@ -7016,6 +7267,7 @@ io __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         if c.had_err != 0; return 0; end
         __u_emit_defers c 0 0
         if c.had_err != 0; return 0; end
+        lpc = __u_emit_narrow c lpc c.cur_fn_ret_kind
         __u_emit c 30 lpc 0 0
         c.cf_term = 1
         c.last_slot = lpc
@@ -7568,6 +7820,22 @@ io __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       __u_append_kind_name c em ret_k
       __u_err_bytes c em
       return 0
+    end
+    ret_nw = __u_narrow_kind_to_width c.cur_fn_ret_kind
+    if ret_nw != 0
+      if (__u_kinds_compat c c.cur_fn_ret_kind ret_k) == 0
+        em = bytes_new 128
+        bytes_push em "return type mismatch: expected "
+        __u_append_kind_name c em c.cur_fn_ret_kind
+        bytes_push em ", got "
+        __u_append_kind_name c em ret_k
+        __u_err_bytes c em
+        return 0
+      end
+      if (__u_check_const_width c 1 c.tcnt ret_nw) == 0
+        return 0
+      end
+      rs = __u_emit_narrow c rs c.cur_fn_ret_kind
     end
     is_err_ret = if ret_iec == 1 then 1 else 0 end
     # Snapshot return value into a fresh temp BEFORE defers run so `defer x = ...` cannot clobber `return x`!
@@ -11085,6 +11353,8 @@ io __u_emit_implicit_return (c:__UComp, is_test) effects(read,write,alloc,trap)
   if is_test != 0
     slot = __u_alloc_tmp c
     __u_emit c 1 slot 0 0
+  else
+    slot = __u_emit_narrow c slot c.cur_fn_ret_kind
   end
   return __u_emit c 30 slot 0 0
 
@@ -11162,7 +11432,7 @@ io __u_resolve_struct_layout (c:__UComp, src_p, target_sid) effects(read,write,a
         if c.tcnt > 0
           sw = __u_scalar_width_tok c 0
           if c.tcnt == 1 && sw != 0
-            fk = 0
+            fk = __u_width_to_narrow_kind sw
           else
             fk = __u_parse_type c 0 c.tcnt
             if c.had_err != 0; return 0; end
@@ -11796,6 +12066,7 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
   c.tpos = 0
   c.loc_map = map_new
   c.loc_kind = map_new
+  c.slot_narrow_kind = vec_new 32
   c.next_slot = 0
   c.last_slot = 0
   c.last_expr_kind = 0
@@ -12921,6 +13192,7 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
       cur_test_idx += 1
       map_clear c.loc_map
       map_clear c.loc_kind
+      vec_clear c.slot_narrow_kind
       vec_clear cfk
       vec_clear cfj
       vec_clear cfl
@@ -12973,6 +13245,7 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
       c.cur_mod = fm_1b[cur_fn]
       map_clear c.loc_map
       map_clear c.loc_kind
+      vec_clear c.slot_narrow_kind
       vec_clear cfk
       vec_clear cfj
       vec_clear cfl
@@ -13003,6 +13276,15 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
       c.last_slot = __u_alloc_tmp c
       fpc[cur_fn] = vec_len cv
       __u_emit c 1 c.last_slot is_tx_fn 0
+      poff_p2 = fpo_1b[cur_fn]
+      for pi_p2 in 0..ar
+        pk_p2 = fpk_1b[poff_p2 + pi_p2]
+        if (__u_is_narrow_int_kind pk_p2) != 0
+          __u_set_slot_narrow c pi_p2 pk_p2
+          pn_s = __u_emit_narrow c pi_p2 pk_p2
+          __u_emit c 2 pi_p2 pn_s 0
+        end
+      end
       if semi_p2 == ll; continue; end
       inline_seg_start = semi_p2 + 1
     end
@@ -15919,12 +16201,65 @@ io __u_vm_call_vec (u:UltraEnv, fid, args:vec, argc, max_steps, err_box) effects
     elif op == 36
       clen:vec = u.const_len
       regs[base + dst] = clen[a]
+    elif op == 37
+      p37 = regs[base + a]
+      regs[base + dst] = if p37 != 0 then (ptr_read_i64 p37 (regs[base + b] << 3)) else 0 end
+    elif op == 38
+      p38 = regs[base + dst]
+      if p38 != 0; ptr_write_i64 p38 (regs[base + a] << 3) regs[base + b]; end
     elif op == 39
       p39 = regs[base + a]
       regs[base + dst] = if p39 != 0 then (ptr_read_u8 p39 regs[base + b]) else 0 end
+    elif op == 40
+      p40 = regs[base + dst]
+      if p40 != 0; ptr_write_u8 p40 regs[base + a] regs[base + b]; end
+    elif op == 41
+      p41 = regs[base + a]
+      regs[base + dst] = if p41 != 0 then (ptr_read_i32 p41 (regs[base + b] << 2)) else 0 end
+    elif op == 42
+      p42 = regs[base + dst]
+      if p42 != 0; ptr_write_i32 p42 (regs[base + a] << 2) regs[base + b]; end
+    elif op == 43
+      p43 = regs[base + a]
+      regs[base + dst] = if p43 != 0 then (ptr_read_i64 p43 b) else 0 end
+    elif op == 44
+      p44 = regs[base + dst]
+      if p44 != 0; ptr_write_i64 p44 a regs[base + b]; end
     elif op >= 45
       if op == 45
-        if a == 57
+        if a == 31
+          regs[base + dst] = if arg_stage[0] != 0 then (ptr_read_u8 arg_stage[0] arg_stage[1]) else 0 end
+        elif a == 32
+          regs[base + dst] = if arg_stage[0] != 0 then (ptr_read_i32 arg_stage[0] arg_stage[1]) else 0 end
+        elif a == 33
+          regs[base + dst] = if arg_stage[0] != 0 then (ptr_read_i64 arg_stage[0] arg_stage[1]) else 0 end
+        elif a == 34
+          if arg_stage[0] != 0; ptr_write_u8 arg_stage[0] arg_stage[1] arg_stage[2]; end
+          regs[base + dst] = 0
+        elif a == 35
+          if arg_stage[0] != 0; ptr_write_i32 arg_stage[0] arg_stage[1] arg_stage[2]; end
+          regs[base + dst] = 0
+        elif a == 36
+          if arg_stage[0] != 0; ptr_write_i64 arg_stage[0] arg_stage[1] arg_stage[2]; end
+          regs[base + dst] = 0
+        elif a == 37
+          regs[base + dst] = buf_alloc arg_stage[0]
+        elif a == 44
+          regs[base + dst] = buf_alloc (arg_stage[0] * arg_stage[1])
+        elif a == 200
+          regs[base + dst] = if arg_stage[0] != 0 then ((ptr_read_u8 arg_stage[0] arg_stage[1]) | ((ptr_read_u8 arg_stage[0] (arg_stage[1] + 1)) << 8)) else 0 end
+        elif a == 201
+          regs[base + dst] = if arg_stage[0] != 0 then ((ptr_read_i32 arg_stage[0] arg_stage[1]) & 4294967295) else 0 end
+        elif a == 202
+          if arg_stage[0] != 0
+            ptr_write_u8 arg_stage[0] arg_stage[1] (arg_stage[2] & 255)
+            ptr_write_u8 arg_stage[0] (arg_stage[1] + 1) ((arg_stage[2] >> 8) & 255)
+          end
+          regs[base + dst] = 0
+        elif a == 203
+          if arg_stage[0] != 0; ptr_write_i32 arg_stage[0] arg_stage[1] arg_stage[2]; end
+          regs[base + dst] = 0
+        elif a == 57
           regs[base + dst] = mem_find_u8 arg_stage[0] arg_stage[1] arg_stage[2]
         elif a == 74
           regs[base + dst] = mem_count_u8 arg_stage[0] arg_stage[1] arg_stage[2]
