@@ -37,15 +37,31 @@ Across `lib/std/`, `lib/cli/`, and `lib/compiler/`, error reporting currently sp
 
 ---
 
-## 3. Representation Options: Payload Enum vs. `{ ok, payload }` Struct+Tag vs. Built-in 2-Word Pair
+## 3. Representation: Design B Payload `enum` (Not `struct(union)`)
 
-| Option | Surface & Layout | Pros | Cons |
-| --- | --- | --- | --- |
-| **A. `struct(union)` + explicit tag** (RFD 0028) | `struct Result { ok: u8, data: struct(union) { val: T, err: E } }` | Uses RFD 0028 layout control directly. | Ruled out for sum types by `evals/sum-types/REPORT.md` (`+18.8%` ref tokens / `+5.6%` live LLM tokens vs flat structs, only `1/4` compile-time safety catches, `0/6` LLM preference); today structs are heap-allocated (`alloc S`), non-generic, lack `?`, and require `effects(write, alloc)`. Scope strictly to C-ABI/FFI overlays (`T6`). |
-| **B. General payload `enum`** (`evals/sum-types/REPORT.md` winner) | `enum Result<T, E> { Ok(T), Err(E) }` + `enum Option<T> { Some(T), None }` | Decisive winner in `evals/sum-types/REPORT.md` (`-32.4%` live LLM tokens, `4/4` compile-time safety catches, `0` silent runtime bugs, `6/6` LLM preference, `-15.9%` ref tokens on `T4_err_data`); unifies `Result`/`Option` with user sum types and rich payload errors (`ParseErr.BadByte(pos: i64)`). | Requires implementing Design B payload `enum`s (and monomorphized generic enums for user-defined `Result<T, E>`) **plus** multi-register return ABI to avoid heap allocation. |
-| **C. Existing built-in `Result<T, E>` / `Option<T>` upgraded to 2-register ABI** | Already parsed & type-checked in `lib/compiler/ir.ultra` (`5000000+tid`, `6000000+tid`), syntax identical to Option B (`Ok`/`Err`/`Some`/`None`, `?`, `match`). | Zero syntax churn; already wired to `?`, `match`, `errdefer`, and `linear` handles; works immediately for `effects(pure)`/`effects(state)` once lowered without `buf_alloc`; unifies cleanly once Design B payload `enum`s land. | Fixed 2-word payload (`T` and `E` must each fit in 1 register / 8B handle or scalar) until Design B payload `enum`s + aggregate returns land. |
+`evals/sum-types/REPORT.md` (`5c35c6f`) compared Design A (`struct(union)` + explicit tag), Design B (Rust-style payload `enum`), and Design C (current tag-only `enum` + flat side-payload struct) across 7 tasks, 18 native ARM64 builds, 4 injected bug probes, and 72 live multi-model LLM trials:
 
-Option C is strictly compatible with Option B (the `evals/sum-types/REPORT.md` winner): upgrading the existing built-in `Result<T, E>` / `Option<T>` to a 2-register return ABI keeps the exact same source syntax while Design B payload `enum`s land for rich error payloads `E`.
+| Option | Surface & Layout | `evals/sum-types/REPORT.md` Verdict |
+| --- | --- | --- |
+| **Design B: Payload `enum` (Selected)** | `enum Result<T, E>` (`Ok(v: T)`, `Err(e: E)`) and `enum Option<T>` (`Some(v: T)`, `None`): compiler-checked tag + inline overlaid payload slot (0 extra indirection; niche packing later). | **Wins every sum-type axis:** `-16.4%` ref / `-32.4%` live-LLM tokens vs C (`-29.6%` / `-36.0%` vs A), `12/15` first-try (Claude `5/5`), `14/15` pass@3, **`4/4` compile-time bug catches vs `1/4`**, `0` silent runtime bugs, fastest AST traversal (`268.3 ms` vs `277–281 ms` C), identical `.text` (`19,968 B`), and **`6/6` unanimous LLM preference**. On `T4_err_data` (rich error outcomes): `-15.9%` ref tokens vs C, `-32.1%` vs A. |
+| **Design A: `struct(union)` + explicit tag (Rejected for sum types)** | `struct Result { ok: u8, data: struct(union) { val: T, err: E } }` | **Strictly worse for sum types:** `+18.8%` ref tokens / `+5.6%` live-LLM tokens vs C, **`+64.0%` slower AST traversal (`440.0 ms`)**, only `1/4` compile-time catches, **wrong-arm read = silent corruption / SIGSEGV**, `0/6` LLM preference on sum types. Scope `struct(union) C` strictly to C-ABI / hardware bit-level overlays (`3/3` LLM preference on `T6_c_overlay`). |
+| **Current `ir.ultra` Phase D built-in (`buf_alloc(16)`)** | Already parses `Result<T, E>`, `Option<T>`, `Ok`/`Err`/`Some`/`None`, `?`, exhaustive `match`, `errdefer`, and linear handles (`5000000+tid`, `6000000+tid`). | **Identical source surface to Design B** — zero syntax break when unified under Design B payload `enum`s, but currently heap-allocates `16 B` per constructor via `buf_alloc(16)` (blocking `effects(pure)`/`effects(state)`). |
+
+### Canonical Design B Shape
+
+```ultra
+enum Result<T, E>
+  Ok(val: T)
+  Err(err: E)
+end
+
+enum Option<T>
+  Some(val: T)
+  None
+end
+```
+
+In memory (when stored in a struct or heap-allocated for multi-field payloads), a Design B payload `enum` is a single flat allocation of `tag` + inline overlaid payload slots (`16 B` for 1-word `T`/`E`, `max(sizeof(T), sizeof(E))` aligned — never boxed sub-structs like Design A). For register-sized `T`/`E` in function returns (the common `Result`/`Option` case), it lowers with **zero heap allocation** via the 2-register ABI below, with niche packing layered on later without changing source syntax.
 
 ---
 
@@ -66,9 +82,9 @@ Replace `buf_alloc(16)` in `Ok`/`Err`/`Some`/`None` with a 2-slot IR value (`slo
 
 `tag == 0` encodes `Ok`/`Some`; `tag == 1` encodes `Err`/`None` (matching existing `ir.ultra` branch polarity so `OP_JZ` jumps straight to the fast path).
 
-### 4.2 Niche Optimization (1-Register Fast Path)
+### 4.2 Niche Packing (Deferred Follow-Up, Same Source Surface)
 
-When `T` has an impossible bit pattern, `Option<T>` collapses to **a single 64-bit register** (8 bytes, identical ABI to scalar `i64`):
+As a later layout optimization over the same Design B payload `enum` surface, when `T` has an impossible bit pattern, `Option<T>` collapses to **a single 64-bit register** (8 bytes, identical ABI to scalar `i64`):
 
 - **Non-null handle/pointer types** (`bytes`, `vec`, `map`, `struct`, `linear handle`, `Ref<P>`): `None = 0`, `Some(p) = p`.
 - **Narrow / bounded integers** (`u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `lo..hi`): `None = (-9223372036854775807) - 1` (`i64::MIN`, unreachable after sign/zero extension).
