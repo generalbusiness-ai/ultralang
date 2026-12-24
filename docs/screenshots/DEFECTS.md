@@ -81,7 +81,8 @@ Defects in example files were fixed and re-captured; defects inside `lib/ui/**` 
 
 ---
 
-## Part 3 — Cross-Backend Feature Gaps Routed
+## Part 3 — Cross-Backend Feature Gaps & Linux Vulkan Parity (v0.88.0)
 
-### AUDIT-1 (Routed to `lib/ui/render/sw.ultra` & `lib/ui/render/vulkan.ultra` owners): Backdrop Gaussian blur (`UI_QUAD_FROST` / `UI_QUAD_GLASS`) is Metal-only
-- **Finding**: Neither `lib/ui/render/sw.ultra` nor `lib/ui/render/vulkan.ultra` / `shaders_spirv.ultra` currently implements a 2-pass backdrop Gaussian blur pass for `UI_QUAD_FROST` / `UI_QUAD_GLASS`. When backdrop blur is added to SW or Vulkan, match Metal's scale-aware logical `sigma = 4.5` pt (`12.0` pt 10–90% edge gradient width at both 1× and 2×).
+### AUDIT-1 (Vulkan **FIXED**; SW remains solid): Backdrop Gaussian blur (`UI_QUAD_FROST` / `UI_QUAD_GLASS`)
+- **Linux Vulkan (`shaders_spirv.ultra`, `vulkan.ultra`, `scene_vulkan.ultra`)**: Implemented 2-pass separable Gaussian blur (`step_uv = 2.25f * scale / viewport`, matching Metal's HiDPI LIB-4 radius at 1× and 2×) + Liquid Glass (`QUAD_FROST`/`QUAD_GLASS`) + proportional FreeType/HarfBuzz dynamic glyph atlas (`12.5pt * fscale * scale`, open-addressed cache + eviction, automatic bitmap fallback, `Alloc B/f = 0`, `warm_uploads = 0`).
+- **LIB-3 & LIB-4 verified live** on Linux x86-64 (`debian:bookworm-slim` + Mesa Lavapipe + `VK_LAYER_KHRONOS_validation`, 0 validation errors) in `docs/screenshots/linux_gallery_vulkan_{dark,light,modal-glass}_{1x,2x}.png`: pre-modal overlays stay dimmed behind the fullscreen scrim; glass applies only to dialog/sheet panels.

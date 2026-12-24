@@ -31,6 +31,12 @@ Real rendered frames captured across all UltraLang UI examples on:
 | `ui_linux_hello-dark-sw-1x.png` | `ui_linux_hello` | Dark | Linux Headless SW | 1× | 640×400 | 38.9 | 36.5% | 6.2% | 11 |
 | `ui_linux_hello-dark-x11sw-1x.png` | `ui_linux_hello` | Dark | Linux Xvfb X11 SHM | 1× | 640×400 | 38.4 | 36.5% | 6.2% | 11 |
 | `ui_linux_hello-dark-vulkan-1x.png` | `ui_linux_hello` | Dark | Linux Xvfb Vulkan 1.0 | 1× | 640×400 | 39.8 | 39.4% | 7.0% | 42 |
+| `linux_gallery_vulkan_dark_2x.png` | `ui_gallery` | Dark | Linux Vulkan (HarfBuzz) | 2× | 1080×900 | 36.7 | 76.3% | 1.7% | 222 |
+| `linux_gallery_vulkan_light_2x.png` | `ui_gallery` | Light | Linux Vulkan (HarfBuzz) | 2× | 1080×900 | 233.7 | 76.4% | 6.4% | 181 |
+| `linux_gallery_vulkan_dark_1x.png` | `ui_gallery` | Dark | Linux Vulkan (HarfBuzz) | 1× | 540×450 | 36.7 | 76.4% | 1.7% | 194 |
+| `linux_gallery_vulkan_light_1x.png` | `ui_gallery` | Light | Linux Vulkan (HarfBuzz) | 1× | 540×450 | 233.7 | 76.4% | 6.3% | 163 |
+| `linux_gallery_vulkan_modal-glass_2x.png` | `ui_gallery` (modal + glass) | Dark | Linux Vulkan (HarfBuzz + Blur/Glass) | 2× | 1080×900 | 17.2 | 77.6% | 0.4% | 164 |
+| `linux_gallery_vulkan_modal-glass_1x.png` | `ui_gallery` (modal + glass) | Dark | Linux Vulkan (HarfBuzz + Blur/Glass) | 1× | 540×450 | 17.2 | 77.7% | 0.4% | 150 |
 
 ## Cross-Backend & Theme Parity Summary
 

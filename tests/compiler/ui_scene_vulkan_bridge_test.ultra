@@ -22,6 +22,7 @@ use ui/framebuffer
 use ui/tokens/theme
 use ui/ui
 use ui/text/field
+use ui/text/linux
 use ui/kit/kit
 use ui/kit/controls
 use ui/kit/display
@@ -209,6 +210,163 @@ test ui_scene_vk_bridge_mock_encode_and_runner_default
   ui_linux_runner_free lr_sw
 end
 
+// --- Mock FreeType/HarfBuzz Text Vtable for deterministic glyph atlas dedup/eviction tests ---
+
+fn __bm_txt_resolve (ctx:i64, fp:i64, fl:i64, out_b:bytes) -> i64 effects(read,write,alloc)
+  bytes_push out_b "/mock.ttf" 9
+  return 9
+end
+
+fn __bm_txt_open (ctx:i64, pp:i64, pl:i64, req:i64[]) -> i64 effects(read,write)
+  sz = req[0]
+  req[1] = (sz * 3) >> 2
+  req[2] = sz >> 2
+  req[3] = sz
+  req[4] = sz
+  return 1
+end
+
+fn __bm_txt_shape (ctx:i64, fid:i64, req:i64[], run:UiLinuxShapedRun) -> i64 effects(read,write,alloc)
+  tp = req[0]; tl = req[1]
+  for i in 0..tl
+    ch = ptr_read_u8 tp i
+    adv = if ch == 105 || ch == 108 then 256 else 448 end // proportional: 'i'/'l' narrower than others
+    ui_linux_shaped_run_push run ch i adv 0 0 0
+  end
+  return tl
+end
+
+fn __bm_txt_rast (ctx:i64, fid:i64, gid:i64, out:UiLinuxRasterGlyph) -> i64 effects(read,write,alloc)
+  if gid <= 32
+    out.width = 0; out.height = 0; return 1
+  end
+  gw = if gid == 105 || gid == 108 then 3 else 7 end
+  gh = 10
+  ab = bytes_new (gw * gh)
+  for i in 0..(gw * gh); bytes_push_u8 ab 220; end
+  out.width = gw; out.height = gh; out.bearing_x = 0; out.bearing_y = 8; out.alpha = ab
+  return 1
+end
+
+fn __bm_build_modal_scene (sc:UiScene) -> i64 effects(read,write,alloc,trap)
+  th = ui_scene_theme sc
+  u = ui_scene_begin_frame sc
+  tt = ui_tooltip_new 0.0 0.0; tt.visible = 1
+  ui_stack_begin u "st" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_col_begin u "bg" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      ui_kit_button u sc.cmds "b1" 2 "Primary" 7 UI_BTN_PRIMARY UI_KIT_SM 1 0
+      ui_kit_tooltip u th sc.layers tt "tt" 2 "Tip" 3
+    ui_col_end u
+    ui_kit_dialog u sc.layers sc.cmds "dlg" 3 1 "Modal Title" 11 "Glass body" 10 20 21
+  ui_stack_end u
+  ui_scene_end_frame sc
+  return 0
+end
+
+fn __bm_read_u32 (p:i64, off:i64) -> i64 effects(read)
+  return (ptr_read_u8 p off) | ((ptr_read_u8 p (off + 1)) << 8) | ((ptr_read_u8 p (off + 2)) << 16) | ((ptr_read_u8 p (off + 3)) << 24)
+end
+
+test ui_scene_vk_hb_atlas_dedup_eviction_fallback_and_modal_lib3
+  vk_st = alloc BridgeMockVk
+  vops = alloc UiVulkanMockOps
+  vops.ctx = vk_st; vops.fn_create_device = fn_ref(__bm_vk_dev); vops.fn_render_offscreen = fn_ref(__bm_vk_off)
+  vk = ui_vk_open_with_ops vops
+  assert (vk != 0)
+
+  // 1. Mock HarfBuzz/FreeType: dedup, shaped-run cache hits, zero warm uploads & atlas eviction
+  tops = alloc UiLinuxTextMockOps
+  tops.fn_resolve_family  = fn_ref(__bm_txt_resolve)
+  tops.fn_open_face       = fn_ref(__bm_txt_open)
+  tops.fn_shape           = fn_ref(__bm_txt_shape)
+  tops.fn_rasterize_glyph = fn_ref(__bm_txt_rast)
+  tctx = ui_linux_text_open_with_ops tops
+  assert (tctx != 0)
+
+  br = ui_scene_vk_open vk UI_SCENE_VK_TEXT_HARFBUZZ 1.0f32
+  ui_scene_vk_set_text_ctx br tctx
+
+  sc = ui_scene_new 320 200
+  u = ui_scene_begin_frame sc
+  ui_col_begin u "c" 1 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_kit_button u sc.cmds "b1" 2 "banana" 6 UI_BTN_PRIMARY UI_KIT_SM 1 0
+    ui_kit_button u sc.cmds "b2" 2 "banana" 6 UI_BTN_SECONDARY UI_KIT_SM 2 0
+  ui_col_end u
+  ui_scene_end_frame sc
+
+  assert_eq (ui_scene_vk_encode br sc) UI_VK_OK
+  // "banana" x 2 emits 12 glyph quads but only 3 unique glyphs ('b','a','n') in atlas!
+  assert_eq br.last_glyphs 12
+  assert_eq br.atlas_glyphs 3
+  assert_eq br.hb_cache_misses 1
+  assert_eq br.hb_cache_hits 1
+  assert_eq br.atlas_uploads 1
+
+  // Second frame: 100% cache hits, 0 new uploads!
+  assert_eq (ui_scene_vk_encode br sc) UI_VK_OK
+  assert_eq br.atlas_uploads 1
+  assert_eq br.hb_cache_hits 3
+
+  // Force eviction with a tiny 32x32 atlas + many distinct characters
+  ui_scene_vk_set_atlas_size br 32 32
+  sc2 = ui_scene_new 320 200
+  u2 = ui_scene_begin_frame sc2
+  ui_col_begin u2 "c2" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_kit_button u2 sc2.cmds "ba" 2 "ABCDEFGHIJ" 10 UI_BTN_PRIMARY UI_KIT_SM 1 0
+    ui_kit_button u2 sc2.cmds "bb" 2 "KLMNOPQRST" 10 UI_BTN_SECONDARY UI_KIT_SM 2 0
+  ui_col_end u2
+  ui_scene_end_frame sc2
+  assert_eq (ui_scene_vk_encode br sc2) UI_VK_OK
+  assert (br.atlas_evictions >= 1)
+  assert (br.last_glyphs > 0)
+
+  // 2. Fail-closed bitmap fallback when FT/HB is absent (`ctx == 0`) + explicit bitmap mode toggle
+  ui_scene_vk_set_text_ctx br 0
+  assert_eq (ui_scene_vk_encode br sc) UI_VK_OK
+  assert_eq br.bmp_atlas_ready 1
+  assert_eq br.last_glyphs 12
+  assert_eq (ui_scene_vk_set_text_mode br UI_SCENE_VK_TEXT_BITMAP) UI_VK_OK
+  assert_eq (ui_scene_vk_encode br sc) UI_VK_OK
+  assert_eq br.last_glyphs 12
+
+  // 3. LIB-3: Modal-glass promotes ONLY the dialog panel (never scrim or small buttons) & fixes z-order!
+  ui_scene_vk_set_frost_overlays br 2
+  scm = ui_scene_new 400 300
+  __bm_build_modal_scene scm
+  assert_eq (ui_scene_vk_encode br scm) UI_VK_OK
+  qp = bytes_ptr br.fl.quads
+  glass_cnt = 0; scrim_solid = 0; scrim_bk = -1; glass_bk = -1; pre_ov_bk = 99999
+  for qi in 0..br.fl.quad_count
+    off = qi * 80
+    qk  = __bm_read_u32 qp (off + 32)
+    flg = __bm_read_u32 qp (off + 36)
+    ly  = ui_gpu_flags_layer flg
+    bd  = ui_gpu_flags_band flg
+    bk  = (ly << 8) | bd
+    qw  = f32_from_bits (__bm_read_u32 qp (off + 8))
+    qh  = f32_from_bits (__bm_read_u32 qp (off + 12))
+    if qk == UI_QUAD_GLASS
+      glass_cnt += 1
+      glass_bk = bk
+      assert (qw < 390.0f32 && qh < 290.0f32) // NEVER fullscreen backdrop!
+    elif ly == 1 && qw >= 399.0f32 && qh >= 299.0f32
+      assert_eq qk UI_QUAD_SOLID
+      scrim_solid = 1
+      scrim_bk = bk
+    elif ly == 1 && qk == UI_QUAD_SOLID && scrim_bk < 0
+      if bk < pre_ov_bk; pre_ov_bk = bk; end
+    end
+  end
+  assert_eq scrim_solid 1
+  assert_eq glass_cnt 1
+  assert (glass_bk > scrim_bk)      // Glass dialog strictly above scrim
+  assert (pre_ov_bk <= scrim_bk)    // Pre-modal tooltip never above scrim/dialog!
+
+  ui_scene_vk_close br
+  ui_linux_text_close tctx
+  ui_vk_close vk
+end
+
 test ui_scene_vk_live_kit8_parity_gallery_runner_and_fail_closed
   if (ui_scene_vk_available) == 0
     // Fail-closed contract on macOS / minimal Linux without libvulkan.so.1
@@ -278,6 +436,32 @@ test ui_scene_vk_live_kit8_parity_gallery_runner_and_fail_closed
     assert (delta <= 0)
 
     ui_scene_vk_close br
+
+    // 1b. Live Lavapipe proportional FreeType/HarfBuzz text (1x & 2x, 0 warm allocs) + modal-glass!
+    for si in 0..2
+      scf = if si == 0 then 1.0f32 else 2.0f32 end
+      br_hb = ui_scene_vk_open vk UI_SCENE_VK_TEXT_HARFBUZZ scf
+      assert (br_hb != 0)
+      scm = ui_scene_new 400 300
+      __bm_build_modal_scene scm
+      ui_scene_vk_set_frost_overlays br_hb 2
+      fb_m = ui_fb_new 1 1
+      assert_eq (ui_scene_vk_render_offscreen br_hb scm fb_m) UI_VK_OK
+      assert_eq fb_m.width  (400 * (si + 1))
+      assert_eq fb_m.height (300 * (si + 1))
+      assert (br_hb.last_glyphs > 10)
+      // Warm frame: 0 new atlas uploads & 0 steady-state heap allocations!
+      for w in 0..3; assert_eq (ui_scene_vk_render_gpu_only br_hb scm) UI_VK_OK; end
+      up0 = br_hb.atlas_uploads
+      pa_h = buf_alloc 8; pb_h = buf_alloc 8; st_h = if pb_h > pa_h then (pb_h - pa_h) else 0 end
+      p0_h = buf_alloc 8
+      for f in 0..5; assert_eq (ui_scene_vk_render_gpu_only br_hb scm) UI_VK_OK; end
+      p1_h = buf_alloc 8
+      assert_eq br_hb.atlas_uploads up0
+      assert (((p1_h - p0_h) - st_h) <= 0)
+      ui_scene_vk_close br_hb
+    end
+
     ui_vk_close vk
 
     // 2. Live Xvfb + Lavapipe `UiLinuxRunner` GPU default on `ui_gallery` scene!

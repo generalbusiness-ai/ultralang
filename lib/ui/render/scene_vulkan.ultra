@@ -7,32 +7,38 @@
 // warm-frame heap allocations!
 //
 // Mirrors `lib/ui/render/scene_metal.ultra`:
-//   - `UI_SCENE_VK_TEXT_BITMAP (0)`: uploads the exact 95-char 8x16 bitmap font (`160x108` with
-//     1px gutter) once into `vk.atlas_tex` for >= 98% pixel-exact SW <-> Vulkan parity and zero
-//     warm-frame allocations.
-//   - Overlay layers (`UI_LAYER_OVERLAY`): emitted in exact ascending painter order after all
-//     `UI_LAYER_BASE` draws in the single color-attachment Vulkan render pass (matching `sw.ultra`
-//     1:1). Multi-pass 2-pass Gaussian backdrop frost/Liquid Glass blur requires a separate
-//     offscreen ping-pong blur pass + backdrop copy and is documented for future Vulkan M5 work.
+//   - `UI_SCENE_VK_TEXT_BITMAP (0)`: 95-char 8x16 bitmap atlas (`160x108` with 1px gutter) for
+//     pixel-exact SW <-> Vulkan parity and `--font-bitmap` escape hatch.
+//   - `UI_SCENE_VK_TEXT_HARFBUZZ (1)`: proportional FreeType/HarfBuzz shaping into a dynamic
+//     shelf-packed RGBA8 glyph atlas (open-addressed glyph & shaped-run caches, automatic eviction
+//     on full atlas, physical pixel snapping, baseline alignment, automatic bitmap fallback when
+//     FreeType/HarfBuzz/Fontconfig is absent).
+//   - Multi-pass 2-pass separable Gaussian backdrop frost (`UI_QUAD_FROST`) & Liquid Glass
+//     (`UI_QUAD_GLASS`): `frost_overlays` promotes dialog/sheet/popover panels only — never
+//     fullscreen modal backdrop scrims or small inner buttons (LIB-3).
 
 use ui/core
 use ui/caps
 use ui/framebuffer
 use ui/gpu_abi
 use ui/text/bitmap
+use ui/text/linux
 use ui/render/sw
 use ui/app/scene
 use ui/platform/linux
 use ui/render/vulkan
 
-const UI_SCENE_VK_TEXT_BITMAP = 0
+const UI_SCENE_VK_TEXT_BITMAP   = 0
+const UI_SCENE_VK_TEXT_HARFBUZZ = 1
 
-// 16 cols x 6 rows of 8x16 glyphs with 1px gutter -> cell = 10x18 -> 160x108 px
-const _SVB_CELL_W = 10
-const _SVB_CELL_H = 18
-const _SVB_BMP_W  = 160
-const _SVB_BMP_H  = 108
-const _SVB_TXT_HT = 256 // power-of-2 open-addressed FNV-1a hash table for O(1) atlas string lookups
+const _SVB_CELL_W  = 10
+const _SVB_CELL_H  = 18
+const _SVB_BMP_W   = 160
+const _SVB_BMP_H   = 108
+const _SVB_ATLAS_W = 1024
+const _SVB_ATLAS_H = 1024
+const _SVB_GL_HT   = 1024 // power-of-2 open-addressed glyph cache
+const _SVB_TXT_HT  = 512  // power-of-2 open-addressed shaped-run cache
 
 struct UiSceneVulkanBridge
   vk:              UiVulkanCtx
@@ -40,9 +46,43 @@ struct UiSceneVulkanBridge
   text_mode:       i64
   scale:           f32
   bmp_atlas_ready: i64
-  bmp_u0_lut:      i64[]          // 128-entry O(1) precomputed u0 f32-bits LUT for ASCII 32..126
-  bmp_v0_lut:      i64[]          // 128-entry O(1) precomputed v0 f32-bits LUT for ASCII 32..126
-  txt_ht_idx:      i64[]          // 256-slot O(1) FNV-1a hash table for cached atlas string runs
+  bmp_u0_lut:      i64[]          // 128-entry O(1) u0 f32-bits LUT for ASCII 32..126
+  bmp_v0_lut:      i64[]          // 128-entry O(1) v0 f32-bits LUT for ASCII 32..126
+  // Proportional FreeType/HarfBuzz text engine & dynamic shelf-packed glyph atlas
+  txt_ctx:         UiLinuxTextCtx
+  txt_owned:       i64
+  txt_probed:      i64
+  hb_fonts:        vec            // 4 slots for fscale 1..4
+  hb_font_scale:   f32
+  atlas_pix:       bytes          // atlas_w * atlas_h * 4 RGBA8 (white RGB, coverage in A)
+  atlas_w:         i64
+  atlas_h:         i64
+  atlas_x:         i64
+  atlas_y:         i64
+  atlas_row_h:     i64
+  atlas_dirty:     i64
+  atlas_evicted:   i64
+  // Open-addressed unique glyph cache (`(fscale << 32) | glyph_id` -> atlas slot)
+  gl_ht_idx:       i64[]
+  gl_key:          vec
+  gl_u0:           vec
+  gl_v0:           vec
+  gl_uw:           vec
+  gl_vh:           vec
+  gl_w:            vec
+  gl_h:            vec
+  gl_bx:           vec
+  gl_by:           vec
+  // Open-addressed shaped-run cache (`(text_bytes, fscale)` -> flat slice into sh_gslot/dx/dy)
+  txt_ht_idx:      i64[]
+  sh_keys:         vec
+  sh_fsc:          vec
+  sh_start:        vec
+  sh_cnt:          vec
+  sh_w_pt:         vec
+  sh_gslot:        vec
+  sh_dx:           vec
+  sh_dy:           vec
   // Cache of uploaded SW texture IDs (1..64) -> Vulkan `tex_id` (1..64)
   tex_map:         i64[]
   // Telemetry counters
@@ -52,6 +92,23 @@ struct UiSceneVulkanBridge
   last_strokes:    i64
   last_tris:       i64
   last_images:     i64
+  hb_cache_hits:   i64
+  hb_cache_misses: i64
+  atlas_glyphs:    i64
+  atlas_uploads:   i64
+  atlas_evictions: i64
+  // Vulkan post-effects (2-pass Gaussian backdrop frost & Liquid Glass for overlay panels)
+  frost_overlays:  i64 // 0=SW solid, 1=QUAD_FROST on panels, 2=QUAD_GLASS on panels
+  post_kind:       vec // 0=frost, 1=glass
+  post_x:          vec
+  post_y:          vec
+  post_w:          vec
+  post_h:          vec
+  post_rad:        vec
+  post_tint:       vec
+  post_aux:        vec
+  post_bw:         vec
+  post_cnt:        i64
 end
 
 fn __svb_u8_f32 (v:i64) -> f32 effects(pure)
@@ -70,7 +127,7 @@ fn ui_scene_vk_open (vk:UiVulkanCtx, text_mode:i64, scale:f32) -> UiSceneVulkanB
   br = alloc UiSceneVulkanBridge
   br.vk              = vk
   br.fl              = ui_frame_buffers_new 640 420
-  br.text_mode       = text_mode
+  br.text_mode       = if text_mode == UI_SCENE_VK_TEXT_HARFBUZZ then UI_SCENE_VK_TEXT_HARFBUZZ else UI_SCENE_VK_TEXT_BITMAP end
   br.scale           = sc
   br.bmp_atlas_ready = 0
   u0_lut = array i64 128
@@ -83,11 +140,35 @@ fn ui_scene_vk_open (vk:UiVulkanCtx, text_mode:i64, scale:f32) -> UiSceneVulkanB
     u0_lut[ch] = f32_bits ((f32_from_i64 ((gi & 15) * _SVB_CELL_W + 1)) * inv_w)
     v0_lut[ch] = f32_bits ((f32_from_i64 ((gi >> 4) * _SVB_CELL_H + 1)) * inv_h)
   end
-  br.bmp_u0_lut = u0_lut
-  br.bmp_v0_lut = v0_lut
+  br.bmp_u0_lut    = u0_lut
+  br.bmp_v0_lut    = v0_lut
+  br.txt_ctx       = 0
+  br.txt_owned     = 0
+  br.txt_probed    = 0
+  hf = vec_new 4
+  for fi in 0..4; vec_push hf 0; end
+  br.hb_fonts      = hf
+  br.hb_font_scale = 0.0f32
+  br.atlas_pix     = 0
+  br.atlas_w       = _SVB_ATLAS_W
+  br.atlas_h       = _SVB_ATLAS_H
+  br.atlas_x       = 1
+  br.atlas_y       = 1
+  br.atlas_row_h   = 0
+  br.atlas_dirty   = 0
+  br.atlas_evicted = 0
+  ght = array i64 _SVB_GL_HT
+  for i in 0.._SVB_GL_HT; ght[i] = 0; end
+  br.gl_ht_idx     = ght
+  br.gl_key = vec_new 128; br.gl_u0 = vec_new 128; br.gl_v0 = vec_new 128
+  br.gl_uw  = vec_new 128; br.gl_vh = vec_new 128; br.gl_w  = vec_new 128
+  br.gl_h   = vec_new 128; br.gl_bx = vec_new 128; br.gl_by = vec_new 128
   ht = array i64 _SVB_TXT_HT
   for hi in 0.._SVB_TXT_HT; ht[hi] = 0; end
-  br.txt_ht_idx = ht
+  br.txt_ht_idx    = ht
+  br.sh_keys = vec_new 64; br.sh_fsc = vec_new 64; br.sh_start = vec_new 64
+  br.sh_cnt  = vec_new 64; br.sh_w_pt = vec_new 64
+  br.sh_gslot = vec_new 256; br.sh_dx = vec_new 256; br.sh_dy = vec_new 256
   tm = array i64 65
   for i in 0..65; tm[i] = 0; end
   br.tex_map         = tm
@@ -97,12 +178,140 @@ fn ui_scene_vk_open (vk:UiVulkanCtx, text_mode:i64, scale:f32) -> UiSceneVulkanB
   br.last_strokes    = 0
   br.last_tris       = 0
   br.last_images     = 0
+  br.hb_cache_hits   = 0
+  br.hb_cache_misses = 0
+  br.atlas_glyphs    = 0
+  br.atlas_uploads   = 0
+  br.atlas_evictions = 0
+  br.frost_overlays  = 0
+  br.post_kind = vec_new 8; br.post_x = vec_new 8; br.post_y = vec_new 8
+  br.post_w = vec_new 8; br.post_h = vec_new 8; br.post_rad = vec_new 8
+  br.post_tint = vec_new 8; br.post_aux = vec_new 8; br.post_bw = vec_new 8
+  br.post_cnt  = 0
   return br
 end
 
-fn ui_scene_vk_close (br:UiSceneVulkanBridge) -> i64 effects(read,write)
+fn __svb_close_hb_fonts (br:UiSceneVulkanBridge) -> i64 effects(read,write,alloc,io)
+  if br == 0 || br.hb_fonts == 0; return 0; end
+  hf:vec = br.hb_fonts
+  for i in 0..4
+    f:UiLinuxFont = hf[i]
+    if f != 0
+      ui_linux_font_close f
+      hf[i] = 0
+    end
+  end
+  br.hb_font_scale = 0.0f32
+  return 0
+end
+
+fn __svb_clear_hb_caches (br:UiSceneVulkanBridge) -> i64 effects(read,write)
   if br == 0; return 0; end
-  br.vk = 0
+  ght = br.gl_ht_idx
+  for i in 0.._SVB_GL_HT; ght[i] = 0; end
+  vec_clear br.gl_key; vec_clear br.gl_u0; vec_clear br.gl_v0
+  vec_clear br.gl_uw;  vec_clear br.gl_vh; vec_clear br.gl_w
+  vec_clear br.gl_h;   vec_clear br.gl_bx; vec_clear br.gl_by
+  tht = br.txt_ht_idx
+  for i in 0.._SVB_TXT_HT; tht[i] = 0; end
+  vec_clear br.sh_keys; vec_clear br.sh_fsc; vec_clear br.sh_start
+  vec_clear br.sh_cnt;  vec_clear br.sh_w_pt
+  vec_clear br.sh_gslot; vec_clear br.sh_dx; vec_clear br.sh_dy
+  if br.atlas_pix != 0
+    n = bytes_len br.atlas_pix
+    p = bytes_ptr br.atlas_pix
+    for i in 0..n; ptr_write_u8 p i 0; end
+  end
+  br.atlas_x      = 1
+  br.atlas_y      = 1
+  br.atlas_row_h  = 0
+  br.atlas_glyphs = 0
+  br.atlas_dirty  = 1
+  return 0
+end
+
+// Switch between `UI_SCENE_VK_TEXT_BITMAP` (0) and `UI_SCENE_VK_TEXT_HARFBUZZ` (1).
+fn ui_scene_vk_set_text_mode (br:UiSceneVulkanBridge, mode:i64) -> i64 effects(read,write)
+  if br == 0; return UI_VK_ERR_INVALID_ARG; end
+  nm = if mode == UI_SCENE_VK_TEXT_HARFBUZZ then UI_SCENE_VK_TEXT_HARFBUZZ else UI_SCENE_VK_TEXT_BITMAP end
+  if br.text_mode != nm
+    br.text_mode = nm
+    br.bmp_atlas_ready = 0
+    if nm == UI_SCENE_VK_TEXT_HARFBUZZ && br.atlas_pix != 0
+      br.atlas_dirty = 1
+    end
+  end
+  return UI_VK_OK
+end
+
+// Inject a live or mock `UiLinuxTextCtx` (pass `0` to force fail-closed bitmap fallback).
+fn ui_scene_vk_set_text_ctx (br:UiSceneVulkanBridge, ctx:UiLinuxTextCtx) -> i64 effects(read,write,alloc,io)
+  if br == 0; return UI_VK_ERR_INVALID_ARG; end
+  __svb_close_hb_fonts br
+  if br.txt_owned != 0 && br.txt_ctx != 0
+    ui_linux_text_close br.txt_ctx
+  end
+  br.txt_ctx    = ctx
+  br.txt_owned  = 0
+  br.txt_probed = 1
+  __svb_clear_hb_caches br
+  return UI_VK_OK
+end
+
+// Configure dynamic glyph atlas dimensions (e.g., smaller atlas for deterministic eviction tests).
+fn ui_scene_vk_set_atlas_size (br:UiSceneVulkanBridge, w:i64, h:i64) -> i64 effects(read,write)
+  if br == 0 || w < 32 || h < 32; return UI_VK_ERR_INVALID_ARG; end
+  br.atlas_w   = w
+  br.atlas_h   = h
+  br.atlas_pix = 0
+  __svb_clear_hb_caches br
+  return UI_VK_OK
+end
+
+// Configure automatic Vulkan post-effects for `layer == 1` overlay panels:
+//   0 = exact SW parity, 1 = 2-pass Gaussian backdrop frost, 2 = Liquid Glass refraction + rim.
+fn ui_scene_vk_set_frost_overlays (br:UiSceneVulkanBridge, mode:i64) -> i64 effects(read,write)
+  if br == 0; return UI_VK_ERR_INVALID_ARG; end
+  br.frost_overlays = mode
+  return UI_VK_OK
+end
+
+fn ui_scene_vk_clear_post_overlays (br:UiSceneVulkanBridge) -> i64 effects(read,write)
+  if br == 0; return 0; end
+  vec_clear br.post_kind; vec_clear br.post_x; vec_clear br.post_y
+  vec_clear br.post_w; vec_clear br.post_h; vec_clear br.post_rad
+  vec_clear br.post_tint; vec_clear br.post_aux; vec_clear br.post_bw
+  br.post_cnt = 0
+  return 0
+end
+
+fn ui_scene_vk_add_frost_rect (br:UiSceneVulkanBridge, x:i64, y:i64, w:i64, h:i64, rad:i64, tint_rgba:i64, border_w:i64, border_rgba:i64) -> i64 effects(read,write,alloc)
+  if br == 0 || br.post_cnt >= UI_MAX_FROST_PER_FRAME; return -1; end
+  vec_push br.post_kind 0; vec_push br.post_x x; vec_push br.post_y y
+  vec_push br.post_w w; vec_push br.post_h h; vec_push br.post_rad rad
+  vec_push br.post_tint tint_rgba; vec_push br.post_aux border_rgba; vec_push br.post_bw border_w
+  br.post_cnt = br.post_cnt + 1
+  return br.post_cnt - 1
+end
+
+fn ui_scene_vk_add_glass_rect (br:UiSceneVulkanBridge, x:i64, y:i64, w:i64, h:i64, rad:i64, tint_rgba:i64, rim_rgba:i64) -> i64 effects(read,write,alloc)
+  if br == 0 || br.post_cnt >= UI_MAX_FROST_PER_FRAME; return -1; end
+  vec_push br.post_kind 1; vec_push br.post_x x; vec_push br.post_y y
+  vec_push br.post_w w; vec_push br.post_h h; vec_push br.post_rad rad
+  vec_push br.post_tint tint_rgba; vec_push br.post_aux rim_rgba; vec_push br.post_bw 0
+  br.post_cnt = br.post_cnt + 1
+  return br.post_cnt - 1
+end
+
+fn ui_scene_vk_close (br:UiSceneVulkanBridge) -> i64 effects(read,write,alloc,io)
+  if br == 0; return 0; end
+  __svb_close_hb_fonts br
+  if br.txt_owned != 0 && br.txt_ctx != 0
+    ui_linux_text_close br.txt_ctx
+  end
+  br.txt_ctx         = 0
+  br.txt_owned       = 0
+  br.vk              = 0
   br.bmp_atlas_ready = 0
   return 0
 end
@@ -132,6 +341,7 @@ fn __svb_ensure_bitmap_atlas (br:UiSceneVulkanBridge) -> i64 effects(read,write,
     return 0
   end
   br.bmp_atlas_ready = 1
+  br.atlas_uploads = br.atlas_uploads + 1
   return 1
 end
 
@@ -167,6 +377,262 @@ fn __svb_emit_bitmap_text (br:UiSceneVulkanBridge, fl:UiFrameBuffers, tp:i64, tl
   return tlen
 end
 
+// Lazily open `UiLinuxTextCtx` and proportional sans-serif font at `12.5 * fscale * br.scale` px.
+fn __svb_ensure_hb_font (br:UiSceneVulkanBridge, fscale:i64) -> UiLinuxFont effects(read,write,alloc,io)
+  if br == 0; return 0; end
+  if br.txt_probed == 0
+    br.txt_probed = 1
+    c:UiLinuxTextCtx = ui_linux_text_open
+    if c != 0
+      br.txt_ctx   = c
+      br.txt_owned = 1
+    end
+  end
+  if br.txt_ctx == 0; return 0; end
+  if br.hb_font_scale != br.scale
+    __svb_close_hb_fonts br
+    __svb_clear_hb_caches br
+    br.hb_font_scale = br.scale
+  end
+  sc = if fscale < 1 then 1 elif fscale > 4 then 4 else fscale end
+  idx = sc - 1
+  hf:vec = br.hb_fonts
+  f:UiLinuxFont = hf[idx]
+  if f != 0; return f; end
+  pt = 12.5 * (__f64_from_i64 sc) * (f64_from_f32 br.scale)
+  nf:UiLinuxFont = ui_linux_font_open br.txt_ctx "sans-serif" 10 pt
+  if nf == 0 || nf.is_bitmap != 0
+    return 0
+  end
+  hf[idx] = nf
+  return nf
+end
+
+fn __svb_ensure_hb_atlas_buf (br:UiSceneVulkanBridge) -> i64 effects(read,write,alloc)
+  if br.atlas_pix != 0; return 1; end
+  n = br.atlas_w * br.atlas_h * 4
+  pix = bytes_new n
+  for i in 0..n; bytes_push_u8 pix 0; end
+  br.atlas_pix = pix
+  br.atlas_x = 1; br.atlas_y = 1; br.atlas_row_h = 0
+  br.atlas_dirty = 1
+  return 1
+end
+
+// Look up or rasterize & shelf-pack unique `(fscale, glyph_id)` into `br.atlas_pix`.
+// Returns `>= 0` slot index into `br.gl_*` (`-2` if atlas filled & evicted so caller retries).
+fn __svb_hb_glyph_slot (br:UiSceneVulkanBridge, f:UiLinuxFont, fsc:i64, gid:i64) -> i64 effects(read,write,alloc,io)
+  key = (fsc << 32) | (gid & 4294967295)
+  ght = br.gl_ht_idx
+  gks:vec = br.gl_key
+  mask = _SVB_GL_HT - 1
+  slot = ((key * 2654435761) >> 16) & mask
+  ins  = -1
+  for probe in 0.._SVB_GL_HT
+    ent = ght[slot]
+    if ent == 0
+      ins = slot
+      break
+    end
+    idx = ent - 1
+    if gks[idx] == key
+      return idx
+    end
+    slot = (slot + 1) & mask
+  end
+
+  if ins < 0
+    __svb_clear_hb_caches br
+    br.atlas_evictions = br.atlas_evictions + 1
+    br.atlas_evicted   = 1
+    return -2
+  end
+
+  __svb_ensure_hb_atlas_buf br
+  rg = alloc UiLinuxRasterGlyph
+  if (ui_linux_glyph_rasterize f gid rg) == 0
+    return -1
+  end
+
+  gw = rg.width
+  gh = rg.height
+  u0 = 0.0f32; v0 = 0.0f32; uw = 0.0f32; vh = 0.0f32
+  if gw > 0 && gh > 0 && rg.alpha != 0
+    if gw + 2 > br.atlas_w || gh + 2 > br.atlas_h
+      return -1
+    end
+    if br.atlas_x + gw + 1 > br.atlas_w
+      br.atlas_x = 1
+      br.atlas_y = br.atlas_y + br.atlas_row_h + 1
+      br.atlas_row_h = 0
+    end
+    if br.atlas_y + gh + 1 > br.atlas_h
+      __svb_clear_hb_caches br
+      br.atlas_evictions = br.atlas_evictions + 1
+      br.atlas_evicted   = 1
+      return -2
+    end
+
+    ax = br.atlas_x
+    ay = br.atlas_y
+    br.atlas_x = ax + gw + 1
+    if gh > br.atlas_row_h; br.atlas_row_h = gh; end
+
+    pix_p = bytes_ptr br.atlas_pix
+    ab_p  = bytes_ptr rg.alpha
+    aw = br.atlas_w
+    for ry in 0..gh
+      dst_row = (ay + ry) * aw * 4
+      src_row = ry * gw
+      for rx in 0..gw
+        cov = ptr_read_u8 ab_p (src_row + rx)
+        off = dst_row + ((ax + rx) << 2)
+        ptr_write_u8 pix_p off       255
+        ptr_write_u8 pix_p (off + 1) 255
+        ptr_write_u8 pix_p (off + 2) 255
+        ptr_write_u8 pix_p (off + 3) cov
+      end
+    end
+
+    inv_w = 1.0f32 / (f32_from_i64 br.atlas_w)
+    inv_h = 1.0f32 / (f32_from_i64 br.atlas_h)
+    u0 = (f32_from_i64 ax) * inv_w
+    v0 = (f32_from_i64 ay) * inv_h
+    uw = (f32_from_i64 gw) * inv_w
+    vh = (f32_from_i64 gh) * inv_h
+    br.atlas_glyphs = br.atlas_glyphs + 1
+    br.atlas_dirty  = 1
+  end
+
+  idx = vec_len gks
+  vec_push gks key
+  vec_push br.gl_u0 (f32_bits u0); vec_push br.gl_v0 (f32_bits v0)
+  vec_push br.gl_uw (f32_bits uw); vec_push br.gl_vh (f32_bits vh)
+  vec_push br.gl_w gw;             vec_push br.gl_h gh
+  vec_push br.gl_bx rg.bearing_x;  vec_push br.gl_by rg.bearing_y
+  ght[ins] = idx + 1
+  return idx
+end
+
+// Emit proportional HarfBuzz/FreeType text with O(1) warm-frame shaped-run cache (0 allocs!).
+fn __svb_emit_hb_text (br:UiSceneVulkanBridge, fl:UiFrameBuffers, tp:i64, tlen:i64, x:i64, y:i64, fscale:i64, rgba:i64, layer:i64, band:i64, clip_ix:i64) -> i64 effects(read,write,alloc,io)
+  if tp == 0 || tlen <= 0; return 0; end
+  sc = if fscale < 1 then 1 elif fscale > 4 then 4 else fscale end
+  f:UiLinuxFont = __svb_ensure_hb_font br sc
+  if f == 0
+    return __svb_emit_bitmap_text br fl tp tlen x y sc rgba layer band clip_ix
+  end
+
+  rf = __svb_u8_f32 (ui_color_r rgba)
+  gf = __svb_u8_f32 (ui_color_g rgba)
+  bf = __svb_u8_f32 (ui_color_b rgba)
+  af = __svb_u8_f32 (ui_color_a rgba)
+  xf = f32_from_i64 x
+  yf = f32_from_i64 y
+  inv_sc = 1.0f32 / br.scale
+
+  // 1. O(1) open-addressed lookup in shaped-run cache (zero allocations on warm frames!)
+  tht = br.txt_ht_idx
+  ks:vec = br.sh_keys; fscs:vec = br.sh_fsc
+  sts:vec = br.sh_start; cnts:vec = br.sh_cnt
+  sgs:vec = br.sh_gslot; sdxs:vec = br.sh_dx; sdys:vec = br.sh_dy
+  gu0:vec = br.gl_u0; gv0:vec = br.gl_v0; guw:vec = br.gl_uw; gvh:vec = br.gl_vh
+  gwv:vec = br.gl_w;  ghv:vec = br.gl_h
+  mask = _SVB_TXT_HT - 1
+  h = (__svb_fnv1a tp tlen) ^ (sc * 2654435761)
+  slot = h & mask
+  ins = -1
+  for probe in 0.._SVB_TXT_HT
+    ent = tht[slot]
+    if ent == 0
+      ins = slot
+      break
+    end
+    idx = ent - 1
+    kb:bytes = ks[idx]
+    if fscs[idx] == sc && (bytes_len kb) == tlen && (mem_eq (bytes_ptr kb) tp tlen) != 0
+      br.hb_cache_hits = br.hb_cache_hits + 1
+      st = sts[idx]
+      cn = cnts[idx]
+      for k in 0..cn
+        gs = sgs[st + k]
+        gw = gwv[gs]; gh = ghv[gs]
+        if gw > 0 && gh > 0
+          ui_frame_push_glyph fl (xf + (f32_from_bits sdxs[st + k])) (yf + (f32_from_bits sdys[st + k])) ((f32_from_i64 gw) * inv_sc) ((f32_from_i64 gh) * inv_sc) (f32_from_bits gu0[gs]) (f32_from_bits gv0[gs]) (f32_from_bits guw[gs]) (f32_from_bits gvh[gs]) rf gf bf af layer band clip_ix
+        end
+      end
+      return cn
+    end
+    slot = (slot + 1) & mask
+  end
+
+  // 2. Cache miss: shape via HarfBuzz & rasterize/pack any missing glyphs via FreeType
+  run:UiLinuxShapedRun = ui_linux_text_shape f tp tlen
+  gids:vec = run.glyph_ids; xadv:vec = run.x_adv_64; yadv:vec = run.y_adv_64
+  xoff:vec = run.x_off_64;  yoff:vec = run.y_off_64
+
+  // Vertically center proportional line box inside UiScene's `16 * sc` logical line height
+  line_h_px = 16.0 * (__f64_from_i64 sc) * (f64_from_f32 br.scale)
+  text_h_px = f.ascent + f.descent
+  base_px   = i64_from_f64 (((line_h_px - text_h_px) * 0.5) + f.ascent + 0.5)
+
+  // Scale down horizontal pen gently ONLY if an unusually wide all-caps run exceeds layout box
+  max_w_px = (__f64_from_i64 (tlen * 8 * sc)) * (f64_from_f32 br.scale)
+  run_w_px = run.advance_pt
+  adv_mul  = if run_w_px > max_w_px && run_w_px > 1.0 then (max_w_px / run_w_px) else 1.0 end
+
+  start = vec_len sgs
+  emitted = 0
+  pen_x_64 = 0
+  pen_y_64 = 0
+  gbxv:vec = br.gl_bx; gbyv:vec = br.gl_by
+  for i in 0..run.count
+    gid = gids[i]
+    gs = __svb_hb_glyph_slot br f sc gid
+    if gs == -2
+      // Atlas filled & evicted; caller will re-encode cleanly with empty atlas
+      return -2
+    end
+    if gs >= 0
+      gw = gwv[gs]; gh = ghv[gs]
+      if gw > 0 && gh > 0
+        raw_x = (__f64_from_i64 (pen_x_64 + xoff[i])) * adv_mul
+        gx_px = (i64_from_f64 ((raw_x / 64.0) + 0.5)) + gbxv[gs]
+        gy_px = base_px + ((pen_y_64 - yoff[i] + 32) >> 6) - gbyv[gs]
+        dx = (f32_from_i64 gx_px) * inv_sc
+        dy = (f32_from_i64 gy_px) * inv_sc
+        vec_push sgs gs
+        vec_push sdxs (f32_bits dx)
+        vec_push sdys (f32_bits dy)
+        ui_frame_push_glyph fl (xf + dx) (yf + dy) ((f32_from_i64 gw) * inv_sc) ((f32_from_i64 gh) * inv_sc) (f32_from_bits gu0[gs]) (f32_from_bits gv0[gs]) (f32_from_bits guw[gs]) (f32_from_bits gvh[gs]) rf gf bf af layer band clip_ix
+        emitted = emitted + 1
+      end
+    end
+    pen_x_64 = pen_x_64 + xadv[i]
+    pen_y_64 = pen_y_64 - yadv[i]
+  end
+
+  if ins >= 0
+    kb_new = bytes_new tlen
+    bytes_push kb_new tp tlen
+    vec_push ks kb_new
+    vec_push fscs sc
+    vec_push sts start
+    vec_push cnts emitted
+    vec_push br.sh_w_pt (f32_bits (f32_from_f64 (run_w_px * adv_mul / (f64_from_f32 br.scale))))
+    tht[ins] = vec_len ks
+  end
+  br.hb_cache_misses = br.hb_cache_misses + 1
+  return emitted
+end
+
+fn __svb_emit_text (br:UiSceneVulkanBridge, fl:UiFrameBuffers, tp:i64, tlen:i64, x:i64, y:i64, fscale:i64, rgba:i64, layer:i64, band:i64, clip_ix:i64) -> i64 effects(read,write,alloc,io)
+  if br.text_mode == UI_SCENE_VK_TEXT_HARFBUZZ
+    return __svb_emit_hb_text br fl tp tlen x y fscale rgba layer band clip_ix
+  end
+  return __svb_emit_bitmap_text br fl tp tlen x y fscale rgba layer band clip_ix
+end
+
 // Translate a laid-out `UiScene` (`sc.dl` + `sc.marks`) directly into `br.fl` (`UiFrameBuffers`)
 // with zero SW intermediate rasterization and zero steady-state warm-frame heap allocations.
 fn ui_scene_vk_encode (br:UiSceneVulkanBridge, sc:UiScene) -> i64 effects(read,write,alloc,io)
@@ -176,144 +642,225 @@ fn ui_scene_vk_encode (br:UiSceneVulkanBridge, sc:UiScene) -> i64 effects(read,w
 
   dl:UiSwDrawList = sc.dl
   fl:UiFrameBuffers = br.fl
-  ui_frame_buffers_clear fl sc.width sc.height (__svb_u8_f32 (ui_color_r th.bg)) (__svb_u8_f32 (ui_color_g th.bg)) (__svb_u8_f32 (ui_color_b th.bg)) (__svb_u8_f32 (ui_color_a th.bg))
-  fl.scale = br.scale
 
-  // 1. Copy deduplicated rounded-rect clips 1:1
-  cx_v:vec = dl.clip_x; cy_v:vec = dl.clip_y; cw_v:vec = dl.clip_w; ch_v:vec = dl.clip_h; cr_v:vec = dl.clip_r
-  for ci in 0..(dl.clip_cnt)
-    rf = f32_from_i64 cr_v[ci]
-    ui_frame_push_clip fl (f32_from_i64 cx_v[ci]) (f32_from_i64 cy_v[ci]) (f32_from_i64 cw_v[ci]) (f32_from_i64 ch_v[ci]) rf rf rf rf
-  end
+  for pass in 0..2
+    br.atlas_evicted = 0
+    ui_frame_buffers_clear fl sc.width sc.height (__svb_u8_f32 (ui_color_r th.bg)) (__svb_u8_f32 (ui_color_g th.bg)) (__svb_u8_f32 (ui_color_b th.bg)) (__svb_u8_f32 (ui_color_a th.bg))
+    fl.scale = br.scale
 
-  // 2. Translate every UI_CMD_* in `sc.dl` in exact SW bucket/emission order!
-  //    Within each layer (0=base, 1=overlay), bump `cur_bd` whenever a quad/shape follows
-  //    foreground text/strokes so overlays (toasts, popovers, menus) always paint strictly above.
-  kd_v:vec = dl.cmd_kind; cl_v:vec = dl.cmd_clip_ix
-  x0_v:vec = dl.cmd_x0; y0_v:vec = dl.cmd_y0; x1_v:vec = dl.cmd_x1; y1_v:vec = dl.cmd_y1
-  x2_v:vec = dl.cmd_x2; y2_v:vec = dl.cmd_y2
-  c1_v:vec = dl.cmd_color; c2_v:vec = dl.cmd_color2
-  a0_v:vec = dl.cmd_aux0; a1_v:vec = dl.cmd_aux1; a2_v:vec = dl.cmd_aux2
-  bh_v:vec = dl.band_head; cn_v:vec = dl.cmd_next
-  decl:UiDecl = sc.ui.decl
-  tbuf:bytes = decl.text_buf
-  tbuf_p = bytes_ptr tbuf
-  tbuf_n = bytes_len tbuf
+    // 1. Copy deduplicated rounded-rect clips 1:1
+    cx_v:vec = dl.clip_x; cy_v:vec = dl.clip_y; cw_v:vec = dl.clip_w; ch_v:vec = dl.clip_h; cr_v:vec = dl.clip_r
+    for ci in 0..(dl.clip_cnt)
+      rf = f32_from_i64 cr_v[ci]
+      ui_frame_push_clip fl (f32_from_i64 cx_v[ci]) (f32_from_i64 cy_v[ci]) (f32_from_i64 cw_v[ci]) (f32_from_i64 ch_v[ci]) rf rf rf rf
+    end
 
-  for ly_it in 0..2
-    cur_bd = 0
-    saw_fg = 0
-    fg_x0 = 0x7FFFFFFF; fg_y0 = 0x7FFFFFFF; fg_x1 = -0x7FFFFFFF; fg_y1 = -0x7FFFFFFF
-    for sw_bd in 0..256
-      idx = bh_v[(ly_it * 256) + sw_bd]
-      while idx >= 0
-        k = kd_v[idx]
-        ly = ly_it
-        cix = cl_v[idx]
-        col = c1_v[idx]; col2 = c2_v[idx]
-        // Spatial-overlap band splitting (mirrors `scene_metal.ultra` 9498365):
-        // Only bump GPU `cur_bd` when a subsequent bg primitive actually overlaps the bbox of
-        // earlier text/strokes in `cur_bd` — collapsing non-overlapping sibling widgets into a
-        // single instanced `vkCmdDraw` call while preserving exact overlay occlusion!
-        if saw_fg != 0
-          need_bump = 0
-          if k == UI_CMD_QUAD || k == UI_CMD_IMAGE
-            qx0 = x0_v[idx]; qy0 = y0_v[idx]; qx1 = qx0 + x1_v[idx]; qy1 = qy0 + y1_v[idx]
-            if qx0 < fg_x1 && qx1 > fg_x0 && qy0 < fg_y1 && qy1 > fg_y0; need_bump = 1; end
-          elif k == UI_CMD_CIRCLE
-            cx = x0_v[idx]; cy = y0_v[idx]; r = x1_v[idx]
-            if (cx - r) < fg_x1 && (cx + r) > fg_x0 && (cy - r) < fg_y1 && (cy + r) > fg_y0; need_bump = 1; end
-          elif k == UI_CMD_TRI
-            need_bump = 1
-          end
-          if need_bump != 0
-            if cur_bd < 248; cur_bd += 1; end
-            saw_fg = 0
-            fg_x0 = 0x7FFFFFFF; fg_y0 = 0x7FFFFFFF; fg_x1 = -0x7FFFFFFF; fg_y1 = -0x7FFFFFFF
+    // 2. Translate every UI_CMD_* in `sc.dl` in exact SW bucket/emission order!
+    kd_v:vec = dl.cmd_kind; cl_v:vec = dl.cmd_clip_ix
+    x0_v:vec = dl.cmd_x0; y0_v:vec = dl.cmd_y0; x1_v:vec = dl.cmd_x1; y1_v:vec = dl.cmd_y1
+    x2_v:vec = dl.cmd_x2; y2_v:vec = dl.cmd_y2
+    c1_v:vec = dl.cmd_color; c2_v:vec = dl.cmd_color2
+    a0_v:vec = dl.cmd_aux0; a1_v:vec = dl.cmd_aux1; a2_v:vec = dl.cmd_aux2
+    bh_v:vec = dl.band_head; cn_v:vec = dl.cmd_next
+    decl:UiDecl = sc.ui.decl
+    tbuf:bytes = decl.text_buf
+    tbuf_p = bytes_ptr tbuf
+    tbuf_n = bytes_len tbuf
+
+    for ly_it in 0..2
+      cur_bd = 0
+      saw_fg = 0
+      fg_x0 = 0x7FFFFFFF; fg_y0 = 0x7FFFFFFF; fg_x1 = -0x7FFFFFFF; fg_y1 = -0x7FFFFFFF
+      // LIB-3 pre-scan on overlay layer: detect fullscreen modal scrim so:
+      //  (a) pre-modal page overlays (`idx < scrim_idx`, e.g. popover/menu/tooltip/toast)
+      //      always paint UNDER the modal scrim instead of bleeding on top of the modal dialog,
+      //  (b) glass/frost only promotes dialog/sheet panels strictly above the scrim — never
+      //      the fullscreen backdrop scrim or small inner buttons.
+      scrim_sw_bd = -1
+      scrim_idx   = -1
+      if ly_it == 1
+        for sbd in 0..256
+          si = bh_v[256 + sbd]
+          while si >= 0
+            if kd_v[si] == UI_CMD_QUAD && x0_v[si] <= 0 && y0_v[si] <= 0 && x1_v[si] >= sc.width && y1_v[si] >= sc.height
+              scrim_sw_bd = sbd
+              scrim_idx   = si
+            end
+            si = cn_v[si]
           end
         end
-        bd = cur_bd
-        if k == UI_CMD_QUAD
-          x = x0_v[idx]; y = y0_v[idx]; w = x1_v[idx]; h = y1_v[idx]
-          rad = x2_v[idx]; bw = y2_v[idx]
-          ui_frame_push_quad_styled fl (f32_from_i64 x) (f32_from_i64 y) (f32_from_i64 w) (f32_from_i64 h) (f32_from_i64 rad) UI_QUAD_SOLID (f32_from_i64 bw) (__svb_u8_f32 (ui_color_r col2)) (__svb_u8_f32 (ui_color_g col2)) (__svb_u8_f32 (ui_color_b col2)) (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) (__svb_u8_f32 (ui_color_a col)) 0.0f32 0.0f32 0.0f32 0.0f32 ly bd cix
-        elif k == UI_CMD_TEXT
-          toff = a0_v[idx]; tlen = a1_v[idx]; fsc = a2_v[idx]
-          if tlen > 0 && toff >= 0 && (toff + tlen) <= tbuf_n
-            tx0 = x0_v[idx]; ty0 = y0_v[idx]
-            tsc = if fsc > 0 then fsc else 1 end
-            tx1 = tx0 + tlen * 8 * tsc + 4
-            ty1 = ty0 + 16 * tsc + 4
-            if tx0 < fg_x0; fg_x0 = tx0; end
-            if ty0 < fg_y0; fg_y0 = ty0; end
-            if tx1 > fg_x1; fg_x1 = tx1; end
-            if ty1 > fg_y1; fg_y1 = ty1; end
-            __svb_emit_bitmap_text br fl (tbuf_p + toff) tlen tx0 ty0 fsc col ly bd cix
-            saw_fg = 1
+      end
+      // When a fullscreen modal scrim is active on layer 1, run 2 sub-passes:
+      //   sub=0: pre-modal overlays (`idx < scrim_idx`) so they sit cleanly behind the scrim
+      //   sub=1: modal scrim (`idx == scrim_idx`) + modal dialog panel & controls (`idx > scrim_idx`)
+      n_sub = if scrim_idx >= 0 then 2 else 1 end
+      for sub in 0..n_sub
+        if sub == 1 && cur_bd < 248 && saw_fg != 0
+          cur_bd += 1
+          saw_fg = 0
+          fg_x0 = 0x7FFFFFFF; fg_y0 = 0x7FFFFFFF; fg_x1 = -0x7FFFFFFF; fg_y1 = -0x7FFFFFFF
+        end
+      for sw_bd in 0..256
+        idx = bh_v[(ly_it * 256) + sw_bd]
+        while idx >= 0
+          if scrim_idx >= 0
+            if sub == 0 && idx >= scrim_idx; idx = cn_v[idx]; continue; end
+            if sub == 1 && idx < scrim_idx;  idx = cn_v[idx]; continue; end
           end
-        elif k == UI_CMD_STROKE
-          x0 = x0_v[idx]; y0 = y0_v[idx]; x1 = x1_v[idx]; y1 = y1_v[idx]
-          sw = if a0_v[idx] > 0 then a0_v[idx] else 1 end
-          sx0 = (if x0 < x1 then x0 else x1 end) - sw; sx1 = (if x0 > x1 then x0 else x1 end) + sw
-          sy0 = (if y0 < y1 then y0 else y1 end) - sw; sy1 = (if y0 > y1 then y0 else y1 end) + sw
-          if sx0 < fg_x0; fg_x0 = sx0; end; if sy0 < fg_y0; fg_y0 = sy0; end
-          if sx1 > fg_x1; fg_x1 = sx1; end; if sy1 > fg_y1; fg_y1 = sy1; end
-          mx = ((f32_from_i64 x0) + (f32_from_i64 x1)) * 0.5f32
-          my = ((f32_from_i64 y0) + (f32_from_i64 y1)) * 0.5f32
-          ui_frame_push_stroke fl (f32_from_i64 x0) (f32_from_i64 y0) mx my (f32_from_i64 x1) (f32_from_i64 y1) (f32_from_i64 sw) 1.0f32 (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) (__svb_u8_f32 (ui_color_a col)) ly bd cix
-          saw_fg = 1
-        elif k == UI_CMD_BEZIER
-          sw = if a0_v[idx] > 0 then a0_v[idx] else 1 end
-          ft = if a2_v[idx] > 0 then a2_v[idx] else 1 end
-          fg_x0 = 0; fg_y0 = 0; fg_x1 = sc.width; fg_y1 = sc.height
-          ui_frame_push_stroke fl (f32_from_i64 x0_v[idx]) (f32_from_i64 y0_v[idx]) (f32_from_i64 x1_v[idx]) (f32_from_i64 y1_v[idx]) (f32_from_i64 x2_v[idx]) (f32_from_i64 y2_v[idx]) (f32_from_i64 sw) (f32_from_i64 ft) (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) (__svb_u8_f32 (ui_color_a col)) ly bd cix
-          saw_fg = 1
-        elif k == UI_CMD_TRI
-          ui_frame_push_tri fl (f32_from_i64 x0_v[idx]) (f32_from_i64 y0_v[idx]) (f32_from_i64 x1_v[idx]) (f32_from_i64 y1_v[idx]) (f32_from_i64 x2_v[idx]) (f32_from_i64 y2_v[idx]) (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) (__svb_u8_f32 (ui_color_a col)) ly bd cix
-        elif k == UI_CMD_CIRCLE
-          cx = x0_v[idx]; cy = y0_v[idx]; r = x1_v[idx]; bw = y1_v[idx]
-          if r > 0
-            fa = if bw > 0 then 0.0f32 else (__svb_u8_f32 (ui_color_a col)) end
-            ui_frame_push_quad_styled fl (f32_from_i64 (cx - r)) (f32_from_i64 (cy - r)) (f32_from_i64 (r * 2)) (f32_from_i64 (r * 2)) (f32_from_i64 r) UI_QUAD_SOLID (f32_from_i64 bw) (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) fa 0.0f32 0.0f32 0.0f32 0.0f32 ly bd cix
+          k = kd_v[idx]
+          ly = ly_it
+          cix = cl_v[idx]
+          col = c1_v[idx]; col2 = c2_v[idx]
+          if saw_fg != 0
+            need_bump = 0
+            if k == UI_CMD_QUAD || k == UI_CMD_IMAGE
+              qx0 = x0_v[idx]; qy0 = y0_v[idx]; qx1 = qx0 + x1_v[idx]; qy1 = qy0 + y1_v[idx]
+              if qx0 < fg_x1 && qx1 > fg_x0 && qy0 < fg_y1 && qy1 > fg_y0; need_bump = 1; end
+            elif k == UI_CMD_CIRCLE
+              cx = x0_v[idx]; cy = y0_v[idx]; r = x1_v[idx]
+              if (cx - r) < fg_x1 && (cx + r) > fg_x0 && (cy - r) < fg_y1 && (cy + r) > fg_y0; need_bump = 1; end
+            elif k == UI_CMD_TRI
+              need_bump = 1
+            end
+            if need_bump != 0
+              if cur_bd < 248; cur_bd += 1; end
+              saw_fg = 0
+              fg_x0 = 0x7FFFFFFF; fg_y0 = 0x7FFFFFFF; fg_x1 = -0x7FFFFFFF; fg_y1 = -0x7FFFFFFF
+            end
           end
-        elif k == UI_CMD_IMAGE
-          sw_tid = a0_v[idx]
-          if sw_tid > 0 && sw_tid <= 64 && sc.tex_store != 0
-            vtid = br.tex_map[sw_tid]
-            if vtid == 0
-              img_fb:UiFramebuffer = ui_sw_tex_get sc.tex_store sw_tid
-              if img_fb != 0 && (ui_vk_texture_upload br.vk sw_tid (bytes_ptr img_fb.pixels) img_fb.width img_fb.height) == UI_VK_OK
-                br.tex_map[sw_tid] = sw_tid
-                vtid = sw_tid
+          bd = cur_bd
+          if k == UI_CMD_QUAD
+            x = x0_v[idx]; y = y0_v[idx]; w = x1_v[idx]; h = y1_v[idx]
+            rad = x2_v[idx]; bw = y2_v[idx]
+            is_scrim = if ly == 1 && x <= 0 && y <= 0 && w >= sc.width && h >= sc.height then 1 else 0 end
+            is_panel = 0
+            if ly == 1 && br.frost_overlays != 0 && is_scrim == 0
+              if scrim_sw_bd >= 0
+                if sub == 1 && sw_bd > scrim_sw_bd && w >= 140 && h >= 64; is_panel = 1; end
+              elif (bw > 0 && h >= 48) || (w >= 140 && h >= 64)
+                is_panel = 1
               end
             end
-            if vtid > 0
-              u0 = (f32_from_i64 ((x2_v[idx] >> 16) & 65535)) / 1024.0f32
-              v0 = (f32_from_i64 (x2_v[idx] & 65535)) / 1024.0f32
-              u1 = (f32_from_i64 ((y2_v[idx] >> 16) & 65535)) / 1024.0f32
-              v1 = (f32_from_i64 (y2_v[idx] & 65535)) / 1024.0f32
-              ui_frame_push_image_tinted fl (f32_from_i64 x0_v[idx]) (f32_from_i64 y0_v[idx]) (f32_from_i64 x1_v[idx]) (f32_from_i64 y1_v[idx]) u0 v0 u1 v1 (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) (__svb_u8_f32 (ui_color_a col)) vtid ly bd cix
+            if is_panel != 0 && br.frost_overlays == 1
+              ui_frame_push_frost fl (f32_from_i64 x) (f32_from_i64 y) (f32_from_i64 w) (f32_from_i64 h) (f32_from_i64 rad) 8.0f32 (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) 0.62f32 (f32_from_i64 bw) (__svb_u8_f32 (ui_color_r col2)) (__svb_u8_f32 (ui_color_g col2)) (__svb_u8_f32 (ui_color_b col2)) bd cix
+            elif is_panel != 0 && br.frost_overlays == 2
+              ui_frame_push_glass fl (f32_from_i64 x) (f32_from_i64 y) (f32_from_i64 w) (f32_from_i64 h) (f32_from_i64 rad) 6.0f32 (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) 0.35f32 0.85f32 0.92f32 1.0f32 0.90f32 bd cix
+            else
+              ui_frame_push_quad_styled fl (f32_from_i64 x) (f32_from_i64 y) (f32_from_i64 w) (f32_from_i64 h) (f32_from_i64 rad) UI_QUAD_SOLID (f32_from_i64 bw) (__svb_u8_f32 (ui_color_r col2)) (__svb_u8_f32 (ui_color_g col2)) (__svb_u8_f32 (ui_color_b col2)) (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) (__svb_u8_f32 (ui_color_a col)) 0.0f32 0.0f32 0.0f32 0.0f32 ly bd cix
+              if is_scrim != 0 && cur_bd < 248
+                cur_bd += 1
+              end
+            end
+          elif k == UI_CMD_TEXT
+            toff = a0_v[idx]; tlen = a1_v[idx]; fsc = a2_v[idx]
+            if tlen > 0 && toff >= 0 && (toff + tlen) <= tbuf_n
+              tx0 = x0_v[idx]; ty0 = y0_v[idx]
+              tsc = if fsc > 0 then fsc else 1 end
+              tx1 = tx0 + tlen * 8 * tsc + 4
+              ty1 = ty0 + 16 * tsc + 4
+              if tx0 < fg_x0; fg_x0 = tx0; end
+              if ty0 < fg_y0; fg_y0 = ty0; end
+              if tx1 > fg_x1; fg_x1 = tx1; end
+              if ty1 > fg_y1; fg_y1 = ty1; end
+              erc = __svb_emit_text br fl (tbuf_p + toff) tlen tx0 ty0 tsc col ly bd cix
+              if erc == -2; break; end
+              saw_fg = 1
+            end
+          elif k == UI_CMD_STROKE
+            x0 = x0_v[idx]; y0 = y0_v[idx]; x1 = x1_v[idx]; y1 = y1_v[idx]
+            sw = if a0_v[idx] > 0 then a0_v[idx] else 1 end
+            sx0 = (if x0 < x1 then x0 else x1 end) - sw; sx1 = (if x0 > x1 then x0 else x1 end) + sw
+            sy0 = (if y0 < y1 then y0 else y1 end) - sw; sy1 = (if y0 > y1 then y0 else y1 end) + sw
+            if sx0 < fg_x0; fg_x0 = sx0; end; if sy0 < fg_y0; fg_y0 = sy0; end
+            if sx1 > fg_x1; fg_x1 = sx1; end; if sy1 > fg_y1; fg_y1 = sy1; end
+            mx = ((f32_from_i64 x0) + (f32_from_i64 x1)) * 0.5f32
+            my = ((f32_from_i64 y0) + (f32_from_i64 y1)) * 0.5f32
+            ui_frame_push_stroke fl (f32_from_i64 x0) (f32_from_i64 y0) mx my (f32_from_i64 x1) (f32_from_i64 y1) (f32_from_i64 sw) 1.0f32 (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) (__svb_u8_f32 (ui_color_a col)) ly bd cix
+            saw_fg = 1
+          elif k == UI_CMD_BEZIER
+            sw = if a0_v[idx] > 0 then a0_v[idx] else 1 end
+            ft = if a2_v[idx] > 0 then a2_v[idx] else 1 end
+            fg_x0 = 0; fg_y0 = 0; fg_x1 = sc.width; fg_y1 = sc.height
+            ui_frame_push_stroke fl (f32_from_i64 x0_v[idx]) (f32_from_i64 y0_v[idx]) (f32_from_i64 x1_v[idx]) (f32_from_i64 y1_v[idx]) (f32_from_i64 x2_v[idx]) (f32_from_i64 y2_v[idx]) (f32_from_i64 sw) (f32_from_i64 ft) (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) (__svb_u8_f32 (ui_color_a col)) ly bd cix
+            saw_fg = 1
+          elif k == UI_CMD_TRI
+            ui_frame_push_tri fl (f32_from_i64 x0_v[idx]) (f32_from_i64 y0_v[idx]) (f32_from_i64 x1_v[idx]) (f32_from_i64 y1_v[idx]) (f32_from_i64 x2_v[idx]) (f32_from_i64 y2_v[idx]) (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) (__svb_u8_f32 (ui_color_a col)) ly bd cix
+          elif k == UI_CMD_CIRCLE
+            cx = x0_v[idx]; cy = y0_v[idx]; r = x1_v[idx]; bw = y1_v[idx]
+            if r > 0
+              fa = if bw > 0 then 0.0f32 else (__svb_u8_f32 (ui_color_a col)) end
+              ui_frame_push_quad_styled fl (f32_from_i64 (cx - r)) (f32_from_i64 (cy - r)) (f32_from_i64 (r * 2)) (f32_from_i64 (r * 2)) (f32_from_i64 r) UI_QUAD_SOLID (f32_from_i64 bw) (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) fa 0.0f32 0.0f32 0.0f32 0.0f32 ly bd cix
+            end
+          elif k == UI_CMD_IMAGE
+            sw_tid = a0_v[idx]
+            if sw_tid > 0 && sw_tid <= 64 && sc.tex_store != 0
+              vtid = br.tex_map[sw_tid]
+              if vtid == 0
+                img_fb:UiFramebuffer = ui_sw_tex_get sc.tex_store sw_tid
+                if img_fb != 0 && (ui_vk_texture_upload br.vk sw_tid (bytes_ptr img_fb.pixels) img_fb.width img_fb.height) == UI_VK_OK
+                  br.tex_map[sw_tid] = sw_tid
+                  vtid = sw_tid
+                end
+              end
+              if vtid > 0
+                u0 = (f32_from_i64 ((x2_v[idx] >> 16) & 65535)) / 1024.0f32
+                v0 = (f32_from_i64 (x2_v[idx] & 65535)) / 1024.0f32
+                u1 = (f32_from_i64 ((y2_v[idx] >> 16) & 65535)) / 1024.0f32
+                v1 = (f32_from_i64 (y2_v[idx] & 65535)) / 1024.0f32
+                ui_frame_push_image_tinted fl (f32_from_i64 x0_v[idx]) (f32_from_i64 y0_v[idx]) (f32_from_i64 x1_v[idx]) (f32_from_i64 y1_v[idx]) u0 v0 u1 v1 (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) (__svb_u8_f32 (ui_color_a col)) vtid ly bd cix
+              end
             end
           end
+          idx = cn_v[idx]
         end
-        idx = cn_v[idx]
+        if br.atlas_evicted != 0; break; end
+      end
+      if br.atlas_evicted != 0; break; end
+      end
+      if br.atlas_evicted != 0; break; end
+    end
+
+    if br.atlas_evicted != 0 && pass == 0; continue; end
+
+    // 3. Apply local UiPaintMarks (band 250..251)
+    pm = sc.marks
+    if pm != 0 && pm.count > 0
+      pk:vec = pm.kind; px:vec = pm.x; py:vec = pm.y; pw:vec = pm.w; ph:vec = pm.h
+      pr:vec = pm.radius; pc:vec = pm.rgba; pto:vec = pm.txt_off; ptl:vec = pm.txt_len
+      ptp = bytes_ptr pm.txt_buf
+      for i in 0..(pm.count)
+        c = pc[i]
+        if pk[i] == UI_PAINT_RECT
+          ui_frame_push_quad fl (f32_from_i64 px[i]) (f32_from_i64 py[i]) (f32_from_i64 pw[i]) (f32_from_i64 ph[i]) (f32_from_i64 pr[i]) (__svb_u8_f32 (ui_color_r c)) (__svb_u8_f32 (ui_color_g c)) (__svb_u8_f32 (ui_color_b c)) (__svb_u8_f32 (ui_color_a c)) 0 250 (-1)
+        elif pk[i] == UI_PAINT_TEXT && ptl[i] > 0
+          __svb_emit_text br fl (ptp + pto[i]) ptl[i] px[i] py[i] 1 c 0 251 (-1)
+        end
       end
     end
+
+    // 4. Emit explicit Vulkan post-effect frost / Liquid Glass overlays on overlay layer 1
+    if br.post_cnt > 0
+      pk:vec = br.post_kind; px:vec = br.post_x; py:vec = br.post_y
+      pw:vec = br.post_w; ph:vec = br.post_h; pr:vec = br.post_rad
+      pt:vec = br.post_tint; pa:vec = br.post_aux; pbw:vec = br.post_bw
+      for pi in 0..(br.post_cnt)
+        tc = pt[pi]; ac = pa[pi]
+        if pk[pi] == 0
+          ui_frame_push_frost fl (f32_from_i64 px[pi]) (f32_from_i64 py[pi]) (f32_from_i64 pw[pi]) (f32_from_i64 ph[pi]) (f32_from_i64 pr[pi]) 8.0f32 (__svb_u8_f32 (ui_color_r tc)) (__svb_u8_f32 (ui_color_g tc)) (__svb_u8_f32 (ui_color_b tc)) (__svb_u8_f32 (ui_color_a tc)) (f32_from_i64 pbw[pi]) (__svb_u8_f32 (ui_color_r ac)) (__svb_u8_f32 (ui_color_g ac)) (__svb_u8_f32 (ui_color_b ac)) (240 + pi) (-1)
+        else
+          ui_frame_push_glass fl (f32_from_i64 px[pi]) (f32_from_i64 py[pi]) (f32_from_i64 pw[pi]) (f32_from_i64 ph[pi]) (f32_from_i64 pr[pi]) 6.0f32 (__svb_u8_f32 (ui_color_r tc)) (__svb_u8_f32 (ui_color_g tc)) (__svb_u8_f32 (ui_color_b tc)) (__svb_u8_f32 (ui_color_a tc)) (__svb_u8_f32 (ui_color_r ac)) (__svb_u8_f32 (ui_color_g ac)) (__svb_u8_f32 (ui_color_b ac)) (__svb_u8_f32 (ui_color_a ac)) (240 + pi) (-1)
+        end
+      end
+    end
+
+    break
   end
 
-  // 3. Apply local UiPaintMarks (band 250..251)
-  pm = sc.marks
-  if pm != 0 && pm.count > 0
-    pk:vec = pm.kind; px:vec = pm.x; py:vec = pm.y; pw:vec = pm.w; ph:vec = pm.h
-    pr:vec = pm.radius; pc:vec = pm.rgba; pto:vec = pm.txt_off; ptl:vec = pm.txt_len
-    ptp = bytes_ptr pm.txt_buf
-    for i in 0..(pm.count)
-      c = pc[i]
-      if pk[i] == UI_PAINT_RECT
-        ui_frame_push_quad fl (f32_from_i64 px[i]) (f32_from_i64 py[i]) (f32_from_i64 pw[i]) (f32_from_i64 ph[i]) (f32_from_i64 pr[i]) (__svb_u8_f32 (ui_color_r c)) (__svb_u8_f32 (ui_color_g c)) (__svb_u8_f32 (ui_color_b c)) (__svb_u8_f32 (ui_color_a c)) 0 250 (-1)
-      elif pk[i] == UI_PAINT_TEXT && ptl[i] > 0
-        __svb_emit_bitmap_text br fl (ptp + pto[i]) ptl[i] px[i] py[i] 1 c 0 251 (-1)
-      end
+  // 5. Upload dynamic HarfBuzz glyph atlas at most ONCE per frame when dirty (0 uploads on warm frames!)
+  if br.text_mode == UI_SCENE_VK_TEXT_HARFBUZZ && br.atlas_dirty != 0 && br.atlas_pix != 0 && br.bmp_atlas_ready == 0
+    if (ui_vk_atlas_upload br.vk (bytes_ptr br.atlas_pix) br.atlas_w br.atlas_h) == UI_VK_OK
+      br.atlas_dirty   = 0
+      br.atlas_uploads = br.atlas_uploads + 1
     end
   end
 

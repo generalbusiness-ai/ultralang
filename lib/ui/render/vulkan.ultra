@@ -169,6 +169,8 @@ struct UiVulkanSwapchain
   surface:      i64
   swapchain:    i64
   render_pass:  i64
+  rp_mid:       i64
+  rp_load:      i64
   format:       i64
   width:        i64
   height:       i64
@@ -181,6 +183,7 @@ struct UiVulkanSwapchain
   pipe_stroke:  i64
   pipe_glyph:   i64
   pipe_image:   i64
+  pipe_post:    i64
   presents:     i64
   mock_surf_id: i64
 end
@@ -210,13 +213,17 @@ struct UiVulkanCtx
   white_tex:         UiVulkanTexture
   atlas_tex:         UiVulkanTexture
   ext_texs:          vec   // up to 64 UiVulkanTexture slots
-  // Offscreen render pass & pipelines (`VK_FORMAT_R8G8B8A8_UNORM`)
+  // Offscreen render passes & pipelines (`VK_FORMAT_R8G8B8A8_UNORM`)
   rp_offscreen:      i64
+  rp_offscreen_load: i64
+  rp_blur:           i64
   pipe_quad:         i64
   pipe_tri:          i64
   pipe_stroke:       i64
   pipe_glyph:        i64
   pipe_image:        i64
+  pipe_blur:         i64
+  pipe_post:         i64
   // 6-deep in-flight command/fence/semaphore/SSBO ring (persistently mapped, zero per-frame sync stall)
   ring_idx:          i64
   ring_cmds:         i64[] // 6 VkCommandBuffer handles
@@ -230,6 +237,7 @@ struct UiVulkanCtx
   ring_clips_ptr:    i64[] // 6 persistently mapped CPU pointers
   ring_ds_ok:        i64[] // 6 descriptor-init flags (avoid per-frame vkUpdateDescriptorSets)
   ring_atlas_v:      i64[] // 6 cached atlas VkImageView per ring slot
+  ring_blur_v:       i64[] // 6 cached blur_src VkImageView per ring slot
   // Zero-alloc steady-state scratch arena (1024B) + sparse active-bucket table + 4-slot offscreen pool
   scr:               bytes
   scr_bmark:         i64[] // 512 generation-stamped marks (zero 512-entry clear loop/frame)
@@ -239,6 +247,11 @@ struct UiVulkanCtx
   pool_fb:           i64[] // 4 VkFramebuffer handles
   pool_stg:          vec   // 4 UiVulkanBuffer staging buffers (persistently mapped)
   pool_stg_ptr:      i64[] // 4 persistently mapped staging CPU pointers
+  pool_bsrc:         vec   // 4 lazy backdrop copy textures for 2-pass blur
+  pool_btmp:         vec   // 4 lazy blur-H intermediate textures
+  pool_bout:         vec   // 4 lazy blur-V output textures
+  pool_fb_btmp:      i64[] // 4 VkFramebuffer for blur-H
+  pool_fb_bout:      i64[] // 4 VkFramebuffer for blur-V
   pool_w:            i64[]
   pool_h:            i64[]
   pool_next:         i64
@@ -252,6 +265,9 @@ struct UiVulkanCtx
   sm_glyph_vs:       i64
   sm_glyph_fs:       i64
   sm_image_vs:       i64
+  sm_blur_vs:        i64
+  sm_blur_fs:        i64
+  sm_post_fs:        i64
   // Stats & optional mock ops
   offscreen_renders: i64
   mock_ops:          UiVulkanMockOps
@@ -319,6 +335,7 @@ struct UiVulkanCtx
   fn_cmd_barrier:       i64
   fn_cmd_copy_b2i:      i64
   fn_cmd_copy_i2b:      i64
+  fn_cmd_copy_img:      i64
   fn_queue_submit:      i64
   fn_queue_wait:        i64
   fn_create_fence:      i64
@@ -618,16 +635,16 @@ end
 
 // --- Render Pass, Shader Module & Graphics Pipeline Builders ---
 
-fn __uvk_create_render_pass (c:UiVulkanCtx, fmt:i64, final_layout:i64) -> i64 effects(read,write,alloc,io)
+fn __uvk_create_render_pass_ex (c:UiVulkanCtx, fmt:i64, load_op:i64, init_layout:i64, final_layout:i64, add_dep:i64) -> i64 effects(read,write,alloc,io)
   att = __uvk_z 36
   ap = bytes_ptr att
   __uvk_w32 ap 4  fmt
   __uvk_w32 ap 8  1 // 1 sample
-  __uvk_w32 ap 12 1 // LOAD_OP_CLEAR
+  __uvk_w32 ap 12 load_op
   __uvk_w32 ap 16 0 // STORE_OP_STORE
   __uvk_w32 ap 20 2 // stencil DONT_CARE
   __uvk_w32 ap 24 1 // stencil DONT_CARE
-  __uvk_w32 ap 28 _VK_LAYOUT_UNDEFINED
+  __uvk_w32 ap 28 init_layout
   __uvk_w32 ap 32 final_layout
 
   aref = __uvk_z 8
@@ -640,18 +657,25 @@ fn __uvk_create_render_pass (c:UiVulkanCtx, fmt:i64, final_layout:i64) -> i64 ef
   __uvk_w32 sp 24 1
   ptr_write_i64 sp 32 (bytes_ptr aref)
 
-  // External subpass dependency synchronizing prior COLOR_ATTACHMENT_WRITE / TRANSFER_READ
-  // against the next render pass's initial layout transition + COLOR_ATTACHMENT_WRITE
-  // (eliminates SYNC-HAZARD-WRITE-AFTER-WRITE across back-to-back async ring frames).
-  dep = __uvk_z 28
+  // External subpass dependencies:
+  //   dep0: EXTERNAL -> 0 (eliminates SYNC-HAZARD-WRITE-AFTER-WRITE across async ring frames)
+  //   dep1: 0 -> EXTERNAL (optional, for blur passes transitioning COLOR_ATT -> SHADER_READ_ONLY)
+  dep = __uvk_z 56
   dp = bytes_ptr dep
   __uvk_w32 dp 0  0xFFFFFFFF // VK_SUBPASS_EXTERNAL
   __uvk_w32 dp 4  0          // dstSubpass = 0
-  __uvk_w32 dp 8  0x1400     // VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | TRANSFER_BIT
-  __uvk_w32 dp 12 0x400      // VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
-  __uvk_w32 dp 16 0x900      // VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | TRANSFER_READ_BIT
-  __uvk_w32 dp 20 0x100      // VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+  __uvk_w32 dp 8  0x1400     // COLOR_ATTACHMENT_OUTPUT | TRANSFER
+  __uvk_w32 dp 12 0x400      // COLOR_ATTACHMENT_OUTPUT
+  __uvk_w32 dp 16 0x900      // COLOR_ATTACHMENT_WRITE | TRANSFER_READ
+  __uvk_w32 dp 20 0x100      // COLOR_ATTACHMENT_WRITE
   __uvk_w32 dp 24 0
+  __uvk_w32 dp 28 0
+  __uvk_w32 dp 32 0xFFFFFFFF
+  __uvk_w32 dp 36 _VK_PSTAGE_COLOR
+  __uvk_w32 dp 40 _VK_PSTAGE_FRAG
+  __uvk_w32 dp 44 _VK_ACCESS_COLOR_WRITE
+  __uvk_w32 dp 48 _VK_ACCESS_SHADER_READ
+  __uvk_w32 dp 52 0
 
   rpci = __uvk_z 64
   rp = bytes_ptr rpci
@@ -660,7 +684,7 @@ fn __uvk_create_render_pass (c:UiVulkanCtx, fmt:i64, final_layout:i64) -> i64 ef
   ptr_write_i64 rp 24 ap
   __uvk_w32 rp 32 1
   ptr_write_i64 rp 40 sp
-  __uvk_w32 rp 48 1
+  __uvk_w32 rp 48 (if add_dep != 0 then 2 else 1 end)
   ptr_write_i64 rp 56 dp
 
   out = array i64 1
@@ -669,6 +693,10 @@ fn __uvk_create_render_pass (c:UiVulkanCtx, fmt:i64, final_layout:i64) -> i64 ef
     return 0
   end
   return out[0]
+end
+
+fn __uvk_create_render_pass (c:UiVulkanCtx, fmt:i64, final_layout:i64) -> i64 effects(read,write,alloc,io)
+  return __uvk_create_render_pass_ex c fmt 1 _VK_LAYOUT_UNDEFINED final_layout 0
 end
 
 fn __uvk_create_fb (c:UiVulkanCtx, rp:i64, view:i64, w:i64, h:i64) -> i64 effects(read,write,alloc,io)
@@ -858,7 +886,7 @@ fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
 
   c = alloc UiVulkanCtx
   c.h_vk = h
-  c.scr           = __uvk_z 1024
+  c.scr           = __uvk_z 1152
   c.scr_bmark     = array i64 512
   c.scr_blist     = array i64 512
   c.scr_bgen      = 1
@@ -874,17 +902,28 @@ fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
   c.ring_clips_ptr = array i64 _VK_RING_N
   c.ring_ds_ok    = array i64 _VK_RING_N
   c.ring_atlas_v  = array i64 _VK_RING_N
+  c.ring_blur_v   = array i64 _VK_RING_N
   c.pool_rt       = vec_new _VK_OFF_POOL_N
   c.pool_fb       = array i64 _VK_OFF_POOL_N
   c.pool_stg      = vec_new _VK_OFF_POOL_N
   c.pool_stg_ptr  = array i64 _VK_OFF_POOL_N
+  c.pool_bsrc     = vec_new _VK_OFF_POOL_N
+  c.pool_btmp     = vec_new _VK_OFF_POOL_N
+  c.pool_bout     = vec_new _VK_OFF_POOL_N
+  c.pool_fb_btmp  = array i64 _VK_OFF_POOL_N
+  c.pool_fb_bout  = array i64 _VK_OFF_POOL_N
   c.pool_w        = array i64 _VK_OFF_POOL_N
   c.pool_h        = array i64 _VK_OFF_POOL_N
   c.pool_next     = 0
   for pi in 0.._VK_OFF_POOL_N
     vec_push c.pool_rt 0
     vec_push c.pool_stg 0
-    c.pool_fb[pi] = 0; c.pool_stg_ptr[pi] = 0; c.pool_w[pi] = 0; c.pool_h[pi] = 0
+    vec_push c.pool_bsrc 0
+    vec_push c.pool_btmp 0
+    vec_push c.pool_bout 0
+    c.pool_fb[pi] = 0; c.pool_stg_ptr[pi] = 0
+    c.pool_fb_btmp[pi] = 0; c.pool_fb_bout[pi] = 0
+    c.pool_w[pi] = 0; c.pool_h[pi] = 0
   end
   for ri in 0.._VK_RING_N
     vec_push c.ring_inst 0
@@ -892,7 +931,7 @@ fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
     c.ring_cmds[ri] = 0; c.ring_fences[ri] = 0; c.ring_in_flight[ri] = 0
     c.ring_sem_acq[ri] = 0; c.ring_sem_ren[ri] = 0
     c.ring_inst_ptr[ri] = 0; c.ring_clips_ptr[ri] = 0
-    c.ring_ds_ok[ri] = 0; c.ring_atlas_v[ri] = 0
+    c.ring_ds_ok[ri] = 0; c.ring_atlas_v[ri] = 0; c.ring_blur_v[ri] = 0
   end
   c.ext_texs   = vec_new 64
   c.desc_sets  = vec_new 96
@@ -961,6 +1000,7 @@ fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
   c.fn_cmd_barrier      = dl_sym h "vkCmdPipelineBarrier"
   c.fn_cmd_copy_b2i     = dl_sym h "vkCmdCopyBufferToImage"
   c.fn_cmd_copy_i2b     = dl_sym h "vkCmdCopyImageToBuffer"
+  c.fn_cmd_copy_img     = dl_sym h "vkCmdCopyImage"
   c.fn_queue_submit     = dl_sym h "vkQueueSubmit"
   c.fn_queue_wait       = dl_sym h "vkQueueWaitIdle"
   c.fn_create_fence     = dl_sym h "vkCreateFence"
@@ -1314,19 +1354,66 @@ fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
   c.sm_glyph_vs  = __uvk_create_shader c (ui_vk_spirv_glyph_vs)
   c.sm_glyph_fs  = __uvk_create_shader c (ui_vk_spirv_glyph_fs)
   c.sm_image_vs  = __uvk_create_shader c (ui_vk_spirv_image_vs)
+  c.sm_blur_vs   = __uvk_create_shader c (ui_vk_spirv_blur_vs)
+  c.sm_blur_fs   = __uvk_create_shader c (ui_vk_spirv_blur_fs)
+  c.sm_post_fs   = __uvk_create_shader c (ui_vk_spirv_post_fs)
 
-  c.rp_offscreen = __uvk_create_render_pass c _VK_FMT_R8G8B8A8_UNORM _VK_LAYOUT_COLOR_ATT
-  c.pipe_quad    = __uvk_create_pipeline c c.rp_offscreen c.sm_quad_vs   c.sm_quad_fs
-  c.pipe_tri     = __uvk_create_pipeline c c.rp_offscreen c.sm_tri_vs    c.sm_tri_fs
-  c.pipe_stroke  = __uvk_create_pipeline c c.rp_offscreen c.sm_stroke_vs c.sm_stroke_fs
-  c.pipe_glyph   = __uvk_create_pipeline c c.rp_offscreen c.sm_glyph_vs  c.sm_glyph_fs
-  c.pipe_image   = __uvk_create_pipeline c c.rp_offscreen c.sm_image_vs  c.sm_glyph_fs
+  c.rp_offscreen      = __uvk_create_render_pass c _VK_FMT_R8G8B8A8_UNORM _VK_LAYOUT_COLOR_ATT
+  c.rp_offscreen_load = __uvk_create_render_pass_ex c _VK_FMT_R8G8B8A8_UNORM 0 _VK_LAYOUT_COLOR_ATT _VK_LAYOUT_COLOR_ATT 0
+  c.rp_blur           = __uvk_create_render_pass_ex c _VK_FMT_R8G8B8A8_UNORM 2 _VK_LAYOUT_UNDEFINED _VK_LAYOUT_SHADER_RO 1
+  c.pipe_quad         = __uvk_create_pipeline c c.rp_offscreen c.sm_quad_vs   c.sm_quad_fs
+  c.pipe_tri          = __uvk_create_pipeline c c.rp_offscreen c.sm_tri_vs    c.sm_tri_fs
+  c.pipe_stroke       = __uvk_create_pipeline c c.rp_offscreen c.sm_stroke_vs c.sm_stroke_fs
+  c.pipe_glyph        = __uvk_create_pipeline c c.rp_offscreen c.sm_glyph_vs  c.sm_glyph_fs
+  c.pipe_image        = __uvk_create_pipeline c c.rp_offscreen c.sm_image_vs  c.sm_glyph_fs
+  c.pipe_blur         = __uvk_create_pipeline c c.rp_blur      c.sm_blur_vs   c.sm_blur_fs
+  c.pipe_post         = __uvk_create_pipeline c c.rp_offscreen c.sm_quad_vs   c.sm_post_fs
 
-  if c.pipe_quad == 0 || c.pipe_tri == 0 || c.pipe_stroke == 0 || c.pipe_glyph == 0 || c.pipe_image == 0
+  if c.pipe_quad == 0 || c.pipe_tri == 0 || c.pipe_stroke == 0 || c.pipe_glyph == 0 || c.pipe_image == 0 || c.pipe_blur == 0 || c.pipe_post == 0
     ui_vk_close c
     return 0
   end
   return c
+end
+
+fn __uvk_pool_free_blur (c:UiVulkanCtx, pi:i64) -> i64 effects(read,write,alloc,io)
+  if c.pool_fb_btmp[pi] != 0; ffi_call(c.fn_destroy_fb, c.device, c.pool_fb_btmp[pi], 0); c.pool_fb_btmp[pi] = 0; end
+  if c.pool_fb_bout[pi] != 0; ffi_call(c.fn_destroy_fb, c.device, c.pool_fb_bout[pi], 0); c.pool_fb_bout[pi] = 0; end
+  bs:UiVulkanTexture = c.pool_bsrc[pi]; if bs != 0; __uvk_tex_destroy c bs; c.pool_bsrc[pi] = 0; end
+  bt:UiVulkanTexture = c.pool_btmp[pi]; if bt != 0; __uvk_tex_destroy c bt; c.pool_btmp[pi] = 0; end
+  bo:UiVulkanTexture = c.pool_bout[pi]; if bo != 0; __uvk_tex_destroy c bo; c.pool_bout[pi] = 0; end
+  for ri in 0.._VK_RING_N; c.ring_blur_v[ri] = 0; end
+  return 0
+end
+
+fn __uvk_pool_ensure_blur (c:UiVulkanCtx, pi:i64) -> i64 effects(read,write,alloc,io)
+  if pi < 0 || pi >= _VK_OFF_POOL_N; return 0; end
+  if c.pool_fb_bout[pi] != 0 && c.pool_bsrc[pi] != 0; return 1; end
+  w = c.pool_w[pi]; h = c.pool_h[pi]
+  if w <= 0 || h <= 0; return 0; end
+  bs = __uvk_img_create c w h _VK_FMT_R8G8B8A8_UNORM (_VK_IMG_TRANSFER_DST | _VK_IMG_SAMPLED)
+  bt = __uvk_img_create c w h _VK_FMT_R8G8B8A8_UNORM (_VK_IMG_COLOR_ATT | _VK_IMG_SAMPLED)
+  bo = __uvk_img_create c w h _VK_FMT_R8G8B8A8_UNORM (_VK_IMG_COLOR_ATT | _VK_IMG_SAMPLED)
+  if bs == 0 || bt == 0 || bo == 0
+    if bs != 0; __uvk_tex_destroy c bs; end
+    if bt != 0; __uvk_tex_destroy c bt; end
+    if bo != 0; __uvk_tex_destroy c bo; end
+    return 0
+  end
+  fb_t = __uvk_create_fb c c.rp_blur bt.view w h
+  fb_o = __uvk_create_fb c c.rp_blur bo.view w h
+  if fb_t == 0 || fb_o == 0
+    if fb_t != 0; ffi_call(c.fn_destroy_fb, c.device, fb_t, 0); end
+    if fb_o != 0; ffi_call(c.fn_destroy_fb, c.device, fb_o, 0); end
+    __uvk_tex_destroy c bs; __uvk_tex_destroy c bt; __uvk_tex_destroy c bo
+    return 0
+  end
+  c.pool_bsrc[pi]    = bs
+  c.pool_btmp[pi]    = bt
+  c.pool_bout[pi]    = bo
+  c.pool_fb_btmp[pi] = fb_t
+  c.pool_fb_bout[pi] = fb_o
+  return 1
 end
 
 fn ui_vk_close (c:UiVulkanCtx) -> i64 effects(read,write,alloc,io)
@@ -1349,6 +1436,7 @@ fn ui_vk_close (c:UiVulkanCtx) -> i64 effects(read,write,alloc,io)
         if c.pool_fb[pi] != 0; ffi_call(c.fn_destroy_fb, c.device, c.pool_fb[pi], 0); c.pool_fb[pi] = 0; end
         rt:UiVulkanTexture = c.pool_rt[pi]
         if rt != 0; __uvk_tex_destroy c rt; c.pool_rt[pi] = 0; end
+        __uvk_pool_free_blur c pi
       end
     end
     if c.ring_inst != 0
@@ -1381,7 +1469,11 @@ fn ui_vk_close (c:UiVulkanCtx) -> i64 effects(read,write,alloc,io)
     if c.pipe_stroke != 0;  ffi_call(c.fn_destroy_pipe, c.device, c.pipe_stroke, 0); end
     if c.pipe_glyph != 0;   ffi_call(c.fn_destroy_pipe, c.device, c.pipe_glyph, 0); end
     if c.pipe_image != 0;   ffi_call(c.fn_destroy_pipe, c.device, c.pipe_image, 0); end
+    if c.pipe_blur != 0;    ffi_call(c.fn_destroy_pipe, c.device, c.pipe_blur, 0); end
+    if c.pipe_post != 0;    ffi_call(c.fn_destroy_pipe, c.device, c.pipe_post, 0); end
     if c.rp_offscreen != 0; ffi_call(c.fn_destroy_rp, c.device, c.rp_offscreen, 0); end
+    if c.rp_offscreen_load != 0; ffi_call(c.fn_destroy_rp, c.device, c.rp_offscreen_load, 0); end
+    if c.rp_blur != 0;      ffi_call(c.fn_destroy_rp, c.device, c.rp_blur, 0); end
     if c.sm_quad_vs != 0;   ffi_call(c.fn_destroy_sm, c.device, c.sm_quad_vs, 0); end
     if c.sm_quad_fs != 0;   ffi_call(c.fn_destroy_sm, c.device, c.sm_quad_fs, 0); end
     if c.sm_tri_vs != 0;    ffi_call(c.fn_destroy_sm, c.device, c.sm_tri_vs, 0); end
@@ -1391,6 +1483,9 @@ fn ui_vk_close (c:UiVulkanCtx) -> i64 effects(read,write,alloc,io)
     if c.sm_glyph_vs != 0;  ffi_call(c.fn_destroy_sm, c.device, c.sm_glyph_vs, 0); end
     if c.sm_glyph_fs != 0;  ffi_call(c.fn_destroy_sm, c.device, c.sm_glyph_fs, 0); end
     if c.sm_image_vs != 0;  ffi_call(c.fn_destroy_sm, c.device, c.sm_image_vs, 0); end
+    if c.sm_blur_vs != 0;   ffi_call(c.fn_destroy_sm, c.device, c.sm_blur_vs, 0); end
+    if c.sm_blur_fs != 0;   ffi_call(c.fn_destroy_sm, c.device, c.sm_blur_fs, 0); end
+    if c.sm_post_fs != 0;   ffi_call(c.fn_destroy_sm, c.device, c.sm_post_fs, 0); end
     if c.sampler_nearest != 0; ffi_call(c.fn_destroy_sampler, c.device, c.sampler_nearest, 0); end
     if c.sampler != 0;      ffi_call(c.fn_destroy_sampler, c.device, c.sampler, 0); end
     if c.desc_pool != 0;    ffi_call(c.fn_destroy_dp, c.device, c.desc_pool, 0); end
@@ -1505,183 +1600,53 @@ fn __uvk_ring_acquire (c:UiVulkanCtx) -> i64 effects(read,write,alloc,io)
   return slot
 end
 
-// Record `fl` into `ring_cmds[slot]` using persistently mapped `ring_inst[slot]` / `ring_clips[slot]`,
-// sparse generation-stamped active buckets, contiguous-run instanced `vkCmdDraw`, and cached binds.
-fn __uvk_record_frame (c:UiVulkanCtx, slot:i64, cmd:i64, rp:i64, fb_h:i64, width:i64, height:i64, fl:UiFrameBuffers, clear_r:f32, clear_g:f32, clear_b:f32, clear_a:f32, p_quad:i64, p_tri:i64, p_stroke:i64, p_glyph:i64, p_image:i64) -> i64 effects(read,write,alloc,io)
-  base = bytes_ptr c.scr
-
-  // 1. Copy clips & instances directly into persistently mapped ring SSBOs (ZERO vkMapMemory!).
-  // Clamp counts/bytes to fixed SSBO slice capacities so oversized frames never read stale/OOB memory.
-  clip_bytes = if fl.clips != 0 then (bytes_len fl.clips) else 0 end
-  if clip_bytes > _VK_SZ_CLIPS; clip_bytes = _VK_SZ_CLIPS; end
-  if clip_bytes > 0
-    mem_copy c.ring_clips_ptr[slot] (bytes_ptr fl.clips) clip_bytes
-  end
-
-  dst_base = c.ring_inst_ptr[slot]
+// Emit contiguous instanced draw runs for active buckets in `[b_lo, b_hi]` with bind dedup.
+fn __uvk_emit_buckets (c:UiVulkanCtx, slot:i64, cmd:i64, fl:UiFrameBuffers, blist:i64[], act_cnt:i64, b_lo:i64, b_hi:i64, qp:i64, tp:i64, sp:i64, ip:i64, gp:i64, p_quad:i64, p_tri:i64, p_stroke:i64, p_glyph:i64, p_image:i64, p_post:i64, ds_q:i64, ds_t:i64, ds_s:i64, ds_g:i64, ds_im:i64, ds_post:i64, wview:i64, ds_base:i64) -> i64 effects(read,write,alloc,io)
+  base      = bytes_ptr c.scr
   q_cnt  = fl.quad_count;   if q_cnt * 80 > _VK_SZ_QUAD;     q_cnt  = _VK_SZ_QUAD / 80;    end
   t_cnt  = fl.tri_count;    if t_cnt * 64 > _VK_SZ_TRI;      t_cnt  = _VK_SZ_TRI / 64;     end
   s_cnt  = fl.stroke_count; if s_cnt * 64 > _VK_SZ_STROKE;   s_cnt  = _VK_SZ_STROKE / 64;  end
   g_cnt  = fl.glyph_count;  if g_cnt * 32 > _VK_SZ_GLYPH;    g_cnt  = _VK_SZ_GLYPH / 32;   end
   im_cnt = fl.image_count;  if im_cnt * 64 > _VK_SZ_IMAGE;   im_cnt = _VK_SZ_IMAGE / 64;   end
-  q_bytes  = if fl.quads   != 0 then (bytes_len fl.quads)   else 0 end; if q_bytes  > q_cnt * 80;  q_bytes  = q_cnt * 80;  end
-  t_bytes  = if fl.tris    != 0 then (bytes_len fl.tris)    else 0 end; if t_bytes  > t_cnt * 64;  t_bytes  = t_cnt * 64;  end
-  s_bytes  = if fl.strokes != 0 then (bytes_len fl.strokes) else 0 end; if s_bytes  > s_cnt * 64;  s_bytes  = s_cnt * 64;  end
-  g_bytes  = if fl.glyphs  != 0 then (bytes_len fl.glyphs)  else 0 end; if g_bytes  > g_cnt * 32;  g_bytes  = g_cnt * 32;  end
-  im_bytes = if fl.images  != 0 then (bytes_len fl.images)  else 0 end; if im_bytes > im_cnt * 64; im_bytes = im_cnt * 64; end
-  if q_bytes  > 0; mem_copy (dst_base + _VK_OFF_QUAD)   (bytes_ptr fl.quads)   q_bytes;  end
-  if t_bytes  > 0; mem_copy (dst_base + _VK_OFF_TRI)    (bytes_ptr fl.tris)    t_bytes;  end
-  if s_bytes  > 0; mem_copy (dst_base + _VK_OFF_STROKE) (bytes_ptr fl.strokes) s_bytes;  end
-  if g_bytes  > 0; mem_copy (dst_base + _VK_OFF_GLYPH)  (bytes_ptr fl.glyphs)  g_bytes;  end
-  if im_bytes > 0; mem_copy (dst_base + _VK_OFF_IMAGE)  (bytes_ptr fl.images)  im_bytes; end
-
-  // 2. Lazily initialize the 5 fixed descriptor sets for this ring slot ONCE (ZERO vkUpdateDescriptorSets/frame!)
-  wview = if c.white_tex != 0 then c.white_tex.view else 0 end
-  aview = if c.atlas_tex != 0 then c.atlas_tex.view else wview end
-  ds_base = slot * 16
-  ds_q  = c.desc_sets[ds_base + 0]
-  ds_t  = c.desc_sets[ds_base + 1]
-  ds_s  = c.desc_sets[ds_base + 2]
-  ds_g  = c.desc_sets[ds_base + 3]
-  ds_im = c.desc_sets[ds_base + 4]
-  if c.ring_ds_ok[slot] == 0
-    __uvk_update_ds_slot c slot ds_q  _VK_OFF_QUAD   _VK_SZ_QUAD   wview c.sampler
-    __uvk_update_ds_slot c slot ds_t  _VK_OFF_TRI    _VK_SZ_TRI    wview c.sampler
-    __uvk_update_ds_slot c slot ds_s  _VK_OFF_STROKE _VK_SZ_STROKE wview c.sampler
-    __uvk_update_ds_slot c slot ds_g  _VK_OFF_GLYPH  _VK_SZ_GLYPH  aview c.sampler_nearest
-    __uvk_update_ds_slot c slot ds_im _VK_OFF_IMAGE  _VK_SZ_IMAGE  wview c.sampler
-    c.ring_ds_ok[slot]   = 1
-    c.ring_atlas_v[slot] = aview
-  elif c.ring_atlas_v[slot] != aview
-    __uvk_update_ds_slot c slot ds_g  _VK_OFF_GLYPH  _VK_SZ_GLYPH  aview c.sampler_nearest
-    c.ring_atlas_v[slot] = aview
-  end
-
-  // 3. Begin render pass (zero-alloc scratch)
-  clr = base + 288
-  __uvk_wf32 clr 0  clear_r
-  __uvk_wf32 clr 4  clear_g
-  __uvk_wf32 clr 8  clear_b
-  __uvk_wf32 clr 12 clear_a
-
-  rpp = base + 304
-  __uvk_zero_mem rpp 64
-  __uvk_w32 rpp 0 _VK_STYPE_RP_BEGIN_INFO
-  ptr_write_i64 rpp 16 rp
-  ptr_write_i64 rpp 24 fb_h
-  __uvk_w32 rpp 40 width
-  __uvk_w32 rpp 44 height
-  __uvk_w32 rpp 48 1
-  ptr_write_i64 rpp 56 clr
-  ffi_call(c.fn_cmd_begin_rp, cmd, rpp, 0)
-
-  // Dynamic viewport + scissor
-  vp = base + 368
-  __uvk_zero_mem vp 24
-  __uvk_wf32 vp 8  (f32_from_f64 (__f64_from_i64 width))
-  __uvk_wf32 vp 12 (f32_from_f64 (__f64_from_i64 height))
-  __uvk_wf32 vp 20 (f32_from_f64 1.0)
-  ffi_call(c.fn_cmd_set_vp, cmd, 0, 1, vp)
-
-  sc = base + 392
-  __uvk_zero_mem sc 16
-  __uvk_w32 sc 8  width
-  __uvk_w32 sc 12 height
-  ffi_call(c.fn_cmd_set_sc, cmd, 0, 1, sc)
-
-  // Push constants: { vec2 viewport, u32 clip_count, f32 scale }
-  pc = base + 408
-  __uvk_wf32 pc 0  (f32_from_f64 (__f64_from_i64 fl.width))
-  __uvk_wf32 pc 4  (f32_from_f64 (__f64_from_i64 fl.height))
-  __uvk_w32  pc 8  fl.clip_count
-  sc_f = if fl.scale > 0.0f32 then fl.scale else 1.0f32 end
-  __uvk_wf32 pc 12 sc_f
-  ffi_call(c.fn_cmd_push_const, cmd, c.pipe_layout, _VK_STAGE_ALL_GFX, 0, 16, pc)
-
-  // 4. Sparse generation-stamped active bucket discovery (ZERO 512-entry clear/scan!)
-  gen = c.scr_bgen + 1
-  c.scr_bgen = gen
-  bmark = c.scr_bmark
-  blist = c.scr_blist
-  act_cnt = 0
-
-  qp = if fl.quads   != 0 then (bytes_ptr fl.quads)   else 0 end
-  tp = if fl.tris    != 0 then (bytes_ptr fl.tris)    else 0 end
-  sp = if fl.strokes != 0 then (bytes_ptr fl.strokes) else 0 end
-  ip = if fl.images  != 0 then (bytes_ptr fl.images)  else 0 end
-  gp = if fl.glyphs  != 0 then (bytes_ptr fl.glyphs)  else 0 end
-
-  for qi in 0..q_cnt
-    flg = __uvk_r32 qp (qi * 80 + 36)
-    bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
-    if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
-  end
-  for ti in 0..t_cnt
-    flg = __uvk_r32 tp (ti * 64 + 48)
-    bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
-    if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
-  end
-  for si in 0..s_cnt
-    flg = __uvk_r32 sp (si * 64 + 56)
-    bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
-    if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
-  end
-  for ii in 0..im_cnt
-    flg = __uvk_r32 ip (ii * 64 + 60)
-    bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
-    if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
-  end
-  for gi in 0..g_cnt
-    flg = __uvk_r32 gp (gi * 32 + 28)
-    bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
-    if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
-  end
-
-  // Insertion-sort sparse active buckets (typically 1..6 entries)
-  for ai in 1..act_cnt
-    kv = blist[ai]
-    aj = ai - 1
-    while aj >= 0 && blist[aj] > kv
-      blist[aj + 1] = blist[aj]
-      aj -= 1
-    end
-    blist[aj + 1] = kv
-  end
-
-  // 5. Emit contiguous instanced draw runs per sparse active bucket with bind deduplication!
-  // Per-frame external texture descriptor-set cache in `c.scr[800..975]` (11 x {view, ds}) so
-  // multiple image instances referencing the same `tex_id` reuse one descriptor set (zero alloc!).
   ds_arr    = base + 752
   tex_cache = base + 800
   tex_cache_n = 0
   last_pipe = 0
   last_ds   = 0
-  next_ds   = ds_base + 5
+  next_ds   = ds_base + 8
   ds_lim    = ds_base + 16
 
   for ai in 0..act_cnt
     bucket = blist[ai]
+    if bucket < b_lo || bucket > b_hi; continue; end
     lay = bucket >> 8
     bnd = bucket & 255
 
-    // Quads: collapse contiguous matching indices into ONE instanced `vkCmdDraw`!
+    // Quads: collapse contiguous matching indices with same shader (solid/grad vs frost/glass)
     if q_cnt > 0
       qi = 0
       while qi < q_cnt
         flg = __uvk_r32 qp (qi * 80 + 36)
         if (ui_gpu_flags_layer flg) == lay && (ui_gpu_flags_band flg) == bnd
+          k0 = __uvk_r32 qp (qi * 80 + 32)
+          post0 = if (k0 == UI_QUAD_FROST || k0 == UI_QUAD_GLASS) && p_post != 0 && ds_post != 0 then 1 else 0 end
           run_s = qi
           qi += 1
           while qi < q_cnt
             f2 = __uvk_r32 qp (qi * 80 + 36)
             if (ui_gpu_flags_layer f2) != lay || (ui_gpu_flags_band f2) != bnd; break; end
+            k2 = __uvk_r32 qp (qi * 80 + 32)
+            post2 = if (k2 == UI_QUAD_FROST || k2 == UI_QUAD_GLASS) && p_post != 0 && ds_post != 0 then 1 else 0 end
+            if post2 != post0; break; end
             qi += 1
           end
-          if last_pipe != p_quad; ffi_call(c.fn_cmd_bind_pipe, cmd, 0, p_quad); last_pipe = p_quad; end
-          if last_ds != ds_q
-            ptr_write_i64 ds_arr 0 ds_q
+          up = if post0 != 0 then p_post else p_quad end
+          ud = if post0 != 0 then ds_post else ds_q end
+          if last_pipe != up; ffi_call(c.fn_cmd_bind_pipe, cmd, 0, up); last_pipe = up; end
+          if last_ds != ud
+            ptr_write_i64 ds_arr 0 ud
             ffi_call(c.fn_cmd_bind_ds, cmd, 0, c.pipe_layout, 0, 1, ds_arr, 0, 0)
-            last_ds = ds_q
+            last_ds = ud
           end
           ffi_call(c.fn_cmd_draw, cmd, 6, (qi - run_s), 0, run_s)
         else
@@ -1811,7 +1776,271 @@ fn __uvk_record_frame (c:UiVulkanCtx, slot:i64, cmd:i64, rp:i64, fb_h:i64, width
       end
     end
   end
+  return 0
+end
 
+// Record `fl` into `ring_cmds[slot]` using persistently mapped `ring_inst[slot]` / `ring_clips[slot]`,
+// sparse generation-stamped active buckets, contiguous-run instanced `vkCmdDraw`, cached binds,
+// and optional 2-pass separable Gaussian blur + Liquid Glass (`UI_QUAD_FROST`/`UI_QUAD_GLASS`).
+fn __uvk_record_frame (c:UiVulkanCtx, slot:i64, cmd:i64, rp:i64, rp_mid:i64, rp_load:i64, fb_h:i64, rt_img:i64, blur_ps:i64, width:i64, height:i64, fl:UiFrameBuffers, clear_r:f32, clear_g:f32, clear_b:f32, clear_a:f32, p_quad:i64, p_tri:i64, p_stroke:i64, p_glyph:i64, p_image:i64, p_post:i64) -> i64 effects(read,write,alloc,io)
+  base = bytes_ptr c.scr
+
+  // 1. Copy clips & instances directly into persistently mapped ring SSBOs (ZERO vkMapMemory!).
+  // Clamp counts/bytes to fixed SSBO slice capacities so oversized frames never read stale/OOB memory.
+  clip_bytes = if fl.clips != 0 then (bytes_len fl.clips) else 0 end
+  if clip_bytes > _VK_SZ_CLIPS; clip_bytes = _VK_SZ_CLIPS; end
+  if clip_bytes > 0
+    mem_copy c.ring_clips_ptr[slot] (bytes_ptr fl.clips) clip_bytes
+  end
+
+  dst_base = c.ring_inst_ptr[slot]
+  q_cnt  = fl.quad_count;   if q_cnt * 80 > _VK_SZ_QUAD;     q_cnt  = _VK_SZ_QUAD / 80;    end
+  t_cnt  = fl.tri_count;    if t_cnt * 64 > _VK_SZ_TRI;      t_cnt  = _VK_SZ_TRI / 64;     end
+  s_cnt  = fl.stroke_count; if s_cnt * 64 > _VK_SZ_STROKE;   s_cnt  = _VK_SZ_STROKE / 64;  end
+  g_cnt  = fl.glyph_count;  if g_cnt * 32 > _VK_SZ_GLYPH;    g_cnt  = _VK_SZ_GLYPH / 32;   end
+  im_cnt = fl.image_count;  if im_cnt * 64 > _VK_SZ_IMAGE;   im_cnt = _VK_SZ_IMAGE / 64;   end
+  q_bytes  = if fl.quads   != 0 then (bytes_len fl.quads)   else 0 end; if q_bytes  > q_cnt * 80;  q_bytes  = q_cnt * 80;  end
+  t_bytes  = if fl.tris    != 0 then (bytes_len fl.tris)    else 0 end; if t_bytes  > t_cnt * 64;  t_bytes  = t_cnt * 64;  end
+  s_bytes  = if fl.strokes != 0 then (bytes_len fl.strokes) else 0 end; if s_bytes  > s_cnt * 64;  s_bytes  = s_cnt * 64;  end
+  g_bytes  = if fl.glyphs  != 0 then (bytes_len fl.glyphs)  else 0 end; if g_bytes  > g_cnt * 32;  g_bytes  = g_cnt * 32;  end
+  im_bytes = if fl.images  != 0 then (bytes_len fl.images)  else 0 end; if im_bytes > im_cnt * 64; im_bytes = im_cnt * 64; end
+  if q_bytes  > 0; mem_copy (dst_base + _VK_OFF_QUAD)   (bytes_ptr fl.quads)   q_bytes;  end
+  if t_bytes  > 0; mem_copy (dst_base + _VK_OFF_TRI)    (bytes_ptr fl.tris)    t_bytes;  end
+  if s_bytes  > 0; mem_copy (dst_base + _VK_OFF_STROKE) (bytes_ptr fl.strokes) s_bytes;  end
+  if g_bytes  > 0; mem_copy (dst_base + _VK_OFF_GLYPH)  (bytes_ptr fl.glyphs)  g_bytes;  end
+  if im_bytes > 0; mem_copy (dst_base + _VK_OFF_IMAGE)  (bytes_ptr fl.images)  im_bytes; end
+
+  // 2. Lazily initialize the 5 fixed descriptor sets for this ring slot ONCE (ZERO vkUpdateDescriptorSets/frame!)
+  wview = if c.white_tex != 0 then c.white_tex.view else 0 end
+  aview = if c.atlas_tex != 0 then c.atlas_tex.view else wview end
+  ds_base = slot * 16
+  ds_q  = c.desc_sets[ds_base + 0]
+  ds_t  = c.desc_sets[ds_base + 1]
+  ds_s  = c.desc_sets[ds_base + 2]
+  ds_g  = c.desc_sets[ds_base + 3]
+  ds_im = c.desc_sets[ds_base + 4]
+  if c.ring_ds_ok[slot] == 0
+    __uvk_update_ds_slot c slot ds_q  _VK_OFF_QUAD   _VK_SZ_QUAD   wview c.sampler
+    __uvk_update_ds_slot c slot ds_t  _VK_OFF_TRI    _VK_SZ_TRI    wview c.sampler
+    __uvk_update_ds_slot c slot ds_s  _VK_OFF_STROKE _VK_SZ_STROKE wview c.sampler
+    __uvk_update_ds_slot c slot ds_g  _VK_OFF_GLYPH  _VK_SZ_GLYPH  aview c.sampler_nearest
+    __uvk_update_ds_slot c slot ds_im _VK_OFF_IMAGE  _VK_SZ_IMAGE  wview c.sampler
+    c.ring_ds_ok[slot]   = 1
+    c.ring_atlas_v[slot] = aview
+  elif c.ring_atlas_v[slot] != aview
+    __uvk_update_ds_slot c slot ds_g  _VK_OFF_GLYPH  _VK_SZ_GLYPH  aview c.sampler_nearest
+    c.ring_atlas_v[slot] = aview
+  end
+
+  // 3. Sparse generation-stamped active bucket discovery + earliest frost/glass split bucket
+  gen = c.scr_bgen + 1
+  c.scr_bgen = gen
+  bmark = c.scr_bmark
+  blist = c.scr_blist
+  act_cnt = 0
+  split_b = -1
+
+  qp = if fl.quads   != 0 then (bytes_ptr fl.quads)   else 0 end
+  tp = if fl.tris    != 0 then (bytes_ptr fl.tris)    else 0 end
+  sp = if fl.strokes != 0 then (bytes_ptr fl.strokes) else 0 end
+  ip = if fl.images  != 0 then (bytes_ptr fl.images)  else 0 end
+  gp = if fl.glyphs  != 0 then (bytes_ptr fl.glyphs)  else 0 end
+
+  for qi in 0..q_cnt
+    flg = __uvk_r32 qp (qi * 80 + 36)
+    bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
+    if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
+    qk = __uvk_r32 qp (qi * 80 + 32)
+    if qk == UI_QUAD_FROST || qk == UI_QUAD_GLASS
+      if split_b < 0 || bk < split_b; split_b = bk; end
+    end
+  end
+  for ti in 0..t_cnt
+    flg = __uvk_r32 tp (ti * 64 + 48)
+    bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
+    if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
+  end
+  for si in 0..s_cnt
+    flg = __uvk_r32 sp (si * 64 + 56)
+    bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
+    if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
+  end
+  for ii in 0..im_cnt
+    flg = __uvk_r32 ip (ii * 64 + 60)
+    bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
+    if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
+  end
+  for gi in 0..g_cnt
+    flg = __uvk_r32 gp (gi * 32 + 28)
+    bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
+    if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
+  end
+
+  for ai in 1..act_cnt
+    kv = blist[ai]
+    aj = ai - 1
+    while aj >= 0 && blist[aj] > kv
+      blist[aj + 1] = blist[aj]
+      aj -= 1
+    end
+    blist[aj + 1] = kv
+  end
+
+  // Common clear, viewport, scissor & push-constant structs in `c.scr`
+  clr = base + 288
+  __uvk_wf32 clr 0  clear_r
+  __uvk_wf32 clr 4  clear_g
+  __uvk_wf32 clr 8  clear_b
+  __uvk_wf32 clr 12 clear_a
+
+  vp = base + 368
+  __uvk_zero_mem vp 24
+  __uvk_wf32 vp 8  (f32_from_f64 (__f64_from_i64 width))
+  __uvk_wf32 vp 12 (f32_from_f64 (__f64_from_i64 height))
+  __uvk_wf32 vp 20 (f32_from_f64 1.0)
+
+  sc = base + 392
+  __uvk_zero_mem sc 16
+  __uvk_w32 sc 8  width
+  __uvk_w32 sc 12 height
+
+  pc = base + 408
+  __uvk_wf32 pc 0  (f32_from_f64 (__f64_from_i64 fl.width))
+  __uvk_wf32 pc 4  (f32_from_f64 (__f64_from_i64 fl.height))
+  __uvk_w32  pc 8  fl.clip_count
+  sc_f = if fl.scale > 0.0f32 then fl.scale else 1.0f32 end
+  __uvk_wf32 pc 12 sc_f
+
+  rpp = base + 304
+  do_post = 0
+  if split_b >= 0 && rt_img != 0 && rp_mid != 0 && rp_load != 0 && p_post != 0 && c.pipe_blur != 0 && c.fn_cmd_copy_img != 0 && blur_ps >= 0
+    if (__uvk_pool_ensure_blur c blur_ps) != 0
+      do_post = 1
+    end
+  end
+
+  if do_post == 0
+    __uvk_zero_mem rpp 64
+    __uvk_w32 rpp 0 _VK_STYPE_RP_BEGIN_INFO
+    ptr_write_i64 rpp 16 rp
+    ptr_write_i64 rpp 24 fb_h
+    __uvk_w32 rpp 40 width
+    __uvk_w32 rpp 44 height
+    __uvk_w32 rpp 48 1
+    ptr_write_i64 rpp 56 clr
+    ffi_call(c.fn_cmd_begin_rp, cmd, rpp, 0)
+    ffi_call(c.fn_cmd_set_vp, cmd, 0, 1, vp)
+    ffi_call(c.fn_cmd_set_sc, cmd, 0, 1, sc)
+    ffi_call(c.fn_cmd_push_const, cmd, c.pipe_layout, _VK_STAGE_ALL_GFX, 0, 16, pc)
+    __uvk_emit_buckets c slot cmd fl blist act_cnt 0 511 qp tp sp ip gp p_quad p_tri p_stroke p_glyph p_image 0 ds_q ds_t ds_s ds_g ds_im 0 wview ds_base
+    ffi_call(c.fn_cmd_end_rp, cmd)
+    return UI_VK_OK
+  end
+
+  // Multi-pass 2-pass separable Gaussian blur + Liquid Glass / Frost composite!
+  // Pass 1: Render backdrop (all buckets < split_b, including plain dim modal scrim)
+  __uvk_zero_mem rpp 64
+  __uvk_w32 rpp 0 _VK_STYPE_RP_BEGIN_INFO
+  ptr_write_i64 rpp 16 rp_mid
+  ptr_write_i64 rpp 24 fb_h
+  __uvk_w32 rpp 40 width
+  __uvk_w32 rpp 44 height
+  __uvk_w32 rpp 48 1
+  ptr_write_i64 rpp 56 clr
+  ffi_call(c.fn_cmd_begin_rp, cmd, rpp, 0)
+  ffi_call(c.fn_cmd_set_vp, cmd, 0, 1, vp)
+  ffi_call(c.fn_cmd_set_sc, cmd, 0, 1, sc)
+  ffi_call(c.fn_cmd_push_const, cmd, c.pipe_layout, _VK_STAGE_ALL_GFX, 0, 16, pc)
+  if split_b > 0
+    __uvk_emit_buckets c slot cmd fl blist act_cnt 0 (split_b - 1) qp tp sp ip gp p_quad p_tri p_stroke p_glyph p_image 0 ds_q ds_t ds_s ds_g ds_im 0 wview ds_base
+  end
+  ffi_call(c.fn_cmd_end_rp, cmd)
+
+  // Copy backdrop `rt_img -> bsrc.img`
+  bsrc:UiVulkanTexture = c.pool_bsrc[blur_ps]
+  btmp:UiVulkanTexture = c.pool_btmp[blur_ps]
+  bout:UiVulkanTexture = c.pool_bout[blur_ps]
+  __uvk_cmd_barrier c cmd rt_img   _VK_LAYOUT_COLOR_ATT    _VK_LAYOUT_TRANSFER_SRC _VK_ACCESS_COLOR_WRITE _VK_ACCESS_XFER_READ   _VK_PSTAGE_COLOR _VK_PSTAGE_XFER
+  __uvk_cmd_barrier c cmd bsrc.img _VK_LAYOUT_UNDEFINED    _VK_LAYOUT_TRANSFER_DST 0                      _VK_ACCESS_XFER_WRITE  _VK_PSTAGE_TOP   _VK_PSTAGE_XFER
+  ic = base + 992
+  __uvk_zero_mem ic 68
+  __uvk_w32 ic 0  1
+  __uvk_w32 ic 12 1
+  __uvk_w32 ic 28 1
+  __uvk_w32 ic 40 1
+  __uvk_w32 ic 56 width
+  __uvk_w32 ic 60 height
+  __uvk_w32 ic 64 1
+  ffi_call(c.fn_cmd_copy_img, cmd, rt_img, _VK_LAYOUT_TRANSFER_SRC, bsrc.img, _VK_LAYOUT_TRANSFER_DST, 1, ic)
+  __uvk_cmd_barrier c cmd bsrc.img _VK_LAYOUT_TRANSFER_DST _VK_LAYOUT_SHADER_RO    _VK_ACCESS_XFER_WRITE  _VK_ACCESS_SHADER_READ _VK_PSTAGE_XFER  _VK_PSTAGE_FRAG
+  __uvk_cmd_barrier c cmd rt_img   _VK_LAYOUT_TRANSFER_SRC _VK_LAYOUT_COLOR_ATT    _VK_ACCESS_XFER_READ   _VK_ACCESS_COLOR_WRITE _VK_PSTAGE_XFER  _VK_PSTAGE_COLOR
+
+  // Cache blur descriptor sets (slots 5, 6, 7) per ring slot -> zero warm updates!
+  ds_bh   = c.desc_sets[ds_base + 5]
+  ds_bv   = c.desc_sets[ds_base + 6]
+  ds_post = c.desc_sets[ds_base + 7]
+  if c.ring_blur_v[slot] != bsrc.view
+    __uvk_update_ds_slot c slot ds_bh   _VK_OFF_QUAD _VK_SZ_QUAD bsrc.view c.sampler
+    __uvk_update_ds_slot c slot ds_bv   _VK_OFF_QUAD _VK_SZ_QUAD btmp.view c.sampler
+    __uvk_update_ds_slot c slot ds_post _VK_OFF_QUAD _VK_SZ_QUAD bout.view c.sampler
+    c.ring_blur_v[slot] = bsrc.view
+  end
+
+  ds_arr = base + 752
+  bpc    = base + 1072
+
+  // Pass 2: Separable Gaussian Blur H (`step_uv = (2.25 * scale / phys_w, 0)` — HiDPI LIB-4 fix!)
+  __uvk_zero_mem rpp 64
+  __uvk_w32 rpp 0 _VK_STYPE_RP_BEGIN_INFO
+  ptr_write_i64 rpp 16 c.rp_blur
+  ptr_write_i64 rpp 24 c.pool_fb_btmp[blur_ps]
+  __uvk_w32 rpp 40 width
+  __uvk_w32 rpp 44 height
+  ffi_call(c.fn_cmd_begin_rp, cmd, rpp, 0)
+  ffi_call(c.fn_cmd_set_vp, cmd, 0, 1, vp)
+  ffi_call(c.fn_cmd_set_sc, cmd, 0, 1, sc)
+  __uvk_wf32 bpc 0 ((2.25f32 * sc_f) / (f32_from_i64 width))
+  __uvk_wf32 bpc 4 0.0f32
+  __uvk_w32  bpc 8 0
+  __uvk_wf32 bpc 12 0.0f32
+  ffi_call(c.fn_cmd_push_const, cmd, c.pipe_layout, _VK_STAGE_ALL_GFX, 0, 16, bpc)
+  ffi_call(c.fn_cmd_bind_pipe, cmd, 0, c.pipe_blur)
+  ptr_write_i64 ds_arr 0 ds_bh
+  ffi_call(c.fn_cmd_bind_ds, cmd, 0, c.pipe_layout, 0, 1, ds_arr, 0, 0)
+  ffi_call(c.fn_cmd_draw, cmd, 3, 1, 0, 0)
+  ffi_call(c.fn_cmd_end_rp, cmd)
+
+  // Pass 3: Separable Gaussian Blur V (`step_uv = (0, 2.25 * scale / phys_h)` — HiDPI LIB-4 fix!)
+  __uvk_zero_mem rpp 64
+  __uvk_w32 rpp 0 _VK_STYPE_RP_BEGIN_INFO
+  ptr_write_i64 rpp 16 c.rp_blur
+  ptr_write_i64 rpp 24 c.pool_fb_bout[blur_ps]
+  __uvk_w32 rpp 40 width
+  __uvk_w32 rpp 44 height
+  ffi_call(c.fn_cmd_begin_rp, cmd, rpp, 0)
+  ffi_call(c.fn_cmd_set_vp, cmd, 0, 1, vp)
+  ffi_call(c.fn_cmd_set_sc, cmd, 0, 1, sc)
+  __uvk_wf32 bpc 0 0.0f32
+  __uvk_wf32 bpc 4 ((2.25f32 * sc_f) / (f32_from_i64 height))
+  ffi_call(c.fn_cmd_push_const, cmd, c.pipe_layout, _VK_STAGE_ALL_GFX, 0, 16, bpc)
+  ffi_call(c.fn_cmd_bind_pipe, cmd, 0, c.pipe_blur)
+  ptr_write_i64 ds_arr 0 ds_bv
+  ffi_call(c.fn_cmd_bind_ds, cmd, 0, c.pipe_layout, 0, 1, ds_arr, 0, 0)
+  ffi_call(c.fn_cmd_draw, cmd, 3, 1, 0, 0)
+  ffi_call(c.fn_cmd_end_rp, cmd)
+
+  // Pass 4: Resume `fb_h` (`LOAD_OP_LOAD`) & composite frosted/glass panels + foreground controls on top!
+  __uvk_zero_mem rpp 64
+  __uvk_w32 rpp 0 _VK_STYPE_RP_BEGIN_INFO
+  ptr_write_i64 rpp 16 rp_load
+  ptr_write_i64 rpp 24 fb_h
+  __uvk_w32 rpp 40 width
+  __uvk_w32 rpp 44 height
+  ffi_call(c.fn_cmd_begin_rp, cmd, rpp, 0)
+  ffi_call(c.fn_cmd_set_vp, cmd, 0, 1, vp)
+  ffi_call(c.fn_cmd_set_sc, cmd, 0, 1, sc)
+  ffi_call(c.fn_cmd_push_const, cmd, c.pipe_layout, _VK_STAGE_ALL_GFX, 0, 16, pc)
+  __uvk_emit_buckets c slot cmd fl blist act_cnt split_b 511 qp tp sp ip gp p_quad p_tri p_stroke p_glyph p_image p_post ds_q ds_t ds_s ds_g ds_im ds_post wview ds_base
   ffi_call(c.fn_cmd_end_rp, cmd)
   return UI_VK_OK
 end
@@ -1839,6 +2068,7 @@ fn __uvk_pool_get (c:UiVulkanCtx, w:i64, h:i64) -> i64 effects(read,write,alloc,
   if c.pool_fb[ps] != 0; ffi_call(c.fn_destroy_fb, c.device, c.pool_fb[ps], 0); c.pool_fb[ps] = 0; end
   old_rt:UiVulkanTexture = c.pool_rt[ps]
   if old_rt != 0; __uvk_tex_destroy c old_rt; c.pool_rt[ps] = 0; end
+  __uvk_pool_free_blur c ps
 
   rt = __uvk_img_create c w h _VK_FMT_R8G8B8A8_UNORM (_VK_IMG_COLOR_ATT | _VK_IMG_TRANSFER_SRC)
   if rt == 0; return -1; end
@@ -1916,7 +2146,8 @@ fn ui_vk_render_gpu_only (c:UiVulkanCtx, fl:UiFrameBuffers) -> i64 effects(read,
   __uvk_w32 bi 0  _VK_STYPE_CMD_BEGIN_INFO
   __uvk_w32 bi 16 1
   ffi_call(c.fn_begin_cb, cmd, bi)
-  __uvk_record_frame c slot cmd c.rp_offscreen c.pool_fb[ps] w h fl fl.clear_r fl.clear_g fl.clear_b fl.clear_a c.pipe_quad c.pipe_tri c.pipe_stroke c.pipe_glyph c.pipe_image
+  rt_g:UiVulkanTexture = c.pool_rt[ps]
+  __uvk_record_frame c slot cmd c.rp_offscreen c.rp_offscreen c.rp_offscreen_load c.pool_fb[ps] rt_g.img ps w h fl fl.clear_r fl.clear_g fl.clear_b fl.clear_a c.pipe_quad c.pipe_tri c.pipe_stroke c.pipe_glyph c.pipe_image c.pipe_post
   ffi_call(c.fn_end_cb, cmd)
   rc = __uvk_submit_ring_async c slot cmd
   if rc == UI_VK_OK; c.offscreen_renders = c.offscreen_renders + 1; end
@@ -1965,7 +2196,7 @@ fn ui_vk_render_offscreen (c:UiVulkanCtx, fl:UiFrameBuffers, out_fb:UiFramebuffe
   __uvk_w32 bi 16 1
   ffi_call(c.fn_begin_cb, cmd, bi)
 
-  __uvk_record_frame c slot cmd c.rp_offscreen c.pool_fb[ps] w h fl fl.clear_r fl.clear_g fl.clear_b fl.clear_a c.pipe_quad c.pipe_tri c.pipe_stroke c.pipe_glyph c.pipe_image
+  __uvk_record_frame c slot cmd c.rp_offscreen c.rp_offscreen c.rp_offscreen_load c.pool_fb[ps] rt.img ps w h fl fl.clear_r fl.clear_g fl.clear_b fl.clear_a c.pipe_quad c.pipe_tri c.pipe_stroke c.pipe_glyph c.pipe_image c.pipe_post
 
   // Transition render target -> TRANSFER_SRC and copy to persistently mapped staging buffer
   __uvk_cmd_barrier c cmd rt.img _VK_LAYOUT_COLOR_ATT _VK_LAYOUT_TRANSFER_SRC _VK_ACCESS_COLOR_WRITE _VK_ACCESS_XFER_READ _VK_PSTAGE_COLOR _VK_PSTAGE_XFER
@@ -2086,12 +2317,21 @@ fn ui_vk_swapchain_create (c:UiVulkanCtx, surface:i64, width:i64, height:i64) ->
     cspace = __uvk_r32 (bytes_ptr fb_arr) 4
     for fi in 0..nf
       cf = __uvk_r32 (bytes_ptr fb_arr) (fi * 8)
-      if cf == _VK_FMT_B8G8R8A8_UNORM || cf == _VK_FMT_R8G8B8A8_UNORM
+      if cf == _VK_FMT_R8G8B8A8_UNORM
         fmt    = cf
         cspace = __uvk_r32 (bytes_ptr fb_arr) (fi * 8 + 4)
         break
+      elif cf == _VK_FMT_B8G8R8A8_UNORM
+        fmt    = cf
+        cspace = __uvk_r32 (bytes_ptr fb_arr) (fi * 8 + 4)
       end
     end
+  end
+
+  supp_usage = __uvk_r32 (bytes_ptr caps) 48
+  sw_usage = _VK_IMG_COLOR_ATT
+  if (supp_usage & _VK_IMG_TRANSFER_SRC) != 0
+    sw_usage = sw_usage | _VK_IMG_TRANSFER_SRC
   end
 
   sci = __uvk_z 104
@@ -2104,7 +2344,7 @@ fn ui_vk_swapchain_create (c:UiVulkanCtx, surface:i64, width:i64, height:i64) ->
   __uvk_w32 sp 44 width
   __uvk_w32 sp 48 height
   __uvk_w32 sp 52 1 // imageArrayLayers
-  __uvk_w32 sp 56 _VK_IMG_COLOR_ATT
+  __uvk_w32 sp 56 sw_usage
   __uvk_w32 sp 80 cur_tr
   __uvk_w32 sp 84 1 // VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
   __uvk_w32 sp 88 2 // VK_PRESENT_MODE_FIFO_KHR
@@ -2131,6 +2371,8 @@ fn ui_vk_swapchain_create (c:UiVulkanCtx, surface:i64, width:i64, height:i64) ->
   sw.surface     = surface
   sw.swapchain   = swp_h
   sw.render_pass = rp
+  sw.rp_mid      = __uvk_create_render_pass_ex c fmt 1 _VK_LAYOUT_UNDEFINED _VK_LAYOUT_COLOR_ATT 0
+  sw.rp_load     = __uvk_create_render_pass_ex c fmt 0 _VK_LAYOUT_COLOR_ATT _VK_LAYOUT_PRESENT_SRC 0
   sw.format      = fmt
   sw.width       = width
   sw.height      = height
@@ -2143,6 +2385,7 @@ fn ui_vk_swapchain_create (c:UiVulkanCtx, surface:i64, width:i64, height:i64) ->
   sw.pipe_stroke = __uvk_create_pipeline c rp c.sm_stroke_vs c.sm_stroke_fs
   sw.pipe_glyph  = __uvk_create_pipeline c rp c.sm_glyph_vs  c.sm_glyph_fs
   sw.pipe_image  = __uvk_create_pipeline c rp c.sm_image_vs  c.sm_glyph_fs
+  sw.pipe_post   = __uvk_create_pipeline c rp c.sm_quad_vs   c.sm_post_fs
   sw.presents    = 0
 
   for ii in 0..ni
@@ -2186,7 +2429,8 @@ fn ui_vk_present_frame (c:UiVulkanCtx, sw:UiVulkanSwapchain, fl:UiFrameBuffers) 
   __uvk_w32 bi 0  _VK_STYPE_CMD_BEGIN_INFO
   __uvk_w32 bi 16 1
   ffi_call(c.fn_begin_cb, cmd, bi)
-  __uvk_record_frame c slot cmd sw.render_pass sw.fbs[img_idx] sw.width sw.height fl fl.clear_r fl.clear_g fl.clear_b fl.clear_a sw.pipe_quad sw.pipe_tri sw.pipe_stroke sw.pipe_glyph sw.pipe_image
+  sw_blur_ps = if sw.format == _VK_FMT_R8G8B8A8_UNORM then (__uvk_pool_get c sw.width sw.height) else (-1) end
+  __uvk_record_frame c slot cmd sw.render_pass sw.rp_mid sw.rp_load sw.fbs[img_idx] sw.images[img_idx] sw_blur_ps sw.width sw.height fl fl.clear_r fl.clear_g fl.clear_b fl.clear_a sw.pipe_quad sw.pipe_tri sw.pipe_stroke sw.pipe_glyph sw.pipe_image sw.pipe_post
   ffi_call(c.fn_end_cb, cmd)
 
   f_arr   = base + 736
@@ -2250,6 +2494,7 @@ fn ui_vk_swapchain_destroy (c:UiVulkanCtx, sw:UiVulkanSwapchain) -> i64 effects(
   if sw.pipe_stroke != 0; ffi_call(c.fn_destroy_pipe, c.device, sw.pipe_stroke, 0); end
   if sw.pipe_glyph != 0;  ffi_call(c.fn_destroy_pipe, c.device, sw.pipe_glyph, 0); end
   if sw.pipe_image != 0;  ffi_call(c.fn_destroy_pipe, c.device, sw.pipe_image, 0); end
+  if sw.pipe_post != 0;   ffi_call(c.fn_destroy_pipe, c.device, sw.pipe_post, 0); end
   for i in 0..(vec_len sw.fbs)
     if sw.fbs[i] != 0; ffi_call(c.fn_destroy_fb, c.device, sw.fbs[i], 0); end
   end
@@ -2257,6 +2502,8 @@ fn ui_vk_swapchain_destroy (c:UiVulkanCtx, sw:UiVulkanSwapchain) -> i64 effects(
     if sw.views[i] != 0; ffi_call(c.fn_destroy_view, c.device, sw.views[i], 0); end
   end
   if sw.render_pass != 0; ffi_call(c.fn_destroy_rp, c.device, sw.render_pass, 0); end
+  if sw.rp_mid != 0;      ffi_call(c.fn_destroy_rp, c.device, sw.rp_mid, 0); end
+  if sw.rp_load != 0;     ffi_call(c.fn_destroy_rp, c.device, sw.rp_load, 0); end
   if sw.swapchain != 0 && c.fn_destroy_swapchain != 0
     ffi_call(c.fn_destroy_swapchain, c.device, sw.swapchain, 0)
   end
