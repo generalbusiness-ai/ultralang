@@ -4,6 +4,7 @@
 use compiler/loader
 use compiler/arm64
 use compiler/artifact
+use std/alloc
 use std/checker
 use std/scalar_check
 use cli/argv
@@ -677,6 +678,59 @@ fn native_cli_run (u:UltraEnv, argv_start, iterations, compile_ns) effects(read,
   exit outcome.operation_status
 end
 
+// Reusable chunked bump arena for multi-target `ultra test` runs so large
+// directories (such as `tests/compiler`) stay at bounded RSS across files.
+struct _NtChunkArena
+  chunks: i64
+  caps: i64
+  cur: i64
+  pos: i64
+end
+
+fn _nt_arena_cb_alloc (ctx, size, align) effects(read,write,alloc)
+  if ctx == 0 || size < 0; return 0; end
+  ar:_NtChunkArena = ctx
+  sz = if size == 0 then 16 else size end
+  al = if align < 16 then 16 else align end
+  if (al & (al - 1)) != 0
+    p2 = 16
+    while p2 < al && p2 < 4096
+      p2 = p2 << 1
+    end
+    al = p2
+  end
+  chunks:vec = ar.chunks
+  caps:vec = ar.caps
+  n = vec_len chunks
+  while ar.cur < n
+    cap = caps[ar.cur]
+    rem = ar.pos & (al - 1)
+    pad = if rem == 0 then 0 else (al - rem) end
+    if pad <= cap - ar.pos
+      start = ar.pos + pad
+      if sz <= cap - start
+        ptr = chunks[ar.cur] + start
+        mem_set ptr 0 sz
+        ar.pos = start + sz
+        return ptr
+      end
+    end
+    ar.cur += 1
+    ar.pos = 0
+  end
+  chunk_sz = 16 * 1024 * 1024
+  if sz + al > chunk_sz
+    chunk_sz = sz + al
+  end
+  base = buf_alloc chunk_sz
+  if base == 0; return 0; end
+  vec_push chunks base
+  vec_push caps chunk_sz
+  ar.cur = n
+  ar.pos = sz
+  return base
+end
+
 fn native_cli_test () effects(read,write,alloc,io,trap)
   options:NativeTestOptions = native_test_parse_args 1
   if options.kind != 1
@@ -706,9 +760,30 @@ fn native_cli_test () effects(read,write,alloc,io,trap)
       vo = 1
     end
   end
+  test_ar:_NtChunkArena = 0
+  test_alloc:Alloc = 0
+  if multi_target != 0
+    test_ar = alloc _NtChunkArena
+    test_ar.chunks = vec_new 16
+    test_ar.caps = vec_new 16
+    test_ar.cur = 0
+    test_ar.pos = 0
+    test_alloc = alloc Alloc
+    test_alloc.alloc_fn = fn_ref _nt_arena_cb_alloc
+    test_alloc.free_fn = 0
+    test_alloc.mark_fn = 0
+    test_alloc.reset_fn = 0
+    test_alloc.ctx = test_ar
+  end
   started = clock_ns
   for i in 0..(vec_len paths)
     label:bytes = paths[i]
+    prev_alloc = 0
+    if test_alloc != 0
+      test_ar.cur = 0
+      test_ar.pos = 0
+      prev_alloc = alloc_set test_alloc
+    end
     loader:UltracLoader = uc_loader_new (bytes_ptr lib_dir) (bytes_len lib_dir)
     project = bytes_new 4096
     if (native_test_load_target loader label project) == 0
@@ -717,6 +792,7 @@ fn native_cli_test () effects(read,write,alloc,io,trap)
       io_write 2 "`: "
       io_write 2 loader.err_buf
       io_write 2 "\n"
+      if test_alloc != 0; alloc_set prev_alloc; end
       return 1
     end
     catalog:NativeTestCatalog = native_test_catalog loader label options.filter
@@ -726,12 +802,17 @@ fn native_cli_test () effects(read,write,alloc,io,trap)
       io_write 2 "`: "
       io_write 2 catalog.diagnostic
       io_write 2 "\n"
+      if test_alloc != 0; alloc_set prev_alloc; end
       return 1
     end
     u:UltraEnv = ultra_new
     ultra_set_verify_opt u vo
     native_cli_verify loader project u
-    if (native_test_execute_catalog catalog u totals multi_target) == 0
+    ok = native_test_execute_catalog catalog u totals multi_target
+    if test_alloc != 0
+      alloc_set prev_alloc
+    end
+    if ok == 0
       return 1
     end
   end
