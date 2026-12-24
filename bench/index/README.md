@@ -1,6 +1,6 @@
 # UltraLang Language-Index Benchmark Suite (Edition 13 Rubric)
 
-In-repo benchmark, **Language-Index Edition 13** scorer, CI regression gate, and feature tradeoff ledger derived from `ParkerrDev/language-index` (`language-index.parkerhunt.me`), pinned at upstream commit **`beebbc30d69048a65f685536baedb0df98af67cc`**.
+In-repo benchmark, **Language-Index Edition 13** scorer, and CI regression gate derived from `ParkerrDev/language-index` (`language-index.parkerhunt.me`), pinned at upstream commit **`beebbc30d69048a65f685536baedb0df98af67cc`**.
 
 ## What Is Measured
 
@@ -33,8 +33,7 @@ In-repo benchmark, **Language-Index Edition 13** scorer, CI regression gate, and
 | `run.mjs` | Benchmark runner, Markdown/JSON reporter, and `--check` regression gate |
 | `baseline.json` | Full reference measurement + budgets |
 | `score-baseline.json` | Compact committed rubric score & per-host baseline used by CI |
-| `LEDGER.md` | Feature tradeoff ledger (one row per landed feature) |
-| `results/<sha>.{json,md}` | Per-commit archived benchmark snapshots |
+| `results/<sha>.{json,md}` | Per-commit standalone benchmark snapshots (rubric score + compile time, binary size, correctness, safety) |
 
 ## Running Locally
 
@@ -76,13 +75,12 @@ Runs automatically on every `push` to `main` (and `workflow_dispatch`) on `ubunt
    - Same-host warm compile time regressing `> +10%` (with a `10 ms` noise floor)
    - Kernel `o200k_base` token count increasing without `--allow-token-delta "<reason>"`
 
-## Worker Protocol (Required After Integration)
+## Checking Integrations
 
-After landing a feature onto `main` (compiler, runtime, or stdlib), workers **must**:
+After landing a feature onto `main`, you can run the regression gate locally against the freshly bootstrapped S2 `ultrac` (CI also runs this automatically on every push to `main` and publishes the full standalone Markdown table to `$GITHUB_STEP_SUMMARY`):
 
-1. Run the regression gate against the freshly bootstrapped S2 `ultrac`:
-   ```sh
-   node bench/index/run.mjs --ultrac /path/to/ultrac --runs 5 --with-tests --check
-   ```
-2. Append a row to [`bench/index/LEDGER.md`](LEDGER.md) with the commit SHA, feature summary, measured deltas (Edition 13 index score, time, memory, tokens, compile time, binary sizes, correctness & safety), and a one-line verdict.
-3. Only run `--update-baseline` when an intentional improvement lowers budgets or establishes a new host baseline (and explain the change in the commit message).
+```sh
+node bench/index/run.mjs --ultrac /path/to/ultrac --runs 5 --with-tests --check
+```
+
+Only run `--update-baseline` when an intentional improvement lowers budgets or establishes a new host baseline (and note the change in the commit message).
