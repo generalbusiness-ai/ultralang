@@ -1,0 +1,562 @@
+// CUDA PTX Backend, Structural Verifier, and Pinned-Subset PTX CPU Grid Interpreter Tests (RFD0031)
+// Compiles real UltraLang kernels -> PTX 7.5 (sm_75) text -> verifies with `ultra_verify_ptx` ->
+// executes the emitted PTX instruction-by-instruction across a simulated 1D `(grid_x, block_x)`
+// thread grid in pure UltraLang and asserts bit-exact results against CPU execution.
+
+use compiler/ir
+use compiler/ptx
+use compiler/ptx_verify
+
+// --- Minimal PTX CPU Grid Interpreter (pinned PTX 7.5 subset) ---
+
+fn _pi_ws (c) -> i64 effects(pure)
+  if c == 32 || c == 9 || c == 13 || c == 44; return 1; end
+  return 0
+
+fn _pi_eq (p, s, e, lit_p, lit_len) -> i64 effects(read)
+  if (e - s) != lit_len; return 0; end
+  return mem_eq (p + s) lit_p lit_len
+
+fn _pi_starts (p, s, e, lit_p, lit_len) -> i64 effects(read)
+  if (e - s) < lit_len; return 0; end
+  return mem_eq (p + s) lit_p lit_len
+
+fn _pi_parse_int (p, s, e) -> i64 effects(read)
+  if s >= e; return 0; end
+  neg = 0
+  i = s
+  if (ptr_read_u8 p i) == 45
+    neg = 1
+    i += 1
+  end
+  if i + 2 <= e && (ptr_read_u8 p i) == 48 && ((ptr_read_u8 p (i + 1)) == 120 || (ptr_read_u8 p (i + 1)) == 88)
+    i += 2
+    v = 0
+    while i < e
+      c = ptr_read_u8 p i
+      d = 0
+      if c >= 48 && c <= 57; d = c - 48
+      elif c >= 97 && c <= 102; d = c - 87
+      elif c >= 65 && c <= 70; d = c - 55
+      else; break
+      end
+      v = (v << 4) | d
+      i += 1
+    end
+    return if neg != 0 then (0 - v) else v end
+  end
+  v = 0
+  while i < e
+    c = ptr_read_u8 p i
+    if c < 48 || c > 57; break; end
+    v = (v * 10) + (c - 48)
+    i += 1
+  end
+  return if neg != 0 then (0 - v) else v end
+
+// Split an instruction line (excluding trailing ';') into space/comma-delimited tokens.
+// Writes token start/end offsets into `ts`/`te` and returns token count.
+fn _pi_tokenize (p, ls, le, ts:i64[], te:i64[]) -> i64 effects(read,write)
+  cnt = 0
+  i = ls
+  while i < le && cnt < 8
+    while i < le && (_pi_ws (ptr_read_u8 p i)) != 0; i += 1; end
+    if i >= le; break; end
+    s = i
+    while i < le && (_pi_ws (ptr_read_u8 p i)) == 0; i += 1; end
+    ts[cnt] = s
+    te[cnt] = i
+    cnt += 1
+  end
+  return cnt
+
+// Read an operand value (register `%rdN`/`%rN`/`%fdN`/`%pN`, special reg, or integer immediate).
+fn _pi_read_val (p, s, e, rd:i64[], r32:i64[], fd:i64[], pr:i64[], tid_x, ctaid_x, ntid_x, nctaid_x) -> i64 effects(read)
+  if (_pi_eq p s e "%tid.x" 6) != 0; return tid_x; end
+  if (_pi_eq p s e "%ctaid.x" 8) != 0; return ctaid_x; end
+  if (_pi_eq p s e "%ntid.x" 7) != 0; return ntid_x; end
+  if (_pi_eq p s e "%nctaid.x" 9) != 0; return nctaid_x; end
+  if (_pi_starts p s e "%rd" 3) != 0
+    return rd[_pi_parse_int p (s + 3) e]
+  end
+  if (_pi_starts p s e "%fd" 3) != 0
+    return fd[_pi_parse_int p (s + 3) e]
+  end
+  if (_pi_starts p s e "%r" 2) != 0
+    return r32[_pi_parse_int p (s + 2) e]
+  end
+  if (_pi_starts p s e "%p" 2) != 0
+    return pr[_pi_parse_int p (s + 2) e]
+  end
+  return _pi_parse_int p s e
+
+fn _pi_write_reg (p, s, e, val, rd:i64[], r32:i64[], fd:i64[], pr:i64[]) -> i64 effects(read,write)
+  if (_pi_starts p s e "%rd" 3) != 0
+    rd[_pi_parse_int p (s + 3) e] = val
+    return 0
+  end
+  if (_pi_starts p s e "%fd" 3) != 0
+    fd[_pi_parse_int p (s + 3) e] = val
+    return 0
+  end
+  if (_pi_starts p s e "%r" 2) != 0
+    r32[_pi_parse_int p (s + 2) e] = val & 0xFFFFFFFF
+    return 0
+  end
+  if (_pi_starts p s e "%p" 2) != 0
+    pr[_pi_parse_int p (s + 2) e] = if val != 0 then 1 else 0 end
+    return 0
+  end
+  return 0
+
+// Parse `[%rdK]` address operand and return the 64-bit address stored in `%rdK`.
+fn _pi_read_addr (p, s, e, rd:i64[]) -> i64 effects(read)
+  a = s
+  b = e
+  if a < b && (ptr_read_u8 p a) == 91; a += 1; end
+  if b > a && (ptr_read_u8 p (b - 1)) == 93; b -= 1; end
+  if (_pi_starts p a b "%rd" 3) != 0
+    return rd[_pi_parse_int p (a + 3) b]
+  end
+  return 0
+
+// Simulate a 1D PTX `.entry` launch `(grid_x, block_x)` with parameter values `pvals[0..nparams-1]`.
+// Returns total threads executed (`grid_x * block_x`) on success, -1 on error.
+fn _ptx_run_grid_1d (ptx:bytes, pvals:i64[], grid_x, block_x) -> i64 effects(read,write,alloc,trap)
+  p = bytes_ptr ptx
+  n = bytes_len ptx
+
+  // Extract body lines inside `{ ... }` and map label -> instruction index.
+  line_s = vec_new 128
+  line_e = vec_new 128
+  labels = map_new 64
+  in_body = 0
+  pos = 0
+  while pos < n
+    ls = pos
+    while pos < n && (ptr_read_u8 p pos) != 10; pos += 1; end
+    le = pos
+    if pos < n && (ptr_read_u8 p pos) == 10; pos += 1; end
+    while ls < le && ((ptr_read_u8 p ls) == 32 || (ptr_read_u8 p ls) == 9); ls += 1; end
+    while le > ls && ((ptr_read_u8 p (le - 1)) == 32 || (ptr_read_u8 p (le - 1)) == 9 || (ptr_read_u8 p (le - 1)) == 13); le -= 1; end
+    if ls < le
+      if in_body == 0
+        if (ptr_read_u8 p (le - 1)) == 123
+          in_body = 1
+        end
+      else
+        if (_pi_eq p ls le "}" 1) != 0
+          break
+        elif (ptr_read_u8 p (le - 1)) == 58
+          map_set_i64 labels (p + ls) (le - 1 - ls) (vec_len line_s)
+        elif (_pi_starts p ls le ".reg " 5) == 0
+          // Strip trailing ';'
+          ee = if (ptr_read_u8 p (le - 1)) == 59 then (le - 1) else le end
+          vec_push line_s ls
+          vec_push line_e ee
+        end
+      end
+    end
+  end
+
+  n_lines = vec_len line_s
+  rd = array i64 256
+  r32 = array i64 16
+  fd = array i64 16
+  pr = array i64 8
+  ts = array i64 8
+  te = array i64 8
+
+  ran = 0
+  for cta in 0..grid_x
+    for tid in 0..block_x
+      for k in 0..256; rd[k] = 0; end
+      for k in 0..16; r32[k] = 0; fd[k] = 0; end
+      for k in 0..8; pr[k] = 0; end
+      ip = 0
+      steps = 0
+      while ip < n_lines && steps < 100000
+        steps += 1
+        nt = _pi_tokenize p line_s[ip] line_e[ip] ts te
+        ip += 1
+        if nt == 0; continue; end
+
+        ti = 0
+        // Optional predicate guard `@%pK`
+        if (ptr_read_u8 p ts[0]) == 64
+          pv = _pi_read_val p (ts[0] + 1) te[0] rd r32 fd pr tid cta block_x grid_x
+          if pv == 0; continue; end
+          ti = 1
+        end
+        if ti >= nt; continue; end
+
+        os = ts[ti]; oe = te[ti]
+        if (_pi_eq p os oe "ret" 3) != 0
+          break
+        elif (_pi_eq p os oe "bra" 3) != 0
+          tgt = map_get_i64 labels (p + ts[ti + 1]) (te[ti + 1] - ts[ti + 1]) -1
+          if tgt < 0; return -1; end
+          ip = tgt
+        elif (_pi_eq p os oe "ld.param.u64" 12) != 0
+          // `[pK]`
+          ps = ts[ti + 2] + 2
+          pe = te[ti + 2] - 1
+          pidx = _pi_parse_int p ps pe
+          _pi_write_reg p ts[ti + 1] te[ti + 1] pvals[pidx] rd r32 fd pr
+        elif (_pi_eq p os oe "mov.b64" 7) != 0 || (_pi_eq p os oe "mov.u32" 7) != 0 || (_pi_eq p os oe "cvt.u64.u32" 11) != 0 || (_pi_eq p os oe "cvt.u32.u64" 11) != 0
+          v = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          if (_pi_eq p os oe "cvt.u64.u32" 11) != 0 || (_pi_eq p os oe "cvt.u32.u64" 11) != 0
+            v = v & 0xFFFFFFFF
+          end
+          _pi_write_reg p ts[ti + 1] te[ti + 1] v rd r32 fd pr
+        elif (_pi_eq p os oe "cvt.s64.s32" 11) != 0
+          v = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v = (v << 32) >> 32
+          _pi_write_reg p ts[ti + 1] te[ti + 1] v rd r32 fd pr
+        elif (_pi_eq p os oe "mad.lo.u32" 10) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          v3 = _pi_read_val p ts[ti + 4] te[ti + 4] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (((v1 * v2) + v3) & 0xFFFFFFFF) rd r32 fd pr
+        elif (_pi_eq p os oe "add.s64" 7) != 0 || (_pi_eq p os oe "add.u64" 7) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 + v2) rd r32 fd pr
+        elif (_pi_eq p os oe "sub.s64" 7) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 - v2) rd r32 fd pr
+        elif (_pi_eq p os oe "mul.lo.s64" 10) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 * v2) rd r32 fd pr
+        elif (_pi_eq p os oe "div.s64" 7) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (if v2 == 0 then 0 else (v1 / v2) end) rd r32 fd pr
+        elif (_pi_eq p os oe "rem.s64" 7) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (if v2 == 0 then 0 else (v1 % v2) end) rd r32 fd pr
+        elif (_pi_eq p os oe "and.b64" 7) != 0 || (_pi_eq p os oe "and.b32" 7) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 & v2) rd r32 fd pr
+        elif (_pi_eq p os oe "or.b64" 6) != 0 || (_pi_eq p os oe "or.pred" 7) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 | v2) rd r32 fd pr
+        elif (_pi_eq p os oe "xor.b64" 7) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 ^ v2) rd r32 fd pr
+        elif (_pi_eq p os oe "shl.b64" 7) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 << (v2 & 63)) rd r32 fd pr
+        elif (_pi_eq p os oe "shr.s64" 7) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (v1 >> (v2 & 63)) rd r32 fd pr
+        elif (_pi_eq p os oe "shr.u64" 7) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          sh = v2 & 63
+          res = if sh == 0 then v1 else ((v1 >> sh) & ((1 << (64 - sh)) - 1)) end
+          _pi_write_reg p ts[ti + 1] te[ti + 1] res rd r32 fd pr
+        elif (_pi_eq p os oe "min.s64" 7) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (if v1 < v2 then v1 else v2 end) rd r32 fd pr
+        elif (_pi_eq p os oe "max.s64" 7) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (if v1 > v2 then v1 else v2 end) rd r32 fd pr
+        elif (_pi_eq p os oe "neg.s64" 7) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (0 - v1) rd r32 fd pr
+        elif (_pi_eq p os oe "abs.s64" 7) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (if v1 < 0 then (0 - v1) else v1 end) rd r32 fd pr
+        elif (_pi_eq p os oe "selp.b64" 8) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          vp = _pi_read_val p ts[ti + 4] te[ti + 4] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (if vp != 0 then v1 else v2 end) rd r32 fd pr
+        elif (_pi_starts p os oe "setp." 5) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          res = 0
+          if (_pi_eq p os oe "setp.eq.s64" 11) != 0 || (_pi_eq p os oe "setp.eq.b64" 11) != 0; res = if v1 == v2 then 1 else 0 end
+          elif (_pi_eq p os oe "setp.ne.s64" 11) != 0; res = if v1 != v2 then 1 else 0 end
+          elif (_pi_eq p os oe "setp.lt.s64" 11) != 0; res = if v1 < v2 then 1 else 0 end
+          elif (_pi_eq p os oe "setp.le.s64" 11) != 0; res = if v1 <= v2 then 1 else 0 end
+          elif (_pi_eq p os oe "setp.gt.s64" 11) != 0; res = if v1 > v2 then 1 else 0 end
+          elif (_pi_eq p os oe "setp.ge.s64" 11) != 0; res = if v1 >= v2 then 1 else 0 end
+          elif (_pi_eq p os oe "setp.eq.f64" 11) != 0; res = f64_eval_binop 69 v1 v2
+          elif (_pi_eq p os oe "setp.neu.f64" 12) != 0; res = f64_eval_binop 70 v1 v2
+          elif (_pi_eq p os oe "setp.lt.f64" 11) != 0; res = f64_eval_binop 71 v1 v2
+          elif (_pi_eq p os oe "setp.le.f64" 11) != 0; res = f64_eval_binop 72 v1 v2
+          elif (_pi_eq p os oe "setp.gt.f64" 11) != 0; res = f64_eval_binop 73 v1 v2
+          elif (_pi_eq p os oe "setp.ge.f64" 11) != 0; res = f64_eval_binop 74 v1 v2
+          else; return -1
+          end
+          _pi_write_reg p ts[ti + 1] te[ti + 1] res rd r32 fd pr
+        elif (_pi_eq p os oe "add.rn.f64" 10) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_binop 65 v1 v2) rd r32 fd pr
+        elif (_pi_eq p os oe "sub.rn.f64" 10) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_binop 66 v1 v2) rd r32 fd pr
+        elif (_pi_eq p os oe "mul.rn.f64" 10) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_binop 67 v1 v2) rd r32 fd pr
+        elif (_pi_eq p os oe "div.rn.f64" 10) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          v2 = _pi_read_val p ts[ti + 3] te[ti + 3] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_binop 68 v1 v2) rd r32 fd pr
+        elif (_pi_eq p os oe "neg.f64" 7) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_unop 75 v1) rd r32 fd pr
+        elif (_pi_eq p os oe "cvt.rn.f64.s64" 14) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_unop 76 v1) rd r32 fd pr
+        elif (_pi_eq p os oe "cvt.rzi.s64.f64" 15) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_unop 77 v1) rd r32 fd pr
+        elif (_pi_eq p os oe "sqrt.rn.f64" 11) != 0
+          v1 = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (f64_eval_unop 78 v1) rd r32 fd pr
+        elif (_pi_eq p os oe "ld.global.b64" 13) != 0
+          addr = _pi_read_addr p ts[ti + 2] te[ti + 2] rd
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (ptr_read_i64 addr 0) rd r32 fd pr
+        elif (_pi_eq p os oe "st.global.b64" 13) != 0
+          addr = _pi_read_addr p ts[ti + 1] te[ti + 1] rd
+          v = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          ptr_write_i64 addr 0 v
+        elif (_pi_eq p os oe "ld.global.u8" 12) != 0
+          addr = _pi_read_addr p ts[ti + 2] te[ti + 2] rd
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (ptr_read_u8 addr 0) rd r32 fd pr
+        elif (_pi_eq p os oe "st.global.u8" 12) != 0
+          addr = _pi_read_addr p ts[ti + 1] te[ti + 1] rd
+          v = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          ptr_write_u8 addr 0 (v & 255)
+        elif (_pi_eq p os oe "ld.global.s32" 13) != 0
+          addr = _pi_read_addr p ts[ti + 2] te[ti + 2] rd
+          _pi_write_reg p ts[ti + 1] te[ti + 1] (ptr_read_i32 addr 0) rd r32 fd pr
+        elif (_pi_eq p os oe "st.global.u32" 13) != 0
+          addr = _pi_read_addr p ts[ti + 1] te[ti + 1] rd
+          v = _pi_read_val p ts[ti + 2] te[ti + 2] rd r32 fd pr tid cta block_x grid_x
+          ptr_write_i32 addr 0 v
+        else
+          return -1
+        end
+      end
+      ran += 1
+    end
+  end
+  return ran
+
+// --- End-to-End Tests ---
+
+test ptx_vec_fma_i64_emit_verify_and_sim
+  src = bytes_new 1024
+  bytes_push src "fn gpu_global_id_x () -> i64 effects(pure)\n"
+  bytes_push src "  if 0 != 0; return gpu_global_id_x; end\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "fn vec_fma_i64 (out:i64[], a:i64[], b:i64[], n:i64) -> i64 effects(read,write)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    out[i] = (a[i] * 2) + b[i]\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return 0\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  ptx = bytes_new 2048
+  err = bytes_new 256
+  assert_eq (ultra_emit_ptx_kernel u "vec_fma_i64" 11 ptx err) 1
+  assert_eq (ultra_verify_ptx ptx err) 1
+
+  // Simulate 5 blocks x 64 threads = 320 threads on N = 300 (exercises bounds guard on threads 300..319!)
+  n = 300
+  a = array i64 320
+  b = array i64 320
+  out = array i64 320
+  for i in 0..320
+    a[i] = (i * 17) - 100
+    b[i] = (i * -3) + 42
+    out[i] = -999999
+  end
+  pvals = array i64 4
+  pvals[0] = out
+  pvals[1] = a
+  pvals[2] = b
+  pvals[3] = n
+  assert_eq (_ptx_run_grid_1d ptx pvals 5 64) 320
+
+  for i in 0..n
+    assert_eq out[i] (((a[i] * 2) + b[i]))
+  end
+  // Sentinel tail elements beyond n must remain untouched!
+  for i in n..320
+    assert_eq out[i] (-999999)
+  end
+end
+
+test ptx_vec_fma_f64_and_sqrt_emit_verify_and_sim
+  src = bytes_new 1024
+  bytes_push src "fn gpu_global_id_x () -> i64 effects(pure)\n"
+  bytes_push src "  if 0 != 0; return gpu_global_id_x; end\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "fn vec_sqrt_f64 (out:f64[], a:f64[], b:f64[], n:i64) -> i64 effects(read,write)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    out[i] = sqrt ((a[i] * 2.0) + b[i])\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return 0\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  ptx = bytes_new 2048
+  err = bytes_new 256
+  assert_eq (ultra_emit_ptx_kernel u "vec_sqrt_f64" 12 ptx err) 1
+  assert_eq (ultra_verify_ptx ptx err) 1
+
+  n = 100
+  a = array f64 128
+  b = array f64 128
+  out = array f64 128
+  for i in 0..100
+    a[i] = f64_from_i64 (i + 1)
+    b[i] = f64_from_i64 ((i * 3) + 2)
+  end
+  pvals = array i64 4
+  pvals[0] = out
+  pvals[1] = a
+  pvals[2] = b
+  pvals[3] = n
+  assert_eq (_ptx_run_grid_1d ptx pvals 2 64) 128
+
+  for i in 0..n
+    expected:f64 = sqrt ((a[i] * 2.0) + b[i])
+    assert_eq (f64_bits out[i]) (f64_bits expected)
+  end
+end
+
+test ptx_branch_and_loop_collatz_emit_verify_and_sim
+  src = bytes_new 1024
+  bytes_push src "fn gpu_global_id_x () -> i64 effects(pure)\n"
+  bytes_push src "  if 0 != 0; return gpu_global_id_x; end\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "fn collatz_steps (out:i64[], inp:i64[], n:i64) -> i64 effects(read,write,trap)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    v = inp[i]\n"
+  bytes_push src "    steps = 0\n"
+  bytes_push src "    while v > 1\n"
+  bytes_push src "      if (v % 2) == 0\n"
+  bytes_push src "        v = v / 2\n"
+  bytes_push src "      else\n"
+  bytes_push src "        v = (v * 3) + 1\n"
+  bytes_push src "      end\n"
+  bytes_push src "      steps += 1\n"
+  bytes_push src "    end\n"
+  bytes_push src "    out[i] = steps\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return 0\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  ptx = bytes_new 4096
+  err = bytes_new 256
+  assert_eq (ultra_emit_ptx_kernel u "collatz_steps" 13 ptx err) 1
+  assert_eq (ultra_verify_ptx ptx err) 1
+
+  n = 64
+  inp = array i64 64
+  out = array i64 64
+  for i in 0..n
+    inp[i] = i + 1
+  end
+  pvals = array i64 3
+  pvals[0] = out
+  pvals[1] = inp
+  pvals[2] = n
+  assert_eq (_ptx_run_grid_1d ptx pvals 2 32) 64
+
+  // Verify against CPU Collatz
+  for i in 0..n
+    v = i + 1
+    st = 0
+    while v > 1
+      if (v % 2) == 0; v = v / 2; else; v = (v * 3) + 1; end
+      st += 1
+    end
+    assert_eq out[i] st
+  end
+end
+
+test ptx_fail_closed_emitter_and_verifier
+  // 1. Emitter rejects heap allocation (`bytes_new`) inside a GPU kernel
+  bad_alloc = bytes_new 512
+  bytes_push bad_alloc "fn bad_k (n:i64) -> i64 effects(read,write,alloc)\n"
+  bytes_push bad_alloc "  b = bytes_new n\n"
+  bytes_push bad_alloc "  return bytes_len b\n"
+  u1:UltraEnv = ultra_new
+  assert_eq (ultra_compile u1 (bytes_ptr bad_alloc) (bytes_len bad_alloc)) 1
+  ptx = bytes_new 512
+  err = bytes_new 256
+  assert_eq (ultra_emit_ptx_kernel u1 "bad_k" 5 ptx err) 0
+  assert (bytes_len err) > 0
+
+  // 2. Emitter rejects non-intrinsic function calls (e.g. recursion) inside a GPU kernel
+  bad_call = bytes_new 512
+  bytes_push bad_call "fn helper (x:i64) -> i64 effects(pure)\n"
+  bytes_push bad_call "  if x <= 0; return 0; end\n"
+  bytes_push bad_call "  return 1 + (helper (x - 1))\n"
+  bytes_push bad_call "fn bad_k2 (x:i64) -> i64 effects(pure)\n"
+  bytes_push bad_call "  return helper x\n"
+  u2:UltraEnv = ultra_new
+  assert_eq (ultra_compile u2 (bytes_ptr bad_call) (bytes_len bad_call)) 1
+  assert_eq (ultra_emit_ptx_kernel u2 "bad_k2" 6 ptx err) 0
+  assert (bytes_len err) > 0
+
+  // 3. Verifier rejects undeclared register `%rd99`
+  bad_reg = bytes_new 512
+  bytes_push bad_reg ".version 7.5\n.target sm_75\n.address_size 64\n"
+  bytes_push bad_reg ".visible .entry k(\n    .param .u64 p0\n) {\n"
+  bytes_push bad_reg "    .reg .b64 %rd<2>;\n"
+  bytes_push bad_reg "    mov.b64 %rd99, 0x0000000000000001;\n"
+  bytes_push bad_reg "    ret;\n}\n"
+  assert_eq (ultra_verify_ptx bad_reg err) 0
+
+  // 4. Verifier rejects undefined branch target `L_missing`
+  bad_bra = bytes_new 512
+  bytes_push bad_bra ".version 7.5\n.target sm_75\n.address_size 64\n"
+  bytes_push bad_bra ".visible .entry k(\n    .param .u64 p0\n) {\n"
+  bytes_push bad_bra "    .reg .b64 %rd<2>;\n"
+  bytes_push bad_bra "    bra L_missing;\n"
+  bytes_push bad_bra "    ret;\n}\n"
+  assert_eq (ultra_verify_ptx bad_bra err) 0
+
+  // 5. Verifier rejects unknown/disallowed opcode
+  bad_op = bytes_new 512
+  bytes_push bad_op ".version 7.5\n.target sm_75\n.address_size 64\n"
+  bytes_push bad_op ".visible .entry k(\n    .param .u64 p0\n) {\n"
+  bytes_push bad_op "    .reg .b64 %rd<2>;\n"
+  bytes_push bad_op "    bogus.s64 %rd0, %rd1;\n"
+  bytes_push bad_op "    ret;\n}\n"
+  assert_eq (ultra_verify_ptx bad_op err) 0
+
+  // 6. Verifier rejects missing `.version` header
+  bad_hdr = bytes_new 256
+  bytes_push bad_hdr ".target sm_75\n.address_size 64\n.visible .entry k(\n) {\n    ret;\n}\n"
+  assert_eq (ultra_verify_ptx bad_hdr err) 0
+end

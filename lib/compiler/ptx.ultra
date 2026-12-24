@@ -1,0 +1,431 @@
+// UltraLang -> NVIDIA CUDA PTX 7.5 (sm_75) GPU Backend (RFD0031)
+// Zero external toolchain: lowers UltraLang's flat 4-word IR (`u:UltraEnv`) directly to
+// deterministic PTX text loaded at runtime by `libcuda.so.1` (`cuModuleLoadDataEx`).
+//
+// Design invariants:
+// - Uniform 64-bit virtual slot model: every IR slot `v[0..nl-1]` maps to `.reg .b64 %rd<i>`,
+//   matching UltraLang's 64-bit slot representation (`i64`/`u64`, 64-bit device pointers, and
+//   IEEE-754 `f64` bit patterns).
+// - Flat CFG lowers 1-to-1 to PTX labels (`L_<pc>:`) and branches (`bra` / `@%p0 bra`).
+// - Fail-closed: any unsupported opcode (heap alloc, IO, host builtins, indirect calls,
+//   recursion/non-intrinsic calls, persistent globals) aborts emission and records a clear
+//   diagnostic in `err`.
+
+use compiler/ir
+
+fn __ptx_push_hex64 (out:bytes, v) -> i64 effects(read,write,alloc)
+  bytes_push out "0x"
+  sh = 60
+  while sh >= 0
+    nib = (v >> sh) & 15
+    ch = if nib < 10 then (48 + nib) else (87 + nib) end
+    bytes_push_u8 out ch
+    sh -= 4
+  end
+  return 0
+
+fn __ptx_push_rd (out:bytes, idx) -> i64 effects(read,write,alloc)
+  bytes_push out "%rd"
+  bytes_push_i64 out idx
+  return 0
+
+fn __ptx_set_err (err:bytes, msg_p, msg_len) -> i64 effects(read,write,alloc)
+  if err != 0
+    bytes_clear err
+    bytes_push err msg_p msg_len
+  end
+  return 0
+
+fn __ptx_set_err_op (err:bytes, msg_p, msg_len, op) -> i64 effects(read,write,alloc)
+  if err != 0
+    bytes_clear err
+    bytes_push err msg_p msg_len
+    bytes_push_i64 err op
+  end
+  return 0
+
+// Match GPU thread/grid intrinsic helper names (`gpu_global_id_x`, `gpu_tid_x`, `gpu_gid_x`,
+// `gpu_gsize_x`, `gpu_grid_x`, plus module-mangled suffixes `__m<N>_gpu_*`).
+// Returns: 1=global_id_x, 2=tid_x, 3=gid_x, 4=gsize_x, 5=grid_x, 0=none.
+fn __ptx_match_intrinsic (name_p, name_len) -> i64 effects(read)
+  // Strip optional `__m<digits>_` module prefix so imported/test-local stubs resolve cleanly.
+  p = name_p
+  n = name_len
+  if n > 4 && (ptr_read_u8 p 0) == 95 && (ptr_read_u8 p 1) == 95 && (ptr_read_u8 p 2) == 109
+    k = 3
+    while k < n && (ptr_read_u8 p k) >= 48 && (ptr_read_u8 p k) <= 57
+      k += 1
+    end
+    if k > 3 && k < n && (ptr_read_u8 p k) == 95
+      p = p + k + 1
+      n = n - k - 1
+    end
+  end
+  if n == 15 && (mem_eq p "gpu_global_id_x" 15) != 0; return 1; end
+  if n == 9 && (mem_eq p "gpu_tid_x" 9) != 0; return 2; end
+  if n == 9 && (mem_eq p "gpu_gid_x" 9) != 0; return 3; end
+  if n == 11 && (mem_eq p "gpu_gsize_x" 11) != 0; return 4; end
+  if n == 10 && (mem_eq p "gpu_grid_x" 10) != 0; return 5; end
+  return 0
+
+// Emit PTX module header (default: `.version 7.5`, `.target sm_75`, `.address_size 64`).
+// `ptx_ver` is encoded as major*10 + minor (e.g. 75 -> 7.5, 80 -> 8.0); `sm_arch` as 75/80/90.
+fn ultra_ptx_emit_header (out:bytes, ptx_ver, sm_arch) -> i64 effects(read,write,alloc)
+  ver = if ptx_ver >= 65 then ptx_ver else 75 end
+  sm = if sm_arch >= 50 then sm_arch else 75 end
+  bytes_push out ".version "
+  bytes_push_i64 out (ver / 10)
+  bytes_push out "."
+  bytes_push_i64 out (ver % 10)
+  bytes_push out "\n.target sm_"
+  bytes_push_i64 out sm
+  bytes_push out "\n.address_size 64\n"
+  return 0
+
+// Lower one UltraLang IR function (`fid`) into a PTX `.visible .entry <entry_name>(...)` block.
+// Returns 1 on success, 0 on fail-closed error (reason written to `err`).
+fn ultra_emit_ptx_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  if fid < 0 || fid >= u.fn_count
+    __ptx_set_err err "ptx: function id out of range" 29
+    return 0
+  end
+  far:vec = u.fn_arity
+  floc:vec = u.fn_locals
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  fnb:bytes = u.fn_names
+  fno:vec = u.fn_name_off
+  fnl:vec = u.fn_name_len
+  cv:vec = u.code
+
+  ar = far[fid]
+  nl_raw = floc[fid]
+  nl = if nl_raw > ar then nl_raw else ar end
+  if nl < 1; nl = 1; end
+  start_pc = fpc[fid]
+  end_pc = fepc[fid]
+  n_insns = (end_pc - start_pc) >> 2
+
+  // Scratch 64-bit virtual registers sit immediately above IR slots `%rd0..%rd<nl-1>`.
+  t0 = nl
+  t1 = nl + 1
+  t2 = nl + 2
+  rd_cnt = nl + 3
+
+  // Pass 1: validate all opcodes fail-closed and collect branch targets.
+  is_tgt = array i64 (n_insns + 1)
+  pc = start_pc
+  while pc < end_pc
+    op = cv[pc]
+    dst = cv[pc + 1]
+    a = cv[pc + 2]
+    b = cv[pc + 3]
+    if op == 26 || op == 27
+      ti = (a - start_pc) >> 2
+      if ti < 0 || ti > n_insns
+        __ptx_set_err err "ptx: branch target out of function bounds" 41
+        return 0
+      end
+      is_tgt[ti] = 1
+    elif op == 29
+      // Only GPU grid/thread intrinsic calls (0 args) are permitted in Slice 0/1 kernels.
+      if a < 0 || a >= u.fn_count
+        __ptx_set_err err "ptx: call target out of range" 29
+        return 0
+      end
+      cp = (bytes_ptr fnb) + fno[a]
+      cl = fnl[a]
+      ik = __ptx_match_intrinsic cp cl
+      if ik == 0 || b != 0
+        __ptx_set_err err "ptx: unsupported function call inside GPU kernel" 48
+        return 0
+      end
+    elif op == 1 || op == 2 || (op >= 3 && op <= 18) || op == 21 || op == 22 || op == 23 || op == 24 || op == 25 || op == 28 || op == 30 || (op >= 37 && op <= 44) || (op >= 48 && op <= 52) || (op >= 65 && op <= 78)
+      // Supported pure scalar / global memory / f64 / control-flow opcode.
+      op = op
+    else
+      __ptx_set_err_op err "ptx: unsupported IR opcode in GPU kernel: " 42 op
+      return 0
+    end
+    pc += 4
+  end
+
+  // Pass 2: emit `.visible .entry <name>(.param .u64 p0, ...)`
+  bytes_push out "\n.visible .entry "
+  bytes_push out entry_p entry_len
+  bytes_push out "(\n"
+  for ai in 0..ar
+    bytes_push out "    .param .u64 p"
+    bytes_push_i64 out ai
+    if ai + 1 < ar
+      bytes_push out ",\n"
+    else
+      bytes_push out "\n"
+    end
+  end
+  bytes_push out ") {\n"
+  bytes_push out "    .reg .pred %p<3>;\n"
+  bytes_push out "    .reg .b32 %r<4>;\n"
+  bytes_push out "    .reg .b64 %rd<"
+  bytes_push_i64 out rd_cnt
+  bytes_push out ">;\n"
+  bytes_push out "    .reg .f64 %fd<3>;\n"
+
+  // Load parameters into `%rd0..%rd<ar-1>`.
+  for ai in 0..ar
+    bytes_push out "    ld.param.u64 "
+    __ptx_push_rd out ai
+    bytes_push out ", [p"
+    bytes_push_i64 out ai
+    bytes_push out "];\n"
+  end
+
+  // Emit flat IR instructions.
+  pc = start_pc
+  idx = 0
+  while pc < end_pc
+    if is_tgt[idx] != 0
+      bytes_push out "L_"
+      bytes_push_i64 out pc
+      bytes_push out ":\n"
+    end
+    op = cv[pc]
+    dst = cv[pc + 1]
+    a = cv[pc + 2]
+    b = cv[pc + 3]
+
+    if op == 1
+      bytes_push out "    mov.b64 "
+      __ptx_push_rd out dst
+      bytes_push out ", "
+      __ptx_push_hex64 out a
+      bytes_push out ";\n"
+    elif op == 2
+      bytes_push out "    mov.b64 "
+      __ptx_push_rd out dst
+      bytes_push out ", "
+      __ptx_push_rd out a
+      bytes_push out ";\n"
+    elif op == 3
+      bytes_push out "    add.s64 "
+      __ptx_push_rd out dst; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ", "; __ptx_push_rd out b; bytes_push out ";\n"
+    elif op == 4
+      bytes_push out "    sub.s64 "
+      __ptx_push_rd out dst; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ", "; __ptx_push_rd out b; bytes_push out ";\n"
+    elif op == 5
+      bytes_push out "    mul.lo.s64 "
+      __ptx_push_rd out dst; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ", "; __ptx_push_rd out b; bytes_push out ";\n"
+    elif op == 6
+      // Safe signed division: b == 0 -> 0; INT64_MIN / -1 -> INT64_MIN (matches UltraLang CPU semantics).
+      bytes_push out "    setp.eq.s64 %p0, "; __ptx_push_rd out b; bytes_push out ", 0;\n"
+      bytes_push out "    selp.b64 "; __ptx_push_rd out t0; bytes_push out ", 1, "; __ptx_push_rd out b; bytes_push out ", %p0;\n"
+      bytes_push out "    setp.eq.s64 %p1, "; __ptx_push_rd out b; bytes_push out ", -1;\n"
+      bytes_push out "    selp.b64 "; __ptx_push_rd out t1; bytes_push out ", 1, "; __ptx_push_rd out t0; bytes_push out ", %p1;\n"
+      bytes_push out "    div.s64 "; __ptx_push_rd out t2; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ", "; __ptx_push_rd out t1; bytes_push out ";\n"
+      bytes_push out "    neg.s64 "; __ptx_push_rd out t0; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ";\n"
+      bytes_push out "    selp.b64 "; __ptx_push_rd out t2; bytes_push out ", "; __ptx_push_rd out t0; bytes_push out ", "; __ptx_push_rd out t2; bytes_push out ", %p1;\n"
+      bytes_push out "    selp.b64 "; __ptx_push_rd out dst; bytes_push out ", 0, "; __ptx_push_rd out t2; bytes_push out ", %p0;\n"
+    elif op == 7
+      // Safe signed remainder: b == 0 || b == -1 -> 0.
+      bytes_push out "    setp.eq.s64 %p0, "; __ptx_push_rd out b; bytes_push out ", 0;\n"
+      bytes_push out "    setp.eq.s64 %p1, "; __ptx_push_rd out b; bytes_push out ", -1;\n"
+      bytes_push out "    or.pred %p0, %p0, %p1;\n"
+      bytes_push out "    selp.b64 "; __ptx_push_rd out t0; bytes_push out ", 1, "; __ptx_push_rd out b; bytes_push out ", %p0;\n"
+      bytes_push out "    rem.s64 "; __ptx_push_rd out t1; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ", "; __ptx_push_rd out t0; bytes_push out ";\n"
+      bytes_push out "    selp.b64 "; __ptx_push_rd out dst; bytes_push out ", 0, "; __ptx_push_rd out t1; bytes_push out ", %p0;\n"
+    elif op >= 8 && op <= 13
+      bytes_push out "    setp."
+      if op == 8; bytes_push out "eq"
+      elif op == 9; bytes_push out "ne"
+      elif op == 10; bytes_push out "lt"
+      elif op == 11; bytes_push out "le"
+      elif op == 12; bytes_push out "gt"
+      else; bytes_push out "ge"
+      end
+      bytes_push out ".s64 %p0, "; __ptx_push_rd out a; bytes_push out ", "; __ptx_push_rd out b; bytes_push out ";\n"
+      bytes_push out "    selp.b64 "; __ptx_push_rd out dst; bytes_push out ", 1, 0, %p0;\n"
+    elif op >= 49 && op <= 52
+      bytes_push out "    setp."
+      if op == 49; bytes_push out "lt"
+      elif op == 50; bytes_push out "le"
+      elif op == 51; bytes_push out "gt"
+      else; bytes_push out "ge"
+      end
+      bytes_push out ".u64 %p0, "; __ptx_push_rd out a; bytes_push out ", "; __ptx_push_rd out b; bytes_push out ";\n"
+      bytes_push out "    selp.b64 "; __ptx_push_rd out dst; bytes_push out ", 1, 0, %p0;\n"
+    elif op == 14
+      bytes_push out "    and.b64 "; __ptx_push_rd out dst; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ", "; __ptx_push_rd out b; bytes_push out ";\n"
+    elif op == 15
+      bytes_push out "    or.b64 "; __ptx_push_rd out dst; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ", "; __ptx_push_rd out b; bytes_push out ";\n"
+    elif op == 16
+      bytes_push out "    xor.b64 "; __ptx_push_rd out dst; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ", "; __ptx_push_rd out b; bytes_push out ";\n"
+    elif op == 17 || op == 18 || op == 48
+      bytes_push out "    cvt.u32.u64 %r0, "; __ptx_push_rd out b; bytes_push out ";\n"
+      bytes_push out "    and.b32 %r0, %r0, 63;\n"
+      if op == 17; bytes_push out "    shl.b64 "
+      elif op == 18; bytes_push out "    shr.s64 "
+      else; bytes_push out "    shr.u64 "
+      end
+      __ptx_push_rd out dst; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ", %r0;\n"
+    elif op == 21
+      bytes_push out "    min.s64 "; __ptx_push_rd out dst; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ", "; __ptx_push_rd out b; bytes_push out ";\n"
+    elif op == 22
+      bytes_push out "    max.s64 "; __ptx_push_rd out dst; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ", "; __ptx_push_rd out b; bytes_push out ";\n"
+    elif op == 23
+      bytes_push out "    neg.s64 "; __ptx_push_rd out dst; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ";\n"
+    elif op == 24
+      bytes_push out "    setp.eq.b64 %p0, "; __ptx_push_rd out a; bytes_push out ", 0;\n"
+      bytes_push out "    selp.b64 "; __ptx_push_rd out dst; bytes_push out ", 1, 0, %p0;\n"
+    elif op == 25
+      bytes_push out "    abs.s64 "; __ptx_push_rd out dst; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ";\n"
+    elif op == 26
+      bytes_push out "    bra L_"; bytes_push_i64 out a; bytes_push out ";\n"
+    elif op == 27
+      bytes_push out "    setp.eq.b64 %p0, "; __ptx_push_rd out dst; bytes_push out ", 0;\n"
+      bytes_push out "    @%p0 bra L_"; bytes_push_i64 out a; bytes_push out ";\n"
+    elif op == 28
+      // Arg staging for 0-arg GPU intrinsics is unused; skip.
+      op = op
+    elif op == 29
+      cp = (bytes_ptr fnb) + fno[a]
+      cl = fnl[a]
+      ik = __ptx_match_intrinsic cp cl
+      if ik == 1
+        bytes_push out "    mov.u32 %r0, %ctaid.x;\n"
+        bytes_push out "    mov.u32 %r1, %ntid.x;\n"
+        bytes_push out "    mov.u32 %r2, %tid.x;\n"
+        bytes_push out "    mad.lo.u32 %r3, %r0, %r1, %r2;\n"
+        bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r3;\n"
+      elif ik == 2
+        bytes_push out "    mov.u32 %r0, %tid.x;\n"
+        bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+      elif ik == 3
+        bytes_push out "    mov.u32 %r0, %ctaid.x;\n"
+        bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+      elif ik == 4
+        bytes_push out "    mov.u32 %r0, %ntid.x;\n"
+        bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+      else
+        bytes_push out "    mov.u32 %r0, %nctaid.x;\n"
+        bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+      end
+    elif op == 30
+      bytes_push out "    ret;\n"
+    elif op == 37
+      // ARR_GET_I64 (and f64[]): dst = base[idx]
+      bytes_push out "    shl.b64 "; __ptx_push_rd out t0; bytes_push out ", "; __ptx_push_rd out b; bytes_push out ", 3;\n"
+      bytes_push out "    add.u64 "; __ptx_push_rd out t0; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ", "; __ptx_push_rd out t0; bytes_push out ";\n"
+      bytes_push out "    ld.global.b64 "; __ptx_push_rd out dst; bytes_push out ", ["; __ptx_push_rd out t0; bytes_push out "];\n"
+    elif op == 38
+      // ARR_SET_I64 (and f64[]): base[idx] = val
+      bytes_push out "    shl.b64 "; __ptx_push_rd out t0; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ", 3;\n"
+      bytes_push out "    add.u64 "; __ptx_push_rd out t0; bytes_push out ", "; __ptx_push_rd out dst; bytes_push out ", "; __ptx_push_rd out t0; bytes_push out ";\n"
+      bytes_push out "    st.global.b64 ["; __ptx_push_rd out t0; bytes_push out "], "; __ptx_push_rd out b; bytes_push out ";\n"
+    elif op == 39
+      // ARR_GET_U8: dst = u8_base[idx]
+      bytes_push out "    add.u64 "; __ptx_push_rd out t0; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ", "; __ptx_push_rd out b; bytes_push out ";\n"
+      bytes_push out "    ld.global.u8 %r0, ["; __ptx_push_rd out t0; bytes_push out "];\n"
+      bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+    elif op == 40
+      // ARR_SET_U8: u8_base[idx] = val & 0xFF
+      bytes_push out "    add.u64 "; __ptx_push_rd out t0; bytes_push out ", "; __ptx_push_rd out dst; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ";\n"
+      bytes_push out "    cvt.u32.u64 %r0, "; __ptx_push_rd out b; bytes_push out ";\n"
+      bytes_push out "    st.global.u8 ["; __ptx_push_rd out t0; bytes_push out "], %r0;\n"
+    elif op == 41
+      // ARR_GET_I32: dst = signext(i32_base[idx])
+      bytes_push out "    shl.b64 "; __ptx_push_rd out t0; bytes_push out ", "; __ptx_push_rd out b; bytes_push out ", 2;\n"
+      bytes_push out "    add.u64 "; __ptx_push_rd out t0; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ", "; __ptx_push_rd out t0; bytes_push out ";\n"
+      bytes_push out "    ld.global.s32 %r0, ["; __ptx_push_rd out t0; bytes_push out "];\n"
+      bytes_push out "    cvt.s64.s32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+    elif op == 42
+      // ARR_SET_I32: i32_base[idx] = (i32)val
+      bytes_push out "    shl.b64 "; __ptx_push_rd out t0; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ", 2;\n"
+      bytes_push out "    add.u64 "; __ptx_push_rd out t0; bytes_push out ", "; __ptx_push_rd out dst; bytes_push out ", "; __ptx_push_rd out t0; bytes_push out ";\n"
+      bytes_push out "    cvt.u32.u64 %r0, "; __ptx_push_rd out b; bytes_push out ";\n"
+      bytes_push out "    st.global.u32 ["; __ptx_push_rd out t0; bytes_push out "], %r0;\n"
+    elif op == 43
+      // FIELD_GET: dst = *(u64*)(base + byte_off)
+      bytes_push out "    add.u64 "; __ptx_push_rd out t0; bytes_push out ", "; __ptx_push_rd out a; bytes_push out ", "; bytes_push_i64 out b; bytes_push out ";\n"
+      bytes_push out "    ld.global.b64 "; __ptx_push_rd out dst; bytes_push out ", ["; __ptx_push_rd out t0; bytes_push out "];\n"
+    elif op == 44
+      // FIELD_SET: *(u64*)(base + byte_off) = val
+      bytes_push out "    add.u64 "; __ptx_push_rd out t0; bytes_push out ", "; __ptx_push_rd out dst; bytes_push out ", "; bytes_push_i64 out a; bytes_push out ";\n"
+      bytes_push out "    st.global.b64 ["; __ptx_push_rd out t0; bytes_push out "], "; __ptx_push_rd out b; bytes_push out ";\n"
+    elif op >= 65 && op <= 68
+      // F64 binary arithmetic (IEEE-754 bit patterns in %rd slots)
+      bytes_push out "    mov.b64 %fd0, "; __ptx_push_rd out a; bytes_push out ";\n"
+      bytes_push out "    mov.b64 %fd1, "; __ptx_push_rd out b; bytes_push out ";\n"
+      if op == 65; bytes_push out "    add.rn.f64 %fd2, %fd0, %fd1;\n"
+      elif op == 66; bytes_push out "    sub.rn.f64 %fd2, %fd0, %fd1;\n"
+      elif op == 67; bytes_push out "    mul.rn.f64 %fd2, %fd0, %fd1;\n"
+      else; bytes_push out "    div.rn.f64 %fd2, %fd0, %fd1;\n"
+      end
+      bytes_push out "    mov.b64 "; __ptx_push_rd out dst; bytes_push out ", %fd2;\n"
+    elif op >= 69 && op <= 74
+      // F64 comparisons (IEEE-754: != is `neu` so NaN != x is true)
+      bytes_push out "    mov.b64 %fd0, "; __ptx_push_rd out a; bytes_push out ";\n"
+      bytes_push out "    mov.b64 %fd1, "; __ptx_push_rd out b; bytes_push out ";\n"
+      bytes_push out "    setp."
+      if op == 69; bytes_push out "eq"
+      elif op == 70; bytes_push out "neu"
+      elif op == 71; bytes_push out "lt"
+      elif op == 72; bytes_push out "le"
+      elif op == 73; bytes_push out "gt"
+      else; bytes_push out "ge"
+      end
+      bytes_push out ".f64 %p0, %fd0, %fd1;\n"
+      bytes_push out "    selp.b64 "; __ptx_push_rd out dst; bytes_push out ", 1, 0, %p0;\n"
+    elif op == 75
+      bytes_push out "    mov.b64 %fd0, "; __ptx_push_rd out a; bytes_push out ";\n"
+      bytes_push out "    neg.f64 %fd0, %fd0;\n"
+      bytes_push out "    mov.b64 "; __ptx_push_rd out dst; bytes_push out ", %fd0;\n"
+    elif op == 76
+      bytes_push out "    cvt.rn.f64.s64 %fd0, "; __ptx_push_rd out a; bytes_push out ";\n"
+      bytes_push out "    mov.b64 "; __ptx_push_rd out dst; bytes_push out ", %fd0;\n"
+    elif op == 77
+      // Truncate f64 -> i64 with NaN -> 0 (matches CPU backends)
+      bytes_push out "    mov.b64 %fd0, "; __ptx_push_rd out a; bytes_push out ";\n"
+      bytes_push out "    setp.eq.f64 %p0, %fd0, %fd0;\n"
+      bytes_push out "    cvt.rzi.s64.f64 "; __ptx_push_rd out t0; bytes_push out ", %fd0;\n"
+      bytes_push out "    selp.b64 "; __ptx_push_rd out dst; bytes_push out ", "; __ptx_push_rd out t0; bytes_push out ", 0, %p0;\n"
+    elif op == 78
+      bytes_push out "    mov.b64 %fd0, "; __ptx_push_rd out a; bytes_push out ";\n"
+      bytes_push out "    sqrt.rn.f64 %fd0, %fd0;\n"
+      bytes_push out "    mov.b64 "; __ptx_push_rd out dst; bytes_push out ", %fd0;\n"
+    end
+
+    pc += 4
+    idx += 1
+  end
+
+  if is_tgt[n_insns] != 0
+    bytes_push out "L_"
+    bytes_push_i64 out end_pc
+    bytes_push out ":\n"
+  end
+  bytes_push out "    ret;\n"
+  bytes_push out "}\n"
+  return 1
+
+// Convenience entrypoint: emit a complete PTX 7.5 (sm_75) module for a named function in `u`.
+// Returns 1 on success (PTX text in `out`), 0 on fail-closed error (message in `err`).
+fn ultra_emit_ptx_kernel (u:UltraEnv, fn_p, fn_len, out:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  fid = map_get_i64 u.fn_map fn_p fn_len -1
+  if fid < 0
+    __ptx_set_err err "ptx: kernel function not found" 30
+    return 0
+  end
+  bytes_clear out
+  ultra_ptx_emit_header out 75 75
+  return ultra_emit_ptx_fn u fid fn_p fn_len out err
+
+// Emit a complete PTX module with configurable ISA version (`75`/`80`/`84`) and SM arch (`75`/`80`/`90`).
+fn ultra_emit_ptx_kernel_target (u:UltraEnv, fn_p, fn_len, ptx_ver, sm_arch, out:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  fid = map_get_i64 u.fn_map fn_p fn_len -1
+  if fid < 0
+    __ptx_set_err err "ptx: kernel function not found" 30
+    return 0
+  end
+  bytes_clear out
+  ultra_ptx_emit_header out ptx_ver sm_arch
+  return ultra_emit_ptx_fn u fid fn_p fn_len out err

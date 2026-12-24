@@ -1,0 +1,386 @@
+// Deterministic PTX 7.5 Structural Verifier (RFD0031 §5.2.3 Layer 1)
+// Validates PTX modules emitted by `lib/compiler/ptx.ultra` (or hand-written PTX) without
+// requiring `ptxas` or an NVIDIA GPU:
+//   - Required header directives: `.version`, `.target sm_NN`, `.address_size 64`
+//   - Balanced `.visible .entry <name>(...) { ... }` blocks
+//   - Declared `.param` names & `.reg` register bounds (`%p`, `%r`, `%rd`, `%f`, `%fd`)
+//   - Pinned PTX 7.5 opcode allowlist, semicolon termination, and branch-label resolution
+
+fn __pv_err (err:bytes, msg_p, msg_len, line) -> i64 effects(read,write,alloc)
+  if err != 0
+    bytes_clear err
+    bytes_push err "ptx_verify line "
+    bytes_push_i64 err line
+    bytes_push err ": "
+    bytes_push err msg_p msg_len
+  end
+  return 0
+
+fn __pv_is_ws (c) -> i64 effects(pure)
+  if c == 32 || c == 9 || c == 13; return 1; end
+  return 0
+
+fn __pv_is_ident (c) -> i64 effects(pure)
+  if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 46
+    return 1
+  end
+  return 0
+
+fn __pv_starts_with (p, s, e, lit_p, lit_len) -> i64 effects(read)
+  if (e - s) < lit_len; return 0; end
+  return mem_eq (p + s) lit_p lit_len
+
+fn __pv_eq (p, s, e, lit_p, lit_len) -> i64 effects(read)
+  if (e - s) != lit_len; return 0; end
+  return mem_eq (p + s) lit_p lit_len
+
+fn __pv_parse_uint (p, s, e) -> i64 effects(read)
+  if s >= e; return -1; end
+  v = 0
+  i = s
+  while i < e
+    c = ptr_read_u8 p i
+    if c < 48 || c > 57; return -1; end
+    v = (v * 10) + (c - 48)
+    i += 1
+  end
+  return v
+
+// Check if opcode root (before first '.') is in the pinned PTX 7.5 subset.
+fn __pv_opcode_allowed (p, s, e) -> i64 effects(read)
+  // Find first '.' or end
+  dot = s
+  while dot < e && (ptr_read_u8 p dot) != 46
+    dot += 1
+  end
+  // Whole-opcode exact matches (`bra`, `ret`)
+  if (__pv_eq p s e "bra" 3) != 0 || (__pv_eq p s e "ret" 3) != 0
+    return 1
+  end
+  // Dotted opcodes must have at least one qualifier after '.'
+  if dot >= e || dot == s; return 0; end
+  if (__pv_eq p s dot "ld" 2) != 0
+    if (__pv_starts_with p (dot + 1) e "param." 6) != 0 || (__pv_starts_with p (dot + 1) e "global." 7) != 0
+      return 1
+    end
+    return 0
+  end
+  if (__pv_eq p s dot "st" 2) != 0
+    if (__pv_starts_with p (dot + 1) e "global." 7) != 0; return 1; end
+    return 0
+  end
+  if (__pv_eq p s dot "mov" 3) != 0; return 1; end
+  if (__pv_eq p s dot "add" 3) != 0; return 1; end
+  if (__pv_eq p s dot "sub" 3) != 0; return 1; end
+  if (__pv_eq p s dot "mul" 3) != 0; return 1; end
+  if (__pv_eq p s dot "mad" 3) != 0; return 1; end
+  if (__pv_eq p s dot "fma" 3) != 0; return 1; end
+  if (__pv_eq p s dot "div" 3) != 0; return 1; end
+  if (__pv_eq p s dot "rem" 3) != 0; return 1; end
+  if (__pv_eq p s dot "and" 3) != 0; return 1; end
+  if (__pv_eq p s dot "or" 2) != 0; return 1; end
+  if (__pv_eq p s dot "xor" 3) != 0; return 1; end
+  if (__pv_eq p s dot "shl" 3) != 0; return 1; end
+  if (__pv_eq p s dot "shr" 3) != 0; return 1; end
+  if (__pv_eq p s dot "min" 3) != 0; return 1; end
+  if (__pv_eq p s dot "max" 3) != 0; return 1; end
+  if (__pv_eq p s dot "neg" 3) != 0; return 1; end
+  if (__pv_eq p s dot "abs" 3) != 0; return 1; end
+  if (__pv_eq p s dot "cvt" 3) != 0; return 1; end
+  if (__pv_eq p s dot "sqrt" 4) != 0; return 1; end
+  if (__pv_eq p s dot "setp" 4) != 0; return 1; end
+  if (__pv_eq p s dot "selp" 4) != 0; return 1; end
+  return 0
+
+// Check a register reference token `%...` against special regs and declared `.reg` counts:
+// reg_lim[0]=%p, [1]=%r, [2]=%rd, [3]=%f, [4]=%fd.
+fn __pv_check_reg (p, s, e, reg_lim:i64[]) -> i64 effects(read)
+  if s >= e || (ptr_read_u8 p s) != 37; return 0; end
+  // Allowed special thread/block/grid registers
+  if (__pv_eq p s e "%tid.x" 6) != 0 || (__pv_eq p s e "%tid.y" 6) != 0 || (__pv_eq p s e "%tid.z" 6) != 0; return 1; end
+  if (__pv_eq p s e "%ctaid.x" 8) != 0 || (__pv_eq p s e "%ctaid.y" 8) != 0 || (__pv_eq p s e "%ctaid.z" 8) != 0; return 1; end
+  if (__pv_eq p s e "%ntid.x" 7) != 0 || (__pv_eq p s e "%ntid.y" 7) != 0 || (__pv_eq p s e "%ntid.z" 7) != 0; return 1; end
+  if (__pv_eq p s e "%nctaid.x" 9) != 0 || (__pv_eq p s e "%nctaid.y" 9) != 0 || (__pv_eq p s e "%nctaid.z" 9) != 0; return 1; end
+
+  cls = -1
+  num_s = s
+  if (__pv_starts_with p s e "%rd" 3) != 0
+    cls = 2; num_s = s + 3
+  elif (__pv_starts_with p s e "%fd" 3) != 0
+    cls = 4; num_s = s + 3
+  elif (__pv_starts_with p s e "%p" 2) != 0
+    cls = 0; num_s = s + 2
+  elif (__pv_starts_with p s e "%r" 2) != 0
+    cls = 1; num_s = s + 2
+  elif (__pv_starts_with p s e "%f" 2) != 0
+    cls = 3; num_s = s + 2
+  else
+    return 0
+  end
+  idx = __pv_parse_uint p num_s e
+  if idx < 0 || idx >= reg_lim[cls]; return 0; end
+  return 1
+
+// Verify a PTX module text. Returns 1 if structurally valid, 0 on failure (diagnostic in `err`).
+fn ultra_verify_ptx (ptx:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  p = bytes_ptr ptx
+  n = bytes_len ptx
+  has_ver = 0
+  has_tgt = 0
+  has_addr = 0
+  entry_cnt = 0
+  // State: 0 = top-level, 1 = inside `.entry(...)` params, 2 = inside `{ ... }` body
+  state = 0
+  reg_lim = array i64 5
+  params = map_new 16
+  labels = map_new 64
+  bra_off = vec_new 32
+  bra_len = vec_new 32
+  bra_line = vec_new 32
+
+  pos = 0
+  line = 1
+  while pos < n
+    ls = pos
+    while pos < n && (ptr_read_u8 p pos) != 10
+      pos += 1
+    end
+    le = pos
+    if pos < n && (ptr_read_u8 p pos) == 10
+      pos += 1
+    end
+    // Strip `//` line comment
+    ci = ls
+    while ci + 1 < le
+      if (ptr_read_u8 p ci) == 47 && (ptr_read_u8 p (ci + 1)) == 47
+        le = ci
+        break
+      end
+      ci += 1
+    end
+    // Trim leading/trailing whitespace
+    while ls < le && (__pv_is_ws (ptr_read_u8 p ls)) != 0; ls += 1; end
+    while le > ls && (__pv_is_ws (ptr_read_u8 p (le - 1))) != 0; le -= 1; end
+
+    if ls < le
+      if state == 0
+        if (__pv_starts_with p ls le ".version " 9) != 0
+          has_ver = 1
+        elif (__pv_starts_with p ls le ".target sm_" 11) != 0
+          sm = __pv_parse_uint p (ls + 11) le
+          if sm < 50
+            __pv_err err "invalid .target sm_ architecture" 32 line
+            return 0
+          end
+          has_tgt = 1
+        elif (__pv_eq p ls le ".address_size 64" 16) != 0
+          has_addr = 1
+        elif (__pv_starts_with p ls le ".visible .entry " 16) != 0
+          if has_ver == 0 || has_tgt == 0 || has_addr == 0
+            __pv_err err ".entry appeared before required .version/.target/.address_size header" 69 line
+            return 0
+          end
+          entry_cnt += 1
+          for ri in 0..5; reg_lim[ri] = 0; end
+          params = map_new 16
+          labels = map_new 64
+          vec_clear bra_off
+          vec_clear bra_len
+          vec_clear bra_line
+          // Require '(' on the entry header line
+          has_lp = 0
+          for k in (ls + 16)..le
+            if (ptr_read_u8 p k) == 40; has_lp = 1; end
+          end
+          if has_lp == 0
+            __pv_err err ".entry missing '('" 18 line
+            return 0
+          end
+          if (ptr_read_u8 p (le - 1)) == 123
+            state = 2
+          else
+            state = 1
+          end
+        else
+          __pv_err err "unexpected top-level PTX directive" 34 line
+          return 0
+        end
+      elif state == 1
+        if (__pv_starts_with p ls le ")" 1) != 0
+          if (ptr_read_u8 p (le - 1)) != 123
+            __pv_err err "expected '{' after .entry parameter list" 40 line
+            return 0
+          end
+          state = 2
+        elif (__pv_starts_with p ls le ".param " 7) != 0
+          // Parse `.param .<type> <name>[,]`: find last identifier before optional ','
+          pe = le
+          if pe > ls && (ptr_read_u8 p (pe - 1)) == 44; pe -= 1; end
+          while pe > ls && (__pv_is_ws (ptr_read_u8 p (pe - 1))) != 0; pe -= 1; end
+          ps = pe
+          while ps > ls && (__pv_is_ident (ptr_read_u8 p (ps - 1))) != 0; ps -= 1; end
+          if ps >= pe
+            __pv_err err "malformed .param declaration" 28 line
+            return 0
+          end
+          if (map_has params (p + ps) (pe - ps)) != 0
+            __pv_err err "duplicate .param name" 21 line
+            return 0
+          end
+          map_set_i64 params (p + ps) (pe - ps) 1
+        else
+          __pv_err err "unexpected token inside .entry parameter list" 45 line
+          return 0
+        end
+      else
+        // state == 2: inside `.entry { ... }` body
+        if (__pv_eq p ls le "}" 1) != 0
+          // Resolve all branch targets against labels defined in this `.entry`
+          nb = vec_len bra_off
+          for bi in 0..nb
+            if (map_has labels (p + bra_off[bi]) bra_len[bi]) == 0
+              __pv_err err "branch target label undefined in .entry" 39 bra_line[bi]
+              return 0
+            end
+          end
+          state = 0
+        elif (ptr_read_u8 p (le - 1)) == 58
+          // Label definition `L_<id>:`
+          lab_e = le - 1
+          if lab_e <= ls
+            __pv_err err "empty label" 11 line
+            return 0
+          end
+          if (map_has labels (p + ls) (lab_e - ls)) != 0
+            __pv_err err "duplicate label in .entry" 25 line
+            return 0
+          end
+          map_set_i64 labels (p + ls) (lab_e - ls) 1
+        elif (__pv_starts_with p ls le ".reg " 5) != 0
+          if (ptr_read_u8 p (le - 1)) != 59
+            __pv_err err ".reg declaration missing ';'" 28 line
+            return 0
+          end
+          // Find `%prefix<count>;`
+          pct = ls
+          while pct < le && (ptr_read_u8 p pct) != 37; pct += 1; end
+          lt = pct
+          while lt < le && (ptr_read_u8 p lt) != 60; lt += 1; end
+          gt = lt
+          while gt < le && (ptr_read_u8 p gt) != 62; gt += 1; end
+          if pct >= lt || lt >= gt || gt >= le
+            __pv_err err "malformed .reg declaration (expected %prefix<N>)" 48 line
+            return 0
+          end
+          cnt = __pv_parse_uint p (lt + 1) gt
+          if cnt <= 0
+            __pv_err err "invalid .reg count" 18 line
+            return 0
+          end
+          rcls = -1
+          if (__pv_eq p pct lt "%p" 2) != 0; rcls = 0
+          elif (__pv_eq p pct lt "%r" 2) != 0; rcls = 1
+          elif (__pv_eq p pct lt "%rd" 3) != 0; rcls = 2
+          elif (__pv_eq p pct lt "%f" 2) != 0; rcls = 3
+          elif (__pv_eq p pct lt "%fd" 3) != 0; rcls = 4
+          end
+          if rcls < 0
+            __pv_err err "unsupported .reg class prefix" 29 line
+            return 0
+          end
+          if cnt > reg_lim[rcls]; reg_lim[rcls] = cnt; end
+        else
+          // Instruction statement: must end with ';'
+          if (ptr_read_u8 p (le - 1)) != 59
+            __pv_err err "instruction missing terminating ';'" 35 line
+            return 0
+          end
+          cur = ls
+          stmt_e = le - 1
+          // Optional leading predicate guard `@%p<k>` or `@!%p<k>`
+          if (ptr_read_u8 p cur) == 64
+            cur += 1
+            if cur < stmt_e && (ptr_read_u8 p cur) == 33; cur += 1; end
+            ps = cur
+            while cur < stmt_e && (__pv_is_ws (ptr_read_u8 p cur)) == 0; cur += 1; end
+            if (__pv_check_reg p ps cur reg_lim) == 0
+              __pv_err err "invalid predicate guard register" 32 line
+              return 0
+            end
+            while cur < stmt_e && (__pv_is_ws (ptr_read_u8 p cur)) != 0; cur += 1; end
+          end
+          // Parse opcode token
+          ops = cur
+          while cur < stmt_e && (__pv_is_ws (ptr_read_u8 p cur)) == 0; cur += 1; end
+          ope = cur
+          if (__pv_opcode_allowed p ops ope) == 0
+            __pv_err err "disallowed or unknown PTX opcode" 32 line
+            return 0
+          end
+          while cur < stmt_e && (__pv_is_ws (ptr_read_u8 p cur)) != 0; cur += 1; end
+
+          // If `bra <label>`, record branch target for end-of-entry verification
+          if (__pv_eq p ops ope "bra" 3) != 0
+            ts = cur
+            while cur < stmt_e && (__pv_is_ident (ptr_read_u8 p cur)) != 0; cur += 1; end
+            if cur <= ts
+              __pv_err err "bra missing target label" 24 line
+              return 0
+            end
+            vec_push bra_off ts
+            vec_push bra_len (cur - ts)
+            vec_push bra_line line
+          else
+            // If `ld.param.*`, verify `[param_name]` refers to a declared `.param`
+            is_ldp = __pv_starts_with p ops ope "ld.param." 9
+            if is_ldp != 0
+              lb = cur
+              while lb < stmt_e && (ptr_read_u8 p lb) != 91; lb += 1; end
+              rb = lb
+              while rb < stmt_e && (ptr_read_u8 p rb) != 93; rb += 1; end
+              if lb >= rb || rb >= stmt_e
+                __pv_err err "ld.param missing [param]" 24 line
+                return 0
+              end
+              if (map_has params (p + lb + 1) (rb - lb - 1)) == 0
+                __pv_err err "ld.param references undeclared parameter" 40 line
+                return 0
+              end
+            end
+            // Scan all `%...` register tokens in operand list and verify bounds!
+            si = cur
+            while si < stmt_e
+              if (ptr_read_u8 p si) == 37
+                rs = si
+                si += 1
+                while si < stmt_e && (__pv_is_ident (ptr_read_u8 p si)) != 0
+                  si += 1
+                end
+                if (__pv_check_reg p rs si reg_lim) == 0
+                  __pv_err err "undeclared or out-of-bounds PTX register reference" 50 line
+                  return 0
+                end
+              else
+                si += 1
+              end
+            end
+          end
+        end
+      end
+    end
+    line += 1
+  end
+
+  if has_ver == 0 || has_tgt == 0 || has_addr == 0
+    __pv_err err "missing required .version / .target / .address_size header" 58 line
+    return 0
+  end
+  if state != 0
+    __pv_err err "unclosed .entry block" 21 line
+    return 0
+  end
+  if entry_cnt == 0
+    __pv_err err "PTX module contains no .entry kernel" 36 line
+    return 0
+  end
+  return 1
