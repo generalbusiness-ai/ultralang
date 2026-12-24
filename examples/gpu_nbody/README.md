@@ -34,3 +34,15 @@ Or open `examples/gpu_nbody/web/index.html` over a local HTTP server in a WebGPU
 ultrac build --target ptx   --lib-dir lib examples/gpu_nbody/main.ultra -o /tmp/nbody.ptx
 ultrac build --target metal --lib-dir lib examples/gpu_nbody/main.ultra -o /tmp/nbody.metal
 ```
+
+## Benchmarks (Apple M4 Pro, macOS 27.3, Deno 2.9.7)
+
+5-trial median warm dispatch time (buffers resident on GPU) vs compiled `--native` single-threaded UltraLang CPU:
+
+| Problem (`N` × steps) | Apple Metal (native) | WebGPU (Deno WGSL) | CPU (`--native` `f32`) | Metal vs CPU | Max Err vs `f64` CPU |
+|---|---:|---:|---:|---:|---:|
+| **256 × 10** | **3.39 ms** | 14.96 ms | 8.19 ms | **2.4×** | `3.58e-7` |
+| **1024 × 10** | **4.87 ms** | 16.27 ms | 128.22 ms | **26.3×** | `2.38e-6` |
+| **4096 × 5** | **6.14 ms** | 20.80 ms | 1,011.67 ms | **164.8×** | `5.72e-6` |
+
+See [`docs/gpu-v0.88.0.md`](../../docs/gpu-v0.88.0.md) for the full 17-op accuracy audit, 1M-element math throughput benchmark (`0.317 ms` / `142.6×` on Metal), and PTX interpreter measurements.

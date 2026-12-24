@@ -93,6 +93,11 @@ Inside `kernel fn`, standard math intrinsics (bare names or `gpu_*`-prefixed ali
 
 - Non-float arguments, mixed `f32`/`f64` arguments, wrong arity, or `gpu_*` calls outside `kernel fn` fail closed at compile time.
 - `f64` math is rejected fail-closed on Metal and WGSL (no hardware `double`), and `f64` transcendentals are rejected fail-closed on PTX (no native PTX ISA instruction).
+- **Accuracy & edge-case contract (audited in `docs/gpu-v0.88.0.md`):**
+  - `floor`, `ceil`, `abs`, `min`, `max`, `fma`, `clamp`, and `sqrt` are 0–1 ULP across all backends (`fma` is true hardware single-rounded fused multiply-add, verified via catastrophic cancellation).
+  - Metal (`metal::precise::*`) achieves ≤ 2 ULP on all trig/log/tanh/atan2 ops (0–1 ULP for large trig up to `|x| = 10,000`).
+  - WGSL clamps `tanh` input to `[-20, 20]` with an integer-bit `NaN` guard so `tanh(x)` never overflows to `NaN` on Apple Metal/Naga fast-math for `x > 44.36` while preserving `tanh(NaN) == NaN`.
+  - PTX uses SFU `.approx.f32` instructions (~1–2 ULP on `[-2π, 2π]`, degrading at large `|x|`), a branchless degree-7 minimax `atan2` (`max_abs ≤ 3e-5` across all 4 quadrants), and `ex2(lg2(x)·y)` for `pow` (`x > 0` domain); PTX `min`/`max` follow IEEE `minNum`/`maxNum` (suppressing `NaN` in `tanh(NaN)`/`atan2(NaN, x)`).
 
 ### 3.3 Allowed vs. Forbidden Inside GPU Kernels (Fail-Closed)
 

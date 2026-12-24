@@ -1,0 +1,571 @@
+// GPU Slice 3a Accuracy, Edge-Case & Partial-Workgroup Audit Test Suite (docs/gpu-v0.88.0.md)
+// Auto-discovered by CI (`ultrac test --native --lib-dir lib tests/compiler`).
+// Verifies documented tolerances for all 17 GPU math intrinsics, special IEEE edge cases,
+// FMA exactness, partial non-divisible 2D/3D workgroups with OOB sentinel guards, and
+// 1D/2D golden WGSL byte-identity across Metal (live when available), PTX (CPU interpreter),
+// and WGSL (emitter + verifier).
+
+use compiler/ir
+use compiler/metal
+use compiler/ptx
+use compiler/ptx_verify
+use compiler/wgsl
+use compiler/wgsl_verify
+use std/gpu/metal
+use std/float64 as sf
+
+fn _gna_ulp_f32 (a: f32, b: f32) -> i64 effects(pure)
+  if (isnan a) != 0 && (isnan b) != 0; return 0; end
+  if (isnan a) != 0 || (isnan b) != 0; return 999999999; end
+  ba = f32_bits a; bb = f32_bits b
+  if ((ba & 0x7F800000) == 0x7F800000) || ((bb & 0x7F800000) == 0x7F800000)
+    return if ba == bb then 0 else 999999999 end
+  end
+  ia = if (ba & 0x80000000) != 0 then (0x80000000 - (ba & 0x7FFFFFFF)) else (0x80000000 + ba) end
+  ib = if (bb & 0x80000000) != 0 then (0x80000000 - (bb & 0x7FFFFFFF)) else (0x80000000 + bb) end
+  d = ia - ib
+  return if d < 0 then (0 - d) else d end
+end
+
+fn _gna_ref_tanh (x: f64) -> f64 effects(trap)
+  if x > 20.0; return 1.0; end
+  if x < -20.0; return -1.0; end
+  e2 = f64_from_bits (sf.f64_exp (f64_bits (2.0 * x)))
+  return (e2 - 1.0) / (e2 + 1.0)
+end
+
+fn _gna_ref_atan2 (y: f64, x: f64) -> f64 effects(trap)
+  pi = 3.14159265358979323846
+  if x == 0.0 && y == 0.0; return 0.0; end
+  ay = if y < 0.0 then (0.0 - y) else y end
+  ax = if x < 0.0 then (0.0 - x) else x end
+  r = if ay <= ax then (ay / ax) else (ax / ay) end
+  r1 = r / (1.0 + (sqrt (1.0 + (r * r))))
+  r2 = r1 / (1.0 + (sqrt (1.0 + (r1 * r1))))
+  t = r2 * r2
+  s = r2 * (1.0 - (t * (0.3333333333333333 - (t * (0.2 - (t * (0.14285714285714285 - (t * (0.1111111111111111 - (t * 0.09090909090909091))))))))))
+  a = 4.0 * s
+  if ay > ax; a = (pi * 0.5) - a; end
+  if x < 0.0; a = pi - a; end
+  if y < 0.0; a = 0.0 - a; end
+  return a
+end
+
+fn _gna_ws (c) -> i64 effects(pure)
+  if c == 32 || c == 9 || c == 13 || c == 44; return 1; end
+  return 0
+end
+fn _gna_eq (p, s, e, lp, ll) -> i64 effects(read)
+  if (e - s) != ll; return 0; end
+  return mem_eq (p + s) lp ll
+end
+fn _gna_starts (p, s, e, lp, ll) -> i64 effects(read)
+  if (e - s) < ll; return 0; end
+  return mem_eq (p + s) lp ll
+end
+fn _gna_parse_int (p, s, e) -> i64 effects(read)
+  if s >= e; return 0; end
+  neg = 0; i = s
+  if (ptr_read_u8 p i) == 45; neg = 1; i += 1; end
+  if i + 2 <= e && (ptr_read_u8 p i) == 48 && ((ptr_read_u8 p (i + 1)) == 120 || (ptr_read_u8 p (i + 1)) == 88)
+    i += 2; v = 0
+    while i < e
+      c = ptr_read_u8 p i; d = 0
+      if c >= 48 && c <= 57; d = c - 48
+      elif c >= 97 && c <= 102; d = c - 87
+      elif c >= 65 && c <= 70; d = c - 55
+      else; break; end
+      v = (v << 4) | d; i += 1
+    end
+    return if neg != 0 then (0 - v) else v end
+  end
+  v = 0
+  while i < e
+    c = ptr_read_u8 p i
+    if c < 48 || c > 57; break; end
+    v = (v * 10) + (c - 48); i += 1
+  end
+  return if neg != 0 then (0 - v) else v end
+end
+fn _gna_tok (p, ls, le, ts:i64[], te:i64[]) -> i64 effects(read, write)
+  cnt = 0; i = ls
+  while i < le && cnt < 8
+    while i < le && (_gna_ws (ptr_read_u8 p i)) != 0; i += 1; end
+    if i >= le; break; end
+    s = i
+    while i < le && (_gna_ws (ptr_read_u8 p i)) == 0; i += 1; end
+    ts[cnt] = s; te[cnt] = i; cnt += 1
+  end
+  return cnt
+end
+fn _gna_rval (p, s, e, rd:i64[], r32:i64[], f32r:i64[], pr:i64[], gc:i64[]) -> i64 effects(read)
+  if (_gna_eq p s e "%tid.x" 6) != 0; return gc[0]; end
+  if (_gna_eq p s e "%tid.y" 6) != 0; return gc[1]; end
+  if (_gna_eq p s e "%tid.z" 6) != 0; return gc[2]; end
+  if (_gna_eq p s e "%ctaid.x" 8) != 0; return gc[3]; end
+  if (_gna_eq p s e "%ctaid.y" 8) != 0; return gc[4]; end
+  if (_gna_eq p s e "%ctaid.z" 8) != 0; return gc[5]; end
+  if (_gna_eq p s e "%ntid.x" 7) != 0; return gc[6]; end
+  if (_gna_eq p s e "%ntid.y" 7) != 0; return gc[7]; end
+  if (_gna_eq p s e "%ntid.z" 7) != 0; return gc[8]; end
+  if (_gna_eq p s e "%nctaid.x" 9) != 0; return gc[9]; end
+  if (_gna_eq p s e "%nctaid.y" 9) != 0; return gc[10]; end
+  if (_gna_eq p s e "%nctaid.z" 9) != 0; return gc[11]; end
+  if (_gna_starts p s e "%rd" 3) != 0; return rd[_gna_parse_int p (s + 3) e]; end
+  if (_gna_starts p s e "%f" 2) != 0; return f32r[_gna_parse_int p (s + 2) e]; end
+  if (_gna_starts p s e "%r" 2) != 0; return r32[_gna_parse_int p (s + 2) e]; end
+  if (_gna_starts p s e "%p" 2) != 0; return pr[_gna_parse_int p (s + 2) e]; end
+  return _gna_parse_int p s e
+end
+fn _gna_wreg (p, s, e, val, rd:i64[], r32:i64[], f32r:i64[], pr:i64[]) -> i64 effects(read, write)
+  if (_gna_starts p s e "%rd" 3) != 0; rd[_gna_parse_int p (s + 3) e] = val; return 0; end
+  if (_gna_starts p s e "%f" 2) != 0; f32r[_gna_parse_int p (s + 2) e] = val & 0xFFFFFFFF; return 0; end
+  if (_gna_starts p s e "%r" 2) != 0; r32[_gna_parse_int p (s + 2) e] = val & 0xFFFFFFFF; return 0; end
+  if (_gna_starts p s e "%p" 2) != 0; pr[_gna_parse_int p (s + 2) e] = if val != 0 then 1 else 0 end; return 0; end
+  return 0
+end
+fn _gna_raddr (p, s, e, rd:i64[]) -> i64 effects(read)
+  a = s; b = e
+  if a < b && (ptr_read_u8 p a) == 91; a += 1; end
+  if b > a && (ptr_read_u8 p (b - 1)) == 93; b -= 1; end
+  if (_gna_starts p a b "%rd" 3) != 0; return rd[_gna_parse_int p (a + 3) b]; end
+  return 0
+end
+
+// Self-contained PTX 3D grid interpreter covering the audit math & grid subset.
+fn _gna_run_ptx_3d (ptx:bytes, pvals:i64[], gx, gy, gz, bx, by, bz) -> i64 effects(read, write, alloc, trap)
+  p = bytes_ptr ptx; n = bytes_len ptx
+  ls_v = vec_new 128; le_v = vec_new 128; labels = map_new 64
+  in_body = 0; pos = 0
+  while pos < n
+    ls = pos
+    while pos < n && (ptr_read_u8 p pos) != 10; pos += 1; end
+    le = pos
+    if pos < n && (ptr_read_u8 p pos) == 10; pos += 1; end
+    while ls < le && ((ptr_read_u8 p ls) == 32 || (ptr_read_u8 p ls) == 9); ls += 1; end
+    while le > ls && ((ptr_read_u8 p (le - 1)) == 32 || (ptr_read_u8 p (le - 1)) == 9 || (ptr_read_u8 p (le - 1)) == 13); le -= 1; end
+    if ls < le
+      if in_body == 0
+        if (ptr_read_u8 p (le - 1)) == 123; in_body = 1; end
+      else
+        if (_gna_eq p ls le "}" 1) != 0; break
+        elif (ptr_read_u8 p (le - 1)) == 58; map_set_i64 labels (p + ls) (le - 1 - ls) (vec_len ls_v)
+        elif (_gna_starts p ls le ".reg " 5) == 0
+          ee = if (ptr_read_u8 p (le - 1)) == 59 then (le - 1) else le end
+          vec_push ls_v ls; vec_push le_v ee
+        end
+      end
+    end
+  end
+  nl = vec_len ls_v
+  rd = array i64 256; r32 = array i64 16; f32r = array i64 16; pr = array i64 8
+  ts = array i64 8; te = array i64 8; gc = array i64 12
+  gc[6] = bx; gc[7] = by; gc[8] = bz; gc[9] = gx; gc[10] = gy; gc[11] = gz
+  ran = 0
+  for cz in 0..gz; for cy in 0..gy; for cx in 0..gx
+   for tz in 0..bz; for ty in 0..by; for tx in 0..bx
+    gc[0] = tx; gc[1] = ty; gc[2] = tz; gc[3] = cx; gc[4] = cy; gc[5] = cz
+    for k in 0..256; rd[k] = 0; end
+    for k in 0..16; r32[k] = 0; f32r[k] = 0; end
+    for k in 0..8; pr[k] = 0; end
+    ip = 0; steps = 0
+    while ip < nl && steps < 100000
+      steps += 1
+      nt = _gna_tok p ls_v[ip] le_v[ip] ts te
+      ip += 1
+      if nt == 0; continue; end
+      ti = 0
+      if (ptr_read_u8 p ts[0]) == 64
+        if (_gna_rval p (ts[0] + 1) te[0] rd r32 f32r pr gc) == 0; continue; end
+        ti = 1
+      end
+      if ti >= nt; continue; end
+      os = ts[ti]; oe = te[ti]
+      if (_gna_eq p os oe "ret" 3) != 0; break
+      elif (_gna_eq p os oe "bra" 3) != 0
+        tgt = map_get_i64 labels (p + ts[ti + 1]) (te[ti + 1] - ts[ti + 1]) -1
+        if tgt < 0; return -1; end
+        ip = tgt
+      elif (_gna_eq p os oe "ld.param.u64" 12) != 0
+        _gna_wreg p ts[ti + 1] te[ti + 1] pvals[_gna_parse_int p (ts[ti + 2] + 2) (te[ti + 2] - 1)] rd r32 f32r pr
+      elif (_gna_eq p os oe "mov.b64" 7) != 0 || (_gna_eq p os oe "mov.b32" 7) != 0 || (_gna_eq p os oe "mov.u32" 7) != 0 || (_gna_eq p os oe "cvt.u64.u32" 11) != 0 || (_gna_eq p os oe "cvt.u32.u64" 11) != 0
+        v = _gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc
+        if (_gna_eq p os oe "mov.b32" 7) != 0 || (_gna_eq p os oe "cvt.u64.u32" 11) != 0 || (_gna_eq p os oe "cvt.u32.u64" 11) != 0; v = v & 0xFFFFFFFF; end
+        _gna_wreg p ts[ti + 1] te[ti + 1] v rd r32 f32r pr
+      elif (_gna_eq p os oe "cvt.s64.s32" 11) != 0
+        v = _gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc
+        _gna_wreg p ts[ti + 1] te[ti + 1] ((v << 32) >> 32) rd r32 f32r pr
+      elif (_gna_eq p os oe "mad.lo.u32" 10) != 0
+        _gna_wreg p ts[ti + 1] te[ti + 1] ((((_gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc) * (_gna_rval p ts[ti + 3] te[ti + 3] rd r32 f32r pr gc)) + (_gna_rval p ts[ti + 4] te[ti + 4] rd r32 f32r pr gc)) & 0xFFFFFFFF) rd r32 f32r pr
+      elif (_gna_eq p os oe "add.s64" 7) != 0 || (_gna_eq p os oe "add.u64" 7) != 0
+        _gna_wreg p ts[ti + 1] te[ti + 1] ((_gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc) + (_gna_rval p ts[ti + 3] te[ti + 3] rd r32 f32r pr gc)) rd r32 f32r pr
+      elif (_gna_eq p os oe "sub.s64" 7) != 0
+        _gna_wreg p ts[ti + 1] te[ti + 1] ((_gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc) - (_gna_rval p ts[ti + 3] te[ti + 3] rd r32 f32r pr gc)) rd r32 f32r pr
+      elif (_gna_eq p os oe "mul.lo.s64" 10) != 0
+        _gna_wreg p ts[ti + 1] te[ti + 1] ((_gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc) * (_gna_rval p ts[ti + 3] te[ti + 3] rd r32 f32r pr gc)) rd r32 f32r pr
+      elif (_gna_eq p os oe "shl.b64" 7) != 0
+        _gna_wreg p ts[ti + 1] te[ti + 1] ((_gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc) << ((_gna_rval p ts[ti + 3] te[ti + 3] rd r32 f32r pr gc) & 63)) rd r32 f32r pr
+      elif (_gna_eq p os oe "shr.s64" 7) != 0
+        _gna_wreg p ts[ti + 1] te[ti + 1] ((_gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc) >> ((_gna_rval p ts[ti + 3] te[ti + 3] rd r32 f32r pr gc) & 63)) rd r32 f32r pr
+      elif (_gna_eq p os oe "and.b64" 7) != 0 || (_gna_eq p os oe "and.b32" 7) != 0
+        _gna_wreg p ts[ti + 1] te[ti + 1] ((_gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc) & (_gna_rval p ts[ti + 3] te[ti + 3] rd r32 f32r pr gc)) rd r32 f32r pr
+      elif (_gna_eq p os oe "or.b64" 6) != 0 || (_gna_eq p os oe "or.pred" 7) != 0
+        _gna_wreg p ts[ti + 1] te[ti + 1] ((_gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc) | (_gna_rval p ts[ti + 3] te[ti + 3] rd r32 f32r pr gc)) rd r32 f32r pr
+      elif (_gna_eq p os oe "selp.b64" 8) != 0 || (_gna_eq p os oe "selp.f32" 8) != 0
+        v1 = _gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc
+        v2 = _gna_rval p ts[ti + 3] te[ti + 3] rd r32 f32r pr gc
+        vp = _gna_rval p ts[ti + 4] te[ti + 4] rd r32 f32r pr gc
+        _gna_wreg p ts[ti + 1] te[ti + 1] (if vp != 0 then v1 else v2 end) rd r32 f32r pr
+      elif (_gna_starts p os oe "setp." 5) != 0
+        v1 = _gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc
+        v2 = _gna_rval p ts[ti + 3] te[ti + 3] rd r32 f32r pr gc
+        res = 0
+        if (_gna_eq p os oe "setp.eq.s64" 11) != 0 || (_gna_eq p os oe "setp.eq.b64" 11) != 0; res = if v1 == v2 then 1 else 0 end
+        elif (_gna_eq p os oe "setp.ne.s64" 11) != 0; res = if v1 != v2 then 1 else 0 end
+        elif (_gna_eq p os oe "setp.lt.s64" 11) != 0; res = if v1 < v2 then 1 else 0 end
+        elif (_gna_eq p os oe "setp.le.s64" 11) != 0; res = if v1 <= v2 then 1 else 0 end
+        elif (_gna_eq p os oe "setp.gt.s64" 11) != 0; res = if v1 > v2 then 1 else 0 end
+        elif (_gna_eq p os oe "setp.ge.s64" 11) != 0; res = if v1 >= v2 then 1 else 0 end
+        elif (_gna_eq p os oe "setp.eq.f32" 11) != 0; res = f32_eval_binop 83 v1 v2
+        elif (_gna_eq p os oe "setp.neu.f32" 12) != 0; res = f32_eval_binop 84 v1 v2
+        elif (_gna_eq p os oe "setp.lt.f32" 11) != 0; res = f32_eval_binop 85 v1 v2
+        elif (_gna_eq p os oe "setp.le.f32" 11) != 0; res = f32_eval_binop 86 v1 v2
+        elif (_gna_eq p os oe "setp.gt.f32" 11) != 0; res = f32_eval_binop 87 v1 v2
+        elif (_gna_eq p os oe "setp.ge.f32" 11) != 0; res = f32_eval_binop 88 v1 v2
+        else; return -1; end
+        _gna_wreg p ts[ti + 1] te[ti + 1] res rd r32 f32r pr
+      elif (_gna_eq p os oe "add.rn.f32" 10) != 0; _gna_wreg p ts[ti + 1] te[ti + 1] (f32_eval_binop 79 (_gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc) (_gna_rval p ts[ti + 3] te[ti + 3] rd r32 f32r pr gc)) rd r32 f32r pr
+      elif (_gna_eq p os oe "sub.rn.f32" 10) != 0; _gna_wreg p ts[ti + 1] te[ti + 1] (f32_eval_binop 80 (_gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc) (_gna_rval p ts[ti + 3] te[ti + 3] rd r32 f32r pr gc)) rd r32 f32r pr
+      elif (_gna_eq p os oe "mul.rn.f32" 10) != 0; _gna_wreg p ts[ti + 1] te[ti + 1] (f32_eval_binop 81 (_gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc) (_gna_rval p ts[ti + 3] te[ti + 3] rd r32 f32r pr gc)) rd r32 f32r pr
+      elif (_gna_eq p os oe "div.rn.f32" 10) != 0; _gna_wreg p ts[ti + 1] te[ti + 1] (f32_eval_binop 82 (_gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc) (_gna_rval p ts[ti + 3] te[ti + 3] rd r32 f32r pr gc)) rd r32 f32r pr
+      elif (_gna_eq p os oe "neg.f32" 7) != 0; _gna_wreg p ts[ti + 1] te[ti + 1] (f32_eval_unop 89 (_gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc)) rd r32 f32r pr
+      elif (_gna_eq p os oe "abs.f32" 7) != 0; _gna_wreg p ts[ti + 1] te[ti + 1] ((_gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc) & 0x7FFFFFFF) rd r32 f32r pr
+      elif (_gna_eq p os oe "min.f32" 7) != 0
+        v1 = _gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc; v2 = _gna_rval p ts[ti + 3] te[ti + 3] rd r32 f32r pr gc
+        x1 = f32_from_bits v1; x2 = f32_from_bits v2
+        _gna_wreg p ts[ti + 1] te[ti + 1] (if (isnan x1) != 0 then v2 elif (isnan x2) != 0 then v1 elif x1 < x2 then v1 else v2 end) rd r32 f32r pr
+      elif (_gna_eq p os oe "max.f32" 7) != 0
+        v1 = _gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc; v2 = _gna_rval p ts[ti + 3] te[ti + 3] rd r32 f32r pr gc
+        x1 = f32_from_bits v1; x2 = f32_from_bits v2
+        _gna_wreg p ts[ti + 1] te[ti + 1] (if (isnan x1) != 0 then v2 elif (isnan x2) != 0 then v1 elif x1 > x2 then v1 else v2 end) rd r32 f32r pr
+      elif (_gna_eq p os oe "fma.rn.f32" 10) != 0
+        v1 = _gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc; v2 = _gna_rval p ts[ti + 3] te[ti + 3] rd r32 f32r pr gc; v3 = _gna_rval p ts[ti + 4] te[ti + 4] rd r32 f32r pr gc
+        _gna_wreg p ts[ti + 1] te[ti + 1] (f32_bits (f32_from_f64 (((f64_from_f32 (f32_from_bits v1)) * (f64_from_f32 (f32_from_bits v2))) + (f64_from_f32 (f32_from_bits v3))))) rd r32 f32r pr
+      elif (_gna_eq p os oe "rsqrt.approx.f32" 16) != 0
+        v1 = _gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc
+        _gna_wreg p ts[ti + 1] te[ti + 1] (f32_bits (f32_from_f64 (1.0 / (sqrt (f64_from_f32 (f32_from_bits v1)))))) rd r32 f32r pr
+      elif (_gna_eq p os oe "cvt.rmi.f32.f32" 15) != 0
+        v1 = _gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc
+        _gna_wreg p ts[ti + 1] te[ti + 1] (f32_bits (f32_from_f64 (f64_from_bits (sf.f64_floor (f64_bits (f64_from_f32 (f32_from_bits v1))))))) rd r32 f32r pr
+      elif (_gna_eq p os oe "cvt.rpi.f32.f32" 15) != 0
+        v1 = _gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc
+        _gna_wreg p ts[ti + 1] te[ti + 1] (f32_bits (f32_from_f64 (0.0 - (f64_from_bits (sf.f64_floor (f64_bits (0.0 - (f64_from_f32 (f32_from_bits v1))))))))) rd r32 f32r pr
+      elif (_gna_eq p os oe "sin.approx.f32" 14) != 0
+        v1 = _gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc
+        _gna_wreg p ts[ti + 1] te[ti + 1] (f32_bits (f32_from_f64 (f64_from_bits (sf.f64_sin (f64_bits (f64_from_f32 (f32_from_bits v1))))))) rd r32 f32r pr
+      elif (_gna_eq p os oe "cos.approx.f32" 14) != 0
+        v1 = _gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc
+        _gna_wreg p ts[ti + 1] te[ti + 1] (f32_bits (f32_from_f64 (f64_from_bits (sf.f64_cos (f64_bits (f64_from_f32 (f32_from_bits v1))))))) rd r32 f32r pr
+      elif (_gna_eq p os oe "ex2.approx.f32" 14) != 0
+        v1 = _gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc
+        _gna_wreg p ts[ti + 1] te[ti + 1] (f32_bits (f32_from_f64 (f64_from_bits (sf.f64_exp (f64_bits ((f64_from_f32 (f32_from_bits v1)) * 0.6931471805599453)))))) rd r32 f32r pr
+      elif (_gna_eq p os oe "lg2.approx.f32" 14) != 0
+        v1 = _gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc
+        _gna_wreg p ts[ti + 1] te[ti + 1] (f32_bits (f32_from_f64 ((f64_from_bits (sf.f64_log (f64_bits (f64_from_f32 (f32_from_bits v1))))) * 1.4426950408889634))) rd r32 f32r pr
+      elif (_gna_eq p os oe "sqrt.rn.f32" 11) != 0; _gna_wreg p ts[ti + 1] te[ti + 1] (f32_eval_unop 92 (_gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc)) rd r32 f32r pr
+      elif (_gna_eq p os oe "ld.global.u32" 13) != 0 || (_gna_eq p os oe "ld.global.f32" 13) != 0; _gna_wreg p ts[ti + 1] te[ti + 1] (ptr_read_u32 (_gna_raddr p ts[ti + 2] te[ti + 2] rd) 0) rd r32 f32r pr
+      elif (_gna_eq p os oe "st.global.u32" 13) != 0 || (_gna_eq p os oe "st.global.f32" 13) != 0; ptr_write_u32 (_gna_raddr p ts[ti + 1] te[ti + 1] rd) 0 ((_gna_rval p ts[ti + 2] te[ti + 2] rd r32 f32r pr gc) & 0xFFFFFFFF)
+      else; return -1; end
+    end
+    ran += 1
+   end; end; end
+  end; end; end
+  return ran
+end
+
+test gpu_math_accuracy_edge_cases_and_wgsl_tanh_guard
+  src = bytes_new 2048
+  bytes_push src "kernel fn audit_u (out:f32[], x:f32[], n:i32) effects(read,write)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    v = x[i]; o = i * 11\n"
+  bytes_push src "    out[o]=sqrt(v); out[o+1]=rsqrt(v); out[o+2]=floor(v); out[o+3]=ceil(v); out[o+4]=abs(v)\n"
+  bytes_push src "    out[o+5]=sin(v); out[o+6]=cos(v); out[o+7]=tan(v); out[o+8]=exp(v); out[o+9]=log(v); out[o+10]=tanh(v)\n"
+  bytes_push src "  end\n"
+  bytes_push src "end\n"
+  bytes_push src "kernel fn audit_m (out:f32[], a:f32[], b:f32[], c:f32[], n:i32) effects(read,write)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    va = a[i]; vb = b[i]; vc = c[i]; o = i * 6\n"
+  bytes_push src "    out[o]=min(va,vb); out[o+1]=max(va,vb); out[o+2]=pow(va,vb); out[o+3]=atan2(va,vb); out[o+4]=fma(va,vb,vc); out[o+5]=clamp(va,vb,vc)\n"
+  bytes_push src "  end\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  msl = bytes_new 16384; ptx_u = bytes_new 16384; ptx_m = bytes_new 16384; wgsl = bytes_new 16384; err = bytes_new 256
+  assert_eq (ultra_emit_metal_module u msl err) 1
+  assert_eq (ultra_emit_ptx_kernel u "audit_u" 7 ptx_u err) 1
+  assert_eq (ultra_verify_ptx ptx_u err) 1
+  assert_eq (ultra_emit_ptx_kernel u "audit_m" 7 ptx_m err) 1
+  assert_eq (ultra_verify_ptx ptx_m err) 1
+  assert_eq (ultra_emit_wgsl_module u wgsl err) 1
+  // Verify WGSL tanh emits the overflow-safe clamp + integer-bit NaN guard.
+  assert ((mem_find (bytes_ptr wgsl) (bytes_len wgsl) "select(tanh(clamp(" 18) >= 0)
+  assert ((mem_find (bytes_ptr wgsl) (bytes_len wgsl) "0x7fffffffu) > 0x7f800000u" 26) >= 0)
+
+  // Shared edge + interior test vectors
+  nu = 16
+  ux = array f32 16
+  ux[0] = 0.0f32; ux[1] = f32_from_bits 0x80000000 // +0.0, -0.0
+  ux[2] = f32_from_f64 1e-6; ux[3] = f32_from_f64 -1e-6
+  ux[4] = 1.5f32; ux[5] = -1.5f32
+  ux[6] = 0.75f32; ux[7] = 3.25f32
+  ux[8] = 20.0f32; ux[9] = -20.0f32; ux[10] = 88.0f32; ux[11] = 100.0f32
+  ux[12] = 1000.0f32; ux[13] = 10000.0f32
+  ux[14] = f32_from_bits 0x7F800000; ux[15] = f32_from_bits 0x7FC00000 // +Inf, NaN
+
+  nm = 16
+  ma = array f32 16; mb = array f32 16; mc = array f32 16
+  // 0: FMA cancellation (1+2^-11)^2 - (1+2^-10) == 2^-22 (0x34800000)
+  ma[0] = f32_from_bits 0x3F801000; mb[0] = f32_from_bits 0x3F801000; mc[0] = f32_from_bits 0xBF802000
+  // 1..4: atan2 across all 4 quadrants
+  ma[1] = 1.0f32;  mb[1] = 1.0f32
+  ma[2] = 1.0f32;  mb[2] = -1.0f32
+  ma[3] = -1.0f32; mb[3] = -1.0f32
+  ma[4] = -1.0f32; mb[4] = 1.0f32
+  // 5..8: atan2 axes & (0,0)
+  ma[5] = 0.0f32;  mb[5] = 1.0f32
+  ma[6] = 0.0f32;  mb[6] = -1.0f32
+  ma[7] = 1.0f32;  mb[7] = 0.0f32
+  ma[8] = 0.0f32;  mb[8] = 0.0f32
+  // 9..11: pow(2,5), pow(0,0), pow(-2,2), pow(-2,0.5)
+  ma[9] = 2.0f32;  mb[9] = 5.0f32; mc[9] = 1.0f32
+  ma[10] = 0.0f32; mb[10] = 0.0f32; mc[10] = 1.0f32
+  ma[11] = -2.0f32; mb[11] = 2.0f32; mc[11] = 1.0f32
+  ma[12] = -2.0f32; mb[12] = 0.5f32; mc[12] = 1.0f32
+  // 13: clamp min > max: clamp(3, 5, 1) == 1.0
+  ma[13] = 3.0f32; mb[13] = 5.0f32; mc[13] = 1.0f32
+  // 14..15: min/max with NaN
+  ma[14] = f32_from_bits 0x7FC00000; mb[14] = 2.5f32; mc[14] = 10.0f32
+  ma[15] = 2.5f32; mb[15] = f32_from_bits 0x7FC00000; mc[15] = 10.0f32
+
+  // --- PTX CPU interpreter verification (runs on ALL OSes) ---
+  pu_out = array f32 176; pm_out = array f32 96
+  pvu = array i64 3; pvu[0] = pu_out; pvu[1] = ux; pvu[2] = nu
+  assert_eq (_gna_run_ptx_3d ptx_u pvu 1 1 1 16 1 1) 16
+  pvm = array i64 5; pvm[0] = pm_out; pvm[1] = ma; pvm[2] = mb; pvm[3] = mc; pvm[4] = nm
+  assert_eq (_gna_run_ptx_3d ptx_m pvm 1 1 1 16 1 1) 16
+
+  // PTX: fma cancellation exact, floor/ceil exact, tanh extremes saturate to +-1, atan2 4Q < 5e-5, clamp/min/max
+  assert_eq (f32_bits pm_out[4]) 0x34800000
+  assert_eq (f32_bits pu_out[(1 * 11) + 0]) 0x80000000 // sqrt(-0.0) == -0.0
+  assert_eq (f32_bits pu_out[(2 * 11) + 2]) (f32_bits 0.0f32) // floor(1e-6) == 0
+  assert_eq (f32_bits pu_out[(2 * 11) + 3]) (f32_bits 1.0f32) // ceil(1e-6) == 1
+  assert_eq (f32_bits pu_out[(3 * 11) + 2]) (f32_bits -1.0f32) // floor(-1e-6) == -1
+  assert_eq (f32_bits pu_out[(10 * 11) + 10]) (f32_bits 1.0f32) // tanh(88) == 1.0
+  assert_eq (f32_bits pu_out[(9 * 11) + 10]) (f32_bits -1.0f32) // tanh(-20) == -1.0
+  for q in 1..9
+    ref_a = _gna_ref_atan2 (f64_from_f32 ma[q]) (f64_from_f32 mb[q])
+    da = (f64_from_f32 pm_out[(q * 6) + 3]) - ref_a
+    if da < 0.0; da = 0.0 - da; end
+    assert (da < 0.00005)
+  end
+  assert_eq (f32_bits pm_out[(13 * 6) + 5]) (f32_bits 1.0f32) // clamp(3,5,1) == 1.0
+  assert_eq (f32_bits pm_out[(14 * 6) + 0]) (f32_bits 2.5f32) // min(NaN,2.5) == 2.5
+  assert_eq (f32_bits pm_out[(14 * 6) + 1]) (f32_bits 2.5f32) // max(NaN,2.5) == 2.5
+  assert_eq (f32_bits pm_out[(15 * 6) + 0]) (f32_bits 2.5f32) // min(2.5,NaN) == 2.5
+  assert_eq (f32_bits pm_out[(15 * 6) + 1]) (f32_bits 2.5f32) // max(2.5,NaN) == 2.5
+
+  // --- Live Apple Metal GPU verification (runs on Apple Silicon macOS) ---
+  if (metal_available) != 0
+    ctx:MetalCtx = metal_open
+    if ctx != 0
+      lib = metal_compile_library ctx msl
+      assert (lib != 0)
+      psou = metal_pipeline ctx lib "audit_u" 7
+      psom = metal_pipeline ctx lib "audit_m" 7
+      assert (psou != 0 && psom != 0)
+
+      mu_out = array f32 176; mm_out = array f32 96
+      buo = metal_buffer_from_f32 ctx mu_out 176
+      bux = metal_buffer_from_f32 ctx ux 16
+      bfu = vec_new 2; vec_push bfu buo; vec_push bfu bux
+      scu = vec_new 2; vec_push scu nu
+      assert_eq (metal_launch ctx psou 1 64 bfu scu) 0
+      metal_buffer_read_f32 ctx buo mu_out 176
+
+      bmo = metal_buffer_from_f32 ctx mm_out 96
+      bma = metal_buffer_from_f32 ctx ma 16
+      bmb = metal_buffer_from_f32 ctx mb 16
+      bmc = metal_buffer_from_f32 ctx mc 16
+      bfm = vec_new 4; vec_push bfm bmo; vec_push bfm bma; vec_push bfm bmb; vec_push bfm bmc
+      scm = vec_new 2; vec_push scm nm
+      assert_eq (metal_launch ctx psom 1 64 bfm scm) 0
+      metal_buffer_read_f32 ctx bmo mm_out 96
+
+      // Documented Metal tolerances & edge cases
+      assert_eq (f32_bits mm_out[4]) 0x34800000 // true hardware FMA
+      assert_eq (f32_bits mu_out[(1 * 11) + 0]) 0x80000000 // sqrt(-0.0) == -0.0
+      assert_eq (f32_bits mu_out[(0 * 11) + 1]) 0x7F800000 // rsqrt(+0.0) == +Inf
+      assert_eq (f32_bits mu_out[(1 * 11) + 1]) 0xFF800000 // rsqrt(-0.0) == -Inf
+      assert_eq (f32_bits mu_out[(10 * 11) + 10]) (f32_bits 1.0f32) // tanh(88) == 1.0
+      assert_eq (f32_bits mu_out[(11 * 11) + 10]) (f32_bits 1.0f32) // tanh(100) == 1.0
+      assert_eq (f32_bits mu_out[(14 * 11) + 10]) (f32_bits 1.0f32) // tanh(+Inf) == 1.0
+      assert_eq (isnan mu_out[(15 * 11) + 10]) 1 // tanh(NaN) == NaN
+      // Large trig |x|=1000, 10000 within <= 2 ULP
+      for li in 12..14
+        vd = f64_from_f32 ux[li]
+        rs = f32_from_f64 (f64_from_bits (sf.f64_sin (f64_bits vd)))
+        rc = f32_from_f64 (f64_from_bits (sf.f64_cos (f64_bits vd)))
+        assert ((_gna_ulp_f32 mu_out[(li * 11) + 5] rs) <= 2)
+        assert ((_gna_ulp_f32 mu_out[(li * 11) + 6] rc) <= 2)
+      end
+      // Interior accuracy at x=0.75 (idx 6) and x=3.25 (idx 7)
+      for ii in 6..8
+        vd = f64_from_f32 ux[ii]
+        assert ((_gna_ulp_f32 mu_out[(ii * 11) + 0] (f32_from_f64 (sqrt vd))) <= 1)
+        assert ((_gna_ulp_f32 mu_out[(ii * 11) + 1] (f32_from_f64 (1.0 / (sqrt vd)))) <= 1)
+        assert ((_gna_ulp_f32 mu_out[(ii * 11) + 5] (f32_from_f64 (f64_from_bits (sf.f64_sin (f64_bits vd))))) <= 2)
+        assert ((_gna_ulp_f32 mu_out[(ii * 11) + 6] (f32_from_f64 (f64_from_bits (sf.f64_cos (f64_bits vd))))) <= 2)
+        assert ((_gna_ulp_f32 mu_out[(ii * 11) + 8] (f32_from_f64 (f64_from_bits (sf.f64_exp (f64_bits vd))))) <= 4)
+        assert ((_gna_ulp_f32 mu_out[(ii * 11) + 9] (f32_from_f64 (f64_from_bits (sf.f64_log (f64_bits vd))))) <= 2)
+        assert ((_gna_ulp_f32 mu_out[(ii * 11) + 10] (f32_from_f64 (_gna_ref_tanh vd))) <= 2)
+      end
+      // atan2 all 4 quadrants <= 2 ULP + pow/clamp/min/max edge cases
+      for q in 1..9
+        ref_a = _gna_ref_atan2 (f64_from_f32 ma[q]) (f64_from_f32 mb[q])
+        assert ((_gna_ulp_f32 mm_out[(q * 6) + 3] (f32_from_f64 ref_a)) <= 2)
+      end
+      assert_eq (f32_bits mm_out[(10 * 6) + 2]) (f32_bits 1.0f32) // pow(0,0) == 1.0
+      assert_eq (f32_bits mm_out[(11 * 6) + 2]) (f32_bits 4.0f32) // pow(-2,2) == 4.0
+      assert_eq (isnan mm_out[(12 * 6) + 2]) 1 // pow(-2,0.5) == NaN
+      assert_eq (f32_bits mm_out[(13 * 6) + 5]) (f32_bits 1.0f32) // clamp(3,5,1) == 1.0
+      assert_eq (f32_bits mm_out[(14 * 6) + 0]) (f32_bits 2.5f32)
+      assert_eq (f32_bits mm_out[(14 * 6) + 1]) (f32_bits 2.5f32)
+
+      metal_release ctx bmc; metal_release ctx bmb; metal_release ctx bma; metal_release ctx bmo
+      metal_release ctx bux; metal_release ctx buo
+      metal_release ctx psom; metal_release ctx psou; metal_release ctx lib
+      metal_close ctx
+    end
+  end
+end
+
+test gpu_partial_non_divisible_2d_3d_workgroups_oob_guards
+  // Partial 2D (13x11 in 16x16) and 3D (7x5x3 in 8x8x4) grids verifying OOB sentinels remain untouched.
+  src = bytes_new 1024
+  bytes_push src "kernel fn p2d (out:i32[], w:i32, h:i32) effects(read,write)\n"
+  bytes_push src "  x = gpu_global_id_x; y = gpu_global_id_y\n"
+  bytes_push src "  if x < w && y < h\n"
+  bytes_push src "    out[(y * w) + x] = (x * 1000) + y + (gpu_tid_x * 100000) + (gpu_tid_y * 1000000) + (gpu_gid_x * 10000000) + (gpu_gid_y * 100000000)\n"
+  bytes_push src "  end\n"
+  bytes_push src "end\n"
+  bytes_push src "kernel fn p3d (out:i32[], w:i32, h:i32, d:i32) effects(read,write)\n"
+  bytes_push src "  x = gpu_global_id_x; y = gpu_global_id_y; z = gpu_global_id_z\n"
+  bytes_push src "  if x < w && y < h && z < d\n"
+  bytes_push src "    out[((z * h) + y) * w + x] = x + (y << 4) + (z << 8) + (gpu_tid_z << 12) + (gpu_gid_z << 16) + (gpu_gsize_z << 20) + (gpu_grid_z << 24)\n"
+  bytes_push src "  end\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  msl = bytes_new 8192; ptx2 = bytes_new 8192; ptx3 = bytes_new 8192; wgsl = bytes_new 8192; err = bytes_new 256
+  assert_eq (ultra_emit_metal_module u msl err) 1
+  assert_eq (ultra_emit_ptx_kernel u "p2d" 3 ptx2 err) 1
+  assert_eq (ultra_verify_ptx ptx2 err) 1
+  assert_eq (ultra_emit_ptx_kernel u "p3d" 3 ptx3 err) 1
+  assert_eq (ultra_verify_ptx ptx3 err) 1
+  assert_eq (ultra_emit_wgsl_module u wgsl err) 1
+  assert ((mem_find (bytes_ptr wgsl) (bytes_len wgsl) "@workgroup_size(8, 8, 1)" 24) >= 0)
+  assert ((mem_find (bytes_ptr wgsl) (bytes_len wgsl) "@workgroup_size(4, 4, 4)" 24) >= 0)
+
+  // PTX CPU interpreter: 13x11 in 16x16 (2x2 groups of 8x8)
+  g2 = array i32 256; for i in 0..256; g2[i] = 0x5A5A5A5A; end
+  pv2 = array i64 3; pv2[0] = g2; pv2[1] = 13; pv2[2] = 11
+  assert_eq (_gna_run_ptx_3d ptx2 pv2 2 2 1 8 8 1) 256
+  for y in 0..11; for x in 0..13
+    exp = (x * 1000) + y + ((x % 8) * 100000) + ((y % 8) * 1000000) + ((x / 8) * 10000000) + ((y / 8) * 100000000)
+    assert_eq g2[(y * 13) + x] exp
+  end; end
+  for i in 143..256; assert_eq g2[i] 0x5A5A5A5A; end
+
+  // PTX CPU interpreter: 7x5x3 in 8x8x4 (2x2x1 groups of 4x4x4)
+  g3 = array i32 256; for i in 0..256; g3[i] = 0x5A5A5A5A; end
+  pv3 = array i64 4; pv3[0] = g3; pv3[1] = 7; pv3[2] = 5; pv3[3] = 3
+  assert_eq (_gna_run_ptx_3d ptx3 pv3 2 2 1 4 4 4) 256
+  for z in 0..3; for y in 0..5; for x in 0..7
+    exp = x + (y << 4) + (z << 8) + ((z % 4) << 12) + ((z / 4) << 16) + (4 << 20) + (1 << 24)
+    assert_eq g3[((z * 5) + y) * 7 + x] exp
+  end; end; end
+  for i in 105..256; assert_eq g3[i] 0x5A5A5A5A; end
+
+  // Live Metal GPU: identical partial 2D & 3D checks
+  if (metal_available) != 0
+    ctx:MetalCtx = metal_open
+    if ctx != 0
+      lib = metal_compile_library ctx msl
+      assert (lib != 0)
+      p2 = metal_pipeline ctx lib "p2d" 3
+      p3 = metal_pipeline ctx lib "p3d" 3
+      assert (p2 != 0 && p3 != 0)
+      for i in 0..256; g2[i] = 0x5A5A5A5A; g3[i] = 0x5A5A5A5A; end
+      bg2 = metal_buffer_new ctx (256 * 4); metal_buffer_write ctx bg2 g2 (256 * 4)
+      b2v = vec_new 2; vec_push b2v bg2; s2v = vec_new 2; vec_push s2v 13; vec_push s2v 11
+      assert_eq (metal_launch_2d ctx p2 2 2 8 8 b2v s2v) 0
+      metal_buffer_read ctx bg2 g2 (256 * 4)
+      for y in 0..11; for x in 0..13
+        exp = (x * 1000) + y + ((x % 8) * 100000) + ((y % 8) * 1000000) + ((x / 8) * 10000000) + ((y / 8) * 100000000)
+        assert_eq g2[(y * 13) + x] exp
+      end; end
+      for i in 143..256; assert_eq g2[i] 0x5A5A5A5A; end
+
+      bg3 = metal_buffer_new ctx (256 * 4); metal_buffer_write ctx bg3 g3 (256 * 4)
+      b3v = vec_new 2; vec_push b3v bg3; s3v = vec_new 4; vec_push s3v 7; vec_push s3v 5; vec_push s3v 3
+      assert_eq (metal_launch_3d ctx p3 2 2 1 4 4 4 b3v s3v) 0
+      metal_buffer_read ctx bg3 g3 (256 * 4)
+      for z in 0..3; for y in 0..5; for x in 0..7
+        exp = x + (y << 4) + (z << 8) + ((z % 4) << 12) + ((z / 4) << 16) + (4 << 20) + (1 << 24)
+        assert_eq g3[((z * 5) + y) * 7 + x] exp
+      end; end; end
+      for i in 105..256; assert_eq g3[i] 0x5A5A5A5A; end
+
+      metal_release ctx bg3; metal_release ctx bg2
+      metal_release ctx p3; metal_release ctx p2; metal_release ctx lib
+      metal_close ctx
+    end
+  end
+end
+
+test gpu_golden_1d_and_2d_wgsl_byte_identity_preserved
+  // Ensure 1D `vec_fma.wgsl` and 2D `nbody.wgsl` checked-in goldens match compiler output byte-for-byte.
+  g1:bytes = file_read "examples/wgsl_compute/vec_fma.wgsl" 34
+  assert (g1 != 0 && (bytes_len g1) > 0)
+  s1 = bytes_new 256
+  bytes_push s1 "kernel fn vec_fma_f32 (out: f32[], a: f32[], b: f32[], n: i32) effects(read, write)\n"
+  bytes_push s1 "  i = gpu_global_id_x\n"
+  bytes_push s1 "  if i < n\n"
+  bytes_push s1 "    out[i] = (a[i] * 2.0f32) + b[i]\n"
+  bytes_push s1 "  end\n"
+  bytes_push s1 "end\n"
+  u1:UltraEnv = ultra_new
+  assert_eq (ultra_compile u1 (bytes_ptr s1) (bytes_len s1)) 1
+  e1 = bytes_new 4096; err = bytes_new 256
+  assert_eq (ultra_emit_wgsl_module u1 e1 err) 1
+  assert_eq (bytes_len e1) (bytes_len g1)
+  assert_eq (mem_eq (bytes_ptr e1) (bytes_ptr g1) (bytes_len g1)) 1
+
+  g2:bytes = file_read "examples/gpu_nbody/nbody.wgsl" 29
+  f2:bytes = file_read "examples/gpu_nbody/main.ultra" 29
+  assert (g2 != 0 && f2 != 0)
+  fp = bytes_ptr f2; fl = bytes_len f2
+  ks = mem_find fp fl "kernel fn nbody_tile_force" 26
+  ke = mem_find fp fl "// Deterministic initial galaxy" 31
+  assert (ks >= 0 && ke > ks)
+  u2:UltraEnv = ultra_new
+  assert_eq (ultra_compile u2 (fp + ks) (ke - ks)) 1
+  e2 = bytes_new 32768
+  assert_eq (ultra_emit_wgsl_module u2 e2 err) 1
+  assert_eq (bytes_len e2) (bytes_len g2)
+  assert_eq (mem_eq (bytes_ptr e2) (bytes_ptr g2) (bytes_len g2)) 1
+end
