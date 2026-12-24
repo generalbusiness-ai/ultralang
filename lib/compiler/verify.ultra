@@ -1,0 +1,1039 @@
+# UltraLang Pure Standard Library: compiler/verify
+# Fail-closed static verification passes over compiled IR:
+#   1. Static stack-budget verifier (`ultra_stack_verify`):
+#      - Uses exact compiled ARM64 / x86-64 per-function frame byte sizes
+#      - Builds static call graph (TCO jumps lowered to OP_JMP are 0-frame edges)
+#      - Detects direct & mutual unbounded recursion cycles via iterative DFS
+#      - Enforces `--max-stack-bytes N` with exact call-chain + per-frame byte witnesses
+#   2. Constant-time cryptography taint audit (`ultra_ct_audit`):
+#      - Seeds secret taint from `secret*`/`key*`/`*_key`/`nonce*`/`priv*`/`sk*`/`@secret`
+#        parameters and all parameters of `ct_*` functions
+#      - Tracks scalar value taint (`TAINT_VAL`) vs buffer/pointer content taint (`TAINT_MEM`)
+#        to fixed point across intra- and inter-procedural IR dataflow
+#      - Flags any secret-derived value reaching a branch (`OP_JZ`), memory/table index,
+#        or variable-latency division/remainder (`OP_DIV`/`OP_MOD`)
+
+use ./ir
+use ./arm64
+use ./x86_64
+
+struct UltraStackReport
+  ok: i64
+  has_cycle: i64
+  max_stack_bytes: i64
+  heaviest_fid: i64
+  budget_bytes: i64
+  fn_count: i64
+  summary: i64
+end
+
+struct UltraCtReport
+  ok: i64
+  secret_sources: i64
+  tainted_fns: i64
+  violation_count: i64
+  summary: i64
+end
+
+io __uv_push_fn_name (u:UltraEnv, fid, out:bytes) # @effects(read,write,alloc)
+  if fid >= 0 && fid < u.fn_count
+    fnb:bytes = u.fn_names
+    fno:vec = u.fn_name_off
+    fnl:vec = u.fn_name_len
+    fl = fnl[fid]
+    if fl > 0
+      bytes_push out ((bytes_ptr fnb) + fno[fid]) fl
+      return 0
+    end
+  end
+  bytes_push out "fn#"
+  bytes_push_i64 out fid
+  return 0
+
+io __uv_is_test_fn (u:UltraEnv, fid) # @effects(read)
+  if fid < 0 || fid >= u.fn_count
+    return 0
+  end
+  fnb:bytes = u.fn_names
+  fno:vec = u.fn_name_off
+  fnl:vec = u.fn_name_len
+  fl = fnl[fid]
+  if fl >= 8
+    fp = (bytes_ptr fnb) + fno[fid]
+    if (mem_eq fp "__test__" 8) != 0
+      return 1
+    end
+  end
+  return 0
+
+# Populates exact compiled ARM64 frame byte sizes on `u.fn_frame_bytes` for all functions
+# `0..u.fn_count` that do not yet have a recorded frame size.
+io ultra_compute_frame_bytes_arm64 (u:UltraEnv) # @effects(read,write,alloc,trap)
+  nf = u.fn_count
+  if nf <= 0
+    return 0
+  end
+  need_any = 0
+  for f in 0..nf
+    if (ultra_fn_frame_bytes u f) < 0
+      need_any = 1
+      break
+    end
+  end
+  if need_any == 0
+    return 0
+  end
+  na = alloc __UNative
+  na.code = bytes_new 4096
+  na.data = bytes_new 256
+  na.const_doff = vec_new (u.const_count + 1)
+  na.str_doff = vec_new (u.str_count + 1)
+  na.fn_offs = vec_new (nf + 1)
+  na.bl_off = vec_new 32
+  na.bl_fid = vec_new 32
+  na.data_fix_off = vec_new 32
+  na.data_fix_rd = vec_new 32
+  na.data_fix_doff = vec_new 32
+  na.rt_offs = vec_new 104
+  na.target_os = 0
+  na.image_target = 0
+  na.heap_unmap_nr = 73
+  na.probe_sids = vec_new 4
+  na.probe_offs = vec_new 4
+  na.probe_argcs = vec_new 4
+  na.trace_mode = 0
+  na.trace_fn_sym = 0
+  na.fn_addr_fix_off = vec_new 8
+  na.fn_addr_fix_rd = vec_new 8
+  na.fn_addr_fix_fid = vec_new 8
+  na.got_fix_off = vec_new 4
+  na.got_fix_rd = vec_new 4
+  na.got_fix_slot = vec_new 4
+  na.verify_opt = u.verify_opt
+  for i in 0..(u.const_count + 1); vec_push na.const_doff 0; end
+  for i in 0..(u.str_count + 1); vec_push na.str_doff 0; end
+  for i in 0..(nf + 1); vec_push na.fn_offs 0; end
+  for i in 0..104; vec_push na.rt_offs 0; end
+  for f in 0..nf
+    if (ultra_fn_frame_bytes u f) < 0
+      bytes_clear na.code
+      vec_clear na.bl_off
+      vec_clear na.bl_fid
+      vec_clear na.data_fix_off
+      vec_clear na.data_fix_rd
+      vec_clear na.data_fix_doff
+      vec_clear na.fn_addr_fix_off
+      vec_clear na.fn_addr_fix_rd
+      vec_clear na.fn_addr_fix_fid
+      if (__na_emit_fn u na f) != 0
+        return -1
+      end
+    end
+  end
+  return 0
+
+# Populates exact compiled x86-64 frame byte sizes on `u.fn_frame_bytes` for all functions
+# `0..u.fn_count` that do not yet have a recorded frame size.
+io ultra_compute_frame_bytes_x64 (u:UltraEnv) # @effects(read,write,alloc,trap)
+  nf = u.fn_count
+  if nf <= 0
+    return 0
+  end
+  need_any = 0
+  for f in 0..nf
+    if (ultra_fn_frame_bytes u f) < 0
+      need_any = 1
+      break
+    end
+  end
+  if need_any == 0
+    return 0
+  end
+  nx = alloc __UX64
+  nx.code = bytes_new 4096
+  nx.data = bytes_new 256
+  nx.const_doff = vec_new (u.const_count + 1)
+  nx.str_doff = vec_new (u.str_count + 1)
+  nx.fn_offs = vec_new (nf + 1)
+  nx.call_disp = vec_new 32
+  nx.call_fid = vec_new 32
+  nx.data_disp = vec_new 32
+  nx.data_doff = vec_new 32
+  nx.rt_offs = vec_new 104
+  nx.is_windows = 0
+  nx.image_target = 4
+  nx.heap_unmap_nr = 11
+  nx.iat_disp = vec_new 4
+  nx.iat_slot = vec_new 4
+  nx.probe_sids = vec_new 4
+  nx.probe_offs = vec_new 4
+  nx.probe_argcs = vec_new 4
+  nx.fn_addr_disp = vec_new 8
+  nx.fn_addr_fid = vec_new 8
+  nx.verify_opt = u.verify_opt
+  for i in 0..(u.const_count + 1); vec_push nx.const_doff 0; end
+  for i in 0..(u.str_count + 1); vec_push nx.str_doff 0; end
+  for i in 0..(nf + 1); vec_push nx.fn_offs 0; end
+  for i in 0..104; vec_push nx.rt_offs 0; end
+  for f in 0..nf
+    if (ultra_fn_frame_bytes u f) < 0
+      bytes_clear nx.code
+      vec_clear nx.call_disp
+      vec_clear nx.call_fid
+      vec_clear nx.data_disp
+      vec_clear nx.data_doff
+      vec_clear nx.fn_addr_disp
+      vec_clear nx.fn_addr_fid
+      if (__nx_emit_fn u nx f) != 0
+        return -1
+      end
+    end
+  end
+  return 0
+
+io __uv_is_inline_builtin (bid, arch) # @effects(pure)
+  if bid == 2 || bid == 3 || bid == 9 || bid == 11 || bid == 12 || bid == 17 || bid == 30 || (bid >= 31 && bid <= 36) || (bid >= 200 && bid <= 211) || (bid >= 38 && bid <= 43) || bid == 51 || (bid >= 80 && bid <= 82) || bid == 87 || bid == 88 || (bid >= 92 && bid <= 94)
+    return 1
+  end
+  if arch == 0
+    if bid == 4 || bid == 5 || bid == 13 || bid == 14 || bid == 16 || bid == 18
+      return 1
+    end
+  end
+  return 0
+
+# Static stack-budget verifier over a compiled `UltraEnv`.
+# - `budget_bytes`: >= 0 enforces `--max-stack-bytes N` (fail-closed on cycle or budget overflow);
+#                   < 0 runs in report-only mode (still flags cycles in `has_cycle`).
+# - `arch`: 0 = ARM64 exact frames (default), 1 = x86-64 exact frames.
+io ultra_stack_verify (u:UltraEnv, budget_bytes, arch) # @effects(read,write,alloc,trap)
+  rep = alloc UltraStackReport
+  rep.ok = 1
+  rep.has_cycle = 0
+  rep.max_stack_bytes = 0
+  rep.heaviest_fid = -1
+  rep.budget_bytes = budget_bytes
+  rep.fn_count = u.fn_count
+  out = bytes_new 256
+  rep.summary = out
+
+  nf = u.fn_count
+  if nf <= 0
+    bytes_push out "stack-budget OK: 0 functions, max=0B"
+    return rep
+  end
+
+  # Ensure exact compiled frame byte sizes are populated for every function.
+  rc_fb = if arch == 1 then (ultra_compute_frame_bytes_x64 u) else (ultra_compute_frame_bytes_arm64 u) end
+  if rc_fb != 0
+    rep.ok = 0
+    bytes_push out "stack-budget FAIL: codegen/regalloc verification failed: "
+    bytes_push out (ultra_err_ptr u) (ultra_err_len u)
+    return rep
+  end
+
+  # Build adjacency list of non-TCO call edges (`OP_CALL = 29`; self-TCO jumps were lowered to `OP_JMP = 26`).
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  adj = array i64 nf
+  rt_extra = array i64 nf
+  frame_b = array i64 nf
+  for f in 0..nf
+    adj[f] = vec_new 4
+    fb = ultra_fn_frame_bytes u f
+    frame_b[f] = if fb >= 0 then fb else 0 end
+    pc = fpc[f]
+    epc = fepc[f]
+    ev:vec = adj[f]
+    r_max = 0
+    while pc < epc
+      op = cv[pc]
+      if op == 29
+        callee = cv[pc + 2]
+        if callee >= 0 && callee < nf
+          seen = 0
+          ne = vec_len ev
+          for ei in 0..ne
+            if ev[ei] == callee; seen = 1; break; end
+          end
+          if seen == 0
+            vec_push ev callee
+          end
+        end
+      elif op == 33
+        if 128 > r_max; r_max = 128; end
+      elif op == 45
+        bid = cv[pc + 2]
+        if (__uv_is_inline_builtin bid arch) == 0
+          rb = if bid == 95 || bid == 96 then 4800 else 128 end
+          if rb > r_max; r_max = rb; end
+        end
+      end
+      pc += 4
+    end
+    rt_extra[f] = r_max
+  end
+
+  # Determine root functions: `main` if present, else all non-test functions (or all functions if only tests).
+  roots = vec_new 16
+  main_id = map_get_i64 u.fn_map "main" 4 (-1)
+  if main_id >= 0 && main_id < nf
+    vec_push roots main_id
+  else
+    for f in 0..nf
+      if (__uv_is_test_fn u f) == 0
+        vec_push roots f
+      end
+    end
+    if (vec_len roots) == 0
+      for f in 0..nf
+        vec_push roots f
+      end
+    end
+  end
+
+  # Iterative 3-color DFS over roots: detect recursion cycles & compute DAG worst-case stack depth.
+  color = array i64 nf
+  depth = array i64 nf
+  next_best = array i64 nf
+  for f in 0..nf
+    depth[f] = 0
+    next_best[f] = (-1)
+  end
+
+  cyc_chain = vec_new 16
+  stk_fn = vec_new 32
+  stk_ei = vec_new 32
+  n_roots = vec_len roots
+
+  for ri in 0..n_roots
+    root = roots[ri]
+    if color[root] != 0
+      continue
+    end
+    color[root] = 1
+    vec_push stk_fn root
+    vec_push stk_ei 0
+    while (vec_len stk_fn) > 0
+      top = (vec_len stk_fn) - 1
+      cur = stk_fn[top]
+      ei = stk_ei[top]
+      ev:vec = adj[cur]
+      ne = vec_len ev
+      if ei < ne
+        stk_ei[top] = ei + 1
+        nxt = ev[ei]
+        if color[nxt] == 0
+          color[nxt] = 1
+          vec_push stk_fn nxt
+          vec_push stk_ei 0
+        elif color[nxt] == 1
+          # Found an unbounded recursion cycle!
+          rep.has_cycle = 1
+          depth[cur] = (-1)
+          if (vec_len cyc_chain) == 0
+            # Capture exact cycle witness `nxt -> ... -> cur -> nxt`.
+            start_pos = 0
+            for sp in 0..(top + 1)
+              if stk_fn[sp] == nxt
+                start_pos = sp
+                break
+              end
+            end
+            for sp in start_pos..(top + 1)
+              vec_push cyc_chain stk_fn[sp]
+            end
+            vec_push cyc_chain nxt
+          end
+        end
+      else
+        # Post-order: aggregate callee depths
+        if depth[cur] >= 0
+          best_sub = rt_extra[cur]
+          best_c = (-1)
+          has_unb = 0
+          for ci in 0..ne
+            c = ev[ci]
+            if depth[c] < 0
+              has_unb = 1
+              break
+            end
+            if depth[c] > best_sub
+              best_sub = depth[c]
+              best_c = c
+            end
+          end
+          if has_unb != 0
+            depth[cur] = (-1)
+          else
+            depth[cur] = frame_b[cur] + best_sub
+            next_best[cur] = best_c
+          end
+        end
+        color[cur] = 2
+        vec_pop stk_fn
+        vec_pop stk_ei
+      end
+    end
+  end
+
+  # Find worst-case bounded stack depth across roots.
+  worst_b = 0
+  worst_f = -1
+  for ri in 0..n_roots
+    r = roots[ri]
+    if depth[r] >= 0
+      if worst_f < 0 || depth[r] > worst_b
+        worst_b = depth[r]
+        worst_f = r
+      end
+    end
+  end
+  rep.max_stack_bytes = worst_b
+  rep.heaviest_fid = worst_f
+
+  if rep.has_cycle != 0
+    if budget_bytes >= 0
+      rep.ok = 0
+    end
+    bytes_push out "stack-budget FAIL: unbounded recursion cycle detected: "
+    cl = vec_len cyc_chain
+    for ci in 0..cl
+      if ci > 0; bytes_push out " -> "; end
+      __uv_push_fn_name u cyc_chain[ci] out
+    end
+    if budget_bytes >= 0
+      bytes_push out " (exceeds --max-stack-bytes "
+      bytes_push_i64 out budget_bytes
+      bytes_push out ")"
+    end
+    return rep
+  end
+
+  if budget_bytes >= 0 && worst_b > budget_bytes
+    rep.ok = 0
+    bytes_push out "stack-budget FAIL: worst-case stack "
+    bytes_push_i64 out worst_b
+    bytes_push out "B exceeds --max-stack-bytes "
+    bytes_push_i64 out budget_bytes
+    bytes_push out "B: "
+  else
+    bytes_push out "stack-budget OK: max="
+    bytes_push_i64 out worst_b
+    bytes_push out "B"
+    if budget_bytes >= 0
+      bytes_push out " (budget="
+      bytes_push_i64 out budget_bytes
+      bytes_push out "B)"
+    end
+    if worst_f >= 0
+      bytes_push out " chain="
+    end
+  end
+
+  if worst_f >= 0
+    cur = worst_f
+    steps = 0
+    while cur >= 0 && steps < 64
+      if steps > 0; bytes_push out " -> "; end
+      __uv_push_fn_name u cur out
+      bytes_push out "("
+      bytes_push_i64 out frame_b[cur]
+      bytes_push out "B)"
+      nxt = next_best[cur]
+      if nxt < 0 && rt_extra[cur] > 0
+        bytes_push out " -> <rt>("
+        bytes_push_i64 out rt_extra[cur]
+        bytes_push out "B)"
+      end
+      cur = nxt
+      steps += 1
+    end
+  end
+  return rep
+
+# =============================================================================
+# 2. CONSTANT-TIME CRYPTOGRAPHY TAINT AUDIT (`ultra_ct_audit`)
+# =============================================================================
+
+io __uv_ascii_lower (c) # @effects(pure)
+  if c >= 'A' && c <= 'Z'
+    return c + 32
+  end
+  return c
+
+io __uv_ci_prefix (p, l, lit_p, lit_l) # @effects(read)
+  if l < lit_l; return 0; end
+  for i in 0..lit_l
+    if (__uv_ascii_lower (ptr_read_u8 p i)) != (ptr_read_u8 lit_p i)
+      return 0
+    end
+  end
+  return 1
+
+io __uv_ci_suffix (p, l, lit_p, lit_l) # @effects(read)
+  if l < lit_l; return 0; end
+  off = l - lit_l
+  for i in 0..lit_l
+    if (__uv_ascii_lower (ptr_read_u8 p (off + i))) != (ptr_read_u8 lit_p i)
+      return 0
+    end
+  end
+  return 1
+
+io __uv_ci_eq (p, l, lit_p, lit_l) # @effects(read)
+  if l != lit_l; return 0; end
+  return __uv_ci_prefix p l lit_p lit_l
+
+io __uv_is_noncrypto_key_fn (p, l) # @effects(read)
+  if (__uv_ci_prefix p l "fmt_" 4) != 0 || (__uv_ci_prefix p l "json_" 5) != 0 || (__uv_ci_prefix p l "map_" 4) != 0 || (__uv_ci_prefix p l "http_" 5) != 0 || (__uv_ci_prefix p l "url_" 4) != 0 || (__uv_ci_prefix p l "env_" 4) != 0 || (__uv_ci_prefix p l "query_" 6) != 0 || (__uv_ci_prefix p l "header_" 7) != 0
+    return 1
+  end
+  return 0
+
+io __uv_is_secret_ident (p, l, allow_bare_key) # @effects(read)
+  if l <= 0; return 0; end
+  if (__uv_ci_prefix p l "secret" 6) != 0 || (__uv_ci_suffix p l "_secret" 7) != 0
+    return 1
+  end
+  if (__uv_ci_prefix p l "nonce" 5) != 0 || (__uv_ci_suffix p l "_nonce" 6) != 0
+    return 1
+  end
+  if (__uv_ci_prefix p l "priv" 4) != 0 || (__uv_ci_suffix p l "_priv" 5) != 0
+    return 1
+  end
+  if allow_bare_key != 0
+    if (__uv_ci_eq p l "key" 3) != 0 || (__uv_ci_prefix p l "key_" 4) != 0 || (__uv_ci_suffix p l "_key" 4) != 0
+      return 1
+    end
+    if l > 3 && (__uv_ci_prefix p l "key" 3) != 0
+      c3 = ptr_read_u8 p 3
+      if c3 >= '0' && c3 <= '9'; return 1; end
+    end
+  end
+  if (__uv_ci_eq p l "sk" 2) != 0 || (__uv_ci_prefix p l "sk_" 3) != 0 || (__uv_ci_suffix p l "_sk" 3) != 0
+    return 1
+  end
+  if l > 2 && (__uv_ci_prefix p l "sk" 2) != 0
+    c2 = ptr_read_u8 p 2
+    if c2 >= '0' && c2 <= '9'; return 1; end
+  end
+  return 0
+
+io __uv_is_buf_type (tp, tl) # @effects(read)
+  if tl <= 0; return 0; end
+  if (str_eq tp tl "bytes") != 0 || (str_eq tp tl "vec") != 0
+    return 1
+  end
+  if tl >= 2 && (ptr_read_u8 tp (tl - 2)) == '[' && (ptr_read_u8 tp (tl - 1)) == ']'
+    return 1
+  end
+  return 0
+
+io __uv_is_ptr_name (p, l) # @effects(read)
+  if (__uv_ci_eq p l "ptr" 3) != 0 || (__uv_ci_suffix p l "_ptr" 4) != 0 || (__uv_ci_suffix p l "_p" 2) != 0 || (__uv_ci_suffix p l "_buf" 4) != 0
+    return 1
+  end
+  return 0
+
+io __uv_is_ident_ch (c) # @effects(pure)
+  if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+    return 1
+  end
+  return 0
+
+# Scans `u.raw_src` headers (`fn <name> (...)` / `io <name> (...)`) to seed initial parameter taint:
+#   bit 0 (1 = TAINT_VAL): scalar secret value
+#   bit 1 (2 = TAINT_MEM): buffer/pointer whose contents are secret
+io __uv_seed_ct_sources (u:UltraEnv, fn_taint:i64[], fn_nl:i64[]) # @effects(read,write,alloc)
+  total_sources = 0
+  nf = u.fn_count
+  # First seed any `ct_*` function directly from `u.fn_names` (in case `raw_src` is absent or abbreviated).
+  fnb:bytes = u.fn_names
+  fno:vec = u.fn_name_off
+  fnl:vec = u.fn_name_len
+  far:vec = u.fn_arity
+  is_ct_fn = array i64 (if nf > 0 then nf else 1 end)
+  for f in 0..nf
+    fl = fnl[f]
+    if fl >= 3 && (mem_eq ((bytes_ptr fnb) + fno[f]) "ct_" 3) != 0
+      is_ct_fn[f] = 1
+    end
+  end
+
+  if u.raw_src != 0
+    rsrc:bytes = u.raw_src
+    rp = bytes_ptr rsrc
+    rl = bytes_len rsrc
+    pos = 0
+    while pos < rl
+      # Find end of current line
+      ls = pos
+      le = pos
+      while le < rl && (ptr_read_u8 rp le) != 10
+        le += 1
+      end
+      pos = if le < rl then (le + 1) else rl end
+      # Skip leading spaces/tabs
+      p = ls
+      while p < le && ((ptr_read_u8 rp p) == ' ' || (ptr_read_u8 rp p) == 9)
+        p += 1
+      end
+      # Check for `io ` or `fn ` declaration
+      if p + 3 >= le; continue; end
+      c0 = ptr_read_u8 rp p
+      c1 = ptr_read_u8 rp (p + 1)
+      c2 = ptr_read_u8 rp (p + 2)
+      if !(((c0 == 'i' && c1 == 'o') || (c0 == 'f' && c1 == 'n')) && (c2 == ' ' || c2 == 9))
+        continue
+      end
+      p += 3
+      while p < le && ((ptr_read_u8 rp p) == ' ' || (ptr_read_u8 rp p) == 9)
+        p += 1
+      end
+      ns = p
+      while p < le && (__uv_is_ident_ch (ptr_read_u8 rp p)) != 0
+        p += 1
+      end
+      ne = p
+      if ne <= ns; continue; end
+      fid = map_get_i64 u.fn_map (rp + ns) (ne - ns) (-1)
+      if fid < 0 || fid >= nf; continue; end
+      # Check if header comment contains `@secret`
+      has_secret_hdr = 0
+      scan_h = ne
+      while scan_h + 7 <= le
+        if (mem_eq (rp + scan_h) "@secret" 7) != 0
+          has_secret_hdr = 1
+          break
+        end
+        scan_h += 1
+      end
+      # Find '(' and matching ')'
+      while p < le && (ptr_read_u8 rp p) != '('
+        p += 1
+      end
+      if p >= le; continue; end
+      p += 1
+      pe = p
+      while pe < le && (ptr_read_u8 rp pe) != ')'
+        pe += 1
+      end
+      if pe > le; continue; end
+      # Parse comma-separated params `name[:type]`
+      ar = far[fid]
+      nl = fn_nl[fid]
+      ft:i64[] = fn_taint[fid]
+      pidx = 0
+      cur = p
+      while cur < pe && pidx < ar && pidx < nl
+        while cur < pe && ((ptr_read_u8 rp cur) == ' ' || (ptr_read_u8 rp cur) == 9 || (ptr_read_u8 rp cur) == ',')
+          cur += 1
+        end
+        if cur >= pe; break; end
+        # Optional `@secret` token before param name
+        param_secret_attr = 0
+        if cur + 7 <= pe && (mem_eq (rp + cur) "@secret" 7) != 0
+          param_secret_attr = 1
+          cur += 7
+          while cur < pe && ((ptr_read_u8 rp cur) == ' ' || (ptr_read_u8 rp cur) == 9)
+            cur += 1
+          end
+        end
+        ps = cur
+        while cur < pe && (__uv_is_ident_ch (ptr_read_u8 rp cur)) != 0
+          cur += 1
+        end
+        pend = cur
+        # Optional `:type`
+        ts = 0
+        te = 0
+        while cur < pe && ((ptr_read_u8 rp cur) == ' ' || (ptr_read_u8 rp cur) == 9)
+          cur += 1
+        end
+        if cur < pe && (ptr_read_u8 rp cur) == ':'
+          cur += 1
+          while cur < pe && ((ptr_read_u8 rp cur) == ' ' || (ptr_read_u8 rp cur) == 9)
+            cur += 1
+          end
+          ts = cur
+          while cur < pe && (ptr_read_u8 rp cur) != ',' && (ptr_read_u8 rp cur) != ' ' && (ptr_read_u8 rp cur) != 9
+            cur += 1
+          end
+          te = cur
+        end
+        while cur < pe && (ptr_read_u8 rp cur) != ','
+          cur += 1
+        end
+        if pend > ps
+          allow_key = if (__uv_is_noncrypto_key_fn (rp + ns) (ne - ns)) != 0 then 0 else 1 end
+          is_sec = if param_secret_attr != 0 || has_secret_hdr != 0 || is_ct_fn[fid] != 0 || (__uv_is_secret_ident (rp + ps) (pend - ps) allow_key) != 0 then 1 else 0 end
+          if is_sec != 0
+            is_buf = if (te > ts && (__uv_is_buf_type (rp + ts) (te - ts)) != 0) || (__uv_is_ptr_name (rp + ps) (pend - ps)) != 0 then 1 else 0 end
+            seed_bits = if is_buf != 0 then 2 else 1 end
+            if ft[pidx] == 0
+              total_sources += 1
+            end
+            ft[pidx] = ft[pidx] | seed_bits
+          end
+        end
+        pidx += 1
+      end
+    end
+  end
+
+  # Fallback for `ct_*` functions if not found in `raw_src`
+  for f in 0..nf
+    if is_ct_fn[f] != 0
+      ar = far[f]
+      ft:i64[] = fn_taint[f]
+      any_t = 0
+      for a in 0..ar
+        if ft[a] != 0; any_t = 1; break; end
+      end
+      if any_t == 0
+        for a in 0..ar
+          ft[a] = 3
+          total_sources += 1
+        end
+      end
+    end
+  end
+  return total_sources
+
+io __uv_append_ct_violation (out:bytes, u:UltraEnv, fid, insn_idx, kind_p, kind_l, detail_p, detail_l, slot) # @effects(read,write,alloc)
+  bytes_push out "ct-audit FAIL [fn "
+  __uv_push_fn_name u fid out
+  bytes_push out " insn "
+  bytes_push_i64 out insn_idx
+  bytes_push out "]: "
+  bytes_push out kind_p kind_l
+  bytes_push out " ("
+  bytes_push out detail_p detail_l
+  bytes_push out ", slot="
+  bytes_push_i64 out slot
+  bytes_push out ")\n"
+  return 0
+
+# Inter-procedural constant-time cryptography side-channel taint audit over IR `u.code`.
+# Flags any secret-derived value (`TAINT_VAL`) reaching:
+#   1. `secret_dependent_branch`: conditional jump (`OP_JZ`)
+#   2. `secret_dependent_memory_index`: array/bytes/vec/ptr/buf/const table index
+#   3. `secret_dependent_division`: integer div or rem (`OP_DIV`/`OP_MOD`)
+io ultra_ct_audit (u:UltraEnv) # @effects(read,write,alloc)
+  rep = alloc UltraCtReport
+  rep.ok = 1
+  rep.secret_sources = 0
+  rep.tainted_fns = 0
+  rep.violation_count = 0
+  out = bytes_new 512
+  rep.summary = out
+
+  nf = u.fn_count
+  if nf <= 0
+    bytes_push out "ct-audit OK: 0 functions, 0 secret sources, 0 violations"
+    return rep
+  end
+
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  far:vec = u.fn_arity
+  floc:vec = u.fn_locals
+
+  fn_taint = array i64 nf
+  fn_nl = array i64 nf
+  ret_taint = array i64 nf
+  out_param_taint = array i64 nf
+  for f in 0..nf
+    ar = far[f]
+    nl = floc[f]
+    if nl < ar; nl = ar; end
+    nl_sz = if nl > 0 then nl else 1 end
+    fn_nl[f] = nl
+    fn_taint[f] = array i64 nl_sz
+    out_param_taint[f] = array i64 (if ar > 0 then ar else 1 end)
+  end
+
+  rep.secret_sources = __uv_seed_ct_sources u fn_taint fn_nl
+
+  # Inter-procedural fixed-point propagation (TAINT_VAL = 1, TAINT_MEM = 2).
+  pend = array i64 32
+  for round in 0..64
+    changed = 0
+    for f in 0..nf
+      if (__uv_is_test_fn u f) != 0
+        continue
+      end
+      nl = fn_nl[f]
+      ar = far[f]
+      ft:i64[] = fn_taint[f]
+      opt:i64[] = out_param_taint[f]
+      for ai in 0..32; pend[ai] = (-1); end
+      pc = fpc[f]
+      epc = fepc[f]
+      while pc < epc
+        op = cv[pc]
+        dst = cv[pc + 1]
+        a = cv[pc + 2]
+        b = cv[pc + 3]
+        if op == 2
+          if dst >= 0 && dst < nl && a >= 0 && a < nl
+            nt = ft[dst] | ft[a]
+            if nt != ft[dst]; ft[dst] = nt; changed = 1; end
+          end
+        elif (op >= 23 && op <= 25) || op == 63
+          if dst >= 0 && dst < nl && a >= 0 && a < nl
+            nt = ft[dst] | (ft[a] & 1)
+            if nt != ft[dst]; ft[dst] = nt; changed = 1; end
+          end
+        elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 62
+          if dst >= 0 && dst < nl
+            ta = if a >= 0 && a < nl then (ft[a] & 1) else 0 end
+            tb = if b >= 0 && b < nl then (ft[b] & 1) else 0 end
+            # Pointer arithmetic on a TAINT_MEM pointer preserves TAINT_MEM
+            tm = 0
+            if op == 3 || op == 4
+              if a >= 0 && a < nl && (ft[a] & 2) != 0; tm = 2; end
+              if op == 3 && b >= 0 && b < nl && (ft[b] & 2) != 0; tm = 2; end
+            end
+            nt = ft[dst] | ta | tb | tm
+            if nt != ft[dst]; ft[dst] = nt; changed = 1; end
+          end
+        elif op == 28
+          if dst >= 0 && dst < 32
+            pend[dst] = a
+          end
+        elif op == 29
+          callee = a
+          argc = b
+          if callee >= 0 && callee < nf
+            c_ar = far[callee]
+            c_nl = fn_nl[callee]
+            cft:i64[] = fn_taint[callee]
+            copt:i64[] = out_param_taint[callee]
+            pa_lim = if argc < 32 then argc else 32 end
+            if c_ar < pa_lim; pa_lim = c_ar; end
+            if c_nl < pa_lim; pa_lim = c_nl; end
+            for ai in 0..pa_lim
+              ps = pend[ai]
+              if ps >= 0 && ps < nl
+                # Caller -> Callee arg taint
+                ct = cft[ai] | ft[ps]
+                if ct != cft[ai]; cft[ai] = ct; changed = 1; end
+                # Callee out-param writeback -> Caller arg taint
+                bt = ft[ps] | copt[ai]
+                if bt != ft[ps]; ft[ps] = bt; changed = 1; end
+              end
+            end
+            if dst >= 0 && dst < nl
+              nt = ft[dst] | ret_taint[callee]
+              if nt != ft[dst]; ft[dst] = nt; changed = 1; end
+            end
+          end
+          for ai in 0..32; pend[ai] = (-1); end
+        elif op == 30
+          if dst >= 0 && dst < nl
+            rt = ret_taint[f] | ft[dst]
+            if rt != ret_taint[f]; ret_taint[f] = rt; changed = 1; end
+          end
+        elif op == 35
+          if dst >= 0 && dst < nl && b >= 0 && b < nl
+            nt = ft[dst] | (ft[b] & 1)
+            if nt != ft[dst]; ft[dst] = nt; changed = 1; end
+          end
+        elif op == 37 || op == 39 || op == 41
+          if dst >= 0 && dst < nl
+            ta = if a >= 0 && a < nl && ft[a] != 0 then 1 else 0 end
+            tb = if b >= 0 && b < nl && (ft[b] & 1) != 0 then 1 else 0 end
+            nt = ft[dst] | ta | tb
+            if nt != ft[dst]; ft[dst] = nt; changed = 1; end
+          end
+        elif op == 38 || op == 40 || op == 42
+          if dst >= 0 && dst < nl && b >= 0 && b < nl && (ft[b] & 1) != 0
+            nt = ft[dst] | 2
+            if nt != ft[dst]; ft[dst] = nt; changed = 1; end
+          end
+        elif op == 43
+          if dst >= 0 && dst < nl && a >= 0 && a < nl && ft[a] != 0
+            nt = ft[dst] | 1
+            if nt != ft[dst]; ft[dst] = nt; changed = 1; end
+          end
+        elif op == 44
+          if dst >= 0 && dst < nl && b >= 0 && b < nl && (ft[b] & 1) != 0
+            nt = ft[dst] | 2
+            if nt != ft[dst]; ft[dst] = nt; changed = 1; end
+          end
+        elif op == 45
+          bid = a
+          s0 = pend[0]
+          s1 = pend[1]
+          s2 = pend[2]
+          t0 = if s0 >= 0 && s0 < nl then ft[s0] else 0 end
+          t1 = if s1 >= 0 && s1 < nl then ft[s1] else 0 end
+          t2 = if s2 >= 0 && s2 < nl then ft[s2] else 0 end
+          # bytes_ptr (12) / vec_ptr (3): preserve TAINT_MEM
+          if bid == 3 || bid == 12
+            if dst >= 0 && dst < nl && (t0 & 2) != 0
+              nt = ft[dst] | 2
+              if nt != ft[dst]; ft[dst] = nt; changed = 1; end
+            end
+          # bytes_get (13,204) / vec_get (4,205) / ptr_read_* (31..33,200..201,208..209) / buf_get_* (38..40):
+          # reading from TAINT_MEM (or TAINT_VAL ptr) yields TAINT_VAL
+          elif bid == 4 || bid == 13 || (bid >= 31 && bid <= 33) || bid == 200 || bid == 201 || bid == 204 || bid == 205 || bid == 208 || bid == 209 || (bid >= 38 && bid <= 40)
+            if dst >= 0 && dst < nl && (t0 != 0 || (t1 & 1) != 0)
+              nt = ft[dst] | 1
+              if nt != ft[dst]; ft[dst] = nt; changed = 1; end
+            end
+          # bytes_push_u8 (15) / vec_push (7): writing TAINT_VAL taints buffer contents (TAINT_MEM)
+          elif bid == 7 || bid == 15
+            if s0 >= 0 && s0 < nl && (t1 & 1) != 0
+              nt = ft[s0] | 2
+              if nt != ft[s0]; ft[s0] = nt; changed = 1; end
+            end
+          # bytes_set (14,206) / vec_set (5,207) / ptr_write_* (34..36,202..203,210..211) / buf_set_* (41..43):
+          elif bid == 5 || bid == 14 || (bid >= 34 && bid <= 36) || bid == 202 || bid == 203 || bid == 206 || bid == 207 || bid == 210 || bid == 211 || (bid >= 41 && bid <= 43)
+            if s0 >= 0 && s0 < nl && (t2 & 1) != 0
+              nt = ft[s0] | 2
+              if nt != ft[s0]; ft[s0] = nt; changed = 1; end
+            end
+          # bytes_push (16) / bytes_append (70) / mem_copy (52): copying TAINT_MEM taints dest TAINT_MEM
+          elif bid == 16 || bid == 70 || bid == 52
+            if s0 >= 0 && s0 < nl && (t1 & 2) != 0
+              nt = ft[s0] | 2
+              if nt != ft[s0]; ft[s0] = nt; changed = 1; end
+            end
+          # mem_sha256 (85): returns bytes digest of input buffer
+          elif bid == 85
+            if dst >= 0 && dst < nl && t0 != 0
+              nt = ft[dst] | 2
+              if nt != ft[dst]; ft[dst] = nt; changed = 1; end
+            end
+          # mem_eq (45) / mem_cmp (46) / mem_hash (83) / mem_crc32 (84): scalar from buffer
+          elif bid == 45 || bid == 46 || bid == 83 || bid == 84
+            if dst >= 0 && dst < nl && (t0 != 0 || t1 != 0)
+              nt = ft[dst] | 1
+              if nt != ft[dst]; ft[dst] = nt; changed = 1; end
+            end
+          end
+          for ai in 0..32; pend[ai] = (-1); end
+        elif op == 53 || op == 57
+          if dst >= 0 && dst < nl && a >= 0 && a < nl && ft[a] != 0
+            nt = ft[dst] | 1
+            if nt != ft[dst]; ft[dst] = nt; changed = 1; end
+          end
+        elif op == 54 || op == 58
+          if dst >= 0 && dst < nl && b >= 0 && b < nl && (ft[b] & 1) != 0
+            nt = ft[dst] | 2
+            if nt != ft[dst]; ft[dst] = nt; changed = 1; end
+          end
+        elif op == 55
+          for ai in 0..32; pend[ai] = (-1); end
+        end
+        pc += 4
+      end
+      # Propagate any TAINT_MEM acquired on params back into `out_param_taint[f]`
+      for a in 0..ar
+        if (ft[a] & 2) != 0 && (opt[a] & 2) == 0
+          opt[a] = opt[a] | 2
+          changed = 1
+        end
+      end
+    end
+    if changed == 0
+      break
+    end
+  end
+
+  # Audit sinks across all non-test functions.
+  v_cnt = 0
+  t_fns = 0
+  for f in 0..nf
+    if (__uv_is_test_fn u f) != 0
+      continue
+    end
+    nl = fn_nl[f]
+    ft:i64[] = fn_taint[f]
+    has_t = 0
+    for si in 0..nl
+      if ft[si] != 0; has_t = 1; break; end
+    end
+    if has_t == 0
+      continue
+    end
+    t_fns += 1
+    for ai in 0..32; pend[ai] = (-1); end
+    pc = fpc[f]
+    epc = fepc[f]
+    idx = 0
+    while pc < epc
+      op = cv[pc]
+      dst = cv[pc + 1]
+      a = cv[pc + 2]
+      b = cv[pc + 3]
+      if op == 28
+        if dst >= 0 && dst < 32; pend[dst] = a; end
+      elif op == 27
+        # Sink 1: secret-dependent branch condition (`OP_JZ`)
+        if dst >= 0 && dst < nl && (ft[dst] & 1) != 0
+          __uv_append_ct_violation out u f idx "secret_dependent_branch" 23 "OP_JZ" 5 dst
+          v_cnt += 1
+        end
+      elif op == 6 || op == 7
+        # Sink 3: variable-latency integer division / remainder
+        if a >= 0 && a < nl && (ft[a] & 1) != 0
+          __uv_append_ct_violation out u f idx "secret_dependent_division" 25 (if op == 6 then "OP_DIV lhs" else "OP_MOD lhs" end) 10 a
+          v_cnt += 1
+        elif b >= 0 && b < nl && (ft[b] & 1) != 0
+          __uv_append_ct_violation out u f idx "secret_dependent_division" 25 (if op == 6 then "OP_DIV rhs" else "OP_MOD rhs" end) 10 b
+          v_cnt += 1
+        end
+      elif op == 35
+        # Sink 2a: secret-dependent const table lookup (`const_get`)
+        if b >= 0 && b < nl && (ft[b] & 1) != 0
+          __uv_append_ct_violation out u f idx "secret_dependent_memory_index" 29 "const_get" 9 b
+          v_cnt += 1
+        end
+      elif op == 37 || op == 39 || op == 41
+        # Sink 2b: secret-dependent array load index
+        if b >= 0 && b < nl && (ft[b] & 1) != 0
+          __uv_append_ct_violation out u f idx "secret_dependent_memory_index" 29 "array_get" 9 b
+          v_cnt += 1
+        end
+      elif op == 38 || op == 40 || op == 42
+        # Sink 2c: secret-dependent array store index
+        if a >= 0 && a < nl && (ft[a] & 1) != 0
+          __uv_append_ct_violation out u f idx "secret_dependent_memory_index" 29 "array_set" 9 a
+          v_cnt += 1
+        end
+      elif op == 45
+        bid = a
+        s1 = pend[1]
+        if s1 >= 0 && s1 < nl && (ft[s1] & 1) != 0
+          if bid == 4 || bid == 5 || bid == 13 || bid == 14 || (bid >= 31 && bid <= 36) || (bid >= 200 && bid <= 211) || (bid >= 38 && bid <= 43)
+            __uv_append_ct_violation out u f idx "secret_dependent_memory_index" 29 "builtin_index" 13 s1
+            v_cnt += 1
+          end
+        end
+        for ai in 0..32; pend[ai] = (-1); end
+      elif op == 29 || op == 55
+        for ai in 0..32; pend[ai] = (-1); end
+      end
+      pc += 4
+      idx += 1
+    end
+  end
+
+  rep.tainted_fns = t_fns
+  rep.violation_count = v_cnt
+  if v_cnt > 0
+    rep.ok = 0
+  else
+    bytes_push out "ct-audit OK: sources="
+    bytes_push_i64 out rep.secret_sources
+    bytes_push out " tainted_fns="
+    bytes_push_i64 out t_fns
+    bytes_push out " violations=0"
+  end
+  return rep

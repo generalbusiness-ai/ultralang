@@ -38,6 +38,7 @@ struct __UX64
   temp_artifact_cell_off: i64
   hdr_sz: i64
   heap_unmap_nr: i64 # Zero keeps Windows on conservative same-slab reclamation.
+  verify_opt: i64
 end
 
 # =============================================================================
@@ -8024,6 +8025,491 @@ io __nx_emit_heap_cleanup (nx:__UX64, mark_off) # @effects(read,write,alloc)
   end
   return 0
 
+io __nx_reg_name (out:bytes, r) # @effects(read,write,alloc)
+  if r == 0; bytes_push out "rax"; return 0; end
+  if r == 1; bytes_push out "rcx"; return 0; end
+  if r == 2; bytes_push out "rdx"; return 0; end
+  if r == 3; bytes_push out "rbx"; return 0; end
+  if r == 4; bytes_push out "rsp"; return 0; end
+  if r == 5; bytes_push out "rbp"; return 0; end
+  if r == 6; bytes_push out "rsi"; return 0; end
+  if r == 7; bytes_push out "rdi"; return 0; end
+  if r == 8; bytes_push out "r8"; return 0; end
+  if r == 9; bytes_push out "r9"; return 0; end
+  if r == 10; bytes_push out "r10"; return 0; end
+  if r == 11; bytes_push out "r11"; return 0; end
+  if r == 12; bytes_push out "r12"; return 0; end
+  if r == 13; bytes_push out "r13"; return 0; end
+  if r == 14; bytes_push out "r14"; return 0; end
+  if r == 15; bytes_push out "r15"; return 0; end
+  bytes_push out "r"
+  bytes_push_i64 out r
+  return 0
+
+io __nx_v_push_fn_name (u:UltraEnv, fid, out:bytes) # @effects(read,write,alloc)
+  if fid >= 0 && fid < u.fn_count
+    fnb:bytes = u.fn_names
+    fno:vec = u.fn_name_off
+    fnl:vec = u.fn_name_len
+    fl = fnl[fid]
+    if fl > 0
+      bytes_push out ((bytes_ptr fnb) + fno[fid]) fl
+      return 0
+    end
+  end
+  bytes_push out "fn#"
+  bytes_push_i64 out fid
+  return 0
+
+io __nx_v_mark_use (slot, s_idx, nl, v_first_use:i64[], v_last_use:i64[], v_use_cnt:i64[]) # @effects(read,write)
+  if slot >= 0 && slot < nl
+    v_use_cnt[slot] = v_use_cnt[slot] + 1
+    if v_first_use[slot] < 0
+      v_first_use[slot] = s_idx
+    end
+    if s_idx > v_last_use[slot]
+      v_last_use[slot] = s_idx
+    end
+  end
+  return 0
+
+io __nx_v_mark_def (slot, s_idx, nl, v_first_def:i64[], v_last_def:i64[], v_def_cnt:i64[]) # @effects(read,write)
+  if slot >= 0 && slot < nl
+    v_def_cnt[slot] = v_def_cnt[slot] + 1
+    if v_first_def[slot] < 0
+      v_first_def[slot] = s_idx
+    end
+    if s_idx > v_last_def[slot]
+      v_last_def[slot] = s_idx
+    end
+  end
+  return 0
+
+# Independent post-pass register-allocation validator for x86-64.
+# Re-derives CFG targets, loop back-edges, call points, and sound live intervals directly
+# from IR bytecode `u.code`, then fails closed on any violation (writing a clear diagnostic
+# to `u.err_buf` and returning non-zero):
+#   (a) No two overlapping live intervals share a physical register
+#   (b) No interval crossing a call is assigned a caller-saved register
+#   (c) No slot is assigned a fixed scratch/clobber/reserved register (rax/rcx/rdx/rsp/rbp/r15)
+#   (d) Every used callee-saved register (rbx/r12/r13/r14) is saved/restored by k_saved
+#   (e) No prologue incoming-arg move clobbers a later live incoming ABI arg register
+io ultra_x64_verify_regalloc (u:UltraEnv, fid, reg_of_slot:i64[], skip_slot:i64[], k_saved) # @effects(read,write,alloc)
+  if fid < 0 || fid >= u.fn_count
+    eb:bytes = u.err_buf
+    bytes_clear eb
+    bytes_push eb "regalloc verify [x86_64]: invalid fid "
+    bytes_push_i64 eb fid
+    return 1
+  end
+  if k_saved < 0 || k_saved > 4
+    eb:bytes = u.err_buf
+    bytes_clear eb
+    bytes_push eb "regalloc verify [x86_64] fn "
+    __nx_v_push_fn_name u fid eb
+    bytes_push eb ": invalid callee-saved count k_saved="
+    bytes_push_i64 eb k_saved
+    return 1
+  end
+
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  far:vec = u.fn_arity
+  floc:vec = u.fn_locals
+  start_pc = fpc[fid]
+  end_pc = fepc[fid]
+  n_insns = (end_pc - start_pc) >> 2
+  ar = far[fid]
+  nl = floc[fid]
+  if nl < ar; nl = ar; end
+  nl_sz = if nl > 0 then nl else 1 end
+
+  # 1. Independently re-derive CFG jump targets, loop back-edges, and call prefix sums from IR.
+  v_is_tgt = array i64 (n_insns + 1)
+  v_back_end = array i64 (n_insns + 1)
+  v_tgt_min = array i64 (n_insns + 1)
+  v_tgt_max = array i64 (n_insns + 1)
+  for ti in 0..(n_insns + 1)
+    v_tgt_min[ti] = n_insns + 1
+    v_tgt_max[ti] = (-1)
+  end
+  v_call_pref = array i64 (n_insns + 1)
+  v_has_call = 0
+  scan = start_pc
+  s_idx = 0
+  while scan < end_pc
+    sop = cv[scan]
+    is_c = 0
+    if sop == 29 || sop == 33
+      is_c = 1
+      v_has_call = 1
+    elif sop == 45
+      sbid = cv[scan + 2]
+      is_inl = 0
+      if sbid == 2 || sbid == 3 || sbid == 9 || sbid == 11 || sbid == 12 || sbid == 17 || sbid == 30 || (sbid >= 31 && sbid <= 36) || (sbid >= 200 && sbid <= 211) || (sbid >= 38 && sbid <= 43) || sbid == 51 || (sbid >= 80 && sbid <= 82) || sbid == 87 || sbid == 88 || (sbid >= 92 && sbid <= 94)
+        is_inl = 1
+      end
+      if is_inl == 0
+        is_c = 1
+        v_has_call = 1
+      end
+    elif sop == 26 || sop == 27
+      ti = (cv[scan + 2] - start_pc) >> 2
+      if ti >= 0 && ti <= n_insns
+        v_is_tgt[ti] = 1
+        if s_idx < v_tgt_min[ti]; v_tgt_min[ti] = s_idx; end
+        if s_idx > v_tgt_max[ti]; v_tgt_max[ti] = s_idx; end
+        if ti <= s_idx && (s_idx + 1) > v_back_end[ti]
+          v_back_end[ti] = s_idx + 1
+        end
+      end
+    end
+    v_call_pref[s_idx + 1] = v_call_pref[s_idx] + is_c
+    scan += 4
+    s_idx += 1
+  end
+
+  v_n_loops = 0
+  for ti in 0..n_insns
+    if v_back_end[ti] > 0; v_n_loops += 1; end
+  end
+  v_lp_s = array i64 (if v_n_loops > 0 then v_n_loops else 1 end)
+  v_lp_e = array i64 (if v_n_loops > 0 then v_n_loops else 1 end)
+  if v_n_loops > 0
+    lpi = 0
+    for ti in 0..n_insns
+      be = v_back_end[ti]
+      if be > 0
+        v_lp_s[lpi] = ti
+        v_lp_e[lpi] = be
+        lpi += 1
+      end
+    end
+  end
+
+  # 2. Independently scan def/use instruction indices per slot from IR.
+  v_first_def = array i64 nl_sz
+  v_last_def = array i64 nl_sz
+  v_first_use = array i64 nl_sz
+  v_last_use = array i64 nl_sz
+  v_def_cnt = array i64 nl_sz
+  v_use_cnt = array i64 nl_sz
+  for si in 0..nl
+    v_first_def[si] = (-1)
+    v_last_def[si] = (-1)
+    v_first_use[si] = (-1)
+    v_last_use[si] = (-1)
+  end
+  for a in 0..ar
+    v_def_cnt[a] = 1
+  end
+  v_pend = array i64 32
+  for ai in 0..32
+    v_pend[ai] = (-1)
+  end
+  scan = start_pc
+  s_idx = 0
+  while scan < end_pc
+    sop = cv[scan]
+    sdst = cv[scan + 1]
+    sa = cv[scan + 2]
+    sb = cv[scan + 3]
+    if sop == 1 || sop == 36 || sop == 31 || sop == 34 || sop == 46 || sop == 60 || sop == 61
+      __nx_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+    elif sop == 2
+      __nx_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      if sdst >= 0 && sdst < nl && sdst != sa
+        eff_d = s_idx
+        if s_idx > 0 && v_is_tgt[s_idx] == 0 && sa >= 0 && sa < nl && skip_slot[sa] != 0
+          prev_op = cv[scan - 4]
+          if cv[scan - 3] == sa && (prev_op == 1 || (prev_op >= 3 && prev_op <= 25) || (prev_op >= 48 && prev_op <= 52) || prev_op == 29 || prev_op == 31 || prev_op == 34 || prev_op == 35 || prev_op == 36 || prev_op == 37 || prev_op == 39 || prev_op == 41 || prev_op == 43 || prev_op == 45 || prev_op == 46 || prev_op == 62 || prev_op == 63)
+            eff_d = s_idx - 1
+          end
+        end
+        __nx_v_mark_def sdst eff_d nl v_first_def v_last_def v_def_cnt
+      end
+    elif (sop >= 23 && sop <= 25) || sop == 43 || sop == 63
+      __nx_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      __nx_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+    elif (sop >= 3 && sop <= 22) || (sop >= 48 && sop <= 52) || sop == 37 || sop == 39 || sop == 41 || sop == 53 || sop == 56 || sop == 57 || sop == 62
+      __nx_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      __nx_v_mark_use sb s_idx nl v_first_use v_last_use v_use_cnt
+      __nx_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+    elif sop == 27 || sop == 30 || sop == 33
+      __nx_v_mark_use sdst s_idx nl v_first_use v_last_use v_use_cnt
+    elif sop == 28
+      __nx_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      if sdst >= 0 && sdst < 32
+        v_pend[sdst] = sa
+      end
+    elif sop == 32
+      __nx_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+    elif sop == 29 || sop == 45
+      pa_lim = if sb < 32 then sb else 32 end
+      for ai in 0..pa_lim
+        ps = v_pend[ai]
+        if ps >= 0 && ps < nl
+          if s_idx > v_last_use[ps]
+            v_last_use[ps] = s_idx
+          end
+        end
+        v_pend[ai] = (-1)
+      end
+      __nx_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+    elif sop == 35
+      __nx_v_mark_use sb s_idx nl v_first_use v_last_use v_use_cnt
+      __nx_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+    elif sop == 38 || sop == 40 || sop == 42 || sop == 54 || sop == 58
+      __nx_v_mark_use sdst s_idx nl v_first_use v_last_use v_use_cnt
+      __nx_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      __nx_v_mark_use sb s_idx nl v_first_use v_last_use v_use_cnt
+    elif sop == 44
+      __nx_v_mark_use sdst s_idx nl v_first_use v_last_use v_use_cnt
+      __nx_v_mark_use sb s_idx nl v_first_use v_last_use v_use_cnt
+    elif sop == 55
+      for ai in 0..3
+        ps = v_pend[ai]
+        if ps >= 0 && ps < nl
+          if s_idx > v_last_use[ps]
+            v_last_use[ps] = s_idx
+          end
+        end
+        v_pend[ai] = (-1)
+      end
+      __nx_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+    end
+    scan += 4
+    s_idx += 1
+  end
+
+  # 3. Independently compute sound loop-extended live intervals [v_lo[s], v_hi[s]].
+  v_lo = array i64 nl_sz
+  v_hi = array i64 nl_sz
+  for si in 0..nl
+    if skip_slot[si] != 0
+      if reg_of_slot[si] >= 0
+        eb:bytes = u.err_buf
+        bytes_clear eb
+        bytes_push eb "regalloc verify [x86_64] fn "
+        __nx_v_push_fn_name u fid eb
+        bytes_push eb ": skipped slot "
+        bytes_push_i64 eb si
+        bytes_push eb " assigned physical reg "
+        __nx_reg_name eb reg_of_slot[si]
+        return 1
+      end
+      continue
+    end
+    if reg_of_slot[si] < 0
+      continue
+    end
+    lo = 0
+    hi = v_last_use[si]
+    if v_last_def[si] > hi; hi = v_last_def[si]; end
+    if hi < 0; hi = 0; end
+    ok_d = 0
+    if si >= ar
+      di = v_first_def[si]
+      if di >= 0 && (v_first_use[si] < 0 || v_first_use[si] > di)
+        ok_d = 1
+        lo = di
+        for li in 0..v_n_loops
+          if di < v_lp_s[li] && hi >= v_lp_s[li] && (v_lp_e[li] - 1) > hi
+            hi = v_lp_e[li] - 1
+          end
+        end
+        ti = di + 1
+        while ti <= hi
+          if v_is_tgt[ti] != 0
+            if v_tgt_min[ti] <= di
+              ok_d = 0
+              break
+            end
+            if v_tgt_max[ti] > hi
+              hi = v_tgt_max[ti]
+            end
+          end
+          ti += 1
+        end
+        if ok_d == 0; lo = 0; end
+      end
+    end
+    def_pt = if si < ar || ok_d == 0 then (-1) else lo end
+    for lp_pass in 0..3
+      changed = 0
+      for li in 0..v_n_loops
+        ls = v_lp_s[li]
+        le = v_lp_e[li]
+        if def_pt < ls && hi >= ls && (le - 1) > hi
+          hi = le - 1
+          changed = 1
+        end
+        if lo >= ls && lo < le && hi >= le
+          lo = ls
+          if def_pt > ls; def_pt = ls; end
+          changed = 1
+        end
+      end
+      if changed == 0; break; end
+    end
+    v_lo[si] = lo
+    v_hi[si] = hi
+  end
+
+  # 4. Build exact saved callee-saved mask from k_saved (`__nx_cs_reg(0..k_saved-1)`).
+  saved_mask = 0
+  for ki in 0..k_saved
+    saved_mask = saved_mask | (1 << (__nx_cs_reg ki))
+  end
+
+  # 5. Check invariants (c) scratch/reserved, (d) callee-saved mask, and (b) call-crossing caller-saved.
+  reg_buckets = array i64 16
+  for r in 0..16
+    reg_buckets[r] = vec_new 4
+  end
+  for si in 0..nl
+    if skip_slot[si] != 0 || reg_of_slot[si] < 0
+      continue
+    end
+    r = reg_of_slot[si]
+    lo = v_lo[si]
+    hi = v_hi[si]
+    # (c) Out-of-range or fixed scratch/clobber/reserved registers (rax/rcx/rdx/rsp/rbp/r15)
+    if r < 0 || r >= 16 || r == (X64_RAX) || r == (X64_RCX) || r == (X64_RDX) || r == (X64_RSP) || r == (X64_RBP) || r == (X64_R15)
+      eb:bytes = u.err_buf
+      bytes_clear eb
+      bytes_push eb "regalloc verify [x86_64] fn "
+      __nx_v_push_fn_name u fid eb
+      bytes_push eb ": slot "
+      bytes_push_i64 eb si
+      bytes_push eb " ["
+      bytes_push_i64 eb lo
+      bytes_push eb ".."
+      bytes_push_i64 eb hi
+      bytes_push eb "] assigned fixed/scratch/reserved reg "
+      __nx_reg_name eb r
+      return 1
+    end
+    # (d) Callee-saved register must be saved/restored in prologue/epilogue
+    is_callee = if r == (X64_RBX) || r == (X64_R12) || r == (X64_R13) || r == (X64_R14) then 1 else 0 end
+    if is_callee != 0
+      if ((saved_mask >> r) & 1) == 0
+        eb:bytes = u.err_buf
+        bytes_clear eb
+        bytes_push eb "regalloc verify [x86_64] fn "
+        __nx_v_push_fn_name u fid eb
+        bytes_push eb ": slot "
+        bytes_push_i64 eb si
+        bytes_push eb " ["
+        bytes_push_i64 eb lo
+        bytes_push eb ".."
+        bytes_push_i64 eb hi
+        bytes_push eb "] uses unsaved callee-saved reg "
+        __nx_reg_name eb r
+        bytes_push eb " (k_saved="
+        bytes_push_i64 eb k_saved
+        bytes_push eb ")"
+        return 1
+      end
+    else
+      # (b) Caller-saved register must not cross any call instruction
+      if v_has_call != 0
+        c_st = if si >= ar && lo == v_first_def[si] && (v_first_use[si] < 0 || v_first_use[si] > lo) then (lo + 1) else lo end
+        if c_st <= hi && hi <= n_insns && v_call_pref[hi] != v_call_pref[c_st]
+          first_c = c_st
+          while first_c < hi
+            if v_call_pref[first_c + 1] > v_call_pref[first_c]; break; end
+            first_c += 1
+          end
+          eb:bytes = u.err_buf
+          bytes_clear eb
+          bytes_push eb "regalloc verify [x86_64] fn "
+          __nx_v_push_fn_name u fid eb
+          bytes_push eb ": slot "
+          bytes_push_i64 eb si
+          bytes_push eb " ["
+          bytes_push_i64 eb lo
+          bytes_push eb ".."
+          bytes_push_i64 eb hi
+          bytes_push eb "] crosses call at insn "
+          bytes_push_i64 eb first_c
+          bytes_push eb " in caller-saved reg "
+          __nx_reg_name eb r
+          return 1
+        end
+      end
+    end
+    bv:vec = reg_buckets[r]
+    vec_push bv si
+  end
+
+  # 6. Check invariant (a): no two overlapping live intervals share a physical register.
+  for r in 0..16
+    bv:vec = reg_buckets[r]
+    nr = vec_len bv
+    if nr >= 2
+      for i in 0..nr
+        s1 = bv[i]
+        lo1 = v_lo[s1]
+        hi1 = v_hi[s1]
+        for j in (i + 1)..nr
+          s2 = bv[j]
+          lo2 = v_lo[s2]
+          hi2 = v_hi[s2]
+          if !(hi1 < lo2 || lo1 > hi2)
+            eb:bytes = u.err_buf
+            bytes_clear eb
+            bytes_push eb "regalloc verify [x86_64] fn "
+            __nx_v_push_fn_name u fid eb
+            bytes_push eb ": overlapping intervals share reg "
+            __nx_reg_name eb r
+            bytes_push eb ": slot "
+            bytes_push_i64 eb s1
+            bytes_push eb " ["
+            bytes_push_i64 eb lo1
+            bytes_push eb ".."
+            bytes_push_i64 eb hi1
+            bytes_push eb "] vs slot "
+            bytes_push_i64 eb s2
+            bytes_push eb " ["
+            bytes_push_i64 eb lo2
+            bytes_push eb ".."
+            bytes_push_i64 eb hi2
+            bytes_push eb "]"
+            return 1
+          end
+        end
+      end
+    end
+  end
+
+  # 7. Check invariant (e): sequential prologue incoming-arg moves cannot clobber a later live incoming ABI arg reg.
+  reg_ar = if ar < 6 then ar else 6 end
+  for a0 in 0..reg_ar
+    if skip_slot[a0] == 0 && reg_of_slot[a0] >= 0
+      r0 = reg_of_slot[a0]
+      if r0 != (__nx_arg_reg a0)
+        for a1 in (a0 + 1)..reg_ar
+          if skip_slot[a1] == 0 && reg_of_slot[a1] >= 0 && r0 == (__nx_arg_reg a1)
+            eb:bytes = u.err_buf
+            bytes_clear eb
+            bytes_push eb "regalloc verify [x86_64] fn "
+            __nx_v_push_fn_name u fid eb
+            bytes_push eb ": prologue move of arg "
+            bytes_push_i64 eb a0
+            bytes_push eb " clobbers live incoming arg "
+            bytes_push_i64 eb a1
+            bytes_push eb " in reg "
+            __nx_reg_name eb r0
+            return 1
+          end
+        end
+      end
+    end
+  end
+  return 0
+
 # Compiles a single function `fid` into System V AMD64 machine code in `nx.code` with:
 #   1. Multi-tier loop-weighted (1 / 8 / 64) register allocation:
 #      - Leaf fns (`has_call == 0`): up to 10 regs — 6 zero-spill caller-saved (`r10, r11, r8, r9, rsi, rdi`
@@ -9138,6 +9624,13 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) # @effects(read,write,alloc,trap)
   end
   slot_ub = if has_mod_or_buf != 0 then (divmagic_compute_ub cv start_pc n_insns ar nl) else (array i64 1) end
 
+  # Independent post-pass register allocation validation (fail closed before machine-code emission)
+  if nx.verify_opt != 0
+    if (ultra_x64_verify_regalloc u fid reg_of_slot skip_slot k_saved) != 0
+      return -1
+    end
+  end
+
   # Assign compact stack offsets below saved callee-saved registers: `[rbp - (k_saved + 1 + spill_i)*8]`
   n_spill = 0
   for si in 0..nl
@@ -9305,13 +9798,16 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) # @effects(read,write,alloc,trap)
   heap_mark_size = if nx.heap_unmap_nr != 0 then 32 else 16 end
   out_args = if max_out > 6 then ((max_out - 6) << 3) else 0 end
   sub_bytes = 0
+  x64_frame_bytes = 8 + (k_saved << 3)
   if need_fp != 0
     raw_below_rbp = ((k_saved + n_spill) << 3) + out_args + (if reclaim_heap != 0 then heap_mark_size else 0 end)
     aligned_below_rbp = (raw_below_rbp + 15) & (-16)
     sub_bytes = aligned_below_rbp - (k_saved << 3)
+    x64_frame_bytes = 16 + aligned_below_rbp
     x64_push_r code (X64_RBP)
     x64_mov_rr code (X64_RBP) (X64_RSP)
   end
+  ultra_record_frame_bytes u fid x64_frame_bytes
   for ki in 0..k_saved
     x64_push_r code (__nx_cs_reg ki)
   end
@@ -11635,6 +12131,7 @@ io __nx_emit_native_x86_64_os_ex (u:UltraEnv, is_test, target_os) # @effects(rea
   nx.is_windows = if target_os != 0 then 1 else 0 end
   nx.image_target = if target_os == 0 then 4 else -1 end
   nx.heap_unmap_nr = if target_os == 0 then 11 else 0 end
+  nx.verify_opt = if is_test != 0 || u.verify_opt != 0 then 1 else 0 end
   nx.iat_disp = vec_new 64
   nx.iat_slot = vec_new 64
   nx.probe_sids = vec_new 16
@@ -11890,7 +12387,9 @@ io __nx_emit_native_x86_64_os_ex (u:UltraEnv, is_test, target_os) # @effects(rea
   ultra_opt_range_env_live u live_fn
   for f in 0.._lim_f
     if live_fn[f] != 0
-      __nx_emit_fn u nx f
+      if (__nx_emit_fn u nx f) != 0
+        return 0
+      end
     end
   end
 

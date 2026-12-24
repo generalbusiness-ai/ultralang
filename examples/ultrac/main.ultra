@@ -15,10 +15,10 @@ io uc_usage () effects(read,io)
   io_write 1 "ultrac - standalone self-hosted UltraLang compiler (pure UltraLang, ext:0)\n\n"
   io_write 1 "Usage (9/9 host ultra drop-in subcommands + live/IR utilities):\n"
   io_write 1 "  ultrac spec\n"
-  io_write 1 "  ultrac check <file.ultra | dir> [--lib-dir <dir>]\n"
+  io_write 1 "  ultrac check <file.ultra | dir> [--max-stack-bytes <N>] [--stack-report] [--ct-audit] [--lib-dir <dir>]\n"
   io_write 1 "  ultrac test [--native] [--dst [--seeds N] [--seed S]] <file.ultra | dir> [--lib-dir <dir>]\n"
   io_write 1 "  ultrac run [--native] [--trace] <file.ultra | dir> [--lib-dir <dir>] [-- args...]\n"
-  io_write 1 "  ultrac build [--native] [--trace] [--strip | --no-capsule] [--target macos-arm64|macos-x86_64|macos-universal|linux-arm64|linux-x86_64|linux-riscv64|windows-x86_64|windows-arm64|wasm|wasi|all] [--arch arm64|x86_64|riscv64|universal] [--os macos|linux|windows] <file.ultra | dir> [-o <out>] [--lib-dir <dir>]\n"
+  io_write 1 "  ultrac build [--native] [--trace] [--verify-opt] [--max-stack-bytes <N>] [--ct-audit] [--strip | --no-capsule] [--target macos-arm64|macos-x86_64|macos-universal|linux-arm64|linux-x86_64|linux-riscv64|windows-x86_64|windows-arm64|wasm|wasi|all] [--arch arm64|x86_64|riscv64|universal] [--os macos|linux|windows] <file.ultra | dir> [-o <out>] [--lib-dir <dir>]\n"
   io_write 1 "  ultrac inspect <state.uliv>\n"
   io_write 1 "  ultrac swap <state.uliv> <new_schema.ultra> [--lib-dir <dir>]\n"
   io_write 1 "  ultrac rollback <state.uliv>\n"
@@ -443,7 +443,7 @@ io uc_build_all_targets (u:UltraEnv, pref_p, pref_l) effects(read,write,alloc,io
   bytes_clear pbuf
   fmt_into2 pbuf "{S}-macos-arm64" pref_p pref_l
   arm64_exe:bytes = ultra_emit_native_arm64_os u 0
-  if (ultra_write_native_exe arm64_exe (bytes_ptr pbuf) (bytes_len pbuf)) != 1
+  if arm64_exe == 0 || (ultra_write_native_exe arm64_exe (bytes_ptr pbuf) (bytes_len pbuf)) != 1
     return 0
   end
 
@@ -451,7 +451,7 @@ io uc_build_all_targets (u:UltraEnv, pref_p, pref_l) effects(read,write,alloc,io
   bytes_clear pbuf
   fmt_into2 pbuf "{S}-macos-x86_64" pref_p pref_l
   mx64_exe:bytes = ultra_emit_macos_x86_64 u
-  if (ultra_write_native_exe mx64_exe (bytes_ptr pbuf) (bytes_len pbuf)) != 1
+  if mx64_exe == 0 || (ultra_write_native_exe mx64_exe (bytes_ptr pbuf) (bytes_len pbuf)) != 1
     return 0
   end
 
@@ -599,6 +599,10 @@ io main () effects(read,write,alloc,io,trap)
   out_l = 0
   native_mode = 0
   trace_mode = 0
+  verify_opt = 0
+  max_stack_bytes = -1
+  stack_report = 0
+  ct_audit = 0
   target_os = 0
   os_explicit = 0
   target_arch = 0
@@ -637,6 +641,60 @@ io main () effects(read,write,alloc,io,trap)
     end
     if (str_eq ap al "--strip") != 0 || (str_eq ap al "--no-capsule") != 0
       strip_capsule = 1
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--verify-opt") != 0
+      verify_opt = 1
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--stack-report") != 0
+      stack_report = 1
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--ct-audit") != 0
+      ct_audit = 1
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--max-stack-bytes") != 0
+      if i + 1 >= argc
+        io_write 2 "ultrac: --max-stack-bytes requires a non-negative integer\n"
+        exit 1
+      end
+      i += 1
+      sp = arg_ptr i
+      sl = arg_len i
+      if (uc_is_valid_i64_str sp sl) == 0
+        io_write 2 "ultrac: invalid --max-stack-bytes value\n"
+        exit 1
+      end
+      sv = parse_i64 sp sl
+      if sv < 0
+        io_write 2 "ultrac: --max-stack-bytes must be >= 0\n"
+        exit 1
+      end
+      max_stack_bytes = sv
+      stack_report = 1
+      i += 1
+      continue
+    end
+    if al > 18 && (mem_eq ap "--max-stack-bytes=" 18) != 0
+      sp = ap + 18
+      sl = al - 18
+      if (uc_is_valid_i64_str sp sl) == 0
+        io_write 2 "ultrac: invalid --max-stack-bytes value\n"
+        exit 1
+      end
+      sv = parse_i64 sp sl
+      if sv < 0
+        io_write 2 "ultrac: --max-stack-bytes must be >= 0\n"
+        exit 1
+      end
+      max_stack_bytes = sv
+      stack_report = 1
       i += 1
       continue
     end
@@ -1119,6 +1177,19 @@ io main () effects(read,write,alloc,io,trap)
 
   # Phase 3: Compile & verify with `std/ultra` (+ `std/checker` for `ultrac check`!)
   u:UltraEnv = ultra_new
+  if verify_opt == 0
+    ev_vo = env_get "ULTRA_VERIFY_OPT" 16
+    if ev_vo != 0 && (bytes_len ev_vo) > 0 && (str_eq (bytes_ptr ev_vo) (bytes_len ev_vo) "0") == 0
+      verify_opt = 1
+    end
+  end
+  if verify_opt == 0
+    ev_ci = env_get "CI" 2
+    if ev_ci != 0 && (bytes_len ev_ci) > 0 && (str_eq (bytes_ptr ev_ci) (bytes_len ev_ci) "0") == 0
+      verify_opt = 1
+    end
+  end
+  ultra_set_verify_opt u verify_opt
   msrc:bytes = ld.merged
 
   # When `--trace` is enabled, link the self-contained pure-UltraLang flight recorder dumper
@@ -1186,6 +1257,30 @@ io main () effects(read,write,alloc,io,trap)
       end
     end
 
+    if comp_ok == 1 && (stack_report != 0 || max_stack_bytes >= 0)
+      s_arch = if target_arch == 1 then 1 else 0 end
+      srep:UltraStackReport = ultra_stack_verify u max_stack_bytes s_arch
+      ssum:bytes = srep.summary
+      if srep.ok == 0
+        io_write 2 "ultrac: "
+        io_write 2 (bytes_ptr ssum) (bytes_len ssum)
+        io_write 2 "\n"
+        exit 1
+      end
+      io_write 1 (bytes_ptr ssum) (bytes_len ssum)
+      io_write 1 "\n"
+    end
+    if comp_ok == 1 && ct_audit != 0
+      crep:UltraCtReport = ultra_ct_audit u
+      csum:bytes = crep.summary
+      if crep.ok == 0
+        io_write 2 (bytes_ptr csum) (bytes_len csum)
+        exit 1
+      end
+      io_write 1 (bytes_ptr csum) (bytes_len csum)
+      io_write 1 "\n"
+    end
+
     rep = bytes_new 256
     if comp_ok == 1
       hh:bytes = ultra_hash u
@@ -1229,6 +1324,25 @@ io main () effects(read,write,alloc,io,trap)
   end
 
   if cmd_id == 2
+    if stack_report != 0 || max_stack_bytes >= 0
+      s_arch = if target_arch == 1 then 1 else 0 end
+      srep:UltraStackReport = ultra_stack_verify u max_stack_bytes s_arch
+      ssum:bytes = srep.summary
+      if srep.ok == 0
+        io_write 2 "ultrac: "
+        io_write 2 (bytes_ptr ssum) (bytes_len ssum)
+        io_write 2 "\n"
+        exit 1
+      end
+    end
+    if ct_audit != 0
+      crep:UltraCtReport = ultra_ct_audit u
+      csum:bytes = crep.summary
+      if crep.ok == 0
+        io_write 2 (bytes_ptr csum) (bytes_len csum)
+        exit 1
+      end
+    end
     # build (--native = zero-cc 10-target orthogonal matrix + `--target all`!)
     ok = 0
     if target_all != 0
@@ -1242,6 +1356,10 @@ io main () effects(read,write,alloc,io,trap)
       if ok != 1
         io_write 2 "ultrac: build --target all failed for prefix: "
         io_write 2 (bytes_ptr pref_buf) (bytes_len pref_buf)
+        if (ultra_err_len u) > 0
+          io_write 2 ": "
+          io_write 2 (ultra_err_ptr u) (ultra_err_len u)
+        end
         io_write 2 "\n"
         exit 1
       end
@@ -1281,8 +1399,12 @@ io main () effects(read,write,alloc,io,trap)
         end
         arm64_u:bytes = ultra_emit_native_arm64_os u 0
         mx64_u:bytes = ultra_emit_macos_x86_64 u
-        fat_u:bytes = fat_macho_build arm64_u mx64_u
-        ok = ultra_write_native_exe fat_u out_p out_l
+        if arm64_u == 0 || mx64_u == 0
+          ok = 0
+        else
+          fat_u:bytes = fat_macho_build arm64_u mx64_u
+          ok = ultra_write_native_exe fat_u out_p out_l
+        end
       elif target_os == 2
         if arch_explicit != 0 && target_arch == 0
           ok = ultra_build_native_win_arm64 u out_p out_l
@@ -1304,6 +1426,10 @@ io main () effects(read,write,alloc,io,trap)
     if ok != 1
       io_write 2 "ultrac: build failed: "
       io_write 2 out_p out_l
+      if (ultra_err_len u) > 0
+        io_write 2 ": "
+        io_write 2 (ultra_err_ptr u) (ultra_err_len u)
+      end
       io_write 2 "\n"
       exit 1
     end
@@ -1333,7 +1459,12 @@ io main () effects(read,write,alloc,io,trap)
       end
       if tb_ok != 1
         path_remove (bytes_ptr tpath) (bytes_len tpath)
-        io_write 2 "ultrac: native build failed for test\n"
+        io_write 2 "ultrac: native build failed for test"
+        if (ultra_err_len u) > 0
+          io_write 2 ": "
+          io_write 2 (ultra_err_ptr u) (ultra_err_len u)
+        end
+        io_write 2 "\n"
         exit 1
       end
       test_rc = 0
