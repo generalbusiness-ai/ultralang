@@ -1,0 +1,312 @@
+// UltraLang UI Toolkit: M3 Core Verification Suite (RFD0033 M3)
+// Pure UltraLang, strictly headless, zero OS FFI:
+//   1. `ui/motion/spring`: closed-form harmonic springs, 12 tokens, virtual clock, FLIP tracks
+//   2. `ui/routing`: generational ControlRegistry, DisplayedLatch, 7-tier LayerPlan modal HitFloor,
+//      Ephemera (focus-visible, drag, multi-click, overscroll), KeyRouter precedence
+//   3. `ui/text/field`: editing core (grapheme/word/line, UTF-8<->UTF-16), single-line TextField
+//      (1 MiB undo/redo, selection, clipboard, hit-test, blink, IME preedit/commit)
+//   4. `ui/kit/kit`: MVU UiCmds + button, switch, checkbox, slider, card, tabs, dialog
+
+use ui/core
+use ui/ui
+use ui/tokens/text_wrap
+use ui/motion/spring
+use ui/routing
+use ui/text/field
+use ui/kit/kit
+
+fn fabs_t (x: f64) -> f64 effects(pure)
+  return if x < 0.0 then (0.0 - x) else x end
+end
+
+test ui_spring_closed_form_tokens_clock_and_flip
+  pose = alloc UiPose
+
+  // 1. Underdamped spring (bouncy): overshoots 1.0 then settles at 1.0
+  sp_b = ui_spring_new 380.0 14.0 1.0
+  seg_b = ui_spring_segment_new 0.0 0.0 1.0 0.0 sp_b
+  saw_over = 0
+  t = 0.0
+  while t <= 1.0
+    ui_spring_eval seg_b t pose
+    if pose.pos > 1.05; saw_over = 1; end
+    t = t + 0.02
+  end
+  assert saw_over == 1
+  ui_spring_eval seg_b 3.0 pose
+  assert pose.settled == 1 && (fabs_t (pose.pos - 1.0)) < 0.0001
+
+  // 2. Critically damped spring (zeta == 1.0): monotonic, NEVER overshoots!
+  //    k = 400, m = 1 -> c_crit = 2*sqrt(400) = 40.0
+  sp_c = ui_spring_new 400.0 40.0 1.0
+  seg_c = ui_spring_segment_new 0.0 0.0 1.0 0.0 sp_c
+  prev_p = 0.0
+  t = 0.02
+  while t <= 1.0
+    ui_spring_eval seg_c t pose
+    assert pose.pos >= prev_p - 0.00001 && pose.pos <= 1.00001
+    prev_p = pose.pos
+    t = t + 0.02
+  end
+
+  // 3. Overdamped spring (zeta > 1.0): converges cleanly without oscillation
+  sp_o = ui_spring_new 200.0 50.0 1.0
+  seg_o = ui_spring_segment_new 0.0 0.0 100.0 0.0 sp_o
+  ui_spring_eval seg_o 0.5 pose
+  assert pose.pos > 50.0 && pose.pos < 100.0
+  ui_spring_eval seg_o 4.0 pose
+  assert pose.settled == 1 && (fabs_t (pose.pos - 100.0)) < 0.001
+
+  // 4. Mid-flight retarget preserves instantaneous position & velocity!
+  seg_r = ui_spring_segment_new 0.0 0.0 100.0 0.0 sp_c
+  ui_spring_eval seg_r 0.08 pose
+  p_mid = pose.pos; v_mid = pose.vel
+  assert p_mid > 10.0 && v_mid > 100.0
+  ui_spring_retarget seg_r 0.08 0.0
+  assert (fabs_t (seg_r.x0 - p_mid)) < 0.0001 && (fabs_t (seg_r.v0 - v_mid)) < 0.0001
+  // Because velocity was positive, 2ms after retargeting to 0 it continues smoothly forward!
+  ui_spring_eval seg_r 0.082 pose
+  assert pose.pos > p_mid
+
+  // 5. All 12 motion tokens + Reduced/Instant MotionPref + Virtual Clock + RubberBand + FLIP book
+  sp_tok = ui_spring_new 1.0 1.0 1.0
+  for tok in 0..12
+    ui_motion_token tok UI_MOTION_PREF_FULL sp_tok
+    assert sp_tok.stiffness > 0.0 && sp_tok.damping > 0.0 && sp_tok.mass > 0.0
+  end
+  // Reduced motion removes bounce from BOUNCY
+  ui_motion_token UI_MOTION_BOUNCY UI_MOTION_PREF_REDUCED sp_tok
+  seg_red = ui_spring_segment_new 0.0 0.0 1.0 0.0 sp_tok
+  ui_spring_eval seg_red 0.16 pose
+  assert pose.pos <= 1.0001
+
+  // Instant pref snaps immediately
+  clk = ui_clock_new
+  clk.pref = UI_MOTION_PREF_INSTANT
+  book = ui_motion_book_new
+  nid = ui_id_child (ui_id_root) "box" 3
+  assert (fabs_t ((ui_motion_track_step book clk nid UI_TRACK_X 0.0 UI_MOTION_DEFAULT) - 0.0)) < 0.001
+  ui_clock_step clk 0.016
+  assert (fabs_t ((ui_motion_track_step book clk nid UI_TRACK_X 50.0 UI_MOTION_DEFAULT) - 50.0)) < 0.001
+
+  // Normal FLIP track smoothly animates toward new target
+  clk.pref = UI_MOTION_PREF_FULL
+  nid2 = ui_id_child (ui_id_root) "card" 4
+  ui_motion_track_step book clk nid2 UI_TRACK_W 100.0 UI_MOTION_SNAPPY
+  ui_clock_step clk 0.016
+  ui_motion_track_step book clk nid2 UI_TRACK_W 200.0 UI_MOTION_SNAPPY
+  ui_clock_step clk 0.05
+  w_mid = ui_motion_track_step book clk nid2 UI_TRACK_W 200.0 UI_MOTION_SNAPPY
+  assert w_mid > 105.0 && w_mid < 198.0
+
+  // Pause & rubber-band checks
+  clk.paused = 1
+  t_before = clk.now_sec
+  ui_clock_step clk 1.0
+  assert (fabs_t (clk.now_sec - t_before)) < 0.000001
+  rb1 = ui_rubber_band 50.0 200.0 0.55
+  rb2 = ui_rubber_band 5000.0 200.0 0.55
+  assert rb1 > 0.0 && rb1 < 50.0 && rb2 < 200.0 && rb2 > rb1
+end
+
+test ui_routing_registry_layers_ephemera_and_key_router
+  // 1. Generational ControlRegistry ABA protection + DisplayedLatch
+  reg = ui_ctrl_registry_new 32
+  h1 = ui_ctrl_alloc reg 1001 UI_TIER_BASE UI_LANE_CONTROL
+  h2 = ui_ctrl_alloc reg 1002 UI_TIER_MODAL UI_LANE_CONTROL
+  assert (ui_ctrl_is_valid reg h1) == 1 && (ui_ctrl_is_valid reg h2) == 1
+  assert (ui_ctrl_is_displayed reg h1) == 0
+  ui_ctrl_latch_begin reg
+  ui_ctrl_latch_mark reg h1
+  ui_ctrl_latch_mark reg h2
+  assert (ui_ctrl_is_displayed reg h1) == 1
+
+  // Retire h1 and allocate h3 -> reuses slot 0 with bumped generation, stale h1 is INVALID!
+  assert (ui_ctrl_retire reg h1) == 1
+  assert (ui_ctrl_is_valid reg h1) == 0
+  h3 = ui_ctrl_alloc reg 1003 UI_TIER_BASE UI_LANE_CONTROL
+  assert (ui_ctrl_slot h3) == (ui_ctrl_slot h1) && (ui_ctrl_gen h3) != (ui_ctrl_gen h1)
+  assert (ui_ctrl_is_valid reg h1) == 0 && (ui_ctrl_is_valid reg h3) == 1
+  ui_ctrl_latch_mark reg h3
+
+  // 2. 7-tier LayerPlan modal HitFloor occlusion
+  lp = ui_layer_plan_new
+  assert (ui_route_can_interact reg lp h3) == 1
+  assert (ui_route_can_interact reg lp h2) == 1
+  // Open Modal -> HitFloor rises to UI_TIER_MODAL (4): Base control h3 occluded, Modal h2 allowed!
+  ui_layer_open lp UI_TIER_MODAL 1 999
+  assert lp.hit_floor == UI_TIER_MODAL && lp.focus_scope == 999
+  assert (ui_route_can_interact reg lp h3) == 0
+  assert (ui_route_can_interact reg lp h2) == 1
+  assert (ui_layer_can_hit lp UI_TIER_TOAST) == 1 && (ui_layer_can_hit lp UI_TIER_POPOVER) == 0
+
+  // 3. Ephemera: focus-visible suppression, drag delta, double-click
+  eph = ui_ephemera_new
+  ui_ephemera_on_key_focus eph h2
+  assert eph.focus_visible == 1
+  c1 = ui_ephemera_on_pointer_down eph h2 (ui_pt 10) (ui_pt 20) 1000
+  assert c1 == 1 && eph.focus_visible == 0
+  ui_ephemera_on_pointer_move eph h2 (ui_pt 25) (ui_pt 35)
+  assert eph.drag_dx == (ui_pt 15) && eph.drag_dy == (ui_pt 15)
+  assert (ui_ephemera_on_pointer_up eph h2) == 1
+  c2 = ui_ephemera_on_pointer_down eph h2 (ui_pt 25) (ui_pt 35) 1200
+  assert c2 == 2
+
+  // 4. KeyRouter precedence: capture > focused scope > global (and modal scope blocks global!)
+  kr = ui_key_router_new
+  ui_key_router_bind kr UI_KEY_Q UI_MOD_META 0   10 500 // global Cmd+Q
+  ui_key_router_bind kr UI_KEY_Q UI_MOD_META 999 10 600 // modal-scoped Cmd+Q
+  out_tag = array i64 1
+  // While modal scope 999 is active: modal binding (600) wins; global-only binding blocked!
+  ui_key_router_bind kr UI_KEY_A 0 0 10 700
+  assert (ui_key_router_dispatch kr lp 999 UI_KEY_Q UI_MOD_META out_tag) == UI_INPUT_TAKE && out_tag[0] == 600
+  assert (ui_key_router_dispatch kr lp 999 UI_KEY_A 0 out_tag) == UI_INPUT_PASS
+  // Reset modal -> global Cmd+Q (500) & A (700) fire!
+  ui_layer_plan_reset lp
+  assert (ui_key_router_dispatch kr lp 0 UI_KEY_Q UI_MOD_META out_tag) == UI_INPUT_TAKE && out_tag[0] == 500
+  assert (ui_key_router_dispatch kr lp 0 UI_KEY_A 0 out_tag) == UI_INPUT_TAKE && out_tag[0] == 700
+  // Active capture overrides everything!
+  ui_key_router_set_capture kr 42 999
+  assert (ui_key_router_dispatch kr lp 0 UI_KEY_A 0 out_tag) == UI_INPUT_CAPTURE && out_tag[0] == 999
+end
+
+test ui_text_field_undo_1mib_selection_clipboard_utf16_and_ime
+  f = ui_field_new
+
+  // 1. Single-line normalization: CR/LF collapsed to single space
+  ui_field_insert f "hello\r\nworld" 12
+  assert (str_eq (bytes_ptr f.text) (bytes_len f.text) "hello world") != 0
+  assert f.caret == 11
+
+  // 2. Word movement & selection + copy/cut/paste
+  ui_field_move_left f UI_CARET_WORD 1
+  assert f.anchor == 11 && f.caret == 6
+  clip = bytes_new 32
+  assert (ui_field_cut f clip) == 5
+  assert (str_eq (bytes_ptr clip) (bytes_len clip) "world") != 0
+  assert (str_eq (bytes_ptr f.text) (bytes_len f.text) "hello ") != 0
+  ui_field_paste f "ultra" 5
+  assert (str_eq (bytes_ptr f.text) (bytes_len f.text) "hello ultra") != 0
+
+  // 3. Undo & Redo
+  assert (ui_field_undo f) == 1
+  assert (str_eq (bytes_ptr f.text) (bytes_len f.text) "hello ") != 0
+  assert (ui_field_undo f) == 1
+  assert (str_eq (bytes_ptr f.text) (bytes_len f.text) "hello world") != 0
+  assert (ui_field_redo f) == 1
+  assert (ui_field_redo f) == 1
+  assert (str_eq (bytes_ptr f.text) (bytes_len f.text) "hello ultra") != 0
+
+  // 4. UTF-8 <-> UTF-16 offset mapping (4-byte emoji U+1F600 = 2 UTF-16 surrogate units!)
+  em = bytes_new 8
+  bytes_push_u8 em 0x61 // 'a' (1B, 1 u16)
+  bytes_push_u8 em 0xF0; bytes_push_u8 em 0x9F; bytes_push_u8 em 0x98; bytes_push_u8 em 0x80 // U+1F600 (4B, 2 u16)
+  bytes_push_u8 em 0x62 // 'b' (1B, 1 u16)
+  ep = bytes_ptr em; el = bytes_len em
+  assert (ui_utf8_to_utf16_off ep el 0) == 0
+  assert (ui_utf8_to_utf16_off ep el 1) == 1
+  assert (ui_utf8_to_utf16_off ep el 5) == 3
+  assert (ui_utf8_to_utf16_off ep el 6) == 4
+  assert (ui_utf16_to_utf8_off ep el 3) == 5
+  assert (ui_utf16_to_utf8_off ep el 4) == 6
+
+  // 5. Mouse hit-test & caret blink
+  fs = ui_font_spec_default
+  assert (ui_field_hit_test_x f fs (ui_pt 0)) == 0
+  assert (ui_field_hit_test_x f fs (ui_pt 16)) == 2   // 2 chars * 8pt
+  assert (ui_field_tick_blink f 0) == 1
+  assert (ui_field_tick_blink f 500) == 0
+  assert (ui_field_tick_blink f 500) == 1
+
+  // 6. IME preedit staging + composed display + commit
+  ui_field_ime_set_preedit f "nihon" 5 5
+  comp = bytes_new 64
+  ui_field_composed_text f comp
+  assert (str_eq (bytes_ptr comp) (bytes_len comp) "hello ultranihon") != 0
+  assert (str_eq (bytes_ptr f.text) (bytes_len f.text) "hello ultra") != 0
+  ui_field_ime_commit f "!" 1
+  assert f.ime_active == 0
+  assert (str_eq (bytes_ptr f.text) (bytes_len f.text) "hello ultra!") != 0
+
+  // 7. Bounded undo budget eviction (verify cap never exceeded)
+  f_cap = ui_field_new
+  f_cap.undo_budget = 160
+  for i in 0..20
+    ui_field_insert f_cap "abcd" 4
+  end
+  assert f_cap.undo_bytes <= f_cap.undo_budget
+end
+
+test ui_kit_widgets_and_mvu_cmds
+  hr = ui_harness_new 260 200 (ui_rgb 14 18 26)
+  cmds = ui_cmds_new
+  book = ui_motion_book_new
+  clk  = ui_clock_new
+  lp   = ui_layer_plan_new
+  sl_spec = ui_slider_spec 0.0 100.0 5.0
+
+  // Slider step-snap check
+  assert (fabs_t ((ui_slider_snap sl_spec 37.4) - 35.0)) < 0.001
+  assert (fabs_t ((ui_slider_snap sl_spec 37.6) - 40.0)) < 0.001
+  assert (fabs_t ((ui_slider_snap sl_spec 150.0) - 100.0)) < 0.001
+
+  tabs = vec_new 3
+  vec_push tabs (fmt "Home")
+  vec_push tabs (fmt "Stats")
+  vec_push tabs (fmt "Prefs")
+
+  sw_on = 0
+  chk_st = UI_CHECK_UNCHECKED
+  sl_val = 25.0
+  cur_tab = 0
+  dlg_open = 1
+
+  // Render full M3 kit scene (outer viewport stack: base page + modal dialog overlay)
+  ui_layer_plan_reset lp
+  u = ui_harness_begin hr
+  s = ui_style_tmp u; ui_style_set_pad s 8; s.gap = ui_pt 6; sid_r = ui_style u s
+  ui_stack_begin u "vp" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_col_begin u "root" 4 sid_r UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      cur_tab = ui_kit_tabs u cmds "tabs" 4 tabs cur_tab 10
+      ui_kit_card_begin u "card" 4 "Controls" 8
+        ui_kit_button u cmds "btn" 3 "Save" 4 UI_BTN_PRIMARY UI_KIT_MD 20 1
+        sw_on = ui_kit_switch u book clk cmds "sw" 2 sw_on 30
+        chk_st = ui_kit_checkbox u cmds "chk" 3 "Enable" 6 chk_st 40
+        sl_val = ui_kit_slider u cmds "sl" 2 sl_spec sl_val 120 50
+      ui_kit_card_end u
+    ui_col_end u
+    ui_kit_dialog u lp cmds "dlg" 3 dlg_open "Confirm" 7 "Proceed?" 8 60 61
+  ui_stack_end u
+  ui_harness_end_and_render hr
+
+  // Modal dialog raised HitFloor to UI_TIER_MODAL!
+  assert lp.hit_floor == UI_TIER_MODAL
+  h1 = ui_harness_checksum_hex hr
+  assert (bytes_len h1) == 64
+
+  // Click the dialog OK button (topmost interactive button in overlay layer!)
+  u_ref:Ui = hr.ui
+  sh_s:UiShown = u_ref.shown
+  sk:vec = sh_s.kind; sx:vec = sh_s.x; sy:vec = sh_s.y; sw:vec = sh_s.w; shv:vec = sh_s.h; smt:vec = sh_s.msg_tag
+  ok_x = 0; ok_y = 0
+  for i in 0..(sh_s.count)
+    if sk[i] == UI_NODE_BUTTON && smt[i] == 60
+      ok_x = ui_pt_to_px (sx[i] + sw[i] / 2)
+      ok_y = ui_pt_to_px (sy[i] + shv[i] / 2)
+      break
+    end
+  end
+  assert ok_x > 0 && ok_y > 0
+  ui_harness_click hr ok_x ok_y
+
+  ui_cmds_clear cmds
+  ui_layer_plan_reset lp
+  u = ui_harness_begin hr
+  ui_stack_begin u "vp" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    dlg_res = ui_kit_dialog u lp cmds "dlg" 3 dlg_open "Confirm" 7 "Proceed?" 8 60 61
+  ui_stack_end u
+  ui_harness_end_and_render hr
+  assert dlg_res == 1 && cmds.count == 1
+  ck:vec = cmds.kind; ct:vec = cmds.tag
+  assert ck[0] == UI_EFF_SEND && ct[0] == 60
+end

@@ -1,0 +1,426 @@
+// UltraLang Native GUI Toolkit: Shared Editing Core & Single-Line TextField
+// (`ui/text/field`, RFD0033 M3)
+// Pure UltraLang, strictly headless, zero OS FFI.
+//
+// Features:
+//   - Shared editing core: `UI_CARET_{GRAPHEME,WORD,LINE}`, grapheme-safe UTF-8 stepping,
+//     UTF-8 <-> UTF-16 code-unit offset mapping (for IME / NSAccessibility / NSRange interop).
+//   - Single-line `UiTextField`: single-line normalization, selection (anchor/caret),
+//     1 MiB bounded undo/redo history (`UI_FIELD_UNDO_BUDGET`), copy/cut/paste clipboard hooks,
+//     1/64-pt mouse hit-testing, caret blink timer, and OS IME preedit/commit staging.
+
+use ui/core
+use ui/tokens/text_wrap
+
+const UI_CARET_GRAPHEME = 0
+const UI_CARET_WORD     = 1
+const UI_CARET_LINE     = 2
+
+const UI_FIELD_UNDO_BUDGET = 1048576   // 1 MiB undo/redo memory cap (RFD0033 §3.1)
+
+// =============================================================================
+// 1. Shared Editing Core (Word Boundaries & UTF-8 <-> UTF-16 Mapping)
+// =============================================================================
+
+fn __ui_is_word_byte (b: i64) -> i64 effects(pure)
+  if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+    return 1
+  end
+  return 0
+end
+
+// Step caret left by `unit` (`UI_CARET_GRAPHEME`, `UI_CARET_WORD`, or `UI_CARET_LINE`).
+fn ui_edit_move_left (p: i64, len: i64, pos: i64, unit: i64) -> i64 effects(read,write,alloc)
+  if p == 0 || pos <= 0; return 0; end
+  if unit == UI_CARET_LINE; return 0; end
+  if unit == UI_CARET_GRAPHEME
+    return ui_utf8_prev_cluster p len pos
+  end
+  // Word left: skip non-word chars, then skip word chars
+  cur = ui_utf8_prev_cluster p len pos
+  while cur > 0 && (__ui_is_word_byte (ptr_read_u8 p cur)) == 0
+    cur = ui_utf8_prev_cluster p len cur
+  end
+  while cur > 0
+    prv = ui_utf8_prev_cluster p len cur
+    if (__ui_is_word_byte (ptr_read_u8 p prv)) == 0; break; end
+    cur = prv
+  end
+  return cur
+end
+
+// Step caret right by `unit` (`UI_CARET_GRAPHEME`, `UI_CARET_WORD`, or `UI_CARET_LINE`).
+fn ui_edit_move_right (p: i64, len: i64, pos: i64, unit: i64) -> i64 effects(read,write,alloc)
+  if p == 0 || pos >= len; return len; end
+  if unit == UI_CARET_LINE; return len; end
+  if unit == UI_CARET_GRAPHEME
+    return ui_utf8_next_cluster p len pos
+  end
+  cur = pos
+  while cur < len && (__ui_is_word_byte (ptr_read_u8 p cur)) != 0
+    cur = ui_utf8_next_cluster p len cur
+  end
+  while cur < len && (__ui_is_word_byte (ptr_read_u8 p cur)) == 0
+    cur = ui_utf8_next_cluster p len cur
+  end
+  return cur
+end
+
+// Convert UTF-8 byte offset -> UTF-16 code-unit offset (surrogate pairs count as 2 units).
+fn ui_utf8_to_utf16_off (p: i64, len: i64, byte_off: i64) -> i64 effects(read,write,alloc)
+  if p == 0 || byte_off <= 0; return 0; end
+  lim = if byte_off > len then len else byte_off end
+  dec = array i64 2
+  cur = 0
+  u16 = 0
+  while cur < lim
+    ui_utf8_decode_at p len cur dec
+    if dec[1] <= 0; break; end
+    u16 += if dec[0] >= 0x10000 then 2 else 1 end
+    cur += dec[1]
+  end
+  return u16
+end
+
+// Convert UTF-16 code-unit offset -> UTF-8 byte offset (clamped to valid UTF-8 boundary).
+fn ui_utf16_to_utf8_off (p: i64, len: i64, u16_off: i64) -> i64 effects(read,write,alloc)
+  if p == 0 || u16_off <= 0; return 0; end
+  dec = array i64 2
+  cur = 0
+  u16 = 0
+  while cur < len && u16 < u16_off
+    ui_utf8_decode_at p len cur dec
+    if dec[1] <= 0; break; end
+    u16 += if dec[0] >= 0x10000 then 2 else 1 end
+    cur += dec[1]
+  end
+  return cur
+end
+
+// =============================================================================
+// 2. Single-Line `UiTextField` (1 MiB Undo/Redo, Selection, Clipboard, IME)
+// =============================================================================
+
+struct UiFieldSnap
+  text:   bytes
+  caret:  i64
+  anchor: i64
+end
+
+struct UiTextField
+  text:        bytes
+  caret:       i64   // UTF-8 byte offset
+  anchor:      i64   // UTF-8 byte offset (== caret when no selection)
+  // 1 MiB bounded undo/redo stacks
+  undo_snaps:  vec   // vec<UiFieldSnap>
+  redo_snaps:  vec   // vec<UiFieldSnap>
+  undo_bytes:  i64
+  undo_budget: i64
+  // IME preedit staging (RFD0033 §3.1)
+  ime_active:  i64
+  ime_preedit: bytes
+  ime_cursor:  i64
+  // Caret blink phase
+  blink_ms:    i64
+  caret_shown: i64
+  version:     i64
+end
+
+fn ui_field_new () -> UiTextField effects(read,write,alloc)
+  f = alloc UiTextField
+  f.text        = bytes_new 64
+  f.caret       = 0
+  f.anchor      = 0
+  f.undo_snaps  = vec_new 32
+  f.redo_snaps  = vec_new 32
+  f.undo_bytes  = 0
+  f.undo_budget = UI_FIELD_UNDO_BUDGET
+  f.ime_active  = 0
+  f.ime_preedit = bytes_new 32
+  f.ime_cursor  = 0
+  f.blink_ms    = 0
+  f.caret_shown = 1
+  f.version     = 0
+  return f
+end
+
+fn __ui_field_clone_bytes (src: bytes) -> bytes effects(read,write,alloc)
+  n = bytes_len src
+  out = bytes_new (if n > 0 then n else 1 end)
+  if n > 0; bytes_push out (bytes_ptr src) n; end
+  return out
+end
+
+fn __ui_field_push_undo (f: UiTextField) -> i64 effects(read,write,alloc)
+  snap = alloc UiFieldSnap
+  snap.text   = __ui_field_clone_bytes f.text
+  snap.caret  = f.caret
+  snap.anchor = f.anchor
+  sz = (bytes_len snap.text) + 32
+  vec_push f.undo_snaps snap
+  f.undo_bytes = f.undo_bytes + sz
+  // Clear redo stack on any new edit
+  vec_clear f.redo_snaps
+  // Enforce 1 MiB memory budget by evicting oldest snapshots from front
+  us:vec = f.undo_snaps
+  while f.undo_bytes > f.undo_budget && (vec_len us) > 1
+    old:UiFieldSnap = us[0]
+    f.undo_bytes = f.undo_bytes - ((bytes_len old.text) + 32)
+    n = vec_len us
+    for i in 1..n
+      us[i - 1] = us[i]
+    end
+    vec_pop us
+  end
+  return 0
+end
+
+fn ui_field_sel_start (f: UiTextField) -> i64 effects(read)
+  return if f.anchor < f.caret then f.anchor else f.caret end
+end
+
+fn ui_field_sel_end (f: UiTextField) -> i64 effects(read)
+  return if f.anchor > f.caret then f.anchor else f.caret end
+end
+
+fn ui_field_has_selection (f: UiTextField) -> i64 effects(read)
+  return if f.anchor != f.caret then 1 else 0 end
+end
+
+fn ui_field_select_all (f: UiTextField) -> i64 effects(read,write)
+  f.anchor = 0
+  f.caret  = bytes_len f.text
+  return 0
+end
+
+fn __ui_field_replace_range (f: UiTextField, lo: i64, hi: i64, ins_p: i64, ins_l: i64) -> i64 effects(read,write,alloc)
+  old = f.text
+  n = bytes_len old
+  op = bytes_ptr old
+  a = ui_clamp_i64 lo 0 n
+  b = ui_clamp_i64 hi a n
+  nb = bytes_new (n - (b - a) + ins_l + 16)
+  if a > 0; bytes_push nb op a; end
+  // Single-line normalization: collapse CR/LF to space (skipping LF immediately after CR)
+  ins_written = 0
+  for i in 0..ins_l
+    ch = ptr_read_u8 ins_p i
+    if ch == 13
+      bytes_push_u8 nb 32
+      ins_written += 1
+    elif ch == 10
+      if !(i > 0 && (ptr_read_u8 ins_p (i - 1)) == 13)
+        bytes_push_u8 nb 32
+        ins_written += 1
+      end
+    else
+      bytes_push_u8 nb ch
+      ins_written += 1
+    end
+  end
+  if b < n; bytes_push nb (op + b) (n - b); end
+  f.text = nb
+  f.caret = a + ins_written
+  f.anchor = f.caret
+  f.blink_ms = 0
+  f.caret_shown = 1
+  f.version = f.version + 1
+  return ins_written
+end
+
+// Insert normalized single-line UTF-8 text at caret (replacing active selection if any).
+fn ui_field_insert (f: UiTextField, p: i64, len: i64) -> i64 effects(read,write,alloc)
+  if f == 0 || p == 0 || len <= 0; return 0; end
+  __ui_field_push_undo f
+  return __ui_field_replace_range f (ui_field_sel_start f) (ui_field_sel_end f) p len
+end
+
+// Backspace by `unit` (or delete selection if non-empty).
+fn ui_field_backspace (f: UiTextField, unit: i64) -> i64 effects(read,write,alloc)
+  if f == 0; return 0; end
+  if (ui_field_has_selection f) != 0
+    __ui_field_push_undo f
+    __ui_field_replace_range f (ui_field_sel_start f) (ui_field_sel_end f) 0 0
+    return 1
+  end
+  if f.caret <= 0; return 0; end
+  prv = ui_edit_move_left (bytes_ptr f.text) (bytes_len f.text) f.caret unit
+  __ui_field_push_undo f
+  __ui_field_replace_range f prv f.caret 0 0
+  return 1
+end
+
+// Forward delete by `unit` (or delete selection if non-empty).
+fn ui_field_delete (f: UiTextField, unit: i64) -> i64 effects(read,write,alloc)
+  if f == 0; return 0; end
+  if (ui_field_has_selection f) != 0
+    __ui_field_push_undo f
+    __ui_field_replace_range f (ui_field_sel_start f) (ui_field_sel_end f) 0 0
+    return 1
+  end
+  n = bytes_len f.text
+  if f.caret >= n; return 0; end
+  nxt = ui_edit_move_right (bytes_ptr f.text) n f.caret unit
+  __ui_field_push_undo f
+  __ui_field_replace_range f f.caret nxt 0 0
+  return 1
+end
+
+fn ui_field_move_left (f: UiTextField, unit: i64, extend_sel: i64) -> i64 effects(read,write,alloc)
+  if extend_sel == 0 && (ui_field_has_selection f) != 0
+    s = ui_field_sel_start f
+    f.caret = s; f.anchor = s
+    return s
+  end
+  f.caret = ui_edit_move_left (bytes_ptr f.text) (bytes_len f.text) f.caret unit
+  if extend_sel == 0; f.anchor = f.caret; end
+  return f.caret
+end
+
+fn ui_field_move_right (f: UiTextField, unit: i64, extend_sel: i64) -> i64 effects(read,write,alloc)
+  if extend_sel == 0 && (ui_field_has_selection f) != 0
+    e = ui_field_sel_end f
+    f.caret = e; f.anchor = e
+    return e
+  end
+  f.caret = ui_edit_move_right (bytes_ptr f.text) (bytes_len f.text) f.caret unit
+  if extend_sel == 0; f.anchor = f.caret; end
+  return f.caret
+end
+
+// Undo / Redo
+fn ui_field_undo (f: UiTextField) -> i64 effects(read,write,alloc)
+  us:vec = f.undo_snaps
+  if (vec_len us) <= 0; return 0; end
+  cur_snap = alloc UiFieldSnap
+  cur_snap.text   = __ui_field_clone_bytes f.text
+  cur_snap.caret  = f.caret
+  cur_snap.anchor = f.anchor
+  vec_push f.redo_snaps cur_snap
+
+  prev:UiFieldSnap = vec_pop us
+  f.undo_bytes = f.undo_bytes - ((bytes_len prev.text) + 32)
+  if f.undo_bytes < 0; f.undo_bytes = 0; end
+  f.text   = prev.text
+  f.caret  = prev.caret
+  f.anchor = prev.anchor
+  f.version = f.version + 1
+  return 1
+end
+
+fn ui_field_redo (f: UiTextField) -> i64 effects(read,write,alloc)
+  rs:vec = f.redo_snaps
+  if (vec_len rs) <= 0; return 0; end
+  cur_snap = alloc UiFieldSnap
+  cur_snap.text   = __ui_field_clone_bytes f.text
+  cur_snap.caret  = f.caret
+  cur_snap.anchor = f.anchor
+  vec_push f.undo_snaps cur_snap
+  f.undo_bytes = f.undo_bytes + (bytes_len cur_snap.text) + 32
+
+  nxt:UiFieldSnap = vec_pop rs
+  f.text   = nxt.text
+  f.caret  = nxt.caret
+  f.anchor = nxt.anchor
+  f.version = f.version + 1
+  return 1
+end
+
+// Clipboard copy / cut / paste
+fn ui_field_copy (f: UiTextField, out_clip: bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out_clip
+  lo = ui_field_sel_start f
+  hi = ui_field_sel_end f
+  if hi <= lo; return 0; end
+  bytes_push out_clip ((bytes_ptr f.text) + lo) (hi - lo)
+  return hi - lo
+end
+
+fn ui_field_cut (f: UiTextField, out_clip: bytes) -> i64 effects(read,write,alloc)
+  copied = ui_field_copy f out_clip
+  if copied > 0
+    __ui_field_push_undo f
+    __ui_field_replace_range f (ui_field_sel_start f) (ui_field_sel_end f) 0 0
+  end
+  return copied
+end
+
+fn ui_field_paste (f: UiTextField, clip_p: i64, clip_l: i64) -> i64 effects(read,write,alloc)
+  return ui_field_insert f clip_p clip_l
+end
+
+// Mouse hit-test X coordinate (in 1/64 pt relative to text origin) -> nearest grapheme byte offset.
+fn ui_field_hit_test_x (f: UiTextField, spec: UiFontSpec, rel_x_fp: i64) -> i64 effects(read,write,alloc)
+  if rel_x_fp <= 0; return 0; end
+  m = alloc UiFontMetrics
+  ui_font_metrics spec m
+  adv = if m.char_adv_fp > 0 then m.char_adv_fp else (ui_pt 8) end
+  p = bytes_ptr f.text
+  n = bytes_len f.text
+  cur = 0
+  x_acc = 0
+  while cur < n
+    nxt = ui_utf8_next_cluster p n cur
+    if nxt <= cur; break; end
+    if rel_x_fp < x_acc + (adv / 2)
+      return cur
+    end
+    x_acc += adv
+    cur = nxt
+  end
+  return n
+end
+
+fn ui_field_tick_blink (f: UiTextField, dt_ms: i64) -> i64 effects(read,write)
+  f.blink_ms = f.blink_ms + (if dt_ms > 0 then dt_ms else 0 end)
+  phase = (f.blink_ms / 500) & 1
+  f.caret_shown = if phase == 0 then 1 else 0 end
+  return f.caret_shown
+end
+
+// --- OS IME Preedit / Commit Staging ---
+fn ui_field_ime_set_preedit (f: UiTextField, p: i64, len: i64, cursor_off: i64) -> i64 effects(read,write,alloc)
+  bytes_clear f.ime_preedit
+  if p != 0 && len > 0
+    bytes_push f.ime_preedit p len
+    f.ime_active = 1
+    f.ime_cursor = ui_clamp_i64 cursor_off 0 len
+  else
+    f.ime_active = 0
+    f.ime_cursor = 0
+  end
+  return f.ime_active
+end
+
+fn ui_field_ime_commit (f: UiTextField, p: i64, len: i64) -> i64 effects(read,write,alloc)
+  f.ime_active = 0
+  bytes_clear f.ime_preedit
+  f.ime_cursor = 0
+  if p != 0 && len > 0
+    return ui_field_insert f p len
+  end
+  return 0
+end
+
+fn ui_field_ime_cancel (f: UiTextField) -> i64 effects(read,write)
+  f.ime_active = 0
+  bytes_clear f.ime_preedit
+  f.ime_cursor = 0
+  return 0
+end
+
+// Write the display string (base text with active IME preedit spliced at caret) into `out`.
+fn ui_field_composed_text (f: UiTextField, out: bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out
+  p = bytes_ptr f.text; n = bytes_len f.text
+  if f.ime_active == 0 || (bytes_len f.ime_preedit) == 0
+    if n > 0; bytes_push out p n; end
+    return n
+  end
+  lo = ui_field_sel_start f
+  hi = ui_field_sel_end f
+  if lo > 0; bytes_push out p lo; end
+  bytes_push out (bytes_ptr f.ime_preedit) (bytes_len f.ime_preedit)
+  if hi < n; bytes_push out (p + hi) (n - hi); end
+  return bytes_len out
+end

@@ -1,0 +1,283 @@
+// UltraLang Native GUI Toolkit: 2D Vector Canvas (`ui/canvas`, RFD0033 M2)
+// Pure UltraLang, strictly headless, zero OS FFI.
+//
+// Emits shared GPU ABI primitives (`UiStrokeInst`, `UiTriInst`, `UiQuadInst`, `UiIconRun`)
+// into `UiSwDrawList` / `UiFrameBuffers` — consumed identically by `render/sw.ultra` and `render/metal.ultra`.
+//
+// Features:
+//   - Lines, quadratic Beziers, rings/arcs, filled circles, triangles, rounded rects, vector icons
+//   - Line caps (`UI_CAP_BUTT/ROUND/SQUARE`), joins (`UI_JOIN_MITER/ROUND/BEVEL`), AA feathering
+//   - Time-drifting animated strokes (`UI_DRIFT_SLIDE`, `UI_DRIFT_FILL`, `UI_DRIFT_SPIN`)
+//   - Path builder (`move_to`, `line_to`, `quad_to`, `close`, `stroke`, `fill_fan`)
+
+use ui/core
+use ui/gpu_abi
+use ui/render/sw
+
+const UI_JOIN_MITER = 0
+const UI_JOIN_ROUND = 1
+const UI_JOIN_BEVEL = 2
+
+const UI_DRIFT_NONE  = 0
+const UI_DRIFT_SLIDE = 1
+const UI_DRIFT_FILL  = 2
+const UI_DRIFT_SPIN  = 3
+
+const __UI_PATH_MOVE  = 1
+const __UI_PATH_LINE  = 2
+const __UI_PATH_QUAD  = 3
+const __UI_PATH_CLOSE = 4
+
+// 360-entry fixed-point (scale 1024) sin LUT for zero-libm deterministic arc/spin trig
+fn __ui_sin1024 (deg: i64) -> i64 effects(pure)
+  d = deg % 360
+  if d < 0; d += 360; end
+  sign = 1
+  if d >= 180
+    d -= 180
+    sign = -1
+  end
+  if d > 90; d = 180 - d; end
+  // Bhaskara I approximation on [0..90]: sin(d) ~= 4*d*(180-d) / (40500 - d*(180-d)) (error < 0.0016!)
+  p = d * (180 - d)
+  num = 4 * p * 1024
+  den = 40500 - p
+  val = if den > 0 then (__ui_div_pos num den) else 0 end
+  return if sign < 0 then (0 - val) else val end
+end
+
+fn __ui_cos1024 (deg: i64) -> i64 effects(pure)
+  return __ui_sin1024 (deg + 90)
+end
+
+struct UiCanvasCtx
+  dl:       UiSwDrawList
+  layer:    i64
+  band:     i64
+  clip_ix:  i64
+  stroke_w: i64
+  feather:  i64
+  cap:      i64
+  join:     i64
+  time_ms:  i64
+  // Pre-allocated path command buffer (0 allocs on reuse)
+  p_cnt:    i64
+  p_op:     vec
+  p_x:      vec
+  p_y:      vec
+  p_cx:     vec
+  p_cy:     vec
+end
+
+fn ui_canvas_new (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64) -> UiCanvasCtx effects(read,write,alloc)
+  c = alloc UiCanvasCtx
+  c.dl = dl
+  c.layer = layer
+  c.band = band
+  c.clip_ix = clip_ix
+  c.stroke_w = 2
+  c.feather = 1
+  c.cap = UI_CAP_ROUND
+  c.join = UI_JOIN_ROUND
+  c.time_ms = 0
+  c.p_cnt = 0
+  c.p_op = vec_new 64
+  c.p_x  = vec_new 64
+  c.p_y  = vec_new 64
+  c.p_cx = vec_new 64
+  c.p_cy = vec_new 64
+  return c
+end
+
+fn ui_canvas_set_style (c: UiCanvasCtx, stroke_w: i64, feather: i64, cap: i64, join: i64) -> i64 effects(write)
+  c.stroke_w = if stroke_w > 0 then stroke_w else 1 end
+  c.feather  = if feather > 0 then feather else 1 end
+  c.cap      = cap
+  c.join     = join
+  return 0
+end
+
+fn ui_canvas_set_time_ms (c: UiCanvasCtx, t_ms: i64) -> i64 effects(write)
+  c.time_ms = if t_ms >= 0 then t_ms else 0 end
+  return 0
+end
+
+// --- Immediate Primitives ---
+fn ui_canvas_line (c: UiCanvasCtx, x0: i64, y0: i64, x1: i64, y1: i64, rgba: i64) -> i64 effects(read,write,alloc)
+  mx = (x0 + x1) / 2
+  my = (y0 + y1) / 2
+  return ui_sw_dl_emit_bezier c.dl c.layer c.band c.clip_ix x0 y0 mx my x1 y1 c.stroke_w c.cap c.feather rgba
+end
+
+fn ui_canvas_quad_bezier (c: UiCanvasCtx, x0: i64, y0: i64, cx: i64, cy: i64, x1: i64, y1: i64, rgba: i64) -> i64 effects(read,write,alloc)
+  return ui_sw_dl_emit_bezier c.dl c.layer c.band c.clip_ix x0 y0 cx cy x1 y1 c.stroke_w c.cap c.feather rgba
+end
+
+fn ui_canvas_arc (c: UiCanvasCtx, cx: i64, cy: i64, radius: i64, start_deg: i64, end_deg: i64, stroke_w: i64, rgba: i64) -> i64 effects(read,write,alloc)
+  sw = if stroke_w > 0 then stroke_w else c.stroke_w end
+  return ui_sw_dl_emit_arc c.dl c.layer c.band c.clip_ix cx cy radius start_deg end_deg sw rgba
+end
+
+fn ui_canvas_ring (c: UiCanvasCtx, cx: i64, cy: i64, radius: i64, stroke_w: i64, rgba: i64) -> i64 effects(read,write,alloc)
+  return ui_canvas_arc c cx cy radius 0 360 stroke_w rgba
+end
+
+fn ui_canvas_circle (c: UiCanvasCtx, cx: i64, cy: i64, radius: i64, rgba: i64) -> i64 effects(read,write,alloc)
+  return ui_sw_dl_emit_arc c.dl c.layer c.band c.clip_ix cx cy radius 0 360 0 rgba
+end
+
+fn ui_canvas_tri (c: UiCanvasCtx, x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64, rgba: i64) -> i64 effects(read,write,alloc)
+  return ui_sw_dl_emit_tri c.dl c.layer c.band c.clip_ix x0 y0 x1 y1 x2 y2 rgba
+end
+
+fn ui_canvas_rect (c: UiCanvasCtx, x: i64, y: i64, w: i64, h: i64, rad: i64, fill_rgba: i64, border_w: i64, border_rgba: i64) -> i64 effects(read,write,alloc)
+  return ui_sw_dl_emit_quad c.dl c.layer c.band c.clip_ix x y w h rad fill_rgba border_w border_rgba
+end
+
+fn ui_canvas_icon (c: UiCanvasCtx, x: i64, y: i64, scale: i64, icon_id: i64, rgba: i64) -> i64 effects(read,write,alloc)
+  return ui_sw_dl_emit_icon c.dl c.layer c.band c.clip_ix x y scale icon_id rgba
+end
+
+// --- Time-Drifting Strokes (`UI_DRIFT_SLIDE`, `UI_DRIFT_FILL`, `UI_DRIFT_SPIN`) ---
+fn ui_canvas_drift_line (c: UiCanvasCtx, x0: i64, y0: i64, x1: i64, y1: i64, drift: i64, period_ms: i64, rgba: i64) -> i64 effects(read,write,alloc,trap)
+  per = if period_ms > 0 then period_ms else 1000 end
+  phase = ((c.time_ms % per) * 1024) / per
+  if drift == UI_DRIFT_NONE
+    return ui_canvas_line c x0 y0 x1 y1 rgba
+  elif drift == UI_DRIFT_FILL
+    ex = x0 + (((x1 - x0) * phase) / 1024)
+    ey = y0 + (((y1 - y0) * phase) / 1024)
+    return ui_canvas_line c x0 y0 ex ey rgba
+  elif drift == UI_DRIFT_SLIDE
+    // Sliding 35% dash window wrapping cleanly across [0..1]
+    t0 = phase
+    t1 = ui_min_i64 1024 (t0 + 358)
+    sx = x0 + (((x1 - x0) * t0) / 1024)
+    sy = y0 + (((y1 - y0) * t0) / 1024)
+    ex = x0 + (((x1 - x0) * t1) / 1024)
+    ey = y0 + (((y1 - y0) * t1) / 1024)
+    return ui_canvas_line c sx sy ex ey rgba
+  elif drift == UI_DRIFT_SPIN
+    // Rotate segment around its midpoint by phase * 360 deg
+    mx = (x0 + x1) / 2
+    my = (y0 + y1) / 2
+    dx = x1 - mx
+    dy = y1 - my
+    deg = (phase * 360) / 1024
+    cs = __ui_cos1024 deg
+    sn = __ui_sin1024 deg
+    rx = (dx * cs - dy * sn) / 1024
+    ry = (dx * sn + dy * cs) / 1024
+    return ui_canvas_line c (mx - rx) (my - ry) (mx + rx) (my + ry) rgba
+  end
+  return ui_canvas_line c x0 y0 x1 y1 rgba
+end
+
+fn ui_canvas_drift_arc (c: UiCanvasCtx, cx: i64, cy: i64, radius: i64, sweep_deg: i64, drift: i64, period_ms: i64, rgba: i64) -> i64 effects(read,write,alloc,trap)
+  per = if period_ms > 0 then period_ms else 1000 end
+  phase = ((c.time_ms % per) * 360) / per
+  swp = if sweep_deg > 0 then sweep_deg else 90 end
+  if drift == UI_DRIFT_SPIN
+    return ui_canvas_arc c cx cy radius phase (phase + swp) c.stroke_w rgba
+  elif drift == UI_DRIFT_FILL
+    cur = if phase > 0 then phase else 1 end
+    return ui_canvas_arc c cx cy radius 0 cur c.stroke_w rgba
+  elif drift == UI_DRIFT_SLIDE
+    return ui_canvas_arc c cx cy radius phase (phase + (swp / 2)) c.stroke_w rgba
+  end
+  return ui_canvas_arc c cx cy radius 0 swp c.stroke_w rgba
+end
+
+// --- Path Builder (`move_to`, `line_to`, `quad_to`, `close`, `stroke`, `fill_fan`) ---
+fn ui_canvas_path_begin (c: UiCanvasCtx) -> i64 effects(read,write)
+  c.p_cnt = 0
+  vec_clear c.p_op; vec_clear c.p_x; vec_clear c.p_y; vec_clear c.p_cx; vec_clear c.p_cy
+  return 0
+end
+
+fn ui_canvas_move_to (c: UiCanvasCtx, x: i64, y: i64) -> i64 effects(read,write,alloc)
+  vec_push c.p_op __UI_PATH_MOVE
+  vec_push c.p_x x; vec_push c.p_y y; vec_push c.p_cx 0; vec_push c.p_cy 0
+  c.p_cnt = c.p_cnt + 1
+  return 0
+end
+
+fn ui_canvas_line_to (c: UiCanvasCtx, x: i64, y: i64) -> i64 effects(read,write,alloc)
+  vec_push c.p_op __UI_PATH_LINE
+  vec_push c.p_x x; vec_push c.p_y y; vec_push c.p_cx 0; vec_push c.p_cy 0
+  c.p_cnt = c.p_cnt + 1
+  return 0
+end
+
+fn ui_canvas_quad_to (c: UiCanvasCtx, cx: i64, cy: i64, x: i64, y: i64) -> i64 effects(read,write,alloc)
+  vec_push c.p_op __UI_PATH_QUAD
+  vec_push c.p_x x; vec_push c.p_y y; vec_push c.p_cx cx; vec_push c.p_cy cy
+  c.p_cnt = c.p_cnt + 1
+  return 0
+end
+
+fn ui_canvas_close (c: UiCanvasCtx) -> i64 effects(read,write,alloc)
+  vec_push c.p_op __UI_PATH_CLOSE
+  vec_push c.p_x 0; vec_push c.p_y 0; vec_push c.p_cx 0; vec_push c.p_cy 0
+  c.p_cnt = c.p_cnt + 1
+  return 0
+end
+
+fn ui_canvas_stroke (c: UiCanvasCtx, rgba: i64) -> i64 effects(read,write,alloc)
+  ops:vec = c.p_op; px:vec = c.p_x; py:vec = c.p_y; pcx:vec = c.p_cx; pcy:vec = c.p_cy
+  has_cur = 0
+  sx = 0; sy = 0
+  cx = 0; cy = 0
+  emitted = 0
+  for i in 0..(c.p_cnt)
+    op = ops[i]
+    if op == __UI_PATH_MOVE
+      sx = px[i]; sy = py[i]
+      cx = sx; cy = sy
+      has_cur = 1
+    elif op == __UI_PATH_LINE && has_cur != 0
+      nx = px[i]; ny = py[i]
+      ui_canvas_line c cx cy nx ny rgba
+      if c.join == UI_JOIN_ROUND && c.stroke_w >= 3
+        ui_canvas_circle c nx ny (c.stroke_w / 2) rgba
+      end
+      cx = nx; cy = ny
+      emitted += 1
+    elif op == __UI_PATH_QUAD && has_cur != 0
+      nx = px[i]; ny = py[i]
+      ui_canvas_quad_bezier c cx cy pcx[i] pcy[i] nx ny rgba
+      cx = nx; cy = ny
+      emitted += 1
+    elif op == __UI_PATH_CLOSE && has_cur != 0
+      if cx != sx || cy != sy
+        ui_canvas_line c cx cy sx sy rgba
+        emitted += 1
+      end
+      cx = sx; cy = sy
+    end
+  end
+  return emitted
+end
+
+// Triangulate a convex path as a triangle fan emitting `UiTriInst` primitives.
+fn ui_canvas_fill_fan (c: UiCanvasCtx, rgba: i64) -> i64 effects(read,write,alloc)
+  ops:vec = c.p_op; px:vec = c.p_x; py:vec = c.p_y
+  if c.p_cnt < 3; return 0; end
+  vx0 = px[0]; vy0 = py[0]
+  emitted = 0
+  prev_x = vx0; prev_y = vy0
+  have_prev = 0
+  for i in 1..(c.p_cnt)
+    op = ops[i]
+    if op == __UI_PATH_LINE || op == __UI_PATH_QUAD
+      nx = px[i]; ny = py[i]
+      if have_prev != 0
+        ui_canvas_tri c vx0 vy0 prev_x prev_y nx ny rgba
+        emitted += 1
+      end
+      prev_x = nx; prev_y = ny
+      have_prev = 1
+    end
+  end
+  return emitted
+end

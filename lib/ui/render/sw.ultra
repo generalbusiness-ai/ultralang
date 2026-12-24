@@ -31,6 +31,59 @@ const UI_CMD_STROKE = 3
 const UI_CMD_TRI    = 4
 const UI_CMD_ICON   = 5
 const UI_CMD_CIRCLE = 6
+const UI_CMD_IMAGE  = 7
+const UI_CMD_BEZIER = 8
+
+// Stroke line cap styles (shared with `ui/canvas`)
+const UI_CAP_BUTT   = 0
+const UI_CAP_ROUND  = 1
+const UI_CAP_SQUARE = 2
+
+// Software RGBA8 texture registry (1-based tex_id 1..64 matching `ui_metal_image_upload`!)
+struct UiSwTextureStore
+  slots: vec   // vec<UiFramebuffer>, index = tex_id - 1 (0 = empty)
+  count: i64
+end
+
+fn ui_sw_tex_store_new () -> UiSwTextureStore effects(read,write,alloc)
+  ts = alloc UiSwTextureStore
+  v = vec_new 64
+  for i in 0..64; vec_push v 0; end
+  ts.slots = v
+  ts.count = 0
+  return ts
+end
+
+fn ui_sw_tex_upload (ts: UiSwTextureStore, img: UiFramebuffer) -> i64 effects(read,write)
+  if ts == 0 || img == 0; return 0; end
+  sl:vec = ts.slots
+  for i in 0..64
+    if sl[i] == 0
+      sl[i] = img
+      ts.count = ts.count + 1
+      return i + 1
+    end
+  end
+  return 0
+end
+
+fn ui_sw_tex_get (ts: UiSwTextureStore, tex_id: i64) -> UiFramebuffer effects(read)
+  if ts == 0 || tex_id <= 0 || tex_id > 64; return 0; end
+  sl:vec = ts.slots
+  f:UiFramebuffer = sl[tex_id - 1]
+  return f
+end
+
+fn ui_sw_tex_release (ts: UiSwTextureStore, tex_id: i64) -> i64 effects(read,write)
+  if ts == 0 || tex_id <= 0 || tex_id > 64; return 0; end
+  sl:vec = ts.slots
+  if sl[tex_id - 1] != 0
+    sl[tex_id - 1] = 0
+    ts.count = ts.count - 1
+    return 1
+  end
+  return 0
+end
 
 const UI_DL_INIT_CMDS  = 512
 const UI_DL_INIT_CLIPS = 128
@@ -264,6 +317,36 @@ fn ui_sw_dl_emit_icon (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x:
   return __ui_sw_dl_push_cmd dl layer band UI_CMD_ICON clip_ix x y (UI_FONT_GLYPH_W * sc) (UI_FONT_GLYPH_H * sc) 0 0 rgba 0 icon_id sc 0
 end
 
+// Emit a quadratic Bezier stroke into `dl.gpu` (`UiStrokeInst`, 64 B) + SW draw command.
+fn ui_sw_dl_emit_bezier (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64, width: i64, cap: i64, feather_px: i64, rgba: i64) -> i64 effects(read,write,alloc)
+  ui_frame_push_stroke dl.gpu (f32_from_i64 x0) (f32_from_i64 y0) (f32_from_i64 x1) (f32_from_i64 y1) (f32_from_i64 x2) (f32_from_i64 y2) (f32_from_i64 width) (f32_from_i64 (if feather_px > 0 then feather_px else 1 end)) (__sw_u8_f32 (ui_color_r rgba)) (__sw_u8_f32 (ui_color_g rgba)) (__sw_u8_f32 (ui_color_b rgba)) (__sw_u8_f32 (ui_color_a rgba)) layer band clip_ix
+  return __ui_sw_dl_push_cmd dl layer band UI_CMD_BEZIER clip_ix x0 y0 x1 y1 x2 y2 rgba 0 width cap feather_px
+end
+
+// Emit a textured RGBA8 image quad into `dl.gpu` (`UiImageInst`, 64 B) + SW draw command.
+// UV coordinates are in 0..1024 fixed-point (0 = 0.0, 1024 = 1.0).
+fn ui_sw_dl_emit_image (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x: i64, y: i64, w: i64, h: i64, u0_fp: i64, v0_fp: i64, u1_fp: i64, v1_fp: i64, tex_id: i64, tint_rgba: i64) -> i64 effects(read,write,alloc)
+  fl:UiFrameBuffers = dl.gpu
+  ib:bytes = fl.images
+  __sw_push_f32 ib (f32_from_i64 x); __sw_push_f32 ib (f32_from_i64 y)
+  __sw_push_f32 ib (f32_from_i64 w); __sw_push_f32 ib (f32_from_i64 h)
+  __sw_push_f32 ib ((f32_from_i64 u0_fp) / 1024.0f32)
+  __sw_push_f32 ib ((f32_from_i64 v0_fp) / 1024.0f32)
+  __sw_push_f32 ib ((f32_from_i64 u1_fp) / 1024.0f32)
+  __sw_push_f32 ib ((f32_from_i64 v1_fp) / 1024.0f32)
+  __sw_push_f32 ib 0.0f32; __sw_push_f32 ib 0.0f32; __sw_push_f32 ib 0.0f32; __sw_push_f32 ib 0.0f32
+  __sw_push_u16 ib (ui_u8_to_f16 (ui_color_r tint_rgba))
+  __sw_push_u16 ib (ui_u8_to_f16 (ui_color_g tint_rgba))
+  __sw_push_u16 ib (ui_u8_to_f16 (ui_color_b tint_rgba))
+  __sw_push_u16 ib (ui_u8_to_f16 (ui_color_a tint_rgba))
+  __sw_push_u32 ib tex_id
+  __sw_push_u32 ib (ui_gpu_pack_flags layer band clip_ix)
+  fl.image_count = fl.image_count + 1
+  uv0_pack = ((u0_fp & 65535) << 16) | (v0_fp & 65535)
+  uv1_pack = ((u1_fp & 65535) << 16) | (v1_fp & 65535)
+  return __ui_sw_dl_push_cmd dl layer band UI_CMD_IMAGE clip_ix x y w h uv0_pack uv1_pack tint_rgba 0 tex_id 0 0
+end
+
 // =============================================================================
 // 2. Build Dual Display List from Retained Shown Slab (Phase 3 -> Phase 4)
 // =============================================================================
@@ -364,18 +447,34 @@ fn ui_sw_checksum_hex (fb: UiFramebuffer) -> bytes effects(read,write,alloc)
   return blake3_bytes_hex fb.pixels
 end
 
-fn __ui_isqrt (n: i64) -> i64 effects(trap)
-  if n <= 0; return 0; end
-  x = n
-  y = (x + 1) >> 1
-  while y < x
-    x = y
-    y = (x + (n / x)) >> 1
-  end
-  return x
+// Trap-free integer division for positive denominators (proven never to divide-by-zero!)
+fn __ui_div_pos (num: i64, den: i64) -> i64 effects(pure)
+  if den <= 0; return 0; end
+  return i64_from_f64 ((f64_from_i64 num) / (f64_from_i64 den))
 end
 
-fn __ui_rrect_sdf16 (px: i64, py: i64, rx: i64, ry: i64, rw: i64, rh: i64, rad: i64) -> i64 effects(trap)
+// Trap-free exact integer sqrt (binary restoring algorithm, zero divisions, effects(pure)!)
+fn __ui_isqrt (n: i64) -> i64 effects(pure)
+  if n <= 0; return 0; end
+  bit = 1 << 60
+  while bit > n
+    bit = bit >> 2
+  end
+  res = 0
+  rem = n
+  while bit != 0
+    if rem >= res + bit
+      rem = rem - (res + bit)
+      res = (res >> 1) + bit
+    else
+      res = res >> 1
+    end
+    bit = bit >> 2
+  end
+  return res
+end
+
+fn __ui_rrect_sdf16 (px: i64, py: i64, rx: i64, ry: i64, rw: i64, rh: i64, rad: i64) -> i64 effects(pure)
   if rw <= 0 || rh <= 0; return 10000; end
   r = ui_min_i64 rad (ui_min_i64 (rw / 2) (rh / 2))
   cx = rx * 16 + rw * 8
@@ -396,13 +495,13 @@ fn __ui_rrect_sdf16 (px: i64, py: i64, rx: i64, ry: i64, rw: i64, rh: i64, rad: 
   return mx - r16
 end
 
-fn __ui_point_in_clip (px: i64, py: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(trap)
+fn __ui_point_in_clip (px: i64, py: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(pure)
   if px < cx || py < cy || px >= (cx + cw) || py >= (cy + ch); return 0; end
   if crad <= 0; return 1; end
   return if (__ui_rrect_sdf16 px py cx cy cw ch crad) <= 0 then 1 else 0 end
 end
 
-fn ui_sw_draw_rounded_rect (fb: UiFramebuffer, x: i64, y: i64, w: i64, h: i64, rad: i64, fill_rgba: i64, border_w: i64, border_rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write,trap)
+fn ui_sw_draw_rounded_rect (fb: UiFramebuffer, x: i64, y: i64, w: i64, h: i64, rad: i64, fill_rgba: i64, border_w: i64, border_rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write)
   if fb == 0 || w <= 0 || h <= 0 || cw <= 0 || ch <= 0; return 0; end
   x0 = ui_max_i64 0 (ui_max_i64 x cx)
   y0 = ui_max_i64 0 (ui_max_i64 y cy)
@@ -452,7 +551,7 @@ fn ui_sw_draw_rounded_rect (fb: UiFramebuffer, x: i64, y: i64, w: i64, h: i64, r
   return 0
 end
 
-fn ui_sw_draw_line (fb: UiFramebuffer, x0: i64, y0: i64, x1: i64, y1: i64, width: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write,trap)
+fn ui_sw_draw_line (fb: UiFramebuffer, x0: i64, y0: i64, x1: i64, y1: i64, width: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write)
   if fb == 0 || (ui_color_a rgba) == 0 || cw <= 0 || ch <= 0; return 0; end
   lw = if width > 0 then width else 1 end
 
@@ -502,7 +601,7 @@ fn ui_sw_draw_line (fb: UiFramebuffer, x0: i64, y0: i64, x1: i64, y1: i64, width
       dx = apx
       dy = apy
       if ab_len2 > 0
-        t256 = ((apx * abx + apy * aby) * 256) / ab_len2
+        t256 = __ui_div_pos ((apx * abx + apy * aby) * 256) ab_len2
         t256 = ui_clamp_i64 t256 0 256
         dx = apx - ((abx * t256) / 256)
         dy = apy - ((aby * t256) / 256)
@@ -516,16 +615,16 @@ fn ui_sw_draw_line (fb: UiFramebuffer, x0: i64, y0: i64, x1: i64, y1: i64, width
   return 0
 end
 
-fn __ui_atan2_deg (dy: i64, dx: i64) -> i64 effects(trap)
+fn __ui_atan2_deg (dy: i64, dx: i64) -> i64 effects(pure)
   if dx == 0 && dy == 0; return 0; end
   adx = if dx < 0 then (0 - dx) else dx end
   ady = if dy < 0 then (0 - dy) else dy end
   deg = 0
   if adx >= ady
-    r100 = (ady * 100) / (if adx > 0 then adx else 1 end)
+    r100 = __ui_div_pos (ady * 100) (if adx > 0 then adx else 1 end)
     deg = (r100 * (450 + ((156 * (100 - r100)) / 100))) / 1000
   else
-    r100 = (adx * 100) / (if ady > 0 then ady else 1 end)
+    r100 = __ui_div_pos (adx * 100) (if ady > 0 then ady else 1 end)
     deg = 90 - ((r100 * (450 + ((156 * (100 - r100)) / 100))) / 1000)
   end
   if dx < 0 && dy >= 0; return 180 - deg; end
@@ -534,7 +633,7 @@ fn __ui_atan2_deg (dy: i64, dx: i64) -> i64 effects(trap)
   return deg
 end
 
-fn ui_sw_draw_arc (fb: UiFramebuffer, cx_p: i64, cy_p: i64, radius: i64, stroke_w: i64, start_deg: i64, end_deg: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write,trap)
+fn ui_sw_draw_arc (fb: UiFramebuffer, cx_p: i64, cy_p: i64, radius: i64, stroke_w: i64, start_deg: i64, end_deg: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write)
   if fb == 0 || radius <= 0 || (ui_color_a rgba) == 0 || cw <= 0 || ch <= 0; return 0; end
   x0 = ui_max_i64 0 (ui_max_i64 cx (cx_p - radius - 1))
   y0 = ui_max_i64 0 (ui_max_i64 cy (cy_p - radius - 1))
@@ -563,7 +662,7 @@ fn ui_sw_draw_arc (fb: UiFramebuffer, cx_p: i64, cy_p: i64, radius: i64, stroke_
   return 0
 end
 
-fn ui_sw_draw_triangle (fb: UiFramebuffer, x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write,trap)
+fn ui_sw_draw_triangle (fb: UiFramebuffer, x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write)
   if fb == 0 || (ui_color_a rgba) == 0 || cw <= 0 || ch <= 0; return 0; end
   minx = ui_min_i64 x0 (ui_min_i64 x1 x2)
   maxx = ui_max_i64 x0 (ui_max_i64 x1 x2)
@@ -591,7 +690,7 @@ fn ui_sw_draw_triangle (fb: UiFramebuffer, x0: i64, y0: i64, x1: i64, y1: i64, x
   return 0
 end
 
-fn ui_sw_draw_glyph (fb: UiFramebuffer, ch: i64, gx: i64, gy: i64, sc: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch_h: i64, crad: i64) -> i64 effects(read,write,trap)
+fn ui_sw_draw_glyph (fb: UiFramebuffer, ch: i64, gx: i64, gy: i64, sc: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch_h: i64, crad: i64) -> i64 effects(read,write)
   scale = if sc > 0 then sc else 1 end
   for row in 0..16
     for col in 0..8
@@ -611,7 +710,7 @@ fn ui_sw_draw_glyph (fb: UiFramebuffer, ch: i64, gx: i64, gy: i64, sc: i64, rgba
   return 0
 end
 
-fn ui_sw_draw_text (fb: UiFramebuffer, text_p: i64, text_l: i64, x: i64, y: i64, sc: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write,trap)
+fn ui_sw_draw_text (fb: UiFramebuffer, text_p: i64, text_l: i64, x: i64, y: i64, sc: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write)
   if fb == 0 || text_p == 0 || text_l <= 0 || (ui_color_a rgba) == 0; return 0; end
   scale = if sc > 0 then sc else 1 end
   adv_x = UI_FONT_GLYPH_W * scale
@@ -633,9 +732,140 @@ fn ui_sw_draw_text (fb: UiFramebuffer, text_p: i64, text_l: i64, x: i64, y: i64,
   return 0
 end
 
-// Execute `UiSwDrawList` into `UiFramebuffer`:
+// Draw a quadratic Bezier stroke (p0, p1, p2) with AA feathering, cap style, and clipping.
+fn ui_sw_draw_quad_bezier (fb: UiFramebuffer, x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64, width: i64, cap: i64, feather_px: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write)
+  if fb == 0 || (ui_color_a rgba) == 0 || cw <= 0 || ch <= 0; return 0; end
+  lw = if width > 0 then width else 1 end
+  fea = if feather_px > 0 then feather_px else 1 end
+  pad = (lw / 2) + fea + 3
+  minx = ui_min_i64 x0 (ui_min_i64 x1 x2)
+  maxx = ui_max_i64 x0 (ui_max_i64 x1 x2)
+  miny = ui_min_i64 y0 (ui_min_i64 y1 y2)
+  maxy = ui_max_i64 y0 (ui_max_i64 y1 y2)
+  bx0 = ui_max_i64 0 (ui_max_i64 cx (minx - pad))
+  by0 = ui_max_i64 0 (ui_max_i64 cy (miny - pad))
+  bx1 = ui_min_i64 fb.width (ui_min_i64 (cx + cw) (maxx + pad + 1))
+  by1 = ui_min_i64 fb.height (ui_min_i64 (cy + ch) (maxy + pad + 1))
+  if bx0 >= bx1 || by0 >= by1; return 0; end
+
+  // Subdivide quadratic Bezier into 16 exact polyline segments in 16x sub-pixel coordinates
+  segs = 16
+  half_w = lw * 8
+  fea16 = fea * 16
+  for py in by0..by1
+    for px in bx0..bx1
+      if (__ui_point_in_clip px py cx cy cw ch crad) == 0; continue; end
+      ppx = px * 16 + 8
+      ppy = py * 16 + 8
+      best_d = 100000000
+      ax = x0 * 16 + 8
+      ay = y0 * 16 + 8
+      for si in 1..(segs + 1)
+        t = si
+        mt = segs - si
+        // B(t) = (1-t)^2 P0 + 2(1-t)t P1 + t^2 P2
+        bx = ((mt * mt * x0 + 2 * mt * t * x1 + t * t * x2) * 16) >> 8
+        bx += 8
+        by = ((mt * mt * y0 + 2 * mt * t * y1 + t * t * y2) * 16) >> 8
+        by += 8
+        abx = bx - ax; aby = by - ay
+        ab2 = abx * abx + aby * aby
+        apx = ppx - ax; apy = ppy - ay
+        dx = apx; dy = apy
+        if ab2 > 0
+          u256 = __ui_div_pos ((apx * abx + apy * aby) * 256) ab2
+          if cap == UI_CAP_BUTT && (si == 1 || si == segs)
+            if (si == 1 && u256 < 0) || (si == segs && u256 > 256)
+              ax = bx; ay = by
+              continue
+            end
+          end
+          u256 = ui_clamp_i64 u256 0 256
+          dx = apx - ((abx * u256) / 256)
+          dy = apy - ((aby * u256) / 256)
+        end
+        d = __ui_isqrt (dx * dx + dy * dy)
+        if d < best_d; best_d = d; end
+        ax = bx; ay = by
+      end
+      sdf = best_d - half_w
+      if sdf < (fea16 / 2)
+        cov = if sdf <= (0 - (fea16 / 2)) then 255 else (__ui_div_pos (((fea16 / 2) - sdf) * 255) fea16) end
+        cov = ui_clamp_i64 cov 0 255
+        if cov > 0
+          aa = ((ui_color_a rgba) * cov + 127) / 255
+          ui_sw_blend_pixel fb px py (__ui_with_alpha rgba aa)
+        end
+      end
+    end
+  end
+  return 0
+end
+
+// Bilinear-filtered RGBA8 texture blit with UV sub-rect, RGBA8 tint/alpha, and rounded-rect clip
+// (parity with `render/metal.ultra`'s `image_vs` / `image_fs`).
+fn ui_sw_draw_image (fb: UiFramebuffer, tex: UiFramebuffer, x: i64, y: i64, w: i64, h: i64, u0_fp: i64, v0_fp: i64, u1_fp: i64, v1_fp: i64, tint_rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write)
+  if fb == 0 || tex == 0 || w <= 0 || h <= 0 || cw <= 0 || ch <= 0; return 0; end
+  if tex.width <= 0 || tex.height <= 0 || (ui_color_a tint_rgba) == 0; return 0; end
+  x0 = ui_max_i64 0 (ui_max_i64 x cx)
+  y0 = ui_max_i64 0 (ui_max_i64 y cy)
+  x1 = ui_min_i64 fb.width (ui_min_i64 (x + w) (cx + cw))
+  y1 = ui_min_i64 fb.height (ui_min_i64 (y + h) (cy + ch))
+  if x0 >= x1 || y0 >= y1; return 0; end
+
+  tr = ui_color_r tint_rgba; tg = ui_color_g tint_rgba; tb = ui_color_b tint_rgba; ta = ui_color_a tint_rgba
+  tw = tex.width; th = tex.height
+  du = u1_fp - u0_fp
+  dv = v1_fp - v0_fp
+
+  for py in y0..y1
+    // Normalized v in 0..1024 at pixel center (py - y + 0.5) / h
+    v_fp = v0_fp + (__ui_div_pos ((2 * (py - y) + 1) * dv) (2 * h))
+    v_fp = ui_clamp_i64 v_fp 0 1024
+    // Bilinear sample coord in 0..(th*256 - 1) matching clamp_to_edge
+    sy256 = (v_fp * th) / 4 - 128
+    sy256 = ui_clamp_i64 sy256 0 ((th - 1) * 256)
+    ty0 = sy256 >> 8
+    ty1 = ui_min_i64 (th - 1) (ty0 + 1)
+    fy = sy256 & 255
+    ify = 256 - fy
+
+    for px in x0..x1
+      if crad > 0 && (__ui_point_in_clip px py cx cy cw ch crad) == 0; continue; end
+      u_fp = u0_fp + (__ui_div_pos ((2 * (px - x) + 1) * du) (2 * w))
+      u_fp = ui_clamp_i64 u_fp 0 1024
+      sx256 = (u_fp * tw) / 4 - 128
+      sx256 = ui_clamp_i64 sx256 0 ((tw - 1) * 256)
+      tx0 = sx256 >> 8
+      tx1 = ui_min_i64 (tw - 1) (tx0 + 1)
+      fx = sx256 & 255
+      ifx = 256 - fx
+
+      p00 = ui_fb_get_pixel tex tx0 ty0
+      p10 = ui_fb_get_pixel tex tx1 ty0
+      p01 = ui_fb_get_pixel tex tx0 ty1
+      p11 = ui_fb_get_pixel tex tx1 ty1
+
+      sr = (((ui_color_r p00) * ifx + (ui_color_r p10) * fx) * ify + ((ui_color_r p01) * ifx + (ui_color_r p11) * fx) * fy + 32768) >> 16
+      sg = (((ui_color_g p00) * ifx + (ui_color_g p10) * fx) * ify + ((ui_color_g p01) * ifx + (ui_color_g p11) * fx) * fy + 32768) >> 16
+      sb = (((ui_color_b p00) * ifx + (ui_color_b p10) * fx) * ify + ((ui_color_b p01) * ifx + (ui_color_b p11) * fx) * fy + 32768) >> 16
+      sa = (((ui_color_a p00) * ifx + (ui_color_a p10) * fx) * ify + ((ui_color_a p01) * ifx + (ui_color_a p11) * fx) * fy + 32768) >> 16
+
+      rr = (sr * tr + 127) / 255
+      gg = (sg * tg + 127) / 255
+      bb = (sb * tb + 127) / 255
+      aa = (sa * ta + 127) / 255
+      if aa > 0
+        ui_sw_blend_pixel fb px py (ui_rgba rr gg bb aa)
+      end
+    end
+  end
+  return 0
+end
+
+// Execute `UiSwDrawList` into `UiFramebuffer` with optional `UiSwTextureStore`:
 // Strictly walks Layer 0 (base) DrawBands 0..255 ascending, then Layer 1 (overlay) DrawBands 0..255 ascending!
-fn ui_sw_rasterize (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes, clear_rgba: i64) -> i64 effects(read,write,trap)
+fn ui_sw_rasterize_ex (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes, tex_store: UiSwTextureStore, clear_rgba: i64) -> i64 effects(read,write)
   ui_fb_clear fb_out clear_rgba
   bh:vec = dl.band_head
   cn:vec = dl.cmd_next
@@ -672,10 +902,199 @@ fn ui_sw_rasterize (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes, cl
         ui_sw_draw_triangle fb_out cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] cy2[idx] ccol[idx] clip_x clip_y clip_w clip_h clip_r
       elif k == UI_CMD_ICON
         ui_sw_draw_glyph fb_out ca0[idx] cx0[idx] cy0[idx] ca1[idx] ccol[idx] clip_x clip_y clip_w clip_h clip_r
+      elif k == UI_CMD_BEZIER
+        ui_sw_draw_quad_bezier fb_out cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] cy2[idx] ca0[idx] ca1[idx] ca2[idx] ccol[idx] clip_x clip_y clip_w clip_h clip_r
+      elif k == UI_CMD_IMAGE
+        tex = ui_sw_tex_get tex_store ca0[idx]
+        if tex != 0
+          u0_fp = (cx2[idx] >> 16) & 65535
+          v0_fp = cx2[idx] & 65535
+          u1_fp = (cy2[idx] >> 16) & 65535
+          v1_fp = cy2[idx] & 65535
+          ui_sw_draw_image fb_out tex cx0[idx] cy0[idx] cx1[idx] cy1[idx] u0_fp v0_fp u1_fp v1_fp ccol[idx] clip_x clip_y clip_w clip_h clip_r
+        end
       end
       executed += 1
       idx = cn[idx]
     end
   end
   return executed
+end
+
+fn ui_sw_rasterize (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes, clear_rgba: i64) -> i64 effects(read,write)
+  return ui_sw_rasterize_ex fb_out dl text_buf 0 clear_rgba
+end
+
+// =============================================================================
+// 4. Direct `UiFrameBuffers` Software Renderer (100% Swappable with Metal!)
+// =============================================================================
+
+fn __sw_rd_u16 (p: i64, off: i64) -> i64 effects(read)
+  return (ptr_read_u8 p off) | ((ptr_read_u8 p (off + 1)) << 8)
+end
+
+fn __sw_rd_u32 (p: i64, off: i64) -> i64 effects(read)
+  return (ptr_read_u8 p off) | ((ptr_read_u8 p (off + 1)) << 8) | ((ptr_read_u8 p (off + 2)) << 16) | ((ptr_read_u8 p (off + 3)) << 24)
+end
+
+fn __sw_rd_f32 (p: i64, off: i64) -> f32 effects(read)
+  return f32_from_bits (__sw_rd_u32 p off)
+end
+
+// Exact IEEE-754 binary16 (u16) -> f32 conversion.
+fn ui_f16_to_f32 (h: i64) -> f32 effects(pure)
+  sign = (h >> 15) & 1
+  exp  = (h >> 10) & 31
+  mant = h & 1023
+  if exp == 0
+    if mant == 0
+      return f32_from_bits (sign << 31)
+    end
+    // Subnormal
+    f = (f32_from_i64 mant) / 16777216.0f32
+    return if sign != 0 then (0.0f32 - f) else f end
+  elif exp == 31
+    return f32_from_bits ((sign << 31) | 0x7F800000 | (mant << 13))
+  end
+  f32_exp = (exp - 15 + 127) << 23
+  return f32_from_bits ((sign << 31) | f32_exp | (mant << 13))
+end
+
+fn __sw_f32_to_u8 (x: f32) -> i64 effects(pure)
+  v = i64_from_f32 (x * 255.0f32 + 0.5f32)
+  return ui_clamp_i64 v 0 255
+end
+
+fn __sw_rd_f16_rgba (p: i64, off: i64) -> i64 effects(read)
+  r = __sw_f32_to_u8 (ui_f16_to_f32 (__sw_rd_u16 p (off + 0)))
+  g = __sw_f32_to_u8 (ui_f16_to_f32 (__sw_rd_u16 p (off + 2)))
+  b = __sw_f32_to_u8 (ui_f16_to_f32 (__sw_rd_u16 p (off + 4)))
+  a = __sw_f32_to_u8 (ui_f16_to_f32 (__sw_rd_u16 p (off + 6)))
+  return ui_rgba r g b a
+end
+
+fn __sw_resolve_clip (fl: UiFrameBuffers, flags: i64, fb_w: i64, fb_h: i64, out_c: i64[]) -> i64 effects(read,write)
+  out_c[0] = 0; out_c[1] = 0; out_c[2] = fb_w; out_c[3] = fb_h; out_c[4] = 0
+  if (ui_gpu_flags_has_clip flags) == 0; return 0; end
+  cix = ui_gpu_flags_clip_ix flags
+  if cix < 0 || cix >= fl.clip_count; return 0; end
+  cp = bytes_ptr fl.clips
+  off = cix * 32
+  out_c[0] = i64_from_f32 ((__sw_rd_f32 cp (off + 0)) + 0.5f32)
+  out_c[1] = i64_from_f32 ((__sw_rd_f32 cp (off + 4)) + 0.5f32)
+  out_c[2] = i64_from_f32 ((__sw_rd_f32 cp (off + 8)) + 0.5f32)
+  out_c[3] = i64_from_f32 ((__sw_rd_f32 cp (off + 12)) + 0.5f32)
+  out_c[4] = i64_from_f32 ((__sw_rd_f32 cp (off + 16)) + 0.5f32)
+  return 1
+end
+
+// Render a raw `UiFrameBuffers` (identical input to `ui_metal_render_offscreen`!) directly into `fb_out`
+// in exact 2-layer (base=0, overlay=1) x 256-DrawBand (0..255) ascending painter order!
+fn ui_sw_render_frame_buffers (fb_out: UiFramebuffer, fl: UiFrameBuffers, tex_store: UiSwTextureStore) -> i64 effects(read,write,alloc)
+  if fb_out == 0 || fl == 0; return -1; end
+  cr = __sw_f32_to_u8 fl.clear_r
+  cg = __sw_f32_to_u8 fl.clear_g
+  cb = __sw_f32_to_u8 fl.clear_b
+  ca = __sw_f32_to_u8 fl.clear_a
+  ui_fb_clear fb_out (ui_rgba cr cg cb ca)
+
+  qp = bytes_ptr fl.quads
+  tp = bytes_ptr fl.tris
+  sp = bytes_ptr fl.strokes
+  ip = bytes_ptr fl.images
+  cbox = array i64 5
+
+  // Walk buckets 0..511 (layer * 256 + band) matching `render/metal.ultra` exact draw order!
+  for bucket in 0..512
+    lay = bucket >> 8
+    bnd = bucket & 255
+
+    // 1. Quads in (lay, bnd)
+    for qi in 0..(fl.quad_count)
+      off = qi * 80
+      flags = __sw_rd_u32 qp (off + 36)
+      if (ui_gpu_flags_layer flags) != lay || (ui_gpu_flags_band flags) != bnd; continue; end
+      __sw_resolve_clip fl flags fb_out.width fb_out.height cbox
+      rx = i64_from_f32 ((__sw_rd_f32 qp (off + 0)) + 0.5f32)
+      ry = i64_from_f32 ((__sw_rd_f32 qp (off + 4)) + 0.5f32)
+      rw = i64_from_f32 ((__sw_rd_f32 qp (off + 8)) + 0.5f32)
+      rh = i64_from_f32 ((__sw_rd_f32 qp (off + 12)) + 0.5f32)
+      rad = i64_from_f32 ((ui_f16_to_f32 (__sw_rd_u16 qp (off + 40))) + 0.5f32)
+      bw  = i64_from_f32 ((ui_f16_to_f32 (__sw_rd_u16 qp (off + 48))) + 0.5f32)
+      br  = __sw_f32_to_u8 (ui_f16_to_f32 (__sw_rd_u16 qp (off + 50)))
+      bg  = __sw_f32_to_u8 (ui_f16_to_f32 (__sw_rd_u16 qp (off + 52)))
+      bb  = __sw_f32_to_u8 (ui_f16_to_f32 (__sw_rd_u16 qp (off + 54)))
+      fill = __sw_rd_f16_rgba qp (off + 56)
+      bcol = ui_rgba br bg bb (ui_color_a fill)
+      ui_sw_draw_rounded_rect fb_out rx ry rw rh rad fill bw bcol cbox[0] cbox[1] cbox[2] cbox[3] cbox[4]
+    end
+
+    // 2. Triangles in (lay, bnd)
+    for ti in 0..(fl.tri_count)
+      off = ti * 64
+      flags = __sw_rd_u32 tp (off + 48)
+      if (ui_gpu_flags_layer flags) != lay || (ui_gpu_flags_band flags) != bnd; continue; end
+      __sw_resolve_clip fl flags fb_out.width fb_out.height cbox
+      x0 = i64_from_f32 ((__sw_rd_f32 tp (off + 0)) + 0.5f32)
+      y0 = i64_from_f32 ((__sw_rd_f32 tp (off + 4)) + 0.5f32)
+      x1 = i64_from_f32 ((__sw_rd_f32 tp (off + 8)) + 0.5f32)
+      y1 = i64_from_f32 ((__sw_rd_f32 tp (off + 12)) + 0.5f32)
+      x2 = i64_from_f32 ((__sw_rd_f32 tp (off + 16)) + 0.5f32)
+      y2 = i64_from_f32 ((__sw_rd_f32 tp (off + 20)) + 0.5f32)
+      col = __sw_rd_f16_rgba tp (off + 24)
+      ui_sw_draw_triangle fb_out x0 y0 x1 y1 x2 y2 col cbox[0] cbox[1] cbox[2] cbox[3] cbox[4]
+    end
+
+    // 3. Strokes in (lay, bnd)
+    for si in 0..(fl.stroke_count)
+      off = si * 64
+      flags = __sw_rd_u32 sp (off + 56)
+      if (ui_gpu_flags_layer flags) != lay || (ui_gpu_flags_band flags) != bnd; continue; end
+      __sw_resolve_clip fl flags fb_out.width fb_out.height cbox
+      x0 = i64_from_f32 ((__sw_rd_f32 sp (off + 0)) + 0.5f32)
+      y0 = i64_from_f32 ((__sw_rd_f32 sp (off + 4)) + 0.5f32)
+      x1 = i64_from_f32 ((__sw_rd_f32 sp (off + 8)) + 0.5f32)
+      y1 = i64_from_f32 ((__sw_rd_f32 sp (off + 12)) + 0.5f32)
+      x2 = i64_from_f32 ((__sw_rd_f32 sp (off + 16)) + 0.5f32)
+      y2 = i64_from_f32 ((__sw_rd_f32 sp (off + 20)) + 0.5f32)
+      sw_w = i64_from_f32 ((__sw_rd_f32 sp (off + 24)) + 0.5f32)
+      fea  = i64_from_f32 ((__sw_rd_f32 sp (off + 28)) + 0.5f32)
+      col  = __sw_rd_f16_rgba sp (off + 32)
+      ui_sw_draw_quad_bezier fb_out x0 y0 x1 y1 x2 y2 sw_w UI_CAP_ROUND fea col cbox[0] cbox[1] cbox[2] cbox[3] cbox[4]
+    end
+
+    // 4. Images in (lay, bnd)
+    for ii in 0..(fl.image_count)
+      off = ii * 64
+      flags = __sw_rd_u32 ip (off + 60)
+      if (ui_gpu_flags_layer flags) != lay || (ui_gpu_flags_band flags) != bnd; continue; end
+      tid = __sw_rd_u32 ip (off + 56)
+      tex = ui_sw_tex_get tex_store tid
+      if tex == 0; continue; end
+      __sw_resolve_clip fl flags fb_out.width fb_out.height cbox
+      rx = i64_from_f32 ((__sw_rd_f32 ip (off + 0)) + 0.5f32)
+      ry = i64_from_f32 ((__sw_rd_f32 ip (off + 4)) + 0.5f32)
+      rw = i64_from_f32 ((__sw_rd_f32 ip (off + 8)) + 0.5f32)
+      rh = i64_from_f32 ((__sw_rd_f32 ip (off + 12)) + 0.5f32)
+      u0 = i64_from_f32 ((__sw_rd_f32 ip (off + 16)) * 1024.0f32 + 0.5f32)
+      v0 = i64_from_f32 ((__sw_rd_f32 ip (off + 20)) * 1024.0f32 + 0.5f32)
+      u1 = i64_from_f32 ((__sw_rd_f32 ip (off + 24)) * 1024.0f32 + 0.5f32)
+      v1 = i64_from_f32 ((__sw_rd_f32 ip (off + 28)) * 1024.0f32 + 0.5f32)
+      tint = __sw_rd_f16_rgba ip (off + 48)
+      ui_sw_draw_image fb_out tex rx ry rw rh u0 v0 u1 v1 tint cbox[0] cbox[1] cbox[2] cbox[3] cbox[4]
+    end
+  end
+  return 0
+end
+
+// `UiRenderBackend` callback for `ui_render_dispatch_offscreen` (zero `io`, zero `trap`!).
+fn __ui_sw_render_backend_cb (ctx_raw: i64, fl_raw: i64, fb_raw: i64) -> i64 effects(read,write,alloc)
+  ts:UiSwTextureStore = ctx_raw
+  fl:UiFrameBuffers = fl_raw
+  fb:UiFramebuffer = fb_raw
+  return ui_sw_render_frame_buffers fb fl ts
+end
+
+fn ui_sw_render_backend (ts: UiSwTextureStore) -> UiRenderBackend effects(read,write,alloc)
+  return ui_render_backend_sw ts (fn_ref(__ui_sw_render_backend_cb))
 end

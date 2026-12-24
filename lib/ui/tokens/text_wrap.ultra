@@ -1,0 +1,423 @@
+// UltraLang Native GUI Toolkit: Font Spec, UTF-8 Grapheme Clusters, Word Wrap & Ellipsis
+// (`ui/tokens/text_wrap`, RFD0033 M2)
+// Pure UltraLang, strictly headless, zero OS FFI, exact 1/64 pt fixed-point metrics.
+
+use ui/core
+use ui/text/bitmap
+
+// --- Font Face & Weight Constants ---
+const UI_FACE_SANS  = 0
+const UI_FACE_MONO  = 1
+const UI_FACE_SERIF = 2
+
+const UI_WEIGHT_REGULAR  = 400
+const UI_WEIGHT_MEDIUM   = 500
+const UI_WEIGHT_SEMIBOLD = 600
+const UI_WEIGHT_BOLD     = 700
+
+struct UiFontSpec
+  size_pt:           i64   // 1/64 pt (default 16 pt = 1024)
+  face:              i64   // UI_FACE_*
+  weight:            i64   // 100..900
+  line_height_fp:    i64   // 1/64 pt (0 = auto)
+  trim_line_height:  i64   // 0/1
+  letter_spacing_fp: i64   // 1/64 pt
+  tabular_digits:    i64   // 0/1
+end
+
+struct UiFontMetrics
+  ascent_fp:      i64
+  descent_fp:     i64
+  leading_fp:     i64
+  line_height_fp: i64
+  cap_height_fp:  i64
+  x_height_fp:    i64
+  char_adv_fp:    i64
+end
+
+fn ui_font_spec_default () -> UiFontSpec effects(write,alloc)
+  fs = alloc UiFontSpec
+  fs.size_pt           = ui_pt 16
+  fs.face              = UI_FACE_MONO
+  fs.weight            = UI_WEIGHT_REGULAR
+  fs.line_height_fp    = 0
+  fs.trim_line_height  = 0
+  fs.letter_spacing_fp = 0
+  fs.tabular_digits    = 0
+  return fs
+end
+
+// Compute deterministic 1/64-pt font metrics from `UiFontSpec`.
+fn ui_font_metrics (spec: UiFontSpec, out: UiFontMetrics) -> i64 effects(read,write)
+  sz = if spec != 0 && spec.size_pt > 0 then spec.size_pt else (ui_pt 16) end
+  // Matches 8x16 bitmap scale when size_pt == 16 pt (char_adv = 8 pt, line_h = 16 pt)
+  out.ascent_fp      = (sz * 13) / 16
+  out.descent_fp     = (sz * 3) / 16
+  out.leading_fp     = if spec != 0 && spec.trim_line_height != 0 then 0 else ((sz * 2) / 16) end
+  auto_lh            = if spec != 0 && spec.trim_line_height != 0 then sz else (out.ascent_fp + out.descent_fp) end
+  out.line_height_fp = if spec != 0 && spec.line_height_fp > 0 then spec.line_height_fp else auto_lh end
+  out.cap_height_fp  = (sz * 11) / 16
+  out.x_height_fp    = (sz * 8) / 16
+  out.char_adv_fp    = sz / 2
+  return 0
+end
+
+// =============================================================================
+// 1. UTF-8 Decoding & UAX #29 Grapheme Cluster Segmentation
+// =============================================================================
+
+// Decode one UTF-8 scalar at `p[pos..len)`. Writes `[codepoint, byte_len]` into `out2`.
+// Malformed bytes decode to U+FFFD with byte_len = 1.
+fn ui_utf8_decode_at (p: i64, len: i64, pos: i64, out2: i64[]) -> i64 effects(read,write)
+  if p == 0 || pos < 0 || pos >= len
+    out2[0] = 0; out2[1] = 0
+    return 0
+  end
+  b0 = ptr_read_u8 p pos
+  if b0 < 0x80
+    out2[0] = b0; out2[1] = 1
+    return 1
+  elif (b0 & 0xE0) == 0xC0 && pos + 1 < len
+    b1 = ptr_read_u8 p (pos + 1)
+    if (b1 & 0xC0) == 0x80
+      cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+      if cp >= 0x80
+        out2[0] = cp; out2[1] = 2
+        return 2
+      end
+    end
+  elif (b0 & 0xF0) == 0xE0 && pos + 2 < len
+    b1 = ptr_read_u8 p (pos + 1)
+    b2 = ptr_read_u8 p (pos + 2)
+    if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80
+      cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      if cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)
+        out2[0] = cp; out2[1] = 3
+        return 3
+      end
+    end
+  elif (b0 & 0xF8) == 0xF0 && pos + 3 < len
+    b1 = ptr_read_u8 p (pos + 1)
+    b2 = ptr_read_u8 p (pos + 2)
+    b3 = ptr_read_u8 p (pos + 3)
+    if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80
+      cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+      if cp >= 0x10000 && cp <= 0x10FFFF
+        out2[0] = cp; out2[1] = 4
+        return 4
+      end
+    end
+  end
+  out2[0] = 0xFFFD; out2[1] = 1
+  return 1
+end
+
+fn ui_cp_is_extend (cp: i64) -> i64 effects(pure)
+  if cp >= 0x0300 && cp <= 0x036F; return 1; end   // Combining Diacritical Marks
+  if cp >= 0x1AB0 && cp <= 0x1AFF; return 1; end   // Combining Diacritical Extended
+  if cp >= 0x1DC0 && cp <= 0x1DFF; return 1; end   // Combining Diacritical Supplement
+  if cp >= 0x20D0 && cp <= 0x20FF; return 1; end   // Combining Marks for Symbols
+  if cp >= 0xFE00 && cp <= 0xFE0F; return 1; end   // Variation Selectors (VS1..VS16)
+  if cp >= 0xFE20 && cp <= 0xFE2F; return 1; end   // Combining Half Marks
+  if cp >= 0x1F3FB && cp <= 0x1F3FF; return 1; end // Emoji Fitzpatrick skin tone modifiers
+  if cp == 0x20E3; return 1; end                   // Combining Enclosing Keycap
+  return 0
+end
+
+fn ui_cp_is_regional_indicator (cp: i64) -> i64 effects(pure)
+  return if cp >= 0x1F1E6 && cp <= 0x1F1FF then 1 else 0 end
+end
+
+// Advance from `pos` to the byte offset of the NEXT grapheme cluster boundary (UAX #29 core).
+fn ui_utf8_next_cluster (p: i64, len: i64, pos: i64) -> i64 effects(read,write,alloc)
+  if p == 0 || pos >= len; return len; end
+  cur = if pos < 0 then 0 else pos end
+  dec = array i64 2
+  ui_utf8_decode_at p len cur dec
+  cp0 = dec[0]
+  adv = dec[1]
+  if adv <= 0; return len; end
+  cur += adv
+
+  // Rule GB3: CR + LF stay in one cluster
+  if cp0 == 13 && cur < len && (ptr_read_u8 p cur) == 10
+    return cur + 1
+  end
+  // Rule GB4: break after CR / LF
+  if cp0 == 13 || cp0 == 10
+    return cur
+  end
+
+  // Regional indicator flag pair (GB12/GB13): pair two consecutive RIs
+  if (ui_cp_is_regional_indicator cp0) != 0 && cur < len
+    ui_utf8_decode_at p len cur dec
+    if (ui_cp_is_regional_indicator dec[0]) != 0
+      cur += dec[1]
+    end
+  end
+
+  // Rule GB9 / GB11: absorb trailing Extend marks and ZWJ (U+200D) + joined emoji scalar
+  while cur < len
+    ui_utf8_decode_at p len cur dec
+    cp = dec[0]
+    bl = dec[1]
+    if bl <= 0; break; end
+    if (ui_cp_is_extend cp) != 0
+      cur += bl
+    elif cp == 0x200D
+      cur += bl
+      if cur < len
+        ui_utf8_decode_at p len cur dec
+        if dec[1] > 0 && dec[0] != 10 && dec[0] != 13
+          cur += dec[1]
+        end
+      end
+    else
+      break
+    end
+  end
+  return cur
+end
+
+// Step backward from `pos` to the start byte offset of the PREVIOUS grapheme cluster.
+fn ui_utf8_prev_cluster (p: i64, len: i64, pos: i64) -> i64 effects(read,write,alloc)
+  if p == 0 || pos <= 0; return 0; end
+  target = if pos > len then len else pos end
+  cur = 0
+  prev = 0
+  while cur < target
+    prev = cur
+    nxt = ui_utf8_next_cluster p len cur
+    if nxt <= cur; break; end
+    cur = nxt
+  end
+  return prev
+end
+
+// Snap an arbitrary byte offset `pos` backward to a valid grapheme cluster boundary.
+fn ui_utf8_snap_cluster (p: i64, len: i64, pos: i64) -> i64 effects(read,write,alloc)
+  if p == 0 || pos <= 0; return 0; end
+  if pos >= len; return len; end
+  cur = 0
+  while cur < len
+    nxt = ui_utf8_next_cluster p len cur
+    if nxt <= cur; return cur; end
+    if pos < nxt; return cur; end
+    cur = nxt
+  end
+  return len
+end
+
+fn ui_utf8_cluster_count (p: i64, len: i64) -> i64 effects(read,write,alloc)
+  if p == 0 || len <= 0; return 0; end
+  cur = 0
+  cnt = 0
+  while cur < len
+    nxt = ui_utf8_next_cluster p len cur
+    if nxt <= cur; break; end
+    cur = nxt
+    cnt += 1
+  end
+  return cnt
+end
+
+// =============================================================================
+// 2. Width Measurement, Word Wrap (`UiTextLayout`), & Ellipsis Truncation
+// =============================================================================
+
+fn __ui_measure_seg_w (spec: UiFontSpec, vt_ptr: i64, p: i64, len: i64) -> i64 effects(read,write,alloc)
+  if p == 0 || len <= 0; return 0; end
+  if vt_ptr != 0
+    wh = array i64 2
+    sc = if spec != 0 && spec.size_pt >= 1024 then (spec.size_pt >> 10) else 1 end
+    ui_text_measure vt_ptr p len sc wh
+    return wh[0]
+  end
+  m = alloc UiFontMetrics
+  ui_font_metrics spec m
+  clusters = ui_utf8_cluster_count p len
+  ls = if spec != 0 then spec.letter_spacing_fp else 0 end
+  extra = if clusters > 1 then ((clusters - 1) * ls) else 0 end
+  return clusters * m.char_adv_fp + extra
+end
+
+struct UiTextLayout
+  line_cnt:   i64
+  line_start: vec   // byte offsets into input text
+  line_len:   vec   // byte lengths
+  line_w_fp:  vec   // 1/64 pt line widths
+  total_w_fp: i64
+  total_h_fp: i64
+  line_h_fp:  i64
+  truncated:  i64   // 1 if clipped by `max_lines`
+end
+
+fn ui_text_layout_new () -> UiTextLayout effects(read,write,alloc)
+  tl = alloc UiTextLayout
+  tl.line_cnt   = 0
+  tl.line_start = vec_new 16
+  tl.line_len   = vec_new 16
+  tl.line_w_fp  = vec_new 16
+  tl.total_w_fp = 0
+  tl.total_h_fp = 0
+  tl.line_h_fp  = ui_pt 16
+  tl.truncated  = 0
+  return tl
+end
+
+fn __ui_tl_push_line (tl: UiTextLayout, st: i64, ln: i64, w_fp: i64) -> i64 effects(read,write,alloc)
+  vec_push tl.line_start st
+  vec_push tl.line_len ln
+  vec_push tl.line_w_fp w_fp
+  tl.line_cnt = tl.line_cnt + 1
+  if w_fp > tl.total_w_fp
+    tl.total_w_fp = w_fp
+  end
+  return 0
+end
+
+// Wrap UTF-8 text into `UiTextLayout` in exact 1/64 pt units.
+// - Respects explicit `\n` breaks
+// - Greedy word-boundary wrapping (breaks on ' ', '\t', '-')
+// - Hard-wraps oversized single tokens on grapheme cluster boundaries (never splits UTF-8!)
+// - `max_w_fp <= 0` means unbounded width (only explicit `\n` breaks)
+// - `max_lines <= 0` means unlimited lines
+fn ui_text_layout_wrap (spec: UiFontSpec, vt_ptr: i64, text_p: i64, text_l: i64, max_w_fp: i64, max_lines: i64) -> UiTextLayout effects(read,write,alloc)
+  tl = ui_text_layout_new
+  m = alloc UiFontMetrics
+  ui_font_metrics spec m
+  tl.line_h_fp = m.line_height_fp
+
+  if text_p == 0 || text_l <= 0
+    __ui_tl_push_line tl 0 0 0
+    tl.total_h_fp = tl.line_h_fp
+    return tl
+  end
+
+  pos = 0
+  while pos <= text_l
+    if max_lines > 0 && tl.line_cnt >= max_lines
+      if pos < text_l; tl.truncated = 1; end
+      break
+    end
+    if pos == text_l
+      // Trailing newline produces an empty final line only if previous char was '\n'
+      if text_l > 0 && (ptr_read_u8 text_p (text_l - 1)) == 10
+        __ui_tl_push_line tl text_l 0 0
+      end
+      break
+    end
+
+    // Find next explicit newline
+    nl = pos
+    while nl < text_l && (ptr_read_u8 text_p nl) != 10
+      nl += 1
+    end
+    seg_end = nl
+    if seg_end > pos && (ptr_read_u8 text_p (seg_end - 1)) == 13
+      seg_end -= 1
+    end
+
+    // Fast path: whole paragraph fits (or unbounded width)
+    seg_w = __ui_measure_seg_w spec vt_ptr (text_p + pos) (seg_end - pos)
+    if max_w_fp <= 0 || seg_w <= max_w_fp
+      __ui_tl_push_line tl pos (seg_end - pos) seg_w
+      pos = if nl < text_l then (nl + 1) else (text_l + 1) end
+      continue
+    end
+
+    // Greedy word wrap within [pos .. seg_end)
+    line_s = pos
+    cur = pos
+    last_break = -1
+    last_break_end = -1
+    while cur < seg_end
+      nxt = ui_utf8_next_cluster text_p seg_end cur
+      if nxt <= cur; break; end
+      cw = __ui_measure_seg_w spec vt_ptr (text_p + line_s) (nxt - line_s)
+      if cw > max_w_fp
+        if last_break >= line_s
+          // Break at last word boundary
+          lw = __ui_measure_seg_w spec vt_ptr (text_p + line_s) (last_break - line_s)
+          __ui_tl_push_line tl line_s (last_break - line_s) lw
+          line_s = last_break_end
+          // Skip leading spaces on the wrapped line
+          while line_s < seg_end && (ptr_read_u8 text_p line_s) == 32
+            line_s += 1
+          end
+          cur = line_s
+          last_break = -1
+          last_break_end = -1
+        else
+          // Single oversized word: hard break on grapheme cluster boundary (always >= 1 cluster!)
+          brk = if cur > line_s then cur else nxt end
+          lw = __ui_measure_seg_w spec vt_ptr (text_p + line_s) (brk - line_s)
+          __ui_tl_push_line tl line_s (brk - line_s) lw
+          line_s = brk
+          cur = line_s
+          last_break = -1
+          last_break_end = -1
+        end
+        if max_lines > 0 && tl.line_cnt >= max_lines
+          if line_s < text_l; tl.truncated = 1; end
+          break
+        end
+      else
+        b = ptr_read_u8 text_p cur
+        if b == 32 || b == 9
+          last_break = cur
+          last_break_end = nxt
+        elif b == 45
+          last_break = nxt
+          last_break_end = nxt
+        end
+        cur = nxt
+      end
+    end
+
+    if (max_lines <= 0 || tl.line_cnt < max_lines) && line_s < seg_end
+      lw = __ui_measure_seg_w spec vt_ptr (text_p + line_s) (seg_end - line_s)
+      __ui_tl_push_line tl line_s (seg_end - line_s) lw
+    end
+    pos = if nl < text_l then (nl + 1) else (text_l + 1) end
+  end
+
+  if tl.line_cnt == 0
+    __ui_tl_push_line tl 0 0 0
+  end
+  tl.total_h_fp = tl.line_cnt * tl.line_h_fp
+  return tl
+end
+
+// Fit single-line text into `max_w_fp` (1/64 pt), appending "..." on grapheme boundary if needed.
+// Writes result into `out` and returns 1 if ellipsized, 0 if original text fit unchanged.
+fn ui_text_fit_ellipsis (spec: UiFontSpec, vt_ptr: i64, text_p: i64, text_l: i64, max_w_fp: i64, out: bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out
+  if text_p == 0 || text_l <= 0; return 0; end
+  full_w = __ui_measure_seg_w spec vt_ptr text_p text_l
+  if max_w_fp <= 0 || full_w <= max_w_fp
+    bytes_push out text_p text_l
+    return 0
+  end
+  ell_w = __ui_measure_seg_w spec vt_ptr "..." 3
+  if ell_w >= max_w_fp
+    bytes_push out "..." 3
+    return 1
+  end
+  budget = max_w_fp - ell_w
+  cur = 0
+  best = 0
+  while cur < text_l
+    nxt = ui_utf8_next_cluster text_p text_l cur
+    if nxt <= cur; break; end
+    w = __ui_measure_seg_w spec vt_ptr text_p nxt
+    if w > budget; break; end
+    best = nxt
+    cur = nxt
+  end
+  if best > 0
+    bytes_push out text_p best
+  end
+  bytes_push out "..." 3
+  return 1
+end

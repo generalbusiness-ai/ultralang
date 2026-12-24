@@ -1,0 +1,374 @@
+// UltraLang Native GUI Toolkit: Generational Authority, 7-Tier LayerPlan & KeyRouter
+// (`ui/routing`, RFD0033 M3)
+// Pure UltraLang, strictly headless, zero OS FFI.
+//
+// Features:
+//   - Generational `UiControlRegistry` (16-bit slot + 16-bit generation, revoke/retire/enable)
+//   - `UiDisplayedLatch` (gates hit-testing/focus to controls actually displayed in last commit)
+//   - 7-tier `UiLayerPlan` (Base..Tooltip) with modal `HitFloor` occlusion & focus-scope trapping
+//   - Hit picking (`UI_LANE_CONTROL`, `UI_LANE_SCROLL`) + `UiEphemera` (hover, press, focus,
+//     focus-visible suppression, drag grip, multi-click count, overscroll stretch)
+//   - `UiKeyRouter` shortcut precedence (capture > focused scope > global) with PASS/TAKE/CAPTURE
+
+use ui/core
+use ui/motion/spring
+
+// --- 7-Tier Layer Stack (RFD0033 §3.1) ---
+const UI_TIER_BASE    = 0
+const UI_TIER_CHROME  = 1
+const UI_TIER_POPOVER = 2
+const UI_TIER_DRAWER  = 3
+const UI_TIER_MODAL   = 4
+const UI_TIER_TOAST   = 5
+const UI_TIER_TOOLTIP = 6
+
+// --- Hit Picking Lanes ---
+const UI_LANE_CONTROL = 0
+const UI_LANE_SCROLL  = 1
+
+// --- Input Dispatch Verdicts ---
+const UI_INPUT_PASS    = 0
+const UI_INPUT_TAKE    = 1
+const UI_INPUT_CAPTURE = 2
+
+// =============================================================================
+// 1. Generational Control Registry (`UiControlRegistry`) & DisplayedLatch
+// =============================================================================
+
+struct UiControlRegistry
+  cap:       i64
+  gen:       vec   // u16 generation per slot (starts at 1)
+  alive:     vec   // 0 = free, 1 = live
+  enabled:   vec   // 0 = disabled, 1 = enabled
+  node_id:   vec   // 64-bit hierarchical Ui node Id
+  tier:      vec   // UI_TIER_*
+  lane:      vec   // UI_LANE_*
+  displayed: vec   // UiDisplayedLatch bit (set on commit, cleared on begin_frame)
+  live_cnt:  i64
+end
+
+fn ui_ctrl_registry_new (cap: i64) -> UiControlRegistry effects(read,write,alloc)
+  c = if cap > 16 then cap else 64 end
+  r = alloc UiControlRegistry
+  r.cap       = c
+  r.gen       = vec_new c
+  r.alive     = vec_new c
+  r.enabled   = vec_new c
+  r.node_id   = vec_new c
+  r.tier      = vec_new c
+  r.lane      = vec_new c
+  r.displayed = vec_new c
+  r.live_cnt  = 0
+  for i in 0..c
+    vec_push r.gen 1
+    vec_push r.alive 0
+    vec_push r.enabled 1
+    vec_push r.node_id 0
+    vec_push r.tier UI_TIER_BASE
+    vec_push r.lane UI_LANE_CONTROL
+    vec_push r.displayed 0
+  end
+  return r
+end
+
+fn ui_ctrl_handle (slot: i64, gen: i64) -> i64 effects(pure)
+  return ((gen & 65535) << 16) | (slot & 65535)
+end
+
+fn ui_ctrl_slot (h: i64) -> i64 effects(pure); return h & 65535; end
+fn ui_ctrl_gen  (h: i64) -> i64 effects(pure); return (h >> 16) & 65535; end
+
+// Allocate a new generational control handle (returns 0 if full).
+fn ui_ctrl_alloc (r: UiControlRegistry, node_id: i64, tier: i64, lane: i64) -> i64 effects(read,write)
+  al:vec = r.alive; gn:vec = r.gen; en:vec = r.enabled
+  ni:vec = r.node_id; tr:vec = r.tier; ln:vec = r.lane; dp:vec = r.displayed
+  for s in 0..(r.cap)
+    if al[s] == 0
+      al[s] = 1
+      en[s] = 1
+      ni[s] = node_id
+      tr[s] = tier
+      ln[s] = lane
+      dp[s] = 0
+      r.live_cnt = r.live_cnt + 1
+      return ui_ctrl_handle s gn[s]
+    end
+  end
+  return 0
+end
+
+fn ui_ctrl_is_valid (r: UiControlRegistry, h: i64) -> i64 effects(read)
+  if r == 0 || h <= 0; return 0; end
+  s = ui_ctrl_slot h
+  if s < 0 || s >= r.cap; return 0; end
+  al:vec = r.alive; gn:vec = r.gen
+  return if al[s] != 0 && gn[s] == (ui_ctrl_gen h) then 1 else 0 end
+end
+
+fn ui_ctrl_set_enabled (r: UiControlRegistry, h: i64, en_flag: i64) -> i64 effects(read,write)
+  if (ui_ctrl_is_valid r h) == 0; return 0; end
+  s = ui_ctrl_slot h
+  en:vec = r.enabled
+  en[s] = if en_flag != 0 then 1 else 0 end
+  return 1
+end
+
+fn ui_ctrl_is_enabled (r: UiControlRegistry, h: i64) -> i64 effects(read)
+  if (ui_ctrl_is_valid r h) == 0; return 0; end
+  en:vec = r.enabled
+  return en[ui_ctrl_slot h]
+end
+
+// Revoke/retire a handle, bumping its generation so stale handles NEVER alias a recycled slot!
+fn ui_ctrl_retire (r: UiControlRegistry, h: i64) -> i64 effects(read,write)
+  if (ui_ctrl_is_valid r h) == 0; return 0; end
+  s = ui_ctrl_slot h
+  al:vec = r.alive; gn:vec = r.gen; dp:vec = r.displayed
+  al[s] = 0
+  dp[s] = 0
+  ng = (gn[s] + 1) & 65535
+  gn[s] = if ng == 0 then 1 else ng end
+  r.live_cnt = r.live_cnt - 1
+  return 1
+end
+
+// DisplayedLatch: reset latch on frame begin, latch displayed handles on Shown commit.
+fn ui_ctrl_latch_begin (r: UiControlRegistry) -> i64 effects(read,write)
+  dp:vec = r.displayed
+  for i in 0..(r.cap); dp[i] = 0; end
+  return 0
+end
+
+fn ui_ctrl_latch_mark (r: UiControlRegistry, h: i64) -> i64 effects(read,write)
+  if (ui_ctrl_is_valid r h) == 0; return 0; end
+  dp:vec = r.displayed
+  dp[ui_ctrl_slot h] = 1
+  return 1
+end
+
+fn ui_ctrl_is_displayed (r: UiControlRegistry, h: i64) -> i64 effects(read)
+  if (ui_ctrl_is_valid r h) == 0; return 0; end
+  dp:vec = r.displayed
+  return dp[ui_ctrl_slot h]
+end
+
+// =============================================================================
+// 2. 7-Tier LayerPlan (Modal HitFloor Occlusion & Focus Scope Trapping)
+// =============================================================================
+
+struct UiLayerPlan
+  tier_open:   vec   // 7 slots: active count per tier (0..6)
+  hit_floor:   i64   // minimum tier eligible to receive pointer hits (0 normally, 4 when Modal open!)
+  focus_scope: i64   // active focus-trap root Id (0 = global)
+end
+
+fn ui_layer_plan_new () -> UiLayerPlan effects(read,write,alloc)
+  lp = alloc UiLayerPlan
+  v = vec_new 7
+  for i in 0..7; vec_push v 0; end
+  lp.tier_open   = v
+  lp.hit_floor   = UI_TIER_BASE
+  lp.focus_scope = 0
+  return lp
+end
+
+fn ui_layer_plan_reset (lp: UiLayerPlan) -> i64 effects(read,write)
+  to:vec = lp.tier_open
+  for i in 0..7; to[i] = 0; end
+  lp.hit_floor   = UI_TIER_BASE
+  lp.focus_scope = 0
+  return 0
+end
+
+// Register an open layer at `tier`; modals (`UI_TIER_MODAL`) raise `hit_floor` and trap focus!
+fn ui_layer_open (lp: UiLayerPlan, tier: i64, modal_occlude: i64, scope_id: i64) -> i64 effects(read,write)
+  t = ui_clamp_i64 tier UI_TIER_BASE UI_TIER_TOOLTIP
+  to:vec = lp.tier_open
+  to[t] = to[t] + 1
+  if (modal_occlude != 0 || t == UI_TIER_MODAL) && t > lp.hit_floor
+    lp.hit_floor = t
+    if scope_id != 0
+      lp.focus_scope = scope_id
+    end
+  end
+  return lp.hit_floor
+end
+
+fn ui_layer_can_hit (lp: UiLayerPlan, tier: i64) -> i64 effects(read)
+  if lp == 0; return 1; end
+  return if tier >= lp.hit_floor then 1 else 0 end
+end
+
+// Check whether a registered control is eligible for pointer/keyboard interaction under `LayerPlan`.
+fn ui_route_can_interact (reg: UiControlRegistry, lp: UiLayerPlan, h: i64) -> i64 effects(read)
+  if (ui_ctrl_is_valid reg h) == 0; return 0; end
+  s = ui_ctrl_slot h
+  en:vec = reg.enabled; dp:vec = reg.displayed; tr:vec = reg.tier
+  if en[s] == 0 || dp[s] == 0; return 0; end
+  return ui_layer_can_hit lp tr[s]
+end
+
+// =============================================================================
+// 3. Interaction Ephemera (Hover, Press, Focus-Visible, Drag Grip, Multi-Click)
+// =============================================================================
+
+struct UiEphemera
+  hover_h:        i64
+  press_h:        i64
+  focus_h:        i64
+  focus_visible:  i64   // 1 when keyboard-navigated, suppressed (0) on pointer click
+  drag_active:    i64
+  drag_start_x:   i64   // 1/64 pt
+  drag_start_y:   i64
+  drag_dx:        i64
+  drag_dy:        i64
+  click_count:    i64
+  last_click_h:   i64
+  last_click_ms:  i64
+  overscroll_y:   f64
+end
+
+fn ui_ephemera_new () -> UiEphemera effects(write,alloc)
+  e = alloc UiEphemera
+  e.hover_h = 0; e.press_h = 0; e.focus_h = 0
+  e.focus_visible = 0
+  e.drag_active = 0; e.drag_start_x = 0; e.drag_start_y = 0; e.drag_dx = 0; e.drag_dy = 0
+  e.click_count = 0; e.last_click_h = 0; e.last_click_ms = -10000
+  e.overscroll_y = 0.0
+  return e
+end
+
+fn ui_ephemera_on_pointer_down (e: UiEphemera, h: i64, x_fp: i64, y_fp: i64, now_ms: i64) -> i64 effects(read,write)
+  e.press_h = h
+  e.focus_h = h
+  e.focus_visible = 0   // pointer click suppresses keyboard focus ring
+  e.drag_active = 1
+  e.drag_start_x = x_fp
+  e.drag_start_y = y_fp
+  e.drag_dx = 0
+  e.drag_dy = 0
+  if h != 0 && h == e.last_click_h && (now_ms - e.last_click_ms) <= 400
+    e.click_count = e.click_count + 1
+  else
+    e.click_count = 1
+  end
+  e.last_click_h = h
+  e.last_click_ms = now_ms
+  return e.click_count
+end
+
+fn ui_ephemera_on_pointer_move (e: UiEphemera, h: i64, x_fp: i64, y_fp: i64) -> i64 effects(read,write)
+  e.hover_h = h
+  if e.drag_active != 0
+    e.drag_dx = x_fp - e.drag_start_x
+    e.drag_dy = y_fp - e.drag_start_y
+  end
+  return 0
+end
+
+fn ui_ephemera_on_pointer_up (e: UiEphemera, h: i64) -> i64 effects(read,write)
+  clicked = if e.press_h != 0 && e.press_h == h then 1 else 0 end
+  e.press_h = 0
+  e.drag_active = 0
+  return clicked
+end
+
+fn ui_ephemera_on_key_focus (e: UiEphemera, h: i64) -> i64 effects(read,write)
+  e.focus_h = h
+  e.focus_visible = if h != 0 then 1 else 0 end
+  return e.focus_visible
+end
+
+fn ui_ephemera_overscroll (e: UiEphemera, raw_over: f64, view_h: f64) -> f64 effects(read,write)
+  e.overscroll_y = ui_rubber_band raw_over view_h 0.55
+  return e.overscroll_y
+end
+
+// =============================================================================
+// 4. KeyRouter Shortcut Precedence (Capture > Focused Scope > Global)
+// =============================================================================
+
+struct UiKeyRouter
+  count:       i64
+  key_code:    vec
+  mods:        vec
+  scope_id:    vec   // 0 = global, >0 = scoped to focus_scope/focus_h
+  priority:    vec   // higher wins on tie
+  msg_tag:     vec
+  capture_id:  i64   // active capture handler (0 = none)
+  capture_tag: i64
+end
+
+fn ui_key_router_new () -> UiKeyRouter effects(read,write,alloc)
+  kr = alloc UiKeyRouter
+  kr.count = 0
+  kr.key_code = vec_new 32; kr.mods = vec_new 32
+  kr.scope_id = vec_new 32; kr.priority = vec_new 32; kr.msg_tag = vec_new 32
+  kr.capture_id = 0; kr.capture_tag = 0
+  return kr
+end
+
+fn ui_key_router_clear (kr: UiKeyRouter) -> i64 effects(read,write)
+  kr.count = 0
+  vec_clear kr.key_code; vec_clear kr.mods; vec_clear kr.scope_id
+  vec_clear kr.priority; vec_clear kr.msg_tag
+  return 0
+end
+
+fn ui_key_router_bind (kr: UiKeyRouter, key: i64, mods: i64, scope_id: i64, priority: i64, msg_tag: i64) -> i64 effects(read,write,alloc)
+  vec_push kr.key_code key
+  vec_push kr.mods mods
+  vec_push kr.scope_id scope_id
+  vec_push kr.priority priority
+  vec_push kr.msg_tag msg_tag
+  kr.count = kr.count + 1
+  return kr.count - 1
+end
+
+fn ui_key_router_set_capture (kr: UiKeyRouter, scope_id: i64, msg_tag: i64) -> i64 effects(write)
+  kr.capture_id = scope_id
+  kr.capture_tag = msg_tag
+  return 0
+end
+
+// Dispatch `(key, mods)` with strict precedence:
+//   1. Active capture (`UI_INPUT_CAPTURE`)
+//   2. Focused scope / modal scope (`UI_INPUT_TAKE`)
+//   3. Global shortcut (`UI_INPUT_TAKE`)
+// Writes matched `msg_tag` into `out_tag[0]` and returns `UI_INPUT_{PASS,TAKE,CAPTURE}`.
+fn ui_key_router_dispatch (kr: UiKeyRouter, lp: UiLayerPlan, focused_scope: i64, key: i64, mods: i64, out_tag: i64[]) -> i64 effects(read,write)
+  out_tag[0] = 0
+  if kr.capture_id != 0
+    out_tag[0] = kr.capture_tag
+    return UI_INPUT_CAPTURE
+  end
+
+  active_scope = if lp != 0 && lp.focus_scope != 0 then lp.focus_scope else focused_scope end
+  kc:vec = kr.key_code; md:vec = kr.mods; sc:vec = kr.scope_id; pr:vec = kr.priority; mt:vec = kr.msg_tag
+
+  best_tag = 0
+  best_score = -1
+  for i in 0..(kr.count)
+    if kc[i] != key || md[i] != mods; continue; end
+    sid = sc[i]
+    // When a modal focus scope is active, block global shortcuts outside the modal!
+    if lp != 0 && lp.focus_scope != 0 && sid != lp.focus_scope
+      continue
+    end
+    score = -1
+    if sid != 0 && sid == active_scope
+      score = 10000 + pr[i]
+    elif sid == 0
+      score = pr[i]
+    end
+    if score > best_score
+      best_score = score
+      best_tag = mt[i]
+    end
+  end
+  if best_score >= 0
+    out_tag[0] = best_tag
+    return UI_INPUT_TAKE
+  end
+  return UI_INPUT_PASS
+end

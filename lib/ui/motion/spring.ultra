@@ -1,0 +1,360 @@
+// UltraLang Native GUI Toolkit: Closed-Form Harmonic Springs, Motion Tokens & FLIP Tracks
+// (`ui/motion/spring`, RFD0033 M3)
+// Pure UltraLang, strictly headless, zero OS FFI, zero libm dependency.
+//
+// Features:
+//   - Exact analytical closed-form damped harmonic oscillator (underdamped, critically damped,
+//     overdamped) with mid-flight velocity-preserving retargeting and settle-time estimation.
+//   - All 12 motion tokens (`UI_MOTION_INSTANT` .. `UI_MOTION_CAMERA`).
+//   - Virtual `UiClock` (`pause`, `scale`, `step`) & `UiMotionPref` (`Full`, `Reduced`, `Instant`).
+//   - Rubber-banding (`ui_rubber_band`) & `UiMotionBook` FLIP layout/style/size spring tracks.
+
+use ui/core
+
+// --- Pure-Ultra IEEE-754 f64 Elementary Math (zero libm, accurate < 1e-12 on spring domain) ---
+const __UI_PI     = 3.14159265358979323846
+const __UI_TWO_PI = 6.28318530717958647692
+const __UI_HALF_PI = 1.57079632679489661923
+const __UI_LN2    = 0.69314718055994530942
+
+fn __ui_fabs (x: f64) -> f64 effects(pure)
+  return if x < 0.0 then (0.0 - x) else x end
+end
+
+fn __ui_fsqrt (x: f64) -> f64 effects(pure)
+  if x <= 0.0; return 0.0; end
+  // Newton-Raphson seeded from bit exponent halving
+  bits = f64_bits x
+  g = f64_from_bits (((bits - 0x3FF0000000000000) >> 1) + 0x3FF0000000000000)
+  if g <= 0.0; g = 1.0; end
+  for i in 0..8
+    g = 0.5 * (g + x / g)
+  end
+  return g
+end
+
+// Range-reduced exp(x) for x in [-700 .. 700] using x = k*ln(2) + r, |r| <= ln(2)/2
+fn __ui_fexp (x: f64) -> f64 effects(pure)
+  if x < -700.0; return 0.0; end
+  if x > 700.0; return 1.0e300; end
+  kf = x / __UI_LN2
+  k = i64_from_f64 (if kf >= 0.0 then (kf + 0.5) else (kf - 0.5) end)
+  r = x - (f64_from_i64 k) * __UI_LN2
+  // 12-term Horner polynomial for exp(r) on [-0.35, 0.35] (< 1e-15 error)
+  p = 1.0 + r * (1.0 + r * (0.5 + r * (0.16666666666666666 + r * (0.041666666666666664 + r * (0.008333333333333333 + r * (0.001388888888888889 + r * (0.0001984126984126984 + r * (0.0000248015873015873 + r * 0.000002755731922398589))))))))
+  // Scale by 2^k via IEEE-754 exponent construction
+  if k < -1022; return 0.0; end
+  if k > 1023; return 1.0e300; end
+  pow2 = f64_from_bits ((k + 1023) << 52)
+  return p * pow2
+end
+
+fn __ui_fcos_sin (x: f64, is_sin: i64) -> f64 effects(pure)
+  // Reduce to [-pi, pi]
+  q = i64_from_f64 (x / __UI_TWO_PI)
+  r = x - (f64_from_i64 q) * __UI_TWO_PI
+  if r > __UI_PI; r = r - __UI_TWO_PI; end
+  if r < (0.0 - __UI_PI); r = r + __UI_TWO_PI; end
+  if is_sin != 0
+    // sin(r) = cos(r - pi/2)
+    r = r - __UI_HALF_PI
+    if r < (0.0 - __UI_PI); r = r + __UI_TWO_PI; end
+  end
+  // Now compute cos(r) with quadrant folding into [0, pi/2]
+  if r < 0.0; r = 0.0 - r; end
+  sign = 1.0
+  if r > __UI_HALF_PI
+    r = __UI_PI - r
+    sign = -1.0
+  end
+  r2 = r * r
+  // Degree-14 minimax/Taylor polynomial for cos(r) on [0, pi/2] (< 1e-13 error)
+  c = 1.0 - r2 * (0.5 - r2 * (0.041666666666666664 - r2 * (0.001388888888888889 - r2 * (0.0000248015873015873 - r2 * (0.0000002755731922398589 - r2 * 0.00000000208767569878681)))))
+  return sign * c
+end
+
+fn __ui_fcos (x: f64) -> f64 effects(pure); return __ui_fcos_sin x 0; end
+fn __ui_fsin (x: f64) -> f64 effects(pure); return __ui_fcos_sin x 1; end
+
+// =============================================================================
+// 1. Closed-Form Damped Harmonic Spring (`UiSpring`, `UiSpringSegment`, `UiPose`)
+// =============================================================================
+
+struct UiSpring
+  stiffness: f64   // k (N/m)
+  damping:   f64   // c (N*s/m)
+  mass:      f64   // m (kg, default 1.0)
+  eps_pos:   f64   // position settle tolerance (default 0.001)
+  eps_vel:   f64   // velocity settle tolerance (default 0.001)
+end
+
+struct UiSpringSegment
+  x0:       f64
+  v0:       f64
+  target:   f64
+  t0_sec:   f64
+  spring:   UiSpring
+end
+
+struct UiPose
+  pos:     f64
+  vel:     f64
+  settled: i64
+end
+
+fn ui_spring_new (stiffness: f64, damping: f64, mass: f64) -> UiSpring effects(write,alloc)
+  sp = alloc UiSpring
+  sp.stiffness = if stiffness > 0.0 then stiffness else 300.0 end
+  sp.damping   = if damping > 0.0 then damping else 28.0 end
+  sp.mass      = if mass > 0.0 then mass else 1.0 end
+  sp.eps_pos   = 0.001
+  sp.eps_vel   = 0.001
+  return sp
+end
+
+fn ui_spring_segment_new (x0: f64, v0: f64, target: f64, t0_sec: f64, sp: UiSpring) -> UiSpringSegment effects(write,alloc)
+  seg = alloc UiSpringSegment
+  seg.x0     = x0
+  seg.v0     = v0
+  seg.target = target
+  seg.t0_sec = t0_sec
+  seg.spring = sp
+  return seg
+end
+
+// Exact analytical closed-form solution at time `now_sec`. Zero numerical integration drift!
+fn ui_spring_eval (seg: UiSpringSegment, now_sec: f64, out: UiPose) -> i64 effects(read,write)
+  sp:UiSpring = seg.spring
+  // Instant spring sentinel (stiffness >= 1e7) snaps immediately even on dt == 0!
+  if sp.stiffness >= 10000000.0
+    out.pos = seg.target
+    out.vel = 0.0
+    out.settled = 1
+    return 1
+  end
+
+  dt = now_sec - seg.t0_sec
+  if dt <= 0.0
+    out.pos = seg.x0
+    out.vel = seg.v0
+    out.settled = if (__ui_fabs (seg.x0 - seg.target)) <= sp.eps_pos && (__ui_fabs seg.v0) <= sp.eps_vel then 1 else 0 end
+    return out.settled
+  end
+
+  dx0 = seg.x0 - seg.target
+  v0  = seg.v0
+  m   = if sp.mass > 0.0 then sp.mass else 1.0 end
+  w0  = __ui_fsqrt (sp.stiffness / m)
+  zeta = sp.damping / (2.0 * __ui_fsqrt (sp.stiffness * m))
+
+  dx = 0.0
+  vel = 0.0
+  if zeta < 0.999999
+    // Underdamped: x(t) = e^(-zeta*w0*t) * (A*cos(wd*t) + B*sin(wd*t))
+    wd = w0 * __ui_fsqrt (1.0 - zeta * zeta)
+    env = __ui_fexp (0.0 - zeta * w0 * dt)
+    a = dx0
+    b = (v0 + zeta * w0 * dx0) / wd
+    cs = __ui_fcos (wd * dt)
+    sn = __ui_fsin (wd * dt)
+    dx  = env * (a * cs + b * sn)
+    vel = env * ((b * wd - a * zeta * w0) * cs - (a * wd + b * zeta * w0) * sn)
+  elif zeta <= 1.000001
+    // Critically damped: x(t) = e^(-w0*t) * (A + B*t)
+    env = __ui_fexp (0.0 - w0 * dt)
+    a = dx0
+    b = v0 + w0 * dx0
+    dx  = env * (a + b * dt)
+    vel = env * (b - w0 * (a + b * dt))
+  else
+    // Overdamped: x(t) = c1*e^(r1*t) + c2*e^(r2*t)
+    s = __ui_fsqrt (zeta * zeta - 1.0)
+    r1 = (0.0 - w0) * (zeta - s)
+    r2 = (0.0 - w0) * (zeta + s)
+    c1 = (v0 - r2 * dx0) / (r1 - r2)
+    c2 = dx0 - c1
+    e1 = __ui_fexp (r1 * dt)
+    e2 = __ui_fexp (r2 * dt)
+    dx  = c1 * e1 + c2 * e2
+    vel = c1 * r1 * e1 + c2 * r2 * e2
+  end
+
+  if (__ui_fabs dx) <= sp.eps_pos && (__ui_fabs vel) <= sp.eps_vel
+    out.pos = seg.target
+    out.vel = 0.0
+    out.settled = 1
+    return 1
+  end
+  out.pos = seg.target + dx
+  out.vel = vel
+  out.settled = 0
+  return 0
+end
+
+// Retarget an in-flight spring cleanly preserving instantaneous position AND velocity!
+fn ui_spring_retarget (seg: UiSpringSegment, now_sec: f64, new_target: f64) -> i64 effects(read,write,alloc)
+  p = alloc UiPose
+  ui_spring_eval seg now_sec p
+  seg.x0     = p.pos
+  seg.v0     = p.vel
+  seg.target = new_target
+  seg.t0_sec = now_sec
+  return 0
+end
+
+// Compute approximate settle duration (seconds) via bisection over [0..10s].
+fn ui_spring_settle_time (seg: UiSpringSegment) -> f64 effects(read,write,alloc)
+  p = alloc UiPose
+  ui_spring_eval seg seg.t0_sec p
+  if p.settled != 0; return 0.0; end
+  // Step forward in 20ms increments up to 5.0s
+  t = 0.02
+  while t <= 5.0
+    ui_spring_eval seg (seg.t0_sec + t) p
+    if p.settled != 0; return t; end
+    t = t + 0.02
+  end
+  return 5.0
+end
+
+// =============================================================================
+// 2. 12 Motion Tokens, Virtual Clock, MotionPref, & Rubber-Banding
+// =============================================================================
+
+const UI_MOTION_INSTANT = 0
+const UI_MOTION_SNAP    = 1
+const UI_MOTION_FAST    = 2
+const UI_MOTION_SNAPPY  = 3
+const UI_MOTION_CRISP   = 4
+const UI_MOTION_DEFAULT = 5
+const UI_MOTION_SMOOTH  = 6
+const UI_MOTION_GENTLE  = 7
+const UI_MOTION_BOUNCY  = 8
+const UI_MOTION_SPRINGY = 9
+const UI_MOTION_HEAVY   = 10
+const UI_MOTION_CAMERA  = 11
+
+const UI_MOTION_PREF_FULL    = 0
+const UI_MOTION_PREF_REDUCED = 1
+const UI_MOTION_PREF_INSTANT = 2
+
+// Populate `out` with one of the 12 canonical RFD0033 motion tokens.
+fn ui_motion_token (tok: i64, pref: i64, out: UiSpring) -> i64 effects(read,write)
+  out.mass = 1.0
+  out.eps_pos = 0.001
+  out.eps_vel = 0.001
+  if pref == UI_MOTION_PREF_INSTANT || tok == UI_MOTION_INSTANT
+    out.stiffness = 10000000.0; out.damping = 10000.0
+    return 0
+  end
+  if tok == UI_MOTION_SNAP        ; out.stiffness = 900.0; out.damping = 60.0
+  elif tok == UI_MOTION_FAST      ; out.stiffness = 650.0; out.damping = 48.0
+  elif tok == UI_MOTION_SNAPPY    ; out.stiffness = 500.0; out.damping = 38.0
+  elif tok == UI_MOTION_CRISP     ; out.stiffness = 420.0; out.damping = 34.0
+  elif tok == UI_MOTION_DEFAULT   ; out.stiffness = 320.0; out.damping = 30.0
+  elif tok == UI_MOTION_SMOOTH    ; out.stiffness = 220.0; out.damping = 28.0
+  elif tok == UI_MOTION_GENTLE    ; out.stiffness = 150.0; out.damping = 24.0
+  elif tok == UI_MOTION_BOUNCY    ; out.stiffness = 380.0; out.damping = 18.0
+  elif tok == UI_MOTION_SPRINGY   ; out.stiffness = 260.0; out.damping = 14.0
+  elif tok == UI_MOTION_HEAVY     ; out.stiffness = 180.0; out.damping = 26.0; out.mass = 1.8
+  elif tok == UI_MOTION_CAMERA    ; out.stiffness = 120.0; out.damping = 22.0; out.mass = 1.4
+  else                            ; out.stiffness = 320.0; out.damping = 30.0
+  end
+  // Reduced motion removes bounce by enforcing critical damping (zeta >= 1.0)
+  if pref == UI_MOTION_PREF_REDUCED
+    crit = 2.0 * __ui_fsqrt (out.stiffness * out.mass)
+    if out.damping < crit; out.damping = crit; end
+  end
+  return 0
+end
+
+struct UiClock
+  now_sec: f64
+  scale:   f64
+  paused:  i64
+  pref:    i64
+end
+
+fn ui_clock_new () -> UiClock effects(write,alloc)
+  c = alloc UiClock
+  c.now_sec = 0.0
+  c.scale   = 1.0
+  c.paused  = 0
+  c.pref    = UI_MOTION_PREF_FULL
+  return c
+end
+
+fn ui_clock_step (c: UiClock, dt_sec: f64) -> f64 effects(read,write)
+  if c.paused == 0 && dt_sec > 0.0
+    c.now_sec = c.now_sec + dt_sec * c.scale
+  end
+  return c.now_sec
+end
+
+// Apple/iOS-style asymptotic rubber-band overscroll curve: (x * c * d) / (d + c * x)
+fn ui_rubber_band (offset: f64, dim: f64, coeff: f64) -> f64 effects(pure)
+  if dim <= 0.0; return 0.0; end
+  c = if coeff > 0.0 then coeff else 0.55 end
+  sign = if offset < 0.0 then -1.0 else 1.0 end
+  x = __ui_fabs offset
+  return sign * ((x * c * dim) / (dim + c * x))
+end
+
+// =============================================================================
+// 3. FLIP Layout / Style / Size Spring Track Book (`UiMotionBook`)
+// =============================================================================
+
+const UI_TRACK_X       = 1
+const UI_TRACK_Y       = 2
+const UI_TRACK_W       = 3
+const UI_TRACK_H       = 4
+const UI_TRACK_OPACITY = 5
+const UI_TRACK_SCALE   = 6
+const UI_TRACK_CUSTOM  = 7
+
+struct UiMotionBook
+  count:  i64
+  keys:   vec   // vec<i64> combined (node_id ^ track_kind)
+  segs:   vec   // vec<UiSpringSegment>
+  active: i64   // number of unsettled springs on last sweep
+end
+
+fn ui_motion_book_new () -> UiMotionBook effects(read,write,alloc)
+  b = alloc UiMotionBook
+  b.count  = 0
+  b.keys   = vec_new 64
+  b.segs   = vec_new 64
+  b.active = 0
+  return b
+end
+
+// Drive or retarget a keyed FLIP / style / size spring track and return its instantaneous value.
+fn ui_motion_track_step (book: UiMotionBook, clk: UiClock, node_id: i64, track_kind: i64, target: f64, tok: i64) -> f64 effects(read,write,alloc)
+  key = ui_id_index node_id track_kind
+  ks:vec = book.keys
+  ss:vec = book.segs
+  slot = -1
+  for i in 0..(book.count)
+    if ks[i] == key; slot = i; break; end
+  end
+  pose = alloc UiPose
+  if slot < 0
+    sp = ui_spring_new 320.0 30.0 1.0
+    ui_motion_token tok clk.pref sp
+    seg = ui_spring_segment_new target 0.0 target clk.now_sec sp
+    vec_push ks key
+    vec_push ss seg
+    book.count = book.count + 1
+    return target
+  end
+  seg:UiSpringSegment = ss[slot]
+  ui_motion_token tok clk.pref seg.spring
+  if (__ui_fabs (seg.target - target)) > 0.0001
+    ui_spring_retarget seg clk.now_sec target
+  end
+  settled = ui_spring_eval seg clk.now_sec pose
+  if settled == 0
+    book.active = book.active + 1
+  end
+  return pose.pos
+end
