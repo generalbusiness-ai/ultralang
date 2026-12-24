@@ -148,7 +148,7 @@ case "$HOST" in
     done
     # macOS tar resolves to this exact system image on current hosted images.
     if [ -x /usr/bin/bsdtar ]; then printf ' (literal "/usr/bin/bsdtar")' >> "$OUT/tests.sb"; fi
-    printf ' (regex #"^(/private)?/tmp/ultra_pt_[a-z0-9_]+_[0-9]+/"))\n' >> "$OUT/tests.sb"
+    printf ' (regex #"^(/private)?/tmp/ultra_pt_[a-z0-9_]+_[0-9]+/") (regex #"^(/private)?/tmp/ultra_[a-z0-9_]+\\.bin$"))\n' >> "$OUT/tests.sb"
     FORBIDDEN='python[0-9.]*|pypy[0-9.]*|node|bun|rustc|cargo|rust-lld|cc|clang[+]*|gcc|g[+][+]|c[+][+]|ld|as|ar|xcrun|lipo|codesign|sha256sum|openssl'
     for profile in "$OUT/supplemental.sb" "$OUT/tests.sb"; do
       denied=$FORBIDDEN
