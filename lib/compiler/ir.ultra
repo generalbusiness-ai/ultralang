@@ -107,6 +107,8 @@ struct UltraEnv
   prev_range_done_fns: i64
   verify_opt: i64
   fn_frame_bytes: i64
+  observed_reg: i64
+  prev_observed_reg: i64
 end
 
 struct __UComp
@@ -202,6 +204,9 @@ struct __UComp
   cur_fn_is_pure: i64
   cur_fn_bound: i64
   cur_fn_id: i64
+  // Active during tx lowering, then recorded for activation.
+  tx_status: i64
+  tx_fid: i64
   // Struct field type metadata
   field_kind: i64
   // Protocol schema & variant metadata
@@ -377,6 +382,7 @@ fn ultra_new () effects(write,alloc)
   u.reg_name_len = vec_new 16
   u.reg_init = vec_new 16
   u.reg_count = 0
+  u.observed_reg = -1
   u.const_vals = vec_new 64
   u.const_off = vec_new 16
   u.const_len = vec_new 16
@@ -8647,6 +8653,9 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     if c.had_err != 0; return 0; end
     z0 = __u_alloc_tmp c
     __u_emit c 1 z0 0 0
+    if c.tx_status >= 0
+      __u_emit c 32 -1 z0 0
+    end
     __u_emit c 30 z0 0 0
     npj_g = vec_len pjs_g
     for pj_i in 0..npj_g; __u_patch_jmp c pjs_g[pj_i] (vec_len cv); end
@@ -12439,6 +12448,42 @@ fn __uf_lower_scoped (src_p, src_l, out:bytes, err_buf, headers:vec) effects(rea
   bytes_push out "  return 0\nend\n" 15
   return 1
 
+// One status bit belongs to one invocation. Check the original body before
+// optimization can inline a call or remove a loop. Keep only scalar ops,
+// forward branches, returns and register access.
+fn __u_finish_observed_tx (c:__UComp, stop) effects(read,write,alloc)
+  status = c.tx_status
+  c.tx_status = -1
+  code:vec = c.code
+  pc = vec_get c.fn_pc c.tx_fid
+  wrote = 0
+  while pc < stop
+    op = code[pc]
+    reason = 0
+    // Source register IDs are nonnegative. Only the stores from entry and
+    // failed guards have a pending destination. Resolve it before activation.
+    if op == 32 && code[pc + 1] == -1
+      // The first such store is at entry. Each later one is a failed guard.
+      if wrote != 0
+        reason = "observed tx requires guards before register writes"
+      end
+      code[pc + 1] = status
+    elif (op == 31 && code[pc + 2] == status) || (op == 32 && code[pc + 1] == status)
+      reason = "observed tx cannot access its status register"
+    elif op == 32
+      wrote = 1
+    elif op < 1 || op == 28 || op == 29 || (op > 32 && (op < 48 || op > 52)) || ((op == 26 || op == 27) && code[pc + 2] <= pc)
+      reason = "observed tx requires a closed, loop-free scalar body"
+    end
+    if reason != 0
+      c.cur_mod = vec_get c.fn_mod c.tx_fid
+      c.cur_line = vec_get c.fn_hdr_line c.tx_fid
+      return __u_err c reason (str_len reason)
+    end
+    pc += 4
+  end
+  return 1
+
 // Internal two-pass compiler: compiles `src_p[0..src_l]` into a fresh `__UComp` state.
 // Tests have IO statement bodies: falling off the end succeeds with zero, not
 // the incidental value of the last assignment/assert/helper call. Explicit
@@ -12459,7 +12504,15 @@ fn __u_emit_implicit_return (c:__UComp, is_test) effects(read,write,alloc,trap)
   else
     slot = __u_emit_narrow c slot c.cur_fn_ret_kind
   end
-  return __u_emit c 30 slot 0 0
+  pc = __u_emit c 30 slot 0 0
+  if c.tx_status >= 0
+    if c.had_err == 0
+      __u_finish_observed_tx c pc
+    else
+      c.tx_status = -1
+    end
+  end
+  return pc
 
 // Record a struct field definition for Pass 1b type & C layout resolution.
 fn __u_record_sfield (c:__UComp, sid, np, nl, ty_ts, ty_te, ln) effects(read,write,alloc,trap)
@@ -13389,7 +13442,11 @@ fn ultra_effect_report (u:UltraEnv, p, n, out:bytes) effects(read,write,alloc,tr
   end
   return 1
 
+// Internal two-pass compiler. Ordinary builds never reserve a status register.
 fn __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
+  return __u_compile_mode src_p src_l err_buf 0 0
+
+fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,write,alloc,trap)
   fib_src = 0
   fiber_headers = vec_new 8
   next_header = 0
@@ -13431,6 +13488,8 @@ fn __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
     src_l = bytes_len aug_src
   end
   c = alloc __UComp
+  c.tx_status = -1
+  observed = -1
   c.code = vec_new 256
   c.fn_map = map_new
   c.pure_fn_map = map_new
@@ -14331,7 +14390,8 @@ fn __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
           init_v = 0 - init_v
         end
       end
-      if (__u_sym_has_in_cur_mod c c.reg_id_map rnp rnl) == 0
+      reg_known = __u_sym_has_in_cur_mod c c.reg_id_map rnp rnl
+      if reg_known == 0
         rid = c.reg_count
         need_reg_mangle = if c.cur_mod > 0 && ((__u_is_mod_priv c c.cur_mod rnp rnl) != 0 || (map_has c.reg_id_map rnp rnl) != 0) then 1 else 0 end
         __u_reg_sym_set c rnp rnl rid
@@ -14350,6 +14410,19 @@ fn __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
         vec_push rnlv ((bytes_len rn) - rn_s)
         vec_push riv init_v
         c.reg_count = rid + 1
+        // Match the stored name. ultra_reg_get reads registers by that name,
+        // and a module's register can be stored under a different one.
+        if status_l > 0 && (str_eq ((bytes_ptr rn) + rn_s) ((bytes_len rn) - rn_s) status_p status_l) != 0
+          observed = rid
+        end
+      end
+      if observed >= 0 && (__u_sym_get c c.reg_id_map rnp rnl -1) == observed
+        bit = (__u_tok_eq c 2 "0" 1) && (__u_tok_eq c 3 ".." 2) && (__u_tok_eq c 4 "1" 1)
+        if reg_known != 0 || c.tcnt != 6 || bit == 0 || (__u_tok_eq c 5 "0" 1) == 0
+          msg = "expected one status declaration: reg <name> 0..1 0"
+          __u_err c msg (str_len msg)
+          return c
+        end
       end
       continue
     end
@@ -14421,6 +14494,11 @@ fn __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
     s_fields = 0
   end
 
+  if status_l > 0 && observed < 0
+    msg = "missing transaction status register"
+    __u_err c msg (str_len msg)
+    return c
+  end
   // Pass 1b: Resolve struct field kinds & C layouts, protocol variant kinds, and function parameter/return kinds.
   if c.struct_count > 0
     __u_resolve_struct_layout c src_p -1
@@ -14530,6 +14608,7 @@ fn __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
             return c
           end
           __u_emit_implicit_return c cur_is_test
+          if c.had_err != 0; return c; end
           fepc[cur_fn] = vec_len cv
           floc[cur_fn] = c.next_slot
           cur_fn = -1
@@ -14841,6 +14920,12 @@ fn __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
       c.last_slot = __u_alloc_tmp c
       fpc[cur_fn] = vec_len cv
       __u_emit c 1 c.last_slot is_tx_fn 0
+      if is_tx_fn != 0 && observed >= 0
+        c.tx_status = observed
+        c.tx_fid = cur_fn
+        // The default transaction reply is already a constant 1.
+        __u_emit c 32 -1 c.last_slot 0
+      end
       poff_p2 = fpo_1b[cur_fn]
       for pi_p2 in 0..ar
         pk_p2 = fpk_1b[poff_p2 + pi_p2]
@@ -15057,6 +15142,7 @@ fn __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
   end
 
   __u_check_effects c
+  c.tx_status = observed
   return c
 
 // ---- IR-Level Optimization Passes (`__u_opt_inline`, `__u_opt_dce`) ----
@@ -17444,6 +17530,15 @@ fn __u_check_proto_compat (u:UltraEnv, c:__UComp) effects(read,write,alloc)
   end
   return 1
 
+// A dispatch result belongs to the code that produced it. Drop only that
+// scratch value while the old register IDs still resolve to their names.
+fn __u_discard_tx_result (u:UltraEnv) effects(read,write)
+  r = u.observed_reg
+  if r < 0; return 0; end
+  names:bytes = u.reg_names
+  p = (bytes_ptr names) + (vec_get u.reg_name_off r)
+  return map_del u.reg_map p (vec_get u.reg_name_len r)
+
 // Install a validated `__UComp` into `u` (optionally snapshotting previous epoch for rollback).
 fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap)
   if save_prev != 0 && u.epoch > 0
@@ -17495,8 +17590,11 @@ fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap
     u.prev_fn_ret_kind = u.fn_ret_kind
     u.prev_struct_layout_buf = u.struct_layout_buf
     u.prev_range_done_fns = u.range_done_fns
+    u.prev_observed_reg = u.observed_reg
     u.has_prev = 1
   end
+  __u_discard_tx_result u
+  u.observed_reg = c.tx_status
   u.code = c.code
   u.fn_map = c.fn_map
   u.fn_names = c.fn_names
@@ -17532,7 +17630,7 @@ fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap
   u.pvar_sig_off = c.pvar_sig_off
   u.pvar_sig_len = c.pvar_sig_len
   u.pvar_count = c.pvar_count
-  // Preserve existing live register values across swap; initialize any newly added registers!
+  // Preserve application values across swaps. Start each observation at zero.
   rn:bytes = c.reg_names
   rno:vec = c.reg_name_off
   rnl:vec = c.reg_name_len
@@ -17541,7 +17639,7 @@ fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap
   for r in 0.._lim_r
     rp = (bytes_ptr rn) + rno[r]
     rl = rnl[r]
-    if (map_has u.reg_map rp rl) == 0
+    if r == u.observed_reg || (map_has u.reg_map rp rl) == 0
       map_set_i64 u.reg_map rp rl ri[r]
     end
   end
@@ -17584,8 +17682,23 @@ fn ultra_compile_for_check (u:UltraEnv, src_p, src_l) effects(read,write,alloc,t
   return ok
 
 fn ultra_compile (u:UltraEnv, src_p, src_l) effects(read,write,alloc,trap)
+  return __u_compile_into u src_p src_l 0 0
+
+// For adapters that invoke one isolated tx at a time. Reserve a register
+// declared as `reg <name> 0..1 0`. Check the epoch and argument bounds,
+// clear the bit before every dispatch and read it after a normal return.
+// A successful `ultra_swap` turns observation off.
+fn ultra_compile_observed (u:UltraEnv, src_p, src_l, name, len) effects(read,write,alloc,trap)
+  if name == 0 || len <= 0
+    bytes_clear u.err_buf
+    bytes_push u.err_buf "missing transaction status register"
+    return 0
+  end
+  return __u_compile_into u src_p src_l name len
+
+fn __u_compile_into (u:UltraEnv, src_p, src_l, status_p, status_l) effects(read,write,alloc,trap)
   bytes_clear u.err_buf
-  c:__UComp = __u_compile_raw src_p src_l u.err_buf
+  c:__UComp = __u_compile_mode src_p src_l u.err_buf status_p status_l
   if c.had_err != 0
     return 0
   end
@@ -17622,6 +17735,7 @@ fn ultra_rollback (u:UltraEnv) effects(read,write)
   if u.has_prev == 0
     return 0
   end
+  __u_discard_tx_result u
   u.code = u.prev_code
   u.fn_map = u.prev_fn_map
   u.fn_names = u.prev_fn_names
@@ -17669,6 +17783,9 @@ fn ultra_rollback (u:UltraEnv) effects(read,write)
   u.fn_ret_kind = u.prev_fn_ret_kind
   u.struct_layout_buf = u.prev_struct_layout_buf
   u.range_done_fns = u.prev_range_done_fns
+  u.observed_reg = u.prev_observed_reg
+  // The outgoing program may have used this name while observation was off.
+  __u_discard_tx_result u
   u.has_prev = 0
   u.epoch = u.epoch + 1
   return 1
