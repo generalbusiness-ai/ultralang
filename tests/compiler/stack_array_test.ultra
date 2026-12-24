@@ -575,3 +575,144 @@ test stack_array_160x_constant_rss_process_probe
   assert ((r160 - r1) <= 131072)
   assert ((r4000 - r1) <= 262144)
 end
+
+// Helper: thoroughly poisons 4 KiB of stack memory with non-zero sentinel `0x5A5A5A5A5A5A5A5A`.
+fn _sa_poison_stack (seed) -> i64 effects(read,write,alloc)
+  p = array i64 512
+  for i in 0..512
+    p[i] = 0x5A5A5A5A5A5A5A5A ^ (seed + i)
+  end
+  return p[seed & 511]
+
+// 1. Dead-prefix + static max-index narrowing (`q93`-style): init 0..10, index `vs[i] - 48` (max 207).
+//    Under stack poisoning, elements `[10..207]` MUST still read 0 (not poison!).
+fn _sa_hist_narrow (vs:bytes) -> i64 effects(read,write,alloc)
+  t = array i64 257
+  vi = 0
+  while vi < 10
+    t[vi] = 0
+    vi += 1
+  end
+  vv = 0
+  vi = 0
+  while vi < bytes_len vs
+    vx = (bytes_get vs vi) - 48
+    if t[vx] == 0
+      vv += 1
+      t[vx] = 1
+    end
+    vi += 1
+  end
+  return vv
+
+// 2. Symbolic-prefix full elision (`q80`-style): `t[0] = 1; while vi <= vn: t[vi] = 0`, all reads `<= vn`.
+fn _sa_sym_prefix_ok (vn) -> i64 effects(read,write,alloc)
+  t = array i64 257
+  t[0] = 1
+  vi = 1
+  while vi <= vn
+    t[vi] = 0
+    vi += 1
+  end
+  vi = 1
+  while vi <= vn
+    t[vi] = t[vi] + t[vi - 1]
+    vi += 1
+  end
+  return t[vn]
+
+// 3. Negative fail-closed test: reads `t[vn + 1]` (outside `0..=vn` init prefix!).
+//    MUST NOT elide zeroing -> under stack poisoning, `t[vn + 1]` MUST read 0!
+fn _sa_sym_prefix_oob_fail_closed (vn) -> i64 effects(read,write,alloc)
+  t = array i64 257
+  t[0] = 1
+  vi = 1
+  while vi <= vn
+    t[vi] = 7
+    vi += 1
+  end
+  return t[vn] + t[vn + 1]
+
+// 4. Static max-index narrowing with masked index (`x & 15`, only 128B of 2056B zeroed).
+fn _sa_masked_narrow (x, y) -> i64 effects(read,write,alloc)
+  t = array i64 257
+  t[x & 15] = 42
+  return t[y & 15]
+
+test stack_array_zero_narrowing_and_stack_poison_soundness
+  // White-box IR checks on `ultra_range_stack_arr_zero_range`:
+  src = bytes_new 2048
+  bytes_push src "fn f_hist (vs:bytes) -> i64 effects(read,write,alloc)\n"
+  bytes_push src "  t = array i64 257\n  vi = 0\n  while vi < 10\n    t[vi] = 0\n    vi += 1\n  end\n"
+  bytes_push src "  acc = 0\n  vi = 0\n  while vi < bytes_len vs\n    vx = (bytes_get vs vi) - 48\n    acc += t[vx]\n    vi += 1\n  end\n  return acc\nend\n"
+  bytes_push src "fn f_sym_ok (vn) -> i64 effects(read,write,alloc)\n"
+  bytes_push src "  t = array i64 257\n  t[0] = 1\n  vi = 1\n  while vi <= vn\n    t[vi] = 0\n    vi += 1\n  end\n  return t[vn]\nend\n"
+  bytes_push src "fn f_sym_oob (vn) -> i64 effects(read,write,alloc)\n"
+  bytes_push src "  t = array i64 257\n  t[0] = 1\n  vi = 1\n  while vi <= vn\n    t[vi] = 7\n    vi += 1\n  end\n  return t[vn + 1]\nend\n"
+  bytes_push src "fn f_mask (x, y) -> i64 effects(read,write,alloc)\n"
+  bytes_push src "  t = array i64 257\n  t[x & 15] = 42\n  return t[y & 15]\nend\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  for fid in 0..4
+    lo_pc = fpc[fid]; hi_pc = fepc[fid]
+    ni = (hi_pc - lo_pc) >> 2
+    sz = array i64 ni
+    zlo = array i64 ni
+    zhi = array i64 ni
+    assert_eq (ultra_fn_stack_arrays u fid (ULTRA_STACK_ARRAY_MAX_BYTES) sz) 1
+    ultra_range_stack_arr_zero_range u fid sz zlo zhi
+    found = 0
+    for i in 0..ni
+      if sz[i] > 0
+        found = 1
+        if fid == 0
+          // f_hist: prefix [0..80) skipped, static max read 207 => [80, 1664)
+          assert_eq zlo[i] 80
+          assert_eq zhi[i] 1664
+        elif fid == 1
+          // f_sym_ok: full symbolic-prefix elision => [0, 0)
+          assert_eq zlo[i] 0
+          assert_eq zhi[i] 0
+        elif fid == 2
+          // f_sym_oob: fails closed => full [0, 2056)
+          assert_eq zlo[i] 0
+          assert_eq zhi[i] 2056
+        elif fid == 3
+          // f_mask: static max read 15 => [0, 128)
+          assert_eq zlo[i] 0
+          assert_eq zhi[i] 128
+        end
+      end
+    end
+    assert_eq found 1
+  end
+
+  // Runtime stack-poisoning tests: poison 4 KiB of stack before EVERY call!
+  b_hi = bytes_new 32
+  bytes_push b_hi "0123456789azAZ"
+  bytes_push_u8 b_hi 255 // vx = 255 - 48 = 207 (exact max read index!)
+  bytes_push_u8 b_hi 255 // duplicate 207 must not increment vv again
+  assert (_sa_poison_stack 1 != 0)
+  // 10 digits + 'a','z','A','Z' + 0xFF = 15 unique values (ALL [10..207] must have been zeroed!)
+  assert_eq (_sa_hist_narrow b_hi) 15
+
+  assert (_sa_poison_stack 2 != 0)
+  assert_eq (_sa_sym_prefix_ok 0) 1
+  assert (_sa_poison_stack 3 != 0)
+  assert_eq (_sa_sym_prefix_ok 25) 1
+
+  // Negative fail-closed: t[vn + 1] MUST read 0 (never stack poison 0x5A5A...)!
+  assert (_sa_poison_stack 4 != 0)
+  assert_eq (_sa_sym_prefix_oob_fail_closed 10) 7
+  assert (_sa_poison_stack 5 != 0)
+  assert_eq (_sa_sym_prefix_oob_fail_closed 0) 1
+
+  // Masked narrow: t[y & 15] for y != x MUST read 0 (never stack poison)!
+  assert (_sa_poison_stack 6 != 0)
+  assert_eq (_sa_masked_narrow 3 15) 0
+  assert (_sa_poison_stack 7 != 0)
+  assert_eq (_sa_masked_narrow 15 15) 42
+end

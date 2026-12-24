@@ -11334,8 +11334,8 @@ fn __na_mark_use (s, bb, idx, nl, w, use_cnt:i64[], use_bb:i64[], first_use_idx:
 // is read before munmap; the return value and predecessor live outside that mapping.
 // Emit inline stack-array address into `dest_reg` using ONLY scratch regs x9..x11 (and scratch v0 when zeroing >64B).
 // `arr_off` is 8-byte aligned offset from SP; `arr_sz` is 8-byte aligned byte size >= 8.
-// When `nozero != 0` (provably overwritten before any read), skips zero-initialization entirely.
-fn __na_emit_stack_arr (code:bytes, dest_reg, arr_off, arr_sz, nozero) // @effects(read,write,alloc)
+// Zeroes only the 8-byte-aligned sub-interval `[zero_lo, zero_hi)` (skips zeroing entirely when `zero_lo >= zero_hi`).
+fn __na_emit_stack_arr (code:bytes, dest_reg, arr_off, arr_sz, zero_lo, zero_hi) // @effects(read,write,alloc)
   if arr_off == 0
     arm64_add_imm code 9 31 0
   elif arr_off < 4096
@@ -11348,32 +11348,53 @@ fn __na_emit_stack_arr (code:bytes, dest_reg, arr_off, arr_sz, nozero) // @effec
       arm64_add_imm code 9 9 ao_lo
     end
   end
-  if nozero == 0
-    if arr_sz <= 64
+  zlen = zero_hi - zero_lo
+  if zlen > 0
+    if zero_lo == 0
+      arm64_mov_reg code 10 9
+    elif zero_lo < 4096
+      arm64_add_imm code 10 9 zero_lo
+    else
+      zl_hi = zero_lo >> 12
+      zl_lo = zero_lo & 4095
+      arm64_add_imm_lsl12 code 10 9 zl_hi
+      if zl_lo > 0
+        arm64_add_imm code 10 10 zl_lo
+      end
+    end
+    if zlen <= 64
       zoff = 0
-      while zoff + 16 <= arr_sz
-        __na_stp_off code 31 31 9 zoff
+      while zoff + 16 <= zlen
+        __na_stp_off code 31 31 10 zoff
         zoff += 16
       end
-      if zoff < arr_sz
-        arm64_str code 31 9 zoff
+      if zoff < zlen
+        arm64_str code 31 10 zoff
       end
     else
       _na_eor_16b code 0 0 0
-      arm64_mov_reg code 10 9
-      n64 = arr_sz >> 6
-      arm64_movz code 11 n64 0
-      loop_pos = bytes_len code
-      _na_stp_q code 0 0 10 0
-      _na_stp_q code 0 0 10 32
-      arm64_add_imm code 10 10 64
-      arm64_sub_imm code 11 11 1
-      arm64_cbnz code 11 (loop_pos - (bytes_len code))
-      rem = arr_sz & 63
-      toff = 0
-      if rem >= 32
+      n128 = zlen >> 7
+      if n128 > 0
+        arm64_movz code 11 n128 0
+        loop_pos = bytes_len code
         _na_stp_q code 0 0 10 0
-        toff = 32
+        _na_stp_q code 0 0 10 32
+        _na_stp_q code 0 0 10 64
+        _na_stp_q code 0 0 10 96
+        arm64_add_imm code 10 10 128
+        arm64_sub_imm code 11 11 1
+        arm64_cbnz code 11 (loop_pos - (bytes_len code))
+      end
+      rem = zlen & 127
+      toff = 0
+      if rem >= 64
+        _na_stp_q code 0 0 10 0
+        _na_stp_q code 0 0 10 32
+        toff = 64
+      end
+      if (rem - toff) >= 32
+        _na_stp_q code 0 0 10 toff
+        toff += 32
       end
       if (rem - toff) >= 16
         _na_str_q code 0 10 toff
@@ -13872,12 +13893,13 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
 
   stack_arr_sz = array i64 (if n_insns > 0 then n_insns else 1 end)
   stack_arr_off = array i64 (if n_insns > 0 then n_insns else 1 end)
-  stack_arr_nozero = array i64 (if n_insns > 0 then n_insns else 1 end)
+  stack_arr_zlo = array i64 (if n_insns > 0 then n_insns else 1 end)
+  stack_arr_zhi = array i64 (if n_insns > 0 then n_insns else 1 end)
   for sai in 0..n_insns; stack_arr_off[sai] = -1; end
   stack_arr_budget = if na.os_abi == (TD_OS_WINDOWS) then (ULTRA_STACK_ARRAY_WIN_MAX_BYTES) else (ULTRA_STACK_ARRAY_MAX_BYTES) end
   n_stack_arr = ultra_fn_stack_arrays u fid stack_arr_budget stack_arr_sz
   if n_stack_arr > 0
-    ultra_fn_stack_arr_nozero u fid stack_arr_sz stack_arr_nozero
+    ultra_range_stack_arr_zero_range u fid stack_arr_sz stack_arr_zlo stack_arr_zhi
   end
   need_reclaim_check = 1
   if n_stack_arr > 0
@@ -17446,7 +17468,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
       end
       if did_prmw == 0
         if a == 44 && stack_arr_off[idx] >= 0
-          __na_emit_stack_arr code dest_reg stack_arr_off[idx] stack_arr_sz[idx] stack_arr_nozero[idx]
+          __na_emit_stack_arr code dest_reg stack_arr_off[idx] stack_arr_sz[idx] stack_arr_zlo[idx] stack_arr_zhi[idx]
           if dest_reg == 0
             cache_slot = (-1)
             __na_st_clear na
