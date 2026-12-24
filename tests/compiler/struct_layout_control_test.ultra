@@ -1,0 +1,293 @@
+// RFD0028: Explicit struct memory layout control, compile-time layout assertions,
+// fail-closed validation, and layout dump introspection.
+use compiler
+
+const CACHE_LINE = 64
+
+struct(align(CACHE_LINE), size(CACHE_LINE)) DmaDesc
+  addr: u64
+  len: u32
+  flags: u16
+  tag: u8
+end
+
+comptime assert size_of(DmaDesc) == 64
+comptime assert align_of(DmaDesc) == 64
+comptime assert offset_of(DmaDesc, addr) == 0
+comptime assert offset_of(DmaDesc, len) == 8
+comptime assert offset_of(DmaDesc, flags) == 12
+comptime assert offset_of(DmaDesc, tag) == 14
+
+struct(align(32)) C AlignedInner (x: u32, y: u32)
+struct C AlignedOuter
+  lead: u8
+  inner: AlignedInner
+  tail: u8
+end
+
+comptime assert size_of(AlignedInner) == 32 && align_of(AlignedInner) == 32
+comptime assert offset_of(AlignedOuter, inner) == 32
+comptime assert offset_of(AlignedOuter, tail) == 64
+comptime assert size_of(AlignedOuter) == 96 && align_of(AlignedOuter) == 32
+
+struct(union) Reg32
+  u: u32
+  s: i32
+  raw: [u8; 4]
+end
+
+comptime assert size_of(Reg32) == 4 && align_of(Reg32) == 4
+comptime assert offset_of(Reg32, u) == 0 && offset_of(Reg32, s) == 0 && offset_of(Reg32, raw) == 0
+
+struct(union, align(16), size(32)) BigUnion
+  q: u64
+  hi_word: u32 @ 4
+  bytes16: [u8; 16]
+end
+
+comptime assert size_of(BigUnion) == 32 && align_of(BigUnion) == 16
+comptime assert offset_of(BigUnion, q) == 0 && offset_of(BigUnion, hi_word) == 4
+
+struct(transparent) ByteTag (v: u8)
+struct(transparent) Meter (v: i32)
+struct(transparent) C RawHandle (raw: u64)
+
+comptime assert size_of(ByteTag) == 1 && align_of(ByteTag) == 1 && offset_of(ByteTag, v) == 0
+comptime assert size_of(Meter) == 4 && align_of(Meter) == 4 && offset_of(Meter, v) == 0
+comptime assert size_of(RawHandle) == 8 && align_of(RawHandle) == 8 && offset_of(RawHandle, raw) == 0
+
+struct ExplicitLayout
+  hdr: u16 @ 0
+  payload: u64 @ 3
+  aligned_flag: u32 align(16)
+  tail_b: u8 @ 24 align(8)
+end
+
+comptime assert offset_of(ExplicitLayout, hdr) == 0
+comptime assert offset_of(ExplicitLayout, payload) == 3
+comptime assert offset_of(ExplicitLayout, aligned_flag) == 16
+comptime assert offset_of(ExplicitLayout, tail_b) == 24
+comptime assert align_of(ExplicitLayout) == 16
+comptime assert size_of(ExplicitLayout) == 32
+
+struct(linear, align(16), size(32)) LinearPacket (seq: u64, kind: u16)
+comptime assert size_of(LinearPacket) == 32 && align_of(LinearPacket) == 16
+
+fn _consume_pkt (consume p:LinearPacket) -> i64 effects(read)
+  return p.seq + p.kind
+
+fn _assert_compile_err (src:bytes, needle:bytes) -> i64 effects(read,write,alloc,io,trap)
+  u = ultra_new
+  rc = ultra_compile u (bytes_ptr src) (bytes_len src)
+  assert_eq rc 0
+  ep = ultra_err_ptr u
+  el = ultra_err_len u
+  assert (el > 0)
+  if (bytes_len needle) > 0
+    pos = mem_find ep el (bytes_ptr needle) (bytes_len needle)
+    assert (pos >= 0)
+  end
+  return 1
+
+test struct_layout_align_size_and_zero_tail
+  comptime assert size_of(DmaDesc) == 64 && align_of(DmaDesc) == 64
+  d = alloc DmaDesc
+  d.addr = 0x1122334455667788
+  d.len = 4096
+  d.flags = 0xABCD
+  d.tag = 0x5A
+  assert_eq d.addr 0x1122334455667788
+  assert_eq d.len 4096
+  assert_eq d.flags 0xABCD
+  assert_eq d.tag 0x5A
+  // Verify exact little-endian bytes & zero-initialized tail padding.
+  assert_eq (ptr_read_u8 d 0) 0x88
+  assert_eq (ptr_read_u8 d 7) 0x11
+  assert_eq (ptr_read_u8 d 8) 0x00
+  assert_eq (ptr_read_u8 d 9) 0x10
+  assert_eq (ptr_read_u8 d 12) 0xCD
+  assert_eq (ptr_read_u8 d 13) 0xAB
+  assert_eq (ptr_read_u8 d 14) 0x5A
+  for i in 15..64
+    assert_eq (ptr_read_u8 d i) 0
+  end
+  // Nested aligned struct C inside outer struct C.
+  assert_eq (sizeof AlignedOuter) 96
+  assert_eq (alignof AlignedOuter) 32
+  assert_eq (offsetof AlignedOuter inner) 32
+  // Linear + align + size composition.
+  p = alloc LinearPacket
+  p.seq = 900
+  p.kind = 7
+  assert_eq (_consume_pkt (consume p)) 907
+end
+
+test struct_layout_union_aliasing_and_transparent
+  r = alloc Reg32
+  r.u = 0xDEADBEEF
+  assert_eq r.u 0xDEADBEEF
+  assert_eq r.s (-559038737)
+  assert_eq r.raw[0] 0xEF
+  assert_eq r.raw[1] 0xBE
+  assert_eq r.raw[2] 0xAD
+  assert_eq r.raw[3] 0xDE
+  // Union with explicit @ offset sub-field overlay.
+  bu = alloc BigUnion
+  bu.q = 0x0102030405060708
+  assert_eq bu.hi_word 0x01020304
+  assert_eq bu.bytes16[0] 0x08
+  assert_eq bu.bytes16[7] 0x01
+  // Transparent single-field newtypes.
+  bt = alloc ByteTag
+  bt.v = 250
+  assert_eq bt.v 250
+  assert_eq (size_of(ByteTag)) 1
+  assert_eq (align_of(ByteTag)) 1
+  m = alloc Meter
+  m.v = -42
+  assert_eq m.v (-42)
+  assert_eq (size_of(Meter)) 4
+  h = alloc RawHandle
+  h.raw = 0xCAFEBABE12345678
+  assert_eq h.raw 0xCAFEBABE12345678
+end
+
+test struct_layout_per_field_offset_and_align
+  e = alloc ExplicitLayout
+  e.hdr = 0x1234
+  e.payload = 0x0102030405060708
+  e.aligned_flag = 0x89ABCDEF
+  e.tail_b = 0x77
+  assert_eq e.hdr 0x1234
+  assert_eq e.payload 0x0102030405060708
+  assert_eq e.aligned_flag 0x89ABCDEF
+  assert_eq e.tail_b 0x77
+  // Byte-level layout verification (including unaligned 8-byte payload @ 3).
+  assert_eq (ptr_read_u8 e 0) 0x34
+  assert_eq (ptr_read_u8 e 1) 0x12
+  assert_eq (ptr_read_u8 e 2) 0
+  assert_eq (ptr_read_u8 e 3) 0x08
+  assert_eq (ptr_read_u8 e 10) 0x01
+  assert_eq (ptr_read_u8 e 16) 0xEF
+  assert_eq (ptr_read_u8 e 19) 0x89
+  assert_eq (ptr_read_u8 e 24) 0x77
+end
+
+test struct_layout_fail_closed_validation
+  s = bytes_new 256
+  n = bytes_new 64
+
+  // Non-power-of-two struct align(3)
+  bytes_clear s; bytes_push s "struct(align(3)) Bad (x: u64)\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "power-of-two"
+  _assert_compile_err s n
+
+  // Zero struct align(0)
+  bytes_clear s; bytes_push s "struct(align(0)) Bad (x: u64)\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "power-of-two"
+  _assert_compile_err s n
+
+  // Non-power-of-two field align(6)
+  bytes_clear s; bytes_push s "struct Bad (x: u32 align(6))\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "power-of-two"
+  _assert_compile_err s n
+
+  // size(N) smaller than fields
+  bytes_clear s; bytes_push s "struct(size(4)) Bad (x: u64)\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "exceed declared size"
+  _assert_compile_err s n
+
+  // size(N) not a multiple of alignment
+  bytes_clear s; bytes_push s "struct(align(16), size(20)) Bad (x: u64)\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "multiple of struct alignment"
+  _assert_compile_err s n
+
+  // Overlapping @ offset fields without union
+  bytes_clear s; bytes_push s "struct Bad\n  a: u32 @ 0\n  b: u32 @ 2\nend\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "overlapping struct fields"
+  _assert_compile_err s n
+
+  // @ offset past size(N)
+  bytes_clear s; bytes_push s "struct(size(8)) Bad (a: u32 @ 6)\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "exceed declared size"
+  _assert_compile_err s n
+
+  // Negative @ offset
+  bytes_clear s; bytes_push s "struct Bad (a: u32 @ -4)\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "cannot be negative"
+  _assert_compile_err s n
+
+  // @ offset misaligned with field align(N)
+  bytes_clear s; bytes_push s "struct Bad (a: u32 align(8) @ 4)\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "not aligned to field align"
+  _assert_compile_err s n
+
+  // @ offset combined with struct C
+  bytes_clear s; bytes_push s "struct C Bad (a: u32 @ 0)\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "cannot be combined with struct C"
+  _assert_compile_err s n
+
+  // union + transparent
+  bytes_clear s; bytes_push s "struct(union, transparent) Bad (a: u32)\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "cannot be combined"
+  _assert_compile_err s n
+
+  // transparent + align(N)
+  bytes_clear s; bytes_push s "struct(transparent, align(16)) Bad (a: u32)\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "cannot be combined"
+  _assert_compile_err s n
+
+  // transparent with 2 fields
+  bytes_clear s; bytes_push s "struct(transparent) Bad (a: u32, b: u32)\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "exactly one field"
+  _assert_compile_err s n
+
+  // transparent with 0 fields
+  bytes_clear s; bytes_push s "struct(transparent) Bad\nend\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "exactly one field"
+  _assert_compile_err s n
+
+  // transparent with field @ offset
+  bytes_clear s; bytes_push s "struct(transparent) Bad (a: u32 @ 0)\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "cannot have align(N) or @ offset"
+  _assert_compile_err s n
+
+  // Empty struct() modifier list
+  bytes_clear s; bytes_push s "struct() Bad (a: u32)\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "empty struct"
+  _assert_compile_err s n
+
+  // Duplicate modifier
+  bytes_clear s; bytes_push s "struct(align(8), align(16)) Bad (a: u32)\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "duplicate align"
+  _assert_compile_err s n
+
+  // Top-level comptime assert failure
+  bytes_clear s; bytes_push s "struct S (a: u32)\ncomptime assert size_of(S) == 99\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "comptime assert failed"
+  _assert_compile_err s n
+
+  // In-function comptime assert failure
+  bytes_clear s; bytes_push s "struct S (a: u32, b: u32)\nfn main () effects(pure)\n  comptime assert offset_of(S, b) == 8\n  return 0\n"
+  bytes_clear n; bytes_push n "comptime assert failed"
+  _assert_compile_err s n
+end
+
+test struct_layout_print_layout_diagnostic
+  src = bytes_new 256
+  bytes_push src "struct(align(64), size(64)) Desc\n  addr: u64\n  flags: u16 @ 12\nend\nstruct(union) Reg (u: u32, s: i32)\nfn main () effects(pure)\n  return 0\n"
+  u = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  all_out = bytes_new 512
+  assert_eq (ultra_print_layout u 0 0 all_out) 1
+  assert ((mem_find (bytes_ptr all_out) (bytes_len all_out) "layout struct Desc (size=64, align=64)" 38) >= 0)
+  assert ((mem_find (bytes_ptr all_out) (bytes_len all_out) "12..14 flags: u16 (size=2, align=2, @12)" 40) >= 0)
+  assert ((mem_find (bytes_ptr all_out) (bytes_len all_out) "<tail-padding> (50 B)" 21) >= 0)
+  assert ((mem_find (bytes_ptr all_out) (bytes_len all_out) "layout struct Reg (union, size=4, align=4)" 42) >= 0)
+  flt_out = bytes_new 256
+  assert_eq (ultra_print_layout u "Desc" 4 flt_out) 1
+  assert ((mem_find (bytes_ptr flt_out) (bytes_len flt_out) "layout struct Desc" 18) >= 0)
+  assert ((mem_find (bytes_ptr flt_out) (bytes_len flt_out) "layout struct Reg" 17) < 0)
+  miss_out = bytes_new 64
+  assert_eq (ultra_print_layout u "Missing" 7 miss_out) 0
+end

@@ -15,7 +15,7 @@ fn uc_usage () effects(read,io)
   io_write 1 "ultrac - standalone self-hosted UltraLang compiler (pure UltraLang, ext:0)\n\n"
   io_write 1 "Usage (9/9 host ultra drop-in subcommands + live/IR utilities):\n"
   io_write 1 "  ultrac spec\n"
-  io_write 1 "  ultrac check <file.ultra | dir> [--max-stack-bytes <N>] [--stack-report] [--ct-audit] [--lib-dir <dir>]\n"
+  io_write 1 "  ultrac check <file.ultra | dir> [--max-stack-bytes <N>] [--stack-report] [--ct-audit] [--print-layout [Struct]] [--lib-dir <dir>]\n"
   io_write 1 "  ultrac test [--native] [--dst [--seeds N] [--seed S]] <file.ultra | dir> [--lib-dir <dir>]\n"
   io_write 1 "  ultrac run [--native] [--trace] <file.ultra | dir> [--lib-dir <dir>] [-- args...]\n"
   io_write 1 "  ultrac build [--native] [--trace] [--verify-opt] [--print-pipeline] [--max-stack-bytes <N>] [--ct-audit] [--strip | --no-capsule] [--target macos-arm64|macos-x86_64|macos-universal|linux-arm64|linux-x86_64|linux-riscv64|windows-x86_64|windows-arm64|wasm|wasi|all] [--arch arm64|x86_64|riscv64|universal] [--os macos|linux|windows] <file.ultra | dir> [-o <out>] [--lib-dir <dir>]\n"
@@ -65,11 +65,12 @@ fn uc_cmd_spec () effects(read,io)
   io_write 1 "## 3. Systems `fn` & `fiber` (Zero-Extern Native Codegen)\n"
   io_write 1 "Control: `= += -= *= /= %= |= &= ^= <<= >>=`, `if/elif/else/end`, `match`, `while`, `for i in s..e`, `for [i,] c in str|bytes|slice` (UTF-8 code-point iteration in fn with `effects(read)`; `s[i]` stays byte indexing), `for_lines`, `for_split`, `for_runs`, `for_tbl`, `break`, `continue`, `return`, `exit`.\n"
   io_write 1 "Strings (UTF-8): literals are compile-time RFC 3629 UTF-8 validated (`\\n \\r \\t \\0 \\\\ \\\" \\' \\xHH \\u{H...}`; embedded `\\0` allowed as U+0000); char literals support ASCII, `\\xHH`, `\\u{...}`, and UTF-8 scalars.\n"
-  io_write 1 "Data: `struct[(linear)] [C [packed]] S` (`alloc S`), `array u8|i32|i64|f64 n`, `vec_new`, `bytes_new` (`b[i]` BCE), `map_new`, `const`, `lut`.\n"
+  io_write 1 "Data: `struct[(linear, align(N), size(N), union, transparent)] [C [packed]] S` (`field: T [align(N)] [@ offset]`, `alloc S`), `size_of`/`align_of`/`offset_of`, `comptime assert <expr>`, `array u8|i8|u16|i16|u32|i32|u64|i64|f64 n`, `vec_new`, `bytes_new` (`b[i]` BCE), `map_new`, `const`, `lut`.\n"
+  io_write 1 "Layout algorithm: fields take natural width/alignment (1/2/4 B for narrow scalars, 8 B for i64/u64/f64/handles; `C packed` lowers default align to 1), raised by per-field `align(N)`, placed sequentially (`align_up`) unless `union` (offset 0) or `@ offset` (fail-closed on overlap, `< 0`, or `C`); `transparent` requires 1 field and inherits its exact size/align; final align is `max(max_field_align, align(N))`, final size rounds up to final align (unpadded for `C packed` without `align(N)`) and `size(N)` zero-pads the tail (failing if `< max_end` or not aligned).\n"
   io_write 1 "Zero-extern I/O/FS/TCP/Proc: `io_write`/`io_read`/`io_read_all`/`io_close`/`io_poll`, `tcp_listen`/`accept`/`connect`, `file_read`/`write`/`append`, `dir_list`/`dir_list_typed`/`path_stat`/`dir_create`/`path_remove`/`path_rename`, `env_get`, `proc_exec`, `clock_ns`, `sleep_us`, `arg_count`/`arg_ptr`/`arg_len` (PITFALL: `arg_ptr 0` = 1st user arg, NOT argv[0]!).\n"
   io_write 1 "Tests: `test name ... end` (`assert`, `assert_eq`, `assert_ne`; recursive `ultrac test --native lib` runs all 343/343 library tests).\n\n"
   io_write 1 "## 4. CLI (9/9 Self-Hosted Subcommands, PATH=\"\")\n"
-  io_write 1 "spec | effects <path> | check <path> | test [--native] [--dst --seeds N --seed S] <path> | run [--native] <path> [-- args..] | build [--native] [--target macos-arm64|macos-x86_64|macos-universal|linux-arm64|linux-x86_64|linux-riscv64|windows-x86_64|windows-arm64|wasm|wasi|all] <path> [-o <out>] | inspect <ckpt> | swap <ckpt> <schema.ultra> | rollback <ckpt> | pull <artifact> [-o out.ultra]\n"
+  io_write 1 "spec | effects <path> | check <path> [--print-layout [S]] | test [--native] [--dst --seeds N --seed S] <path> | run [--native] <path> [-- args..] | build [--native] [--target macos-arm64|macos-x86_64|macos-universal|linux-arm64|linux-x86_64|linux-riscv64|windows-x86_64|windows-arm64|wasm|wasi|all] <path> [-o <out>] | inspect <ckpt> | swap <ckpt> <schema.ultra> | rollback <ckpt> | pull <artifact> [-o out.ultra]\n"
   return 0
 end
 
@@ -619,6 +620,9 @@ fn main () effects(read,write,alloc,io,trap)
   max_stack_bytes = -1
   stack_report = 0
   ct_audit = 0
+  print_layout = 0
+  layout_flt_p = 0
+  layout_flt_l = 0
   print_pipeline = 0
   profile_id = TD_PROF_DEFAULT
   target_os = 0
@@ -674,6 +678,33 @@ fn main () effects(read,write,alloc,io,trap)
     end
     if (str_eq ap al "--ct-audit") != 0
       ct_audit = 1
+      i += 1
+      continue
+    end
+    if (str_eq ap al "--print-layout") != 0
+      print_layout = 1
+      if i + 1 < argc
+        np_pl = arg_ptr (i + 1)
+        nl_pl = arg_len (i + 1)
+        if nl_pl > 0 && (ptr_read_u8 np_pl 0) != '-'
+          if tgt_p != 0
+            i += 1
+            layout_flt_p = np_pl
+            layout_flt_l = nl_pl
+          elif i + 2 < argc && (path_stat np_pl nl_pl) == -1
+            i += 1
+            layout_flt_p = np_pl
+            layout_flt_l = nl_pl
+          end
+        end
+      end
+      i += 1
+      continue
+    end
+    if al > 15 && (mem_eq ap "--print-layout=" 15) != 0
+      print_layout = 1
+      layout_flt_p = ap + 15
+      layout_flt_l = al - 15
       i += 1
       continue
     end
@@ -1382,6 +1413,18 @@ fn main () effects(read,write,alloc,io,trap)
       end
       io_write 1 (bytes_ptr csum) (bytes_len csum)
       io_write 1 "\n"
+    end
+    if comp_ok == 1 && print_layout != 0
+      lout = bytes_new 512
+      if (ultra_print_layout u layout_flt_p layout_flt_l lout) == 0
+        io_write 2 "ultrac: --print-layout: unknown struct '"
+        io_write 2 layout_flt_p layout_flt_l
+        io_write 2 "'\n"
+        exit 1
+      end
+      if (bytes_len lout) > 0
+        io_write 1 (bytes_ptr lout) (bytes_len lout)
+      end
     end
 
     rep = bytes_new 256
