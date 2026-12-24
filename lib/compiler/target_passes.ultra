@@ -22,8 +22,11 @@ end
 
 struct TargetPlan
   has_mod_or_buf: i64
+  is_nonnull: i64[]
   insn_nonnull: i64[]
   bb_guard_nn: i64[]
+  is_nonneg: i64[]
+  is_nonzero: i64[]
   slot_ub: i64[]
   has_loop_idiom: i64
   li_kind: i64[]
@@ -33,6 +36,271 @@ struct TargetPlan
   li_aux: i64[]
   li_aux2: i64[]
   li_aux3: i64[]
+end
+
+// Follow up to 8 unconditional JMP (`op == 26`) hops from instruction index `tgt`.
+fn target_pass_resolve_jmp (cv:vec, start_pc, n_insns, tgt) -> i64 // @effects(read)
+  cur = tgt
+  hops = 0
+  while hops < 8 && cur >= 0 && cur < n_insns
+    c_pc = start_pc + (cur << 2)
+    if cv[c_pc] != 26
+      break
+    end
+    nxt = (cv[c_pc + 2] - start_pc) >> 2
+    if nxt == cur
+      break
+    end
+    cur = nxt
+    hops += 1
+  end
+  return cur
+end
+
+// Shared short-circuit `&&` boolean elimination & jump-threading analysis:
+// Marks dead `t = 0; ...; t = 1; end: JZ t, L_false` chains in `dead_sc` and records
+// redirected jump targets in `sc_redir` without mutating `cv`.
+fn target_pass_analyze_short_circuit (cv:vec, start_pc, n_insns, nl, ar, allow_not, is_target:i64[], tgt_min_src:i64[], tgt_max_src:i64[], def_cnt:i64[], use_cnt:i64[], first_def_idx:i64[], s_def_idx:i64[], first_use_idx:i64[], skip_slot:i64[], slot_wt:i64[], dead_imm:i64[], elide_cand:i64[], dead_sc:i64[], sc_redir:i64[]) // @effects(read,write)
+  for ii in 0..(n_insns + 1)
+    sc_redir[ii] = (-1)
+  end
+  if n_insns < 4
+    return 0
+  end
+  sk = n_insns - 1
+  while sk >= 2
+    kpc = start_pc + (sk << 2)
+    if cv[kpc] == 27
+      sdst = cv[kpc + 1]
+      if sdst >= ar && sdst < nl && def_cnt[sdst] == 2 && use_cnt[sdst] == 1 && first_use_idx[sdst] == sk
+        i0 = first_def_idx[sdst]
+        i1 = s_def_idx[sdst]
+        k_eff = sk
+        while k_eff > 0 && dead_sc[k_eff - 1] != 0 && is_target[k_eff] == 0
+          k_eff -= 1
+        end
+        if i0 >= 0 && i1 == (k_eff - 1) && i0 < i1 && is_target[i1] == 0 && is_target[k_eff] != 0 && tgt_min_src[k_eff] > i0 && tgt_max_src[k_eff] < i1
+          p0 = start_pc + (i0 << 2)
+          p1 = start_pc + (i1 << 2)
+          if cv[p0] == 1 && cv[p0 + 1] == sdst && cv[p0 + 2] == 0 && cv[p1] == 1 && cv[p1 + 1] == sdst && cv[p1 + 2] == 1
+            ltgt = target_pass_resolve_jmp cv start_pc n_insns ((cv[kpc + 2] - start_pc) >> 2)
+            if ltgt >= 0 && ltgt < n_insns && sc_redir[ltgt] >= 0
+              ltgt = sc_redir[ltgt]
+            end
+            dead_sc[i0] = 1
+            dead_sc[i1] = 1
+            dead_sc[sk] = 1
+            sc_redir[k_eff] = ltgt
+            skip_slot[sdst] = 1
+            slot_wt[sdst] = 0
+            dead_imm[sdst] = 0
+            if i0 > 0 && is_target[i0] == 0
+              cp = start_pc + ((i0 - 1) << 2)
+              cop = cv[cp]
+              cdst = cv[cp + 1]
+              if ((cop >= 8 && cop <= 13) || (cop >= 49 && cop <= 52) || (allow_not != 0 && cop == 24)) && cdst >= ar && cdst < nl && def_cnt[cdst] == 1 && use_cnt[cdst] == 1
+                ju = i0 + 1
+                while ju < n_insns && dead_sc[ju] != 0 && is_target[ju] == 0
+                  ju += 1
+                end
+                if ju < n_insns && is_target[ju] == 0 && first_use_idx[cdst] == ju && cv[start_pc + (ju << 2)] == 27 && cv[start_pc + (ju << 2) + 1] == cdst
+                  skip_slot[cdst] = 1
+                  slot_wt[cdst] = 0
+                  dead_imm[cdst] = 0
+                  elide_cand[cdst] = 1
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    sk -= 1
+  end
+  return 0
+end
+
+// Shared sound loop-extended live intervals `[iv_lo[s], iv_hi[s]]`, dominance `slot_dom[s]`,
+// and `crosses_call[s]` across ARM64, x86-64, and RISC-V.
+fn target_pass_compute_live_intervals (nl, ar, n_loops, has_call, skip_slot:i64[], first_def_idx:i64[], s_def_idx:i64[], first_use_idx:i64[], last_use_idx:i64[], is_target:i64[], tgt_min_src:i64[], tgt_max_src:i64[], lp_s:i64[], lp_e:i64[], call_prefix:i64[], iv_lo:i64[], iv_hi:i64[], slot_dom:i64[], crosses_call:i64[]) // @effects(read,write)
+  for si in 0..nl
+    if skip_slot[si] != 0
+      continue
+    end
+    lo = 0
+    hi = last_use_idx[si]
+    if s_def_idx[si] > hi; hi = s_def_idx[si]; end
+    if hi < 0; hi = 0; end
+    ok_d = 0
+    if si >= ar
+      di = first_def_idx[si]
+      if di >= 0 && (first_use_idx[si] < 0 || first_use_idx[si] > di)
+        ok_d = 1
+        lo = di
+        for li in 0..n_loops
+          if di < lp_s[li] && hi >= lp_s[li] && (lp_e[li] - 1) > hi
+            hi = lp_e[li] - 1
+          end
+        end
+        ti = di + 1
+        while ti <= hi
+          if is_target[ti] != 0
+            if tgt_min_src[ti] <= di
+              ok_d = 0
+              break
+            end
+            if tgt_max_src[ti] > hi
+              hi = tgt_max_src[ti]
+            end
+          end
+          ti += 1
+        end
+        if ok_d == 0; lo = 0; end
+      end
+    end
+    def_pt = if si < ar || ok_d == 0 then (-1) else lo end
+    for lp_pass in 0..2
+      for li in 0..n_loops
+        ls = lp_s[li]
+        le = lp_e[li]
+        if def_pt < ls && hi >= ls && (le - 1) > hi
+          hi = le - 1
+        end
+        if lo >= ls && lo < le && hi >= le
+          lo = ls
+          if def_pt > ls; def_pt = ls; end
+        end
+      end
+    end
+    if lo != first_def_idx[si]; ok_d = 0; end
+    iv_lo[si] = lo
+    iv_hi[si] = hi
+    slot_dom[si] = ok_d
+    if has_call == 0
+      crosses_call[si] = 0
+    elif si < ar || lo == 0
+      crosses_call[si] = if call_prefix[hi] != 0 then 1 else 0 end
+    else
+      c_st = if lo == first_def_idx[si] && (first_use_idx[si] < 0 || first_use_idx[si] > lo) then (lo + 1) else lo end
+      crosses_call[si] = if c_st <= hi && call_prefix[hi] != call_prefix[c_st] then 1 else 0 end
+    end
+  end
+  return 0
+end
+
+// Shared whole-function sound `is_nonneg[s]` & `is_nonzero[s]` analysis (called when a
+// function uses `/`/`%` or `buf_get/set_*`).
+fn target_pass_analyze_nonneg_nonzero (cv:vec, start_pc, n_insns, nl, ar, fn_count, fn_ret_kind:vec, is_target:i64[], def_cnt:i64[], first_def_bb:i64[], is_nonneg:i64[], is_nonzero:i64[]) // @effects(read,write,alloc)
+  nl_sz = if nl > 0 then nl else 1 end
+  nn_ok = array i64 nl_sz
+  nn_has_inc = array i64 nl_sz
+  nn_has_lt = array i64 nl_sz
+  nz_odd = array i64 nl_sz
+  nz_has_def = array i64 nl_sz
+  for si in ar..nl
+    nn_ok[si] = 1
+    nz_odd[si] = 1
+  end
+  sc2_cval = array i64 nl_sz
+  sc2_cdef = array i64 nl_sz
+  sc2_bb = 0
+  for ii in 0..n_insns
+    if is_target[ii] != 0
+      sc2_bb += 1
+    end
+    ipc = start_pc + (ii << 2)
+    iop = cv[ipc]
+    idst = cv[ipc + 1]
+    ia = cv[ipc + 2]
+    ib = cv[ipc + 3]
+    if iop == 1
+      if idst >= 0 && idst < nl
+        sc2_cdef[idst] = sc2_bb + 1
+        sc2_cval[idst] = ia
+      end
+    end
+    if iop == 10 || iop == 11
+      if ia >= ar && ia < nl; nn_has_lt[ia] = 1; end
+    elif iop == 12 || iop == 13
+      if ib >= ar && ib < nl; nn_has_lt[ib] = 1; end
+    end
+    if idst >= ar && idst < nl
+      if iop == 1
+        nz_has_def[idst] = 1
+        if (ia & 1) == 0; nz_odd[idst] = 0; end
+        if ia < 0 || ia > 1048576; nn_ok[idst] = 0; end
+      elif iop == 3 || iop == 4
+        nz_has_def[idst] = 1
+        step_k = 0
+        has_step = 0
+        if ia == idst && ib >= 0 && ib < nl && sc2_cdef[ib] == (sc2_bb + 1)
+          step_k = sc2_cval[ib]
+          has_step = 1
+        elif iop == 3 && ib == idst && ia >= 0 && ia < nl && sc2_cdef[ia] == (sc2_bb + 1)
+          step_k = sc2_cval[ia]
+          has_step = 1
+        end
+        if has_step != 0 && (step_k & 1) == 0
+          step_k = step_k
+        else
+          nz_odd[idst] = 0
+        end
+        if iop == 3 && has_step != 0 && step_k == 1
+          nn_has_inc[idst] = 1
+        else
+          nn_ok[idst] = 0
+        end
+      elif iop == 14
+        nz_odd[idst] = 0
+        ok_m = 0
+        if ib >= 0 && ib < nl && sc2_cdef[ib] == (sc2_bb + 1) && sc2_cval[ib] >= 0; ok_m = 1; end
+        if ia >= 0 && ia < nl && sc2_cdef[ia] == (sc2_bb + 1) && sc2_cval[ia] >= 0; ok_m = 1; end
+        if ok_m == 0; nn_ok[idst] = 0; end
+      elif iop == 39
+        nz_odd[idst] = 0
+      elif iop == 45
+        nz_odd[idst] = 0
+        if !(ia == 2 || ia == 11 || ia == 30 || ia == 31 || ia == 38 || ia == 200 || ia == 201 || ia == 204 || ia == 208)
+          nn_ok[idst] = 0
+        end
+      elif iop == 2
+        nz_odd[idst] = 0
+        if !(ia >= ar && ia < nl && nn_ok[ia] != 0 && def_cnt[ia] == 1 && first_def_bb[ia] == sc2_bb)
+          nn_ok[idst] = 0
+        end
+      elif iop == 29
+        nz_odd[idst] = 0
+        ok_rn = 0
+        if ia >= 0 && ia < fn_count && fn_ret_kind != 0
+          if ia < (vec_len fn_ret_kind)
+            rk_nn = fn_ret_kind[ia]
+            if rk_nn == 10 || rk_nn == 12 || rk_nn == 14; ok_rn = 1; end
+          end
+        end
+        if ok_rn == 0; nn_ok[idst] = 0; end
+      elif (iop >= 5 && iop <= 25) || (iop >= 48 && iop <= 52) || iop == 31 || iop == 34 || iop == 35 || iop == 36 || iop == 37 || iop == 41 || iop == 43 || iop == 46 || iop == 62 || iop == 63 || iop == 64 || (iop >= 65 && iop <= 78)
+        nz_odd[idst] = 0
+        nn_ok[idst] = 0
+      end
+      if iop != 1 && sc2_cdef[idst] == (sc2_bb + 1) && (iop == 2 || (iop >= 3 && iop <= 25) || (iop >= 48 && iop <= 52) || iop == 29 || iop == 31 || iop == 34 || iop == 35 || iop == 36 || iop == 37 || iop == 39 || iop == 41 || iop == 43 || iop == 45 || iop == 46 || iop == 62 || iop == 63 || iop == 64 || (iop >= 65 && iop <= 78))
+        sc2_cdef[idst] = 0
+      end
+    end
+    if iop == 26 || iop == 27 || iop == 30
+      sc2_bb += 1
+    end
+  end
+  for si in ar..nl
+    if def_cnt[si] > 0
+      if nz_has_def[si] != 0 && nz_odd[si] != 0
+        is_nonzero[si] = 1
+      end
+      if nn_ok[si] != 0 && (nn_has_inc[si] == 0 || nn_has_lt[si] != 0)
+        is_nonneg[si] = 1
+      end
+    end
+  end
+  return 0
 end
 
 // Scan a function's bytecode slice `[start_pc, end_pc)` for DIV/MOD or `buf_get/set_*` builtins
@@ -705,26 +973,70 @@ end
 
 // Build the read-only per-function `TargetPlan` side table for a given `TargetDesc`.
 // Never mutates `cv` (`UltraEnv.code`).
-fn target_plan_build (td:TargetDesc, cv:vec, start_pc, n_insns, nl, ar, is_target:i64[], def_cnt:i64[], first_def_idx:i64[], first_def_bb:i64[], slot_dom:i64[], is_nonnull:i64[]) -> TargetPlan // @effects(read,write,alloc)
+fn target_plan_build (td:TargetDesc, cv:vec, start_pc, n_insns, nl, ar, fn_count, fn_ret_kind:vec, is_target:i64[], def_cnt:i64[], first_def_idx:i64[], first_def_bb:i64[], slot_dom:i64[]) -> TargetPlan // @effects(read,write,alloc)
   tp = alloc TargetPlan
-  tp.has_mod_or_buf = target_pass_scan_mod_or_buf cv start_pc (start_pc + (n_insns << 2))
+  nl_sz = if nl > 0 then nl else 1 end
   ins_sz = if n_insns > 0 then n_insns else 1 end
+  tp.has_mod_or_buf = target_pass_scan_mod_or_buf cv start_pc (start_pc + (n_insns << 2))
+
+  // Sound whole-function `is_nonnull[s]` seed (single-def dominated allocator/literal pointers + MOV propagation).
+  is_nonnull = array i64 nl_sz
   insn_nonnull = array i64 ins_sz
   bb_guard_nn = array i64 ins_sz
-  target_pass_analyze_nonnull_ext cv start_pc n_insns nl ar is_target def_cnt first_def_idx first_def_bb slot_dom is_nonnull insn_nonnull bb_guard_nn
-  for si in ar..nl
-    if is_nonnull[si] == 0 && def_cnt[si] == 1 && first_def_idx[si] >= 0 && (first_def_bb[si] == 0 || slot_dom[si] != 0)
-      dpc = start_pc + (first_def_idx[si] << 2)
-      if cv[dpc] == 2
+  if td.enable_nonnull_ext != 0
+    for si in ar..nl
+      if def_cnt[si] == 1 && first_def_idx[si] >= 0 && (first_def_bb[si] == 0 || slot_dom[si] != 0)
+        dpc = start_pc + (first_def_idx[si] << 2)
+        dop = cv[dpc]
         da = cv[dpc + 2]
-        if da >= 0 && da < nl && is_nonnull[da] != 0
+        if dop == 34 || dop == 46
+          is_nonnull[si] = 1
+        elif dop == 45 && (da == 0 || da == 1 || da == 10 || da == 20 || da == 37 || da == 44)
           is_nonnull[si] = 1
         end
       end
     end
+    for _mp in 0..3
+      for si in ar..nl
+        if is_nonnull[si] == 0 && def_cnt[si] == 1 && first_def_idx[si] >= 0 && (first_def_bb[si] == 0 || slot_dom[si] != 0)
+          dpc = start_pc + (first_def_idx[si] << 2)
+          if cv[dpc] == 2
+            da = cv[dpc + 2]
+            if da >= 0 && da < nl && is_nonnull[da] != 0
+              is_nonnull[si] = 1
+            end
+          end
+        end
+      end
+    end
+    target_pass_analyze_nonnull_ext cv start_pc n_insns nl ar is_target def_cnt first_def_idx first_def_bb slot_dom is_nonnull insn_nonnull bb_guard_nn
+    for si in ar..nl
+      if is_nonnull[si] == 0 && def_cnt[si] == 1 && first_def_idx[si] >= 0 && (first_def_bb[si] == 0 || slot_dom[si] != 0)
+        dpc = start_pc + (first_def_idx[si] << 2)
+        if cv[dpc] == 2
+          da = cv[dpc + 2]
+          if da >= 0 && da < nl && is_nonnull[da] != 0
+            is_nonnull[si] = 1
+          end
+        end
+      end
+    end
+  else
+    for ii in 0..ins_sz
+      bb_guard_nn[ii] = (-1)
+    end
   end
+  tp.is_nonnull = is_nonnull
   tp.insn_nonnull = insn_nonnull
   tp.bb_guard_nn = bb_guard_nn
+
+  is_nonneg = array i64 (if tp.has_mod_or_buf != 0 then nl_sz else 1 end)
+  is_nonzero = array i64 (if tp.has_mod_or_buf != 0 then nl_sz else 1 end)
+  if tp.has_mod_or_buf != 0
+    target_pass_analyze_nonneg_nonzero cv start_pc n_insns nl ar fn_count fn_ret_kind is_target def_cnt first_def_bb is_nonneg is_nonzero
+  end
+  tp.is_nonneg = is_nonneg
+  tp.is_nonzero = is_nonzero
   tp.slot_ub = if tp.has_mod_or_buf != 0 && td.div_strategy != (TD_DIV_NONE) then (divmagic_compute_ub cv start_pc n_insns ar nl) else (array i64 1) end
   tp.has_loop_idiom = 0
   return tp

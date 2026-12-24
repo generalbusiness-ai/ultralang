@@ -8529,23 +8529,6 @@ fn __na_csinc (code:bytes, rd, rn, rm, cond) // @effects(read,write,alloc)
   arm64_emit code insn
   return 0
 
-fn __na_resolve_jmp (cv:vec, start_pc, n_insns, tgt) // @effects(read)
-  cur = tgt
-  hops = 0
-  while hops < 8 && cur >= 0 && cur < n_insns
-    c_pc = start_pc + (cur << 2)
-    if cv[c_pc] != 26
-      break
-    end
-    nxt = (cv[c_pc + 2] - start_pc) >> 2
-    if nxt == cur
-      break
-    end
-    cur = nxt
-    hops += 1
-  end
-  return cur
-
 fn __na_emit_ret (code:bytes, ret_fix:vec, frameless_zero, is_last) // @effects(read,write,alloc)
   if frameless_zero != 0
     arm64_ret code
@@ -11936,67 +11919,10 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
     end
   end
 
-  // Short-circuit `&&` boolean elimination & jump-threading:
-  // Turns `t=0; JZ lhs, end; ...; JZ rhs, end; t=1; end: JZ t, L_false` directly into
-  // `CMP+B.!cc L_false; ...; CMP+B.!cc L_false` with ZERO `cset`, ZERO `mov 0/1`, ZERO double-branch!
+  // Short-circuit `&&` boolean elimination & jump-threading (shared read-only pass):
   dead_sc = array i64 (n_insns + 1)
   sc_redir = array i64 (n_insns + 1)
-  for ii in 0..(n_insns + 1)
-    sc_redir[ii] = (-1)
-  end
-  if n_insns >= 4
-    sk = n_insns - 1
-    while sk >= 2
-      kpc = start_pc + (sk << 2)
-      if cv[kpc] == 27
-        sdst = cv[kpc + 1]
-        if sdst >= ar && sdst < nl && def_cnt[sdst] == 2 && use_cnt[sdst] == 1 && first_use_idx[sdst] == sk
-          i0 = first_def_idx[sdst]
-          i1 = s_def_idx[sdst]
-          k_eff = sk
-          while k_eff > 0 && dead_sc[k_eff - 1] != 0 && is_target[k_eff] == 0
-            k_eff -= 1
-          end
-          if i0 >= 0 && i1 == (k_eff - 1) && i0 < i1 && is_target[i1] == 0 && is_target[k_eff] != 0 && tgt_min_src[k_eff] > i0 && tgt_max_src[k_eff] < i1
-            p0 = start_pc + (i0 << 2)
-            p1 = start_pc + (i1 << 2)
-            if cv[p0] == 1 && cv[p0 + 1] == sdst && cv[p0 + 2] == 0 && cv[p1] == 1 && cv[p1 + 1] == sdst && cv[p1 + 2] == 1
-              ltgt = __na_resolve_jmp cv start_pc n_insns ((cv[kpc + 2] - start_pc) >> 2)
-              if ltgt >= 0 && ltgt < n_insns && sc_redir[ltgt] >= 0
-                ltgt = sc_redir[ltgt]
-              end
-              dead_sc[i0] = 1
-              dead_sc[i1] = 1
-              dead_sc[sk] = 1
-              sc_redir[k_eff] = ltgt
-              skip_slot[sdst] = 1
-              slot_wt[sdst] = 0
-              dead_imm[sdst] = 0
-              // If `i0 - 1` is a single-use CMP whose JZ immediately follows dead `i0`s, elide its temp too!
-              if i0 > 0 && is_target[i0] == 0
-                cp = start_pc + ((i0 - 1) << 2)
-                cop = cv[cp]
-                cdst = cv[cp + 1]
-                if ((cop >= 8 && cop <= 13) || (cop >= 49 && cop <= 52)) && cdst >= ar && cdst < nl && def_cnt[cdst] == 1 && use_cnt[cdst] == 1
-                  ju = i0 + 1
-                  while ju < n_insns && dead_sc[ju] != 0 && is_target[ju] == 0
-                    ju += 1
-                  end
-                  if ju < n_insns && is_target[ju] == 0 && first_use_idx[cdst] == ju && cv[start_pc + (ju << 2)] == 27 && cv[start_pc + (ju << 2) + 1] == cdst
-                    skip_slot[cdst] = 1
-                    slot_wt[cdst] = 0
-                    dead_imm[cdst] = 0
-                    elide_cand[cdst] = 1
-                  end
-                end
-              end
-            end
-          end
-        end
-      end
-      sk -= 1
-    end
-  end
+  target_pass_analyze_short_circuit cv start_pc n_insns nl ar 0 is_target tgt_min_src tgt_max_src def_cnt use_cnt first_def_idx s_def_idx first_use_idx skip_slot slot_wt dead_imm elide_cand dead_sc sc_redir
 
   // Adjust `first_def_idx`/`s_def_idx` for `MOV sdst, sa` ONLY when `sa` is actually elided
   // (`skip_slot[sa] != 0 && def_cnt[sa] == 1 && use_cnt[sa] == 1`), matching `fuse_mov` and the validator.
@@ -12067,70 +11993,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
   iv_hi = array i64 nl_sz
   slot_dom = array i64 nl_sz
   crosses_call = array i64 nl_sz
-  for si in 0..nl
-    if skip_slot[si] != 0
-      continue
-    end
-    lo = 0
-    hi = last_use_idx[si]
-    if s_def_idx[si] > hi; hi = s_def_idx[si]; end
-    if hi < 0; hi = 0; end
-    ok_d = 0
-    if si >= ar
-      di = first_def_idx[si]
-      if di >= 0 && (first_use_idx[si] < 0 || first_use_idx[si] > di)
-        ok_d = 1
-        lo = di
-        for li in 0..n_loops
-          if di < lp_s[li] && hi >= lp_s[li] && (lp_e[li] - 1) > hi
-            hi = lp_e[li] - 1
-          end
-        end
-        ti = di + 1
-        while ti <= hi
-          if is_target[ti] != 0
-            if tgt_min_src[ti] <= di
-              ok_d = 0
-              break
-            end
-            if tgt_max_src[ti] > hi
-              hi = tgt_max_src[ti]
-            end
-          end
-          ti += 1
-        end
-        if ok_d == 0; lo = 0; end
-      end
-    end
-    // Loop-extend `[lo, hi]` twice for nested loops so loop-entering/loop-exiting/loop-carried ranges
-    // (including tail-call loops starting at `ls == 0`!) are 100% sound.
-    def_pt = if si < ar || ok_d == 0 then (-1) else lo end
-    for lp_pass in 0..2
-      for li in 0..n_loops
-        ls = lp_s[li]
-        le = lp_e[li]
-        if def_pt < ls && hi >= ls && (le - 1) > hi
-          hi = le - 1
-        end
-        if lo >= ls && lo < le && hi >= le
-          lo = ls
-          if def_pt > ls; def_pt = ls; end
-        end
-      end
-    end
-    if lo != first_def_idx[si]; ok_d = 0; end
-    iv_lo[si] = lo
-    iv_hi[si] = hi
-    slot_dom[si] = ok_d
-    if has_call == 0
-      crosses_call[si] = 0
-    elif si < ar || lo == 0
-      crosses_call[si] = if call_prefix[hi] != 0 then 1 else 0 end
-    else
-      c_st = if lo == first_def_idx[si] && (first_use_idx[si] < 0 || first_use_idx[si] > lo) then (lo + 1) else lo end
-      crosses_call[si] = if c_st <= hi && call_prefix[hi] != call_prefix[c_st] then 1 else 0 end
-    end
-  end
+  target_pass_compute_live_intervals nl ar n_loops has_call skip_slot first_def_idx s_def_idx first_use_idx last_use_idx is_target tgt_min_src tgt_max_src lp_s lp_e call_prefix iv_lo iv_hi slot_dom crosses_call
 
   // Per-physical-register interval conflict table (up to 16 disjoint intervals per register).
   riv_cnt = array i64 32
@@ -12419,152 +12282,14 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
     end
   end
 
-  // Sound whole-function `is_nonnull[s]` proof (single-def dominated allocator/literal pointers + MOV propagation + pointer-array elements).
-  is_nonnull = array i64 nl_sz
-  for si in ar..nl
-    if def_cnt[si] == 1 && first_def_idx[si] >= 0 && (first_def_bb[si] == 0 || slot_dom[si] != 0)
-      dpc = start_pc + (first_def_idx[si] << 2)
-      dop = cv[dpc]
-      da = cv[dpc + 2]
-      if dop == 34 || dop == 46
-        is_nonnull[si] = 1
-      elif dop == 45 && (da == 0 || da == 1 || da == 10 || da == 20 || da == 37 || da == 44)
-        is_nonnull[si] = 1
-      end
-    end
-  end
-  for _mp in 0..3
-    for si in ar..nl
-      if is_nonnull[si] == 0 && def_cnt[si] == 1 && first_def_idx[si] >= 0 && (first_def_bb[si] == 0 || slot_dom[si] != 0)
-        dpc = start_pc + (first_def_idx[si] << 2)
-        if cv[dpc] == 2
-          da = cv[dpc + 2]
-          if da >= 0 && da < nl && is_nonnull[da] != 0
-            is_nonnull[si] = 1
-          end
-        end
-      end
-    end
-  end
-  tp:TargetPlan = target_plan_build na.td cv start_pc n_insns nl ar is_target def_cnt first_def_idx first_def_bb slot_dom is_nonnull
+  // Shared Tier 2 read-only analyses (`is_nonnull`, `insn_nonnull`, `bb_guard_nn`, `is_nonneg`, `is_nonzero`, `slot_ub`).
+  tp:TargetPlan = target_plan_build na.td cv start_pc n_insns nl ar u.fn_count u.fn_ret_kind is_target def_cnt first_def_idx first_def_bb slot_dom
   has_mod_or_buf = tp.has_mod_or_buf
+  is_nonnull = tp.is_nonnull
   insn_nonnull = tp.insn_nonnull
   bb_guard_nn = tp.bb_guard_nn
-
-  // Whole-function 100% sound `is_nonneg[s]` & `is_nonzero[s]` analysis (ONLY when function uses `%` or `buf_get/set_*`!).
-  is_nonneg = array i64 (if has_mod_or_buf != 0 then nl_sz else 1 end)
-  is_nonzero = array i64 (if has_mod_or_buf != 0 then nl_sz else 1 end)
-  if has_mod_or_buf != 0
-    nn_ok = array i64 nl_sz
-    nn_has_inc = array i64 nl_sz
-    nn_has_lt = array i64 nl_sz
-    nz_odd = array i64 nl_sz
-    nz_has_def = array i64 nl_sz
-    for si in ar..nl
-      nn_ok[si] = 1
-      nz_odd[si] = 1
-    end
-    sc2_cval = array i64 nl_sz
-    sc2_cdef = array i64 nl_sz
-    sc2_bb = 0
-    for ii in 0..n_insns
-      if is_target[ii] != 0
-        sc2_bb += 1
-      end
-      ipc = start_pc + (ii << 2)
-      iop = cv[ipc]
-      idst = cv[ipc + 1]
-      ia = cv[ipc + 2]
-      ib = cv[ipc + 3]
-      if iop == 1
-        if idst >= 0 && idst < nl
-          sc2_cdef[idst] = sc2_bb + 1
-          sc2_cval[idst] = ia
-        end
-      end
-      if iop == 10 || iop == 11
-        if ia >= ar && ia < nl; nn_has_lt[ia] = 1; end
-      elif iop == 12 || iop == 13
-        if ib >= ar && ib < nl; nn_has_lt[ib] = 1; end
-      end
-      if idst >= ar && idst < nl
-        if iop == 1
-          nz_has_def[idst] = 1
-          if (ia & 1) == 0; nz_odd[idst] = 0; end
-          if ia < 0 || ia > 1048576; nn_ok[idst] = 0; end
-        elif iop == 3 || iop == 4
-          nz_has_def[idst] = 1
-          step_k = 0
-          has_step = 0
-          if ia == idst && ib >= 0 && ib < nl && sc2_cdef[ib] == (sc2_bb + 1)
-            step_k = sc2_cval[ib]
-            has_step = 1
-          elif iop == 3 && ib == idst && ia >= 0 && ia < nl && sc2_cdef[ia] == (sc2_bb + 1)
-            step_k = sc2_cval[ia]
-            has_step = 1
-          end
-          if has_step != 0 && (step_k & 1) == 0
-            step_k = step_k
-          else
-            nz_odd[idst] = 0
-          end
-          if iop == 3 && has_step != 0 && step_k == 1
-            nn_has_inc[idst] = 1
-          else
-            nn_ok[idst] = 0
-          end
-        elif iop == 14
-          nz_odd[idst] = 0
-          ok_m = 0
-          if ib >= 0 && ib < nl && sc2_cdef[ib] == (sc2_bb + 1) && sc2_cval[ib] >= 0; ok_m = 1; end
-          if ia >= 0 && ia < nl && sc2_cdef[ia] == (sc2_bb + 1) && sc2_cval[ia] >= 0; ok_m = 1; end
-          if ok_m == 0; nn_ok[idst] = 0; end
-        elif iop == 39
-          nz_odd[idst] = 0
-        elif iop == 45
-          nz_odd[idst] = 0
-          if !(ia == 2 || ia == 11 || ia == 30 || ia == 31 || ia == 38 || ia == 200 || ia == 201 || ia == 204 || ia == 208)
-            nn_ok[idst] = 0
-          end
-        elif iop == 2
-          nz_odd[idst] = 0
-          if !(ia >= ar && ia < nl && nn_ok[ia] != 0 && def_cnt[ia] == 1 && first_def_bb[ia] == sc2_bb)
-            nn_ok[idst] = 0
-          end
-        elif iop == 29
-          nz_odd[idst] = 0
-          ok_rn = 0
-          if ia >= 0 && ia < u.fn_count && u.fn_ret_kind != 0
-            frk_nn:vec = u.fn_ret_kind
-            if ia < (vec_len frk_nn)
-              rk_nn = frk_nn[ia]
-              if rk_nn == 10 || rk_nn == 12 || rk_nn == 14; ok_rn = 1; end
-            end
-          end
-          if ok_rn == 0; nn_ok[idst] = 0; end
-        elif (iop >= 5 && iop <= 25) || (iop >= 48 && iop <= 52) || iop == 31 || iop == 34 || iop == 35 || iop == 36 || iop == 37 || iop == 41 || iop == 43 || iop == 46 || iop == 62 || iop == 63 || iop == 64 || (iop >= 65 && iop <= 78)
-          nz_odd[idst] = 0
-          nn_ok[idst] = 0
-        end
-        if iop != 1 && sc2_cdef[idst] == (sc2_bb + 1) && (iop == 2 || (iop >= 3 && iop <= 25) || (iop >= 48 && iop <= 52) || iop == 29 || iop == 31 || iop == 34 || iop == 35 || iop == 36 || iop == 37 || iop == 39 || iop == 41 || iop == 43 || iop == 45 || iop == 46 || iop == 62 || iop == 63 || iop == 64 || (iop >= 65 && iop <= 78))
-          sc2_cdef[idst] = 0
-        end
-      end
-      if iop == 26 || iop == 27 || iop == 30
-        sc2_bb += 1
-      end
-    end
-    for si in ar..nl
-      if def_cnt[si] > 0
-        if nz_has_def[si] != 0 && nz_odd[si] != 0
-          is_nonzero[si] = 1
-        end
-        if nn_ok[si] != 0 && (nn_has_inc[si] == 0 || nn_has_lt[si] != 0)
-          is_nonneg[si] = 1
-        end
-      end
-    end
-  end
+  is_nonneg = tp.is_nonneg
+  is_nonzero = tp.is_nonzero
   slot_ub = tp.slot_ub
 
   // Independent post-pass register allocation validation (fail closed before machine-code emission)
@@ -13640,14 +13365,14 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
         end
         if dst >= 0 && dst < nl && def_cnt[dst] == 1 && use_cnt[dst] == 1 && jz_i < n_insns && is_target[jz_i] == 0 && cv[start_pc + (jz_i << 2)] == 27 && cv[start_pc + (jz_i << 2) + 1] == dst
           jz_pc = start_pc + (jz_i << 2)
-          jtgt = __na_resolve_jmp cv start_pc n_insns ((cv[jz_pc + 2] - start_pc) >> 2)
+          jtgt = target_pass_resolve_jmp cv start_pc n_insns ((cv[jz_pc + 2] - start_pc) >> 2)
           if jtgt >= 0 && jtgt < n_insns && sc_redir[jtgt] >= 0; jtgt = sc_redir[jtgt]; end
           over_jmp = 0
           t_tgt = jtgt
           br_cc = cc ^ 1
           if jz_i + 1 < n_insns && is_target[jz_i + 1] == 0 && cv[jz_pc + 4] == 26 && jtgt == jz_i + 2
             over_jmp = 1
-            t_tgt = __na_resolve_jmp cv start_pc n_insns ((cv[jz_pc + 6] - start_pc) >> 2)
+            t_tgt = target_pass_resolve_jmp cv start_pc n_insns ((cv[jz_pc + 6] - start_pc) >> 2)
             if t_tgt >= 0 && t_tgt < n_insns && sc_redir[t_tgt] >= 0; t_tgt = sc_redir[t_tgt]; end
             br_cc = cc
           end
@@ -13664,7 +13389,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
             if body_end > fall_idx && is_target[body_end] == 0 && cv[start_pc + (body_end << 2)] == 26 && op == 8 && ((bc != 0 && a >= 0 && a < nl) || (ac != 0 && b >= 0 && b < nl))
               me_x = if bc != 0 then a else b end
               me_c1 = if bc != 0 then vb else va end
-              me_end = __na_resolve_jmp cv start_pc n_insns ((cv[start_pc + (body_end << 2) + 2] - start_pc) >> 2)
+              me_end = target_pass_resolve_jmp cv start_pc n_insns ((cv[start_pc + (body_end << 2) + 2] - start_pc) >> 2)
               if me_end >= 0 && me_end < n_insns && sc_redir[me_end] >= 0; me_end = sc_redir[me_end]; end
               if me_end > t_tgt && me_end <= n_insns
                 me_cur = t_tgt
@@ -13706,7 +13431,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
                   if me_jz >= me_end || is_target[me_jz] != 0 || cv[start_pc + (me_jz << 2)] != 27 || cv[start_pc + (me_jz << 2) + 1] != medst
                     break
                   end
-                  me_next = __na_resolve_jmp cv start_pc n_insns ((cv[start_pc + (me_jz << 2) + 2] - start_pc) >> 2)
+                  me_next = target_pass_resolve_jmp cv start_pc n_insns ((cv[start_pc + (me_jz << 2) + 2] - start_pc) >> 2)
                   if me_next >= 0 && me_next < n_insns && sc_redir[me_next] >= 0; me_next = sc_redir[me_next]; end
                   if me_next == me_end
                     me_ok = 1
@@ -13944,7 +13669,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
           end
           // Branchless If-Then-Else Diamond (`if cmp; x = v_then; else; x = v_else; end` -> `csel`)
           if did_ifconv == 0 && over_jmp == 0 && t_tgt > fall_idx + 1 && t_tgt <= (fall_idx + 6) && t_tgt < n_insns && ((cv[jz_pc + 2] - start_pc) >> 2) == t_tgt && tgt_min_src[t_tgt] == jz_i && tgt_max_src[t_tgt] == jz_i && is_target[t_tgt - 1] == 0 && cv[start_pc + ((t_tgt - 1) << 2)] == 26
-            dm_join = __na_resolve_jmp cv start_pc n_insns ((cv[start_pc + ((t_tgt - 1) << 2) + 2] - start_pc) >> 2)
+            dm_join = target_pass_resolve_jmp cv start_pc n_insns ((cv[start_pc + ((t_tgt - 1) << 2) + 2] - start_pc) >> 2)
             if dm_join >= 0 && dm_join < n_insns && sc_redir[dm_join] >= 0; dm_join = sc_redir[dm_join]; end
             if dm_join > t_tgt && dm_join <= (t_tgt + 6) && dm_join <= n_insns
               // Locate single pure insn in THEN (`fall_idx .. t_tgt - 2`) and ELSE (`t_tgt .. dm_join - 1`).
@@ -14104,7 +13829,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
                   jz2_i += 1
                 end
                 if jz2_i + 1 < t_tgt && is_target[jz2_i] == 0 && cv[start_pc + (jz2_i << 2)] == 27 && cv[start_pc + (jz2_i << 2) + 1] == c2dst
-                  j2tgt = __na_resolve_jmp cv start_pc n_insns ((cv[start_pc + (jz2_i << 2) + 2] - start_pc) >> 2)
+                  j2tgt = target_pass_resolve_jmp cv start_pc n_insns ((cv[start_pc + (jz2_i << 2) + 2] - start_pc) >> 2)
                   if j2tgt >= 0 && j2tgt < n_insns && sc_redir[j2tgt] >= 0; j2tgt = sc_redir[j2tgt]; end
                   if j2tgt == t_tgt
                     b2_end = t_tgt - 1
@@ -14249,7 +13974,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
             rg_c1 = if bc != 0 then vb else va end
             // 1) Check for >= 3-arm equality chain on `rg_x` all jumping to same `rg_end`
             if t_tgt > fall_idx && t_tgt < n_insns && is_target[t_tgt - 1] == 0 && cv[start_pc + ((t_tgt - 1) << 2)] == 26
-              rg_end = __na_resolve_jmp cv start_pc n_insns ((cv[start_pc + ((t_tgt - 1) << 2) + 2] - start_pc) >> 2)
+              rg_end = target_pass_resolve_jmp cv start_pc n_insns ((cv[start_pc + ((t_tgt - 1) << 2) + 2] - start_pc) >> 2)
               if rg_end >= 0 && rg_end < n_insns && sc_redir[rg_end] >= 0; rg_end = sc_redir[rg_end]; end
               if rg_end > t_tgt && rg_end < n_insns && is_target[rg_end] != 0 && (rg_end - idx) <= 64
                 rg_min = rg_c1
@@ -14284,7 +14009,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
                     rg_jz += 1
                   end
                   if rg_jz >= rg_end || is_target[rg_jz] != 0 || cv[start_pc + (rg_jz << 2)] != 27 || cv[start_pc + (rg_jz << 2) + 1] != rgdst; break; end
-                  rg_next = __na_resolve_jmp cv start_pc n_insns ((cv[start_pc + (rg_jz << 2) + 2] - start_pc) >> 2)
+                  rg_next = target_pass_resolve_jmp cv start_pc n_insns ((cv[start_pc + (rg_jz << 2) + 2] - start_pc) >> 2)
                   if rg_next >= 0 && rg_next < n_insns && sc_redir[rg_next] >= 0; rg_next = sc_redir[rg_next]; end
                   if rg_ck < rg_min; rg_min = rg_ck; end
                   if rg_ck > rg_max; rg_max = rg_ck; end
@@ -14293,7 +14018,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
                     rg_ok = 1
                     break
                   elif rg_next > rg_jz && rg_next < rg_end && is_target[rg_next - 1] == 0 && cv[start_pc + ((rg_next - 1) << 2)] == 26
-                    rg_jend = __na_resolve_jmp cv start_pc n_insns ((cv[start_pc + ((rg_next - 1) << 2) + 2] - start_pc) >> 2)
+                    rg_jend = target_pass_resolve_jmp cv start_pc n_insns ((cv[start_pc + ((rg_next - 1) << 2) + 2] - start_pc) >> 2)
                     if rg_jend >= 0 && rg_jend < n_insns && sc_redir[rg_jend] >= 0; rg_jend = sc_redir[rg_jend]; end
                     if rg_jend != rg_end; break; end
                     rg_cur = rg_next
@@ -14314,7 +14039,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
                     end
                     ckop = cv[start_pc + (ck << 2)]
                     if ckop == 26 || ckop == 27
-                      raw_t = __na_resolve_jmp cv start_pc n_insns ((cv[start_pc + (ck << 2) + 2] - start_pc) >> 2)
+                      raw_t = target_pass_resolve_jmp cv start_pc n_insns ((cv[start_pc + (ck << 2) + 2] - start_pc) >> 2)
                       eff_t = if raw_t >= 0 && raw_t < n_insns && sc_redir[raw_t] >= 0 then sc_redir[raw_t] else raw_t end
                       if raw_t <= idx || raw_t > rg_end || eff_t <= idx || eff_t > rg_end
                         co_ok = 0
@@ -14366,7 +14091,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
                 end
                 ckop = cv[start_pc + (ck << 2)]
                 if ckop == 26 || ckop == 27
-                  raw_t = __na_resolve_jmp cv start_pc n_insns ((cv[start_pc + (ck << 2) + 2] - start_pc) >> 2)
+                  raw_t = target_pass_resolve_jmp cv start_pc n_insns ((cv[start_pc + (ck << 2) + 2] - start_pc) >> 2)
                   eff_t = if raw_t >= 0 && raw_t < n_insns && sc_redir[raw_t] >= 0 then sc_redir[raw_t] else raw_t end
                   if raw_t <= fall_idx || raw_t > t_tgt || eff_t <= fall_idx || eff_t > t_tgt
                     co_ok = 0
@@ -14567,7 +14292,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
               end
             end
             if tb_jz >= 0
-              tb_tgt = __na_resolve_jmp cv start_pc n_insns ((cv[start_pc + (tb_jz << 2) + 2] - start_pc) >> 2)
+              tb_tgt = target_pass_resolve_jmp cv start_pc n_insns ((cv[start_pc + (tb_jz << 2) + 2] - start_pc) >> 2)
               if tb_tgt >= 0 && tb_tgt < n_insns && sc_redir[tb_tgt] >= 0; tb_tgt = sc_redir[tb_tgt]; end
               tb_bit = 0
               tmpm2 = tb_m
@@ -14988,13 +14713,13 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
         end
         if dst >= 0 && dst < nl && def_cnt[dst] == 1 && use_cnt[dst] == 1 && jz_i < n_insns && is_target[jz_i] == 0 && cv[start_pc + (jz_i << 2)] == 27 && cv[start_pc + (jz_i << 2) + 1] == dst
           jz_pc = start_pc + (jz_i << 2)
-          jtgt = __na_resolve_jmp cv start_pc n_insns ((cv[jz_pc + 2] - start_pc) >> 2)
+          jtgt = target_pass_resolve_jmp cv start_pc n_insns ((cv[jz_pc + 2] - start_pc) >> 2)
           if jtgt >= 0 && jtgt < n_insns && sc_redir[jtgt] >= 0; jtgt = sc_redir[jtgt]; end
           over_jmp = 0
           t_tgt = jtgt
           if jz_i + 1 < n_insns && is_target[jz_i + 1] == 0 && cv[jz_pc + 4] == 26 && jtgt == jz_i + 2
             over_jmp = 1
-            t_tgt = __na_resolve_jmp cv start_pc n_insns ((cv[jz_pc + 6] - start_pc) >> 2)
+            t_tgt = target_pass_resolve_jmp cv start_pc n_insns ((cv[jz_pc + 6] - start_pc) >> 2)
             if t_tgt >= 0 && t_tgt < n_insns && sc_redir[t_tgt] >= 0; t_tgt = sc_redir[t_tgt]; end
           end
           fall_idx = if over_jmp != 0 then (jz_i + 2) else (jz_i + 1) end
@@ -15116,7 +14841,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
         end
       end
     elif op == 26
-      jtgt = __na_resolve_jmp cv start_pc n_insns ((a - start_pc) >> 2)
+      jtgt = target_pass_resolve_jmp cv start_pc n_insns ((a - start_pc) >> 2)
       if jtgt >= 0 && jtgt < n_insns && sc_redir[jtgt] >= 0; jtgt = sc_redir[jtgt]; end
       // Back-edge loop inversion: when `JMP jtgt` jumps backward to a fused `CMP + JZ` header whose
       // exit target is `idx + 1`, emit the inverted `cmp + b.cc body` right here -> 1 branch/iter!
@@ -15133,7 +14858,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
           ha = cv[hpc + 2]
           hb = cv[hpc + 3]
           if ((hop >= 8 && hop <= 13) || (hop >= 49 && hop <= 52)) && hdst >= ar && hdst < nl && def_cnt[hdst] == 1 && use_cnt[hdst] == 1 && cv[hpc + 4] == 27 && cv[hpc + 5] == hdst
-            h_exit = __na_resolve_jmp cv start_pc n_insns ((cv[hpc + 6] - start_pc) >> 2)
+            h_exit = target_pass_resolve_jmp cv start_pc n_insns ((cv[hpc + 6] - start_pc) >> 2)
             if h_exit >= 0 && h_exit < n_insns && sc_redir[h_exit] >= 0; h_exit = sc_redir[h_exit]; end
             if h_exit == idx + 1
               // Verify `ha` and `hb` are either register-allocated or known constants (`glob_const` or defined in `[jtgt..hc_i-1]`)!
@@ -15226,13 +14951,13 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
       cache_slot = (-1)
       __na_st_clear na
     elif op == 27
-      jtgt = __na_resolve_jmp cv start_pc n_insns ((a - start_pc) >> 2)
+      jtgt = target_pass_resolve_jmp cv start_pc n_insns ((a - start_pc) >> 2)
       if jtgt >= 0 && jtgt < n_insns && sc_redir[jtgt] >= 0; jtgt = sc_redir[jtgt]; end
       over_jmp = 0
       t_tgt = jtgt
       if idx + 1 < n_insns && is_target[idx + 1] == 0 && cv[pc + 4] == 26 && jtgt == idx + 2
         over_jmp = 1
-        t_tgt = __na_resolve_jmp cv start_pc n_insns ((cv[pc + 6] - start_pc) >> 2)
+        t_tgt = target_pass_resolve_jmp cv start_pc n_insns ((cv[pc + 6] - start_pc) >> 2)
         if t_tgt >= 0 && t_tgt < n_insns && sc_redir[t_tgt] >= 0; t_tgt = sc_redir[t_tgt]; end
       end
       fall_idx = if over_jmp != 0 then (idx + 2) else (idx + 1) end
