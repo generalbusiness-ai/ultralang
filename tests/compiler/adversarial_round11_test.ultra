@@ -1,0 +1,156 @@
+// Adversarial Round 11 regression & stress tests:
+//   1. SW Liquid Glass __swg_isqrt 64-bit bit start (rad=3000 SDF) & transparent UI_QUAD_FROST border
+//   2. SW Liquid Glass band-180 scrim + band-205 panel blur & post-resize 1024px blur_cap growth
+//   3. Map 3,500-key insert / delete / tombstone / rehash / overwrite / empty-key torture
+//   4. Multi-threaded OS threads (4 x 25k) atomic_fetch_add_i64 + atomic_cas_i64 stress
+//   5. GPU multi-backend PTX/MSL/WGSL verification (including 9ee643a Cody-Waite trig, atan2, tanh(NaN))
+
+use compiler/ir
+use compiler/metal
+use compiler/ptx
+use compiler/ptx_verify
+use compiler/wgsl
+use compiler/wgsl_verify
+use ui/core
+use ui/framebuffer
+use ui/gpu_abi
+use ui/render/sw
+use ui/render/sw_glass
+
+fn __r11_worker_inc (arg: i64[]) -> i64 effects(read,write,io)
+  for i in 0..25000
+    _ = atomic_fetch_add_i64 arg 0 1
+    while 1
+      cur = atomic_load_i64 arg 8
+      if (atomic_cas_i64 arg 8 cur (cur + 1)) == cur; break; end
+    end
+  end
+  return 1
+end
+
+test r11_sw_glass_large_isqrt_and_transparent_frost_border
+  // 1. rad=3000 corner: qx=qy=47992 -> qx^2+qy^2 = 4.606e9 > 2^32; must not truncate via 1<<30!
+  d_corner = __swg_rrect_sdf16 0 0 0 0 6000 6000 3000
+  assert_eq d_corner 19870
+
+  // 2. UI_QUAD_FROST with transparent border (alpha=0, non-zero RGB) must not draw opaque red
+  fb = ui_fb_new 120 100
+  ui_fb_clear fb (ui_rgba 20 20 20 255)
+  scr = buf_alloc (37 * 512 * 4)
+  ok = ui_sw_draw_glass_rect fb scr (37 * 512 * 4) 10 10 80 60 0 UI_QUAD_FROST 1 (ui_rgba 20 20 20 120) 4 (ui_rgba 255 0 0 0) 0 0 120 100 0
+  assert_eq ok 1
+  pbdr = ui_fb_get_pixel fb 50 11
+  assert ((ui_color_r pbdr) < 80)
+  assert_eq (ui_color_r pbdr) (ui_color_g pbdr)
+end
+
+test r11_sw_glass_band180_205_and_resize_1024_blur
+  tb = bytes_new 16
+
+  // 1. Scrim on band 180 + modal panel on band 205 (no band 200 cmd) must allocate blur_ptr and blur!
+  fb = ui_fb_new 320 200
+  dl = ui_sw_dl_new 320 200
+  ui_sw_dl_reset dl 320 200 0
+  ui_sw_dl_emit_quad dl 0 10 (-1) 0 0 160 200 0 (ui_rgba 255 0 0 255) 0 0
+  ui_sw_dl_emit_quad dl 0 10 (-1) 160 0 160 200 0 (ui_rgba 0 0 255 255) 0 0
+  ui_sw_dl_emit_quad dl 1 180 (-1) 0 0 320 200 0 (ui_rgba 0 0 0 100) 0 0
+  ui_sw_dl_emit_quad dl 1 205 (-1) 60 50 200 100 12 (ui_rgba 40 40 60 120) 1 (ui_rgba 200 220 255 255)
+  assert (dl.blur_ptr != 0)
+  ui_sw_rasterize fb dl tb (ui_rgba 0 0 0 255)
+  px = ui_fb_get_pixel fb 159 100
+  // Red/blue seam at x=160 must bleed blue into x=159 (unblurred gives blue=28)
+  assert ((ui_color_b px) > 50)
+
+  // 2. Resize 320 -> 1024 with 980px band-205 glass panel must grow blur_cap >= 37*1024*4 and blur!
+  fb2 = ui_fb_new 1024 300
+  dl2 = ui_sw_dl_new 320 200
+  ui_sw_dl_set_frost_overlays dl2 2 2
+  ui_sw_dl_reset dl2 1024 300 0
+  ui_sw_dl_emit_quad dl2 0 10 (-1) 0 0 512 300 0 (ui_rgba 255 0 0 255) 0 0
+  ui_sw_dl_emit_quad dl2 0 10 (-1) 512 0 512 300 0 (ui_rgba 0 0 255 255) 0 0
+  ui_sw_dl_emit_quad dl2 1 180 (-1) 0 0 1024 300 0 (ui_rgba 0 0 0 100) 0 0
+  ui_sw_dl_emit_quad dl2 1 205 (-1) 20 40 980 200 12 (ui_rgba 40 40 60 120) 1 (ui_rgba 200 220 255 255)
+  assert (dl2.blur_cap >= (37 * 1024 * 4))
+  ui_sw_rasterize fb2 dl2 tb (ui_rgba 0 0 0 255)
+  px2 = ui_fb_get_pixel fb2 511 140
+  assert ((ui_color_b px2) > 50)
+end
+
+test r11_map_delete_tombstone_rehash_3500_keys
+  m = map_new 8
+  arena = bytes_new 65536
+  offs = array i64 3500
+  lens = array i64 3500
+  for i in 0..3500
+    offs[i] = bytes_len arena
+    bytes_push arena "k_" 2
+    bytes_push_i64 arena i
+    lens[i] = (bytes_len arena) - offs[i]
+  end
+  ap = bytes_ptr arena
+
+  for i in 0..2000; map_set_i64 m (ap + offs[i]) lens[i] (i * 17 + 3); end
+  for i in 0..2000; if (i & 1) == 0; map_del m (ap + offs[i]) lens[i]; end; end
+  for i in 2000..3500; map_set_i64 m (ap + offs[i]) lens[i] (i * 19 + 5); end
+  for i in 0..2000; if (i & 1) != 0; map_set_i64 m (ap + offs[i]) lens[i] (i * 23 + 7); end; end
+
+  map_set_i64 m "" 0 99999
+  assert_eq (map_get_i64 m "" 0 (-1)) 99999
+  map_del m "" 0
+  assert_eq (map_has m "" 0) 0
+
+  for i in 0..3500
+    p = ap + offs[i]; l = lens[i]
+    if i < 2000 && (i & 1) == 0
+      assert_eq (map_has m p l) 0
+    elif i < 2000
+      assert_eq (map_has m p l) 1
+      assert_eq (map_get_i64 m p l (-1)) (i * 23 + 7)
+    else
+      assert_eq (map_has m p l) 1
+      assert_eq (map_get_i64 m p l (-1)) (i * 19 + 5)
+    end
+  end
+end
+
+test r11_threads_and_atomics_4x25k_fetch_add_and_cas
+  cnts = array i64 2
+  cnts[0] = 0; cnts[1] = 0
+  t0 = thread_spawn __r11_worker_inc cnts
+  if t0 > 0
+    t1 = thread_spawn __r11_worker_inc cnts
+    t2 = thread_spawn __r11_worker_inc cnts
+    t3 = thread_spawn __r11_worker_inc cnts
+    assert (t1 > 0 && t2 > 0 && t3 > 0)
+    j = (thread_join t0) + (thread_join t1) + (thread_join t2) + (thread_join t3)
+    assert_eq j 4
+    assert_eq (atomic_load_i64 cnts 0) 100000
+    assert_eq (atomic_load_i64 cnts 8) 100000
+  end
+end
+
+test r11_gpu_ptx_msl_wgsl_trig_atan2_tanh_verify
+  src = bytes_new 1024
+  bytes_push src "kernel fn trig_k (inp:f32[], out:f32[], n:i32) effects(read,write)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    x = inp[i]\n"
+  bytes_push src "    s = sin(x)\n"
+  bytes_push src "    c = cos(x)\n"
+  bytes_push src "    t = tan(x)\n"
+  bytes_push src "    th = tanh(x)\n"
+  bytes_push src "    a2 = atan2(s, c)\n"
+  bytes_push src "    out[i] = th + a2 + (t * 0.01f32)\n"
+  bytes_push src "  end\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  msl = bytes_new 8192; ptx = bytes_new 16384; wgsl = bytes_new 8192; err = bytes_new 256
+  assert_eq (ultra_emit_metal_kernel u "trig_k" 6 msl err) 1
+  assert_eq (ultra_verify_msl msl err) 1
+  assert_eq (ultra_emit_ptx_kernel u "trig_k" 6 ptx err) 1
+  assert_eq (ultra_verify_ptx ptx err) 1
+  assert_eq (ultra_emit_wgsl_kernel u "trig_k" 6 wgsl err) 1
+  assert_eq (ultra_verify_wgsl wgsl err) 1
+end
