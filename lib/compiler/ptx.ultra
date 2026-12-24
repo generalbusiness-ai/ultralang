@@ -4,8 +4,8 @@
 //
 // Design invariants:
 // - Uniform 64-bit virtual slot model: every IR slot `v[0..nl-1]` maps to `.reg .b64 %rd<i>`,
-//   matching UltraLang's 64-bit slot representation (`i64`/`u64`, 64-bit device pointers, and
-//   IEEE-754 `f64` bit patterns).
+//   matching UltraLang's 64-bit slot representation (`i64`/`u64`, 64-bit device pointers,
+//   zero-extended IEEE-754 `f32` bits in low 32 bits, and IEEE-754 `f64` bit patterns).
 // - Flat CFG lowers 1-to-1 to PTX labels (`L_<pc>:`) and branches (`bra` / `@%p0 bra`).
 // - Fail-closed: any unsupported opcode (heap alloc, IO, host builtins, indirect calls,
 //   recursion/non-intrinsic calls, persistent globals) aborts emission and records a clear
@@ -70,6 +70,16 @@ fn __ptx_match_intrinsic (name_p, name_len) -> i64 effects(read)
   if n == 10 && (mem_eq p "gpu_grid_x" 10) != 0; return 5; end
   return 0
 
+// Return 1 if `OP_BUILTIN` (`bid`, `arity`) is a pure raw global-memory load/store allowed in GPU kernels.
+fn __ptx_is_mem_builtin (bid, arity) -> i64 effects(pure)
+  if arity == 2 && (bid == 31 || bid == 32 || bid == 33 || bid == 200 || bid == 201)
+    return 1
+  end
+  if arity == 3 && (bid == 34 || bid == 35 || bid == 36 || bid == 202 || bid == 203)
+    return 1
+  end
+  return 0
+
 // Emit PTX module header (default: `.version 7.5`, `.target sm_75`, `.address_size 64`).
 // `ptx_ver` is encoded as major*10 + minor (e.g. 75 -> 7.5, 80 -> 8.0); `sm_arch` as 75/80/90.
 fn ultra_ptx_emit_header (out:bytes, ptx_ver, sm_arch) -> i64 effects(read,write,alloc)
@@ -114,8 +124,9 @@ fn ultra_emit_ptx_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:bytes)
   t2 = nl + 2
   rd_cnt = nl + 3
 
-  // Pass 1: validate all opcodes fail-closed and collect branch targets.
+  // Pass 1: validate all opcodes fail-closed, track f32-typed slots, and collect branch targets.
   is_tgt = array i64 (n_insns + 1)
+  is_f32_slot = array i64 nl
   pc = start_pc
   while pc < end_pc
     op = cv[pc]
@@ -145,14 +156,55 @@ fn ultra_emit_ptx_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:bytes)
     elif op == 45 && a >= 260 && a <= 264 && b == 0
       // Built-in 1D GPU grid/thread intrinsic (`gpu_*_x`, RFD0031).
       op = op
-    elif op == 1 || op == 2 || (op >= 3 && op <= 18) || op == 21 || op == 22 || op == 23 || op == 24 || op == 25 || op == 28 || op == 30 || (op >= 37 && op <= 44) || (op >= 48 && op <= 52) || (op >= 65 && op <= 78)
-      // Supported pure scalar / global memory / f64 / control-flow opcode.
-      op = op
+    elif op == 45
+      if (__ptx_is_mem_builtin a b) == 0
+        __ptx_set_err err "ptx: host runtime/alloc/IO builtin is not supported in GPU kernel" 65
+        return 0
+      end
+    elif op == 1 || op == 2 || (op >= 3 && op <= 18) || op == 21 || op == 22 || op == 23 || op == 24 || op == 25 || op == 28 || op == 30 || (op >= 37 && op <= 44) || (op >= 48 && op <= 52) || (op >= 65 && op <= 94)
+      // Supported pure scalar / global memory / f32 / f64 / control-flow opcode.
+      if op >= 79 && op <= 82
+        if dst >= 0 && dst < nl; is_f32_slot[dst] = 1; end
+        if a >= 0 && a < nl; is_f32_slot[a] = 1; end
+        if b >= 0 && b < nl; is_f32_slot[b] = 1; end
+      elif op >= 83 && op <= 88
+        if a >= 0 && a < nl; is_f32_slot[a] = 1; end
+        if b >= 0 && b < nl; is_f32_slot[b] = 1; end
+      elif op == 89 || op == 92
+        if dst >= 0 && dst < nl; is_f32_slot[dst] = 1; end
+        if a >= 0 && a < nl; is_f32_slot[a] = 1; end
+      elif op == 90 || op == 93
+        if dst >= 0 && dst < nl; is_f32_slot[dst] = 1; end
+      elif op == 91 || op == 94
+        if a >= 0 && a < nl; is_f32_slot[a] = 1; end
+      end
     else
       __ptx_set_err_op err "ptx: unsupported IR opcode in GPU kernel: " 42 op
       return 0
     end
     pc += 4
+  end
+  // Propagate `is_f32_slot` through `OP_MOV` (`op == 2`) so `f32[]` loads/stores emit `ld.global.f32`/`st.global.f32`.
+  f32_chg = 1
+  f32_it = 0
+  while f32_chg != 0 && f32_it < 32
+    f32_chg = 0
+    f32_it += 1
+    pc = start_pc
+    while pc < end_pc
+      if cv[pc] == 2
+        d_f = cv[pc + 1]
+        a_f = cv[pc + 2]
+        if d_f >= 0 && d_f < nl && a_f >= 0 && a_f < nl
+          if is_f32_slot[d_f] != 0 && is_f32_slot[a_f] == 0
+            is_f32_slot[a_f] = 1; f32_chg = 1
+          elif is_f32_slot[a_f] != 0 && is_f32_slot[d_f] == 0
+            is_f32_slot[d_f] = 1; f32_chg = 1
+          end
+        end
+      end
+      pc += 4
+    end
   end
 
   // Pass 2: emit `.visible .entry <name>(.param .u64 p0, ...)`
@@ -174,6 +226,7 @@ fn ultra_emit_ptx_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:bytes)
   bytes_push out "    .reg .b64 %rd<"
   bytes_push_i64 out rd_cnt
   bytes_push out ">;\n"
+  bytes_push out "    .reg .f32 %f<3>;\n"
   bytes_push out "    .reg .f64 %fd<3>;\n"
 
   // Load parameters into `%rd0..%rd<ar-1>`.
@@ -186,6 +239,7 @@ fn ultra_emit_ptx_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:bytes)
   end
 
   // Emit flat IR instructions.
+  arg_s = array i64 8
   pc = start_pc
   idx = 0
   while pc < end_pc
@@ -289,8 +343,10 @@ fn ultra_emit_ptx_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:bytes)
       bytes_push out "    setp.eq.b64 %p0, "; __ptx_push_rd out dst; bytes_push out ", 0;\n"
       bytes_push out "    @%p0 bra L_"; bytes_push_i64 out a; bytes_push out ";\n"
     elif op == 28
-      // Arg staging for 0-arg GPU intrinsics is unused; skip.
-      op = op
+      // Record staged arg slot for pure global-memory `OP_BUILTIN` (no-op for 0-arg intrinsics).
+      if dst >= 0 && dst < 8
+        arg_s[dst] = a
+      end
     elif op == 29
       cp = (bytes_ptr fnb) + fno[a]
       cl = fnl[a]
@@ -376,6 +432,52 @@ fn ultra_emit_ptx_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:bytes)
       // FIELD_SET: *(u64*)(base + byte_off) = val
       bytes_push out "    add.u64 "; __ptx_push_rd out t0; bytes_push out ", "; __ptx_push_rd out dst; bytes_push out ", "; bytes_push_i64 out a; bytes_push out ";\n"
       bytes_push out "    st.global.b64 ["; __ptx_push_rd out t0; bytes_push out "], "; __ptx_push_rd out b; bytes_push out ";\n"
+    elif op == 45
+      // Pure raw global-memory load/store builtins (`f32[]` emits `ld.global.f32`/`st.global.f32`).
+      base_s = arg_s[0]
+      off_s = arg_s[1]
+      val_s = arg_s[2]
+      bytes_push out "    add.u64 "; __ptx_push_rd out t0; bytes_push out ", "; __ptx_push_rd out base_s; bytes_push out ", "; __ptx_push_rd out off_s; bytes_push out ";\n"
+      if a == 201
+        if dst >= 0 && dst < nl && is_f32_slot[dst] != 0
+          bytes_push out "    ld.global.f32 %f0, ["; __ptx_push_rd out t0; bytes_push out "];\n"
+          bytes_push out "    mov.b32 %r0, %f0;\n"
+          bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+        else
+          bytes_push out "    ld.global.u32 %r0, ["; __ptx_push_rd out t0; bytes_push out "];\n"
+          bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+        end
+      elif a == 203
+        bytes_push out "    cvt.u32.u64 %r0, "; __ptx_push_rd out val_s; bytes_push out ";\n"
+        if val_s >= 0 && val_s < nl && is_f32_slot[val_s] != 0
+          bytes_push out "    mov.b32 %f0, %r0;\n"
+          bytes_push out "    st.global.f32 ["; __ptx_push_rd out t0; bytes_push out "], %f0;\n"
+        else
+          bytes_push out "    st.global.u32 ["; __ptx_push_rd out t0; bytes_push out "], %r0;\n"
+        end
+      elif a == 31
+        bytes_push out "    ld.global.u8 %r0, ["; __ptx_push_rd out t0; bytes_push out "];\n"
+        bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+      elif a == 34
+        bytes_push out "    cvt.u32.u64 %r0, "; __ptx_push_rd out val_s; bytes_push out ";\n"
+        bytes_push out "    st.global.u8 ["; __ptx_push_rd out t0; bytes_push out "], %r0;\n"
+      elif a == 200
+        bytes_push out "    ld.global.u16 %r0, ["; __ptx_push_rd out t0; bytes_push out "];\n"
+        bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+      elif a == 202
+        bytes_push out "    cvt.u32.u64 %r0, "; __ptx_push_rd out val_s; bytes_push out ";\n"
+        bytes_push out "    st.global.u16 ["; __ptx_push_rd out t0; bytes_push out "], %r0;\n"
+      elif a == 32
+        bytes_push out "    ld.global.s32 %r0, ["; __ptx_push_rd out t0; bytes_push out "];\n"
+        bytes_push out "    cvt.s64.s32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+      elif a == 35
+        bytes_push out "    cvt.u32.u64 %r0, "; __ptx_push_rd out val_s; bytes_push out ";\n"
+        bytes_push out "    st.global.u32 ["; __ptx_push_rd out t0; bytes_push out "], %r0;\n"
+      elif a == 33
+        bytes_push out "    ld.global.b64 "; __ptx_push_rd out dst; bytes_push out ", ["; __ptx_push_rd out t0; bytes_push out "];\n"
+      elif a == 36
+        bytes_push out "    st.global.b64 ["; __ptx_push_rd out t0; bytes_push out "], "; __ptx_push_rd out val_s; bytes_push out ";\n"
+      end
     elif op >= 65 && op <= 68
       // F64 binary arithmetic (IEEE-754 bit patterns in %rd slots)
       bytes_push out "    mov.b64 %fd0, "; __ptx_push_rd out a; bytes_push out ";\n"
@@ -416,6 +518,68 @@ fn ultra_emit_ptx_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:bytes)
     elif op == 78
       bytes_push out "    mov.b64 %fd0, "; __ptx_push_rd out a; bytes_push out ";\n"
       bytes_push out "    sqrt.rn.f64 %fd0, %fd0;\n"
+      bytes_push out "    mov.b64 "; __ptx_push_rd out dst; bytes_push out ", %fd0;\n"
+    elif op >= 79 && op <= 82
+      // F32 binary arithmetic (exact IEEE-754 RNE binary32 in low 32 bits of %rd slots)
+      bytes_push out "    cvt.u32.u64 %r0, "; __ptx_push_rd out a; bytes_push out ";\n"
+      bytes_push out "    mov.b32 %f0, %r0;\n"
+      bytes_push out "    cvt.u32.u64 %r1, "; __ptx_push_rd out b; bytes_push out ";\n"
+      bytes_push out "    mov.b32 %f1, %r1;\n"
+      if op == 79; bytes_push out "    add.rn.f32 %f2, %f0, %f1;\n"
+      elif op == 80; bytes_push out "    sub.rn.f32 %f2, %f0, %f1;\n"
+      elif op == 81; bytes_push out "    mul.rn.f32 %f2, %f0, %f1;\n"
+      else; bytes_push out "    div.rn.f32 %f2, %f0, %f1;\n"
+      end
+      bytes_push out "    mov.b32 %r0, %f2;\n"
+      bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+    elif op >= 83 && op <= 88
+      // F32 comparisons (IEEE-754: != is `neu` so NaN != x is true)
+      bytes_push out "    cvt.u32.u64 %r0, "; __ptx_push_rd out a; bytes_push out ";\n"
+      bytes_push out "    mov.b32 %f0, %r0;\n"
+      bytes_push out "    cvt.u32.u64 %r1, "; __ptx_push_rd out b; bytes_push out ";\n"
+      bytes_push out "    mov.b32 %f1, %r1;\n"
+      bytes_push out "    setp."
+      if op == 83; bytes_push out "eq"
+      elif op == 84; bytes_push out "neu"
+      elif op == 85; bytes_push out "lt"
+      elif op == 86; bytes_push out "le"
+      elif op == 87; bytes_push out "gt"
+      else; bytes_push out "ge"
+      end
+      bytes_push out ".f32 %p0, %f0, %f1;\n"
+      bytes_push out "    selp.b64 "; __ptx_push_rd out dst; bytes_push out ", 1, 0, %p0;\n"
+    elif op == 89
+      bytes_push out "    cvt.u32.u64 %r0, "; __ptx_push_rd out a; bytes_push out ";\n"
+      bytes_push out "    mov.b32 %f0, %r0;\n"
+      bytes_push out "    neg.f32 %f0, %f0;\n"
+      bytes_push out "    mov.b32 %r0, %f0;\n"
+      bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+    elif op == 90
+      bytes_push out "    cvt.rn.f32.s64 %f0, "; __ptx_push_rd out a; bytes_push out ";\n"
+      bytes_push out "    mov.b32 %r0, %f0;\n"
+      bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+    elif op == 91
+      // Truncate f32 -> i64 with NaN -> 0 (matches CPU/Wasm/MSL backends)
+      bytes_push out "    cvt.u32.u64 %r0, "; __ptx_push_rd out a; bytes_push out ";\n"
+      bytes_push out "    mov.b32 %f0, %r0;\n"
+      bytes_push out "    setp.eq.f32 %p0, %f0, %f0;\n"
+      bytes_push out "    cvt.rzi.s64.f32 "; __ptx_push_rd out t0; bytes_push out ", %f0;\n"
+      bytes_push out "    selp.b64 "; __ptx_push_rd out dst; bytes_push out ", "; __ptx_push_rd out t0; bytes_push out ", 0, %p0;\n"
+    elif op == 92
+      bytes_push out "    cvt.u32.u64 %r0, "; __ptx_push_rd out a; bytes_push out ";\n"
+      bytes_push out "    mov.b32 %f0, %r0;\n"
+      bytes_push out "    sqrt.rn.f32 %f0, %f0;\n"
+      bytes_push out "    mov.b32 %r0, %f0;\n"
+      bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+    elif op == 93
+      bytes_push out "    mov.b64 %fd0, "; __ptx_push_rd out a; bytes_push out ";\n"
+      bytes_push out "    cvt.rn.f32.f64 %f0, %fd0;\n"
+      bytes_push out "    mov.b32 %r0, %f0;\n"
+      bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+    elif op == 94
+      bytes_push out "    cvt.u32.u64 %r0, "; __ptx_push_rd out a; bytes_push out ";\n"
+      bytes_push out "    mov.b32 %f0, %r0;\n"
+      bytes_push out "    cvt.f64.f32 %fd0, %f0;\n"
       bytes_push out "    mov.b64 "; __ptx_push_rd out dst; bytes_push out ", %fd0;\n"
     end
 

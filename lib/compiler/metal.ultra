@@ -9,10 +9,11 @@
 //     Mode 1   (Structured DAG):  acyclic forward branches -> native `if` / `if-else`
 //     Mode 1.5 (Single Loop):     single natural loop header -> native `while (true)` + `break`/`continue`
 //     Mode 2   (General CFG):     nested/multi-loop/irreducible -> compact `switch (__pc)` state machine
-// - Typed `device` pointer dataflow: buffer parameters stay in `device <T>*` (`long*`/`int*`/`uchar*`)
+// - Typed `device` pointer dataflow: buffer parameters stay in `device <T>*` (`long*`/`int*`/`float*`/`uchar*`)
 //   without illegal MSL pointer<->integer round-trips; scalar parameters pack into
 //   `constant __uk_args_<entry>& _a [[buffer(N_BUFS)]]`.
-// - Fail-closed: rejects `f64` (unsupported on Apple GPUs; use `f32`), heap `alloc`, host IO,
+// - Native IEEE-754 `f32` support (IR opcodes `79..93` when `93` is const-folded from `f64`).
+// - Fail-closed: rejects live `f64` (unsupported on Apple GPUs; use `f32`), heap `alloc`, host IO,
 //   state registers, indirect calls, and non-intrinsic calls/recursion with clear diagnostics.
 
 use compiler/ir
@@ -77,7 +78,7 @@ fn __msl_match_intrinsic (name_p, name_len) -> i64 effects(read)
   return 0
 
 // Merge two inferred device-pointer element kinds for a slot:
-// 0=scalar, 1=uchar*, 4=int*, 8=long*, 9=generic byte-addressed uchar* (mixed or struct field).
+// 0=scalar, 1=uchar*, 4=int*, 5=float*, 8=long*, 9=generic byte-addressed uchar* (mixed or struct field).
 fn __msl_merge_ptr_kind (cur, req) -> i64 effects(pure)
   if cur == 0; return req; end
   if cur == req; return cur; end
@@ -86,10 +87,22 @@ fn __msl_merge_ptr_kind (cur, req) -> i64 effects(pure)
 fn __msl_push_ptr_ctype (out:bytes, pk) -> i64 effects(read,write,alloc)
   if pk == 8
     bytes_push out "device long*"
+  elif pk == 5
+    bytes_push out "device float*"
   elif pk == 4
     bytes_push out "device int*"
   else
     bytes_push out "device uchar*"
+  end
+  return 0
+
+// Return 1 if `OP_BUILTIN` (`bid`, `arity`) is a pure raw device-memory load/store allowed in GPU kernels.
+fn __msl_is_mem_builtin (bid, arity) -> i64 effects(pure)
+  if arity == 2 && (bid == 31 || bid == 32 || bid == 33 || bid == 200 || bid == 201)
+    return 1
+  end
+  if arity == 3 && (bid == 34 || bid == 35 || bid == 36 || bid == 202 || bid == 203)
+    return 1
   end
   return 0
 
@@ -99,14 +112,17 @@ fn ultra_metal_emit_header (out:bytes) -> i64 effects(read,write,alloc)
   return 0
 
 // Emit one non-branch IR instruction at `pc` inside the structured MSL body.
-fn __msl_emit_insn (u:UltraEnv, cv:vec, pc, slot_pk:i64[], out:bytes, depth) -> i64 effects(read,write,alloc)
+fn __msl_emit_insn (u:UltraEnv, cv:vec, pc, slot_pk:i64[], arg_s:i64[], const_val:i64[], out:bytes, depth) -> i64 effects(read,write,alloc)
   op = cv[pc]
   dst = cv[pc + 1]
   a = cv[pc + 2]
   b = cv[pc + 3]
 
   if op == 28
-    // 0-arg GPU intrinsic call staging: no-op.
+    // Record staged arg slot for subsequent pure device-memory `OP_BUILTIN` (no-op for 0-arg intrinsics).
+    if dst >= 0 && dst < 8
+      arg_s[dst] = a
+    end
     return 0
   end
 
@@ -270,18 +286,116 @@ fn __msl_emit_insn (u:UltraEnv, cv:vec, pc, slot_pk:i64[], out:bytes, depth) -> 
     // FIELD_SET: *(long*)(base + byte_off) = val
     bytes_push out "*(device long*)((device uchar*)"; __msl_push_v out dst
     bytes_push out " + "; bytes_push_i64 out a; bytes_push out ") = "; __msl_push_v out b; bytes_push out ";\n"
+  elif op == 45
+    // Pure raw device-memory builtins (`f32[]` uses 201/203; narrow arrays/fields use 31..36, 200..203).
+    base_s = arg_s[0]
+    off_s = arg_s[1]
+    val_s = arg_s[2]
+    if a == 201
+      // ptr_read_u32(base, byte_off): zero-extended 32-bit load (typed `device float*` when pk == 5)
+      __msl_push_v out dst; bytes_push out " = (long)(ulong)"
+      if slot_pk[base_s] == 5
+        bytes_push out "as_type<uint>("; __msl_push_v out base_s; bytes_push out "[(ulong)"; __msl_push_v out off_s; bytes_push out " >> 2]);\n"
+      else
+        bytes_push out "(*(const device uint*)((const device uchar*)"; __msl_push_v out base_s
+        bytes_push out " + (ulong)"; __msl_push_v out off_s; bytes_push out "));\n"
+      end
+    elif a == 203
+      // ptr_write_u32(base, byte_off, val): 32-bit store (typed `device float*` when pk == 5)
+      if slot_pk[base_s] == 5
+        __msl_push_v out base_s; bytes_push out "[(ulong)"; __msl_push_v out off_s
+        bytes_push out " >> 2] = as_type<float>((uint)"; __msl_push_v out val_s; bytes_push out ");\n"
+      else
+        bytes_push out "*(device uint*)((device uchar*)"; __msl_push_v out base_s
+        bytes_push out " + (ulong)"; __msl_push_v out off_s; bytes_push out ") = (uint)"; __msl_push_v out val_s; bytes_push out ";\n"
+      end
+    elif a == 31
+      __msl_push_v out dst; bytes_push out " = (long)(ulong)((const device uchar*)"; __msl_push_v out base_s
+      bytes_push out ")[(ulong)"; __msl_push_v out off_s; bytes_push out "];\n"
+    elif a == 34
+      bytes_push out "((device uchar*)"; __msl_push_v out base_s
+      bytes_push out ")[(ulong)"; __msl_push_v out off_s; bytes_push out "] = (uchar)"; __msl_push_v out val_s; bytes_push out ";\n"
+    elif a == 200
+      __msl_push_v out dst; bytes_push out " = (long)(ulong)(*(const device ushort*)((const device uchar*)"; __msl_push_v out base_s
+      bytes_push out " + (ulong)"; __msl_push_v out off_s; bytes_push out "));\n"
+    elif a == 202
+      bytes_push out "*(device ushort*)((device uchar*)"; __msl_push_v out base_s
+      bytes_push out " + (ulong)"; __msl_push_v out off_s; bytes_push out ") = (ushort)"; __msl_push_v out val_s; bytes_push out ";\n"
+    elif a == 32
+      __msl_push_v out dst; bytes_push out " = (long)(*(const device int*)((const device uchar*)"; __msl_push_v out base_s
+      bytes_push out " + (ulong)"; __msl_push_v out off_s; bytes_push out "));\n"
+    elif a == 35
+      bytes_push out "*(device int*)((device uchar*)"; __msl_push_v out base_s
+      bytes_push out " + (ulong)"; __msl_push_v out off_s; bytes_push out ") = (int)"; __msl_push_v out val_s; bytes_push out ";\n"
+    elif a == 33
+      __msl_push_v out dst; bytes_push out " = *(const device long*)((const device uchar*)"; __msl_push_v out base_s
+      bytes_push out " + (ulong)"; __msl_push_v out off_s; bytes_push out ");\n"
+    elif a == 36
+      bytes_push out "*(device long*)((device uchar*)"; __msl_push_v out base_s
+      bytes_push out " + (ulong)"; __msl_push_v out off_s; bytes_push out ") = "; __msl_push_v out val_s; bytes_push out ";\n"
+    end
+  elif op >= 79 && op <= 82
+    // Native IEEE-754 f32 binary arithmetic (`float` scalar, bit-exact packed in low 32 bits of `long`).
+    // Use `metal::precise::divide` so division stays 0-ULP IEEE-754 even under default MSL fast-math.
+    if op == 82
+      __msl_push_v out dst; bytes_push out " = (long)(ulong)as_type<uint>(metal::precise::divide(as_type<float>((uint)"
+      __msl_push_v out a; bytes_push out "), as_type<float>((uint)"; __msl_push_v out b; bytes_push out ")));\n"
+    else
+      __msl_push_v out dst; bytes_push out " = (long)(ulong)as_type<uint>(as_type<float>((uint)"; __msl_push_v out a
+      if op == 79; bytes_push out ") + as_type<float>((uint)"
+      elif op == 80; bytes_push out ") - as_type<float>((uint)"
+      else; bytes_push out ") * as_type<float>((uint)"
+      end
+      __msl_push_v out b; bytes_push out "));\n"
+    end
+  elif op >= 83 && op <= 88
+    // Native IEEE-754 f32 comparisons with bitwise NaN guard (immune to default MSL fast-math).
+    bytes_push out "{ uint _ua = (uint)"; __msl_push_v out a
+    bytes_push out "; uint _ub = (uint)"; __msl_push_v out b
+    bytes_push out "; bool _nan = ((_ua & 0x7FFFFFFFU) > 0x7F800000U) || ((_ub & 0x7FFFFFFFU) > 0x7F800000U); "
+    __msl_push_v out dst
+    if op == 84
+      bytes_push out " = (_nan || (as_type<float>(_ua) != as_type<float>(_ub))) ? 1L : 0L; }\n"
+    else
+      bytes_push out " = (!_nan && (as_type<float>(_ua) "
+      if op == 83; bytes_push out "=="
+      elif op == 85; bytes_push out "<"
+      elif op == 86; bytes_push out "<="
+      elif op == 87; bytes_push out ">"
+      else; bytes_push out ">="
+      end
+      bytes_push out " as_type<float>(_ub))) ? 1L : 0L; }\n"
+    end
+  elif op == 89
+    // F32_NEG: bit-exact IEEE-754 sign-bit flip (preserves -0.0 and NaN sign even under fast-math).
+    __msl_push_v out dst; bytes_push out " = (long)(((uint)"; __msl_push_v out a; bytes_push out ") ^ 0x80000000U);\n"
+  elif op == 90
+    // F32_FROM_I64: signed i64 -> float (round-to-nearest-even).
+    __msl_push_v out dst; bytes_push out " = (long)(ulong)as_type<uint>((float)"; __msl_push_v out a; bytes_push out ");\n"
+  elif op == 91
+    // I64_FROM_F32: saturating RTZ with bitwise NaN -> 0 (immune to default MSL fast-math).
+    bytes_push out "{ uint _fu = (uint)"; __msl_push_v out a
+    bytes_push out "; float _fx = as_type<float>(_fu); "; __msl_push_v out dst
+    bytes_push out " = ((_fu & 0x7FFFFFFFU) > 0x7F800000U) ? 0L : ((_fx >= 9223372036854775808.0f) ? 9223372036854775807L : ((_fx <= -9223372036854775808.0f) ? (-9223372036854775807L - 1L) : (long)_fx)); }\n"
+  elif op == 92
+    // F32_SQRT: `metal::precise::sqrt` guarantees 0-ULP IEEE-754 sqrt even under default MSL fast-math.
+    __msl_push_v out dst; bytes_push out " = (long)(ulong)as_type<uint>(metal::precise::sqrt(as_type<float>((uint)"; __msl_push_v out a; bytes_push out ")));\n"
+  elif op == 93
+    // Constant-folded F32_FROM_F64 (validated in Pass 1: source is single-def OP_CONST).
+    folded_bits = f32_eval_unop 93 const_val[a]
+    __msl_push_v out dst; bytes_push out " = "; __msl_push_i64_lit out folded_bits; bytes_push out ";\n"
   end
   return 0
 
 // Emit all non-branch body instructions of basic block `bb` (stopping before trailing JMP/JZ/RET).
-fn __msl_emit_bb_body (u:UltraEnv, cv:vec, start_pc, bs, be, slot_pk:i64[], out:bytes, depth) -> i64 effects(read,write,alloc)
+fn __msl_emit_bb_body (u:UltraEnv, cv:vec, start_pc, bs, be, slot_pk:i64[], arg_s:i64[], const_val:i64[], out:bytes, depth) -> i64 effects(read,write,alloc)
   for idx in bs..be
     pc = start_pc + (idx << 2)
     op = cv[pc]
     if op == 26 || op == 27 || op == 30
       break
     end
-    __msl_emit_insn u cv pc slot_pk out depth
+    __msl_emit_insn u cv pc slot_pk arg_s const_val out depth
   end
   return 0
 
@@ -344,10 +458,10 @@ fn __msl_can_struct_region (bb_term_op:i64[], bb_tgt:i64[], lo, hi, n_bb, loop_h
   return 1
 
 // Emit a validated structured region `[lo .. hi)` using native MSL `if`/`else`/`break`/`continue`/`return`.
-fn __msl_emit_struct_region (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_end:i64[], bb_term_op:i64[], bb_cond:i64[], bb_tgt:i64[], slot_pk:i64[], lo, hi, n_bb, loop_hdr, loop_exit, out:bytes, depth) -> i64 effects(read,write,alloc)
+fn __msl_emit_struct_region (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_end:i64[], bb_term_op:i64[], bb_cond:i64[], bb_tgt:i64[], slot_pk:i64[], arg_s:i64[], const_val:i64[], lo, hi, n_bb, loop_hdr, loop_exit, out:bytes, depth) -> i64 effects(read,write,alloc)
   b = lo
   while b < hi
-    __msl_emit_bb_body u cv start_pc bb_start[b] bb_end[b] slot_pk out depth
+    __msl_emit_bb_body u cv start_pc bb_start[b] bb_end[b] slot_pk arg_s const_val out depth
     top = bb_term_op[b]
     cond = bb_cond[b]
     tgt = bb_tgt[b]
@@ -385,18 +499,18 @@ fn __msl_emit_struct_region (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_en
           join_b = bb_tgt[prev]
           __msl_indent out depth
           bytes_push out "if ("; __msl_push_v out cond; bytes_push out " != 0L) {\n"
-          __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk (b + 1) prev n_bb loop_hdr loop_exit out (depth + 1)
-          __msl_emit_bb_body u cv start_pc bb_start[prev] bb_end[prev] slot_pk out (depth + 1)
+          __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val (b + 1) prev n_bb loop_hdr loop_exit out (depth + 1)
+          __msl_emit_bb_body u cv start_pc bb_start[prev] bb_end[prev] slot_pk arg_s const_val out (depth + 1)
           __msl_indent out depth
           bytes_push out "} else {\n"
-          __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk tgt join_b n_bb loop_hdr loop_exit out (depth + 1)
+          __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val tgt join_b n_bb loop_hdr loop_exit out (depth + 1)
           __msl_indent out depth
           bytes_push out "}\n"
           b = join_b
         else
           __msl_indent out depth
           bytes_push out "if ("; __msl_push_v out cond; bytes_push out " != 0L) {\n"
-          __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk (b + 1) tgt n_bb loop_hdr loop_exit out (depth + 1)
+          __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val (b + 1) tgt n_bb loop_hdr loop_exit out (depth + 1)
           __msl_indent out depth
           bytes_push out "}\n"
           b = tgt
@@ -410,7 +524,7 @@ fn __msl_emit_struct_region (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_en
 
 // Emit Mode 2 general CFG fallback: `int __pc = 0; while (true) { switch (__pc) { ... } }`.
 // Handles arbitrary nested loops, multiple loops, and irreducible CFGs with zero `goto`/labels.
-fn __msl_emit_switch_cfg (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_end:i64[], bb_term_op:i64[], bb_cond:i64[], bb_tgt:i64[], slot_pk:i64[], n_bb, out:bytes) -> i64 effects(read,write,alloc)
+fn __msl_emit_switch_cfg (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_end:i64[], bb_term_op:i64[], bb_cond:i64[], bb_tgt:i64[], slot_pk:i64[], arg_s:i64[], const_val:i64[], n_bb, out:bytes) -> i64 effects(read,write,alloc)
   bytes_push out "  int __pc = 0;\n"
   bytes_push out "  while (true) {\n"
   bytes_push out "    switch (__pc) {\n"
@@ -418,7 +532,7 @@ fn __msl_emit_switch_cfg (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_end:i
     bytes_push out "      case "
     bytes_push_i64 out b
     bytes_push out ":\n"
-    __msl_emit_bb_body u cv start_pc bb_start[b] bb_end[b] slot_pk out 4
+    __msl_emit_bb_body u cv start_pc bb_start[b] bb_end[b] slot_pk arg_s const_val out 4
     top = bb_term_op[b]
     cond = bb_cond[b]
     tgt = bb_tgt[b]
@@ -506,11 +620,79 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
   end_pc = fepc[fid]
   n_insns = (end_pc - start_pc) >> 2
 
+  // Pass 0: Track single-def constants (for const-folded `f64 -> f32` op 93) and f32-typed slots
+  // so `f32[]` buffers (`ptr_read_u32`/`ptr_write_u32`) infer `device float*` cleanly.
+  def_cnt = array i64 nl
+  def_is_const = array i64 nl
+  const_val = array i64 nl
+  is_f32_slot = array i64 nl
+  for pi_0 in 0..ar
+    def_cnt[pi_0] = 1
+  end
+  pc = start_pc
+  while pc < end_pc
+    op = cv[pc]
+    dst = cv[pc + 1]
+    a = cv[pc + 2]
+    b = cv[pc + 3]
+    if op == 1
+      if dst >= 0 && dst < nl
+        def_cnt[dst] = def_cnt[dst] + 1
+        def_is_const[dst] = 1
+        const_val[dst] = a
+      end
+    elif op == 2 || (op >= 3 && op <= 18) || op == 21 || op == 22 || op == 23 || op == 24 || op == 25 || op == 29 || op == 37 || op == 39 || op == 41 || op == 43 || op == 45 || (op >= 48 && op <= 52) || op == 62 || op == 63 || (op >= 65 && op <= 94)
+      if dst >= 0 && dst < nl
+        def_cnt[dst] = def_cnt[dst] + 1
+        def_is_const[dst] = 0
+      end
+    end
+    if op >= 79 && op <= 82
+      if dst >= 0 && dst < nl; is_f32_slot[dst] = 1; end
+      if a >= 0 && a < nl; is_f32_slot[a] = 1; end
+      if b >= 0 && b < nl; is_f32_slot[b] = 1; end
+    elif op >= 83 && op <= 88
+      if a >= 0 && a < nl; is_f32_slot[a] = 1; end
+      if b >= 0 && b < nl; is_f32_slot[b] = 1; end
+    elif op == 89 || op == 92
+      if dst >= 0 && dst < nl; is_f32_slot[dst] = 1; end
+      if a >= 0 && a < nl; is_f32_slot[a] = 1; end
+    elif op == 90 || op == 93
+      if dst >= 0 && dst < nl; is_f32_slot[dst] = 1; end
+    elif op == 91 || op == 94
+      if a >= 0 && a < nl; is_f32_slot[a] = 1; end
+    end
+    pc += 4
+  end
+  // Propagate `is_f32_slot` through `OP_MOV` (`op == 2`) to fixpoint.
+  f32_chg = 1
+  f32_it = 0
+  while f32_chg != 0 && f32_it < 32
+    f32_chg = 0
+    f32_it += 1
+    pc = start_pc
+    while pc < end_pc
+      if cv[pc] == 2
+        d_f = cv[pc + 1]
+        a_f = cv[pc + 2]
+        if d_f >= 0 && d_f < nl && a_f >= 0 && a_f < nl
+          if is_f32_slot[d_f] != 0 && is_f32_slot[a_f] == 0
+            is_f32_slot[a_f] = 1; f32_chg = 1
+          elif is_f32_slot[a_f] != 0 && is_f32_slot[d_f] == 0
+            is_f32_slot[d_f] = 1; f32_chg = 1
+          end
+        end
+      end
+      pc += 4
+    end
+  end
+
   // Pass 1: Fail-closed opcode validation, intrinsic discovery, pointer inference, and BB leader scan.
   is_leader = array i64 (n_insns + 1)
   if n_insns > 0; is_leader[0] = 1; end
   slot_pk = array i64 nl
   used_intr = array i64 6
+  arg_s = array i64 8
   has_any_br = 0
 
   pc = start_pc
@@ -521,14 +703,45 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
     a = cv[pc + 2]
     b = cv[pc + 3]
 
-    if op >= 65 && op <= 78
+    if (op >= 65 && op <= 78) || op == 94
       __msl_set_err err "metal: f64 is not supported on Metal GPUs; use f32" 50
       return 0
+    elif op == 93
+      // Allow constant-folded `f64 -> f32`; reject live non-const `f64` values fail-closed.
+      if !(a >= 0 && a < nl && def_cnt[a] == 1 && def_is_const[a] != 0)
+        __msl_set_err err "metal: f64 is not supported on Metal GPUs; use f32" 50
+        return 0
+      end
+    elif op == 28
+      if dst >= 0 && dst < 8
+        arg_s[dst] = a
+      end
     elif op == 45 && a >= 260 && a <= 264 && b == 0
       used_intr[a - 259] = 1
     elif op == 45
-      __msl_set_err err "metal: host runtime/alloc/IO builtin is not supported in GPU kernel" 67
-      return 0
+      if (__msl_is_mem_builtin a b) == 0
+        __msl_set_err err "metal: host runtime/alloc/IO builtin is not supported in GPU kernel" 67
+        return 0
+      end
+      bs_m = arg_s[0]
+      if bs_m >= 0 && bs_m < nl
+        if a == 201
+          req_pk = if dst >= 0 && dst < nl && is_f32_slot[dst] != 0 then 5 else 9 end
+          slot_pk[bs_m] = __msl_merge_ptr_kind slot_pk[bs_m] req_pk
+        elif a == 203
+          vs_m = arg_s[2]
+          req_pk = if vs_m >= 0 && vs_m < nl && is_f32_slot[vs_m] != 0 then 5 else 9 end
+          slot_pk[bs_m] = __msl_merge_ptr_kind slot_pk[bs_m] req_pk
+        elif a == 31 || a == 34
+          slot_pk[bs_m] = __msl_merge_ptr_kind slot_pk[bs_m] 1
+        elif a == 32 || a == 35
+          slot_pk[bs_m] = __msl_merge_ptr_kind slot_pk[bs_m] 4
+        elif a == 33 || a == 36
+          slot_pk[bs_m] = __msl_merge_ptr_kind slot_pk[bs_m] 8
+        else
+          slot_pk[bs_m] = __msl_merge_ptr_kind slot_pk[bs_m] 9
+        end
+      end
     elif op == 31 || op == 32
       __msl_set_err err "metal: state register access is not supported in GPU kernel" 59
       return 0
@@ -573,7 +786,7 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
       if a >= 0 && a < nl; slot_pk[a] = __msl_merge_ptr_kind slot_pk[a] 9; end
     elif op == 44
       if dst >= 0 && dst < nl; slot_pk[dst] = __msl_merge_ptr_kind slot_pk[dst] 9; end
-    elif op == 1 || op == 2 || (op >= 3 && op <= 18) || op == 21 || op == 22 || op == 23 || op == 24 || op == 25 || op == 28 || (op >= 48 && op <= 52) || op == 62 || op == 63
+    elif op == 1 || op == 2 || (op >= 3 && op <= 18) || op == 21 || op == 22 || op == 23 || op == 24 || op == 25 || (op >= 48 && op <= 52) || op == 62 || op == 63 || (op >= 79 && op <= 92)
       op = op
     else
       __msl_set_err_op err "metal: unsupported IR opcode in GPU kernel: " 44 op
@@ -618,7 +831,7 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
     op = cv[pc]
     dst = cv[pc + 1]
     if dst >= 0 && dst < nl && slot_pk[dst] != 0
-      if op == 1 || (op >= 3 && op <= 18) || op == 21 || op == 22 || op == 23 || op == 24 || op == 25 || (op >= 48 && op <= 52) || op == 62 || op == 63 || op == 29 || op == 37 || op == 39 || op == 41 || op == 43
+      if op == 1 || (op >= 3 && op <= 18) || op == 21 || op == 22 || op == 23 || op == 24 || op == 25 || (op >= 48 && op <= 52) || op == 62 || op == 63 || op == 29 || op == 37 || op == 39 || op == 41 || op == 43 || op == 45 || (op >= 79 && op <= 93)
         __msl_set_err err "metal: cannot mix device pointer and integer arithmetic in same slot" 68
         return 0
       end
@@ -826,7 +1039,7 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
   emitted_cfg = 0
   if n_bb == 1 && has_any_br == 0
     // Mode 0: Linear single basic block
-    __msl_emit_bb_body u cv start_pc bb_start[0] bb_end[0] slot_pk out 1
+    __msl_emit_bb_body u cv start_pc bb_start[0] bb_end[0] slot_pk arg_s const_val out 1
     if bb_term_op[0] == 30
       bytes_push out "  return;\n"
     end
@@ -834,7 +1047,7 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
   elif is_dag != 0
     // Mode 1: Forward acyclic DAG -> native structured `if` / `if-else`
     if (__msl_can_struct_region bb_term_op bb_tgt 0 n_bb n_bb -1 -1 0) != 0
-      __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk 0 n_bb n_bb -1 -1 out 1
+      __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val 0 n_bb n_bb -1 -1 out 1
       emitted_cfg = 1
     end
   else
@@ -874,14 +1087,14 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
         end
         if pre_jumps_past == 0
           if (__msl_can_struct_region bb_term_op bb_tgt 0 h n_bb -1 -1 0) != 0 && (__msl_can_struct_region bb_term_op bb_tgt lend n_bb n_bb -1 -1 0) != 0
-            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk 0 h n_bb -1 -1 out 1
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val 0 h n_bb -1 -1 out 1
             bytes_push out "  while (true) {\n"
-            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk h lend n_bb h lend out 2
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val h lend n_bb h lend out 2
             if bb_term_op[lend - 1] == 0
               bytes_push out "    break;\n"
             end
             bytes_push out "  }\n"
-            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk lend n_bb n_bb -1 -1 out 1
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val lend n_bb n_bb -1 -1 out 1
             emitted_cfg = 1
           end
         elif h >= 1 && bb_term_op[0] == 27 && bb_tgt[0] >= lend && bb_tgt[0] <= n_bb
@@ -895,18 +1108,18 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
             end
           end
           if inner_pre_ok != 0 && (__msl_can_struct_region bb_term_op bb_tgt 1 h n_bb -1 -1 0) != 0 && (__msl_can_struct_region bb_term_op bb_tgt lend guard_end n_bb -1 -1 0) != 0 && (__msl_can_struct_region bb_term_op bb_tgt guard_end n_bb n_bb -1 -1 0) != 0
-            __msl_emit_bb_body u cv start_pc bb_start[0] bb_end[0] slot_pk out 1
+            __msl_emit_bb_body u cv start_pc bb_start[0] bb_end[0] slot_pk arg_s const_val out 1
             bytes_push out "  if ("; __msl_push_v out bb_cond[0]; bytes_push out " != 0L) {\n"
-            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk 1 h n_bb -1 -1 out 2
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val 1 h n_bb -1 -1 out 2
             bytes_push out "    while (true) {\n"
-            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk h lend n_bb h lend out 3
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val h lend n_bb h lend out 3
             if bb_term_op[lend - 1] == 0
               bytes_push out "      break;\n"
             end
             bytes_push out "    }\n"
-            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk lend guard_end n_bb -1 -1 out 2
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val lend guard_end n_bb -1 -1 out 2
             bytes_push out "  }\n"
-            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk guard_end n_bb n_bb -1 -1 out 1
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val guard_end n_bb n_bb -1 -1 out 1
             emitted_cfg = 1
           end
         end
@@ -916,7 +1129,7 @@ fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:byte
 
   if emitted_cfg == 0
     // Mode 2: General structured `switch (__pc)` state machine fallback (zero `goto`, zero labels).
-    __msl_emit_switch_cfg u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk n_bb out
+    __msl_emit_switch_cfg u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk arg_s const_val n_bb out
   end
 
   bytes_push out "}\n"

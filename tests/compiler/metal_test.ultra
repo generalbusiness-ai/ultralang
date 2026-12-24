@@ -4,6 +4,7 @@
 
 use compiler/ir
 use compiler/metal
+use std/gpu/metal
 
 fn _mt_has (buf:bytes, lit_p, lit_len) -> i64 effects(read)
   if (mem_find (bytes_ptr buf) (bytes_len buf) lit_p lit_len) >= 0; return 1; end
@@ -240,4 +241,280 @@ test metal_fail_closed_emitter_and_msl_verifier
   v_hdr = bytes_new 256
   bytes_push v_hdr "using namespace metal;\nkernel void k() { return; }\n"
   assert_eq (ultra_verify_msl v_hdr err) 0
+end
+
+test metal_f32_saxpy_sqrt_casts_and_f64_rejection
+  msl = bytes_new 4096
+  err = bytes_new 256
+
+  // 1. saxpy_f32 over f32[] -> emits typed `device float*` + `as_type<float>` + zero `double`
+  src_saxpy = bytes_new 1024
+  bytes_push src_saxpy "fn gpu_global_id_x () -> i64 effects(pure)\n"
+  bytes_push src_saxpy "  if 0 != 0; return gpu_global_id_x; end\n"
+  bytes_push src_saxpy "  return 0\n"
+  bytes_push src_saxpy "fn saxpy_f32 (out:f32[], a:f32[], b:f32[], n:i64) -> i64 effects(read,write)\n"
+  bytes_push src_saxpy "  i = gpu_global_id_x\n"
+  bytes_push src_saxpy "  if i < n\n"
+  bytes_push src_saxpy "    out[i] = (a[i] * 2.0f32) + b[i]\n"
+  bytes_push src_saxpy "  end\n"
+  bytes_push src_saxpy "  return 0\n"
+  u1:UltraEnv = ultra_new
+  assert_eq (ultra_compile u1 (bytes_ptr src_saxpy) (bytes_len src_saxpy)) 1
+  assert_eq (ultra_emit_metal_kernel u1 "saxpy_f32" 9 msl err) 1
+  assert_eq (ultra_verify_msl msl err) 1
+  assert_eq (_mt_has msl "device float* p0 [[buffer(0)]]" 30) 1
+  assert_eq (_mt_has msl "device float* p1 [[buffer(1)]]" 30) 1
+  assert_eq (_mt_has msl "device float* p2 [[buffer(2)]]" 30) 1
+  assert_eq (_mt_has msl "as_type<float>" 14) 1
+  assert_eq (_mt_has msl "double" 6) 0
+
+  // 2. vec_sqrt_f32 -> emits `metal::sqrt` and `device float*`
+  src_sq = bytes_new 1024
+  bytes_push src_sq "fn gpu_global_id_x () -> i64 effects(pure)\n"
+  bytes_push src_sq "  if 0 != 0; return gpu_global_id_x; end\n"
+  bytes_push src_sq "  return 0\n"
+  bytes_push src_sq "fn vec_sqrt_f32 (out:f32[], a:f32[], b:f32[], n:i64) -> i64 effects(read,write)\n"
+  bytes_push src_sq "  i = gpu_global_id_x\n"
+  bytes_push src_sq "  if i < n\n"
+  bytes_push src_sq "    out[i] = sqrt ((a[i] * 2.0f32) + b[i])\n"
+  bytes_push src_sq "  end\n"
+  bytes_push src_sq "  return 0\n"
+  u2:UltraEnv = ultra_new
+  assert_eq (ultra_compile u2 (bytes_ptr src_sq) (bytes_len src_sq)) 1
+  assert_eq (ultra_emit_metal_kernel u2 "vec_sqrt_f32" 12 msl err) 1
+  assert_eq (ultra_verify_msl msl err) 1
+  assert_eq (_mt_has msl "device float* p0 [[buffer(0)]]" 30) 1
+  assert_eq (_mt_has msl "metal::precise::sqrt(" 21) 1
+
+  // 3. Constant-folded `f32_from_f64` + f32 comparisons + i64<->f32 casts are accepted
+  src_ok = bytes_new 1024
+  bytes_push src_ok "fn gpu_global_id_x () -> i64 effects(pure)\n"
+  bytes_push src_ok "  if 0 != 0; return gpu_global_id_x; end\n"
+  bytes_push src_ok "  return 0\n"
+  bytes_push src_ok "fn f32_casts (out_i:i64[], out_f:f32[], inp:f32[], n:i64) -> i64 effects(read,write)\n"
+  bytes_push src_ok "  i = gpu_global_id_x\n"
+  bytes_push src_ok "  if i < n\n"
+  bytes_push src_ok "    k = f32_from_f64 1.5\n"
+  bytes_push src_ok "    x = (inp[i] - k) / 2.0f32\n"
+  bytes_push src_ok "    fi = f32_from_i64 i\n"
+  bytes_push src_ok "    out_f[i] = if x < fi then (-x) else x end\n"
+  bytes_push src_ok "    out_i[i] = i64_from_f32 out_f[i]\n"
+  bytes_push src_ok "  end\n"
+  bytes_push src_ok "  return 0\n"
+  u3:UltraEnv = ultra_new
+  assert_eq (ultra_compile u3 (bytes_ptr src_ok) (bytes_len src_ok)) 1
+  assert_eq (ultra_emit_metal_kernel u3 "f32_casts" 9 msl err) 1
+  assert_eq (ultra_verify_msl msl err) 1
+  assert_eq (_mt_has msl "0x7F800000U" 11) 1
+  assert_eq (_mt_has msl "metal::precise::divide(" 23) 1
+  assert_eq (_mt_has msl "double" 6) 0
+
+  // 4. Live `f64_from_f32` and live non-const `f32_from_f64` are still rejected fail-closed!
+  src_bad_widen = bytes_new 512
+  bytes_push src_bad_widen "fn bad_widen (out:f64[], inp:f32[]) -> i64 effects(read,write)\n"
+  bytes_push src_bad_widen "  out[0] = f64_from_f32 inp[0]\n"
+  bytes_push src_bad_widen "  return 0\n"
+  u4:UltraEnv = ultra_new
+  assert_eq (ultra_compile u4 (bytes_ptr src_bad_widen) (bytes_len src_bad_widen)) 1
+  assert_eq (ultra_emit_metal_kernel u4 "bad_widen" 9 msl err) 0
+  assert_eq (_mt_has err "f64" 3) 1
+
+  src_bad_narrow = bytes_new 512
+  bytes_push src_bad_narrow "fn bad_narrow (out:f32[], inp:f64[]) -> i64 effects(read,write)\n"
+  bytes_push src_bad_narrow "  out[0] = f32_from_f64 inp[0]\n"
+  bytes_push src_bad_narrow "  return 0\n"
+  u5:UltraEnv = ultra_new
+  assert_eq (ultra_compile u5 (bytes_ptr src_bad_narrow) (bytes_len src_bad_narrow)) 1
+  assert_eq (ultra_emit_metal_kernel u5 "bad_narrow" 10 msl err) 0
+  assert_eq (_mt_has err "f64" 3) 1
+end
+
+test metal_f32_live_gpu_saxpy_and_sqrt_bit_exact
+  if (metal_available) == 0
+    return 0
+  end
+
+  ctx:MetalCtx = metal_open
+  assert (ctx != 0)
+
+  // --- Kernel 1: saxpy_f32 (`out[i] = a[i] * 2.0f32 + b[i]`) over 4096 elements + OOB sentinels ---
+  src1 = bytes_new 1024
+  bytes_push src1 "fn gpu_global_id_x () -> i64 effects(pure)\n"
+  bytes_push src1 "  if 0 != 0; return gpu_global_id_x; end\n"
+  bytes_push src1 "  return 0\n"
+  bytes_push src1 "fn saxpy_f32 (out:f32[], a:f32[], b:f32[], n:i64) -> i64 effects(read,write)\n"
+  bytes_push src1 "  i = gpu_global_id_x\n"
+  bytes_push src1 "  if i < n\n"
+  bytes_push src1 "    out[i] = (a[i] * 2.0f32) + b[i]\n"
+  bytes_push src1 "  end\n"
+  bytes_push src1 "  return 0\n"
+  u1:UltraEnv = ultra_new
+  assert_eq (ultra_compile u1 (bytes_ptr src1) (bytes_len src1)) 1
+  msl1 = bytes_new 4096
+  err = bytes_new 256
+  assert_eq (ultra_emit_metal_kernel u1 "saxpy_f32" 9 msl1 err) 1
+  assert_eq (ultra_verify_msl msl1 err) 1
+
+  lib1 = metal_compile_library ctx msl1
+  assert (lib1 != 0)
+  pso1 = metal_pipeline ctx lib1 "saxpy_f32" 9
+  assert (pso1 != 0)
+
+  n = 4096
+  total = 4352
+  b_out = metal_buffer_new ctx (total * 4)
+  b_a   = metal_buffer_new ctx (total * 4)
+  b_b   = metal_buffer_new ctx (total * 4)
+  assert (b_out != 0 && b_a != 0 && b_b != 0)
+
+  p_out:f32[] = metal_buffer_ptr ctx b_out
+  p_a:f32[]   = metal_buffer_ptr ctx b_a
+  p_b:f32[]   = metal_buffer_ptr ctx b_b
+  sent = f32_from_bits 0xDEADBEEF
+  for i in 0..total
+    p_a[i] = (f32_from_i64 (i - 2048)) * 0.25f32
+    p_b[i] = (f32_from_i64 ((i % 97) - 48)) * 0.125f32
+    p_out[i] = sent
+  end
+
+  bufs = vec_new 4
+  vec_push bufs b_out; vec_push bufs b_a; vec_push bufs b_b
+  scalars = vec_new 2
+  vec_push scalars n
+  assert_eq (metal_launch ctx pso1 17 256 bufs scalars) 0
+
+  host_out = array f32 4352
+  assert_eq (metal_buffer_read ctx b_out host_out (total * 4)) 0
+  for i in 0..n
+    expected:f32 = (p_a[i] * 2.0f32) + p_b[i]
+    assert_eq (f32_bits host_out[i]) (f32_bits expected)
+  end
+  for i in n..total
+    assert_eq (f32_bits host_out[i]) 0xDEADBEEF
+  end
+  metal_release ctx pso1
+  metal_release ctx lib1
+
+  // --- Kernel 2: vec_sqrt_f32 (`out[i] = sqrt(a[i] * 2.0f32 + b[i])`) over 4096 elements ---
+  src2 = bytes_new 1024
+  bytes_push src2 "fn gpu_global_id_x () -> i64 effects(pure)\n"
+  bytes_push src2 "  if 0 != 0; return gpu_global_id_x; end\n"
+  bytes_push src2 "  return 0\n"
+  bytes_push src2 "fn vec_sqrt_f32 (out:f32[], a:f32[], b:f32[], n:i64) -> i64 effects(read,write)\n"
+  bytes_push src2 "  i = gpu_global_id_x\n"
+  bytes_push src2 "  if i < n\n"
+  bytes_push src2 "    out[i] = sqrt ((a[i] * 2.0f32) + b[i])\n"
+  bytes_push src2 "  end\n"
+  bytes_push src2 "  return 0\n"
+  u2:UltraEnv = ultra_new
+  assert_eq (ultra_compile u2 (bytes_ptr src2) (bytes_len src2)) 1
+  msl2 = bytes_new 4096
+  assert_eq (ultra_emit_metal_kernel u2 "vec_sqrt_f32" 12 msl2 err) 1
+  assert_eq (ultra_verify_msl msl2 err) 1
+
+  lib2 = metal_compile_library ctx msl2
+  assert (lib2 != 0)
+  pso2 = metal_pipeline ctx lib2 "vec_sqrt_f32" 12
+  assert (pso2 != 0)
+
+  for i in 0..total
+    p_a[i] = (f32_from_i64 (i + 1)) * 0.5f32
+    p_b[i] = (f32_from_i64 ((i % 31) + 1)) * 0.25f32
+    p_out[i] = sent
+  end
+  assert_eq (metal_launch ctx pso2 17 256 bufs scalars) 0
+  assert_eq (metal_buffer_read ctx b_out host_out (total * 4)) 0
+  for i in 0..n
+    expected2:f32 = sqrt ((p_a[i] * 2.0f32) + p_b[i])
+    assert_eq (f32_bits host_out[i]) (f32_bits expected2)
+  end
+  for i in n..total
+    assert_eq (f32_bits host_out[i]) 0xDEADBEEF
+  end
+
+  metal_release ctx pso2
+  metal_release ctx lib2
+
+  // --- Kernel 3: f32 div, neg, NaN-aware comparisons, i64<->f32 casts (NaN->0, ±inf sat), const f64->f32 ---
+  src3 = bytes_new 1536
+  bytes_push src3 "fn gpu_global_id_x () -> i64 effects(pure)\n"
+  bytes_push src3 "  if 0 != 0; return gpu_global_id_x; end\n"
+  bytes_push src3 "  return 0\n"
+  bytes_push src3 "fn f32_edges (out_f:f32[], out_i:i64[], a:f32[], b:f32[], n:i64) -> i64 effects(read,write)\n"
+  bytes_push src3 "  i = gpu_global_id_x\n"
+  bytes_push src3 "  if i < n\n"
+  bytes_push src3 "    x = a[i]\n"
+  bytes_push src3 "    y = b[i]\n"
+  bytes_push src3 "    k = f32_from_f64 1.5\n"
+  bytes_push src3 "    fi = f32_from_i64 (i - 4)\n"
+  bytes_push src3 "    out_f[i] = (-(x - k)) / (y + fi)\n"
+  bytes_push src3 "    m = 0\n"
+  bytes_push src3 "    if x == y; m = m | 1; end\n"
+  bytes_push src3 "    if x != y; m = m | 2; end\n"
+  bytes_push src3 "    if x < y;  m = m | 4; end\n"
+  bytes_push src3 "    if x <= y; m = m | 8; end\n"
+  bytes_push src3 "    if x > y;  m = m | 16; end\n"
+  bytes_push src3 "    if x >= y; m = m | 32; end\n"
+  bytes_push src3 "    out_i[i] = (i64_from_f32 x) + (m << 16)\n"
+  bytes_push src3 "  end\n"
+  bytes_push src3 "  return 0\n"
+  u3:UltraEnv = ultra_new
+  assert_eq (ultra_compile u3 (bytes_ptr src3) (bytes_len src3)) 1
+  msl3 = bytes_new 8192
+  assert_eq (ultra_emit_metal_kernel u3 "f32_edges" 9 msl3 err) 1
+  assert_eq (ultra_verify_msl msl3 err) 1
+  lib3 = metal_compile_library ctx msl3
+  assert (lib3 != 0)
+  pso3 = metal_pipeline ctx lib3 "f32_edges" 9
+  assert (pso3 != 0)
+
+  b_outi = metal_buffer_new ctx (64 * 8)
+  assert (b_outi != 0)
+  p_a[0] = 3.9f32;                   p_b[0] = 3.9f32
+  p_a[1] = -3.9f32;                  p_b[1] = 1.5f32
+  p_a[2] = 0.0f32;                   p_b[2] = -0.0f32
+  p_a[3] = f32_from_bits 0x7FC00000; p_b[3] = 1.0f32 // qNaN: i64_from_f32->0, only != true (m=2)
+  p_a[4] = 10.5f32;                  p_b[4] = 3.0f32 // non-exact division 10.5-1.5 / 3
+  p_a[5] = 1.0f32;                   p_b[5] = 7.0f32 // non-power-of-2 division 0-ULP test
+  p_a[6] = f32_from_bits 0x7F800000; p_b[6] = 1.0f32 // +inf: saturates to I64_MAX
+  p_a[7] = f32_from_bits 0xFF800000; p_b[7] = 1.0f32 // -inf: saturates to I64_MIN
+  for i in 0..8
+    p_out[i] = sent
+  end
+  bufs3 = vec_new 4
+  vec_push bufs3 b_out; vec_push bufs3 b_outi; vec_push bufs3 b_a; vec_push bufs3 b_b
+  scalars3 = vec_new 2
+  vec_push scalars3 8
+  assert_eq (metal_launch ctx pso3 1 64 bufs3 scalars3) 0
+  host_outi = array i64 64
+  assert_eq (metal_buffer_read ctx b_out host_out (8 * 4)) 0
+  assert_eq (metal_buffer_read ctx b_outi host_outi (8 * 8)) 0
+  for i in 0..8
+    x = p_a[i]; y = p_b[i]
+    k = f32_from_f64 1.5
+    fi = f32_from_i64 (i - 4)
+    ef:f32 = (-(x - k)) / (y + fi)
+    m = 0
+    if x == y; m = m | 1; end
+    if x != y; m = m | 2; end
+    if x < y;  m = m | 4; end
+    if x <= y; m = m | 8; end
+    if x > y;  m = m | 16; end
+    if x >= y; m = m | 32; end
+    ei = (i64_from_f32 x) + (m << 16)
+    if (isnan ef) != 0
+      assert_eq (isnan host_out[i]) 1
+    else
+      assert_eq (f32_bits host_out[i]) (f32_bits ef)
+    end
+    assert_eq host_outi[i] ei
+  end
+
+  metal_release ctx b_outi
+  metal_release ctx pso3
+  metal_release ctx lib3
+  metal_release ctx b_b
+  metal_release ctx b_a
+  metal_release ctx b_out
+  metal_close ctx
 end
