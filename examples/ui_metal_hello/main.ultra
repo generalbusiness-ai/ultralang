@@ -1,0 +1,179 @@
+// UltraLang UI Toolkit: Live Apple Metal 2D Renderer Example & SW Benchmark (`examples/ui_metal_hello/main.ultra`)
+//
+// Build & run with zero external toolchain on macOS ARM64:
+//   ultrac build --native --lib-dir lib examples/ui_metal_hello/main.ultra -o /tmp/ui_metal_hello
+//   /tmp/ui_metal_hello --screenshot /tmp/ui_metal_hello.png
+//
+// Renders the rounded-rect card + accent header + pill badge + CoreText glyph-atlas labels
+// through the live Apple Metal instanced GPU backend (`lib/ui/render/metal.ultra`), presents
+// on a live `CAMetalLayer`-backed `NSWindow` when WindowServer is available, saves a verified
+// RGBA8888 PNG via `lib/ui/inspect/png.ultra`, prints its BLAKE3 checksum, and benchmarks
+// steady-state Metal GPU vs pure-UltraLang software frame latency.
+
+use crypto/blake3
+use std/gpu/metal
+use ui/event
+use ui/framebuffer
+use ui/caps
+use ui/gpu_abi
+use ui/platform/macos
+use ui/inspect/png
+use ui/render/metal
+
+fn sw_rounded_rect (fb:UiFramebuffer, x0:i64, y0:i64, w:i64, h:i64, rad:i64, r:i64, g:i64, b:i64) -> i64 effects(read,write)
+  rr = rad
+  if rr * 2 > w; rr = w >> 1; end
+  if rr * 2 > h; rr = h >> 1; end
+  rr2 = rr * rr
+  px = ui_rgba r g b 255
+  for dy in 0..h
+    yy = y0 + dy
+    if yy < 0 || yy >= fb.height; continue; end
+    for dx in 0..w
+      xx = x0 + dx
+      if xx < 0 || xx >= fb.width; continue; end
+      inside = 1; cx = 0; cy = 0; ic = 0
+      if dx < rr && dy < rr; cx = rr - dx; cy = rr - dy; ic = 1
+      elif dx >= w - rr && dy < rr; cx = dx - (w - rr - 1); cy = rr - dy; ic = 1
+      elif dx < rr && dy >= h - rr; cx = rr - dx; cy = dy - (h - rr - 1); ic = 1
+      elif dx >= w - rr && dy >= h - rr; cx = dx - (w - rr - 1); cy = dy - (h - rr - 1); ic = 1
+      end
+      if ic != 0 && (cx * cx + cy * cy) > rr2; inside = 0; end
+      if inside != 0; ui_fb_set_pixel fb xx yy px; end
+    end
+  end
+  return 0
+end
+
+fn render_sw_scene (fb:UiFramebuffer, f_lg:UiFont, f_sm:UiFont) -> i64 effects(read,write,alloc,io)
+  ui_fb_clear fb (ui_rgba 18 22 30 255)
+  ui_fb_fill_rect fb 0 0 640 58 (ui_rgba 28 34 48 255)
+  ui_fb_fill_rect fb 0 58 640 2 (ui_rgba 56 130 246 255)
+  sw_rounded_rect fb 60 96 340 156 18 56 130 246
+  sw_rounded_rect fb 63 99 334 150 15 26 33 48
+  sw_rounded_rect fb 82 200 144 30 15 34 197 94
+  if f_lg != 0
+    ui_macos_text_draw f_lg fb "UltraLang UI (Metal GPU)" 24 22.0 37.0 0.95 0.97 1.0 1.0
+    ui_macos_text_draw f_lg fb "Pure UltraLang + Metal" 22 82.0 140.0 0.95 0.97 1.0 1.0
+  end
+  if f_sm != 0
+    ui_macos_text_draw f_sm fb "Instanced SDF Quads + CoreText Atlas" 36 82.0 172.0 0.72 0.80 0.92 1.0
+    ui_macos_text_draw f_sm fb "METAL M2 LIVE" 13 100.0 220.0 0.06 0.14 0.08 1.0
+  end
+  return 0
+end
+
+fn build_metal_scene (mr:UiMetalRenderer, fl:UiFrameBuffers, f_lg:UiFont, f_sm:UiFont) -> i64 effects(read,write,alloc,io)
+  ui_frame_buffers_clear fl 640 420 0.0706f32 0.0863f32 0.1176f32 1.0f32
+  // Header bar + accent divider (base layer, band 0)
+  ui_frame_push_quad fl 0.0f32 0.0f32 640.0f32 58.0f32 0.0f32 0.1098f32 0.1333f32 0.1882f32 1.0f32 UI_LAYER_BASE 0 (-1)
+  ui_frame_push_quad fl 0.0f32 58.0f32 640.0f32 2.0f32 0.0f32 0.2196f32 0.5098f32 0.9647f32 1.0f32 UI_LAYER_BASE 1 (-1)
+
+  // Rounded-rect card with border + subtle vertical gradient (band 2)
+  ui_frame_push_quad_styled fl 60.0f32 96.0f32 340.0f32 156.0f32 18.0f32 UI_QUAD_GRADIENT 3.0f32 0.2196f32 0.5098f32 0.9647f32 0.1176f32 0.1490f32 0.2157f32 1.0f32 0.0863f32 0.1098f32 0.1647f32 1.0f32 UI_LAYER_BASE 2 (-1)
+  // Green pill badge (band 3)
+  ui_frame_push_quad fl 82.0f32 200.0f32 144.0f32 30.0f32 15.0f32 0.1333f32 0.7725f32 0.3686f32 1.0f32 UI_LAYER_BASE 3 (-1)
+  // Decorative accent triangle + stroke (band 3)
+  ui_frame_push_tri fl 460.0f32 110.0f32 560.0f32 110.0f32 510.0f32 210.0f32 0.2196f32 0.5098f32 0.9647f32 0.85f32 UI_LAYER_BASE 3 (-1)
+  ui_frame_push_stroke fl 450.0f32 235.0f32 510.0f32 235.0f32 570.0f32 235.0f32 4.0f32 1.2f32 0.1333f32 0.7725f32 0.3686f32 1.0f32 UI_LAYER_BASE 4 (-1)
+
+  // CoreText -> GPU glyph atlas labels (band 5)
+  ui_metal_atlas_reset mr
+  if f_lg != 0
+    ui_metal_atlas_push_text mr fl f_lg "UltraLang UI (Metal GPU)" 24 22.0f32 37.0f32 0.95f32 0.97f32 1.0f32 1.0f32 UI_LAYER_BASE 5 (-1)
+    ui_metal_atlas_push_text mr fl f_lg "Pure UltraLang + Metal" 22 82.0f32 140.0f32 0.95f32 0.97f32 1.0f32 1.0f32 UI_LAYER_BASE 5 (-1)
+  end
+  if f_sm != 0
+    ui_metal_atlas_push_text mr fl f_sm "Instanced SDF Quads + CoreText Atlas" 36 82.0f32 172.0f32 0.72f32 0.80f32 0.92f32 1.0f32 UI_LAYER_BASE 5 (-1)
+    ui_metal_atlas_push_text mr fl f_sm "METAL M2 LIVE" 13 100.0f32 220.0f32 0.06f32 0.14f32 0.08f32 1.0f32 UI_LAYER_BASE 5 (-1)
+  end
+  return 0
+end
+
+fn main () -> i64 effects(read,write,alloc,io,trap)
+  shot_p = 0; shot_l = 0
+  ac = arg_count
+  for ai in 0..ac
+    ap = arg_ptr ai; al = arg_len ai
+    if al == 12 && (mem_eq ap "--screenshot" 12) != 0 && (ai + 1) < ac
+      shot_p = arg_ptr (ai + 1); shot_l = arg_len (ai + 1)
+    end
+  end
+
+  if (metal_available) == 0 || (ui_macos_available) == 0
+    println "ui_metal_hello: Apple Metal is unavailable on this host (software fallback only)"
+    return 1
+  end
+
+  p:UiMacPlatform = ui_macos_open
+  mr:UiMetalRenderer = ui_metal_render_open
+  if p == 0 || mr == 0
+    println "ui_metal_hello: failed to open macOS/Metal render backend"
+    if mr != 0; ui_metal_render_close mr; end
+    if p  != 0; ui_macos_close p; end
+    return 1
+  end
+
+  f_lg:UiFont = ui_macos_font_open p "Helvetica" 9 20.0
+  f_sm:UiFont = ui_macos_font_open p "Helvetica" 9 14.0
+  fl:UiFrameBuffers = ui_frame_buffers_new 640 420
+  build_metal_scene mr fl f_lg f_sm
+
+  // 1. Live CAMetalLayer window presentation (if WindowServer is active)
+  ws = ui_macos_has_window_server p
+  win_presented = 0
+  if ws != 0
+    win:UiMacWindow = ui_macos_window_create p "UltraLang UI Metal" 18 640 420 1
+    if win != 0
+      if (ui_metal_attach_window mr win) == UI_OK
+        if (ui_metal_present_window mr fl 0) == UI_OK
+          win_presented = 1
+        end
+      end
+      ui_macos_window_destroy win
+    end
+  end
+
+  // 2. Offscreen Metal render + readback -> BLAKE3 + optional PNG screenshot
+  fb_mtl:UiFramebuffer = ui_fb_new 640 420
+  assert_eq (ui_metal_render_offscreen mr fl fb_mtl) UI_OK
+  digest:bytes = blake3_bytes_hex fb_mtl.pixels
+
+  png_rc = 0
+  if shot_p != 0
+    png_rc = ui_png_save_fb fb_mtl shot_p shot_l
+  end
+
+  // 3. Steady-state latency comparison: 20 frames Metal GPU (render-only & +readback) vs Software CPU
+  n_iters = 20
+  t_g0 = clock_ns
+  for it in 0..n_iters
+    ui_metal_render_gpu_only mr fl
+  end
+  t_g1 = clock_ns
+  mtl_gpu_us = ((t_g1 - t_g0) / n_iters) / 1000
+
+  t_m0 = clock_ns
+  for it in 0..n_iters
+    ui_metal_render_offscreen mr fl fb_mtl
+  end
+  t_m1 = clock_ns
+  mtl_rb_us = ((t_m1 - t_m0) / n_iters) / 1000
+
+  fb_sw:UiFramebuffer = ui_fb_new 640 420
+  render_sw_scene fb_sw f_lg f_sm
+  t_s0 = clock_ns
+  for it in 0..n_iters
+    render_sw_scene fb_sw f_lg f_sm
+  end
+  t_s1 = clock_ns
+  sw_us = ((t_s1 - t_s0) / n_iters) / 1000
+
+  println "ui_metal_hello: ws={ws} cametal_present={win_presented} png_rc={png_rc} metal_gpu_us={mtl_gpu_us} metal_readback_us={mtl_rb_us} sw_us={sw_us} blake3={digest}"
+
+  ui_macos_font_close f_lg
+  ui_macos_font_close f_sm
+  ui_metal_render_close mr
+  ui_macos_close p
+  return 0
+end

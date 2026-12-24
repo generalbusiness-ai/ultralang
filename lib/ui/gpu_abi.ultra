@@ -1,0 +1,506 @@
+// UltraLang UI Toolkit: Unified GPU Draw-List ABI & Render Backend Seam (`ui/gpu_abi`, RFD0033 M2)
+//
+// Defines the 7 fixed C-ABI instance structs + `UiClipRect` matching RFD0033 §2.3 & §3.3
+// byte-for-byte (compile-time verified via `comptime assert size_of/align_of/offset_of`),
+// pure IEEE-754 binary16 (`f16`) pack/unpack helpers, `UiFrameBuffers` display list,
+// and the swappable `UiRenderBackend` vtable seam shared by `render/sw.ultra` and `render/metal.ultra`.
+//
+// 100% pure UltraLang (`effects(pure)` / `effects(read,write,alloc)` — zero `io`).
+
+use ui/framebuffer
+
+// ---- Pure IEEE-754 binary32 (f32) <-> binary16 (f16) conversion helpers ----
+
+fn ui_f32_to_f16 (x:f32) -> i64 effects(pure)
+  bits = f32_bits x
+  sign = (bits >> 16) & 0x8000
+  exp  = (bits >> 23) & 0xFF
+  mant = bits & 0x7FFFFF
+  if exp == 255
+    // Inf or NaN
+    return sign | 0x7C00 | (if mant != 0 then 0x0200 else 0 end)
+  end
+  new_exp = exp - 112
+  if new_exp <= 0
+    if new_exp < (-10); return sign; end
+    m = (mant | 0x800000) >> (14 - new_exp)
+    return sign | (m & 0x3FF)
+  elif new_exp >= 31
+    return sign | 0x7C00
+  end
+  // Round to nearest even
+  r = (mant + 0x1000) >> 13
+  if r >= 0x400
+    new_exp += 1
+    r = 0
+    if new_exp >= 31; return sign | 0x7C00; end
+  end
+  return sign | ((new_exp & 31) << 10) | (r & 0x3FF)
+end
+
+fn ui_f64_to_f16 (x:f64) -> i64 effects(pure)
+  return ui_f32_to_f16 (f32_from_f64 x)
+end
+
+// ---- Quad kind & flag bit layout ----
+
+const UI_QUAD_SOLID    = 0
+const UI_QUAD_GRADIENT = 1
+const UI_QUAD_SHADOW   = 2
+
+const UI_LAYER_BASE    = 0
+const UI_LAYER_OVERLAY = 1
+
+// Pack (layer, band, clip_ix, has_clip) into u32 `flags`:
+//   bits  0..7:  draw_band (0..255, ascending painter order)
+//   bit      8:  layer (0 = base, 1 = overlay)
+//   bit      9:  clip_enabled (1 = clip against clips[clip_ix])
+//   bits 16..31: clip_ix (0..65535)
+fn ui_gpu_pack_flags (layer:i64, band:i64, clip_ix:i64) -> i64 effects(pure)
+  has_c = if clip_ix >= 0 then 1 else 0 end
+  cix   = if clip_ix >= 0 then (clip_ix & 65535) else 0 end
+  return (band & 255) | ((layer & 1) << 8) | (has_c << 9) | (cix << 16)
+end
+
+fn ui_gpu_flags_band (flags:i64) -> i64 effects(pure); return flags & 255; end
+fn ui_gpu_flags_layer (flags:i64) -> i64 effects(pure); return (flags >> 8) & 1; end
+fn ui_gpu_flags_has_clip (flags:i64) -> i64 effects(pure); return (flags >> 9) & 1; end
+fn ui_gpu_flags_clip_ix (flags:i64) -> i64 effects(pure); return (flags >> 16) & 65535; end
+
+// =============================================================================
+// 1. Fixed C-ABI GPU Instance Structs (RFD0033 §2.3 & §3.3)
+// =============================================================================
+
+// 32-byte rounded clip rectangle
+struct(align(16), size(32)) C UiClipRect
+  x:    f32
+  y:    f32
+  w:    f32
+  h:    f32
+  r_tl: f32
+  r_tr: f32
+  r_br: f32
+  r_bl: f32
+end
+
+// 80-byte instanced quad (rounded rect, border, 2-stop gradient, drop shadow)
+struct(align(16), size(80)) C UiQuadInst
+  rx:     f32
+  ry:     f32
+  rw:     f32
+  rh:     f32
+  cx:     f32
+  cy:     f32
+  cw:     f32
+  ch:     f32
+  kind:   u32
+  flags:  u32
+  rad_tl: u16
+  rad_tr: u16
+  rad_br: u16
+  rad_bl: u16
+  bdr_w:  u16
+  bdr_r:  u16
+  bdr_g:  u16
+  bdr_b:  u16
+  fill_r: u16
+  fill_g: u16
+  fill_b: u16
+  fill_a: u16
+  sec_r:  u16
+  sec_g:  u16
+  sec_b:  u16
+  sec_a:  u16
+  shd_r:  u16
+  shd_g:  u16
+  shd_b:  u16
+  shd_a:  u16
+end
+
+// 32-byte instanced atlas glyph quad
+struct(align(8), size(32)) C UiGlyphInst
+  px:    f32
+  py:    f32
+  cr:    u16
+  cg:    u16
+  cb:    u16
+  ca:    u16
+  sw:    u16
+  sh:    u16
+  u0:    u16
+  v0:    u16
+  uw:    u16
+  vh:    u16
+  flags: u32
+end
+
+// 64-byte instanced quadratic Bezier / line stroke
+struct(align(16), size(64)) C UiStrokeInst
+  p0x:      f32
+  p0y:      f32
+  p1x:      f32
+  p1y:      f32
+  p2x:      f32
+  p2y:      f32
+  stroke_w: f32
+  feather:  f32
+  cr:       u16
+  cg:       u16
+  cb:       u16
+  ca:       u16
+  cx:       f32
+  cy:       f32
+  cw:       f32
+  ch:       f32
+  flags:    u32
+  pad0:     u32
+end
+
+// 64-byte instanced vertex-colored triangle
+struct(align(16), size(64)) C UiTriInst
+  x0:    f32
+  y0:    f32
+  x1:    f32
+  y1:    f32
+  x2:    f32
+  y2:    f32
+  c0r:   u16
+  c0g:   u16
+  c0b:   u16
+  c0a:   u16
+  c1r:   u16
+  c1g:   u16
+  c1b:   u16
+  c1a:   u16
+  c2r:   u16
+  c2g:   u16
+  c2b:   u16
+  c2a:   u16
+  flags: u32
+  pad0:  u32
+  pad1:  u32
+  pad2:  u32
+end
+
+// 64-byte instanced textured image quad
+struct(align(16), size(64)) C UiImageInst
+  rx:     f32
+  ry:     f32
+  rw:     f32
+  rh:     f32
+  u0:     f32
+  v0:     f32
+  u1:     f32
+  v1:     f32
+  cx:     f32
+  cy:     f32
+  cw:     f32
+  ch:     f32
+  tr:     u16
+  tg:     u16
+  tb:     u16
+  ta:     u16
+  tex_id: u32
+  flags:  u32
+end
+
+// 64-byte host-shaped text run descriptor
+struct(align(16), size(64)) C UiTextRun
+  rx:       f32
+  ry:       f32
+  rw:       f32
+  rh:       f32
+  shift_x:  f32
+  shift_y:  f32
+  cr:       u16
+  cg:       u16
+  cb:       u16
+  ca:       u16
+  font_id:  u32
+  text_off: u32
+  text_len: u32
+  flags:    u32
+  size_pt:  f32
+  pad0:     u32
+  pad1:     u32
+  pad2:     u32
+end
+
+// 48-byte declarative icon run descriptor
+struct(align(16), size(48)) C UiIconRun
+  rx:      f32
+  ry:      f32
+  rw:      f32
+  rh:      f32
+  cr:      u16
+  cg:      u16
+  cb:      u16
+  ca:      u16
+  icon_id: u32
+  flags:   u32
+  pad0:    u32
+  pad1:    u32
+  pad2:    u32
+  pad3:    u32
+end
+
+// Compile-time ABI layout verification (exact RFD0033 §2.3 & §3.3 sizes/alignments/offsets)
+comptime assert size_of(UiClipRect)   == 32 && align_of(UiClipRect)   == 16
+comptime assert size_of(UiQuadInst)   == 80 && align_of(UiQuadInst)   == 16
+comptime assert size_of(UiGlyphInst)  == 32 && align_of(UiGlyphInst)  == 8
+comptime assert size_of(UiStrokeInst) == 64 && align_of(UiStrokeInst) == 16
+comptime assert size_of(UiTriInst)    == 64 && align_of(UiTriInst)    == 16
+comptime assert size_of(UiImageInst)  == 64 && align_of(UiImageInst)  == 16
+comptime assert size_of(UiTextRun)    == 64 && align_of(UiTextRun)    == 16
+comptime assert size_of(UiIconRun)    == 48 && align_of(UiIconRun)    == 16
+
+comptime assert offset_of(UiQuadInst, kind)   == 32
+comptime assert offset_of(UiQuadInst, flags)  == 36
+comptime assert offset_of(UiQuadInst, rad_tl) == 40
+comptime assert offset_of(UiQuadInst, bdr_w)  == 48
+comptime assert offset_of(UiQuadInst, fill_r) == 56
+comptime assert offset_of(UiQuadInst, sec_r)  == 64
+comptime assert offset_of(UiQuadInst, shd_r)  == 72
+comptime assert offset_of(UiGlyphInst, flags) == 28
+comptime assert offset_of(UiStrokeInst, flags) == 56
+comptime assert offset_of(UiTriInst, flags)   == 48
+comptime assert offset_of(UiImageInst, tex_id) == 56
+comptime assert offset_of(UiTextRun, font_id) == 32
+comptime assert offset_of(UiIconRun, icon_id) == 24
+
+// =============================================================================
+// 2. Flat GPU Display List (`UiFrameBuffers`) — Shared by SW & Metal Renderers
+// =============================================================================
+
+struct UiFrameBuffers
+  width:       i64
+  height:      i64
+  scale:       f32
+  clear_r:     f32
+  clear_g:     f32
+  clear_b:     f32
+  clear_a:     f32
+  clips:       bytes
+  clip_count:  i64
+  quads:       bytes
+  quad_count:  i64
+  glyphs:      bytes
+  glyph_count: i64
+  strokes:     bytes
+  stroke_count: i64
+  tris:        bytes
+  tri_count:   i64
+  images:      bytes
+  image_count: i64
+  text_runs:   bytes
+  text_run_count: i64
+  icon_runs:   bytes
+  icon_run_count: i64
+  text_pool:   bytes
+end
+
+fn __ugpu_push_u16 (b:bytes, v:i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 b (v & 255)
+  bytes_push_u8 b ((v >> 8) & 255)
+  return 0
+end
+
+fn __ugpu_push_u32 (b:bytes, v:i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 b (v & 255)
+  bytes_push_u8 b ((v >> 8) & 255)
+  bytes_push_u8 b ((v >> 16) & 255)
+  bytes_push_u8 b ((v >> 24) & 255)
+  return 0
+end
+
+fn __ugpu_push_f32 (b:bytes, x:f32) -> i64 effects(read,write,alloc)
+  return __ugpu_push_u32 b (f32_bits x)
+end
+
+fn __ugpu_push_f16 (b:bytes, x:f32) -> i64 effects(read,write,alloc)
+  return __ugpu_push_u16 b (ui_f32_to_f16 x)
+end
+
+fn ui_frame_buffers_new (width:i64, height:i64) -> UiFrameBuffers effects(read,write,alloc)
+  fl = alloc UiFrameBuffers
+  fl.width          = if width > 0 then width else 640 end
+  fl.height         = if height > 0 then height else 420 end
+  fl.scale          = 1.0f32
+  fl.clear_r        = 0.0f32
+  fl.clear_g        = 0.0f32
+  fl.clear_b        = 0.0f32
+  fl.clear_a        = 1.0f32
+  fl.clips          = bytes_new 256
+  fl.clip_count     = 0
+  fl.quads          = bytes_new 2048
+  fl.quad_count     = 0
+  fl.glyphs         = bytes_new 1024
+  fl.glyph_count    = 0
+  fl.strokes        = bytes_new 512
+  fl.stroke_count   = 0
+  fl.tris           = bytes_new 512
+  fl.tri_count      = 0
+  fl.images         = bytes_new 512
+  fl.image_count    = 0
+  fl.text_runs      = bytes_new 512
+  fl.text_run_count = 0
+  fl.icon_runs      = bytes_new 256
+  fl.icon_run_count = 0
+  fl.text_pool      = bytes_new 512
+  return fl
+end
+
+fn ui_frame_buffers_clear (fl:UiFrameBuffers, width:i64, height:i64, r:f32, g:f32, b:f32, a:f32) -> i64 effects(read,write)
+  if fl == 0; return -1; end
+  if width > 0; fl.width = width; end
+  if height > 0; fl.height = height; end
+  fl.clear_r = r; fl.clear_g = g; fl.clear_b = b; fl.clear_a = a
+  bytes_clear fl.clips;     fl.clip_count     = 0
+  bytes_clear fl.quads;     fl.quad_count     = 0
+  bytes_clear fl.glyphs;    fl.glyph_count    = 0
+  bytes_clear fl.strokes;   fl.stroke_count   = 0
+  bytes_clear fl.tris;      fl.tri_count      = 0
+  bytes_clear fl.images;    fl.image_count    = 0
+  bytes_clear fl.text_runs; fl.text_run_count = 0
+  bytes_clear fl.icon_runs; fl.icon_run_count = 0
+  bytes_clear fl.text_pool
+  return 0
+end
+
+// Push a rounded clip rect and return its 0-based `clip_ix`.
+fn ui_frame_push_clip (fl:UiFrameBuffers, x:f32, y:f32, w:f32, h:f32, r_tl:f32, r_tr:f32, r_br:f32, r_bl:f32) -> i64 effects(read,write,alloc)
+  if fl == 0; return -1; end
+  idx = fl.clip_count
+  b:bytes = fl.clips
+  __ugpu_push_f32 b x;    __ugpu_push_f32 b y;    __ugpu_push_f32 b w;    __ugpu_push_f32 b h
+  __ugpu_push_f32 b r_tl; __ugpu_push_f32 b r_tr; __ugpu_push_f32 b r_br; __ugpu_push_f32 b r_bl
+  fl.clip_count = idx + 1
+  return idx
+end
+
+// Push a solid/rounded-rect quad (zero border/shadow) with explicit layer, draw band, and clip_ix (-1 = none).
+fn ui_frame_push_quad (fl:UiFrameBuffers, x:f32, y:f32, w:f32, h:f32, rad:f32, r:f32, g:f32, b_c:f32, a:f32, layer:i64, band:i64, clip_ix:i64) -> i64 effects(read,write,alloc)
+  if fl == 0; return -1; end
+  idx = fl.quad_count
+  q:bytes = fl.quads
+  __ugpu_push_f32 q x; __ugpu_push_f32 q y; __ugpu_push_f32 q w; __ugpu_push_f32 q h
+  __ugpu_push_f32 q 0.0f32; __ugpu_push_f32 q 0.0f32; __ugpu_push_f32 q 0.0f32; __ugpu_push_f32 q 0.0f32
+  __ugpu_push_u32 q UI_QUAD_SOLID
+  __ugpu_push_u32 q (ui_gpu_pack_flags layer band clip_ix)
+  rf16 = ui_f32_to_f16 rad
+  __ugpu_push_u16 q rf16; __ugpu_push_u16 q rf16; __ugpu_push_u16 q rf16; __ugpu_push_u16 q rf16
+  __ugpu_push_u16 q 0; __ugpu_push_u16 q 0; __ugpu_push_u16 q 0; __ugpu_push_u16 q 0
+  __ugpu_push_f16 q r; __ugpu_push_f16 q g; __ugpu_push_f16 q b_c; __ugpu_push_f16 q a
+  __ugpu_push_u16 q 0; __ugpu_push_u16 q 0; __ugpu_push_u16 q 0; __ugpu_push_u16 q 0
+  __ugpu_push_u16 q 0; __ugpu_push_u16 q 0; __ugpu_push_u16 q 0; __ugpu_push_u16 q 0
+  fl.quad_count = idx + 1
+  return idx
+end
+
+// Push a styled rounded-rect quad with border (width + RGB) and optional 2-stop vertical gradient.
+fn ui_frame_push_quad_styled (fl:UiFrameBuffers, x:f32, y:f32, w:f32, h:f32, rad:f32, kind:i64, bdr_w:f32, br:f32, bg:f32, bb:f32, r:f32, g:f32, b_c:f32, a:f32, r2:f32, g2:f32, b2:f32, a2:f32, layer:i64, band:i64, clip_ix:i64) -> i64 effects(read,write,alloc)
+  if fl == 0; return -1; end
+  idx = fl.quad_count
+  q:bytes = fl.quads
+  __ugpu_push_f32 q x; __ugpu_push_f32 q y; __ugpu_push_f32 q w; __ugpu_push_f32 q h
+  __ugpu_push_f32 q 0.0f32; __ugpu_push_f32 q 0.0f32; __ugpu_push_f32 q 0.0f32; __ugpu_push_f32 q 0.0f32
+  __ugpu_push_u32 q kind
+  __ugpu_push_u32 q (ui_gpu_pack_flags layer band clip_ix)
+  rf16 = ui_f32_to_f16 rad
+  __ugpu_push_u16 q rf16; __ugpu_push_u16 q rf16; __ugpu_push_u16 q rf16; __ugpu_push_u16 q rf16
+  __ugpu_push_f16 q bdr_w; __ugpu_push_f16 q br; __ugpu_push_f16 q bg; __ugpu_push_f16 q bb
+  __ugpu_push_f16 q r;  __ugpu_push_f16 q g;  __ugpu_push_f16 q b_c; __ugpu_push_f16 q a
+  __ugpu_push_f16 q r2; __ugpu_push_f16 q g2; __ugpu_push_f16 q b2;  __ugpu_push_f16 q a2
+  __ugpu_push_u16 q 0; __ugpu_push_u16 q 0; __ugpu_push_u16 q 0; __ugpu_push_u16 q 0
+  fl.quad_count = idx + 1
+  return idx
+end
+
+// Push a textured atlas glyph quad (`UiGlyphInst`, 32 B).
+fn ui_frame_push_glyph (fl:UiFrameBuffers, px:f32, py:f32, sw:f32, sh:f32, u0:f32, v0:f32, uw:f32, vh:f32, r:f32, g:f32, b_c:f32, a:f32, layer:i64, band:i64, clip_ix:i64) -> i64 effects(read,write,alloc)
+  if fl == 0; return -1; end
+  idx = fl.glyph_count
+  gb:bytes = fl.glyphs
+  __ugpu_push_f32 gb px; __ugpu_push_f32 gb py
+  __ugpu_push_f16 gb r;  __ugpu_push_f16 gb g;  __ugpu_push_f16 gb b_c; __ugpu_push_f16 gb a
+  __ugpu_push_f16 gb sw; __ugpu_push_f16 gb sh
+  __ugpu_push_f16 gb u0; __ugpu_push_f16 gb v0
+  __ugpu_push_f16 gb uw; __ugpu_push_f16 gb vh
+  __ugpu_push_u32 gb (ui_gpu_pack_flags layer band clip_ix)
+  fl.glyph_count = idx + 1
+  return idx
+end
+
+// Push a quadratic Bezier / line stroke (`UiStrokeInst`, 64 B).
+fn ui_frame_push_stroke (fl:UiFrameBuffers, p0x:f32, p0y:f32, p1x:f32, p1y:f32, p2x:f32, p2y:f32, sw:f32, feather:f32, r:f32, g:f32, b_c:f32, a:f32, layer:i64, band:i64, clip_ix:i64) -> i64 effects(read,write,alloc)
+  if fl == 0; return -1; end
+  idx = fl.stroke_count
+  sb:bytes = fl.strokes
+  __ugpu_push_f32 sb p0x; __ugpu_push_f32 sb p0y
+  __ugpu_push_f32 sb p1x; __ugpu_push_f32 sb p1y
+  __ugpu_push_f32 sb p2x; __ugpu_push_f32 sb p2y
+  __ugpu_push_f32 sb sw;  __ugpu_push_f32 sb feather
+  __ugpu_push_f16 sb r;   __ugpu_push_f16 sb g; __ugpu_push_f16 sb b_c; __ugpu_push_f16 sb a
+  __ugpu_push_f32 sb 0.0f32; __ugpu_push_f32 sb 0.0f32; __ugpu_push_f32 sb 0.0f32; __ugpu_push_f32 sb 0.0f32
+  __ugpu_push_u32 sb (ui_gpu_pack_flags layer band clip_ix)
+  __ugpu_push_u32 sb 0
+  fl.stroke_count = idx + 1
+  return idx
+end
+
+// Push a vertex-colored triangle (`UiTriInst`, 64 B).
+fn ui_frame_push_tri (fl:UiFrameBuffers, x0:f32, y0:f32, x1:f32, y1:f32, x2:f32, y2:f32, r:f32, g:f32, b_c:f32, a:f32, layer:i64, band:i64, clip_ix:i64) -> i64 effects(read,write,alloc)
+  if fl == 0; return -1; end
+  idx = fl.tri_count
+  tb:bytes = fl.tris
+  __ugpu_push_f32 tb x0; __ugpu_push_f32 tb y0
+  __ugpu_push_f32 tb x1; __ugpu_push_f32 tb y1
+  __ugpu_push_f32 tb x2; __ugpu_push_f32 tb y2
+  rf = ui_f32_to_f16 r; gf = ui_f32_to_f16 g; bf = ui_f32_to_f16 b_c; af = ui_f32_to_f16 a
+  for vi in 0..3
+    __ugpu_push_u16 tb rf; __ugpu_push_u16 tb gf; __ugpu_push_u16 tb bf; __ugpu_push_u16 tb af
+  end
+  __ugpu_push_u32 tb (ui_gpu_pack_flags layer band clip_ix)
+  __ugpu_push_u32 tb 0; __ugpu_push_u32 tb 0; __ugpu_push_u32 tb 0
+  fl.tri_count = idx + 1
+  return idx
+end
+
+// Push a textured image quad (`UiImageInst`, 64 B).
+fn ui_frame_push_image (fl:UiFrameBuffers, x:f32, y:f32, w:f32, h:f32, u0:f32, v0:f32, u1:f32, v1:f32, tex_id:i64, layer:i64, band:i64, clip_ix:i64) -> i64 effects(read,write,alloc)
+  if fl == 0; return -1; end
+  idx = fl.image_count
+  ib:bytes = fl.images
+  __ugpu_push_f32 ib x;  __ugpu_push_f32 ib y;  __ugpu_push_f32 ib w;  __ugpu_push_f32 ib h
+  __ugpu_push_f32 ib u0; __ugpu_push_f32 ib v0; __ugpu_push_f32 ib u1; __ugpu_push_f32 ib v1
+  __ugpu_push_f32 ib 0.0f32; __ugpu_push_f32 ib 0.0f32; __ugpu_push_f32 ib 0.0f32; __ugpu_push_f32 ib 0.0f32
+  one16 = ui_f32_to_f16 1.0f32
+  __ugpu_push_u16 ib one16; __ugpu_push_u16 ib one16; __ugpu_push_u16 ib one16; __ugpu_push_u16 ib one16
+  __ugpu_push_u32 ib tex_id
+  __ugpu_push_u32 ib (ui_gpu_pack_flags layer band clip_ix)
+  fl.image_count = idx + 1
+  return idx
+end
+
+// =============================================================================
+// 3. Swappable `UiRenderBackend` Vtable Seam (SW <-> Metal Interchangeability)
+// =============================================================================
+
+const UI_RENDER_BACKEND_VTABLE = 0 // pure software rasterizer (`render/sw.ultra`, fn_ref)
+const UI_RENDER_BACKEND_METAL  = 1 // live Apple Metal backend (`render/metal.ultra`, io)
+
+struct UiRenderBackend
+  kind:              i64
+  ctx:               i64
+  fn_render_offscreen: i64 // (ctx, UiFrameBuffers, UiFramebuffer) -> status (for pure VTABLE backends)
+  fn_present:        i64   // (ctx, UiFrameBuffers) -> status
+end
+
+fn ui_render_backend_sw (ctx:i64, fn_render_offscreen:i64) -> UiRenderBackend effects(read,write,alloc)
+  rb = alloc UiRenderBackend
+  rb.kind                = UI_RENDER_BACKEND_VTABLE
+  rb.ctx                 = ctx
+  rb.fn_render_offscreen = fn_render_offscreen
+  rb.fn_present          = 0
+  return rb
+end

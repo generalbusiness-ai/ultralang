@@ -1,0 +1,151 @@
+// UltraLang UI Toolkit: Metal 2D Instanced GPU Renderer Tests (RFD0033 M2)
+// Headless & CI safe:
+//   - Struct ABI sizes, f16 packing, UiFrameBuffers byte layouts, and UiRenderBackend SW vtable
+//     run on ALL targets (macOS, Linux x86-64, Wasm).
+//   - Live Apple Metal tests (MSL compile, 5 pipelines, DrawBand + base/overlay ordering,
+//     rounded-rect clip mask, tri/stroke/image, CoreText glyph atlas -> GPU glyph_fs)
+//     run automatically on macOS ARM64 and skip cleanly when Metal is unavailable.
+
+use std/gpu/metal
+use ui/framebuffer
+use ui/gpu_abi
+use ui/platform/macos
+use ui/render/shaders_msl
+use ui/render/metal
+
+fn _mock_sw_render (ctx_raw:i64, fl_raw:i64, fb_raw:i64) -> i64 effects(read,write)
+  fb:UiFramebuffer = fb_raw
+  ui_fb_clear fb (ui_rgba 12 34 56 255)
+  return UI_OK
+end
+
+test ui_gpu_abi_layouts_f16_and_vtable
+  // IEEE-754 binary16 exact encodings
+  assert_eq (ui_f32_to_f16 0.0f32) 0x0000
+  assert_eq (ui_f32_to_f16 1.0f32) 0x3C00
+  assert_eq (ui_f32_to_f16 0.5f32) 0x3800
+  assert_eq (ui_f32_to_f16 (-2.0f32)) 0xC000
+
+  // Verify UiFrameBuffers flat byte sizes match exact C-ABI strides
+  fl:UiFrameBuffers = ui_frame_buffers_new 128 96
+  cix = ui_frame_push_clip fl 10.0f32 10.0f32 50.0f32 50.0f32 8.0f32 8.0f32 8.0f32 8.0f32
+  assert_eq cix 0
+  ui_frame_push_quad fl 0.0f32 0.0f32 20.0f32 20.0f32 4.0f32 1.0f32 0.0f32 0.0f32 1.0f32 UI_LAYER_BASE 2 cix
+  ui_frame_push_glyph fl 2.0f32 2.0f32 10.0f32 12.0f32 0.0f32 0.0f32 0.1f32 0.1f32 1.0f32 1.0f32 1.0f32 1.0f32 UI_LAYER_BASE 3 (-1)
+  ui_frame_push_stroke fl 0.0f32 0.0f32 10.0f32 10.0f32 20.0f32 20.0f32 2.0f32 1.0f32 1.0f32 0.0f32 1.0f32 1.0f32 UI_LAYER_BASE 4 (-1)
+  ui_frame_push_tri fl 0.0f32 0.0f32 10.0f32 0.0f32 5.0f32 10.0f32 0.0f32 1.0f32 1.0f32 1.0f32 UI_LAYER_BASE 1 (-1)
+  ui_frame_push_image fl 0.0f32 0.0f32 16.0f32 16.0f32 0.0f32 0.0f32 1.0f32 1.0f32 1 UI_LAYER_OVERLAY 0 (-1)
+
+  assert_eq (bytes_len fl.clips)   32
+  assert_eq (bytes_len fl.quads)   80
+  assert_eq (bytes_len fl.glyphs)  32
+  assert_eq (bytes_len fl.strokes) 64
+  assert_eq (bytes_len fl.tris)    64
+  assert_eq (bytes_len fl.images)  64
+
+  // Verify swappable UiRenderBackend with pure fn_ref software backend
+  sw_rb:UiRenderBackend = ui_render_backend_sw 0 (fn_ref(_mock_sw_render))
+  fb:UiFramebuffer = ui_fb_new 16 16
+  assert_eq (ui_render_dispatch_offscreen sw_rb fl fb) UI_OK
+  assert_eq (ui_fb_get_pixel fb 8 8) (ui_rgba 12 34 56 255)
+end
+
+test ui_metal_live_pipelines_bands_clip_and_glyph_atlas
+  if (metal_available) == 0
+    assert_eq (ui_metal_render_open) 0
+    return 0
+  end
+
+  mr:UiMetalRenderer = ui_metal_render_open
+  assert mr != 0
+  assert mr.lib != 0
+  assert mr.pipe_rgba.pso_quad != 0
+  assert mr.pipe_rgba.pso_tri != 0
+  assert mr.pipe_rgba.pso_stroke != 0
+  assert mr.pipe_rgba.pso_glyph != 0
+  assert mr.pipe_rgba.pso_image != 0
+  assert mr.pipe_bgra.pso_quad != 0
+  assert mr.atlas_tex != 0
+
+  rb:UiRenderBackend = ui_metal_render_backend mr
+  fb:UiFramebuffer = ui_fb_new 160 120
+  fl:UiFrameBuffers = ui_frame_buffers_new 160 120
+
+  // 1. DrawBand & Base/Overlay ordering test:
+  //    Push RED at band=5 first, then GREEN at band=1 (must sort UNDER red!),
+  //    then BLUE at overlay band=0 (must sort ABOVE base band 5!).
+  ui_frame_buffers_clear fl 160 120 0.0f32 0.0f32 0.0f32 1.0f32
+  ui_frame_push_quad fl 10.0f32 10.0f32 40.0f32 40.0f32 0.0f32 1.0f32 0.0f32 0.0f32 1.0f32 UI_LAYER_BASE 5 (-1)
+  ui_frame_push_quad fl 10.0f32 10.0f32 60.0f32 40.0f32 0.0f32 0.0f32 1.0f32 0.0f32 1.0f32 UI_LAYER_BASE 1 (-1)
+  ui_frame_push_quad fl 20.0f32 20.0f32 20.0f32 20.0f32 0.0f32 0.0f32 0.0f32 1.0f32 1.0f32 UI_LAYER_OVERLAY 0 (-1)
+
+  // 2. Rounded-rect clip mask test: clip=(80, 10, 60, 60, rad=16), yellow quad covering whole right half
+  cix = ui_frame_push_clip fl 80.0f32 10.0f32 60.0f32 60.0f32 16.0f32 16.0f32 16.0f32 16.0f32
+  ui_frame_push_quad fl 75.0f32 5.0f32 70.0f32 70.0f32 0.0f32 1.0f32 1.0f32 0.0f32 1.0f32 UI_LAYER_BASE 2 cix
+
+  // 3. Triangle (cyan), Stroke (magenta), and uploaded 8x8 image texture (orange)
+  ui_frame_push_tri fl 10.0f32 70.0f32 50.0f32 70.0f32 30.0f32 110.0f32 0.0f32 1.0f32 1.0f32 1.0f32 UI_LAYER_BASE 2 (-1)
+  ui_frame_push_stroke fl 60.0f32 90.0f32 80.0f32 90.0f32 100.0f32 90.0f32 6.0f32 1.0f32 1.0f32 0.0f32 1.0f32 1.0f32 UI_LAYER_BASE 2 (-1)
+
+  img_fb:UiFramebuffer = ui_fb_new 8 8
+  ui_fb_clear img_fb (ui_rgba 255 128 0 255)
+  tid = ui_metal_image_upload mr img_fb
+  assert_eq tid 1
+  ui_frame_push_image fl 115.0f32 80.0f32 24.0f32 24.0f32 0.0f32 0.0f32 1.0f32 1.0f32 tid UI_LAYER_BASE 2 (-1)
+
+  // Dispatch through unified UiRenderBackend seam
+  assert_eq (ui_render_dispatch_offscreen rb fl fb) UI_OK
+
+  // Verify Band ordering:
+  //   (15, 15): RED (band 5) over GREEN (band 1)
+  p_red = ui_fb_get_pixel fb 15 15
+  assert (ui_color_r p_red) > 240 && (ui_color_g p_red) < 15 && (ui_color_b p_red) < 15
+  //   (58, 25): GREEN (only band 1 covers x=58)
+  p_grn = ui_fb_get_pixel fb 58 25
+  assert (ui_color_g p_grn) > 240 && (ui_color_r p_grn) < 15
+  //   (30, 30): BLUE (overlay layer 1 band 0 over base band 5)
+  p_blu = ui_fb_get_pixel fb 30 30
+  assert (ui_color_b p_blu) > 240 && (ui_color_r p_blu) < 15
+
+  // Verify rounded-rect clip mask:
+  //   (110, 40) inside clip -> YELLOW
+  p_yel = ui_fb_get_pixel fb 110 40
+  assert (ui_color_r p_yel) > 240 && (ui_color_g p_yel) > 240 && (ui_color_b p_yel) < 15
+  //   (77, 40) outside clip rect -> BLACK
+  p_out = ui_fb_get_pixel fb 77 40
+  assert (ui_color_r p_out) < 10 && (ui_color_g p_out) < 10
+  //   (81, 11) inside clip bounding box but OUTSIDE rounded radius=16 corner -> BLACK!
+  p_cor = ui_fb_get_pixel fb 81 11
+  assert (ui_color_r p_cor) < 10 && (ui_color_g p_cor) < 10
+
+  // Verify triangle (30, 82) -> CYAN, stroke (80, 90) -> MAGENTA, image (125, 92) -> ORANGE
+  p_tri = ui_fb_get_pixel fb 30 82
+  assert (ui_color_g p_tri) > 240 && (ui_color_b p_tri) > 240 && (ui_color_r p_tri) < 15
+  p_stk = ui_fb_get_pixel fb 80 90
+  assert (ui_color_r p_stk) > 240 && (ui_color_b p_stk) > 240 && (ui_color_g p_stk) < 15
+  p_img = ui_fb_get_pixel fb 125 92
+  assert (ui_color_r p_img) > 240 && (ui_color_g p_img) >= 120 && (ui_color_g p_img) <= 136 && (ui_color_b p_img) < 15
+
+  // 4. CoreText -> GPU Glyph Atlas -> Metal glyph_fs rendering test
+  p:UiMacPlatform = ui_macos_open
+  if p != 0 && p.has_ct != 0
+    font:UiFont = ui_macos_font_open p "Helvetica" 9 20.0
+    assert font != 0
+    ui_frame_buffers_clear fl 160 64 0.0f32 0.0f32 0.0f32 1.0f32
+    assert_eq (ui_metal_atlas_push_text mr fl font "Metal!" 6 12.0f32 42.0f32 1.0f32 1.0f32 1.0f32 1.0f32 UI_LAYER_BASE 1 (-1)) 1
+    assert_eq (ui_metal_render_offscreen mr fl fb) UI_OK
+    ink = 0
+    for yy in 0..64
+      for xx in 0..160
+        if (ui_color_r (ui_fb_get_pixel fb xx yy)) > 32
+          ink += 1
+        end
+      end
+    end
+    assert ink > 50
+    ui_macos_font_close font
+    ui_macos_close p
+  end
+
+  ui_metal_render_close mr
+end

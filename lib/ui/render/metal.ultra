@@ -1,0 +1,809 @@
+// UltraLang UI Toolkit: Apple Metal 2D Instanced GPU Render Backend (`ui/render/metal`, RFD0033 M2)
+//
+// Zero external toolchain (`ext:0`): drives `Metal.framework` + `QuartzCore.framework` via
+// `std/gpu/metal` (`MetalCtx`) and `dl_open`/`dl_sym`/`ffi_call`/`ffi_call_fp` while keeping
+// `lib/std/gpu/metal.ultra` lean for compute.
+//
+// Features:
+//   - Runtime-compiled MSL pipelines (`quad`, `tri`, `stroke`, `glyph`, `image`) for both
+//     offscreen `MTLPixelFormatRGBA8Unorm` (70) and live `CAMetalLayer` `MTLPixelFormatBGRA8Unorm` (80)
+//   - 2-layer (base + overlay) + ascending 8-bit DrawBand (`0..255`) instanced painter order:
+//     `quad -> tri -> image -> stroke -> glyph`
+//   - Per-instance rounded-rect clip masks (`UiClipRect`)
+//   - 512x512 shared `MTLTexture` CoreText glyph atlas + external RGBA8 image texture slots
+//   - Live `CAMetalLayer` window presentation (`nextDrawable` / `presentDrawable:` / `commit`)
+//   - Offscreen `MTLTexture` rendering + zero-swizzle RGBA8888 `getBytes:` readback into `UiFramebuffer`
+//   - Fail-closed fallback (`ui_metal_render_open` returns 0 when Metal is unavailable)
+
+use std/gpu/metal
+use ui/framebuffer
+use ui/gpu_abi
+use ui/platform/macos
+use ui/render/shaders_msl
+
+const _MTL_PX_RGBA8_UNORM = 70
+const _MTL_PX_BGRA8_UNORM = 80
+const _MTL_TEX_USAGE_READ_RT = 5  // ShaderRead (1) | RenderTarget (4)
+const _MTL_PRIM_TRIANGLE = 3
+const _MTL_LOAD_CLEAR = 2
+const _MTL_STORE_STORE = 1
+const _MTL_BLEND_ONE = 1
+const _MTL_BLEND_SRC_ALPHA = 4
+const _MTL_BLEND_ONE_MINUS_SRC_ALPHA = 5
+const _MTL_ATLAS_DIM = 512
+
+// 48-byte C-ABI `MTLRegion` ({ origin: {x,y,z}, size: {w,h,d} }, passed by ptr on AAPCS64)
+struct C MetalRegion
+  ox: u64
+  oy: u64
+  oz: u64
+  w:  u64
+  h:  u64
+  d:  u64
+end
+
+comptime assert size_of(MetalRegion) == 48 && align_of(MetalRegion) == 8
+
+struct UiMetalPipelines
+  pso_quad:   i64
+  pso_tri:    i64
+  pso_stroke: i64
+  pso_glyph:  i64
+  pso_image:  i64
+end
+
+struct UiMetalRenderer
+  mctx:             MetalCtx
+  h_qc:             i64 // QuartzCore.framework
+  lib:              i64 // MTLLibrary
+  pipe_rgba:        UiMetalPipelines
+  pipe_bgra:        UiMetalPipelines
+  // Render / texture / layer ObjC classes & selectors
+  cls_rpd:          i64 // MTLRenderPipelineDescriptor
+  cls_pass_desc:    i64 // MTLRenderPassDescriptor
+  cls_tex_desc:     i64 // MTLTextureDescriptor
+  cls_metal_layer:  i64 // CAMetalLayer
+  sel_alloc:        i64
+  sel_init:         i64
+  sel_layer:        i64
+  sel_set_device:   i64
+  sel_set_px_fmt:   i64
+  sel_set_fb_only:  i64
+  sel_set_scale:    i64
+  sel_set_draw_sz:  i64
+  sel_next_draw:    i64
+  sel_drawable_tex: i64
+  sel_present_draw: i64
+  sel_set_vfn:      i64
+  sel_set_ffn:      i64
+  sel_color_atts:   i64
+  sel_obj_at_idx:   i64
+  sel_set_blend:    i64
+  sel_set_rgb_op:   i64
+  sel_set_a_op:     i64
+  sel_set_src_rgb:  i64
+  sel_set_dst_rgb:  i64
+  sel_set_src_a:    i64
+  sel_set_dst_a:    i64
+  sel_new_rps:      i64
+  sel_pass_desc:    i64
+  sel_set_tex:      i64
+  sel_set_load:     i64
+  sel_set_store:    i64
+  sel_set_clear:    i64
+  sel_render_enc:   i64
+  sel_set_rps:      i64
+  sel_set_vbuf:     i64
+  sel_set_fbuf:     i64
+  sel_set_ftex:     i64
+  sel_draw_prim:    i64
+  sel_tex2d_desc:   i64
+  sel_set_usage:    i64
+  sel_set_storage:  i64
+  sel_new_tex:      i64
+  sel_replace_reg:  i64
+  sel_get_bytes:    i64
+  sel_set_layer:    i64
+  sel_set_wants_l:  i64
+  // Offscreen render target cache
+  off_tex:          i64
+  off_w:            i64
+  off_h:            i64
+  // 512x512 RGBA8 glyph atlas texture + shelf packer
+  atlas_tex:        i64
+  atlas_x:          i64
+  atlas_y:          i64
+  atlas_row_h:      i64
+  // Uploaded external image textures (1-based IDs)
+  img_textures:     vec
+  // Attached CAMetalLayer (optional live window presentation)
+  metal_layer:      i64
+  // Reusable FFI scratch buffers
+  iargs:            i64[]
+  fargs:            i64[]
+  last_err:         bytes
+end
+
+fn __uimtl_set_err (mr:UiMetalRenderer, msg_p:i64, msg_len:i64) -> i64 effects(read,write,alloc)
+  eb:bytes = mr.last_err
+  bytes_clear eb
+  if msg_p != 0 && msg_len > 0
+    bytes_push eb msg_p msg_len
+  end
+  return 0
+end
+
+fn __uimtl_make_pso (mr:UiMetalRenderer, vs_p:i64, vs_len:i64, fs_p:i64, fs_len:i64, px_fmt:i64) -> i64 effects(read,write,alloc,io)
+  mc:MetalCtx = mr.mctx
+  ms = mc.fn_msg_send
+  pool = ffi_call(mc.fn_pool_push)
+
+  nt_v = bytes_new (vs_len + 1)
+  bytes_push nt_v vs_p vs_len
+  bytes_push_u8 nt_v 0
+  ns_v = ffi_call(ms, mc.cls_nsstring, mc.sel_str_utf8, (bytes_ptr nt_v))
+  vfn  = ffi_call(ms, mr.lib, mc.sel_new_fn, ns_v)
+
+  nt_f = bytes_new (fs_len + 1)
+  bytes_push nt_f fs_p fs_len
+  bytes_push_u8 nt_f 0
+  ns_f = ffi_call(ms, mc.cls_nsstring, mc.sel_str_utf8, (bytes_ptr nt_f))
+  ffn  = ffi_call(ms, mr.lib, mc.sel_new_fn, ns_f)
+
+  if vfn == 0 || ffn == 0
+    if vfn != 0; ffi_call(ms, vfn, mc.sel_release); end
+    if ffn != 0; ffi_call(ms, ffn, mc.sel_release); end
+    __uimtl_set_err mr "ui/metal: shader entry point not found in MTLLibrary" 52
+    ffi_call(mc.fn_pool_pop, pool)
+    return 0
+  end
+
+  desc = ffi_call(ms, ffi_call(ms, mr.cls_rpd, mr.sel_alloc), mr.sel_init)
+  ffi_call(ms, desc, mr.sel_set_vfn, vfn)
+  ffi_call(ms, desc, mr.sel_set_ffn, ffn)
+
+  atts = ffi_call(ms, desc, mr.sel_color_atts)
+  att0 = ffi_call(ms, atts, mr.sel_obj_at_idx, 0)
+  ffi_call(ms, att0, mr.sel_set_px_fmt, px_fmt)
+  ffi_call(ms, att0, mr.sel_set_blend, 1)
+  ffi_call(ms, att0, mr.sel_set_rgb_op, 0)
+  ffi_call(ms, att0, mr.sel_set_a_op, 0)
+  ffi_call(ms, att0, mr.sel_set_src_rgb, _MTL_BLEND_SRC_ALPHA)
+  ffi_call(ms, att0, mr.sel_set_dst_rgb, _MTL_BLEND_ONE_MINUS_SRC_ALPHA)
+  ffi_call(ms, att0, mr.sel_set_src_a, _MTL_BLEND_ONE)
+  ffi_call(ms, att0, mr.sel_set_dst_a, _MTL_BLEND_ONE_MINUS_SRC_ALPHA)
+
+  err_box = array i64 1
+  err_box[0] = 0
+  pso = ffi_call(ms, mc.dev, mr.sel_new_rps, desc, err_box)
+  if pso == 0
+    __uimtl_set_err mr "ui/metal: newRenderPipelineStateWithDescriptor failed" 53
+  end
+
+  ffi_call(ms, desc, mc.sel_release)
+  ffi_call(ms, ffn, mc.sel_release)
+  ffi_call(ms, vfn, mc.sel_release)
+  ffi_call(mc.fn_pool_pop, pool)
+  return pso
+end
+
+fn __uimtl_build_pipelines (mr:UiMetalRenderer, px_fmt:i64) -> UiMetalPipelines effects(read,write,alloc,io)
+  ps = alloc UiMetalPipelines
+  ps.pso_quad   = __uimtl_make_pso mr "quad_vs" 7 "quad_fs" 7 px_fmt
+  ps.pso_tri    = __uimtl_make_pso mr "tri_vs" 6 "tri_fs" 6 px_fmt
+  ps.pso_stroke = __uimtl_make_pso mr "stroke_vs" 9 "stroke_fs" 9 px_fmt
+  ps.pso_glyph  = __uimtl_make_pso mr "glyph_vs" 8 "glyph_fs" 8 px_fmt
+  ps.pso_image  = __uimtl_make_pso mr "image_vs" 8 "image_fs" 8 px_fmt
+  return ps
+end
+
+fn __uimtl_create_tex_rgba (mr:UiMetalRenderer, w:i64, h:i64) -> i64 effects(read,write,alloc,io)
+  mc:MetalCtx = mr.mctx
+  ms = mc.fn_msg_send
+  pool = ffi_call(mc.fn_pool_push)
+  td = ffi_call(ms, mr.cls_tex_desc, mr.sel_tex2d_desc, _MTL_PX_RGBA8_UNORM, w, h, 0)
+  tex = 0
+  if td != 0
+    ffi_call(ms, td, mr.sel_set_usage, _MTL_TEX_USAGE_READ_RT)
+    ffi_call(ms, td, mr.sel_set_storage, 0) // MTLStorageModeShared (unified memory)
+    tex = ffi_call(ms, mc.dev, mr.sel_new_tex, td)
+  end
+  ffi_call(mc.fn_pool_pop, pool)
+  return tex
+end
+
+// Open the Apple Metal 2D render backend (compiles MSL shaders + builds RGBA8 & BGRA8 pipelines + 512x512 glyph atlas).
+// Returns 0 cleanly on non-macOS or when Metal is unavailable.
+fn ui_metal_render_open () -> UiMetalRenderer effects(read,write,alloc,io)
+  if (metal_available) == 0; return 0; end
+  mc:MetalCtx = metal_open
+  if mc == 0; return 0; end
+
+  msl:bytes = ui_metal_shaders_msl
+  lib = metal_compile_library mc msl
+  if lib == 0
+    metal_close mc
+    return 0
+  end
+
+  mr = alloc UiMetalRenderer
+  mr.mctx = mc
+  mr.h_qc = dl_open "/System/Library/Frameworks/QuartzCore.framework/QuartzCore"
+  mr.lib  = lib
+  mr.last_err = bytes_new 256
+  mr.iargs = array i64 8
+  mr.fargs = array i64 4
+  mr.img_textures = vec_new 8
+  mr.off_tex = 0; mr.off_w = 0; mr.off_h = 0
+  mr.metal_layer = 0
+
+  gc = mc.fn_get_class
+  rs = mc.fn_reg_sel
+  mr.cls_rpd         = ffi_call(gc, "MTLRenderPipelineDescriptor")
+  mr.cls_pass_desc   = ffi_call(gc, "MTLRenderPassDescriptor")
+  mr.cls_tex_desc    = ffi_call(gc, "MTLTextureDescriptor")
+  mr.cls_metal_layer = if mr.h_qc != 0 then ffi_call(gc, "CAMetalLayer") else 0 end
+
+  mr.sel_alloc        = ffi_call(rs, "alloc")
+  mr.sel_init         = ffi_call(rs, "init")
+  mr.sel_layer        = ffi_call(rs, "layer")
+  mr.sel_set_device   = ffi_call(rs, "setDevice:")
+  mr.sel_set_px_fmt   = ffi_call(rs, "setPixelFormat:")
+  mr.sel_set_fb_only  = ffi_call(rs, "setFramebufferOnly:")
+  mr.sel_set_scale    = ffi_call(rs, "setContentsScale:")
+  mr.sel_set_draw_sz  = ffi_call(rs, "setDrawableSize:")
+  mr.sel_next_draw    = ffi_call(rs, "nextDrawable")
+  mr.sel_drawable_tex = ffi_call(rs, "texture")
+  mr.sel_present_draw = ffi_call(rs, "presentDrawable:")
+  mr.sel_set_vfn      = ffi_call(rs, "setVertexFunction:")
+  mr.sel_set_ffn      = ffi_call(rs, "setFragmentFunction:")
+  mr.sel_color_atts   = ffi_call(rs, "colorAttachments")
+  mr.sel_obj_at_idx   = ffi_call(rs, "objectAtIndexedSubscript:")
+  mr.sel_set_blend    = ffi_call(rs, "setBlendingEnabled:")
+  mr.sel_set_rgb_op   = ffi_call(rs, "setRgbBlendOperation:")
+  mr.sel_set_a_op     = ffi_call(rs, "setAlphaBlendOperation:")
+  mr.sel_set_src_rgb  = ffi_call(rs, "setSourceRGBBlendFactor:")
+  mr.sel_set_dst_rgb  = ffi_call(rs, "setDestinationRGBBlendFactor:")
+  mr.sel_set_src_a    = ffi_call(rs, "setSourceAlphaBlendFactor:")
+  mr.sel_set_dst_a    = ffi_call(rs, "setDestinationAlphaBlendFactor:")
+  mr.sel_new_rps      = ffi_call(rs, "newRenderPipelineStateWithDescriptor:error:")
+  mr.sel_pass_desc    = ffi_call(rs, "renderPassDescriptor")
+  mr.sel_set_tex      = ffi_call(rs, "setTexture:")
+  mr.sel_set_load     = ffi_call(rs, "setLoadAction:")
+  mr.sel_set_store    = ffi_call(rs, "setStoreAction:")
+  mr.sel_set_clear    = ffi_call(rs, "setClearColor:")
+  mr.sel_render_enc   = ffi_call(rs, "renderCommandEncoderWithDescriptor:")
+  mr.sel_set_rps      = ffi_call(rs, "setRenderPipelineState:")
+  mr.sel_set_vbuf     = ffi_call(rs, "setVertexBuffer:offset:atIndex:")
+  mr.sel_set_fbuf     = ffi_call(rs, "setFragmentBuffer:offset:atIndex:")
+  mr.sel_set_ftex     = ffi_call(rs, "setFragmentTexture:atIndex:")
+  mr.sel_draw_prim    = ffi_call(rs, "drawPrimitives:vertexStart:vertexCount:instanceCount:")
+  mr.sel_tex2d_desc   = ffi_call(rs, "texture2DDescriptorWithPixelFormat:width:height:mipmapped:")
+  mr.sel_set_usage    = ffi_call(rs, "setUsage:")
+  mr.sel_set_storage  = ffi_call(rs, "setStorageMode:")
+  mr.sel_new_tex      = ffi_call(rs, "newTextureWithDescriptor:")
+  mr.sel_replace_reg  = ffi_call(rs, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:")
+  mr.sel_get_bytes    = ffi_call(rs, "getBytes:bytesPerRow:fromRegion:mipmapLevel:")
+  mr.sel_set_layer    = ffi_call(rs, "setLayer:")
+  mr.sel_set_wants_l  = ffi_call(rs, "setWantsLayer:")
+
+  mr.pipe_rgba = __uimtl_build_pipelines mr _MTL_PX_RGBA8_UNORM
+  mr.pipe_bgra = __uimtl_build_pipelines mr _MTL_PX_BGRA8_UNORM
+  if mr.pipe_rgba.pso_quad == 0 || mr.pipe_rgba.pso_glyph == 0 || mr.pipe_bgra.pso_quad == 0
+    ui_metal_render_close mr
+    return 0
+  end
+
+  // Allocate & zero-initialize 512x512 RGBA8 glyph atlas texture
+  mr.atlas_tex   = __uimtl_create_tex_rgba mr _MTL_ATLAS_DIM _MTL_ATLAS_DIM
+  mr.atlas_x     = 1
+  mr.atlas_y     = 1
+  mr.atlas_row_h = 0
+  if mr.atlas_tex != 0
+    zrow = bytes_new (_MTL_ATLAS_DIM * 4)
+    for zi in 0..(_MTL_ATLAS_DIM * 4); bytes_push_u8 zrow 0; end
+    reg = alloc MetalRegion
+    reg.ox = 0; reg.oz = 0; reg.w = _MTL_ATLAS_DIM; reg.h = 1; reg.d = 1
+    for ry in 0.._MTL_ATLAS_DIM
+      reg.oy = ry
+      ffi_call(mc.fn_msg_send, mr.atlas_tex, mr.sel_replace_reg, reg, 0, (bytes_ptr zrow), (_MTL_ATLAS_DIM * 4))
+    end
+  end
+
+  return mr
+end
+
+fn __uimtl_release_pipes (mc:MetalCtx, ps:UiMetalPipelines) -> i64 effects(read,write,alloc,io)
+  if ps == 0; return 0; end
+  if ps.pso_quad   != 0; metal_release mc ps.pso_quad;   ps.pso_quad   = 0; end
+  if ps.pso_tri    != 0; metal_release mc ps.pso_tri;    ps.pso_tri    = 0; end
+  if ps.pso_stroke != 0; metal_release mc ps.pso_stroke; ps.pso_stroke = 0; end
+  if ps.pso_glyph  != 0; metal_release mc ps.pso_glyph;  ps.pso_glyph  = 0; end
+  if ps.pso_image  != 0; metal_release mc ps.pso_image;  ps.pso_image  = 0; end
+  return 0
+end
+
+fn ui_metal_render_close (mr:UiMetalRenderer) -> i64 effects(read,write,alloc,io)
+  if mr == 0; return 0; end
+  mc:MetalCtx = mr.mctx
+  if mc != 0
+    __uimtl_release_pipes mc mr.pipe_rgba
+    __uimtl_release_pipes mc mr.pipe_bgra
+    if mr.off_tex   != 0; metal_release mc mr.off_tex;   mr.off_tex   = 0; end
+    if mr.atlas_tex != 0; metal_release mc mr.atlas_tex; mr.atlas_tex = 0; end
+    it:vec = mr.img_textures
+    ni = vec_len it
+    for ii in 0..ni
+      if it[ii] != 0; metal_release mc it[ii]; end
+    end
+    vec_clear it
+    if mr.lib != 0; metal_release mc mr.lib; mr.lib = 0; end
+    metal_close mc
+    mr.mctx = 0
+  end
+  if mr.h_qc != 0; dl_close mr.h_qc; mr.h_qc = 0; end
+  return 0
+end
+
+// Create a swappable `UiRenderBackend` pointing to this Metal renderer.
+fn ui_metal_render_backend (mr:UiMetalRenderer) -> UiRenderBackend effects(read,write,alloc)
+  if mr == 0; return 0; end
+  rb = alloc UiRenderBackend
+  rb.kind                = UI_RENDER_BACKEND_METAL
+  rb.ctx                 = mr
+  rb.fn_render_offscreen = 0
+  rb.fn_present          = 0
+  return rb
+end
+
+// =============================================================================
+// 1. Glyph Atlas & External Image Texture Uploads
+// =============================================================================
+
+fn ui_metal_atlas_reset (mr:UiMetalRenderer) -> i64 effects(read,write)
+  if mr == 0; return -1; end
+  mr.atlas_x     = 1
+  mr.atlas_y     = 1
+  mr.atlas_row_h = 0
+  return 0
+end
+
+// Upload an RGBA8888 sub-bitmap into the 512x512 glyph atlas and emit a `UiGlyphInst` into `fl`.
+// Returns 1 on success, 0 if atlas is full or invalid.
+fn ui_metal_atlas_upload_rgba (mr:UiMetalRenderer, fl:UiFrameBuffers, rgba_p:i64, bw:i64, bh:i64, stride:i64, dst_x:f32, dst_y:f32, r:f32, g:f32, b_c:f32, a:f32, layer:i64, band:i64, clip_ix:i64) -> i64 effects(read,write,alloc,io)
+  if mr == 0 || fl == 0 || mr.atlas_tex == 0 || rgba_p == 0 || bw <= 0 || bh <= 0; return 0; end
+  if bw + 2 > _MTL_ATLAS_DIM || bh + 2 > _MTL_ATLAS_DIM; return 0; end
+
+  if mr.atlas_x + bw + 1 >= _MTL_ATLAS_DIM
+    mr.atlas_x = 1
+    mr.atlas_y = mr.atlas_y + mr.atlas_row_h + 1
+    mr.atlas_row_h = 0
+  end
+  if mr.atlas_y + bh + 1 >= _MTL_ATLAS_DIM; return 0; end
+
+  ax = mr.atlas_x
+  ay = mr.atlas_y
+  mr.atlas_x = ax + bw + 1
+  if bh > mr.atlas_row_h; mr.atlas_row_h = bh; end
+
+  reg = alloc MetalRegion
+  reg.ox = ax; reg.oy = ay; reg.oz = 0
+  reg.w  = bw; reg.h  = bh; reg.d  = 1
+  mc:MetalCtx = mr.mctx
+  ffi_call(mc.fn_msg_send, mr.atlas_tex, mr.sel_replace_reg, reg, 0, rgba_p, stride)
+
+  inv = 1.0f32 / (f32_from_i64 _MTL_ATLAS_DIM)
+  u0 = (f32_from_i64 ax) * inv
+  v0 = (f32_from_i64 ay) * inv
+  uw = (f32_from_i64 bw) * inv
+  vh = (f32_from_i64 bh) * inv
+  ui_frame_push_glyph fl dst_x dst_y (f32_from_i64 bw) (f32_from_i64 bh) u0 v0 uw vh r g b_c a layer band clip_ix
+  return 1
+end
+
+// Rasterize UTF-8 text via CoreText (`UiFont`) into the GPU glyph atlas and push a `UiGlyphInst`.
+fn ui_metal_atlas_push_text (mr:UiMetalRenderer, fl:UiFrameBuffers, font:UiFont, text_p:i64, text_len:i64, dst_x:f32, baseline_y:f32, r:f32, g:f32, b_c:f32, a:f32, layer:i64, band:i64, clip_ix:i64) -> i64 effects(read,write,alloc,io)
+  if mr == 0 || fl == 0 || font == 0 || text_p == 0 || text_len <= 0; return 0; end
+  m = alloc UiTextMetrics
+  if (ui_macos_text_measure font text_p text_len m) != UI_OK; return 0; end
+  bw = (i64_from_f64 m.width) + 6
+  asc_i = (i64_from_f64 font.ascent) + 2
+  desc_i = (i64_from_f64 font.descent) + 2
+  bh = asc_i + desc_i
+  if bw < 2; bw = 2; end
+  if bh < 2; bh = 2; end
+
+  tmp:UiFramebuffer = ui_fb_new bw bh
+  ui_fb_clear tmp (ui_rgba 0 0 0 0)
+  ui_macos_text_draw font tmp text_p text_len 2.0 (f64_from_i64 asc_i) 1.0 1.0 1.0 1.0
+
+  top_y = baseline_y - (f32_from_i64 asc_i)
+  return ui_metal_atlas_upload_rgba mr fl (bytes_ptr tmp.pixels) bw bh tmp.stride (dst_x - 2.0f32) top_y r g b_c a layer band clip_ix
+end
+
+// Upload an RGBA8888 `UiFramebuffer` as a reusable `MTLTexture` and return its 1-based `tex_id`.
+fn ui_metal_image_upload (mr:UiMetalRenderer, fb:UiFramebuffer) -> i64 effects(read,write,alloc,io)
+  if mr == 0 || fb == 0; return 0; end
+  tex = __uimtl_create_tex_rgba mr fb.width fb.height
+  if tex == 0; return 0; end
+  reg = alloc MetalRegion
+  reg.ox = 0; reg.oy = 0; reg.oz = 0
+  reg.w = fb.width; reg.h = fb.height; reg.d = 1
+  mc:MetalCtx = mr.mctx
+  ffi_call(mc.fn_msg_send, tex, mr.sel_replace_reg, reg, 0, (bytes_ptr fb.pixels), fb.stride)
+  vec_push mr.img_textures tex
+  return vec_len mr.img_textures
+end
+
+// =============================================================================
+// 2. Band-Sorted Instanced Render Pass Execution (2 Layers x 256 DrawBands)
+// =============================================================================
+
+fn __uimtl_read_u32 (b:bytes, off:i64) -> i64 effects(read)
+  return (b[off] & 255) | ((b[off + 1] & 255) << 8) | ((b[off + 2] & 255) << 16) | ((b[off + 3] & 255) << 24)
+end
+
+fn __uimtl_mark_bands (src:bytes, count:i64, stride:i64, flags_off:i64, active:i64[]) -> i64 effects(read,write)
+  for i in 0..count
+    fl = __uimtl_read_u32 src (i * stride + flags_off)
+    ly = (fl >> 8) & 1
+    bd = fl & 255
+    active[ly * 256 + bd] = 1
+  end
+  return 0
+end
+
+fn __uimtl_pack_band (src:bytes, count:i64, stride:i64, flags_off:i64, want_ly:i64, want_bd:i64, dst:bytes) -> i64 effects(read,write,alloc)
+  matched = 0
+  sp = bytes_ptr src
+  for i in 0..count
+    off = i * stride
+    fl = __uimtl_read_u32 src (off + flags_off)
+    if ((fl >> 8) & 1) == want_ly && (fl & 255) == want_bd
+      bytes_push dst (sp + off) stride
+      matched += 1
+    end
+  end
+  return matched
+end
+
+fn __uimtl_upload_buf (mc:MetalCtx, b:bytes) -> i64 effects(read,write,alloc,io)
+  n = bytes_len b
+  if n <= 0; return 0; end
+  buf = metal_buffer_new mc n
+  if buf == 0; return 0; end
+  metal_buffer_write mc buf (bytes_ptr b) n
+  return buf
+end
+
+// Encode a complete instanced render pass for `fl` targeting `target_tex` (`pipes` must match target pixel format).
+// If `present_drawable != 0`, calls `[cb presentDrawable:present_drawable]` before commit.
+fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, pipes:UiMetalPipelines, present_drawable:i64) -> i64 effects(read,write,alloc,io)
+  if mr == 0 || fl == 0 || target_tex == 0 || pipes == 0; return UI_ERR_INVALID_ARG; end
+  mc:MetalCtx = mr.mctx
+  ms = mc.fn_msg_send
+  pool = ffi_call(mc.fn_pool_push)
+
+  // 1. FrameUniforms (16 bytes: float2 viewport, uint clip_count, uint pad0)
+  ub = bytes_new 16
+  vw_b = f32_bits (f32_from_i64 fl.width)
+  vh_b = f32_bits (f32_from_i64 fl.height)
+  bytes_push_u8 ub (vw_b & 255); bytes_push_u8 ub ((vw_b >> 8) & 255); bytes_push_u8 ub ((vw_b >> 16) & 255); bytes_push_u8 ub ((vw_b >> 24) & 255)
+  bytes_push_u8 ub (vh_b & 255); bytes_push_u8 ub ((vh_b >> 8) & 255); bytes_push_u8 ub ((vh_b >> 16) & 255); bytes_push_u8 ub ((vh_b >> 24) & 255)
+  cc = fl.clip_count
+  bytes_push_u8 ub (cc & 255); bytes_push_u8 ub ((cc >> 8) & 255); bytes_push_u8 ub ((cc >> 16) & 255); bytes_push_u8 ub ((cc >> 24) & 255)
+  for zi in 0..4; bytes_push_u8 ub 0; end
+  u_buf = __uimtl_upload_buf mc ub
+
+  // Clips buffer (always non-empty 32B minimum so buffer(2) binding is valid even with 0 clips)
+  c_src:bytes = fl.clips
+  c_buf = 0
+  if (bytes_len c_src) > 0
+    c_buf = __uimtl_upload_buf mc c_src
+  else
+    z32 = bytes_new 32
+    for zi in 0..32; bytes_push_u8 z32 0; end
+    c_buf = __uimtl_upload_buf mc z32
+  end
+
+  // 2. Discover active (layer, band) slots and pack contiguous band-ordered GPU buffers
+  active = array i64 512
+  __uimtl_mark_bands fl.quads   fl.quad_count   80 36 active
+  __uimtl_mark_bands fl.tris    fl.tri_count    64 48 active
+  __uimtl_mark_bands fl.images  fl.image_count  64 60 active
+  __uimtl_mark_bands fl.strokes fl.stroke_count 64 56 active
+  __uimtl_mark_bands fl.glyphs  fl.glyph_count  32 28 active
+
+  q_pack = bytes_new ((bytes_len fl.quads) + 80)
+  t_pack = bytes_new ((bytes_len fl.tris) + 64)
+  i_pack = bytes_new ((bytes_len fl.images) + 64)
+  s_pack = bytes_new ((bytes_len fl.strokes) + 64)
+  g_pack = bytes_new ((bytes_len fl.glyphs) + 32)
+
+  // Draw command list: (kind: 0=quad,1=tri,2=img,3=stroke,4=glyph, byte_off, count, extra_tex_id)
+  cmd_kind = vec_new 32
+  cmd_off  = vec_new 32
+  cmd_cnt  = vec_new 32
+  cmd_tex  = vec_new 32
+
+  for ly in 0..2
+    for bd in 0..256
+      if active[ly * 256 + bd] == 0; continue; end
+      // Exact RFD0033 painter order per band: quad -> tri -> image -> stroke -> glyph
+      if fl.quad_count > 0
+        bo = bytes_len q_pack
+        mc_q = __uimtl_pack_band fl.quads fl.quad_count 80 36 ly bd q_pack
+        if mc_q > 0
+          vec_push cmd_kind 0; vec_push cmd_off bo; vec_push cmd_cnt mc_q; vec_push cmd_tex 0
+        end
+      end
+      if fl.tri_count > 0
+        bo = bytes_len t_pack
+        mc_t = __uimtl_pack_band fl.tris fl.tri_count 64 48 ly bd t_pack
+        if mc_t > 0
+          vec_push cmd_kind 1; vec_push cmd_off bo; vec_push cmd_cnt mc_t; vec_push cmd_tex 0
+        end
+      end
+      if fl.image_count > 0
+        // Group image instances individually per tex_id within band
+        ib:bytes = fl.images
+        ip = bytes_ptr ib
+        for ii in 0..(fl.image_count)
+          ioff = ii * 64
+          ifl = __uimtl_read_u32 ib (ioff + 60)
+          if ((ifl >> 8) & 1) == ly && (ifl & 255) == bd
+            tid = __uimtl_read_u32 ib (ioff + 56)
+            bo = bytes_len i_pack
+            bytes_push i_pack (ip + ioff) 64
+            vec_push cmd_kind 2; vec_push cmd_off bo; vec_push cmd_cnt 1; vec_push cmd_tex tid
+          end
+        end
+      end
+      if fl.stroke_count > 0
+        bo = bytes_len s_pack
+        mc_s = __uimtl_pack_band fl.strokes fl.stroke_count 64 56 ly bd s_pack
+        if mc_s > 0
+          vec_push cmd_kind 3; vec_push cmd_off bo; vec_push cmd_cnt mc_s; vec_push cmd_tex 0
+        end
+      end
+      if fl.glyph_count > 0
+        bo = bytes_len g_pack
+        mc_g = __uimtl_pack_band fl.glyphs fl.glyph_count 32 28 ly bd g_pack
+        if mc_g > 0
+          vec_push cmd_kind 4; vec_push cmd_off bo; vec_push cmd_cnt mc_g; vec_push cmd_tex 0
+        end
+      end
+    end
+  end
+
+  q_buf = __uimtl_upload_buf mc q_pack
+  t_buf = __uimtl_upload_buf mc t_pack
+  i_buf = __uimtl_upload_buf mc i_pack
+  s_buf = __uimtl_upload_buf mc s_pack
+  g_buf = __uimtl_upload_buf mc g_pack
+
+  // 3. Configure MTLRenderPassDescriptor (clear target_tex to fl.clear_rgba)
+  rpd = ffi_call(ms, mr.cls_pass_desc, mr.sel_pass_desc)
+  atts = ffi_call(ms, rpd, mr.sel_color_atts)
+  att0 = ffi_call(ms, atts, mr.sel_obj_at_idx, 0)
+  ffi_call(ms, att0, mr.sel_set_tex, target_tex)
+  ffi_call(ms, att0, mr.sel_set_load, _MTL_LOAD_CLEAR)
+  ffi_call(ms, att0, mr.sel_set_store, _MTL_STORE_STORE)
+
+  ia = mr.iargs; fa = mr.fargs
+  ia[0] = att0
+  ia[1] = mr.sel_set_clear
+  fa[0] = f64_bits (f64_from_f32 fl.clear_r)
+  fa[1] = f64_bits (f64_from_f32 fl.clear_g)
+  fa[2] = f64_bits (f64_from_f32 fl.clear_b)
+  fa[3] = f64_bits (f64_from_f32 fl.clear_a)
+  ffi_call_fp(ms, ia, 2, fa, 4, 0)
+
+  // 4. Encode all instanced draws into one MTLRenderCommandEncoder
+  cb  = ffi_call(ms, mc.queue, mc.sel_cmd_buf)
+  enc = ffi_call(ms, cb, mr.sel_render_enc, rpd)
+  if cb == 0 || enc == 0
+    if u_buf != 0; metal_release mc u_buf; end
+    if c_buf != 0; metal_release mc c_buf; end
+    if q_buf != 0; metal_release mc q_buf; end
+    if t_buf != 0; metal_release mc t_buf; end
+    if i_buf != 0; metal_release mc i_buf; end
+    if s_buf != 0; metal_release mc s_buf; end
+    if g_buf != 0; metal_release mc g_buf; end
+    ffi_call(mc.fn_pool_pop, pool)
+    return UI_ERR_WINDOW_CREATE
+  end
+
+  ffi_call(ms, enc, mr.sel_set_vbuf, u_buf, 0, 0)
+  ffi_call(ms, enc, mr.sel_set_fbuf, u_buf, 0, 0)
+  ffi_call(ms, enc, mr.sel_set_fbuf, c_buf, 0, 2)
+
+  ncmd = vec_len cmd_kind
+  itexs:vec = mr.img_textures
+  ntex = vec_len itexs
+  for ci in 0..ncmd
+    ck = cmd_kind[ci]
+    co = cmd_off[ci]
+    cn = cmd_cnt[ci]
+    if ck == 0 && q_buf != 0
+      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_quad)
+      ffi_call(ms, enc, mr.sel_set_vbuf, q_buf, co, 1)
+      ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
+    elif ck == 1 && t_buf != 0
+      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_tri)
+      ffi_call(ms, enc, mr.sel_set_vbuf, t_buf, co, 1)
+      ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 3, cn)
+    elif ck == 2 && i_buf != 0
+      tid = cmd_tex[ci]
+      if tid >= 1 && tid <= ntex && itexs[tid - 1] != 0
+        ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_image)
+        ffi_call(ms, enc, mr.sel_set_vbuf, i_buf, co, 1)
+        ffi_call(ms, enc, mr.sel_set_ftex, itexs[tid - 1], 0)
+        ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
+      end
+    elif ck == 3 && s_buf != 0
+      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_stroke)
+      ffi_call(ms, enc, mr.sel_set_vbuf, s_buf, co, 1)
+      ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
+    elif ck == 4 && g_buf != 0 && mr.atlas_tex != 0
+      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_glyph)
+      ffi_call(ms, enc, mr.sel_set_vbuf, g_buf, co, 1)
+      ffi_call(ms, enc, mr.sel_set_ftex, mr.atlas_tex, 0)
+      ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
+    end
+  end
+
+  ffi_call(ms, enc, mc.sel_end_enc)
+  if present_drawable != 0
+    ffi_call(ms, cb, mr.sel_present_draw, present_drawable)
+  end
+  ffi_call(ms, cb, mc.sel_commit)
+  ffi_call(ms, cb, mc.sel_wait)
+
+  if u_buf != 0; metal_release mc u_buf; end
+  if c_buf != 0; metal_release mc c_buf; end
+  if q_buf != 0; metal_release mc q_buf; end
+  if t_buf != 0; metal_release mc t_buf; end
+  if i_buf != 0; metal_release mc i_buf; end
+  if s_buf != 0; metal_release mc s_buf; end
+  if g_buf != 0; metal_release mc g_buf; end
+  ffi_call(mc.fn_pool_pop, pool)
+  return UI_OK
+end
+
+// =============================================================================
+// 3. Offscreen Render + Readback & Live `CAMetalLayer` Presentation
+// =============================================================================
+
+// Render `fl` into the cached offscreen RGBA8888 `MTLTexture` without CPU pixel readback.
+fn ui_metal_render_gpu_only (mr:UiMetalRenderer, fl:UiFrameBuffers) -> i64 effects(read,write,alloc,io)
+  if mr == 0 || fl == 0; return UI_ERR_INVALID_ARG; end
+  w = fl.width; h = fl.height
+  if w <= 0 || h <= 0; return UI_ERR_INVALID_ARG; end
+
+  if mr.off_tex == 0 || mr.off_w != w || mr.off_h != h
+    if mr.off_tex != 0
+      metal_release mr.mctx mr.off_tex
+      mr.off_tex = 0
+    end
+    mr.off_tex = __uimtl_create_tex_rgba mr w h
+    if mr.off_tex == 0; return UI_ERR_WINDOW_CREATE; end
+    mr.off_w = w
+    mr.off_h = h
+  end
+  return __uimtl_render_pass mr fl mr.off_tex mr.pipe_rgba 0
+end
+
+// Render `fl` into an offscreen RGBA8888 `MTLTexture` and read back into `out_fb` (zero swizzle!).
+// Works 100% headlessly without any NSWindow or WindowServer!
+fn ui_metal_render_offscreen (mr:UiMetalRenderer, fl:UiFrameBuffers, out_fb:UiFramebuffer) -> i64 effects(read,write,alloc,io)
+  if mr == 0 || fl == 0 || out_fb == 0; return UI_ERR_INVALID_ARG; end
+  rc = ui_metal_render_gpu_only mr fl
+  if rc != UI_OK; return rc; end
+
+  ui_fb_resize out_fb fl.width fl.height
+  reg = alloc MetalRegion
+  reg.ox = 0; reg.oy = 0; reg.oz = 0
+  reg.w = fl.width; reg.h = fl.height; reg.d = 1
+  mc:MetalCtx = mr.mctx
+  ffi_call(mc.fn_msg_send, mr.off_tex, mr.sel_get_bytes, (bytes_ptr out_fb.pixels), out_fb.stride, reg, 0)
+  return UI_OK
+end
+
+// Attach a live `CAMetalLayer` (`MTLPixelFormatBGRA8Unorm`) to `win.content_view`.
+fn ui_metal_attach_window (mr:UiMetalRenderer, win:UiMacWindow) -> i64 effects(read,write,alloc,io)
+  if mr == 0 || win == 0 || win.content_view == 0 || mr.cls_metal_layer == 0
+    return UI_ERR_UNSUPPORTED
+  end
+  mc:MetalCtx = mr.mctx
+  ms = mc.fn_msg_send
+  pool = ffi_call(mc.fn_pool_push)
+
+  ml = ffi_call(ms, mr.cls_metal_layer, mr.sel_layer)
+  if ml == 0
+    ffi_call(mc.fn_pool_pop, pool)
+    return UI_ERR_WINDOW_CREATE
+  end
+  ffi_call(ms, ml, mr.sel_set_device, mc.dev)
+  ffi_call(ms, ml, mr.sel_set_px_fmt, _MTL_PX_BGRA8_UNORM)
+  ffi_call(ms, ml, mr.sel_set_fb_only, 0) // allow drawable texture readback
+
+  sc = if win.scale >= 1.0 then win.scale else 1.0 end
+  ia = mr.iargs; fa = mr.fargs
+  ia[0] = ml; ia[1] = mr.sel_set_scale; fa[0] = f64_bits sc
+  ffi_call_fp(ms, ia, 2, fa, 1, 0)
+
+  ia[0] = ml; ia[1] = mr.sel_set_draw_sz
+  fa[0] = f64_bits ((f64_from_i64 win.width) * sc)
+  fa[1] = f64_bits ((f64_from_i64 win.height) * sc)
+  ffi_call_fp(ms, ia, 2, fa, 2, 0)
+
+  // AppKit layer-hosting view: setLayer: before setWantsLayer:YES
+  ffi_call(ms, win.content_view, mr.sel_set_layer, ml)
+  ffi_call(ms, win.content_view, mr.sel_set_wants_l, 1)
+  mr.metal_layer = ml
+  win.layer = ml
+
+  ffi_call(mc.fn_pool_pop, pool)
+  return UI_OK
+end
+
+// Render `fl` directly into the attached `CAMetalLayer`'s `nextDrawable`, present it, and optionally
+// read back the BGRA drawable texture (swizzled to RGBA8888) into `opt_readback_fb` if non-zero!
+fn ui_metal_present_window (mr:UiMetalRenderer, fl:UiFrameBuffers, opt_readback_fb:UiFramebuffer) -> i64 effects(read,write,alloc,io)
+  if mr == 0 || fl == 0 || mr.metal_layer == 0; return UI_ERR_INVALID_ARG; end
+  mc:MetalCtx = mr.mctx
+  ms = mc.fn_msg_send
+  pool = ffi_call(mc.fn_pool_push)
+
+  ia = mr.iargs; fa = mr.fargs
+  ia[0] = mr.metal_layer; ia[1] = mr.sel_set_draw_sz
+  fa[0] = f64_bits (f64_from_i64 fl.width)
+  fa[1] = f64_bits (f64_from_i64 fl.height)
+  ffi_call_fp(ms, ia, 2, fa, 2, 0)
+
+  drawable = ffi_call(ms, mr.metal_layer, mr.sel_next_draw)
+  if drawable == 0
+    ffi_call(mc.fn_pool_pop, pool)
+    return UI_ERR_WINDOW_CREATE
+  end
+  tex = ffi_call(ms, drawable, mr.sel_drawable_tex)
+  if tex == 0
+    ffi_call(mc.fn_pool_pop, pool)
+    return UI_ERR_WINDOW_CREATE
+  end
+
+  rc = __uimtl_render_pass mr fl tex mr.pipe_bgra drawable
+
+  if rc == UI_OK && opt_readback_fb != 0
+    ui_fb_resize opt_readback_fb fl.width fl.height
+    reg = alloc MetalRegion
+    reg.ox = 0; reg.oy = 0; reg.oz = 0
+    reg.w = fl.width; reg.h = fl.height; reg.d = 1
+    ffi_call(ms, tex, mr.sel_get_bytes, (bytes_ptr opt_readback_fb.pixels), opt_readback_fb.stride, reg, 0)
+    // Swizzle BGRA8 -> RGBA8 in place so `opt_readback_fb` honors UiFramebuffer RGBA8888 contract!
+    px:bytes = opt_readback_fb.pixels
+    tot = opt_readback_fb.stride * opt_readback_fb.height
+    i = 0
+    while i + 4 <= tot
+      tmp_b = px[i]
+      px[i]     = px[i + 2]
+      px[i + 2] = tmp_b
+      i += 4
+    end
+  end
+
+  ffi_call(mc.fn_pool_pop, pool)
+  return rc
+end
+
+// Unified dispatch over `UiRenderBackend` (swaps transparently between SW `fn_ref` and Metal GPU!).
+fn ui_render_dispatch_offscreen (rb:UiRenderBackend, fl:UiFrameBuffers, out_fb:UiFramebuffer) -> i64 effects(read,write,alloc,io)
+  if rb == 0 || fl == 0 || out_fb == 0; return UI_ERR_INVALID_ARG; end
+  if rb.kind == UI_RENDER_BACKEND_METAL
+    mr:UiMetalRenderer = rb.ctx
+    return ui_metal_render_offscreen mr fl out_fb
+  end
+  if rb.fn_render_offscreen == 0; return UI_ERR_UNSUPPORTED; end
+  return call_ind rb.fn_render_offscreen rb.ctx fl out_fb
+end

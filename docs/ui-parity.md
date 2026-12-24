@@ -18,7 +18,7 @@
 | Milestone | Scope | Total Items | Done | In Progress | Not Started |
 |---|---|---:|---:|---:|---:|
 | **M1** | Window, Events, Framebuffer, Headless Core, PNG | 12 | 8 | 0 | 4 |
-| **M2** | 2D Drawing, GPU ABI, Dual Renderers (SW + Metal), Text/Fonts | 12 | 0 | 1 | 11 |
+| **M2** | 2D Drawing, GPU ABI, Dual Renderers (SW + Metal), Text/Fonts | 12 | 2 | 2 | 8 |
 | **M3** | Retained Slab, Layout, Springs, Routing, Single-Line Field, Core Kit | 24 | 0 | 0 | 24 |
 | **M4** | Full Parity (VList, Memo, Editor/IME/Bidi, A11y, Menus, Multi-Win, Desktop, Linux, Lint) | 26 | 0 | 0 | 26 |
 | **Deferred** | Windows Tier 3, Web, iOS, Android, Embeddable Terminal | 5 | 0 | 0 | 5 |
@@ -54,13 +54,13 @@
 
 | Feature | Blood Reference (`pkg/ui/...`) | UltraLang Target (`lib/ui/...`) | Milestone | Status |
 |---|---|---|---|---|
-| C-ABI GPU structs (`QuadInst`, `GlyphInst`, `StrokeInst`, `TriInst`, `ImageInst`, `TextRun`, `IconRun`, `ClipRect`) | `gpu/abi.blood`, `mac/ui_types.h` | `gpu_abi.ultra` (RFD0028 `struct C` + `comptime assert`) | M2 | Not Started |
+| C-ABI GPU structs (`QuadInst`, `GlyphInst`, `StrokeInst`, `TriInst`, `ImageInst`, `TextRun`, `IconRun`, `ClipRect`) | `gpu/abi.blood`, `mac/ui_types.h` | `gpu_abi.ultra` (`struct C` + `comptime assert`, `UiFrameBuffers`, `UiRenderBackend`) | M2 | Done |
 | 2-layer + ascending 8-bit DrawBand encoder (`encode_gpu`) & `ClipIndex` dedup | `gpu/encode.blood`, `gpu/clip_index.blood` | `encode.ultra` (`ui_encode_frame`, `UiDrawBands`) | M2 | Not Started |
 | Local paint marks (`paint_rect`, `paint_text`) & `live_box` fast updates | `gpu/paint_rect.blood`, `gpu/paint_text.blood`, `window/live_box.blood` | `encode.ultra`, `view.ultra` | M2 | Not Started |
 | 2D vector canvas (`Ctx`: lines, arcs, rings, quad Béziers, tris, caps, feathering, `Drift`) | `canvas.blood` | `canvas.ultra` (`UiCanvasCtx`, `ui_canvas_*`) | M2 | Not Started |
 | Pure-UltraLang RGBA8 software rasterizer (SDF rounded rects, borders, shadows, gradients, tris, strokes, images, glyphs) | *(not in Blood — UltraLang advantage)* | `render/sw.ultra` (`ui_sw_render_frame`) | M2 | Not Started |
-| Apple Metal render-pass backend (`CAMetalLayer`, instanced quad/tri/glyph/stroke/image pipelines, offscreen readback) | `mac/metal_mac.m`, `mac/shaders.metal.inc` | `render/metal.ultra`, `render/shaders_msl.ultra` | M2 | Not Started |
-| Image upload/release & external texture slots (`UI_IMAGE_EXTERNAL`, 1..64) + `RenderQueue` fences | `gpu/render_queue.blood`, `render_plan/plan.blood` | `render/metal.ultra`, `render/sw.ultra` | M2 | Not Started |
+| Apple Metal render-pass backend (`CAMetalLayer`, instanced quad/tri/glyph/stroke/image pipelines, offscreen readback) | `mac/metal_mac.m`, `mac/shaders.metal.inc` | `render/metal.ultra`, `render/shaders_msl.ultra` (live M4 Pro verified + `examples/ui_metal_hello`) | M2 | Done |
+| Image upload/release & external texture slots (`UI_IMAGE_EXTERNAL`, 1..64) + `RenderQueue` fences | `gpu/render_queue.blood`, `render_plan/plan.blood` | `render/metal.ultra` (`ui_metal_image_upload` + `UiImageInst`), `render/sw.ultra` | M2 | Partial |
 | macOS 2-pass frosted overlay blur (`QUAD_FROST`, max 8/frame) & Liquid Glass rim (`QUAD_GLASS`) | `mac/metal_mac.m`, `mac/shaders.metal.inc` | `render/metal.ultra`, `render/shaders_msl.ultra` | M4 | Not Started |
 | Declarative icons (`IconRun`: SF Symbols, file icons, emoji) & icon atlas cache | `slab/slab.blood`, `mac/metal_mac.m` | `platform/macos.ultra`, `render/metal.ultra` | M4 | Not Started |
 
@@ -70,7 +70,7 @@
 |---|---|---|---|---|
 | `Font` spec (`size`, `face`, `weight`, `line_height`, `trim_line_height`, `letter_spacing`, `tabular_digits`) & `FontMetrics` | `text/metrics.blood`, `slab/slab.blood` | `style.ultra`, `text/metrics.ultra` | M2 | Not Started |
 | Built-in deterministic bitmap/SDF fallback font (headless & zero-FFI) | `inspect/tape.blood` (`OutlineText`) | `render/sw.ultra`, `inspect/fake_shell.ultra` | M2 | Not Started |
-| Native macOS CoreText measurement, glyph atlas rasterization, & OpenType font features | `host/text.blood`, `mac/metal_mac.m` | `text/coretext.ultra` (`UiTextVtable`, `CTFont`/`CTLine`/`CTLineGetGlyphRuns`/`NSFont`) | M2 | Partial |
+| Native macOS CoreText measurement, glyph atlas rasterization, & OpenType font features | `host/text.blood`, `mac/metal_mac.m` | `text/coretext.ultra` + `render/metal.ultra` (`512x512` Metal glyph atlas) | M2 | Partial |
 | UTF-8 grapheme cluster stepping (`next`/`prev`/`snap_utf8_cluster`), width calc, line wrap, ellipsis fit | `tokens/text.blood`, `tokens/measure.blood`, `host/text.blood` | `tokens/text_wrap.ultra` | M2 | Not Started |
 | Width measurement cache (≤ 4096 B keys, up to 3 resolve retries) & `SoftBreaks` | `text/measure_cache.blood`, `text/soft_breaks.blood` | `text/metrics.ultra` | M3 | Not Started |
 | Shared editing core (`CaretUnit.{Grapheme,Word,Line}`, `edit_key`, `edit_step`, UTF-16 mapping) | `text/edit_core.blood` | `text/edit_core.ultra` | M3 | Not Started |
