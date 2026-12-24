@@ -1,0 +1,220 @@
+// Compiler/UI Test: `ui/facade` (G1 Phase 1) & OKLab/OKLCH `ui_theme_from_seed` (G4a)
+// Verifies:
+//   1. Exact OKLab sRGB <-> OKLab round-trip accuracy (<= 1/255 across primaries, grays, hues)
+//   2. OKLCH gamut clamping & perceptual lightness monotonicity
+//   3. `ui_theme_from_seed` WCAG 2.1 AA contrast guarantees across 6 dark/light/adversarial seeds
+//   4. `ui_scene_set_theme` live rendering with 0 audit issues and 0 B/frame warm allocations
+//   5. `ui/facade` bit-exact BLAKE3 parity vs raw `ui_kit_*` API and 0 B/frame over 50 warm frames
+
+use ui/facade
+use ui/inspect/audit
+use ui/inspect/lint
+
+fn __abs_i64 (x: i64) -> i64 effects(pure)
+  return if x < 0 then (0 - x) else x end
+end
+
+fn __check_roundtrip (r: i64, g: i64, b: i64) -> i64 effects(read,write,alloc,io,trap)
+  c = ui_rgb r g b
+  lab = alloc UiOklab
+  ui_rgba_to_oklab c lab
+  back = ui_oklab_to_rgba lab.l lab.a lab.b 255
+  assert ((__abs_i64 ((ui_color_r back) - r)) <= 1)
+  assert ((__abs_i64 ((ui_color_g back) - g)) <= 1)
+  assert ((__abs_i64 ((ui_color_b back) - b)) <= 1)
+  assert_eq (ui_color_a back) 255
+  return 0
+end
+
+fn __verify_theme_wcag (t: UiThemeSpec, want_mode: i64) -> i64 effects(read,io,trap)
+  assert_eq t.mode want_mode
+  // Primary & muted foreground must pass WCAG 2.1 AA (>= 4.5) over both bg and surface
+  assert_eq (ui_wcag_aa t.fg t.bg) 1
+  assert_eq (ui_wcag_aa t.fg t.surface) 1
+  assert_eq (ui_wcag_aa t.fg_muted t.bg) 1
+  assert_eq (ui_wcag_aa t.fg_muted t.surface) 1
+  // Accent & harmonized semantic tones must pass WCAG 2.1 AA with fg_on_accent
+  assert_eq (ui_wcag_aa t.fg_on_accent t.accent) 1
+  assert_eq (ui_wcag_aa t.fg_on_accent t.danger) 1
+  assert_eq (ui_wcag_aa t.fg_on_accent t.success) 1
+  assert_eq (ui_wcag_aa t.fg_on_accent t.info) 1
+  // Focus ring & warning must pass WCAG 2.1 AA Large (>= 3.0) over bg
+  assert_eq (ui_wcag_aa_large t.border_focus t.bg) 1
+  assert_eq (ui_wcag_aa_large t.warning t.bg) 1
+  // Geometry & typography tokens preserved
+  assert_eq t.radius_md 8
+  assert_eq t.font_md 16
+  return 0
+end
+
+test ui_oklab_roundtrip_and_gamut_clamping
+  __check_roundtrip 0 0 0
+  __check_roundtrip 255 255 255
+  __check_roundtrip 128 128 128
+  __check_roundtrip 255 0 0
+  __check_roundtrip 0 255 0
+  __check_roundtrip 0 0 255
+  __check_roundtrip 37 99 235
+  __check_roundtrip 241 245 249
+  __check_roundtrip 15 18 24
+  __check_roundtrip 217 119 6
+
+  // Out-of-gamut high chroma clamps cleanly into valid [0..255] channels
+  c_hi = ui_oklch_to_rgba 0.65 0.45 145.0 255
+  assert ((ui_color_r c_hi) >= 0 && (ui_color_r c_hi) <= 255)
+  assert ((ui_color_g c_hi) >= 0 && (ui_color_g c_hi) <= 255)
+  assert ((ui_color_b c_hi) >= 0 && (ui_color_b c_hi) <= 255)
+  assert_eq (ui_color_a c_hi) 255
+
+  // Perceptual lightness ordering & OKLab mix endpoints
+  c_dark = ui_oklch_to_rgba 0.25 0.08 250.0 255
+  c_mid  = ui_oklch_to_rgba 0.55 0.08 250.0 255
+  c_lit  = ui_oklch_to_rgba 0.85 0.08 250.0 255
+  assert ((ui_color_luma_srgb c_dark) < (ui_color_luma_srgb c_mid))
+  assert ((ui_color_luma_srgb c_mid) < (ui_color_luma_srgb c_lit))
+  m0 = ui_oklab_mix c_dark c_lit 0.0
+  m1 = ui_oklab_mix c_dark c_lit 1.0
+  mm = ui_oklab_mix c_dark c_lit 0.5
+  assert ((__abs_i64 ((ui_color_r m0) - (ui_color_r c_dark))) <= 1)
+  assert ((__abs_i64 ((ui_color_r m1) - (ui_color_r c_lit))) <= 1)
+  assert ((ui_color_luma_srgb mm) > (ui_color_luma_srgb c_dark))
+  assert ((ui_color_luma_srgb mm) < (ui_color_luma_srgb c_lit))
+end
+
+test ui_theme_from_seed_wcag_aa_dark_light_and_adversarial
+  // 1. Midnight indigo dark seed
+  t1 = ui_theme_from_seed (ui_rgb 14 17 26) (ui_rgb 235 240 248) (ui_rgb 59 130 246)
+  __verify_theme_wcag t1 UI_THEME_DARK
+
+  // 2. Forest dark seed
+  t2 = ui_theme_from_seed (ui_rgb 12 24 18) (ui_rgb 220 242 230) (ui_rgb 34 197 94)
+  __verify_theme_wcag t2 UI_THEME_DARK
+
+  // 3. Warm paper light seed
+  t3 = ui_theme_from_seed (ui_rgb 250 247 240) (ui_rgb 28 25 23) (ui_rgb 180 83 9)
+  __verify_theme_wcag t3 UI_THEME_LIGHT
+
+  // 4. Crisp slate light seed
+  t4 = ui_theme_from_seed (ui_rgb 248 250 252) (ui_rgb 15 23 42) (ui_rgb 99 102 241)
+  __verify_theme_wcag t4 UI_THEME_LIGHT
+
+  // 5. Adversarial low-contrast dark seed (dim gray text on dark gray bg) -> auto-repaired!
+  t5 = ui_theme_from_seed (ui_rgb 26 28 34) (ui_rgb 60 64 72) (ui_rgb 80 90 110)
+  __verify_theme_wcag t5 UI_THEME_DARK
+
+  // 6. Adversarial bright yellow accent on white light seed -> auto-repaired!
+  t6 = ui_theme_from_seed (ui_rgb 252 252 250) (ui_rgb 190 190 185) (ui_rgb 250 220 60)
+  __verify_theme_wcag t6 UI_THEME_LIGHT
+
+  // Apply custom seeded theme to UiScene and verify 0 audit/lint issues + 0 warm allocs
+  sc = ui_scene_new 320 180
+  assert_eq (ui_scene_set_theme sc t2) 1
+  assert_eq (ui_scene_theme sc).bg t2.bg
+  warm_allocs = 0
+  for f in 0..8
+    ui_scene_begin_frame sc
+    sc_vbox_fill sc "root" (sc_style_pad_gap sc 12 8)
+      sc_text sc "h" "Forest OKLab Theme"
+      sc_text_muted sc "s" "WCAG AA auto-derived"
+      sc_btn_primary sc "ok" "Continue" 1
+    sc_vbox_end sc
+    ui_scene_end_frame sc
+    ui_scene_render_sw sc
+    if f >= 2; warm_allocs += sc.ui.frame_allocs; end
+  end
+  assert_eq warm_allocs 0
+  aud = ui_audit_frame_panes sc.ui sc.dl
+  assert_eq aud.issue_count 0
+end
+
+test ui_facade_bit_exact_blake3_parity_and_zero_warm_allocs
+  sc_raw  = ui_scene_new 400 220
+  sc_ergo = ui_scene_new 400 220
+  fld_r = ui_field_new; ui_field_insert fld_r "Ship facade" 11
+  fld_e = ui_field_new; sc_field_insert fld_e "Ship facade"
+  od_r = ui_odometer_new 7
+  od_e = ui_odometer_new 7
+  tabs_r = vec_new 2; vec_push tabs_r (sc_bytes "All"); vec_push tabs_r (sc_bytes "Open")
+  tabs_e = vec_new 2; vec_push tabs_e (sc_bytes "All"); vec_push tabs_e (sc_bytes "Open")
+  it0 = sc_bytes "First task"
+
+  warm_allocs = 0
+  for frame in 0..52
+    // Raw path
+    th_r = ui_scene_theme sc_raw
+    ur = ui_scene_begin_frame sc_raw
+    sr = ui_style_tmp ur; ui_style_set_pad sr 12; sr.gap = ui_pt 8
+    sid_r = ui_style ur sr
+    sh_r = ui_style_tmp ur; sh_r.gap = ui_pt 8; sh_r.align = UI_ALIGN_CENTER
+    sid_hr = ui_style ur sh_r
+    ui_col_begin ur "root" 4 sid_r UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      ui_row_begin ur "hdr" 3 sid_hr UI_SIZE_HUG 0 UI_SIZE_HUG 0
+        ui_kit_text ur "tt" 2 "Parity" 6 th_r.fg
+        ui_kit_badge ur th_r "bd" 2 "OK" 2 UI_TONE_SUCCESS
+        ui_kit_rolling_number ur th_r sc_raw.clock "od" 2 od_r
+      ui_row_end ur
+      ui_row_begin ur "ctl" 3 sid_hr UI_SIZE_HUG 0 UI_SIZE_HUG 0
+        ui_kit_field ur th_r sc_raw.cmds "f" 1 fld_r "Type..." 7 180 1
+        ui_kit_button ur sc_raw.cmds "go" 2 "Save" 4 UI_BTN_PRIMARY UI_KIT_MD 42 1
+      ui_row_end ur
+      ui_kit_tabs ur sc_raw.cmds "tb" 2 tabs_r 0 99
+      ui_id_push_index ur 0
+      ui_kit_checkbox ur sc_raw.cmds "ck" 2 (bytes_ptr it0) (bytes_len it0) UI_CHECK_CHECKED 50
+      ui_id_pop ur
+    ui_col_end ur
+    ui_scene_end_frame sc_raw
+    ui_scene_render_sw sc_raw
+
+    // Facade path
+    ui_scene_begin_frame sc_ergo
+    sid_he = sc_style_row_center sc_ergo 8
+    sc_vbox_fill sc_ergo "root" (sc_style_pad_gap sc_ergo 12 8)
+      sc_hbox sc_ergo "hdr" sid_he
+        sc_text sc_ergo "tt" "Parity"
+        sc_badge sc_ergo "bd" "OK" UI_TONE_SUCCESS
+        sc_odometer sc_ergo "od" od_e
+      sc_hbox_end sc_ergo
+      sc_hbox sc_ergo "ctl" sid_he
+        sc_field sc_ergo "f" fld_e "Type..." 180 1
+        sc_btn_primary sc_ergo "go" "Save" 42
+      sc_hbox_end sc_ergo
+      sc_tabs sc_ergo "tb" tabs_e 0 99
+      sc_checkbox_item sc_ergo 0 it0 1 50
+    sc_vbox_end sc_ergo
+    ui_scene_end_frame sc_ergo
+    ui_scene_render_sw sc_ergo
+
+    if frame >= 2
+      warm_allocs += sc_ergo.ui.frame_allocs
+    end
+  end
+
+  assert_eq warm_allocs 0
+  h_raw:bytes  = ui_scene_checksum_hex sc_raw
+  h_ergo:bytes = ui_scene_checksum_hex sc_ergo
+  assert_eq (bytes_len h_raw) (bytes_len h_ergo)
+  assert_eq (mem_eq (bytes_ptr h_raw) (bytes_ptr h_ergo) (bytes_len h_raw)) 1
+
+  // Verify sc_click_button fires MSG 42 cleanly when re-rendering the same screen
+  assert_eq (sc_click_button sc_ergo 42) 1
+  ui_scene_begin_frame sc_ergo
+  sid_he2 = sc_style_row_center sc_ergo 8
+  sc_vbox_fill sc_ergo "root" (sc_style_pad_gap sc_ergo 12 8)
+    sc_hbox sc_ergo "hdr" sid_he2
+      sc_text sc_ergo "tt" "Parity"
+      sc_badge sc_ergo "bd" "OK" UI_TONE_SUCCESS
+      sc_odometer sc_ergo "od" od_e
+    sc_hbox_end sc_ergo
+    sc_hbox sc_ergo "ctl" sid_he2
+      sc_field sc_ergo "f" fld_e "Type..." 180 1
+      sc_btn_primary sc_ergo "go" "Save" 42
+    sc_hbox_end sc_ergo
+    sc_tabs sc_ergo "tb" tabs_e 0 99
+    sc_checkbox_item sc_ergo 0 it0 1 50
+  sc_vbox_end sc_ergo
+  ui_scene_end_frame sc_ergo
+  ui_scene_drain_cmds sc_ergo
+  ms:vec = sc_ergo.pending_msgs
+  assert ((vec_len ms) >= 1)
+  assert_eq ms[0] 42
+end

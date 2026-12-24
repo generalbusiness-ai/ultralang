@@ -327,3 +327,264 @@ fn ui_theme_to_dtcg_json (t: UiThemeSpec) -> bytes effects(read,write,alloc)
   __ui_push_str out "}}" 2
   return out
 end
+
+// =============================================================================
+// OKLab / OKLCH Perceptual Color Math & Accessible Palette Derivation (G4a)
+// Pure UltraLang (`effects(pure)` / zero libm / zero OS FFI / wasm32-safe)
+// =============================================================================
+
+struct UiOklab
+  l: f64
+  a: f64
+  b: f64
+end
+
+fn __ui_ok_fclamp01 (x: f64) -> f64 effects(pure)
+  if x <= 0.0; return 0.0; end
+  if x >= 1.0; return 1.0; end
+  return x
+end
+
+fn __ui_ok_linear_to_srgb_u8 (lin: f64) -> i64 effects(pure)
+  x = __ui_ok_fclamp01 lin
+  s = if x <= 0.0031308 then (12.92 * x) else (1.055 * (__ui_fexp ((__ui_fln x) / 2.4)) - 0.055) end
+  v = i64_from_f64 (s * 255.0 + 0.5)
+  return ui_clamp_i64 v 0 255
+end
+
+fn __ui_ok_cbrt (x: f64) -> f64 effects(pure)
+  if x == 0.0; return 0.0; end
+  neg = if x < 0.0 then 1 else 0 end
+  ax = if neg != 0 then (0.0 - x) else x end
+  y = __ui_fexp ((__ui_fln ax) / 3.0)
+  // Two Newton refinement steps for full f64 accuracy
+  if y > 0.0
+    y = y - (y * y * y - ax) / (3.0 * y * y)
+    y = y - (y * y * y - ax) / (3.0 * y * y)
+  end
+  return if neg != 0 then (0.0 - y) else y end
+end
+
+// Exact Björn Ottosson sRGB (0xAABBGGRR) -> OKLab (L in [0..1], a, b).
+fn ui_rgba_to_oklab (rgba: i64, out: UiOklab) -> i64 effects(write)
+  r = __ui_srgb_channel_to_linear (ui_color_r rgba)
+  g = __ui_srgb_channel_to_linear (ui_color_g rgba)
+  b = __ui_srgb_channel_to_linear (ui_color_b rgba)
+  l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
+  m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
+  s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
+  l_ = __ui_ok_cbrt l
+  m_ = __ui_ok_cbrt m
+  s_ = __ui_ok_cbrt s
+  out.l = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+  out.a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+  out.b = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+  return 0
+end
+
+fn __ui_oklab_in_srgb_gamut (l: f64, a: f64, b: f64) -> i64 effects(pure)
+  l_ = l + 0.3963377774 * a + 0.2158037573 * b
+  m_ = l - 0.1055613458 * a - 0.0638541728 * b
+  s_ = l - 0.0894841775 * a - 1.2914855480 * b
+  lc = l_ * l_ * l_
+  mc = m_ * m_ * m_
+  sc = s_ * s_ * s_
+  r =  4.0767416621 * lc - 3.3077115913 * mc + 0.2309699292 * sc
+  g = -1.2684380046 * lc + 2.6097574011 * mc - 0.3413193965 * sc
+  bl = -0.0041960863 * lc - 0.7034186147 * mc + 1.7076147010 * sc
+  eps = 0.0005
+  if r < (0.0 - eps) || r > (1.0 + eps); return 0; end
+  if g < (0.0 - eps) || g > (1.0 + eps); return 0; end
+  if bl < (0.0 - eps) || bl > (1.0 + eps); return 0; end
+  return 1
+end
+
+// Exact Björn Ottosson OKLab -> sRGB RGBA8888 (0xAABBGGRR) with hue-preserving chroma gamut clamp.
+fn ui_oklab_to_rgba (l: f64, a: f64, b: f64, alpha: i64) -> i64 effects(pure)
+  lc0 = __ui_ok_fclamp01 l
+  aa = a
+  bb = b
+  if (__ui_oklab_in_srgb_gamut lc0 aa bb) == 0
+    lo = 0.0
+    hi = 1.0
+    for step in 0..14
+      mid = 0.5 * (lo + hi)
+      if (__ui_oklab_in_srgb_gamut lc0 (aa * mid) (bb * mid)) != 0
+        lo = mid
+      else
+        hi = mid
+      end
+    end
+    aa = aa * lo
+    bb = bb * lo
+  end
+  l_ = lc0 + 0.3963377774 * aa + 0.2158037573 * bb
+  m_ = lc0 - 0.1055613458 * aa - 0.0638541728 * bb
+  s_ = lc0 - 0.0894841775 * aa - 1.2914855480 * bb
+  lc = l_ * l_ * l_
+  mc = m_ * m_ * m_
+  sc = s_ * s_ * s_
+  r =  4.0767416621 * lc - 3.3077115913 * mc + 0.2309699292 * sc
+  g = -1.2684380046 * lc + 2.6097574011 * mc - 0.3413193965 * sc
+  bl = -0.0041960863 * lc - 0.7034186147 * mc + 1.7076147010 * sc
+  return ui_rgba (__ui_ok_linear_to_srgb_u8 r) (__ui_ok_linear_to_srgb_u8 g) (__ui_ok_linear_to_srgb_u8 bl) (ui_clamp_i64 alpha 0 255)
+end
+
+// OKLCH (L in [0..1], C >= 0, h_deg in degrees) -> gamut-clamped RGBA8888 (0xAABBGGRR).
+fn ui_oklch_to_rgba (l: f64, c: f64, h_deg: f64, alpha: i64) -> i64 effects(pure)
+  cc = if c < 0.0 then 0.0 else c end
+  rad = h_deg * 0.017453292519943295
+  return ui_oklab_to_rgba l (cc * (__ui_fcos rad)) (cc * (__ui_fsin rad)) alpha
+end
+
+// Pure inline sRGB -> OKLab components (zero allocs for mixing/shifting).
+fn __ui_oklab_l (rgba: i64) -> f64 effects(pure)
+  r = __ui_srgb_channel_to_linear (ui_color_r rgba)
+  g = __ui_srgb_channel_to_linear (ui_color_g rgba)
+  b = __ui_srgb_channel_to_linear (ui_color_b rgba)
+  l_ = __ui_ok_cbrt (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+  m_ = __ui_ok_cbrt (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+  s_ = __ui_ok_cbrt (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+  return 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+end
+
+fn __ui_oklab_a (rgba: i64) -> f64 effects(pure)
+  r = __ui_srgb_channel_to_linear (ui_color_r rgba)
+  g = __ui_srgb_channel_to_linear (ui_color_g rgba)
+  b = __ui_srgb_channel_to_linear (ui_color_b rgba)
+  l_ = __ui_ok_cbrt (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+  m_ = __ui_ok_cbrt (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+  s_ = __ui_ok_cbrt (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+  return 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+end
+
+fn __ui_oklab_b (rgba: i64) -> f64 effects(pure)
+  r = __ui_srgb_channel_to_linear (ui_color_r rgba)
+  g = __ui_srgb_channel_to_linear (ui_color_g rgba)
+  b = __ui_srgb_channel_to_linear (ui_color_b rgba)
+  l_ = __ui_ok_cbrt (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+  m_ = __ui_ok_cbrt (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+  s_ = __ui_ok_cbrt (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+  return 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+end
+
+// Perceptually uniform OKLab interpolation (`t = 0.0 -> c1`, `t = 1.0 -> c2`).
+fn ui_oklab_mix (c1: i64, c2: i64, t: f64) -> i64 effects(pure)
+  u = __ui_ok_fclamp01 t
+  om = 1.0 - u
+  l = om * (__ui_oklab_l c1) + u * (__ui_oklab_l c2)
+  a = om * (__ui_oklab_a c1) + u * (__ui_oklab_a c2)
+  b = om * (__ui_oklab_b c1) + u * (__ui_oklab_b c2)
+  a1 = f64_from_i64 (ui_color_a c1)
+  a2 = f64_from_i64 (ui_color_a c2)
+  al = i64_from_f64 (om * a1 + u * a2 + 0.5)
+  return ui_oklab_to_rgba l a b al
+end
+
+// Shift perceptual lightness `L` by `dl` while preserving OKLab hue & clamping chroma to sRGB.
+fn ui_oklab_shift_l (rgba: i64, dl: f64) -> i64 effects(pure)
+  l = __ui_ok_fclamp01 ((__ui_oklab_l rgba) + dl)
+  return ui_oklab_to_rgba l (__ui_oklab_a rgba) (__ui_oklab_b rgba) (ui_color_a rgba)
+end
+
+// Adjust OKLab lightness of `color_rgba` until `ui_contrast_ratio(res, bg_rgba) >= min_ratio`
+// (preserving hue and tapering chroma only as needed at extreme lightness).
+fn ui_oklab_ensure_contrast (color_rgba: i64, bg_rgba: i64, min_ratio: f64, prefer_lighter: i64) -> i64 effects(pure)
+  if (ui_contrast_ratio color_rgba bg_rgba) >= min_ratio
+    return color_rgba
+  end
+  l0 = __ui_oklab_l color_rgba
+  a0 = __ui_oklab_a color_rgba
+  b0 = __ui_oklab_b color_rgba
+  al = ui_color_a color_rgba
+  // Check whether moving in the preferred direction can satisfy `min_ratio`; otherwise flip direction.
+  target_l = if prefer_lighter != 0 then 1.0 else 0.0 end
+  extreme = ui_oklab_to_rgba target_l 0.0 0.0 al
+  if (ui_contrast_ratio extreme bg_rgba) < min_ratio
+    target_l = if prefer_lighter != 0 then 0.0 else 1.0 end
+  end
+  lo = 0.0
+  hi = 1.0
+  best = ui_oklab_to_rgba target_l 0.0 0.0 al
+  for step in 0..16
+    mid = 0.5 * (lo + hi)
+    ll = l0 + (target_l - l0) * mid
+    // Gradually ease chroma near pure white/black so gamut stays smooth
+    cs = 1.0 - 0.5 * mid * mid
+    cand = ui_oklab_to_rgba ll (a0 * cs) (b0 * cs) al
+    if (ui_contrast_ratio cand bg_rgba) >= min_ratio
+      best = cand
+      hi = mid
+    else
+      lo = mid
+    end
+  end
+  return best
+end
+
+// Derive a full WCAG 2.1 AA-verified `UiThemeSpec` from 3 seed RGBA8888 colors `(bg, fg, accent)`
+// in perceptual OKLab/OKLCH space (Rune `Kit::from_palette` parity, zero external deps).
+fn ui_theme_from_seed (bg_rgba: i64, fg_rgba: i64, accent_rgba: i64) -> UiThemeSpec effects(read,write,alloc)
+  t = alloc UiThemeSpec
+  l_bg = __ui_oklab_l bg_rgba
+  is_dark = if l_bg < 0.55 then 1 else 0 end
+  t.mode = if is_dark != 0 then UI_THEME_DARK else UI_THEME_LIGHT end
+  t.bg = bg_rgba
+
+  // Perceptual surface & border ramp
+  if is_dark != 0
+    t.surface        = ui_oklab_shift_l bg_rgba 0.055
+    t.surface_raised = ui_oklab_shift_l bg_rgba 0.105
+    t.surface_subtle = ui_oklab_shift_l bg_rgba 0.028
+    t.border         = ui_oklab_shift_l bg_rgba 0.210
+    t.scrim          = ui_rgba 0 0 0 150
+  else
+    t.surface        = if l_bg >= 0.96 then (ui_rgb 255 255 255) else (ui_oklab_shift_l bg_rgba 0.035) end
+    t.surface_raised = ui_oklab_shift_l bg_rgba -0.025
+    t.surface_subtle = ui_oklab_shift_l bg_rgba -0.050
+    t.border         = ui_oklab_shift_l bg_rgba -0.155
+    t.scrim          = ui_rgba 15 23 42 120
+  end
+
+  // Foreground ramp: guarantee >= 7.0:1 over bg and >= 4.5:1 over surface
+  fg1 = ui_oklab_ensure_contrast fg_rgba t.bg 7.0 is_dark
+  t.fg = ui_oklab_ensure_contrast fg1 t.surface 4.5 is_dark
+  muted_seed = ui_oklab_mix t.fg t.bg 0.36
+  m1 = ui_oklab_ensure_contrast muted_seed t.surface 4.5 is_dark
+  t.fg_muted = ui_oklab_ensure_contrast m1 t.bg 4.5 is_dark
+
+  // Accent ramp: choose crisp fg_on_accent (white vs near-black) and enforce >= 4.5:1 AA
+  white = ui_rgb 255 255 255
+  ink   = ui_rgb 15 23 42
+  on_acc = ui_wcag_pick_fg accent_rgba white ink
+  prefer_acc_light = if on_acc == ink then 1 else 0 end
+  t.accent = ui_oklab_ensure_contrast accent_rgba on_acc 4.5 prefer_acc_light
+  t.fg_on_accent = ui_wcag_pick_fg t.accent white ink
+  t.accent_hover   = ui_oklab_shift_l t.accent (if is_dark != 0 then 0.065 else -0.055 end)
+  t.accent_pressed = ui_oklab_shift_l t.accent (if is_dark != 0 then -0.055 else -0.110 end)
+  focus_seed = ui_oklab_shift_l t.accent (if is_dark != 0 then 0.130 else 0.0 end)
+  t.border_focus = ui_oklab_ensure_contrast focus_seed t.bg 3.0 is_dark
+
+  // Harmonized OKLCH semantic tones (AA >= 4.5:1 with fg_on_accent for danger/success/info)
+  sem_l = if is_dark != 0 then 0.56 else 0.50 end
+  sem_prefer_light = if t.fg_on_accent == ink then 1 else 0 end
+  t.danger  = ui_oklab_ensure_contrast (ui_oklch_to_rgba sem_l 0.19 26.0 255) t.fg_on_accent 4.5 sem_prefer_light
+  t.warning = ui_oklab_ensure_contrast (ui_oklch_to_rgba (if is_dark != 0 then 0.68 else 0.58 end) 0.16 70.0 255) t.bg 3.0 is_dark
+  t.success = ui_oklab_ensure_contrast (ui_oklch_to_rgba sem_l 0.16 148.0 255) t.fg_on_accent 4.5 sem_prefer_light
+  t.info    = ui_oklab_ensure_contrast (ui_oklch_to_rgba sem_l 0.14 225.0 255) t.fg_on_accent 4.5 sem_prefer_light
+
+  // Standard geometry & typography scales
+  t.radius_sm   = 4
+  t.radius_md   = 8
+  t.radius_lg   = 12
+  t.radius_pill = 999
+  t.space_xs    = 4
+  t.space_sm    = 8
+  t.space_md    = 12
+  t.space_lg    = 16
+  t.space_xl    = 24
+  t.font_sm     = 12
+  t.font_md     = 16
+  t.font_lg     = 20
+  return t
+end
