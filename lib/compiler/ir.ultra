@@ -867,9 +867,6 @@ io __u_tokenize (c:__UComp, p, n) effects(read,write,alloc)
     if ch == '#'
       break
     end
-    if ch == '/' && i + 1 < n && (ptr_read_u8 p (i + 1)) == '/'
-      break
-    end
     if ch == '('
       __u_push_tok c (p + i) 1 3 0
       i += 1
@@ -8845,6 +8842,57 @@ io __u_ct_block_delta (c:__UComp) effects(read)
   end
   return d
 
+# Returns byte offset of first `;` outside quotes/brackets and before `#`, or `ll` if absent.
+io __u_find_semi (lp, ll) effects(read)
+  i = 0
+  in_sq = 0
+  in_dq = 0
+  bd = 0
+  while i < ll
+    ch = ptr_read_u8 lp i
+    if in_sq != 0
+      if ch == '\\' && i + 1 < ll; i += 2; continue; end
+      if ch == '\''; in_sq = 0; end
+    elif in_dq != 0
+      if ch == '\\' && i + 1 < ll; i += 2; continue; end
+      if ch == '"'; in_dq = 0; end
+    else
+      if ch == '\''; in_sq = 1
+      elif ch == '"'; in_dq = 1
+      elif ch == '#'; return ll
+      elif ch == '['; bd += 1
+      elif ch == ']' && bd > 0; bd -= 1
+      elif ch == ';' && bd == 0; return i
+      end
+    end
+    i += 1
+  end
+  return ll
+
+# If tokenized segment `sp[0..sl]` is single-line `defer <stmt>` or `errdefer <stmt>`,
+# register it and return 1 (or -1 on error); otherwise return 0.
+io __u_try_defer_seg (c:__UComp, sp, sl, ln) effects(read,write,alloc)
+  if c.tcnt <= 0 || ((__u_tok_eq c 0 "defer" 5) == 0 && (__u_tok_eq c 0 "errdefer" 8) == 0)
+    return 0
+  end
+  if (map_has c.loc_map (__u_tok_ptr c 0) (__u_tok_len c 0)) != 0
+    return 0
+  end
+  is_ed = if (__u_tok_eq c 0 "errdefer" 8) != 0 then 1 else 0 end
+  kw_l = if is_ed != 0 then 8 else 5 end
+  ws = 0
+  while ws < sl && ((ptr_read_u8 sp ws) == ' ' || (ptr_read_u8 sp ws) == '\t'); ws += 1; end
+  bs = ws + kw_l
+  if bs < sl && (ptr_read_u8 sp bs) == ':'; bs += 1; end
+  while bs < sl && ((ptr_read_u8 sp bs) == ' ' || (ptr_read_u8 sp bs) == '\t'); bs += 1; end
+  if bs >= sl
+    __u_err c "defer/errdefer expects a statement or block" 43
+    return -1
+  end
+  __u_defer_push c (sp + bs) (sl - bs) ln is_ed
+  if c.had_err != 0; return -1; end
+  return 1
+
 # Helper: compile a single source line (splitting on ';' outside quotes/comments) inside an active function.
 io __u_compile_src_line (c:__UComp, lp, ll, ln) effects(read,write,alloc,trap)
   c.cur_line = ln
@@ -8863,26 +8911,12 @@ io __u_compile_src_line (c:__UComp, lp, ll, ln) effects(read,write,alloc,trap)
     else
       if cch == '\''; in_sq = 1
       elif cch == '"'; in_dq = 1
-      elif cch == '#' || (cch == '/' && ci + 1 < ll && (ptr_read_u8 lp (ci + 1)) == '/')
+      elif cch == '#'
         eff_l = ci
         break
       end
     end
     ci += 1
-  end
-  # Phase D: single-line `defer <stmt>` / `errdefer <stmt>` inside `comptime for` or line compiler
-  ws_i = 0
-  while ws_i < eff_l && ((ptr_read_u8 lp ws_i) == ' ' || (ptr_read_u8 lp ws_i) == '\t')
-    ws_i += 1
-  end
-  rem_l = eff_l - ws_i
-  if rem_l > 6 && (mem_eq (lp + ws_i) "defer " 6) != 0
-    __u_defer_push c (lp + ws_i + 6) (rem_l - 6) ln 0
-    return 0
-  end
-  if rem_l > 9 && (mem_eq (lp + ws_i) "errdefer " 9) != 0
-    __u_defer_push c (lp + ws_i + 9) (rem_l - 9) ln 1
-    return 0
   end
   c.intern_strs = 1
   seg_s = 0
@@ -8911,8 +8945,12 @@ io __u_compile_src_line (c:__UComp, lp, ll, ln) effects(read,write,alloc,trap)
         __u_tokenize c (lp + seg_s) seg_l
         if c.had_err != 0; return 0; end
         if c.tcnt > 0
-          __u_compile_stmt c
-          if c.had_err != 0; return 0; end
+          drc = __u_try_defer_seg c (lp + seg_s) seg_l ln
+          if drc < 0; return 0; end
+          if drc == 0
+            __u_compile_stmt c
+            if c.had_err != 0; return 0; end
+          end
         end
       end
       seg_s = si + 1
@@ -9210,7 +9248,7 @@ io __u_src_uses_ident (p, l, np, nl) effects(read)
           if b == ch || b == '\n'; break; end
           if b == '\\' && pos < l; pos += 1; end
         end
-      elif ch == '#' || (ch == '/' && pos < l && (ptr_read_u8 p pos) == '/')
+      elif ch == '#'
         while pos < l && (ptr_read_u8 p pos) != '\n'; pos += 1; end
       end
     end
@@ -9623,7 +9661,7 @@ io __uf_strip_comment (p, l) effects(read)
     else
       if ch == '\''; in_sq = 1; end
       if ch == '"'; in_dq = 1; end
-      if ch == '#' || (ch == '/' && i + 1 < l && (ptr_read_u8 p (i + 1)) == '/')
+      if ch == '#'
         return i
       end
     end
@@ -10826,25 +10864,27 @@ io __uf_lower_scoped (src_p, src_l, out:bytes, err_buf, headers:vec) effects(rea
         cur_g.owner = scope.cur_mod
         # Preserve the fiber's effect declaration verbatim (first-class `effects(...)`
         # or deprecated `# @effects(...)`) so Pass 1b resolves built-in & declared
-        # effects in the fiber's owning module scope.
-        es = __uf_trim_s tp (rpi + 1) tl
-        has_cmt_eff = __u_has_comment_effect lp ll
+        # effects in the fiber's owning module scope. Support one-line `fiber ...; ...; end`.
+        f_semi = __u_find_semi tp tl
+        f_hdr_l = __uf_trim_e tp 0 f_semi
+        es = __uf_trim_s tp (rpi + 1) f_hdr_l
+        has_cmt_eff = if f_semi == tl then (__u_has_comment_effect lp ll) else -1 end
         ec_f:bytes = cur_g.effect_clause
         bytes_clear ec_f
-        if es < tl
+        if es < f_hdr_l
           if has_cmt_eff >= 0
             bytes_clear err_buf
             bytes_push err_buf "duplicate effect declaration on fiber "
             bytes_push err_buf (tp + ns) (ne - ns)
             return 0
           end
-          if tl - es < 7 || (mem_eq (tp + es) "effects" 7) == 0
+          if f_hdr_l - es < 7 || (mem_eq (tp + es) "effects" 7) == 0
             bytes_clear err_buf
             bytes_push err_buf "invalid effects(...) declaration on fiber "
             bytes_push err_buf (tp + ns) (ne - ns)
             return 0
           end
-          bytes_push ec_f (tp + es) (tl - es)
+          bytes_push ec_f (tp + es) (f_hdr_l - es)
         elif has_cmt_eff >= 0
           bytes_push ec_f (lp + eff_l) (ll - eff_l)
         else
@@ -10860,6 +10900,14 @@ io __uf_lower_scoped (src_p, src_l, out:bytes, err_buf, headers:vec) effects(rea
         __uf_parse_params cur_g tp (lpi + 1) rpi
         depth_ref[0] = 0
         in_fiber = 1
+        if f_semi < tl
+          if (__uf_push_split_stmts cur_g (tp + f_semi + 1) (tl - f_semi - 1) depth_ref) != 0
+            if (__uf_emit_fiber cur_g (bytes_ptr cur_fname) (bytes_len cur_fname) (bytes_ptr cur_fhdr) (bytes_len cur_fhdr) (f_cnt - 1) gen_buf headers) == 0
+              return 0
+            end
+            in_fiber = 0
+          end
+        end
         continue
       end
     end
@@ -11045,7 +11093,7 @@ io __u_resolve_struct_layout (c:__UComp, src_p, target_sid) effects(read,write,a
   return 0
 
 # First-class `effects(...)` clauses and open user-declared `effect <name>` items.
-# Deprecated `# @effects(...)` / `// @effects(...)` comments remain accepted as a
+# Deprecated `# @effects(...)` comments remain accepted as a
 # fallback for one release when no first-class `effects(...)` clause is present.
 io __u_effect_bit (p, n) effects(read)
   if n == 4 && (mem_eq p "pure" 4) != 0; return 0; end
@@ -11097,11 +11145,10 @@ io __u_find_effects_tok (c:__UComp, rp) effects(read)
   end
   return c.tcnt
 
-# Returns byte offset of `@effect` inside a trailing `#` / `//` comment, or -1.
+# Returns byte offset of `@effect` inside a trailing `#` comment, or -1.
 io __u_has_comment_effect (lp, ll) effects(read)
   pos = __uf_strip_comment lp ll
   if pos == ll; return -1; end
-  if (ptr_read_u8 lp pos) == '/'; pos += 1; end
   pos = __uf_trim_s lp (pos + 1) ll
   if ll - pos < 7 || (mem_eq (lp + pos) "@effect" 7) == 0; return -1; end
   return pos
@@ -11164,7 +11211,7 @@ io __u_parse_effects_toks (c:__UComp, eff_i) effects(read,write,alloc)
   __u_err c msg (str_len msg)
   return -1
 
-# Deprecated comment parser for `# @effects(...)` / `// @effects(...)`.
+# Deprecated comment parser for `# @effects(...)`.
 io __u_effect_list (c:__UComp, p, n) effects(read,write,alloc)
   if n < 8 || (mem_eq p "@effects" 8) == 0; return -1; end
   i = __uf_trim_s p 8 n
@@ -11702,7 +11749,8 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
         continue
       end
     end
-    __u_tokenize c lp ll
+    hdr_l_p1 = __u_find_semi lp ll
+    __u_tokenize c lp hdr_l_p1
     if c.had_err != 0; return c; end
     if c.tcnt == 0; continue; end
     if in_skip != 0
@@ -11969,7 +12017,7 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
       vec_push fa tx_ar
       vec_push floc 0
       vec_push fho (lp - src_p)
-      vec_push fhl ll
+      vec_push fhl hdr_l_p1
       vec_push fhln ln
       vec_push fpo 0
       vec_push frk 0
@@ -12419,7 +12467,7 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
       vec_push fa arity
       vec_push floc arity
       vec_push fho (lp - src_p)
-      vec_push fhl ll
+      vec_push fhl hdr_l_p1
       vec_push fhln ln
       vec_push fpo 0
       vec_push frk 0
@@ -12636,6 +12684,12 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
         continue
       end
     end
+    semi_p2 = __u_find_semi lp ll
+    if semi_p2 < ll
+      __u_tokenize c lp semi_p2
+      if c.had_err != 0; return c; end
+    end
+    inline_seg_start = 0
     # Top-level `comptime const`: close any active fn and evaluate immediately (pure fns above are already compiled!)
     if (__u_tok_eq c 0 "comptime" 8) != 0 && c.tcnt >= 5 && (__u_tok_eq c 1 "const" 5) != 0 && (__u_tok_kind c 2) == 1
       if cur_fn >= 0
@@ -12772,10 +12826,9 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
       c.last_slot = __u_alloc_tmp c
       fpc[cur_fn] = vec_len cv
       __u_emit c 1 c.last_slot 0 0
-      continue
-    end
-    # New fn / io / tx definition?
-    if ((__u_tok_eq c 0 "fn" 2) != 0 || (__u_tok_eq c 0 "io" 2) != 0 || (__u_tok_eq c 0 "tx" 2) != 0) && c.tcnt >= 4 && (__u_tok_kind c 2) == 3
+      if semi_p2 == ll; continue; end
+      inline_seg_start = semi_p2 + 1
+    elif ((__u_tok_eq c 0 "fn" 2) != 0 || (__u_tok_eq c 0 "io" 2) != 0 || (__u_tok_eq c 0 "tx" 2) != 0) && c.tcnt >= 4 && (__u_tok_kind c 2) == 3
       if cur_fn >= 0
         if (vec_len cfk) != 0
           __u_err c "unclosed control-flow block (missing end)" 41
@@ -12828,7 +12881,8 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
       c.last_slot = __u_alloc_tmp c
       fpc[cur_fn] = vec_len cv
       __u_emit c 1 c.last_slot is_tx_fn 0
-      continue
+      if semi_p2 == ll; continue; end
+      inline_seg_start = semi_p2 + 1
     end
     if cur_fn < 0
       if (__u_tok_eq c 0 "end" 3) != 0
@@ -12843,10 +12897,10 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
       __u_err c "statement outside fn/io block" 29
       return c
     end
-    # Phase D: `defer` / `errdefer` (multi-line `defer:`/`defer` ... `end` OR single-line `defer <stmt>`)!
-    if ((__u_tok_eq c 0 "defer" 5) != 0 || (__u_tok_eq c 0 "errdefer" 8) != 0) && (map_has c.loc_map (__u_tok_ptr c 0) (__u_tok_len c 0)) == 0
-      is_ed_p2 = if (__u_tok_eq c 0 "errdefer" 8) != 0 then 1 else 0 end
+    # Phase D: multi-line `defer` / `defer:` / `errdefer` / `errdefer:` ... `end` block capture
+    if inline_seg_start == 0 && semi_p2 == ll && ((__u_tok_eq c 0 "defer" 5) != 0 || (__u_tok_eq c 0 "errdefer" 8) != 0) && (map_has c.loc_map (__u_tok_ptr c 0) (__u_tok_len c 0)) == 0
       if c.tcnt == 1 || (c.tcnt == 2 && (__u_tok_kind c 1) == 5 && (__u_tok_eq c 1 ":" 1) != 0)
+        is_ed_p2 = if (__u_tok_eq c 0 "errdefer" 8) != 0 then 1 else 0 end
         c.defer_cap_mode = if is_ed_p2 != 0 then 2 else 1 end
         c.defer_cap_nest = 1
         c.defer_cap_line = ln
@@ -12854,19 +12908,9 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
         bytes_clear dcb_s
         continue
       end
-      # Single-line `defer <stmt>` / `errdefer <stmt>` (strip leading keyword + optional `:` and trailing comment)
-      kw_len_d = if is_ed_p2 != 0 then 8 else 5 end
-      ws_d = 0
-      while ws_d < ll && ((ptr_read_u8 lp ws_d) == ' ' || (ptr_read_u8 lp ws_d) == '\t'); ws_d += 1; end
-      body_s = ws_d + kw_len_d
-      if body_s < ll && (ptr_read_u8 lp body_s) == ':'; body_s += 1; end
-      while body_s < ll && ((ptr_read_u8 lp body_s) == ' ' || (ptr_read_u8 lp body_s) == '\t'); body_s += 1; end
-      __u_defer_push c (lp + body_s) (ll - body_s) ln is_ed_p2
-      if c.had_err != 0; return c; end
-      continue
     end
     # Bounded `comptime for <var> in <lo>..<hi>` capture inside function body
-    if (__u_tok_eq c 0 "comptime" 8) != 0 && c.tcnt >= 6 && (__u_tok_eq c 1 "for" 3) != 0
+    if inline_seg_start == 0 && (__u_tok_eq c 0 "comptime" 8) != 0 && c.tcnt >= 6 && (__u_tok_eq c 1 "for" 3) != 0
       ct_cap = 1
       ct_depth = 1
       vec_clear ct_offs
@@ -12877,9 +12921,9 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
       vec_push ct_lns ln
       continue
     end
-    # Strip trailing comment outside single/double quotes
+    # Strip trailing `#` comment outside single/double quotes
     eff_l = ll
-    ci = 0
+    ci = inline_seg_start
     in_sq = 0
     in_dq = 0
     while ci < ll
@@ -12893,7 +12937,7 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
       else
         if ch == '\''; in_sq = 1; end
         if ch == '"'; in_dq = 1; end
-        if ch == '#' || (ch == '/' && ci + 1 < ll && (ptr_read_u8 lp (ci + 1)) == '/')
+        if ch == '#'
           eff_l = ci
           break
         end
@@ -12902,8 +12946,8 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
     end
     # Split line on ';' outside single/double quotes
     c.intern_strs = 1
-    seg_s = 0
-    si = 0
+    seg_s = inline_seg_start
+    si = inline_seg_start
     in_sq = 0
     in_dq = 0
     while si <= eff_l
@@ -12937,8 +12981,12 @@ io __u_compile_raw (src_p, src_l, err_buf) effects(read,write,alloc,trap)
               cur_fn = -1
               break
             end
-            __u_compile_stmt c
-            if c.had_err != 0; return c; end
+            drc_p2 = __u_try_defer_seg c (lp + seg_s) seg_l ln
+            if drc_p2 < 0; return c; end
+            if drc_p2 == 0
+              __u_compile_stmt c
+              if c.had_err != 0; return c; end
+            end
           end
         end
         seg_s = si + 1
@@ -16058,7 +16106,7 @@ test runtime_dependency_scan_ignores_quoted_source
   bytes_push src "  bytes_push out \"io __uz_compress (p,l,m)\"\n"
   bytes_push src "  x = \"escaped \\\" io __ure_compile (p,l)\"\n"
   bytes_push src "  ch = '\"' # mem_decompress\n"
-  bytes_push src "  my_mem_decompress = 0 // mem_decompress\n"
+  bytes_push src "  my_mem_decompress = 0 # mem_decompress\n"
   assert_eq (__u_src_uses_ident (bytes_ptr src) (bytes_len src) "__uz_compress" 13) 0
   assert_eq (__u_src_uses_ident (bytes_ptr src) (bytes_len src) "__ure_compile" 13) 0
   assert_eq (__u_src_uses_ident (bytes_ptr src) (bytes_len src) "mem_decompress" 14) 0
@@ -16149,12 +16197,15 @@ test effect_annotation_syntax_and_round_trips
   s = "io hello () effects (trap , io,state, read, write,alloc\t ) \r"
   assert_eq (__u_effect_bound c s (str_len s)) 63
   assert_eq c.had_err 0
-  # Deprecated comment forms remain accepted for one release
+  # Deprecated `# @effects(...)` comment form remains accepted for one release; `//` is not a comment.
   s = "io hello () # @effects(pure)"
   assert_eq (__u_effect_bound c s (str_len s)) 0
   assert_eq c.had_err 0
-  s = "io hello () // @effects (trap , io,state, read, write,alloc\t ) \r"
+  s = "io hello () # @effects (trap , io,state, read, write,alloc\t ) \r"
   assert_eq (__u_effect_bound c s (str_len s)) 63
+  assert_eq c.had_err 0
+  s = "io hello () // @effects(pure)"
+  assert_eq (__u_effect_bound c s (str_len s)) -1
   assert_eq c.had_err 0
   s = "io hello () # ordinary @effects(pure)"
   assert_eq (__u_effect_bound c s (str_len s)) -1

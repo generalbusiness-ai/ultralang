@@ -1,0 +1,120 @@
+# Q1 syntax simplification regression suite:
+# 1. `#` is the sole comment marker (`//` is not a comment; `//` inside strings stays literal).
+# 2. `defer a; b` and `errdefer a; b` stop at `;` (defer only `a`, execute `b` immediately).
+# 3. One-line declarations with first-class `effects(...)` (`fn`, `io`, `tx`, `test`, `fiber`).
+
+use compiler/ir
+
+fn _q1_one_line_fn (x:i64) -> i64 effects(pure); return x * 2; end
+
+io _q1_one_line_io (x:i64) -> i64 effects(pure); y = x + 3; if y > 10; return y; end; return y * 10; end
+
+fiber _q1_one_line_fiber (x:i64) effects(read,write); yield x + 1; return x + 2; end
+
+io _q1_push (log:vec, v:i64) effects(read,write,alloc)
+  vec_push log v
+  return 0
+end
+
+io _q1_defer_semi (log:vec) -> i64 effects(read,write,alloc)
+  defer _q1_push log 10; _q1_push log 1
+  _q1_push log 2; defer _q1_push log 20; _q1_push log 3
+  return 7
+end
+
+io _q1_errdefer_semi (log:vec, fail:i64) -> Result<i64, i64> effects(read,write,alloc)
+  errdefer _q1_push log 99; _q1_push log 1
+  if fail != 0
+    return Err(5)
+  end
+  _q1_push log 2
+  return Ok(42)
+end
+
+io _q1_defer_inline_if (log:vec, take:i64) -> i64 effects(read,write,alloc)
+  if take != 0; defer _q1_push log 77; _q1_push log 11; end
+  _q1_push log 22
+  return 1
+end
+
+test q1_defer_and_errdefer_stop_at_semicolon
+  log:vec = vec_new 16
+  assert_eq (_q1_defer_semi log) 7
+  # Execution order: 1, 2, 3, then LIFO defers: 20, 10
+  assert_eq (vec_len log) 5
+  assert_eq log[0] 1
+  assert_eq log[1] 2
+  assert_eq log[2] 3
+  assert_eq log[3] 20
+  assert_eq log[4] 10
+
+  # errdefer a; b on Ok path: b (1) and 2 run; errdefer (99) does NOT run
+  vec_clear log
+  r_ok = _q1_errdefer_semi log 0
+  assert_eq (vec_len log) 2
+  assert_eq log[0] 1
+  assert_eq log[1] 2
+
+  # errdefer a; b on Err path: b (1) runs immediately, then errdefer (99) runs on Err return
+  vec_clear log
+  r_err = _q1_errdefer_semi log 1
+  assert_eq (vec_len log) 2
+  assert_eq log[0] 1
+  assert_eq log[1] 99
+
+  # Inline `if take != 0; defer ...; ...; end` scopes defer to the `if` block
+  vec_clear log
+  assert_eq (_q1_defer_inline_if log 1) 1
+  assert_eq (vec_len log) 3
+  assert_eq log[0] 11
+  assert_eq log[1] 77
+  assert_eq log[2] 22
+end
+
+test q1_one_line_declarations_and_string_double_slash
+  assert_eq (_q1_one_line_fn 21) 42
+  assert_eq (_q1_one_line_io 2) 50
+  assert_eq (_q1_one_line_io 10) 13
+
+  # One-line fiber
+  f = fiber_new _q1_one_line_fiber 10
+  assert_eq (fiber_step f 0) 1
+  assert_eq (fiber_result f) 11
+  assert_eq (fiber_step f 0) 0
+  assert_eq (fiber_result f) 12
+
+  # `//` inside string literals stays completely literal
+  url = "https://ultra.leostera.dev//a"
+  assert_eq (str_len url) 29
+  assert_eq (ptr_read_u8 url 6) '/'
+  assert_eq (ptr_read_u8 url 7) '/'
+  assert_eq (ptr_read_u8 url 26) '/'
+  assert_eq (ptr_read_u8 url 27) '/'
+end
+
+test q1_slash_slash_rejected_and_one_line_forms_compile
+  u:UltraEnv = ultra_new
+
+  # 1. `//` standalone comment is rejected
+  bad1 = "// not a comment\nio f () effects(pure)\n  return 1\nend\n"
+  assert_eq (ultra_compile u bad1 (str_len bad1)) 0
+
+  # 2. `//` trailing comment on a statement is rejected
+  bad2 = "io f () effects(pure)\n  x = 1 // trailing\n  return x\nend\n"
+  assert_eq (ultra_compile u bad2 (str_len bad2)) 0
+
+  # 3. `// @effects(...)` is rejected, while deprecated `# @effects(...)` still works
+  bad3 = "io f () // @effects(pure)\n  return 1\nend\n"
+  assert_eq (ultra_compile u bad3 (str_len bad3)) 0
+  ok_hash = "io f () # @effects(pure)\n  return 1\nend\n"
+  assert_eq (ultra_compile u ok_hash (str_len ok_hash)) 1
+  assert_eq (ultra_call0 u "f" 1) 1
+
+  # 4. One-line `fn`, `io`, `tx`, `test` compile and run cleanly
+  ok_one = "state S\nreg n 0..100 0\ntx bump () effects(state); n = n + 1; return n; end\nfn f (x) -> i64 effects(pure); return x; end\nio g (x) -> i64 effects(pure); a = f x; return a + 1; end\ntest t_one; assert_eq (g 9) 10; end\n"
+  assert_eq (ultra_compile u ok_one (str_len ok_one)) 1
+  assert_eq (ultra_call1 u "f" 1 41) 41
+  assert_eq (ultra_call1 u "g" 1 41) 42
+  assert_eq (ultra_call0 u "bump" 4) 1
+  assert_eq (ultra_call0 u "bump" 4) 2
+end
