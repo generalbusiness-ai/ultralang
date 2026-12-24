@@ -14341,6 +14341,567 @@ io __u_opt_tce (u:UltraEnv) # @effects(read,write,alloc)
 
   return n_rewritten
 
+# Helpers for Pass 1.6: Canonical Loop-Idiom Lowering (`__u_opt_loop_idiom`).
+io __u_insn_reads (op, dst, a, b, slot) # @effects(pure)
+  if op == 0 || op == 1 || op == 26 || op == 29 || op == 31 || op == 34 || op == 36 || op == 45 || op == 46 || op == 55 || op == 59 || op == 60 || op == 61
+    return 0
+  end
+  if op == 2 || (op >= 23 && op <= 25) || op == 43 || op == 63 || op == 28 || op == 32
+    return if a == slot then 1 else 0 end
+  end
+  if (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 37 || op == 39 || op == 41 || op == 47 || op == 53 || op == 56 || op == 57 || op == 62
+    return if a == slot || b == slot then 1 else 0 end
+  end
+  if op == 27 || op == 30 || op == 33
+    return if dst == slot then 1 else 0 end
+  end
+  if op == 35
+    return if b == slot then 1 else 0 end
+  end
+  if op == 38 || op == 40 || op == 42 || op == 54 || op == 58
+    return if dst == slot || a == slot || b == slot then 1 else 0 end
+  end
+  if op == 44
+    return if dst == slot || b == slot then 1 else 0 end
+  end
+  return 1
+
+io __u_insn_writes (op, dst) # @effects(pure)
+  if op == 1 || op == 2 || (op >= 3 && op <= 25) || op == 29 || op == 31 || (op >= 34 && op <= 37) || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || (op >= 48 && op <= 53) || op == 55 || op == 56 || op == 57 || op == 60 || op == 61 || op == 62 || op == 63
+    return dst
+  end
+  return -1
+
+io __u_slot_live_at (cv:vec, s_pc, n_insns, start_idx, slot, vis:i64[], workq:i64[]) # @effects(read,write)
+  if slot < 0 || start_idx < 0 || start_idx >= n_insns
+    return 0
+  end
+  for i in 0..n_insns
+    vis[i] = 0
+  end
+  qh = 0
+  qt = 0
+  workq[qt] = start_idx
+  qt += 1
+  while qh < qt
+    k = workq[qh]
+    qh += 1
+    if k < 0 || k >= n_insns || vis[k] != 0
+      continue
+    end
+    vis[k] = 1
+    ip = s_pc + (k << 2)
+    op = cv[ip]
+    dst = cv[ip + 1]
+    a = cv[ip + 2]
+    b = cv[ip + 3]
+    if (__u_insn_reads op dst a b slot) != 0
+      return 1
+    end
+    if (__u_insn_writes op dst) == slot
+      continue
+    end
+    if op == 30
+      continue
+    elif op == 26
+      ti = (a - s_pc) >> 2
+      if ti >= 0 && ti < n_insns && vis[ti] == 0
+        workq[qt] = ti
+        qt += 1
+      end
+    elif op == 27
+      ti = (a - s_pc) >> 2
+      if ti >= 0 && ti < n_insns && vis[ti] == 0
+        workq[qt] = ti
+        qt += 1
+      end
+      if k + 1 < n_insns && vis[k + 1] == 0
+        workq[qt] = k + 1
+        qt += 1
+      end
+    else
+      if k + 1 < n_insns && vis[k + 1] == 0
+        workq[qt] = k + 1
+        qt += 1
+      end
+    end
+  end
+  return 0
+
+io __u_emit_quad (cv:vec, op, dst, a, b) # @effects(read,write,alloc)
+  pos = vec_len cv
+  vec_push cv op
+  vec_push cv dst
+  vec_push cv a
+  vec_push cv b
+  return pos
+
+# Pass 1.6: Canonical Loop-Idiom Lowering (`__u_opt_loop_idiom`).
+# Fail-closed recognizer for read-only canonical byte-count and early-exit byte-find loops:
+#   1. `i = 0; while i < len { c = ptr_read_u8 p i; if c == k { acc += 1 }; i += 1 }` -> `mem_count_u8`
+#   2. `i = 0; while i < len { c = ptr_read_u8 p i; if c == k { return i }; i += 1 }` -> `mem_find_u8`
+#   3. `i = 0; while i < len { c = ptr_read_u8 p i; if c == k { res = i; break }; i += 1 }` -> `mem_find_u8`
+# (Also matches `for i in 0..len` and `buf[i]` `OP_PTR_READ_U8` forms.)
+# Constant `k` in `1..255` emits a zero-guard direct builtin call; dynamic `k` or `k == 0`
+# emits an O(1) pre-guard preserving exact `p == 0` / `len <= 0` / `k outside 0..255` semantics.
+io __u_opt_loop_idiom (u:UltraEnv) # @effects(read,write,alloc)
+  nf = u.fn_count
+  if nf <= 0
+    return 0
+  end
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  floc:vec = u.fn_locals
+  n_rewritten = 0
+
+  for f in 0..nf
+    s_pc = fpc[f]
+    e_pc = fepc[f]
+    n_insns = (e_pc - s_pc) >> 2
+    nl = floc[f]
+    if n_insns < 9 || nl <= 0
+      continue
+    end
+
+    # Quick check: does function contain any backward jump AND a byte read (`op 39` or `builtin 31`)?
+    has_back = 0
+    has_bread = 0
+    for i in 0..n_insns
+      ip = s_pc + (i << 2)
+      op = cv[ip]
+      if op == 26 && cv[ip + 2] < ip
+        has_back = 1
+      elif op == 39 || (op == 45 && cv[ip + 2] == 31)
+        has_bread = 1
+      end
+    end
+    if has_back == 0 || has_bread == 0
+      continue
+    end
+
+    is_jt = array i64 (n_insns + 1)
+    for i in 0..n_insns
+      ip = s_pc + (i << 2)
+      op = cv[ip]
+      if op == 26 || op == 27
+        ti = (cv[ip + 2] - s_pc) >> 2
+        if ti >= 0 && ti <= n_insns
+          is_jt[ti] = 1
+        end
+      end
+    end
+
+    vis = array i64 (n_insns + 1)
+    workq = array i64 (n_insns + 1)
+
+    # Match records per function (parallel arrays indexed by `hdr`).
+    m_kind = array i64 n_insns
+    m_back = array i64 n_insns
+    m_ptr = array i64 n_insns
+    m_len = array i64 n_insns
+    m_k = array i64 n_insns
+    m_kc = array i64 n_insns
+    m_kv = array i64 n_insns
+    m_out = array i64 n_insns
+    n_matched = 0
+
+    for back in 8..n_insns
+      bpc = s_pc + (back << 2)
+      if cv[bpc] != 26
+        continue
+      end
+      hdr = (cv[bpc + 2] - s_pc) >> 2
+      if hdr < 1 || hdr >= back || (back - hdr) > 18
+        continue
+      end
+      exit_idx = back + 1
+      if exit_idx > n_insns
+        continue
+      end
+      if m_kind[hdr] != 0
+        continue
+      end
+
+      # 1. Fail closed on non-read-only effects anywhere in `hdr..=back`.
+      eff_ok = 1
+      for j in hdr..(back + 1)
+        jp = s_pc + (j << 2)
+        if (__u_op_effects cv[jp] cv[jp + 2]) > 1
+          eff_ok = 0
+          break
+        end
+      end
+      if eff_ok == 0; continue; end
+
+      # 2. Fail closed if any jump from outside `hdr..=back` targets `hdr..=back`.
+      ext_ok = 1
+      for j in 0..n_insns
+        if j >= hdr && j <= back; continue; end
+        jp = s_pc + (j << 2)
+        jop = cv[jp]
+        if jop == 26 || jop == 27
+          ti = (cv[jp + 2] - s_pc) >> 2
+          if ti >= hdr && ti <= back
+            ext_ok = 0
+            break
+          end
+        end
+      end
+      if ext_ok == 0; continue; end
+
+      # 3. Header: `cmp_s = (i_slot < len_slot); jz cmp_s -> exit_idx`.
+      hpc = s_pc + (hdr << 2)
+      if cv[hpc] != 10
+        continue
+      end
+      cmp_s = cv[hpc + 1]
+      i_slot = cv[hpc + 2]
+      len_slot = cv[hpc + 3]
+      if i_slot == len_slot || cmp_s == i_slot || cmp_s == len_slot
+        continue
+      end
+      if cv[hpc + 4] != 27 || cv[hpc + 5] != cmp_s || ((cv[hpc + 6] - s_pc) >> 2) != exit_idx
+        continue
+      end
+
+      # 4. Preheader scan: prove `i_slot == 0` right before `hdr` on straight-line path.
+      i_init_zero = 0
+      pj = hdr - 1
+      psteps = 0
+      while pj >= 0 && psteps < 16
+        if pj < hdr - 1 && is_jt[pj + 1] != 0
+          break
+        end
+        pjp = s_pc + (pj << 2)
+        pjop = cv[pjp]
+        if pjop == 26 || pjop == 27 || pjop == 30
+          break
+        end
+        if (__u_insn_writes pjop cv[pjp + 1]) == i_slot
+          if pjop == 1 && cv[pjp + 2] == 0
+            i_init_zero = 1
+          end
+          break
+        end
+        pj -= 1
+        psteps += 1
+      end
+      if i_init_zero == 0; continue; end
+
+      # 5. Byte read at `hdr + 2`: `ptr_read_u8(ptr_slot, i_slot)` or `OP_PTR_READ_U8`.
+      p = hdr + 2
+      ptr_slot = -1
+      c_slot = -1
+      ppc = s_pc + (p << 2)
+      if p + 2 < back && cv[ppc] == 28 && cv[ppc + 1] == 0 && cv[ppc + 4] == 28 && cv[ppc + 5] == 1 && cv[ppc + 6] == i_slot && cv[ppc + 8] == 45 && cv[ppc + 10] == 31 && cv[ppc + 11] == 2
+        ptr_slot = cv[ppc + 2]
+        c_slot = cv[ppc + 9]
+        p += 3
+      elif p < back && cv[ppc] == 39 && cv[ppc + 3] == i_slot
+        ptr_slot = cv[ppc + 2]
+        c_slot = cv[ppc + 1]
+        p += 1
+      else
+        continue
+      end
+      if ptr_slot < 0 || ptr_slot == i_slot || c_slot == ptr_slot || c_slot == len_slot || c_slot == i_slot
+        continue
+      end
+
+      # 6. Comparison: optional `k_tmp = const_k`, then `eq_s = (c_slot == k_slot)`, then `jz eq_s -> step_idx`.
+      k_tmp = -1
+      k_is_const = 0
+      k_val = 0
+      ppc = s_pc + (p << 2)
+      if p < back && cv[ppc] == 1
+        k_tmp = cv[ppc + 1]
+        k_is_const = 1
+        k_val = cv[ppc + 2]
+        if k_tmp == ptr_slot || k_tmp == len_slot || k_tmp == i_slot || k_tmp == c_slot
+          continue
+        end
+        p += 1
+        ppc = s_pc + (p << 2)
+      end
+      if p + 1 >= back || cv[ppc] != 8
+        continue
+      end
+      eq_s = cv[ppc + 1]
+      ca = cv[ppc + 2]
+      cb = cv[ppc + 3]
+      k_slot = -1
+      if ca == c_slot && cb != c_slot
+        k_slot = cb
+      elif cb == c_slot && ca != c_slot
+        k_slot = ca
+      else
+        continue
+      end
+      if k_tmp >= 0 && k_slot != k_tmp
+        continue
+      end
+      if k_slot == i_slot || k_slot == c_slot || eq_s == i_slot || eq_s == ptr_slot || eq_s == len_slot || eq_s == k_slot
+        continue
+      end
+      if cv[ppc + 4] != 27 || cv[ppc + 5] != eq_s
+        continue
+      end
+      step_idx = (cv[ppc + 6] - s_pc) >> 2
+      body_s = p + 2
+      if step_idx <= body_s || step_idx + 2 != back
+        continue
+      end
+
+      # Optional preheader constant discovery for `k_slot` if not defined inside loop.
+      if k_is_const == 0
+        kj = hdr - 1
+        ksteps = 0
+        while kj >= 0 && ksteps < 16
+          if kj < hdr - 1 && is_jt[kj + 1] != 0
+            break
+          end
+          kjp = s_pc + (kj << 2)
+          kjop = cv[kjp]
+          if kjop == 26 || kjop == 27 || kjop == 30
+            break
+          end
+          if (__u_insn_writes kjop cv[kjp + 1]) == k_slot
+            if kjop == 1
+              k_is_const = 1
+              k_val = cv[kjp + 2]
+            end
+            break
+          end
+          kj -= 1
+          ksteps += 1
+        end
+      end
+
+      # 7. Step: `one_s = 1; i_slot = i_slot + one_s; jmp hdr`.
+      spc = s_pc + (step_idx << 2)
+      if cv[spc] != 1 || cv[spc + 2] != 1
+        continue
+      end
+      one_s = cv[spc + 1]
+      if one_s == i_slot || one_s == ptr_slot || one_s == len_slot || one_s == k_slot
+        continue
+      end
+      if cv[spc + 4] != 3 || cv[spc + 5] != i_slot
+        continue
+      end
+      sa = cv[spc + 6]
+      sb = cv[spc + 7]
+      if !((sa == i_slot && sb == one_s) || (sb == i_slot && sa == one_s))
+        continue
+      end
+
+      # 8. Body between `body_s` and `step_idx` (exclusive):
+      #    Kind 1: `inc_s = 1; acc = acc + inc_s`
+      #    Kind 2: `return i_slot`
+      #    Kind 3: `res = i_slot; jmp exit_idx`
+      kind = 0
+      out_slot = -1
+      inc_s = -1
+      blen = step_idx - body_s
+      bypc = s_pc + (body_s << 2)
+      if blen == 2 && cv[bypc] == 1 && cv[bypc + 2] == 1 && cv[bypc + 4] == 3
+        inc_s = cv[bypc + 1]
+        acc_slot = cv[bypc + 5]
+        aa = cv[bypc + 6]
+        ab = cv[bypc + 7]
+        if (aa == acc_slot && ab == inc_s) || (ab == acc_slot && aa == inc_s)
+          if acc_slot != i_slot && acc_slot != ptr_slot && acc_slot != len_slot && acc_slot != k_slot && acc_slot != c_slot && acc_slot != cmp_s && acc_slot != eq_s && acc_slot != inc_s && acc_slot != one_s && inc_s != i_slot && inc_s != ptr_slot && inc_s != len_slot && inc_s != k_slot
+            kind = 1
+            out_slot = acc_slot
+          end
+        end
+      elif blen == 1 && cv[bypc] == 30 && cv[bypc + 1] == i_slot
+        kind = 2
+        out_slot = -1
+      elif blen == 2 && cv[bypc] == 2 && cv[bypc + 2] == i_slot && cv[bypc + 4] == 26 && ((cv[bypc + 6] - s_pc) >> 2) == exit_idx
+        res_slot = cv[bypc + 1]
+        if res_slot != i_slot && res_slot != ptr_slot && res_slot != len_slot && res_slot != k_slot && res_slot != c_slot && res_slot != cmp_s && res_slot != eq_s && res_slot != one_s
+          kind = 3
+          out_slot = res_slot
+        end
+      end
+      if kind == 0; continue; end
+
+      # 9. Fail closed if any loop-written scratch/index slot is live at `exit_idx`.
+      if (__u_slot_live_at cv s_pc n_insns exit_idx i_slot vis workq) != 0; continue; end
+      if (__u_slot_live_at cv s_pc n_insns exit_idx cmp_s vis workq) != 0; continue; end
+      if (__u_slot_live_at cv s_pc n_insns exit_idx c_slot vis workq) != 0; continue; end
+      if (__u_slot_live_at cv s_pc n_insns exit_idx eq_s vis workq) != 0; continue; end
+      if (__u_slot_live_at cv s_pc n_insns exit_idx one_s vis workq) != 0; continue; end
+      if k_tmp >= 0 && (__u_slot_live_at cv s_pc n_insns exit_idx k_tmp vis workq) != 0; continue; end
+      if inc_s >= 0 && (__u_slot_live_at cv s_pc n_insns exit_idx inc_s vis workq) != 0; continue; end
+
+      m_kind[hdr] = kind
+      m_back[hdr] = back
+      m_ptr[hdr] = ptr_slot
+      m_len[hdr] = len_slot
+      m_k[hdr] = k_slot
+      m_kc[hdr] = k_is_const
+      m_kv[hdr] = k_val
+      m_out[hdr] = out_slot
+      n_matched += 1
+    end
+
+    if n_matched == 0
+      continue
+    end
+
+    # Append-only rewrite of function `f` replacing each matched `[hdr..back]` loop.
+    new_s_pc = vec_len cv
+    cur_locals = nl
+    pc_map = array i64 (n_insns + 1)
+    jmp_fix = vec_new 16
+    i = 0
+    while i < n_insns
+      if m_kind[i] == 0
+        pc_map[i] = vec_len cv
+        ip = s_pc + (i << 2)
+        op = cv[ip]
+        dst = cv[ip + 1]
+        a = cv[ip + 2]
+        b = cv[ip + 3]
+        if op == 26 || op == 27
+          ti = (a - s_pc) >> 2
+          jpc = __u_emit_quad cv op dst ti 0
+          vec_push jmp_fix jpc
+        else
+          __u_emit_quad cv op dst a b
+        end
+        i += 1
+        continue
+      end
+
+      hdr = i
+      back = m_back[hdr]
+      exit_idx = back + 1
+      kind = m_kind[hdr]
+      ptr_s = m_ptr[hdr]
+      len_s = m_len[hdr]
+      k_s = m_k[hdr]
+      k_c = m_kc[hdr]
+      k_v = m_kv[hdr]
+      out_s = m_out[hdr]
+
+      pc_map[hdr] = vec_len cv
+      for j in (hdr + 1)..(back + 1)
+        pc_map[j] = pc_map[hdr]
+      end
+
+      if k_c != 0 && (k_v < 0 || k_v > 255)
+        # Constant outside u8 range can never match `ptr_read_u8`: loop is a no-op.
+        __u_emit_quad cv 0 0 0 0
+      elif k_c != 0 && k_v >= 1 && k_v <= 255
+        # Zero-guard fast path: `k_v` in 1..255 matches `mem_count_u8` / `mem_find_u8` even when `ptr == 0` or `len <= 0`.
+        tk = cur_locals; cur_locals += 1
+        tr = cur_locals; cur_locals += 1
+        __u_emit_quad cv 1 tk k_v 0
+        __u_emit_quad cv 28 0 ptr_s 0
+        __u_emit_quad cv 28 1 len_s 0
+        __u_emit_quad cv 28 2 tk 0
+        if kind == 1
+          __u_emit_quad cv 45 tr 74 3
+          __u_emit_quad cv 3 out_s out_s tr
+        else
+          tz = cur_locals; cur_locals += 1
+          tc = cur_locals; cur_locals += 1
+          __u_emit_quad cv 45 tr 57 3
+          __u_emit_quad cv 1 tz 0 0
+          __u_emit_quad cv 13 tc tr tz
+          jex = __u_emit_quad cv 27 tc exit_idx 0
+          vec_push jmp_fix jex
+          if kind == 2
+            __u_emit_quad cv 30 tr 0 0
+          else
+            __u_emit_quad cv 2 out_s tr 0
+          end
+        end
+      else
+        # Guarded path for dynamic `k` or constant `k == 0`:
+        # exact semantics for `len <= 0`, `k outside 0..255`, and `ptr == 0 && k == 0`.
+        tz = cur_locals; cur_locals += 1
+        tc = cur_locals; cur_locals += 1
+        t255 = cur_locals; cur_locals += 1
+        tm = cur_locals; cur_locals += 1
+        tr = cur_locals; cur_locals += 1
+        k_use = k_s
+        if k_c != 0
+          tk = cur_locals; cur_locals += 1
+          __u_emit_quad cv 1 tk k_v 0
+          k_use = tk
+        end
+        __u_emit_quad cv 1 tz 0 0
+        __u_emit_quad cv 12 tc len_s tz
+        jex1 = __u_emit_quad cv 27 tc exit_idx 0
+        vec_push jmp_fix jex1
+        __u_emit_quad cv 1 t255 (-256) 0
+        __u_emit_quad cv 14 tm k_use t255
+        __u_emit_quad cv 8 tc tm tz
+        jex2 = __u_emit_quad cv 27 tc exit_idx 0
+        vec_push jmp_fix jex2
+        jnull = __u_emit_quad cv 27 ptr_s 0 0
+        __u_emit_quad cv 28 0 ptr_s 0
+        __u_emit_quad cv 28 1 len_s 0
+        __u_emit_quad cv 28 2 k_use 0
+        if kind == 1
+          __u_emit_quad cv 45 tr 74 3
+          __u_emit_quad cv 3 out_s out_s tr
+          jex3 = __u_emit_quad cv 26 0 exit_idx 0
+          vec_push jmp_fix jex3
+          cv[jnull + 2] = vec_len cv
+          __u_emit_quad cv 8 tc k_use tz
+          jex4 = __u_emit_quad cv 27 tc exit_idx 0
+          vec_push jmp_fix jex4
+          __u_emit_quad cv 3 out_s out_s len_s
+        else
+          __u_emit_quad cv 45 tr 57 3
+          __u_emit_quad cv 13 tc tr tz
+          jex3 = __u_emit_quad cv 27 tc exit_idx 0
+          vec_push jmp_fix jex3
+          if kind == 2
+            __u_emit_quad cv 30 tr 0 0
+          else
+            __u_emit_quad cv 2 out_s tr 0
+            jex4 = __u_emit_quad cv 26 0 exit_idx 0
+            vec_push jmp_fix jex4
+          end
+          cv[jnull + 2] = vec_len cv
+          __u_emit_quad cv 8 tc k_use tz
+          jex5 = __u_emit_quad cv 27 tc exit_idx 0
+          vec_push jmp_fix jex5
+          if kind == 2
+            __u_emit_quad cv 30 tz 0 0
+          else
+            __u_emit_quad cv 2 out_s tz 0
+          end
+        end
+      end
+
+      i = exit_idx
+    end
+
+    pc_map[n_insns] = vec_len cv
+    nj = vec_len jmp_fix
+    for ji in 0..nj
+      jpc = jmp_fix[ji]
+      ti = cv[jpc + 2]
+      if ti >= 0 && ti <= n_insns
+        cv[jpc + 2] = pc_map[ti]
+      end
+    end
+    fpc[f] = new_s_pc
+    fepc[f] = vec_len cv
+    floc[f] = cur_locals
+    n_rewritten += 1
+  end
+
+  return n_rewritten
+
 io ultra_opt_simplify_stats (src_p, src_l, stats:i64[]) # @effects(read,write,alloc,trap)
   u:UltraEnv = ultra_new
   c:__UComp = __u_compile_raw src_p src_l u.err_buf
@@ -14584,6 +15145,9 @@ io __u_activate (u:UltraEnv, c:__UComp, save_prev) # @effects(read,write,alloc,t
   u.hash_hex = blake3_bytes_hex u.canon_src
   __u_opt_inline u
   __u_opt_simplify u c.effect_bounds
+  if (__u_opt_loop_idiom u) > 0
+    __u_opt_simplify u c.effect_bounds
+  end
   __u_opt_tce u
   u.epoch = u.epoch + 1
   return 1
@@ -14877,7 +15441,11 @@ io __u_vm_call_vec (u:UltraEnv, fid, args:vec, argc, max_steps, err_box) # @effe
       regs[base + dst] = if p39 != 0 then (ptr_read_u8 p39 regs[base + b]) else 0 end
     elif op >= 45
       if op == 45
-        if a == 112
+        if a == 57
+          regs[base + dst] = mem_find_u8 arg_stage[0] arg_stage[1] arg_stage[2]
+        elif a == 74
+          regs[base + dst] = mem_count_u8 arg_stage[0] arg_stage[1] arg_stage[2]
+        elif a == 112
           regs[base + dst] = -4
         elif a == 113
           regs[base + dst] = -95
