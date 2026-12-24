@@ -373,6 +373,7 @@ struct __UComp
   last_var_ptr: i64
   last_var_len: i64
   last_is_err_ctor: i64
+  expected_kind: i64
 end
 
 // ---- Opcode constants (4 i64 words per instruction: op, dst, a, b) ----
@@ -1587,6 +1588,56 @@ fn __u_vec_elem_kind (c:__UComp, k) effects(read)
   end
   return 0
 
+// Narrow element width code for `Vec<T>`: 1=u8, 2=i8, 3=u16, 4=i16, 5=u32, 6=i32, 0=8-byte (i64/ptr/untyped).
+fn __u_vec_elem_width (c:__UComp, k) effects(read)
+  if k >= 2000000 && k < 3000000
+    return __u_narrow_kind_to_width (__u_vec_elem_kind c k)
+  end
+  return 0
+
+fn __u_vec_width_shift (w) effects(pure)
+  if w == 1 || w == 2; return 0; end
+  if w == 3 || w == 4; return 1; end
+  if w == 5 || w == 6; return 2; end
+  return 3
+
+fn __u_emit_vec_sext (c:__UComp, raw_s, w) effects(read,write,alloc)
+  if w == 2 || w == 4 || w == 6
+    sh = if w == 2 then 56 elif w == 4 then 48 else 32 end
+    sh_s = __u_alloc_tmp c; __u_emit c 1 sh_s sh 0
+    t1 = __u_alloc_tmp c; __u_emit c 17 t1 raw_s sh_s
+    dst = __u_alloc_tmp c; __u_emit c 18 dst t1 sh_s
+    return dst
+  end
+  return raw_s
+
+fn __u_emit_vec_get (c:__UComp, vec_s, idx_s, vec_k) effects(read,write,alloc)
+  w = __u_vec_elem_width c vec_k
+  bid = 13
+  if w == 1 || w == 2; bid = 4
+  elif w == 3 || w == 4; bid = 234
+  elif w == 5 || w == 6; bid = 236
+  end
+  dst = __u_alloc_tmp c
+  __u_emit c 28 0 vec_s 0
+  __u_emit c 28 1 idx_s 0
+  __u_emit c 45 dst bid 2
+  return __u_emit_vec_sext c dst w
+
+fn __u_emit_vec_set (c:__UComp, vec_s, idx_s, val_s, vec_k) effects(read,write,alloc)
+  w = __u_vec_elem_width c vec_k
+  bid = 14
+  if w == 1 || w == 2; bid = 5
+  elif w == 3 || w == 4; bid = 235
+  elif w == 5 || w == 6; bid = 237
+  end
+  tmp_s = __u_alloc_tmp c
+  __u_emit c 28 0 vec_s 0
+  __u_emit c 28 1 idx_s 0
+  __u_emit c 28 2 val_s 0
+  __u_emit c 45 tmp_s bid 3
+  return tmp_s
+
 fn __u_map_val_kind (c:__UComp, k) effects(read)
   if k >= 3000000 && k < 4000000
     tek:vec = c.ty_elem_kind
@@ -2036,7 +2087,12 @@ fn __u_kinds_compat (c:__UComp, exp_k, got_k) effects(read)
   end
   if exp_k == 0 || got_k == 0; return 1; end
   if (__u_is_narrow_int_kind exp_k) != 0 && (__u_is_narrow_int_kind got_k) != 0; return 1; end
-  if (__u_is_vec_kind exp_k) != 0 && (__u_is_vec_kind got_k) != 0; return 1; end
+  if (__u_is_vec_kind exp_k) != 0 && (__u_is_vec_kind got_k) != 0
+    return if (__u_vec_elem_width c exp_k) == (__u_vec_elem_width c got_k) then 1 else 0 end
+  end
+  // Layout-identical interop between `bytes` and `Vec<u8>`
+  if exp_k == 1 && (__u_vec_elem_width c got_k) == 1; return 1; end
+  if (__u_vec_elem_width c exp_k) == 1 && got_k == 1; return 1; end
   if (__u_is_map_kind exp_k) != 0 && (__u_is_map_kind got_k) != 0; return 1; end
   if (__u_is_result_kind exp_k) != 0 && (__u_is_result_kind got_k) != 0; return 1; end
   if (__u_is_option_kind exp_k) != 0 && (__u_is_option_kind got_k) != 0; return 1; end
@@ -2063,7 +2119,12 @@ fn __u_append_kind_name (c:__UComp, out:bytes, k) effects(read,write,alloc)
   if k >= 5000000; bytes_push out "Result<T,E>"; return 0; end
   if k >= 4000000; bytes_push out "array"; return 0; end
   if k >= 3000000; bytes_push out "Map<K,V>"; return 0; end
-  if k >= 2000000; bytes_push out "Vec<T>"; return 0; end
+  if k >= 2000000
+    bytes_push out "Vec<"
+    __u_append_kind_name c out (__u_vec_elem_kind c k)
+    bytes_push out ">"
+    return 0
+  end
   if (__u_is_struct_kind k) != 0; bytes_push out "struct"; return 0; end
   if k <= -1000; __u_append_enum_name c out (0 - (k + 1000)); return 0; end
   if k == 1; bytes_push out "bytes"; return 0; end
@@ -3117,10 +3178,10 @@ fn __u_emit_slice_view (c:__UComp, base_s, base_k, base_sid, lo_s, hi_s) effects
     ls = __u_alloc_tmp c
     __u_emit c 1 ls fln[aid] 0
     pair[1] = ls
-  elif base_sid != -1 || base_k == 1
+  elif base_sid != -1 || base_k == 1 || (__u_vec_elem_width c base_k) == 1
     __u_expand_slice c base_s base_sid pair
   else
-    __u_err c "slice view requires bytes, str, or [u8; N]" 42
+    __u_err c "slice view requires bytes, str, Vec<u8>, or [u8; N]" 51
     return 0
   end
   bp = pair[0]
@@ -3287,18 +3348,19 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
       end
       // 3. `vec` / `Vec<T>` `.len` / `.ptr`
       if (__u_is_vec_kind cur_k) != 0
+        vw_p = __u_vec_elem_width c cur_k
         if ml == 3 && (mem_eq mp "len" 3) != 0
           c.tpos = c.tpos + 2
           dst = __u_alloc_tmp c
           __u_emit c 28 0 cur_s 0
-          __u_emit c 45 dst 11 1
+          __u_emit c 45 dst (if vw_p == 1 || vw_p == 2 then 2 else 11 end) 1
           cur_s = dst; cur_k = 0; cur_sid = -1
           continue
         elif ml == 3 && (mem_eq mp "ptr" 3) != 0
           c.tpos = c.tpos + 2
           dst = __u_alloc_tmp c
           __u_emit c 28 0 cur_s 0
-          __u_emit c 45 dst 12 1
+          __u_emit c 45 dst (if vw_p == 1 || vw_p == 2 then 3 else 12 end) 1
           cur_s = dst; cur_k = 0; cur_sid = -1
           continue
         end
@@ -3462,10 +3524,7 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
         __u_emit c 45 dst 4 2
         cur_s = dst; cur_k = 0; cur_sid = -1
       elif (__u_is_vec_kind cur_k) != 0
-        dst = __u_alloc_tmp c
-        __u_emit c 28 0 cur_s 0
-        __u_emit c 28 1 idx_s 0
-        __u_emit c 45 dst 13 2
+        dst = __u_emit_vec_get c cur_s idx_s cur_k
         cur_s = dst; cur_k = __u_vec_elem_kind c cur_k; cur_sid = -1
       elif (__u_is_map_kind cur_k) != 0
         mpair = array i64 2
@@ -3793,7 +3852,10 @@ fn __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
           if seg_s >= ti_c; __u_err c "empty argument in call" 22; return 0; end
           c.tpos = seg_s
           c.last_var_ptr = 0; c.last_var_len = 0
+          cur_ai_p = vec_len args
+          c.expected_kind = if cur_ai_p < arity then fpk[poff + cur_ai_p] else 0 end
           aslot = __u_parse_expr c ti_c 1
+          c.expected_kind = 0
           if c.had_err != 0; return 0; end
           if c.tpos != ti_c; __u_err c "unexpected trailing tokens in call argument" 43; return 0; end
           vec_push args aslot
@@ -3823,7 +3885,9 @@ fn __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
       end
       c.last_var_ptr = 0; c.last_var_len = 0
       ts_a = c.tpos
+      c.expected_kind = fpk[poff + ai]
       aslot = __u_parse_atom c end_pos
+      c.expected_kind = 0
       if c.had_err != 0
         return 0
       end
@@ -4090,6 +4154,8 @@ fn __u_parse_atom (c:__UComp, end_pos) effects(read,write,alloc,trap)
 // Expression heads can introduce explicit calls unless the next word ends this
 // subexpression. Parentheses reset inline_stop; nested inline ifs own their stops.
 fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) effects(read,write,alloc,trap)
+  ek_in = c.expected_kind
+  c.expected_kind = 0
   c.last_expr_kind = 0
   c.last_str_id = -1
   if c.had_err != 0 || c.tpos >= end_pos
@@ -4101,7 +4167,9 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
   // Parenthesized expression
   if k == 3
     c.tpos = pos + 1
+    c.expected_kind = ek_in
     slot = __u_parse_expr c end_pos 1
+    c.expected_kind = 0
     if c.had_err != 0
       return 0
     end
@@ -4213,7 +4281,9 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
     __u_compile_cond_jump c (pos + 1) then_p fjs_in
     if c.had_err != 0; return 0; end
     c.tpos = then_p + 1
+    c.expected_kind = ek_in
     ts = __u_parse_expr_context c end_pos 1 2
+    c.expected_kind = 0
     res_k = c.last_expr_kind
     __u_emit c 2 res ts 0
     cv:vec = c.code
@@ -4246,7 +4316,9 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
       __u_compile_cond_jump c (c.tpos + 1) ethen_p fjs_in
       if c.had_err != 0; return 0; end
       c.tpos = ethen_p + 1
+      c.expected_kind = ek_in
       ets = __u_parse_expr_context c end_pos 1 2
+      c.expected_kind = 0
       if c.last_expr_kind != res_k; res_k = 0; end
       __u_emit c 2 res ets 0
     end
@@ -4258,7 +4330,9 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
     vec_push end_jmps (__u_emit c 26 0 0 0)
     nfj_e = vec_len fjs_in
     for fj_k in 0..nfj_e; __u_patch_jmp c fjs_in[fj_k] (vec_len cv); end
+    c.expected_kind = ek_in
     es = __u_parse_expr_context c end_pos 1 3
+    c.expected_kind = 0
     if c.last_expr_kind != res_k; res_k = 0; end
     __u_emit c 2 res es 0
     if c.had_err != 0 || c.tpos >= end_pos || (__u_tok_eq c c.tpos "end" 3) == 0
@@ -5710,12 +5784,40 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
     if fb != 0
       bid = fb & 255
       arity = fb >> 8
+      arg_start = pos + 1
+      vec_new_vk = 0
+      if bid == 10
+        vec_new_vk = ek_in
+        // Explicit `vec_new<T> cap` / `vec_new<T>(cap)` / `vec_new<T>(a, cap)`
+        if pos + 3 < end_pos && (__u_tok_adj c (pos + 1)) != 0 && (__u_tok_kind c (pos + 1)) == 5 && (__u_tok_eq c (pos + 1) "<" 1) != 0
+          gt_vn = -1
+          ad_vn = 0
+          for ti_vn in (pos + 1)..end_pos
+            if (__u_tok_kind c ti_vn) == 5 && (__u_tok_eq c ti_vn "<" 1) != 0; ad_vn += 1
+            elif (__u_tok_kind c ti_vn) == 5 && (__u_tok_eq c ti_vn ">" 1) != 0
+              ad_vn -= 1
+              if ad_vn == 0; gt_vn = ti_vn; break; end
+            end
+          end
+          if gt_vn < 0
+            __u_err c "invalid vec_new<T> type syntax" 30
+            return 0
+          end
+          ek_vn = __u_parse_type c (pos + 2) gt_vn
+          if c.had_err != 0; return 0; end
+          vec_new_vk = 2000000 + (__u_intern_ty_arg c 0 ek_vn)
+          arg_start = gt_vn + 1
+        end
+      end
       args = vec_new 8
       ak_fb = vec_new 8
       alloc_ov_slot = -1
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
+      val_ts = -1
+      val_te = -1
+      is_paren_fb = __u_is_call_paren c arg_start end_pos
+      if is_paren_fb != 0
         pa_sid = vec_new 8
-        npa = __u_parse_paren_args c (pos + 1) end_pos args ak_fb pa_sid
+        npa = __u_parse_paren_args c arg_start end_pos args ak_fb pa_sid
         if npa < 0 || c.had_err != 0; return 0; end
         if (bid == 1 || bid == 10 || bid == 37) && npa == 2
           alloc_ov_slot = args[0]
@@ -5731,15 +5833,50 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
           __u_err c "wrong number of arguments in builtin" 36
           return 0
         end
+        if (bid == 14 || bid == 15) && (__u_vec_elem_width c ak_fb[0]) != 0
+          want_ai = if bid == 15 then 1 else 2 end
+          cp_fb = __u_find_matching c arg_start end_pos 3 4
+          if cp_fb > arg_start
+            seg_fb = arg_start + 1
+            cur_ai_fb = 0
+            pd_fb = 0; bd_fb = 0
+            ti_fb = seg_fb
+            while ti_fb <= cp_fb
+              sep_fb = if ti_fb == cp_fb then 1 else 0 end
+              if sep_fb == 0
+                tk_fb = __u_tok_kind c ti_fb
+                if tk_fb == 3; pd_fb += 1
+                elif tk_fb == 4; pd_fb -= 1
+                elif tk_fb == 6; bd_fb += 1
+                elif tk_fb == 7; bd_fb -= 1
+                elif pd_fb == 0 && bd_fb == 0 && tk_fb == 5 && (__u_tok_eq c ti_fb "," 1) != 0
+                  sep_fb = 1
+                end
+              end
+              if sep_fb != 0
+                if cur_ai_fb == want_ai
+                  val_ts = seg_fb; val_te = ti_fb; break
+                end
+                cur_ai_fb += 1
+                seg_fb = ti_fb + 1
+              end
+              ti_fb += 1
+            end
+          end
+        end
       else
-        c.tpos = pos + 1
+        c.tpos = arg_start
         for ai in 0..arity
           if c.tpos >= end_pos
             __u_err c "wrong number of arguments in builtin" 36
             return 0
           end
+          ts_fb = c.tpos
           aslot = __u_parse_atom c end_pos
           if c.had_err != 0; return 0; end
+          if (bid == 15 && ai == 1) || (bid == 14 && ai == 2)
+            val_ts = ts_fb; val_te = c.tpos
+          end
           vec_push args aslot
           vec_push ak_fb c.last_expr_kind
         end
@@ -5757,6 +5894,79 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
           end
         end
       end
+      // Lower element-compact `Vec<T>` builtins (u8/i8/u16/i16/u32/i32) while keeping 8-byte `vec` identical!
+      orig_bid = bid
+      sext_w = 0
+      if orig_bid == 10
+        vn_ew = __u_vec_elem_width c vec_new_vk
+        if vn_ew == 1 || vn_ew == 2
+          bid = 1
+        elif vn_ew >= 3 && vn_ew <= 6
+          sh_vn = __u_alloc_tmp c
+          __u_emit c 1 sh_vn (__u_vec_width_shift vn_ew) 0
+          vec_push args sh_vn
+          bid = 230
+          arity = 2
+        end
+      elif (orig_bid >= 11 && orig_bid <= 17) || orig_bid == 19 || orig_bid == 215
+        vw_fb = if (vec_len ak_fb) >= 1 then (__u_vec_elem_width c ak_fb[0]) else 0 end
+        if vw_fb >= 1 && vw_fb <= 6
+          if (orig_bid == 14 || orig_bid == 15) && val_ts >= 0 && val_te > val_ts
+            if (__u_check_const_width c val_ts val_te vw_fb) == 0; return 0; end
+          end
+          if orig_bid == 11 && (vw_fb == 1 || vw_fb == 2)
+            bid = 2
+          elif orig_bid == 12 && (vw_fb == 1 || vw_fb == 2)
+            bid = 3
+          elif orig_bid == 13
+            if vw_fb == 1 || vw_fb == 2; bid = 4
+            elif vw_fb == 3 || vw_fb == 4; bid = 234
+            else; bid = 236
+            end
+            sext_w = vw_fb
+          elif orig_bid == 14
+            if vw_fb == 1 || vw_fb == 2; bid = 5
+            elif vw_fb == 3 || vw_fb == 4; bid = 235
+            else; bid = 237
+            end
+          elif orig_bid == 15
+            if vw_fb == 1 || vw_fb == 2
+              bid = 7
+            else
+              sh_vp = __u_alloc_tmp c
+              __u_emit c 1 sh_vp (__u_vec_width_shift vw_fb) 0
+              vec_push args sh_vp
+              bid = 231
+              arity = 3
+            end
+          elif orig_bid == 16
+            sh_vpop = __u_alloc_tmp c
+            __u_emit c 1 sh_vpop (__u_vec_width_shift vw_fb) 0
+            vec_push args sh_vpop
+            bid = 232
+            arity = 2
+            sext_w = vw_fb
+          elif orig_bid == 17 && (vw_fb == 1 || vw_fb == 2)
+            bid = 9
+          elif orig_bid == 19
+            w_vs = __u_alloc_tmp c
+            __u_emit c 1 w_vs vw_fb 0
+            vec_push args w_vs
+            bid = 233
+            arity = 2
+          elif orig_bid == 215
+            if vw_fb == 1 || vw_fb == 2
+              bid = 214
+            else
+              sh_vf = __u_alloc_tmp c
+              __u_emit c 1 sh_vf (__u_vec_width_shift vw_fb) 0
+              vec_push args sh_vf
+              bid = 246
+              arity = 2
+            end
+          end
+        end
+      end
       dst = 0
       if alloc_ov_slot >= 0
         # Explicit allocator overload: temporarily swap thread-local active_alloc around allocation.
@@ -5770,12 +5980,17 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
       else
         dst = __u_emit_builtin c bid args arity
       end
+      if sext_w != 0
+        dst = __u_emit_vec_sext c dst sext_w
+      end
       rk_fb = 0
-      if bid == 1 || bid == 47; rk_fb = 1; end
-      if bid == 10; rk_fb = 2; end
-      if bid == 20; rk_fb = 3; end
+      if orig_bid == 1 || orig_bid == 47; rk_fb = 1; end
+      if orig_bid == 10
+        rk_fb = if vec_new_vk >= 2000000 && vec_new_vk < 3000000 then vec_new_vk else 2 end
+      end
+      if orig_bid == 20; rk_fb = 3; end
       // Propagate element type `T` from `Vec<T>` on `vec_get` (13) and `vec_pop` (16)!
-      if (bid == 13 || bid == 16) && (vec_len ak_fb) >= 1
+      if (orig_bid == 13 || orig_bid == 16) && (vec_len ak_fb) >= 1
         rk_fb = __u_vec_elem_kind c ak_fb[0]
       end
       return __u_apply_postfix c dst rk_fb -1 end_pos 1
@@ -8134,7 +8349,9 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       end
       c.tpos = eq_pos + 1
       c.last_var_ptr = 0; c.last_var_len = 0
+      c.expected_kind = lkind
       rhs = __u_parse_expr c c.tcnt 1
+      c.expected_kind = 0
       rhs_k = c.last_expr_kind
       rhs_vp = c.last_var_ptr; rhs_vl = c.last_var_len
       if c.had_err != 0; return 0; end
@@ -8239,7 +8456,9 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           return 0
         end
         c.tpos = asgn_pos + 1
+        c.expected_kind = if asgn_cop == 0 then fk else 0 end
         rhs = __u_parse_expr c c.tcnt 1
+        c.expected_kind = 0
         rhs_k = c.last_expr_kind
         if c.had_err != 0; return 0; end
         if c.tpos != c.tcnt
@@ -8417,6 +8636,12 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             c.last_slot = __u_emit_narrow c val_s (__u_width_to_narrow_kind aw_arr)
             return 0
           end
+          if asgn_cop == 0 && (__u_is_vec_kind base_k) != 0
+            vw_ia = __u_vec_elem_width c base_k
+            if vw_ia != 0 && (__u_check_const_width c (asgn_pos + 1) c.tcnt vw_ia) == 0
+              return 0
+            end
+          end
           if asgn_cop != 0
             old_s = __u_alloc_tmp c
             if base_k == 1
@@ -8424,9 +8649,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
               __u_emit c 28 1 idx_s 0
               __u_emit c 45 old_s 4 2
             elif (__u_is_vec_kind base_k) != 0
-              __u_emit c 28 0 base_s 0
-              __u_emit c 28 1 idx_s 0
-              __u_emit c 45 old_s 13 2
+              old_s = __u_emit_vec_get c base_s idx_s base_k
             elif base_k == 5
               __u_emit c 39 old_s base_s idx_s
             elif base_k == 6
@@ -8446,11 +8669,11 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             __u_emit c 28 2 val_s 0
             __u_emit c 45 tmp_s 5 3
           elif (__u_is_vec_kind base_k) != 0
-            tmp_s = __u_alloc_tmp c
-            __u_emit c 28 0 base_s 0
-            __u_emit c 28 1 idx_s 0
-            __u_emit c 28 2 val_s 0
-            __u_emit c 45 tmp_s 14 3
+            __u_emit_vec_set c base_s idx_s val_s base_k
+            vw_ic = __u_vec_elem_width c base_k
+            if vw_ic != 0
+              val_s = __u_emit_narrow c val_s (__u_width_to_narrow_kind vw_ic)
+            end
           elif base_k == 5
             __u_emit c 40 base_s idx_s val_s
           elif base_k == 6
@@ -8496,7 +8719,10 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     end
     c.tpos = 2
     c.last_var_ptr = 0; c.last_var_len = 0
+    old_lk_pre = if cop == 0 then (map_get_i64 c.loc_kind lp ll 0) else 0 end
+    c.expected_kind = if (__u_vec_elem_width c old_lk_pre) != 0 then old_lk_pre else 0 end
     rhs = __u_parse_expr c c.tcnt 1
+    c.expected_kind = 0
     rhs_vp_s = c.last_var_ptr; rhs_vl_s = c.last_var_len
     if c.had_err != 0
       return 0
@@ -8569,6 +8795,16 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         return 0
       end
       rhs = __u_emit_narrow c rhs old_lk
+    elif (__u_vec_elem_width c old_lk) != 0
+      if (__u_kinds_compat c old_lk inferred_k) == 0
+        em = bytes_new 128
+        bytes_push em "type mismatch in assignment: expected "
+        __u_append_kind_name c em old_lk
+        bytes_push em ", got "
+        __u_append_kind_name c em inferred_k
+        __u_err_bytes c em
+        return 0
+      end
     elif inferred_k != 0
       if (__u_is_narrow_int_kind inferred_k) == 0 && !(inferred_k == 2 && old_lk >= 2000000 && old_lk < 3000000) && !(inferred_k == 3 && old_lk >= 3000000 && old_lk < 4000000)
         map_set_i64 c.loc_kind lp ll inferred_k
@@ -9401,7 +9637,9 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     end
     c.tpos = 1
     c.last_var_ptr = 0; c.last_var_len = 0; c.last_is_err_ctor = 0
+    c.expected_kind = c.cur_fn_ret_kind
     rs = __u_parse_expr c c.tcnt 1
+    c.expected_kind = 0
     ret_k = c.last_expr_kind
     ret_vp = c.last_var_ptr; ret_vl = c.last_var_len
     ret_iec = c.last_is_err_ctor
@@ -9419,7 +9657,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       __u_err_bytes c em
       return 0
     end
-    if (__u_is_payload_enum_kind c ret_k) != 0 && c.cur_fn_ret_kind != 0 && ret_k != c.cur_fn_ret_kind
+    if ((__u_is_payload_enum_kind c ret_k) != 0 && c.cur_fn_ret_kind != 0 && ret_k != c.cur_fn_ret_kind) || ((__u_is_vec_kind c.cur_fn_ret_kind) != 0 && (__u_kinds_compat c c.cur_fn_ret_kind ret_k) == 0)
       em = bytes_new 128
       bytes_push em "return type mismatch: expected "
       __u_append_kind_name c em c.cur_fn_ret_kind
@@ -14370,6 +14608,11 @@ fn __u_builtin_effects (bid) effects(pure)
   if bid == 212; return 1; end
   if bid == 213; return 3; end
   if bid >= 214 && bid <= 216; return 7; end
+  if bid == 230; return 4; end
+  if bid == 231 || bid == 246; return 7; end
+  if bid == 232 || bid == 233 || bid == 235 || bid == 237 || bid == 239 || bid == 241; return 3; end
+  if bid == 234 || bid == 236 || bid == 238 || bid == 240 || bid == 242 || bid == 244; return 1; end
+  if bid == 243 || bid == 245; return 2; end
   if (bid >= 55 && bid <= 57) || bid == 60 || bid == 61 || bid == 69 || bid == 71; return 1; end
   if (bid >= 74 && bid <= 77) || bid == 83 || bid == 84 || bid == 86; return 1; end
   if bid == 58 || bid == 108; return 3; end
@@ -14786,6 +15029,7 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
   c.last_var_ptr = 0
   c.last_var_len = 0
   c.last_is_err_ctor = 0
+  c.expected_kind = 0
   c.str_data = bytes_new 256
   c.str_off = vec_new 32
   c.str_len = vec_new 32
@@ -16087,6 +16331,7 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
       __u_lin_reset c
       c.cur_fn_ret_kind = 0
       c.cur_fn_is_pure = 0
+      c.expected_kind = 0
       c.cur_fn_bound = 63
       c.cur_fn_id = -1
       c.next_slot = 0
@@ -16148,6 +16393,7 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
       __u_lin_reset c
       frk_p2:vec = c.fn_ret_kind
       c.cur_fn_ret_kind = frk_p2[cur_fn]
+      c.expected_kind = 0
       b_p2 = if declared[cur_fn] > 0 then (declared[cur_fn] - 1) else 0 end
       c.cur_fn_bound = b_p2
       c.cur_fn_is_pure = if b_p2 == 0 then 1 else 0 end
@@ -19103,6 +19349,9 @@ fn __u_vm_bytes_grow (u:UltraEnv, abox:i64[], b, need) effects(read,write,alloc,
   return 1
 
 fn __u_vm_vec_grow (u:UltraEnv, abox:i64[], v, need) effects(read,write,alloc,trap)
+  return __u_vm_vec_grow_s u abox v need 3
+
+fn __u_vm_vec_grow_s (u:UltraEnv, abox:i64[], v, need, sh) effects(read,write,alloc,trap)
   if v == 0; return 0; end
   vlen = ptr_read_i64 v 8
   vcap = ptr_read_i64 v 16
@@ -19111,14 +19360,65 @@ fn __u_vm_vec_grow (u:UltraEnv, abox:i64[], v, need) effects(read,write,alloc,tr
   ncap = if vcap < 16 then 16 else vcap end
   while ncap < req; ncap = ncap << 1; end
   ap = ptr_read_i64 v 24
-  nbuf = __u_vm_alloc_with u abox (ncap << 3) ap
+  nbuf = __u_vm_alloc_with u abox (ncap << sh) ap
   if nbuf == 0; return 0; end
   obuf = ptr_read_i64 v 0
-  if vlen > 0 && obuf != 0; mem_copy nbuf obuf (vlen << 3); end
+  if vlen > 0 && obuf != 0; mem_copy nbuf obuf (vlen << sh); end
   ptr_write_i64 v 0 nbuf
   ptr_write_i64 v 16 ncap
-  if obuf != 0 && vcap > 0; __u_vm_free_with u abox obuf (vcap << 3) ap; end
+  if obuf != 0 && vcap > 0 && ap != 0; __u_vm_free_with u abox obuf (vcap << sh) ap; end
   return 1
+
+fn __u_vm_read_w (p, idx, w) effects(read)
+  if w == 1
+    return ptr_read_u8 p idx
+  elif w == 2
+    return ((ptr_read_u8 p idx) << 56) >> 56
+  elif w == 3
+    o = idx << 1
+    return (ptr_read_u8 p o) | ((ptr_read_u8 p (o + 1)) << 8)
+  elif w == 4
+    o = idx << 1
+    return (((ptr_read_u8 p o) | ((ptr_read_u8 p (o + 1)) << 8)) << 48) >> 48
+  elif w == 5
+    return (ptr_read_i32 p (idx << 2)) & 4294967295
+  elif w == 6
+    return ptr_read_i32 p (idx << 2)
+  end
+  return ptr_read_i64 p (idx << 3)
+
+fn __u_vm_write_w (p, idx, val, w) effects(write)
+  if w == 1 || w == 2
+    ptr_write_u8 p idx (val & 255)
+  elif w == 3 || w == 4
+    o = idx << 1
+    ptr_write_u8 p o (val & 255)
+    ptr_write_u8 p (o + 1) ((val >> 8) & 255)
+  elif w == 5 || w == 6
+    ptr_write_i32 p (idx << 2) val
+  else
+    ptr_write_i64 p (idx << 3) val
+  end
+  return 0
+
+fn __u_vm_vec_sort_s (v, w) effects(read,write)
+  if v == 0; return 0; end
+  n = ptr_read_i64 v 8
+  if n < 2; return 0; end
+  p = ptr_read_i64 v 0
+  if p == 0; return 0; end
+  i = 1
+  while i < n
+    key = __u_vm_read_w p i w
+    j = i - 1
+    while j >= 0 && (__u_vm_read_w p j w) > key
+      __u_vm_write_w p (j + 1) (__u_vm_read_w p j w) w
+      j -= 1
+    end
+    __u_vm_write_w p (j + 1) key w
+    i += 1
+  end
+  return 0
 
 fn __u_vm_map_find (m, kp, kl) effects(read)
   if m == 0; return -1; end
@@ -19683,6 +19983,135 @@ fn __u_vm_call_vec_ex (u:UltraEnv, fid, args:vec, argc, max_steps, err_box, abox
           regs[base + dst] = 0
         elif a == 203 || a == 226
           if arg_stage[0] != 0; ptr_write_i32 arg_stage[0] arg_stage[1] arg_stage[2]; end
+          regs[base + dst] = 0
+        elif a == 230
+          // vec_new_s(cap, shift) -> 32B header {ptr, len, cap, alloc_ptr}
+          vcap_s = if arg_stage[0] < 8 then 8 else arg_stage[0] end
+          vsh_s = arg_stage[1] & 3
+          ca230 = abox[0]
+          vh230 = __u_vm_alloc_with u abox 32 0
+          if vh230 == 0
+            regs[base + dst] = 0
+          else
+            vb230 = __u_vm_alloc_with u abox (vcap_s << vsh_s) 0
+            if vb230 == 0
+              regs[base + dst] = 0
+            else
+              ptr_write_i64 vh230 0 vb230
+              ptr_write_i64 vh230 8 0
+              ptr_write_i64 vh230 16 vcap_s
+              ptr_write_i64 vh230 24 ca230
+              regs[base + dst] = vh230
+            end
+          end
+        elif a == 231
+          vh231 = arg_stage[0]; vv231 = arg_stage[1]; vsh231 = arg_stage[2] & 3
+          if vh231 != 0
+            if (__u_vm_vec_grow_s u abox vh231 1 vsh231) != 0
+              vl231 = ptr_read_i64 vh231 8
+              vp231 = ptr_read_i64 vh231 0
+              if vsh231 == 0
+                ptr_write_u8 vp231 vl231 (vv231 & 255)
+              elif vsh231 == 1
+                o231 = vl231 << 1
+                ptr_write_u8 vp231 o231 (vv231 & 255)
+                ptr_write_u8 vp231 (o231 + 1) ((vv231 >> 8) & 255)
+              elif vsh231 == 2
+                ptr_write_i32 vp231 (vl231 << 2) vv231
+              else
+                ptr_write_i64 vp231 (vl231 << 3) vv231
+              end
+              ptr_write_i64 vh231 8 (vl231 + 1)
+            end
+          end
+          regs[base + dst] = 0
+        elif a == 232
+          vh232 = arg_stage[0]; vsh232 = arg_stage[1] & 3
+          if vh232 != 0 && (ptr_read_i64 vh232 8) > 0
+            nl232 = (ptr_read_i64 vh232 8) - 1
+            ptr_write_i64 vh232 8 nl232
+            vp232 = ptr_read_i64 vh232 0
+            if vsh232 == 0
+              regs[base + dst] = ptr_read_u8 vp232 nl232
+            elif vsh232 == 1
+              o232 = nl232 << 1
+              regs[base + dst] = (ptr_read_u8 vp232 o232) | ((ptr_read_u8 vp232 (o232 + 1)) << 8)
+            elif vsh232 == 2
+              regs[base + dst] = (ptr_read_i32 vp232 (nl232 << 2)) & 4294967295
+            else
+              regs[base + dst] = ptr_read_i64 vp232 (nl232 << 3)
+            end
+          else
+            regs[base + dst] = 0
+          end
+        elif a == 233
+          __u_vm_vec_sort_s arg_stage[0] arg_stage[1]
+          regs[base + dst] = 0
+        elif a == 234 || a == 238
+          vh234 = arg_stage[0]; vi234 = arg_stage[1]
+          if vh234 != 0 && vi234 >= 0 && vi234 < (ptr_read_i64 vh234 8)
+            vp234 = ptr_read_i64 vh234 0; o234 = vi234 << 1
+            regs[base + dst] = (ptr_read_u8 vp234 o234) | ((ptr_read_u8 vp234 (o234 + 1)) << 8)
+          else
+            regs[base + dst] = 0
+          end
+        elif a == 235 || a == 239
+          vh235 = arg_stage[0]; vi235 = arg_stage[1]
+          if vh235 != 0 && vi235 >= 0 && vi235 < (ptr_read_i64 vh235 8)
+            vp235 = ptr_read_i64 vh235 0; o235 = vi235 << 1
+            ptr_write_u8 vp235 o235 (arg_stage[2] & 255)
+            ptr_write_u8 vp235 (o235 + 1) ((arg_stage[2] >> 8) & 255)
+          end
+          regs[base + dst] = 0
+        elif a == 236 || a == 240
+          vh236 = arg_stage[0]; vi236 = arg_stage[1]
+          if vh236 != 0 && vi236 >= 0 && vi236 < (ptr_read_i64 vh236 8)
+            regs[base + dst] = (ptr_read_i32 (ptr_read_i64 vh236 0) (vi236 << 2)) & 4294967295
+          else
+            regs[base + dst] = 0
+          end
+        elif a == 237 || a == 241
+          vh237 = arg_stage[0]; vi237 = arg_stage[1]
+          if vh237 != 0 && vi237 >= 0 && vi237 < (ptr_read_i64 vh237 8)
+            ptr_write_i32 (ptr_read_i64 vh237 0) (vi237 << 2) arg_stage[2]
+          end
+          regs[base + dst] = 0
+        elif a == 242
+          if arg_stage[0] != 0
+            o242 = arg_stage[1] << 1
+            regs[base + dst] = (ptr_read_u8 arg_stage[0] o242) | ((ptr_read_u8 arg_stage[0] (o242 + 1)) << 8)
+          else
+            regs[base + dst] = 0
+          end
+        elif a == 243
+          if arg_stage[0] != 0
+            o243 = arg_stage[1] << 1
+            ptr_write_u8 arg_stage[0] o243 (arg_stage[2] & 255)
+            ptr_write_u8 arg_stage[0] (o243 + 1) ((arg_stage[2] >> 8) & 255)
+          end
+          regs[base + dst] = 0
+        elif a == 244
+          regs[base + dst] = if arg_stage[0] != 0 then ((ptr_read_i32 arg_stage[0] (arg_stage[1] << 2)) & 4294967295) else 0 end
+        elif a == 245
+          if arg_stage[0] != 0; ptr_write_i32 arg_stage[0] (arg_stage[1] << 2) arg_stage[2]; end
+          regs[base + dst] = 0
+        elif a == 246
+          vfs = arg_stage[0]; vfsh = arg_stage[1] & 3
+          if vfs != 0
+            vfs_p = ptr_read_i64 vfs 0
+            vfs_c = ptr_read_i64 vfs 16
+            vfs_a = ptr_read_i64 vfs 24
+            if vfs_c != 0
+              ptr_write_i64 vfs 0 0
+              ptr_write_i64 vfs 8 0
+              ptr_write_i64 vfs 16 0
+              ptr_write_i64 vfs 24 0
+              if vfs_a != 0
+                if vfs_p != 0 && vfs_c > 0; __u_vm_free_with u abox vfs_p (vfs_c << vfsh) vfs_a; end
+                __u_vm_free_with u abox vfs 32 vfs_a
+              end
+            end
+          end
           regs[base + dst] = 0
         elif a == 57
           regs[base + dst] = mem_find_u8 arg_stage[0] arg_stage[1] arg_stage[2]
