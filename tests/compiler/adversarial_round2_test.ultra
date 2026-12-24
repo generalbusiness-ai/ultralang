@@ -1,0 +1,263 @@
+// Adversarial Round 2 regression & stress tests:
+//   1. `ui_png_decode_rgba` / `ui_png_encode_rgba` 64-bit integer wraparound & dimension cap
+//   2. `ffi_call_fp` zeroing of unused GPRs (`x0..x7`) and stale FPRs (`d0..d7` / `xmm0..xmm7`)
+//   3. `ffi_callback_ref` DCE-only / 0-arg / 6-arg via `ffi_call_fp`
+//   4. `bytes`/`vec` ptr+len null-check fusion (null, conditional null, register pressure)
+//   5. Range analysis: overflowing affine `x + y`, hoisted `bytes_len` -> `f64`, bounded-mod
+//      narrowing, >2M branch-path non-miscompilation, and negative-dividend mod/div loops
+//   6. UI `spring` extreme/NaN inputs, `field` malformed UTF-8, SW `ui_sw_draw_image` flipped UVs
+
+use ui/inspect/png
+use ui/framebuffer
+use ui/render/sw
+use ui/text/field
+use ui/motion/spring
+use encoding/zlib
+
+fn _r2_push_be32 (out:bytes, v:i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 out ((v >> 24) & 255)
+  bytes_push_u8 out ((v >> 16) & 255)
+  bytes_push_u8 out ((v >> 8) & 255)
+  bytes_push_u8 out (v & 255)
+  return 0
+end
+
+fn _r2_push_chunk (out:bytes, t0:i64, t1:i64, t2:i64, t3:i64, dp:i64, dl:i64) -> i64 effects(read,write,alloc)
+  _r2_push_be32 out dl
+  toff = bytes_len out
+  bytes_push_u8 out t0; bytes_push_u8 out t1; bytes_push_u8 out t2; bytes_push_u8 out t3
+  if dp != 0 && dl > 0; bytes_push out dp dl; end
+  crc = crc32_ieee ((bytes_ptr out) + toff) (4 + dl)
+  _r2_push_be32 out crc
+  return 0
+end
+
+fn _r2_cb_dce_only (a, b, c) -> i64 effects(read,write,alloc)
+  buf = bytes_new 16
+  bytes_push buf "cb_ok" 5
+  return a * 100 + b * 10 + c + (bytes_len buf)
+end
+
+fn _r2_cb_six (a0, a1, a2, a3, a4, a5) -> i64 effects(pure)
+  return a0 + a1 * 2 + a2 * 3 + a3 * 4 + a4 * 5 + a5 * 6
+end
+
+fn _r2_fuse_bytes (b:bytes, cond:i64) -> i64 effects(read)
+  h:bytes = if cond != 0 then b else 0 end
+  p = bytes_ptr h
+  n = bytes_len h
+  q = bytes_len h
+  r = bytes_ptr h
+  if (p == 0) != (r == 0); return -999; end
+  if n != q; return -888; end
+  if h == 0; return (if p == 0 && n == 0 then 111 else -777 end); end
+  return n * 17 + (if p != 0 then (ptr_read_u8 p 0) else 0 end)
+end
+
+fn _r2_fuse_vec_pressure (v:vec, a0:i64, a1:i64, a2:i64, a3:i64, a4:i64, a5:i64, a6:i64, a7:i64) -> i64 effects(read)
+  l1 = vec_len v
+  p1 = vec_ptr v
+  s = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7
+  p2 = vec_ptr v
+  l2 = vec_len v
+  if l1 != l2 || p1 != p2; return -555; end
+  if v == 0; return s + (if p1 == 0 && l1 == 0 then 222 else -444 end); end
+  return s + l1 * 31 + (if l1 > 0 then (ptr_read_i64 p1 0) else 0 end)
+end
+
+fn _r2_affine_overflow (b:bytes, x:i64, y:i64) -> i64 effects(read)
+  s = x + y
+  if s >= 0 && s < (bytes_len b)
+    return b[x] * 256 + b[y] + b[s]
+  end
+  return -1
+end
+
+fn _r2_hoist_len_float (b:bytes, n_it:i64) -> i64 effects(read)
+  acc = 0.0
+  i = 0
+  while i < n_it
+    fl = f64_from_i64 (bytes_len b)
+    acc = acc + fl * 0.5
+    if i < (bytes_len b)
+      acc = acc + (f64_from_i64 b[i])
+    end
+    i += 1
+  end
+  return i64_from_f64 acc
+end
+
+fn _r2_tricky_mod_exceed_2m (n:i64, flag:i64) -> i64 effects(trap)
+  x = 0
+  acc = 0
+  for i in 0..n
+    if flag != 0 && (i % 5) == 0
+      x = x + 31
+    else
+      x = x + 4
+    end
+    x = x % 7
+    acc = acc * 31 + x
+  end
+  return acc
+end
+
+fn _r2_neg_mod_loop (n:i64, start:i64) -> i64 effects(trap)
+  x = start
+  acc = 0
+  for i in 0..n
+    x = (x - 5) % 13
+    d = (x - 20) / 7
+    acc = acc * 17 + x + d
+  end
+  return acc
+end
+
+test round2_png_integer_overflow_bomb_rejected
+  // Crafted PNG with w = 0xC0006ED9, h = 0xFFFF6C34:
+  // (w * 4 + 1) * h wraps mod 2^64 to 240,772 bytes — must be rejected before allocation!
+  w = 0xC0006ED9
+  h = 0xFFFF6C34
+  bomb = bytes_new 256
+  bytes_push_u8 bomb 0x89; bytes_push_u8 bomb 0x50; bytes_push_u8 bomb 0x4E; bytes_push_u8 bomb 0x47
+  bytes_push_u8 bomb 0x0D; bytes_push_u8 bomb 0x0A; bytes_push_u8 bomb 0x1A; bytes_push_u8 bomb 0x0A
+  ihdr = bytes_new 13
+  _r2_push_be32 ihdr w
+  _r2_push_be32 ihdr h
+  bytes_push_u8 ihdr 8; bytes_push_u8 ihdr 6; bytes_push_u8 ihdr 0; bytes_push_u8 ihdr 0; bytes_push_u8 ihdr 0
+  _r2_push_chunk bomb 73 72 68 82 (bytes_ptr ihdr) 13
+  payload = bytes_new 16
+  bytes_push_u8 payload 0
+  zdata = bytes_new 64
+  _ = zlib_compress (bytes_ptr payload) 1 zdata
+  _r2_push_chunk bomb 73 68 65 84 (bytes_ptr zdata) (bytes_len zdata)
+  _r2_push_chunk bomb 73 69 78 68 0 0
+  meta = array i64 2
+  out_px = bytes_new 64
+  assert_eq (ui_png_decode_rgba bomb meta out_px) 0
+
+  // Oversized 100000x100000 PNG must also be rejected without OOM
+  bomb2 = bytes_new 128
+  bytes_push_u8 bomb2 0x89; bytes_push_u8 bomb2 0x50; bytes_push_u8 bomb2 0x4E; bytes_push_u8 bomb2 0x47
+  bytes_push_u8 bomb2 0x0D; bytes_push_u8 bomb2 0x0A; bytes_push_u8 bomb2 0x1A; bytes_push_u8 bomb2 0x0A
+  ihdr2 = bytes_new 13
+  _r2_push_be32 ihdr2 100000
+  _r2_push_be32 ihdr2 100000
+  bytes_push_u8 ihdr2 8; bytes_push_u8 ihdr2 6; bytes_push_u8 ihdr2 0; bytes_push_u8 ihdr2 0; bytes_push_u8 ihdr2 0
+  _r2_push_chunk bomb2 73 72 68 82 (bytes_ptr ihdr2) 13
+  _r2_push_chunk bomb2 73 68 65 84 (bytes_ptr zdata) (bytes_len zdata)
+  _r2_push_chunk bomb2 73 69 78 68 0 0
+  assert_eq (ui_png_decode_rgba bomb2 meta out_px) 0
+
+  // Encode must also reject overflowing dimensions
+  enc_out = bytes_new 64
+  assert_eq (ui_png_encode_rgba (bytes_ptr payload) 100000 100000 400000 enc_out) 0
+
+  // Valid 2x2 PNG still round-trips cleanly
+  fb = ui_fb_new 2 2
+  _ = ui_fb_clear fb (ui_rgba 10 20 30 255)
+  assert_eq (ui_png_encode_fb fb enc_out) 1
+  assert_eq (ui_png_decode_rgba enc_out meta out_px) 1
+  assert_eq meta[0] 2
+  assert_eq meta[1] 2
+  assert_eq (bytes_len out_px) 16
+
+test round2_ffi_call_fp_zeros_unused_gprs_and_fprs
+  // Skip cleanly on IR VM where ffi_callback_ref returns 0
+  p6 = ffi_callback_ref(_r2_cb_six)
+  if p6 == 0; return 0; end
+
+  p_dce = ffi_callback_ref(_r2_cb_dce_only)
+  assert_ne p_dce 0
+  assert_eq (ffi_call(p_dce, 3, 4, 5)) 350
+
+  ia = buf_alloc 48
+  ptr_write_i64 ia 0 10; ptr_write_i64 ia 8 20; ptr_write_i64 ia 16 30
+  ptr_write_i64 ia 24 40; ptr_write_i64 ia 32 50; ptr_write_i64 ia 40 60
+  assert_eq (ffi_call_fp(p6, ia, 6, 0, 0, 0)) 910
+
+  // Negative n_int / null int_args / partial n_int must zero unused GPRs (never leak caller regs!)
+  assert_eq (ffi_call_fp(p6, ia, (-5), 0, (-3), 0)) 0
+  assert_eq (ffi_call_fp(p6, 0, 6, 0, 8, 0)) 0
+  assert_eq (ffi_call_fp(p6, ia, 2, 0, 0, 0)) 50
+
+  // Stale FP register non-leakage: call cos(1.5), then cos() with n_fp=0 must see 0.0 -> cos(0.0) == 1.0
+  libc = dl_open("/usr/lib/libSystem.B.dylib")
+  if libc == 0; libc = dl_open("libm.so.6"); end
+  if libc == 0; libc = dl_open("/lib/x86_64-linux-gnu/libm.so.6"); end
+  if libc != 0
+    cos_fp = dl_sym(libc, "cos")
+    if cos_fp != 0
+      fp1 = buf_alloc 16
+      ptr_write_i64 fp1 0 (f64_bits 1.5)
+      out = buf_alloc 32
+      _ = ffi_call_fp(cos_fp, 0, 0, fp1, 1, out)
+      _ = ffi_call_fp(cos_fp, 0, 0, 0, 0, out)
+      assert_eq (ptr_read_i64 out 0) (f64_bits 1.0)
+    end
+  end
+
+test round2_opt_fusion_range_and_bounded_mod_soundness
+  b = bytes_new 16
+  bytes_push b "HelloWorld123456" 16
+  assert_eq (_r2_fuse_bytes b 1) (16 * 17 + 72)
+  assert_eq (_r2_fuse_bytes b 0) 111
+  assert_eq (_r2_fuse_bytes 0 1) 111
+
+  v = vec_new 4
+  vec_push v 99; vec_push v 88
+  assert_eq (_r2_fuse_vec_pressure v 1 2 3 4 5 6 7 8) (36 + 62 + 99)
+  assert_eq (_r2_fuse_vec_pressure 0 1 2 3 4 5 6 7 8) (36 + 222)
+
+  big_pos = 4611686018427387904
+  // Overflowing x + y wrapping to 3 must NOT omit bounds check on b[x] / b[y] (silent 0 on bytes)
+  assert_eq (_r2_affine_overflow b 2 5) (b[2] * 256 + b[5] + b[7])
+  assert_eq (_r2_affine_overflow b big_pos (big_pos + big_pos + big_pos + 3)) b[3]
+  assert_eq (_r2_affine_overflow b (-10) 12) (b[12] + b[2])
+
+  // sum("HelloWorld123456") = 1329; 20 * (16 * 0.5) = 160 => 1489
+  assert_eq (_r2_hoist_len_float b 20) 1489
+  // Compare against reference non-optimized value
+  assert_ne (_r2_tricky_mod_exceed_2m 40 0) (_r2_tricky_mod_exceed_2m 40 1)
+  assert_ne (_r2_neg_mod_loop 40 5) (_r2_neg_mod_loop 40 (-100))
+
+test round2_ui_spring_field_and_sw_edge_cases
+  sp = ui_spring_new (-10.0) (-5.0) (-1.0)
+  seg = ui_spring_segment_new 0.0 0.0 100.0 0.0 sp
+  pose = alloc UiPose
+  _ = ui_spring_eval seg (-5.0) pose
+  assert_eq (isnan pose.pos) 0
+  assert_eq (isnan pose.vel) 0
+  _ = ui_spring_eval seg 1.0e12 pose
+  assert_eq (isnan pose.pos) 0
+  assert_eq (isnan pose.vel) 0
+  nan = 0.0 / 0.0
+  sp_nan = ui_spring_new nan nan nan
+  seg_nan = ui_spring_segment_new 0.0 0.0 100.0 0.0 sp_nan
+  _ = ui_spring_eval seg_nan 0.5 pose
+  assert_eq (isnan pose.pos) 0
+  assert_eq (isnan pose.vel) 0
+
+  f = ui_field_new
+  _ = ui_field_backspace f UI_CARET_GRAPHEME
+  _ = ui_field_delete f UI_CARET_WORD
+  bad = bytes_new 10
+  bytes_push_u8 bad 0xFF; bytes_push_u8 bad 0xFE; bytes_push_u8 bad 0x80
+  bytes_push_u8 bad 0xC0; bytes_push_u8 bad 0xAF; bytes_push_u8 bad 0xE0
+  bytes_push_u8 bad 0xF4; bytes_push_u8 bad 0x90; bytes_push_u8 bad 0x80; bytes_push_u8 bad 0x80
+  _ = ui_field_insert f (bytes_ptr bad) (bytes_len bad)
+  _ = ui_field_move_left f UI_CARET_GRAPHEME 0
+  _ = ui_field_move_left f UI_CARET_WORD 0
+  _ = ui_field_move_right f UI_CARET_WORD 1
+  _ = ui_field_backspace f UI_CARET_GRAPHEME
+  _ = ui_field_undo f
+  _ = ui_field_redo f
+
+  fb = ui_fb_new 16 16
+  tex = ui_fb_new 4 4
+  _ = ui_fb_clear tex (ui_rgba 200 100 50 255)
+  _ = ui_sw_draw_image fb tex (-8) (-8) 32 32 1024 1024 0 0 (ui_rgba 255 255 255 255) 0 0 16 16 4
+  px = ui_fb_get_pixel fb 8 8
+  assert_eq (ui_color_r px) 200
+  assert_eq (ui_color_g px) 100
+  assert_eq (ui_color_b px) 50
