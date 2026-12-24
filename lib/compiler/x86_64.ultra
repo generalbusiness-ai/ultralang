@@ -312,6 +312,16 @@ fn __nx_psubusb (code:bytes, dst_x, src_x) // @effects(read,write,alloc)
   bytes_push_u8 code (0xC0 | ((dst_x & 7) << 3) | (src_x & 7))
   return 0
 
+fn __nx_movdqa (code:bytes, dst_x, src_x) // @effects(read,write,alloc)
+  bytes_push_u8 code 0x66
+  if dst_x >= 8 || src_x >= 8
+    bytes_push_u8 code (0x40 | (((dst_x >> 3) & 1) << 2) | ((src_x >> 3) & 1))
+  end
+  bytes_push_u8 code 0x0F
+  bytes_push_u8 code 0x6F
+  bytes_push_u8 code (0xC0 | ((dst_x & 7) << 3) | (src_x & 7))
+  return 0
+
 fn __nx_emit_runtime (nx:__UX64) // @effects(read,write,alloc)
   code:bytes = nx.code
   rto:vec = nx.rt_offs
@@ -13899,6 +13909,197 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
                                     pc_offs[idx] = bytes_len code
                                   end
                                   did_loop_idiom = 1
+        elif lk == (TP_IDIOM_BYTE_COUNT)
+          // Idiom 3C: SSE2 16B chunked byte-comparison count loop using ONLY RAX, RCX, RDX + XMM0..XMM5!
+          cmp_op = tp_li_op[idx]
+          ptr_s = tp_li_arr[idx]
+          val_s = tp_li_aux[idx]
+          acc_s = tp_li_aux2[idx]
+          is_raw = tp_li_aux3[idx]
+
+          __nx_load_into nx (X64_RCX) e_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+          rj = __nx_load_op_ro nx j_s (X64_RAX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+          x64_sub_rr code (X64_RCX) rj
+          x64_cmp_ri32 code (X64_RCX) 0
+          j_bc_done = x64_jcc_rel32 code (X64_CC_LE) 0
+
+          __nx_load_into nx (X64_RDX) ptr_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+          j_bc_null = (-1)
+          if is_raw != 0 && is_nonnull[ptr_s] == 0 && nn_gen[ptr_s] != const_gen
+            x64_test_rr code (X64_RDX) (X64_RDX)
+            j_bc_null = x64_jcc_rel32 code (X64_CC_E) 0
+          end
+          rj2 = __nx_load_op_ro nx j_s (X64_RAX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+          x64_add_rr code (X64_RDX) rj2
+
+          if skip_const[val_s] != 0 && const_def_idx[val_s] >= 0 && cv[start_pc + (const_def_idx[val_s] << 2)] == 1
+            __nx_mov_ri code (X64_RAX) cv[start_pc + (const_def_idx[val_s] << 2) + 2]
+          else
+            __nx_load_into nx (X64_RAX) val_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+          end
+          x64_cmp_ri32 code (X64_RAX) 0
+          j_bc_neg = x64_jcc_rel32 code (X64_CC_L) 0
+          x64_cmp_ri32 code (X64_RAX) 255
+          j_bc_hi = x64_jcc_rel32 code (X64_CC_G) 0
+
+          // Splat val -> XMM4, zero -> XMM5, 64-bit total count -> XMM3
+          x64_movd_xmm_r32 code 4 (X64_RAX)
+          x64_punpcklbw code 4 4
+          x64_punpcklwd code 4 4
+          x64_pshufd code 4 4 0
+          x64_pxor_xmm code 5 5
+          x64_pxor_xmm code 3 3
+
+          // 16B SSE2 chunked loop (up to 255*16 = 4080B per chunk -> zero u8 lane overflow!)
+          x64_cmp_ri32 code (X64_RCX) 16
+          j_bc_lt16 = x64_jcc_rel32 code (X64_CC_L) 0
+          bc_chunk = bytes_len code
+          x64_mov_rr code (X64_RAX) (X64_RCX)
+          x64_shr_imm code (X64_RAX) 4
+          x64_cmp_ri32 code (X64_RAX) 255
+          j_bc_okc = x64_jcc_rel32 code (X64_CC_LE) 0
+          x64_mov_ri32 code (X64_RAX) 255
+          x64_patch_rel32 code j_bc_okc (bytes_len code)
+          x64_shl_imm code (X64_RAX) 4
+          x64_sub_rr code (X64_RCX) (X64_RAX)
+          x64_shr_imm code (X64_RAX) 4
+          x64_pxor_xmm code 2 2
+          bc_v16 = bytes_len code
+          x64_movdqu_load code 0 (X64_RDX) 0
+          if cmp_op == 8
+            x64_pcmpeqb code 0 4
+            x64_psubb code 2 0
+          elif cmp_op == 9
+            x64_pcmpeqb code 0 4
+            x64_pcmpeqb code 0 5
+            x64_psubb code 2 0
+          elif cmp_op == 10
+            __nx_movdqa code 1 4
+            __nx_psubusb code 1 0
+            x64_pcmpeqb code 1 5
+            x64_pcmpeqb code 1 5
+            x64_psubb code 2 1
+          elif cmp_op == 11
+            __nx_psubusb code 0 4
+            x64_pcmpeqb code 0 5
+            x64_psubb code 2 0
+          elif cmp_op == 12
+            __nx_psubusb code 0 4
+            x64_pcmpeqb code 0 5
+            x64_pcmpeqb code 0 5
+            x64_psubb code 2 0
+          else
+            __nx_movdqa code 1 4
+            __nx_psubusb code 1 0
+            x64_pcmpeqb code 1 5
+            x64_psubb code 2 1
+          end
+          x64_add_ri32 code (X64_RDX) 16
+          x64_sub_ri32 code (X64_RAX) 1
+          j_bc_b16 = x64_jcc_rel32 code (X64_CC_NE) 0
+          x64_patch_rel32 code j_bc_b16 bc_v16
+          x64_psadbw code 2 5
+          __nx_movdqa code 0 2
+          x64_psrldq_imm code 0 8
+          x64_paddq code 2 0
+          x64_paddq code 3 2
+          x64_cmp_ri32 code (X64_RCX) 16
+          j_bc_bch = x64_jcc_rel32 code (X64_CC_GE) 0
+          x64_patch_rel32 code j_bc_bch bc_chunk
+          x64_patch_rel32 code j_bc_lt16 (bytes_len code)
+
+          // Branchless scalar tail (0..15 remaining bytes)
+          x64_test_rr code (X64_RCX) (X64_RCX)
+          j_bc_tz = x64_jcc_rel32 code (X64_CC_LE) 0
+          bc_tail = bytes_len code
+          x64_load_u8 code (X64_RAX) (X64_RDX) 0
+          x64_movd_xmm_r32 code 0 (X64_RAX)
+          if cmp_op == 8
+            x64_pcmpeqb code 0 4
+          elif cmp_op == 9
+            x64_pcmpeqb code 0 4
+            x64_pcmpeqb code 0 5
+          elif cmp_op == 10
+            __nx_movdqa code 1 4
+            __nx_psubusb code 1 0
+            x64_pcmpeqb code 1 5
+            x64_pcmpeqb code 1 5
+            __nx_movdqa code 0 1
+          elif cmp_op == 11
+            __nx_psubusb code 0 4
+            x64_pcmpeqb code 0 5
+          elif cmp_op == 12
+            __nx_psubusb code 0 4
+            x64_pcmpeqb code 0 5
+            x64_pcmpeqb code 0 5
+          else
+            __nx_movdqa code 1 4
+            __nx_psubusb code 1 0
+            x64_pcmpeqb code 1 5
+            __nx_movdqa code 0 1
+          end
+          x64_movd_r32_xmm code (X64_RAX) 0
+          x64_and_ri32 code (X64_RAX) 1
+          x64_movd_xmm_r32 code 0 (X64_RAX)
+          x64_paddq code 3 0
+          x64_add_ri32 code (X64_RDX) 1
+          x64_sub_ri32 code (X64_RCX) 1
+          j_bc_bt = x64_jcc_rel32 code (X64_CC_NE) 0
+          x64_patch_rel32 code j_bc_bt bc_tail
+          x64_patch_rel32 code j_bc_tz (bytes_len code)
+
+          x64_movq_r64_xmm code (X64_RAX) 3
+          j_bc_to_add = x64_jmp_rel32 code 0
+
+          bc_zero = bytes_len code
+          __nx_zero_reg code (X64_RAX)
+          j_bc_z_add = x64_jmp_rel32 code 0
+
+          bc_all = bytes_len code
+          x64_mov_rr code (X64_RAX) (X64_RCX)
+
+          bc_add = bytes_len code
+          x64_patch_rel32 code j_bc_to_add bc_add
+          x64_patch_rel32 code j_bc_z_add bc_add
+          if cmp_op == 9 || cmp_op == 12 || cmp_op == 13
+            x64_patch_rel32 code j_bc_neg bc_all
+          else
+            x64_patch_rel32 code j_bc_neg bc_zero
+          end
+          if cmp_op == 9 || cmp_op == 10 || cmp_op == 11
+            x64_patch_rel32 code j_bc_hi bc_all
+          else
+            x64_patch_rel32 code j_bc_hi bc_zero
+          end
+          if j_bc_null >= 0; x64_patch_rel32 code j_bc_null bc_zero; end
+
+          if reg_of_slot[acc_s] >= 0
+            x64_add_rr code reg_of_slot[acc_s] (X64_RAX)
+          else
+            x64_load_i64 code (X64_RDX) (X64_RBP) slot_off[acc_s]
+            x64_add_rr code (X64_RDX) (X64_RAX)
+            x64_store_i64 code (X64_RBP) slot_off[acc_s] (X64_RDX)
+          end
+          re2 = __nx_load_op_ro nx e_s (X64_RAX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+          if reg_of_slot[j_s] >= 0
+            __nx_mov_rr code reg_of_slot[j_s] re2
+          else
+            x64_store_i64 code (X64_RBP) slot_off[j_s] re2
+          end
+          bc_done = bytes_len code
+          x64_patch_rel32 code j_bc_done bc_done
+          cache_slot = -1
+          __nx_st_clear nx
+          const_gen += 1
+          const_seen[j_s] = 0
+          const_seen[acc_s] = 0
+          nn_gen[j_s] = 0
+          nn_gen[acc_s] = 0
+          while idx < (li_exit - 1)
+            pc += 4; idx += 1
+            pc_offs[idx] = bytes_len code
+          end
+          did_loop_idiom = 1
         end
       end
     end
