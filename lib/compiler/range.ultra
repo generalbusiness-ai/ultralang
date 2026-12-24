@@ -1843,42 +1843,13 @@ io __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) # 
         __ur_emit4 cv 45 ps (if hk == 1 then 3 else 12 end) 1
       end
 
-      # 7d. Emit FAST loop (unchecked + hoisted raw pointers `208..211`)!
+      # 7d. Emit SLOW fallback loop BEFORE the fast loop (jumped over via 1 pre-loop JMP)
+      # so the HOT fast loop sits immediately before `exit_label` (`jtgt == fast_back + 1`),
+      # enabling ARM64/x86-64 bottom-tested loop rotation (5 insns, 1 branch/iter)!
       lp_len = back_i - hdr_i + 1
-      fast_map = array i64 lp_len
-      for k in 0..lp_len
-        oi = hdr_i + k
-        fast_map[k] = vec_len cv
-        oip = s_pc + (oi << 2)
-        oop = cv[oip]; odst = cv[oip + 1]; oa = cv[oip + 2]; ob = cv[oip + 3]
-        if insn_arg0_hidx[oi] >= 0
-          oa = ptr_slots[insn_arg0_hidx[oi]]
-        elif insn_rw_bid[oi] != 0
-          oa = insn_rw_bid[oi]
-        end
-        __ur_emit4 cv oop odst oa ob
-      end
-      # Remap internal jumps of the fast loop!
-      for k in 0..lp_len
-        fpc_k = fast_map[k]
-        fop = cv[fpc_k]
-        if fop == 26 || fop == 27
-          ti = (cv[fpc_k + 2] - s_pc) >> 2
-          if ti >= hdr_i && ti <= back_i
-            cv[fpc_k + 2] = fast_map[ti - hdr_i]
-          elif ti == exit_i
-            vec_push patch_pc fpc_k; vec_push patch_kind 1; vec_push patch_val L
-          else
-            vec_push patch_pc fpc_k; vec_push patch_kind 0; vec_push patch_val ti
-          end
-        end
-      end
-
-      # 7e. Emit SLOW fallback loop (exact original checked loop) if `need_slow != 0`!
-      # Remap loop-private temp slots (`def` in loop, never touched outside) to fresh slots in the
-      # slow clone so `fast_hdr` preserves `def_cnt == 1 && use_cnt == 1` for backend CMP+JZ fusion
-      # and bottom-tested loop rotation!
+      j_to_fast = -1
       if need_slow != 0
+        j_to_fast = __ur_emit4 cv 26 0 0 0
         slow_slot_map = array i64 nl
         out_touch = array i64 nl
         in_def = array i64 nl
@@ -1948,6 +1919,38 @@ io __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) # 
         lp_slow_pc[L] = vec_len cv
       end
 
+      # 7e. Emit HOT FAST loop immediately before `exit_label` (unchecked + hoisted raw pointers `208..211`)!
+      if j_to_fast >= 0
+        cv[j_to_fast + 2] = vec_len cv
+      end
+      fast_map = array i64 lp_len
+      for k in 0..lp_len
+        oi = hdr_i + k
+        fast_map[k] = vec_len cv
+        oip = s_pc + (oi << 2)
+        oop = cv[oip]; odst = cv[oip + 1]; oa = cv[oip + 2]; ob = cv[oip + 3]
+        if insn_arg0_hidx[oi] >= 0
+          oa = ptr_slots[insn_arg0_hidx[oi]]
+        elif insn_rw_bid[oi] != 0
+          oa = insn_rw_bid[oi]
+        end
+        __ur_emit4 cv oop odst oa ob
+      end
+      for k in 0..lp_len
+        fpc_k = fast_map[k]
+        fop = cv[fpc_k]
+        if fop == 26 || fop == 27
+          ti = (cv[fpc_k + 2] - s_pc) >> 2
+          if ti >= hdr_i && ti <= back_i
+            cv[fpc_k + 2] = fast_map[ti - hdr_i]
+          elif ti == exit_i
+            vec_push patch_pc fpc_k; vec_push patch_kind 1; vec_push patch_val L
+          else
+            vec_push patch_pc fpc_k; vec_push patch_kind 0; vec_push patch_val ti
+          end
+        end
+      end
+
       lp_exit_pc[L] = vec_len cv
       for k in (hdr_i + 1)..(back_i + 1)
         old_to_new[k] = lp_exit_pc[L]
@@ -1989,6 +1992,628 @@ io __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) # 
   fepc[fid] = new_e_pc
   floc[fid] = next_slot
   return n_loops
+
+# Step 4 shared proof: returns 1 iff no instruction in `fid` can resize or reallocate any
+# `bytes`/`vec` handle (backed by transitive `effects(read)` on all calls + builtin effect table).
+io __ur_fn_is_non_resizing (u:UltraEnv, fid, effects:vec) effects(read)
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  s_pc = fpc[fid]
+  e_pc = fepc[fid]
+  n_insns = (e_pc - s_pc) >> 2
+  if n_insns <= 0; return 0; end
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    op = cv[ip]; a = cv[ip + 2]
+    # Reject raw memory/struct/array/atomic stores, threads, fibers, indirect fn-addr.
+    if op == 38 || op == 40 || op == 42 || op == 44 || op == 46 || (op >= 54 && op <= 63)
+      return 0
+    elif op == 29
+      if effects == 0 || a < 0 || a >= u.fn_count
+        return 0
+      end
+      ceff = effects[a] - 1
+      if ceff < 0 || (ceff & 26) != 0
+        return 0
+      end
+    elif op == 45
+      if !(a == 2 || a == 3 || a == 4 || a == 5 || a == 11 || a == 12 || a == 13 || a == 14 || (a >= 204 && a <= 211))
+        beff = __u_builtin_effects a
+        if (beff & 26) != 0
+          return 0
+        end
+      end
+    end
+  end
+  return 1
+
+# Step 4A: Effect-backed frozen `(ptr, len)` latching across read-only regions, outer loops & calls.
+# When `fid` is non-resizing (all calls transitively forbid `write|io|state`), latch `len`/`ptr`
+# once at entry for frozen handle parameters used >= 2 times or inside any loop, and reuse them
+# across calls and loops (and rewrite `204..207` -> `208..211` with latched `ptr`).
+io __ur_hoist_frozen_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,trap)
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  far:vec = u.fn_arity
+  floc:vec = u.fn_locals
+  s_pc = fpc[fid]
+  e_pc = fepc[fid]
+  n_insns = (e_pc - s_pc) >> 2
+  arity = far[fid]
+  nl = floc[fid]
+  if arity <= 0 || arity > 8 || n_insns < 6 || nl <= 0
+    return 0
+  end
+  if (__ur_fn_is_non_resizing u fid effects) == 0
+    return 0
+  end
+
+  # Compute BB leaders and loop-membership (`in_loop[i] = 1` iff inside any back-edge span).
+  is_ldr = array i64 n_insns
+  in_loop = array i64 n_insns
+  is_ldr[0] = 1
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    op = cv[ip]
+    if op == 26 || op == 27
+      ti = (cv[ip + 2] - s_pc) >> 2
+      if ti >= 0 && ti < n_insns
+        is_ldr[ti] = 1
+        if ti <= i
+          for k in ti..(i + 1); in_loop[k] = 1; end
+        end
+      end
+      if i + 1 < n_insns; is_ldr[i + 1] = 1; end
+    elif op == 30
+      if i + 1 < n_insns; is_ldr[i + 1] = 1; end
+    end
+  end
+
+  # Track per-parameter safety & usage.
+  p_redef = array i64 arity
+  p_kind = array i64 arity
+  p_bad_use = array i64 arity
+  p_bb0_deref = array i64 arity
+  p_len_cnt = array i64 arity
+  p_ptr_cnt = array i64 arity
+  p_len_lp = array i64 arity
+  p_ptr_lp = array i64 arity
+
+  # Per-instruction rewrite tags:
+  #   tag_kind[i]: 0=keep, 1=skip_dead_arg, 2=mov_len(tag_p[i]), 3=mov_ptr(tag_p[i]),
+  #                4=rw_arg0_to_ptr(tag_p[i]), 5=rw_bid(tag_p[i] holds new bid)
+  tag_kind = array i64 n_insns
+  tag_p = array i64 n_insns
+
+  arg_s = array i64 16
+  arg_i = array i64 16
+  for ai in 0..16; arg_s[ai] = -1; arg_i[ai] = -1; end
+
+  in_bb0 = 1
+  for i in 0..n_insns
+    if i > 0 && is_ldr[i] != 0
+      in_bb0 = 0
+      for ai in 0..16; arg_s[ai] = -1; arg_i[ai] = -1; end
+    end
+    ip = s_pc + (i << 2)
+    op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
+
+    if (__ur_op_defines_dst op) != 0 && dst >= 0 && dst < arity
+      p_redef[dst] = 1
+    end
+
+    if op == 28
+      if dst >= 0 && dst < 16
+        arg_s[dst] = a; arg_i[dst] = i
+      end
+      continue
+    end
+
+    if op == 45
+      a0 = arg_s[0]; a0_i = arg_i[0]
+      hk = 0
+      if a == 2 || a == 3 || a == 4 || a == 5 || a == 204 || a == 206
+        hk = 1
+      elif a == 11 || a == 12 || a == 13 || a == 14 || a == 205 || a == 207
+        hk = 2
+      end
+      for ai in 0..b
+        if ai < 16
+          as_k = arg_s[ai]
+          if as_k >= 0 && as_k < arity && !(ai == 0 && hk != 0)
+            p_bad_use[as_k] = 1
+          end
+        end
+      end
+      if hk != 0 && a0 >= 0 && a0 < arity && a0_i >= 0
+        if p_kind[a0] == 0
+          p_kind[a0] = hk
+        elif p_kind[a0] != hk
+          p_kind[a0] = -1
+        end
+        if in_bb0 != 0; p_bb0_deref[a0] = 1; end
+        if a == 2 || a == 11
+          p_len_cnt[a0] = p_len_cnt[a0] + 1
+          if in_loop[i] != 0; p_len_lp[a0] = 1; end
+          tag_kind[a0_i] = 1; tag_p[a0_i] = a0
+          tag_kind[i] = 2; tag_p[i] = a0
+        elif a == 3 || a == 12
+          p_ptr_cnt[a0] = p_ptr_cnt[a0] + 1
+          if in_loop[i] != 0; p_ptr_lp[a0] = 1; end
+          tag_kind[a0_i] = 1; tag_p[a0_i] = a0
+          tag_kind[i] = 3; tag_p[i] = a0
+        elif a == 204 || a == 205 || a == 206 || a == 207
+          p_ptr_cnt[a0] = p_ptr_cnt[a0] + 1
+          p_ptr_lp[a0] = 1
+          tag_kind[a0_i] = 4; tag_p[a0_i] = a0
+          nb = 208
+          if a == 205; nb = 209
+          elif a == 206; nb = 210
+          elif a == 207; nb = 211
+          end
+          tag_kind[i] = 5; tag_p[i] = nb
+        end
+      end
+      for ai in 0..16; arg_s[ai] = -1; arg_i[ai] = -1; end
+      continue
+    end
+
+    if op == 29
+      for ai in 0..16; arg_s[ai] = -1; arg_i[ai] = -1; end
+      continue
+    end
+
+    if op == 27 || op == 30
+      if dst >= 0 && dst < arity; p_bad_use[dst] = 1; end
+    end
+    if ((op >= 2 && op <= 25) || (op >= 48 && op <= 52) || op == 32 || (op >= 37 && op <= 43) || op == 53) && a >= 0 && a < arity
+      p_bad_use[a] = 1
+    end
+    if ((op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 35 || (op >= 37 && op <= 42) || op == 53) && b >= 0 && b < arity
+      p_bad_use[b] = 1
+    end
+  end
+
+  latch_len = array i64 arity
+  latch_ptr = array i64 arity
+  len_slot = array i64 arity
+  ptr_slot = array i64 arity
+  any_latch = 0
+  next_slot = nl
+  for p in 0..arity
+    if p_redef[p] == 0 && (p_kind[p] == 1 || p_kind[p] == 2) && (p_bb0_deref[p] != 0 || p_bad_use[p] == 0)
+      if p_len_cnt[p] >= 2 || (p_len_cnt[p] >= 1 && p_len_lp[p] != 0)
+        latch_len[p] = 1
+        len_slot[p] = next_slot; next_slot += 1
+        any_latch = 1
+      end
+      if p_ptr_cnt[p] >= 2 || (p_ptr_cnt[p] >= 1 && p_ptr_lp[p] != 0)
+        latch_ptr[p] = 1
+        ptr_slot[p] = next_slot; next_slot += 1
+        any_latch = 1
+      end
+    end
+  end
+  if any_latch == 0; return 0; end
+
+  new_s_pc = vec_len cv
+  for p in 0..arity
+    hk = p_kind[p]
+    if latch_len[p] != 0
+      __ur_emit4 cv 28 0 p 0
+      __ur_emit4 cv 45 len_slot[p] (if hk == 1 then 2 else 11 end) 1
+    end
+    if latch_ptr[p] != 0
+      __ur_emit4 cv 28 0 p 0
+      __ur_emit4 cv 45 ptr_slot[p] (if hk == 1 then 3 else 12 end) 1
+    end
+  end
+
+  old_to_new = array i64 (n_insns + 1)
+  n_hoisted = 0
+  for i in 0..n_insns
+    old_to_new[i] = vec_len cv
+    ip = s_pc + (i << 2)
+    op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
+    tk = tag_kind[i]; tp = tag_p[i]
+    if tk == 1 && ((i + 1 < n_insns && tag_kind[i + 1] == 2 && latch_len[tp] != 0) || (i + 1 < n_insns && tag_kind[i + 1] == 3 && latch_ptr[tp] != 0))
+      continue
+    elif tk == 2 && latch_len[tp] != 0
+      __ur_emit4 cv 2 dst len_slot[tp] 0
+      n_hoisted += 1
+    elif tk == 3 && latch_ptr[tp] != 0
+      __ur_emit4 cv 2 dst ptr_slot[tp] 0
+      n_hoisted += 1
+    elif tk == 4 && latch_ptr[tp] != 0
+      __ur_emit4 cv 28 dst ptr_slot[tp] b
+    elif tk == 5
+      owner_p = -1
+      if i >= 1 && tag_kind[i - 1] == 4; owner_p = tag_p[i - 1]
+      elif i >= 2 && tag_kind[i - 2] == 4; owner_p = tag_p[i - 2]
+      elif i >= 3 && tag_kind[i - 3] == 4; owner_p = tag_p[i - 3]
+      end
+      if owner_p >= 0 && latch_ptr[owner_p] != 0
+        __ur_emit4 cv 45 dst tp b
+        n_hoisted += 1
+      else
+        __ur_emit4 cv op dst a b
+      end
+    else
+      __ur_emit4 cv op dst a b
+    end
+  end
+  new_e_pc = vec_len cv
+  old_to_new[n_insns] = new_e_pc
+
+  pc = new_s_pc
+  while pc < new_e_pc
+    op = cv[pc]
+    if op == 26 || op == 27
+      ti = (cv[pc + 2] - s_pc) >> 2
+      if ti >= 0 && ti <= n_insns
+        cv[pc + 2] = old_to_new[ti]
+      end
+    end
+    pc += 4
+  end
+
+  fpc[fid] = new_s_pc
+  fepc[fid] = new_e_pc
+  floc[fid] = next_slot
+  return n_hoisted
+
+# Step 4B: Self-recursive worker splitting (BuildLang `rec_fastpath.rs` shape).
+# Splits a non-resizing self-recursive function passing collection handle params unchanged into:
+#   - wrapper `fid`: loads `(ptr_k, len_k)` ONCE and tail-delegates to `wfid`
+#   - private worker `wfid`: receives `(orig_params..., ptr_0, len_0, ...)` in registers,
+#     eliminating all per-call header loads (`bytes_len`/`vec_len`/`bytes_ptr`/`vec_ptr`)
+#     and rewriting direct `bytes_get`/`vec_get` to single-compare `ULT` + `208`/`209`!
+io __ur_split_recursive_fn (u:UltraEnv, fid, effects:vec, live_fn:vec, done:vec) effects(read,write,alloc,trap)
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  far:vec = u.fn_arity
+  floc:vec = u.fn_locals
+  s_pc = fpc[fid]
+  e_pc = fepc[fid]
+  n_insns = (e_pc - s_pc) >> 2
+  arity = far[fid]
+  nl = floc[fid]
+  if arity <= 0 || arity > 4 || n_insns < 6 || n_insns > 256 || nl <= 0
+    return 0
+  end
+  if (__ur_fn_is_non_resizing u fid effects) == 0
+    return 0
+  end
+
+  is_ldr = array i64 n_insns
+  is_ldr[0] = 1
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    op = cv[ip]
+    if op == 26 || op == 27
+      ti = (cv[ip + 2] - s_pc) >> 2
+      if ti >= 0 && ti < n_insns; is_ldr[ti] = 1; end
+      if i + 1 < n_insns; is_ldr[i + 1] = 1; end
+    elif op == 30
+      if i + 1 < n_insns; is_ldr[i + 1] = 1; end
+    end
+  end
+
+  p_redef = array i64 arity
+  p_kind = array i64 arity
+  p_bad_use = array i64 arity
+  p_self_kept = array i64 arity
+  p_needs_orig = array i64 arity
+  for p in 0..arity; p_self_kept[p] = 1; end
+
+  w_tag = array i64 n_insns
+  w_val = array i64 n_insns
+  w_idx_s = array i64 n_insns
+
+  arg_s = array i64 16
+  arg_i = array i64 16
+  for ai in 0..16; arg_s[ai] = -1; arg_i[ai] = -1; end
+
+  n_self = 0
+  for i in 0..n_insns
+    if i > 0 && is_ldr[i] != 0
+      for ai in 0..16; arg_s[ai] = -1; arg_i[ai] = -1; end
+    end
+    ip = s_pc + (i << 2)
+    op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
+
+    if (__ur_op_defines_dst op) != 0 && dst >= 0 && dst < arity
+      p_redef[dst] = 1
+    end
+
+    if op == 28
+      if dst >= 0 && dst < 16
+        arg_s[dst] = a; arg_i[dst] = i
+      end
+      continue
+    end
+
+    if op == 29
+      if a == fid
+        if b != arity; return 0; end
+        n_self += 1
+        for p in 0..arity
+          if arg_s[p] != p
+            p_self_kept[p] = 0
+          end
+        end
+        w_tag[i] = 7
+      else
+        for ai in 0..b
+          if ai < 16 && arg_s[ai] >= 0 && arg_s[ai] < arity
+            p_needs_orig[arg_s[ai]] = 1
+          end
+        end
+      end
+      for ai in 0..16; arg_s[ai] = -1; arg_i[ai] = -1; end
+      continue
+    end
+
+    if op == 45
+      a0 = arg_s[0]; a0_i = arg_i[0]
+      hk = 0
+      if a == 2 || a == 3 || a == 4 || a == 5 || a == 204 || a == 206
+        hk = 1
+      elif a == 11 || a == 12 || a == 13 || a == 14 || a == 205 || a == 207
+        hk = 2
+      end
+      for ai in 0..b
+        if ai < 16
+          as_k = arg_s[ai]
+          if as_k >= 0 && as_k < arity && !(ai == 0 && hk != 0)
+            p_bad_use[as_k] = 1
+          end
+        end
+      end
+      if hk != 0 && a0 >= 0 && a0 < arity && a0_i >= 0
+        if p_kind[a0] == 0
+          p_kind[a0] = hk
+        elif p_kind[a0] != hk
+          p_kind[a0] = -1
+        end
+        if a == 2 || a == 11
+          w_tag[a0_i] = 1; w_val[a0_i] = a0
+          w_tag[i] = 2; w_val[i] = a0
+        elif a == 3 || a == 12
+          w_tag[a0_i] = 1; w_val[a0_i] = a0
+          w_tag[i] = 3; w_val[i] = a0
+        elif a == 204 || a == 205 || a == 206 || a == 207
+          w_tag[a0_i] = 4; w_val[a0_i] = a0
+          nb = 208
+          if a == 205; nb = 209
+          elif a == 206; nb = 210
+          elif a == 207; nb = 211
+          end
+          w_tag[i] = 5; w_val[i] = nb
+        elif (a == 4 || a == 13) && arg_s[1] >= 0 && arg_i[1] >= 0 && a0_i >= i - 4 && arg_i[1] >= i - 4
+          w_tag[a0_i] = 1; w_val[a0_i] = a0
+          w_tag[arg_i[1]] = 1; w_val[arg_i[1]] = a0
+          w_tag[i] = 6; w_val[i] = a0; w_idx_s[i] = arg_s[1]
+        else
+          p_needs_orig[a0] = 1
+        end
+      end
+      for ai in 0..16; arg_s[ai] = -1; arg_i[ai] = -1; end
+      continue
+    end
+
+    if op == 27 || op == 30
+      if dst >= 0 && dst < arity; p_bad_use[dst] = 1; end
+    end
+    if ((op >= 2 && op <= 25) || (op >= 48 && op <= 52) || op == 32 || (op >= 37 && op <= 43) || op == 53) && a >= 0 && a < arity
+      p_bad_use[a] = 1
+    end
+    if ((op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 35 || (op >= 37 && op <= 42) || op == 53) && b >= 0 && b < arity
+      p_bad_use[b] = 1
+    end
+  end
+
+  if n_self <= 0; return 0; end
+
+  # Select frozen recursive handle parameters (keep total worker args <= 6 for register ABI!).
+  # When `p_needs_orig[p] == 0`, reuse param slot `p` in-place for `ptr_k` and append ONLY `len_k` (+1 arg)!
+  p_to_h = array i64 arity
+  for p in 0..arity; p_to_h[p] = -1; end
+  h_param = array i64 2
+  h_kind = array i64 2
+  h_ptr_slot = array i64 2
+  h_len_slot = array i64 2
+  h_inplace = array i64 2
+  nh = 0
+  extra_args = 0
+  for p in 0..arity
+    if nh < 2 && p_redef[p] == 0 && p_self_kept[p] != 0 && p_bad_use[p] == 0 && (p_kind[p] == 1 || p_kind[p] == 2)
+      need_extra = if p_needs_orig[p] == 0 then 1 else 2 end
+      if arity + extra_args + need_extra <= 6
+        p_to_h[p] = nh
+        h_param[nh] = p
+        h_kind[nh] = p_kind[p]
+        if need_extra == 1
+          h_inplace[nh] = 1
+          h_ptr_slot[nh] = p
+          h_len_slot[nh] = arity + extra_args
+        else
+          h_inplace[nh] = 0
+          h_ptr_slot[nh] = arity + extra_args
+          h_len_slot[nh] = arity + extra_args + 1
+        end
+        extra_args += need_extra
+        nh += 1
+      end
+    end
+  end
+  if nh == 0; return 0; end
+
+  wfid = u.fn_count
+  shift = extra_args
+  w_arity = arity + shift
+  w_next_slot = nl + shift
+
+  w_s_pc = vec_len cv
+  old_to_new = array i64 (n_insns + 1)
+  w_patch_pc = vec_new 32
+  w_patch_ti = vec_new 32
+
+  for i in 0..n_insns
+    old_to_new[i] = vec_len cv
+    ip = s_pc + (i << 2)
+    op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
+
+    rdst = dst
+    if op != 0 && op != 26 && op != 28 && op != 32 && op != 47 && dst >= arity && dst < nl
+      rdst = dst + shift
+    end
+    ra = a
+    if ((op >= 2 && op <= 25) || (op >= 48 && op <= 52) || op == 28 || op == 32 || (op >= 37 && op <= 43) || op == 47 || op == 53) && a >= arity && a < nl
+      ra = a + shift
+    end
+    rb = b
+    if ((op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 35 || (op >= 37 && op <= 42) || op == 47 || op == 53) && b >= arity && b < nl
+      rb = b + shift
+    end
+
+    tk = w_tag[i]; tv = w_val[i]
+    if tk == 1 && tv >= 0 && tv < arity && p_to_h[tv] >= 0
+      continue
+    elif tk == 2 && tv >= 0 && tv < arity && p_to_h[tv] >= 0
+      hidx = p_to_h[tv]
+      __ur_emit4 cv 2 rdst h_len_slot[hidx] 0
+    elif tk == 3 && tv >= 0 && tv < arity && p_to_h[tv] >= 0
+      hidx = p_to_h[tv]
+      __ur_emit4 cv 2 rdst h_ptr_slot[hidx] 0
+    elif tk == 4 && tv >= 0 && tv < arity && p_to_h[tv] >= 0
+      hidx = p_to_h[tv]
+      __ur_emit4 cv 28 dst h_ptr_slot[hidx] b
+    elif tk == 5
+      owner_p = -1
+      if i >= 1 && w_tag[i - 1] == 4; owner_p = w_val[i - 1]
+      elif i >= 2 && w_tag[i - 2] == 4; owner_p = w_val[i - 2]
+      elif i >= 3 && w_tag[i - 3] == 4; owner_p = w_val[i - 3]
+      end
+      if owner_p >= 0 && p_to_h[owner_p] >= 0
+        __ur_emit4 cv 45 rdst tv b
+      else
+        __ur_emit4 cv op rdst ra rb
+      end
+    elif tk == 6 && tv >= 0 && tv < arity && p_to_h[tv] >= 0
+      hidx = p_to_h[tv]
+      hk = h_kind[hidx]
+      idx_s = w_idx_s[i]
+      r_idx = if idx_s >= arity && idx_s < nl then idx_s + shift else idx_s end
+      use_idx = r_idx
+      if rdst == r_idx
+        use_idx = w_next_slot; w_next_slot += 1
+        __ur_emit4 cv 2 use_idx r_idx 0
+      end
+      t_ok = w_next_slot; w_next_slot += 1
+      __ur_emit4 cv 1 rdst 0 0
+      # 49 = OP_ULT (`(u64)use_idx < (u64)len_param`, single unsigned range check!)
+      __ur_emit4 cv 49 t_ok use_idx h_len_slot[hidx]
+      j_skip = __ur_emit4 cv 27 t_ok 0 0
+      __ur_emit4 cv 28 0 h_ptr_slot[hidx] 0
+      __ur_emit4 cv 28 1 use_idx 0
+      __ur_emit4 cv 45 rdst (if hk == 1 then 208 else 209 end) 2
+      cv[j_skip + 2] = vec_len cv
+    elif tk == 7
+      for k in 0..nh
+        if h_inplace[k] == 0
+          __ur_emit4 cv 28 h_ptr_slot[k] h_ptr_slot[k] 0
+        end
+        __ur_emit4 cv 28 h_len_slot[k] h_len_slot[k] 0
+      end
+      __ur_emit4 cv 29 rdst wfid w_arity
+    else
+      npc = __ur_emit4 cv op rdst ra rb
+      if op == 26 || op == 27
+        ti = (a - s_pc) >> 2
+        vec_push w_patch_pc npc
+        vec_push w_patch_ti ti
+      end
+    end
+  end
+  w_e_pc = vec_len cv
+  old_to_new[n_insns] = w_e_pc
+
+  np = vec_len w_patch_pc
+  for k in 0..np
+    ti = w_patch_ti[k]
+    if ti >= 0 && ti <= n_insns
+      cv[w_patch_pc[k] + 2] = old_to_new[ti]
+    end
+  end
+
+  fnames:bytes = u.fn_names
+  fno:vec = u.fn_name_off
+  fnl:vec = u.fn_name_len
+  w_off = bytes_len fnames
+  orig_off = fno[fid]
+  orig_len = fnl[fid]
+  for k in 0..orig_len
+    bytes_push_u8 fnames (bytes_get fnames (orig_off + k))
+  end
+  bytes_push fnames "__rw"
+  vec_push fno w_off
+  vec_push fnl (orig_len + 4)
+  vec_push fpc w_s_pc
+  vec_push fepc w_e_pc
+  vec_push far w_arity
+  vec_push floc w_next_slot
+  u.fn_count = wfid + 1
+  if effects != 0
+    vec_push effects effects[fid]
+  end
+  if done != 0
+    vec_push done 1
+  end
+  if live_fn != 0
+    vec_push live_fn 1
+  end
+
+  tr_s_pc = vec_len cv
+  tr_next = arity
+  tr_ptr = array i64 2
+  tr_len = array i64 2
+  for k in 0..nh
+    hp = h_param[k]; hk = h_kind[k]
+    ps = tr_next; tr_next += 1
+    ls = tr_next; tr_next += 1
+    tr_ptr[k] = ps; tr_len[k] = ls
+    __ur_emit4 cv 28 0 hp 0
+    __ur_emit4 cv 45 ps (if hk == 1 then 3 else 12 end) 1
+    __ur_emit4 cv 28 0 hp 0
+    __ur_emit4 cv 45 ls (if hk == 1 then 2 else 11 end) 1
+  end
+  for p in 0..arity
+    hidx = p_to_h[p]
+    if hidx >= 0 && h_inplace[hidx] != 0
+      __ur_emit4 cv 28 p tr_ptr[hidx] 0
+    else
+      __ur_emit4 cv 28 p p 0
+    end
+  end
+  for k in 0..nh
+    if h_inplace[k] == 0
+      __ur_emit4 cv 28 h_ptr_slot[k] tr_ptr[k] 0
+    end
+    __ur_emit4 cv 28 h_len_slot[k] tr_len[k] 0
+  end
+  res_s = tr_next; tr_next += 1
+  __ur_emit4 cv 29 res_s wfid w_arity
+  __ur_emit4 cv 30 res_s 0 0
+  tr_e_pc = vec_len cv
+
+  fpc[fid] = tr_s_pc
+  fepc[fid] = tr_e_pc
+  floc[fid] = tr_next
+  return 1
 
 # Independent proof verifier for emitted unchecked collection builtins (`bid == 204..207`).
 # Fails closed (returns 0) if ANY unchecked collection access lacks a valid proof in `res`.
@@ -2056,7 +2681,7 @@ io ultra_range_verify_unchecked_fn (u:UltraEnv, fid, effects:vec, res:UltraRange
 #   2(c) Fold `a % b` -> `a` and `a / b` -> `0` when `0 <= a < b` is proven.
 # Every rewrite is gated on an independent post-fixed-point verification (`ultra_range_verify_fn`).
 # `stats` (optional, may be 0): [0]=bce_elided, [1]=divmod_pow2, [2]=mod_id, [3]=loops_ver, [4]=hoisted, [5]=rec_split, [6]=verify_err.
-io ultra_opt_range_fn (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode) effects(read,write,alloc,trap)
+io __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_fn:vec, done:vec) effects(read,write,alloc,trap)
   res:UltraRangeResult = ultra_range_analyze_fn u fid effects
   if res.valid == 0
     return 0
@@ -2249,7 +2874,31 @@ io ultra_opt_range_fn (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode) e
     end
   end
 
-  return n_bce + n_pow2 + n_mod_id + n_ver
+  # Step 4B: Self-recursive worker splitting (hoists `(ptr, len)` into worker params once at root).
+  n_rec = __ur_split_recursive_fn u fid effects live_fn done
+  if stats != 0
+    stats[5] = stats[5] + n_rec
+  end
+  # Step 4A: Effect-backed frozen `(ptr, len)` latching across read-only regions / outer loops / calls.
+  n_hoist = 0
+  if n_rec == 0
+    n_hoist = __ur_hoist_frozen_fn u fid effects
+    if stats != 0
+      stats[4] = stats[4] + n_hoist
+    end
+  end
+  if verify_mode != 0 && (n_rec > 0 || n_hoist > 0)
+    res4:UltraRangeResult = ultra_range_analyze_fn u fid effects
+    if res4.valid == 0 || (ultra_range_verify_fn u fid effects res4) == 0
+      if stats != 0; stats[6] = stats[6] + 1; end
+      return -1
+    end
+  end
+
+  return n_bce + n_pow2 + n_mod_id + n_ver + n_hoist + n_rec
+
+io ultra_opt_range_fn (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode) effects(read,write,alloc,trap)
+  return __ur_opt_fn_ex u fid effects stats verify_mode 0 0
 
 # Run range optimization once per live function on `u` (idempotent across multi-target emission).
 io ultra_opt_range_env_live (u:UltraEnv, live_fn:vec) effects(read,write,alloc,trap)
@@ -2267,7 +2916,7 @@ io ultra_opt_range_env_live (u:UltraEnv, live_fn:vec) effects(read,write,alloc,t
     if live_fn != 0 && f < (vec_len live_fn) && live_fn[f] == 0
       continue
     end
-    ultra_opt_range_fn u f effects 0 0
+    __ur_opt_fn_ex u f effects 0 0 live_fn done
     done[f] = 1
   end
   return 1

@@ -546,4 +546,131 @@ test range_loop_versioning_plans_and_runtime_fast_slow_paths
   # Slow fallback: r=15 > len=10 => v[14..10]=0, v[9..0]=55
   assert_eq (_ra_ver_countdown v 15) 55
   assert_eq (_ra_ver_countdown 0 5) 0
+
+io _ra_ro_probe (v:vec) -> i64 effects(read)
+  return (vec_get v 0) + (vec_len v)
+
+io _ra_mut_grow (v:vec) -> i64 effects(read,write,alloc)
+  vec_push v 99
+  return vec_len v
+
+io _ra_frozen_across_ro_call (v:vec) -> i64 effects(read)
+  a = vec_len v
+  m = _ra_ro_probe v
+  b = vec_len v
+  return a + m + b
+
+io _ra_not_frozen_across_mut_call (v:vec) -> i64 effects(read,write,alloc)
+  a = vec_len v
+  _ra_mut_grow v
+  b = vec_len v
+  return a * 100 + b
+
+io _ra_rec_vec_sum (v:vec, lo, hi) -> i64 effects(read)
+  if hi - lo <= 4
+    acc = 0
+    i = lo
+    while i < hi
+      acc += vec_get v i
+      i += 1
+    end
+    return acc
+  end
+  mid = (lo + hi) >> 1
+  return (_ra_rec_vec_sum v lo mid) + (_ra_rec_vec_sum v mid hi)
+
+io _ra_rec_tree (v:vec, lo, hi) -> i64 effects(read)
+  if lo >= hi
+    return 0
+  end
+  if lo + 1 == hi
+    return vec_get v lo
+  end
+  mid = (lo + hi) >> 1
+  return (_ra_rec_tree v lo mid) + (_ra_rec_tree v mid hi)
+
+io _ra_rec_chain (v:vec, idx, steps) -> i64 effects(read)
+  if steps <= 0
+    return idx
+  end
+  # Non-tail self-overwrite `idx = vec_get v idx` to exercise `rdst == r_idx` in recursive worker!
+  idx = vec_get v idx
+  return 0 + (_ra_rec_chain v idx (steps - 1))
+
+test range_effect_frozen_hoist_and_recursive_worker_split
+  # 1. Effect-backed frozen hoisting fires across `effects(read)` calls, NOT across `write/alloc` calls.
+  src_ro = bytes_new 512
+  bytes_push src_ro "io h_ro (v:vec) -> i64 effects(read)\n  return vec_get v 0\n"
+  bytes_push src_ro "io f_ro (v:vec) -> i64 effects(read)\n  a = vec_len v\n  m = h_ro v\n  b = vec_len v\n  return a + m + b\n"
+  stats = array i64 8
+  assert_eq (ultra_opt_range_stats (bytes_ptr src_ro) (bytes_len src_ro) stats 1) 1
+  assert_eq (if stats[4] >= 2 then 1 else 0 end) 1
+  assert_eq stats[6] 0
+
+  src_mut = bytes_new 512
+  bytes_push src_mut "io h_mut (v:vec) -> i64 effects(read,write,alloc)\n  vec_push v 1\n  return 0\n"
+  bytes_push src_mut "io f_mut (v:vec) -> i64 effects(read,write,alloc)\n  a = vec_len v\n  h_mut v\n  b = vec_len v\n  return a + b\n"
+  assert_eq (ultra_opt_range_stats (bytes_ptr src_mut) (bytes_len src_mut) stats 1) 1
+  assert_eq stats[4] 0
+  assert_eq stats[6] 0
+
+  # 2. Self-recursive worker splitting fires on non-resizing recursive functions and rejects resizing ones.
+  src_rec = bytes_new 1024
+  bytes_push src_rec "io r_sum (v:vec, lo, hi) -> i64 effects(read)\n"
+  bytes_push src_rec "  if hi - lo <= 4\n    acc = 0\n    i = lo\n    while i < hi\n      acc += vec_get v i\n      i += 1\n    end\n    return acc\n  end\n"
+  bytes_push src_rec "  mid = (lo + hi) >> 1\n  return (r_sum v lo mid) + (r_sum v mid hi)\n"
+  bytes_push src_rec "io r_tree (v:vec, lo, hi) -> i64 effects(read)\n"
+  bytes_push src_rec "  if lo >= hi\n    return 0\n  end\n"
+  bytes_push src_rec "  if lo + 1 == hi\n    return vec_get v lo\n  end\n"
+  bytes_push src_rec "  mid = (lo + hi) >> 1\n  return (r_tree v lo mid) + (r_tree v mid hi)\n"
+  assert_eq (ultra_opt_range_stats (bytes_ptr src_rec) (bytes_len src_rec) stats 1) 1
+  assert_eq stats[5] 2
+  assert_eq stats[6] 0
+
+  src_rec_mut = bytes_new 512
+  bytes_push src_rec_mut "io r_grow (v:vec, n) -> i64 effects(read,write,alloc)\n"
+  bytes_push src_rec_mut "  if n <= 0\n    return vec_len v\n  end\n"
+  bytes_push src_rec_mut "  vec_push v n\n  return (r_grow v (n - 1)) + 1\n"
+  assert_eq (ultra_opt_range_stats (bytes_ptr src_rec_mut) (bytes_len src_rec_mut) stats 1) 1
+  assert_eq stats[5] 0
+  assert_eq stats[6] 0
+
+  # 3. Runtime tests: frozen hoist across read-only call vs non-frozen across mutating call!
+  v = vec_new 16
+  for i in 0..10
+    vec_push v ((i + 1) * 10)
+  end
+  # len=10, _ra_ro_probe=10+10=20, len=10 => 40
+  assert_eq (_ra_frozen_across_ro_call v) 40
+  # Before mut call len=10, after vec_push len=11 => 1011 (proves len was NOT stale!)
+  assert_eq (_ra_not_frozen_across_mut_call v) 1011
+  assert_eq (vec_len v) 11
+
+  # 4. Runtime tests: recursive worker split (in-bounds, OOB, empty, null)!
+  v2 = vec_new 32
+  for i in 0..20
+    vec_push v2 (i + 1)
+  end
+  # Sum 1..20 = 210 (both loop-leaf and scalar-leaf recursive trees!)
+  assert_eq (_ra_rec_vec_sum v2 0 20) 210
+  assert_eq (_ra_rec_vec_sum v2 0 30) 210
+  assert_eq (_ra_rec_vec_sum v2 (-5) 20) 210
+  assert_eq (_ra_rec_vec_sum 0 0 16) 0
+
+  assert_eq (_ra_rec_tree v2 0 20) 210
+  assert_eq (_ra_rec_tree v2 0 30) 210
+  assert_eq (_ra_rec_tree v2 (-5) 20) 210
+  assert_eq (_ra_rec_tree 0 0 16) 0
+
+  # Self-overwrite `idx = vec_get v idx` chain: v_ch = [1, 2, 3, 0]
+  v_ch = vec_new 4
+  vec_push v_ch 1
+  vec_push v_ch 2
+  vec_push v_ch 3
+  vec_push v_ch 0
+  assert_eq (_ra_rec_chain v_ch 0 1) 1
+  assert_eq (_ra_rec_chain v_ch 0 3) 3
+  assert_eq (_ra_rec_chain v_ch 0 4) 0
+  # OOB index returns 0 safely then chains 0 -> 1 -> 2
+  assert_eq (_ra_rec_chain v_ch 99 3) 2
 end
