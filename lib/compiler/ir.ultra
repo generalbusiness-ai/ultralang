@@ -2079,6 +2079,19 @@ fn __u_mb_pop_depth (c:__UComp, depth) effects(read,write,alloc)
 // StructA vs StructB, bytes vs vec/map/struct, payload enums) while keeping i64 (0) interoperable for legacy code & null checks.
 fn __u_kinds_compat (c:__UComp, exp_k, got_k) effects(read)
   if exp_k == got_k; return 1; end
+  // String literals (`19`) and byte slices (`20`) are raw byte pointers, never `bytes`/`vec`/`map`/array/struct handles!
+  if got_k == 19 || got_k == 20
+    if exp_k == 0 || (__u_is_narrow_int_kind exp_k) != 0 || exp_k == 19 || exp_k == 20; return 1; end
+    if (__u_is_struct_kind exp_k) != 0
+      src_rc_s:vec = c.struct_is_repr_c
+      sid_s = exp_k - 100
+      if sid_s < (vec_len src_rc_s) && src_rc_s[sid_s] != 0; return 1; end
+    end
+    return 0
+  end
+  if exp_k == 19 || exp_k == 20
+    return if got_k == 0 || (__u_is_narrow_int_kind got_k) != 0 then 1 else 0 end
+  end
   if (__u_is_aref_kind exp_k) != 0; return 0; end
   if (__u_is_aref_kind got_k) != 0; return 0; end
   if (__u_is_payload_enum_kind c exp_k) != 0; return 0; end
@@ -2145,7 +2158,28 @@ fn __u_append_kind_name (c:__UComp, out:bytes, k) effects(read,write,alloc)
   if k == 16; bytes_push out "u32[]"; return 0; end
   if k == 17; bytes_push out "f64"; return 0; end
   if k == 18; bytes_push out "f64[]"; return 0; end
+  if k == 19; bytes_push out "str"; return 0; end
+  if k == 20; bytes_push out "slice"; return 0; end
   bytes_push out "i64"
+  return 0
+
+fn __u_eff_kind (got_k, got_sid) -> i64 effects(pure)
+  if got_k == 0
+    if got_sid >= 0; return 19; end
+    if got_sid <= -1000; return 20; end
+  end
+  return got_k
+
+fn __u_err_shadowed_builtin (c:__UComp, np, nl) effects(read,write,alloc)
+  em = bytes_new 128
+  bytes_push em "built-in '"
+  bytes_push em np nl
+  bytes_push em "' is shadowed by function '"
+  bytes_push em np nl
+  bytes_push em "'; rename the function or use explicit 'call "
+  bytes_push em np nl
+  bytes_push em " ...'"
+  __u_err_bytes c em
   return 0
 
 fn __u_parse_type (c:__UComp, s_idx, e_idx) effects(read,write,alloc,trap)
@@ -2337,8 +2371,25 @@ fn __u_parse_type (c:__UComp, s_idx, e_idx) effects(read,write,alloc,trap)
       if sid_a >= 0; return 100 + sid_a; end
       eid_a = __u_alias_sym_get c t_mid_ty c.enum_map sp_ty sl_ty -1
       if eid_a >= 0; return 0 - 1000 - eid_a; end
+      em_a = bytes_new 80
+      bytes_push em_a "unknown type '"
+      bytes_push em_a tp tl
+      bytes_push_u8 em_a '.'
+      bytes_push em_a sp_ty sl_ty
+      bytes_push_u8 em_a '\''
+      __u_err_bytes c em_a
       return 0
     end
+    em_ma = bytes_new 80
+    bytes_push em_ma "unknown module alias '"
+    bytes_push em_ma tp tl
+    bytes_push em_ma "' in type"
+    __u_err_bytes c em_ma
+    return 0
+  end
+  // Named range type: `LO..HI`
+  if s_idx + 2 < e_idx && (__u_tok_kind c (s_idx + 1)) == 5 && (__u_tok_eq c (s_idx + 1) ".." 2) != 0
+    return 0
   end
   sid = __u_sym_get c c.struct_map tp tl -1
   if sid >= 0
@@ -2348,6 +2399,15 @@ fn __u_parse_type (c:__UComp, s_idx, e_idx) effects(read,write,alloc,trap)
   if eid >= 0
     return -1000 - eid
   end
+  // Built-in scalar/opaque types represented as i64 (kind 0)
+  if (__u_tok_eq c s_idx "i64" 3) != 0 || (__u_tok_eq c s_idx "u64" 3) != 0 || (__u_tok_eq c s_idx "b1" 2) != 0 || (__u_tok_eq c s_idx "bool" 4) != 0 || (__u_tok_eq c s_idx "str" 3) != 0 || (__u_tok_eq c s_idx "Str" 3) != 0 || (__u_tok_eq c s_idx "ptr" 3) != 0 || (__u_tok_eq c s_idx "void" 4) != 0 || (__u_tok_eq c s_idx "int" 3) != 0 || (__u_tok_eq c s_idx "usize" 5) != 0 || (__u_tok_eq c s_idx "isize" 5) != 0 || (__u_tok_eq c s_idx "Ref" 3) != 0
+    return 0
+  end
+  em_ut = bytes_new 80
+  bytes_push em_ut "unknown type '"
+  bytes_push em_ut tp tl
+  bytes_push_u8 em_ut '\''
+  __u_err_bytes c em_ut
   return 0
 
 fn __u_field_kind (c:__UComp, sid, fp, fl) effects(read,write,alloc)
@@ -3902,14 +3962,15 @@ fn __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
   end
   for ai in 0..arity
     exp_k = fpk[poff + ai]
-    if (__u_kinds_compat c exp_k akinds[ai]) == 0
+    got_ak = __u_eff_kind akinds[ai] asids[ai]
+    if (__u_kinds_compat c exp_k got_ak) == 0
       em = bytes_new 128
       bytes_push em "argument type mismatch in call to '"
       bytes_push em np nl
       bytes_push em "': expected "
       __u_append_kind_name c em exp_k
       bytes_push em ", got "
-      __u_append_kind_name c em akinds[ai]
+      __u_append_kind_name c em got_ak
       __u_err_bytes c em
       return 0
     end
@@ -4354,6 +4415,7 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
     nl = __u_tok_len c pos
     // Prefix unary ops (guard against local variable shadowing!) — support both `op x` and `op(x)`
     if (__u_tok_eq c pos "neg" 3) != 0 && (map_has c.loc_map np nl) == 0
+      if (__u_sym_has c c.fn_map np nl) != 0; __u_err_shadowed_builtin c np nl; return 0; end
       a = 0
       if (__u_is_call_paren c (pos + 1) end_pos) != 0
         pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
@@ -4368,6 +4430,7 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
       return dst
     end
     if (__u_tok_eq c pos "not" 3) != 0 && (map_has c.loc_map np nl) == 0
+      if (__u_sym_has c c.fn_map np nl) != 0; __u_err_shadowed_builtin c np nl; return 0; end
       a = 0
       if (__u_is_call_paren c (pos + 1) end_pos) != 0
         pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
@@ -4382,6 +4445,7 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
       return dst
     end
     if (__u_tok_eq c pos "abs" 3) != 0 && (map_has c.loc_map np nl) == 0
+      if (__u_sym_has c c.fn_map np nl) != 0; __u_err_shadowed_builtin c np nl; return 0; end
       a = 0
       if (__u_is_call_paren c (pos + 1) end_pos) != 0
         pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
@@ -4396,6 +4460,7 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
       return dst
     end
     if (__u_tok_eq c pos "bswap" 5) != 0 && (map_has c.loc_map np nl) == 0
+      if (__u_sym_has c c.fn_map np nl) != 0; __u_err_shadowed_builtin c np nl; return 0; end
       a = 0
       if (__u_is_call_paren c (pos + 1) end_pos) != 0
         pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
@@ -4512,6 +4577,7 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
       return dst
     end
     if (__u_tok_eq c pos "sel" 3) != 0 && (map_has c.loc_map np nl) == 0
+      if (__u_sym_has c c.fn_map np nl) != 0; __u_err_shadowed_builtin c np nl; return 0; end
       sc = 0; sa = 0; sb = 0
       if (__u_is_call_paren c (pos + 1) end_pos) != 0
         pa_s = vec_new 4; pa_k = vec_new 4; pa_sid = vec_new 4
@@ -4889,6 +4955,7 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
     end
     // `alloc <Struct>` or `new <Struct>` (supports `<alias>.<Struct>` and module-private structs!)
     if ((__u_tok_eq c pos "alloc" 5) != 0 || (__u_tok_eq c pos "new" 3) != 0) && (map_has c.loc_map np nl) == 0
+      if (__u_sym_has c c.fn_map np nl) != 0; __u_err_shadowed_builtin c np nl; return 0; end
       si_st = array i64 2
       __u_resolve_sym_tok c c.struct_map (pos + 1) end_pos si_st
       if c.had_err != 0; return 0; end
@@ -5099,6 +5166,7 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
     // Prefix binary ops (only if followed by args, not when shadowed by local) — support `op a b` and `op(a, b)`
     pbin = __u_prefix_binop c pos
     if pbin != 0 && (map_has c.loc_map np nl) == 0
+      if (__u_sym_has c c.fn_map np nl) != 0; __u_err_shadowed_builtin c np nl; return 0; end
       if (__u_is_call_paren c (pos + 1) end_pos) != 0
         pa_s = vec_new 4; pa_k = vec_new 4; pa_sid = vec_new 4
         if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 2 || c.had_err != 0
@@ -8352,7 +8420,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       c.expected_kind = lkind
       rhs = __u_parse_expr c c.tcnt 1
       c.expected_kind = 0
-      rhs_k = c.last_expr_kind
+      rhs_k = __u_eff_kind c.last_expr_kind c.last_str_id
       rhs_vp = c.last_var_ptr; rhs_vl = c.last_var_len
       if c.had_err != 0; return 0; end
       if c.tpos != c.tcnt
@@ -8406,7 +8474,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
   end
 
   // 2 & 3. Generalized chained LHS assignment: `a.b.c = rhs`, `a.b[i] = rhs`, `view(Hdr, p).f = rhs`, `p.arr[i] = rhs`, `m[k] = v`!
-  if c.tcnt >= 5 && (__u_tok_kind c 0) == 1
+  if c.tcnt >= 5 && (__u_tok_kind c 0) == 1 && (__u_tok_eq c 0 "else" 4) == 0 && (__u_tok_eq c 0 "defer" 5) == 0 && (__u_tok_eq c 0 "errdefer" 8) == 0
     asgn_pos = -1
     asgn_cop = 0
     pd_a = 0; bd_a = 0
@@ -8459,7 +8527,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         c.expected_kind = if asgn_cop == 0 then fk else 0 end
         rhs = __u_parse_expr c c.tcnt 1
         c.expected_kind = 0
-        rhs_k = c.last_expr_kind
+        rhs_k = __u_eff_kind c.last_expr_kind c.last_str_id
         if c.had_err != 0; return 0; end
         if c.tpos != c.tcnt
           __u_err c "unexpected trailing tokens in field assign" 42
@@ -8809,7 +8877,15 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       if (__u_is_narrow_int_kind inferred_k) == 0 && !(inferred_k == 2 && old_lk >= 2000000 && old_lk < 3000000) && !(inferred_k == 3 && old_lk >= 3000000 && old_lk < 4000000)
         map_set_i64 c.loc_kind lp ll inferred_k
       end
-    elif (__u_is_aref_kind old_lk) != 0
+    elif c.last_str_id >= 0
+      if old_lk == 0 || old_lk == 19 || old_lk == 20
+        map_set_i64 c.loc_kind lp ll 19
+      end
+    elif c.last_str_id <= -1000
+      if old_lk == 0 || old_lk == 19 || old_lk == 20
+        map_set_i64 c.loc_kind lp ll 20
+      end
+    elif (__u_is_aref_kind old_lk) != 0 || old_lk == 19 || old_lk == 20
       map_set_i64 c.loc_kind lp ll 0
     end
     __u_emit c 2 lslot rhs 0
@@ -9403,7 +9479,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         p_s = src_s
         n_s = __u_alloc_tmp c
         __u_emit c 1 n_s fln_u[aid_u] 0
-      elif src_k == 0
+      elif src_k == 0 || src_k == 19
         p_s = src_s
         n_s = __u_alloc_tmp c
         __u_emit c 28 0 src_s 0
