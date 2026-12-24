@@ -207,3 +207,175 @@ test addr_reuse_rmw_and_paired_read_write
   assert_eq (_ng_ptr_rmw_u8 p 4 3) 11
   assert_eq p[0] 9
   assert_eq (_ng_ptr_rmw_u8 0 4 3) 0
+
+io _ng_fill_u8_zero (buf:u8[], s, e) # @effects(read,write)
+  j = s
+  while j < e
+    buf[j] = 0
+    j += 1
+  end
+  return j
+
+io _ng_fill_u8_val (buf:u8[], s, e, v) # @effects(read,write)
+  j = s
+  while j < e
+    buf[j] = v
+    j += 1
+  end
+  return j
+
+io _ng_fill_i64_zero (buf:i64[], s, e) # @effects(read,write)
+  j = s
+  while j < e
+    buf[j] = 0
+    j += 1
+  end
+  return j
+
+io _ng_fill_i32_zero (buf:i32[], s, e) # @effects(read,write)
+  j = s
+  while j < e
+    buf[j] = 0
+    j += 1
+  end
+  return j
+
+io _ng_scan_gt (buf:u8[], s, e, thr, init_any) # @effects(read)
+  any = init_any
+  j = s
+  while j < e
+    if buf[j] > thr
+      any = 77
+    end
+    j += 1
+  end
+  return any * 1000 + j
+
+io _ng_scan_ge (buf:u8[], s, e, thr, init_any) # @effects(read)
+  any = init_any
+  j = s
+  while j < e
+    if buf[j] >= thr
+      any = 99
+    end
+    j += 1
+  end
+  return any * 1000 + j
+
+test simd_memset_and_loop_idioms
+  # 1. Runtime mem_set across all tail/SIMD boundaries with canaries and null/neg-len guards
+  lens = array i64 16
+  lens[0] = 0; lens[1] = 1; lens[2] = 7; lens[3] = 8
+  lens[4] = 9; lens[5] = 15; lens[6] = 16; lens[7] = 17
+  lens[8] = 31; lens[9] = 32; lens[10] = 63; lens[11] = 64
+  lens[12] = 65; lens[13] = 128; lens[14] = 129; lens[15] = 255
+  buf = array u8 270
+  for li in 0..16
+    n = lens[li]
+    # Fill entire buffer with canary 0xCC
+    k = 0
+    while k < 270
+      buf[k] = 0xCC
+      k += 1
+    end
+    # Fill [3 .. 3+n) via mem_set with value 0x15A (must truncate to 0x5A)
+    mem_set (buf + 3) 0x15A n
+    assert_eq buf[2] 0xCC
+    assert_eq buf[3 + n] 0xCC
+    k = 0
+    while k < n
+      assert_eq buf[3 + k] 0x5A
+      k += 1
+    end
+    # Zero-fill [3 .. 3+n) via Idiom 3A
+    r = _ng_fill_u8_zero buf 3 (3 + n)
+    assert_eq r (3 + n)
+    assert_eq buf[2] 0xCC
+    assert_eq buf[3 + n] 0xCC
+    k = 0
+    while k < n
+      assert_eq buf[3 + k] 0
+      k += 1
+    end
+    # Non-zero runtime-val fill [3 .. 3+n) via Idiom 3A
+    r2 = _ng_fill_u8_val buf 3 (3 + n) 0xA7
+    assert_eq r2 (3 + n)
+    assert_eq buf[2] 0xCC
+    assert_eq buf[3 + n] 0xCC
+    k = 0
+    while k < n
+      assert_eq buf[3 + k] 0xA7
+      k += 1
+    end
+  end
+  # mem_set null and negative len no-ops
+  assert_eq (mem_set 0 0x5A 64) 0
+  assert_eq (mem_set buf 0x5A (-5)) 0
+  # Empty & reversed range must leave j unchanged; null ptr with s < e must still advance j to e
+  assert_eq (_ng_fill_u8_zero buf 10 10) 10
+  assert_eq (_ng_fill_u8_zero buf 15 10) 15
+  assert_eq (_ng_fill_u8_zero 0 3 70) 70
+  assert_eq (_ng_fill_u8_val 0 3 70 0x42) 70
+
+  # 2. Idiom 3A on i64[] and i32[] zero-fill
+  a64 = array i64 20
+  for i in 0..20
+    a64[i] = i + 100
+  end
+  assert_eq (_ng_fill_i64_zero a64 2 18) 18
+  assert_eq a64[1] 101
+  assert_eq a64[2] 0
+  assert_eq a64[17] 0
+  assert_eq a64[18] 118
+  assert_eq (_ng_fill_i64_zero 0 2 18) 18
+
+  a32 = array i32 25
+  for i in 0..25
+    a32[i] = i + 50
+  end
+  assert_eq (_ng_fill_i32_zero a32 1 22) 22
+  assert_eq a32[0] 50
+  assert_eq a32[1] 0
+  assert_eq a32[21] 0
+  assert_eq a32[22] 72
+
+  # 3. Idiom 3B: threshold scan (> and >=) across SIMD/tail/unsigned/edge-case boundaries
+  sb = array u8 160
+  for li in 0..15
+    n = lens[li]
+    if n > 140
+      n = 131
+    end
+    _ng_fill_u8_val sb 0 160 10
+    # Put high bytes right outside [5 .. 5+n) to ensure scan never over-reads!
+    sb[4] = 255
+    sb[5 + n] = 255
+    # Exact threshold == 10: > must MISS (preserve init_any=42), >= must HIT (99) if n > 0
+    assert_eq (_ng_scan_gt sb 5 (5 + n) 10 42) (42 * 1000 + (5 + n))
+    if n > 0
+      assert_eq (_ng_scan_ge sb 5 (5 + n) 10 42) (99 * 1000 + (5 + n))
+      # Plant a single byte = 200 (tests unsigned > 127!) at first, middle, and last positions
+      sb[5] = 200
+      assert_eq (_ng_scan_gt sb 5 (5 + n) 199 42) (77 * 1000 + (5 + n))
+      assert_eq (_ng_scan_gt sb 5 (5 + n) 200 42) (42 * 1000 + (5 + n))
+      assert_eq (_ng_scan_ge sb 5 (5 + n) 200 42) (99 * 1000 + (5 + n))
+      sb[5] = 10
+      sb[5 + n - 1] = 255
+      assert_eq (_ng_scan_gt sb 5 (5 + n) 254 42) (77 * 1000 + (5 + n))
+      assert_eq (_ng_scan_gt sb 5 (5 + n) 255 42) (42 * 1000 + (5 + n))
+      assert_eq (_ng_scan_ge sb 5 (5 + n) 255 42) (99 * 1000 + (5 + n))
+      assert_eq (_ng_scan_ge sb 5 (5 + n) 256 42) (42 * 1000 + (5 + n))
+      sb[5 + n - 1] = 10
+    end
+  end
+  # Negative threshold, empty range, and null pointer semantics!
+  _ng_fill_u8_zero sb 0 160
+  assert_eq (_ng_scan_gt sb 5 75 (-1) 42) (77 * 1000 + 75)
+  assert_eq (_ng_scan_ge sb 5 75 0 42) (99 * 1000 + 75)
+  assert_eq (_ng_scan_gt sb 10 10 (-1) 42) (42 * 1000 + 10)
+  assert_eq (_ng_scan_ge sb 15 10 (-1) 42) (42 * 1000 + 15)
+  assert_eq (_ng_scan_gt 0 5 75 (-1) 42) (77 * 1000 + 75)
+  assert_eq (_ng_scan_gt 0 5 75 0 42) (42 * 1000 + 75)
+  assert_eq (_ng_scan_ge 0 5 75 0 42) (99 * 1000 + 75)
+  assert_eq (_ng_scan_ge 0 5 75 1 42) (42 * 1000 + 75)
+

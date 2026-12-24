@@ -364,6 +364,21 @@ io _na_stp_q (code:bytes, qt1, qt2, rn, simm_bytes) # @effects(read,write,alloc)
   arm64_emit code insn
   return 0
 
+io _na_str_q (code:bytes, qt, rn, imm_bytes) # @effects(read,write,alloc)
+  insn = 0x3D800000 | (((imm_bytes >> 4) & 0xFFF) << 10) | ((rn & 31) << 5) | (qt & 31)
+  arm64_emit code insn
+  return 0
+
+io _na_umax_16b (code:bytes, vd, vn, vm) # @effects(read,write,alloc)
+  insn = 0x6E206400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+  arm64_emit code insn
+  return 0
+
+io _na_umaxv_16b (code:bytes, bd, vn) # @effects(read,write,alloc)
+  insn = 0x6E30A800 | ((vn & 31) << 5) | (bd & 31)
+  arm64_emit code insn
+  return 0
+
 io _na_dup_16b (code:bytes, vd, rn) # @effects(read,write,alloc)
   insn = 0x4E010C00 | ((rn & 31) << 5) | (vd & 31)
   arm64_emit code insn
@@ -1314,13 +1329,59 @@ io __na_emit_runtime (na:__UNative) # @effects(read,write,alloc)
   arm64_movz code 0 0 0
   arm64_ret code
 
-  # --- rid 22: __rt_mem_set(x0=dst, x1=byte, x2=len) -> 0 ---
+  # --- rid 22: __rt_mem_set(x0=dst, x1=byte, x2=len) -> 0 (64B + 16B NEON + overlapping tail) ---
   rto[22] = bytes_len code
   j_ms0 = bytes_len code
   arm64_cbz code 0 0
   arm64_cmp_imm code 2 0
   j_ms1 = bytes_len code
   arm64_b_cond code 13 0
+  arm64_cmp_imm code 2 16
+  j_ms_lt16 = bytes_len code
+  arm64_b_cond code 11 0
+  _na_dup_16b code 0 1
+  arm64_movz code 9 0 0
+  arm64_cmp_imm code 2 64
+  j_ms_lt64 = bytes_len code
+  arm64_b_cond code 11 0
+  arm64_sub_imm code 10 2 64
+  ms_lp64 = bytes_len code
+  arm64_add code 11 0 9
+  _na_stp_q code 0 0 11 0
+  _na_stp_q code 0 0 11 32
+  arm64_add_imm code 9 9 64
+  arm64_cmp code 9 10
+  arm64_b_cond code 13 (ms_lp64 - (bytes_len code))
+  arm64_patch_b_cond code j_ms_lt64 11 (bytes_len code)
+  arm64_sub_imm code 10 2 16
+  ms_lp16 = bytes_len code
+  arm64_cmp code 9 10
+  j_ms_t16 = bytes_len code
+  arm64_b_cond code 12 0
+  arm64_add code 11 0 9
+  _na_str_q code 0 11 0
+  arm64_add_imm code 9 9 16
+  arm64_b code (ms_lp16 - (bytes_len code))
+  arm64_patch_b_cond code j_ms_t16 12 (bytes_len code)
+  arm64_cmp code 9 2
+  j_ms_d16 = bytes_len code
+  arm64_b_cond code 10 0
+  arm64_add code 11 0 10
+  _na_str_q code 0 11 0
+  j_ms_b16 = bytes_len code
+  arm64_b code 0
+  arm64_patch_b_cond code j_ms_lt16 11 (bytes_len code)
+  arm64_cmp_imm code 2 8
+  j_ms_lt8 = bytes_len code
+  arm64_b_cond code 11 0
+  _na_dup_16b code 0 1
+  _na_fmov_x_d code 10 0
+  arm64_str code 10 0 0
+  arm64_sub_imm code 11 2 8
+  arm64_str_reg code 10 0 11
+  j_ms_b8 = bytes_len code
+  arm64_b code 0
+  arm64_patch_b_cond code j_ms_lt8 11 (bytes_len code)
   arm64_movz code 9 0 0
   ms_lp = bytes_len code
   arm64_cmp code 9 2
@@ -1332,6 +1393,9 @@ io __na_emit_runtime (na:__UNative) # @effects(read,write,alloc)
   ms_done = bytes_len code
   arm64_patch_cbz code j_ms0 0 ms_done
   arm64_patch_b_cond code j_ms1 13 ms_done
+  arm64_patch_b_cond code j_ms_d16 10 ms_done
+  arm64_patch_b code j_ms_b16 ms_done
+  arm64_patch_b code j_ms_b8 ms_done
   arm64_patch_b_cond code j_ms2 10 ms_done
   arm64_movz code 0 0 0
   arm64_ret code
@@ -11697,7 +11761,379 @@ io __na_emit_fn (u:UltraEnv, na:__UNative, fid) # @effects(read,write,alloc,trap
     emit_store_res = 0
     is_u32_res = 0
 
-    if op == 1
+    # Lever 3: Simple Loop Idiom Vectorization (NEON 64B/16B fill & threshold scan)!
+    did_loop_idiom = 0
+    if is_target[idx] != 0 && op == 10 && fuse_ret == 0 && fuse_mov == 0
+      em_end_idx = (em_end_pc - start_pc) >> 2
+      if idx + 4 < em_end_idx && is_target[idx + 1] == 0 && cv[pc + 4] == 27 && cv[pc + 5] == dst && dst >= ar && dst < nl && def_cnt[dst] == 1 && use_cnt[dst] == 1
+        li_exit = (cv[pc + 6] - start_pc) >> 2
+        if li_exit > idx + 3 && li_exit <= em_end_idx && is_target[li_exit - 1] == 0 && cv[start_pc + ((li_exit - 1) << 2)] == 26 && ((cv[start_pc + ((li_exit - 1) << 2) + 2] - start_pc) >> 2) == idx
+          j_s = a
+          e_s = b
+          # Find first non-skipped-const instruction inside loop body.
+          bi1 = idx + 2
+          while bi1 < (li_exit - 1) && is_target[bi1] == 0
+            b1pc = start_pc + (bi1 << 2)
+            if cv[b1pc] == 1 && cv[b1pc + 1] >= ar && cv[b1pc + 1] < nl && skip_const[cv[b1pc + 1]] != 0
+              bi1 += 1
+            else
+              break
+            end
+          end
+          if bi1 < (li_exit - 2) && is_target[bi1] == 0
+            b1pc = start_pc + (bi1 << 2)
+            b1op = cv[b1pc]
+            # --- Idiom 3A: `while j < e: arr[j] = val; j += 1; end` (u8 any val, i32/i64 const 0) ---
+            if (b1op == 40 || b1op == 38 || b1op == 42) && cv[b1pc + 2] == j_s
+              arr_s = cv[b1pc + 1]
+              val_s = cv[b1pc + 3]
+              if arr_s >= 0 && arr_s < nl && val_s >= 0 && val_s < nl && arr_s != j_s && e_s != j_s && val_s != j_s
+                val_is_z = 0
+                if (const_seen[val_s] == const_gen || const_seen[val_s] == (-1)) && const_val[val_s] == 0
+                  val_is_z = 1
+                elif skip_const[val_s] != 0 && const_def_idx[val_s] >= 0 && cv[start_pc + (const_def_idx[val_s] << 2)] == 1 && cv[start_pc + (const_def_idx[val_s] << 2) + 2] == 0
+                  val_is_z = 1
+                end
+                if b1op == 40 || val_is_z != 0
+                  bi2 = bi1 + 1
+                  while bi2 < (li_exit - 1) && is_target[bi2] == 0
+                    b2pc = start_pc + (bi2 << 2)
+                    if cv[b2pc] == 1 && cv[b2pc + 1] >= ar && cv[b2pc + 1] < nl && skip_const[cv[b2pc + 1]] != 0
+                      bi2 += 1
+                    else
+                      break
+                    end
+                  end
+                  if bi2 == (li_exit - 2) && is_target[bi2] == 0
+                    b2pc = start_pc + (bi2 << 2)
+                    if cv[b2pc] == 3 && cv[b2pc + 1] == j_s
+                      st_s = if cv[b2pc + 2] == j_s then cv[b2pc + 3] elif cv[b2pc + 3] == j_s then cv[b2pc + 2] else (-1) end
+                      st_one = 0
+                      if st_s >= 0 && st_s < nl
+                        if (const_seen[st_s] == const_gen || const_seen[st_s] == (-1)) && const_val[st_s] == 1
+                          st_one = 1
+                        elif skip_const[st_s] != 0 && const_def_idx[st_s] >= 0 && cv[start_pc + (const_def_idx[st_s] << 2)] == 1 && cv[start_pc + (const_def_idx[st_s] << 2) + 2] == 1
+                          st_one = 1
+                        end
+                      end
+                      if st_one != 0
+                        # Emit NEON vectorized fill!
+                        r_j = __na_load_op na j_s 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                        r_e = __na_load_op na e_s 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                        arm64_sub code 10 r_e r_j
+                        arm64_cmp_imm code 10 0
+                        j_fl_done = bytes_len code
+                        arm64_b_cond code 13 0
+                        r_arr = __na_load_op na arr_s 12 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                        arr_nn = if is_nonnull[arr_s] != 0 || nn_gen[arr_s] == const_gen then 1 else 0 end
+                        j_fl_null = (-1)
+                        if arr_nn == 0
+                          j_fl_null = bytes_len code
+                          arm64_cbz code r_arr 0
+                        end
+                        if b1op == 40
+                          arm64_add code 9 r_arr r_j
+                        elif b1op == 42
+                          arm64_lsl_imm code 11 r_j 2
+                          arm64_add code 9 r_arr 11
+                          arm64_lsl_imm code 10 10 2
+                        else
+                          arm64_lsl_imm code 11 r_j 3
+                          arm64_add code 9 r_arr 11
+                          arm64_lsl_imm code 10 10 3
+                        end
+                        r_vb = 31
+                        if val_is_z != 0
+                          _na_eor_16b code 0 0 0
+                        elif skip_const[val_s] != 0 && const_def_idx[val_s] >= 0 && cv[start_pc + (const_def_idx[val_s] << 2)] == 1
+                          arm64_mov_imm64 code 11 (cv[start_pc + (const_def_idx[val_s] << 2) + 2] & 255)
+                          r_vb = 11
+                          _na_dup_16b code 0 11
+                        else
+                          r_vb = __na_load_op na val_s 11 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                          _na_dup_16b code 0 r_vb
+                        end
+                        arm64_cmp_imm code 10 64
+                        j_fl_lt64 = bytes_len code
+                        arm64_b_cond code 11 0
+                        fl_lp64 = bytes_len code
+                        _na_stp_q code 0 0 9 0
+                        _na_stp_q code 0 0 9 32
+                        arm64_add_imm code 9 9 64
+                        arm64_sub_imm code 10 10 64
+                        j_fl_z64 = bytes_len code
+                        arm64_cbz code 10 0
+                        arm64_cmp_imm code 10 64
+                        arm64_b_cond code 10 (fl_lp64 - (bytes_len code))
+                        arm64_patch_b_cond code j_fl_lt64 11 (bytes_len code)
+                        arm64_cmp_imm code 10 16
+                        j_fl_lt16 = bytes_len code
+                        arm64_b_cond code 11 0
+                        fl_lp16 = bytes_len code
+                        _na_str_q code 0 9 0
+                        arm64_add_imm code 9 9 16
+                        arm64_sub_imm code 10 10 16
+                        j_fl_z16 = bytes_len code
+                        arm64_cbz code 10 0
+                        arm64_cmp_imm code 10 16
+                        arm64_b_cond code 10 (fl_lp16 - (bytes_len code))
+                        arm64_patch_b_cond code j_fl_lt16 11 (bytes_len code)
+                        arm64_cmp_imm code 10 8
+                        j_fl_lt8 = bytes_len code
+                        arm64_b_cond code 11 0
+                        if val_is_z != 0
+                          arm64_str code 31 9 0
+                        else
+                          _na_fmov_x_d code 12 0
+                          arm64_str code 12 9 0
+                        end
+                        arm64_add_imm code 9 9 8
+                        arm64_sub_imm code 10 10 8
+                        j_fl_z8 = bytes_len code
+                        arm64_cbz code 10 0
+                        arm64_patch_b_cond code j_fl_lt8 11 (bytes_len code)
+                        j_fl_z1 = bytes_len code
+                        arm64_cbz code 10 0
+                        fl_lp1 = bytes_len code
+                        arm64_strb code r_vb 9 0
+                        arm64_add_imm code 9 9 1
+                        arm64_sub_imm code 10 10 1
+                        arm64_cbnz code 10 (fl_lp1 - (bytes_len code))
+                        fl_setj = bytes_len code
+                        if j_fl_null >= 0; arm64_patch_cbz code j_fl_null r_arr fl_setj; end
+                        arm64_patch_cbz code j_fl_z64 10 fl_setj
+                        arm64_patch_cbz code j_fl_z16 10 fl_setj
+                        arm64_patch_cbz code j_fl_z8 10 fl_setj
+                        arm64_patch_cbz code j_fl_z1 10 fl_setj
+                        r_e2 = __na_load_op na e_s 12 (-1) const_seen const_val const_gen reg_of_slot slot_off
+                        if reg_of_slot[j_s] >= 0
+                          __na_mov_reg code reg_of_slot[j_s] r_e2
+                        else
+                          __na_store_sp code r_e2 slot_off[j_s]
+                        end
+                        fl_done = bytes_len code
+                        arm64_patch_b_cond code j_fl_done 13 fl_done
+                        cache_slot = (-1)
+                        __na_st_clear na
+                        const_gen += 1
+                        const_seen[j_s] = 0
+                        u32_gen[j_s] = 0
+                        nn_gen[j_s] = 0
+                        while idx < (li_exit - 1)
+                          pc += 4
+                          idx += 1
+                          pc_offs[idx] = bytes_len code
+                        end
+                        did_loop_idiom = 1
+                      end
+                    end
+                  end
+                end
+              end
+            # --- Idiom 3B: `while j < e: if arr[j] > thresh: any = c_val; end; j += 1; end` (also `>=`) ---
+            elif b1op == 39 && cv[b1pc + 3] == j_s
+              arr_s = cv[b1pc + 2]
+              ct_s = cv[b1pc + 1]
+              if arr_s >= 0 && arr_s < nl && arr_s != j_s && e_s != j_s && ct_s >= ar && ct_s < nl && def_cnt[ct_s] == 1 && use_cnt[ct_s] == 1
+                bi2 = bi1 + 1
+                while bi2 < (li_exit - 1) && is_target[bi2] == 0
+                  b2pc = start_pc + (bi2 << 2)
+                  if cv[b2pc] == 1 && cv[b2pc + 1] >= ar && cv[b2pc + 1] < nl && skip_const[cv[b2pc + 1]] != 0
+                    bi2 += 1
+                  else
+                    break
+                  end
+                end
+                if bi2 + 3 < li_exit && is_target[bi2] == 0 && is_target[bi2 + 1] == 0 && is_target[bi2 + 2] == 0
+                  b2pc = start_pc + (bi2 << 2)
+                  g_op = cv[b2pc]
+                  g_s = cv[b2pc + 1]
+                  if (g_op == 12 || g_op == 13) && cv[b2pc + 2] == ct_s && g_s >= ar && g_s < nl && def_cnt[g_s] == 1 && use_cnt[g_s] == 1
+                    thr_s = cv[b2pc + 3]
+                    if cv[b2pc + 4] == 27 && cv[b2pc + 5] == g_s
+                      inc_st = (cv[b2pc + 6] - start_pc) >> 2
+                      if inc_st == (bi2 + 3) && inc_st < (li_exit - 1) && tgt_min_src[inc_st] == (bi2 + 1) && tgt_max_src[inc_st] == (bi2 + 1)
+                        set_pc = start_pc + ((bi2 + 2) << 2)
+                        if cv[set_pc] == 1
+                          any_s = cv[set_pc + 1]
+                          any_cv = cv[set_pc + 2]
+                          if any_s >= 0 && any_s < nl && thr_s >= 0 && thr_s < nl && thr_s != j_s && any_s != j_s && any_s != arr_s && any_s != e_s && any_s != thr_s
+                            bi3 = inc_st
+                            while bi3 < (li_exit - 1) && (bi3 == inc_st || is_target[bi3] == 0)
+                              b3pc = start_pc + (bi3 << 2)
+                              if cv[b3pc] == 1 && cv[b3pc + 1] >= ar && cv[b3pc + 1] < nl && skip_const[cv[b3pc + 1]] != 0
+                                bi3 += 1
+                              else
+                                break
+                              end
+                            end
+                            if bi3 == (li_exit - 2) && (bi3 == inc_st || is_target[bi3] == 0)
+                              b3pc = start_pc + (bi3 << 2)
+                              if cv[b3pc] == 3 && cv[b3pc + 1] == j_s
+                                st_s = if cv[b3pc + 2] == j_s then cv[b3pc + 3] elif cv[b3pc + 3] == j_s then cv[b3pc + 2] else (-1) end
+                                st_one = 0
+                                if st_s >= 0 && st_s < nl
+                                  if (const_seen[st_s] == const_gen || const_seen[st_s] == (-1)) && const_val[st_s] == 1
+                                    st_one = 1
+                                  elif skip_const[st_s] != 0 && const_def_idx[st_s] >= 0 && cv[start_pc + (const_def_idx[st_s] << 2)] == 1 && cv[start_pc + (const_def_idx[st_s] << 2) + 2] == 1
+                                    st_one = 1
+                                  end
+                                end
+                                if st_one != 0
+                                  # Emit NEON 64B/16B umaxv threshold scan!
+                                  r_j = __na_load_op na j_s 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                                  r_e = __na_load_op na e_s 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                                  arm64_sub code 10 r_e r_j
+                                  arm64_cmp_imm code 10 0
+                                  j_sc_done = bytes_len code
+                                  arm64_b_cond code 13 0
+                                  r_thr = 12
+                                  if skip_const[thr_s] != 0 && const_def_idx[thr_s] >= 0 && cv[start_pc + (const_def_idx[thr_s] << 2)] == 1
+                                    arm64_mov_imm64 code 12 cv[start_pc + (const_def_idx[thr_s] << 2) + 2]
+                                  else
+                                    r_thr = __na_load_op na thr_s 12 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                                  end
+                                  arm64_cmp_imm code r_thr 0
+                                  j_sc_neg = bytes_len code
+                                  j_sc_hi = 0
+                                  if g_op == 12
+                                    arm64_b_cond code 11 0
+                                    arm64_cmp_imm code r_thr 255
+                                    j_sc_hi = bytes_len code
+                                    arm64_b_cond code 10 0
+                                    if r_thr != 12; __na_mov_reg code 12 r_thr; end
+                                  else
+                                    arm64_b_cond code 13 0
+                                    arm64_cmp_imm code r_thr 256
+                                    j_sc_hi = bytes_len code
+                                    arm64_b_cond code 10 0
+                                    arm64_sub_imm code 12 r_thr 1
+                                  end
+                                  r_arr = __na_load_op na arr_s 11 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+                                  arr_nn = if is_nonnull[arr_s] != 0 || nn_gen[arr_s] == const_gen then 1 else 0 end
+                                  j_sc_null = (-1)
+                                  if arr_nn == 0
+                                    j_sc_null = bytes_len code
+                                    arm64_cbz code r_arr 0
+                                  end
+                                  arm64_add code 9 r_arr r_j
+                                  # 64B NEON scan loop
+                                  arm64_cmp_imm code 10 64
+                                  j_sc_lt64 = bytes_len code
+                                  arm64_b_cond code 11 0
+                                  sc_lp64 = bytes_len code
+                                  _na_ldp_q code 0 1 9 0
+                                  _na_ldp_q code 2 3 9 32
+                                  _na_umax_16b code 0 0 1
+                                  _na_umax_16b code 2 2 3
+                                  _na_umax_16b code 0 0 2
+                                  _na_umaxv_16b code 0 0
+                                  _na_umov_b code 11 0 0
+                                  arm64_cmp code 11 12
+                                  j_sc_h64 = bytes_len code
+                                  arm64_b_cond code 12 0
+                                  arm64_add_imm code 9 9 64
+                                  arm64_sub_imm code 10 10 64
+                                  j_sc_z64 = bytes_len code
+                                  arm64_cbz code 10 0
+                                  arm64_cmp_imm code 10 64
+                                  arm64_b_cond code 10 (sc_lp64 - (bytes_len code))
+                                  arm64_patch_b_cond code j_sc_lt64 11 (bytes_len code)
+                                  # 16B NEON scan loop
+                                  arm64_cmp_imm code 10 16
+                                  j_sc_lt16 = bytes_len code
+                                  arm64_b_cond code 11 0
+                                  sc_lp16 = bytes_len code
+                                  _na_ldr_q code 0 9 0
+                                  _na_umaxv_16b code 0 0
+                                  _na_umov_b code 11 0 0
+                                  arm64_cmp code 11 12
+                                  j_sc_h16 = bytes_len code
+                                  arm64_b_cond code 12 0
+                                  arm64_add_imm code 9 9 16
+                                  arm64_sub_imm code 10 10 16
+                                  j_sc_z16 = bytes_len code
+                                  arm64_cbz code 10 0
+                                  arm64_cmp_imm code 10 16
+                                  arm64_b_cond code 10 (sc_lp16 - (bytes_len code))
+                                  arm64_patch_b_cond code j_sc_lt16 11 (bytes_len code)
+                                  # Scalar tail
+                                  j_sc_z1 = bytes_len code
+                                  arm64_cbz code 10 0
+                                  sc_lp1 = bytes_len code
+                                  arm64_ldrb code 11 9 0
+                                  arm64_cmp code 11 12
+                                  j_sc_h1 = bytes_len code
+                                  arm64_b_cond code 12 0
+                                  arm64_add_imm code 9 9 1
+                                  arm64_sub_imm code 10 10 1
+                                  arm64_cbnz code 10 (sc_lp1 - (bytes_len code))
+                                  j_sc_miss = bytes_len code
+                                  arm64_b code 0
+                                  sc_hit = bytes_len code
+                                  if g_op == 12
+                                    arm64_patch_b_cond code j_sc_neg 11 sc_hit
+                                  else
+                                    arm64_patch_b_cond code j_sc_neg 13 sc_hit
+                                  end
+                                  arm64_patch_b_cond code j_sc_h64 12 sc_hit
+                                  arm64_patch_b_cond code j_sc_h16 12 sc_hit
+                                  arm64_patch_b_cond code j_sc_h1 12 sc_hit
+                                  if reg_of_slot[any_s] >= 0
+                                    arm64_mov_imm64 code reg_of_slot[any_s] any_cv
+                                  else
+                                    arm64_mov_imm64 code 11 any_cv
+                                    __na_store_sp code 11 slot_off[any_s]
+                                  end
+                                  sc_setj = bytes_len code
+                                  arm64_patch_b_cond code j_sc_hi 10 sc_setj
+                                  if j_sc_null >= 0; arm64_patch_cbz code j_sc_null r_arr sc_setj; end
+                                  arm64_patch_cbz code j_sc_z64 10 sc_setj
+                                  arm64_patch_cbz code j_sc_z16 10 sc_setj
+                                  arm64_patch_cbz code j_sc_z1 10 sc_setj
+                                  arm64_patch_b code j_sc_miss sc_setj
+                                  r_e2 = __na_load_op na e_s 12 (-1) const_seen const_val const_gen reg_of_slot slot_off
+                                  if reg_of_slot[j_s] >= 0
+                                    __na_mov_reg code reg_of_slot[j_s] r_e2
+                                  else
+                                    __na_store_sp code r_e2 slot_off[j_s]
+                                  end
+                                  sc_done = bytes_len code
+                                  arm64_patch_b_cond code j_sc_done 13 sc_done
+                                  cache_slot = (-1)
+                                  __na_st_clear na
+                                  const_gen += 1
+                                  const_seen[j_s] = 0
+                                  const_seen[any_s] = 0
+                                  u32_gen[j_s] = 0
+                                  u32_gen[any_s] = 0
+                                  nn_gen[j_s] = 0
+                                  nn_gen[any_s] = 0
+                                  while idx < (li_exit - 1)
+                                    pc += 4
+                                    idx += 1
+                                    pc_offs[idx] = bytes_len code
+                                  end
+                                  did_loop_idiom = 1
+                                end
+                              end
+                            end
+                          end
+                        end
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+
+    if did_loop_idiom != 0
+      did_loop_idiom = did_loop_idiom
+    elif op == 1
       is_const_res = 1
       c_res = a
     elif op == 36
