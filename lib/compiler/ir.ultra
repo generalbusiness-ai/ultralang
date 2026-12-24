@@ -292,6 +292,7 @@ struct __UComp
   struct_req_size: i64
   struct_flags: i64
   field_width: i64
+  field_bit_info: i64
   sfield_sids: i64
   sfield_names: i64
   sfield_name_off: i64
@@ -300,6 +301,8 @@ struct __UComp
   sfield_ty_len: i64
   sfield_req_align: i64
   sfield_req_off: i64
+  sfield_bit_w: i64
+  sfield_bit_off: i64
   sfield_off: i64
   sfield_size: i64
   sfield_align: i64
@@ -1779,6 +1782,101 @@ fn __u_field_width (c:__UComp, sid, fp, fl) effects(read,write,alloc)
   bytes_push fk fp fl
   return map_get_i64 c.field_width (bytes_ptr fk) (bytes_len fk) 0
 
+// Packed bitfield metadata: ((is_signed & 1) << 16) | ((bit_w & 0xFF) << 8) | (bit_off & 0xFF), or 0 if not a bitfield.
+fn __u_field_bit_info (c:__UComp, sid, fp, fl) effects(read,write,alloc)
+  fk = bytes_new 32
+  bytes_push_i64 fk sid
+  bytes_push_u8 fk ':'
+  bytes_push fk fp fl
+  return map_get_i64 c.field_bit_info (bytes_ptr fk) (bytes_len fk) 0
+
+fn __u_check_const_bitfield (c:__UComp, ts, te, bit_w, is_signed) effects(read,write,alloc)
+  if bit_w >= 64; return 1; end
+  cv = array i64 1
+  if (__u_try_static_int_const c ts te cv) == 0; return 1; end
+  v = cv[0]
+  lo = 0
+  hi = 0
+  if is_signed != 0
+    half = 1 << (bit_w - 1)
+    lo = 0 - half
+    hi = half - 1
+  else
+    hi = __u_eval_ushr (-1) (64 - bit_w)
+  end
+  if v >= lo && v <= hi; return 1; end
+  em = bytes_new 96
+  bytes_push em "constant "
+  bytes_push_i64 em v
+  bytes_push em " out of range for bitfield ("
+  bytes_push_i64 em lo
+  bytes_push em ".."
+  bytes_push_i64 em hi
+  bytes_push em ")"
+  __u_err_bytes c em
+  return 0
+
+// Emit bitfield extraction from storage unit at `base_s + foff` (load width `fw` = 1/3/5/7).
+fn __u_emit_bitfield_read (c:__UComp, base_s, foff, fw, binfo) effects(read,write,alloc)
+  bit_off = binfo & 255
+  bit_w = (binfo >> 8) & 255
+  is_signed = (binfo >> 16) & 1
+  off_s = __u_alloc_tmp c; __u_emit c 1 off_s foff 0
+  raw = __u_emit_width_load c base_s off_s fw
+  if is_signed != 0
+    if bit_w >= 64; return raw; end
+    sh_l = 64 - bit_off - bit_w
+    sh_r = 64 - bit_w
+    cur = raw
+    if sh_l > 0
+      sl_s = __u_alloc_tmp c; __u_emit c 1 sl_s sh_l 0
+      t1 = __u_alloc_tmp c; __u_emit c 17 t1 cur sl_s
+      cur = t1
+    end
+    sr_s = __u_alloc_tmp c; __u_emit c 1 sr_s sh_r 0
+    dst = __u_alloc_tmp c; __u_emit c 18 dst cur sr_s
+    return dst
+  end
+  cur = raw
+  if bit_off > 0
+    bo_s = __u_alloc_tmp c; __u_emit c 1 bo_s bit_off 0
+    t1 = __u_alloc_tmp c; __u_emit c 48 t1 cur bo_s
+    cur = t1
+  end
+  if bit_w < 64
+    fmask = __u_eval_ushr (-1) (64 - bit_w)
+    mk_s = __u_alloc_tmp c; __u_emit c 1 mk_s fmask 0
+    dst = __u_alloc_tmp c; __u_emit c 14 dst cur mk_s
+    return dst
+  end
+  return cur
+
+// Emit bitfield read-modify-write into storage unit at `base_s + foff` (load/store width `fw` = 1/3/5/7).
+fn __u_emit_bitfield_write (c:__UComp, base_s, foff, fw, binfo, val_s) effects(read,write,alloc)
+  bit_off = binfo & 255
+  bit_w = (binfo >> 8) & 255
+  off_s = __u_alloc_tmp c; __u_emit c 1 off_s foff 0
+  if bit_off == 0 && bit_w >= ((__u_width_size fw) * 8)
+    __u_emit_width_store c base_s off_s val_s fw
+    return val_s
+  end
+  cur_u = __u_emit_width_load c base_s off_s fw
+  fmask = if bit_w >= 64 then (-1) else (__u_eval_ushr (-1) (64 - bit_w)) end
+  shifted_mask = fmask << bit_off
+  clear_mask = (-1) ^ shifted_mask
+  cm_s = __u_alloc_tmp c; __u_emit c 1 cm_s clear_mask 0
+  cleared = __u_alloc_tmp c; __u_emit c 14 cleared cur_u cm_s
+  fm_s = __u_alloc_tmp c; __u_emit c 1 fm_s fmask 0
+  ins = __u_alloc_tmp c; __u_emit c 14 ins val_s fm_s
+  if bit_off > 0
+    bo_s = __u_alloc_tmp c; __u_emit c 1 bo_s bit_off 0
+    ins_sh = __u_alloc_tmp c; __u_emit c 17 ins_sh ins bo_s
+    ins = ins_sh
+  end
+  new_u = __u_alloc_tmp c; __u_emit c 15 new_u cleared ins
+  __u_emit_width_store c base_s off_s new_u fw
+  return val_s
+
 // Static type compatibility check: catches concrete mismatches (ActorRef<P> vs ActorRef<Q>,
 // StructA vs StructB, bytes vs vec/map/struct) while keeping i64 (0) interoperable for legacy code & null checks.
 fn __u_kinds_compat (c:__UComp, exp_k, got_k) effects(read)
@@ -3092,10 +3190,14 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
         sid_f = cur_k - 100
         fk = __u_field_kind c sid_f mp ml
         fw = __u_field_width c sid_f mp ml
+        binfo_r = __u_field_bit_info c sid_f mp ml
         c.tpos = c.tpos + 2
         dst = 0
         new_sid = -1
-        if fw == 0
+        if binfo_r != 0
+          dst = __u_emit_bitfield_read c cur_s foff fw binfo_r
+          fk = 0
+        elif fw == 0
           dst = __u_alloc_tmp c
           __u_emit c 43 dst cur_s foff
           dst = __u_emit_narrow c dst fk
@@ -4478,6 +4580,11 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
       foff_oo = __u_field_off c sid_oo (__u_tok_ptr c p_oo) (__u_tok_len c p_oo)
       if foff_oo < 0
         __u_err c "unknown field in offsetof" 25
+        return 0
+      end
+      binfo_oo = __u_field_bit_info c sid_oo (__u_tok_ptr c p_oo) (__u_tok_len c p_oo)
+      if binfo_oo != 0 && (binfo_oo & 255) != 0
+        __u_err c "offset_of cannot be applied to non-byte-aligned bitfield" 56
         return 0
       end
       p_oo += 1
@@ -7541,6 +7648,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         end
         fk = __u_field_kind c sid_w fp fl
         fw = __u_field_width c sid_w fp fl
+        binfo_w = __u_field_bit_info c sid_w fp fl
         if fw == 8
           __u_err c "cannot assign directly to inline fixed array or embedded struct" 63
           return 0
@@ -7572,15 +7680,23 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           end
         end
         if asgn_cop == 0
-          fw_chk = if fw >= 1 && fw <= 6 then fw else (__u_narrow_kind_to_width fk) end
-          if fw_chk != 0 && (__u_check_const_width c (asgn_pos + 1) c.tcnt fw_chk) == 0
-            return 0
+          if binfo_w != 0
+            if (__u_check_const_bitfield c (asgn_pos + 1) c.tcnt ((binfo_w >> 8) & 255) ((binfo_w >> 16) & 1)) == 0
+              return 0
+            end
+          else
+            fw_chk = if fw >= 1 && fw <= 6 then fw else (__u_narrow_kind_to_width fk) end
+            if fw_chk != 0 && (__u_check_const_width c (asgn_pos + 1) c.tcnt fw_chk) == 0
+              return 0
+            end
           end
         end
         val_w = rhs
         if asgn_cop != 0
           old_s = 0
-          if fw == 0
+          if binfo_w != 0
+            old_s = __u_emit_bitfield_read c base_s foff fw binfo_w
+          elif fw == 0
             old_s = __u_alloc_tmp c
             __u_emit c 43 old_s base_s foff
             old_s = __u_emit_narrow c old_s fk
@@ -7593,7 +7709,9 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           if ef_op == 0; __u_err c "invalid compound operator for f64" 33; return 0; end
           __u_emit c ef_op val_w old_s rhs
         end
-        if fw == 0
+        if binfo_w != 0
+          val_w = __u_emit_bitfield_write c base_s foff fw binfo_w val_w
+        elif fw == 0
           val_w = __u_emit_narrow c val_w fk
           __u_emit c 44 base_s foff val_w
         else
@@ -9528,6 +9646,11 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
       foff_oo = __u_field_off c sid_oo (__u_tok_ptr c p_oo) (__u_tok_len c p_oo)
       if foff_oo < 0
         __u_err c "unknown field in offsetof" 25
+        return 0
+      end
+      binfo_ct = __u_field_bit_info c sid_oo (__u_tok_ptr c p_oo) (__u_tok_len c p_oo)
+      if binfo_ct != 0 && (binfo_ct & 255) != 0
+        __u_err c "offset_of cannot be applied to non-byte-aligned bitfield" 56
         return 0
       end
       p_oo += 1
@@ -12516,10 +12639,11 @@ fn __u_emit_implicit_return (c:__UComp, is_test) effects(read,write,alloc,trap)
 
 // Record a struct field definition for Pass 1b type & C layout resolution.
 fn __u_record_sfield (c:__UComp, sid, np, nl, ty_ts, ty_te, ln) effects(read,write,alloc,trap)
-  // Split optional per-field modifiers (`align(N)` and/or `@ offset`) from the type slice `[ty_ts..ty_te)`.
+  // Split optional per-field modifiers (`: bit_width`, `align(N)`, `@ offset`) from `[ty_ts..ty_te)`.
   pure_te = ty_te
   f_ral = 0
   f_roff = -1
+  f_bw = 0
   if ty_ts < ty_te
     mod_pos = ty_te
     ad_f = 0; pd_f = 0; bd_f = 0
@@ -12533,7 +12657,7 @@ fn __u_record_sfield (c:__UComp, sid, np, nl, ty_ts, ty_te, ln) effects(read,wri
       elif tk_m == 5 && (__u_tok_eq c ti_m "<" 1) != 0; ad_f += 1
       elif tk_m == 5 && (__u_tok_eq c ti_m ">" 1) != 0 && ad_f > 0; ad_f -= 1
       elif ti_m > ty_ts && ad_f == 0 && pd_f == 0 && bd_f == 0
-        if (tk_m == 5 && (__u_tok_eq c ti_m "@" 1) != 0) || (tk_m == 1 && (__u_tok_eq c ti_m "align" 5) != 0 && ti_m + 1 < ty_te && (__u_tok_kind c (ti_m + 1)) == 3)
+        if (tk_m == 5 && ((__u_tok_eq c ti_m "@" 1) != 0 || (__u_tok_eq c ti_m ":" 1) != 0)) || (tk_m == 1 && (__u_tok_eq c ti_m "align" 5) != 0 && ti_m + 1 < ty_te && (__u_tok_kind c (ti_m + 1)) == 3)
           mod_pos = ti_m
           break
         end
@@ -12543,7 +12667,48 @@ fn __u_record_sfield (c:__UComp, sid, np, nl, ty_ts, ty_te, ln) effects(read,wri
     pure_te = mod_pos
     mi = mod_pos
     while mi < ty_te
-      if (__u_tok_kind c mi) == 1 && (__u_tok_eq c mi "align" 5) != 0
+      if (__u_tok_kind c mi) == 5 && (__u_tok_eq c mi ":" 1) != 0
+        if f_bw != 0
+          __u_err c "duplicate bitfield width on struct field" 40
+          return 0
+        end
+        if mi + 1 >= ty_te
+          __u_err c "bitfield ':' expects a bit width expression" 43
+          return 0
+        end
+        be = mi + 1
+        pd_b = 0; bd_b = 0
+        while be < ty_te
+          tk_b = __u_tok_kind c be
+          if tk_b == 3; pd_b += 1
+          elif tk_b == 4; pd_b -= 1
+          elif tk_b == 6; bd_b += 1
+          elif tk_b == 7; bd_b -= 1
+          elif pd_b == 0 && bd_b == 0
+            if (tk_b == 5 && (__u_tok_eq c be "@" 1) != 0) || (tk_b == 1 && (__u_tok_eq c be "align" 5) != 0 && be + 1 < ty_te && (__u_tok_kind c (be + 1)) == 3)
+              break
+            end
+          end
+          be += 1
+        end
+        if be == mi + 1
+          __u_err c "bitfield ':' expects a bit width expression" 43
+          return 0
+        end
+        c.tpos = mi + 1
+        bwv = __u_eval_ct_expr c be 1 0
+        if c.had_err != 0; return 0; end
+        if c.tpos != be
+          __u_err c "unexpected tokens in bitfield width expression" 46
+          return 0
+        end
+        if bwv < 1
+          __u_err c "bitfield width must be >= 1" 27
+          return 0
+        end
+        f_bw = bwv
+        mi = be
+      elif (__u_tok_kind c mi) == 1 && (__u_tok_eq c mi "align" 5) != 0
         if f_ral != 0
           __u_err c "duplicate align(N) on struct field" 34
           return 0
@@ -12579,7 +12744,7 @@ fn __u_record_sfield (c:__UComp, sid, np, nl, ty_ts, ty_te, ln) effects(read,wri
           __u_err c "field @ expects a byte offset expression" 40
           return 0
         end
-        // Offset expression extends until the next top-level `align(` modifier or `ty_te`.
+        // Offset expression extends until the next top-level `align(` or `:` modifier or `ty_te`.
         oe = mi + 1
         pd_o = 0; bd_o = 0
         while oe < ty_te
@@ -12588,7 +12753,7 @@ fn __u_record_sfield (c:__UComp, sid, np, nl, ty_ts, ty_te, ln) effects(read,wri
           elif tk_o == 4; pd_o -= 1
           elif tk_o == 6; bd_o += 1
           elif tk_o == 7; bd_o -= 1
-          elif pd_o == 0 && bd_o == 0 && tk_o == 1 && (__u_tok_eq c oe "align" 5) != 0 && oe + 1 < ty_te && (__u_tok_kind c (oe + 1)) == 3
+          elif pd_o == 0 && bd_o == 0 && ((tk_o == 5 && (__u_tok_eq c oe ":" 1) != 0) || (tk_o == 1 && (__u_tok_eq c oe "align" 5) != 0 && oe + 1 < ty_te && (__u_tok_kind c (oe + 1)) == 3))
             break
           end
           oe += 1
@@ -12611,7 +12776,7 @@ fn __u_record_sfield (c:__UComp, sid, np, nl, ty_ts, ty_te, ln) effects(read,wri
         f_roff = fov
         mi = oe
       else
-        __u_err c "invalid struct field modifier (expected align(N) or @ offset)" 61
+        __u_err c "invalid struct field modifier (expected : width, align(N), or @ offset)" 71
         return 0
       end
     end
@@ -12624,6 +12789,8 @@ fn __u_record_sfield (c:__UComp, sid, np, nl, ty_ts, ty_te, ln) effects(read,wri
   sftl:vec = c.sfield_ty_len
   sfra:vec = c.sfield_req_align
   sfro:vec = c.sfield_req_off
+  sfbw:vec = c.sfield_bit_w
+  sfbo:vec = c.sfield_bit_off
   sfo_v:vec = c.sfield_off
   sfsz_v:vec = c.sfield_size
   sfal_v:vec = c.sfield_align
@@ -12642,6 +12809,8 @@ fn __u_record_sfield (c:__UComp, sid, np, nl, ty_ts, ty_te, ln) effects(read,wri
   vec_push sftl ((bytes_len sfn) - ty_start_b)
   vec_push sfra f_ral
   vec_push sfro f_roff
+  vec_push sfbw f_bw
+  vec_push sfbo 0
   vec_push sfo_v 0
   vec_push sfsz_v 8
   vec_push sfal_v 8
@@ -12652,7 +12821,7 @@ fn __u_record_sfield (c:__UComp, sid, np, nl, ty_ts, ty_te, ln) effects(read,wri
 
 // Compute field kinds & exact byte offsets/alignments/sizes for struct `target_sid` (-1 = all structs).
 // Supports default natural-width layout, `struct C`, `struct C packed`, `align(N)`, `size(N)`,
-// `union`, `transparent`, and per-field `align(N)` / `@ offset` (RFD0028).
+// `union`, `transparent`, per-field `align(N)` / `@ offset`, and bitfields `: W` (RFD0028).
 fn __u_resolve_struct_layout (c:__UComp, src_p, target_sid) effects(read,write,alloc,trap)
   saved_mod = c.cur_mod
   saved_ln = c.cur_line
@@ -12664,6 +12833,8 @@ fn __u_resolve_struct_layout (c:__UComp, src_p, target_sid) effects(read,write,a
   sftl:vec = c.sfield_ty_len
   sfra:vec = c.sfield_req_align
   sfro:vec = c.sfield_req_off
+  sfbw:vec = c.sfield_bit_w
+  sfbo:vec = c.sfield_bit_off
   sfo_v:vec = c.sfield_off
   sfsz_v:vec = c.sfield_size
   sfal_v:vec = c.sfield_align
@@ -12693,6 +12864,9 @@ fn __u_resolve_struct_layout (c:__UComp, src_p, target_sid) effects(read,write,a
     max_al = 1
     max_end = 0
     f_cnt = 0
+    bf_unit_off = -1
+    bf_unit_sz = 0
+    bf_bit_pos = 0
     vec_clear chk_off
     vec_clear chk_sz
     _lim_fi = c.sfield_count
@@ -12708,6 +12882,7 @@ fn __u_resolve_struct_layout (c:__UComp, src_p, target_sid) effects(read,write,a
       fkl = bytes_len fk_b
       fk = 0
       sw = 0
+      sw_is_i64 = 0
       tl_f = sftl[fi]
       c.cur_mod = sfm[fi]
       c.cur_line = sfln[fi]
@@ -12717,6 +12892,7 @@ fn __u_resolve_struct_layout (c:__UComp, src_p, target_sid) effects(read,write,a
         if c.had_err != 0; return 0; end
         if c.tcnt > 0
           sw = __u_scalar_width_tok c 0
+          if c.tcnt == 1 && (__u_tok_eq c 0 "i64" 3) != 0; sw_is_i64 = 1; end
           if c.tcnt == 1 && sw != 0
             fk = if (__u_tok_eq c 0 "f64" 3) != 0 then 17 else (__u_width_to_narrow_kind sw) end
           else
@@ -12726,6 +12902,76 @@ fn __u_resolve_struct_layout (c:__UComp, src_p, target_sid) effects(read,write,a
         end
       end
       map_set_i64 c.field_kind fkp fkl fk
+      f_ral = sfra[fi]
+      f_roff = sfro[fi]
+      f_bw = sfbw[fi]
+      if f_bw > 0
+        // Bitfield: validate scalar integer type, width, and exclusions, then pack LSB-first.
+        if is_trans != 0
+          __u_err c "struct(transparent) cannot contain a bitfield" 45
+          return 0
+        end
+        if f_ral != 0 || f_roff >= 0
+          __u_err c "bitfield cannot have align(N) or @ offset" 41
+          return 0
+        end
+        if sw < 1 || sw > 7 || fk == 17 || fk >= 4000000
+          __u_err c "bitfield type must be an integer scalar (u8..i64)" 49
+          return 0
+        end
+        fsz = __u_width_size sw
+        unit_bits = fsz * 8
+        if f_bw > unit_bits
+          __u_err c "bitfield width exceeds integer type width" 41
+          return 0
+        end
+        fal = if repr_m == 2 then 1 else fsz end
+        load_w = if fsz == 1 then 1 elif fsz == 2 then 3 elif fsz == 4 then 5 else 7 end
+        is_sig_bf = if sw == 2 || sw == 4 || sw == 6 || sw_is_i64 != 0 then 1 else 0 end
+        off = 0
+        bit_off = 0
+        if is_union != 0
+          off = 0
+          bit_off = 0
+          bf_unit_off = -1
+          bf_unit_sz = 0
+          bf_bit_pos = 0
+        elif bf_unit_off >= 0 && bf_unit_sz == fsz && (bf_bit_pos + f_bw) <= unit_bits
+          off = bf_unit_off
+          bit_off = bf_bit_pos
+          bf_bit_pos += f_bw
+        else
+          if fal > 1
+            cur_off = (cur_off + fal - 1) & (0 - fal)
+          end
+          off = cur_off
+          cur_off += fsz
+          bf_unit_off = off
+          bf_unit_sz = fsz
+          bf_bit_pos = f_bw
+          bit_off = 0
+          vec_push chk_off off
+          vec_push chk_sz fsz
+        end
+        binfo = (is_sig_bf << 16) | (f_bw << 8) | bit_off
+        map_set_i64 c.field_map fkp fkl off
+        map_set_i64 c.field_width fkp fkl load_w
+        map_set_i64 c.field_bit_info fkp fkl binfo
+        sfbo[fi] = bit_off
+        sfo_v[fi] = off
+        sfsz_v[fi] = fsz
+        sfal_v[fi] = fal
+        if fal > max_al; max_al = fal; end
+        if (off + fsz) > max_end; max_end = off + fsz; end
+        f_cnt += 1
+        continue
+      end
+      // Non-bitfield closes any active bitfield storage unit.
+      bf_unit_off = -1
+      bf_unit_sz = 0
+      bf_bit_pos = 0
+      map_set_i64 c.field_bit_info fkp fkl 0
+      sfbo[fi] = 0
       // Natural (fw, fsz, fal) from field type.
       fw = if repr_m != 0 then 7 else 0 end
       fsz = 8
@@ -12749,8 +12995,6 @@ fn __u_resolve_struct_layout (c:__UComp, src_p, target_sid) effects(read,write,a
         fal = fsz
       end
       if repr_m == 2; fal = 1; end
-      f_ral = sfra[fi]
-      f_roff = sfro[fi]
       if is_trans != 0 && (f_ral != 0 || f_roff >= 0)
         __u_err c "struct(transparent) fields cannot have align(N) or @ offset" 59
         return 0
@@ -12803,11 +13047,12 @@ fn __u_resolve_struct_layout (c:__UComp, src_p, target_sid) effects(read,write,a
       sav[sid] = max_al
       ssv[sid] = if max_end > 0 then max_end else 1 end
     else
-      if is_union == 0 && f_cnt > 1
-        for i_ov in 0..f_cnt
+      chk_n = vec_len chk_off
+      if is_union == 0 && chk_n > 1
+        for i_ov in 0..chk_n
           oi = chk_off[i_ov]
           ei = oi + chk_sz[i_ov]
-          for j_ov in (i_ov + 1)..f_cnt
+          for j_ov in (i_ov + 1)..chk_n
             oj = chk_off[j_ov]
             ej = oj + chk_sz[j_ov]
             if oi < ej && oj < ei
@@ -12866,6 +13111,8 @@ fn __u_build_struct_layout_buf (c:__UComp) -> bytes effects(read,write,alloc)
   sfto:vec = c.sfield_ty_off
   sftl:vec = c.sfield_ty_len
   sfro:vec = c.sfield_req_off
+  sfbw:vec = c.sfield_bit_w
+  sfbo:vec = c.sfield_bit_off
   sfo_v:vec = c.sfield_off
   sfsz_v:vec = c.sfield_size
   sfal_v:vec = c.sfield_align
@@ -12913,6 +13160,8 @@ fn __u_build_struct_layout_buf (c:__UComp) -> bytes effects(read,write,alloc)
       foff = sfo_v[fi]
       fsz = sfsz_v[fi]
       fal = sfal_v[fi]
+      bw = sfbw[fi]
+      bo = sfbo[fi]
       if is_union == 0 && foff > prev_end
         bytes_push out "  "
         bytes_push_i64 out prev_end
@@ -12934,7 +13183,17 @@ fn __u_build_struct_layout_buf (c:__UComp) -> bytes effects(read,write,alloc)
       else
         bytes_push out "i64"
       end
-      bytes_push out " (size="
+      if bw > 0
+        bytes_push out " : "
+        bytes_push_i64 out bw
+        bytes_push out " (bits "
+        bytes_push_i64 out bo
+        bytes_push out ".."
+        bytes_push_i64 out (bo + bw)
+        bytes_push out ", size="
+      else
+        bytes_push out " (size="
+      end
       bytes_push_i64 out fsz
       bytes_push out ", align="
       bytes_push_i64 out fal
@@ -13569,6 +13828,7 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
   c.struct_req_size = vec_new 16
   c.struct_flags = vec_new 16
   c.field_width = map_new
+  c.field_bit_info = map_new
   c.sfield_sids = vec_new 64
   c.sfield_names = bytes_new 256
   c.sfield_name_off = vec_new 64
@@ -13577,6 +13837,8 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
   c.sfield_ty_len = vec_new 64
   c.sfield_req_align = vec_new 64
   c.sfield_req_off = vec_new 64
+  c.sfield_bit_w = vec_new 64
+  c.sfield_bit_off = vec_new 64
   c.sfield_off = vec_new 64
   c.sfield_size = vec_new 64
   c.sfield_align = vec_new 64
