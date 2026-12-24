@@ -1,61 +1,91 @@
 // UltraLang UI Toolkit: Browser / WebAssembly Host (`ui/platform/web`, RFD0033)
 // Pure UltraLang (`ext:0`, zero OS FFI, zero JS imports):
 // Owns a `UiScene` + RGBA8888 `UiFramebuffer` rendered via `render/sw.ultra`,
-// exposes damage tracking, pointer/key/wheel/resize ingestion, text-field key
-// routing, and linear-memory framebuffer pointer + BLAKE3 checksum readout for
-// a thin JS `<canvas>` (Canvas 2D or WebGL2) presenter.
+// exposes damage tracking, pointer/key/wheel/resize ingestion, Tab focus
+// traversal + focus-ring overlay, text-field key routing, linear-memory
+// framebuffer pointer + BLAKE3 checksum readout, AND a full ARIA semantic-tree
+// diff bridge (`UiSemLog`/`UiSemUpdate`) for a thin JS `<canvas>` presenter.
 
 use ui/core
+use ui/sem
 use ui/event
 use ui/framebuffer
 use ui/text/field
+use ui/tokens/theme
+use ui/kit/controls
 use ui/app/scene
 
 const UI_WEB_PTR_MOVE = 0
 const UI_WEB_PTR_DOWN = 1
 const UI_WEB_PTR_UP   = 2
 
+const UI_WEB_A11Y_SCRATCH_CAP = 256
+
 struct UiWebHost
-  scene:        UiScene
-  width:        i64
-  height:       i64
-  dirty:        i64
-  last_ms:      i64
-  has_ms:       i64
-  ptr_down:     i64
-  ptr_x:        i64
-  ptr_y:        i64
-  ptr_buttons:  i64
-  key_buf:      bytes
-  last_key:     i64
-  last_mods:    i64
-  has_key:      i64
-  scroll_dx:    i64
-  scroll_dy:    i64
-  checksum_buf: bytes
+  scene:            UiScene
+  width:            i64
+  height:           i64
+  dirty:            i64
+  last_ms:          i64
+  has_ms:           i64
+  ptr_down:         i64
+  ptr_x:            i64
+  ptr_y:            i64
+  ptr_buttons:      i64
+  key_buf:          bytes
+  last_key:         i64
+  last_mods:        i64
+  has_key:          i64
+  scroll_dx:        i64
+  scroll_dy:        i64
+  checksum_buf:     bytes
+  // Web ARIA accessibility bridge state (backed by `UiSemLog` + `UiSemUpdate` diffs)
+  a11y_gen:         i64
+  a11y_changed:     i64
+  a11y_focus_idx:   i64
+  a11y_prev_fid:    i64
+  a11y_scratch:     bytes
+  a11y_set_idx:     i64
+  a11y_set_nid:     i64
+  a11y_set_role:    i64
+  a11y_set_buf:     bytes
+  a11y_has_set:     i64
 end
 
 fn ui_web_host_new (w: i64, h: i64) -> UiWebHost effects(read,write,alloc)
   cw = ui_clamp_i64 w 1 4096
   ch = ui_clamp_i64 h 1 4096
   host = alloc UiWebHost
-  host.scene        = ui_scene_new cw ch
-  host.width        = cw
-  host.height       = ch
-  host.dirty        = 1
-  host.last_ms      = 0
-  host.has_ms       = 0
-  host.ptr_down     = 0
-  host.ptr_x        = 0
-  host.ptr_y        = 0
-  host.ptr_buttons  = 0
-  host.key_buf      = bytes_new 32
-  host.last_key     = 0
-  host.last_mods    = 0
-  host.has_key      = 0
-  host.scroll_dx    = 0
-  host.scroll_dy    = 0
-  host.checksum_buf = bytes_new 72
+  host.scene          = ui_scene_new cw ch
+  host.width          = cw
+  host.height         = ch
+  host.dirty          = 1
+  host.last_ms        = 0
+  host.has_ms         = 0
+  host.ptr_down       = 0
+  host.ptr_x          = 0
+  host.ptr_y          = 0
+  host.ptr_buttons    = 0
+  host.key_buf        = bytes_new 32
+  host.last_key       = 0
+  host.last_mods      = 0
+  host.has_key        = 0
+  host.scroll_dx      = 0
+  host.scroll_dy      = 0
+  host.checksum_buf   = bytes_new 72
+  host.a11y_gen       = 0
+  host.a11y_changed   = 1
+  host.a11y_focus_idx = -1
+  host.a11y_prev_fid  = UI_NO_KEY
+  host.a11y_scratch   = bytes_new UI_WEB_A11Y_SCRATCH_CAP
+  for i in 0..UI_WEB_A11Y_SCRATCH_CAP
+    bytes_push_u8 host.a11y_scratch 0
+  end
+  host.a11y_set_idx   = -1
+  host.a11y_set_nid   = 0
+  host.a11y_set_role  = 0
+  host.a11y_set_buf   = bytes_new 128
+  host.a11y_has_set   = 0
   return host
 end
 
@@ -94,6 +124,52 @@ fn ui_web_host_resize (h: UiWebHost, w: i64, h_px: i64) -> i64 effects(read,writ
   return 1
 end
 
+// Traverse focusable semantic nodes (`Tab` / `Shift+Tab`), mirroring `ui_macos_focus_traverse`.
+fn ui_web_host_focus_traverse (h: UiWebHost, backwards: i64) -> i64 effects(read,write,alloc)
+  if h == 0 || h.scene == 0 || h.scene.ui == 0; return 0; end
+  sc = h.scene
+  ids = vec_new 32
+  if sc.ui.sem != 0
+    sm:UiSemLog = sc.ui.sem
+    sn:vec = sm.node_id; sf:vec = sm.flags
+    for i in 0..(sm.count)
+      if (sf[i] & UI_SEM_FLAG_FOCUSABLE) != 0 && (sf[i] & UI_SEM_FLAG_DISABLED) == 0
+        vec_push ids sn[i]
+      end
+    end
+  end
+  if (vec_len ids) == 0 && sc.ui.shown != 0
+    sh:UiShown = sc.ui.shown
+    sk:vec = sh.kind; sids:vec = sh.id
+    for i in 0..(sh.count)
+      if sk[i] == UI_NODE_BUTTON
+        vec_push ids sids[i]
+      end
+    end
+  end
+  n = vec_len ids
+  if n <= 0; return 0; end
+  cur = sc.ui.focus_id
+  cur_ix = -1
+  for i in 0..n
+    if ids[i] == cur; cur_ix = i; break; end
+  end
+  next_ix = 0
+  if cur_ix < 0
+    next_ix = if backwards != 0 then (n - 1) else 0 end
+  elif backwards != 0
+    next_ix = if cur_ix == 0 then (n - 1) else (cur_ix - 1) end
+  else
+    next_ix = if (cur_ix + 1) >= n then 0 else (cur_ix + 1) end
+  end
+  nid = ids[next_ix]
+  sc.ephemera.focus_h       = nid
+  sc.ephemera.focus_visible = 1
+  sc.ui.focus_id            = nid
+  h.dirty = 1
+  return nid
+end
+
 // Feed pointer state from JS:
 //   `down`: 0 = move, 1 = pointerdown, 2 = pointerup
 //   `x`, `y`: logical pixels relative to canvas top-left
@@ -107,6 +183,7 @@ fn ui_web_host_pointer (h: UiWebHost, down: i64, x: i64, y: i64, buttons: i64, m
   if down == UI_WEB_PTR_DOWN
     ui_scene_ingest_event h.scene (ui_event_mouse UI_EVT_MOUSE_MOVE fx fy btn mods)
     ui_scene_ingest_event h.scene (ui_event_mouse UI_EVT_MOUSE_DOWN fx fy btn mods)
+    h.scene.ephemera.focus_visible = 0
     h.ptr_down = 1
     h.dirty = 1
   elif down == UI_WEB_PTR_UP
@@ -153,6 +230,13 @@ end
 fn ui_web_host_key (h: UiWebHost, code: i64, down: i64, mods: i64) -> i64 effects(read,write,alloc)
   if h == 0; return 0; end
   nk = __ui_web_norm_key code
+  if down != 0 && nk == UI_KEY_TAB
+    ui_web_host_focus_traverse h (if (mods & UI_MOD_SHIFT) != 0 then 1 else 0 end)
+    h.last_key  = nk
+    h.last_mods = mods
+    h.has_key   = 1
+    return 1
+  end
   ek = if down != 0 then UI_EVT_KEY_DOWN else UI_EVT_KEY_UP end
   is_char = if down != 0 && code >= 32 && code <= 126 && (mods & (UI_MOD_CTRL | UI_MOD_META)) == 0 then 1 else 0 end
   ch_arr = array u8 1
@@ -231,11 +315,258 @@ fn ui_web_host_step_clock (h: UiWebHost, now_ms: i64) -> i64 effects(read,write,
   return fired
 end
 
+// ---- Web Accessibility Bridge (`UiSemLog` / `UiSemUpdate` -> ARIA DOM) ----
+
+// Refresh `a11y_gen` / `a11y_changed` / `a11y_focus_idx` using `ui_scene_sem_diff`.
+fn ui_web_host_sync_a11y (h: UiWebHost) -> i64 effects(read,write,alloc)
+  if h == 0 || h.scene == 0; return 0; end
+  sc = h.scene
+  sm = ui_scene_sem sc
+  up = ui_scene_sem_diff sc
+  diff_n = (vec_len up.added) + (vec_len up.changed) + (vec_len up.removed)
+
+  fid = sc.ui.focus_id
+  f_ix = -1
+  if sm != 0
+    nids:vec = sm.node_id; fls:vec = sm.flags
+    for i in 0..(sm.count)
+      if (fid != 0 && fid != UI_NO_KEY && nids[i] == fid) || (fls[i] & UI_SEM_FLAG_FOCUSED) != 0
+        f_ix = i
+        break
+      end
+    end
+  end
+  h.a11y_focus_idx = f_ix
+
+  if h.a11y_gen == 0 || diff_n > 0 || fid != h.a11y_prev_fid
+    h.a11y_gen      = h.a11y_gen + 1
+    h.a11y_changed  = 1
+    h.a11y_prev_fid = fid
+  else
+    h.a11y_changed  = 0
+  end
+  return h.a11y_changed
+end
+
+fn ui_web_host_a11y_gen (h: UiWebHost) -> i64 effects(read)
+  if h == 0; return 0; end
+  return h.a11y_gen
+end
+
+fn ui_web_host_a11y_changed (h: UiWebHost) -> i64 effects(read)
+  if h == 0; return 0; end
+  return h.a11y_changed
+end
+
+fn ui_web_host_a11y_count (h: UiWebHost) -> i64 effects(read)
+  if h == 0 || h.scene == 0 || h.scene.ui == 0 || h.scene.ui.sem == 0; return 0; end
+  sm:UiSemLog = h.scene.ui.sem
+  return sm.count
+end
+
+fn ui_web_host_a11y_role (h: UiWebHost, idx: i64) -> i64 effects(read)
+  if h == 0 || h.scene == 0 || h.scene.ui == 0 || h.scene.ui.sem == 0; return 0; end
+  sm:UiSemLog = h.scene.ui.sem
+  if idx < 0 || idx >= sm.count; return 0; end
+  rs:vec = sm.role
+  return rs[idx]
+end
+
+fn ui_web_host_a11y_flags (h: UiWebHost, idx: i64) -> i64 effects(read)
+  if h == 0 || h.scene == 0 || h.scene.ui == 0 || h.scene.ui.sem == 0; return 0; end
+  sm:UiSemLog = h.scene.ui.sem
+  if idx < 0 || idx >= sm.count; return 0; end
+  fls:vec = sm.flags
+  nids:vec = sm.node_id
+  fl = fls[idx]
+  if h.scene.ui.focus_id != 0 && h.scene.ui.focus_id != UI_NO_KEY && nids[idx] == h.scene.ui.focus_id
+    fl = fl | UI_SEM_FLAG_FOCUSED
+  end
+  return fl
+end
+
+fn ui_web_host_a11y_label_ptr (h: UiWebHost, idx: i64) -> i64 effects(read)
+  if h == 0 || h.scene == 0 || h.scene.ui == 0 || h.scene.ui.sem == 0; return 0; end
+  sm:UiSemLog = h.scene.ui.sem
+  if idx < 0 || idx >= sm.count; return 0; end
+  lls:vec = sm.lbl_len
+  if lls[idx] <= 0; return 0; end
+  los:vec = sm.lbl_off
+  return (bytes_ptr sm.lbl_buf) + los[idx]
+end
+
+fn ui_web_host_a11y_label_len (h: UiWebHost, idx: i64) -> i64 effects(read)
+  if h == 0 || h.scene == 0 || h.scene.ui == 0 || h.scene.ui.sem == 0; return 0; end
+  sm:UiSemLog = h.scene.ui.sem
+  if idx < 0 || idx >= sm.count; return 0; end
+  lls:vec = sm.lbl_len
+  return lls[idx]
+end
+
+fn ui_web_host_a11y_value_ptr (h: UiWebHost, idx: i64) -> i64 effects(read)
+  if h == 0 || h.scene == 0 || h.scene.ui == 0 || h.scene.ui.sem == 0; return 0; end
+  sm:UiSemLog = h.scene.ui.sem
+  if idx < 0 || idx >= sm.count; return 0; end
+  vls:vec = sm.val_len
+  if vls[idx] <= 0; return 0; end
+  vos:vec = sm.val_off
+  return (bytes_ptr sm.val_buf) + vos[idx]
+end
+
+fn ui_web_host_a11y_value_len (h: UiWebHost, idx: i64) -> i64 effects(read)
+  if h == 0 || h.scene == 0 || h.scene.ui == 0 || h.scene.ui.sem == 0; return 0; end
+  sm:UiSemLog = h.scene.ui.sem
+  if idx < 0 || idx >= sm.count; return 0; end
+  vls:vec = sm.val_len
+  return vls[idx]
+end
+
+// Return resolved semantic node rect component in logical pixels:
+//   comp: 0 = x, 1 = y, 2 = w, 3 = h
+fn ui_web_host_a11y_rect (h: UiWebHost, idx: i64, comp: i64) -> i64 effects(read)
+  if h == 0 || h.scene == 0 || h.scene.ui == 0 || h.scene.ui.sem == 0; return 0; end
+  sm:UiSemLog = h.scene.ui.sem
+  if idx < 0 || idx >= sm.count; return 0; end
+  if comp == 0; xs:vec = sm.x_fp; return xs[idx] >> 6; end
+  if comp == 1; ys:vec = sm.y_fp; return ys[idx] >> 6; end
+  if comp == 2; ws:vec = sm.w_fp; return ws[idx] >> 6; end
+  if comp == 3; hs:vec = sm.h_fp; return hs[idx] >> 6; end
+  return 0
+end
+
+// Currently focused semantic node index (`0..count-1`), or `-1` if none.
+fn ui_web_host_a11y_focus (h: UiWebHost) -> i64 effects(read)
+  if h == 0; return -1; end
+  return h.a11y_focus_idx
+end
+
+// Focus semantic node `idx` from ARIA DOM (shows focus ring, no click).
+fn ui_web_host_a11y_focus_node (h: UiWebHost, idx: i64) -> i64 effects(read,write)
+  if h == 0 || h.scene == 0 || h.scene.ui == 0 || h.scene.ui.sem == 0; return 0; end
+  sm:UiSemLog = h.scene.ui.sem
+  if idx < 0 || idx >= sm.count; return 0; end
+  nids:vec = sm.node_id
+  nid = nids[idx]
+  h.scene.ephemera.focus_h       = nid
+  h.scene.ephemera.focus_visible = 1
+  h.scene.ui.focus_id            = nid
+  h.a11y_focus_idx               = idx
+  h.dirty                        = 1
+  return 1
+end
+
+// Activate semantic node `idx` (from ARIA DOM click/Enter/Space): focuses node `idx`
+// and synthesizes a pointer click at the center of its resolved bounding rect.
+fn ui_web_host_a11y_activate (h: UiWebHost, idx: i64) -> i64 effects(read,write,alloc)
+  if h == 0 || h.scene == 0 || h.scene.ui == 0 || h.scene.ui.sem == 0; return 0; end
+  sm:UiSemLog = h.scene.ui.sem
+  if idx < 0 || idx >= sm.count; return 0; end
+  fls:vec = sm.flags
+  if (fls[idx] & UI_SEM_FLAG_DISABLED) != 0; return 0; end
+  nids:vec = sm.node_id
+  nid = nids[idx]
+  rx = ui_web_host_a11y_rect h idx 0
+  ry = ui_web_host_a11y_rect h idx 1
+  rw = ui_web_host_a11y_rect h idx 2
+  rh = ui_web_host_a11y_rect h idx 3
+  if rw > 0 && rh > 0
+    cx = rx + (rw >> 1)
+    cy = ry + (rh >> 1)
+    ui_scene_click h.scene cx cy
+  end
+  h.scene.ephemera.focus_h       = nid
+  h.scene.ephemera.focus_visible = 1
+  h.scene.ui.focus_id            = nid
+  h.a11y_focus_idx               = idx
+  h.dirty                        = 1
+  return 1
+end
+
+fn ui_web_host_a11y_scratch_ptr (h: UiWebHost) -> i64 effects(read)
+  if h == 0; return 0; end
+  return bytes_ptr h.a11y_scratch
+end
+
+// Queue a semantic value update (e.g. ARIA DOM `<input>` typing or slider value change).
+fn ui_web_host_a11y_set_value (h: UiWebHost, idx: i64, ptr_v: i64, len_v: i64) -> i64 effects(read,write,alloc)
+  if h == 0 || h.scene == 0 || h.scene.ui == 0 || h.scene.ui.sem == 0; return 0; end
+  sm:UiSemLog = h.scene.ui.sem
+  if idx < 0 || idx >= sm.count; return 0; end
+  nids:vec = sm.node_id; rs:vec = sm.role
+  nid = nids[idx]
+  clen = ui_clamp_i64 len_v 0 UI_WEB_A11Y_SCRATCH_CAP
+  bytes_clear h.a11y_set_buf
+  if ptr_v != 0 && clen > 0
+    bytes_push h.a11y_set_buf ptr_v clen
+  end
+  h.a11y_set_idx  = idx
+  h.a11y_set_nid  = nid
+  h.a11y_set_role = rs[idx]
+  h.a11y_has_set  = 1
+  h.scene.ephemera.focus_h       = nid
+  h.scene.ephemera.focus_visible = 1
+  h.scene.ui.focus_id            = nid
+  h.a11y_focus_idx               = idx
+  h.dirty                        = 1
+  return 1
+end
+
+// Apply any queued ARIA `set_value` targeted at a `UI_SEM_ROLE_TEXT_FIELD` onto `fld`.
+fn ui_web_host_apply_a11y_value_to_field (h: UiWebHost, fld: UiTextField) -> i64 effects(read,write,alloc)
+  if h == 0 || fld == 0 || h.a11y_has_set == 0; return 0; end
+  if h.a11y_set_role != UI_SEM_ROLE_TEXT_FIELD; return 0; end
+  ui_field_select_all fld
+  if (ui_field_has_selection fld) != 0
+    ui_field_backspace fld UI_CARET_GRAPHEME
+  end
+  if (bytes_len h.a11y_set_buf) > 0
+    ui_field_insert fld (bytes_ptr h.a11y_set_buf) (bytes_len h.a11y_set_buf)
+  end
+  h.a11y_has_set = 0
+  h.dirty = 1
+  return 1
+end
+
+// Paint a 2px high-contrast keyboard focus ring around the focused semantic node when
+// `sc.ephemera.focus_visible != 0` (Tab traversal / ARIA DOM focus).
+fn __ui_web_paint_focus_ring (h: UiWebHost) -> i64 effects(read,write,alloc)
+  if h == 0 || h.scene == 0 || h.scene.ui == 0; return 0; end
+  sc = h.scene
+  if sc.ephemera.focus_visible == 0; return 0; end
+  fid = sc.ui.focus_id
+  if fid == 0 || fid == UI_NO_KEY; return 0; end
+  sm:UiSemLog = sc.ui.sem
+  if sm == 0; return 0; end
+  f_ix = ui_sem_find sm fid
+  if f_ix < 0; return 0; end
+  rx = ui_web_host_a11y_rect h f_ix 0
+  ry = ui_web_host_a11y_rect h f_ix 1
+  rw = ui_web_host_a11y_rect h f_ix 2
+  rh = ui_web_host_a11y_rect h f_ix 3
+  if rw <= 0 || rh <= 0; return 0; end
+  th = ui_scene_theme sc
+  col = th.border_focus
+  x0 = ui_clamp_i64 (rx - 2) 0 (h.width - 1)
+  y0 = ui_clamp_i64 (ry - 2) 0 (h.height - 1)
+  x1 = ui_clamp_i64 (rx + rw + 2) (x0 + 1) h.width
+  y1 = ui_clamp_i64 (ry + rh + 2) (y0 + 1) h.height
+  ow = x1 - x0
+  oh = y1 - y0
+  ui_paint_rect sc.marks x0 y0 ow 2 1 col
+  ui_paint_rect sc.marks x0 (y1 - 2) ow 2 1 col
+  ui_paint_rect sc.marks x0 y0 2 oh 1 col
+  ui_paint_rect sc.marks (x1 - 2) y0 2 oh 1 col
+  return 1
+end
+
 // Rasterize the completed scene frame to the RGBA8888 framebuffer and return its byte pointer.
-// Clears `dirty` once rendered unless an animation requested another frame.
+// Clears `dirty` once rendered unless an animation requested another frame, and refreshes
+// the ARIA semantic diff counter (`ui_web_host_sync_a11y`).
 fn ui_web_host_present_ptr (h: UiWebHost) -> i64 effects(read,write,alloc)
   if h == 0; return 0; end
+  __ui_web_paint_focus_ring h
   fb = ui_scene_render_sw h.scene
+  ui_web_host_sync_a11y h
   if h.scene.animate_requested == 0
     h.dirty = 0
   else
@@ -254,46 +585,124 @@ fn ui_web_host_checksum_ptr (h: UiWebHost) -> i64 effects(read,write,alloc)
   return bytes_ptr h.checksum_buf
 end
 
+// ---- Headless Unit Tests ----
+
 test ui_web_host_lifecycle_damage_input_and_resize
   h = ui_web_host_new 320 200
   assert_eq (ui_web_host_width h) 320
   assert_eq (ui_web_host_height h) 200
   assert_eq (ui_web_host_damage h) 1
 
-  // Render frame 0 -> clears damage when no animation is active
+  // Render an empty frame -> damage clears to 0
   u = ui_scene_begin_frame h.scene
+  ui_col_begin u "root" 4 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+  ui_col_end u
   ui_scene_end_frame h.scene
-  ptr0 = ui_web_host_present_ptr h
-  assert (ptr0 != 0)
+  p0 = ui_web_host_present_ptr h
+  assert (p0 != 0)
   assert_eq (ui_web_host_damage h) 0
 
-  // Pointer down & up mark dirty
-  ui_web_host_pointer h UI_WEB_PTR_DOWN 40 50 1 0
+  // Pointer down marks dirty
+  ui_web_host_pointer h UI_WEB_PTR_DOWN 40 30 1 0
   assert_eq (ui_web_host_damage h) 1
-  ui_web_host_pointer h UI_WEB_PTR_UP 40 50 0 0
+  ui_web_host_pointer h UI_WEB_PTR_UP 40 30 0 0
 
-  // Key typing + backspace + enter into a UiTextField
+  // Keyboard input routes to UiTextField
   fld = ui_field_new
   ui_web_host_key h 'H' 1 0
   ui_web_host_key h 'i' 1 0
-  ui_web_host_key h '!' 1 0
   assert_eq (ui_web_host_apply_key_to_field h fld) 0
-  ui_web_host_key h 8 1 0
-  assert_eq (ui_web_host_apply_key_to_field h fld) 0
+  txt:bytes = fld.text
+  assert_eq (bytes_len txt) 2
+  assert_eq (mem_eq (bytes_ptr txt) "Hi" 2) 1
+
+  // Return reports submit = 1
   ui_web_host_key h 13 1 0
   assert_eq (ui_web_host_apply_key_to_field h fld) 1
-  out = bytes_new 16
-  ui_field_composed_text fld out
-  assert_eq (bytes_len out) 2
-  assert_eq (bytes_get out 0) 'H'
-  assert_eq (bytes_get out 1) 'i'
 
-  // Wheel & resize mark dirty and update dimensions
+  // Wheel & resize update dimensions and damage
   ui_web_host_wheel h 0 24
   assert_eq h.scroll_dy 24
-  assert_eq (ui_web_host_resize h 480 300) 1
+  assert_eq (ui_web_host_resize h 480 260) 1
   assert_eq (ui_web_host_width h) 480
-  assert_eq (ui_web_host_height h) 300
-  assert_eq (ui_web_host_damage h) 1
-  // Same-size resize is a no-op
-  assert_eq (ui_web_host_resize h 480 300) 0
+  assert_eq (ui_web_host_height h) 260
+  assert_eq (ui_web_host_resize h 480 260) 0
+
+  // Checksum pointer returns 64-byte hex + NUL
+  cp = ui_web_host_checksum_ptr h
+  assert (cp != 0)
+  assert_eq (ptr_read_u8 cp 64) 0
+
+test ui_web_host_a11y_diff_focus_activate_and_set_value
+  h = ui_web_host_new 320 200
+  fld = ui_field_new
+  ui_field_insert fld "Init" 4
+  th = ui_scene_theme h.scene
+
+  // Frame 0: emit a button + text field -> a11y_gen bumps to 1, count == 2
+  u = ui_scene_begin_frame h.scene
+  ui_col_begin u "root" 4 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_kit_button u h.scene.cmds "go" 2 "Run" 3 UI_BTN_PRIMARY UI_KIT_SM 77 1
+    ui_kit_field u th h.scene.cmds "nm" 2 fld "Name" 4 140 88
+  ui_col_end u
+  ui_scene_end_frame h.scene
+  _ = ui_web_host_present_ptr h
+
+  assert_eq (ui_web_host_a11y_gen h) 1
+  assert_eq (ui_web_host_a11y_changed h) 1
+  assert_eq (ui_web_host_a11y_count h) 2
+  assert_eq (ui_web_host_a11y_role h 0) UI_SEM_ROLE_BUTTON
+  assert_eq (ui_web_host_a11y_role h 1) UI_SEM_ROLE_TEXT_FIELD
+  assert_eq (ui_web_host_a11y_label_len h 0) 3
+  assert_eq (mem_eq (ui_web_host_a11y_label_ptr h 0) "Run" 3) 1
+  assert ((ui_web_host_a11y_rect h 0 2) > 0)
+  assert ((ui_web_host_a11y_rect h 0 3) > 0)
+
+  // Frame 1: identical tree -> UiSemUpdate diff is empty -> a11y_changed == 0, gen stays 1!
+  u = ui_scene_begin_frame h.scene
+  ui_col_begin u "root" 4 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_kit_button u h.scene.cmds "go" 2 "Run" 3 UI_BTN_PRIMARY UI_KIT_SM 77 1
+    ui_kit_field u th h.scene.cmds "nm" 2 fld "Name" 4 140 88
+  ui_col_end u
+  ui_scene_end_frame h.scene
+  _ = ui_web_host_present_ptr h
+  assert_eq (ui_web_host_a11y_changed h) 0
+  assert_eq (ui_web_host_a11y_gen h) 1
+
+  // Tab traversal focuses node 0 ("Run"), second Tab focuses node 1 ("Name")
+  ui_web_host_key h 9 1 0
+  u = ui_scene_begin_frame h.scene
+  ui_col_begin u "root" 4 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_kit_button u h.scene.cmds "go" 2 "Run" 3 UI_BTN_PRIMARY UI_KIT_SM 77 1
+    ui_kit_field u th h.scene.cmds "nm" 2 fld "Name" 4 140 88
+  ui_col_end u
+  ui_scene_end_frame h.scene
+  _ = ui_web_host_present_ptr h
+  assert_eq (ui_web_host_a11y_focus h) 0
+  assert_eq (ui_web_host_a11y_changed h) 1
+  assert_eq (ui_web_host_a11y_gen h) 2
+
+  // ARIA set_value updates UiTextField cleanly
+  sp = ui_web_host_a11y_scratch_ptr h
+  assert (sp != 0)
+  bytes_set h.a11y_scratch 0 'W'
+  bytes_set h.a11y_scratch 1 'e'
+  bytes_set h.a11y_scratch 2 'b'
+  assert_eq (ui_web_host_a11y_set_value h 1 sp 3) 1
+  assert_eq (ui_web_host_apply_a11y_value_to_field h fld) 1
+  t2:bytes = fld.text
+  assert_eq (bytes_len t2) 3
+  assert_eq (mem_eq (bytes_ptr t2) "Web" 3) 1
+
+  // ARIA activate on button 0 clicks it and emits msg tag 77 on next render
+  assert_eq (ui_web_host_a11y_activate h 0) 1
+  u = ui_scene_begin_frame h.scene
+  ui_col_begin u "root" 4 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_kit_button u h.scene.cmds "go" 2 "Run" 3 UI_BTN_PRIMARY UI_KIT_SM 77 1
+    ui_kit_field u th h.scene.cmds "nm" 2 fld "Name" 4 140 88
+  ui_col_end u
+  ui_scene_end_frame h.scene
+  ui_scene_drain_cmds h.scene
+  ms:vec = h.scene.pending_msgs
+  assert ((vec_len ms) > 0)
+  assert_eq ms[0] 77

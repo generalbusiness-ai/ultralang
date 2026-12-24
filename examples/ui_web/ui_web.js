@@ -1,12 +1,50 @@
 // UltraLang UI Browser Bridge (`examples/ui_web/ui_web.js`)
-// Loads zero-import UltraLang `.wasm`, blits RGBA8888 `UiFramebuffer` to `<canvas>`
-// via Canvas 2D (`ImageData`) or optional WebGL2 (`?renderer=webgl2`), and feeds
-// pointer, wheel, keyboard, and resize events back into `ui_web_*` exports.
+// Loads zero-import UltraLang `.wasm` (`ui_web.wasm` or `gallery.wasm`), blits
+// RGBA8888 `UiFramebuffer` to `<canvas>` via Canvas 2D (`ImageData`) or optional
+// WebGL2 (`?renderer=webgl2`), mirrors `UiSemLog`/`UiSemUpdate` into a visually-hidden
+// ARIA DOM overlay with two-way focus/activation/value sync, and feeds pointer,
+// wheel, keyboard, and resize events back into `ui_web_*` exports.
 
 const MOD_SHIFT = 1;
 const MOD_CTRL  = 2;
 const MOD_ALT   = 4;
 const MOD_META  = 8;
+
+// Semantic role IDs aligned 1-for-1 with `lib/ui/sem.ultra` (`UI_SEM_ROLE_*`)
+const SEM_ROLES = {
+  0:  'none',
+  1:  'application',
+  2:  'group',
+  3:  'button',
+  4:  'checkbox',
+  5:  'radio',
+  6:  'switch',
+  7:  'slider',
+  8:  'textbox',
+  9:  'status',
+  10: 'heading',
+  11: 'list',
+  12: 'listitem',
+  13: 'tablist',
+  14: 'tab',
+  15: 'dialog',
+  16: 'menu',
+  17: 'menuitem',
+  18: 'progressbar',
+};
+
+const SEM_FLAG_FOCUSED     = 1;
+const SEM_FLAG_DISABLED    = 2;
+const SEM_FLAG_CHECKED     = 4;
+const SEM_FLAG_SELECTED    = 8;
+const SEM_FLAG_EXPANDED    = 16;
+const SEM_FLAG_MODAL       = 32;
+const SEM_FLAG_LIVE_POLITE = 64;
+const SEM_FLAG_LIVE_ASSERT = 128;
+const SEM_FLAG_FOCUSABLE   = 256;
+
+const textDecoder = new TextDecoder();
+const textEncoder = new TextEncoder();
 
 function readMods(e) {
   return (e.shiftKey ? MOD_SHIFT : 0) |
@@ -20,7 +58,12 @@ function readCString(mem, ptr) {
   const u8 = new Uint8Array(mem.buffer);
   let end = ptr;
   while (end < u8.length && u8[end] !== 0) end++;
-  return new TextDecoder().decode(u8.subarray(ptr, end));
+  return textDecoder.decode(u8.subarray(ptr, end));
+}
+
+function readSlice(mem, ptr, len) {
+  if (!ptr || len <= 0) return '';
+  return textDecoder.decode(new Uint8Array(mem.buffer, ptr, len));
 }
 
 function keyToCode(e) {
@@ -130,9 +173,158 @@ function createWebGL2Presenter(canvas) {
   };
 }
 
+// Mirror `UiSemLog` into a visually-hidden ARIA DOM layer, updating ONLY on `UiSemUpdate` diffs.
+function createA11yBridge(ex, canvas, a11yRoot, onMutate) {
+  if (!a11yRoot || typeof ex.ui_web_a11y_count !== 'function') {
+    return { sync() {}, getStats() { return { count: 0, updates: 0, focus: -1 }; } };
+  }
+
+  let lastGen = -1;
+  let updates = 0;
+  let syncingFocus = false;
+
+  const writeScratch = (str) => {
+    const encoded = textEncoder.encode(str);
+    const maxLen = Math.min(encoded.length, 255);
+    const ptr = Number(ex.ui_web_a11y_scratch_ptr());
+    new Uint8Array(ex.memory.buffer, ptr, maxLen).set(encoded.subarray(0, maxLen));
+    return [ptr, maxLen];
+  };
+
+  function sync(force = false) {
+    const gen = Number(ex.ui_web_a11y_gen());
+    if (!force && gen === lastGen) return false;
+    lastGen = gen;
+    updates++;
+
+    const count = Number(ex.ui_web_a11y_count());
+    const focusIdx = Number(ex.ui_web_a11y_focus());
+    const frag = document.createDocumentFragment();
+    let focusedEl = null;
+
+    for (let i = 0; i < count; i++) {
+      const roleId = Number(ex.ui_web_a11y_role(BigInt(i)));
+      const role = SEM_ROLES[roleId] || 'generic';
+      const flags = Number(ex.ui_web_a11y_flags(BigInt(i)));
+      const label = readSlice(
+        ex.memory,
+        Number(ex.ui_web_a11y_label_ptr(BigInt(i))),
+        Number(ex.ui_web_a11y_label_len(BigInt(i)))
+      );
+      const val = readSlice(
+        ex.memory,
+        Number(ex.ui_web_a11y_value_ptr(BigInt(i))),
+        Number(ex.ui_web_a11y_value_len(BigInt(i)))
+      );
+      const x = Number(ex.ui_web_a11y_rect(BigInt(i), 0n));
+      const y = Number(ex.ui_web_a11y_rect(BigInt(i), 1n));
+      const rw = Number(ex.ui_web_a11y_rect(BigInt(i), 2n));
+      const rh = Number(ex.ui_web_a11y_rect(BigInt(i), 3n));
+
+      const isTextbox = role === 'textbox';
+      const isSlider  = role === 'slider';
+      const el = document.createElement(isTextbox ? 'input' : 'div');
+      el.id = `ultra-a11y-${i}`;
+      el.dataset.semIdx = String(i);
+      el.setAttribute('role', role);
+      if (label) el.setAttribute('aria-label', label);
+
+      if (isTextbox) {
+        el.type = 'text';
+        el.value = val;
+        el.addEventListener('input', () => {
+          const [p, l] = writeScratch(el.value);
+          ex.ui_web_a11y_set_value(BigInt(i), BigInt(p), BigInt(l));
+          onMutate();
+        });
+      } else if (val) {
+        const num = parseFloat(val);
+        if ((isSlider || role === 'progressbar') && !Number.isNaN(num)) {
+          el.setAttribute('aria-valuenow', String(num));
+          el.setAttribute('aria-valuemin', '0');
+          el.setAttribute('aria-valuemax', num > 1 ? '100' : '1');
+        }
+        el.setAttribute('aria-valuetext', val);
+      }
+
+      if (role === 'checkbox' || role === 'switch' || role === 'radio') {
+        el.setAttribute('aria-checked', (flags & SEM_FLAG_CHECKED) ? 'true' : 'false');
+      }
+      if (role === 'tab' || role === 'listitem' || role === 'menuitem') {
+        if (flags & SEM_FLAG_SELECTED) el.setAttribute('aria-selected', 'true');
+      }
+      if (flags & SEM_FLAG_EXPANDED)    el.setAttribute('aria-expanded', 'true');
+      if (flags & SEM_FLAG_DISABLED)    el.setAttribute('aria-disabled', 'true');
+      if (flags & SEM_FLAG_MODAL)       el.setAttribute('aria-modal', 'true');
+      if (flags & SEM_FLAG_LIVE_ASSERT) el.setAttribute('aria-live', 'assertive');
+      else if (flags & SEM_FLAG_LIVE_POLITE) el.setAttribute('aria-live', 'polite');
+
+      const focusable = (flags & SEM_FLAG_FOCUSABLE) !== 0 && (flags & SEM_FLAG_DISABLED) === 0;
+      if (focusable) {
+        el.tabIndex = (i === focusIdx) ? 0 : -1;
+        el.addEventListener('focus', () => {
+          if (syncingFocus) return;
+          if (typeof ex.ui_web_a11y_focus_node === 'function') {
+            ex.ui_web_a11y_focus_node(BigInt(i));
+            onMutate();
+          }
+        });
+        el.addEventListener('click', () => {
+          ex.ui_web_a11y_activate(BigInt(i));
+          onMutate();
+        });
+        el.addEventListener('keydown', (ev) => {
+          if (!isTextbox && (ev.key === 'Enter' || ev.key === ' ')) {
+            ev.preventDefault();
+            ex.ui_web_a11y_activate(BigInt(i));
+            onMutate();
+          }
+        });
+      }
+
+      el.style.position = 'absolute';
+      el.style.left = `${x}px`;
+      el.style.top = `${y}px`;
+      el.style.width = `${Math.max(1, rw)}px`;
+      el.style.height = `${Math.max(1, rh)}px`;
+
+      if (i === focusIdx) focusedEl = el;
+      frag.appendChild(el);
+    }
+
+    a11yRoot.replaceChildren(frag);
+    if (focusedEl) {
+      canvas.setAttribute('aria-activedescendant', focusedEl.id);
+      a11yRoot.setAttribute('aria-activedescendant', focusedEl.id);
+      if (document.activeElement === a11yRoot || a11yRoot.contains(document.activeElement)) {
+        syncingFocus = true;
+        focusedEl.focus({ preventScroll: true });
+        syncingFocus = false;
+      }
+    } else {
+      canvas.removeAttribute('aria-activedescendant');
+      a11yRoot.removeAttribute('aria-activedescendant');
+    }
+    return true;
+  }
+
+  return {
+    sync,
+    getStats() {
+      return {
+        count: Number(ex.ui_web_a11y_count()),
+        gen: lastGen,
+        updates,
+        focus: Number(ex.ui_web_a11y_focus()),
+      };
+    }
+  };
+}
+
 export async function mountUltraUi({
   wasmUrl = './ui_web.wasm',
   canvas,
+  a11yRoot = null,
   statusEl = null,
   width = 640,
   height = 440,
@@ -148,23 +340,66 @@ export async function mountUltraUi({
   const ex = instance.exports;
 
   const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+  const backingScale = Math.max(1, Math.min(2, Number(params.get('dpr_backing')) || 1));
+  const initW = Math.round(width * backingScale);
+  const initH = Math.round(height * backingScale);
   canvas.style.width = `${width}px`;
   canvas.style.height = `${height}px`;
   canvas.tabIndex = 0;
 
-  let fbPtr = Number(ex.ui_web_init(BigInt(width), BigInt(height)));
+  const tInit0 = performance.now();
+  let fbPtr = Number(ex.ui_web_init(BigInt(initW), BigInt(initH)));
+  const initWasmMs = performance.now() - tInit0;
   let w = Number(ex.ui_web_width());
   let h = Number(ex.ui_web_height());
   presenter.present(ex.memory, fbPtr, w, h);
+  const initTotalMs = performance.now() - tInit0;
 
   let presents = 1;
+  let lastWasmMs = initWasmMs;
+  let lastTotalMs = initTotalMs;
+
+  let a11y = null;
   const updateStatus = () => {
     const hash = readCString(ex.memory, Number(ex.ui_web_checksum_ptr()));
+    const aStats = a11y ? a11y.getStats() : { count: 0, updates: 0, focus: -1 };
     if (statusEl) {
-      statusEl.textContent = `${presenter.name} · ${w}×${h} (DPR ${dpr}) · frames ${presents} · blake3 ${hash.slice(0, 12)}…`;
+      statusEl.textContent = `${presenter.name} · ${w}×${h} (DPR ${dpr}) · frames ${presents} · a11y ${aStats.count} · blake3 ${hash.slice(0, 12)}…`;
     }
-    window.__ultraUiState = { renderer: presenter.name, width: w, height: h, presents, blake3: hash };
+    window.__ultraUiState = {
+      renderer: presenter.name,
+      width: w,
+      height: h,
+      dpr,
+      presents,
+      blake3: hash,
+      a11y: aStats,
+      lastWasmMs,
+      lastTotalMs,
+    };
   };
+
+  function stepFrame(ts, force = false) {
+    if (force || Number(ex.ui_web_damage()) !== 0) {
+      const t0 = performance.now();
+      fbPtr = Number(ex.ui_web_frame(BigInt(Math.floor(ts))));
+      const tWasm = performance.now();
+      w = Number(ex.ui_web_width());
+      h = Number(ex.ui_web_height());
+      presenter.present(ex.memory, fbPtr, w, h);
+      const tEnd = performance.now();
+      lastWasmMs = tWasm - t0;
+      lastTotalMs = tEnd - t0;
+      presents++;
+      a11y.sync();
+      updateStatus();
+      return true;
+    }
+    return false;
+  }
+
+  a11y = createA11yBridge(ex, canvas, a11yRoot, () => stepFrame(performance.now()));
+  a11y.sync(true);
   updateStatus();
 
   const canvasCoords = (e) => {
@@ -209,7 +444,6 @@ export async function mountUltraUi({
     if (code) ex.ui_web_key(BigInt(code), 0n, BigInt(readMods(e)));
   });
 
-  // Optional responsive resize when ?autosize=1 is set
   if (params.get('autosize') === '1' && typeof ResizeObserver !== 'undefined') {
     const ro = new ResizeObserver((entries) => {
       for (const ent of entries) {
@@ -223,19 +457,9 @@ export async function mountUltraUi({
     ro.observe(canvas.parentElement || canvas);
   }
 
-  function stepFrame(ts) {
-    if (Number(ex.ui_web_damage()) !== 0) {
-      fbPtr = Number(ex.ui_web_frame(BigInt(Math.floor(ts))));
-      w = Number(ex.ui_web_width());
-      h = Number(ex.ui_web_height());
-      presenter.present(ex.memory, fbPtr, w, h);
-      presents++;
-      updateStatus();
-    }
-  }
-
   // Optional synthetic interaction script via `?script=...` (semicolon-separated):
-  //   move:x,y | down:x,y | up:x,y | click:x,y | type:text | key:Enter | wheel:dx,dy
+  //   move:x,y | down:x,y | up:x,y | click:x,y | type:text | key:Tab|Enter|...
+  //   tab | shifttab | wheel:dx,dy | a11y_activate:i | a11y_set:i,val | settle
   const scriptParam = params.get('script');
   if (scriptParam) {
     let simMs = 16;
@@ -251,14 +475,11 @@ export async function mountUltraUi({
         const x = BigInt(Math.round(Number(xs) || 0));
         const y = BigInt(Math.round(Number(ys) || 0));
         if (op === 'move') {
-          ex.ui_web_pointer(0n, x, y, 0n, 0n);
-          flush();
+          ex.ui_web_pointer(0n, x, y, 0n, 0n); flush();
         } else if (op === 'down') {
-          ex.ui_web_pointer(1n, x, y, 1n, 0n);
-          flush();
+          ex.ui_web_pointer(1n, x, y, 1n, 0n); flush();
         } else if (op === 'up') {
-          ex.ui_web_pointer(2n, x, y, 0n, 0n);
-          flush();
+          ex.ui_web_pointer(2n, x, y, 0n, 0n); flush();
         } else {
           ex.ui_web_pointer(0n, x, y, 0n, 0n); flush();
           ex.ui_web_pointer(1n, x, y, 1n, 0n); flush();
@@ -271,6 +492,10 @@ export async function mountUltraUi({
           ex.ui_web_key(cp, 0n, 0n);
         }
         flush();
+      } else if (op === 'tab') {
+        ex.ui_web_key(9n, 1n, 0n); ex.ui_web_key(9n, 0n, 0n); flush();
+      } else if (op === 'shifttab') {
+        ex.ui_web_key(9n, 1n, 1n); ex.ui_web_key(9n, 0n, 1n); flush();
       } else if (op === 'key') {
         const map = { Backspace: 8, Tab: 9, Enter: 13, Escape: 27, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40 };
         const cp = map[arg] || (arg.length === 1 ? arg.charCodeAt(0) : 0);
@@ -283,21 +508,79 @@ export async function mountUltraUi({
         const [dxs, dys] = arg.split(',');
         ex.ui_web_wheel(BigInt(Math.round(Number(dxs) || 0)), BigInt(Math.round(Number(dys) || 0)));
         flush();
+      } else if (op === 'a11y_activate') {
+        if (typeof ex.ui_web_a11y_activate === 'function') {
+          ex.ui_web_a11y_activate(BigInt(Number(arg) || 0));
+          flush();
+        }
+      } else if (op === 'a11y_set') {
+        const comma = arg.indexOf(',');
+        if (comma >= 0 && typeof ex.ui_web_a11y_set_value === 'function') {
+          const ni = Number(arg.slice(0, comma)) || 0;
+          const val = arg.slice(comma + 1);
+          const enc = textEncoder.encode(val);
+          const sp = Number(ex.ui_web_a11y_scratch_ptr());
+          new Uint8Array(ex.memory.buffer, sp, Math.min(enc.length, 255)).set(enc.subarray(0, 255));
+          ex.ui_web_a11y_set_value(BigInt(ni), BigInt(sp), BigInt(Math.min(enc.length, 255)));
+          flush();
+        }
       } else if (op === 'settle') {
-        // Advance clock so spring animations (e.g. rolling odometer, switch) settle cleanly
         for (let k = 0; k < 20; k++) {
           ex.ui_web_frame(BigInt(simMs += 32));
         }
-        fbPtr = Number(ex.ui_web_frame(BigInt(simMs += 32)));
-        w = Number(ex.ui_web_width());
-        h = Number(ex.ui_web_height());
-        presenter.present(ex.memory, fbPtr, w, h);
-        presents++;
-        updateStatus();
+        stepFrame(simMs += 32, true);
       }
     }
     window.__ultraUiScriptDone = true;
   }
+
+  // Expose frame-cost & idle-damage micro-benchmark hook for Chrome CDP measurement
+  window.__ultraUiMeasure = async ({ frames = 30, idleMs = 2000 } = {}) => {
+    const wasmTimes = [];
+    const totalTimes = [];
+    let tSim = performance.now();
+    for (let i = 0; i < frames; i++) {
+      await new Promise((resolve) => requestAnimationFrame(() => {
+        const t0 = performance.now();
+        fbPtr = Number(ex.ui_web_frame(BigInt(Math.floor(tSim += 16))));
+        const t1 = performance.now();
+        w = Number(ex.ui_web_width());
+        h = Number(ex.ui_web_height());
+        presenter.present(ex.memory, fbPtr, w, h);
+        const t2 = performance.now();
+        a11y.sync();
+        wasmTimes.push(t1 - t0);
+        totalTimes.push(t2 - t0);
+        presents++;
+        resolve();
+      }));
+    }
+    updateStatus();
+    const idleStartPresents = presents;
+    const idleStartDamage = Number(ex.ui_web_damage());
+    await new Promise((resolve) => setTimeout(resolve, idleMs));
+    const idlePresentsDelta = presents - idleStartPresents;
+    const median = (arr) => {
+      const s = [...arr].sort((a, b) => a - b);
+      return s[Math.floor(s.length / 2)] || 0;
+    };
+    const mean = (arr) => arr.reduce((a, b) => a + b, 0) / Math.max(1, arr.length);
+    return {
+      renderer: presenter.name,
+      width: w,
+      height: h,
+      dpr,
+      frames,
+      wasmMedianMs: Number(median(wasmTimes).toFixed(3)),
+      wasmMeanMs: Number(mean(wasmTimes).toFixed(3)),
+      totalMedianMs: Number(median(totalTimes).toFixed(3)),
+      totalMeanMs: Number(mean(totalTimes).toFixed(3)),
+      idleMs,
+      idleStartDamage,
+      idlePresentsDelta,
+      a11y: a11y.getStats(),
+    };
+  };
 
   function tick(now) {
     stepFrame(now);
@@ -305,5 +588,5 @@ export async function mountUltraUi({
   }
   requestAnimationFrame(tick);
   window.__ultraUiReady = true;
-  return { exports: ex, presenter };
+  return { exports: ex, presenter, a11y };
 }
