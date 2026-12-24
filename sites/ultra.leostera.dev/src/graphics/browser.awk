@@ -18,13 +18,13 @@ function table(name, cap, cols, args, i, base) {
   base="web_" name
   init=init "\n  reg_set " base " (buf_alloc " (cap*width[name]) ")"
   print "reg " base " 0..2147483647 0"
-  helpers=helpers "\nio has_" name " (k) # @effects(read,state)\n  if k < 0 || k >= " cap "; return 0; end\n  return ptr_read_i64 (reg_get " base ") (k * " width[name] ")"
-  helpers=helpers "\nio get_" name " (k, col) # @effects(read,state)\n  if (has_" name " k) == 0; return 0; end\n  return ptr_read_i64 (reg_get " base ") ((k * " width[name] ") + (col + 1) * 8)"
-  helpers=helpers "\nio del_" name " (k) # @effects(write,state)\n  if k < 0 || k >= " cap "; return 0; end\n  ptr_write_i64 (reg_get " base ") (k * " width[name] ") 0\n  return 1"
-  helpers=helpers "\nio count_" name " () # @effects(read,state)\n  total = 0\n  for k 0 " cap "\n    total += (has_" name " k)\n  end\n  return total"
+  helpers=helpers "\nio has_" name " (k) effects(read,state)\n  if k < 0 || k >= " cap "; return 0; end\n  return ptr_read_i64 (reg_get " base ") (k * " width[name] ")"
+  helpers=helpers "\nio get_" name " (k, col) effects(read,state)\n  if (has_" name " k) == 0; return 0; end\n  return ptr_read_i64 (reg_get " base ") ((k * " width[name] ") + (col + 1) * 8)"
+  helpers=helpers "\nio del_" name " (k) effects(write,state)\n  if k < 0 || k >= " cap "; return 0; end\n  ptr_write_i64 (reg_get " base ") (k * " width[name] ") 0\n  return 1"
+  helpers=helpers "\nio count_" name " () effects(read,state)\n  total = 0\n  for k 0 " cap "\n    total += (has_" name " k)\n  end\n  return total"
   args="k"
   for (i=0;i<cols;i++) args=args ", v" i
-  helpers=helpers "\nio put_" name " (" args ") # @effects(write,state)\n  if k < 0 || k >= " cap "; return 0; end\n  p = (reg_get " base ") + k * " width[name] "\n  ptr_write_i64 p 0 1"
+  helpers=helpers "\nio put_" name " (" args ") effects(write,state)\n  if k < 0 || k >= " cap "; return 0; end\n  p = (reg_get " base ") + k * " width[name] "\n  ptr_write_i64 p 0 1"
   for (i=0;i<cols;i++) helpers=helpers "\n  ptr_write_i64 p " (8*(i+1)) " v" i
   helpers=helpers "\n  return 1\n"
 }
@@ -57,7 +57,7 @@ skip { next }
 /^ *set / { sub(/^ *set /,""); $1=$1 " =" }
 /^ *id [^=]/ { sub(/id /,"return ") }
 {
-  if ($0 !~ /^(io|fn|tx) .* # @effects\(/) sub(/ +#.*/,"")
+  sub(/ +#.*/,"")
   # Normalize SDL's secondary-button mask to 1 before the examples combine
   # it with other booleans using a bitwise AND. Avoid a local shadowing sel.
   sub(/right = and btn 4/, "right = ne (and btn 4) 0")
@@ -104,5 +104,5 @@ skip { next }
 }
 END {
   print helpers
-  print "io web_tables () # @effects(alloc,state)" init "\n  return 0"
+  print "io web_tables () effects(alloc,state)" init "\n  return 0"
 }

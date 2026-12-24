@@ -1,24 +1,26 @@
 # RFD0025 - Scalar call effects
 
 - Feature Name: `scalar-call-effects`
-- Status: Draft (experiment on `exp/effects`)
+- Status: Accepted (first-class `effects(...)` clauses & open `effect <name>` declarations)
 - Start Date: `2026-12-23`
 - Extends: `RFD0004`
 
 ## Summary
 
-Keep this change experimental. The compiler can prove that repeating some
-direct scalar calls will return the same value without producing an observable
-effect. A deliberately repetitive workload took 46% less time. UltraModel
-showed no meaningful end-to-end benefit. The follow-up checks effect declarations across the compiler itself.
-No runtime result cache or calling convention change is needed.
+Every callable declaration in UltraLang (`fn`, `io`, `tx`, `fiber`) carries a
+first-class trailing `effects(...)` clause, and programs can introduce new
+nominal domain effects at top level with `effect <name>`. The compiler checks
+every operation and direct call against declared effects before optimization or
+live activation. When a direct scalar callee is declared `effects(pure)`, the
+simplifier can reuse repeated scalar calls without a runtime result cache or
+calling convention change.
 
 ## Motivation and guide-level model
 
 Suppose an agent generates two calls to a helper larger than the inlining limit.
 
 ```ultra
-io pair (x, y) # @effects(pure)
+io pair (x, y) effects(pure)
   a = weight x y
   b = weight x y
   return a + b
@@ -30,63 +32,116 @@ call can read the first result. If a live edit makes `weight` increment a
 counter, the compiler rejects the edit until both contracts permit the write.
 With those declarations, both calls must run.
 
-## Required contracts
+## First-class syntax and required contracts
 
 Every `fn`, `io`, `tx` and `fiber` in the merged source must declare its
-effects on the header. This includes imported helpers, unused functions and
-generated code. A `test` block has no callable source signature. The compiler
-still checks every function it calls. Local variables need no effect syntax.
-The compiler never fills in a missing declaration.
+effects via a trailing contextual `effects(...)` clause after the parameter
+list (and optional `-> ReturnType`). This includes imported helpers, unused
+functions and generated code. A `test` block has no callable source signature;
+the compiler still checks every function it calls. Local variables need no
+effect syntax and the compiler never fills in a missing declaration.
+
+```ebnf
+EffectDecl   := "effect" Ident
+DeclHeader   := ( "fn" | "io" | "tx" | "fiber" ) Ident "(" ParamList? ")"
+                ( "->" ReturnType )?
+                EffectClause
+                Comment?
+EffectClause := "effects" "(" EffectSpec ")"
+EffectSpec   := "pure"
+              | EffectRef ( "," EffectRef )*     (* distinct names *)
+EffectRef    := Ident | Ident "." Ident          (* built-in, local, or alias.effect *)
+```
 
 ```ultra
-io midpoint (a, b) # @effects(pure)
+io midpoint (a, b) effects(pure)
   return (a + b) >> 1
 
-io first_byte (p) # @effects(read)
+fn is_ws (c: i64) -> b1 effects(pure)
+  return if c == 32 then 1 else 0 end
+
+io first_byte (p) effects(read)
   return ptr_read_u8 p 0
 ```
 
 Use `ultrac effects examples/ultrac --lib-dir lib` to print the declared bound
-of each resolved function. The bootstrap-compatible syntax reserves the
-first header comment when it starts with `@effect`. Both `#` and `//` work.
-Previous compiler versions treat the declarations as comments. Use a compiler
-that implements this check when relying on a bound. Canonical output
-normalizes the order of effects and includes the declared bound.
+of each resolved function. Canonical output normalizes effect order and emits
+`effect <name>` declarations followed by first-class `effects(...)` clauses.
+Trailing comments (`# ...` / `// ...`) are ordinary comments again.
+
+**Deprecation window:** The bootstrap-era comment spelling `# @effects(...)`
+and `// @effects(...)` remains accepted as a deprecated fallback for one
+release when no first-class `effects(...)` clause is present. Providing both a
+first-class clause and a `# @effects(...)` comment on the same header is an
+error.
+
+### Built-in and user-declared (open) effects
+
+UltraLang's effect set is **open**: six built-in primitive effects (plus
+`pure`) track compiler-visible IR operations, and top-level `effect <name>`
+declarations introduce new nominal domain effects (up to 55 per program).
 
 | Effect | What the checker counts |
 | --- | --- |
-| `pure` | No tracked effects. This word must stand alone. |
+| `pure` | No tracked effects. Must stand alone; empty `effects()` is rejected. |
 | `read` | Reading storage or obtaining a pointer into existing storage |
 | `write` | Changing existing storage, including mutating collection operations |
 | `alloc` | Acquiring new storage or growing a collection |
 | `io` | External effects including I/O, time, probes and synchronization |
-| `state` | Access to live registers |
+| `state` | Access to live registers (mandatory on every `tx`) |
 | `trap` | Explicit checks, exit, integer division and remainder |
+| `effect <name>` | User-declared nominal effect checked transitively across direct calls and fibers |
+
+User-declared effects obey the same module visibility rules as structs and
+protocols (`export`, `_private`, and `alias.eff` qualification via
+`use ... as alias`). Built-in names (`pure`, `read`, `write`, `alloc`, `io`,
+`state`, `trap`) cannot be redeclared, and duplicate `effect <name>` items in
+the same module are errors. Because a user-declared effect is non-pure, it
+disables scalar call reuse even when the function performs no primitive IR
+effects.
+
+```ultra
+effect net
+effect audit
+
+io http_get (fd: i64, buf: bytes) -> i64 effects(read, write, io, net)
+  return io_read fd (bytes_ptr buf) (bytes_len buf)
+
+io record_audit (event_id: i64) -> i64 effects(audit)
+  return event_id
+
+io fetch_and_audit (fd: i64, buf: bytes) -> i64 effects(read, write, io, net, audit)
+  n = http_get fd buf
+  return record_audit n
+```
 
 The checker walks lowered instructions once before inlining. For a direct
 call it compares the callee's written effects with the caller's written
-effects. Each caller must allow every declared effect of every callee, even
-inside recursive groups. The check also covers direct operations in dead
-branches. Unknown operations and worker launches require all six effects.
-No pass infers contracts from bodies or propagates effects around a call graph.
+effects. Each caller must allow every declared effect (both built-in and
+user-declared) of every callee, even inside recursive groups. The check also
+covers direct operations in dead branches. Unknown operations and worker
+launches require all six built-in effects. No pass infers contracts from bodies
+or propagates effects around a call graph.
 
 For example, this program fails even though the body of `sample` returns a constant.
 
 ```ultra
-io sample () # @effects(io)
+io sample () effects(io)
   return 7
 
-io caller () # @effects(pure)
+io caller () effects(pure)
   return sample
 ```
 
-The diagnostic names `caller`, its `pure` declaration and the `io` requirement
-of `sample`. A declaration is a permission bound. Extra permissions are legal,
-but callers must allow them too and they can prevent optimizations.
-Unknown names, duplicate effects, an empty list and mixing `pure` with other
-effects are errors. Transactions require `state`. Fiber bodies need frame
-access through `read,write` and the dispatcher conservatively allows every
-effect. Rejected swaps preserve the active program and rollback history.
+The diagnostic names `caller`, its `effects(pure)` declaration and the
+`effects(io)` requirement of `sample`. A declaration is a permission bound.
+Extra permissions are legal, but callers must allow them too and they can
+prevent optimizations. Unknown names, duplicate effects, an empty list
+`effects()`, and mixing `pure` with other effects are errors. Transactions
+require `state`. Fiber bodies need frame access through `read,write` and the
+fiber dispatcher allows the union of all six built-ins plus any custom effects
+declared by lowered fibers (propagating custom fiber effects to callers of
+`fiber_step`). Rejected swaps preserve the active program and rollback history.
 Changing a contract is allowed if the whole replacement passes validation.
 
 The self-hosted `ultrac check` also supports legacy state exploration for
@@ -156,7 +211,8 @@ can safely be reclaimed does not establish that a call can be skipped.
 ## Unresolved questions
 
 Which application spends significant time repeating eligible calls? Before
-proposing integration, measure call frequency and time saved in that workload,
-check tail latency on more hosts and define how tracing should represent
-eliminated calls. A stable surface syntax and rules for changing public effect bounds
-across program versions remain open.
+proposing further optimizations, measure call frequency and time saved in that
+workload, check tail latency on more hosts and define how tracing should
+represent eliminated calls. Rules for changing public effect bounds across
+program versions and removing the deprecated `# @effects(...)` comment fallback
+in the next release remain open.

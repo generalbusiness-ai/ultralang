@@ -27,7 +27,7 @@ build_native "$WORK/no-reuse" "$src" "$wt" disabled
 if cmp -s "$WORK/pure" "$WORK/disabled"; then exit 1; fi
 
 # The read contract permits reads using an otherwise identical scalar body.
-sed 's/@effects(pure)/@effects(read)/' "$wt" > "$WORK/read.ultra"
+sed 's/effects(pure)/effects(read)/' "$wt" > "$WORK/read.ultra"
 sed 's/b = weight i seed/b = a/' "$wt" > "$WORK/single.ultra"
 build_native "$CHECKED" "$src" "$WORK/read.ultra" read
 build_native "$CHECKED" "$src" "$WORK/single.ultra" single

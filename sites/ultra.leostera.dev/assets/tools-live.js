@@ -5,7 +5,7 @@ const examples = {
     intro: 'Edit the function or input. The browser runs the WebAssembly that ultrac builds.',
     run: 'Compile and run',
     fields: [
-      ['source', 'Source · math.ultra', 'io square (n:i64) -> i64 # @effects(pure)\n  return n * n', 4],
+      ['source', 'Source · math.ultra', 'io square (n:i64) -> i64 effects(pure)\n  return n * n', 4],
       ['args', 'Function input', '12']
     ]
   },
@@ -16,7 +16,7 @@ const examples = {
 reg sold 0..3 0
 inv capacity expr sold <= 2
 
-tx SELL () # @effects(state)
+tx SELL () effects(state)
   guard sold < 2
   sold += 1`, 8]]
   },

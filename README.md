@@ -30,19 +30,19 @@ reg closed 0..1 0
 inv active_bounded reg_bound active <= 4
 inv closed_is_idle expr closed == 0 || active == 0
 
-tx ACQUIRE ()
+tx ACQUIRE () effects(state)
   guard closed == 0 && active < 4
   active = active + 1
 
-tx RELEASE ()
+tx RELEASE () effects(state)
   guard active > 0
   active = active - 1
 
-tx CLOSE ()
+tx CLOSE () effects(state)
   guard closed == 0 && active == 0
   closed = 1
 
-io main ()
+io main () effects(read, write, alloc, io, state, trap)
   ACQUIRE
   ACQUIRE
   RELEASE
