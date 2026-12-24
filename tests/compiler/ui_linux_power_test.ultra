@@ -1,0 +1,292 @@
+// Event-Driven Linux Runner Power-Friendliness & Lifecycle Tests (`tests/compiler/ui_linux_power_test.ultra`)
+// Verifies:
+//   1. Headless / non-Linux fail-closed contracts for X11, Wayland, and UiLinuxRunner
+//   2. Deterministic headless mock tests for X11 VisibilityNotify/UnmapNotify/MapNotify,
+//      eventfd wake signaling, occlusion skip/resume, and animation timer stop on settle
+//   3. Live Xvfb X11 idle poll() blocking, zero-alloc eventfd wake, refresh-paced animation
+//      + settle stop, and live XUnmapWindow/XMapWindow occlusion pause & resume
+//   4. Live Weston Wayland idle poll() blocking + compositor wl_surface.frame callback pacing
+
+use ui/core
+use ui/event
+use ui/tokens/theme
+use ui/ui
+use ui/kit/kit
+use ui/kit/display
+use ui/app/scene
+use ui/app/runner
+use ui/platform/linux
+use ui/platform/linux_wayland
+use ui/app/driver_linux
+
+fn __lp_write_u32 (p:i64, off:i64, v:i64) -> i64 effects(write)
+  ptr_write_u8 p off (v & 255)
+  ptr_write_u8 p (off + 1) ((v >> 8) & 255)
+  ptr_write_u8 p (off + 2) ((v >> 16) & 255)
+  ptr_write_u8 p (off + 3) ((v >> 24) & 255)
+  return 0
+end
+
+fn __lp_mock_open (ctx:i64) -> i64 effects(read)
+  return 1
+end
+
+fn __lp_mock_create_win (ctx:i64, w:i64, h:i64, res:i64) -> i64 effects(read)
+  return 7701
+end
+
+test ui_linux_power_null_and_headless_fail_closed
+  assert_eq (ui_linux_refresh_hz 0) 60
+  assert_eq (ui_linux_connection_fd 0) (-1)
+  assert_eq (ui_linux_wake_fd 0) (-1)
+  assert_eq (ui_linux_post_wake 0) 0
+  assert_eq (ui_linux_drain_wake 0) 0
+  assert_eq (ui_linux_wait_events 0 10) 0
+  assert_eq (ui_linux_window_is_occluded 0) 0
+  assert_eq (ui_linux_window_unmap 0) 0
+  assert_eq (ui_linux_window_map 0) 0
+
+  assert_eq (ui_wayland_refresh_hz 0) 60
+  assert_eq (ui_wayland_connection_fd 0) (-1)
+  assert_eq (ui_wayland_wake_fd 0) (-1)
+  assert_eq (ui_wayland_post_wake 0) 0
+  assert_eq (ui_wayland_drain_wake 0) 0
+  assert_eq (ui_wayland_wait_events 0 10) 0
+  assert_eq (ui_wayland_window_is_occluded 0) 0
+  assert_eq (ui_wayland_request_frame 0 0) 0
+  assert_eq (ui_wayland_consume_frame_done 0) 0
+
+  assert_eq (ui_linux_runner_sync_occlusion 0) 0
+  assert_eq (ui_linux_runner_has_active_motion 0) 0
+  assert_eq (ui_linux_runner_set_animating 0 1) 0
+  assert_eq (ui_linux_runner_step_event_driven 0 10) 0
+  assert_eq (ui_linux_runner_print_stats 0) 0
+  return 0
+end
+
+test ui_linux_power_mock_visibility_unmap_wake_and_occlusion
+  ops = alloc UiX11MockOps
+  ops.fn_open_display  = fn_ref(__lp_mock_open)
+  ops.fn_create_window = fn_ref(__lp_mock_create_win)
+  lr:UiLinuxRunner = ui_linux_runner_new_with_ops ops
+  assert (lr != 0)
+  assert_eq lr.refresh_hz 60
+
+  wid = ui_linux_runner_open_window lr "Mock Power" 10 320 200 1
+  assert (wid > 0)
+  slot = ui_runner_find_window lr.runner wid
+  lw:UiLinuxWindow = ui_linux_runner_window lr wid
+  assert (slot != 0 && lw != 0)
+  assert_eq (ui_linux_window_is_occluded lw) 0
+
+  // Synthetic X11 VisibilityNotify (FullyObscured -> occluded=1; Unobscured -> occluded=0 + REDRAW)
+  evb = bytes_new UI_X11_XEVENT_SIZE
+  for i in 0..UI_X11_XEVENT_SIZE; bytes_push_u8 evb 0; end
+  ep = bytes_ptr evb
+  q = ui_event_queue_new
+
+  __lp_write_u32 ep UI_X11_OFF_TYPE UI_X11_EVT_VISIBILITY
+  __lp_write_u32 ep UI_X11_OFF_VIS_STATE UI_X11_VIS_FULLY
+  ui_linux_translate_xevent lw ep 0 q
+  assert_eq lw.occluded 1
+
+  // Occluded present MUST skip and keep slot.dirty == 1
+  slot.dirty = 1
+  assert_eq (ui_linux_runner_present_all lr) 0
+  assert_eq lr.occluded_skips_cnt 1
+  assert_eq slot.dirty 1
+
+  // VisibilityUnobscured transitions 1 -> 0, pushes REDRAW, and resumes presentation
+  __lp_write_u32 ep UI_X11_OFF_VIS_STATE UI_X11_VIS_UNOBSCURED
+  rc_vis = ui_linux_translate_xevent lw ep 0 q
+  assert_eq rc_vis 1
+  assert_eq lw.occluded 0
+  assert_eq (ui_event_queue_len q) 1
+  assert_eq (ui_linux_runner_sync_occlusion lr) 1
+  assert_eq lr.unocclude_resumes_cnt 1
+
+  // Render initial scene & verify present succeeds after un-occlusion
+  th = ui_scene_theme slot.scene
+  u = ui_scene_begin_frame slot.scene
+  ui_kit_text u "t" 1 "Mock Power" 10 th.fg
+  ui_scene_end_frame slot.scene
+  assert_eq (ui_linux_runner_present_all lr) 1
+  assert_eq lr.presented_cnt 1
+  assert_eq slot.dirty 0
+
+  // UnmapNotify -> occluded=1; MapNotify -> occluded=0 + REDRAW
+  __lp_write_u32 ep UI_X11_OFF_TYPE UI_X11_EVT_UNMAP
+  ui_linux_translate_xevent lw ep 0 q
+  assert_eq lw.occluded 1
+  __lp_write_u32 ep UI_X11_OFF_TYPE UI_X11_EVT_MAP
+  ui_linux_translate_xevent lw ep 0 q
+  assert_eq lw.occluded 0
+
+  // Wake signaling on mock platform
+  assert_eq (ui_linux_wait_events lr.plat 5) 0
+  assert_eq (ui_linux_post_wake lr.plat) 1
+  assert_eq (ui_linux_wait_events lr.plat 5) 1
+  assert_eq (ui_linux_wait_events lr.plat 5) 0
+
+  // Animation flag toggle stops X11 pacing timer cleanly on settle
+  assert_eq (ui_linux_runner_has_active_motion lr) 0
+  ui_linux_runner_set_animating lr 1
+  assert_eq (ui_linux_runner_has_active_motion lr) 1
+  ui_linux_runner_set_animating lr 0
+  assert_eq (ui_linux_runner_has_active_motion lr) 0
+  assert_eq lr.next_anim_ns 0
+
+  ui_linux_runner_free lr
+  return 0
+end
+
+test ui_linux_power_live_x11_idle_pacing_wake_and_occlusion
+  if (ui_linux_available) == 0; return 0; end
+  lr:UiLinuxRunner = ui_linux_runner_new_with_renderer UI_LINUX_RENDERER_AUTO
+  if lr == 0; return 0; end
+
+  assert ((ui_linux_connection_fd lr.plat) >= 0)
+  assert ((ui_linux_wake_fd lr.plat) >= 0)
+  hz = ui_linux_refresh_hz lr.plat
+  assert (hz >= 24 && hz <= 240)
+
+  wid = ui_linux_runner_open_window lr "Linux Power Test" 16 360 220 1
+  assert (wid > 0)
+  slot = ui_runner_find_window lr.runner wid
+  lw:UiLinuxWindow = ui_linux_runner_window lr wid
+  assert (slot != 0 && lw != 0)
+
+  // Draw initial frame & drain startup MapNotify/Expose events before steady-state idle check
+  th = ui_scene_theme slot.scene
+  u = ui_scene_begin_frame slot.scene
+  ui_kit_text u "t" 1 "Idle Power Test" 15 th.fg
+  ui_scene_end_frame slot.scene
+  slot.dirty = 1
+  assert_eq (ui_linux_runner_present_all lr) 1
+  for d in 0..3
+    ui_linux_runner_step_event_driven lr 10
+    if slot.dirty != 0; ui_linux_runner_present_all lr; end
+  end
+  assert_eq slot.dirty 0
+
+  // 1. Idle blocking: clean static window sleeps in kernel poll() with 0 extra presents
+  before_p  = lr.presented_cnt
+  before_ib = lr.idle_blocks_cnt
+  t0 = clock_ns
+  ui_linux_runner_step_event_driven lr 40
+  t1 = clock_ns
+  assert_eq (ui_linux_runner_present_all lr) 0
+  assert_eq lr.presented_cnt before_p
+  assert (lr.idle_blocks_cnt > before_ib)
+  assert ((t1 - t0) >= 25000000) // slept in kernel poll(), did not busy-spin
+
+  // 2. Zero-alloc eventfd wake interrupts a long poll(200ms) immediately
+  assert_eq (ui_linux_post_wake lr.plat) 1
+  tw0 = clock_ns
+  wrc = ui_linux_wait_events lr.plat 200
+  tw1 = clock_ns
+  assert_eq wrc 1
+  assert ((tw1 - tw0) < 100000000)
+
+  // 3. Refresh-paced animation produces paced frame callbacks & stops immediately on settle
+  ui_linux_runner_set_animating lr 1
+  fc0 = lr.frame_callbacks_cnt
+  ta0 = clock_ns
+  for f in 0..4
+    ui_linux_runner_step_event_driven lr 50
+    if slot.dirty != 0
+      u2 = ui_scene_begin_frame slot.scene
+      ui_kit_text u2 "t" 1 "Anim" 4 th.fg
+      ui_scene_end_frame slot.scene
+      ui_linux_runner_present_all lr
+    end
+  end
+  ta1 = clock_ns
+  assert ((lr.frame_callbacks_cnt - fc0) >= 3)
+  assert ((ta1 - ta0) >= 40000000) // paced (~3+ frames @ 60Hz), not busy-spinning
+
+  // Settle -> animation timer MUST stop immediately
+  ui_linux_runner_set_animating lr 0
+  assert_eq lr.next_anim_ns 0
+  ui_linux_runner_step_event_driven lr 20
+  assert_eq (ui_linux_runner_present_all lr) 0
+
+  // 4. Live X11 UnmapWindow -> UnmapNotify sets occluded=1, skips presents, keeps dirty=1;
+  //    MapWindow -> MapNotify sets occluded=0, increments resumes, presents fresh frame!
+  assert_eq (ui_linux_window_unmap lw) 1
+  for u_it in 0..4
+    ui_linux_runner_step_event_driven lr 15
+    if lw.occluded != 0; break; end
+  end
+  assert_eq lw.occluded 1
+  slot.dirty = 1
+  skip0 = lr.occluded_skips_cnt
+  assert_eq (ui_linux_runner_present_all lr) 0
+  assert_eq lr.occluded_skips_cnt (skip0 + 1)
+  assert_eq slot.dirty 1
+
+  res0 = lr.unocclude_resumes_cnt
+  assert_eq (ui_linux_window_map lw) 1
+  for m_it in 0..4
+    ui_linux_runner_step_event_driven lr 15
+    if lw.occluded == 0; break; end
+  end
+  assert_eq lw.occluded 0
+  assert (lr.unocclude_resumes_cnt > res0)
+  assert_eq (ui_linux_runner_present_all lr) 1
+
+  ui_linux_runner_free lr
+  return 0
+end
+
+test ui_linux_power_live_wayland_idle_and_frame_callback
+  if (ui_wayland_available) == 0; return 0; end
+  lr:UiLinuxRunner = ui_linux_runner_new_wayland UI_LINUX_RENDERER_SW
+  if lr == 0; return 0; end
+
+  assert ((ui_wayland_connection_fd lr.wl_plat) >= 0)
+  assert ((ui_wayland_wake_fd lr.wl_plat) >= 0)
+
+  wid = ui_linux_runner_open_window lr "WL Power Test" 13 320 200 1
+  assert (wid > 0)
+  slot = ui_runner_find_window lr.runner wid
+  ww:UiWaylandWindow = ui_linux_runner_wl_window lr wid
+  assert (slot != 0 && ww != 0)
+
+  th = ui_scene_theme slot.scene
+  u = ui_scene_begin_frame slot.scene
+  ui_kit_text u "t" 1 "WL Idle" 7 th.fg
+  ui_scene_end_frame slot.scene
+  slot.dirty = 1
+  assert_eq (ui_linux_runner_present_all lr) 1
+  assert_eq slot.dirty 0
+
+  // 1. Idle blocking: static Wayland window blocks in poll() with 0 extra presents
+  p0 = lr.presented_cnt
+  ib0 = lr.idle_blocks_cnt
+  t0 = clock_ns
+  ui_linux_runner_step_event_driven lr 40
+  t1 = clock_ns
+  assert_eq (ui_linux_runner_present_all lr) 0
+  assert_eq lr.presented_cnt p0
+  assert (lr.idle_blocks_cnt > ib0)
+  assert ((t1 - t0) >= 25000000)
+
+  // 2. Wayland wl_surface.frame callback pacing while animating
+  ui_linux_runner_set_animating lr 1
+  fc0 = lr.frame_callbacks_cnt
+  for f in 0..4
+    ui_linux_runner_step_event_driven lr 60
+    if slot.dirty != 0
+      u2 = ui_scene_begin_frame slot.scene
+      ui_kit_text u2 "t" 1 "WL Anim" 7 th.fg
+      ui_scene_end_frame slot.scene
+      ui_linux_runner_present_all lr
+    end
+  end
+  assert ((lr.frame_callbacks_cnt - fc0) >= 2)
+  ui_linux_runner_set_animating lr 0
+
+  ui_linux_runner_free lr
+  return 0
+end

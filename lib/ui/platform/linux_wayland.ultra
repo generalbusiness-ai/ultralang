@@ -92,12 +92,16 @@ const UI_XDG_TOP_SET_TITLE            = 2
 const UI_XDG_TOP_SET_APP_ID           = 3
 const UI_XDG_TOP_SET_MIN_SIZE         = 8
 
-// POSIX mmap/poll/xkb constants (Linux LP64)
-const UI_WL_PROT_READ   = 1
-const UI_WL_PROT_WRITE  = 2
-const UI_WL_MAP_SHARED  = 1
-const UI_WL_POLLIN      = 1
-const UI_XKB_FMT_TEXT_V1 = 1
+// POSIX mmap/poll/eventfd/xkb constants (Linux LP64)
+const UI_WL_PROT_READ             = 1
+const UI_WL_PROT_WRITE            = 2
+const UI_WL_MAP_SHARED            = 1
+const UI_WL_POLLIN                = 1
+const UI_WL_EFD_NONBLOCK          = 2048
+const UI_WL_EFD_CLOEXEC           = 524288
+const UI_XKB_FMT_TEXT_V1          = 1
+const UI_XDG_TOPLEVEL_STATE_ACTIVATED = 4
+const UI_XDG_TOPLEVEL_STATE_SUSPENDED = 9
 
 // C-ABI struct sizes (verified against <wayland-util.h>)
 const UI_WL_INTERFACE_SIZE = 40
@@ -210,30 +214,43 @@ struct UiWaylandPlatform
   fn_xkb_st_mask:   i64
   fn_xkb_st_sym:    i64
   fn_xkb_st_utf8:   i64
-  // libc functions (memfd_create / ftruncate / mmap / munmap / close / poll)
+  // libc functions (memfd_create / ftruncate / mmap / munmap / close / poll / eventfd / read / write)
   fn_memfd_create:  i64
   fn_ftruncate:     i64
   fn_mmap:          i64
   fn_munmap:        i64
   fn_close:         i64
   fn_poll:          i64
+  fn_eventfd:       i64
+  fn_read:          i64
+  fn_write:         i64
+  // Event-driven wake fd & pre-allocated scratch (zero per-wake/per-wait allocs)
+  wake_fd:          i64
+  refresh_hz:       i64
+  mock_wakes:       i64
+  poll_fds:         bytes
+  wake_buf:         bytes
 end
 
 struct UiWaylandWindow
-  plat:           UiWaylandPlatform
-  wl_surface:     i64
-  xdg_surface:    i64
-  xdg_toplevel:   i64
-  frame_cb:       i64
-  width:          i64
-  height:         i64
-  pending_w:      i64
-  pending_h:      i64
-  resizable:      i64
-  configured:     i64
-  closed:         i64
-  frame_done:     i64
-  presents:       i64
+  plat:                UiWaylandPlatform
+  wl_surface:          i64
+  xdg_surface:         i64
+  xdg_toplevel:        i64
+  frame_cb:            i64
+  width:               i64
+  height:              i64
+  pending_w:           i64
+  pending_h:           i64
+  resizable:           i64
+  configured:          i64
+  closed:              i64
+  occluded:            i64 // 1 if XDG_TOPLEVEL_STATE_SUSPENDED / hidden
+  activated:           i64 // 1 if XDG_TOPLEVEL_STATE_ACTIVATED
+  want_frame_cb:       i64 // 1 = attach wl_surface.frame on present (0 = idle)
+  frame_done:          i64
+  frame_done_consumed: i64
+  presents:            i64
   // Pointer/keyboard state for translated events
   ptr_x:          f64
   ptr_y:          f64
@@ -543,6 +560,28 @@ fn __uwl_cb_xdg_top_configure (data:i64, xtop:i64, width:i64, height:i64, states
     w.pending_w = nw
     w.pending_h = nh
   end
+  // Parse `struct wl_array *states` (`size_t size` @ 0, `void *data` @ 16) for SUSPENDED / ACTIVATED
+  if states != 0
+    sz = ptr_read_i64 states 0
+    dp = ptr_read_i64 states 16
+    if dp != 0 && sz >= 0 && sz <= 256
+      is_susp = 0
+      is_act  = 0
+      n_st = sz >> 2
+      for i in 0..n_st
+        off = i << 2
+        b0 = ptr_read_u8 dp off
+        b1 = ptr_read_u8 dp (off + 1)
+        b2 = ptr_read_u8 dp (off + 2)
+        b3 = ptr_read_u8 dp (off + 3)
+        sv = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        if sv == UI_XDG_TOPLEVEL_STATE_SUSPENDED; is_susp = 1; end
+        if sv == UI_XDG_TOPLEVEL_STATE_ACTIVATED; is_act = 1; end
+      end
+      w.occluded  = is_susp
+      w.activated = is_act
+    end
+  end
   return 0
 end
 
@@ -786,6 +825,11 @@ fn ui_wayland_open_with_ops (ops:UiWaylandMockOps) -> UiWaylandPlatform effects(
   p.xdg_wm_base = 1
   p.mock_ops    = ops
   p.xdg_tables  = ui_wl_build_xdg_tables 0
+  p.wake_fd     = -1
+  p.refresh_hz  = 60
+  p.mock_wakes  = 0
+  p.poll_fds    = __uwl_zero_bytes 16
+  p.wake_buf    = __uwl_zero_bytes 8
   return p
 end
 
@@ -837,6 +881,18 @@ fn ui_wayland_open () -> UiWaylandPlatform effects(read,write,alloc,io,state)
   p.fn_munmap       = dl_sym h_lc "munmap"
   p.fn_close        = dl_sym h_lc "close"
   p.fn_poll         = dl_sym h_lc "poll"
+  p.fn_eventfd      = dl_sym h_lc "eventfd"
+  p.fn_read         = dl_sym h_lc "read"
+  p.fn_write        = dl_sym h_lc "write"
+  p.wake_fd         = -1
+  p.refresh_hz      = 60
+  p.mock_wakes      = 0
+  p.poll_fds        = __uwl_zero_bytes 16
+  p.wake_buf        = __uwl_zero_bytes 8
+  if p.fn_eventfd != 0
+    wfd = ffi_call(p.fn_eventfd, 0, (UI_WL_EFD_NONBLOCK | UI_WL_EFD_CLOEXEC))
+    if wfd >= 0; p.wake_fd = wfd; end
+  end
 
   if p.fn_display_connect == 0 || p.fn_marshal_array_flags == 0 || p.fn_add_listener == 0 || p.iface_registry == 0 || p.iface_surface == 0 || p.fn_memfd_create == 0 || p.fn_mmap == 0
     dl_close h_lc; dl_close h_wl
@@ -912,6 +968,10 @@ fn ui_wayland_close (p:UiWaylandPlatform) -> i64 effects(read,write,alloc,io)
   if p.xkb_state != 0 && p.fn_xkb_st_unref != 0; ffi_call(p.fn_xkb_st_unref, p.xkb_state); p.xkb_state = 0; end
   if p.xkb_keymap != 0 && p.fn_xkb_km_unref != 0; ffi_call(p.fn_xkb_km_unref, p.xkb_keymap); p.xkb_keymap = 0; end
   if p.xkb_ctx != 0 && p.fn_xkb_ctx_unref != 0; ffi_call(p.fn_xkb_ctx_unref, p.xkb_ctx); p.xkb_ctx = 0; end
+  if p.wake_fd >= 0 && p.fn_close != 0
+    ffi_call(p.fn_close, p.wake_fd)
+    p.wake_fd = -1
+  end
   if p.display != 0 && p.fn_display_disconnect != 0
     ffi_call(p.fn_display_disconnect, p.display)
     p.display = 0
@@ -1053,10 +1113,14 @@ fn ui_wayland_window_create (p:UiWaylandPlatform, title_p:i64, title_len:i64, wi
   w.pending_w  = 0
   w.pending_h  = 0
   w.resizable  = if resizable != 0 then 1 else 0 end
-  w.configured = 0
-  w.closed     = 0
-  w.frame_done = 0
-  w.presents   = 0
+  w.configured          = 0
+  w.closed              = 0
+  w.occluded            = 0
+  w.activated           = 1
+  w.want_frame_cb       = 1
+  w.frame_done          = 0
+  w.frame_done_consumed = 0
+  w.presents            = 0
   w.ptr_x      = 0.0
   w.ptr_y      = 0.0
   w.ptr_buttons = 0
@@ -1197,8 +1261,8 @@ fn ui_wayland_present (w:UiWaylandWindow, fb:UiFramebuffer) -> i64 effects(read,
   dargs[0] = 0; dargs[1] = 0; dargs[2] = fw; dargs[3] = fh
   __uwl_marshal p w.wl_surface UI_WL_OP_SURF_DAMAGE 0 1 0 dargs
 
-  // Optional frame callback (wl_surface.frame)
-  if w.frame_cb == 0 && p.iface_callback != 0
+  // Optional frame callback (wl_surface.frame) — requested when `want_frame_cb != 0`
+  if w.want_frame_cb != 0 && w.frame_cb == 0 && p.iface_callback != 0
     fargs = array i64 1
     fargs[0] = 0
     fcb = __uwl_marshal p w.wl_surface UI_WL_OP_SURF_FRAME p.iface_callback 1 0 fargs
@@ -1216,6 +1280,161 @@ fn ui_wayland_present (w:UiWaylandWindow, fb:UiFramebuffer) -> i64 effects(read,
   return UI_WL_OK
 end
 
+// --- Event-Driven Wait, Wake eventfd, wl_surface.frame Pacing & Occlusion ---
+
+fn ui_wayland_refresh_hz (p:UiWaylandPlatform) -> i64 effects(read)
+  if p == 0 || p.refresh_hz <= 0; return 60; end
+  return p.refresh_hz
+end
+
+fn ui_wayland_connection_fd (p:UiWaylandPlatform) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.display == 0 || p.mock_ops != 0 || p.fn_display_get_fd == 0; return -1; end
+  return ffi_call(p.fn_display_get_fd, p.display)
+end
+
+fn ui_wayland_wake_fd (p:UiWaylandPlatform) -> i64 effects(read)
+  if p == 0; return -1; end
+  return p.wake_fd
+end
+
+fn ui_wayland_post_wake (p:UiWaylandPlatform) -> i64 effects(read,write,alloc,io)
+  if p == 0; return 0; end
+  if p.mock_ops != 0
+    p.mock_wakes = p.mock_wakes + 1
+    return 1
+  end
+  if p.wake_fd >= 0 && p.fn_write != 0 && p.wake_buf != 0
+    wp = bytes_ptr p.wake_buf
+    ptr_write_i64 wp 0 1
+    ffi_call(p.fn_write, p.wake_fd, wp, 8)
+    return 1
+  end
+  return 0
+end
+
+fn ui_wayland_drain_wake (p:UiWaylandPlatform) -> i64 effects(read,write,alloc,io)
+  if p == 0; return 0; end
+  if p.mock_ops != 0
+    w = p.mock_wakes
+    p.mock_wakes = 0
+    return w
+  end
+  if p.wake_fd >= 0 && p.fn_read != 0 && p.wake_buf != 0
+    rc = ffi_call(p.fn_read, p.wake_fd, (bytes_ptr p.wake_buf), 8)
+    return if rc > 0 then 1 else 0 end
+  end
+  return 0
+end
+
+fn ui_wayland_window_is_occluded (w:UiWaylandWindow) -> i64 effects(read)
+  if w == 0; return 0; end
+  return w.occluded
+end
+
+// Attach a `wl_surface.frame` callback for compositor-paced animation frames (both `wl_shm` and Vulkan WSI).
+// Pass `commit_now != 0` to commit+flush immediately when no subsequent surface commit will follow.
+fn ui_wayland_request_frame (w:UiWaylandWindow, commit_now:i64) -> i64 effects(read,write,alloc,io)
+  if w == 0 || w.plat == 0 || w.wl_surface == 0; return 0; end
+  p:UiWaylandPlatform = w.plat
+  if p.mock_ops != 0
+    if w.frame_cb == 0; w.frame_cb = 1; end
+    return 1
+  end
+  if w.frame_cb != 0; return 1; end
+  if p.iface_callback == 0 || p.fn_add_listener == 0; return 0; end
+  fargs = array i64 1
+  fargs[0] = 0
+  fcb = __uwl_marshal p w.wl_surface UI_WL_OP_SURF_FRAME p.iface_callback 1 0 fargs
+  if fcb == 0; return 0; end
+  w.frame_cb = fcb
+  ffi_call(p.fn_add_listener, fcb, (bytes_ptr p.listeners.cb_tbl), w)
+  if commit_now != 0
+    empty = array i64 1
+    __uwl_marshal p w.wl_surface UI_WL_OP_SURF_COMMIT 0 1 0 empty
+    if p.fn_display_flush != 0; ffi_call(p.fn_display_flush, p.display); end
+  end
+  return 1
+end
+
+// Consume all unread `wl_callback.done` completions for `w`.
+fn ui_wayland_consume_frame_done (w:UiWaylandWindow) -> i64 effects(read,write)
+  if w == 0; return 0; end
+  d = w.frame_done - w.frame_done_consumed
+  if d < 0; d = 0; end
+  w.frame_done_consumed = w.frame_done
+  return d
+end
+
+// Block in kernel `poll()` on `[wl_display_get_fd(dpy), wake_fd]` using the safe libwayland
+// prepare_read/flush/poll/(read_events|cancel_read)/dispatch_pending sequence (zero per-wait allocs).
+// `timeout_ms < 0` sleeps indefinitely at 0% CPU until compositor event, frame callback, or wake.
+fn ui_wayland_wait_events (p:UiWaylandPlatform, timeout_ms:i64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.display == 0; return 0; end
+  if p.mock_ops != 0
+    if p.mock_wakes > 0
+      p.mock_wakes = 0
+      return 1
+    end
+    return 0
+  end
+  if p.fn_display_dispatch_pending != 0
+    if (ffi_call(p.fn_display_dispatch_pending, p.display)) > 0
+      return 1
+    end
+  end
+  if p.fn_display_prepare_read == 0 || p.fn_poll == 0 || p.fn_display_get_fd == 0 || p.poll_fds == 0
+    return 0
+  end
+  // Wait for prepare_read to succeed (if events arrived in the meantime, dispatch and return immediately)
+  if (ffi_call(p.fn_display_prepare_read, p.display)) != 0
+    if p.fn_display_dispatch_pending != 0
+      ffi_call(p.fn_display_dispatch_pending, p.display)
+    end
+    return 1
+  end
+  if p.fn_display_flush != 0
+    ffi_call(p.fn_display_flush, p.display)
+  end
+  wfd = ffi_call(p.fn_display_get_fd, p.display)
+  pfp = bytes_ptr p.poll_fds
+  __uwl_write_u32 pfp 0 wfd
+  ptr_write_u8 pfp 4 UI_WL_POLLIN
+  ptr_write_u8 pfp 5 0
+  ptr_write_u8 pfp 6 0
+  ptr_write_u8 pfp 7 0
+  nfds = 1
+  if p.wake_fd >= 0
+    __uwl_write_u32 pfp 8 p.wake_fd
+    ptr_write_u8 pfp 12 UI_WL_POLLIN
+    ptr_write_u8 pfp 13 0
+    ptr_write_u8 pfp 14 0
+    ptr_write_u8 pfp 15 0
+    nfds = 2
+  end
+  tm = if timeout_ms < 0 then (-1) else timeout_ms end
+  rc = ffi_call(p.fn_poll, pfp, nfds, tm)
+  if rc > 0
+    wl_rev = ptr_read_u8 pfp 6
+    if (wl_rev & UI_WL_POLLIN) != 0
+      ffi_call(p.fn_display_read_events, p.display)
+      if p.fn_display_dispatch_pending != 0
+        ffi_call(p.fn_display_dispatch_pending, p.display)
+      end
+    else
+      ffi_call(p.fn_display_cancel_read, p.display)
+    end
+    if nfds == 2
+      wk_rev = ptr_read_u8 pfp 14
+      if (wk_rev & UI_WL_POLLIN) != 0
+        ui_wayland_drain_wake p
+      end
+    end
+    return 1
+  end
+  ffi_call(p.fn_display_cancel_read, p.display)
+  return 0
+end
+
 fn ui_wayland_poll_events (w:UiWaylandWindow, q:UiEventQueue) -> i64 effects(read,write,alloc,io)
   if w == 0 || w.plat == 0 || q == 0; return 0; end
   p:UiWaylandPlatform = w.plat
@@ -1229,29 +1448,8 @@ fn ui_wayland_poll_events (w:UiWaylandWindow, q:UiEventQueue) -> i64 effects(rea
     return 0
   end
 
-  // Non-blocking Wayland event pump: dispatch_pending + prepare_read + poll(0ms) + read_events
-  if p.fn_display_dispatch_pending != 0
-    ffi_call(p.fn_display_dispatch_pending, p.display)
-  end
-  if p.fn_display_prepare_read != 0 && p.fn_poll != 0 && p.fn_display_get_fd != 0
-    if (ffi_call(p.fn_display_prepare_read, p.display)) == 0
-      if p.fn_display_flush != 0; ffi_call(p.fn_display_flush, p.display); end
-      fd = ffi_call(p.fn_display_get_fd, p.display)
-      pfd = __uwl_zero_bytes 8
-      __uwl_write_u32 (bytes_ptr pfd) 0 fd
-      ptr_write_u8 (bytes_ptr pfd) 4 UI_WL_POLLIN
-      ptr_write_u8 (bytes_ptr pfd) 5 0
-      rc = ffi_call(p.fn_poll, (bytes_ptr pfd), 1, 0)
-      if rc > 0
-        ffi_call(p.fn_display_read_events, p.display)
-        ffi_call(p.fn_display_dispatch_pending, p.display)
-      else
-        ffi_call(p.fn_display_cancel_read, p.display)
-      end
-    else
-      ffi_call(p.fn_display_dispatch_pending, p.display)
-    end
-  end
+  // Non-blocking Wayland event pump using pre-allocated `p.poll_fds` (zero per-poll allocs)
+  ui_wayland_wait_events p 0
 
   drained = 0
   while (ui_event_queue_len w.ev_q) > 0

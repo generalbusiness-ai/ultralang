@@ -38,6 +38,9 @@ const UI_X11_EVT_BUTTON_PRESS   = 4
 const UI_X11_EVT_BUTTON_RELEASE = 5
 const UI_X11_EVT_MOTION_NOTIFY  = 6
 const UI_X11_EVT_EXPOSE         = 12
+const UI_X11_EVT_VISIBILITY     = 15
+const UI_X11_EVT_UNMAP          = 18
+const UI_X11_EVT_MAP            = 19
 const UI_X11_EVT_CONFIGURE      = 22
 const UI_X11_EVT_SELECTION_CLEAR = 29
 const UI_X11_EVT_SELECTION_REQ   = 30
@@ -45,14 +48,25 @@ const UI_X11_EVT_SELECTION_NOTIF = 31
 const UI_X11_EVT_CLIENT_MESSAGE = 33
 
 // X11 Event Masks (<X11/X.h>)
-const UI_X11_MASK_KEY_PRESS        = 1
-const UI_X11_MASK_KEY_RELEASE      = 2
-const UI_X11_MASK_BUTTON_PRESS     = 4
-const UI_X11_MASK_BUTTON_RELEASE   = 8
-const UI_X11_MASK_POINTER_MOTION   = 64
-const UI_X11_MASK_EXPOSURE         = 32768
-const UI_X11_MASK_STRUCTURE_NOTIFY = 131072
-const UI_X11_DEFAULT_EVENT_MASK    = 163919 // Key|Button|Motion|Expose|StructureNotify
+const UI_X11_MASK_KEY_PRESS         = 1
+const UI_X11_MASK_KEY_RELEASE       = 2
+const UI_X11_MASK_BUTTON_PRESS      = 4
+const UI_X11_MASK_BUTTON_RELEASE    = 8
+const UI_X11_MASK_POINTER_MOTION    = 64
+const UI_X11_MASK_EXPOSURE          = 32768
+const UI_X11_MASK_VISIBILITY_CHANGE = 65536
+const UI_X11_MASK_STRUCTURE_NOTIFY  = 131072
+const UI_X11_DEFAULT_EVENT_MASK     = 229455 // Key|Button|Motion|Expose|VisibilityChange|StructureNotify
+
+// X11 VisibilityNotify states (<X11/X.h>)
+const UI_X11_VIS_UNOBSCURED = 0
+const UI_X11_VIS_PARTIAL    = 1
+const UI_X11_VIS_FULLY      = 2
+
+// Linux poll(2) & eventfd(2) constants (identical on x86_64 & aarch64)
+const UI_LINUX_POLLIN       = 1
+const UI_LINUX_EFD_NONBLOCK = 2048
+const UI_LINUX_EFD_CLOEXEC  = 524288
 
 // X11 State / Modifier Bitmasks (<X11/X.h>)
 const UI_X11_MOD_SHIFT   = 1
@@ -71,6 +85,8 @@ const UI_X11_XEVENT_SIZE = 192
 // LP64 Linux x86-64 / ARM64 byte offsets inside `union _XEvent` (verified against `<X11/Xlib.h>`)
 const UI_X11_OFF_TYPE          = 0
 const UI_X11_OFF_WINDOW        = 32
+const UI_X11_OFF_VIS_STATE     = 40 // XVisibilityEvent.state
+const UI_X11_OFF_UNMAP_WIN     = 40 // XUnmapEvent.window / XMapEvent.window
 const UI_X11_OFF_EXPOSE_X      = 40
 const UI_X11_OFF_EXPOSE_Y      = 44
 const UI_X11_OFF_EXPOSE_W      = 48
@@ -212,6 +228,8 @@ struct UiLinuxPlatform
   fn_destroy_window:      i64
   fn_store_name:          i64
   fn_map_window:          i64
+  fn_unmap_window:        i64
+  fn_conn_number:         i64
   fn_flush:               i64
   fn_sync:                i64
   fn_select_input:        i64
@@ -246,6 +264,18 @@ struct UiLinuxPlatform
   fn_shmat:               i64
   fn_shmdt:               i64
   fn_shmctl:              i64
+  // Event-driven poll/eventfd wake symbols (`libc.so.6`) & pre-allocated scratch (zero per-wake allocs)
+  fn_poll:                i64
+  fn_eventfd:             i64
+  fn_read:                i64
+  fn_write:               i64
+  fn_close_fd:            i64
+  wake_fd:                i64
+  refresh_hz:             i64
+  mock_wakes:             i64
+  poll_fds:               bytes
+  wake_buf:               bytes
+  ev_buf:                 bytes
 end
 
 struct UiLinuxWindow
@@ -255,6 +285,7 @@ struct UiLinuxWindow
   height:         i64
   resizable:      i64
   closed:         i64
+  occluded:       i64 // 1 if VisibilityFullyObscured or unmapped
   wm_delete_atom: i64
   bgra_buf:       bytes
   ev_buf:         bytes
@@ -492,6 +523,34 @@ fn ui_linux_translate_xevent (win:UiLinuxWindow, ev_ptr:i64, keysym:i64, q:UiEve
     return 0
   end
 
+  if etype == UI_X11_EVT_VISIBILITY
+    st = __ux_read_i32 ev_ptr UI_X11_OFF_VIS_STATE
+    if win != 0
+      prev_occ = win.occluded
+      win.occluded = if st == UI_X11_VIS_FULLY then 1 else 0 end
+      if prev_occ != 0 && win.occluded == 0
+        ui_event_queue_push q (ui_event_new UI_EVT_REDRAW)
+        return 1
+      end
+    end
+    return 0
+  end
+
+  if etype == UI_X11_EVT_UNMAP
+    if win != 0
+      win.occluded = 1
+    end
+    return 0
+  end
+
+  if etype == UI_X11_EVT_MAP
+    if win != 0
+      win.occluded = 0
+    end
+    ui_event_queue_push q (ui_event_new UI_EVT_REDRAW)
+    return 1
+  end
+
   if etype == UI_X11_EVT_CONFIGURE
     nw = __ux_read_i32 ev_ptr UI_X11_OFF_CONFIG_W
     nh = __ux_read_i32 ev_ptr UI_X11_OFF_CONFIG_H
@@ -585,9 +644,18 @@ fn ui_linux_open_with_ops (ops:UiX11MockOps) -> UiLinuxPlatform effects(read,wri
     p.atom_targets   = 305
     p.atom_clip_prop = 306
   end
-  p.h_xext  = 0
-  p.h_libc  = 0
-  p.has_shm = 0
+  p.h_xext     = 0
+  p.h_libc     = 0
+  p.has_shm    = 0
+  p.wake_fd    = -1
+  p.refresh_hz = 60
+  p.mock_wakes = 0
+  p.poll_fds   = bytes_new 24
+  for pi in 0..24; bytes_push_u8 p.poll_fds 0; end
+  p.wake_buf   = bytes_new 8
+  for wi in 0..8; bytes_push_u8 p.wake_buf 0; end
+  p.ev_buf     = bytes_new UI_X11_XEVENT_SIZE
+  for ei in 0..UI_X11_XEVENT_SIZE; bytes_push_u8 p.ev_buf 0; end
   return p
 end
 
@@ -618,6 +686,8 @@ fn ui_linux_open () -> UiLinuxPlatform effects(read,write,alloc,io)
   p.fn_destroy_window    = dl_sym h "XDestroyWindow"
   p.fn_store_name        = dl_sym h "XStoreName"
   p.fn_map_window        = dl_sym h "XMapWindow"
+  p.fn_unmap_window      = dl_sym h "XUnmapWindow"
+  p.fn_conn_number       = dl_sym h "XConnectionNumber"
   p.fn_flush             = dl_sym h "XFlush"
   p.fn_sync              = dl_sym h "XSync"
   p.fn_select_input      = dl_sym h "XSelectInput"
@@ -650,6 +720,19 @@ fn ui_linux_open () -> UiLinuxPlatform effects(read,write,alloc,io)
 
   dpy = ffi_call(p.fn_open_display, 0)
   if dpy == 0
+    // Retry briefly in case the X server (e.g. Xvfb without -noreset) is mid-reset after the previous client closed.
+    h_rt = dl_open "libc.so.6"
+    fn_pl = if h_rt != 0 then (dl_sym h_rt "poll") else 0 end
+    if fn_pl != 0
+      for r_try in 0..4
+        ffi_call(fn_pl, 0, 0, 20)
+        dpy = ffi_call(p.fn_open_display, 0)
+        if dpy != 0; break; end
+      end
+    end
+    if h_rt != 0; dl_close h_rt; end
+  end
+  if dpy == 0
     dl_close h
     return 0
   end
@@ -675,33 +758,56 @@ fn ui_linux_open () -> UiLinuxPlatform effects(read,write,alloc,io)
     p.atom_clip_prop = ffi_call(p.fn_intern_atom, dpy, "ULTRA_CLIPBOARD", 0)
   end
 
-  // Optional MIT-SHM fast path (`libXext.so.6` + SysV SHM in `libc.so.6`)
-  p.h_xext  = 0
-  p.h_libc  = 0
-  p.has_shm = 0
-  h_ext = dl_open "libXext.so.6"
-  if h_ext != 0
-    h_lc = dl_open "libc.so.6"
-    if h_lc != 0
-      p.fn_xshm_query_ext    = dl_sym h_ext "XShmQueryExtension"
-      p.fn_xshm_create_image = dl_sym h_ext "XShmCreateImage"
-      p.fn_xshm_attach       = dl_sym h_ext "XShmAttach"
-      p.fn_xshm_detach       = dl_sym h_ext "XShmDetach"
-      p.fn_xshm_put_image    = dl_sym h_ext "XShmPutImage"
-      p.fn_shmget            = dl_sym h_lc "shmget"
-      p.fn_shmat             = dl_sym h_lc "shmat"
-      p.fn_shmdt             = dl_sym h_lc "shmdt"
-      p.fn_shmctl            = dl_sym h_lc "shmctl"
-      if p.fn_xshm_query_ext != 0 && p.fn_xshm_create_image != 0 && p.fn_xshm_attach != 0 && p.fn_xshm_detach != 0 && p.fn_xshm_put_image != 0 && p.fn_shmget != 0 && p.fn_shmat != 0 && p.fn_shmdt != 0 && p.fn_shmctl != 0
-        if ffi_call(p.fn_xshm_query_ext, dpy) != 0
-          p.h_xext  = h_ext
-          p.h_libc  = h_lc
-          p.has_shm = 1
-        end
+  // Event-driven poll/eventfd wake primitives (`libc.so.6`) + optional MIT-SHM (`libXext.so.6`)
+  p.h_xext     = 0
+  p.h_libc     = 0
+  p.has_shm    = 0
+  p.wake_fd    = -1
+  p.refresh_hz = 60
+  p.mock_wakes = 0
+  p.poll_fds   = bytes_new 24
+  for pi in 0..24; bytes_push_u8 p.poll_fds 0; end
+  p.wake_buf   = bytes_new 8
+  for wi in 0..8; bytes_push_u8 p.wake_buf 0; end
+  p.ev_buf     = bytes_new UI_X11_XEVENT_SIZE
+  for ei in 0..UI_X11_XEVENT_SIZE; bytes_push_u8 p.ev_buf 0; end
+
+  h_lc = dl_open "libc.so.6"
+  if h_lc != 0
+    p.h_libc      = h_lc
+    p.fn_poll     = dl_sym h_lc "poll"
+    p.fn_eventfd  = dl_sym h_lc "eventfd"
+    p.fn_read     = dl_sym h_lc "read"
+    p.fn_write    = dl_sym h_lc "write"
+    p.fn_close_fd = dl_sym h_lc "close"
+    p.fn_shmget   = dl_sym h_lc "shmget"
+    p.fn_shmat    = dl_sym h_lc "shmat"
+    p.fn_shmdt    = dl_sym h_lc "shmdt"
+    p.fn_shmctl   = dl_sym h_lc "shmctl"
+    if p.fn_eventfd != 0
+      wfd = ffi_call(p.fn_eventfd, 0, (UI_LINUX_EFD_NONBLOCK | UI_LINUX_EFD_CLOEXEC))
+      if wfd >= 0
+        p.wake_fd = wfd
       end
-      if p.has_shm == 0; dl_close h_lc; end
+    end
+  end
+
+  h_ext = dl_open "libXext.so.6"
+  if h_ext != 0 && p.h_libc != 0
+    p.fn_xshm_query_ext    = dl_sym h_ext "XShmQueryExtension"
+    p.fn_xshm_create_image = dl_sym h_ext "XShmCreateImage"
+    p.fn_xshm_attach       = dl_sym h_ext "XShmAttach"
+    p.fn_xshm_detach       = dl_sym h_ext "XShmDetach"
+    p.fn_xshm_put_image    = dl_sym h_ext "XShmPutImage"
+    if p.fn_xshm_query_ext != 0 && p.fn_xshm_create_image != 0 && p.fn_xshm_attach != 0 && p.fn_xshm_detach != 0 && p.fn_xshm_put_image != 0 && p.fn_shmget != 0 && p.fn_shmat != 0 && p.fn_shmdt != 0 && p.fn_shmctl != 0
+      if ffi_call(p.fn_xshm_query_ext, dpy) != 0
+        p.h_xext  = h_ext
+        p.has_shm = 1
+      end
     end
     if p.has_shm == 0; dl_close h_ext; end
+  elif h_ext != 0
+    dl_close h_ext
   end
   return p
 end
@@ -716,6 +822,10 @@ fn ui_linux_close (p:UiLinuxPlatform) -> i64 effects(read,write,alloc,io)
     p.display = 0
     return 0
   end
+  if p.wake_fd >= 0 && p.fn_close_fd != 0
+    ffi_call(p.fn_close_fd, p.wake_fd)
+    p.wake_fd = -1
+  end
   if p.display != 0 && p.fn_close_display != 0
     ffi_call(p.fn_close_display, p.display)
     p.display = 0
@@ -725,6 +835,147 @@ fn ui_linux_close (p:UiLinuxPlatform) -> i64 effects(read,write,alloc,io)
   if p.h_x11 != 0
     dl_close p.h_x11
     p.h_x11 = 0
+  end
+  return 0
+end
+
+// --- Event-Driven Wait, Wake eventfd, Refresh Rate & Occlusion Queries ---
+
+fn ui_linux_refresh_hz (p:UiLinuxPlatform) -> i64 effects(read)
+  if p == 0 || p.refresh_hz <= 0; return 60; end
+  return p.refresh_hz
+end
+
+fn ui_linux_connection_fd (p:UiLinuxPlatform) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.display == 0 || p.mock_ops != 0 || p.fn_conn_number == 0; return -1; end
+  return ffi_call(p.fn_conn_number, p.display)
+end
+
+fn ui_linux_wake_fd (p:UiLinuxPlatform) -> i64 effects(read)
+  if p == 0; return -1; end
+  return p.wake_fd
+end
+
+// Signal the platform wake `eventfd` so a sleeping `poll()` wakes immediately (zero per-wake allocs).
+fn ui_linux_post_wake (p:UiLinuxPlatform) -> i64 effects(read,write,alloc,io)
+  if p == 0; return 0; end
+  if p.mock_ops != 0
+    p.mock_wakes = p.mock_wakes + 1
+    return 1
+  end
+  if p.wake_fd >= 0 && p.fn_write != 0 && p.wake_buf != 0
+    wp = bytes_ptr p.wake_buf
+    ptr_write_i64 wp 0 1
+    ffi_call(p.fn_write, p.wake_fd, wp, 8)
+    return 1
+  end
+  return 0
+end
+
+// Drain any pending wake counter from `wake_fd` (non-blocking, zero per-call allocs).
+fn ui_linux_drain_wake (p:UiLinuxPlatform) -> i64 effects(read,write,alloc,io)
+  if p == 0; return 0; end
+  if p.mock_ops != 0
+    w = p.mock_wakes
+    p.mock_wakes = 0
+    return w
+  end
+  if p.wake_fd >= 0 && p.fn_read != 0 && p.wake_buf != 0
+    rc = ffi_call(p.fn_read, p.wake_fd, (bytes_ptr p.wake_buf), 8)
+    return if rc > 0 then 1 else 0 end
+  end
+  return 0
+end
+
+// Block in kernel `poll()` on `[XConnectionNumber(dpy), wake_fd]` until input, expose/visibility,
+// `ui_linux_post_wake`, or `timeout_ms` expires (`timeout_ms < 0` => indefinite 0% CPU sleep).
+// Zero per-wait heap allocations. Returns 1 if an fd became ready, 0 on timeout/mock/no-display.
+fn ui_linux_wait_events (p:UiLinuxPlatform, timeout_ms:i64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.display == 0; return 0; end
+  if p.mock_ops != 0
+    if p.mock_wakes > 0
+      p.mock_wakes = 0
+      return 1
+    end
+    return 0
+  end
+  if p.fn_flush != 0
+    ffi_call(p.fn_flush, p.display)
+  end
+  if p.fn_pending != 0
+    if (ffi_call(p.fn_pending, p.display)) > 0
+      return 1
+    end
+  end
+  if p.fn_poll == 0 || p.poll_fds == 0; return 0; end
+  xfd = ui_linux_connection_fd p
+  pfp = bytes_ptr p.poll_fds
+  nfds = 0
+  if xfd >= 0
+    __ux_write_u32 pfp 0 xfd
+    ptr_write_u8 pfp 4 UI_LINUX_POLLIN
+    ptr_write_u8 pfp 5 0
+    ptr_write_u8 pfp 6 0
+    ptr_write_u8 pfp 7 0
+    nfds = 1
+  end
+  w_off = nfds * 8
+  has_w = 0
+  if p.wake_fd >= 0
+    __ux_write_u32 pfp w_off p.wake_fd
+    ptr_write_u8 pfp (w_off + 4) UI_LINUX_POLLIN
+    ptr_write_u8 pfp (w_off + 5) 0
+    ptr_write_u8 pfp (w_off + 6) 0
+    ptr_write_u8 pfp (w_off + 7) 0
+    nfds = nfds + 1
+    has_w = 1
+  end
+  if nfds == 0; return 0; end
+  tm = if timeout_ms < 0 then (-1) else timeout_ms end
+  rc = ffi_call(p.fn_poll, pfp, nfds, tm)
+  if rc > 0
+    if has_w != 0
+      w_rev = ptr_read_u8 pfp (w_off + 6)
+      if (w_rev & UI_LINUX_POLLIN) != 0
+        ui_linux_drain_wake p
+      end
+    end
+    return 1
+  end
+  return 0
+end
+
+fn ui_linux_window_is_occluded (win:UiLinuxWindow) -> i64 effects(read)
+  if win == 0; return 0; end
+  return win.occluded
+end
+
+fn ui_linux_window_unmap (win:UiLinuxWindow) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.plat == 0 || win.xwin == 0; return 0; end
+  p:UiLinuxPlatform = win.plat
+  if p.mock_ops != 0
+    win.occluded = 1
+    return 1
+  end
+  if p.display != 0 && p.fn_unmap_window != 0
+    ffi_call(p.fn_unmap_window, p.display, win.xwin)
+    if p.fn_flush != 0; ffi_call(p.fn_flush, p.display); end
+    return 1
+  end
+  return 0
+end
+
+fn ui_linux_window_map (win:UiLinuxWindow) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.plat == 0 || win.xwin == 0; return 0; end
+  p:UiLinuxPlatform = win.plat
+  if p.mock_ops != 0
+    win.occluded = 0
+    return 1
+  end
+  if p.display != 0 && p.fn_map_window != 0
+    ffi_call(p.fn_map_window, p.display, win.xwin)
+    if p.fn_flush != 0; ffi_call(p.fn_flush, p.display); end
+    return 1
   end
   return 0
 end
@@ -854,6 +1105,7 @@ fn ui_linux_window_create (p:UiLinuxPlatform, title_p:i64, title_len:i64, width:
   win.height         = h
   win.resizable      = if resizable != 0 then 1 else 0 end
   win.closed         = 0
+  win.occluded       = 0
   win.wm_delete_atom = p.wm_delete
   win.bgra_buf       = 0
   win.ev_buf         = evb
@@ -1328,9 +1580,90 @@ fn ui_linux_resize (win:UiLinuxWindow, width:i64, height:i64) -> i64 effects(rea
   return UI_LINUX_OK
 end
 
+// Multi-window zero-alloc X11 event pump: routes each `XEvent` by `ev.xany.window`
+// to its matching `(wins[k], qs[k])` pair (falling back to slot 0 if unmatched).
+fn ui_linux_poll_events_multi (p:UiLinuxPlatform, wins:UiLinuxWindow[], qs:UiEventQueue[], nw:i64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.display == 0 || nw <= 0 || p.ev_buf == 0; return 0; end
+  ev_ptr = bytes_ptr p.ev_buf
+  polled = 0
+  ops:UiX11MockOps = p.mock_ops
+
+  while polled < 256
+    pend = 0
+    if ops != 0
+      if ops.fn_pending != 0; pend = call_ind ops.fn_pending ops.ctx; end
+    else
+      pend = ffi_call(p.fn_pending, p.display)
+    end
+    if pend <= 0; break; end
+
+    __ux_zero_buf p.ev_buf
+    if ops != 0
+      if ops.fn_next_event != 0
+        if (call_ind ops.fn_next_event ops.ctx ev_ptr) == 0; break; end
+      else
+        break
+      end
+    else
+      ffi_call(p.fn_next_event, p.display, ev_ptr)
+    end
+
+    etype = __ux_read_i32 ev_ptr UI_X11_OFF_TYPE
+    ev_xwin = ptr_read_i64 ev_ptr UI_X11_OFF_WINDOW
+    if etype == UI_X11_EVT_UNMAP || etype == UI_X11_EVT_MAP
+      uw = ptr_read_i64 ev_ptr UI_X11_OFF_UNMAP_WIN
+      if uw != 0; ev_xwin = uw; end
+    end
+    t_idx = 0
+    for k in 0..nw
+      wk:UiLinuxWindow = wins[k]
+      if wk != 0 && wk.xwin == ev_xwin
+        t_idx = k
+        break
+      end
+    end
+    win:UiLinuxWindow = wins[t_idx]
+    q:UiEventQueue = qs[t_idx]
+    if win == 0 || q == 0
+      polled = polled + 1
+      continue
+    end
+    if etype == UI_X11_EVT_SELECTION_CLEAR
+      win.clip_owned = 0
+      polled = polled + 1
+      continue
+    elif etype == UI_X11_EVT_SELECTION_REQ
+      ui_linux_handle_selection_request win ev_ptr
+      polled = polled + 1
+      continue
+    elif etype == UI_X11_EVT_SELECTION_NOTIF
+      ui_linux_handle_selection_notify win ev_ptr
+      polled = polled + 1
+      continue
+    end
+    ks = 0
+    if etype == UI_X11_EVT_KEY_PRESS || etype == UI_X11_EVT_KEY_RELEASE
+      xstate = __ux_read_u32 ev_ptr UI_X11_OFF_INPUT_STATE
+      shift_idx = if (xstate & UI_X11_MOD_SHIFT) != 0 then 1 else 0 end
+      if ops != 0
+        if ops.fn_lookup_keysym != 0
+          xcode = __ux_read_u32 ev_ptr UI_X11_OFF_INPUT_DETAIL
+          ks = call_ind ops.fn_lookup_keysym ops.ctx xcode shift_idx
+        end
+      elif p.fn_lookup_keysym != 0
+        ks = ffi_call(p.fn_lookup_keysym, ev_ptr, shift_idx)
+      end
+    end
+    ui_linux_translate_xevent win ev_ptr ks q
+    polled = polled + 1
+  end
+  return polled
+end
+
 fn ui_linux_post_redraw (win:UiLinuxWindow) -> i64 effects(read,write,alloc,io)
   if win == 0 || win.plat == 0; return UI_LINUX_ERR_INVALID_ARG; end
   p:UiLinuxPlatform = win.plat
+  ui_linux_post_wake p
   ops:UiX11MockOps = p.mock_ops
   if ops != 0
     if ops.fn_flush != 0; call_ind ops.fn_flush ops.ctx; end

@@ -27,20 +27,33 @@ const UI_LINUX_RENDERER_SW     = 1 // force pure software rasterizer (`sw.ultra`
 const UI_LINUX_RENDERER_VULKAN = 2 // request Vulkan GPU (falls back to SW if unavailable)
 
 struct UiLinuxRunner
-  plat:             UiLinuxPlatform
-  wl_plat:          UiWaylandPlatform
-  runner:           UiRunner
-  win_ids:          vec      // parallel i64 win_id
-  lin_wins:         vec      // parallel UiLinuxWindow (0 for Wayland windows)
-  wl_wins:          vec      // parallel UiWaylandWindow (0 for X11 windows)
-  vk_swps:          vec      // parallel UiVulkanSwapchain (0 if SW fallback)
-  vk_ctx:           UiVulkanCtx
-  vk_bridge:        UiSceneVulkanBridge
-  renderer_mode:    i64      // UI_LINUX_RENDERER_*
-  use_vulkan:       i64      // 1 = Vulkan GPU active, 0 = SW fallback
-  presented_cnt:    i64
-  gpu_presents_cnt: i64
-  sw_presents_cnt:  i64
+  plat:                  UiLinuxPlatform
+  wl_plat:               UiWaylandPlatform
+  runner:                UiRunner
+  win_ids:               vec      // parallel i64 win_id
+  lin_wins:              vec      // parallel UiLinuxWindow (0 for Wayland windows)
+  wl_wins:               vec      // parallel UiWaylandWindow (0 for X11 windows)
+  vk_swps:               vec      // parallel UiVulkanSwapchain (0 if SW fallback)
+  win_occluded:          vec      // parallel i64 (1 if obscured/unmapped/suspended)
+  vk_ctx:                UiVulkanCtx
+  vk_bridge:             UiSceneVulkanBridge
+  renderer_mode:         i64      // UI_LINUX_RENDERER_*
+  use_vulkan:            i64      // 1 = Vulkan GPU active, 0 = SW fallback
+  anim_requested:        i64      // 1 = continuous animation active (e.g. spinner)
+  refresh_hz:            i64      // display refresh estimate (default 60 Hz)
+  last_step_ns:          i64      // monotonic clock_ns of previous step
+  next_anim_ns:          i64      // next X11 frame-pacing deadline in ns (0 = stopped)
+  // Pre-allocated multi-window dispatch scratch (zero per-step allocations)
+  poll_lwins:            UiLinuxWindow[]
+  poll_qs:               UiEventQueue[]
+  // Power & presentation telemetry (--stats)
+  presented_cnt:         i64
+  gpu_presents_cnt:      i64
+  sw_presents_cnt:       i64
+  idle_blocks_cnt:       i64
+  frame_callbacks_cnt:   i64
+  occluded_skips_cnt:    i64
+  unocclude_resumes_cnt: i64
 end
 
 // Parse `--renderer sw|vulkan` from CLI arguments; returns `UI_LINUX_RENDERER_AUTO` if absent.
@@ -67,20 +80,31 @@ end
 
 fn __lr_init_base (p:UiLinuxPlatform, wp:UiWaylandPlatform, mode:i64) -> UiLinuxRunner effects(read,write,alloc)
   lr = alloc UiLinuxRunner
-  lr.plat             = p
-  lr.wl_plat          = wp
-  lr.runner           = ui_runner_new 0
-  lr.win_ids          = vec_new 8
-  lr.lin_wins         = vec_new 8
-  lr.wl_wins          = vec_new 8
-  lr.vk_swps          = vec_new 8
-  lr.vk_ctx           = 0
-  lr.vk_bridge        = 0
-  lr.renderer_mode    = mode
-  lr.use_vulkan       = 0
-  lr.presented_cnt    = 0
-  lr.gpu_presents_cnt = 0
-  lr.sw_presents_cnt  = 0
+  lr.plat                  = p
+  lr.wl_plat               = wp
+  lr.runner                = ui_runner_new 0
+  lr.win_ids               = vec_new 8
+  lr.lin_wins              = vec_new 8
+  lr.wl_wins               = vec_new 8
+  lr.vk_swps               = vec_new 8
+  lr.win_occluded          = vec_new 8
+  lr.vk_ctx                = 0
+  lr.vk_bridge             = 0
+  lr.renderer_mode         = mode
+  lr.use_vulkan            = 0
+  lr.anim_requested        = 0
+  lr.refresh_hz            = if p != 0 then (ui_linux_refresh_hz p) elif wp != 0 then (ui_wayland_refresh_hz wp) else 60 end
+  lr.last_step_ns          = 0
+  lr.next_anim_ns          = 0
+  lr.poll_lwins            = array UiLinuxWindow 16
+  lr.poll_qs               = array UiEventQueue 16
+  lr.presented_cnt         = 0
+  lr.gpu_presents_cnt      = 0
+  lr.sw_presents_cnt       = 0
+  lr.idle_blocks_cnt       = 0
+  lr.frame_callbacks_cnt   = 0
+  lr.occluded_skips_cnt    = 0
+  lr.unocclude_resumes_cnt = 0
   return lr
 end
 
@@ -169,6 +193,14 @@ fn ui_linux_runner_window (lr: UiLinuxRunner, win_id: i64) -> UiLinuxWindow effe
   return lws[idx]
 end
 
+fn ui_linux_runner_wl_window (lr: UiLinuxRunner, win_id: i64) -> UiWaylandWindow effects(read)
+  if lr == 0; return 0; end
+  idx = __lr_find_idx lr win_id
+  if idx < 0; return 0; end
+  wws:vec = lr.wl_wins
+  return wws[idx]
+end
+
 fn ui_linux_runner_open_window (lr: UiLinuxRunner, title_p: i64, title_l: i64, w: i64, h: i64, resizable: i64) -> i64 effects(read,write,alloc,io)
   if lr == 0; return 0; end
   if lr.plat != 0
@@ -186,10 +218,12 @@ fn ui_linux_runner_open_window (lr: UiLinuxRunner, title_p: i64, title_l: i64, w
     vec_push lr.lin_wins lw
     vec_push lr.wl_wins 0
     vec_push lr.vk_swps swp
+    vec_push lr.win_occluded 0
     return wid
   elif lr.wl_plat != 0
     ww = ui_wayland_window_create lr.wl_plat title_p title_l w h resizable
     if ww == 0; return 0; end
+    ww.want_frame_cb = 0
     wid = ui_runner_open_window lr.runner title_p title_l w h
     swp:UiVulkanSwapchain = 0
     if lr.use_vulkan != 0 && lr.vk_ctx != 0
@@ -202,6 +236,7 @@ fn ui_linux_runner_open_window (lr: UiLinuxRunner, title_p: i64, title_l: i64, w
     vec_push lr.lin_wins 0
     vec_push lr.wl_wins ww
     vec_push lr.vk_swps swp
+    vec_push lr.win_occluded 0
     return wid
   end
   return 0
@@ -277,14 +312,265 @@ fn ui_linux_runner_step (lr: UiLinuxRunner, dt_ms: i64) -> i64 effects(read,writ
   return ev_n
 end
 
-// Render every dirty window's `UiScene` via Vulkan GPU by default (`ui_scene_present_vk`),
-// with automatic fail-safe SW fallback (`ui_linux_present` / `ui_wayland_present`).
+// Sync occlusion/visibility state for every alive X11 (`VisibilityNotify`/`UnmapNotify`)
+// or Wayland (`xdg_toplevel` SUSPENDED) window. On `1 -> 0` transition, marks `slot.dirty = 1`
+// and increments `unocclude_resumes_cnt` so the very next present draws a fresh frame.
+// Returns the count of currently visible (non-occluded) windows.
+fn ui_linux_runner_sync_occlusion (lr: UiLinuxRunner) -> i64 effects(read,write)
+  if lr == 0; return 0; end
+  ids:vec = lr.win_ids; lws:vec = lr.lin_wins; wws:vec = lr.wl_wins; occs:vec = lr.win_occluded
+  n = vec_len ids
+  visible = 0
+  for i in 0..n
+    lw:UiLinuxWindow   = lws[i]
+    ww:UiWaylandWindow = wws[i]
+    if lw == 0 && ww == 0; continue; end
+    slot = ui_runner_find_window lr.runner ids[i]
+    if slot == 0; continue; end
+    is_occ = if lw != 0 then (ui_linux_window_is_occluded lw) else (ui_wayland_window_is_occluded ww) end
+    prev_occ = occs[i]
+    occs[i] = is_occ
+    if is_occ == 0
+      visible += 1
+      if prev_occ != 0
+        slot.dirty = 1
+        lr.unocclude_resumes_cnt = lr.unocclude_resumes_cnt + 1
+      end
+    end
+  end
+  return visible
+end
+
+// Returns 1 if any visible window has active animations/springs.
+fn ui_linux_runner_has_active_motion (lr: UiLinuxRunner) -> i64 effects(read)
+  if lr == 0; return 0; end
+  if lr.anim_requested != 0; return 1; end
+  ids:vec = lr.win_ids; lws:vec = lr.lin_wins; wws:vec = lr.wl_wins; occs:vec = lr.win_occluded
+  n = vec_len ids
+  for i in 0..n
+    if (lws[i] == 0 && wws[i] == 0) || occs[i] != 0; continue; end
+    slot = ui_runner_find_window lr.runner ids[i]
+    if slot != 0 && slot.scene != 0 && slot.scene.motion != 0 && slot.scene.motion.active > 0
+      return 1
+    end
+  end
+  return 0
+end
+
+// Enable/disable continuous animation mode (stops pacing timer immediately when settled).
+fn ui_linux_runner_set_animating (lr: UiLinuxRunner, active: i64) -> i64 effects(read,write)
+  if lr == 0; return 0; end
+  lr.anim_requested = if active != 0 then 1 else 0 end
+  if lr.anim_requested == 0
+    lr.next_anim_ns = 0
+    wws:vec = lr.wl_wins
+    for i in 0..(vec_len wws)
+      ww:UiWaylandWindow = wws[i]
+      if ww != 0; ww.want_frame_cb = 0; end
+    end
+  end
+  return lr.anim_requested
+end
+
+// Compute milliseconds until the next active `UiRunnerTimer` fires, or -1 if no timers are armed.
+fn __lr_next_timer_ms (r: UiRunner) -> i64 effects(read)
+  if r == 0; return -1; end
+  ts:vec = r.timers
+  nt = vec_len ts
+  best = -1
+  for i in 0..nt
+    tm:UiRunnerTimer = ts[i]
+    if tm != 0 && tm.active != 0
+      rem = tm.due_ms - r.now_ms
+      if rem < 0; rem = 0; end
+      if best < 0 || rem < best; best = rem; end
+    end
+  end
+  return best
+end
+
+// Power-friendly event-driven step (Linux mirror of `ui_mac_runner_step_event_driven`):
+//   - Syncs X11 `VisibilityNotify`/`UnmapNotify` & Wayland `xdg_toplevel` SUSPENDED state
+//   - When idle or occluded: blocks in kernel `poll()` on `[conn_fd, wake_fd]` until next timer
+//     or indefinitely (`max_wait_ms <= 0` => `-1` = 0% CPU kernel sleep!)
+//   - While animating & visible:
+//       * Wayland: paced by compositor `wl_surface.frame` callbacks (`wl_callback.done`)
+//       * X11: paced by drift-free refresh-rate deadline (`1e9 / refresh_hz`), stopped on settle
+//   - Wakes immediately on input, ConfigureNotify, Expose/Visibility, or `ui_linux_runner_wake`.
+fn ui_linux_runner_step_event_driven (lr: UiLinuxRunner, max_wait_ms: i64) -> i64 effects(read,write,alloc,io)
+  if lr == 0; return 0; end
+  now_ns = clock_ns
+  if lr.last_step_ns == 0; lr.last_step_ns = now_ns; end
+
+  visible = ui_linux_runner_sync_occlusion lr
+  anim = if visible > 0 then (ui_linux_runner_has_active_motion lr) else 0 end
+
+  ids:vec  = lr.win_ids
+  lws:vec  = lr.lin_wins
+  wws:vec  = lr.wl_wins
+  occs:vec = lr.win_occluded
+  n = vec_len ids
+
+  if anim == 0
+    lr.next_anim_ns = 0
+  end
+
+  any_dirty = 0
+  plw = lr.poll_lwins
+  pq  = lr.poll_qs
+  nxw = 0
+  for i in 0..n
+    lw:UiLinuxWindow   = lws[i]
+    ww:UiWaylandWindow = wws[i]
+    if lw == 0 && ww == 0; continue; end
+    slot = ui_runner_find_window lr.runner ids[i]
+    if slot == 0; continue; end
+    if occs[i] == 0 && slot.dirty != 0; any_dirty = 1; end
+    if lw != 0 && nxw < 16
+      plw[nxw] = lw; pq[nxw] = slot.pending_events
+      nxw += 1
+    end
+    if ww != 0
+      ww.want_frame_cb = if anim != 0 && occs[i] == 0 then 1 else 0 end
+      if anim != 0 && occs[i] == 0 && ww.frame_cb == 0 && any_dirty == 0
+        ui_wayland_request_frame ww 1
+      end
+    end
+  end
+
+  hz = if lr.refresh_hz > 0 then lr.refresh_hz else 60 end
+  frame_ns = if hz == 120 then 8333333 elif hz == 144 then 6944444 elif hz == 240 then 4166666 elif hz == 90 then 11111111 elif hz == 75 then 13333333 elif hz == 165 then 6060606 elif hz == 50 then 20000000 elif hz == 30 then 33333333 elif hz == 24 then 41666666 else 16666666 end
+
+  // Compute optimal `poll()` deadline in milliseconds:
+  //   - dirty visible window -> 0 ms (drain & present immediately)
+  //   - animating on live Wayland -> wait for compositor `wl_surface.frame` (or timer / max_wait_ms)
+  //   - animating on X11 -> wait until `next_anim_ns` (or timer / max_wait_ms)
+  //   - fully idle or occluded -> next `UiRunnerTimer` or `-1` (indefinite 0% CPU kernel sleep)
+  wait_ms = 0
+  if any_dirty == 0
+    t_ms = __lr_next_timer_ms lr.runner
+    if anim != 0
+      if lr.wl_plat != 0 && lr.wl_plat.mock_ops == 0
+        wait_ms = if max_wait_ms > 0 then max_wait_ms else -1 end
+      else
+        if lr.next_anim_ns == 0
+          lr.next_anim_ns = now_ns + frame_ns
+        end
+        rem_ns = lr.next_anim_ns - now_ns
+        if rem_ns <= 0
+          wait_ms = 0
+        else
+          wait_ms = (rem_ns + 999999) / 1000000
+          if max_wait_ms > 0 && max_wait_ms < wait_ms; wait_ms = max_wait_ms; end
+        end
+      end
+      if t_ms >= 0 && (wait_ms < 0 || t_ms < wait_ms)
+        wait_ms = t_ms
+      end
+    else
+      if t_ms >= 0
+        wait_ms = t_ms
+        if max_wait_ms > 0 && max_wait_ms < wait_ms; wait_ms = max_wait_ms; end
+      else
+        wait_ms = if max_wait_ms > 0 then max_wait_ms else -1 end
+      end
+    end
+  end
+
+  // Block in kernel `poll()` when waiting (zero per-wait allocations)
+  if wait_ms != 0
+    lr.idle_blocks_cnt = lr.idle_blocks_cnt + 1
+    if lr.plat != 0
+      ui_linux_wait_events lr.plat wait_ms
+    elif lr.wl_plat != 0
+      ui_wayland_wait_events lr.wl_plat wait_ms
+    end
+  end
+
+  // Drain pending platform events across all open windows
+  if lr.plat != 0 && nxw > 0
+    ui_linux_poll_events_multi lr.plat plw pq nxw
+  end
+  for i in 0..n
+    slot = ui_runner_find_window lr.runner ids[i]
+    if slot == 0; continue; end
+    lw:UiLinuxWindow = lws[i]
+    if lw != 0 && lw.closed != 0
+      ui_event_queue_push slot.pending_events (ui_event_new UI_EVT_CLOSE)
+    end
+    ww:UiWaylandWindow = wws[i]
+    if ww != 0
+      ui_wayland_poll_events ww slot.pending_events
+      if ww.closed != 0
+        ui_event_queue_push slot.pending_events (ui_event_new UI_EVT_CLOSE)
+      end
+    end
+  end
+
+  // Re-sync occlusion in case VisibilityNotify / UnmapNotify / MapNotify / xdg configure arrived
+  visible = ui_linux_runner_sync_occlusion lr
+  anim_now = if visible > 0 then (ui_linux_runner_has_active_motion lr) else 0 end
+
+  // Deliver frame-paced redraws ONLY while animating & visible
+  now_after = clock_ns
+  if anim_now != 0
+    if lr.wl_plat != 0 && lr.wl_plat.mock_ops == 0
+      for i in 0..n
+        ww:UiWaylandWindow = wws[i]
+        if ww != 0 && occs[i] == 0
+          ticks = ui_wayland_consume_frame_done ww
+          if ticks > 0
+            lr.frame_callbacks_cnt = lr.frame_callbacks_cnt + 1
+            slot = ui_runner_find_window lr.runner ids[i]
+            if slot != 0; slot.dirty = 1; end
+          end
+        end
+      end
+    else
+      if lr.next_anim_ns > 0 && now_after >= lr.next_anim_ns
+        lr.next_anim_ns = lr.next_anim_ns + frame_ns
+        if lr.next_anim_ns <= now_after
+          lr.next_anim_ns = now_after + frame_ns
+        end
+        lr.frame_callbacks_cnt = lr.frame_callbacks_cnt + 1
+        for i in 0..n
+          if (lws[i] != 0 || wws[i] != 0) && occs[i] == 0
+            slot = ui_runner_find_window lr.runner ids[i]
+            if slot != 0; slot.dirty = 1; end
+          end
+        end
+      end
+    end
+  else
+    lr.next_anim_ns = 0
+  end
+
+  // Advance UiRunner timers & motion clocks by real elapsed ms
+  dt_ms = (now_after - lr.last_step_ns) / 1000000
+  if dt_ms < 0; dt_ms = 0; end
+  if dt_ms > 250; dt_ms = 250; end
+  lr.last_step_ns = now_after
+
+  ev_n = ui_runner_step lr.runner dt_ms
+  for i in 0..n
+    if (lws[i] != 0 || wws[i] != 0) && (ui_runner_find_window lr.runner ids[i]) == 0
+      __lr_destroy_slot_resources lr i
+    end
+  end
+  return ev_n
+end
+
+// Render every dirty, visible (non-occluded) window's `UiScene` via Vulkan GPU by default
+// (`ui_scene_present_vk`), with automatic fail-safe SW fallback (`ui_linux_present` / `ui_wayland_present`).
+// Skips occluded/unmapped/suspended windows (`occluded_skips_cnt += 1`, keeping `slot.dirty = 1`).
 fn ui_linux_runner_present_all (lr: UiLinuxRunner) -> i64 effects(read,write,alloc,io)
   if lr == 0; return 0; end
   ids:vec  = lr.win_ids
   lws:vec  = lr.lin_wins
   wws:vec  = lr.wl_wins
   swps:vec = lr.vk_swps
+  occs:vec = lr.win_occluded
+  anim = ui_linux_runner_has_active_motion lr
   presented = 0
   for i in 0..(vec_len ids)
     lw:UiLinuxWindow   = lws[i]
@@ -293,12 +579,23 @@ fn ui_linux_runner_present_all (lr: UiLinuxRunner) -> i64 effects(read,write,all
     slot = ui_runner_find_window lr.runner ids[i]
     if slot == 0 || slot.dirty == 0; continue; end
 
+    is_occ = if lw != 0 then (ui_linux_window_is_occluded lw) else (ui_wayland_window_is_occluded ww) end
+    if occs[i] != 0 || is_occ != 0
+      occs[i] = 1
+      lr.occluded_skips_cnt = lr.occluded_skips_cnt + 1
+      continue
+    end
+
     swp:UiVulkanSwapchain = if lr.use_vulkan != 0 then swps[i] else 0 end
     mode = 0
     if lw != 0
       mode = ui_scene_present_vk lr.vk_ctx lr.vk_bridge swp lw slot.scene
     elif ww != 0
+      ww.want_frame_cb = anim
       if (ui_render_backend_select 0 lr.vk_ctx) == UI_RENDER_BACKEND_VULKAN && lr.vk_bridge != 0 && swp != 0
+        if anim != 0 && ww.frame_cb == 0
+          ui_wayland_request_frame ww 0
+        end
         if (ui_scene_vk_present_swapchain lr.vk_bridge swp slot.scene) == UI_VK_OK
           mode = 1
         end
@@ -324,14 +621,25 @@ fn ui_linux_runner_present_all (lr: UiLinuxRunner) -> i64 effects(read,write,all
   return presented
 end
 
+fn ui_linux_runner_print_stats (lr: UiLinuxRunner) -> i64 effects(read,write,alloc,io)
+  if lr == 0; return 0; end
+  println "ui_linux_stats: presented={lr.presented_cnt} gpu={lr.gpu_presents_cnt} sw={lr.sw_presents_cnt} idle_blocks={lr.idle_blocks_cnt} frame_callbacks={lr.frame_callbacks_cnt} occluded_skips={lr.occluded_skips_cnt} resumes={lr.unocclude_resumes_cnt} refresh_hz={lr.refresh_hz}"
+  return 1
+end
+
 fn ui_linux_runner_wake (lr: UiLinuxRunner) -> i64 effects(read,write,alloc,io)
   if lr == 0; return 0; end
+  if lr.plat != 0; ui_linux_post_wake lr.plat; end
+  if lr.wl_plat != 0; ui_wayland_post_wake lr.wl_plat; end
   lws:vec = lr.lin_wins
+  wws:vec = lr.wl_wins
   woke = 0
   for i in 0..(vec_len lws)
     lw:UiLinuxWindow = lws[i]
     if lw != 0
       ui_linux_post_redraw lw
+      woke += 1
+    elif wws[i] != 0
       woke += 1
     end
   end
