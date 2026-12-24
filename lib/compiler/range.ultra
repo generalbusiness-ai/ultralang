@@ -1211,4 +1211,309 @@ io ultra_range_query_slot (u:UltraEnv, fid, effects:vec, res:UltraRangeResult, t
   out_facts[5] = sym_k[slot]
   out_facts[6] = sym_off[slot]
   return 1
+
+# Soundness proof gate for collection bounds-check elision:
+# Proves `0 <= idx <= len(h) - 1`, which simultaneously proves `h != 0` and `0 <= idx < h.len`.
+io __ur_prove_in_bounds (h_slot, idx_slot, want_kind, nl, lo:i64[], sym_h:i64[], sym_k:i64[], sym_off:i64[]) # @effects(read)
+  if h_slot < 0 || h_slot >= nl || idx_slot < 0 || idx_slot >= nl
+    return 0
+  end
+  if lo[idx_slot] < 0
+    return 0
+  end
+  if sym_h[idx_slot] == h_slot && sym_k[idx_slot] == want_kind && sym_off[idx_slot] <= (-1)
+    return 1
+  end
+  return 0
+
+fn __ur_ctz_pow2 (c) # @effects(pure)
+  k = 0
+  v = c
+  while v > 1
+    v = v >> 1
+    k += 1
+  end
+  return k
+
+# Independent proof verifier for emitted unchecked collection builtins (`bid == 204..207`).
+# Fails closed (returns 0) if ANY unchecked collection access lacks a valid proof in `res`.
+io ultra_range_verify_unchecked_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) # @effects(read,write,alloc,trap)
+  if res == 0 || res.valid == 0 || res.verified == 0 || res.fid != fid
+    return 0
+  end
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  s_pc = fpc[fid]
+  nl = res.nl
+  n_bb = res.n_bb
+  bb_start:i64[] = res.bb_start
+  bb_end:i64[] = res.bb_end
+  in_reach:i64[] = res.in_reach
+  in_lo:i64[] = res.in_lo
+  in_hi:i64[] = res.in_hi
+  in_zmask:i64[] = res.in_zmask
+  in_sym_h:i64[] = res.in_sym_h
+  in_sym_k:i64[] = res.in_sym_k
+  in_sym_off:i64[] = res.in_sym_off
+
+  lo = array i64 nl
+  hi = array i64 nl
+  zmask = array i64 nl
+  sym_h = array i64 nl
+  sym_k = array i64 nl
+  sym_off = array i64 nl
+  arg_slots = array i64 16
+  sver = array i64 nl
+  cur_ver_box = array i64 1
+  cmp_op = array i64 nl
+  cmp_a = array i64 nl
+  cmp_b = array i64 nl
+  cmp_va = array i64 nl
+  cmp_vb = array i64 nl
+
+  for bb in 0..n_bb
+    if in_reach[bb] == 0; continue; end
+    base = bb * nl
+    for s in 0..nl
+      lo[s] = in_lo[base + s]; hi[s] = in_hi[base + s]; zmask[s] = in_zmask[base + s]
+      sym_h[s] = in_sym_h[base + s]; sym_k[s] = in_sym_k[base + s]; sym_off[s] = in_sym_off[base + s]
+      sver[s] = 0; cmp_op[s] = 0
+    end
+    for ai in 0..16; arg_slots[ai] = -1; end
+    cur_ver_box[0] = 0
+    for i in bb_start[bb]..bb_end[bb]
+      ip = s_pc + (i << 2)
+      op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
+      if op == 45 && (a == 204 || a == 205 || a == 206 || a == 207)
+        wk = if a == 204 || a == 206 then 1 else 2 end
+        if (__ur_prove_in_bounds arg_slots[0] arg_slots[1] wk nl lo sym_h sym_k sym_off) == 0
+          return 0
+        end
+      end
+      __ur_step_insn u effects op dst a b nl lo hi zmask sym_h sym_k sym_off arg_slots sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb
+    end
+  end
+  return 1
+
+# Apply proven range-analysis consumers to function `fid`:
+#   2(a) Elide proven-redundant `bytes_get`/`vec_get`/`bytes_set`/`vec_set` bounds checks (4/13/5/14 -> 204/205/206/207).
+#   2(b) Rewrite signed `a / 2^k` -> `a >>> k` and `a % 2^k` -> `a & (2^k - 1)` when `a >= 0` is proven.
+#   2(c) Fold `a % b` -> `a` and `a / b` -> `0` when `0 <= a < b` is proven.
+# Every rewrite is gated on an independent post-fixed-point verification (`ultra_range_verify_fn`).
+# `stats` (optional, may be 0): [0]=bce_elided, [1]=divmod_pow2, [2]=mod_id, [3]=loops_ver, [4]=hoisted, [5]=rec_split, [6]=verify_err.
+io ultra_opt_range_fn (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode) # @effects(read,write,alloc,trap)
+  res:UltraRangeResult = ultra_range_analyze_fn u fid effects
+  if res.valid == 0
+    return 0
+  end
+  if (ultra_range_verify_fn u fid effects res) == 0
+    if stats != 0; stats[6] = stats[6] + 1; end
+    return if verify_mode != 0 then (-1) else 0 end
+  end
+
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  floc:vec = u.fn_locals
+  s_pc = fpc[fid]
+  n_insns = res.n_insns
+  nl = res.nl
+  n_bb = res.n_bb
+  bb_start:i64[] = res.bb_start
+  bb_end:i64[] = res.bb_end
+  in_reach:i64[] = res.in_reach
+  in_lo:i64[] = res.in_lo
+  in_hi:i64[] = res.in_hi
+  in_zmask:i64[] = res.in_zmask
+  in_sym_h:i64[] = res.in_sym_h
+  in_sym_k:i64[] = res.in_sym_k
+  in_sym_off:i64[] = res.in_sym_off
+
+  lo = array i64 nl
+  hi = array i64 nl
+  zmask = array i64 nl
+  sym_h = array i64 nl
+  sym_k = array i64 nl
+  sym_off = array i64 nl
+  arg_slots = array i64 16
+  sver = array i64 nl
+  cur_ver_box = array i64 1
+  cmp_op = array i64 nl
+  cmp_a = array i64 nl
+  cmp_b = array i64 nl
+  cmp_va = array i64 nl
+  cmp_vb = array i64 nl
+
+  rew_kind = array i64 n_insns
+  rew_imm = array i64 n_insns
+  n_expand = 0
+  n_bce = 0
+  n_pow2 = 0
+  n_mod_id = 0
+
+  for bb in 0..n_bb
+    if in_reach[bb] == 0; continue; end
+    base = bb * nl
+    for s in 0..nl
+      lo[s] = in_lo[base + s]; hi[s] = in_hi[base + s]; zmask[s] = in_zmask[base + s]
+      sym_h[s] = in_sym_h[base + s]; sym_k[s] = in_sym_k[base + s]; sym_off[s] = in_sym_off[base + s]
+      sver[s] = 0; cmp_op[s] = 0
+    end
+    for ai in 0..16; arg_slots[ai] = -1; end
+    cur_ver_box[0] = 0
+
+    for i in bb_start[bb]..bb_end[bb]
+      ip = s_pc + (i << 2)
+      op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
+
+      # Consumer 2(a): Proven-in-bounds `bytes_get`/`vec_get`/`bytes_set`/`vec_set`.
+      if op == 45 && (a == 4 || a == 13 || a == 5 || a == 14)
+        wk = if a == 4 || a == 5 then 1 else 2 end
+        if (__ur_prove_in_bounds arg_slots[0] arg_slots[1] wk nl lo sym_h sym_k sym_off) != 0
+          nbid = if a == 4 then 204 elif a == 13 then 205 elif a == 5 then 206 else 207 end
+          cv[ip + 2] = nbid
+          a = nbid
+          n_bce += 1
+        end
+      elif op == 6 || op == 7
+        if a >= 0 && a < nl && b >= 0 && b < nl
+          # Consumer 2(c): `0 <= a < b` => `a % b == a`, `a / b == 0`.
+          if lo[a] >= 0 && lo[b] > 0 && hi[a] < lo[b]
+            if op == 7
+              cv[ip] = 2; cv[ip + 2] = a; cv[ip + 3] = 0
+              op = 2; b = 0
+            else
+              cv[ip] = 1; cv[ip + 2] = 0; cv[ip + 3] = 0
+              op = 1; a = 0; b = 0
+            end
+            n_mod_id += 1
+          # Consumer 2(b): `a >= 0` and constant `b == 2^k` (`k >= 1`) => logical shift / mask.
+          elif lo[a] >= 0 && lo[b] == hi[b]
+            c = lo[b]
+            if c > 1 && (c & (c - 1)) == 0
+              if op == 6
+                rew_kind[i] = 1
+                rew_imm[i] = __ur_ctz_pow2 c
+              else
+                rew_kind[i] = 2
+                rew_imm[i] = c - 1
+              end
+              n_expand += 1
+              n_pow2 += 1
+            end
+          end
+        end
+      end
+
+      __ur_step_insn u effects op dst a b nl lo hi zmask sym_h sym_k sym_off arg_slots sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb
+    end
+  end
+
+  if stats != 0
+    stats[0] = stats[0] + n_bce
+    stats[1] = stats[1] + n_pow2
+    stats[2] = stats[2] + n_mod_id
+  end
+
+  # If any Consumer 2(b) rewrites need a fresh `OP_CONST` slot, append the rewritten function body
+  # to `u.code` with exact jump target remapping (never mutating any existing constant slot in place!).
+  if n_expand > 0
+    new_s_pc = vec_len cv
+    old_to_new = array i64 (n_insns + 1)
+    next_slot = nl
+    for i in 0..n_insns
+      old_to_new[i] = vec_len cv
+      ip = s_pc + (i << 2)
+      rk = rew_kind[i]
+      if rk != 0
+        cs = next_slot
+        next_slot += 1
+        vec_push cv 1
+        vec_push cv cs
+        vec_push cv rew_imm[i]
+        vec_push cv 0
+        nop = if rk == 1 then 48 else 14 end
+        vec_push cv nop
+        vec_push cv cv[ip + 1]
+        vec_push cv cv[ip + 2]
+        vec_push cv cs
+      else
+        vec_push cv cv[ip]
+        vec_push cv cv[ip + 1]
+        vec_push cv cv[ip + 2]
+        vec_push cv cv[ip + 3]
+      end
+    end
+    new_e_pc = vec_len cv
+    old_to_new[n_insns] = new_e_pc
+
+    # Remap all internal JMP (26) and JZ (27) targets.
+    p = new_s_pc
+    while p < new_e_pc
+      op_p = cv[p]
+      if op_p == 26 || op_p == 27
+        oi = (cv[p + 2] - s_pc) >> 2
+        if oi >= 0 && oi <= n_insns
+          cv[p + 2] = old_to_new[oi]
+        end
+      end
+      p += 4
+    end
+
+    fpc[fid] = new_s_pc
+    fepc[fid] = new_e_pc
+    floc[fid] = next_slot
+  end
+
+  if verify_mode != 0 && (n_bce > 0 || n_pow2 > 0 || n_mod_id > 0)
+    res2:UltraRangeResult = ultra_range_analyze_fn u fid effects
+    if res2.valid == 0 || (ultra_range_verify_fn u fid effects res2) == 0 || (ultra_range_verify_unchecked_fn u fid effects res2) == 0
+      if stats != 0; stats[6] = stats[6] + 1; end
+      return -1
+    end
+  end
+
+  return n_bce + n_pow2 + n_mod_id
+
+# Run range optimization once per live function on `u` (idempotent across multi-target emission).
+io ultra_opt_range_env_live (u:UltraEnv, live_fn:vec) # @effects(read,write,alloc,trap)
+  nf = u.fn_count
+  if nf <= 0; return 0; end
+  done:vec = u.range_done_fns
+  if done == 0 || (vec_len done) < nf
+    done = vec_new nf
+    for i in 0..nf; vec_push done 0; end
+    u.range_done_fns = done
+  end
+  effects:vec = u.fn_effects
+  for f in 0..nf
+    if done[f] != 0; continue; end
+    if live_fn != 0 && f < (vec_len live_fn) && live_fn[f] == 0
+      continue
+    end
+    ultra_opt_range_fn u f effects 0 0
+    done[f] = 1
+  end
+  return 1
+
+io ultra_opt_range_env (u:UltraEnv) # @effects(read,write,alloc,trap)
+  return ultra_opt_range_env_live u 0
+
+# Test/diagnostic entry point: compile `src`, run range optimization + verification on every function,
+# fill `stats[0..7]`, and return 1 iff compile and verification succeeded.
+io ultra_opt_range_stats (src_p, src_l, stats:i64[], verify_mode) # @effects(read,write,alloc,trap)
+  for k in 0..7; stats[k] = 0; end
+  u:UltraEnv = ultra_new
+  if (ultra_compile u src_p src_l) == 0
+    return 0
+  end
+  effects:vec = u.fn_effects
+  nf = u.fn_count
+  for f in 0..nf
+    r = ultra_opt_range_fn u f effects stats verify_mode
+    if r < 0
+      return 0
+    end
+  end
+  return if stats[6] == 0 then 1 else 0 end
 end
