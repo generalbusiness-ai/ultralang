@@ -704,7 +704,7 @@ fn pe_build_x86_64_with_imports (code_ptr, code_len, rodata_ptr, rodata_len, ent
   __pe_u16_le out_exe (if spec != 0 && spec.subsystem > 0 then spec.subsystem else (PE_SUBSYSTEM_CUI) end)
   __pe_u16_le out_exe (PE_DLL_CHARS)       // DllCharacteristics = 0x8160
   __pe_u64_le out_exe 0x100000             // SizeOfStackReserve (1 MiB)
-  __pe_u64_le out_exe 0x1000               // SizeOfStackCommit (4 KiB)
+  __pe_u64_le out_exe 0x10000              // SizeOfStackCommit (64 KiB)
   __pe_u64_le out_exe 0x100000             // SizeOfHeapReserve (1 MiB)
   __pe_u64_le out_exe 0x1000               // SizeOfHeapCommit (4 KiB)
   __pe_u32_le out_exe 0                    // LoaderFlags
@@ -892,6 +892,63 @@ fn __pe_validate_thunk_table (exe_ptr, exe_len, sect_base, num_sects, thunk_rva)
 // every section header's RVA/file alignment & bounds, `AddressOfEntryPoint` inside executable
 // `.text`, AND Import Directory / DLL names / ILT / IAT thunk & Hint/Name table integrity.
 // Returns 1 if strictly valid, 0 otherwise.
+// Validates Base Relocation Directory (DataDirectory[5]) blocks if present.
+fn __pe_validate_basereloc (exe_ptr, exe_len, sect_base, num_sects, rel_rva, rel_sz) effects(read)
+  raw_off = __pe_rva_to_raw exe_ptr exe_len sect_base num_sects rel_rva rel_sz
+  if raw_off < 0; return 0; end
+  pos = 0
+  while pos < rel_sz
+    if pos + 8 > rel_sz; return 0; end
+    blk_sz = __pe_ptr_read_u32_le exe_ptr (raw_off + pos + 4)
+    if blk_sz < 8 || (blk_sz & 1) != 0 || pos + blk_sz > rel_sz; return 0; end
+    pos += blk_sz
+  end
+  return 1
+
+// Static PIC check for x86-64 PE32+ `.text` when DYNAMIC_BASE is set with no `.reloc`.
+// Rejects any `REX.W mov r64, imm64` (`48..4F B8..BF <imm64>`) whose immediate falls
+// inside `[image_base, image_base + size_of_image)` (non-PIC absolute VA).
+fn pe_check_pic_x86_64 (exe_ptr, exe_len) effects(read)
+  if exe_ptr == 0 || exe_len < 0x200; return 0; end
+  e_lfanew = __pe_ptr_read_u32_le exe_ptr 0x3C
+  if e_lfanew < 0x40 || e_lfanew > exe_len - 264; return 0; end
+  coff = e_lfanew + 4
+  num_sects = __pe_ptr_read_u16_le exe_ptr (coff + 2)
+  opt_size = __pe_ptr_read_u16_le exe_ptr (coff + 16)
+  opt = coff + 20
+  if opt + opt_size > exe_len; return 0; end
+  image_base = __pe_ptr_read_u64_le exe_ptr (opt + 24)
+  size_of_image = __pe_ptr_read_u32_le exe_ptr (opt + 56)
+  img_end = image_base + size_of_image
+  sect_base = opt + opt_size
+  for i in 0..num_sects
+    sh = sect_base + (i * 40)
+    if sh + 40 > exe_len; return 0; end
+    chars = __pe_ptr_read_u32_le exe_ptr (sh + 36)
+    if (chars & 0x20000020) == 0x20000020
+      vsize = __pe_ptr_read_u32_le exe_ptr (sh + 8)
+      raw_sz = __pe_ptr_read_u32_le exe_ptr (sh + 16)
+      raw_off = __pe_ptr_read_u32_le exe_ptr (sh + 20)
+      scan_len = if vsize < raw_sz then vsize else raw_sz end
+      if raw_off + scan_len > exe_len; return 0; end
+      pos = 0
+      while pos + 10 <= scan_len
+        b0 = ptr_read_u8 exe_ptr (raw_off + pos)
+        if b0 >= 0x48 && b0 <= 0x4F
+          b1 = ptr_read_u8 exe_ptr (raw_off + pos + 1)
+          if b1 >= 0xB8 && b1 <= 0xBF
+            imm = __pe_ptr_read_u64_le exe_ptr (raw_off + pos + 2)
+            if imm >= image_base && imm < img_end
+              return 0
+            end
+          end
+        end
+        pos += 1
+      end
+    end
+  end
+  return 1
+
 fn pe_validate_x86_64 (exe_ptr, exe_len) effects(read)
   if exe_ptr == 0 || exe_len < 0x200
     return 0
@@ -952,6 +1009,11 @@ fn pe_validate_x86_64 (exe_ptr, exe_len) effects(read)
   size_of_image = __pe_ptr_read_u32_le exe_ptr (opt + 56)
   size_of_headers = __pe_ptr_read_u32_le exe_ptr (opt + 60)
   subsystem = __pe_ptr_read_u16_le exe_ptr (opt + 68)
+  dll_chars = __pe_ptr_read_u16_le exe_ptr (opt + 70)
+  stack_reserve = __pe_ptr_read_u64_le exe_ptr (opt + 72)
+  stack_commit = __pe_ptr_read_u64_le exe_ptr (opt + 80)
+  heap_reserve = __pe_ptr_read_u64_le exe_ptr (opt + 88)
+  heap_commit = __pe_ptr_read_u64_le exe_ptr (opt + 96)
   num_rva_sizes = __pe_ptr_read_u32_le exe_ptr (opt + 108)
 
   if entry_rva <= 0
@@ -968,6 +1030,23 @@ fn pe_validate_x86_64 (exe_ptr, exe_len) effects(read)
   end
   if subsystem < 1 || subsystem > 16
     return 0
+  end
+  if stack_reserve < 0x1000 || stack_commit < 0x1000 || (stack_commit & 0xFFF) != 0 || stack_commit > stack_reserve
+    return 0
+  end
+  if heap_reserve < 0x1000 || heap_commit < 0x1000 || (heap_commit & 0xFFF) != 0 || heap_commit > heap_reserve
+    return 0
+  end
+  // Round 12 ASLR / PE_DLL_CHARS contract:
+  // DYNAMIC_BASE (0x0040) forbids RELOCS_STRIPPED (0x0001); HIGH_ENTROPY_VA (0x0020)
+  // requires DYNAMIC_BASE (0x0040) and COFF LARGE_ADDRESS_AWARE (0x0020).
+  if (dll_chars & 0x0040) != 0 && (coff_chars & 0x0001) != 0
+    return 0
+  end
+  if (dll_chars & 0x0020) != 0
+    if (dll_chars & 0x0040) == 0 || (coff_chars & 0x0020) == 0
+      return 0
+    end
   end
   if num_rva_sizes < 16 || 112 + (num_rva_sizes * 8) > opt_size
     return 0
@@ -1098,6 +1177,22 @@ fn pe_validate_x86_64 (exe_ptr, exe_len) effects(read)
       return 0
     end
     if (__pe_rva_to_raw exe_ptr exe_len sect_base num_sects iat_rva iat_sz) < 0
+      return 0
+    end
+  end
+
+  // 7. Base Relocation Directory (DataDirectory[5]) & static PIC invariant for DYNAMIC_BASE
+  rel_rva = __pe_ptr_read_u32_le exe_ptr (dd + 40)
+  rel_sz = __pe_ptr_read_u32_le exe_ptr (dd + 44)
+  if rel_rva != 0 || rel_sz != 0
+    if rel_rva == 0 || rel_sz < 8
+      return 0
+    end
+    if (__pe_validate_basereloc exe_ptr exe_len sect_base num_sects rel_rva rel_sz) != 1
+      return 0
+    end
+  elif (dll_chars & 0x0040) != 0
+    if (pe_check_pic_x86_64 exe_ptr exe_len) != 1
       return 0
     end
   end

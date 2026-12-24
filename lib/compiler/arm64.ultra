@@ -10921,13 +10921,16 @@ fn __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       __na_load_arg na ci ci arg_slots arg_is_c arg_cval cache_slot reg_of_slot slot_off
       ci -= 1
     end
-    arm64_sub_imm code 31 31 16
-    arm64_str code 5 31 0
+    // Reserve 80 B (16B aligned): [sp+0..63] = outgoing stack int args 8..15, [sp+64] = out_fp
+    arm64_sub_imm code 31 31 80
+    arm64_str code 5 31 64
     arm64_mov_reg code 12 0
     arm64_mov_reg code 9 1
     arm64_mov_reg code 10 2
     arm64_mov_reg code 11 3
-    arm64_mov_reg code 13 4
+    // Mask n_fp to low 8 bits so Win64 fp_mask (bits 8..23) is cleanly ignored on AAPCS64.
+    arm64_movz code 14 255 0
+    arm64_and code 13 4 14
     j_fp_null = bytes_len code
     arm64_cbz code 12 0
     for fk in 0..8
@@ -10953,6 +10956,19 @@ fn __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
     end
     j_int_skip0 = bytes_len code
     arm64_cbz code 9 0
+    // Copy int_args[8..15] onto outgoing stack slots [sp + 0..56] when n_int > 8 (e.g., 12-arg CreateWindowExW)
+    j_st_skips = array i64 8
+    for sk in 0..8
+      arm64_cmp_imm code 10 (sk + 8)
+      j_st_skips[sk] = bytes_len code
+      arm64_b_cond code 13 0
+      arm64_ldr code 14 9 ((sk + 8) << 3)
+      arm64_str code 14 31 (sk << 3)
+    end
+    st_load_done = bytes_len code
+    for sk in 0..8
+      arm64_patch_b_cond code j_st_skips[sk] 13 st_load_done
+    end
     j_int_skips = array i64 8
     for ik in 0..8
       arm64_cmp_imm code 10 ik
@@ -10966,7 +10982,7 @@ fn __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       arm64_patch_b_cond code j_int_skips[ik] 13 int_load_done
     end
     arm64_blr code 12
-    arm64_ldr code 11 31 0
+    arm64_ldr code 11 31 64
     j_out_skip = bytes_len code
     arm64_cbz code 11 0
     for ok in 0..4
@@ -10974,11 +10990,11 @@ fn __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       arm64_str code 14 11 (ok << 3)
     end
     arm64_patch_cbz code j_out_skip 11 (bytes_len code)
-    arm64_add_imm code 31 31 16
+    arm64_add_imm code 31 31 80
     j_fp_done = bytes_len code
     arm64_b code 0
     arm64_patch_cbz code j_fp_null 12 (bytes_len code)
-    arm64_add_imm code 31 31 16
+    arm64_add_imm code 31 31 80
     arm64_movz code 0 0 0
     arm64_patch_b code j_fp_done (bytes_len code)
     return 1
@@ -11122,6 +11138,8 @@ fn __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       __na_emit_got_addr na 16 2
       arm64_ldr code 16 16 0
       arm64_blr code 16
+    elif na.os_abi == (TD_OS_WINDOWS)
+      __na_emit_bl na (-119)
     else
       arm64_movz code 0 0 0
     end
@@ -11139,6 +11157,8 @@ fn __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       arm64_patch_cbz code j_dls_null 1 (bytes_len code)
       arm64_movz code 0 0 0
       arm64_patch_b code j_dls_done (bytes_len code)
+    elif na.os_abi == (TD_OS_WINDOWS)
+      __na_emit_bl na (-118)
     else
       arm64_movz code 0 0 0
     end
@@ -11154,6 +11174,8 @@ fn __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
       arm64_lsl_imm code 0 0 32
       arm64_asr_imm code 0 0 32
       arm64_patch_cbz code j_dlc_null 0 (bytes_len code)
+    elif na.os_abi == (TD_OS_WINDOWS)
+      __na_emit_bl na (-117)
     else
       arm64_movz code 0 0 0
     end
@@ -13968,9 +13990,26 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
     if frame >= 4096
       f_hi = frame >> 12
       f_lo = frame & 4095
-      arm64_sub_imm_lsl12 code 31 31 f_hi
-      if f_lo > 0
-        arm64_sub_imm code 31 31 f_lo
+      if na.os_abi == (TD_OS_WINDOWS)
+        // Round 12 Windows ARM64 inline __chkstk stack-probe loop (4 KiB PAGE_GUARD stride).
+        // Uses x16/x17 scratch only (x0..x7 live args and x18 TEB untouched), keeps SP 16B aligned.
+        arm64_mov_imm64 code 16 f_hi
+        pr_lp = bytes_len code
+        arm64_sub_imm_lsl12 code 31 31 1
+        arm64_ldr code 17 31 0
+        arm64_sub_imm code 16 16 1
+        j_pr = bytes_len code
+        arm64_cbnz code 16 0
+        arm64_patch_cbnz code j_pr 16 pr_lp
+        if f_lo > 0
+          arm64_sub_imm code 31 31 f_lo
+          arm64_ldr code 17 31 0
+        end
+      else
+        arm64_sub_imm_lsl12 code 31 31 f_hi
+        if f_lo > 0
+          arm64_sub_imm code 31 31 f_lo
+        end
       end
     elif frame > 0
       arm64_sub_imm code 31 31 frame

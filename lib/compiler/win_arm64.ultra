@@ -65,8 +65,23 @@ fn WA64_IMP_QUERY_PERF_COUNTER () // @effects(pure)
 fn WA64_IMP_QUERY_PERF_FREQ () // @effects(pure)
   return 14
 
+fn WA64_IMP_LOAD_LIBRARY_EX_A () // @effects(pure)
+  return 15
+
+fn WA64_IMP_GET_PROC_ADDRESS () // @effects(pure)
+  return 16
+
+fn WA64_IMP_FREE_LIBRARY () // @effects(pure)
+  return 17
+
+fn WA64_IMP_GET_MODULE_HANDLE_A () // @effects(pure)
+  return 18
+
 fn WA64_IMPORT_COUNT () // @effects(pure)
   return 15
+
+fn WA64_FFI_IMPORT_COUNT () // @effects(pure)
+  return 19
 
 // =============================================================================
 // 2. File-Private Binary Helpers & ARM64 IAT Call Emitter (`adrp`+`ldr`+`blr`)
@@ -209,24 +224,36 @@ fn pe_arm64_idata_rva (code_len, rodata_len) // @effects(pure)
   rv = if rodata_len > 0 then rodata_len else 1 end
   return rdata_rva + (pe_align_up rv (PE_SECT_ALIGN))
 
+// Computes the `.data` BSS section RVA for `windows-arm64` FFI images (`imp_count` = 15 or 19).
+// Both 15-import (~552 B) and 19-import (~700 B) `.idata` tables fit within one 4 KiB section page.
+fn pe_arm64_data_rva (code_len, rodata_len, imp_count) // @effects(pure)
+  idata_rva = pe_arm64_idata_rva code_len rodata_len
+  // Conservative upper bound of `.idata` vsize (iat+ilt+idt+dll+hnt <= 1024 B for <=19 imports)
+  est = ((imp_count + 1) * 16) + 56 + (imp_count * 32)
+  return idata_rva + (pe_align_up est (PE_SECT_ALIGN))
+
 // =============================================================================
-// 3. Spec-Compliant Windows ARM64 PE32+ (`.text` + `.rdata` + `.idata`) Emitter
+// 3. Spec-Compliant Windows ARM64 PE32+ (`.text` + `.rdata` + `.idata` [+ `.data`]) Emitter
 // =============================================================================
 
-// Emits a complete, spec-compliant Windows ARM64 PE32+ console executable
-// (`IMAGE_FILE_MACHINE_ARM64 = 0xAA64`) with 3 sections:
+// Emits a complete, spec-compliant Windows ARM64 PE32+ executable
+// (`IMAGE_FILE_MACHINE_ARM64 = 0xAA64`) with:
 //   - `.text`  (RX, RVA 0x1000)
 //   - `.rdata` (R,  RVA `pe_rdata_rva(code_len)`)
 //   - `.idata` (RW, RVA `pe_arm64_idata_rva(code_len, rodata_len)`, importing `kernel32.dll`)
+//   - optional `.data` (RW zero-raw-byte BSS when `data_vsize > 0`, `hdr_size = 0x400`)
 // Returns total `.exe` size in bytes, or 0 on invalid arguments.
-fn pe_build_arm64_exe (code_ptr, code_len, rodata_ptr, rodata_len, entry_off, out_exe:bytes) // @effects(read,write,alloc)
+fn pe_build_arm64_exe_ex (code_ptr, code_len, rodata_ptr, rodata_len, entry_off, imp_count, data_vsize, out_exe:bytes) // @effects(read,write,alloc)
   if out_exe == 0 || code_ptr == 0 || code_len <= 0
     return 0
   end
-  if entry_off < 0 || entry_off >= code_len || rodata_len < 0
+  if entry_off < 0 || entry_off >= code_len || rodata_len < 0 || data_vsize < 0
     return 0
   end
   if rodata_len > 0 && rodata_ptr == 0
+    return 0
+  end
+  if imp_count != (WA64_IMPORT_COUNT) && imp_count != (WA64_FFI_IMPORT_COUNT)
     return 0
   end
 
@@ -234,7 +261,10 @@ fn pe_build_arm64_exe (code_ptr, code_len, rodata_ptr, rodata_len, entry_off, ou
 
   sect_align = PE_SECT_ALIGN
   file_align = PE_FILE_ALIGN
-  hdr_size = PE_HEADER_SIZE
+  has_data = if data_vsize > 0 then 1 else 0 end
+  num_sects = if has_data != 0 then 4 else 3 end
+  // 3 sections fit exactly in 0x200 (0x188 + 3*40 = 0x200); 4 sections need 0x228 -> align up to 0x400.
+  hdr_size = if has_data != 0 then 0x400 else (PE_HEADER_SIZE) end
 
   // Section 0: .text
   text_rva = sect_align
@@ -253,7 +283,6 @@ fn pe_build_arm64_exe (code_ptr, code_len, rodata_ptr, rodata_len, entry_off, ou
   // Section 2: .idata (IAT @ 0, ILT, Import Directory Table, "kernel32.dll\0", Hint/Name Table)
   idata_rva = rdata_rva + rdata_aligned_vsize
   idata_raw_off = rdata_raw_off + rdata_raw_size
-  imp_count = WA64_IMPORT_COUNT
   iat_size = (imp_count + 1) * 8
   ilt_rel = iat_size
   idt_rel = ilt_rel + iat_size
@@ -261,8 +290,8 @@ fn pe_build_arm64_exe (code_ptr, code_len, rodata_ptr, rodata_len, entry_off, ou
   dll_rel = idt_rel + idt_size
   hnt_rel = pe_align_up (dll_rel + 13) 2
 
-  hnt_buf = bytes_new 512
-  hnt_offs = array i64 16
+  hnt_buf = bytes_new 768
+  hnt_offs = array i64 20
   _wa64_push_hnt hnt_buf hnt_offs 0 hnt_rel "ExitProcess" 11
   _wa64_push_hnt hnt_buf hnt_offs 1 hnt_rel "GetStdHandle" 12
   _wa64_push_hnt hnt_buf hnt_offs 2 hnt_rel "WriteFile" 9
@@ -278,13 +307,24 @@ fn pe_build_arm64_exe (code_ptr, code_len, rodata_ptr, rodata_len, entry_off, ou
   _wa64_push_hnt hnt_buf hnt_offs 12 hnt_rel "VirtualAlloc" 12
   _wa64_push_hnt hnt_buf hnt_offs 13 hnt_rel "QueryPerformanceCounter" 23
   _wa64_push_hnt hnt_buf hnt_offs 14 hnt_rel "QueryPerformanceFrequency" 25
+  if imp_count > 15
+    _wa64_push_hnt hnt_buf hnt_offs 15 hnt_rel "LoadLibraryExA" 14
+    _wa64_push_hnt hnt_buf hnt_offs 16 hnt_rel "GetProcAddress" 14
+    _wa64_push_hnt hnt_buf hnt_offs 17 hnt_rel "FreeLibrary" 11
+    _wa64_push_hnt hnt_buf hnt_offs 18 hnt_rel "GetModuleHandleA" 16
+  end
 
   idata_vsize = hnt_rel + (bytes_len hnt_buf)
   idata_raw_size = pe_align_up idata_vsize file_align
   idata_aligned_vsize = pe_align_up idata_vsize sect_align
 
-  size_of_image = idata_rva + idata_aligned_vsize
+  // Optional Section 3: .data (zero-raw-byte RW BSS for FFI dlsym cache + callback table)
+  data_rva = idata_rva + idata_aligned_vsize
+  data_aligned_vsize = if has_data != 0 then (pe_align_up data_vsize sect_align) else 0 end
+
+  size_of_image = data_rva + data_aligned_vsize
   size_of_init_data = rdata_raw_size + idata_raw_size
+  size_of_uninit_data = if has_data != 0 then data_aligned_vsize else 0 end
 
   // 1. DOS Header + Stub (128 bytes: 0x00..0x80)
   _wa64_emit_dos_header out_exe
@@ -295,7 +335,7 @@ fn pe_build_arm64_exe (code_ptr, code_len, rodata_ptr, rodata_len, entry_off, ou
 
   // 3. COFF File Header (20 bytes: 0x84..0x98)
   _wa64_u16_le out_exe (PE_MACHINE_ARM64)   // Machine = 0xAA64 (ARM64)
-  _wa64_u16_le out_exe 3                    // NumberOfSections = 3 (.text, .rdata, .idata)
+  _wa64_u16_le out_exe num_sects            // NumberOfSections = 3 or 4
   _wa64_u32_le out_exe 0                    // TimeDateStamp (deterministic)
   _wa64_u32_le out_exe 0                    // PointerToSymbolTable
   _wa64_u32_le out_exe 0                    // NumberOfSymbols
@@ -308,7 +348,7 @@ fn pe_build_arm64_exe (code_ptr, code_len, rodata_ptr, rodata_len, entry_off, ou
   bytes_push_u8 out_exe 0                   // MinorLinkerVersion
   _wa64_u32_le out_exe text_raw_size        // SizeOfCode
   _wa64_u32_le out_exe size_of_init_data    // SizeOfInitializedData
-  _wa64_u32_le out_exe 0                    // SizeOfUninitializedData
+  _wa64_u32_le out_exe size_of_uninit_data  // SizeOfUninitializedData
   _wa64_u32_le out_exe (text_rva + entry_off) // AddressOfEntryPoint
   _wa64_u32_le out_exe text_rva             // BaseOfCode
   _wa64_u64_le out_exe (PE_IMAGE_BASE)      // ImageBase = 0x140000000
@@ -322,12 +362,12 @@ fn pe_build_arm64_exe (code_ptr, code_len, rodata_ptr, rodata_len, entry_off, ou
   _wa64_u16_le out_exe 0                    // MinorSubsystemVersion
   _wa64_u32_le out_exe 0                    // Win32VersionValue
   _wa64_u32_le out_exe size_of_image        // SizeOfImage
-  _wa64_u32_le out_exe hdr_size             // SizeOfHeaders = 0x200
+  _wa64_u32_le out_exe hdr_size             // SizeOfHeaders = 0x200 or 0x400
   _wa64_u32_le out_exe 0                    // CheckSum
   _wa64_u16_le out_exe (PE_SUBSYSTEM_CUI)   // Subsystem = 3 (Windows Console)
   _wa64_u16_le out_exe (PE_DLL_CHARS)       // DllCharacteristics = 0x8160
   _wa64_u64_le out_exe 0x100000             // SizeOfStackReserve (1 MiB)
-  _wa64_u64_le out_exe 0x1000               // SizeOfStackCommit (4 KiB)
+  _wa64_u64_le out_exe 0x10000              // SizeOfStackCommit (64 KiB)
   _wa64_u64_le out_exe 0x100000             // SizeOfHeapReserve (1 MiB)
   _wa64_u64_le out_exe 0x1000               // SizeOfHeapCommit (4 KiB)
   _wa64_u32_le out_exe 0                    // LoaderFlags
@@ -347,10 +387,13 @@ fn pe_build_arm64_exe (code_ptr, code_len, rodata_ptr, rodata_len, entry_off, ou
     end
   end
 
-  // 5. Section Headers (3 * 40 = 120 bytes: 0x188..0x200)
+  // 5. Section Headers (3 or 4 * 40 bytes)
   _wa64_emit_sect_hdr out_exe ".text" 5 text_vsize text_rva text_raw_size text_raw_off (PE_SCN_TEXT)
   _wa64_emit_sect_hdr out_exe ".rdata" 6 rdata_vsize rdata_rva rdata_raw_size rdata_raw_off (PE_SCN_RDATA)
   _wa64_emit_sect_hdr out_exe ".idata" 6 idata_vsize idata_rva idata_raw_size idata_raw_off (PE_SCN_DATA)
+  if has_data != 0
+    _wa64_emit_sect_hdr out_exe ".data" 5 data_vsize data_rva 0 0 (PE_SCN_DATA)
+  end
   _wa64_zeros out_exe (hdr_size - (bytes_len out_exe))
 
   // 6. Section 0: .text
@@ -395,17 +438,159 @@ fn pe_build_arm64_exe (code_ptr, code_len, rodata_ptr, rodata_len, entry_off, ou
 
   return bytes_len out_exe
 
-// Strict pure-UltraLang structural validator for Windows ARM64 PE32+ (`0xAA64`).
+fn pe_build_arm64_exe (code_ptr, code_len, rodata_ptr, rodata_len, entry_off, out_exe:bytes) // @effects(read,write,alloc)
+  return pe_build_arm64_exe_ex code_ptr code_len rodata_ptr rodata_len entry_off (WA64_IMPORT_COUNT) 0 out_exe
+
+// Helper: map RVA+span to file offset across PE section headers (returns -1 on invalid).
+fn _wa64_rva_to_raw (exe_ptr, exe_len, sect_base, num_sects, rva, span) // @effects(read)
+  if span < 0; return -1; end
+  for i in 0..num_sects
+    sh = sect_base + (i * 40)
+    vsize = _wa64_ptr_u32_le exe_ptr (sh + 8)
+    vaddr = _wa64_ptr_u32_le exe_ptr (sh + 12)
+    raw_sz = _wa64_ptr_u32_le exe_ptr (sh + 16)
+    raw_off = _wa64_ptr_u32_le exe_ptr (sh + 20)
+    if rva >= vaddr && rva < vaddr + vsize
+      rel = rva - vaddr
+      if rel + span <= raw_sz && raw_off + rel + span <= exe_len
+        return raw_off + rel
+      end
+      return -1
+    end
+  end
+  return -1
+
+fn _wa64_val_cstr_rva (exe_ptr, exe_len, sect_base, num_sects, rva) // @effects(read)
+  off = _wa64_rva_to_raw exe_ptr exe_len sect_base num_sects rva 1
+  if off < 0; return 0; end
+  len = 0
+  while off + len < exe_len && len < 256
+    ch = ptr_read_u8 exe_ptr (off + len)
+    if ch == 0
+      return if len > 0 then 1 else 0 end
+    end
+    len += 1
+  end
+  return 0
+
+fn _wa64_val_thunk_tbl (exe_ptr, exe_len, sect_base, num_sects, thunk_rva) // @effects(read)
+  cnt = 0
+  while cnt < 256
+    off = _wa64_rva_to_raw exe_ptr exe_len sect_base num_sects (thunk_rva + (cnt * 8)) 8
+    if off < 0; return -1; end
+    th = _wa64_ptr_u64_le exe_ptr off
+    if th == 0
+      return cnt
+    end
+    if (th >> 63) == 0
+      if (_wa64_val_cstr_rva exe_ptr exe_len sect_base num_sects (th + 2)) != 1
+        return -1
+      end
+    end
+    cnt += 1
+  end
+  return -1
+
+// Static PIC & ABI safety check for Windows ARM64 PE32+ `.text` when DYNAMIC_BASE is set with no `.reloc`.
+// Verifies: (1) zero Unix `svc #0`/`svc #0x80`; (2) zero literal-pool 64-bit loads pointing into
+// `[image_base, image_base + size_of_image)`; (3) zero `movz`/`movk` sequences materializing an
+// absolute VA inside `[image_base, image_base + size_of_image)`.
+fn pe_check_pic_arm64 (exe_ptr, exe_len) // @effects(read)
+  if exe_ptr == 0 || exe_len < 0x200; return 0; end
+  e_lfanew = _wa64_ptr_u32_le exe_ptr 0x3C
+  if e_lfanew < 0x40 || e_lfanew > exe_len - 264; return 0; end
+  coff = e_lfanew + 4
+  num_sects = _wa64_ptr_u16_le exe_ptr (coff + 2)
+  opt_size = _wa64_ptr_u16_le exe_ptr (coff + 16)
+  opt = coff + 20
+  if opt + opt_size > exe_len; return 0; end
+  image_base = _wa64_ptr_u64_le exe_ptr (opt + 24)
+  size_of_image = _wa64_ptr_u32_le exe_ptr (opt + 56)
+  img_end = image_base + size_of_image
+  sect_base = opt + opt_size
+  for i in 0..num_sects
+    sh = sect_base + (i * 40)
+    if sh + 40 > exe_len; return 0; end
+    chars = _wa64_ptr_u32_le exe_ptr (sh + 36)
+    if (chars & 0x20000020) == 0x20000020
+      vsize = _wa64_ptr_u32_le exe_ptr (sh + 8)
+      raw_sz = _wa64_ptr_u32_le exe_ptr (sh + 16)
+      raw_off = _wa64_ptr_u32_le exe_ptr (sh + 20)
+      scan_len = if vsize < raw_sz then vsize else raw_sz end
+      if raw_off + scan_len > exe_len; return 0; end
+      // Track simple sequential movz/movk register materialization (32 GPRs)
+      // Uses single-register tracking on consecutive movz -> movk chains (no alloc needed!).
+      mk_reg = -1
+      mk_val = 0
+      mk_hi = 0
+      pos = 0
+      while pos + 4 <= scan_len
+        w = _wa64_ptr_u32_le exe_ptr (raw_off + pos)
+        // Reject Unix svc #0 / svc #0x80
+        if w == 0xD4000001 || w == 0xD4001001
+          return 0
+        end
+        // Check 64-bit literal-pool load: LDR Xt, #imm19 (0x58000000 mask 0xFF000000)
+        if (w & 0xFF000000) == 0x58000000
+          imm19 = (w >> 5) & 0x7FFFF
+          if (imm19 & 0x40000) != 0
+            imm19 = imm19 - 0x80000
+          end
+          lit_off = pos + (imm19 << 2)
+          if lit_off >= 0 && lit_off + 8 <= scan_len
+            lit_val = _wa64_ptr_u64_le exe_ptr (raw_off + lit_off)
+            if lit_val >= image_base && lit_val < img_end
+              return 0
+            end
+          end
+        end
+        // Check 64-bit MOVZ Xd, #imm16, LSL #(hw*16): top9 = 0xD28..0xD2E -> (w & 0xFF800000) == 0xD2800000
+        if (w & 0xFF800000) == 0xD2800000
+          rd = w & 31
+          hw = (w >> 21) & 3
+          imm16 = (w >> 5) & 0xFFFF
+          mk_reg = rd
+          mk_val = imm16 << (hw << 4)
+          mk_hi = if hw >= 2 then 1 else 0 end
+          if mk_hi != 0 && mk_val >= image_base && mk_val < img_end
+            return 0
+          end
+        elif (w & 0xFF800000) == 0xF2800000
+          // 64-bit MOVK Xd, #imm16, LSL #(hw*16)
+          rd = w & 31
+          hw = (w >> 21) & 3
+          imm16 = (w >> 5) & 0xFFFF
+          if rd == mk_reg
+            shf = hw << 4
+            mk_val = (mk_val & ((-1) ^ (0xFFFF << shf))) | (imm16 << shf)
+            if hw >= 2; mk_hi = 1; end
+            if mk_hi != 0 && mk_val >= image_base && mk_val < img_end
+              return 0
+            end
+          else
+            mk_reg = -1
+          end
+        else
+          mk_reg = -1
+        end
+        pos += 4
+      end
+    end
+  end
+  return 1
+
+// Strict pure-UltraLang structural + Round 12 security/PIC validator for Windows ARM64 PE32+ (`0xAA64`).
+// Accepts both 3-section non-FFI (`.text`/`.rdata`/`.idata`) and 4-section FFI (+ `.data` BSS) executables.
 // Returns 1 if valid, 0 otherwise.
 fn pe_validate_arm64 (exe_ptr, exe_len) // @effects(read)
-  if exe_ptr == 0 || exe_len < 512
+  if exe_ptr == 0 || exe_len < 0x200
     return 0
   end
   if (_wa64_ptr_u16_le exe_ptr 0) != 0x5A4D
     return 0
   end
   pe_off = _wa64_ptr_u32_le exe_ptr 0x3C
-  if pe_off != 0x80 || pe_off + 264 > exe_len
+  if pe_off < 0x40 || (pe_off & 3) != 0 || pe_off > exe_len - 264
     return 0
   end
   if (_wa64_ptr_u32_le exe_ptr pe_off) != 0x00004550
@@ -417,30 +602,72 @@ fn pe_validate_arm64 (exe_ptr, exe_len) // @effects(read)
   end
   nsects = _wa64_ptr_u16_le exe_ptr (coff + 2)
   opt_sz = _wa64_ptr_u16_le exe_ptr (coff + 16)
-  if nsects != 3 || opt_sz != 0xF0
+  coff_chars = _wa64_ptr_u16_le exe_ptr (coff + 18)
+  if nsects < 3 || nsects > 4 || opt_sz != 0xF0
+    return 0
+  end
+  if (coff_chars & 0x0002) == 0 || (coff_chars & 0x2000) != 0
     return 0
   end
   opt = coff + 20
+  if opt + opt_sz > exe_len
+    return 0
+  end
   if (_wa64_ptr_u16_le exe_ptr opt) != 0x020B
     return 0
   end
   entry_rva = _wa64_ptr_u32_le exe_ptr (opt + 16)
-  if entry_rva < 0x1000
+  image_base = _wa64_ptr_u64_le exe_ptr (opt + 24)
+  sect_align = _wa64_ptr_u32_le exe_ptr (opt + 32)
+  file_align = _wa64_ptr_u32_le exe_ptr (opt + 36)
+  size_of_image = _wa64_ptr_u32_le exe_ptr (opt + 56)
+  size_of_headers = _wa64_ptr_u32_le exe_ptr (opt + 60)
+  subsystem = _wa64_ptr_u16_le exe_ptr (opt + 68)
+  dll_chars = _wa64_ptr_u16_le exe_ptr (opt + 70)
+  stack_reserve = _wa64_ptr_u64_le exe_ptr (opt + 72)
+  stack_commit = _wa64_ptr_u64_le exe_ptr (opt + 80)
+  heap_reserve = _wa64_ptr_u64_le exe_ptr (opt + 88)
+  heap_commit = _wa64_ptr_u64_le exe_ptr (opt + 96)
+  num_rva_sizes = _wa64_ptr_u32_le exe_ptr (opt + 108)
+
+  if entry_rva < 0x1000 || image_base <= 0 || (image_base & 0xFFFF) != 0
     return 0
   end
-  // Check Import Directory (dd[1] @ opt + 120) and IAT (dd[12] @ opt + 208)
-  idt_rva = _wa64_ptr_u32_le exe_ptr (opt + 120)
-  idt_sz = _wa64_ptr_u32_le exe_ptr (opt + 124)
-  iat_rva = _wa64_ptr_u32_le exe_ptr (opt + 208)
-  iat_sz = _wa64_ptr_u32_le exe_ptr (opt + 212)
-  if idt_rva == 0 || idt_sz < 40 || iat_rva == 0 || iat_sz < 16
+  if sect_align < 0x1000 || (sect_align & (sect_align - 1)) != 0
     return 0
   end
-  // Verify 3 section headers: .text, .rdata, .idata
+  if file_align < 0x200 || (file_align & (file_align - 1)) != 0 || file_align > sect_align
+    return 0
+  end
+  if subsystem < 1 || subsystem > 16 || num_rva_sizes < 16
+    return 0
+  end
+  if stack_reserve < 0x1000 || stack_commit < 0x1000 || (stack_commit & 0xFFF) != 0 || stack_commit > stack_reserve
+    return 0
+  end
+  if heap_reserve < 0x1000 || heap_commit < 0x1000 || (heap_commit & 0xFFF) != 0 || heap_commit > heap_reserve
+    return 0
+  end
+  // Round 12 ASLR / PE_DLL_CHARS contract
+  if (dll_chars & 0x0040) != 0 && (coff_chars & 0x0001) != 0
+    return 0
+  end
+  if (dll_chars & 0x0020) != 0
+    if (dll_chars & 0x0040) == 0 || (coff_chars & 0x0020) == 0
+      return 0
+    end
+  end
+
   sh = opt + opt_sz
-  if sh + 120 > exe_len
+  hdr_end = sh + (nsects * 40)
+  if size_of_headers < hdr_end || size_of_headers > exe_len || (size_of_headers & (file_align - 1)) != 0
     return 0
   end
+  if size_of_image <= size_of_headers || (size_of_image & (sect_align - 1)) != 0
+    return 0
+  end
+
+  // Verify section names & full section geometry + entry point in executable `.text`
   if (str_eq (exe_ptr + sh) 5 ".text") == 0
     return 0
   end
@@ -450,26 +677,104 @@ fn pe_validate_arm64 (exe_ptr, exe_len) // @effects(read)
   if (str_eq (exe_ptr + sh + 80) 6 ".idata") == 0
     return 0
   end
-  idata_vaddr = _wa64_ptr_u32_le exe_ptr (sh + 92)
-  idata_raw_sz = _wa64_ptr_u32_le exe_ptr (sh + 96)
-  idata_raw_off = _wa64_ptr_u32_le exe_ptr (sh + 100)
-  if iat_rva != idata_vaddr || idt_rva < idata_vaddr
+  if nsects == 4 && (str_eq (exe_ptr + sh + 120) 5 ".data") == 0
     return 0
   end
-  if idata_raw_off + idata_raw_sz > exe_len
+
+  prev_rva_end = pe_align_up size_of_headers sect_align
+  entry_ok = 0
+  for i in 0..nsects
+    s = sh + (i * 40)
+    vsize = _wa64_ptr_u32_le exe_ptr (s + 8)
+    vaddr = _wa64_ptr_u32_le exe_ptr (s + 12)
+    raw_sz = _wa64_ptr_u32_le exe_ptr (s + 16)
+    raw_off = _wa64_ptr_u32_le exe_ptr (s + 20)
+    chars = _wa64_ptr_u32_le exe_ptr (s + 36)
+    if (vaddr & (sect_align - 1)) != 0 || vaddr < prev_rva_end
+      return 0
+    end
+    if vsize == 0 && raw_sz == 0
+      return 0
+    end
+    span = if vsize > raw_sz then vsize else raw_sz end
+    aligned_span = pe_align_up span sect_align
+    if vaddr + aligned_span > size_of_image
+      return 0
+    end
+    if raw_sz > 0
+      if (raw_sz & (file_align - 1)) != 0 || raw_off < size_of_headers || (raw_off & (file_align - 1)) != 0
+        return 0
+      end
+      if raw_off > exe_len || raw_sz > exe_len - raw_off
+        return 0
+      end
+    else
+      if raw_off != 0 || vsize <= 0
+        return 0
+      end
+    end
+    if (chars & 0x20000020) == 0x20000020
+      if entry_rva >= vaddr && entry_rva < vaddr + vsize && (entry_rva - vaddr) < raw_sz
+        entry_ok = 1
+      end
+    end
+    prev_rva_end = vaddr + aligned_span
+  end
+  if prev_rva_end != size_of_image || entry_ok != 1
     return 0
   end
-  idt_foff = idata_raw_off + (idt_rva - idata_vaddr)
-  if idt_foff + 40 > exe_len
+
+  // Validate Import Directory (dd[1] @ opt + 120) & IAT (dd[12] @ opt + 208) + thunk tables
+  dd = opt + 112
+  idt_rva = _wa64_ptr_u32_le exe_ptr (dd + 8)
+  idt_sz = _wa64_ptr_u32_le exe_ptr (dd + 12)
+  iat_rva = _wa64_ptr_u32_le exe_ptr (dd + 96)
+  iat_sz = _wa64_ptr_u32_le exe_ptr (dd + 100)
+  if idt_rva == 0 || idt_sz < 40 || iat_rva == 0 || iat_sz < 16 || (iat_sz & 7) != 0
     return 0
   end
+  if (_wa64_rva_to_raw exe_ptr exe_len sh nsects iat_rva iat_sz) < 0
+    return 0
+  end
+  idt_foff = _wa64_rva_to_raw exe_ptr exe_len sh nsects idt_rva idt_sz
+  if idt_foff < 0
+    return 0
+  end
+  oft_rva = _wa64_ptr_u32_le exe_ptr idt_foff
   dll_rva = _wa64_ptr_u32_le exe_ptr (idt_foff + 12)
-  if dll_rva < idata_vaddr || dll_rva >= idata_vaddr + idata_raw_sz
+  ft_rva = _wa64_ptr_u32_le exe_ptr (idt_foff + 16)
+  dll_foff = _wa64_rva_to_raw exe_ptr exe_len sh nsects dll_rva 13
+  if dll_foff < 0 || (str_eq (exe_ptr + dll_foff) 12 "kernel32.dll") == 0
     return 0
   end
-  dll_foff = idata_raw_off + (dll_rva - idata_vaddr)
-  if (str_eq (exe_ptr + dll_foff) 12 "kernel32.dll") == 0
-    return 0
+  ft_cnt = _wa64_val_thunk_tbl exe_ptr exe_len sh nsects ft_rva
+  if ft_cnt <= 0; return 0; end
+  if oft_rva != 0
+    if (_wa64_val_thunk_tbl exe_ptr exe_len sh nsects oft_rva) != ft_cnt
+      return 0
+    end
+  end
+
+  // Base Relocation Directory (dd[5]) & static PIC invariant for DYNAMIC_BASE
+  rel_rva = _wa64_ptr_u32_le exe_ptr (dd + 40)
+  rel_sz = _wa64_ptr_u32_le exe_ptr (dd + 44)
+  if rel_rva != 0 || rel_sz != 0
+    if rel_rva == 0 || rel_sz < 8
+      return 0
+    end
+    rel_off = _wa64_rva_to_raw exe_ptr exe_len sh nsects rel_rva rel_sz
+    if rel_off < 0; return 0; end
+    rp = 0
+    while rp < rel_sz
+      if rp + 8 > rel_sz; return 0; end
+      bsz = _wa64_ptr_u32_le exe_ptr (rel_off + rp + 4)
+      if bsz < 8 || (bsz & 1) != 0 || rp + bsz > rel_sz; return 0; end
+      rp += bsz
+    end
+  elif (dll_chars & 0x0040) != 0
+    if (pe_check_pic_arm64 exe_ptr exe_len) != 1
+      return 0
+    end
   end
   return 1
 
@@ -1146,6 +1451,159 @@ fn _wa64_emit_runtime_win (na:__UNative, wc:_WA64Ctx) // @effects(read,write,all
 
   return 0
 
+// Opt-in Windows ARM64 Dynamic FFI runtime helpers (emitted ONLY when `na.uses_ffi != 0`):
+//   rto[119] _wa64_dlopen(x0=path_ptr) -> HMODULE | 0 (safe LoadLibraryExA flags / GetModuleHandleA(NULL))
+//   rto[118] _wa64_dlsym(x0=handle, x1=name_ptr) -> fn_ptr | 0 (64-slot zero-alloc .data cache + GetProcAddress)
+//   rto[117] _wa64_dlclose(x0=handle) -> 0 | -1 (invalidates cache + FreeLibrary BOOL -> POSIX)
+fn _wa64_emit_runtime_ffi (na:__UNative, wc:_WA64Ctx) // @effects(read,write,alloc)
+  code:bytes = na.code
+  rto:vec = na.rt_offs
+
+  // --- rid 119: _wa64_dlopen(x0=path_ptr) -> x0=HMODULE|0 ---
+  rto[119] = bytes_len code
+  arm64_stp_pre code 29 30 31 (-16)
+  j_do_self = bytes_len code
+  arm64_cbz code 0 0
+  // Scan path for '\' (92), '/' (47), or ':' (58): bare DLL uses 0x1000, explicit path uses 0x1100
+  arm64_mov_reg code 9 0
+  arm64_movz code 2 0x1000 0
+  do_scan = bytes_len code
+  arm64_ldrb code 10 9 0
+  j_do_end = bytes_len code
+  arm64_cbz code 10 0
+  arm64_cmp_imm code 10 92
+  j_do_p1 = bytes_len code
+  arm64_b_cond code 0 0
+  arm64_cmp_imm code 10 47
+  j_do_p2 = bytes_len code
+  arm64_b_cond code 0 0
+  arm64_cmp_imm code 10 58
+  j_do_p3 = bytes_len code
+  arm64_b_cond code 0 0
+  arm64_add_imm code 9 9 1
+  arm64_b code (do_scan - (bytes_len code))
+  do_has_path = bytes_len code
+  arm64_patch_b_cond code j_do_p1 0 do_has_path
+  arm64_patch_b_cond code j_do_p2 0 do_has_path
+  arm64_patch_b_cond code j_do_p3 0 do_has_path
+  arm64_movz code 2 0x1100 0
+  arm64_patch_cbz code j_do_end 10 (bytes_len code)
+  arm64_movz code 1 0 0
+  _wa64_emit_iat_call code wc (WA64_IMP_LOAD_LIBRARY_EX_A)
+  j_do_ret = bytes_len code
+  arm64_b code 0
+  // path == 0 -> GetModuleHandleA(NULL)
+  arm64_patch_cbz code j_do_self 0 (bytes_len code)
+  arm64_movz code 0 0 0
+  _wa64_emit_iat_call code wc (WA64_IMP_GET_MODULE_HANDLE_A)
+  arm64_patch_b code j_do_ret (bytes_len code)
+  arm64_ldp_post code 29 30 31 16
+  arm64_ret code
+
+  // --- rid 118: _wa64_dlsym(x0=handle, x1=name_ptr) -> x0=fn_ptr|0 ---
+  rto[118] = bytes_len code
+  j_ds_n0 = bytes_len code
+  arm64_cbz code 0 0
+  j_ds_n1 = bytes_len code
+  arm64_cbz code 1 0
+  arm64_stp_pre code 29 30 31 (-16)
+  arm64_stp_pre code 19 20 31 (-16)
+  arm64_stp_pre code 21 22 31 (-16)
+  arm64_mov_reg code 19 0
+  arm64_mov_reg code 20 1
+  // slot = ((handle >> 4) ^ (name >> 2) ^ (name >> 8)) & 63
+  arm64_lsr_imm code 9 19 4
+  arm64_lsr_imm code 10 20 2
+  arm64_eor code 9 9 10
+  arm64_lsr_imm code 10 20 8
+  arm64_eor code 9 9 10
+  arm64_movz code 10 63 0
+  arm64_and code 9 9 10
+  arm64_movz code 10 24 0
+  arm64_mul code 9 9 10
+  __na_emit_got_addr na 22 2047
+  arm64_add code 21 22 9
+  // Fast-path cache probe: [x21+0]==handle && [x21+8]==name && [x21+16]!=0
+  arm64_ldr code 9 21 0
+  arm64_cmp code 9 19
+  j_ds_m1 = bytes_len code
+  arm64_b_cond code 1 0
+  arm64_ldr code 10 21 8
+  arm64_cmp code 10 20
+  j_ds_m2 = bytes_len code
+  arm64_b_cond code 1 0
+  arm64_ldr code 0 21 16
+  j_ds_m3 = bytes_len code
+  arm64_cbz code 0 0
+  j_ds_hit = bytes_len code
+  arm64_b code 0
+  // Cache miss: GetProcAddress(handle, name_ptr)
+  ds_miss = bytes_len code
+  arm64_patch_b_cond code j_ds_m1 1 ds_miss
+  arm64_patch_b_cond code j_ds_m2 1 ds_miss
+  arm64_patch_cbz code j_ds_m3 0 ds_miss
+  arm64_mov_reg code 0 19
+  arm64_mov_reg code 1 20
+  _wa64_emit_iat_call code wc (WA64_IMP_GET_PROC_ADDRESS)
+  j_ds_zero = bytes_len code
+  arm64_cbz code 0 0
+  arm64_str code 19 21 0
+  arm64_str code 20 21 8
+  arm64_str code 0 21 16
+  ds_ep = bytes_len code
+  arm64_patch_b code j_ds_hit ds_ep
+  arm64_patch_cbz code j_ds_zero 0 ds_ep
+  arm64_ldp_post code 21 22 31 16
+  arm64_ldp_post code 19 20 31 16
+  arm64_ldp_post code 29 30 31 16
+  arm64_ret code
+  ds_null = bytes_len code
+  arm64_patch_cbz code j_ds_n0 0 ds_null
+  arm64_patch_cbz code j_ds_n1 1 ds_null
+  arm64_movz code 0 0 0
+  arm64_ret code
+
+  // --- rid 117: _wa64_dlclose(x0=handle) -> x0=0|-1 ---
+  rto[117] = bytes_len code
+  j_dc_null = bytes_len code
+  arm64_cbz code 0 0
+  arm64_stp_pre code 29 30 31 (-16)
+  arm64_stp_pre code 19 20 31 (-16)
+  arm64_mov_reg code 19 0
+  // Invalidate matching handle entries in 64-slot .data dlsym cache
+  __na_emit_got_addr na 9 2047
+  arm64_movz code 10 64 0
+  dc_inv_lp = bytes_len code
+  arm64_ldr code 11 9 0
+  arm64_cmp code 11 19
+  j_dc_skip = bytes_len code
+  arm64_b_cond code 1 0
+  arm64_str code 31 9 0
+  arm64_str code 31 9 8
+  arm64_str code 31 9 16
+  arm64_patch_b_cond code j_dc_skip 1 (bytes_len code)
+  arm64_add_imm code 9 9 24
+  arm64_sub_imm code 10 10 1
+  j_dc_more = bytes_len code
+  arm64_cbnz code 10 0
+  arm64_patch_cbnz code j_dc_more 10 dc_inv_lp
+  // FreeLibrary(handle) -> Win32 BOOL (low 32 bits != 0 -> 0, else -1)
+  arm64_mov_reg code 0 19
+  _wa64_emit_iat_call code wc (WA64_IMP_FREE_LIBRARY)
+  arm64_lsl_imm code 0 0 32
+  arm64_cmp_imm code 0 0
+  arm64_movz code 9 0 0
+  arm64_movn code 10 0 0
+  arm64_csel code 0 9 10 1
+  arm64_ldp_post code 19 20 31 16
+  arm64_ldp_post code 29 30 31 16
+  arm64_ret code
+  arm64_patch_cbz code j_dc_null 0 (bytes_len code)
+  arm64_movz code 0 0 0
+  arm64_ret code
+
+  return 0
+
 // =============================================================================
 // 5. Complete Windows ARM64 Native Compiler Pipeline
 // =============================================================================
@@ -1168,10 +1626,29 @@ fn _wa64_emit_native_profile_ex (u:UltraEnv, is_test, profile_id) -> bytes // @e
   na.fn_addr_fix_off = vec_new 16
   na.fn_addr_fix_rd = vec_new 16
   na.fn_addr_fix_fid = vec_new 16
-  na.got_fix_off = vec_new 4
-  na.got_fix_rd = vec_new 4
-  na.got_fix_slot = vec_new 4
+  na.got_fix_off = vec_new 8
+  na.got_fix_rd = vec_new 8
+  na.got_fix_slot = vec_new 8
   na.uses_threads = 0
+  na.uses_ffi = 0
+  na.uses_cb = 0
+
+  // Scan IR for opt-in dynamic FFI (`bid 250..255`) and callback trampolines (`bid 255`).
+  sc_cv:vec = u.code
+  sc_len = vec_len sc_cv
+  sc_p = 0
+  while sc_p < sc_len
+    if sc_cv[sc_p] == 45
+      sc_bid = sc_cv[sc_p + 2]
+      if sc_bid >= 250 && sc_bid <= 255
+        na.uses_ffi = 1
+        if sc_bid == 255
+          na.uses_cb = 1
+        end
+      end
+    end
+    sc_p += 4
+  end
 
   wc = alloc _WA64Ctx
   wc.iat_off = vec_new 64
@@ -1379,6 +1856,9 @@ fn _wa64_emit_native_profile_ex (u:UltraEnv, is_test, profile_id) -> bytes // @e
   __na_emit_runtime_ext na
   rt_old_end = bytes_len code
   _wa64_emit_runtime_win na wc
+  if na.uses_ffi != 0
+    _wa64_emit_runtime_ffi na wc
+  end
 
   // Scrub any unreachable Linux `svc #0` instructions left in overridden runtime slots with `nop`.
   s2 = rt_start
@@ -1444,7 +1924,10 @@ fn _wa64_emit_native_profile_ex (u:UltraEnv, is_test, profile_id) -> bytes // @e
     arm64_patch_adrp_add code ffo[fi] ffr[fi] foffs[fff[fi]] 0x1000
   end
 
-  // 9. Patch all Windows ARM64 IAT calls (`adrp x16; ldr x16, [x16, #off]; blr x16`) into `.idata`!
+  // 9. Patch all Windows ARM64 IAT calls (`adrp x16; ldr x16, [x16, #off]; blr x16`) into `.idata`
+  //    and any `.data` BSS references (`got_fix_slot 2047` = dlsym cache, `2048` = callback table)!
+  imp_count = if na.uses_ffi != 0 then (WA64_FFI_IMPORT_COUNT) else (WA64_IMPORT_COUNT) end
+  data_vsize = if na.uses_cb != 0 then 2576 elif na.uses_ffi != 0 then 1536 else 0 end
   idata_rva = pe_arm64_idata_rva code_len rodata_len
   ioffs:vec = wc.iat_off
   islots:vec = wc.iat_slot
@@ -1453,9 +1936,28 @@ fn _wa64_emit_native_profile_ex (u:UltraEnv, is_test, profile_id) -> bytes // @e
     _wa64_patch_iat_call code ioffs[ii] (idata_rva + (islots[ii] * 8))
   end
 
-  // 10. Emit complete 3-section Windows ARM64 PE32+ `.exe` (`.text` + `.rdata` + `.idata`)!
+  if na.uses_ffi != 0
+    data_rva = pe_arm64_data_rva code_len rodata_len imp_count
+    gfo:vec = na.got_fix_off
+    gfr:vec = na.got_fix_rd
+    gfs:vec = na.got_fix_slot
+    ngf = vec_len gfo
+    for gi in 0..ngf
+      gsl = gfs[gi]
+      if gsl == 2047
+        arm64_patch_adrp_add code gfo[gi] gfr[gi] (data_rva - 0x1000) 0x1000
+      elif gsl == 2048
+        arm64_patch_adrp_add code gfo[gi] gfr[gi] (data_rva + 1536 - 0x1000) 0x1000
+      end
+    end
+  end
+
+  // 10. Emit complete Windows ARM64 PE32+ `.exe` (3-section non-FFI or 4-section FFI + `.data` BSS)!
   exe = bytes_new (code_len + rodata_len + 4096)
-  pe_build_arm64_exe (bytes_ptr code) code_len (bytes_ptr data) rodata_len 0 exe
+  sz = pe_build_arm64_exe_ex (bytes_ptr code) code_len (bytes_ptr data) rodata_len 0 imp_count data_vsize exe
+  if (pe_validate_arm64 (bytes_ptr exe) sz) != 1
+    return 0
+  end
   return exe
 
 fn _wa64_emit_native_ex (u:UltraEnv, is_test) -> bytes // @effects(read,write,alloc,trap)

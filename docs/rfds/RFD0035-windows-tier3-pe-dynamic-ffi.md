@@ -1,7 +1,7 @@
 # RFD 0035: Windows Tier 3 — PE32+ Dynamic FFI (`dl_open`, `dl_sym`, `dl_close`, `ffi_call`, `ffi_call_fp`, `ffi_callback_ref`)
 
-- **Status:** Slices 1, 2, 3a & 3b landed on `main` (post-`v0.88.2`); Slice 4 (`windows-arm64` PE FFI + hardening backlog) planned post-M4
-- **Targets:** `windows-x86_64` (PE32+); `windows-arm64` noted as follow-up
+- **Status:** **Complete (Slices 1, 2, 3a, 3b & 4 landed on `main`)**
+- **Targets:** `windows-x86_64` (PE32+ `0x8664`) and `windows-arm64` (PE32+ `0xAA64`)
 - **Related:** `RFD0032` (Dynamic FFI), `RFD0033` (Native GUI Toolkit), `docs/ui-parity.md` (§9 Windows Tier 3)
 - **Zero-Toolchain Contract:** 100% pure UltraLang (`link.exe`-free, zero `.lib` files, zero C shims, `extern = 0`, zero overhead on non-FFI binaries)
 
@@ -198,7 +198,7 @@ Reuses the exact static 64-slot W^X trampoline architecture already proven on Li
 
 | Topic | Decision & Rationale |
 |---|---|
-| **Architecture Scope** | **PE32+ (`windows-x86_64`)** in Slices 1–3. `windows-arm64` (`lib/compiler/win_arm64.ultra`, 1,626 lines, separate emitter) stays untouched in Slices 1–3 and is deferred to Slice 4 (AAPCS64 + Windows ARM64 `.idata` table). **Windows ARM64 / PE hardening backlog (from Round 12 audit):** (1) `SizeOfStackCommit = 0x1000` (4 KiB) without `__chkstk` probing can fault on Windows ARM64 when a single stack frame exceeds 4 KiB (`sub sp, sp, #N` skips the single `PAGE_GUARD`) — raise `SizeOfStackCommit` or emit inline stack probes before Slice 4; (2) `PE_DLL_CHARS = 0x8160` (`DYNAMIC_BASE \| HIGH_ENTROPY_VA`) with an empty Base Relocation Directory (`DataDirectory[5] = 0`) is only safe while `.text`/`.rdata` remain 100% PIC with zero absolute VAs — add a static PIC check in `pe_validate_x86_64`/PE verifier. |
+| **Architecture Scope** | **PE32+ `windows-x86_64` (`0x8664`) AND `windows-arm64` (`0xAA64`)** complete (Slices 1–4). **Round 12 hardening implemented on both targets:** (1) `SizeOfStackCommit` raised to `0x10000` (64 KiB) + inline 4 KiB `__chkstk` stack-probe loops in `arm64.ultra` (`sub sp, sp, #1, lsl #12; ldr x17, [sp]`, `x16/x17` scratch only, `x18` TEB untouched) and `x86_64.ultra` (`sub rsp, 4096; mov rax, [rsp]`, `R11/RAX` scratch only) for every Windows frame `>= 4096 B`; (2) `pe_validate_x86_64` & `pe_validate_arm64` enforce `PE_DLL_CHARS` (`0x8160`: forbids `RELOCS_STRIPPED` with `DYNAMIC_BASE`, requires `LARGE_ADDRESS_AWARE` with `HIGH_ENTROPY_VA`), stack/heap commit bounds, Base Relocation Directory validation if present, and static PIC `.text` scans (`pe_check_pic_x86_64` / `pe_check_pic_arm64`) rejecting absolute `[ImageBase, ImageBase+SizeOfImage)` immediates/literal-pool loads when `DataDirectory[5] == 0`. |
 | **SEH / `.pdata` / `.xdata` Unwind Tables** | **Not required** for normal execution: UltraLang never throws C++/SEH exceptions, and traps terminate via `ExitProcess`. Stack-walking debuggers / `RtlVirtualUnwind` crash handlers would need `.pdata` later (tracked as non-blocking follow-up). |
 | **DLL Search Order & CWD Hijacking** | `dl_open` uses `LoadLibraryExA` with `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS (0x1000)` for bare DLL names (explicitly **excluding the current working directory**), and `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR \| LOAD_LIBRARY_SEARCH_DEFAULT_DIRS (0x1100)` for paths containing `\`, `/`, or `:`. `dl_open(0)` calls `GetModuleHandleA(NULL)`. |
 | **`GetProcAddress` Ordinal vs Name** | Passed directly in `RDX`: values `< 0x10000` are treated by Windows as 16-bit ordinals (`MAKEINTRESOURCEA`); values `>= 0x10000` are NUL-terminated ASCII symbol pointers. `_ultra_pe_dlsym` handles both without dereferencing ordinals. |
@@ -282,7 +282,12 @@ Measured current token counts on `origin/main` (`e1a88fe`, `gpt-tokenizer` `o200
   - Wine Docker live pass: `msvcrt!qsort` with UltraLang comparator allocating from slab + touching `f64`, plus `msvcrt!atan2`/`sin` via `ffi_call_fp`.
   - Full `S2 == S3` + CI regression & token gates.
 
-### Slice 3: Windows Tier 3 UI Foundation (`lib/ui/platform/windows.ultra` + `examples/ui_win_hello/`)
-- **Scope:** `PE_SUBSYSTEM_GUI` support in `pe.ultra`, pure-UltraLang Win32 window host (`user32.dll` + `gdi32.dll` `SetDIBitsToDevice` software present, `WNDPROC` via `ffi_callback_ref`, HiDPI `GetDpiForWindow`, Dark mode `DwmSetWindowAttribute`, clipboard `CF_UNICODETEXT`), `examples/ui_win_hello/`, and `docs/ui-parity.md` update (Windows Tier 3 software host → Done; D3D12/DirectWrite GPU follow-up).
+### Slice 3: Windows Tier 3 UI Foundation (`lib/ui/platform/windows.ultra` + `windows_ext.ultra` + `dwrite.ultra`)
+- **Scope:** `PE_SUBSYSTEM_GUI` support (`--subsystem gui|cui`), pure-UltraLang Win32 window host (`user32.dll` + `gdi32.dll` `CreateDIBSection`/`BitBlt` zero-alloc present, `WNDPROC` via `ffi_callback_ref`, HiDPI Per-Monitor-V2, DWM dark titlebar, clipboard `CF_UNICODETEXT`, file dialogs), `VK_KHR_win32_surface` Vulkan GPU default, DirectWrite COM (`dwrite.dll`), Win32 native menu bar, IMM32 IME, UIA SemTree bridge, and `Shell_NotifyIconW` tray toasts.
+
+### Slice 4: `windows-arm64` PE32+ Dynamic FFI & Round 12 Hardening
+- **Scope:** `lib/compiler/win_arm64.ultra` (opt-in 19-import `.idata` adding `LoadLibraryExA`/`GetProcAddress`/`FreeLibrary`/`GetModuleHandleA`, 4th section zero-raw-byte `.data` BSS with `hdr_size = 0x400`, `_wa64_dlopen`/`_wa64_dlsym`/`_wa64_dlclose` `-119..-117`, `.data` GOT fixups `2047`/`2048` sharing `arm64.ultra` `rto[116]` W^X callback trampolines, full `pe_validate_arm64` + `pe_check_pic_arm64`), `lib/compiler/arm64.ultra` (`bid 250..252` for `TD_OS_WINDOWS`, `bid 254` `ffi_call_fp` 9–16 stack int args + Win64 `fp_mask` strip, inline 4 KiB `__chkstk` probe), `lib/binfmt/pe.ultra` & `lib/compiler/x86_64.ultra` (`SizeOfStackCommit = 0x10000`, inline x86-64 `__chkstk` probe, `pe_check_pic_x86_64` + ASLR/stack header validation), `tests/compiler/pe_arm64_ffi_test.ultra`.
 - **Acceptance Gates:**
-  - Compiles cleanly on all hosts (`--target windows-x86_64` + `--target all`), `0` non-UI binary overhead, headless mock vtable unit tests pass in `tests/compiler/`, and Wine live smoke renders & exits cleanly.
+  - `pe_validate_arm64 == 1` for non-FFI (3 sections, 15 imports, `hdr_size = 0x200`) and FFI (4 sections, 19 imports, `.data` BSS, `hdr_size = 0x400`), plus negative PIC/ASLR/stack-commit rejections and `__chkstk` instruction micro-verification on both ARM64 & x86-64.
+  - Native `linux/arm64` `wine-8.0` + `Xvfb` live pass: `dl_open`/`dl_sym`/`dl_close`/`ffi_call`/`ffi_call_fp`/`ffi_callback_ref` (`GetTickCount64`, `strlen`, `atan2`, `qsort`), 140 KiB `__chkstk` stack probe, and full Win32 GUI (`CreateWindowExW` 12 args + `WNDPROC` + GDI DIB + `HMENU` + IMM32 + DirectWrite COM + `Shell_NotifyIconW`).
+  - Full `S2 == S3` + 3-host CI + Evals + Benchmark green.

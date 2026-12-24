@@ -1,0 +1,244 @@
+// RFD0035 Slice 4: Windows ARM64 PE32+ Dynamic FFI & Round 12 Hardening Tests
+// Verifies:
+//   1. Non-FFI windows-arm64 binaries keep 3 sections, hdr_size=0x200, 15 imports, 0B .data overhead, SizeOfStackCommit=64KiB.
+//   2. Opt-in FFI + callback windows-arm64 binaries emit 4 sections (.data BSS 2576B, 0 raw bytes), hdr_size=0x400, 19 imports,
+//      LoadLibraryExA/GetProcAddress/FreeLibrary/GetModuleHandleA, GUI subsystem patching, and valid PIC code.
+//   3. Round 12 PE_DLL_CHARS PIC & header hardening rejects RELOCS_STRIPPED+DYNAMIC_BASE, bad SizeOfStackCommit,
+//      non-PIC x86-64 movabs ImageBase+rva, and non-PIC ARM64 movz/movk ImageBase+rva.
+//   4. Round 12 inline __chkstk 4 KiB stack-probe codegen verified in both windows-arm64 and windows-x86_64 `.text`.
+
+use binfmt/pe
+use binfmt/arm64
+use binfmt/x86_64
+use compiler/ir
+use compiler/x86_64
+use compiler/win_arm64
+
+fn _pa_u16 (p, off) effects(read)
+  return (ptr_read_u8 p off) | ((ptr_read_u8 p (off + 1)) << 8)
+
+fn _pa_u32 (p, off) effects(read)
+  return (ptr_read_u8 p off) | ((ptr_read_u8 p (off + 1)) << 8) | ((ptr_read_u8 p (off + 2)) << 16) | ((ptr_read_u8 p (off + 3)) << 24)
+
+fn _pa_u64 (p, off) effects(read)
+  return (_pa_u32 p off) | ((_pa_u32 p (off + 4)) << 32)
+
+fn _pa_put_u16 (p, off, v) effects(write)
+  ptr_write_u8 p off (v & 255)
+  ptr_write_u8 p (off + 1) ((v >> 8) & 255)
+  return 0
+
+fn _pa_put_u32 (p, off, v) effects(write)
+  ptr_write_u8 p off (v & 255)
+  ptr_write_u8 p (off + 1) ((v >> 8) & 255)
+  ptr_write_u8 p (off + 2) ((v >> 16) & 255)
+  ptr_write_u8 p (off + 3) ((v >> 24) & 255)
+  return 0
+
+fn _pa_put_u64 (p, off, v) effects(write)
+  _pa_put_u32 p off (v & 0xFFFFFFFF)
+  _pa_put_u32 p (off + 4) ((v >> 32) & 0xFFFFFFFF)
+  return 0
+
+test pe_arm64_non_ffi_zero_overhead_and_stack_commit
+  src = bytes_new 256
+  bytes_push src "fn main () -> i64 effects(pure)\n  return 42\nend\n"
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  exe:bytes = ultra_emit_win_arm64 u
+  sz = bytes_len exe
+  p = bytes_ptr exe
+  assert sz >= 2048
+  assert_eq (pe_validate_arm64 p sz) 1
+  assert_eq (pe_check_pic_arm64 p sz) 1
+
+  // COFF header: Machine = 0xAA64, 3 sections (.text, .rdata, .idata), SizeOfHeaders = 0x200
+  assert_eq (_pa_u16 p 0x84) 0xAA64
+  assert_eq (_pa_u16 p 0x86) 3
+  assert_eq (_pa_u32 p (0x98 + 60)) 0x200
+  // IAT size = (15 + 1) * 8 = 128 bytes
+  assert_eq (_pa_u32 p (0x98 + 212)) 128
+  // Round 12: SizeOfStackReserve = 1 MiB, SizeOfStackCommit = 64 KiB, DllCharacteristics = 0x8160
+  assert_eq (_pa_u16 p (0x98 + 70)) 0x8160
+  assert_eq (_pa_u64 p (0x98 + 72)) 0x100000
+  assert_eq (_pa_u64 p (0x98 + 80)) 0x10000
+end
+
+test pe_arm64_ffi_imports_bss_and_callbacks
+  src = bytes_new 1024
+  bytes_push src "fn cb (a:i64, b:i64) -> i64 effects(pure)\n  return a + b\nend\n"
+  bytes_push src "fn main () -> i64 effects(read,write,alloc,io)\n"
+  bytes_push src "  h = dl_open \"kernel32.dll\"\n"
+  bytes_push src "  f = dl_sym h \"GetTickCount64\"\n"
+  bytes_push src "  p = ffi_callback_ref(cb)\n"
+  bytes_push src "  ia = array i64 12\n"
+  bytes_push src "  _ = ffi_call_fp(f, ia, 12, 0, (1 | (64 << 8)), 0)\n"
+  bytes_push src "  _ = dl_close h\n"
+  bytes_push src "  return if p != 0 then 0 else 1 end\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  exe:bytes = ultra_emit_win_arm64 u
+  sz = bytes_len exe
+  p = bytes_ptr exe
+  assert sz >= 4096
+  assert_eq (pe_validate_arm64 p sz) 1
+  assert_eq (pe_check_pic_arm64 p sz) 1
+
+  // 4 sections (.text, .rdata, .idata, .data BSS), SizeOfHeaders = 0x400
+  assert_eq (_pa_u16 p 0x86) 4
+  assert_eq (_pa_u32 p (0x98 + 60)) 0x400
+  // IAT size = (19 + 1) * 8 = 160 bytes (15 base + 4 FFI imports)
+  assert_eq (_pa_u32 p (0x98 + 212)) 160
+  // Verify .data BSS section header (section 3 @ 0x188 + 120): vsize=2576, raw_sz=0, raw_off=0
+  sh3 = 0x188 + 120
+  assert_eq (str_eq (p + sh3) 5 ".data") 1
+  assert_eq (_pa_u32 p (sh3 + 8)) 2576
+  assert_eq (_pa_u32 p (sh3 + 16)) 0
+  assert_eq (_pa_u32 p (sh3 + 20)) 0
+
+  // Verify all 4 FFI import names are present in `.idata`
+  assert (mem_find p sz "LoadLibraryExA" 14) >= 0
+  assert (mem_find p sz "GetProcAddress" 14) >= 0
+  assert (mem_find p sz "FreeLibrary" 11) >= 0
+  assert (mem_find p sz "GetModuleHandleA" 16) >= 0
+
+  // Verify GUI subsystem patching works on windows-arm64 PE32+
+  assert_eq (pe_set_subsystem_in_place exe 2) 0
+  assert_eq (_pa_u16 p (0x98 + 68)) 2
+  assert_eq (pe_validate_arm64 p sz) 1
+end
+
+test pe_round12_hardening_pic_and_header_guards
+  // --- A. ARM64 PE32+ negative hardening checks ---
+  code = bytes_new 64
+  arm64_movz code 0 0 0
+  arm64_ret code
+  ro = bytes_new 16
+  bytes_push ro "arm64-pic\0" 10
+  exe_a = bytes_new 4096
+  sz_a = pe_build_arm64_exe (bytes_ptr code) (bytes_len code) (bytes_ptr ro) (bytes_len ro) 0 exe_a
+  pa = bytes_ptr exe_a
+  assert_eq (pe_validate_arm64 pa sz_a) 1
+
+  // 1. Corrupt SizeOfStackCommit (> SizeOfStackReserve) -> rejected
+  _pa_put_u64 pa (0x98 + 80) 0x200000
+  assert_eq (pe_validate_arm64 pa sz_a) 0
+  _pa_put_u64 pa (0x98 + 80) 0x10000
+  assert_eq (pe_validate_arm64 pa sz_a) 1
+
+  // 2. Non-page-aligned SizeOfStackCommit -> rejected
+  _pa_put_u64 pa (0x98 + 80) 0x1500
+  assert_eq (pe_validate_arm64 pa sz_a) 0
+  _pa_put_u64 pa (0x98 + 80) 0x10000
+  assert_eq (pe_validate_arm64 pa sz_a) 1
+
+  // 3. RELOCS_STRIPPED (0x0001) + DYNAMIC_BASE (0x0040) -> rejected
+  _pa_put_u16 pa (0x84 + 18) 0x0023
+  assert_eq (pe_validate_arm64 pa sz_a) 0
+  _pa_put_u16 pa (0x84 + 18) 0x0022
+  assert_eq (pe_validate_arm64 pa sz_a) 1
+
+  // 4. Missing LARGE_ADDRESS_AWARE (0x0020) with HIGH_ENTROPY_VA -> rejected
+  _pa_put_u16 pa (0x84 + 18) 0x0002
+  assert_eq (pe_validate_arm64 pa sz_a) 0
+  _pa_put_u16 pa (0x84 + 18) 0x0022
+  assert_eq (pe_validate_arm64 pa sz_a) 1
+
+  // 5. Non-PIC ARM64 movz/movk materializing ImageBase + 0x1000 (0x140001000) -> rejected!
+  bad_a = bytes_new 64
+  arm64_movz bad_a 0 0x1000 0
+  arm64_movk bad_a 0 0x4000 1
+  arm64_movk bad_a 0 0x0001 2
+  arm64_ret bad_a
+  exe_bad_a = bytes_new 4096
+  sz_ba = pe_build_arm64_exe (bytes_ptr bad_a) (bytes_len bad_a) (bytes_ptr ro) (bytes_len ro) 0 exe_bad_a
+  assert_eq (pe_check_pic_arm64 (bytes_ptr exe_bad_a) sz_ba) 0
+  assert_eq (pe_validate_arm64 (bytes_ptr exe_bad_a) sz_ba) 0
+
+  // --- B. x86-64 PE32+ negative hardening checks ---
+  exe_x = bytes_new 4096
+  sz_x = pe_build_hello_exe exe_x
+  px = bytes_ptr exe_x
+  assert_eq (pe_validate_x86_64 px sz_x) 1
+  assert_eq (pe_check_pic_x86_64 px sz_x) 1
+  assert_eq (_pa_u64 px (0x98 + 80)) 0x10000
+
+  // 1. Bad SizeOfStackCommit -> rejected
+  _pa_put_u64 px (0x98 + 80) 0x200000
+  assert_eq (pe_validate_x86_64 px sz_x) 0
+  _pa_put_u64 px (0x98 + 80) 0x10000
+  assert_eq (pe_validate_x86_64 px sz_x) 1
+
+  // 2. RELOCS_STRIPPED + DYNAMIC_BASE -> rejected
+  _pa_put_u16 px (0x84 + 18) 0x0023
+  assert_eq (pe_validate_x86_64 px sz_x) 0
+  _pa_put_u16 px (0x84 + 18) 0x0022
+  assert_eq (pe_validate_x86_64 px sz_x) 1
+
+  // 3. Non-PIC x86-64 `movabs rax, 0x140001000` inside `.text` -> rejected!
+  bad_x = bytes_new 32
+  x64_mov_ri bad_x (X64_RAX) 0x140001000
+  x64_ret bad_x
+  exe_bad_x = bytes_new 4096
+  sz_bx = pe_build_x86_64_exe (bytes_ptr bad_x) (bytes_len bad_x) (bytes_ptr ro) (bytes_len ro) 0 (PE_DEFAULT_IMPORTS_MASK) exe_bad_x
+  assert_eq (pe_check_pic_x86_64 (bytes_ptr exe_bad_x) sz_bx) 0
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe_bad_x) sz_bx) 0
+end
+
+test pe_round12_chkstk_probe_codegen_arm64_and_x86_64
+  // Construct a function with 560 live spilled locals across a call (> 4480 B > 4096 B)
+  // so both windows-arm64 and windows-x86_64 MUST emit the inline 4 KiB __chkstk probe loop!
+  src = bytes_new 16384
+  bytes_push src "fn sink (x:i64) -> i64 effects(pure)\n  return x + 1\nend\n"
+  bytes_push src "fn big_fn (seed:i64) -> i64 effects(pure)\n"
+  for i in 0..560
+    bytes_push src "  v"
+    bytes_push_i64 src i
+    bytes_push src " = seed + "
+    bytes_push_i64 src i
+    bytes_push_u8 src 10
+  end
+  bytes_push src "  acc = sink seed\n"
+  for i in 0..560
+    bytes_push src "  acc = acc + v"
+    bytes_push_i64 src i
+    bytes_push_u8 src 10
+  end
+  bytes_push src "  return acc\nend\n"
+  bytes_push src "fn main () -> i64 effects(pure)\n  return big_fn 7\nend\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  // 1. Windows ARM64: verify inline __chkstk `sub sp, sp, #1, lsl #12` (0xD14007FF) + `ldr x17, [sp]` (0xF94003F1)
+  exe_a:bytes = ultra_emit_win_arm64 u
+  pa = bytes_ptr exe_a
+  assert_eq (pe_validate_arm64 pa (bytes_len exe_a)) 1
+  tv_a = _pa_u32 pa (0x188 + 8)
+  to_a = _pa_u32 pa (0x188 + 20)
+  found_arm64_probe = 0
+  off_a = 0
+  while off_a + 8 <= tv_a
+    w0 = _pa_u32 pa (to_a + off_a)
+    w1 = _pa_u32 pa (to_a + off_a + 4)
+    if w0 == 0xD14007FF && w1 == 0xF94003F1
+      found_arm64_probe += 1
+    end
+    off_a += 4
+  end
+  assert found_arm64_probe >= 1
+
+  // 2. Windows x86-64: verify inline __chkstk `sub rsp, 4096` (48 81 EC 00 10 00 00) + `mov rax, [rsp]` (48 8B 04 24)
+  exe_x:bytes = ultra_emit_native_x86_64_mode u 1
+  px = bytes_ptr exe_x
+  assert_eq (pe_validate_x86_64 px (bytes_len exe_x)) 1
+  tv_x = _pa_u32 px (0x188 + 8)
+  to_x = _pa_u32 px (0x188 + 20)
+  pat = bytes_new 16
+  bytes_push_u8 pat 0x48; bytes_push_u8 pat 0x81; bytes_push_u8 pat 0xEC
+  bytes_push_u8 pat 0x00; bytes_push_u8 pat 0x10; bytes_push_u8 pat 0x00; bytes_push_u8 pat 0x00
+  bytes_push_u8 pat 0x48; bytes_push_u8 pat 0x8B; bytes_push_u8 pat 0x04; bytes_push_u8 pat 0x24
+  assert (mem_find (px + to_x) tv_x (bytes_ptr pat) 11) >= 0
+end
