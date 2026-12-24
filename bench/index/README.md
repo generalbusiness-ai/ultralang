@@ -69,7 +69,8 @@ Runs automatically on every `push` to `main` (and `workflow_dispatch`) on `ubunt
 6. **Hard gates (always fail on CI and local `--check` — 100% deterministic):**
    - Any correctness mismatch (`< 96/96` or `tests/lang` failure)
    - Any safety failure (`ultrac check`, `--verify-opt`, raw ptr ops, extern decls)
-   - Any of the 12 `array i64 257` tasks exceeding the platform RSS budget (`1536 KiB` Linux `VmHWM` / `2048 KiB` macOS `ru_maxrss`)
+   - Any of the 12 `array i64 257` tasks exceeding the tightened platform RSS budget (`1504 KiB` Linux `VmHWM` / `1504 KiB` macOS `ru_maxrss`)
+   - 96-task geomean peak RSS exceeding the platform budget (`1472 KiB` Linux / `1504 KiB` macOS)
    - `empty.ultra` or `suite.ultra` Linux x86-64 ELF exceeding committed size budgets
    - Kernel `o200k_base` token count increasing without `--allow-token-delta "<reason>"`
 7. **Timing / compile / rubric-score gates (noise-robust):**

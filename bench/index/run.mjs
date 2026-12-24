@@ -63,6 +63,7 @@ function parseArgs(argv) {
     skipC: false,
     allowTokenDelta: null,
     maxArrayRssKib: null,
+    maxGeomeanRssKib: null,
     maxEmptyElfBytes: null,
     maxSuiteElfBytes: null,
     maxTimeRegressPct: 10,
@@ -89,6 +90,7 @@ function parseArgs(argv) {
     else if (a === "--allow-token-delta" && i + 1 < argv.length) opts.allowTokenDelta = argv[++i];
     else if (a === "--keep-scratch") opts.keepScratch = true;
     else if (a === "--max-array-rss-kib" && i + 1 < argv.length) opts.maxArrayRssKib = Number(argv[++i]);
+    else if (a === "--max-geomean-rss-kib" && i + 1 < argv.length) opts.maxGeomeanRssKib = Number(argv[++i]);
     else if (a === "--max-empty-elf-bytes" && i + 1 < argv.length) opts.maxEmptyElfBytes = Number(argv[++i]);
     else if (a === "--max-suite-elf-bytes" && i + 1 < argv.length) opts.maxSuiteElfBytes = Number(argv[++i]);
     else if (a === "--max-time-regress-pct" && i + 1 < argv.length) opts.maxTimeRegressPct = Number(argv[++i]);
@@ -309,6 +311,11 @@ function evaluateGates(report, baseline, scoreBaseline, comparison, opts) {
     opts.maxArrayRssKib ??
     (process.platform === "linux" ? b.linux_array_task_rss_kib : b.darwin_array_task_rss_kib) ??
     b.array_task_rss_kib;
+  const geoRssBudget =
+    opts.maxGeomeanRssKib ??
+    (process.platform === "linux" ? b.linux_geomean_rss_kib : b.darwin_geomean_rss_kib) ??
+    b.geomean_rss_kib ??
+    null;
   const emptyElfBudget = opts.maxEmptyElfBytes ?? b.empty_linux_elf_bytes;
   const suiteElfBudget = opts.maxSuiteElfBytes ?? b.suite_linux_elf_bytes ?? null;
   const timePct = opts.maxTimeRegressPct ?? b.max_time_regress_pct ?? 10;
@@ -333,6 +340,12 @@ function evaluateGates(report, baseline, scoreBaseline, comparison, opts) {
         failures.push(`array RSS budget exceeded: ${t.name} = ${t.rss_kib} KiB > ${arrBudget} KiB`);
       }
     }
+  }
+
+  if (geoRssBudget && report.summary.geomean_rss_kib > geoRssBudget) {
+    failures.push(
+      `96-task geomean RSS budget exceeded: ${fmt(report.summary.geomean_rss_kib, 1)} KiB > ${geoRssBudget} KiB`
+    );
   }
 
   const emptyElf = report.binaries.empty["linux-x86_64"].bytes;
@@ -418,6 +431,7 @@ function evaluateGates(report, baseline, scoreBaseline, comparison, opts) {
     advisories,
     budgets: {
       array_task_rss_kib: arrBudget,
+      geomean_rss_kib: geoRssBudget,
       empty_linux_elf_bytes: emptyElfBudget,
       suite_linux_elf_bytes: suiteElfBudget,
     },
@@ -519,13 +533,18 @@ function renderMarkdown(report, comparison, gateResult) {
 
   lines.push("## 12 `array i64 257` Tasks (RSS Watchlist)");
   lines.push("");
-  lines.push("| # | Task | Family | Wall (ms) | CPU (ms) | Peak RSS (KiB) | C RSS (KiB) | Index | Tokens (o200k) |");
-  lines.push("| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+  lines.push("| # | Task | Family | Wall (ms) | CPU (ms) | Peak RSS (KiB) | vs Base RSS | C RSS (KiB) | Index | Tokens (o200k) |");
+  lines.push("| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
   for (const t of report.tasks.filter((x) => x.uses_array)) {
     const cRss = report.c_reference?.tasks?.[t.name]?.rss_kib ?? "n/a";
+    const baseRss = comparison?.baseline_task_rss?.[t.name];
+    const rssDeltaStr =
+      baseRss !== undefined
+        ? `${t.rss_kib - baseRss >= 0 ? "+" : ""}${t.rss_kib - baseRss} KiB`
+        : "baseline";
     const idx = report.rubric?.tasks?.[t.name]?.index_score;
     lines.push(
-      `| ${t.index} | \`${t.name}\` | ${t.family} | ${fmt(t.wall_ms, 3)} | ${fmt(t.cpu_ms, 3)} | ${t.rss_kib} | ${cRss} | ${idx !== undefined ? fmt(idx, 2) : "n/a"} | ${t.tokens.o200k_base} |`
+      `| ${t.index} | \`${t.name}\` | ${t.family} | ${fmt(t.wall_ms, 3)} | ${fmt(t.cpu_ms, 3)} | ${t.rss_kib} | ${rssDeltaStr} | ${cRss} | ${idx !== undefined ? fmt(idx, 2) : "n/a"} | ${t.tokens.o200k_base} |`
     );
   }
   lines.push("");
@@ -785,14 +804,18 @@ async function main() {
           report.binaries.empty["linux-x86_64"].bytes / baseline.binaries.empty["linux-x86_64"].bytes,
         compile_ratio: effCompileBase ? report.summary.host_compile_ms / effCompileBase : null,
         baseline_rubric_overall: scoreBaseline?.rubric?.overall || baseline.rubric?.overall || null,
+        baseline_task_rss: Object.fromEntries((baseline.tasks || []).map((t) => [t.name, t.rss_kib])),
       };
     }
 
     // 10. Update baseline.json & score-baseline.json if requested
     if (opts.updateBaseline) {
       const darwinArrBudget =
-        opts.maxArrayRssKib ?? Math.ceil((report.summary.array_tasks_max_rss_kib * 1.15) / 64) * 64;
-      const linuxArrBudget = process.platform === "linux" ? darwinArrBudget : 1536;
+        opts.maxArrayRssKib ?? Math.ceil((report.summary.array_tasks_max_rss_kib + 64) / 32) * 32;
+      const linuxArrBudget = process.platform === "linux" ? darwinArrBudget : 1504;
+      const darwinGeoRssBudget =
+        opts.maxGeomeanRssKib ?? Math.ceil((report.summary.geomean_rss_kib + 64) / 32) * 32;
+      const linuxGeoRssBudget = process.platform === "linux" ? darwinGeoRssBudget : 1472;
       const emptyElfBudget =
         opts.maxEmptyElfBytes ?? Math.ceil((report.binaries.empty["linux-x86_64"].bytes * 1.05) / 1024) * 1024;
       const suiteElfBudget =
@@ -808,6 +831,9 @@ async function main() {
         array_task_rss_kib: process.platform === "linux" ? linuxArrBudget : darwinArrBudget,
         darwin_array_task_rss_kib: darwinArrBudget,
         linux_array_task_rss_kib: linuxArrBudget,
+        geomean_rss_kib: process.platform === "linux" ? linuxGeoRssBudget : darwinGeoRssBudget,
+        darwin_geomean_rss_kib: darwinGeoRssBudget,
+        linux_geomean_rss_kib: linuxGeoRssBudget,
         empty_linux_elf_bytes: emptyElfBudget,
         suite_linux_elf_bytes: suiteElfBudget,
         max_time_regress_pct: opts.maxTimeRegressPct,
@@ -906,6 +932,7 @@ async function main() {
       }
       console.log(
         `REGRESSION GATE PASSED (mode=${gateResult.mode}, 96/96 exact, ${safety.summary}, ` +
+          `rss_geo=${fmt(report.summary.geomean_rss_kib, 1)}<=${gateResult.budgets.geomean_rss_kib ?? "n/a"}KiB, ` +
           `array_max_rss=${report.summary.array_tasks_max_rss_kib}<=${gateResult.budgets.array_task_rss_kib}KiB, ` +
           `empty_elf=${report.binaries.empty["linux-x86_64"].bytes}<=${gateResult.budgets.empty_linux_elf_bytes}B, ` +
           `tokens=${report.summary.tokens_sum.o200k_base}, load1m=${report.host.max_load_1m})`
