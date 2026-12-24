@@ -673,4 +673,164 @@ test range_effect_frozen_hoist_and_recursive_worker_split
   assert_eq (_ra_rec_chain v_ch 0 4) 0
   // OOB index returns 0 safely then chains 0 -> 1 -> 2
   assert_eq (_ra_rec_chain v_ch 99 3) 2
+
+fn _ra_shifted_row_edit (vs:bytes) -> i64 effects(read,write,alloc,trap)
+  sz = bytes_len vs
+  half = sz / 2
+  w = sz - half
+  tbl = array i64 64
+  acc = 0
+  i = 1
+  while i <= half
+    tbl[0] = i
+    j = 1
+    while j <= w
+      c1 = vs[i - 1]
+      c2 = vs[half + j - 1]
+      if c1 == c2; acc += 1; end
+      tbl[j] = acc
+      j += 1
+    end
+    i += 1
+  end
+  return acc + tbl[w]
+
+fn _ra_shifted_row_dyn (vs:bytes, row, lim) -> i64 effects(read)
+  acc = 0
+  j = 1
+  while j <= lim
+    acc += bytes_get vs (row + j - 1)
+    j += 1
+  end
+  return acc
+
+fn _ra_inv_off_dyn (vs:bytes, idx, lim) -> i64 effects(read)
+  acc = 0
+  j = 0
+  while j < lim
+    acc += (bytes_get vs (idx - 1)) + (bytes_get vs j)
+    j += 1
+  end
+  return acc
+
+fn _ra_step2_pairs (vs:bytes) -> i64 effects(read)
+  acc = 0
+  i = 0
+  while i < bytes_len vs
+    acc += (bytes_get vs i) * 3 + (bytes_get vs (i + 1))
+    i += 2
+  end
+  return acc
+
+fn _ra_common_prefix (vs:bytes) -> i64 effects(read,trap)
+  sz = bytes_len vs
+  half = sz / 2
+  best = 0
+  i = 0
+  while i < half
+    j = half
+    while j < sz
+      k = 0
+      while i + k < half && j + k < sz && vs[i + k] == vs[j + k]
+        k += 1
+      end
+      if k > best; best = k; end
+      j += 1
+    end
+    i += 1
+  end
+  return best
+
+test range_shifted_nested_bce_fresh_array_and_cse
+  // 1. Shifted `vs[half + j - 1]` with `while j <= w` + fresh local `array i64` mutation:
+  //    must prove `vs[i - 1]` via BCE, version `vs[half + j - 1]` via RowPlusLimitPlusOffLeLen,
+  //    hoist `bytes_len`/`bytes_ptr` to function entry, and pass verifier with 0 errors.
+  src_ed = bytes_new 1024
+  bytes_push src_ed "io ed (vs:bytes) -> i64 effects(read,write,alloc,trap)\n"
+  bytes_push src_ed "  sz = bytes_len vs\n  half = sz / 2\n  w = sz - half\n  tbl = array i64 32\n  acc = 0\n  i = 1\n"
+  bytes_push src_ed "  while i <= half\n    tbl[0] = i\n    j = 1\n"
+  bytes_push src_ed "    while j <= w\n      if vs[i - 1] == vs[half + j - 1]\n        acc += 1\n      end\n      tbl[j] = acc\n      j += 1\n    end\n"
+  bytes_push src_ed "    i += 1\n  end\n  return acc + tbl[w]\n"
+  stats = array i64 8
+  assert_eq (ultra_opt_range_stats (bytes_ptr src_ed) (bytes_len src_ed) stats 1) 1
+  assert (stats[0] >= 1)
+  assert (stats[3] >= 1)
+  assert (stats[4] >= 2)
+  assert_eq stats[6] 0
+
+  // 2. `common` nested-loop `i + k < half && j + k < sz && vs[i + k] == vs[j + k]`:
+  //    CSE + add-refinement proves BOTH accesses statically in-bounds (`bce >= 2`, `hoist >= 2`, `verify_err == 0`).
+  src_cm = bytes_new 1024
+  bytes_push src_cm "io cm (vs:bytes) -> i64 effects(read,trap)\n"
+  bytes_push src_cm "  sz = bytes_len vs\n  half = sz / 2\n  best = 0\n  i = 0\n"
+  bytes_push src_cm "  while i < half\n    j = half\n    while j < sz\n      k = 0\n"
+  bytes_push src_cm "      while i + k < half && j + k < sz && vs[i + k] == vs[j + k]\n        k += 1\n      end\n"
+  bytes_push src_cm "      if k > best\n        best = k\n      end\n      j += 1\n    end\n    i += 1\n  end\n  return best\n"
+  assert_eq (ultra_opt_range_stats (bytes_ptr src_cm) (bytes_len src_cm) stats 1) 1
+  assert (stats[0] >= 2)
+  assert (stats[4] >= 2)
+  assert_eq stats[6] 0
+
+  // 3. `InvPlusOffLtLen` (`vs[idx - 1]` inside loop with dynamic `idx`) & `step == 2` parity versioning.
+  src_inv = bytes_new 512
+  bytes_push src_inv "io inv_lp (vs:bytes, idx, lim) -> i64 effects(read)\n"
+  bytes_push src_inv "  acc = 0\n  j = 0\n  while j < lim\n    acc += (bytes_get vs (idx - 1)) + (bytes_get vs j)\n    j += 1\n  end\n  return acc\n"
+  assert_eq (ultra_opt_range_stats (bytes_ptr src_inv) (bytes_len src_inv) stats 1) 1
+  assert_eq stats[3] 1
+  assert_eq stats[6] 0
+
+  src_st2 = bytes_new 512
+  bytes_push src_st2 "io st2 (vs:bytes) -> i64 effects(read)\n"
+  bytes_push src_st2 "  acc = 0\n  i = 0\n  while i < bytes_len vs\n    acc += (bytes_get vs i) + (bytes_get vs (i + 1))\n    i += 2\n  end\n  return acc\n"
+  assert_eq (ultra_opt_range_stats (bytes_ptr src_st2) (bytes_len src_st2) stats 1) 1
+  assert (stats[3] >= 1)
+  assert (stats[4] >= 1)
+  assert_eq stats[6] 0
+
+  // 4. Negative soundness test: parameter array store (non-fresh!) MUST still fail closed (`hoist == 0`).
+  src_nf = bytes_new 512
+  bytes_push src_nf "io nf (vs:bytes, ext:i64[]) -> i64 effects(read,write)\n"
+  bytes_push src_nf "  s = 0\n  i = 0\n  while i < bytes_len vs\n    ext[0] = i\n    s += bytes_get vs i\n    i += 1\n  end\n  return s\n"
+  assert_eq (ultra_opt_range_stats (bytes_ptr src_nf) (bytes_len src_nf) stats 1) 1
+  assert_eq stats[0] 0
+  assert_eq stats[4] 0
+  assert_eq stats[6] 0
+
+  // 5. Runtime tests covering fast path AND slow OOB/negative/odd/null fallbacks!
+  b = bytes_new 16
+  bytes_push b "abcaab"
+  // "abc" vs "aab": matches (a,a)x2 + (b,b)x1 = 3; acc + tbl[3] = 6
+  assert_eq (_ra_shifted_row_edit b) 6
+  assert_eq (_ra_common_prefix b) 2
+
+  b2 = bytes_new 8
+  for k in 0..6; bytes_push_u8 b2 (k + 1); end
+  // Fast path: row=2, lim=4 => b2[2..6] = 3+4+5+6 = 18
+  assert_eq (_ra_shifted_row_dyn b2 2 4) 18
+  // Fast path boundary: row=0, lim=6 => b2[0..6] = 21
+  assert_eq (_ra_shifted_row_dyn b2 0 6) 21
+  // Slow path: row=4, lim=5 => b2[4]+b2[5]+0+0+0 = 5+6 = 11
+  assert_eq (_ra_shifted_row_dyn b2 4 5) 11
+  // Slow path: row=-1, lim=3 => b2[-1]+b2[0]+b2[1] = 0+1+2 = 3
+  assert_eq (_ra_shifted_row_dyn b2 (-1) 3) 3
+  // Slow path: null handle
+  assert_eq (_ra_shifted_row_dyn 0 0 4) 0
+
+  // InvPlusOffLtLen:
+  // Fast path: idx=3 => b2[2]=3, lim=4 => 4*3 + (1+2+3+4) = 22
+  assert_eq (_ra_inv_off_dyn b2 3 4) 22
+  // Slow path: idx=0 => b2[-1]=0, lim=4 => 0 + (1+2+3+4) = 10
+  assert_eq (_ra_inv_off_dyn b2 0 4) 10
+  // Slow path: idx=99 => b2[98]=0, lim=10 => 0 + 21 = 21
+  assert_eq (_ra_inv_off_dyn b2 99 10) 21
+  assert_eq (_ra_inv_off_dyn 0 1 4) 0
+
+  // Step-2 parity guard: even length (fast path) AND odd length (slow fallback)!
+  // b2 = [1,2,3,4,5,6] => (1*3+2) + (3*3+4) + (5*3+6) = 5 + 13 + 21 = 39
+  assert_eq (_ra_step2_pairs b2) 39
+  b_odd = bytes_new 8
+  for k in 0..5; bytes_push_u8 b_odd (k + 1); end
+  // [1,2,3,4,5] => (1*3+2) + (3*3+4) + (5*3+0) = 5 + 13 + 15 = 33
+  assert_eq (_ra_step2_pairs b_odd) 33
+  assert_eq (_ra_step2_pairs 0) 0
 end

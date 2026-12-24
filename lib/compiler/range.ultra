@@ -147,7 +147,306 @@ fn __ur_inval_sym_handle (nl, h, sym_h:i64[], sym_k:i64[], sym_off:i64[]) effect
 
 // Apply one instruction `(op, dst, a, b)` to current abstract state.
 // Also tracks staged `arg_slots` (for builtins) and intra-BB `cmp_*` facts (for branch refinement).
-fn __ur_step_insn (u:UltraEnv, effects:vec, op, dst, a, b, nl, lo:i64[], hi:i64[], zmask:i64[], sym_h:i64[], sym_k:i64[], sym_off:i64[], arg_slots:i64[], sver:i64[], cur_ver_box:i64[], cmp_op:i64[], cmp_a:i64[], cmp_b:i64[], cmp_va:i64[], cmp_vb:i64[]) effects(read,write,trap)
+// Identify freshly allocated local `array` slots (defined solely by `bid == 44` `array_alloc`,
+// non-parameter, never escaping to calls/builtins/stores/MOVs). Stores to such a slot (`op 38/40/42`)
+// cannot alias or resize any `bytes`/`vec` handle or any distinct fresh array.
+fn __ur_find_fresh_arrays (u:UltraEnv, fid, out_fresh:i64[]) effects(read,write,alloc,trap)
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  far:vec = u.fn_arity
+  floc:vec = u.fn_locals
+  s_pc = fpc[fid]
+  e_pc = fepc[fid]
+  n_insns = (e_pc - s_pc) >> 2
+  nl = floc[fid]
+  arity = far[fid]
+  if nl <= 0; return 0; end
+  for s in 0..nl; out_fresh[s] = 0; end
+  if n_insns <= 0; return 0; end
+
+  def_cnt = array i64 nl
+  def_arr = array i64 nl
+  bad = array i64 nl
+  for p in 0..arity
+    if p < nl; bad[p] = 1; end
+  end
+
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
+
+    if (__ur_op_defines_dst op) != 0 && dst >= 0 && dst < nl
+      def_cnt[dst] = def_cnt[dst] + 1
+      if op == 45 && a == 44
+        def_arr[dst] = 1
+      else
+        bad[dst] = 1
+      end
+    end
+
+    // Escape checks: only allow `s` as base pointer of ARR_GET (37/39/41) or ARR_SET (38/40/42),
+    // or returned directly (30). Any other read (ARG, MOV, arith, store value, etc.) fails closed.
+    if op == 37 || op == 39 || op == 41
+      if b >= 0 && b < nl; bad[b] = 1; end
+    elif op == 38 || op == 40 || op == 42
+      if a >= 0 && a < nl; bad[a] = 1; end
+      if b >= 0 && b < nl; bad[b] = 1; end
+    elif op == 28
+      if a >= 0 && a < nl; bad[a] = 1; end
+    elif op == 27 || op == 33 || op == 44 || op == 54 || op == 58
+      if dst >= 0 && dst < nl; bad[dst] = 1; end
+      if (op == 44 || op == 54 || op == 58) && a >= 0 && a < nl; bad[a] = 1; end
+      if (op == 44 || op == 54 || op == 58) && b >= 0 && b < nl; bad[b] = 1; end
+    elif op == 30 || op == 0 || op == 1 || op == 26 || op == 29 || op == 31 || op == 34 || op == 36 || op == 45 || op == 46 || op == 55 || op == 60 || op == 61
+      // No direct slot operands to mark escaping (ARG handled above).
+      _ = 0
+    else
+      if a >= 0 && a < nl; bad[a] = 1; end
+      if b >= 0 && b < nl; bad[b] = 1; end
+      if op == 47 || op == 59
+        if dst >= 0 && dst < nl; bad[dst] = 1; end
+      end
+    end
+  end
+
+  n_fresh = 0
+  for s in 0..nl
+    if def_cnt[s] == 1 && def_arr[s] != 0 && bad[s] == 0
+      out_fresh[s] = 1
+      n_fresh += 1
+    end
+  end
+  return n_fresh
+
+// Single-predecessor fallthrough local CSE for pure arithmetic and unclobbered `OP_ARR_GET`.
+// Rewrites duplicate expressions (e.g., `vi + vk` across `&&` guards, or `vtable[vj - 1] + 1`
+// across `if` guards) into `OP_MOV` from the dominating result slot so range analysis inherits
+// branch-refined bounds and backends eliminate duplicate loads/adds.
+fn __ur_cse_local_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,trap)
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  floc:vec = u.fn_locals
+  s_pc = fpc[fid]
+  e_pc = fepc[fid]
+  n_insns = (e_pc - s_pc) >> 2
+  nl = floc[fid]
+  if n_insns < 4 || nl <= 0; return 0; end
+
+  is_ldr = array i64 n_insns
+  is_ldr[0] = 1
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    op = cv[ip]
+    if op == 26 || op == 27
+      ti = (cv[ip + 2] - s_pc) >> 2
+      if ti >= 0 && ti < n_insns; is_ldr[ti] = 1; end
+      if i + 1 < n_insns; is_ldr[i + 1] = 1; end
+    elif op == 30
+      if i + 1 < n_insns; is_ldr[i + 1] = 1; end
+    end
+  end
+
+  bb_of = array i64 n_insns
+  n_bb = 0
+  for i in 0..n_insns
+    if is_ldr[i] != 0; n_bb += 1; end
+    bb_of[i] = n_bb - 1
+  end
+  bb_start = array i64 n_bb
+  bb_end = array i64 n_bb
+  cur = -1
+  for i in 0..n_insns
+    b = bb_of[i]
+    if b != cur
+      if cur >= 0; bb_end[cur] = i; end
+      bb_start[b] = i
+      cur = b
+    end
+  end
+  if cur >= 0; bb_end[cur] = n_insns; end
+
+  pred_cnt = array i64 n_bb
+  pred_bb = array i64 n_bb
+  for b in 0..n_bb; pred_bb[b] = -1; end
+  pred_cnt[0] = 1
+  for b in 0..n_bb
+    li = bb_end[b] - 1
+    lip = s_pc + (li << 2)
+    lop = cv[lip]
+    if lop == 26
+      ti = (cv[lip + 2] - s_pc) >> 2
+      if ti >= 0 && ti < n_insns
+        su = bb_of[ti]
+        pred_cnt[su] = pred_cnt[su] + 1
+        pred_bb[su] = b
+      end
+    elif lop == 27
+      if b + 1 < n_bb
+        pred_cnt[b + 1] = pred_cnt[b + 1] + 1
+        pred_bb[b + 1] = b
+      end
+      ti = (cv[lip + 2] - s_pc) >> 2
+      if ti >= 0 && ti < n_insns
+        su = bb_of[ti]
+        pred_cnt[su] = pred_cnt[su] + 1
+        pred_bb[su] = b
+      end
+    elif lop != 30
+      if b + 1 < n_bb
+        pred_cnt[b + 1] = pred_cnt[b + 1] + 1
+        pred_bb[b + 1] = b
+      end
+    end
+  end
+
+  sver = array i64 nl
+  is_c = array i64 nl
+  cval = array i64 nl
+  alias = array i64 nl
+  alias_v = array i64 nl
+
+  cap = 64
+  e_op = array i64 cap
+  e_ac = array i64 cap
+  e_av = array i64 cap
+  e_aver = array i64 cap
+  e_bc = array i64 cap
+  e_bv = array i64 cap
+  e_bver = array i64 cap
+  e_mv = array i64 cap
+  e_dst = array i64 cap
+  e_dver = array i64 cap
+
+  n_ent = 0
+  cur_ver = 1
+  mem_ver = 1
+  n_cse = 0
+
+  for bb in 0..n_bb
+    if bb == 0 || pred_cnt[bb] != 1 || pred_bb[bb] != (bb - 1)
+      n_ent = 0
+      cur_ver += 1
+      mem_ver += 1
+      for s in 0..nl
+        sver[s] = cur_ver
+        is_c[s] = 0
+        alias[s] = -1
+        alias_v[s] = 0
+      end
+    end
+
+    for i in bb_start[bb]..bb_end[bb]
+      ip = s_pc + (i << 2)
+      op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
+
+      if op == 1
+        if dst >= 0 && dst < nl
+          cur_ver += 1; sver[dst] = cur_ver
+          is_c[dst] = 1; cval[dst] = a
+          alias[dst] = -1
+        end
+      elif op == 2
+        if dst >= 0 && dst < nl && a >= 0 && a < nl
+          sc = is_c[a]; scv = cval[a]
+          ra = a
+          if alias[a] >= 0 && sver[alias[a]] == alias_v[a]
+            ra = alias[a]
+          end
+          rav = sver[ra]
+          cur_ver += 1; sver[dst] = cur_ver
+          is_c[dst] = sc; cval[dst] = scv
+          if ra != dst
+            alias[dst] = ra; alias_v[dst] = rav
+          else
+            alias[dst] = -1
+          end
+        end
+      elif (op == 3 || op == 4 || op == 5 || op == 14 || op == 15 || op == 16 || op == 17 || op == 18 || op == 48 || op == 37 || op == 39 || op == 41) && dst >= 0 && dst < nl && a >= 0 && a < nl && b >= 0 && b < nl
+        is_load = if op == 37 || op == 39 || op == 41 then 1 else 0 end
+        ra = a
+        if alias[a] >= 0 && sver[alias[a]] == alias_v[a]; ra = alias[a]; end
+        rb = b
+        if alias[b] >= 0 && sver[alias[b]] == alias_v[b]; rb = alias[b]; end
+
+        kac = 0; kav = ra; kaver = sver[ra]
+        if is_load == 0 && is_c[a] != 0
+          kac = 1; kav = cval[a]; kaver = 0
+        end
+        kbc = 0; kbv = rb; kbver = sver[rb]
+        if is_c[b] != 0
+          kbc = 1; kbv = cval[b]; kbver = 0
+        end
+        if op == 3 || op == 5 || op == 14 || op == 15 || op == 16
+          if kac > kbc || (kac == kbc && kav > kbv)
+            tc = kac; tv = kav; tver = kaver
+            kac = kbc; kav = kbv; kaver = kbver
+            kbc = tc; kbv = tv; kbver = tver
+          end
+        end
+        kmv = if is_load != 0 then mem_ver else (-1) end
+
+        hit = -1
+        for ei in 0..n_ent
+          if e_op[ei] == op && e_mv[ei] == kmv && e_ac[ei] == kac && e_av[ei] == kav && e_aver[ei] == kaver && e_bc[ei] == kbc && e_bv[ei] == kbv && e_bver[ei] == kbver
+            ed = e_dst[ei]
+            if sver[ed] == e_dver[ei]
+              hit = ed
+              break
+            end
+          end
+        end
+
+        if hit >= 0 && hit != dst
+          cv[ip] = 2; cv[ip + 2] = hit; cv[ip + 3] = 0
+          n_cse += 1
+          hc = is_c[hit]; hcv = cval[hit]; hv = sver[hit]
+          cur_ver += 1; sver[dst] = cur_ver
+          is_c[dst] = hc; cval[dst] = hcv
+          alias[dst] = hit; alias_v[dst] = hv
+        else
+          cur_ver += 1; sver[dst] = cur_ver
+          is_c[dst] = 0; alias[dst] = -1
+          if n_ent < cap
+            e_op[n_ent] = op
+            e_ac[n_ent] = kac; e_av[n_ent] = kav; e_aver[n_ent] = kaver
+            e_bc[n_ent] = kbc; e_bv[n_ent] = kbv; e_bver[n_ent] = kbver
+            e_mv[n_ent] = kmv
+            e_dst[n_ent] = dst; e_dver[n_ent] = sver[dst]
+            n_ent += 1
+          end
+        end
+      else
+        if op == 38 || op == 40 || op == 42 || op == 44 || op == 54 || op == 58 || op == 59 || op == 64
+          mem_ver += 1
+        elif op == 29
+          if effects == 0 || a < 0 || a >= u.fn_count
+            mem_ver += 1
+          else
+            ceff = effects[a] - 1
+            if ceff < 0 || (ceff & 26) != 0
+              mem_ver += 1
+            end
+          end
+        elif op == 45
+          if a != 44
+            beff = __u_builtin_effects a
+            if (beff & 26) != 0
+              mem_ver += 1
+            end
+          end
+        end
+        if (__ur_op_defines_dst op) != 0 && dst >= 0 && dst < nl
+          cur_ver += 1; sver[dst] = cur_ver
+          is_c[dst] = 0; alias[dst] = -1
+        end
+      end
+    end
+  end
+  return n_cse
+
+fn __ur_step_insn (u:UltraEnv, effects:vec, op, dst, a, b, nl, fresh_arr:i64[], lo:i64[], hi:i64[], zmask:i64[], sym_h:i64[], sym_k:i64[], sym_off:i64[], arg_slots:i64[], sver:i64[], cur_ver_box:i64[], cmp_op:i64[], cmp_a:i64[], cmp_b:i64[], cmp_va:i64[], cmp_vb:i64[]) effects(read,write,trap)
   minv = (-9223372036854775807) - 1
   maxv = 9223372036854775807
   max_coll = 281474976710656
@@ -160,8 +459,15 @@ fn __ur_step_insn (u:UltraEnv, effects:vec, op, dst, a, b, nl, lo:i64[], hi:i64[
     end
     return 0
   end
-  // Raw memory stores and atomic stores invalidate symbolic collection bounds.
-  if op == 38 || op == 40 || op == 42 || op == 44 || op == 54 || op == 58 || op == 59
+  // Array stores to a provably fresh local array cannot alias any bytes/vec handle.
+  if op == 38 || op == 40 || op == 42
+    if fresh_arr == 0 || dst < 0 || dst >= nl || fresh_arr[dst] == 0
+      __ur_inval_sym_all nl sym_h sym_k sym_off
+    end
+    return 0
+  end
+  // Raw memory/struct/atomic stores invalidate symbolic collection bounds.
+  if op == 44 || op == 54 || op == 58 || op == 59
     __ur_inval_sym_all nl sym_h sym_k sym_off
     return 0
   end
@@ -208,6 +514,8 @@ fn __ur_step_insn (u:UltraEnv, effects:vec, op, dst, a, b, nl, lo:i64[], hi:i64[
     new_cmp_op = a_cmp_op; new_cmp_a = a_cmp_a; new_cmp_b = a_cmp_b
     new_cmp_va = a_cmp_va; new_cmp_vb = a_cmp_vb
   elif op == 3
+    new_cmp_op = 3; new_cmp_a = a; new_cmp_b = b
+    new_cmp_va = va_snap; new_cmp_vb = vb_snap
     if (__ur_i64_add_ok la lb) != 0 && (__ur_i64_add_ok ha hb) != 0
       nl_r = la + lb
       nh_r = ha + hb
@@ -662,6 +970,25 @@ fn __ur_refine_branch (cond_s, take_true, nl, lo:i64[], hi:i64[], zmask:i64[], s
         sym_h[a] = sym_h[b]; sym_k[a] = sym_k[b]; sym_off[a] = cand_off
       end
     end
+    // If `a == xa + xb` with no signed overflow, `xa + xb <= hi[a]` refines `hi[xa]` and `hi[xb]`.
+    if cmp_op[a] == 3
+      xa = cmp_a[a]; xb = cmp_b[a]
+      if xa >= 0 && xa < nl && xb >= 0 && xb < nl && sver[xa] == cmp_va[a] && sver[xb] == cmp_vb[a]
+        if (__ur_i64_add_ok lo[xa] lo[xb]) != 0 && (__ur_i64_add_ok hi[xa] hi[xb]) != 0
+          if (__ur_i64_sub_ok hi[a] lo[xb]) != 0
+            nh_xa = hi[a] - lo[xb]
+            if hi[xa] > nh_xa; hi[xa] = nh_xa; end
+          end
+          if (__ur_i64_sub_ok hi[a] lo[xa]) != 0
+            nh_xb = hi[a] - lo[xa]
+            if hi[xb] > nh_xb; hi[xb] = nh_xb; end
+          end
+          if lo[xa] > hi[xa] || lo[xb] > hi[xb]; return 0; end
+          __ur_tighten xa lo hi zmask
+          __ur_tighten xb lo hi zmask
+        end
+      end
+    end
   elif cop == 11
     // a <= b (signed)
     if hi[a] > hi[b]; hi[a] = hi[b]; end
@@ -673,6 +1000,24 @@ fn __ur_refine_branch (cond_s, take_true, nl, lo:i64[], hi:i64[], zmask:i64[], s
       cand_off = sym_off[b]
       if sym_h[a] < 0 || (sym_h[a] == sym_h[b] && sym_k[a] == sym_k[b] && cand_off < sym_off[a])
         sym_h[a] = sym_h[b]; sym_k[a] = sym_k[b]; sym_off[a] = cand_off
+      end
+    end
+    if cmp_op[a] == 3
+      xa = cmp_a[a]; xb = cmp_b[a]
+      if xa >= 0 && xa < nl && xb >= 0 && xb < nl && sver[xa] == cmp_va[a] && sver[xb] == cmp_vb[a]
+        if (__ur_i64_add_ok lo[xa] lo[xb]) != 0 && (__ur_i64_add_ok hi[xa] hi[xb]) != 0
+          if (__ur_i64_sub_ok hi[a] lo[xb]) != 0
+            nh_xa = hi[a] - lo[xb]
+            if hi[xa] > nh_xa; hi[xa] = nh_xa; end
+          end
+          if (__ur_i64_sub_ok hi[a] lo[xa]) != 0
+            nh_xb = hi[a] - lo[xa]
+            if hi[xb] > nh_xb; hi[xb] = nh_xb; end
+          end
+          if lo[xa] > hi[xa] || lo[xb] > hi[xb]; return 0; end
+          __ur_tighten xa lo hi zmask
+          __ur_tighten xb lo hi zmask
+        end
       end
     end
   elif cop == 49
@@ -732,6 +1077,7 @@ fn __ur_join_into (cur_bb, succ, visits, nl, in_reach:i64[], in_lo:i64[], in_hi:
 
   minv = (-9223372036854775807) - 1
   maxv = 9223372036854775807
+  max_coll = 281474976710656
   widen = if succ <= cur_bb && visits >= 2 then 1 else 0 end
   changed = 0
   for s in 0..nl
@@ -753,7 +1099,7 @@ fn __ur_join_into (cur_bb, succ, visits, nl, in_reach:i64[], in_lo:i64[], in_hi:
         nl_v = if nl_v >= 0 then 0 else minv end
       end
       if nh_v > oh
-        nh_v = maxv
+        nh_v = if nh_v <= max_coll && oh < max_coll then max_coll else maxv end
       end
       if nz_v != oz || nl_v < ol || nh_v > oh
         nz_v = if nl_v >= 0 then (nz_v & minv) else 0 end
@@ -918,6 +1264,8 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
   dirty = array i64 n_bb
   visits = array i64 n_bb
   dirty[0] = 1
+  fresh_arr = array i64 nl
+  __ur_find_fresh_arrays u fid fresh_arr
 
   // 3. Reverse-postorder-like sweep fixed-point iteration with bounded widening.
   max_sweeps = 16
@@ -957,7 +1305,7 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
         a = cv[ip + 2]
         b = cv[ip + 3]
         last_op = op; last_dst = dst; last_a = a
-        __ur_step_insn u effects op dst a b nl lo hi zmask sym_h sym_k sym_off arg_slots sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb
+        __ur_step_insn u effects op dst a b nl fresh_arr lo hi zmask sym_h sym_k sym_off arg_slots sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb
       end
 
       if last_op == 30
@@ -1096,6 +1444,8 @@ fn ultra_range_verify_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) ef
   cmp_b = array i64 nl
   cmp_va = array i64 nl
   cmp_vb = array i64 nl
+  fresh_arr = array i64 nl
+  __ur_find_fresh_arrays u fid fresh_arr
 
   for bb in 0..n_bb
     if in_reach[bb] == 0; continue; end
@@ -1121,7 +1471,7 @@ fn ultra_range_verify_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) ef
       ip = s_pc + (i << 2)
       op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
       last_op = op; last_dst = dst; last_a = a
-      __ur_step_insn u effects op dst a b nl lo hi zmask sym_h sym_k sym_off arg_slots sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb
+      __ur_step_insn u effects op dst a b nl fresh_arr lo hi zmask sym_h sym_k sym_off arg_slots sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb
     end
 
     if last_op == 30
@@ -1217,10 +1567,12 @@ fn ultra_range_query_slot (u:UltraEnv, fid, effects:vec, res:UltraRangeResult, t
   cv:vec = u.code
   fpc:vec = u.fn_pc
   s_pc = fpc[fid]
+  fresh_arr = array i64 nl
+  __ur_find_fresh_arrays u fid fresh_arr
   end_i = if after != 0 then (target_idx + 1) else target_idx end
   for i in bb_start[bb]..end_i
     ip = s_pc + (i << 2)
-    __ur_step_insn u effects cv[ip] cv[ip + 1] cv[ip + 2] cv[ip + 3] nl lo hi zmask sym_h sym_k sym_off arg_slots sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb
+    __ur_step_insn u effects cv[ip] cv[ip + 1] cv[ip + 2] cv[ip + 3] nl fresh_arr lo hi zmask sym_h sym_k sym_off arg_slots sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb
   end
 
   out_facts[0] = 1
@@ -1280,14 +1632,19 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
   cv:vec = u.code
   fpc:vec = u.fn_pc
   fepc:vec = u.fn_end_pc
+  far:vec = u.fn_arity
   floc:vec = u.fn_locals
   s_pc = fpc[fid]
   e_pc = fepc[fid]
   n_insns = (e_pc - s_pc) >> 2
   nl = floc[fid]
+  arity = far[fid]
   if n_insns < 6 || nl <= 0 || n_insns != res.n_insns || nl != res.nl
     return 0
   end
+  fn_non_resizing = __ur_fn_is_non_resizing u fid effects
+  fresh_arr_lp = array i64 nl
+  __ur_find_fresh_arrays u fid fresh_arr_lp
 
   bb_of_insn:i64[] = res.bb_of_insn
   in_reach:i64[] = res.in_reach
@@ -1306,6 +1663,7 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
   lp_iv = array i64 max_loops
   lp_lim = array i64 max_loops
   lp_iv_def = array i64 max_loops
+  lp_step = array i64 max_loops
   lp_nh = array i64 max_loops
   lp_need_slow = array i64 max_loops
   lp_req_min_iv = array i64 max_loops
@@ -1317,11 +1675,12 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
   lh_min_off = array i64 64
   lh_max_off = array i64 64
   lh_proven = array i64 64
-  // Per-loop extra guard terms (RowPlusLimitLeLen / ConstLtLen, max 4/loop => 64)
+  // Per-loop extra guard terms (1=RowPlusLimitPlusOffLeLen, 2=ConstLtLen, 3=InvPlusOffLtLen; max 4/loop => 64)
   lp_nextra = array i64 max_loops
   le_hidx = array i64 64
   le_kind = array i64 64
   le_val = array i64 64
+  le_off = array i64 64
 
   // Per-instruction rewrite tags (applied ONLY inside the fast loop clone):
   //   insn_rw_bid[i] != 0 => builtin at `i` rewrites to `insn_rw_bid[i]`
@@ -1334,7 +1693,8 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
   def_in_lp = array i64 nl
   iv_def_cnt = 0
   // Intra-BB index expression tracking inside loop body:
-  //   ek[s]: 0=unknown, 1=iv+off, 2=row+iv (row in er[s]), 3=const (val in eo[s])
+  //   ek[s]: 0=unknown, 1=iv+off, 2=row+iv+off (row in er[s], off in eo[s]),
+  //          3=const (val in eo[s]), 4=inv+off (inv in er[s], off in eo[s])
   ek = array i64 nl
   eo = array i64 nl
   er = array i64 nl
@@ -1394,13 +1754,21 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
     end
     if cfg_ok == 0; continue; end
 
-    // 2. Verify canonical header `hdr_i..jz_i` (allowing 1 leading `OP_CONST` for `while r > 0`).
+    // 2. Verify canonical header `hdr_i..jz_i` (allowing 1 leading `OP_CONST` for `while r > 0`
+    //    or 1 leading `OP_MOV t, inv_lim` emitted when frozen-hoisting `while i < bytes_len s`).
     cmp_i = hdr_i
     hdr_const_slot = -1
     hdr_const_val = 0
-    if cv[s_pc + (hdr_i << 2)] == 1 && hdr_i + 2 <= back_i
+    hdr_mov_dst = -1
+    hdr_mov_src = -1
+    h0_op = cv[s_pc + (hdr_i << 2)]
+    if h0_op == 1 && hdr_i + 2 <= back_i
       hdr_const_slot = cv[s_pc + (hdr_i << 2) + 1]
       hdr_const_val = cv[s_pc + (hdr_i << 2) + 2]
+      cmp_i = hdr_i + 1
+    elif h0_op == 2 && hdr_i + 2 <= back_i
+      hdr_mov_dst = cv[s_pc + (hdr_i << 2) + 1]
+      hdr_mov_src = cv[s_pc + (hdr_i << 2) + 2]
       cmp_i = hdr_i + 1
     end
     hp = s_pc + (cmp_i << 2)
@@ -1418,8 +1786,12 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
     if (h_op == 10 || h_op == 11) && hdr_const_slot < 0
       mode = 1
       is_le = if h_op == 11 then 1 else 0 end
-      iv = h_a; lim_s = h_b
-    elif h_op == 12
+      iv = h_a
+      lim_s = if hdr_mov_dst >= 0 && h_b == hdr_mov_dst then hdr_mov_src else h_b end
+      if hdr_mov_dst >= 0 && h_b != hdr_mov_dst
+        mode = 0
+      end
+    elif h_op == 12 && hdr_mov_dst < 0
       // Countdown: `iv > zero_s` where `zero_s == 0` (either loop-invariant or defined at `hdr_i`).
       if h_b >= 0 && h_b < nl && ((hdr_const_slot == h_b && hdr_const_val == 0) || (hdr_const_slot < 0 && in_lo[hdr_base + h_b] == 0 && in_hi[hdr_base + h_b] == 0))
         mode = 2
@@ -1445,7 +1817,11 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
           iv_def_i = j
         end
       end
-      if jop == 38 || jop == 40 || jop == 42 || jop == 44 || (jop >= 54 && jop <= 61) || jop == 64
+      if jop == 38 || jop == 40 || jop == 42
+        if jdst < 0 || jdst >= nl || fresh_arr_lp[jdst] == 0
+          body_ok = 0; break
+        end
+      elif jop == 44 || (jop >= 54 && jop <= 61) || jop == 64
         body_ok = 0; break
       elif jop == 29
         if effects == 0 || ja < 0 || ja >= u.fn_count
@@ -1470,10 +1846,11 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
     end
 
     // 4. Verify unique IV step at `iv_def_i`:
-    //    - direct `iv = iv + 1` (Mode 1) / `iv = iv - 1` or `iv + (-1)` (Mode 2)
-    //    - OR LVN-CSE'd `t = iv +/- 1; ...; iv = MOV t` in the same basic block!
+    //    - direct `iv = iv + step` (Mode 1, 1 <= step <= 16) / `iv = iv - 1` or `iv + (-1)` (Mode 2)
+    //    - OR LVN-CSE'd `t = iv +/- step; ...; iv = MOV t` in the same basic block!
     iv_bb = bb_of_insn[iv_def_i]
     step_ok = 0
+    step_val = 1
     step_insn_i = iv_def_i
     ivp = s_pc + (iv_def_i << 2)
     if cv[ivp] == 2 && cv[ivp + 2] >= 0 && cv[ivp + 2] < nl
@@ -1512,9 +1889,11 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
           end
         end
         if has_sc != 0
-          if mode == 1 && iv_op == 3 && sc_val == 1; step_ok = 1; end
-          if mode == 2 && iv_op == 4 && iv_a == iv && sc_val == 1; step_ok = 1; end
-          if mode == 2 && iv_op == 3 && sc_val == (-1); step_ok = 1; end
+          if mode == 1 && iv_op == 3 && sc_val >= 1 && sc_val <= 16
+            step_ok = 1; step_val = sc_val
+          end
+          if mode == 2 && iv_op == 4 && iv_a == iv && sc_val == 1; step_ok = 1; step_val = 1; end
+          if mode == 2 && iv_op == 3 && sc_val == (-1); step_ok = 1; step_val = 1; end
         end
       end
     end
@@ -1526,6 +1905,7 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
     hb = n_loops * 4
     eb = n_loops * 4
     n_rew_acc = 0
+    n_useful_acc = 0
     cur_bb = -1
     for j in body_start_i..iv_def_i
       if bb_of_insn[j] != cur_bb
@@ -1536,6 +1916,8 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
             ek[s] = 1; eo[s] = 0
           elif def_in_lp[s] == 0 && in_lo[hdr_base + s] == in_hi[hdr_base + s]
             ek[s] = 3; eo[s] = in_lo[hdr_base + s]
+          elif def_in_lp[s] == 0
+            ek[s] = 4; er[s] = s; eo[s] = 0
           end
         end
         for ai in 0..16; l_arg_s[ai] = -1; l_arg_i[ai] = -1; end
@@ -1555,18 +1937,23 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
         hs = l_arg_s[0]; hi_i = l_arg_i[0]
         is_s = l_arg_s[1]
         hk = if ja == 4 || ja == 5 || ja == 204 || ja == 206 then 1 else 2 end
+        already_proven = if ja >= 204 then 1 else 0 end
         if hs >= 0 && hs < nl && def_in_lp[hs] == 0 && hi_i >= hdr_i && is_s >= 0 && is_s < nl
           ik = ek[is_s]; ioff = eo[is_s]; irow = er[is_s]
           acc_ok = 0
-          if ik == 1 && ioff >= (-1048576) && ioff <= 1048576
+          if already_proven != 0
+            acc_ok = 1
+          elif ik == 1 && ioff >= (-1048576) && ioff <= 1048576
             if mode == 1
               acc_ok = 1
             elif mode == 2 && ioff == (-1)
               acc_ok = 1
             end
-          elif ik == 2 && mode == 1 && irow >= 0 && irow < nl && def_in_lp[irow] == 0
+          elif ik == 2 && mode == 1 && irow >= 0 && irow < nl && def_in_lp[irow] == 0 && ioff >= (-1048576) && ioff <= 1048576
             acc_ok = 1
           elif ik == 3 && ioff >= 0 && ioff <= 1048576
+            acc_ok = 1
+          elif ik == 4 && irow >= 0 && irow < nl && def_in_lp[irow] == 0 && ioff >= (-1048576) && ioff <= 1048576
             acc_ok = 1
           end
 
@@ -1589,7 +1976,10 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
             end
             if hidx >= 0
               term_ok = 1
-              if ik == 1
+              if already_proven != 0
+                // Already statically proven in-bounds by range analysis; only hoist `ptr` for `hidx`.
+                _ = 0
+              elif ik == 1
                 if lh_has_iv[hb + hidx] == 0
                   lh_has_iv[hb + hidx] = 1
                   lh_min_off[hb + hidx] = ioff
@@ -1599,12 +1989,13 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
                   if ioff > lh_max_off[hb + hidx]; lh_max_off[hb + hidx] = ioff; end
                 end
               else
-                // Extra term: dedup or append (max 4).
-                ex_kind = if ik == 2 then 1 else 2 end
-                ex_val = if ik == 2 then irow else ioff end
+                // Extra term: 1=RowPlusLimitPlusOffLeLen, 2=ConstLtLen, 3=InvPlusOffLtLen (max 4).
+                ex_kind = if ik == 2 then 1 elif ik == 3 then 2 else 3 end
+                ex_val = if ik == 2 || ik == 4 then irow else ioff end
+                ex_off = if ik == 2 || ik == 4 then ioff else 0 end
                 found_e = 0
                 for ek_i in 0..nextra
-                  if le_hidx[eb + ek_i] == hidx && le_kind[eb + ek_i] == ex_kind && le_val[eb + ek_i] == ex_val
+                  if le_hidx[eb + ek_i] == hidx && le_kind[eb + ek_i] == ex_kind && le_val[eb + ek_i] == ex_val && le_off[eb + ek_i] == ex_off
                     found_e = 1; break
                   end
                 end
@@ -1613,6 +2004,7 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
                     le_hidx[eb + nextra] = hidx
                     le_kind[eb + nextra] = ex_kind
                     le_val[eb + nextra] = ex_val
+                    le_off[eb + nextra] = ex_off
                     nextra += 1
                   else
                     term_ok = 0
@@ -1628,6 +2020,9 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
                 insn_rw_bid[j] = nbid
                 insn_arg0_hidx[hi_i] = hidx
                 n_rew_acc += 1
+                if already_proven == 0 || fn_non_resizing == 0 || hs >= arity
+                  n_useful_acc += 1
+                end
               end
             end
           end
@@ -1650,22 +2045,38 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
             nek = 1; neo = eo[ja] + eo[jb]
           elif ek[jb] == 1 && ek[ja] == 3
             nek = 1; neo = eo[jb] + eo[ja]
-          elif ek[ja] == 1 && eo[ja] == 0 && def_in_lp[jb] == 0
-            nek = 2; ner = jb
-          elif ek[jb] == 1 && eo[jb] == 0 && def_in_lp[ja] == 0
-            nek = 2; ner = ja
+          elif ek[ja] == 1 && ek[jb] == 4
+            nek = 2; ner = er[jb]; neo = eo[ja] + eo[jb]
+          elif ek[jb] == 1 && ek[ja] == 4
+            nek = 2; ner = er[ja]; neo = eo[jb] + eo[ja]
+          elif ek[ja] == 2 && ek[jb] == 3
+            nek = 2; ner = er[ja]; neo = eo[ja] + eo[jb]
+          elif ek[jb] == 2 && ek[ja] == 3
+            nek = 2; ner = er[jb]; neo = eo[jb] + eo[ja]
+          elif ek[ja] == 4 && ek[jb] == 3
+            nek = 4; ner = er[ja]; neo = eo[ja] + eo[jb]
+          elif ek[jb] == 4 && ek[ja] == 3
+            nek = 4; ner = er[jb]; neo = eo[jb] + eo[ja]
           end
         elif jop == 4 && ja >= 0 && ja < nl && jb >= 0 && jb < nl
           if ek[ja] == 1 && ek[jb] == 3
             nek = 1; neo = eo[ja] - eo[jb]
+          elif ek[ja] == 2 && ek[jb] == 3
+            nek = 2; ner = er[ja]; neo = eo[ja] - eo[jb]
+          elif ek[ja] == 4 && ek[jb] == 3
+            nek = 4; ner = er[ja]; neo = eo[ja] - eo[jb]
           end
         end
         ek[jdst] = nek; eo[jdst] = neo; er[jdst] = ner
       end
     end
 
-    if n_rew_acc == 0 || nh == 0
-      // Clear any stale marks (none should exist when n_rew_acc == 0).
+    if n_rew_acc == 0 || n_useful_acc == 0 || nh == 0
+      // Clear any tentative marks from this skipped loop so they cannot leak into codegen.
+      for cj in body_start_i..iv_def_i
+        insn_rw_bid[cj] = 0
+        insn_arg0_hidx[cj] = -1
+      end
       continue
     end
 
@@ -1693,8 +2104,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
         else
           need_slow = 1
         end
-      else
-        need_slow = 1
       end
     end
 
@@ -1705,6 +2114,7 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
     lp_iv[n_loops] = iv
     lp_lim[n_loops] = lim_s
     lp_iv_def[n_loops] = iv_def_i
+    lp_step[n_loops] = step_val
     lp_nh[n_loops] = nh
     lp_nextra[n_loops] = nextra
     lp_need_slow[n_loops] = need_slow
@@ -1790,7 +2200,18 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
                 vec_push patch_pc j_nz; vec_push patch_kind 2; vec_push patch_val L
               end
               bnd_s = ls
-              if adj != 0
+              if lp_step[L] == 2 && adj == 1 && is_le == 0
+                // Step-2 parity guard: if both `iv` and `len` are even, `iv < len` implies `iv + 1 < len`;
+                // otherwise require `lim <= len - 1`.
+                t_or = next_slot; next_slot += 1
+                t_one = next_slot; next_slot += 1
+                t_odd = next_slot; next_slot += 1
+                bnd_s = next_slot; next_slot += 1
+                __ur_emit4 cv 15 t_or iv ls
+                __ur_emit4 cv 1 t_one 1 0
+                __ur_emit4 cv 14 t_odd t_or t_one
+                __ur_emit4 cv 4 bnd_s ls t_odd
+              elif adj != 0
                 t_a = next_slot; next_slot += 1
                 bnd_s = next_slot; next_slot += 1
                 __ur_emit4 cv 1 t_a adj 0
@@ -1814,22 +2235,34 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
           hidx = le_hidx[eb + ek_i]
           ex_k = le_kind[eb + ek_i]
           ex_v = le_val[eb + ek_i]
+          ex_o = le_off[eb + ek_i]
           ls = len_slots[hidx]
           if ex_k == 1
-            // RowPlusLimitLeLen: `row >= 0 && lim <= len - is_le && row <= (len - is_le) - lim`
+            // RowPlusLimitPlusOffLeLen (`row + iv + ex_o` in `[0, len)`):
+            //   1. `len > 0` (proves handle non-null & non-empty)
+            //   2. `row >= 0`
+            //   3. `adj = is_le + ex_o; adj_len = len - adj; lim <= adj_len`
+            //   4. `row <= adj_len - lim`  (=> `row + lim + is_le + ex_o <= len`, overflow-safe)
+            //   5. if `ex_o < 0`: `row + iv >= -ex_o` (=> `row + iv + ex_o >= 0`, overflow-safe)
             t_z = next_slot; next_slot += 1
-            t_ok1 = next_slot; next_slot += 1
             __ur_emit4 cv 1 t_z 0 0
+            t_nz = next_slot; next_slot += 1
+            __ur_emit4 cv 12 t_nz ls t_z
+            j_nz = __ur_emit4 cv 27 t_nz 0 0
+            vec_push patch_pc j_nz; vec_push patch_kind 2; vec_push patch_val L
+
+            t_ok1 = next_slot; next_slot += 1
             __ur_emit4 cv 13 t_ok1 ex_v t_z
             j_1 = __ur_emit4 cv 27 t_ok1 0 0
             vec_push patch_pc j_1; vec_push patch_kind 2; vec_push patch_val L
 
+            adj = is_le + ex_o
             adj_len = ls
-            if is_le != 0
-              t_1 = next_slot; next_slot += 1
+            if adj != 0
+              t_adj = next_slot; next_slot += 1
               adj_len = next_slot; next_slot += 1
-              __ur_emit4 cv 1 t_1 1 0
-              __ur_emit4 cv 4 adj_len ls t_1
+              __ur_emit4 cv 1 t_adj adj 0
+              __ur_emit4 cv 4 adj_len ls t_adj
             end
             t_ok2 = next_slot; next_slot += 1
             __ur_emit4 cv 11 t_ok2 lim_s adj_len
@@ -1842,7 +2275,18 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
             __ur_emit4 cv 11 t_ok3 ex_v t_rem
             j_3 = __ur_emit4 cv 27 t_ok3 0 0
             vec_push patch_pc j_3; vec_push patch_kind 2; vec_push patch_val L
-          else
+
+            if ex_o < 0
+              t_sum = next_slot; next_slot += 1
+              t_lo = next_slot; next_slot += 1
+              t_ok4 = next_slot; next_slot += 1
+              __ur_emit4 cv 3 t_sum ex_v iv
+              __ur_emit4 cv 1 t_lo (0 - ex_o) 0
+              __ur_emit4 cv 13 t_ok4 t_sum t_lo
+              j_4 = __ur_emit4 cv 27 t_ok4 0 0
+              vec_push patch_pc j_4; vec_push patch_kind 2; vec_push patch_val L
+            end
+          elif ex_k == 2
             // ConstLtLen: `const_idx < len`
             t_c = next_slot; next_slot += 1
             t_ok = next_slot; next_slot += 1
@@ -1850,6 +2294,37 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
             __ur_emit4 cv 10 t_ok t_c ls
             j_c = __ur_emit4 cv 27 t_ok 0 0
             vec_push patch_pc j_c; vec_push patch_kind 2; vec_push patch_val L
+          else
+            // InvPlusOffLtLen (`inv + ex_o` in `[0, len)`, overflow-safe):
+            //   `len > 0 && inv >= -ex_o && inv < len - ex_o`
+            t_z = next_slot; next_slot += 1
+            t_nz = next_slot; next_slot += 1
+            __ur_emit4 cv 1 t_z 0 0
+            __ur_emit4 cv 12 t_nz ls t_z
+            j_nz = __ur_emit4 cv 27 t_nz 0 0
+            vec_push patch_pc j_nz; vec_push patch_kind 2; vec_push patch_val L
+
+            t_lo = t_z
+            if ex_o != 0
+              t_lo = next_slot; next_slot += 1
+              __ur_emit4 cv 1 t_lo (0 - ex_o) 0
+            end
+            t_ok1 = next_slot; next_slot += 1
+            __ur_emit4 cv 13 t_ok1 ex_v t_lo
+            j_1 = __ur_emit4 cv 27 t_ok1 0 0
+            vec_push patch_pc j_1; vec_push patch_kind 2; vec_push patch_val L
+
+            ub_s = ls
+            if ex_o != 0
+              t_eo = next_slot; next_slot += 1
+              ub_s = next_slot; next_slot += 1
+              __ur_emit4 cv 1 t_eo ex_o 0
+              __ur_emit4 cv 4 ub_s ls t_eo
+            end
+            t_ok2 = next_slot; next_slot += 1
+            __ur_emit4 cv 10 t_ok2 ex_v ub_s
+            j_2 = __ur_emit4 cv 27 t_ok2 0 0
+            vec_push patch_pc j_2; vec_push patch_kind 2; vec_push patch_val L
           end
         end
       end
@@ -2015,19 +2490,28 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
 
 // Step 4 shared proof: returns 1 iff no instruction in `fid` can resize or reallocate any
 // `bytes`/`vec` handle (backed by transitive `effects(read)` on all calls + builtin effect table).
-fn __ur_fn_is_non_resizing (u:UltraEnv, fid, effects:vec) effects(read)
+fn __ur_fn_is_non_resizing (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,trap)
   cv:vec = u.code
   fpc:vec = u.fn_pc
   fepc:vec = u.fn_end_pc
+  floc:vec = u.fn_locals
   s_pc = fpc[fid]
   e_pc = fepc[fid]
   n_insns = (e_pc - s_pc) >> 2
-  if n_insns <= 0; return 0; end
+  nl = floc[fid]
+  if n_insns <= 0 || nl <= 0; return 0; end
+  fresh_arr = array i64 nl
+  __ur_find_fresh_arrays u fid fresh_arr
   for i in 0..n_insns
     ip = s_pc + (i << 2)
-    op = cv[ip]; a = cv[ip + 2]
-    // Reject raw memory/struct/array/atomic stores, threads, fibers, indirect fn-addr.
-    if op == 38 || op == 40 || op == 42 || op == 44 || op == 46 || (op >= 54 && op <= 63)
+    op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]
+    // Allow stores to provably fresh local arrays (disjoint from all bytes/vec handles).
+    if op == 38 || op == 40 || op == 42
+      if dst < 0 || dst >= nl || fresh_arr[dst] == 0
+        return 0
+      end
+    // Reject raw memory/struct/atomic stores, threads, fibers, indirect fn-addr.
+    elif op == 44 || op == 46 || (op >= 54 && op <= 63)
       return 0
     elif op == 29
       if effects == 0 || a < 0 || a >= u.fn_count
@@ -2038,7 +2522,7 @@ fn __ur_fn_is_non_resizing (u:UltraEnv, fid, effects:vec) effects(read)
         return 0
       end
     elif op == 45
-      if !(a == 2 || a == 3 || a == 4 || a == 5 || a == 11 || a == 12 || a == 13 || a == 14 || (a >= 204 && a <= 211))
+      if !(a == 2 || a == 3 || a == 4 || a == 5 || a == 11 || a == 12 || a == 13 || a == 14 || a == 44 || (a >= 204 && a <= 211))
         beff = __u_builtin_effects a
         if (beff & 26) != 0
           return 0
@@ -2670,6 +3154,8 @@ fn ultra_range_verify_unchecked_fn (u:UltraEnv, fid, effects:vec, res:UltraRange
   cmp_b = array i64 nl
   cmp_va = array i64 nl
   cmp_vb = array i64 nl
+  fresh_arr = array i64 nl
+  __ur_find_fresh_arrays u fid fresh_arr
 
   for bb in 0..n_bb
     if in_reach[bb] == 0; continue; end
@@ -2690,25 +3176,54 @@ fn ultra_range_verify_unchecked_fn (u:UltraEnv, fid, effects:vec, res:UltraRange
           return 0
         end
       end
-      __ur_step_insn u effects op dst a b nl lo hi zmask sym_h sym_k sym_off arg_slots sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb
+      __ur_step_insn u effects op dst a b nl fresh_arr lo hi zmask sym_h sym_k sym_off arg_slots sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb
     end
   end
   return 1
 
 // Apply proven range-analysis consumers to function `fid`:
+//   0(a) Pre-range frozen `(ptr, len)` latching on non-recursive functions so `while i < bytes_len s`
+//        hoists `bytes_len` out of loop headers before range analysis & loop versioning.
+//   0(b) Single-predecessor fallthrough local CSE for pure arithmetic & unclobbered array loads.
 //   2(a) Elide proven-redundant `bytes_get`/`vec_get`/`bytes_set`/`vec_set` bounds checks (4/13/5/14 -> 204/205/206/207).
 //   2(b) Rewrite signed `a / 2^k` -> `a >>> k` and `a % 2^k` -> `a & (2^k - 1)` when `a >= 0` is proven.
 //   2(c) Fold `a % b` -> `a` and `a / b` -> `0` when `0 <= a < b` is proven.
 // Every rewrite is gated on an independent post-fixed-point verification (`ultra_range_verify_fn`).
 // `stats` (optional, may be 0): [0]=bce_elided, [1]=divmod_pow2, [2]=mod_id, [3]=loops_ver, [4]=hoisted, [5]=rec_split, [6]=verify_err.
 fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_fn:vec, done:vec) effects(read,write,alloc,trap)
+  // Step 0(a): Hoist frozen `(len, ptr)` before range analysis on non-recursive functions so
+  // `while i < bytes_len s` becomes a canonical loop header visible to range analysis & versioning.
+  n_hoist_pre = 0
+  cv0:vec = u.code
+  fpc0:vec = u.fn_pc
+  fepc0:vec = u.fn_end_pc
+  if fid >= 0 && fid < u.fn_count
+    has_self_call = 0
+    p0 = fpc0[fid]
+    e0 = fepc0[fid]
+    while p0 < e0
+      if cv0[p0] == 29 && cv0[p0 + 2] == fid
+        has_self_call = 1
+        break
+      end
+      p0 += 4
+    end
+    if has_self_call == 0
+      n_hoist_pre = __ur_hoist_frozen_fn u fid effects
+      if stats != 0; stats[4] = stats[4] + n_hoist_pre; end
+    end
+  end
+
+  // Step 0(b): Single-predecessor fallthrough CSE (propagates refined bounds to duplicate index exprs).
+  __ur_cse_local_fn u fid effects
+
   res:UltraRangeResult = ultra_range_analyze_fn u fid effects
   if res.valid == 0
-    return 0
+    return n_hoist_pre
   end
   if (ultra_range_verify_fn u fid effects res) == 0
     if stats != 0; stats[6] = stats[6] + 1; end
-    return if verify_mode != 0 then (-1) else 0 end
+    return if verify_mode != 0 then (-1) else n_hoist_pre end
   end
 
   cv:vec = u.code
@@ -2746,6 +3261,8 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
 
   rew_kind = array i64 n_insns
   rew_imm = array i64 n_insns
+  fresh_arr = array i64 nl
+  __ur_find_fresh_arrays u fid fresh_arr
   n_expand = 0
   n_bce = 0
   n_pow2 = 0
@@ -2820,7 +3337,7 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
         end
       end
 
-      __ur_step_insn u effects op dst a b nl lo hi zmask sym_h sym_k sym_off arg_slots sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb
+      __ur_step_insn u effects op dst a b nl fresh_arr lo hi zmask sym_h sym_k sym_off arg_slots sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb
     end
   end
 
@@ -2930,7 +3447,7 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
     end
   end
 
-  return n_bce + n_pow2 + n_mod_id + n_ver + n_hoist + n_rec
+  return n_hoist_pre + n_bce + n_pow2 + n_mod_id + n_ver + n_hoist + n_rec
 
 fn ultra_opt_range_fn (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode) effects(read,write,alloc,trap)
   return __ur_opt_fn_ex u fid effects stats verify_mode 0 0
