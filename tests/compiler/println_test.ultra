@@ -1,0 +1,260 @@
+// Stack-buffered println/print_i64 & buffered stdout tests:
+// - Exact i64 formatting parity (0, +-1, powers of 10, INT64_MIN, INT64_MAX)
+// - Interleaved print/println/print_i64/strings/bytes/io_write(1)/io_write(2)
+// - Buffer boundary (4095/4096/4097B), >4 KiB direct-write bypass, flush-on-exit & exit(0)
+// - Zero heap/arena growth in pure println loops
+// - VM, native ARM64/x86-64/RISC-V/PE/Wasm/WASI/C99 emission & live output parity
+
+use std/alloc
+use compiler/ir
+use compiler/wasm
+use compiler/arm64
+use compiler/x86_64
+use compiler/riscv64
+use compiler/c99
+use binfmt/wasm
+use binfmt/elf
+use binfmt/x86_64
+use binfmt/pe
+
+fn _pt_append_i64_expected (dst:bytes, v, with_nl) effects(read,write,alloc)
+  bytes_push_i64 dst v
+  if with_nl != 0
+    bytes_push_u8 dst 10
+  end
+  return 0
+end
+
+test println_vm_edge_values_and_print_no_newline
+  src = bytes_new 1024
+  bytes_push src "fn main () -> i64 effects(io)\n"
+  bytes_push src "  min64 = (-9223372036854775807) - 1\n"
+  bytes_push src "  max64 = 9223372036854775807\n"
+  bytes_push src "  println 0\n"
+  bytes_push src "  println 1\n"
+  bytes_push src "  println (-1)\n"
+  bytes_push src "  println 9\n"
+  bytes_push src "  println 10\n"
+  bytes_push src "  println (-10)\n"
+  bytes_push src "  println 99\n"
+  bytes_push src "  println 100\n"
+  bytes_push src "  println min64\n"
+  bytes_push src "  println max64\n"
+  bytes_push src "  print 123\n"
+  bytes_push src "  print (-456)\n"
+  bytes_push src "  println 789\n"
+  bytes_push src "  print_i64 42\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  rc = ultra_call0 u "main" 4
+  assert_eq rc 0
+  ob:bytes = u.out_buf
+  exp = "0\n1\n-1\n9\n10\n-10\n99\n100\n-9223372036854775808\n9223372036854775807\n123-456789\n42\n"
+  assert_eq (bytes_len ob) (str_len exp)
+  assert_eq (mem_eq (bytes_ptr ob) exp (bytes_len ob)) 1
+end
+
+test println_zero_heap_and_arena_growth
+  // Verify pure println loops do not allocate on the bump slab or active custom arena.
+  // Redirect via a child binary so test runner stdout stays clean!
+  src = bytes_new 1024
+  bytes_push src "use std/alloc\n"
+  bytes_push src "fn main () -> i64 effects(read,write,alloc,io)\n"
+  bytes_push src "  // 1. Default bump slab: probe stride must stay identical across 600 printlns\n"
+  bytes_push src "  p0 = buf_alloc 8\n"
+  bytes_push src "  p1 = buf_alloc 8\n"
+  bytes_push src "  stride = p1 - p0\n"
+  bytes_push src "  for i in 0..600\n"
+  bytes_push src "    println (i * 1000003 - 500000)\n"
+  bytes_push src "  end\n"
+  bytes_push src "  p2 = buf_alloc 8\n"
+  bytes_push src "  if (p2 - p1) != stride; return 11; end\n"
+  bytes_push src "  // 2. Active custom Arena: arena_used must stay strictly 0 across print + println\n"
+  bytes_push src "  ar:Arena = arena_new 4096\n"
+  bytes_push src "  a:Alloc = arena_alloc ar\n"
+  bytes_push src "  prev = alloc_set a\n"
+  bytes_push src "  for i in 0..200\n"
+  bytes_push src "    print i\n"
+  bytes_push src "    println (-i)\n"
+  bytes_push src "  end\n"
+  bytes_push src "  alloc_set prev\n"
+  bytes_push src "  if (arena_used ar) != 0; return 22; end\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "end\n"
+
+  // Write, compile to host native binary, execute with stdout redirected to /dev/null
+  p_src = "/tmp/ultra_pt_zero_alloc.ultra"
+  p_bin = "/tmp/ultra_pt_zero_alloc.bin"
+  assert_eq (file_write p_src (str_len p_src) (bytes_ptr src) (bytes_len src)) 0
+
+  cmd_b = bytes_new 256
+  bytes_push cmd_b "ultrac build "
+  bytes_push cmd_b p_src (str_len p_src)
+  bytes_push cmd_b " --native --verify-opt -o "
+  bytes_push cmd_b p_bin (str_len p_bin)
+  assert_eq (proc_exec (bytes_ptr cmd_b) (bytes_len cmd_b) 0) 0
+
+  cmd_r = bytes_new 256
+  bytes_push cmd_r p_bin (str_len p_bin)
+  bytes_push cmd_r " >/dev/null"
+  assert_eq (proc_exec (bytes_ptr cmd_r) (bytes_len cmd_r) 0) 0
+
+  path_remove p_src (str_len p_src)
+  path_remove p_bin (str_len p_bin)
+end
+
+test println_native_exact_output_boundaries_exit_and_stderr_order
+  // Child program exercises:
+  // 1. Edge i64 values (0, +-1, powers of 10, INT64_MIN, INT64_MAX)
+  // 2. Interleaved print (no nl), println (i64/str/bytes), print_i64, io_write(1)
+  // 3. Exact 4096-byte buffer boundary crossings (4095, 4096, 4097) + >4096B bypass write
+  // 4. Interleaved stderr write (must flush stdout first!)
+  // 5. Trailing partial buffered output flushed on explicit exit(0)
+  src = bytes_new 4096
+  bytes_push src "fn main () -> i64 effects(read,write,alloc,io,trap)\n"
+  bytes_push src "  min64 = (-9223372036854775807) - 1\n"
+  bytes_push src "  max64 = 9223372036854775807\n"
+  bytes_push src "  println 0\n"
+  bytes_push src "  println 1\n"
+  bytes_push src "  println (-1)\n"
+  bytes_push src "  println min64\n"
+  bytes_push src "  println max64\n"
+  bytes_push src "  p10 = 1\n"
+  bytes_push src "  for k in 0..19\n"
+  bytes_push src "    println p10\n"
+  bytes_push src "    if k < 18; p10 = p10 * 10; end\n"
+  bytes_push src "  end\n"
+  bytes_push src "  print 100\n"
+  bytes_push src "  print \",\"\n"
+  bytes_push src "  println (-200)\n"
+  bytes_push src "  print_i64 300\n"
+  bytes_push src "  // Cross 4096-byte buffer boundary multiple times with small writes\n"
+  bytes_push src "  for i in 0..600\n"
+  bytes_push src "    println (i * 17 - 5000)\n"
+  bytes_push src "  end\n"
+  bytes_push src "  // Large >4096B write directly to stdout, surrounded by small buffered writes\n"
+  bytes_push src "  print \"PRE:\"\n"
+  bytes_push src "  big = bytes_new 5000\n"
+  bytes_push src "  for i in 0..5000\n"
+  bytes_push src "    bytes_push_u8 big (65 + (i % 26))\n"
+  bytes_push src "  end\n"
+  bytes_push src "  io_write 1 (bytes_ptr big) (bytes_len big)\n"
+  bytes_push src "  println \":POST\"\n"
+  bytes_push src "  // Ordering check: buffered stdout before stderr write\n"
+  bytes_push src "  print \"BEFORE_ERR\"\n"
+  bytes_push src "  io_write_err \"ERR_MARK\" 8\n"
+  bytes_push src "  // Trailing partial write flushed via explicit exit(0)\n"
+  bytes_push src "  print \"_TAIL_EXIT\"\n"
+  bytes_push src "  exit 0\n"
+  bytes_push src "  return 1\n"
+  bytes_push src "end\n"
+
+  // Build expected stdout + stderr merged stream (2>&1)
+  exp = bytes_new 16384
+  _pt_append_i64_expected exp 0 1
+  _pt_append_i64_expected exp 1 1
+  _pt_append_i64_expected exp (-1) 1
+  _pt_append_i64_expected exp ((-9223372036854775807) - 1) 1
+  _pt_append_i64_expected exp 9223372036854775807 1
+  p10 = 1
+  for k in 0..19
+    _pt_append_i64_expected exp p10 1
+    if k < 18; p10 = p10 * 10; end
+  end
+  bytes_push exp "100,-200\n300\n"
+  for i in 0..600
+    _pt_append_i64_expected exp (i * 17 - 5000) 1
+  end
+  bytes_push exp "PRE:"
+  for i in 0..5000
+    bytes_push_u8 exp (65 + (i % 26))
+  end
+  bytes_push exp ":POST\n"
+  bytes_push exp "BEFORE_ERR"
+  bytes_push exp "ERR_MARK"
+  bytes_push exp "_TAIL_EXIT"
+
+  p_src = "/tmp/ultra_pt_e2e.ultra"
+  p_bin = "/tmp/ultra_pt_e2e.bin"
+  assert_eq (file_write p_src (str_len p_src) (bytes_ptr src) (bytes_len src)) 0
+
+  cmd_b = bytes_new 256
+  bytes_push cmd_b "ultrac build "
+  bytes_push cmd_b p_src (str_len p_src)
+  bytes_push cmd_b " --native --verify-opt -o "
+  bytes_push cmd_b p_bin (str_len p_bin)
+  assert_eq (proc_exec (bytes_ptr cmd_b) (bytes_len cmd_b) 0) 0
+
+  got = bytes_new 16384
+  cmd_r = bytes_new 256
+  bytes_push cmd_r p_bin (str_len p_bin)
+  bytes_push cmd_r " 2>&1"
+  assert_eq (proc_exec (bytes_ptr cmd_r) (bytes_len cmd_r) got) 0
+
+  assert_eq (bytes_len got) (bytes_len exp)
+  assert_eq (mem_eq (bytes_ptr got) (bytes_ptr exp) (bytes_len exp)) 1
+
+  path_remove p_src (str_len p_src)
+  path_remove p_bin (str_len p_bin)
+end
+
+test println_all_backends_emit_and_validate
+  src = bytes_new 1024
+  bytes_push src "fn main () -> i64 effects(read,write,alloc,io)\n"
+  bytes_push src "  min64 = (-9223372036854775807) - 1\n"
+  bytes_push src "  print 12\n"
+  bytes_push src "  println 34\n"
+  bytes_push src "  println min64\n"
+  bytes_push src "  print_i64 56\n"
+  bytes_push src "  io_write_err \"e\" 1\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "end\n"
+
+  // 1. Wasm + WASI structural validation
+  u_w = ultra_new
+  assert_eq (ultra_compile u_w (bytes_ptr src) (bytes_len src)) 1
+  wb = ultra_emit_native_wasm u_w
+  assert ((bytes_len wb) > 32)
+  assert_eq (wasm_validate_basic (bytes_ptr wb) (bytes_len wb)) 1
+
+  u_wasi = ultra_new
+  assert_eq (ultra_compile u_wasi (bytes_ptr src) (bytes_len src)) 1
+  wasib = ultra_emit_native_wasi u_wasi
+  assert ((bytes_len wasib) > 64)
+  assert_eq (wasm_validate_basic (bytes_ptr wasib) (bytes_len wasib)) 1
+
+  // 2. Linux ARM64 ELF
+  u_a = ultra_new
+  assert_eq (ultra_compile u_a (bytes_ptr src) (bytes_len src)) 1
+  ultra_set_verify_opt u_a 1
+  ab = ultra_emit_native_arm64_os u_a 1
+  assert_eq (elf_validate_arm64 (bytes_ptr ab) (bytes_len ab)) 1
+
+  // 3. Linux x86-64 ELF
+  u_x = ultra_new
+  assert_eq (ultra_compile u_x (bytes_ptr src) (bytes_len src)) 1
+  ultra_set_verify_opt u_x 1
+  xb = ultra_emit_native_x86_64 u_x
+  assert_eq (elf_validate_x86_64 (bytes_ptr xb) (bytes_len xb)) 1
+
+  // 4. Windows x86-64 PE
+  u_pe = ultra_new
+  assert_eq (ultra_compile u_pe (bytes_ptr src) (bytes_len src)) 1
+  peb = ultra_emit_native_pe_x86_64 u_pe
+  assert_eq (pe_validate_x86_64 (bytes_ptr peb) (bytes_len peb)) 1
+
+  // 5. Linux RISC-V 64 ELF
+  u_r = ultra_new
+  assert_eq (ultra_compile u_r (bytes_ptr src) (bytes_len src)) 1
+  rb = ultra_emit_native_riscv64 u_r
+  assert_eq (elf_validate_riscv64 (bytes_ptr rb) (bytes_len rb)) 1
+
+  // 6. C99 emission
+  u_c = ultra_new
+  assert_eq (ultra_compile u_c (bytes_ptr src) (bytes_len src)) 1
+  cb = ultra_emit_c u_c
+  assert ((bytes_len cb) > 1024)
+end

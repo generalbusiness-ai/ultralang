@@ -49,6 +49,7 @@ struct __UX64
   heap_unmap_nr: i64 // Zero keeps Windows on conservative same-slab reclamation.
   verify_opt: i64
   active_alloc_off: i64
+  stdout_off: i64
   rt_need: i64
   rt_done: i64
   rt_changed: i64
@@ -99,13 +100,56 @@ fn __nx_rt_scan_calls (nx:__UX64, from_idx) effects(read,write)
     tf = cf[i]
     if tf < 0
       rid = 0 - tf
-      if rid > 0 && rid < 113 && rn[rid] == 0
+      if rid > 0 && rid < 115 && rn[rid] == 0
         rn[rid] = 1
         if rd[rid] == 0; nx.rt_changed = 1; end
       end
     end
   end
   return nc
+
+fn __nx_live_needs_stdout (u:UltraEnv, live_fn:vec, is_test) effects(read)
+  if is_test != 0; return 1; end
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  nf = u.fn_count
+  for f in 0..nf
+    if live_fn[f] != 0
+      pc = fpc[f]
+      epc = fepc[f]
+      while pc < epc
+        op = cv[pc]
+        if op == 33
+          return 1
+        elif op == 45
+          bid = cv[pc + 2]
+          if bid == 45 || bid == 68; return 1; end
+        end
+        pc += 4
+      end
+    end
+  end
+  return 0
+
+fn __nx_live_uses_threads (u:UltraEnv, live_fn:vec) effects(read)
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  nf = u.fn_count
+  for f in 0..nf
+    if live_fn[f] != 0
+      pc = fpc[f]
+      epc = fepc[f]
+      while pc < epc
+        if cv[pc] == 45 && (cv[pc + 2] == 117 || cv[pc + 2] == 118)
+          return 1
+        end
+        pc += 4
+      end
+    end
+  end
+  return 0
 
 fn __nx_live_needs_slab (u:UltraEnv, live_fn:vec, is_test, is_windows) effects(read)
   if is_test != 0 || is_windows != 0 || u.reg_count > 0; return 1; end
@@ -119,11 +163,11 @@ fn __nx_live_needs_slab (u:UltraEnv, live_fn:vec, is_test, is_windows) effects(r
       epc = fepc[f]
       while pc < epc
         op = cv[pc]
-        if op == 31 || op == 32 || op == 34 || op == 44 || op == 46 || (op >= 53 && op <= 61)
+        if op == 31 || op == 32 || op == 33 || op == 34 || op == 44 || op == 46 || (op >= 53 && op <= 61)
           return 1
         elif op == 45
           bid = cv[pc + 2]
-          ok_ns = if bid == 45 || bid == 56 || bid == 62 || (bid >= 31 && bid <= 36) || (bid >= 38 && bid <= 43) || (bid >= 80 && bid <= 82) || bid == 87 || bid == 88 || (bid >= 92 && bid <= 94) || (bid >= 200 && bid <= 211) then 1 else 0 end
+          ok_ns = if bid == 56 || bid == 62 || (bid >= 31 && bid <= 36) || (bid >= 38 && bid <= 43) || (bid >= 80 && bid <= 82) || bid == 87 || bid == 88 || (bid >= 92 && bid <= 94) || (bid >= 200 && bid <= 211) then 1 else 0 end
           if ok_ns == 0; return 1; end
         end
         pc += 4
@@ -918,17 +962,21 @@ fn __nx_emit_runtime (nx:__UX64) // @effects(read,write,alloc)
   x64_mov_ri32 code (X64_R10) 1
   x64_neg_r code (X64_RAX)
   x64_patch_rel32 code j_fi_pos (bytes_len code)
-  // Fill digits backwards into [rsp + 0..31] using unsigned div by 10 (handles INT64_MIN cleanly!)
+  // Fill digits backwards into [rsp + 0..31] using unsigned magic /10 (handles INT64_MIN cleanly!)
   x64_mov_ri32 code (X64_RCX) 32
-  x64_mov_ri32 code (X64_R11) 10
+  x64_mov_ri code (X64_R11) (-3689348814741910323)
   fi_lp = bytes_len code
-  x64_mov_ri32 code (X64_RDX) 0
-  x64_div_r code (X64_R11)
-  x64_add_ri32 code (X64_RDX) 48
+  x64_mov_rr code (X64_RSI) (X64_RAX)
+  x64_mul_r code (X64_R11)
+  x64_shr_imm code (X64_RDX) 3
+  x64_mov_rr code (X64_RAX) (X64_RDX)
+  x64_imul_rri32 code (X64_RDX) (X64_RDX) 10
+  x64_sub_rr code (X64_RSI) (X64_RDX)
+  x64_add_ri32 code (X64_RSI) 48
   x64_sub_ri32 code (X64_RCX) 1
   x64_mov_rr code (X64_RDI) (X64_RSP)
   x64_add_rr code (X64_RDI) (X64_RCX)
-  x64_store_u8 code (X64_RDI) 0 (X64_RDX)
+  x64_store_u8 code (X64_RDI) 0 (X64_RSI)
   x64_test_rr code (X64_RAX) (X64_RAX)
   j_fi_more = x64_jcc_rel32 code (X64_CC_NE) 0
   x64_patch_rel32 code j_fi_more fi_lp
@@ -998,23 +1046,55 @@ fn __nx_emit_runtime (nx:__UX64) // @effects(read,write,alloc)
   x64_ret code
   end
 
-  // --- rid 10: __xrt_print_i64(rdi=val) -> 0 ---
+  // --- rid 10: __xrt_print_i64(rdi=val, rsi=nl) -> 0 (stack-buffered, magic /10, zero heap alloc) ---
   if (__nx_rt_take nx 10) != 0
   rto[10] = bytes_len code
   x64_push_r code (X64_RBP)
   x64_mov_rr code (X64_RBP) (X64_RSP)
   x64_sub_ri32 code (X64_RSP) 32
-  x64_mov_rr code (X64_RSI) (X64_RSP)
-  x64_mov_ri32 code (X64_RDX) 30
-  __nx_emit_call nx (-8)
-  x64_mov_rr code (X64_RCX) (X64_RSP)
-  x64_add_rr code (X64_RCX) (X64_RAX)
+  x64_mov_ri32 code (X64_RCX) 32
+  x64_test_rr code (X64_RSI) (X64_RSI)
+  j_xp_nonl = x64_jcc_rel32 code (X64_CC_E) 0
+  x64_mov_ri32 code (X64_RCX) 31
   x64_mov_ri32 code (X64_RDX) 10
-  x64_store_u8 code (X64_RCX) 0 (X64_RDX)
-  x64_add_ri32 code (X64_RAX) 1
-  x64_mov_ri32 code (X64_RDI) 1
+  x64_store_u8 code (X64_RSP) 31 (X64_RDX)
+  x64_patch_rel32 code j_xp_nonl (bytes_len code)
+  x64_mov_rr code (X64_RAX) (X64_RDI)
+  x64_mov_ri32 code (X64_R10) 0
+  x64_cmp_ri32 code (X64_RAX) 0
+  j_xp_pos = x64_jcc_rel32 code (X64_CC_GE) 0
+  x64_mov_ri32 code (X64_R10) 1
+  x64_neg_r code (X64_RAX)
+  x64_patch_rel32 code j_xp_pos (bytes_len code)
+  x64_mov_ri code (X64_R11) (-3689348814741910323)
+  xp_lp = bytes_len code
+  x64_mov_rr code (X64_R8) (X64_RAX)
+  x64_mul_r code (X64_R11)
+  x64_shr_imm code (X64_RDX) 3
+  x64_mov_rr code (X64_RAX) (X64_RDX)
+  x64_imul_rri32 code (X64_RDX) (X64_RDX) 10
+  x64_sub_rr code (X64_R8) (X64_RDX)
+  x64_add_ri32 code (X64_R8) 48
+  x64_sub_ri32 code (X64_RCX) 1
+  x64_mov_rr code (X64_RDI) (X64_RSP)
+  x64_add_rr code (X64_RDI) (X64_RCX)
+  x64_store_u8 code (X64_RDI) 0 (X64_R8)
+  x64_test_rr code (X64_RAX) (X64_RAX)
+  j_xp_more = x64_jcc_rel32 code (X64_CC_NE) 0
+  x64_patch_rel32 code j_xp_more xp_lp
+  x64_test_rr code (X64_R10) (X64_R10)
+  j_xp_nneg = x64_jcc_rel32 code (X64_CC_E) 0
+  x64_sub_ri32 code (X64_RCX) 1
+  x64_mov_rr code (X64_RDI) (X64_RSP)
+  x64_add_rr code (X64_RDI) (X64_RCX)
+  x64_mov_ri32 code (X64_RDX) 45
+  x64_store_u8 code (X64_RDI) 0 (X64_RDX)
+  x64_patch_rel32 code j_xp_nneg (bytes_len code)
   x64_mov_rr code (X64_RSI) (X64_RSP)
-  x64_mov_rr code (X64_RDX) (X64_RAX)
+  x64_add_rr code (X64_RSI) (X64_RCX)
+  x64_mov_ri32 code (X64_RDX) 32
+  x64_sub_rr code (X64_RDX) (X64_RCX)
+  x64_mov_ri32 code (X64_RDI) 1
   __nx_emit_call nx (-18)
   x64_add_ri32 code (X64_RSP) 32
   x64_pop_r code (X64_RBP)
@@ -1270,6 +1350,124 @@ fn __nx_emit_runtime (nx:__UX64) // @effects(read,write,alloc)
   x64_ret code
   end
 
+  // --- rid 113: __xrt_io_write_raw(rdi=fd, rsi=ptr, rdx=len) -> rax=written ---
+  if nx.stdout_off != 0 && (__nx_rt_take nx 113) != 0
+  rto[113] = bytes_len code
+  x64_test_rr code (X64_RSI) (X64_RSI)
+  j_iwr0 = x64_jcc_rel32 code (X64_CC_E) 0
+  x64_cmp_ri32 code (X64_RDX) 0
+  j_iwr1 = x64_jcc_rel32 code (X64_CC_LE) 0
+  x64_push_r code (X64_RBP)
+  x64_mov_rr code (X64_RBP) (X64_RSP)
+  x64_push_r code (X64_RBX)
+  x64_push_r code (X64_R12)
+  x64_push_r code (X64_R13)
+  x64_push_r code (X64_R14)
+  x64_mov_rr code (X64_RBX) (X64_RDI)
+  x64_mov_rr code (X64_R12) (X64_RSI)
+  x64_mov_rr code (X64_R13) (X64_RDX)
+  x64_mov_ri32 code (X64_R14) 0
+  if nx.is_windows != 0
+    x64_sub_ri32 code (X64_RSP) 0x40
+    x64_cmp_ri32 code (X64_RBX) 1
+    j_iwr_not1 = x64_jcc_rel32 code (X64_CC_NE) 0
+    x64_mov_ri32 code (X64_RCX) (PE_STD_OUTPUT_HANDLE)
+    __nx_emit_iat_call nx (PE_IMP_GET_STD_HANDLE)
+    x64_mov_rr code (X64_RBX) (X64_RAX)
+    j_iwr_hgot1 = x64_jmp_rel32 code 0
+    x64_patch_rel32 code j_iwr_not1 (bytes_len code)
+    x64_cmp_ri32 code (X64_RBX) 2
+    j_iwr_not2 = x64_jcc_rel32 code (X64_CC_NE) 0
+    x64_mov_ri32 code (X64_RCX) (PE_STD_ERROR_HANDLE)
+    __nx_emit_iat_call nx (PE_IMP_GET_STD_HANDLE)
+    x64_mov_rr code (X64_RBX) (X64_RAX)
+    iwr_hready = bytes_len code
+    x64_patch_rel32 code j_iwr_hgot1 iwr_hready
+    x64_patch_rel32 code j_iwr_not2 iwr_hready
+    iwr_lp = bytes_len code
+    x64_cmp_rr code (X64_R14) (X64_R13)
+    j_iwr_done = x64_jcc_rel32 code (X64_CC_GE) 0
+    x64_mov_rr code (X64_RCX) (X64_RBX)
+    x64_mov_rr code (X64_RDX) (X64_R12)
+    x64_add_rr code (X64_RDX) (X64_R14)
+    x64_mov_rr code (X64_R8) (X64_R13)
+    x64_sub_rr code (X64_R8) (X64_R14)
+    x64_mov_rr code (X64_R9) (X64_RSP)
+    x64_add_ri32 code (X64_R9) 0x28
+    x64_xor_rr code (X64_RAX) (X64_RAX)
+    x64_store_i64 code (X64_RSP) 0x20 (X64_RAX)
+    x64_store_i64 code (X64_RSP) 0x28 (X64_RAX)
+    __nx_emit_iat_call nx (PE_IMP_WRITE_FILE)
+    x64_test_rr code (X64_RAX) (X64_RAX)
+    j_iwr_err = x64_jcc_rel32 code (X64_CC_E) 0
+    x64_load_u32 code (X64_RAX) (X64_RSP) 0x28
+    x64_test_rr code (X64_RAX) (X64_RAX)
+    j_iwr_err2 = x64_jcc_rel32 code (X64_CC_E) 0
+    x64_add_rr code (X64_R14) (X64_RAX)
+    j_iwr_b = x64_jmp_rel32 code 0
+    x64_patch_rel32 code j_iwr_b iwr_lp
+    iwr_exit = bytes_len code
+    x64_patch_rel32 code j_iwr_done iwr_exit
+    x64_patch_rel32 code j_iwr_err iwr_exit
+    x64_patch_rel32 code j_iwr_err2 iwr_exit
+    x64_add_ri32 code (X64_RSP) 0x40
+  else
+    iwr_lp = bytes_len code
+    x64_cmp_rr code (X64_R14) (X64_R13)
+    j_iwr_done = x64_jcc_rel32 code (X64_CC_GE) 0
+    x64_mov_ri32 code (X64_RAX) (X64_SYS_WRITE)
+    x64_mov_rr code (X64_RDI) (X64_RBX)
+    x64_mov_rr code (X64_RSI) (X64_R12)
+    x64_add_rr code (X64_RSI) (X64_R14)
+    x64_mov_rr code (X64_RDX) (X64_R13)
+    x64_sub_rr code (X64_RDX) (X64_R14)
+    x64_syscall code
+    x64_cmp_ri32 code (X64_RAX) (-4)
+    j_iwr_eintr = x64_jcc_rel32 code (X64_CC_E) 0
+    x64_patch_rel32 code j_iwr_eintr iwr_lp
+    x64_cmp_ri32 code (X64_RAX) 0
+    j_iwr_err = x64_jcc_rel32 code (X64_CC_LE) 0
+    x64_add_rr code (X64_R14) (X64_RAX)
+    j_iwr_b = x64_jmp_rel32 code 0
+    x64_patch_rel32 code j_iwr_b iwr_lp
+    iwr_exit = bytes_len code
+    x64_patch_rel32 code j_iwr_done iwr_exit
+    x64_patch_rel32 code j_iwr_err iwr_exit
+  end
+  x64_mov_rr code (X64_RAX) (X64_R14)
+  x64_pop_r code (X64_R14)
+  x64_pop_r code (X64_R13)
+  x64_pop_r code (X64_R12)
+  x64_pop_r code (X64_RBX)
+  x64_pop_r code (X64_RBP)
+  x64_ret code
+  iwr_z = bytes_len code
+  x64_patch_rel32 code j_iwr0 iwr_z
+  x64_patch_rel32 code j_iwr1 iwr_z
+  x64_mov_ri32 code (X64_RAX) 0
+  x64_ret code
+  end
+
+  // --- rid 114: __xrt_stdout_flush() -> 0 ---
+  if nx.stdout_off != 0 && (__nx_rt_take nx 114) != 0
+  rto[114] = bytes_len code
+  x64_load_i64 code (X64_RDX) (X64_R15) nx.stdout_off
+  x64_cmp_ri32 code (X64_RDX) 0
+  j_xsf_empty = x64_jcc_rel32 code (X64_CC_LE) 0
+  x64_push_r code (X64_RBP)
+  x64_mov_rr code (X64_RBP) (X64_RSP)
+  x64_xor_rr code (X64_RAX) (X64_RAX)
+  x64_store_i64 code (X64_R15) nx.stdout_off (X64_RAX)
+  x64_mov_ri32 code (X64_RDI) 1
+  x64_mov_rr code (X64_RSI) (X64_R15)
+  x64_add_ri32 code (X64_RSI) (nx.stdout_off + 16)
+  __nx_emit_call nx (-113)
+  x64_pop_r code (X64_RBP)
+  x64_patch_rel32 code j_xsf_empty (bytes_len code)
+  x64_xor_rr code (X64_RAX) (X64_RAX)
+  x64_ret code
+  end
+
   // --- rid 18: __xrt_io_write(rdi=fd, rsi=ptr, rdx=len) -> rax=written ---
   if (__nx_rt_take nx 18) != 0
   rto[18] = bytes_len code
@@ -1277,6 +1475,156 @@ fn __nx_emit_runtime (nx:__UX64) // @effects(read,write,alloc)
   j_iw0 = x64_jcc_rel32 code (X64_CC_E) 0
   x64_cmp_ri32 code (X64_RDX) 0
   j_iw1 = x64_jcc_rel32 code (X64_CC_LE) 0
+  if nx.stdout_off != 0
+    x64_cmp_ri32 code (X64_RDI) 1
+    j_xiw_stdout = x64_jcc_rel32 code (X64_CC_E) 0
+    // fd != 1: if fd == 2 and stdout buffered, flush stdout first
+    x64_push_r code (X64_RBP)
+    x64_mov_rr code (X64_RBP) (X64_RSP)
+    x64_cmp_ri32 code (X64_RDI) 2
+    j_xiw_not2 = x64_jcc_rel32 code (X64_CC_NE) 0
+    x64_load_i64 code (X64_RAX) (X64_R15) nx.stdout_off
+    x64_test_rr code (X64_RAX) (X64_RAX)
+    j_xiw_nofl2 = x64_jcc_rel32 code (X64_CC_E) 0
+    x64_push_r code (X64_RDI)
+    x64_push_r code (X64_RSI)
+    x64_push_r code (X64_RDX)
+    x64_sub_ri32 code (X64_RSP) 8
+    __nx_emit_call nx (-114)
+    x64_add_ri32 code (X64_RSP) 8
+    x64_pop_r code (X64_RDX)
+    x64_pop_r code (X64_RSI)
+    x64_pop_r code (X64_RDI)
+    xiw_do_raw = bytes_len code
+    x64_patch_rel32 code j_xiw_not2 xiw_do_raw
+    x64_patch_rel32 code j_xiw_nofl2 xiw_do_raw
+    __nx_emit_call nx (-113)
+    x64_pop_r code (X64_RBP)
+    x64_ret code
+
+    // fd == 1: 4 KiB buffered stdout (line-buffered on TTY, fully buffered on pipe/file)
+    x64_patch_rel32 code j_xiw_stdout (bytes_len code)
+    x64_push_r code (X64_RBP)
+    x64_mov_rr code (X64_RBP) (X64_RSP)
+    x64_push_r code (X64_RBX)
+    x64_push_r code (X64_R12)
+    x64_mov_rr code (X64_RBX) (X64_RSI)
+    x64_mov_rr code (X64_R12) (X64_RDX)
+    x64_load_i64 code (X64_RAX) (X64_R15) (nx.stdout_off + 8)
+    x64_test_rr code (X64_RAX) (X64_RAX)
+    j_xiw_mok = x64_jcc_rel32 code (X64_CC_NE) 0
+    if nx.is_windows != 0
+      x64_mov_ri32 code (X64_RAX) 1
+      x64_store_i64 code (X64_R15) (nx.stdout_off + 8) (X64_RAX)
+    elif nx.os_abi == (TD_OS_MACOS)
+      x64_sub_ri32 code (X64_RSP) 128
+      x64_mov_ri32 code (X64_RAX) (0x2000036)
+      x64_mov_ri32 code (X64_RDI) 1
+      x64_mov_ri code (X64_RSI) 0x40487413
+      x64_mov_rr code (X64_RDX) (X64_RSP)
+      x64_syscall code
+      x64_mov_ri32 code (X64_RCX) 2
+      x64_mov_ri32 code (X64_RAX) 1
+      x64_cmovcc code (X64_CC_AE) (X64_RAX) (X64_RCX)
+      x64_store_i64 code (X64_R15) (nx.stdout_off + 8) (X64_RAX)
+      x64_add_ri32 code (X64_RSP) 128
+    else
+      x64_sub_ri32 code (X64_RSP) 128
+      x64_mov_ri32 code (X64_RAX) 16
+      x64_mov_ri32 code (X64_RDI) 1
+      x64_mov_ri32 code (X64_RSI) 0x5401
+      x64_mov_rr code (X64_RDX) (X64_RSP)
+      x64_syscall code
+      x64_test_rr code (X64_RAX) (X64_RAX)
+      x64_mov_ri32 code (X64_RCX) 2
+      x64_mov_ri32 code (X64_RAX) 1
+      x64_cmovcc code (X64_CC_E) (X64_RAX) (X64_RCX)
+      x64_store_i64 code (X64_R15) (nx.stdout_off + 8) (X64_RAX)
+      x64_add_ri32 code (X64_RSP) 128
+    end
+    x64_patch_rel32 code j_xiw_mok (bytes_len code)
+    x64_load_i64 code (X64_RCX) (X64_R15) nx.stdout_off
+    x64_mov_rr code (X64_RDX) (X64_RCX)
+    x64_add_rr code (X64_RDX) (X64_R12)
+    x64_cmp_ri32 code (X64_RDX) 4096
+    j_xiw_fits = x64_jcc_rel32 code (X64_CC_LE) 0
+    x64_test_rr code (X64_RCX) (X64_RCX)
+    j_xiw_fl_skip = x64_jcc_rel32 code (X64_CC_E) 0
+    __nx_emit_call nx (-114)
+    x64_xor_rr code (X64_RCX) (X64_RCX)
+    x64_patch_rel32 code j_xiw_fl_skip (bytes_len code)
+    x64_cmp_ri32 code (X64_R12) 4096
+    j_xiw_fits2 = x64_jcc_rel32 code (X64_CC_L) 0
+    x64_mov_ri32 code (X64_RDI) 1
+    x64_mov_rr code (X64_RSI) (X64_RBX)
+    x64_mov_rr code (X64_RDX) (X64_R12)
+    __nx_emit_call nx (-113)
+    x64_pop_r code (X64_R12)
+    x64_pop_r code (X64_RBX)
+    x64_pop_r code (X64_RBP)
+    x64_ret code
+
+    // Copy r12 bytes from rbx into [r15 + stdout_off + 16 + rcx]
+    xiw_fits_lbl = bytes_len code
+    x64_patch_rel32 code j_xiw_fits xiw_fits_lbl
+    x64_patch_rel32 code j_xiw_fits2 xiw_fits_lbl
+    x64_mov_rr code (X64_RDI) (X64_R15)
+    x64_add_ri32 code (X64_RDI) (nx.stdout_off + 16)
+    x64_add_rr code (X64_RDI) (X64_RCX)
+    x64_mov_rr code (X64_RSI) (X64_RBX)
+    x64_mov_rr code (X64_R8) (X64_R12)
+    xiw_cp8 = bytes_len code
+    x64_cmp_ri32 code (X64_R8) 8
+    j_xiw_cp1 = x64_jcc_rel32 code (X64_CC_L) 0
+    x64_load_i64 code (X64_RAX) (X64_RSI) 0
+    x64_store_i64 code (X64_RDI) 0 (X64_RAX)
+    x64_add_ri32 code (X64_RSI) 8
+    x64_add_ri32 code (X64_RDI) 8
+    x64_sub_ri32 code (X64_R8) 8
+    j_xiw_cp8b = x64_jmp_rel32 code 0
+    x64_patch_rel32 code j_xiw_cp8b xiw_cp8
+    x64_patch_rel32 code j_xiw_cp1 (bytes_len code)
+    xiw_cp1 = bytes_len code
+    x64_test_rr code (X64_R8) (X64_R8)
+    j_xiw_cpd = x64_jcc_rel32 code (X64_CC_E) 0
+    x64_load_u8 code (X64_RAX) (X64_RSI) 0
+    x64_store_u8 code (X64_RDI) 0 (X64_RAX)
+    x64_add_ri32 code (X64_RSI) 1
+    x64_add_ri32 code (X64_RDI) 1
+    x64_sub_ri32 code (X64_R8) 1
+    j_xiw_cp1b = x64_jmp_rel32 code 0
+    x64_patch_rel32 code j_xiw_cp1b xiw_cp1
+    x64_patch_rel32 code j_xiw_cpd (bytes_len code)
+    x64_add_rr code (X64_RCX) (X64_R12)
+    x64_store_i64 code (X64_R15) nx.stdout_off (X64_RCX)
+    // If TTY (mode == 2) and written bytes contain '\n', flush immediately
+    x64_load_i64 code (X64_RAX) (X64_R15) (nx.stdout_off + 8)
+    x64_cmp_ri32 code (X64_RAX) 2
+    j_xiw_notty = x64_jcc_rel32 code (X64_CC_NE) 0
+    x64_mov_rr code (X64_R8) (X64_R12)
+    x64_sub_ri32 code (X64_R8) 1
+    x64_load_u8_idx code (X64_RAX) (X64_RBX) (X64_R8)
+    x64_cmp_ri32 code (X64_RAX) 10
+    j_xiw_tty_fl1 = x64_jcc_rel32 code (X64_CC_E) 0
+    xiw_nl_lp = bytes_len code
+    x64_test_rr code (X64_R8) (X64_R8)
+    j_xiw_no_nl = x64_jcc_rel32 code (X64_CC_E) 0
+    x64_sub_ri32 code (X64_R8) 1
+    x64_load_u8_idx code (X64_RAX) (X64_RBX) (X64_R8)
+    x64_cmp_ri32 code (X64_RAX) 10
+    j_xiw_nl_b = x64_jcc_rel32 code (X64_CC_NE) 0
+    x64_patch_rel32 code j_xiw_nl_b xiw_nl_lp
+    x64_patch_rel32 code j_xiw_tty_fl1 (bytes_len code)
+    __nx_emit_call nx (-114)
+    xiw_ret_len = bytes_len code
+    x64_patch_rel32 code j_xiw_notty xiw_ret_len
+    x64_patch_rel32 code j_xiw_no_nl xiw_ret_len
+    x64_mov_rr code (X64_RAX) (X64_R12)
+    x64_pop_r code (X64_R12)
+    x64_pop_r code (X64_RBX)
+    x64_pop_r code (X64_RBP)
+    x64_ret code
+  else
   x64_push_r code (X64_RBP)
   x64_mov_rr code (X64_RBP) (X64_RSP)
   x64_push_r code (X64_RBX)
@@ -1361,6 +1709,7 @@ fn __nx_emit_runtime (nx:__UX64) // @effects(read,write,alloc)
   x64_pop_r code (X64_RBX)
   x64_pop_r code (X64_RBP)
   x64_ret code
+  end
   iw_z = bytes_len code
   x64_patch_rel32 code j_iw0 iw_z
   x64_patch_rel32 code j_iw1 iw_z
@@ -1375,6 +1724,28 @@ fn __nx_emit_runtime (nx:__UX64) // @effects(read,write,alloc)
   j_ir0 = x64_jcc_rel32 code (X64_CC_E) 0
   x64_cmp_ri32 code (X64_RDX) 0
   j_ir1 = x64_jcc_rel32 code (X64_CC_LE) 0
+  if nx.stdout_off != 0
+    x64_test_rr code (X64_RDI) (X64_RDI)
+    j_xir_not0 = x64_jcc_rel32 code (X64_CC_NE) 0
+    x64_load_i64 code (X64_RAX) (X64_R15) nx.stdout_off
+    x64_test_rr code (X64_RAX) (X64_RAX)
+    j_xir_nofl = x64_jcc_rel32 code (X64_CC_E) 0
+    x64_push_r code (X64_RBP)
+    x64_mov_rr code (X64_RBP) (X64_RSP)
+    x64_push_r code (X64_RDI)
+    x64_push_r code (X64_RSI)
+    x64_push_r code (X64_RDX)
+    x64_sub_ri32 code (X64_RSP) 8
+    __nx_emit_call nx (-114)
+    x64_add_ri32 code (X64_RSP) 8
+    x64_pop_r code (X64_RDX)
+    x64_pop_r code (X64_RSI)
+    x64_pop_r code (X64_RDI)
+    x64_pop_r code (X64_RBP)
+    xir_fl_done = bytes_len code
+    x64_patch_rel32 code j_xir_not0 xir_fl_done
+    x64_patch_rel32 code j_xir_nofl xir_fl_done
+  end
   if nx.is_windows != 0
     x64_push_r code (X64_RBP)
     x64_mov_rr code (X64_RBP) (X64_RSP)
@@ -4729,6 +5100,9 @@ fn __nx_emit_runtime_os (nx:__UX64) // @effects(read,write,alloc)
   x64_mov_rr code (X64_RBX) (X64_RDX)
   __nx_emit_call nx (-46)
   x64_mov_rr code (X64_R12) (X64_RAX)
+  if nx.stdout_off != 0
+    __nx_emit_call nx (-114)
+  end
   x64_mov_ri32 code (X64_R13) (-1)
   x64_mov_ri32 code (X64_R14) (-1)
   x64_test_rr code (X64_RBX) (X64_RBX)
@@ -6378,6 +6752,19 @@ fn __nx_emit_runtime_tcp_io (nx:__UX64) // @effects(read,write,alloc)
   // --- rid 81: __xrt_tcp_close(rdi=fd) -> rax=0|-1 ---
   if (__nx_rt_take nx 81) != 0
   rto[81] = bytes_len code
+  if nx.stdout_off != 0
+    x64_cmp_ri32 code (X64_RDI) 1
+    j_xic_not1 = x64_jcc_rel32 code (X64_CC_NE) 0
+    x64_push_r code (X64_RBP)
+    x64_mov_rr code (X64_RBP) (X64_RSP)
+    x64_push_r code (X64_RDI)
+    x64_sub_ri32 code (X64_RSP) 8
+    __nx_emit_call nx (-114)
+    x64_add_ri32 code (X64_RSP) 8
+    x64_pop_r code (X64_RDI)
+    x64_pop_r code (X64_RBP)
+    x64_patch_rel32 code j_xic_not1 (bytes_len code)
+  end
   x64_mov_ri32 code (X64_RAX) 3
   x64_syscall code
   x64_mov_ri32 code (X64_RCX) 0
@@ -9290,6 +9677,13 @@ fn __nx_emit_builtin (nx:__UX64, bid, argc, need_res_flags, arg_slots:i64[], cac
   end
   if bid == 62
     __nx_load_into nx (X64_RDI) arg_slots[0] cache_slot const_seen const_val const_gen reg_of_slot slot_off
+    if nx.stdout_off != 0
+      x64_push_r code (X64_RDI)
+      x64_sub_ri32 code (X64_RSP) 8
+      __nx_emit_call nx (-114)
+      x64_add_ri32 code (X64_RSP) 8
+      x64_pop_r code (X64_RDI)
+    end
     if nx.exit_via_rt_call != 0
       __nx_emit_call nx (-75)
     else
@@ -9402,6 +9796,17 @@ fn __nx_emit_builtin (nx:__UX64, bid, argc, need_res_flags, arg_slots:i64[], cac
   end
   if bid == 113
     if nx.os_abi == (TD_OS_LINUX)
+      if nx.stdout_off != 0
+        x64_push_r code (X64_RDI)
+        x64_push_r code (X64_RSI)
+        x64_push_r code (X64_RDX)
+        x64_sub_ri32 code (X64_RSP) 8
+        __nx_emit_call nx (-114)
+        x64_add_ri32 code (X64_RSP) 8
+        x64_pop_r code (X64_RDX)
+        x64_pop_r code (X64_RSI)
+        x64_pop_r code (X64_RDI)
+      end
       x64_load_i64 code (X64_RCX) (X64_R15) 40
       __nx_emit_call nx (-96)
     else
@@ -14853,6 +15258,7 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
       x64_store_i64 code (X64_R15) (64 + (dst << 3)) areg
     elif op == 33
       __nx_load_into nx (X64_RDI) dst cache_slot const_seen const_val const_gen reg_of_slot slot_off
+      x64_mov_ri32 code (X64_RSI) (if a == 0 then 1 else 0 end)
       __nx_emit_call nx (-10)
       cache_slot = -1
       __nx_st_clear nx
@@ -15786,7 +16192,7 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
   nx.call_fid = vec_new 64
   nx.data_disp = vec_new 64
   nx.data_doff = vec_new 64
-  nx.rt_offs = vec_new 113
+  nx.rt_offs = vec_new 115
   __nx_apply_target_desc nx (target_desc_for (if target_os != 0 then 6 else 4 end) profile_id)
   nx.verify_opt = if is_test != 0 || u.verify_opt != 0 then 1 else 0 end
   nx.iat_disp = vec_new 64
@@ -15799,7 +16205,7 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
   nx.thread_tbl_off = 64 + (u.reg_count << 3)
 
   rto:vec = nx.rt_offs
-  for i in 0..113
+  for i in 0..115
     vec_push rto 0
   end
   foffs:vec = nx.fn_offs
@@ -15862,6 +16268,14 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
   nx.temp_artifact_cell_off = (64 + (u.reg_count << 3) + 16 + 15) & (-16)
   nx.active_alloc_off = nx.temp_artifact_cell_off + 32
   hdr_sz = nx.active_alloc_off + 16
+  needs_stdout = __nx_live_needs_stdout u live_fn is_test
+  uses_thr_x = __nx_live_uses_threads u live_fn
+  if needs_stdout != 0 && uses_thr_x == 0
+    nx.stdout_off = hdr_sz
+    hdr_sz = hdr_sz + 4112
+  else
+    nx.stdout_off = 0
+  end
   nx.hdr_sz = hdr_sz
   if hdr_sz + 65536 > slab_sz
     slab_sz = ((hdr_sz + 0x4000000 + 4095) >> 12) << 12
@@ -16016,6 +16430,11 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
     x64_cmp_rr code (X64_RAX) (X64_RCX)
     x64_setcc code (X64_CC_NE) (X64_RAX)
     x64_movzx_r8 code (X64_RAX) (X64_RAX)
+    if nx.stdout_off != 0
+      x64_mov_rr code (X64_RBX) (X64_RAX)
+      __nx_emit_call nx (-114)
+      x64_mov_rr code (X64_RAX) (X64_RBX)
+    end
     if nx.is_windows != 0
       x64_mov_rr code (X64_RCX) (X64_RAX)
       __nx_emit_iat_call nx (PE_IMP_EXIT_PROCESS)
@@ -16031,6 +16450,11 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
       __nx_emit_call nx main_id
     else
       x64_mov_ri32 code (X64_RAX) 0
+    end
+    if nx.stdout_off != 0
+      x64_mov_rr code (X64_RBX) (X64_RAX)
+      __nx_emit_call nx (-114)
+      x64_mov_rr code (X64_RAX) (X64_RBX)
     end
     if nx.is_windows != 0
       x64_mov_rr code (X64_RCX) (X64_RAX)
@@ -16057,8 +16481,8 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
   end
 
   // 4. Emit ONLY transitively reachable pure-x86-64 runtime helpers (exact fixpoint over `nx.call_fid`).
-  rt_need_a = array i64 113
-  rt_done_a = array i64 113
+  rt_need_a = array i64 115
+  rt_done_a = array i64 115
   nx.rt_need = rt_need_a
   nx.rt_done = rt_done_a
   rt_scan_pos = 0
@@ -16083,7 +16507,7 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
   end
 
   // Fail closed if a slab-free `_start` ever reached a slab-dependent runtime helper.
-  if needs_slab == 0 && (rt_done_a[1] != 0 || rt_done_a[24] != 0 || rt_done_a[25] != 0 || rt_done_a[31] != 0 || rt_done_a[54] != 0 || rt_done_a[97] != 0 || rt_done_a[98] != 0 || rt_done_a[99] != 0 || rt_done_a[100] != 0 || rt_done_a[101] != 0)
+  if needs_slab == 0 && (rt_done_a[1] != 0 || rt_done_a[24] != 0 || rt_done_a[25] != 0 || rt_done_a[31] != 0 || rt_done_a[54] != 0 || rt_done_a[97] != 0 || rt_done_a[98] != 0 || rt_done_a[99] != 0 || rt_done_a[100] != 0 || rt_done_a[101] != 0 || rt_done_a[114] != 0)
     return 0
   end
 
@@ -16101,7 +16525,7 @@ fn __nx_emit_native_x86_64_os_profile_ex (u:UltraEnv, is_test, target_os, profil
     tf = cf[ci]
     if tf < 0
       rid = 0 - tf
-      if rid <= 0 || rid >= 113 || rt_done_a[rid] == 0
+      if rid <= 0 || rid >= 115 || rt_done_a[rid] == 0
         return 0
       end
       tgt = rto[rid]
