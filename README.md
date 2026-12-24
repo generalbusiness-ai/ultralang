@@ -174,3 +174,9 @@ For Linux ARM64 / x86_64 confinement details (`bubblewrap`, Landlock, and seccom
 If you are pointing a coding agent at this repository, start it with:
 
 > Read `.agents/AGENTS.md` and run `ultra spec`.
+
+---
+
+## License
+
+UltraLang is licensed under the [MIT License](LICENSE).
