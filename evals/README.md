@@ -72,15 +72,15 @@ Zero-Python, zero-Rust, zero-C Bun/TypeScript evaluator measuring exact `o200k_b
 # Full repo + canonical agent-task report (~2.3s)
 bun evals/token-eval.ts
 
-# Compare current tree against the v0.85.0 baseline (default when --compare omits path)
-bun evals/token-eval.ts --compare evals/token-baseline-v0.85.0.json
+# Compare current tree against the v0.86.0 baseline (default when --compare omits path)
+bun evals/token-eval.ts --compare evals/token-baseline-v0.86.0.json
 
 # CI regression gate (exit 1 if canonical tasks or same-file corpus tokens grow > 2%)
-bun evals/token-eval.ts --compare evals/token-baseline-v0.85.0.json --fail-on-regression 2
+bun evals/token-eval.ts --compare evals/token-baseline-v0.86.0.json --fail-on-regression 2
 
 # Emit or save raw JSON snapshot
 bun evals/token-eval.ts --out /tmp/phase-a-tokens.json
 bun evals/token-eval.ts --json
 ```
 
-Baselines recorded at `evals/token-baseline-v0.85.0.json` (current `main` post-`fn`+`effects`+`//` migration; default `--compare` target) and `evals/token-baseline-v0.84.0.json` (`36dfc4c4`, historical pre-migration snapshot).
+Baselines recorded at `evals/token-baseline-v0.86.0.json` (current `main` post-GPU backends, `f32`, dynamic FFI, and compiler perf wave; default `--compare` target), `evals/token-baseline-v0.85.0.json` (historical pre-GPU snapshot), and `evals/token-baseline-v0.84.0.json` (`36dfc4c4`, historical pre-migration snapshot).
