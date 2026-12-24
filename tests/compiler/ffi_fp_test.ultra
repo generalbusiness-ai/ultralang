@@ -1,0 +1,264 @@
+// Live dynamic FP/HFA FFI tests for `ffi_call_fp(fn_ptr, int_args, n_int, fp_args, n_fp, out_fp)` (bid 254).
+// Exercises AAPCS64 (d0..d7 / x0..x7 / d0..d3 HFA return) on macOS ARM64 and
+// System V AMD64 (xmm0..xmm7 / rdi..r9 / xmm0..xmm1 return) on Linux x86-64.
+
+use "../../lib/compiler/ir.ultra"
+
+fn _ffi_fp_open_libm () -> i64 effects(read,write,alloc,io)
+  h = dl_open("/usr/lib/libSystem.B.dylib")
+  if h != 0; return h; end
+  h = dl_open("libm.so.6")
+  if h != 0; return h; end
+  return dl_open("/lib/x86_64-linux-gnu/libm.so.6")
+end
+
+test ffi_call_fp_null_zero_and_bounds_safety
+  out = array i64 4
+  out[0] = 0x1111
+  out[1] = 0x2222
+  out[2] = 0x3333
+  out[3] = 0x4444
+  // Null fn_ptr must fail closed (return 0) and leave out_fp untouched
+  assert_eq (ffi_call_fp(0, 0, 0, 0, 0, 0)) 0
+  assert_eq (ffi_call_fp(0, 0, 8, 0, 8, out)) 0
+  assert_eq (ffi_call_fp(0, 0, (-3), 0, (-5), out)) 0
+  assert_eq out[0] 0x1111
+  assert_eq out[1] 0x2222
+  assert_eq out[2] 0x3333
+  assert_eq out[3] 0x4444
+end
+
+test ffi_call_fp_libm_scalar_mixed_and_2double_return
+  libm = _ffi_fp_open_libm
+  if libm == 0
+    return 0
+  end
+
+  fp = array f64 8
+  ia = array i64 8
+  out = array i64 4
+
+  // 1. 2 FP args -> scalar f64 return: pow(2.0, 10.0) == 1024.0 (0x4090000000000000)
+  fn_pow = dl_sym(libm, "pow")
+  assert (fn_pow != 0)
+  fp[0] = 2.0
+  fp[1] = 10.0
+  ffi_call_fp(fn_pow, 0, 0, fp, 2, out)
+  assert_eq out[0] 0x4090000000000000
+
+  // 2. fmod(10.5, 3.0) == 1.5 (0x3FF8000000000000)
+  fn_fmod = dl_sym(libm, "fmod")
+  assert (fn_fmod != 0)
+  fp[0] = 10.5
+  fp[1] = 3.0
+  ffi_call_fp(fn_fmod, 0, 0, fp, 2, out)
+  assert_eq out[0] 0x3FF8000000000000
+
+  // 3. hypot(3.0, 4.0) == 5.0 (0x4014000000000000)
+  fn_hypot = dl_sym(libm, "hypot")
+  assert (fn_hypot != 0)
+  fp[0] = 3.0
+  fp[1] = 4.0
+  ffi_call_fp(fn_hypot, 0, 0, fp, 2, out)
+  assert_eq out[0] 0x4014000000000000
+
+  // 4. 3 FP args: fma(2.5, 4.0, 1.25) == 11.25 (0x4026800000000000)
+  fn_fma = dl_sym(libm, "fma")
+  assert (fn_fma != 0)
+  fp[0] = 2.5
+  fp[1] = 4.0
+  fp[2] = 1.25
+  ffi_call_fp(fn_fma, 0, 0, fp, 3, out)
+  assert_eq out[0] 0x4026800000000000
+
+  // 5. Mixed FP + INT args: ldexp(double x, int exp) -> d0/xmm0=1.5, x0/rdi=4 => 24.0 (0x4038000000000000)
+  fn_ldexp = dl_sym(libm, "ldexp")
+  assert (fn_ldexp != 0)
+  fp[0] = 1.5
+  ia[0] = 4
+  ffi_call_fp(fn_ldexp, ia, 1, fp, 1, out)
+  assert_eq out[0] 0x4038000000000000
+
+  // 6. Mixed INT-first + FP-second: jn(int n, double x) -> x0/rdi=n, d0/xmm0=x
+  fn_jn = dl_sym(libm, "jn")
+  if fn_jn != 0
+    ia[0] = 0
+    fp[0] = 0.0
+    ffi_call_fp(fn_jn, ia, 1, fp, 1, out)
+    assert_eq out[0] 0x3FF0000000000000
+    ia[0] = 1
+    fp[0] = 0.0
+    ffi_call_fp(fn_jn, ia, 1, fp, 1, out)
+    assert_eq out[0] 0
+  end
+
+  // 7. Mixed FP + pointer out-param: modf(3.75, &intpart) -> 0.75, intpart=3.0
+  fn_modf = dl_sym(libm, "modf")
+  assert (fn_modf != 0)
+  ipart = array i64 1
+  fp[0] = 3.75
+  ia[0] = ipart
+  ffi_call_fp(fn_modf, ia, 1, fp, 1, out)
+  assert_eq out[0] 0x3FE8000000000000
+  assert_eq ipart[0] 0x4008000000000000
+
+  // 8. Mixed 2 FP + pointer out-param: remquo(13.5, 4.0, &quo_i32) -> 1.5, quo = 3
+  fn_remquo = dl_sym(libm, "remquo")
+  assert (fn_remquo != 0)
+  qbuf = array i32 2
+  fp[0] = 13.5
+  fp[1] = 4.0
+  ia[0] = qbuf
+  ffi_call_fp(fn_remquo, ia, 1, fp, 2, out)
+  assert_eq out[0] 0x3FF8000000000000
+  assert_eq (qbuf[0] & 7) 3
+
+  // 9. 2-double struct return (d0,d1 on ARM64; xmm0,xmm1 on SysV x86-64 — exact CGPoint/CGSize ABI!):
+  //    C99 `double _Complex csqrt(double _Complex z)`: csqrt(3.0 + 4.0i) == 2.0 + 1.0i!
+  fn_csqrt = dl_sym(libm, "csqrt")
+  if fn_csqrt != 0
+    fp[0] = 3.0
+    fp[1] = 4.0
+    out[0] = 0
+    out[1] = 0
+    ffi_call_fp(fn_csqrt, 0, 0, fp, 2, out)
+    // re = 2.0 (0x4000000000000000), im = 1.0 (0x3FF0000000000000)
+    assert_eq out[0] 0x4000000000000000
+    assert_eq out[1] 0x3FF0000000000000
+  end
+
+  // 10. n_fp > 8 clamping + null out_fp must not crash
+  fp[0] = 2.0
+  fp[1] = 3.0
+  ffi_call_fp(fn_pow, 0, 0, fp, 12, 0)
+  ffi_call_fp(fn_pow, 0, 0, fp, 12, out)
+  assert_eq out[0] 0x4020000000000000
+
+  dl_close(libm)
+end
+
+test ffi_call_fp_macos_coregraphics_and_coretext
+  // Live macOS ARM64 test for CoreGraphics CGRect/CGPoint HFA ABI (d0..d7 args, d0..d3 returns)
+  // and CoreText mixed (int, f64, int) -> ptr ABI. Skips cleanly on Linux.
+  cg = dl_open("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+  if cg == 0
+    return 0
+  end
+
+  fn_width = dl_sym(cg, "CGRectGetWidth")
+  fn_height = dl_sym(cg, "CGRectGetHeight")
+  fn_maxx = dl_sym(cg, "CGRectGetMaxX")
+  fn_maxy = dl_sym(cg, "CGRectGetMaxY")
+  fn_offset = dl_sym(cg, "CGRectOffset")
+  fn_inset = dl_sym(cg, "CGRectInset")
+  fn_union = dl_sym(cg, "CGRectUnion")
+  fn_contains = dl_sym(cg, "CGRectContainsPoint")
+  assert (fn_width != 0)
+  assert (fn_height != 0)
+  assert (fn_offset != 0)
+  assert (fn_union != 0)
+  assert (fn_contains != 0)
+
+  fp = array f64 8
+  ia = array i64 8
+  out = array i64 4
+
+  // CGRect = (10.0, 20.0, 120.0, 80.0) in d0..d3
+  fp[0] = 10.0; fp[1] = 20.0; fp[2] = 120.0; fp[3] = 80.0
+  ffi_call_fp(fn_width, 0, 0, fp, 4, out)
+  assert_eq out[0] 0x405E000000000000
+  ffi_call_fp(fn_height, 0, 0, fp, 4, out)
+  assert_eq out[0] 0x4054000000000000
+  ffi_call_fp(fn_maxx, 0, 0, fp, 4, out)
+  assert_eq out[0] 0x4060400000000000
+  ffi_call_fp(fn_maxy, 0, 0, fp, 4, out)
+  assert_eq out[0] 0x4059000000000000
+
+  // CGRectContainsPoint(CGRect, CGPoint) -> 6 FP args (d0..d5), returns bool in x0!
+  fp[4] = 50.0; fp[5] = 50.0
+  assert_eq ((ffi_call_fp(fn_contains, 0, 0, fp, 6, 0)) & 1) 1
+  fp[4] = 200.0; fp[5] = 50.0
+  assert_eq ((ffi_call_fp(fn_contains, 0, 0, fp, 6, 0)) & 1) 0
+
+  // CGRectOffset((10, 20, 120, 80), 5, -4) -> 4-double HFA (15, 16, 120, 80) in d0..d3!
+  fp[4] = 5.0; fp[5] = (-4.0)
+  ffi_call_fp(fn_offset, 0, 0, fp, 6, out)
+  assert_eq out[0] 0x402E000000000000
+  assert_eq out[1] 0x4030000000000000
+  assert_eq out[2] 0x405E000000000000
+  assert_eq out[3] 0x4054000000000000
+
+  // CGRectInset((10, 20, 120, 80), 5, 10) -> 4-double HFA (15, 30, 110, 60) in d0..d3!
+  fp[4] = 5.0; fp[5] = 10.0
+  ffi_call_fp(fn_inset, 0, 0, fp, 6, out)
+  assert_eq out[0] 0x402E000000000000
+  assert_eq out[1] 0x403E000000000000
+  assert_eq out[2] 0x405B800000000000
+  assert_eq out[3] 0x404E000000000000
+
+  // CGRectUnion((10, 20, 30, 40), (50, 10, 20, 60)): ALL 8 FP REGS d0..d7 -> (10, 10, 60, 60) in d0..d3!
+  fp[0] = 10.0; fp[1] = 20.0; fp[2] = 30.0; fp[3] = 40.0
+  fp[4] = 50.0; fp[5] = 10.0; fp[6] = 20.0; fp[7] = 60.0
+  ffi_call_fp(fn_union, 0, 0, fp, 8, out)
+  assert_eq out[0] 0x4024000000000000
+  assert_eq out[1] 0x4024000000000000
+  assert_eq out[2] 0x404E000000000000
+  assert_eq out[3] 0x404E000000000000
+
+  // Feed 4-double HFA return buffer directly back into CGRectGetWidth / CGRectGetHeight
+  ffi_call_fp(fn_width, 0, 0, out, 4, out)
+  assert_eq out[0] 0x404E000000000000
+
+  // CoreText mixed (int, f64, int) -> ptr + scalar f64 return.
+  // Load AppKit before CoreText so macOS UIFoundation initializes CTFont <-> NSFont
+  // toll-free bridging before any subsequent NSWindow tests in the same process.
+  ak = dl_open("/System/Library/Frameworks/AppKit.framework/AppKit")
+  cf = dl_open("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+  ct = dl_open("/System/Library/Frameworks/CoreText.framework/CoreText")
+  if ak != 0 && cf != 0 && ct != 0
+    fn_cfstr = dl_sym(cf, "CFStringCreateWithCString")
+    fn_cfrel = dl_sym(cf, "CFRelease")
+    fn_ctfont = dl_sym(ct, "CTFontCreateWithName")
+    fn_ctsize = dl_sym(ct, "CTFontGetSize")
+    if fn_cfstr != 0 && fn_cfrel != 0 && fn_ctfont != 0 && fn_ctsize != 0
+      fname = ffi_call(fn_cfstr, 0, "Helvetica", 0x08000100)
+      assert (fname != 0)
+      ia[0] = fname; ia[1] = 0
+      fp[0] = 16.0
+      font = ffi_call_fp(fn_ctfont, ia, 2, fp, 1, 0)
+      assert (font != 0)
+      ia[0] = font
+      ffi_call_fp(fn_ctsize, ia, 1, 0, 0, out)
+      assert_eq out[0] 0x4030000000000000
+      ffi_call(fn_cfrel, font)
+      ffi_call(fn_cfrel, fname)
+    end
+  end
+  // Note: Apple dyld/ObjC frameworks (CoreGraphics, CoreFoundation, CoreText) register
+  // process-global ObjC/CF class tables and must not be dlclose'd mid-process.
+end
+
+test ffi_call_fp_negative_arity_and_effects
+  // Wrong arity (< 6 and > 6) must fail compilation
+  s1 = "fn main () effects(read,write,alloc,io)\n  return ffi_call_fp(0, 0, 0, 0, 0)\nend\n"
+  u1 = ultra_new
+  assert_eq (ultra_compile u1 s1 (str_len s1)) 0
+
+  s2 = "fn main () effects(read,write,alloc,io)\n  return ffi_call_fp(0, 0, 0, 0, 0, 0, 0)\nend\n"
+  u2 = ultra_new
+  assert_eq (ultra_compile u2 s2 (str_len s2)) 0
+
+  // Missing `io` effect must fail compilation
+  s3 = "fn main () effects(read,write,alloc)\n  return ffi_call_fp(0, 0, 0, 0, 0, 0)\nend\n"
+  u3 = ultra_new
+  assert_eq (ultra_compile u3 s3 (str_len s3)) 0
+
+  s4 = "fn main () effects(pure)\n  return ffi_call_fp(0, 0, 0, 0, 0, 0)\nend\n"
+  u4 = ultra_new
+  assert_eq (ultra_compile u4 s4 (str_len s4)) 0
+
+  // Passing f64 directly to integer-only `ffi_call` must be rejected at compile time
+  s5 = "fn main () effects(read,write,alloc,io)\n  return ffi_call(0, 1.5)\nend\n"
+  u5 = ultra_new
+  assert_eq (ultra_compile u5 s5 (str_len s5)) 0
+end
