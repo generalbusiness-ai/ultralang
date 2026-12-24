@@ -1,0 +1,245 @@
+// Headless CI verification for the Zero-Import Browser WebGPU Renderer
+// (`lib/ui/render/shaders_wgsl.ultra` + `lib/ui/render/webgpu.ultra` + `examples/ui_web/gallery.ultra`, RFD0033):
+//   1. Structural validation of all 4 WGSL shader modules (balanced delimiters, @vertex/@fragment/
+//      @group/@binding, zero `f64`, zero reserved `meta:` identifier).
+//   2. Gallery scene instance emission: quads >= 40, glyphs >= 200, clips >= 2, runs >= 10,
+//      exact 16-byte buffer alignment, zero NaN/Inf across all f32 fields, all RGBA/UVs in [0, 1],
+//      128x128 R8Unorm atlas non-empty, determinism, and 0-alloc steady-state reuse (`dirty_mask == 0`).
+//   3. Zero-import `.wasm` build of `examples/ui_web/gallery.ultra` verifying all `ui_web_gpu_*`
+//      exports + `memory` + zero imports + `WebAssembly.validate` + live Wasm `ui_web_gpu_frame` check.
+
+use compiler/loader
+use compiler/ir
+use compiler/wasm
+use compiler/targets
+use ui/core
+use ui/render/shaders_wgsl
+use ui/render/webgpu
+use ui/platform/web
+
+fn _wg_has_sub (p: i64, n: i64, pat_p: i64, pat_l: i64) -> i64 effects(read)
+  if n < pat_l || pat_l <= 0; return 0; end
+  for i in 0..(n - pat_l + 1)
+    if (mem_eq (p + i) pat_p pat_l) != 0; return 1; end
+  end
+  return 0
+end
+
+fn _wg_check_balanced (p: i64, n: i64) -> i64 effects(read)
+  br = 0
+  pr = 0
+  sq = 0
+  for i in 0..n
+    c = ptr_read_u8 p i
+    if c == '{'; br += 1; elif c == '}'; br -= 1; end
+    if c == '('; pr += 1; elif c == ')'; pr -= 1; end
+    if c == '['; sq += 1; elif c == ']'; sq -= 1; end
+    if br < 0 || pr < 0 || sq < 0; return 0; end
+  end
+  return if br == 0 && pr == 0 && sq == 0 then 1 else 0 end
+end
+
+fn _wg_read_u32_le (p: i64, off: i64) -> i64 effects(read)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b2 = ptr_read_u8 p (off + 2)
+  b3 = ptr_read_u8 p (off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+// Return 1 if raw IEEE-754 f32 bits are finite (not NaN/Inf).
+fn _wg_f32_finite (bits: i64) -> i64 effects(pure)
+  exp = (bits >> 23) & 255
+  return if exp == 255 then 0 else 1 end
+end
+
+fn _wg_read_u32_leb (p: i64, n: i64, pos_box: i64[]) -> i64 effects(read,write)
+  pos = pos_box[0]
+  res = 0
+  sh = 0
+  while pos < n && sh < 35
+    b = ptr_read_u8 p pos
+    pos += 1
+    res = res | ((b & 127) << sh)
+    if (b & 128) == 0; break; end
+    sh += 7
+  end
+  pos_box[0] = pos
+  return res
+end
+
+fn _wg_wasm_check_gpu_exports (wb: bytes, out_has_import: i64[], out_mask: i64[]) -> i64 effects(read,write,alloc)
+  n = bytes_len wb
+  if n < 8; return 0; end
+  p = bytes_ptr wb
+  if (ptr_read_u8 p 0) != 0 || (ptr_read_u8 p 1) != 97 || (ptr_read_u8 p 2) != 115 || (ptr_read_u8 p 3) != 109; return 0; end
+  out_has_import[0] = 0
+  out_mask[0] = 0
+  pb = array i64 1
+  pb[0] = 8
+  while pb[0] < n
+    sec_id = ptr_read_u8 p pb[0]
+    pb[0] = pb[0] + 1
+    sec_sz = _wg_read_u32_leb p n pb
+    sec_end = pb[0] + sec_sz
+    if sec_end > n; return 0; end
+    if sec_id == 2
+      out_has_import[0] = 1
+    elif sec_id == 7
+      cnt = _wg_read_u32_leb p sec_end pb
+      for ei in 0..cnt
+        nl = _wg_read_u32_leb p sec_end pb
+        np = p + pb[0]
+        pb[0] = pb[0] + nl
+        kind = ptr_read_u8 p pb[0]
+        pb[0] = pb[0] + 1
+        _ = _wg_read_u32_leb p sec_end pb
+        if kind == 2 && nl == 6  && (mem_eq np "memory" 6) != 0;                out_mask[0] = out_mask[0] | 1; end
+        if kind == 0 && nl == 16 && (mem_eq np "ui_web_gpu_begin" 16) != 0;     out_mask[0] = out_mask[0] | 2; end
+        if kind == 0 && nl == 16 && (mem_eq np "ui_web_gpu_frame" 16) != 0;     out_mask[0] = out_mask[0] | 4; end
+        if kind == 0 && nl == 20 && (mem_eq np "ui_web_gpu_quads_ptr" 20) != 0; out_mask[0] = out_mask[0] | 8; end
+        if kind == 0 && nl == 20 && (mem_eq np "ui_web_gpu_quads_len" 20) != 0; out_mask[0] = out_mask[0] | 16; end
+        if kind == 0 && nl == 21 && (mem_eq np "ui_web_gpu_glyphs_ptr" 21) != 0; out_mask[0] = out_mask[0] | 32; end
+        if kind == 0 && nl == 21 && (mem_eq np "ui_web_gpu_glyphs_len" 21) != 0; out_mask[0] = out_mask[0] | 64; end
+        if kind == 0 && nl == 21 && (mem_eq np "ui_web_gpu_images_ptr" 21) != 0; out_mask[0] = out_mask[0] | 128; end
+        if kind == 0 && nl == 21 && (mem_eq np "ui_web_gpu_images_len" 21) != 0; out_mask[0] = out_mask[0] | 256; end
+        if kind == 0 && nl == 20 && (mem_eq np "ui_web_gpu_atlas_ptr" 20) != 0; out_mask[0] = out_mask[0] | 512; end
+        if kind == 0 && nl == 20 && (mem_eq np "ui_web_gpu_atlas_len" 20) != 0; out_mask[0] = out_mask[0] | 1024; end
+        if kind == 0 && nl == 18 && (mem_eq np "ui_web_gpu_atlas_w" 18) != 0;   out_mask[0] = out_mask[0] | 2048; end
+        if kind == 0 && nl == 18 && (mem_eq np "ui_web_gpu_atlas_h" 18) != 0;   out_mask[0] = out_mask[0] | 4096; end
+        if kind == 0 && nl == 21 && (mem_eq np "ui_web_gpu_dirty_mask" 21) != 0; out_mask[0] = out_mask[0] | 8192; end
+        if kind == 0 && nl == 21 && (mem_eq np "ui_web_gpu_shader_ptr" 21) != 0; out_mask[0] = out_mask[0] | 16384; end
+        if kind == 0 && nl == 21 && (mem_eq np "ui_web_gpu_shader_len" 21) != 0; out_mask[0] = out_mask[0] | 32768; end
+      end
+    end
+    pb[0] = sec_end
+  end
+  return 1
+end
+
+test ui_webgpu_wgsl_shader_structural_validation
+  sh0 = ui_webgpu_shader_quad_wgsl
+  sh1 = ui_webgpu_shader_glyph_wgsl
+  sh2 = ui_webgpu_shader_image_wgsl
+  sh3 = ui_webgpu_shader_glass_wgsl
+  shs = vec_new 4
+  vec_push shs sh0; vec_push shs sh1; vec_push shs sh2; vec_push shs sh3
+  for i in 0..4
+    s:bytes = shs[i]
+    sp = bytes_ptr s
+    sn = bytes_len s
+    assert (sn > 500)
+    assert_eq (_wg_check_balanced sp sn) 1
+    assert_eq (_wg_has_sub sp sn "@vertex" 7) 1
+    assert_eq (_wg_has_sub sp sn "@fragment" 9) 1
+    assert_eq (_wg_has_sub sp sn "@group(" 7) 1
+    assert_eq (_wg_has_sub sp sn "@binding(" 9) 1
+    assert_eq (_wg_has_sub sp sn "f64" 3) 0
+    assert_eq (_wg_has_sub sp sn "meta:" 5) 0
+  end
+
+test ui_webgpu_gallery_instances_alignment_determinism_and_wasm_exports
+  lp = "examples/ui_web/gallery.ultra"
+  ll = 29
+  if (path_stat lp ll) <= 0
+    return 0
+  end
+
+  // 1. Compile gallery.ultra to both Wasm and Native
+  proj = bytes_new 4096
+  ld:UltracLoader = uc_loader_new "lib" 3
+  ld.skip_raw_digest = 1
+  assert_eq (uc_load_target ld lp ll proj) 1
+
+  src:bytes = ld.merged
+  u = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  wb = ultra_emit_native_wasm u
+  assert ((bytes_len wb) > 4096)
+  has_imp = array i64 1
+  mask = array i64 1
+  assert_eq (_wg_wasm_check_gpu_exports wb has_imp mask) 1
+  assert_eq has_imp[0] 0
+  assert_eq mask[0] 65535
+
+  // 2. Run native gallery `--dump-gpu-instances` to verify native instance counts against draw list
+  ts = clock_ns
+  nat_p = bytes_new 96
+  bytes_push nat_p "/tmp/ultra_ui_wgpu_" 19
+  bytes_push_i64 nat_p ts
+  bytes_push nat_p ".bin" 4
+  nb = native_target_emit u (native_image_target)
+  assert ((bytes_len nb) > 4096)
+  assert ((file_write (bytes_ptr nat_p) (bytes_len nat_p) (bytes_ptr nb) (bytes_len nb)) >= 0)
+
+  cmd_n = bytes_new 160
+  bytes_push cmd_n (bytes_ptr nat_p) (bytes_len nat_p)
+  bytes_push cmd_n " --dump-gpu-instances" 21
+  nat_out = bytes_new 512
+  assert_eq (proc_exec (bytes_ptr cmd_n) (bytes_len cmd_n) nat_out) 0
+  assert_eq (_wg_has_sub (bytes_ptr nat_out) (bytes_len nat_out) "gpu_instances quads=" 20) 1
+  assert_eq (_wg_has_sub (bytes_ptr nat_out) (bytes_len nat_out) "atlas=128x128" 13) 1
+
+  // 3. Validate Wasm in Node: finite f32s, colors & UVs in [0,1], 16-byte alignment,
+  //    atlas non-empty, determinism, and 0-alloc pointer reuse!
+  wasm_p = bytes_new 96
+  bytes_push wasm_p "/tmp/ultra_ui_wgpu_" 19
+  bytes_push_i64 wasm_p ts
+  bytes_push wasm_p ".wasm" 5
+  assert ((file_write (bytes_ptr wasm_p) (bytes_len wasm_p) (bytes_ptr wb) (bytes_len wb)) >= 0)
+
+  node_chk = bytes_new 64
+  rc_which = proc_exec "command -v node >/dev/null 2>&1" 31 node_chk
+  if rc_which == 0
+    js_p = bytes_new 96
+    bytes_push js_p "/tmp/ultra_ui_wgpu_" 19
+    bytes_push_i64 js_p ts
+    bytes_push js_p ".mjs" 4
+    js = bytes_new 3072
+    bytes_push js "import fs from 'node:fs';\n"
+    bytes_push js "const b = fs.readFileSync(process.argv[2]);\n"
+    bytes_push js "if (!WebAssembly.validate(b)) process.exit(2);\n"
+    bytes_push js "const mod = new WebAssembly.Module(b);\n"
+    bytes_push js "if (WebAssembly.Module.imports(mod).length !== 0) process.exit(3);\n"
+    bytes_push js "const ex = new WebAssembly.Instance(mod, {}).exports;\n"
+    bytes_push js "const n0 = Number(ex.ui_web_gpu_frame(640n, 460n, 128n));\n"
+    bytes_push js "const qLen = Number(ex.ui_web_gpu_quads_len()), gLen = Number(ex.ui_web_gpu_glyphs_len());\n"
+    bytes_push js "const cLen = Number(ex.ui_web_gpu_clips_len()), rLen = Number(ex.ui_web_gpu_runs_len());\n"
+    bytes_push js "const hLen = Number(ex.ui_web_gpu_header_len()), aLen = Number(ex.ui_web_gpu_atlas_len());\n"
+    bytes_push js "if (n0 < 250 || qLen < 40*64 || gLen < 200*64 || cLen < 32 || rLen < 16*10) process.exit(4);\n"
+    bytes_push js "if ((qLen%16)||(gLen%16)||(cLen%16)||(rLen%16)||(hLen!==48)||(aLen!==16384)) process.exit(5);\n"
+    bytes_push js "const buf = ex.memory.buffer;\n"
+    bytes_push js "const qf = new Float32Array(buf, Number(ex.ui_web_gpu_quads_ptr()), qLen>>2);\n"
+    bytes_push js "for (let i=0;i<qf.length;i++) if (!Number.isFinite(qf[i])) process.exit(6);\n"
+    bytes_push js "for (let i=0;i<qf.length;i+=16) for (let k=4;k<8;k++) if (qf[i+k]<0||qf[i+k]>1) process.exit(7);\n"
+    bytes_push js "const gf = new Float32Array(buf, Number(ex.ui_web_gpu_glyphs_ptr()), gLen>>2);\n"
+    bytes_push js "for (let i=0;i<gf.length;i++) if (!Number.isFinite(gf[i])) process.exit(8);\n"
+    bytes_push js "for (let i=0;i<gf.length;i+=16) for (let k=4;k<12;k++) if (gf[i+k]<0||gf[i+k]>1) process.exit(9);\n"
+    bytes_push js "const at = new Uint8Array(buf, Number(ex.ui_web_gpu_atlas_ptr()), aLen);\n"
+    bytes_push js "let nz = 0; for (let i=0;i<at.length;i++) if (at[i]) nz++;\n"
+    bytes_push js "if (nz < 1000) process.exit(10);\n"
+    bytes_push js "const qSnap = new Uint8Array(buf, Number(ex.ui_web_gpu_quads_ptr()), qLen).slice();\n"
+    bytes_push js "const qp0 = Number(ex.ui_web_gpu_quads_ptr()), gp0 = Number(ex.ui_web_gpu_glyphs_ptr());\n"
+    bytes_push js "ex.ui_web_gpu_frame(640n, 460n, 128n);\n"
+    bytes_push js "if (Number(ex.ui_web_gpu_dirty_mask()) !== 0) process.exit(11);\n"
+    bytes_push js "if (Number(ex.ui_web_gpu_quads_ptr()) !== qp0 || Number(ex.ui_web_gpu_glyphs_ptr()) !== gp0) process.exit(12);\n"
+    bytes_push js "const qSnap2 = new Uint8Array(ex.memory.buffer, qp0, qLen);\n"
+    bytes_push js "for (let i=0;i<qLen;i++) if (qSnap[i]!==qSnap2[i]) process.exit(13);\n"
+    bytes_push js "console.log('WEBGPU_WASM_OK');\n"
+    assert ((file_write (bytes_ptr js_p) (bytes_len js_p) (bytes_ptr js) (bytes_len js)) >= 0)
+
+    cmd_j = bytes_new 320
+    bytes_push cmd_j "node " 5
+    bytes_push cmd_j (bytes_ptr js_p) (bytes_len js_p)
+    bytes_push cmd_j " " 1
+    bytes_push cmd_j (bytes_ptr wasm_p) (bytes_len wasm_p)
+    jout = bytes_new 256
+    rc_j = proc_exec (bytes_ptr cmd_j) (bytes_len cmd_j) jout
+    path_remove (bytes_ptr js_p) (bytes_len js_p)
+    assert_eq rc_j 0
+    assert_eq (_wg_has_sub (bytes_ptr jout) (bytes_len jout) "WEBGPU_WASM_OK" 14) 1
+  end
+
+  path_remove (bytes_ptr wasm_p) (bytes_len wasm_p)
+  path_remove (bytes_ptr nat_p) (bytes_len nat_p)

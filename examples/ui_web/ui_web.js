@@ -1,16 +1,19 @@
 // UltraLang UI Browser Bridge (`examples/ui_web/ui_web.js`)
-// Loads zero-import UltraLang `.wasm` (`ui_web.wasm` or `gallery.wasm`), blits
-// RGBA8888 `UiFramebuffer` to `<canvas>` via Canvas 2D (`ImageData`) or optional
-// WebGL2 (`?renderer=webgl2`), mirrors `UiSemLog`/`UiSemUpdate` into a visually-hidden
-// ARIA DOM overlay with two-way focus/activation/value sync, and feeds pointer,
-// wheel, keyboard, and resize events back into `ui_web_*` exports.
+// Loads zero-import UltraLang `.wasm` (`ui_web.wasm` or `gallery.wasm`), renders via:
+//   - WebGPU (`?renderer=webgpu` or `?renderer=auto` when `navigator.gpu` is available):
+//     reads WGSL shaders + 128x128 R8Unorm glyph atlas + 16-byte-aligned GPU instance
+//     buffers (`ui_web_gpu_*`) directly out of Wasm linear memory without running CPU SW
+//     rasterization, and executes instanced SDF quad / A8 glyph / RGBA8 image draw calls.
+//   - Canvas 2D (`?renderer=2d`, default fallback): blits RGBA8888 `UiFramebuffer` via `ImageData`.
+//   - WebGL2 (`?renderer=webgl2`): fullscreen-triangle RGBA texture blit.
+// Mirrors `UiSemLog`/`UiSemUpdate` into a visually-hidden ARIA DOM overlay with two-way
+// focus/activation/value sync, independent of the active renderer.
 
 const MOD_SHIFT = 1;
 const MOD_CTRL  = 2;
 const MOD_ALT   = 4;
 const MOD_META  = 8;
 
-// Semantic role IDs aligned 1-for-1 with `lib/ui/sem.ultra` (`UI_SEM_ROLE_*`)
 const SEM_ROLES = {
   0:  'none',
   1:  'application',
@@ -42,6 +45,10 @@ const SEM_FLAG_MODAL       = 32;
 const SEM_FLAG_LIVE_POLITE = 64;
 const SEM_FLAG_LIVE_ASSERT = 128;
 const SEM_FLAG_FOCUSABLE   = 256;
+
+const RUN_QUAD  = 1;
+const RUN_GLYPH = 2;
+const RUN_IMAGE = 3;
 
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
@@ -82,6 +89,329 @@ function keyToCode(e) {
   return 0;
 }
 
+// ---- 1. Reusable WebGPU Instanced Renderer (works in Browser Canvas & Deno Offscreen!) ----
+
+export async function createWebGPURenderer({ device, format, ex }) {
+  const readShader = (kind) => readSlice(
+    ex.memory,
+    Number(ex.ui_web_gpu_shader_ptr(BigInt(kind))),
+    Number(ex.ui_web_gpu_shader_len(BigInt(kind)))
+  );
+
+  const blend = {
+    color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+    alpha: { srcFactor: 'one',       dstFactor: 'one-minus-src-alpha', operation: 'add' },
+  };
+
+  const bglFrame = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+    ],
+  });
+  const bglQuad = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+    ],
+  });
+  const bglTexInst = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+    ],
+  });
+
+  const makeModule = async (label, code) => {
+    const mod = device.createShaderModule({ label, code });
+    if (typeof mod.getCompilationInfo === 'function') {
+      const info = await mod.getCompilationInfo();
+      const errs = info.messages.filter((m) => m.type === 'error');
+      if (errs.length > 0) {
+        throw new Error(`WGSL ${label} compile error: ${errs.map((e) => `${e.lineNum}:${e.message}`).join('; ')}`);
+      }
+    }
+    return mod;
+  };
+
+  const [mQuad, mGlyph, mImage, mGlass] = await Promise.all([
+    makeModule('quad',  readShader(0)),
+    makeModule('glyph', readShader(1)),
+    makeModule('image', readShader(2)),
+    makeModule('glass', readShader(3)),
+  ]);
+
+  const pipeQuad = device.createRenderPipeline({
+    label: 'ui_webgpu_quad',
+    layout: device.createPipelineLayout({ bindGroupLayouts: [bglFrame, bglQuad] }),
+    vertex:   { module: mQuad, entryPoint: 'quad_vs' },
+    fragment: { module: mQuad, entryPoint: 'quad_fs', targets: [{ format, blend }] },
+    primitive: { topology: 'triangle-list' },
+  });
+
+  const pipeGlyph = device.createRenderPipeline({
+    label: 'ui_webgpu_glyph',
+    layout: device.createPipelineLayout({ bindGroupLayouts: [bglFrame, bglTexInst] }),
+    vertex:   { module: mGlyph, entryPoint: 'glyph_vs' },
+    fragment: { module: mGlyph, entryPoint: 'glyph_fs', targets: [{ format, blend }] },
+    primitive: { topology: 'triangle-list' },
+  });
+
+  const pipeImage = device.createRenderPipeline({
+    label: 'ui_webgpu_image',
+    layout: device.createPipelineLayout({ bindGroupLayouts: [bglFrame, bglTexInst] }),
+    vertex:   { module: mImage, entryPoint: 'image_vs' },
+    fragment: { module: mImage, entryPoint: 'image_fs', targets: [{ format, blend }] },
+    primitive: { topology: 'triangle-list' },
+  });
+
+  // Upload 128x128 R8Unorm glyph atlas ONCE from Wasm linear memory
+  const atlasW = Number(ex.ui_web_gpu_atlas_w());
+  const atlasH = Number(ex.ui_web_gpu_atlas_h());
+  const atlasPtr = Number(ex.ui_web_gpu_atlas_ptr());
+  const atlasLen = Number(ex.ui_web_gpu_atlas_len());
+  const atlasTex = device.createTexture({
+    label: 'ui_glyph_atlas_r8',
+    size: [atlasW, atlasH, 1],
+    format: 'r8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  });
+  device.queue.writeTexture(
+    { texture: atlasTex },
+    new Uint8Array(ex.memory.buffer, atlasPtr, atlasLen),
+    { bytesPerRow: atlasW, rowsPerImage: atlasH },
+    [atlasW, atlasH, 1]
+  );
+
+  // 1x1 white RGBA8 fallback texture for image pipeline
+  const whiteTex = device.createTexture({
+    label: 'ui_white_rgba8',
+    size: [1, 1, 1],
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+  });
+  device.queue.writeTexture(
+    { texture: whiteTex },
+    new Uint8Array([255, 255, 255, 255]),
+    { bytesPerRow: 4, rowsPerImage: 1 },
+    [1, 1, 1]
+  );
+
+  const samplerNearest = device.createSampler({
+    magFilter: 'nearest',
+    minFilter: 'nearest',
+    addressModeU: 'clamp-to-edge',
+    addressModeV: 'clamp-to-edge',
+  });
+  const samplerLinear = device.createSampler({
+    magFilter: 'linear',
+    minFilter: 'linear',
+    addressModeU: 'clamp-to-edge',
+    addressModeV: 'clamp-to-edge',
+  });
+
+  // Persistent GPU buffers (0-alloc in steady state; auto-grow only if frame exceeds capacity)
+  const uniformBuf = device.createBuffer({
+    size: 32,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const makeSlot = (initBytes, label) => ({
+    label,
+    cap: initBytes,
+    buf: device.createBuffer({ label, size: initBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST }),
+    dirtyBg: true,
+  });
+  const clipsSlot  = makeSlot(32 * 128,  'ui_clips');
+  const quadsSlot  = makeSlot(64 * 512,  'ui_quads');
+  const glyphsSlot = makeSlot(64 * 1024, 'ui_glyphs');
+  const imagesSlot = makeSlot(64 * 64,   'ui_images');
+
+  const ensureSlot = (slot, byteLen) => {
+    const need = Math.max(64, Math.ceil(byteLen / 256) * 256);
+    if (need > slot.cap) {
+      slot.buf.destroy();
+      slot.cap = need * 2;
+      slot.buf = device.createBuffer({
+        label: slot.label,
+        size: slot.cap,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      slot.dirtyBg = true;
+    }
+  };
+
+  let bgFrame = null;
+  let bgQuad  = null;
+  let bgGlyph = null;
+  let bgImage = null;
+
+  const refreshBindGroups = () => {
+    if (!bgFrame || clipsSlot.dirtyBg) {
+      bgFrame = device.createBindGroup({
+        layout: bglFrame,
+        entries: [
+          { binding: 0, resource: { buffer: uniformBuf } },
+          { binding: 1, resource: { buffer: clipsSlot.buf } },
+        ],
+      });
+      clipsSlot.dirtyBg = false;
+    }
+    if (!bgQuad || quadsSlot.dirtyBg) {
+      bgQuad = device.createBindGroup({
+        layout: bglQuad,
+        entries: [{ binding: 0, resource: { buffer: quadsSlot.buf } }],
+      });
+      quadsSlot.dirtyBg = false;
+    }
+    if (!bgGlyph || glyphsSlot.dirtyBg) {
+      bgGlyph = device.createBindGroup({
+        layout: bglTexInst,
+        entries: [
+          { binding: 0, resource: { buffer: glyphsSlot.buf } },
+          { binding: 1, resource: atlasTex.createView() },
+          { binding: 2, resource: samplerNearest },
+        ],
+      });
+      glyphsSlot.dirtyBg = false;
+    }
+    if (!bgImage || imagesSlot.dirtyBg) {
+      bgImage = device.createBindGroup({
+        layout: bglTexInst,
+        entries: [
+          { binding: 0, resource: { buffer: imagesSlot.buf } },
+          { binding: 1, resource: whiteTex.createView() },
+          { binding: 2, resource: samplerLinear },
+        ],
+      });
+      imagesSlot.dirtyBg = false;
+    }
+  };
+
+  function encodeAndSubmit(targetView) {
+    // Re-create typed-array views from `ex.memory.buffer` on every call (safe across memory.grow)
+    const buf = ex.memory.buffer;
+    const hdrPtr = Number(ex.ui_web_gpu_header_ptr());
+    const hdrF32 = new Float32Array(buf, hdrPtr, 8);
+    const clearColor = { r: hdrF32[4], g: hdrF32[5], b: hdrF32[6], a: hdrF32[7] };
+
+    const clipsPtr  = Number(ex.ui_web_gpu_clips_ptr());
+    const clipsLen  = Number(ex.ui_web_gpu_clips_len());
+    const quadsPtr  = Number(ex.ui_web_gpu_quads_ptr());
+    const quadsLen  = Number(ex.ui_web_gpu_quads_len());
+    const glyphsPtr = Number(ex.ui_web_gpu_glyphs_ptr());
+    const glyphsLen = Number(ex.ui_web_gpu_glyphs_len());
+    const imagesPtr = Number(ex.ui_web_gpu_images_ptr());
+    const imagesLen = Number(ex.ui_web_gpu_images_len());
+    const runsPtr   = Number(ex.ui_web_gpu_runs_ptr());
+    const runsLen   = Number(ex.ui_web_gpu_runs_len());
+
+    ensureSlot(clipsSlot, clipsLen);
+    ensureSlot(quadsSlot, quadsLen);
+    ensureSlot(glyphsSlot, glyphsLen);
+    ensureSlot(imagesSlot, imagesLen);
+    refreshBindGroups();
+
+    device.queue.writeBuffer(uniformBuf, 0, new Uint8Array(buf, hdrPtr, 32));
+    if (clipsLen  > 0) device.queue.writeBuffer(clipsSlot.buf,  0, new Uint8Array(buf, clipsPtr,  clipsLen));
+    if (quadsLen  > 0) device.queue.writeBuffer(quadsSlot.buf,  0, new Uint8Array(buf, quadsPtr,  quadsLen));
+    if (glyphsLen > 0) device.queue.writeBuffer(glyphsSlot.buf, 0, new Uint8Array(buf, glyphsPtr, glyphsLen));
+    if (imagesLen > 0) device.queue.writeBuffer(imagesSlot.buf, 0, new Uint8Array(buf, imagesPtr, imagesLen));
+
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{
+        view: targetView,
+        clearValue: clearColor,
+        loadOp: 'clear',
+        storeOp: 'store',
+      }],
+    });
+    pass.setBindGroup(0, bgFrame);
+
+    let activeKind = 0;
+    const drawKind = (kind, first, count) => {
+      if (count <= 0) return;
+      if (kind !== activeKind) {
+        activeKind = kind;
+        if (kind === RUN_QUAD) {
+          pass.setPipeline(pipeQuad);
+          pass.setBindGroup(1, bgQuad);
+        } else if (kind === RUN_GLYPH) {
+          pass.setPipeline(pipeGlyph);
+          pass.setBindGroup(1, bgGlyph);
+        } else if (kind === RUN_IMAGE) {
+          pass.setPipeline(pipeImage);
+          pass.setBindGroup(1, bgImage);
+        }
+      }
+      pass.draw(6, count, 0, first);
+    };
+
+    if (runsLen >= 16) {
+      const runsU32 = new Uint32Array(buf, runsPtr, runsLen >> 2);
+      const runCnt = runsLen >> 4;
+      for (let i = 0; i < runCnt; i++) {
+        const base = i * 4;
+        drawKind(runsU32[base], runsU32[base + 1], runsU32[base + 2]);
+      }
+    } else {
+      drawKind(RUN_QUAD,  0, Math.floor(quadsLen  / 64));
+      drawKind(RUN_GLYPH, 0, Math.floor(glyphsLen / 64));
+      drawKind(RUN_IMAGE, 0, Math.floor(imagesLen / 64));
+    }
+
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+  }
+
+  return {
+    shaderModules: { quad: mQuad, glyph: mGlyph, image: mImage, glass: mGlass },
+    encodeAndSubmit,
+    destroy() {
+      uniformBuf.destroy();
+      clipsSlot.buf.destroy();
+      quadsSlot.buf.destroy();
+      glyphsSlot.buf.destroy();
+      imagesSlot.buf.destroy();
+      atlasTex.destroy();
+      whiteTex.destroy();
+    },
+  };
+}
+
+async function createWebGPUPresenter(canvas, ex) {
+  if (typeof navigator === 'undefined' || !navigator.gpu || typeof ex.ui_web_gpu_frame !== 'function') {
+    return null;
+  }
+  const adapter = await Promise.race([
+    navigator.gpu.requestAdapter(),
+    new Promise((resolve) => setTimeout(() => resolve(null), 1500)),
+  ]);
+  if (!adapter) return null;
+  const device = await adapter.requestDevice();
+  const ctx = canvas.getContext('webgpu');
+  if (!ctx) return null;
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  ctx.configure({ device, format, alphaMode: 'opaque' });
+  const renderer = await createWebGPURenderer({ device, format, ex });
+  return {
+    name: 'WebGPU',
+    isGpu: true,
+    adapterInfo: adapter.info || {},
+    present(logicalW, logicalH, dpr) {
+      const bw = Math.max(1, Math.round(logicalW * dpr));
+      const bh = Math.max(1, Math.round(logicalH * dpr));
+      if (canvas.width !== bw || canvas.height !== bh) {
+        canvas.width = bw;
+        canvas.height = bh;
+      }
+      renderer.encodeAndSubmit(ctx.getCurrentTexture().createView());
+    },
+  };
+}
+
+// ---- 2. Canvas 2D & WebGL2 Presenters ----
+
 function createCanvas2DPresenter(canvas) {
   const ctx = canvas.getContext('2d', { alpha: false });
   let cachedBuf = null;
@@ -92,6 +422,7 @@ function createCanvas2DPresenter(canvas) {
 
   return {
     name: 'Canvas 2D',
+    isGpu: false,
     present(mem, ptr, w, h) {
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
@@ -153,6 +484,7 @@ function createWebGL2Presenter(canvas) {
   let texH = 0;
   return {
     name: 'WebGL2',
+    isGpu: false,
     present(mem, ptr, w, h) {
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
@@ -173,7 +505,8 @@ function createWebGL2Presenter(canvas) {
   };
 }
 
-// Mirror `UiSemLog` into a visually-hidden ARIA DOM layer, updating ONLY on `UiSemUpdate` diffs.
+// ---- 3. ARIA Semantic DOM Bridge (diff-only via `UiSemUpdate`) ----
+
 function createA11yBridge(ex, canvas, a11yRoot, onMutate) {
   if (!a11yRoot || typeof ex.ui_web_a11y_count !== 'function') {
     return { sync() {}, getStats() { return { count: 0, updates: 0, focus: -1 }; } };
@@ -321,6 +654,8 @@ function createA11yBridge(ex, canvas, a11yRoot, onMutate) {
   };
 }
 
+// ---- 4. Browser Host Mount ----
+
 export async function mountUltraUi({
   wasmUrl = './ui_web.wasm',
   canvas,
@@ -330,8 +665,7 @@ export async function mountUltraUi({
   height = 440,
 } = {}) {
   const params = new URLSearchParams(window.location.search);
-  const wantWebGL = params.get('renderer') === 'webgl2';
-  const presenter = (wantWebGL && createWebGL2Presenter(canvas)) || createCanvas2DPresenter(canvas);
+  const reqRenderer = params.get('renderer') || '2d';
 
   const resp = await fetch(wasmUrl);
   if (!resp.ok) throw new Error(`Failed to fetch ${wasmUrl}: ${resp.status}`);
@@ -340,6 +674,7 @@ export async function mountUltraUi({
   const ex = instance.exports;
 
   const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+  const scaleFp = BigInt(Math.round(dpr * 64));
   const backingScale = Math.max(1, Math.min(2, Number(params.get('dpr_backing')) || 1));
   const initW = Math.round(width * backingScale);
   const initH = Math.round(height * backingScale);
@@ -347,27 +682,56 @@ export async function mountUltraUi({
   canvas.style.height = `${height}px`;
   canvas.tabIndex = 0;
 
+  let presenter = null;
+  if (reqRenderer === 'webgpu' || reqRenderer === 'auto') {
+    try {
+      presenter = await createWebGPUPresenter(canvas, ex);
+    } catch (err) {
+      console.warn('WebGPU init failed, falling back:', err);
+    }
+  }
+  if (!presenter && reqRenderer === 'webgl2') {
+    presenter = createWebGL2Presenter(canvas);
+  }
+  if (!presenter) {
+    presenter = createCanvas2DPresenter(canvas);
+  }
+
+  let fbPtr = 0;
+  let w = initW;
+  let h = initH;
+
   const tInit0 = performance.now();
-  let fbPtr = Number(ex.ui_web_init(BigInt(initW), BigInt(initH)));
-  const initWasmMs = performance.now() - tInit0;
-  let w = Number(ex.ui_web_width());
-  let h = Number(ex.ui_web_height());
-  presenter.present(ex.memory, fbPtr, w, h);
+  if (presenter.isGpu) {
+    ex.ui_web_gpu_frame(BigInt(initW), BigInt(initH), scaleFp);
+    w = Number(ex.ui_web_width());
+    h = Number(ex.ui_web_height());
+    presenter.present(w, h, dpr);
+  } else {
+    fbPtr = Number(ex.ui_web_init(BigInt(initW), BigInt(initH)));
+    w = Number(ex.ui_web_width());
+    h = Number(ex.ui_web_height());
+    presenter.present(ex.memory, fbPtr, w, h);
+  }
   const initTotalMs = performance.now() - tInit0;
 
   let presents = 1;
-  let lastWasmMs = initWasmMs;
+  let lastWasmMs = initTotalMs;
   let lastTotalMs = initTotalMs;
 
   let a11y = null;
   const updateStatus = () => {
-    const hash = readCString(ex.memory, Number(ex.ui_web_checksum_ptr()));
     const aStats = a11y ? a11y.getStats() : { count: 0, updates: 0, focus: -1 };
+    const hash = presenter.isGpu
+      ? `q${Number(ex.ui_web_gpu_quads_len()) / 64}/g${Number(ex.ui_web_gpu_glyphs_len()) / 64}`
+      : readCString(ex.memory, Number(ex.ui_web_checksum_ptr()));
     if (statusEl) {
-      statusEl.textContent = `${presenter.name} · ${w}×${h} (DPR ${dpr}) · frames ${presents} · a11y ${aStats.count} · blake3 ${hash.slice(0, 12)}…`;
+      const tag = presenter.isGpu ? hash : `blake3 ${hash.slice(0, 12)}…`;
+      statusEl.textContent = `${presenter.name} · ${w}×${h} (DPR ${dpr}) · frames ${presents} · a11y ${aStats.count} · ${tag}`;
     }
     window.__ultraUiState = {
       renderer: presenter.name,
+      isGpu: presenter.isGpu,
       width: w,
       height: h,
       dpr,
@@ -382,14 +746,26 @@ export async function mountUltraUi({
   function stepFrame(ts, force = false) {
     if (force || Number(ex.ui_web_damage()) !== 0) {
       const t0 = performance.now();
-      fbPtr = Number(ex.ui_web_frame(BigInt(Math.floor(ts))));
-      const tWasm = performance.now();
-      w = Number(ex.ui_web_width());
-      h = Number(ex.ui_web_height());
-      presenter.present(ex.memory, fbPtr, w, h);
-      const tEnd = performance.now();
-      lastWasmMs = tWasm - t0;
-      lastTotalMs = tEnd - t0;
+      if (presenter.isGpu) {
+        if (typeof ex.ui_web_gpu_tick === 'function') ex.ui_web_gpu_tick(BigInt(Math.floor(ts)));
+        ex.ui_web_gpu_frame(BigInt(w), BigInt(h), scaleFp);
+        const tWasm = performance.now();
+        w = Number(ex.ui_web_width());
+        h = Number(ex.ui_web_height());
+        presenter.present(w, h, dpr);
+        const tEnd = performance.now();
+        lastWasmMs = tWasm - t0;
+        lastTotalMs = tEnd - t0;
+      } else {
+        fbPtr = Number(ex.ui_web_frame(BigInt(Math.floor(ts))));
+        const tWasm = performance.now();
+        w = Number(ex.ui_web_width());
+        h = Number(ex.ui_web_height());
+        presenter.present(ex.memory, fbPtr, w, h);
+        const tEnd = performance.now();
+        lastWasmMs = tWasm - t0;
+        lastTotalMs = tEnd - t0;
+      }
       presents++;
       a11y.sync();
       updateStatus();
@@ -457,9 +833,6 @@ export async function mountUltraUi({
     ro.observe(canvas.parentElement || canvas);
   }
 
-  // Optional synthetic interaction script via `?script=...` (semicolon-separated):
-  //   move:x,y | down:x,y | up:x,y | click:x,y | type:text | key:Tab|Enter|...
-  //   tab | shifttab | wheel:dx,dy | a11y_activate:i | a11y_set:i,val | settle
   const scriptParam = params.get('script');
   if (scriptParam) {
     let simMs = 16;
@@ -526,7 +899,12 @@ export async function mountUltraUi({
         }
       } else if (op === 'settle') {
         for (let k = 0; k < 20; k++) {
-          ex.ui_web_frame(BigInt(simMs += 32));
+          if (presenter.isGpu) {
+            if (typeof ex.ui_web_gpu_tick === 'function') ex.ui_web_gpu_tick(BigInt(simMs += 32));
+            ex.ui_web_gpu_frame(BigInt(w), BigInt(h), scaleFp);
+          } else {
+            ex.ui_web_frame(BigInt(simMs += 32));
+          }
         }
         stepFrame(simMs += 32, true);
       }
@@ -534,24 +912,15 @@ export async function mountUltraUi({
     window.__ultraUiScriptDone = true;
   }
 
-  // Expose frame-cost & idle-damage micro-benchmark hook for Chrome CDP measurement
   window.__ultraUiMeasure = async ({ frames = 30, idleMs = 2000 } = {}) => {
     const wasmTimes = [];
     const totalTimes = [];
     let tSim = performance.now();
     for (let i = 0; i < frames; i++) {
       await new Promise((resolve) => requestAnimationFrame(() => {
-        const t0 = performance.now();
-        fbPtr = Number(ex.ui_web_frame(BigInt(Math.floor(tSim += 16))));
-        const t1 = performance.now();
-        w = Number(ex.ui_web_width());
-        h = Number(ex.ui_web_height());
-        presenter.present(ex.memory, fbPtr, w, h);
-        const t2 = performance.now();
-        a11y.sync();
-        wasmTimes.push(t1 - t0);
-        totalTimes.push(t2 - t0);
-        presents++;
+        stepFrame(tSim += 16, true);
+        wasmTimes.push(lastWasmMs);
+        totalTimes.push(lastTotalMs);
         resolve();
       }));
     }

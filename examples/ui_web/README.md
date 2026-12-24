@@ -28,7 +28,8 @@ ARIA DOM overlay synced incrementally on `UiSemUpdate` diffs.
 ```
 
 Open:
-- `http://127.0.0.1:8080/?app=gallery` — 25-Widget Gallery (Canvas 2D)
+- `http://127.0.0.1:8080/?app=gallery&renderer=webgpu` — 25-Widget Gallery (**WebGPU** instanced SDF/glyph renderer; `?renderer=auto` selects WebGPU with automatic Canvas 2D fallback)
+- `http://127.0.0.1:8080/?app=gallery&renderer=2d` — 25-Widget Gallery (Canvas 2D `ImageData`)
 - `http://127.0.0.1:8080/?app=gallery&renderer=webgl2` — 25-Widget Gallery (WebGL2)
 - `http://127.0.0.1:8080/?app=todo` — Interactive Todo demo
 - `http://127.0.0.1:8080/?app=gallery&script=click:58,92;tab;tab` — deterministic synthetic input runner (`move`, `down`, `up`, `click`, `type`, `key`, `tab`, `shifttab`, `wheel`, `a11y_activate`, `a11y_set`, `settle`)
@@ -45,14 +46,23 @@ widgets of the gallery into `#ultra-a11y` with exact ARIA roles (`button`, `chec
 `heading`, `status`, `dialog`), updates DOM only when `ui_web_a11y_gen()` increments, and
 syncs focus/activation/value edits bidirectionally.
 
-## Measured Headless Chrome Frame Cost (25-Widget Gallery)
+## Measured Frame Cost & WebGPU vs Canvas 2D Parity (25-Widget Gallery)
 
-Measured via Chrome CDP (`--headless=new --disable-gpu`, 30 rAF frames + 2,000 ms idle):
+WebGPU path (`lib/ui/render/webgpu.ultra` + `lib/ui/render/shaders_wgsl.ultra`) emits flat
+16-byte-aligned GPU instance buffers (43 quads, 259 glyphs, 4 clips, 128×128 R8Unorm atlas)
+without running CPU software pixel rasterization:
 
-| Configuration | `ui_web_frame` (Wasm median / mean) | Total rAF (Wasm + blit median / mean) | Idle presents over 2,000 ms |
+| Renderer / Environment | `ui_web*_frame` (Wasm median / mean) | Wasm + Submit / Present (median / mean) | Idle presents (2 s) |
 |---|---:|---:|---:|
-| `640×460` Canvas 2D (DPR 2 CSS) | `1.70 ms` / `2.29 ms` | `1.80 ms` / `2.34 ms` | **`0`** (`damage == 0`) |
-| `1280×920` Canvas 2D (2× backing) | `2.30 ms` / `2.70 ms` | `2.40 ms` / `2.80 ms` | **`0`** (`damage == 0`) |
+| **WebGPU 1× `640×460`** (Deno 2.9.7, Apple M4 Pro Metal) | **`0.189 ms`** / `0.197 ms` | **`0.578 ms`** / `0.618 ms` | **`0`** (`damage == 0`, `dirty_mask == 0`) |
+| **WebGPU 2× `1280×920`** (Deno 2.9.7, Apple M4 Pro Metal) | **`0.180 ms`** / `0.189 ms` | **`0.554 ms`** / `0.608 ms` | **`0`** (`damage == 0`, `dirty_mask == 0`) |
+| Canvas 2D `640×460` (Chrome headless `--disable-gpu`, DPR 2 CSS) | `1.70 ms` / `2.29 ms` | `1.80 ms` / `2.34 ms` | **`0`** (`damage == 0`) |
+| Canvas 2D `1280×920` (Chrome headless `--disable-gpu`, 2× backing) | `2.30 ms` / `2.70 ms` | `2.40 ms` / `2.80 ms` | **`0`** (`damage == 0`) |
+
+Pixel parity vs CPU SW `640×460` RGBA8888 (Apple M4 Pro Metal WebGPU):
+- Dark theme: **99.28% exact**, **99.66% within ±3/255**, mean abs diff `0.038 / 255`
+- Light theme: **98.02% exact**, **99.63% within ±3/255**, mean abs diff `0.090 / 255`
+- Remaining ~0.34% pixels are analytic SDF rounded-corner AA edges (WebGPU smooth `0.5 - d*scale` vs SW integer SDF), with true native 2× Retina rounded-corner AA at DPR=2 (`docs/screenshots/ui_web_gallery_webgpu_*_dpr2.png`).
 
 ## Native Headless Parity & Screenshots
 

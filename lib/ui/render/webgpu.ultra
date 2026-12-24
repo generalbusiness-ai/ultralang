@@ -1,0 +1,605 @@
+// UltraLang UI Toolkit: Zero-Import WebGPU Instance Emitter (`ui/render/webgpu`, RFD0033)
+// Pure UltraLang (`ext:0`, zero OS FFI, zero JS imports):
+// Consumes the exact `UiSwDrawList` (`UI_CMD_*` 2-layer × 256-DrawBand command stream)
+// rasterized by `lib/ui/render/sw.ultra`, and emits flat 16-byte-aligned GPU instance buffers
+// into persistent, 0-alloc steady-state linear-memory buffers:
+//   - `header` (48 B): viewport w/h, scale, clear RGBA, counts
+//   - `clips`  (32 B/entry): rounded clip rects (`rect`, `radii`)
+//   - `quads`  (64 B/entry): SDF rounded-rect quads (fill + border + radius + clip_ix)
+//   - `glyphs` (64 B/entry): A8 glyph atlas quads (rect + uv + color + clip_ix)
+//   - `images` (64 B/entry): RGBA8 image quads (rect + uv + tint + clip_ix + tex_id)
+//   - `runs`   (16 B/entry): coalesced painter's-order draw batches (`kind, first, count, band`)
+//   - `atlas`  (128×128 R8Unorm = 16,384 B): built once from `UI_FONT8X16`
+//   - `dirty_mask` (i64 64-bit tile mask over an 8×8 viewport tile grid)
+
+use ui/core
+use ui/text/bitmap
+use ui/render/sw
+use ui/render/shaders_wgsl
+
+const UI_WGPU_QUAD_STRIDE   = 64
+const UI_WGPU_GLYPH_STRIDE  = 64
+const UI_WGPU_IMAGE_STRIDE  = 64
+const UI_WGPU_CLIP_STRIDE   = 32
+const UI_WGPU_RUN_STRIDE    = 16
+const UI_WGPU_HEADER_BYTES  = 48
+
+const UI_WGPU_ATLAS_W       = 128
+const UI_WGPU_ATLAS_H       = 128
+const UI_WGPU_ATLAS_BYTES   = 16384
+
+const UI_WGPU_RUN_QUAD      = 1
+const UI_WGPU_RUN_GLYPH     = 2
+const UI_WGPU_RUN_IMAGE     = 3
+const UI_WGPU_RUN_GLASS     = 4
+
+const UI_WGPU_SHADER_QUAD   = 0
+const UI_WGPU_SHADER_GLYPH  = 1
+const UI_WGPU_SHADER_IMAGE  = 2
+const UI_WGPU_SHADER_GLASS  = 3
+
+struct UiWebGpuState
+  header:      bytes   // 48 B (FrameUniforms + counts)
+  clips:       bytes   // 32 B * clip_count
+  quads:       bytes   // 64 B * quad_count
+  glyphs:      bytes   // 64 B * glyph_count
+  images:      bytes   // 64 B * image_count
+  runs:        bytes   // 16 B * run_count
+  atlas:       bytes   // 128x128 R8Unorm A8 glyph atlas (16,384 B, built once)
+  // Cached WGSL shader strings (single source of truth shared with JS via linear memory)
+  sh_quad:     bytes
+  sh_glyph:    bytes
+  sh_image:    bytes
+  sh_glass:    bytes
+  // Per-frame metadata
+  width:       i64
+  height:      i64
+  scale_fp:    i64     // fixed-point 1/64 (64 = 1.0, 128 = 2.0)
+  clip_count:  i64
+  quad_count:  i64
+  glyph_count: i64
+  image_count: i64
+  run_count:   i64
+  // Coalescing state for painter's-order draw runs
+  cur_run_kind:  i64
+  cur_run_first: i64
+  cur_run_count: i64
+  cur_run_band:  i64
+  // 8x8 tile dirty-hash state (64 tiles -> 64-bit dirty_mask, 0 warm allocs)
+  tile_prev:   vec
+  tile_cur:    vec
+  dirty_mask:  i64
+  has_prev:    i64
+end
+
+fn __wg_push_u32 (b: bytes, v: i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 b (v & 255)
+  bytes_push_u8 b ((v >> 8) & 255)
+  bytes_push_u8 b ((v >> 16) & 255)
+  bytes_push_u8 b ((v >> 24) & 255)
+  return 0
+end
+
+fn __wg_push_f32 (b: bytes, x: f32) -> i64 effects(read,write,alloc)
+  return __wg_push_u32 b (f32_bits x)
+end
+
+fn __wg_u8_f32 (v: i64) -> f32 effects(pure)
+  return (f32_from_i64 (v & 255)) / 255.0f32
+end
+
+// Build the 128x128 R8Unorm glyph atlas ONCE from `UI_FONT8X16` (16 cols x 8 rows of 8x16 cells).
+// Slot 0..98 = ASCII 32..126 + 4 icons (127..130); slot 99 = replacement box glyph.
+fn __wg_build_atlas () -> bytes effects(read,write,alloc)
+  at = bytes_new UI_WGPU_ATLAS_BYTES
+  for i in 0..UI_WGPU_ATLAS_BYTES
+    bytes_push_u8 at 0
+  end
+  for g in 0..100
+    w0 = if g <= 98 then (const_get UI_FONT8X16 (g << 1)) else 0x00007E4242424242 end
+    w1 = if g <= 98 then (const_get UI_FONT8X16 ((g << 1) + 1)) else 0x4242427E00000000 end
+    cx = (g & 15) * 8
+    cy = (g >> 4) * 16
+    for row in 0..16
+      rb = if row < 8 then ((ushr w0 ((7 - row) << 3)) & 255) else ((ushr w1 ((15 - row) << 3)) & 255) end
+      if rb == 0; continue; end
+      row_off = (cy + row) * UI_WGPU_ATLAS_W + cx
+      for col in 0..8
+        if ((rb >> (7 - col)) & 1) != 0
+          bytes_set at (row_off + col) 255
+        end
+      end
+    end
+  end
+  return at
+end
+
+fn ui_webgpu_new () -> UiWebGpuState effects(read,write,alloc)
+  st = alloc UiWebGpuState
+  st.header  = bytes_new UI_WGPU_HEADER_BYTES
+  st.clips   = bytes_new (UI_WGPU_CLIP_STRIDE * 128)
+  st.quads   = bytes_new (UI_WGPU_QUAD_STRIDE * 512)
+  st.glyphs  = bytes_new (UI_WGPU_GLYPH_STRIDE * 1024)
+  st.images  = bytes_new (UI_WGPU_IMAGE_STRIDE * 64)
+  st.runs    = bytes_new (UI_WGPU_RUN_STRIDE * 128)
+  st.atlas   = __wg_build_atlas
+  st.sh_quad  = ui_webgpu_shader_quad_wgsl
+  st.sh_glyph = ui_webgpu_shader_glyph_wgsl
+  st.sh_image = ui_webgpu_shader_image_wgsl
+  st.sh_glass = ui_webgpu_shader_glass_wgsl
+  st.width       = 0
+  st.height      = 0
+  st.scale_fp    = 64
+  st.clip_count  = 0
+  st.quad_count  = 0
+  st.glyph_count = 0
+  st.image_count = 0
+  st.run_count   = 0
+  st.cur_run_kind  = 0
+  st.cur_run_first = 0
+  st.cur_run_count = 0
+  st.cur_run_band  = 0
+  tp = vec_new 64
+  tc = vec_new 64
+  for i in 0..64
+    vec_push tp 0
+    vec_push tc 0
+  end
+  st.tile_prev  = tp
+  st.tile_cur   = tc
+  st.dirty_mask = -1
+  st.has_prev   = 0
+  return st
+end
+
+fn __wg_flush_run (st: UiWebGpuState) -> i64 effects(read,write,alloc)
+  if st.cur_run_count <= 0; return 0; end
+  __wg_push_u32 st.runs st.cur_run_kind
+  __wg_push_u32 st.runs st.cur_run_first
+  __wg_push_u32 st.runs st.cur_run_count
+  __wg_push_u32 st.runs st.cur_run_band
+  st.run_count = st.run_count + 1
+  st.cur_run_kind  = 0
+  st.cur_run_first = 0
+  st.cur_run_count = 0
+  return 1
+end
+
+fn __wg_note_run (st: UiWebGpuState, kind: i64, inst_idx: i64, band_key: i64) -> i64 effects(read,write,alloc)
+  if st.cur_run_kind == kind && (st.cur_run_first + st.cur_run_count) == inst_idx
+    st.cur_run_count = st.cur_run_count + 1
+    return 0
+  end
+  __wg_flush_run st
+  st.cur_run_kind  = kind
+  st.cur_run_first = inst_idx
+  st.cur_run_count = 1
+  st.cur_run_band  = band_key
+  return 1
+end
+
+fn __wg_hash_rect_tiles (st: UiWebGpuState, x: i64, y: i64, w: i64, h: i64, sig: i64) -> i64 effects(read,write)
+  if w <= 0 || h <= 0; return 0; end
+  tx0 = ui_clamp_i64 (x >> 7) 0 7
+  ty0 = ui_clamp_i64 (y >> 7) 0 7
+  tx1 = ui_clamp_i64 ((x + w - 1) >> 7) 0 7
+  ty1 = ui_clamp_i64 ((y + h - 1) >> 7) 0 7
+  tc:vec = st.tile_cur
+  for ty in ty0..(ty1 + 1)
+    row = ty << 3
+    for tx in tx0..(tx1 + 1)
+      ti = row + tx
+      tc[ti] = (tc[ti] * 1315423911) ^ sig
+    end
+  end
+  return 0
+end
+
+// Begin a GPU instance emission frame (0-alloc on warm frames via `bytes_clear`).
+fn ui_webgpu_begin (st: UiWebGpuState, w: i64, h: i64, scale_fp: i64) -> i64 effects(read,write)
+  if st == 0; return 0; end
+  bytes_clear st.header
+  bytes_clear st.clips
+  bytes_clear st.quads
+  bytes_clear st.glyphs
+  bytes_clear st.images
+  bytes_clear st.runs
+  if w != st.width || h != st.height
+    st.has_prev = 0
+  end
+  st.width       = if w > 0 then w else 1 end
+  st.height      = if h > 0 then h else 1 end
+  st.scale_fp    = if scale_fp > 0 then scale_fp else 64 end
+  st.clip_count  = 0
+  st.quad_count  = 0
+  st.glyph_count = 0
+  st.image_count = 0
+  st.run_count   = 0
+  st.cur_run_kind  = 0
+  st.cur_run_first = 0
+  st.cur_run_count = 0
+  st.cur_run_band  = 0
+  tc:vec = st.tile_cur
+  for i in 0..64; tc[i] = 2166136261; end
+  return 1
+end
+
+fn __wg_push_quad (st: UiWebGpuState, x: i64, y: i64, w: i64, h: i64, rad: i64, fill_rgba: i64, bw: i64, border_rgba: i64, clip_ix: i64, kind: i64, band_key: i64) -> i64 effects(read,write,alloc)
+  if w <= 0 || h <= 0; return -1; end
+  fa = ui_color_a fill_rgba
+  ba = if bw > 0 then (ui_color_a border_rgba) else 0 end
+  if fa == 0 && ba == 0; return -1; end
+
+  idx = st.quad_count
+  q = st.quads
+  // rect: vec4<f32>
+  __wg_push_f32 q (f32_from_i64 x)
+  __wg_push_f32 q (f32_from_i64 y)
+  __wg_push_f32 q (f32_from_i64 w)
+  __wg_push_f32 q (f32_from_i64 h)
+  // fill: vec4<f32>
+  __wg_push_f32 q (__wg_u8_f32 (ui_color_r fill_rgba))
+  __wg_push_f32 q (__wg_u8_f32 (ui_color_g fill_rgba))
+  __wg_push_f32 q (__wg_u8_f32 (ui_color_b fill_rgba))
+  __wg_push_f32 q (__wg_u8_f32 fa)
+  // border_col: vec4<f32>(r, g, b, border_w)
+  __wg_push_f32 q (__wg_u8_f32 (ui_color_r border_rgba))
+  __wg_push_f32 q (__wg_u8_f32 (ui_color_g border_rgba))
+  __wg_push_f32 q (__wg_u8_f32 (ui_color_b border_rgba))
+  __wg_push_f32 q (f32_from_i64 (if bw > 0 && ba > 0 then bw else 0 end))
+  // meta: vec4<f32>(radius, clip_ix, kind, border_a)
+  __wg_push_f32 q (f32_from_i64 (if rad > 0 then rad else 0 end))
+  __wg_push_f32 q (f32_from_i64 clip_ix)
+  __wg_push_f32 q (f32_from_i64 kind)
+  __wg_push_f32 q (__wg_u8_f32 ba)
+
+  st.quad_count = idx + 1
+  __wg_note_run st UI_WGPU_RUN_QUAD idx band_key
+  __wg_hash_rect_tiles st x y w h ((x * 31) ^ (y * 131) ^ (w * 7) ^ (h * 13) ^ fill_rgba ^ border_rgba ^ (rad << 4) ^ (clip_ix << 8))
+  return idx
+end
+
+fn __wg_push_glyph (st: UiWebGpuState, ch: i64, gx: i64, gy: i64, sc: i64, rgba: i64, clip_ix: i64, band_key: i64) -> i64 effects(read,write,alloc)
+  a = ui_color_a rgba
+  if a == 0; return -1; end
+  scale = if sc > 0 then sc else 1 end
+  gw = UI_FONT_GLYPH_W * scale
+  gh = UI_FONT_GLYPH_H * scale
+  g_ix = ch - 32
+  if g_ix < 0 || g_ix > 98; g_ix = 99; end
+  col = g_ix & 15
+  row = g_ix >> 4
+  u0 = (f32_from_i64 (col * 8)) / 128.0f32
+  v0 = (f32_from_i64 (row * 16)) / 128.0f32
+  u1 = (f32_from_i64 (col * 8 + 8)) / 128.0f32
+  v1 = (f32_from_i64 (row * 16 + 16)) / 128.0f32
+
+  idx = st.glyph_count
+  gb = st.glyphs
+  // rect: vec4<f32>
+  __wg_push_f32 gb (f32_from_i64 gx)
+  __wg_push_f32 gb (f32_from_i64 gy)
+  __wg_push_f32 gb (f32_from_i64 gw)
+  __wg_push_f32 gb (f32_from_i64 gh)
+  // uv: vec4<f32>
+  __wg_push_f32 gb u0
+  __wg_push_f32 gb v0
+  __wg_push_f32 gb u1
+  __wg_push_f32 gb v1
+  // color: vec4<f32>
+  __wg_push_f32 gb (__wg_u8_f32 (ui_color_r rgba))
+  __wg_push_f32 gb (__wg_u8_f32 (ui_color_g rgba))
+  __wg_push_f32 gb (__wg_u8_f32 (ui_color_b rgba))
+  __wg_push_f32 gb (__wg_u8_f32 a)
+  // meta: vec4<f32>(clip_ix, 0, 0, 0)
+  __wg_push_f32 gb (f32_from_i64 clip_ix)
+  __wg_push_f32 gb 0.0f32
+  __wg_push_f32 gb 0.0f32
+  __wg_push_f32 gb 0.0f32
+
+  st.glyph_count = idx + 1
+  __wg_note_run st UI_WGPU_RUN_GLYPH idx band_key
+  __wg_hash_rect_tiles st gx gy gw gh ((gx * 17) ^ (gy * 73) ^ (ch << 12) ^ rgba ^ (clip_ix << 8))
+  return idx
+end
+
+fn __wg_push_image (st: UiWebGpuState, x: i64, y: i64, w: i64, h: i64, uv0_pk: i64, uv1_pk: i64, tint_rgba: i64, tex_id: i64, clip_ix: i64, band_key: i64) -> i64 effects(read,write,alloc)
+  if w <= 0 || h <= 0; return -1; end
+  u0 = (f32_from_i64 ((uv0_pk >> 16) & 65535)) / 1024.0f32
+  v0 = (f32_from_i64 (uv0_pk & 65535)) / 1024.0f32
+  u1 = (f32_from_i64 ((uv1_pk >> 16) & 65535)) / 1024.0f32
+  v1 = (f32_from_i64 (uv1_pk & 65535)) / 1024.0f32
+
+  idx = st.image_count
+  ib = st.images
+  __wg_push_f32 ib (f32_from_i64 x)
+  __wg_push_f32 ib (f32_from_i64 y)
+  __wg_push_f32 ib (f32_from_i64 w)
+  __wg_push_f32 ib (f32_from_i64 h)
+  __wg_push_f32 ib u0; __wg_push_f32 ib v0; __wg_push_f32 ib u1; __wg_push_f32 ib v1
+  __wg_push_f32 ib (__wg_u8_f32 (ui_color_r tint_rgba))
+  __wg_push_f32 ib (__wg_u8_f32 (ui_color_g tint_rgba))
+  __wg_push_f32 ib (__wg_u8_f32 (ui_color_b tint_rgba))
+  __wg_push_f32 ib (__wg_u8_f32 (ui_color_a tint_rgba))
+  __wg_push_f32 ib (f32_from_i64 clip_ix)
+  __wg_push_f32 ib (f32_from_i64 tex_id)
+  __wg_push_f32 ib 0.0f32
+  __wg_push_f32 ib 0.0f32
+
+  st.image_count = idx + 1
+  __wg_note_run st UI_WGPU_RUN_IMAGE idx band_key
+  __wg_hash_rect_tiles st x y w h ((x * 23) ^ (y * 59) ^ tex_id ^ tint_rgba)
+  return idx
+end
+
+// Translate a complete `UiSwDrawList` into WebGPU instance buffers in exact 2-layer × 256-DrawBand order.
+fn ui_webgpu_emit_dl (st: UiWebGpuState, dl: UiSwDrawList, text_buf: bytes, w: i64, h: i64, scale_fp: i64, clear_rgba: i64) -> i64 effects(read,write,alloc)
+  if st == 0 || dl == 0; return 0; end
+  ui_webgpu_begin st w h scale_fp
+
+  // 1. Copy deduplicated rounded clip rects (32 B each)
+  cl_x:vec = dl.clip_x; cl_y:vec = dl.clip_y
+  cl_w:vec = dl.clip_w; cl_h:vec = dl.clip_h; cl_r:vec = dl.clip_r
+  for ci in 0..(dl.clip_cnt)
+    rf = f32_from_i64 cl_r[ci]
+    __wg_push_f32 st.clips (f32_from_i64 cl_x[ci])
+    __wg_push_f32 st.clips (f32_from_i64 cl_y[ci])
+    __wg_push_f32 st.clips (f32_from_i64 cl_w[ci])
+    __wg_push_f32 st.clips (f32_from_i64 cl_h[ci])
+    __wg_push_f32 st.clips rf; __wg_push_f32 st.clips rf
+    __wg_push_f32 st.clips rf; __wg_push_f32 st.clips rf
+  end
+  st.clip_count = dl.clip_cnt
+
+  // 2. Walk all 512 painter's-order buckets (layer 0..1 x band 0..255)
+  bh:vec = dl.band_head; cn:vec = dl.cmd_next
+  ck:vec = dl.cmd_kind; cci:vec = dl.cmd_clip_ix
+  cx0:vec = dl.cmd_x0; cy0:vec = dl.cmd_y0
+  cx1:vec = dl.cmd_x1; cy1:vec = dl.cmd_y1
+  cx2:vec = dl.cmd_x2; cy2:vec = dl.cmd_y2
+  cc0:vec = dl.cmd_color; cc2:vec = dl.cmd_color2
+  ca0:vec = dl.cmd_aux0; ca1:vec = dl.cmd_aux1; ca2:vec = dl.cmd_aux2
+
+  tb_p = if text_buf != 0 then (bytes_ptr text_buf) else 0 end
+  tb_n = if text_buf != 0 then (bytes_len text_buf) else 0 end
+
+  for bucket in 0..512
+    idx = bh[bucket]
+    while idx >= 0
+      k = ck[idx]
+      cix = cci[idx]
+      if k == UI_CMD_QUAD
+        __wg_push_quad st cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] cc0[idx] cy2[idx] cc2[idx] cix 0 bucket
+      elif k == UI_CMD_TEXT
+        toff = ca0[idx]
+        tlen = ca1[idx]
+        sc = if ca2[idx] > 0 then ca2[idx] else 1 end
+        if tb_p != 0 && toff >= 0 && tlen > 0 && (toff + tlen) <= tb_n
+          adv_x = UI_FONT_GLYPH_W * sc
+          adv_y = UI_FONT_GLYPH_H * sc
+          gx = cx0[idx]
+          gy = cy0[idx]
+          rgba = cc0[idx]
+          for ti in 0..tlen
+            ch = ptr_read_u8 tb_p (toff + ti)
+            if ch == 10
+              gx = cx0[idx]
+              gy += adv_y
+            elif ch != 13
+              if ch != 32
+                __wg_push_glyph st ch gx gy sc rgba cix bucket
+              end
+              gx += adv_x
+            end
+          end
+        end
+      elif k == UI_CMD_ICON
+        __wg_push_glyph st ca0[idx] cx0[idx] cy0[idx] ca1[idx] cc0[idx] cix bucket
+      elif k == UI_CMD_CIRCLE
+        // Full circle via SDF rounded-rect with radius = r
+        r = cx1[idx]
+        sw = cy1[idx]
+        if r > 0
+          if sw > 0
+            __wg_push_quad st (cx0[idx] - r) (cy0[idx] - r) (r * 2) (r * 2) r 0 sw cc0[idx] cix 0 bucket
+          else
+            __wg_push_quad st (cx0[idx] - r) (cy0[idx] - r) (r * 2) (r * 2) r cc0[idx] 0 0 cix 0 bucket
+          end
+        end
+      elif k == UI_CMD_IMAGE
+        __wg_push_image st cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] cy2[idx] cc0[idx] ca0[idx] cix bucket
+      end
+      idx = cn[idx]
+    end
+  end
+
+  __wg_flush_run st
+
+  // 3. Compute 64-bit dirty tile mask (comparing against previous frame's 8x8 tile hashes)
+  tp:vec = st.tile_prev
+  tc:vec = st.tile_cur
+  dmask = 0
+  if st.has_prev == 0
+    dmask = -1
+    for i in 0..64; tp[i] = tc[i]; end
+    st.has_prev = 1
+  else
+    for i in 0..64
+      if tc[i] != tp[i]
+        dmask = dmask | (1 << i)
+        tp[i] = tc[i]
+      end
+    end
+  end
+  st.dirty_mask = dmask
+
+  // 4. Write 48-byte frame header (first 32 B matches WGSL `FrameUniforms` 1-to-1!)
+  hb = st.header
+  __wg_push_f32 hb (f32_from_i64 st.width)
+  __wg_push_f32 hb (f32_from_i64 st.height)
+  __wg_push_f32 hb ((f32_from_i64 st.scale_fp) / 64.0f32)
+  __wg_push_u32 hb st.clip_count
+  __wg_push_f32 hb (__wg_u8_f32 (ui_color_r clear_rgba))
+  __wg_push_f32 hb (__wg_u8_f32 (ui_color_g clear_rgba))
+  __wg_push_f32 hb (__wg_u8_f32 (ui_color_b clear_rgba))
+  __wg_push_f32 hb (__wg_u8_f32 (ui_color_a clear_rgba))
+  // Extended counts (offsets 32..47)
+  __wg_push_u32 hb st.quad_count
+  __wg_push_u32 hb st.glyph_count
+  __wg_push_u32 hb st.image_count
+  __wg_push_u32 hb st.run_count
+  return st.quad_count + st.glyph_count + st.image_count
+end
+
+// ---- Linear-Memory Accessors (exported to JS via `lib/ui/platform/web.ultra`) ----
+
+fn ui_webgpu_header_ptr (st: UiWebGpuState) -> i64 effects(read)
+  if st == 0; return 0; end
+  return bytes_ptr st.header
+end
+
+fn ui_webgpu_header_len (st: UiWebGpuState) -> i64 effects(read)
+  if st == 0; return 0; end
+  return bytes_len st.header
+end
+
+fn ui_webgpu_clips_ptr (st: UiWebGpuState) -> i64 effects(read)
+  if st == 0; return 0; end
+  return bytes_ptr st.clips
+end
+
+fn ui_webgpu_clips_len (st: UiWebGpuState) -> i64 effects(read)
+  if st == 0; return 0; end
+  return bytes_len st.clips
+end
+
+fn ui_webgpu_quads_ptr (st: UiWebGpuState) -> i64 effects(read)
+  if st == 0; return 0; end
+  return bytes_ptr st.quads
+end
+
+fn ui_webgpu_quads_len (st: UiWebGpuState) -> i64 effects(read)
+  if st == 0; return 0; end
+  return bytes_len st.quads
+end
+
+fn ui_webgpu_glyphs_ptr (st: UiWebGpuState) -> i64 effects(read)
+  if st == 0; return 0; end
+  return bytes_ptr st.glyphs
+end
+
+fn ui_webgpu_glyphs_len (st: UiWebGpuState) -> i64 effects(read)
+  if st == 0; return 0; end
+  return bytes_len st.glyphs
+end
+
+fn ui_webgpu_images_ptr (st: UiWebGpuState) -> i64 effects(read)
+  if st == 0; return 0; end
+  return bytes_ptr st.images
+end
+
+fn ui_webgpu_images_len (st: UiWebGpuState) -> i64 effects(read)
+  if st == 0; return 0; end
+  return bytes_len st.images
+end
+
+fn ui_webgpu_runs_ptr (st: UiWebGpuState) -> i64 effects(read)
+  if st == 0; return 0; end
+  return bytes_ptr st.runs
+end
+
+fn ui_webgpu_runs_len (st: UiWebGpuState) -> i64 effects(read)
+  if st == 0; return 0; end
+  return bytes_len st.runs
+end
+
+fn ui_webgpu_atlas_ptr (st: UiWebGpuState) -> i64 effects(read)
+  if st == 0; return 0; end
+  return bytes_ptr st.atlas
+end
+
+fn ui_webgpu_atlas_len (st: UiWebGpuState) -> i64 effects(read)
+  if st == 0; return 0; end
+  return bytes_len st.atlas
+end
+
+fn ui_webgpu_atlas_w () -> i64 effects(pure)
+  return UI_WGPU_ATLAS_W
+end
+
+fn ui_webgpu_atlas_h () -> i64 effects(pure)
+  return UI_WGPU_ATLAS_H
+end
+
+fn ui_webgpu_dirty_mask (st: UiWebGpuState) -> i64 effects(read)
+  if st == 0; return 0; end
+  return st.dirty_mask
+end
+
+fn ui_webgpu_shader_ptr (st: UiWebGpuState, kind: i64) -> i64 effects(read)
+  if st == 0; return 0; end
+  if kind == UI_WGPU_SHADER_QUAD;  return bytes_ptr st.sh_quad; end
+  if kind == UI_WGPU_SHADER_GLYPH; return bytes_ptr st.sh_glyph; end
+  if kind == UI_WGPU_SHADER_IMAGE; return bytes_ptr st.sh_image; end
+  if kind == UI_WGPU_SHADER_GLASS; return bytes_ptr st.sh_glass; end
+  return 0
+end
+
+fn ui_webgpu_shader_len (st: UiWebGpuState, kind: i64) -> i64 effects(read)
+  if st == 0; return 0; end
+  if kind == UI_WGPU_SHADER_QUAD;  return bytes_len st.sh_quad; end
+  if kind == UI_WGPU_SHADER_GLYPH; return bytes_len st.sh_glyph; end
+  if kind == UI_WGPU_SHADER_IMAGE; return bytes_len st.sh_image; end
+  if kind == UI_WGPU_SHADER_GLASS; return bytes_len st.sh_glass; end
+  return 0
+end
+
+// ---- Headless Unit Test ----
+
+test ui_webgpu_emitter_atlas_alignment_and_dirty_mask
+  st = ui_webgpu_new
+  assert_eq (ui_webgpu_atlas_w) 128
+  assert_eq (ui_webgpu_atlas_h) 128
+  assert_eq (ui_webgpu_atlas_len st) 16384
+  // Verify glyph 'A' (index 33 -> col 1, row 2 -> x=8, y=32) has non-zero pixels in atlas
+  at_p = ui_webgpu_atlas_ptr st
+  nz = 0
+  for r in 0..16
+    for c in 0..8
+      if (ptr_read_u8 at_p ((32 + r) * 128 + (8 + c))) != 0; nz += 1; end
+    end
+  end
+  assert (nz > 10)
+
+  // Emit a mini draw list (1 clip + 2 quads + "Hi" text + 1 image)
+  dl = ui_sw_dl_new 320 200
+  tb = bytes_new 16
+  bytes_push tb "Hi" 2
+  ui_sw_dl_reset dl 320 200 (ui_rgb 15 20 30)
+  cix = ui_sw_dl_intern_clip dl 10 10 300 180 8
+  ui_sw_dl_emit_quad dl 0 10 cix 20 20 120 40 6 (ui_rgb 59 130 246) 1 (ui_rgb 255 255 255)
+  ui_sw_dl_emit_text dl 0 11 cix 30 30 40 16 0 2 1 (ui_rgb 255 255 255)
+  ui_sw_dl_emit_image dl 0 12 cix 160 20 32 32 0 0 1024 1024 1 (ui_rgb 255 255 255)
+
+  tot = ui_webgpu_emit_dl st dl tb 320 200 64 (ui_rgb 15 20 30)
+  assert_eq tot 4
+  assert_eq st.quad_count 1
+  assert_eq st.glyph_count 2
+  assert_eq st.image_count 1
+  assert_eq st.clip_count 1
+  assert_eq (ui_webgpu_header_len st) 48
+  assert_eq ((ui_webgpu_quads_len st) % 16) 0
+  assert_eq ((ui_webgpu_glyphs_len st) % 16) 0
+  assert_eq ((ui_webgpu_images_len st) % 16) 0
+  assert_eq ((ui_webgpu_clips_len st) % 16) 0
+  assert_eq ((ui_webgpu_runs_len st) % 16) 0
+  assert_eq st.run_count 3
+  assert_eq (ui_webgpu_dirty_mask st) -1
+
+  // Identical second frame -> dirty_mask == 0 and buffer pointers remain unchanged (0-alloc reuse!)
+  qp0 = ui_webgpu_quads_ptr st
+  gp0 = ui_webgpu_glyphs_ptr st
+  _ = ui_webgpu_emit_dl st dl tb 320 200 64 (ui_rgb 15 20 30)
+  assert_eq (ui_webgpu_dirty_mask st) 0
+  assert_eq (ui_webgpu_quads_ptr st) qp0
+  assert_eq (ui_webgpu_glyphs_ptr st) gp0

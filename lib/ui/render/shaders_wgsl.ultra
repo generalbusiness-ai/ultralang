@@ -1,0 +1,278 @@
+// UltraLang UI Toolkit: Hand-Written WGSL Shader Sources (`ui/render/shaders_wgsl`, RFD0033)
+// Pure UltraLang (`ext:0`, zero OS FFI, zero external toolchain).
+// Strictly `f32`/`u32`/`i32` (zero `f64`, zero `f16` extension required so every WebGPU
+// device — Apple Metal/Dawn, Vulkan, D3D12, Deno, Chrome, Safari, Firefox — compiles cleanly).
+//
+// Color convention: straight (un-premultiplied) sRGB RGBA in [0, 1], paired with WebGPU
+// hardware blend state (src-alpha, one-minus-src-alpha) to match `lib/ui/render/sw.ultra`
+// RGBA8888 output cleanly without premultiplied edge halos.
+//
+// Modules:
+//   0 (`ui_webgpu_shader_quad_wgsl`):  SDF rounded-rect quad (fill + border + rounded clip)
+//   1 (`ui_webgpu_shader_glyph_wgsl`): R8Unorm A8 glyph atlas coverage blend + rounded clip
+//   2 (`ui_webgpu_shader_image_wgsl`): RGBA8 textured image blit + tint + rounded clip
+//   3 (`ui_webgpu_shader_glass_wgsl`): 2-pass separable Gaussian blur + frosted-glass overlay
+
+fn __wgsl_push_common (s: bytes) -> i64 effects(read,write,alloc)
+  bytes_push s "struct FrameUniforms {\n"
+  bytes_push s "  viewport: vec2<f32>,\n"
+  bytes_push s "  scale: f32,\n"
+  bytes_push s "  clip_count: u32,\n"
+  bytes_push s "  clear_color: vec4<f32>,\n"
+  bytes_push s "};\n\n"
+
+  bytes_push s "struct ClipRect {\n"
+  bytes_push s "  rect: vec4<f32>,\n"
+  bytes_push s "  radii: vec4<f32>,\n"
+  bytes_push s "};\n\n"
+
+  bytes_push s "@group(0) @binding(0) var<uniform> u_frame: FrameUniforms;\n"
+  bytes_push s "@group(0) @binding(1) var<storage, read> u_clips: array<ClipRect>;\n\n"
+
+  // Exact rounded-box SDF mirroring `lib/ui/render/shaders_msl.ultra` (`sd_rbox`)
+  bytes_push s "fn sd_rbox(p: vec2<f32>, half_sz: vec2<f32>, r: vec4<f32>) -> f32 {\n"
+  bytes_push s "  var rad: f32 = r.x;\n"
+  bytes_push s "  if (p.x > 0.0) {\n"
+  bytes_push s "    rad = select(r.y, r.z, p.y > 0.0);\n"
+  bytes_push s "  } else {\n"
+  bytes_push s "    rad = select(r.x, r.w, p.y > 0.0);\n"
+  bytes_push s "  }\n"
+  bytes_push s "  rad = clamp(rad, 0.0, min(half_sz.x, half_sz.y));\n"
+  bytes_push s "  let q = abs(p) - half_sz + vec2<f32>(rad, rad);\n"
+  bytes_push s "  return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - rad;\n"
+  bytes_push s "}\n\n"
+
+  bytes_push s "fn eval_clip(pos: vec2<f32>, clip_ix_f: f32) -> f32 {\n"
+  bytes_push s "  let cix: i32 = i32(round(clip_ix_f));\n"
+  bytes_push s "  if (cix < 0 || u32(cix) >= u_frame.clip_count) {\n"
+  bytes_push s "    return 1.0;\n"
+  bytes_push s "  }\n"
+  bytes_push s "  let cr = u_clips[u32(cix)];\n"
+  bytes_push s "  let hs = cr.rect.zw * 0.5;\n"
+  bytes_push s "  let ctr = cr.rect.xy + hs;\n"
+  bytes_push s "  let d = sd_rbox(pos - ctr, hs, cr.radii);\n"
+  bytes_push s "  return clamp(0.5 - d * u_frame.scale, 0.0, 1.0);\n"
+  bytes_push s "}\n\n"
+
+  bytes_push s "fn to_ndc(p: vec2<f32>, vp: vec2<f32>) -> vec2<f32> {\n"
+  bytes_push s "  let safe_vp = max(vp, vec2<f32>(1.0, 1.0));\n"
+  bytes_push s "  return vec2<f32>((p.x / safe_vp.x) * 2.0 - 1.0, 1.0 - (p.y / safe_vp.y) * 2.0);\n"
+  bytes_push s "}\n\n"
+
+  bytes_push s "fn unit_quad(vid: u32) -> vec2<f32> {\n"
+  bytes_push s "  var corners = array<vec2<f32>, 6>(\n"
+  bytes_push s "    vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),\n"
+  bytes_push s "    vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0), vec2<f32>(0.0, 1.0)\n"
+  bytes_push s "  );\n"
+  bytes_push s "  return corners[vid % 6u];\n"
+  bytes_push s "}\n\n"
+  return 0
+end
+
+// 1. SDF Rounded-Rect Quad Shader (64-byte `QuadInst`, fill + border + AA + rounded clip)
+fn ui_webgpu_shader_quad_wgsl () -> bytes effects(read,write,alloc)
+  s = bytes_new 4096
+  __wgsl_push_common s
+
+  bytes_push s "struct QuadInst {\n"
+  bytes_push s "  rect: vec4<f32>,\n"
+  bytes_push s "  fill: vec4<f32>,\n"
+  bytes_push s "  border_col: vec4<f32>,\n"
+  bytes_push s "  params: vec4<f32>,\n"
+  bytes_push s "};\n\n"
+
+  bytes_push s "@group(1) @binding(0) var<storage, read> u_quads: array<QuadInst>;\n\n"
+
+  bytes_push s "struct QuadOut {\n"
+  bytes_push s "  @builtin(position) pos: vec4<f32>,\n"
+  bytes_push s "  @location(0) screen_pos: vec2<f32>,\n"
+  bytes_push s "  @location(1) local_p: vec2<f32>,\n"
+  bytes_push s "  @location(2) @interpolate(flat) half_sz: vec2<f32>,\n"
+  bytes_push s "  @location(3) @interpolate(flat) fill: vec4<f32>,\n"
+  bytes_push s "  @location(4) @interpolate(flat) border_col: vec4<f32>,\n"
+  bytes_push s "  @location(5) @interpolate(flat) params: vec4<f32>,\n"
+  bytes_push s "};\n\n"
+
+  bytes_push s "@vertex\n"
+  bytes_push s "fn quad_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> QuadOut {\n"
+  bytes_push s "  let q = u_quads[iid];\n"
+  bytes_push s "  let uq = unit_quad(vid);\n"
+  bytes_push s "  let sp = q.rect.xy + uq * q.rect.zw;\n"
+  bytes_push s "  let hs = q.rect.zw * 0.5;\n"
+  bytes_push s "  var o: QuadOut;\n"
+  bytes_push s "  o.pos = vec4<f32>(to_ndc(sp, u_frame.viewport), 0.0, 1.0);\n"
+  bytes_push s "  o.screen_pos = sp;\n"
+  bytes_push s "  o.half_sz = hs;\n"
+  bytes_push s "  o.local_p = sp - (q.rect.xy + hs);\n"
+  bytes_push s "  o.fill = q.fill;\n"
+  bytes_push s "  o.border_col = q.border_col;\n"
+  bytes_push s "  o.params = q.params;\n"
+  bytes_push s "  return o;\n"
+  bytes_push s "}\n\n"
+
+  bytes_push s "@fragment\n"
+  bytes_push s "fn quad_fs(in: QuadOut) -> @location(0) vec4<f32> {\n"
+  bytes_push s "  let rad = in.params.x;\n"
+  bytes_push s "  let d = sd_rbox(in.local_p, in.half_sz, vec4<f32>(rad, rad, rad, rad));\n"
+  bytes_push s "  let cov = clamp(0.5 - d * u_frame.scale, 0.0, 1.0);\n"
+  bytes_push s "  let clip_a = eval_clip(in.screen_pos, in.params.y);\n"
+  bytes_push s "  var col = in.fill;\n"
+  bytes_push s "  let bw = in.border_col.w;\n"
+  bytes_push s "  if (bw > 0.0) {\n"
+  bytes_push s "    let inner = clamp(0.5 - (d + bw) * u_frame.scale, 0.0, 1.0);\n"
+  bytes_push s "    let border_a = in.params.w;\n"
+  bytes_push s "    let out_rgb = mix(in.border_col.rgb, col.rgb, inner);\n"
+  bytes_push s "    let out_a = mix(border_a, col.a, inner);\n"
+  bytes_push s "    col = vec4<f32>(out_rgb, out_a);\n"
+  bytes_push s "  }\n"
+  bytes_push s "  let final_a = col.a * cov * clip_a;\n"
+  bytes_push s "  if (final_a <= 0.001) { discard; }\n"
+  bytes_push s "  return vec4<f32>(col.rgb, final_a);\n"
+  bytes_push s "}\n"
+  return s
+end
+
+// 2. A8/R8Unorm Glyph Atlas Shader (64-byte `GlyphInst`, alpha coverage + rounded clip)
+fn ui_webgpu_shader_glyph_wgsl () -> bytes effects(read,write,alloc)
+  s = bytes_new 3072
+  __wgsl_push_common s
+
+  bytes_push s "struct GlyphInst {\n"
+  bytes_push s "  rect: vec4<f32>,\n"
+  bytes_push s "  uv: vec4<f32>,\n"
+  bytes_push s "  color: vec4<f32>,\n"
+  bytes_push s "  params: vec4<f32>,\n"
+  bytes_push s "};\n\n"
+
+  bytes_push s "@group(1) @binding(0) var<storage, read> u_glyphs: array<GlyphInst>;\n"
+  bytes_push s "@group(1) @binding(1) var u_atlas: texture_2d<f32>;\n"
+  bytes_push s "@group(1) @binding(2) var u_sampler: sampler;\n\n"
+
+  bytes_push s "struct GlyphOut {\n"
+  bytes_push s "  @builtin(position) pos: vec4<f32>,\n"
+  bytes_push s "  @location(0) screen_pos: vec2<f32>,\n"
+  bytes_push s "  @location(1) uv: vec2<f32>,\n"
+  bytes_push s "  @location(2) @interpolate(flat) color: vec4<f32>,\n"
+  bytes_push s "  @location(3) @interpolate(flat) clip_ix: f32,\n"
+  bytes_push s "};\n\n"
+
+  bytes_push s "@vertex\n"
+  bytes_push s "fn glyph_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> GlyphOut {\n"
+  bytes_push s "  let g = u_glyphs[iid];\n"
+  bytes_push s "  let uq = unit_quad(vid);\n"
+  bytes_push s "  let sp = g.rect.xy + uq * g.rect.zw;\n"
+  bytes_push s "  var o: GlyphOut;\n"
+  bytes_push s "  o.pos = vec4<f32>(to_ndc(sp, u_frame.viewport), 0.0, 1.0);\n"
+  bytes_push s "  o.screen_pos = sp;\n"
+  bytes_push s "  o.uv = mix(g.uv.xy, g.uv.zw, uq);\n"
+  bytes_push s "  o.color = g.color;\n"
+  bytes_push s "  o.clip_ix = g.params.x;\n"
+  bytes_push s "  return o;\n"
+  bytes_push s "}\n\n"
+
+  bytes_push s "@fragment\n"
+  bytes_push s "fn glyph_fs(in: GlyphOut) -> @location(0) vec4<f32> {\n"
+  bytes_push s "  let cov = textureSample(u_atlas, u_sampler, in.uv).r;\n"
+  bytes_push s "  let clip_a = eval_clip(in.screen_pos, in.clip_ix);\n"
+  bytes_push s "  let a = in.color.a * cov * clip_a;\n"
+  bytes_push s "  if (a <= 0.001) { discard; }\n"
+  bytes_push s "  return vec4<f32>(in.color.rgb, a);\n"
+  bytes_push s "}\n"
+  return s
+end
+
+// 3. Textured RGBA8 Image Blit Shader (64-byte `ImageInst`, tint + rounded clip)
+fn ui_webgpu_shader_image_wgsl () -> bytes effects(read,write,alloc)
+  s = bytes_new 3072
+  __wgsl_push_common s
+
+  bytes_push s "struct ImageInst {\n"
+  bytes_push s "  rect: vec4<f32>,\n"
+  bytes_push s "  uv: vec4<f32>,\n"
+  bytes_push s "  tint: vec4<f32>,\n"
+  bytes_push s "  params: vec4<f32>,\n"
+  bytes_push s "};\n\n"
+
+  bytes_push s "@group(1) @binding(0) var<storage, read> u_images: array<ImageInst>;\n"
+  bytes_push s "@group(1) @binding(1) var u_tex: texture_2d<f32>;\n"
+  bytes_push s "@group(1) @binding(2) var u_sampler: sampler;\n\n"
+
+  bytes_push s "struct ImageOut {\n"
+  bytes_push s "  @builtin(position) pos: vec4<f32>,\n"
+  bytes_push s "  @location(0) screen_pos: vec2<f32>,\n"
+  bytes_push s "  @location(1) uv: vec2<f32>,\n"
+  bytes_push s "  @location(2) @interpolate(flat) tint: vec4<f32>,\n"
+  bytes_push s "  @location(3) @interpolate(flat) clip_ix: f32,\n"
+  bytes_push s "};\n\n"
+
+  bytes_push s "@vertex\n"
+  bytes_push s "fn image_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> ImageOut {\n"
+  bytes_push s "  let im = u_images[iid];\n"
+  bytes_push s "  let uq = unit_quad(vid);\n"
+  bytes_push s "  let sp = im.rect.xy + uq * im.rect.zw;\n"
+  bytes_push s "  var o: ImageOut;\n"
+  bytes_push s "  o.pos = vec4<f32>(to_ndc(sp, u_frame.viewport), 0.0, 1.0);\n"
+  bytes_push s "  o.screen_pos = sp;\n"
+  bytes_push s "  o.uv = mix(im.uv.xy, im.uv.zw, uq);\n"
+  bytes_push s "  o.tint = im.tint;\n"
+  bytes_push s "  o.clip_ix = im.params.x;\n"
+  bytes_push s "  return o;\n"
+  bytes_push s "}\n\n"
+
+  bytes_push s "@fragment\n"
+  bytes_push s "fn image_fs(in: ImageOut) -> @location(0) vec4<f32> {\n"
+  bytes_push s "  let c = textureSample(u_tex, u_sampler, in.uv) * in.tint;\n"
+  bytes_push s "  let clip_a = eval_clip(in.screen_pos, in.clip_ix);\n"
+  bytes_push s "  let a = c.a * clip_a;\n"
+  bytes_push s "  if (a <= 0.001) { discard; }\n"
+  bytes_push s "  return vec4<f32>(c.rgb, a);\n"
+  bytes_push s "}\n"
+  return s
+end
+
+// 4. Optional 2-Pass Separable Gaussian Blur + Frosted Glass Overlay Shader
+fn ui_webgpu_shader_glass_wgsl () -> bytes effects(read,write,alloc)
+  s = bytes_new 4096
+  __wgsl_push_common s
+
+  bytes_push s "@group(1) @binding(0) var u_src: texture_2d<f32>;\n"
+  bytes_push s "@group(1) @binding(1) var u_sampler: sampler;\n\n"
+
+  bytes_push s "struct BlurOut {\n"
+  bytes_push s "  @builtin(position) pos: vec4<f32>,\n"
+  bytes_push s "  @location(0) uv: vec2<f32>,\n"
+  bytes_push s "};\n\n"
+
+  bytes_push s "@vertex\n"
+  bytes_push s "fn blur_vs(@builtin(vertex_index) vid: u32) -> BlurOut {\n"
+  bytes_push s "  var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));\n"
+  bytes_push s "  var t = array<vec2<f32>, 3>(vec2<f32>(0.0, 1.0), vec2<f32>(2.0, 1.0), vec2<f32>(0.0, -1.0));\n"
+  bytes_push s "  var o: BlurOut;\n"
+  bytes_push s "  o.pos = vec4<f32>(p[vid % 3u], 0.0, 1.0);\n"
+  bytes_push s "  o.uv = t[vid % 3u];\n"
+  bytes_push s "  return o;\n"
+  bytes_push s "}\n\n"
+
+  bytes_push s "fn gauss9(uv: vec2<f32>, step_uv: vec2<f32>) -> vec4<f32> {\n"
+  bytes_push s "  var w = array<f32, 5>(0.2270270, 0.1945946, 0.1216216, 0.0540540, 0.0162162);\n"
+  bytes_push s "  var acc = textureSample(u_src, u_sampler, uv) * w[0];\n"
+  bytes_push s "  for (var i: i32 = 1; i < 5; i = i + 1) {\n"
+  bytes_push s "    let d = step_uv * f32(i);\n"
+  bytes_push s "    acc = acc + (textureSample(u_src, u_sampler, uv + d) + textureSample(u_src, u_sampler, uv - d)) * w[i];\n"
+  bytes_push s "  }\n"
+  bytes_push s "  return acc;\n"
+  bytes_push s "}\n\n"
+
+  bytes_push s "@fragment\n"
+  bytes_push s "fn blur_h_fs(in: BlurOut) -> @location(0) vec4<f32> {\n"
+  bytes_push s "  let step_uv = vec2<f32>(2.25 / max(u_frame.viewport.x, 1.0), 0.0);\n"
+  bytes_push s "  return gauss9(in.uv, step_uv);\n"
+  bytes_push s "}\n\n"
+
+  bytes_push s "@fragment\n"
+  bytes_push s "fn blur_v_fs(in: BlurOut) -> @location(0) vec4<f32> {\n"
+  bytes_push s "  let step_uv = vec2<f32>(0.0, 2.25 / max(u_frame.viewport.y, 1.0));\n"
+  bytes_push s "  return gauss9(in.uv, step_uv);\n"
+  bytes_push s "}\n"
+  return s
+end
