@@ -11,8 +11,13 @@ on:
         description: 'Exact 40-character commit SHA (must be an ancestor of main with green CI + Evals)'
         required: true
         type: string
+      release_tag:
+        description: 'Optional release tag to validate & look up GitHub release body (e.g. v0.89; accepts major.minor or legacy major.minor.patch)'
+        required: false
+        default: ''
+        type: string
       release_notes:
-        description: 'Optional GitHub release notes body (emitted to workflow summary and release-body artifact; defaults to a generated summary)'
+        description: 'Release notes text (if empty, read from the GitHub release body for release_tag or candidate_sha; fails closed if empty)'
         required: false
         default: ''
         type: string
@@ -38,6 +43,8 @@ jobs:
         shell: bash
         env:
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
           EVENT_SHA: ${{ github.sha }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -50,7 +57,13 @@ jobs:
             exit 1
           fi
 
-          # 2. Candidate must exist and be an ancestor of EVENT_SHA or origin/main
+          # 2. Optional release_tag must be major.minor (e.g. v0.89) or legacy major.minor.patch (e.g. v0.88.2)
+          if [[ -n "$RELEASE_TAG" ]] && [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::release_tag must match vMAJOR.MINOR (e.g. v0.89) or legacy vMAJOR.MINOR.PATCH (got: '$RELEASE_TAG')"
+            exit 1
+          fi
+
+          # 3. Candidate must exist and be an ancestor of EVENT_SHA or origin/main
           if ! git cat-file -e "${CANDIDATE_SHA}^{commit}" 2>/dev/null; then
             echo "::error::candidate_sha $CANDIDATE_SHA is not a valid commit in this repository"
             exit 1
@@ -69,7 +82,32 @@ jobs:
             exit 1
           fi
 
-          # 3. Require green 3-host CI + green Evals check-runs on exact candidate_sha (fail closed)
+          # 4. Resolve release notes from dispatch input or GitHub Release body (fail closed if empty)
+          notes_body="$RELEASE_NOTES"
+          notes_source="dispatch input"
+          if [[ -z "$(printf '%s' "$notes_body" | tr -d '[:space:]')" ]]; then
+            if [[ -n "$RELEASE_TAG" ]]; then
+              notes_body="$(gh api "repos/${REPO}/releases/tags/${RELEASE_TAG}" --jq '.body // ""' 2>/dev/null || true)"
+              notes_source="GitHub release ${RELEASE_TAG}"
+            else
+              matching_tag="$(git tag --points-at "$CANDIDATE_SHA" | grep -E '^v[0-9]+\.[0-9]+(\.[0-9]+)?$' | sort -V | tail -n 1 || true)"
+              if [[ -n "$matching_tag" ]]; then
+                notes_body="$(gh api "repos/${REPO}/releases/tags/${matching_tag}" --jq '.body // ""' 2>/dev/null || true)"
+                notes_source="GitHub release ${matching_tag}"
+              fi
+              if [[ -z "$(printf '%s' "$notes_body" | tr -d '[:space:]')" ]]; then
+                notes_body="$(gh api "repos/${REPO}/releases?per_page=30" --jq --arg sha "$CANDIDATE_SHA" '[.[] | select(.target_commitish == $sha)] | first | .body // ""' 2>/dev/null || true)"
+                notes_source="GitHub release for ${CANDIDATE_SHA}"
+              fi
+            fi
+          fi
+          if [[ -z "$(printf '%s' "$notes_body" | tr -d '[:space:]')" ]]; then
+            echo "::error::Refusing to stage release assets for $CANDIDATE_SHA: release notes are empty (provide release_notes input or a GitHub Release with a non-empty body)"
+            exit 1
+          fi
+          echo "notes: verified non-empty release notes from ${notes_source} ($(printf '%s' "$notes_body" | wc -c | awk '{print $1}') bytes)"
+
+          # 5. Require green 3-host CI + green Evals check-runs on exact candidate_sha (fail closed)
           runs_json="$(gh api --paginate "repos/${REPO}/commits/${CANDIDATE_SHA}/check-runs?per_page=100" --jq '.check_runs' | jq -s 'add')"
 
           required_checks=(
@@ -121,6 +159,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ inputs.candidate_sha }}
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Download verified proof artifacts from all 3 hosts
@@ -132,7 +171,10 @@ jobs:
         shell: bash
         env:
           CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
           RELEASE_NOTES: ${{ inputs.release_notes }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           ART="$RUNNER_TEMP/host-artifacts"
@@ -144,15 +186,29 @@ jobs:
             --linux-x86_64 "$ART/pure-ultra-linux-x86_64-${CANDIDATE_SHA}/work/proof/bootstrap"
             --installer "$GITHUB_WORKSPACE/sites/ultra.leostera.dev/install.sh"
           )
-          NOTES_OUT="$RUNNER_TEMP/release-notes.md"
-          if [[ -n "$RELEASE_NOTES" ]]; then
-            printf '%s\n' "$RELEASE_NOTES" > "$NOTES_OUT"
-          else
-            {
-              printf '## UltraLang Release (`%s`)\n\n' "$CANDIDATE_SHA"
-              printf 'Staged 32 verified pure-Ultra release assets across all 10 targets (3-host bootstrap `S2 == S3`, cross-arch `linux-arm64` <-> `linux-x86_64` bit-identity).\n'
-            } > "$NOTES_OUT"
+          if [[ -n "$RELEASE_TAG" ]]; then
+            args+=(--version "$RELEASE_TAG")
           fi
+          NOTES_OUT="$RUNNER_TEMP/release-notes.md"
+          notes_body="$RELEASE_NOTES"
+          if [[ -z "$(printf '%s' "$notes_body" | tr -d '[:space:]')" ]]; then
+            if [[ -n "$RELEASE_TAG" ]]; then
+              notes_body="$(gh api "repos/${REPO}/releases/tags/${RELEASE_TAG}" --jq '.body // ""' 2>/dev/null || true)"
+            else
+              matching_tag="$(git tag --points-at "$CANDIDATE_SHA" | grep -E '^v[0-9]+\.[0-9]+(\.[0-9]+)?$' | sort -V | tail -n 1 || true)"
+              if [[ -n "$matching_tag" ]]; then
+                notes_body="$(gh api "repos/${REPO}/releases/tags/${matching_tag}" --jq '.body // ""' 2>/dev/null || true)"
+              fi
+              if [[ -z "$(printf '%s' "$notes_body" | tr -d '[:space:]')" ]]; then
+                notes_body="$(gh api "repos/${REPO}/releases?per_page=30" --jq --arg sha "$CANDIDATE_SHA" '[.[] | select(.target_commitish == $sha)] | first | .body // ""' 2>/dev/null || true)"
+              fi
+            fi
+          fi
+          if [[ -z "$(printf '%s' "$notes_body" | tr -d '[:space:]')" ]]; then
+            echo "::error::Refusing to stage release assets for $CANDIDATE_SHA: release notes are empty"
+            exit 1
+          fi
+          printf '%s\n' "$notes_body" > "$NOTES_OUT"
           args+=(--notes-file "$NOTES_OUT")
           sh tools/ultraboot/ci/stage-release-assets.sh "${args[@]}"
           cat "$NOTES_OUT" >> "$GITHUB_STEP_SUMMARY"

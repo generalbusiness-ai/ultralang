@@ -10,6 +10,7 @@ LIN_ARM_DIR=""
 LIN_X64_DIR=""
 INSTALLER=""
 NOTES_FILE=""
+RELEASE_VERSION=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -19,8 +20,9 @@ while [ "$#" -gt 0 ]; do
     --linux-x86_64) LIN_X64_DIR="$2"; shift 2 ;;
     --installer) INSTALLER="$2"; shift 2 ;;
     --notes-file) NOTES_FILE="$2"; shift 2 ;;
+    --version) RELEASE_VERSION="$2"; shift 2 ;;
     *)
-      printf 'usage: %s --out <dir> --macos-arm64 <proof> [--linux-arm64 <proof>] [--linux-x86_64 <proof>] [--installer <install.sh>] [--notes-file <md>]\n' "$0" >&2
+      printf 'usage: %s --out <dir> --macos-arm64 <proof> [--linux-arm64 <proof>] [--linux-x86_64 <proof>] [--installer <install.sh>] [--notes-file <md>] [--version <vM.N>]\n' "$0" >&2
       exit 2
       ;;
   esac
@@ -34,8 +36,20 @@ done
 PRIMARY="${LIN_X64_DIR:-${LIN_ARM_DIR:-${MAC_DIR}}}"
 [ -n "$PRIMARY" ] && [ -d "$PRIMARY" ] || { printf 'error: at least one proof dir required\n' >&2; exit 2; }
 
+if [ -n "$RELEASE_VERSION" ]; then
+  if ! printf '%s\n' "$RELEASE_VERSION" | grep -Eq '^v[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
+    printf 'error: invalid --version %s (expected vMAJOR.MINOR such as v0.89, or legacy vMAJOR.MINOR.PATCH)\n' "$RELEASE_VERSION" >&2
+    exit 1
+  fi
+  printf 'stage: release version verified (%s)\n' "$RELEASE_VERSION"
+fi
+
 if [ -n "$NOTES_FILE" ]; then
   [ -s "$NOTES_FILE" ] || { printf 'error: release notes file missing or empty: %s\n' "$NOTES_FILE" >&2; exit 1; }
+  if [ -z "$(tr -d '[:space:]' < "$NOTES_FILE")" ]; then
+    printf 'error: release notes file contains only whitespace: %s\n' "$NOTES_FILE" >&2
+    exit 1
+  fi
   printf 'stage: release notes verified (%s)\n' "$NOTES_FILE"
 fi
 

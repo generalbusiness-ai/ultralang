@@ -6,7 +6,7 @@
 # Optional environment variables:
 #   ULTRA_INSTALL_DIR  Destination bin directory (default: $HOME/.local/bin)
 #   ULTRA_SHARE_DIR    Destination share directory (default: <prefix>/share/ultralang)
-#   ULTRA_VERSION      Release tag to install, e.g. v0.88.2 (default: latest)
+#   ULTRA_VERSION      Release tag to install, e.g. v0.89 (default: latest)
 #   ULTRA_LIBC         Override Linux libc detection: glibc | musl
 #   ULTRA_REPO         GitHub repository (default: leostera/ultralang)
 #   ULTRA_ARCHIVE      Install from a local .tar.gz archive instead of downloading
@@ -136,6 +136,14 @@ detect_libc() {
   printf 'glibc'
 }
 
+validate_version_tag() {
+  tag="$1"
+  # Accept two-part (v0.89) and legacy three-part (v0.88.2) version tags.
+  if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
+    err "invalid ULTRA_VERSION='${VERSION}' (expected 'latest', 'vMAJOR.MINOR' such as v0.89, or legacy 'vMAJOR.MINOR.PATCH')"
+  fi
+}
+
 release_base_url() {
   if [ "$VERSION" = "latest" ]; then
     printf 'https://github.com/%s/releases/latest/download' "$REPO"
@@ -144,6 +152,7 @@ release_base_url() {
       v*) tag="$VERSION" ;;
       *) tag="v${VERSION}" ;;
     esac
+    validate_version_tag "$tag"
     printf 'https://github.com/%s/releases/download/%s' "$REPO" "$tag"
   fi
 }

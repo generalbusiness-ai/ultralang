@@ -94,6 +94,10 @@ MANIFEST_FILE="${PROOF_DIR}/manifest.json"
 [ -s "$MANIFEST_FILE" ] || { printf 'error: missing or empty %s\n' "$MANIFEST_FILE" >&2; exit 1; }
 grep -F '"targets":[' "$MANIFEST_FILE" >/dev/null || { printf 'error: manifest.json missing targets array\n' >&2; exit 1; }
 grep -F '"cli_targets":[' "$MANIFEST_FILE" >/dev/null || { printf 'error: manifest.json missing cli_targets array\n' >&2; exit 1; }
+grep -Eq '"seed_release":"v[0-9]+\.[0-9]+(\.[0-9]+)?"' "$MANIFEST_FILE" || { printf 'error: manifest.json invalid seed_release version\n' >&2; exit 1; }
+if grep -F '"release_version":' "$MANIFEST_FILE" >/dev/null; then
+  grep -Eq '"release_version":"v[0-9]+\.[0-9]+(\.[0-9]+)?"' "$MANIFEST_FILE" || { printf 'error: manifest.json invalid release_version\n' >&2; exit 1; }
+fi
 
 TARGETS_DIR="${PROOF_DIR}/targets"
 [ -d "$TARGETS_DIR" ] || TARGETS_DIR="$PROOF_DIR"
@@ -198,8 +202,8 @@ EOF
   cd /tmp
   env -i PATH="${PREFIX_BIN}:/usr/bin:/bin" sh -c '
     set -eu
-    ultrac --version | grep -F "ultrac v" >/dev/null
-    ultra --version | grep -F "ultra v" >/dev/null
+    ultrac --version | grep -Eq "^ultrac v[0-9]+\.[0-9]+(\.[0-9]+)?$"
+    ultra --version | grep -Eq "^ultra v[0-9]+\.[0-9]+(\.[0-9]+)?$"
     ultra --help | grep -F "usage: ultra" >/dev/null
 
     ultrac build --native "'"$SMOKE_SRC"'" -o "'"$TMP_WORK"'/smoke_ultrac"

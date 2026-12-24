@@ -8,7 +8,7 @@
   Optional environment variables:
     ULTRA_INSTALL_DIR     Destination bin directory (default: $HOME\.local\bin)
     ULTRA_SHARE_DIR       Destination share directory (default: <prefix>\share\ultralang)
-    ULTRA_VERSION         Release tag, e.g. v0.88.2 (default: latest)
+    ULTRA_VERSION         Release tag, e.g. v0.89 (default: latest)
     ULTRA_REPO            GitHub repository (default: leostera/ultralang)
     ULTRA_ARCHIVE         Install from a local .tar.gz or .zip archive
     ULTRA_NO_MODIFY_PATH  Set to "1" to skip adding ULTRA_INSTALL_DIR to User PATH
@@ -57,6 +57,10 @@ function Get-ReleaseBaseUrl {
     return "https://github.com/$Repo/releases/latest/download"
   }
   $tag = if ($Version.StartsWith("v")) { $Version } else { "v$Version" }
+  # Accept two-part (v0.89) and legacy three-part (v0.88.2) version tags.
+  if ($tag -notmatch '^v[0-9]+\.[0-9]+(\.[0-9]+)?$') {
+    Fail "Invalid ULTRA_VERSION='$Version' (expected 'latest', 'vMAJOR.MINOR' such as v0.89, or legacy 'vMAJOR.MINOR.PATCH')."
+  }
   return "https://github.com/$Repo/releases/download/$tag"
 }
 
