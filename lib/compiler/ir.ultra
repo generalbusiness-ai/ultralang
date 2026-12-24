@@ -1072,7 +1072,7 @@ fn __u_tokenize (c:__UComp, p, n) effects(read,write,alloc)
       __u_push_tok c (p + s) (i - s) 1 0
       continue
     end
-    // Multi-char operators: <<=, >>=, ==, !=, <=, >=, &&, ||, <<, >>, +=, -=, *=, |=, &=, ^=, .., ->
+    // Multi-char operators: <<=, >>=, ==, !=, <=, >=, &&, ||, <<, >>, +=, -=, *=, /=, %=, |=, &=, ^=, .., ->
     if i + 2 < n
       c1 = ptr_read_u8 p (i + 1)
       c2 = ptr_read_u8 p (i + 2)
@@ -1085,7 +1085,7 @@ fn __u_tokenize (c:__UComp, p, n) effects(read,write,alloc)
     if i + 1 < n
       c1 = ptr_read_u8 p (i + 1)
       is2 = 0
-      if (ch == '=' || ch == '!' || ch == '<' || ch == '>' || ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '|' || ch == '&' || ch == '^') && c1 == '='
+      if (ch == '=' || ch == '!' || ch == '<' || ch == '>' || ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '%' || ch == '|' || ch == '&' || ch == '^') && c1 == '='
         is2 = 1
       end
       if (ch == '&' && c1 == '&') || (ch == '|' && c1 == '|') || (ch == '<' && c1 == '<') || (ch == '>' && c1 == '>') || (ch == '.' && c1 == '.') || (ch == '-' && c1 == '>') || (ch == '=' && c1 == '>')
@@ -1136,6 +1136,7 @@ fn __u_compound_op (c:__UComp, idx) effects(read)
   if (__u_tok_eq c idx "-=" 2) != 0; return 4; end
   if (__u_tok_eq c idx "*=" 2) != 0; return 5; end
   if (__u_tok_eq c idx "/=" 2) != 0; return 6; end
+  if (__u_tok_eq c idx "%=" 2) != 0; return 7; end
   if (__u_tok_eq c idx "|=" 2) != 0; return 15; end
   if (__u_tok_eq c idx "&=" 2) != 0; return 14; end
   if (__u_tok_eq c idx "^=" 2) != 0; return 16; end
@@ -2531,8 +2532,15 @@ fn __u_can_start_arg (c:__UComp, idx, end_pos) effects(read)
     if (__u_tok_eq c idx "!" 1) != 0
       return 1
     end
-    if (__u_tok_eq c idx "-" 1) != 0 && idx + 1 < end_pos && (__u_tok_kind c (idx + 1)) == 2
-      return 1
+    if (__u_tok_eq c idx "-" 1) != 0 && idx + 1 < end_pos
+      nk = __u_tok_kind c (idx + 1)
+      if nk == 2 || nk == 9
+        return 1
+      end
+      ta:vec = c.tadj
+      if idx > 0 && ta[idx] == 0 && ta[idx + 1] != 0 && (nk == 1 || nk == 3)
+        return 1
+      end
     end
   end
   return 0
@@ -3440,6 +3448,10 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
       __u_emit c 23 dst a 0
     end
     return dst
+  end
+  if k == 5 && (__u_tok_eq c pos "+" 1) != 0
+    c.tpos = pos + 1
+    return __u_parse_atom c end_pos
   end
   if k == 5 && (__u_tok_eq c pos "!" 1) != 0
     c.tpos = pos + 1
@@ -7239,7 +7251,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     end
   end
 
-  // 4. Simple assignment or compound assignment: `lhs =|+=|-=|*=||=|&=|^=|<<=|>>= rhs`
+  // 4. Simple assignment or compound assignment: `lhs =|+=|-=|*=|/=|%=||=|&=|^=|<<=|>>= rhs`
   is_eq = if c.tcnt >= 3 && (__u_tok_kind c 1) == 5 && (__u_tok_eq c 1 "=" 1) != 0 then 1 else 0 end
   cop = if c.tcnt >= 3 then __u_compound_op c 1 else 0 end
   if is_eq != 0 || cop != 0
@@ -8791,6 +8803,10 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
         return fv_ct
       end
       return 0 - (__u_eval_ct_atom c end_pos allow_fn)
+    end
+    if (__u_tok_eq c pos "+" 1) != 0
+      c.tpos = pos + 1
+      return __u_eval_ct_atom c end_pos allow_fn
     end
     if (__u_tok_eq c pos "!" 1) != 0
       c.tpos = pos + 1
@@ -12163,49 +12179,100 @@ fn __u_check_effects (c:__UComp) effects(read,write,alloc)
   headers:vec = c.fn_hdr_len
   starts:vec = c.fn_pc
   ends:vec = c.fn_end_pc
+  locals:vec = c.fn_locals
+  mods:vec = c.fn_mod
+  lines:vec = c.fn_hdr_line
   code:vec = c.code
   nf = c.fn_count
   for f in 0..nf
-    // Even inside test blocks (headers[f] == 0), fail closed on fn_ref(callee) with disallowed effects.
-    if headers[f] == 0
-      pc = starts[f]
-      while pc < ends[f]
-        if code[pc] == 60 && code[pc + 3] == 1
-          a = code[pc + 2]
-          if a < 0 || a >= nf; return __u_effect_error c f 7 -1 -1; end
-          required = bounds[a] - 1
-          if required < 0 || (required & 7) != required
-            return __u_effect_error c f 7 required a
+    st = starts[f]
+    en = ends[f]
+    nins = (en - st) >> 2
+    nl = locals[f]
+    is_bb = array i64 (if nins > 0 then nins else 1 end)
+    pc = st
+    while pc < en
+      op_b = code[pc]
+      if op_b == 26 || op_b == 27
+        tgt = code[pc + 2]
+        if tgt >= st && tgt < en
+          is_bb[(tgt - st) >> 2] = 1
+        end
+      end
+      pc += 4
+    end
+    c_gen = array i64 (if nl > 0 then nl else 1 end)
+    c_val = array i64 (if nl > 0 then nl else 1 end)
+    bb_gen = 1
+    is_test = if headers[f] == 0 then 1 else 0 end
+    allowed = 0
+    if is_test == 0
+      allowed = bounds[f] - 1
+      if allowed < 0; return __u_effect_error c f -1 -1 -1; end
+    end
+    pc = st
+    while pc < en
+      if is_bb[(pc - st) >> 2] != 0
+        bb_gen += 1
+      end
+      op = code[pc]
+      dst = code[pc + 1]
+      a = code[pc + 2]
+      b = code[pc + 3]
+      if op == 6 || op == 7
+        // Static constant divisor (literal, unary +/-, parenthesized, scalar const):
+        // zero -> compile-time error; non-zero -> does not require `trap`.
+        if b >= 0 && b < nl && c_gen[b] == bb_gen
+          if c_val[b] == 0
+            c.cur_mod = mods[f]
+            c.cur_line = lines[f]
+            __u_err c "static division by zero" 23
+            return 0
+          end
+        elif is_test == 0
+          if (32 & allowed) != 32
+            return __u_effect_error c f allowed 32 -1
           end
         end
-        pc += 4
-      end
-      continue
-    end
-    allowed = bounds[f] - 1
-    if allowed < 0; return __u_effect_error c f -1 -1 -1; end
-    pc = starts[f]
-    while pc < ends[f]
-      op = code[pc]
-      a = code[pc + 2]
-      if op == 29
-        if a < 0 || a >= nf; return __u_effect_error c f allowed -1 -1; end
-        required = bounds[a] - 1
-        if required < 0 || (required & allowed) != required
-          return __u_effect_error c f allowed required a
+      elif op == 29
+        if is_test == 0
+          if a < 0 || a >= nf; return __u_effect_error c f allowed -1 -1; end
+          required = bounds[a] - 1
+          if required < 0 || (required & allowed) != required
+            return __u_effect_error c f allowed required a
+          end
         end
-      elif op == 60 && code[pc + 3] == 1
+      elif op == 60 && b == 1
         // fn_ref(callee): target declared effects must be a subset of {read, write, alloc} (mask 7).
         if a < 0 || a >= nf; return __u_effect_error c f 7 -1 -1; end
         required = bounds[a] - 1
         if required < 0 || (required & 7) != required
           return __u_effect_error c f 7 required a
         end
-      elif op > 30 || op == 6 || op == 7 || op < 0
+      elif is_test == 0 && (op > 30 || op < 0)
         required = __u_op_effects op a
         if (required & allowed) != required
           return __u_effect_error c f allowed required -1
         end
+      end
+      // Track expression-constant temps (OP_CONST and OP_NEG on constant temps only;
+      // OP_MOV invalidates dst so mutable locals never silently satisfy constant-divisor rules).
+      if op == 1
+        if dst >= 0 && dst < nl
+          c_gen[dst] = bb_gen
+          c_val[dst] = a
+        end
+      elif op == 23
+        if dst >= 0 && dst < nl
+          if a >= 0 && a < nl && c_gen[a] == bb_gen
+            c_gen[dst] = bb_gen
+            c_val[dst] = 0 - c_val[a]
+          else
+            c_gen[dst] = 0
+          end
+        end
+      elif dst >= 0 && dst < nl && op != 26 && op != 27 && op != 28 && op != 30 && op != 32 && op != 33 && op != 38 && op != 40 && op != 42 && op != 44 && op != 47 && op != 54 && op != 58 && op != 59
+        c_gen[dst] = 0
       end
       pc += 4
     end
@@ -16670,10 +16737,10 @@ fn __u_vm_call_vec_ex (u:UltraEnv, fid, args:vec, argc, max_steps, err_box, abox
         regs[base + dst] = regs[base + a] * regs[base + b]
       elif op == 6
         bv = regs[base + b]
-        regs[base + dst] = if bv == 0 then 0 else (regs[base + a] / bv) end
+        regs[base + dst] = if bv == 0 then 0 elif bv == (-1) then (0 - regs[base + a]) else (regs[base + a] / bv) end
       elif op == 7
         bv = regs[base + b]
-        regs[base + dst] = if bv == 0 then 0 else (regs[base + a] % bv) end
+        regs[base + dst] = if bv == 0 || bv == (-1) then 0 else (regs[base + a] % bv) end
       elif op == 8
         regs[base + dst] = if regs[base + a] == regs[base + b] then 1 else 0 end
       elif op == 9
