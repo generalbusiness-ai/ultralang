@@ -83,4 +83,4 @@ bun evals/token-eval.ts --out /tmp/phase-a-tokens.json
 bun evals/token-eval.ts --json
 ```
 
-Baselines recorded at `evals/token-baseline-v0.87.0.json` (current `v0.87.0` release: pure-UltraLang UI toolkit 79/79 M1–M4 parity with Metal & Vulkan GPU renderers, SIMD SW rasterizer, compiler perf wave, and Issue #10–#16 fixes; default `--compare` target), `evals/token-baseline-v0.86.0.json` (historical post-GPU-backends snapshot), `evals/token-baseline-v0.85.0.json` (historical pre-GPU snapshot), and `evals/token-baseline-v0.84.0.json` (`36dfc4c4`, historical pre-migration snapshot).
+Baselines recorded at `evals/token-baseline-v0.87.0.json` (current `v0.87.0` release: pure-UltraLang UI toolkit 80/80 M1–M4 parity with Metal & Vulkan GPU renderers, SIMD SW rasterizer, compiler perf wave, and Issue #10–#16 fixes; default `--compare` target), `evals/token-baseline-v0.86.0.json` (historical post-GPU-backends snapshot), `evals/token-baseline-v0.85.0.json` (historical pre-GPU snapshot), and `evals/token-baseline-v0.84.0.json` (`36dfc4c4`, historical pre-migration snapshot).
