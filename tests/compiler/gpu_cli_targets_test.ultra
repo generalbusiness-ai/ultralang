@@ -9,6 +9,7 @@ use compiler/metal
 use compiler/ptx
 use compiler/ptx_verify
 use std/gpu/metal
+use std/gpu/cuda
 
 fn _gct_has (buf:bytes, needle_p, needle_l) -> i64 effects(read)
   if (mem_find (bytes_ptr buf) (bytes_len buf) needle_p needle_l) >= 0; return 1; end
@@ -211,82 +212,145 @@ test gpu_kernel_fn_fail_closed_diagnostics
   assert_eq (native_target_emit_profile_ex un 12 (TD_PROF_DEFAULT) 0) 0
   assert_eq (_gct_has un.err_buf "no kernel fn" 12) 1
 
-test gpu_cli_end_to_end_and_live_metal_execution
+test gpu_cli_end_to_end_and_live_gpu_execution
   // Exercise real `ultrac` CLI on `examples/gpu_kernels/vec_fma.ultra` -> `.metal` and `.ptx`
-  out_msl = "/private/tmp/ultra_gpu_cli_e2e.metal"
-  out_ptx = "/private/tmp/ultra_gpu_cli_e2e.ptx"
-  path_remove out_msl 36
-  path_remove out_ptx 34
+  // Uses `/tmp/...` so the test runs identically on both macOS (Metal) and Linux (CUDA).
+  out_msl   = "/tmp/ultra_gpu_cli_e2e.metal"
+  out_ptx   = "/tmp/ultra_gpu_cli_e2e.ptx"
+  out_ptx80 = "/tmp/ultra_gpu_cli_e2e_sm80.ptx"
+  path_remove out_msl 28
+  path_remove out_ptx 26
+  path_remove out_ptx80 31
 
   log_m = bytes_new 256
-  rc_m = proc_exec "ultrac build --target metal examples/gpu_kernels/vec_fma.ultra -o /private/tmp/ultra_gpu_cli_e2e.metal" log_m
+  rc_m = proc_exec "ultrac build --target metal examples/gpu_kernels/vec_fma.ultra -o /tmp/ultra_gpu_cli_e2e.metal" log_m
   assert_eq rc_m 0
 
   log_p = bytes_new 256
-  rc_p = proc_exec "ultrac build --target ptx --target-profile ptx-sm80 examples/gpu_kernels/vec_fma.ultra -o /private/tmp/ultra_gpu_cli_e2e.ptx" log_p
+  rc_p = proc_exec "ultrac build --target ptx examples/gpu_kernels/vec_fma.ultra -o /tmp/ultra_gpu_cli_e2e.ptx" log_p
   assert_eq rc_p 0
 
-  msl_file:bytes = file_read out_msl 36
-  ptx_file:bytes = file_read out_ptx 34
+  log_p80 = bytes_new 256
+  rc_p80 = proc_exec "ultrac build --target ptx --target-profile ptx-sm80 examples/gpu_kernels/vec_fma.ultra -o /tmp/ultra_gpu_cli_e2e_sm80.ptx" log_p80
+  assert_eq rc_p80 0
+
+  msl_file:bytes   = file_read out_msl 28
+  ptx_file:bytes   = file_read out_ptx 26
+  ptx80_file:bytes = file_read out_ptx80 31
   assert (msl_file != 0 && (bytes_len msl_file) > 0)
   assert (ptx_file != 0 && (bytes_len ptx_file) > 0)
+  assert (ptx80_file != 0 && (bytes_len ptx80_file) > 0)
 
   verr = bytes_new 256
   assert_eq (ultra_verify_msl msl_file verr) 1
   assert_eq (ultra_verify_ptx ptx_file verr) 1
-  assert_eq (_gct_has ptx_file ".target sm_80" 13) 1
+  assert_eq (ultra_verify_ptx ptx80_file verr) 1
+  assert_eq (_gct_has ptx_file ".target sm_75" 13) 1
+  assert_eq (_gct_has ptx80_file ".target sm_80" 13) 1
 
-  // Live execution of the compiler-emitted `.metal` file through `std/gpu/metal` (on Apple Metal GPUs)
+  // 1. Live execution of CLI-emitted `.metal` through `std/gpu/metal` (on Apple Metal GPUs)
   ctx:MetalCtx = metal_open
-  if ctx == 0
-    path_remove out_msl 36
-    path_remove out_ptx 34
-    return 0
+  if ctx != 0
+    lib = metal_compile_library ctx msl_file
+    assert (lib != 0)
+    pso = metal_pipeline ctx lib "vec_fma_i64" 11
+    assert (pso != 0)
+
+    n = 4096
+    nbytes = n * 8
+    buf_out = metal_buffer_new ctx nbytes
+    buf_a   = metal_buffer_new ctx nbytes
+    buf_b   = metal_buffer_new ctx nbytes
+    assert (buf_out != 0 && buf_a != 0 && buf_b != 0)
+
+    out_arr: i64[] = metal_buffer_ptr ctx buf_out
+    a_arr:   i64[] = metal_buffer_ptr ctx buf_a
+    b_arr:   i64[] = metal_buffer_ptr ctx buf_b
+    for i in 0..n
+      a_arr[i] = (i * 7) - 500
+      b_arr[i] = (i * 3) + 19
+      out_arr[i] = 0
+    end
+
+    bufs = vec_new 4
+    vec_push bufs buf_out
+    vec_push bufs buf_a
+    vec_push bufs buf_b
+    scalars = vec_new 2
+    vec_push scalars n
+    assert_eq (metal_launch ctx pso 16 256 bufs scalars) 0
+
+    for i in 0..n
+      exp = (((i * 7) - 500) * 2) + ((i * 3) + 19)
+      assert_eq out_arr[i] exp
+    end
+
+    metal_release ctx buf_b
+    metal_release ctx buf_a
+    metal_release ctx buf_out
+    metal_release ctx pso
+    metal_release ctx lib
+    metal_close ctx
   end
 
-  lib = metal_compile_library ctx msl_file
-  assert (lib != 0)
-  pso = metal_pipeline ctx lib "vec_fma_i64" 11
-  assert (pso != 0)
+  // 2. Live execution of CLI-emitted `.ptx` through `std/gpu/cuda` (on NVIDIA CUDA GPUs)
+  if cuda_available != 0
+    c:CudaCtx = cuda_init
+    assert (c != 0)
+    mod_h = cuda_module_load_ptx c ptx_file
+    assert (mod_h != 0)
+    fn_fma = cuda_get_function c mod_h "vec_fma_i64"
+    fn_crd = cuda_get_function c mod_h "grid_coords_i64"
+    assert (fn_fma != 0 && fn_crd != 0)
 
-  // Buffer layout emitted by metal.ultra for `vec_fma_i64(out, a, b, n)`:
-  //   buffer(0) = out (device long*), buffer(1) = a, buffer(2) = b, buffer(3) = scalars[0] = n
-  n = 4096
-  nbytes = n * 8
-  buf_out = metal_buffer_new ctx nbytes
-  buf_a   = metal_buffer_new ctx nbytes
-  buf_b   = metal_buffer_new ctx nbytes
-  assert (buf_out != 0 && buf_a != 0 && buf_b != 0)
+    cn = 4096
+    cnb = cn * 8
+    ha = array i64 4096
+    hb = array i64 4096
+    ho = array i64 4096
+    for i in 0..cn
+      ha[i] = (i * 7) - 500
+      hb[i] = (i * 3) + 19
+      ho[i] = 0
+    end
 
-  out_arr: i64[] = metal_buffer_ptr ctx buf_out
-  a_arr:   i64[] = metal_buffer_ptr ctx buf_a
-  b_arr:   i64[] = metal_buffer_ptr ctx buf_b
-  for i in 0..n
-    a_arr[i] = (i * 7) - 500
-    b_arr[i] = (i * 3) + 19
-    out_arr[i] = 0
+    dout = cuda_mem_alloc c cnb
+    da   = cuda_mem_alloc c cnb
+    db   = cuda_mem_alloc c cnb
+    assert (dout != 0 && da != 0 && db != 0)
+    assert_eq (cuda_memcpy_htod c da ha cnb) 0
+    assert_eq (cuda_memcpy_htod c db hb cnb) 0
+
+    arg_vals = array i64 4
+    arg_vals[0] = dout; arg_vals[1] = da; arg_vals[2] = db; arg_vals[3] = cn
+    arg_ptrs = array i64 4
+    arg_ptrs[0] = arg_vals; arg_ptrs[1] = arg_vals + 8; arg_ptrs[2] = arg_vals + 16; arg_ptrs[3] = arg_vals + 24
+
+    assert_eq (cuda_launch_1d c fn_fma 16 256 arg_ptrs) 0
+    assert_eq (cuda_sync c) 0
+    assert_eq (cuda_memcpy_dtoh c ho dout cnb) 0
+    for i in 0..cn
+      exp = (((i * 7) - 500) * 2) + ((i * 3) + 19)
+      assert_eq ho[i] exp
+    end
+
+    // Also execute `grid_coords_i64` (exercises all 5 `gpu_*_x` intrinsics live on NVIDIA GPU)
+    for i in 0..cn; ho[i] = -1; end
+    arg_vals[0] = dout; arg_vals[1] = cn
+    assert_eq (cuda_launch_1d c fn_crd 16 256 arg_ptrs) 0
+    assert_eq (cuda_sync c) 0
+    assert_eq (cuda_memcpy_dtoh c ho dout cnb) 0
+    for i in 0..cn
+      assert_eq ho[i] i
+    end
+
+    cuda_mem_free c db
+    cuda_mem_free c da
+    cuda_mem_free c dout
+    cuda_module_unload c mod_h
+    cuda_destroy c
   end
 
-  bufs = vec_new 4
-  vec_push bufs buf_out
-  vec_push bufs buf_a
-  vec_push bufs buf_b
-  scalars = vec_new 2
-  vec_push scalars n
-  assert_eq (metal_launch ctx pso 16 256 bufs scalars) 0
-
-  // Verify every single element computed on Apple M4 Pro from compiler-emitted `.metal`!
-  for i in 0..n
-    exp = (((i * 7) - 500) * 2) + ((i * 3) + 19)
-    assert_eq out_arr[i] exp
-  end
-
-  metal_release ctx buf_b
-  metal_release ctx buf_a
-  metal_release ctx buf_out
-  metal_release ctx pso
-  metal_release ctx lib
-  metal_close ctx
-
-  path_remove out_msl 36
-  path_remove out_ptx 34
+  path_remove out_msl 28
+  path_remove out_ptx 26
+  path_remove out_ptx80 31
