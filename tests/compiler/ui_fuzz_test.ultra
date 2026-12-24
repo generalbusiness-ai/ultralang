@@ -1,0 +1,445 @@
+// Deterministic UI Fuzz, 2000-Frame Soak, Tape Codec Fuzz & Extreme Layout Test Suite
+// (`tests/compiler/ui_fuzz_test.ultra`, RFD0033 M4 Hardening)
+// Strictly headless (`extern=0`, zero OS FFI) — bit-identical on macOS ARM64 & Linux x86-64!
+//
+// CLI modes when built with `ultrac build --native --lib-dir lib -o /tmp/ui_fuzz tests/compiler/ui_fuzz_test.ultra`:
+//   - `--update`: print refreshed golden BLAKE3 hashes for the 3 fixed fuzz seeds
+//   - `--fuzz-seeds N`: run N additional deterministic fuzz seeds (7,000 events each)
+//   - `--soak`: run 2,000-frame gallery+todo soak and report warm-frame allocs + Linux `/proc/self/statm` RSS
+
+use ui/core
+use ui/sem
+use ui/event
+use ui/ui
+use ui/routing
+use ui/tokens/theme
+use ui/motion/spring
+use ui/motion/morph
+use ui/slab/memo
+use ui/text/field
+use ui/kit/kit
+use ui/kit/controls
+use ui/kit/display
+use ui/kit/overlays
+use ui/app/scene
+use ui/app/runner
+use ui/app/tape
+use ui/app/fuzz
+
+fn __fuzz_golden_seed1 () -> i64 effects(read); return "33996debc855d9486b354816c1dcbc25c090b111118a1a4eb6bc2e3507652f5d"; end
+fn __fuzz_golden_seed2 () -> i64 effects(read); return "fbcf2f7eb13236ff02983289074c9d945937c8839710e66be2ee8aaae5d9c62a"; end
+fn __fuzz_golden_seed3 () -> i64 effects(read); return "fe6773fda3d35f611ba5d47e33f7fe3ae6f75731febffcf0576b0ca42afabed6"; end
+
+fn __fb (s: i64, l: i64) -> bytes effects(read,write,alloc)
+  b = bytes_new l; bytes_push b s l; return b
+end
+
+// ---- Shared Fuzz Target 1: Compact 25-Widget Gallery Frame ----
+struct FuzzGalleryState
+  fld:    UiTextField
+  sw_on:  i64
+  cb_st:  i64
+  sl_v:   f64
+  tab_ix: i64
+  od:     UiOdometer
+  acc:    UiAccordionState
+  tq:     UiToastQueue
+  tabs:   vec
+  rads:   vec
+  sl_sp:  UiSliderSpec
+end
+
+fn __fuzz_gallery_new () -> FuzzGalleryState effects(read,write,alloc)
+  g = alloc FuzzGalleryState
+  g.fld    = ui_field_new
+  ui_field_insert g.fld "Fuzz" 4
+  g.sw_on  = 1
+  g.cb_st  = UI_CHECK_CHECKED
+  g.sl_v   = 0.5
+  g.tab_ix = 0
+  g.od     = ui_odometer_new 10
+  g.acc    = ui_accordion_new 0
+  g.tq     = ui_toast_queue_new
+  g.tabs   = vec_new 2; vec_push g.tabs (__fb "A" 1); vec_push g.tabs (__fb "B" 1)
+  g.rads   = vec_new 2; vec_push g.rads (__fb "X" 1); vec_push g.rads (__fb "Y" 1)
+  g.sl_sp  = ui_slider_spec 0.0 1.0 0.05
+  return g
+end
+
+fn __fuzz_gallery_frame (sc: UiScene, g: FuzzGalleryState) -> i64 effects(read,write,alloc,trap)
+  th = ui_scene_theme sc
+  u = ui_scene_begin_frame sc
+  sr = ui_style_tmp u; ui_style_set_pad sr 8; sr.gap = ui_pt 6
+  ui_col_begin u "root" 4 (ui_style u sr) UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_kit_section_heading u th "hd" 2 "Fuzz Gallery" 12
+    ui_kit_button u sc.cmds "b1" 2 "Click" 5 UI_BTN_PRIMARY UI_KIT_SM 1 0
+    g.sw_on = ui_kit_switch u sc.motion sc.clock sc.cmds "sw" 2 g.sw_on 2
+    g.cb_st = ui_kit_checkbox u sc.cmds "cb" 2 "Check" 5 g.cb_st 3
+    g.sl_v  = ui_kit_slider u sc.cmds "sl" 2 g.sl_sp g.sl_v 140 4
+    g.tab_ix = ui_kit_tabs u sc.cmds "tb" 2 g.tabs g.tab_ix 5
+    ui_kit_radio_group u sc.cmds "rg" 2 g.rads g.tab_ix 6
+    ui_kit_field u th sc.cmds "fl" 2 g.fld "Input" 5 140 7
+    ui_kit_progress_bar u th "pb" 2 g.sl_v 120 8
+    ui_kit_rolling_number u th sc.clock "rn" 2 g.od
+    if (ui_kit_accordion_section_begin u th sc.cmds g.acc 0 "ac" 2 "Sec" 3 8) != 0
+      ui_kit_text u "at" 2 "Body" 4 th.fg
+      ui_kit_accordion_section_end u
+    end
+    ui_kit_toast_stack u th sc.layers sc.cmds g.tq "ts" 2 9
+  ui_col_end u
+  ui_scene_end_frame sc
+  ui_scene_drain_cmds sc
+  return 0
+end
+
+// ---- Shared Fuzz Target 2: Todo + RegionMemo Frame ----
+struct FuzzTodoState
+  fld:   UiTextField
+  done0: i64
+  done1: i64
+  rm:    UiRegionMemo
+  rev:   UiRev
+  od:    UiOdometer
+end
+
+fn __fuzz_todo_new () -> FuzzTodoState effects(read,write,alloc)
+  t = alloc FuzzTodoState
+  t.fld   = ui_field_new
+  t.done0 = 0
+  t.done1 = 1
+  t.rm    = ui_region_memo_new
+  t.rev   = ui_rev_new 1
+  t.od    = ui_odometer_new 1
+  return t
+end
+
+fn __fuzz_todo_frame (sc: UiScene, t: FuzzTodoState) -> i64 effects(read,write,alloc,trap)
+  th = ui_scene_theme sc
+  u = ui_scene_begin_frame sc
+  sr = ui_style_tmp u; ui_style_set_pad sr 10; sr.gap = ui_pt 6
+  ui_col_begin u "root" 4 (ui_style u sr) UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    if (ui_col_rev_begin u t.rm "hdr" 3 t.rev.rev 0 UI_SIZE_HUG 0 UI_SIZE_HUG 0) != 0
+      ui_kit_text u "tt" 2 "Todo Soak" 9 th.fg
+      ui_col_rev_end u t.rm
+    end
+    ui_kit_field u th sc.cmds "tf" 2 t.fld "Add..." 6 160 1
+    t.done0 = ui_kit_checkbox u sc.cmds "c0" 2 "Item A" 6 t.done0 2
+    t.done1 = ui_kit_checkbox u sc.cmds "c1" 2 "Item B" 6 t.done1 3
+    ui_kit_rolling_number u th sc.clock "od" 2 t.od
+  ui_col_end u
+  ui_scene_end_frame sc
+  ui_scene_drain_cmds sc
+  return 0
+end
+
+// ---- Drive N adversarial events through a target (`mode`: 0=gallery, 1=todo, 2=2-window runner) ----
+// Returns final BLAKE3 hex (or empty bytes on any invariant violation).
+fn __drive_fuzz_seed (seed: i64, n_events: i64, mode: i64) -> bytes effects(read,write,alloc,trap)
+  fr = ui_fake_runner_new
+  r = fr.runner
+  w1 = ui_runner_open_window r "W1" 2 320 240
+  w2 = if mode == 2 then (ui_runner_open_window r "W2" 2 280 220) else 0 end
+  max_wid = if mode == 2 then w2 else w1 end
+
+  tape = ui_fuzz_gen_tape seed n_events 320 240 max_wid
+  g = __fuzz_gallery_new
+  td = __fuzz_todo_new
+  s1 = ui_runner_find_window r w1
+  s2:UiWindowSlot = if w2 != 0 then (ui_runner_find_window r w2) else 0 end
+
+  // Build initial frame(s)
+  if mode == 0
+    __fuzz_gallery_frame s1.scene g
+  elif mode == 1
+    __fuzz_todo_frame s1.scene td
+  else
+    __fuzz_gallery_frame s1.scene g
+    __fuzz_todo_frame s2.scene td
+  end
+
+  // Process tape in batches of 70 events (100 frames for 7,000 events)
+  ix = 0
+  batch = 70
+  while ix < tape.count
+    end_ix = if (ix + batch) < tape.count then (ix + batch) else tape.count end
+    while ix < end_ix
+      wids:vec = tape.win_id
+      wid = wids[ix]
+      ev = ui_event_tape_event_at tape ix
+      slot = ui_runner_find_window r wid
+      if slot != 0 && ev != 0
+        // Feed text bytes (including invalid UTF-8!) into active text field to fuzz UTF-8 handling
+        if ev.kind == UI_EVT_KEY_DOWN && ev.text != 0 && (bytes_len ev.text) > 0
+          if mode == 0 && (bytes_len g.fld.text) < 256
+            ui_field_insert g.fld (bytes_ptr ev.text) (bytes_len ev.text)
+          elif mode != 0 && (bytes_len td.fld.text) < 256
+            ui_field_insert td.fld (bytes_ptr ev.text) (bytes_len ev.text)
+          end
+        end
+        ui_event_queue_push slot.pending_events ev
+      end
+      ix += 1
+    end
+    ui_runner_step r 16
+    if mode == 0
+      __fuzz_gallery_frame s1.scene g
+    elif mode == 1
+      __fuzz_todo_frame s1.scene td
+    else
+      __fuzz_gallery_frame s1.scene g
+      __fuzz_todo_frame s2.scene td
+    end
+    // Check ALL layout, semantic, and bounded-buffer invariants on every step!
+    if (ui_fuzz_check_layout_invariants s1.scene.ui) != 0; return bytes_new 0; end
+    if (ui_fuzz_check_sem_invariants (ui_scene_sem s1.scene)) != 0; return bytes_new 0; end
+    if (ui_fuzz_check_bounded s1.scene r) != 0; return bytes_new 0; end
+    if s2 != 0
+      if (ui_fuzz_check_layout_invariants s2.scene.ui) != 0; return bytes_new 0; end
+      if (ui_fuzz_check_sem_invariants (ui_scene_sem s2.scene)) != 0; return bytes_new 0; end
+      if (ui_fuzz_check_bounded s2.scene r) != 0; return bytes_new 0; end
+    end
+  end
+
+  // Render final deterministic frame(s) and return BLAKE3 hex
+  s1.dirty = 1
+  if s2 != 0; s2.dirty = 1; end
+  ui_runner_present_all r
+  return ui_scene_checksum_hex s1.scene
+end
+
+// Zero-alloc parse of 2nd field (RSS pages) from Linux `/proc/self/statm` using reused scratch buffer
+// (returns KiB, or -1 if unavailable e.g. macOS).
+fn __linux_rss_kib (scratch: bytes) -> i64 effects(read,write,alloc,io)
+  fd = fd_open "/proc/self/statm" 16 0
+  if fd < 0; return -1; end
+  p = bytes_ptr scratch
+  n = io_read fd p 120
+  io_close fd
+  if n <= 0; return -1; end
+  i = 0
+  while i < n && (ptr_read_u8 p i) != 32; i += 1; end
+  while i < n && (ptr_read_u8 p i) == 32; i += 1; end
+  pages = 0
+  while i < n
+    ch = ptr_read_u8 p i
+    if ch < 48 || ch > 57; break; end
+    pages = pages * 10 + (ch - 48)
+    i += 1
+  end
+  return pages * 4
+end
+
+// ---- N-Frame Memory / Leak Soak (default 2,000 frames) ----
+fn __run_soak (total_frames: i64, out_metrics: vec) -> i64 effects(read,write,alloc,trap)
+  sc_g = ui_scene_new 320 240
+  sc_t = ui_scene_new 320 240
+  g = __fuzz_gallery_new
+  td = __fuzz_todo_new
+
+  warm_allocs_g = 0
+  warm_allocs_t = 0
+  max_sem_g = 0
+  max_pending = 0
+  for frame in 0..total_frames
+    ui_scene_tick_ms sc_g 16
+    ui_scene_tick_ms sc_t 16
+    __fuzz_gallery_frame sc_g g
+    __fuzz_todo_frame sc_t td
+    if frame >= 100
+      warm_allocs_g += sc_g.ui.frame_allocs
+      warm_allocs_t += sc_t.ui.frame_allocs
+      sg = ui_scene_sem sc_g
+      if sg.count > max_sem_g; max_sem_g = sg.count; end
+      pm = vec_len sc_g.pending_msgs
+      if pm > max_pending; max_pending = pm; end
+    end
+  end
+  vec_push out_metrics warm_allocs_g
+  vec_push out_metrics warm_allocs_t
+  vec_push out_metrics max_sem_g
+  vec_push out_metrics max_pending
+  return total_frames
+end
+
+fn __run_soak_2000 (out_metrics: vec) -> i64 effects(read,write,alloc,trap)
+  return __run_soak 2000 out_metrics
+end
+
+fn main () -> i64 effects(read,write,alloc,io,trap)
+  ac = arg_count
+  do_update = 0
+  do_soak = 0
+  extra_seeds = 0
+  for i in 0..ac
+    if (arg_len i) == 8 && (mem_eq (arg_ptr i) "--update" 8) != 0
+      do_update = 1
+    elif (arg_len i) == 6 && (mem_eq (arg_ptr i) "--soak" 6) != 0
+      do_soak = 1
+    elif (i + 1) < ac && (arg_len i) == 12 && (mem_eq (arg_ptr i) "--fuzz-seeds" 12) != 0
+      // Parse small decimal integer N
+      p = arg_ptr (i + 1); l = arg_len (i + 1); v = 0
+      for k in 0..l
+        ch = ptr_read_u8 p k
+        if ch >= 48 && ch <= 57; v = v * 10 + (ch - 48); end
+      end
+      extra_seeds = v
+    end
+  end
+
+  if do_update != 0
+    h1 = __drive_fuzz_seed 1001 7000 0
+    h2 = __drive_fuzz_seed 2002 7000 1
+    h3 = __drive_fuzz_seed 3003 7000 2
+    println (fmt "fn __fuzz_golden_seed1 () -> i64 effects(read); return \"{h1}\"; end")
+    println (fmt "fn __fuzz_golden_seed2 () -> i64 effects(read); return \"{h2}\"; end")
+    println (fmt "fn __fuzz_golden_seed3 () -> i64 effects(read); return \"{h3}\"; end")
+    return 0
+  end
+
+  if do_soak != 0
+    // Sample every 500 frames (500, 1000, 1500, 2000) to verify RSS plateau (< 64 KiB growth after warmup!)
+    sc_g = ui_scene_new 320 240
+    sc_t = ui_scene_new 320 240
+    g = __fuzz_gallery_new
+    td = __fuzz_todo_new
+    warm_g = 0; warm_t = 0
+    rss_buf = bytes_new 128
+    rss_500 = -1; rss_1000 = -1; rss_1500 = -1; rss_2000 = -1
+    for frame in 0..2000
+      ui_scene_tick_ms sc_g 16
+      ui_scene_tick_ms sc_t 16
+      __fuzz_gallery_frame sc_g g
+      __fuzz_todo_frame sc_t td
+      if frame >= 100
+        warm_g += sc_g.ui.frame_allocs
+        warm_t += sc_t.ui.frame_allocs
+      end
+      if frame == 499;  rss_500  = __linux_rss_kib rss_buf; end
+      if frame == 999;  rss_1000 = __linux_rss_kib rss_buf; end
+      if frame == 1499; rss_1500 = __linux_rss_kib rss_buf; end
+      if frame == 1999; rss_2000 = __linux_rss_kib rss_buf; end
+    end
+    rss_delta = if rss_500 >= 0 && rss_2000 >= 0 then (rss_2000 - rss_500) else 0 end
+    println (fmt "soak_2000: warm_allocs_gallery={warm_g} warm_allocs_todo={warm_t} rss_500={rss_500}KiB rss_1000={rss_1000}KiB rss_1500={rss_1500}KiB rss_2000={rss_2000}KiB delta={rss_delta}KiB")
+    if warm_g != 0 || warm_t != 0 || rss_delta >= 64
+      return 1
+    end
+    return 0
+  end
+
+  if extra_seeds > 0
+    for s in 0..extra_seeds
+      h = __drive_fuzz_seed (9000 + s) 7000 (s % 3)
+      if (bytes_len h) != 64
+        println (fmt "FAIL fuzz seed {s}")
+        return 1
+      end
+    end
+    println (fmt "PASS --fuzz-seeds {extra_seeds} ({extra_seeds} x 7000 events)")
+    return 0
+  end
+  return 0
+end
+
+test ui_fuzz_21k_events_gallery_todo_and_multiwindow
+  // 21,000 deterministic adversarial events across 3 fixed seeds (Gallery, Todo, 2-Window Runner)
+  h1 = __drive_fuzz_seed 1001 7000 0
+  h2 = __drive_fuzz_seed 2002 7000 1
+  h3 = __drive_fuzz_seed 3003 7000 2
+  assert (bytes_len h1) == 64 && (mem_eq (bytes_ptr h1) (__fuzz_golden_seed1) 64) != 0
+  assert (bytes_len h2) == 64 && (mem_eq (bytes_ptr h2) (__fuzz_golden_seed2) 64) != 0
+  assert (bytes_len h3) == 64 && (mem_eq (bytes_ptr h3) (__fuzz_golden_seed3) 64) != 0
+
+  // Determinism check: replaying seed 1001 produces the exact same final BLAKE3
+  h1_again = __drive_fuzz_seed 1001 7000 0
+  assert (mem_eq (bytes_ptr h1) (bytes_ptr h1_again) 64) != 0
+end
+
+test ui_soak_2000_frames_zero_warm_allocs
+  m = vec_new 4
+  frames = __run_soak_2000 m
+  assert frames == 2000
+  assert m[0] == 0  // 0 warm-frame allocs in Gallery across frames 100..2000
+  assert m[1] == 0  // 0 warm-frame allocs in Todo across frames 100..2000
+  assert m[2] > 0 && m[2] <= 64
+  assert m[3] == 0  // pending_msgs stays bounded / drained
+end
+
+test ui_fuzz_tape_codec_fail_closed
+  t = ui_fuzz_gen_tape 4242 32 320 240 2
+  blob = ui_event_tape_encode t
+  blen = bytes_len blob
+  assert blen == UI_TAPE_HEADER_BYTES + 32 * UI_TAPE_ENTRY_BYTES
+
+  // 1. Every truncated prefix length 0..blen-1 MUST fail closed cleanly (return 0)
+  for plen in 0..blen
+    pref = bytes_new plen
+    for j in 0..plen; bytes_push_u8 pref (bytes_get blob j); end
+    assert (ui_event_tape_decode pref) == 0
+  end
+
+  // 2. Corrupt header fields (bad magic, bad version, negative count, huge count > MAX)
+  rng = ui_fuzz_rng_new 7777
+  for k in 0..200
+    mut_b = bytes_new blen
+    for j in 0..blen; bytes_push_u8 mut_b (bytes_get blob j); end
+    pos = ui_fuzz_range rng 0 12 // header bytes 0..11
+    old = bytes_get mut_b pos
+    bytes_set mut_b pos ((old ^ (ui_fuzz_range rng 1 255)) & 255)
+    assert (ui_event_tape_decode mut_b) == 0
+  end
+
+  // Explicit huge / negative entry counts in a 12-byte header
+  huge = bytes_new 12
+  bytes_push huge "UTAP" 4
+  bytes_push_u8 huge 1; bytes_push_u8 huge 0; bytes_push_u8 huge 0; bytes_push_u8 huge 0
+  bytes_push_u8 huge 255; bytes_push_u8 huge 255; bytes_push_u8 huge 255; bytes_push_u8 huge 127 // 0x7FFFFFFF
+  assert (ui_event_tape_decode huge) == 0
+  neg = bytes_new 12
+  bytes_push neg "UTAP" 4
+  bytes_push_u8 neg 1; bytes_push_u8 neg 0; bytes_push_u8 neg 0; bytes_push_u8 neg 0
+  bytes_push_u8 neg 255; bytes_push_u8 neg 255; bytes_push_u8 neg 255; bytes_push_u8 neg 255 // -1
+  assert (ui_event_tape_decode neg) == 0
+
+  // 3. Valid blob still decodes cleanly
+  ok_t = ui_event_tape_decode blob
+  assert ok_t != 0 && ok_t.count == 32
+end
+
+test ui_fuzz_extreme_layout_sizes_and_10k_nesting
+  // 1. Extreme viewports: 0x0, 1x1, -100x-50, 16384x16384 + huge font_scale = 1,000,000
+  u = ui_new 320 240
+  ws = vec_new 4; hs = vec_new 4
+  vec_push ws 0; vec_push hs 0
+  vec_push ws 1; vec_push hs 1
+  vec_push ws (-100); vec_push hs (-50)
+  vec_push ws 16384; vec_push hs 16384
+
+  for i in 0..4
+    ui_begin u ws[i] hs[i]
+    s = ui_style_tmp u
+    s.font_scale = 1000000 // must clamp safely to [1..64]!
+    s.bg = ui_rgb 30 40 60
+    sid = ui_style u s
+    ui_col_begin u "r" 1 sid UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      ui_text u "t" 1 sid "Extreme" 7
+    ui_col_end u
+    ui_end u
+    assert (ui_fuzz_check_layout_invariants u) == 0
+  end
+
+  // 2. 10,000-deep nested columns (proves iterative layout solver has zero stack overflow & bounded time!)
+  u_deep = ui_new 400 400
+  ui_begin u_deep 400 400
+  for d in 0..10000
+    ui_col_begin u_deep "c" 1 0 UI_SIZE_FILL 0 UI_SIZE_HUG 0
+  end
+  ui_rect u_deep "leaf" 4 0 UI_SIZE_FIXED (ui_pt 10) UI_SIZE_FIXED (ui_pt 10)
+  for d in 0..10000
+    ui_col_end u_deep
+  end
+  ui_end u_deep
+  sh:UiShown = u_deep.shown
+  assert sh.count == 10001
+  assert (ui_fuzz_check_layout_invariants u_deep) == 0
+end

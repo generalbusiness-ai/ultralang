@@ -1,0 +1,178 @@
+// UltraLang UI Toolkit — Deterministic Fuzz Generator & Invariant Checkers (`lib/ui/app/fuzz.ultra`, RFD0033 M4)
+// Strictly headless (zero OS FFI, zero libm) — bit-identical across macOS ARM64, Linux x86-64, and Wasm.
+// Provides:
+//   - `UiFuzzRng` (SplitMix64 PRNG, deterministic across all 64-bit targets)
+//   - `ui_fuzz_gen_tape` (adversarial multi-window `UiEventTape`: in/out-of-bounds coords,
+//     negative/huge deltas, valid + invalid UTF-8 bytes, all modifier combos, nonexistent window IDs)
+//   - `ui_fuzz_check_layout_invariants` (non-negative sizes, finite bounds, bounded counts)
+//   - `ui_fuzz_check_sem_invariants` (unique IDs, dense 1..N focus order, no focusable node w/ 0 order)
+//   - `ui_fuzz_check_bounded` (no unbounded internal vec/queue growth)
+
+use ui/core
+use ui/sem
+use ui/event
+use ui/app/scene
+use ui/app/runner
+use ui/app/tape
+
+struct UiFuzzRng
+  state: i64
+end
+
+fn ui_fuzz_rng_new (seed: i64) -> UiFuzzRng effects(write,alloc)
+  r = alloc UiFuzzRng
+  r.state = if seed != 0 then seed else 918273645123456789 end
+  return r
+end
+
+fn ui_fuzz_next_u64 (r: UiFuzzRng) -> i64 effects(read,write)
+  // SplitMix64 (pure 64-bit integer shifts/xors/muls)
+  r.state = r.state + (-7046029254386353131)
+  z = r.state
+  z = (z ^ ((z >> 30) & 17179869183)) * (-4658895280553007687)
+  z = (z ^ ((z >> 27) & 137438953471)) * (-7723592293110705685)
+  z = z ^ ((z >> 31) & 8589934591)
+  return z
+end
+
+fn ui_fuzz_range (r: UiFuzzRng, lo: i64, hi_excl: i64) -> i64 effects(read,write,trap)
+  span = hi_excl - lo
+  if span <= 1; return lo; end
+  v = ui_fuzz_next_u64 r
+  if v < 0; v = 0 - (v + 1); end
+  return lo + (v % span)
+end
+
+// Generate a deterministic adversarial event tape of `n_events` entries covering:
+// mouse move/down/up/drag (in/out of bounds, negative, huge), scroll (negative/huge),
+// keys (all 32 modifier combos, ASCII + invalid UTF-8 bytes), resizes, timers, and
+// nonexistent window IDs.
+fn ui_fuzz_gen_tape (seed: i64, n_events: i64, w: i64, h: i64, max_win_id: i64) -> UiEventTape effects(read,write,alloc,trap)
+  rng = ui_fuzz_rng_new seed
+  tape = ui_event_tape_new
+  t_ms = 0
+  for i in 0..n_events
+    t_ms += ui_fuzz_range rng 0 5
+    // 80% valid window ids [1..max_win_id], 20% nonexistent / 0 / negative window ids
+    wsel = ui_fuzz_range rng 0 10
+    wid = if wsel < 8 && max_win_id > 0 then (ui_fuzz_range rng 1 (max_win_id + 1)) elif wsel == 8 then 0 elif wsel == 9 then (max_win_id + 99) else (-7) end
+
+    cat = ui_fuzz_range rng 0 16
+    if cat <= 7
+      // Pointer event (move / down / up / drag)
+      ek = if cat <= 2 then UI_EVT_MOUSE_MOVE elif cat <= 4 then UI_EVT_MOUSE_DOWN elif cat <= 6 then UI_EVT_MOUSE_UP else UI_EVT_MOUSE_DRAG end
+      csel = ui_fuzz_range rng 0 10
+      px = if csel < 7 then (ui_fuzz_range rng 0 (w + 1)) elif csel == 7 then (ui_fuzz_range rng -5000 0) elif csel == 8 then (ui_fuzz_range rng w (w + 50000)) else (-32000) end
+      py = if csel < 7 then (ui_fuzz_range rng 0 (h + 1)) elif csel == 7 then (ui_fuzz_range rng -5000 0) elif csel == 8 then (ui_fuzz_range rng h (h + 50000)) else 32000 end
+      btn = ui_fuzz_range rng 0 3
+      mods = ui_fuzz_range rng 0 32
+      ui_event_tape_record tape t_ms wid (ui_event_mouse ek (f64_from_i64 px) (f64_from_i64 py) btn mods)
+    elif cat <= 11
+      // Key down/up with all modifier combos + valid ASCII or invalid UTF-8 bytes (0x80..0xFF)
+      ek = if cat <= 10 then UI_EVT_KEY_DOWN else UI_EVT_KEY_UP end
+      kc = ui_fuzz_range rng 0 128
+      mods = ui_fuzz_range rng 0 32
+      tsel = ui_fuzz_range rng 0 4
+      if tsel == 0
+        ch = ui_fuzz_range rng 32 127
+        tb = bytes_new 1; bytes_push_u8 tb ch
+        ui_event_tape_record tape t_ms wid (ui_event_key ek kc mods (bytes_ptr tb) 1)
+      elif tsel == 1
+        // Deliberately invalid single-byte UTF-8 continuation / overlong / 0xFF bytes
+        bad_b = if (ui_fuzz_range rng 0 3) == 0 then 128 elif (ui_fuzz_range rng 0 2) == 0 then 192 else 255 end
+        tb = bytes_new 1; bytes_push_u8 tb bad_b
+        ui_event_tape_record tape t_ms wid (ui_event_key ek kc mods (bytes_ptr tb) 1)
+      else
+        ui_event_tape_record tape t_ms wid (ui_event_key ek kc mods 0 0)
+      end
+    elif cat <= 13
+      // Scroll with in-range, negative, and huge deltas
+      dsel = ui_fuzz_range rng 0 4
+      dx = if dsel < 2 then (ui_fuzz_range rng -60 61) else (ui_fuzz_range rng -50000 50001) end
+      dy = if dsel < 2 then (ui_fuzz_range rng -120 121) else (ui_fuzz_range rng -50000 50001) end
+      mods = ui_fuzz_range rng 0 32
+      ui_event_tape_record tape t_ms wid (ui_event_scroll (f64_from_i64 (w / 2)) (f64_from_i64 (h / 2)) (f64_from_i64 dx) (f64_from_i64 dy) mods)
+    elif cat == 14
+      // Timer tick
+      ui_event_tape_record tape t_ms wid (ui_event_new UI_EVT_TIMER)
+    else
+      // Occasional safe/edge resize (0, negative, small, normal) — never huge OOM
+      rsel = ui_fuzz_range rng 0 4
+      rw = if rsel == 0 then 0 elif rsel == 1 then (-40) elif rsel == 2 then 240 else w end
+      rh = if rsel == 0 then 0 elif rsel == 1 then (-20) elif rsel == 2 then 180 else h end
+      ui_event_tape_record tape t_ms wid (ui_event_resize rw rh)
+    end
+  end
+  return tape
+end
+
+// Layout invariant check:
+//   - Every shown node has w >= 0 and h >= 0
+//   - No wildly overflowed coordinates (|x|, |y|, w, h <= 16777216 fp = 262144 pt)
+//   - Returns 0 if all invariants hold, else non-zero violation code.
+fn ui_fuzz_check_layout_invariants (u: Ui) -> i64 effects(read)
+  if u == 0; return 1; end
+  sh:UiShown = u.shown
+  if sh == 0; return 2; end
+  sx:vec = sh.x; sy:vec = sh.y; sw:vec = sh.w; shv:vec = sh.h
+  lim = 16777216
+  for i in 0..(sh.count)
+    x = sx[i]; y = sy[i]; w = sw[i]; h = shv[i]
+    if w < 0 || h < 0; return 10; end
+    if x < (-lim) || x > lim || y < (-lim) || y > lim; return 11; end
+    if w > lim || h > lim; return 12; end
+  end
+  return 0
+end
+
+// Semantic-tree invariant check:
+//   - Every non-zero node_id is unique within the frame
+//   - Every node has non-zero parent_id
+//   - Focusable non-disabled nodes have dense sequential focus_order 1..next_focus (never 0)
+//   - Non-focusable or disabled nodes have focus_order == 0
+//   - Resolved bounds have w >= 0, h >= 0
+//   - Returns 0 if all invariants hold, else non-zero violation code.
+fn ui_fuzz_check_sem_invariants (s: UiSemLog) -> i64 effects(read)
+  if s == 0; return 0; end
+  n = s.count
+  ids:vec = s.node_id; pids:vec = s.parent_id; fls:vec = s.flags; fos:vec = s.focus_order
+  ws:vec = s.w_fp; hs:vec = s.h_fp
+  expect_fo = 0
+  for i in 0..n
+    id = ids[i]
+    if pids[i] == 0; return 20; end
+    if ws[i] < 0 || hs[i] < 0; return 21; end
+    fl = fls[i]; fo = fos[i]
+    if (fl & UI_SEM_FLAG_FOCUSABLE) != 0 && (fl & UI_SEM_FLAG_DISABLED) == 0
+      expect_fo += 1
+      if fo != expect_fo; return 22; end
+    else
+      if fo != 0; return 23; end
+    end
+    if id != 0
+      for j in (i + 1)..n
+        if ids[j] == id; return 24; end
+      end
+    end
+  end
+  if expect_fo != s.next_focus; return 25; end
+  return 0
+end
+
+// Verify internal scene & runner buffers remain bounded (no unbounded growth).
+fn ui_fuzz_check_bounded (sc: UiScene, r: UiRunner) -> i64 effects(read)
+  if sc != 0
+    if (vec_len sc.pending_msgs) > 4096; return 30; end
+    if (vec_len sc.pending_arg)  > 4096; return 31; end
+    if (vec_len sc.ctrl_handles) > 2048; return 32; end
+  end
+  if r != 0
+    if (vec_len r.log_kind) > 4096; return 33; end
+    ws:vec = r.windows
+    for i in 0..(vec_len ws)
+      w:UiWindowSlot = ws[i]
+      if w.alive != 0 && (ui_event_queue_len w.pending_events) > 4096; return 34; end
+    end
+  end
+  return 0
+end

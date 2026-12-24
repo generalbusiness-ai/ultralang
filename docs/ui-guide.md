@@ -54,18 +54,18 @@ ultrac build --native --lib-dir lib -o app main.ultra && ./app
 
 ## 2. Module Map (`lib/ui/`)
 
-You can import `use ui` for the full 50-module facade, or import only the headless modules you need (which emits static `extern=0` ELF/Wasm binaries with zero OS FFI):
+You can import `use ui` for the full root facade, or import only the headless modules you need (which emits static `extern=0` ELF/Wasm binaries with zero OS FFI):
 
 | Layer | Modules | Purpose |
 |---|---|---|
 | **Core & Layout** | `ui/core`, `ui/layout`, `ui/ui`, `ui/slab/memo` | Retained 4-phase SoA slab (`Decl`→`Laid`→`Shown`), 64-bit hierarchical `Id`, frame-scoped `StyleId` interner, flex/row/col/stack/scroll/grid solver (`1/64 pt`), Fenwick `UiVList`, `UiRev` / `UiRegionMemo` zero-alloc subtree memoization |
 | **Tokens & Text** | `ui/tokens/theme`, `ui/tokens/text_wrap`, `ui/tokens/bidi`, `ui/tokens/rich_text`, `ui/text/bitmap`, `ui/text/metrics`, `ui/text/field`, `ui/text/document` | Dark/Light `UiThemeSpec`, WCAG 2.1 contrast (`ui_contrast_ratio`, `ui_wcag_aa`/`aaa`), DTCG JSON export, UTF-8 grapheme segmentation + word wrap + ellipsis, UAX #9 Bidi, `UiRichDoc`, measurement cache + `SoftBreaks`, single-line `UiTextField` (1 MiB undo/redo, IME), multi-line `UiDocument` (multi-pane selection remapping) |
 | **Motion** | `ui/motion/spring`, `ui/motion/morph` | Exact closed-form damped harmonic springs (`UiSpring`/`UiSpringSegment`), 12 motion tokens (`UI_MOTION_INSTANT..CAMERA`), virtual `UiClock`, `UiMotionBook` FLIP tracks, cross-window `UiMorphSnapshot` (`"UMRP"` binary handoff) |
-| **Routing & App** | `ui/routing`, `ui/sem`, `ui/app/scene`, `ui/app/runner`, `ui/app/tape`, `ui/app/driver_macos`, `ui/app/driver_linux`, `ui/app/a11y_bridge`, `ui/a11y`, `ui/menu` | ABA-safe generational `UiControlRegistry`, `UiEphemera`, 7-tier `UiLayerPlan`, auto-emitted `UiSemLog` + `ui_lint_a11y` + `UiSemTree` / macOS `NSAccessibility` sync, 4-phase `UiScene`, multi-window `UiRunner` + AppKit/X11/Fake drivers, `"UTAP"` v1 binary `UiEventTape` record/replay/diff, `UiNativeMenu` |
-| **Widget Kit (25)** | `ui/kit/kit`, `ui/kit/controls`, `ui/kit/display`, `ui/kit/overlays` | Complete 25-widget library (see §3 below) |
-| **2D & Renderers** | `ui/gpu_abi`, `ui/framebuffer`, `ui/canvas`, `ui/render/sw`, `ui/render/metal`, `ui/render/shaders_msl` | Shared `@repr(C, nopad)` GPU ABI structs, 2D vector canvas (`UiCanvasCtx` lines/Béziers/arcs/paths/drift/icons), pure-Ultra RGBA8 SW rasterizer (`ui_sw_render_backend`), Apple Metal 2D instanced GPU backend (`ui_metal_render_backend`) |
-| **Testing & Lint** | `ui/inspect/fake_shell`, `ui/inspect/png`, `ui/inspect/audit`, `ui/inspect/lint`, `ui/inspect/metrics` | `UiFakeShell`/`UiTape`, pure-Ultra PNG encoder/decoder, post-encode `ui_audit_frame_panes`, `ui_lint_layout` (overlap/overflow/concentric radii), `ui_lint_contrast_pixels` (WCAG AA/AAA), `ui_lint_layout_invariance`, `UiHisto`/`UiFrameMetrics` |
-| **Platform Hosts** | `ui/platform/host`, `ui/platform/macos`, `ui/platform/macos_ext`, `ui/platform/linux`, `ui/platform/desktop`, `ui/caps`, `ui/text/coretext` | Native AppKit window/event loop/live-resize/clipboard/SurfaceMode/desktop services, Linux X11 `libX11.so.6` host, `UiHostEvent` 24 B C-ABI, capability detection, CoreText shaping & Metal glyph atlas |
+| **Routing & App** | `ui/routing`, `ui/sem`, `ui/app/scene`, `ui/app/runner`, `ui/app/tape`, `ui/app/fuzz`, `ui/app/driver_macos`, `ui/app/driver_linux`, `ui/app/bundle`, `ui/app/a11y_bridge`, `ui/a11y`, `ui/menu` | ABA-safe generational `UiControlRegistry`, `UiEphemera`, 7-tier `UiLayerPlan`, auto-emitted `UiSemLog` + `ui_lint_a11y` + `UiSemTree` / macOS `NSAccessibility` sync, 4-phase `UiScene`, multi-window `UiRunner` + AppKit/X11/Fake drivers, `"UTAP"` v1 binary `UiEventTape`, deterministic `UiFuzzRng` fuzzer, `.app`/`.icns`/`.desktop` packager, `UiNativeMenu` |
+| **Widget Kit (25)** | `ui/kit/kit`, `ui/kit/controls`, `ui/kit/display`, `ui/kit/overlays` | Complete 25-widget library (auto Dark/Light theme-aware via `Ui.theme_mode`, WCAG 2.1 AA verified; see §3 below) |
+| **2D & Renderers** | `ui/gpu_abi`, `ui/framebuffer`, `ui/canvas`, `ui/render/sw`, `ui/render/metal`, `ui/render/shaders_msl` | Shared `@repr(C, nopad)` GPU ABI structs, 2D vector canvas (`UiCanvasCtx` lines/Béziers/arcs/paths/drift/icons), pure-Ultra RGBA8 SW rasterizer (`ui_sw_render_backend`), Apple Metal 2D instanced GPU backend (incl. 2-pass `QUAD_FROST` / `QUAD_GLASS` Liquid Glass + `IconRun` atlas) |
+| **Testing & Lint** | `ui/inspect/fake_shell`, `ui/inspect/png`, `ui/inspect/audit`, `ui/inspect/lint`, `ui/inspect/metrics`, `ui/app/tape`, `ui/app/fuzz` | `UiFakeShell`, `"UTAP"` v1 binary `UiEventTape` + `ui_tape_diff`, `UiFuzzRng` adversarial event generator, pure-Ultra PNG encoder/decoder, post-encode `ui_audit_frame_panes`, `ui_lint_layout`, `ui_lint_contrast_pixels`, `ui_lint_a11y`, `ui_lint_layout_invariance`, `UiHisto`/`UiFrameMetrics` |
+| **Platform Hosts** | `ui/platform/host`, `ui/platform/macos`, `ui/platform/macos_ext`, `ui/platform/linux`, `ui/platform/desktop`, `ui/caps`, `ui/text/coretext`, `ui/text/linux` | Native AppKit (Retina/HiDPI 2×, per-window `ui_macos_poll_events_window`, system theme, live-resize, clipboard, `SurfaceMode`, notifications, Keychain), Linux X11 + Wayland (`xdg-shell`/`wl_shm`) + Fontconfig/FreeType/HarfBuzz + X11 clipboard/MIT-SHM + desktop services, `UiCaps.scale`/`dpi` |
 
 ---
 
@@ -97,36 +97,57 @@ See `examples/ui_smoke/main.ultra` for a live dual-renderer parity showcase (~98
 
 ---
 
-## 5. Multi-Window Apps, `UiPlatformDriver` & `MorphSnapshot`
+## 5. Multi-Window Drivers, Retina/Theme & Native Packaging
 
-`lib/ui/app/runner.ultra` provides a multi-window event loop (`UiRunner`) decoupled from OS backends via `UiPlatformDriver`:
-- Each open window owns an independent `UiScene` and `UiLayerPlan` (a modal dialog in Window 1 never occludes Window 2).
-- Timers (`ui_runner_every`, `ui_runner_at`) and file-descriptor watchers (`ui_runner_watch_fd`) run on the runner's monotonic clock.
-- Cross-window shared-element transitions serialize captured geometry + quads via `ui_runner_begin_handoff` / `ui_runner_complete_handoff` (`UiMorphSnapshot`, `"UMRP"` binary wire format) and smoothly spring-interpolate into the destination window (`ui_morph_step`).
-- For tests, `ui_fake_runner_new` drives multiple headless `UiFakeShell` windows with deterministic BLAKE3 frame capture.
+- **Multi-window `UiRunner` (`lib/ui/app/runner.ultra`)**: each open window owns an independent `UiScene` and `UiLayerPlan` (a modal dialog in Window 2 never occludes Window 1), repeating/one-shot timers (`ui_runner_every`, `ui_runner_at`), fd readiness watchers (`ui_runner_watch_fd`), and cross-window `MorphSnapshot` binary handoff (`"UMRP"` v1 + spring FLIP via `ui_morph_step`).
+- **Platform Driver Adapters**:
+  - `lib/ui/app/driver_macos.ultra` (`UiMacRunner`): drives live multi-window macOS `NSWindow`s on a shared `UiMacPlatform`, pairing with `platform/macos.ultra`'s per-window Cocoa event filter (`ui_macos_poll_events_window`) and live `setTitle:`.
+  - `lib/ui/app/driver_linux.ultra` (`UiLinuxRunner`): drives live Linux X11 multi-window apps (`ui_linux_runner_new`) or deterministic headless mock tests via `ui_linux_runner_new_with_ops` (`UiX11MockOps`).
+  - `ui_fake_runner_new`: headless multi-window runner producing bit-identical PNGs to live macOS windows (`examples/ui_runner_demo/main.ultra`).
+- **Retina / HiDPI & System Theme**: query `ui_caps_detect` (`UiCaps.scale`, `UiCaps.dpi`, `UiCaps.dark_mode`) and call `ui_scene_set_theme_mode sc (if caps.dark_mode != 0 then UI_THEME_DARK else UI_THEME_LIGHT end)`. `UiScene` syncs `Ui.theme_mode` automatically so all 25 `ui.kit` widgets adapt with 0 WCAG 2.1 AA contrast violations in both Dark and Light modes.
+- **One-Command Native Packaging (`lib/ui/app/bundle.ultra`, `examples/ui_bundle/`)**: packages compiled UltraLang GUI binaries into signed macOS `.app` bundles (with pure-Ultra `.icns` icon encoder + `Info.plist`) and Linux XDG `.desktop` entries with zero external build tools.
 
 ---
 
-## 6. Headless Testing, Auditing & Layout Linting
+## 6. Accessibility (`sem.ultra`, `a11y_bridge.ultra`, `ui_lint_a11y`)
+
+Every widget in `lib/ui/kit/*` automatically emits semantic metadata (role, label, value, checked/selected/expanded/modal/focusable flags, sequential focus order) into the strictly-headless `UiSemLog` attached to `Ui.sem` (reused per frame with 0 warm-frame heap allocs):
+
+- **Bounds & incremental diff**: `ui_scene_end_frame` resolves post-layout `UiShown` rects onto every semantic node; `ui_scene_sem sc` reads the log and `ui_scene_sem_diff sc` computes `added`/`changed`/`removed` node IDs.
+- **Native macOS sync (`lib/ui/app/a11y_bridge.ultra`)**: `ui_scene_sem_tree sc` converts `UiSemLog` into `lib/ui/a11y.ultra`'s `UiSemTree` (48 B packed `UiA11yNode` + `ui_sem_tree_diff`), and `ui_macos_sync_scene_a11y win sc` pushes live widget descriptions to `NSWindow` via `setAccessibilityLabel:`.
+- **Accessibility linting**: `ui_lint_a11y sem u fb bg_rgba` checks missing labels on interactive roles, duplicate IDs, unreachable/zero-size/offscreen focus targets, and WCAG 2.1 AA contrast.
+
+---
+
+## 7. Testing & Hardening Your UI (Goldens, Event Tapes & Fuzzing)
 
 Every UI app can be tested deterministically with **zero OS window** and **zero allocations on warm frames**:
 
 - **Region memoization**: wrap expensive subtrees in `ui_col_rev_begin` / `ui_row_rev_begin` keyed on `UiRev` cells and assert `u.frame_allocs == 0` and `rm.stats.hits > 0`.
-- **Post-encode audit**: `ui_audit_frame_panes u dl` flags text overflow, out-of-bounds panes, and invalid clip indices.
-- **Structural & WCAG contrast lint**: `ui_lint_layout u` flags sibling overlap, unclipped child overflow, and non-concentric corner radii; `ui_lint_contrast_pixels u fb bg 4.5 lr` verifies WCAG 2.1 AA contrast directly against rendered pixels.
-- **Golden PNG & checksums**: `ui_scene_checksum_hex sc` produces a cross-architecture bit-identical BLAKE3 hex digest (verified identical across macOS ARM64 and Linux x86-64); `ui_png_save_fb` writes a standard 8-bit RGBA PNG (`--headless-render out.png`). Run `tests/compiler/ui_golden_test.ultra` (or build & run with `--update` to print refreshed golden hashes) and `tests/compiler/ui_golden_metal_test.ultra` for live Metal determinism & parity.
+- **Auditing & linting**:
+  - `ui_audit_frame_panes u dl` — text overflow, out-of-bounds panes, invalid clip indices.
+  - `ui_lint_layout u` — sibling overlap, unclipped child overflow, non-concentric radii.
+  - `ui_lint_contrast_pixels u fb bg 4.5 lr` — WCAG 2.1 AA contrast across rendered pixels (assert `0` violations in both Dark and Light themes, as in `examples/ui_gallery/main.ultra`).
+  - `ui_lint_a11y sem u fb bg` — semantic accessibility audit.
+- **Binary Event Tape Record/Replay (`lib/ui/app/tape.ultra`)**: record timestamped multi-window `UiEvent` flows into `"UTAP"` v1 binary blobs (`ui_event_tape_encode`/`ui_event_tape_decode`), diff tapes with `ui_tape_diff`, and replay deterministically into `UiScene` or `UiRunner` (`tests/compiler/ui_tape_test.ultra`).
+- **Golden-Image Regression Tests**:
+  - `tests/compiler/ui_golden_test.ultra`: 8 strictly headless cross-arch BLAKE3 goldens (Counter, Canvas, RichText, Multi-Window W1/W2, 25-Widget Gallery Dark & Light with 0-contrast assertion, and Event-Tape Flow). Refresh after intentional visual changes by building and running with `--update`.
+  - `tests/compiler/ui_golden_metal_test.ultra`: SW golden + live Metal GPU determinism (`frame1 == frame2`) + >=98% SW↔Metal pixel parity.
+- **Deterministic Fuzz & 2,000-Frame Leak Soak (`lib/ui/app/fuzz.ultra`, `tests/compiler/ui_fuzz_test.ultra`)**:
+  - Drives 21,000+ seeded adversarial events (out-of-bounds/negative/huge coords, valid + invalid UTF-8 bytes, all modifier combos, nonexistent window IDs, extreme viewports `0x0..16384x16384`, 10k-deep nesting, and full `"UTAP"` prefix/header fuzzing) asserting zero traps, layout/semantic invariants, bounded queues, and cross-arch BLAKE3 determinism. Run custom seed counts with `--fuzz-seeds N` or the 2,000-frame zero-warm-alloc RSS soak with `--soak`.
 
 ---
 
-## 7. Showcase Examples
+## 8. Showcase Examples
 
 Run any showcase headless with `--headless-render`:
 
 | Example | What It Demonstrates |
 |---|---|
-| `examples/ui_gallery/main.ultra` | Complete **25-widget** `ui.kit` showcase in Dark & Light themes with `audit` + `layout` + `a11y` self-lint and `--headless-render` |
+| `examples/ui_gallery/main.ultra` | Complete **25-widget** `ui.kit` showcase in Dark & Light themes with `audit` + `contrast` (0 violations) + `a11y` self-lint and `--headless-render` |
 | `examples/ui_todo/main.ultra` | Full Todo app: `UiTextField`, checkboxes, scrolling list, `UiRegionMemo`, `UiOdometer`, filter tabs, toast stack, and disk persistence with `ResultI64`/`StdErr` |
 | `examples/ui_runner_demo/main.ultra` | Multi-window app (Main List + Inspector): live macOS `UiMacRunner` / Linux `UiLinuxRunner` / headless `UiFakeRunner`, `MorphSnapshot` handoff, repeating timer, Window-2 modal, `--screenshot <prefix>` |
+| `examples/ui_bundle/main.ultra` | One-command native macOS `.app` bundle (`.icns` + `Info.plist` + ad-hoc codesign) & Linux `.desktop` packager |
 | `examples/ui_counter/main.ultra` | Counter app with Dark/Light theme switch, spring `UiOdometer`, and zero-issue self-lint |
 | `examples/ui_checklist/main.ultra` | Release checklist app exercising tabs, progress bar, badges, and toasts |
 | `examples/ui_motion_lab/main.ultra` | Closed-form spring trajectories plotted on `UiCanvasCtx` across all 12 motion tokens |
