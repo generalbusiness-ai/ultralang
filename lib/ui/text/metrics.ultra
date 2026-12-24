@@ -1,0 +1,180 @@
+// UltraLang UI Toolkit — Text Measurement Cache & Soft Line Breaks (RFD0033 M3)
+// Pure headless UltraLang (zero OS FFI):
+// - `UiMeasureCache`: open-addressed width measurement cache (<= 4096 B keys,
+//   up to 3 probe retries, font-spec keyed, hit/miss/eviction counters)
+// - `UiSoftBreaks`: Unicode-aware soft break opportunity scanner (whitespace,
+//   hyphen '-', slash '/', CJK/wide boundaries, forced '\n' breaks)
+
+use ui/core
+use ui/tokens/text_wrap
+
+const UI_MCACHE_MAX_KEY_BYTES = 4096
+const UI_MCACHE_MAX_RETRIES   = 3
+const UI_MCACHE_DEFAULT_CAP   = 256
+
+const UI_BREAK_NONE   = 0
+const UI_BREAK_SOFT   = 1
+const UI_BREAK_HARD   = 2
+
+struct UiMeasureCache
+  cap: i64
+  count: i64
+  hits: i64
+  misses: i64
+  evictions: i64
+  hashes: vec        // i64[cap] (0 = empty)
+  font_sig: vec      // i64[cap] packed font spec signature
+  key_len: vec       // i64[cap] byte length
+  width_pt64: vec    // i64[cap] cached width in 1/64 pt
+  height_pt64: vec   // i64[cap] cached height in 1/64 pt
+  last_w: i64
+  last_h: i64
+end
+
+fn __ui_font_sig (f: UiFontSpec) -> i64 effects(read)
+  return (f.size_pt * 1000003) ^ (f.face * 31) ^ (f.weight * 131) ^ (f.line_height_fp * 7) ^ (f.letter_spacing_fp * 17) ^ (f.tabular_digits * 5)
+end
+
+fn __ui_mcache_hash (fsig: i64, buf: bytes, off: i64, len: i64) -> i64 effects(read)
+  h = (1469598103934665603 ^ fsig) * 1099511628211
+  for i in 0..len
+    b = bytes_get buf (off + i)
+    h = (h ^ b) * 1099511628211
+  end
+  h = h ^ (len * 1000003)
+  if h == 0; h = 1; end
+  return h
+end
+
+fn ui_measure_cache_new (cap: i64) -> UiMeasureCache effects(read,write,alloc)
+  c = alloc UiMeasureCache
+  sz = if cap < 16 then UI_MCACHE_DEFAULT_CAP else cap end
+  // Round up to power of 2
+  p2 = 16
+  while p2 < sz && p2 < 65536
+    p2 = p2 << 1
+  end
+  c.cap = p2
+  c.count = 0; c.hits = 0; c.misses = 0; c.evictions = 0
+  c.hashes = vec_new p2; c.font_sig = vec_new p2; c.key_len = vec_new p2
+  c.width_pt64 = vec_new p2; c.height_pt64 = vec_new p2
+  for i in 0..p2
+    vec_push c.hashes 0; vec_push c.font_sig 0; vec_push c.key_len 0
+    vec_push c.width_pt64 0; vec_push c.height_pt64 0
+  end
+  c.last_w = 0; c.last_h = 0
+  return c
+end
+
+fn ui_measure_cache_clear (c: UiMeasureCache) -> i64 effects(read,write)
+  hs:vec = c.hashes
+  for i in 0..(c.cap)
+    hs[i] = 0
+  end
+  c.count = 0
+  return 0
+end
+
+// Measure UTF-8 slice `buf[off..off+len]` with `UiFontSpec`, consulting `UiMeasureCache`
+// for keys <= 4096 B (up to 3 probe retries). Returns width in 1/64 pt (and stores `c.last_w`/`c.last_h`).
+fn ui_measure_cached (c: UiMeasureCache, f: UiFontSpec, buf: bytes, off: i64, len: i64) -> i64 effects(read,write,alloc)
+  m = alloc UiFontMetrics
+  ui_font_metrics f m
+  if len <= 0
+    c.last_w = 0; c.last_h = m.line_height_fp
+    return 0
+  end
+  p = (bytes_ptr buf) + off
+  if len > UI_MCACHE_MAX_KEY_BYTES
+    c.misses = c.misses + 1
+    clusters = ui_utf8_cluster_count p len
+    w_big = clusters * (m.char_adv_fp + f.letter_spacing_fp)
+    c.last_w = w_big; c.last_h = m.line_height_fp
+    return w_big
+  end
+  fsig = __ui_font_sig f
+  h = __ui_mcache_hash fsig buf off len
+  mask = c.cap - 1
+  hs:vec = c.hashes; fs:vec = c.font_sig; kl:vec = c.key_len
+  ws:vec = c.width_pt64; hts:vec = c.height_pt64
+  slot = h & mask
+  empty_slot = -1
+  for tries in 0..UI_MCACHE_MAX_RETRIES
+    idx = (slot + tries) & mask
+    eh = hs[idx]
+    if eh == h && fs[idx] == fsig && kl[idx] == len
+      c.hits = c.hits + 1
+      c.last_w = ws[idx]; c.last_h = hts[idx]
+      return ws[idx]
+    end
+    if eh == 0 && empty_slot < 0
+      empty_slot = idx
+      break
+    end
+  end
+  // Cache miss -> compute & insert (evict primary slot if all 3 probes occupied)
+  c.misses = c.misses + 1
+  clusters = ui_utf8_cluster_count p len
+  w = clusters * (m.char_adv_fp + f.letter_spacing_fp)
+  target = if empty_slot >= 0 then empty_slot else slot end
+  if hs[target] != 0
+    c.evictions = c.evictions + 1
+  else
+    c.count = c.count + 1
+  end
+  hs[target] = h; fs[target] = fsig; kl[target] = len
+  ws[target] = w; hts[target] = m.line_height_fp
+  c.last_w = w; c.last_h = m.line_height_fp
+  return w
+end
+
+// ---- Soft Line Break Opportunities (`UiSoftBreaks`) ----
+
+struct UiSoftBreaks
+  offsets: vec       // byte offsets where a line break is permitted
+  kinds: vec         // UI_BREAK_SOFT or UI_BREAK_HARD
+  count: i64
+end
+
+fn __ui_is_cjk_cp (cp: i64) -> i64 effects(pure)
+  if cp >= 0x2E80 && cp <= 0x9FFF; return 1; end
+  if cp >= 0xAC00 && cp <= 0xD7AF; return 1; end
+  if cp >= 0xF900 && cp <= 0xFAFF; return 1; end
+  if cp >= 0x3040 && cp <= 0x30FF; return 1; end
+  return 0
+end
+
+// Scan `buf[off..off+len]` for soft & hard line break opportunities (after whitespace,
+// '-', '/', '?', ':', ';', CJK ideographs, and mandatory '\n' breaks).
+fn ui_soft_breaks_scan (buf: bytes, off: i64, len: i64) -> UiSoftBreaks effects(read,write,alloc)
+  sb = alloc UiSoftBreaks
+  sb.offsets = vec_new 16
+  sb.kinds = vec_new 16
+  sb.count = 0
+  p = (bytes_ptr buf) + off
+  out2 = array i64 2
+  pos = 0
+  while pos < len
+    nxt = ui_utf8_next_cluster p len pos
+    if nxt <= pos; break; end
+    ui_utf8_decode_at p len pos out2
+    cp = out2[0]
+    if cp == 10 || cp == 13
+      vec_push sb.offsets (off + nxt)
+      vec_push sb.kinds UI_BREAK_HARD
+      sb.count = sb.count + 1
+    elif cp == 32 || cp == 9 || cp == 45 || cp == 47 || cp == 58 || cp == 59 || cp == 63 || (__ui_is_cjk_cp cp) != 0
+      if nxt < len
+        vec_push sb.offsets (off + nxt)
+        vec_push sb.kinds UI_BREAK_SOFT
+        sb.count = sb.count + 1
+      end
+    end
+    pos = nxt
+  end
+  // Always allow break at end of string
+  vec_push sb.offsets (off + len)
+  vec_push sb.kinds UI_BREAK_HARD
+  sb.count = sb.count + 1
+  return sb
+end

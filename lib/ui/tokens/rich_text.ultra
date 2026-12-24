@@ -1,0 +1,189 @@
+// UltraLang UI Toolkit — Rich Text (`RichDoc`, `TextSpan`, `InlineAtom`, Pt64 Layout) (RFD0033 M4)
+// Pure headless UltraLang (zero OS FFI).
+
+use ui/core
+use ui/tokens/text_wrap
+use ui/render/sw
+
+const UI_RICH_SPAN = 0
+const UI_RICH_ATOM = 1
+
+const UI_RICH_BOLD      = 1
+const UI_RICH_ITALIC    = 2
+const UI_RICH_UNDERLINE = 4
+const UI_RICH_CODE      = 8
+
+struct UiRichDoc
+  item_kind: vec       // UI_RICH_SPAN or UI_RICH_ATOM
+  txt_off: vec
+  txt_len: vec
+  color: vec           // RGBA8888
+  bg_color: vec        // 0 = transparent
+  flags: vec           // UI_RICH_*
+  atom_w_fp: vec       // 1/64 pt (for UI_RICH_ATOM)
+  atom_h_fp: vec
+  atom_tag: vec        // user payload id / link id
+  text_buf: bytes
+  count: i64
+end
+
+struct UiRichLayout
+  // Placed fragments in 1/64 pt relative to doc origin
+  frag_item: vec
+  frag_txt_off: vec
+  frag_txt_len: vec
+  frag_x_fp: vec
+  frag_y_fp: vec
+  frag_w_fp: vec
+  frag_h_fp: vec
+  frag_line: vec
+  frag_count: i64
+  line_count: i64
+  total_w_fp: i64
+  total_h_fp: i64
+end
+
+fn ui_rich_doc_new () -> UiRichDoc effects(read,write,alloc)
+  d = alloc UiRichDoc
+  d.item_kind = vec_new 16; d.txt_off = vec_new 16; d.txt_len = vec_new 16
+  d.color = vec_new 16; d.bg_color = vec_new 16; d.flags = vec_new 16
+  d.atom_w_fp = vec_new 16; d.atom_h_fp = vec_new 16; d.atom_tag = vec_new 16
+  d.text_buf = bytes_new 256
+  d.count = 0
+  return d
+end
+
+fn ui_rich_push_span (d: UiRichDoc, s_p: i64, s_l: i64, color: i64, bg_color: i64, flags: i64, link_tag: i64) -> i64 effects(read,write,alloc)
+  off = bytes_len d.text_buf
+  for i in 0..s_l; bytes_push_u8 d.text_buf (ptr_read_u8 s_p i); end
+  vec_push d.item_kind UI_RICH_SPAN
+  vec_push d.txt_off off; vec_push d.txt_len s_l
+  vec_push d.color color; vec_push d.bg_color bg_color; vec_push d.flags flags
+  vec_push d.atom_w_fp 0; vec_push d.atom_h_fp 0; vec_push d.atom_tag link_tag
+  d.count = d.count + 1
+  return d.count - 1
+end
+
+fn ui_rich_push_atom (d: UiRichDoc, w_pt: i64, h_pt: i64, bg_color: i64, fg_color: i64, lbl_p: i64, lbl_l: i64, tag: i64) -> i64 effects(read,write,alloc)
+  off = bytes_len d.text_buf
+  for i in 0..lbl_l; bytes_push_u8 d.text_buf (ptr_read_u8 lbl_p i); end
+  vec_push d.item_kind UI_RICH_ATOM
+  vec_push d.txt_off off; vec_push d.txt_len lbl_l
+  vec_push d.color fg_color; vec_push d.bg_color bg_color; vec_push d.flags 0
+  vec_push d.atom_w_fp (ui_pt w_pt); vec_push d.atom_h_fp (ui_pt h_pt); vec_push d.atom_tag tag
+  d.count = d.count + 1
+  return d.count - 1
+end
+
+// Layout `UiRichDoc` into `1/64 pt` wrapped lines within `max_w_fp` (0 = unbounded).
+fn ui_rich_layout (d: UiRichDoc, max_w_fp: i64) -> UiRichLayout effects(read,write,alloc)
+  lay = alloc UiRichLayout
+  lay.frag_item = vec_new 32; lay.frag_txt_off = vec_new 32; lay.frag_txt_len = vec_new 32
+  lay.frag_x_fp = vec_new 32; lay.frag_y_fp = vec_new 32
+  lay.frag_w_fp = vec_new 32; lay.frag_h_fp = vec_new 32
+  lay.frag_line = vec_new 32
+  lay.frag_count = 0; lay.line_count = 1; lay.total_w_fp = 0; lay.total_h_fp = 0
+
+  line_h = ui_pt 18
+  char_w = ui_pt 8
+  cx = 0; cy = 0; cur_line = 0; cur_lh = line_h
+  ik:vec = d.item_kind; to:vec = d.txt_off; tl:vec = d.txt_len
+  aw:vec = d.atom_w_fp; ah:vec = d.atom_h_fp
+
+  for i in 0..(d.count)
+    if ik[i] == UI_RICH_ATOM
+      w = aw[i]; h = ah[i]
+      if max_w_fp > 0 && cx > 0 && (cx + w) > max_w_fp
+        if cx > lay.total_w_fp; lay.total_w_fp = cx; end
+        cx = 0; cy = cy + cur_lh; cur_line += 1; cur_lh = line_h
+      end
+      vec_push lay.frag_item i; vec_push lay.frag_txt_off to[i]; vec_push lay.frag_txt_len tl[i]
+      vec_push lay.frag_x_fp cx; vec_push lay.frag_y_fp cy
+      vec_push lay.frag_w_fp w; vec_push lay.frag_h_fp h
+      vec_push lay.frag_line cur_line
+      lay.frag_count = lay.frag_count + 1
+      cx = cx + w
+      if h > cur_lh; cur_lh = h; end
+    else
+      // Word-wrap text span at spaces & newlines
+      base = to[i]; slen = tl[i]
+      pos = 0
+      while pos < slen
+        b0 = bytes_get d.text_buf (base + pos)
+        if b0 == 10
+          if cx > lay.total_w_fp; lay.total_w_fp = cx; end
+          cx = 0; cy = cy + cur_lh; cur_line += 1; cur_lh = line_h
+          pos += 1
+          continue
+        end
+        // Take next word chunk (plus trailing space) or single chunk up to max_w
+        seg_start = pos
+        while pos < slen && (bytes_get d.text_buf (base + pos)) != 10 && (bytes_get d.text_buf (base + pos)) != 32
+          pos += 1
+        end
+        if pos < slen && (bytes_get d.text_buf (base + pos)) == 32
+          pos += 1
+        end
+        seg_len = pos - seg_start
+        seg_w = seg_len * char_w
+        if max_w_fp > 0 && cx > 0 && (cx + seg_w) > max_w_fp
+          if cx > lay.total_w_fp; lay.total_w_fp = cx; end
+          cx = 0; cy = cy + cur_lh; cur_line += 1; cur_lh = line_h
+        end
+        vec_push lay.frag_item i
+        vec_push lay.frag_txt_off (base + seg_start)
+        vec_push lay.frag_txt_len seg_len
+        vec_push lay.frag_x_fp cx; vec_push lay.frag_y_fp cy
+        vec_push lay.frag_w_fp seg_w; vec_push lay.frag_h_fp line_h
+        vec_push lay.frag_line cur_line
+        lay.frag_count = lay.frag_count + 1
+        cx = cx + seg_w
+      end
+    end
+  end
+  if cx > lay.total_w_fp; lay.total_w_fp = cx; end
+  lay.line_count = cur_line + 1
+  lay.total_h_fp = cy + cur_lh
+  return lay
+end
+
+// Hit-test point `(px_fp, py_fp)` relative to rich doc origin; returns `atom_tag` (>0) or -1.
+fn ui_rich_hit_test (d: UiRichDoc, lay: UiRichLayout, px_fp: i64, py_fp: i64) -> i64 effects(read)
+  fi:vec = lay.frag_item; fx:vec = lay.frag_x_fp; fy:vec = lay.frag_y_fp
+  fw:vec = lay.frag_w_fp; fh:vec = lay.frag_h_fp
+  at:vec = d.atom_tag
+  for i in 0..(lay.frag_count)
+    if px_fp >= fx[i] && px_fp < (fx[i] + fw[i]) && py_fp >= fy[i] && py_fp < (fy[i] + fh[i])
+      return at[fi[i]]
+    end
+  end
+  return -1
+end
+
+// Emit `UiRichLayout` directly into `UiSwDrawList` at pixel origin `(ox_px, oy_px)`.
+fn ui_rich_emit_sw (d: UiRichDoc, lay: UiRichLayout, dl: UiSwDrawList, out_text_buf: bytes, ox_px: i64, oy_px: i64, layer: i64, band: i64, clip_ix: i64) -> i64 effects(read,write,alloc)
+  fi:vec = lay.frag_item; fto:vec = lay.frag_txt_off; ftl:vec = lay.frag_txt_len
+  fx:vec = lay.frag_x_fp; fy:vec = lay.frag_y_fp; fw:vec = lay.frag_w_fp; fh:vec = lay.frag_h_fp
+  col:vec = d.color; bg:vec = d.bg_color; flg:vec = d.flags; ik:vec = d.item_kind
+  for i in 0..(lay.frag_count)
+    it = fi[i]
+    x = ox_px + (ui_pt_to_px fx[i]); y = oy_px + (ui_pt_to_px fy[i])
+    w = ui_pt_to_px fw[i]; h = ui_pt_to_px fh[i]
+    if bg[it] != 0
+      rad = if ik[it] == UI_RICH_ATOM then 6 else 2 end
+      ui_sw_dl_emit_quad dl layer band clip_ix x y w h rad bg[it] 0 0
+    end
+    if ftl[i] > 0
+      dst_off = bytes_len out_text_buf
+      for j in 0..(ftl[i])
+        bytes_push_u8 out_text_buf (bytes_get d.text_buf (fto[i] + j))
+      end
+      tx = if ik[it] == UI_RICH_ATOM then (x + 4) else x end
+      ui_sw_dl_emit_text dl layer (band + 1) clip_ix tx y w h dst_off ftl[i] 1 col[it]
+    end
+    if (flg[it] & UI_RICH_UNDERLINE) != 0
+      ui_sw_dl_emit_quad dl layer (band + 1) clip_ix x (y + h - 2) w 1 0 col[it] 0 0
+    end
+  end
+  return lay.frag_count
+end

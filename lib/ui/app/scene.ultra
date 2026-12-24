@@ -1,0 +1,335 @@
+// UltraLang UI Toolkit — 4-Phase UiScene Step Loop & Local Paint Marks (RFD0033 M2/M3)
+// Pure headless UltraLang (zero OS FFI):
+// Ties together the entire retained UI pipeline in one coherent app driver:
+//   Phase 1 (`ui_scene_ingest_event`): Events -> UiEphemera + UiKeyRouter + Ui input + HitFloor
+//   Phase 2 (`ui_scene_begin_frame` / `ui_scene_end_frame`): Declarative build -> Layout ->
+//           ControlRegistry reconciliation -> DisplayedLatch
+//   Phase 3 (`ui_scene_render_sw`): Draw list + local paint marks -> UiFramebuffer + BLAKE3
+//   Phase 4 (`ui_scene_drain_cmds`): Execute focus/quit/after effects & collect app messages
+// Also provides local paint marks (`UiPaintMarks`: `ui_paint_rect`, `ui_paint_text`).
+
+use ui/core
+use ui/event
+use ui/framebuffer
+use ui/layout
+use ui/render/sw
+use ui/motion/spring
+use ui/routing
+use ui/tokens/theme
+use ui/kit/kit
+use ui/ui
+
+const UI_PAINT_RECT = 1
+const UI_PAINT_TEXT = 2
+
+struct UiPaintMarks
+  kind: vec
+  x: vec
+  y: vec
+  w: vec
+  h: vec
+  radius: vec
+  rgba: vec
+  txt_off: vec
+  txt_len: vec
+  txt_buf: bytes
+  count: i64
+end
+
+fn ui_paint_marks_new () -> UiPaintMarks effects(read,write,alloc)
+  pm = alloc UiPaintMarks
+  pm.kind = vec_new 16; pm.x = vec_new 16; pm.y = vec_new 16
+  pm.w = vec_new 16; pm.h = vec_new 16; pm.radius = vec_new 16; pm.rgba = vec_new 16
+  pm.txt_off = vec_new 16; pm.txt_len = vec_new 16
+  pm.txt_buf = bytes_new 128
+  pm.count = 0
+  return pm
+end
+
+fn ui_paint_marks_clear (pm: UiPaintMarks) -> i64 effects(read,write)
+  vec_clear pm.kind; vec_clear pm.x; vec_clear pm.y
+  vec_clear pm.w; vec_clear pm.h; vec_clear pm.radius; vec_clear pm.rgba
+  vec_clear pm.txt_off; vec_clear pm.txt_len
+  bytes_clear pm.txt_buf
+  pm.count = 0
+  return 0
+end
+
+fn ui_paint_rect (pm: UiPaintMarks, x: i64, y: i64, w: i64, h: i64, radius: i64, rgba: i64) -> i64 effects(read,write,alloc)
+  vec_push pm.kind UI_PAINT_RECT
+  vec_push pm.x x; vec_push pm.y y; vec_push pm.w w; vec_push pm.h h
+  vec_push pm.radius radius; vec_push pm.rgba rgba
+  vec_push pm.txt_off 0; vec_push pm.txt_len 0
+  pm.count = pm.count + 1
+  return pm.count - 1
+end
+
+fn ui_paint_text (pm: UiPaintMarks, x: i64, y: i64, s: ptr, slen: i64, rgba: i64) -> i64 effects(read,write,alloc)
+  off = bytes_len pm.txt_buf
+  for i in 0..slen; bytes_push_u8 pm.txt_buf (ptr_read_u8 s i); end
+  vec_push pm.kind UI_PAINT_TEXT
+  vec_push pm.x x; vec_push pm.y y; vec_push pm.w (slen * 8); vec_push pm.h 16
+  vec_push pm.radius 0; vec_push pm.rgba rgba
+  vec_push pm.txt_off off; vec_push pm.txt_len slen
+  pm.count = pm.count + 1
+  return pm.count - 1
+end
+
+// ---- 4-Phase `UiScene` ----
+
+struct UiScene
+  ui: Ui
+  dl: UiSwDrawList
+  fb: UiFramebuffer
+  tex_store: UiSwTextureStore
+  layers: UiLayerPlan
+  registry: UiControlRegistry
+  ephemera: UiEphemera
+  keys: UiKeyRouter
+  motion: UiMotionBook
+  clock: UiClock
+  themes: UiThemeTable
+  cmds: UiCmds
+  marks: UiPaintMarks
+  // Runtime state
+  width: i64
+  height: i64
+  frame_num: i64
+  quit_requested: i64
+  fullscreen: i64
+  animate_requested: i64
+  pending_msgs: vec
+  pending_arg: vec
+  timers_due_ms: vec
+  timers_tag: vec
+  ctrl_handles: vec
+end
+
+fn ui_scene_new (w: i64, h: i64) -> UiScene effects(read,write,alloc)
+  sc = alloc UiScene
+  sc.ui = ui_new w h
+  sc.dl = ui_sw_dl_new w h
+  sc.fb = ui_fb_new w h
+  sc.tex_store = ui_sw_tex_store_new
+  sc.layers = ui_layer_plan_new
+  sc.registry = ui_ctrl_registry_new 256
+  sc.ephemera = ui_ephemera_new
+  sc.keys = ui_key_router_new
+  sc.motion = ui_motion_book_new
+  sc.clock = ui_clock_new
+  sc.themes = ui_theme_table_new
+  sc.cmds = ui_cmds_new
+  sc.marks = ui_paint_marks_new
+  sc.width = w; sc.height = h
+  sc.frame_num = 0
+  sc.quit_requested = 0
+  sc.fullscreen = 0
+  sc.animate_requested = 0
+  sc.pending_msgs = vec_new 16
+  sc.pending_arg = vec_new 16
+  sc.timers_due_ms = vec_new 8
+  sc.timers_tag = vec_new 8
+  sc.ctrl_handles = vec_new 64
+  return sc
+end
+
+fn ui_scene_theme (sc: UiScene) -> UiThemeSpec effects(read)
+  return ui_theme_current sc.themes
+end
+
+fn ui_scene_set_theme_mode (sc: UiScene, mode: i64) -> i64 effects(read,write,alloc)
+  th = if mode == UI_THEME_LIGHT then (ui_theme_table_get sc.themes "light" 5) else (ui_theme_table_get sc.themes "dark" 4) end
+  st:vec = sc.themes.scope_stack
+  st[0] = th
+  return mode
+end
+
+// Advance virtual clock by `dt_ms` and fire due timers into `sc.pending_msgs`.
+fn ui_scene_tick_ms (sc: UiScene, dt_ms: i64) -> i64 effects(read,write,alloc)
+  dt = if dt_ms > 0 then ((f64_from_i64 dt_ms) / 1000.0) else 0.016 end
+  ui_clock_step sc.clock dt
+  now_ms = i64_from_f64 (sc.clock.now_sec * 1000.0)
+  td:vec = sc.timers_due_ms; tt:vec = sc.timers_tag
+  n = vec_len td
+  fired = 0
+  for i in 0..n
+    if td[i] >= 0 && td[i] <= now_ms
+      vec_push sc.pending_msgs tt[i]
+      vec_push sc.pending_arg now_ms
+      td[i] = -1
+      fired += 1
+    end
+  end
+  return fired
+end
+
+// Phase 1: Ingest a `UiEvent` (pointer, key, wheel, resize, tick) into ephemera, key router, & slab.
+fn ui_scene_ingest_event (sc: UiScene, ev: UiEvent) -> i64 effects(read,write,alloc)
+  kind = ev.kind
+  if kind == UI_EVT_RESIZE
+    nw = ev.width; nh = ev.height
+    if nw > 0 && nh > 0 && (nw != sc.width || nh != sc.height)
+      sc.width = nw; sc.height = nh
+      sc.fb = ui_fb_new nw nh
+      sc.dl = ui_sw_dl_new nw nh
+      sc.ui.viewport_w = ui_pt nw; sc.ui.viewport_h = ui_pt nh
+    end
+    return 1
+  end
+  if kind == UI_EVT_TIMER
+    return ui_scene_tick_ms sc 16
+  end
+  if kind == UI_EVT_KEY_DOWN
+    out_tag = array i64 1
+    out_tag[0] = 0
+    disp = ui_key_router_dispatch sc.keys sc.layers sc.ephemera.focus_h ev.key ev.modifiers out_tag
+    if disp != UI_INPUT_PASS && out_tag[0] != 0
+      vec_push sc.pending_msgs out_tag[0]
+      vec_push sc.pending_arg ev.key
+      return 1
+    end
+    return ui_handle_event sc.ui ev
+  end
+  if kind == UI_EVT_MOUSE_MOVE
+    px = i64_from_f64 ev.x; py = i64_from_f64 ev.y
+    hit = ui_hit_test_interactive sc.ui px py
+    hid = if hit >= 0 then hit else 0 end
+    ui_ephemera_on_pointer_move sc.ephemera hid (ui_pt px) (ui_pt py)
+    return ui_handle_event sc.ui ev
+  end
+  if kind == UI_EVT_MOUSE_DOWN
+    now_ms = i64_from_f64 (sc.clock.now_sec * 1000.0)
+    px = i64_from_f64 ev.x; py = i64_from_f64 ev.y
+    hit = ui_hit_test_interactive sc.ui px py
+    hid = if hit >= 0 then hit else 0 end
+    ui_ephemera_on_pointer_down sc.ephemera hid (ui_pt px) (ui_pt py) now_ms
+    return ui_handle_event sc.ui ev
+  end
+  if kind == UI_EVT_MOUSE_UP
+    px = i64_from_f64 ev.x; py = i64_from_f64 ev.y
+    hit = ui_hit_test_interactive sc.ui px py
+    hid = if hit >= 0 then hit else 0 end
+    ui_ephemera_on_pointer_up sc.ephemera hid
+    return ui_handle_event sc.ui ev
+  end
+  if kind == UI_EVT_SCROLL
+    ui_ephemera_overscroll sc.ephemera ev.dy (f64_from_i64 sc.height)
+    return ui_handle_event sc.ui ev
+  end
+  return ui_handle_event sc.ui ev
+end
+
+// Convenience: synthetic click at pixel (px, py)
+fn ui_scene_click (sc: UiScene, px: i64, py: i64) -> i64 effects(read,write,alloc)
+  fx = f64_from_i64 px; fy = f64_from_i64 py
+  ev_m = ui_event_mouse UI_EVT_MOUSE_MOVE fx fy 0 0
+  ev_d = ui_event_mouse UI_EVT_MOUSE_DOWN fx fy 0 0
+  ev_u = ui_event_mouse UI_EVT_MOUSE_UP   fx fy 0 0
+  ui_scene_ingest_event sc ev_m
+  ui_scene_ingest_event sc ev_d
+  ui_scene_ingest_event sc ev_u
+  return 1
+end
+
+// Phase 2a: Begin declarative frame (reset layers, cmds, marks, latch, slab)
+fn ui_scene_begin_frame (sc: UiScene) -> Ui effects(read,write,alloc)
+  sc.frame_num = sc.frame_num + 1
+  sc.animate_requested = 0
+  ui_layer_plan_reset sc.layers
+  ui_cmds_clear sc.cmds
+  ui_paint_marks_clear sc.marks
+  ui_ctrl_latch_begin sc.registry
+  ui_begin sc.ui sc.width sc.height
+  return sc.ui
+end
+
+// Phase 2b: End declarative frame (run layout, latch shown interactive controls)
+fn ui_scene_end_frame (sc: UiScene) -> i64 effects(read,write,alloc,trap)
+  ui_end sc.ui
+  sh:UiShown = sc.ui.shown
+  sk:vec = sh.kind; sids:vec = sh.id; ssty:vec = sh.style_id
+  stbl:UiStyleTable = sc.ui.styles
+  st_ov:vec = stbl.overlay
+  // Retire prior frame ephemeral control handles and re-latch active interactive nodes
+  ch:vec = sc.ctrl_handles
+  for j in 0..(vec_len ch)
+    ui_ctrl_retire sc.registry ch[j]
+  end
+  vec_clear ch
+  for i in 0..(sh.count)
+    k = sk[i]
+    if k == UI_NODE_BUTTON || k == UI_NODE_SCROLL
+      lane = if k == UI_NODE_SCROLL then UI_LANE_SCROLL else UI_LANE_CONTROL end
+      ov = st_ov[ssty[i]]
+      tier = if ov != 0 then UI_TIER_MODAL else UI_TIER_BASE end
+      h = ui_ctrl_alloc sc.registry sids[i] tier lane
+      if h != 0
+        ui_ctrl_latch_mark sc.registry h
+        vec_push ch h
+      end
+    end
+  end
+  // Clear consumed frame click messages so they never replay on the next frame!
+  ui_msg_clear sc.ui
+  return sh.count
+end
+
+// Phase 3: Build draw list + apply local UiPaintMarks + rasterize to UiFramebuffer
+fn ui_scene_render_sw (sc: UiScene) -> UiFramebuffer effects(read,write,alloc)
+  th = ui_scene_theme sc
+  ui_build_draw_list sc.ui sc.dl th.bg
+  pm = sc.marks
+  pk:vec = pm.kind; px:vec = pm.x; py:vec = pm.y; pw:vec = pm.w; ph:vec = pm.h
+  pr:vec = pm.radius; pc:vec = pm.rgba; pto:vec = pm.txt_off; ptl:vec = pm.txt_len
+  decl:UiDecl = sc.ui.decl
+  u_tb:bytes = decl.text_buf
+  for i in 0..(pm.count)
+    if pk[i] == UI_PAINT_RECT
+      ui_sw_dl_emit_quad sc.dl 0 250 -1 px[i] py[i] pw[i] ph[i] pr[i] pc[i] 0 0
+    elif pk[i] == UI_PAINT_TEXT
+      u_off = bytes_len u_tb
+      for j in 0..(ptl[i])
+        bytes_push_u8 u_tb (bytes_get pm.txt_buf (pto[i] + j))
+      end
+      ui_sw_dl_emit_text sc.dl 0 251 -1 px[i] py[i] pw[i] ph[i] u_off ptl[i] 1 pc[i]
+    end
+  end
+  ui_sw_rasterize_ex sc.fb sc.dl u_tb sc.tex_store th.bg
+  return sc.fb
+end
+
+// Phase 4: Execute built-in UiCmds effects & collect UI_EFF_SEND messages in `sc.pending_msgs`
+fn ui_scene_drain_cmds (sc: UiScene) -> i64 effects(read,write,alloc)
+  c = sc.cmds
+  ck:vec = c.kind; ct:vec = c.tag; ca:vec = c.arg0
+  now_ms = i64_from_f64 (sc.clock.now_sec * 1000.0)
+  for i in 0..(c.count)
+    k = ck[i]
+    if k == UI_EFF_SEND
+      vec_push sc.pending_msgs ct[i]
+      vec_push sc.pending_arg ca[i]
+    elif k == UI_EFF_FOCUS
+      sc.ephemera.focus_h = ct[i]
+      sc.ui.focus_id = ct[i]
+    elif k == UI_EFF_QUIT
+      sc.quit_requested = 1
+    elif k == UI_EFF_ANIMATE
+      sc.animate_requested = 1
+    elif k == UI_EFF_AFTER
+      vec_push sc.timers_due_ms (now_ms + ca[i])
+      vec_push sc.timers_tag ct[i]
+    end
+  end
+  ui_cmds_clear sc.cmds
+  return vec_len sc.pending_msgs
+end
+
+fn ui_scene_clear_msgs (sc: UiScene) -> i64 effects(read,write)
+  vec_clear sc.pending_msgs
+  vec_clear sc.pending_arg
+  return 0
+end
+
+fn ui_scene_checksum_hex (sc: UiScene) -> bytes effects(read,write,alloc)
+  return ui_sw_checksum_hex sc.fb
+end

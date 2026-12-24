@@ -1,0 +1,376 @@
+// UltraLang UI Toolkit — UAX #9 Bidirectional Text Algorithm (RFD0033 M4)
+// Pure headless UltraLang (zero OS FFI):
+// - `ui_bidi_class`: Unicode Bidi character classification (Latin, Hebrew, Arabic,
+//   European/Arabic digits, separators, punctuation, explicit embedding/isolate controls)
+// - `ui_bidi_resolve`: P2/P3 paragraph level detection, X1..X8 explicit levels,
+//   W1..W7 weak types, N1..N2 neutral resolution, I1..I2 implicit levels, L1/L2 visual runs
+// - `ui_bidi_logical_to_visual` & `ui_bidi_visual_to_logical`: bidi caret offset mapping
+
+use ui/core
+use ui/tokens/text_wrap
+
+const UI_BIDI_L   = 0   // Strong Left-to-Right
+const UI_BIDI_R   = 1   // Strong Right-to-Left (Hebrew, etc.)
+const UI_BIDI_AL  = 2   // Strong Right-to-Left Arabic
+const UI_BIDI_EN  = 3   // European Number (0-9)
+const UI_BIDI_AN  = 4   // Arabic Number
+const UI_BIDI_ES  = 5   // European Separator (+, -)
+const UI_BIDI_ET  = 6   // European Terminator ($, %, #)
+const UI_BIDI_CS  = 7   // Common Separator (., ,, :, /)
+const UI_BIDI_NSM = 8   // Non-Spacing Mark
+const UI_BIDI_BN  = 9   // Boundary Neutral
+const UI_BIDI_B   = 10  // Paragraph Separator
+const UI_BIDI_S   = 11  // Segment Separator (Tab)
+const UI_BIDI_WS  = 12  // Whitespace
+const UI_BIDI_ON  = 13  // Other Neutral
+const UI_BIDI_LRE = 14
+const UI_BIDI_RLE = 15
+const UI_BIDI_LRO = 16
+const UI_BIDI_RLO = 17
+const UI_BIDI_PDF = 18
+const UI_BIDI_LRI = 19
+const UI_BIDI_RLI = 20
+const UI_BIDI_FSI = 21
+const UI_BIDI_PDI = 22
+
+const UI_BIDI_DIR_AUTO = -1
+const UI_BIDI_DIR_LTR  = 0
+const UI_BIDI_DIR_RTL  = 1
+
+fn ui_bidi_class (cp: i64) -> i64 effects(pure)
+  // ASCII fast path
+  if cp < 128
+    if (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122); return UI_BIDI_L; end
+    if cp >= 48 && cp <= 57; return UI_BIDI_EN; end
+    if cp == 10 || cp == 13 || cp == 28 || cp == 29 || cp == 30; return UI_BIDI_B; end
+    if cp == 9 || cp == 11 || cp == 31; return UI_BIDI_S; end
+    if cp == 32 || cp == 12; return UI_BIDI_WS; end
+    if cp == 43 || cp == 45; return UI_BIDI_ES; end
+    if cp == 35 || cp == 36 || cp == 37; return UI_BIDI_ET; end
+    if cp == 44 || cp == 46 || cp == 47 || cp == 58; return UI_BIDI_CS; end
+    if cp < 32 || cp == 127; return UI_BIDI_BN; end
+    return UI_BIDI_ON
+  end
+  // Explicit Bidi formatting controls
+  if cp == 0x200E; return UI_BIDI_L; end   // LRM
+  if cp == 0x200F; return UI_BIDI_R; end   // RLM
+  if cp == 0x061C; return UI_BIDI_AL; end  // ALM
+  if cp == 0x202A; return UI_BIDI_LRE; end
+  if cp == 0x202B; return UI_BIDI_RLE; end
+  if cp == 0x202C; return UI_BIDI_PDF; end
+  if cp == 0x202D; return UI_BIDI_LRO; end
+  if cp == 0x202E; return UI_BIDI_RLO; end
+  if cp == 0x2066; return UI_BIDI_LRI; end
+  if cp == 0x2067; return UI_BIDI_RLI; end
+  if cp == 0x2068; return UI_BIDI_FSI; end
+  if cp == 0x2069; return UI_BIDI_PDI; end
+  // Combining marks
+  if (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x0591 && cp <= 0x05BD) || (cp >= 0x064B && cp <= 0x065F)
+    return UI_BIDI_NSM
+  end
+  // Hebrew (R)
+  if (cp >= 0x0590 && cp <= 0x05FF) || (cp >= 0xFB1D && cp <= 0xFB4F)
+    return UI_BIDI_R
+  end
+  // Arabic-Indic digits (AN)
+  if (cp >= 0x0660 && cp <= 0x0669) || (cp >= 0x06F0 && cp <= 0x06F9)
+    return UI_BIDI_AN
+  end
+  // Arabic (AL)
+  if (cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0750 && cp <= 0x077F) || (cp >= 0x08A0 && cp <= 0x08FF) || (cp >= 0xFB50 && cp <= 0xFDFF) || (cp >= 0xFE70 && cp <= 0xFEFF)
+    return UI_BIDI_AL
+  end
+  // Syriac, Thaana, NKo (R/AL)
+  if (cp >= 0x0700 && cp <= 0x074F) || (cp >= 0x0780 && cp <= 0x07BF)
+    return UI_BIDI_AL
+  end
+  if cp >= 0x07C0 && cp <= 0x085F; return UI_BIDI_R; end
+  // Currency & Unicode whitespace
+  if cp == 0x00A0 || cp == 0x2000 || (cp >= 0x2001 && cp <= 0x200A) || cp == 0x3000; return UI_BIDI_WS; end
+  if cp == 0x00A2 || cp == 0x00A3 || cp == 0x00A4 || cp == 0x00A5 || cp == 0x20AC; return UI_BIDI_ET; end
+  if cp == 0x2028; return UI_BIDI_WS; end
+  if cp == 0x2029; return UI_BIDI_B; end
+  return UI_BIDI_L
+end
+
+struct UiBidiLayout
+  para_level: i64       // 0 = LTR, 1 = RTL
+  cp_count: i64
+  cp_byte_start: vec    // byte offset of each code point
+  cp_byte_end: vec      // end byte offset of each code point
+  levels: vec           // resolved embedding level per code point
+  visual_order: vec     // visual_order[v] = logical cp index at visual slot v
+  logical_to_vis: vec   // logical_to_vis[l] = visual slot of logical cp index l
+  // Coalesced visual runs (in visual L->R order)
+  run_count: i64
+  run_byte_start: vec
+  run_byte_end: vec
+  run_level: vec
+  run_is_rtl: vec
+end
+
+fn __ui_bidi_reverse_range (v: vec, lo: i64, hi: i64) -> i64 effects(read,write)
+  a = lo; b = hi
+  while a < b
+    t = v[a]; v[a] = v[b]; v[b] = t
+    a += 1; b -= 1
+  end
+  return 0
+end
+
+// Resolve UAX #9 bidi levels & visual runs for UTF-8 slice `p[0..len]`.
+// `base_dir`: UI_BIDI_DIR_AUTO (-1), UI_BIDI_DIR_LTR (0), or UI_BIDI_DIR_RTL (1).
+fn ui_bidi_resolve (p: i64, len: i64, base_dir: i64) -> UiBidiLayout effects(read,write,alloc)
+  lay = alloc UiBidiLayout
+  lay.cp_byte_start = vec_new 32
+  lay.cp_byte_end   = vec_new 32
+  lay.levels        = vec_new 32
+  lay.visual_order  = vec_new 32
+  lay.logical_to_vis = vec_new 32
+  lay.run_byte_start = vec_new 8
+  lay.run_byte_end   = vec_new 8
+  lay.run_level      = vec_new 8
+  lay.run_is_rtl     = vec_new 8
+  lay.run_count = 0
+
+  orig_cls = vec_new 32
+  cls = vec_new 32
+  out2 = array i64 2
+  pos = 0
+  while pos < len
+    ui_utf8_decode_at p len pos out2
+    cp = out2[0]; step = out2[1]
+    if step <= 0; break; end
+    nxt = pos + step
+    c = ui_bidi_class cp
+    vec_push lay.cp_byte_start pos
+    vec_push lay.cp_byte_end nxt
+    vec_push orig_cls c
+    vec_push cls c
+    vec_push lay.levels 0
+    pos = nxt
+  end
+  n = vec_len cls
+  lay.cp_count = n
+
+  // P2/P3: Paragraph embedding level
+  plevel = 0
+  if base_dir == UI_BIDI_DIR_RTL
+    plevel = 1
+  elif base_dir == UI_BIDI_DIR_LTR
+    plevel = 0
+  else
+    for i in 0..n
+      c = cls[i]
+      if c == UI_BIDI_L
+        plevel = 0; break
+      elif c == UI_BIDI_R || c == UI_BIDI_AL
+        plevel = 1; break
+      end
+    end
+  end
+  lay.para_level = plevel
+  if n == 0; return lay; end
+
+  // X1..X8: Explicit embeddings / overrides / isolates stack (simplified max depth 61)
+  lv:vec = lay.levels
+  stk_lvl = vec_new 16; stk_ovr = vec_new 16
+  vec_push stk_lvl plevel; vec_push stk_ovr (-1)
+  for i in 0..n
+    cur_lvl = stk_lvl[(vec_len stk_lvl) - 1]
+    cur_ovr = stk_ovr[(vec_len stk_ovr) - 1]
+    c = cls[i]
+    if c == UI_BIDI_RLE || c == UI_BIDI_RLO || c == UI_BIDI_RLI
+      nl = (cur_lvl + 1) | 1
+      if nl <= 125
+        vec_push stk_lvl nl
+        vec_push stk_ovr (if c == UI_BIDI_RLO then UI_BIDI_R else (-1) end)
+      end
+      lv[i] = cur_lvl; cls[i] = UI_BIDI_BN
+    elif c == UI_BIDI_LRE || c == UI_BIDI_LRO || c == UI_BIDI_LRI
+      nl = (cur_lvl + 2) & (-2)
+      if nl <= 125
+        vec_push stk_lvl nl
+        vec_push stk_ovr (if c == UI_BIDI_LRO then UI_BIDI_L else (-1) end)
+      end
+      lv[i] = cur_lvl; cls[i] = UI_BIDI_BN
+    elif c == UI_BIDI_PDF || c == UI_BIDI_PDI
+      if (vec_len stk_lvl) > 1
+        vec_pop stk_lvl; vec_pop stk_ovr
+      end
+      lv[i] = stk_lvl[(vec_len stk_lvl) - 1]
+      cls[i] = UI_BIDI_BN
+    else
+      lv[i] = cur_lvl
+      if cur_ovr == UI_BIDI_L; cls[i] = UI_BIDI_L; end
+      if cur_ovr == UI_BIDI_R; cls[i] = UI_BIDI_R; end
+    end
+  end
+
+  // W1..W7: Weak type resolution
+  sor = if (plevel & 1) != 0 then UI_BIDI_R else UI_BIDI_L end
+  last_strong = sor
+  for i in 0..n
+    c = cls[i]
+    if c == UI_BIDI_NSM
+      cls[i] = if i > 0 then cls[i - 1] else sor end
+    elif c == UI_BIDI_EN && last_strong == UI_BIDI_AL
+      cls[i] = UI_BIDI_AN
+    elif c == UI_BIDI_AL
+      last_strong = UI_BIDI_AL
+      cls[i] = UI_BIDI_R
+    elif c == UI_BIDI_L || c == UI_BIDI_R
+      last_strong = c
+    end
+  end
+  // W4: ES/CS between numbers
+  for i in 1..(n - 1)
+    c = cls[i]
+    if c == UI_BIDI_ES && cls[i - 1] == UI_BIDI_EN && cls[i + 1] == UI_BIDI_EN
+      cls[i] = UI_BIDI_EN
+    elif c == UI_BIDI_CS
+      if cls[i - 1] == UI_BIDI_EN && cls[i + 1] == UI_BIDI_EN; cls[i] = UI_BIDI_EN; end
+      if cls[i - 1] == UI_BIDI_AN && cls[i + 1] == UI_BIDI_AN; cls[i] = UI_BIDI_AN; end
+    end
+  end
+  // W5 & W6: ET adjacent to EN -> EN; remaining ES/ET/CS -> ON
+  for i in 0..n
+    if cls[i] == UI_BIDI_ET
+      adj = 0
+      if i > 0 && cls[i - 1] == UI_BIDI_EN; adj = 1; end
+      if i + 1 < n && cls[i + 1] == UI_BIDI_EN; adj = 1; end
+      cls[i] = if adj != 0 then UI_BIDI_EN else UI_BIDI_ON end
+    elif cls[i] == UI_BIDI_ES || cls[i] == UI_BIDI_CS
+      cls[i] = UI_BIDI_ON
+    end
+  end
+  // W7: EN after L -> L
+  ls2 = sor
+  for i in 0..n
+    if cls[i] == UI_BIDI_L || cls[i] == UI_BIDI_R; ls2 = cls[i]; end
+    if cls[i] == UI_BIDI_EN && ls2 == UI_BIDI_L; cls[i] = UI_BIDI_L; end
+  end
+
+  // N1 & N2: Neutral resolution
+  i = 0
+  while i < n
+    c = cls[i]
+    if c == UI_BIDI_WS || c == UI_BIDI_ON || c == UI_BIDI_B || c == UI_BIDI_S || c == UI_BIDI_BN
+      j = i
+      while j < n && (cls[j] == UI_BIDI_WS || cls[j] == UI_BIDI_ON || cls[j] == UI_BIDI_B || cls[j] == UI_BIDI_S || cls[j] == UI_BIDI_BN)
+        j += 1
+      end
+      prev_s = sor
+      if i > 0
+        pc = cls[i - 1]
+        prev_s = if pc == UI_BIDI_L then UI_BIDI_L else UI_BIDI_R end
+      end
+      next_s = sor
+      if j < n
+        nc = cls[j]
+        next_s = if nc == UI_BIDI_L then UI_BIDI_L else UI_BIDI_R end
+      end
+      emb_s = if (lv[i] & 1) != 0 then UI_BIDI_R else UI_BIDI_L end
+      fill = if prev_s == next_s then prev_s else emb_s end
+      for k in i..j; cls[k] = fill; end
+      i = j
+    else
+      i += 1
+    end
+  end
+
+  // I1 & I2: Implicit embedding levels
+  for k in 0..n
+    c = cls[k]
+    if (lv[k] & 1) == 0
+      if c == UI_BIDI_R; lv[k] = lv[k] + 1
+      elif c == UI_BIDI_AN || c == UI_BIDI_EN; lv[k] = lv[k] + 2
+      end
+    else
+      if c == UI_BIDI_L || c == UI_BIDI_EN || c == UI_BIDI_AN; lv[k] = lv[k] + 1; end
+    end
+  end
+
+  // L1: Reset trailing whitespace / segment/paragraph separators to para_level
+  k = n - 1
+  while k >= 0
+    oc = orig_cls[k]
+    if oc == UI_BIDI_WS || oc == UI_BIDI_S || oc == UI_BIDI_B || oc == UI_BIDI_BN
+      lv[k] = plevel
+      k -= 1
+    else
+      break
+    end
+  end
+
+  // L2: Reorder visual indices from highest level down to lowest odd level
+  vo:vec = lay.visual_order
+  l2v:vec = lay.logical_to_vis
+  max_lvl = 0
+  for k in 0..n
+    vec_push vo k
+    vec_push l2v k
+    if lv[k] > max_lvl; max_lvl = lv[k]; end
+  end
+  lvl = max_lvl
+  while lvl >= 1
+    idx = 0
+    while idx < n
+      if lv[vo[idx]] >= lvl
+        end_i = idx
+        while end_i + 1 < n && lv[vo[end_i + 1]] >= lvl
+          end_i += 1
+        end
+        __ui_bidi_reverse_range vo idx end_i
+        idx = end_i + 1
+      else
+        idx += 1
+      end
+    end
+    lvl -= 1
+  end
+  for v in 0..n
+    l2v[vo[v]] = v
+  end
+
+  // Build coalesced visual runs (contiguous logical runs of identical level in visual order)
+  bs:vec = lay.cp_byte_start; be:vec = lay.cp_byte_end
+  rbs:vec = lay.run_byte_start; rbe:vec = lay.run_byte_end
+  rlv:vec = lay.run_level; rrtl:vec = lay.run_is_rtl
+  v = 0
+  while v < n
+    cur_l = lv[vo[v]]
+    min_b = bs[vo[v]]; max_b = be[vo[v]]
+    v2 = v + 1
+    while v2 < n && lv[vo[v2]] == cur_l
+      lo_b = bs[vo[v2]]; hi_b = be[vo[v2]]
+      if lo_b < min_b; min_b = lo_b; end
+      if hi_b > max_b; max_b = hi_b; end
+      v2 += 1
+    end
+    vec_push rbs min_b
+    vec_push rbe max_b
+    vec_push rlv cur_l
+    vec_push rrtl (cur_l & 1)
+    lay.run_count = lay.run_count + 1
+    v = v2
+  end
+  return lay
+end
+
+// Map logical codepoint index `log_ix` (0..cp_count) to visual slot index (0..cp_count).
+fn ui_bidi_logical_to_visual (lay: UiBidiLayout, log_ix: i64) -> i64 effects(read)
+  if lay.cp_count <= 0; return 0; end
+  if log_ix <= 0; return if lay.para_level != 0 then lay.cp_count else 0 end; end
+  if log_ix >= lay.cp_count; return if lay.para_level != 0 then 0 else lay.cp_count end; end
+  l2v:vec = lay.logical_to_vis
+  return l2v[log_ix]
+end
+
+// Map visual slot index `vis_ix` (0..cp_count-1) to logical codepoint index.
+fn ui_bidi_visual_to_logical (lay: UiBidiLayout, vis_ix: i64) -> i64 effects(read)
+  if lay.cp_count <= 0; return 0; end
+  cl = ui_clamp_i64 vis_ix 0 (lay.cp_count - 1)
+  vo:vec = lay.visual_order
+  return vo[cl]
+end

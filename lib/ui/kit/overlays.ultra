@@ -1,0 +1,525 @@
+// UltraLang UI Kit — Navigation, Overlays & Feedback
+// (accordion, drawer, popover, select, menu w/ keyboard+typeahead, tooltip w/ delay+cooldown,
+//  callout, empty_state, toast_stack w/ TTL+sticky+pause/resume)
+// Pure headless UltraLang (zero OS FFI, RFD0033 M3/M4).
+
+use ui/core
+use ui/event
+use ui/ui
+use ui/routing
+use ui/motion/spring
+use ui/tokens/theme
+use ui/kit/kit
+use ui/kit/display
+
+const UI_EDGE_LEFT   = 0
+const UI_EDGE_RIGHT  = 1
+const UI_EDGE_TOP    = 2
+const UI_EDGE_BOTTOM = 3
+
+const UI_SIDE_TOP    = 0
+const UI_SIDE_BOTTOM = 1
+const UI_SIDE_LEFT   = 2
+const UI_SIDE_RIGHT  = 3
+
+// ---- 1. Accordion (`UiAccordionState`, `ui_kit_accordion_section`) ----
+
+struct UiAccordionState
+  open_mask: i64
+  allow_multiple: i64
+end
+
+fn ui_accordion_new (allow_multiple: i64) -> UiAccordionState effects(write,alloc)
+  a = alloc UiAccordionState
+  a.open_mask = 0
+  a.allow_multiple = if allow_multiple != 0 then 1 else 0 end
+  return a
+end
+
+fn ui_accordion_is_open (a: UiAccordionState, ix: i64) -> i64 effects(read)
+  if ix < 0 || ix >= 60; return 0; end
+  return if ((a.open_mask >> ix) & 1) != 0 then 1 else 0 end
+end
+
+fn ui_accordion_toggle (a: UiAccordionState, ix: i64) -> i64 effects(read,write)
+  if ix < 0 || ix >= 60; return 0; end
+  bit = 1 << ix
+  was = if (a.open_mask & bit) != 0 then 1 else 0 end
+  if was != 0
+    a.open_mask = a.open_mask ^ bit
+    return 0
+  end
+  if a.allow_multiple != 0
+    a.open_mask = a.open_mask | bit
+  else
+    a.open_mask = bit
+  end
+  return 1
+end
+
+fn ui_kit_accordion_section_begin (u: Ui, th: UiThemeSpec, cmds: UiCmds, st: UiAccordionState, ix: i64, key_p: i64, key_l: i64, title_p: i64, title_l: i64, msg_tag: i64) -> i64 effects(read,write,alloc)
+  is_open = ui_accordion_is_open st ix
+  s_hdr = ui_style_tmp u
+  s_hdr.bg = th.surface_raised; s_hdr.text_color = th.fg
+  s_hdr.radius = ui_pt th.radius_sm; ui_style_set_pad_xy s_hdr 10 6
+  sid_hdr = ui_style u s_hdr
+  ui_id_push_index u ix
+  clicked = ui_button u key_p key_l sid_hdr title_p title_l msg_tag ix
+  ui_id_pop u
+  if clicked != 0
+    is_open = ui_accordion_toggle st ix
+    ui_cmds_send cmds msg_tag ix
+  end
+  if is_open != 0
+    s_b = ui_style_tmp u
+    s_b.bg = th.surface_subtle; s_b.border_w = ui_pt 1; s_b.border_color = th.border
+    s_b.radius = ui_pt th.radius_sm; ui_style_set_pad s_b th.space_sm
+    sid_b = ui_style u s_b
+    ui_id_push_index u ix
+    ui_col_begin u "ab" 2 sid_b UI_SIZE_HUG 0 UI_SIZE_HUG 0
+    ui_id_pop u
+    return 1
+  end
+  return 0
+end
+
+fn ui_kit_accordion_section_end (u: Ui) -> i64 effects(read,write)
+  return ui_col_end u
+end
+
+// ---- 2. Drawer (`UI_EDGE_*`, raises UI_TIER_MODAL) ----
+
+fn ui_kit_drawer_begin (u: Ui, th: UiThemeSpec, lp: UiLayerPlan, key_p: i64, key_l: i64, is_open: i64, edge: i64, size_px: i64) -> i64 effects(read,write,alloc)
+  if is_open == 0; return 0; end
+  ui_layer_open lp UI_TIER_MODAL 1 (ui_id_child (ui_id_cur u) key_p key_l)
+  s_scrim = ui_style_tmp u
+  s_scrim.bg = th.scrim; s_scrim.overlay = 1; s_scrim.draw_band = 200
+  if edge == UI_EDGE_RIGHT
+    s_scrim.align = UI_ALIGN_END; s_scrim.justify = UI_JUSTIFY_START
+  elif edge == UI_EDGE_BOTTOM
+    s_scrim.align = UI_ALIGN_START; s_scrim.justify = UI_JUSTIFY_END
+  else
+    s_scrim.align = UI_ALIGN_START; s_scrim.justify = UI_JUSTIFY_START
+  end
+  sid_scrim = ui_style u s_scrim
+  ui_col_begin u key_p key_l sid_scrim UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    s_pan = ui_style_tmp u
+    s_pan.bg = th.surface; s_pan.border_w = ui_pt 1; s_pan.border_color = th.border
+    ui_style_set_pad s_pan th.space_md; s_pan.gap = ui_pt th.space_sm
+    s_pan.overlay = 1; s_pan.draw_band = 210
+    sid_pan = ui_style u s_pan
+    if edge == UI_EDGE_LEFT || edge == UI_EDGE_RIGHT
+      ui_col_begin u "dp" 2 sid_pan UI_SIZE_FIXED (ui_pt size_px) UI_SIZE_FILL 0
+    else
+      ui_col_begin u "dp" 2 sid_pan UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt size_px)
+    end
+  return 1
+end
+
+fn ui_kit_drawer_end (u: Ui) -> i64 effects(read,write)
+  ui_col_end u
+  ui_col_end u
+  return 0
+end
+
+// ---- 3. Popover (`UiPopoverState`, side/align anchor clamping) ----
+
+struct UiPopoverState
+  is_open: i64
+  side: i64
+  anchor_x: i64
+  anchor_y: i64
+end
+
+fn ui_popover_new (side: i64) -> UiPopoverState effects(write,alloc)
+  p = alloc UiPopoverState
+  p.is_open = 0; p.side = side; p.anchor_x = 0; p.anchor_y = 0
+  return p
+end
+
+fn ui_kit_popover_begin (u: Ui, th: UiThemeSpec, lp: UiLayerPlan, st: UiPopoverState, key_p: i64, key_l: i64) -> i64 effects(read,write,alloc)
+  if st.is_open == 0; return 0; end
+  ui_layer_open lp UI_TIER_POPOVER 0 (ui_id_child (ui_id_cur u) key_p key_l)
+  s = ui_style_tmp u
+  s.bg = th.surface_raised; s.border_w = ui_pt 1; s.border_color = th.border
+  s.radius = ui_pt th.radius_md; ui_style_set_pad s th.space_sm; s.gap = ui_pt th.space_xs
+  s.overlay = 1; s.draw_band = 180
+  sid = ui_style u s
+  ui_col_begin u key_p key_l sid UI_SIZE_HUG 0 UI_SIZE_HUG 0
+  return 1
+end
+
+fn ui_kit_popover_end (u: Ui) -> i64 effects(read,write)
+  return ui_col_end u
+end
+
+// ---- 4. Select (`UiSelectState`, dropdown option list) ----
+
+struct UiSelectState
+  is_open: i64
+  selected_ix: i64
+end
+
+fn ui_select_new (initial_ix: i64) -> UiSelectState effects(write,alloc)
+  st = alloc UiSelectState
+  st.is_open = 0; st.selected_ix = initial_ix
+  return st
+end
+
+fn ui_kit_select (u: Ui, th: UiThemeSpec, lp: UiLayerPlan, cmds: UiCmds, st: UiSelectState, key_p: i64, key_l: i64, options: vec, w_px: i64, msg_tag: i64) -> i64 effects(read,write,alloc)
+  n = vec_len options
+  cur_ix = ui_clamp_i64 st.selected_ix 0 (if n > 0 then (n - 1) else 0 end)
+  st.selected_ix = cur_ix
+  s_col = ui_style_tmp u; s_col.gap = ui_pt 2
+  sid_col = ui_style u s_col
+  ui_col_begin u key_p key_l sid_col UI_SIZE_HUG 0 UI_SIZE_HUG 0
+    s_trig = ui_style_tmp u
+    s_trig.bg = th.surface_raised; s_trig.text_color = th.fg
+    s_trig.border_w = ui_pt 1; s_trig.border_color = th.border; s_trig.radius = ui_pt th.radius_sm
+    s_trig.min_w = ui_pt w_px; ui_style_set_pad_xy s_trig 8 4
+    sid_trig = ui_style u s_trig
+    cur_p = if n > 0 then (bytes_ptr options[cur_ix]) else "Select" end
+    cur_l = if n > 0 then (bytes_len options[cur_ix]) else 6 end
+    toggled = ui_button u "tr" 2 sid_trig cur_p cur_l 0 0
+    if toggled != 0
+      st.is_open = if st.is_open != 0 then 0 else 1 end
+    end
+    if st.is_open != 0 && n > 0
+      ui_layer_open lp UI_TIER_POPOVER 0 (ui_id_child (ui_id_cur u) "dd" 2)
+      s_dd = ui_style_tmp u
+      s_dd.bg = th.surface; s_dd.border_w = ui_pt 1; s_dd.border_color = th.border
+      s_dd.radius = ui_pt th.radius_sm; ui_style_set_pad s_dd 4; s_dd.gap = ui_pt 2
+      s_dd.overlay = 1; s_dd.draw_band = 185
+      sid_dd = ui_style u s_dd
+      ui_col_begin u "dd" 2 sid_dd UI_SIZE_FIXED (ui_pt w_px) UI_SIZE_HUG 0
+        for i in 0..n
+          opt:bytes = options[i]
+          so = ui_style_tmp u
+          so.radius = ui_pt 4; ui_style_set_pad_xy so 6 3
+          if i == st.selected_ix
+            so.bg = th.accent; so.text_color = th.fg_on_accent
+          else
+            so.bg = th.surface; so.text_color = th.fg
+          end
+          sid_o = ui_style u so
+          ui_id_push_index u i
+          pick = ui_button u "op" 2 sid_o (bytes_ptr opt) (bytes_len opt) msg_tag i
+          ui_id_pop u
+          if pick != 0
+            st.selected_ix = i
+            st.is_open = 0
+            ui_cmds_send cmds msg_tag i
+          end
+        end
+      ui_col_end u
+    end
+  ui_col_end u
+  return st.selected_ix
+end
+
+// ---- 5. Menu (`UiMenuState`, keyboard Up/Down/Enter/Esc + typeahead prefix search) ----
+
+struct UiMenuState
+  is_open: i64
+  active_ix: i64
+  typeahead: bytes
+  last_key_sec: f64
+end
+
+fn ui_menu_new () -> UiMenuState effects(read,write,alloc)
+  m = alloc UiMenuState
+  m.is_open = 0; m.active_ix = 0
+  m.typeahead = bytes_new 32
+  m.last_key_sec = -10.0
+  return m
+end
+
+fn __ui_lower_ascii (c: i64) -> i64 effects(pure)
+  if c >= 65 && c <= 90; return c + 32; end
+  return c
+end
+
+fn __ui_starts_with_ci (item: bytes, pref: bytes) -> i64 effects(read)
+  pl = bytes_len pref
+  if pl <= 0 || pl > (bytes_len item); return 0; end
+  for i in 0..pl
+    if (__ui_lower_ascii (bytes_get item i)) != (__ui_lower_ascii (bytes_get pref i))
+      return 0
+    end
+  end
+  return 1
+end
+
+fn ui_menu_handle_key (st: UiMenuState, clk: UiClock, items: vec, key: i64, ch: i64) -> i64 effects(read,write,alloc,trap)
+  n = vec_len items
+  if st.is_open == 0 || n <= 0; return -1; end
+  if key == UI_KEY_ESCAPE
+    st.is_open = 0
+    bytes_clear st.typeahead
+    return -2
+  end
+  if key == UI_KEY_DOWN
+    st.active_ix = (st.active_ix + 1) % n
+    return -1
+  end
+  if key == UI_KEY_UP
+    st.active_ix = if st.active_ix <= 0 then (n - 1) else (st.active_ix - 1) end
+    return -1
+  end
+  if key == UI_KEY_RETURN
+    picked = st.active_ix
+    st.is_open = 0
+    bytes_clear st.typeahead
+    return picked
+  end
+  if ch >= 32 && ch <= 126
+    if (clk.now_sec - st.last_key_sec) > 0.8
+      bytes_clear st.typeahead
+    end
+    st.last_key_sec = clk.now_sec
+    bytes_push_u8 st.typeahead ch
+    for i in 0..n
+      idx = (st.active_ix + i) % n
+      if (__ui_starts_with_ci items[idx] st.typeahead) != 0
+        st.active_ix = idx
+        return -1
+      end
+    end
+  end
+  return -1
+end
+
+fn ui_kit_menu (u: Ui, th: UiThemeSpec, lp: UiLayerPlan, cmds: UiCmds, st: UiMenuState, key_p: i64, key_l: i64, items: vec, w_px: i64, msg_tag: i64) -> i64 effects(read,write,alloc)
+  if st.is_open == 0; return -1; end
+  n = vec_len items
+  ui_layer_open lp UI_TIER_POPOVER 0 (ui_id_child (ui_id_cur u) key_p key_l)
+  s = ui_style_tmp u
+  s.bg = th.surface; s.border_w = ui_pt 1; s.border_color = th.border
+  s.radius = ui_pt th.radius_sm; ui_style_set_pad s 4; s.gap = ui_pt 2
+  s.overlay = 1; s.draw_band = 190
+  sid = ui_style u s
+  picked = -1
+  ui_col_begin u key_p key_l sid UI_SIZE_FIXED (ui_pt w_px) UI_SIZE_HUG 0
+    for i in 0..n
+      it:bytes = items[i]
+      si = ui_style_tmp u; si.radius = ui_pt 4; ui_style_set_pad_xy si 6 3
+      if i == st.active_ix
+        si.bg = th.accent; si.text_color = th.fg_on_accent
+      else
+        si.bg = th.surface; si.text_color = th.fg
+      end
+      sid_i = ui_style u si
+      ui_id_push_index u i
+      hit = ui_button u "mi" 2 sid_i (bytes_ptr it) (bytes_len it) msg_tag i
+      ui_id_pop u
+      if hit != 0
+        picked = i
+        st.active_ix = i
+        st.is_open = 0
+        ui_cmds_send cmds msg_tag i
+      end
+    end
+  ui_col_end u
+  return picked
+end
+
+// ---- 6. Tooltip (`UiTooltipState` w/ open delay + cooldown on `UiClock`) ----
+
+struct UiTooltipState
+  visible: i64
+  hover_start_sec: f64
+  last_close_sec: f64
+  open_delay_sec: f64
+  cooldown_sec: f64
+end
+
+fn ui_tooltip_new (open_delay_sec: f64, cooldown_sec: f64) -> UiTooltipState effects(write,alloc)
+  t = alloc UiTooltipState
+  t.visible = 0
+  t.hover_start_sec = -1.0
+  t.last_close_sec = -100.0
+  t.open_delay_sec = open_delay_sec
+  t.cooldown_sec = cooldown_sec
+  return t
+end
+
+fn ui_tooltip_update (st: UiTooltipState, clk: UiClock, hovered: i64) -> i64 effects(read,write)
+  now = clk.now_sec
+  if hovered != 0
+    if st.visible != 0; return 1; end
+    if (now - st.last_close_sec) <= st.cooldown_sec
+      st.visible = 1
+      return 1
+    end
+    if st.hover_start_sec < 0.0
+      st.hover_start_sec = now
+    end
+    if (now - st.hover_start_sec) >= st.open_delay_sec
+      st.visible = 1
+    end
+  else
+    if st.visible != 0
+      st.visible = 0
+      st.last_close_sec = now
+    end
+    st.hover_start_sec = -1.0
+  end
+  return st.visible
+end
+
+fn ui_kit_tooltip (u: Ui, th: UiThemeSpec, lp: UiLayerPlan, st: UiTooltipState, key_p: i64, key_l: i64, txt_p: i64, txt_l: i64) -> i64 effects(read,write,alloc)
+  if st.visible == 0; return 0; end
+  ui_layer_open lp UI_TIER_TOOLTIP 0 (ui_id_child (ui_id_cur u) key_p key_l)
+  s = ui_style_tmp u
+  s.bg = th.surface_raised; s.border_w = ui_pt 1; s.border_color = th.border
+  s.radius = ui_pt 4; ui_style_set_pad_xy s 8 4
+  s.overlay = 1; s.draw_band = 230
+  sid = ui_style u s
+  ui_row_begin u key_p key_l sid UI_SIZE_HUG 0 UI_SIZE_HUG 0
+    ui_kit_text u "tt" 2 txt_p txt_l th.fg
+  ui_row_end u
+  return 1
+end
+
+// ---- 7. Callout & Empty State ----
+
+fn ui_kit_callout (u: Ui, th: UiThemeSpec, key_p: i64, key_l: i64, tone: i64, title_p: i64, title_l: i64, body_p: i64, body_l: i64) -> i64 effects(read,write,alloc)
+  ui_kit_card_toned_begin u th key_p key_l tone
+    ui_kit_text u "ct" 2 title_p title_l th.fg
+    if body_l > 0
+      ui_kit_text u "cb" 2 body_p body_l th.fg_muted
+    end
+  ui_kit_card_toned_end u
+  return 0
+end
+
+fn ui_kit_empty_state (u: Ui, th: UiThemeSpec, cmds: UiCmds, key_p: i64, key_l: i64, title_p: i64, title_l: i64, hint_p: i64, hint_l: i64, act_p: i64, act_l: i64, act_tag: i64) -> i64 effects(read,write,alloc)
+  s = ui_style_tmp u
+  s.bg = th.surface_subtle; s.border_w = ui_pt 1; s.border_color = th.border
+  s.radius = ui_pt th.radius_md; ui_style_set_pad s th.space_lg; s.gap = ui_pt th.space_sm
+  s.align = UI_ALIGN_CENTER
+  sid = ui_style u s
+  hit = 0
+  ui_col_begin u key_p key_l sid UI_SIZE_HUG 0 UI_SIZE_HUG 0
+    ui_kit_text u "et" 2 title_p title_l th.fg
+    if hint_l > 0; ui_kit_text u "eh" 2 hint_p hint_l th.fg_muted; end
+    if act_l > 0
+      hit = ui_kit_button u cmds "ea" 2 act_p act_l UI_BTN_PRIMARY UI_KIT_SM act_tag 1
+    end
+  ui_col_end u
+  return hit
+end
+
+// ---- 8. Toast Queue & Toast Stack (TTL, sticky, pause/resume) ----
+
+struct UiToastQueue
+  ids: vec
+  msgs: vec
+  tones: vec
+  rem_sec: vec
+  sticky: vec
+  paused: i64
+  next_id: i64
+  count: i64
+end
+
+fn ui_toast_queue_new () -> UiToastQueue effects(read,write,alloc)
+  q = alloc UiToastQueue
+  q.ids = vec_new 8; q.msgs = vec_new 8; q.tones = vec_new 8
+  q.rem_sec = vec_new 8; q.sticky = vec_new 8
+  q.paused = 0; q.next_id = 1; q.count = 0
+  return q
+end
+
+fn ui_toast_push (q: UiToastQueue, msg_p: i64, msg_l: i64, tone: i64, ttl_ms: i64, sticky: i64) -> i64 effects(read,write,alloc)
+  id = q.next_id
+  q.next_id = id + 1
+  b = bytes_new msg_l
+  for i in 0..msg_l; bytes_push_u8 b (ptr_read_u8 msg_p i); end
+  vec_push q.ids id; vec_push q.msgs b; vec_push q.tones tone
+  vec_push q.rem_sec ttl_ms; vec_push q.sticky sticky
+  q.count = q.count + 1
+  return id
+end
+
+fn ui_toast_set_paused (q: UiToastQueue, paused: i64) -> i64 effects(read,write)
+  q.paused = if paused != 0 then 1 else 0 end
+  return q.paused
+end
+
+fn ui_toast_dismiss (q: UiToastQueue, id: i64) -> i64 effects(read,write)
+  ids:vec = q.ids; msgs:vec = q.msgs; tones:vec = q.tones
+  rem:vec = q.rem_sec; stk:vec = q.sticky
+  w = 0
+  removed = 0
+  for i in 0..(q.count)
+    if ids[i] == id
+      removed = 1
+    else
+      if w != i
+        ids[w] = ids[i]; msgs[w] = msgs[i]; tones[w] = tones[i]
+        rem[w] = rem[i]; stk[w] = stk[i]
+      end
+      w += 1
+    end
+  end
+  while (vec_len ids) > w
+    vec_pop ids; vec_pop msgs; vec_pop tones; vec_pop rem; vec_pop stk
+  end
+  q.count = w
+  return removed
+end
+
+fn ui_toast_tick (q: UiToastQueue, dt_ms: i64) -> i64 effects(read,write)
+  if q.paused != 0 || dt_ms <= 0; return q.count; end
+  ids:vec = q.ids; msgs:vec = q.msgs; tones:vec = q.tones
+  rem:vec = q.rem_sec; stk:vec = q.sticky
+  w = 0
+  for i in 0..(q.count)
+    keep = 1
+    if stk[i] == 0
+      rem[i] = rem[i] - dt_ms
+      if rem[i] <= 0; keep = 0; end
+    end
+    if keep != 0
+      if w != i
+        ids[w] = ids[i]; msgs[w] = msgs[i]; tones[w] = tones[i]
+        rem[w] = rem[i]; stk[w] = stk[i]
+      end
+      w += 1
+    end
+  end
+  while (vec_len ids) > w
+    vec_pop ids; vec_pop msgs; vec_pop tones; vec_pop rem; vec_pop stk
+  end
+  q.count = w
+  return q.count
+end
+
+fn ui_kit_toast_stack (u: Ui, th: UiThemeSpec, lp: UiLayerPlan, cmds: UiCmds, q: UiToastQueue, key_p: i64, key_l: i64, dismiss_tag: i64) -> i64 effects(read,write,alloc)
+  if q.count <= 0; return 0; end
+  ui_layer_open lp UI_TIER_TOAST 0 (ui_id_child (ui_id_cur u) key_p key_l)
+  s = ui_style_tmp u; s.gap = ui_pt 6; s.overlay = 1; s.draw_band = 240
+  sid = ui_style u s
+  ids:vec = q.ids; msgs:vec = q.msgs; tones:vec = q.tones
+  ui_col_begin u key_p key_l sid UI_SIZE_HUG 0 UI_SIZE_HUG 0
+    for i in 0..(q.count)
+      tid = ids[i]; mb:bytes = msgs[i]
+      ui_id_push_index u tid
+      ui_kit_card_toned_begin u th "ts" 2 tones[i]
+        s_r = ui_style_tmp u; s_r.gap = ui_pt 8; s_r.align = UI_ALIGN_CENTER
+        sid_r = ui_style u s_r
+        ui_row_begin u "tr" 2 sid_r UI_SIZE_HUG 0 UI_SIZE_HUG 0
+          ui_kit_text u "tm" 2 (bytes_ptr mb) (bytes_len mb) th.fg
+          hit = ui_kit_button u cmds "dx" 2 "x" 1 UI_BTN_GHOST UI_KIT_SM dismiss_tag tid
+          if hit != 0
+            ui_toast_dismiss q tid
+            break
+          end
+        ui_row_end u
+      ui_kit_card_toned_end u
+      ui_id_pop u
+    end
+  ui_col_end u
+  return q.count
+end

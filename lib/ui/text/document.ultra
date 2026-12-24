@@ -1,0 +1,281 @@
+// UltraLang UI Toolkit — Multi-Line SharedDocument & Editor View (RFD0033 M4)
+// Pure headless UltraLang (zero OS FFI):
+// - `UiDocument`: versioned UTF-8 multi-line text document with cached line-start
+//   index, `UiDocPos (line, col)` <-> byte offset conversion, 1 MiB bounded undo/redo
+// - `UiDocSelection` + `ui_doc_remap_selection`: multi-pane cursor/selection remapping
+//   when edits occur in another pane (preserving anchor/caret invariants!)
+// - `ui_view_editor`: renders visible line window + gutter line numbers + caret into `Ui`
+
+use ui/core
+use ui/ui
+use ui/tokens/theme
+use ui/kit/display
+
+const UI_DOC_UNDO_BUDGET = 1048576   // 1 MiB
+
+struct UiDocSnap
+  text: bytes
+  version: i64
+end
+
+struct UiDocSelection
+  anchor: i64          // byte offset
+  caret: i64           // byte offset
+  synced_version: i64
+end
+
+struct UiDocument
+  text: bytes
+  line_starts: vec     // byte offset of each line's start (always starts with 0)
+  line_count: i64
+  version: i64
+  undo_snaps: vec      // vec<UiDocSnap>
+  redo_snaps: vec      // vec<UiDocSnap>
+  undo_bytes: i64
+  undo_budget: i64
+  // Tracked multi-pane selections (vec<UiDocSelection>)
+  panes: vec
+end
+
+fn __ui_doc_rebuild_lines (d: UiDocument) -> i64 effects(read,write,alloc)
+  ls:vec = d.line_starts
+  vec_clear ls
+  vec_push ls 0
+  n = bytes_len d.text
+  for i in 0..n
+    if (bytes_get d.text i) == 10
+      vec_push ls (i + 1)
+    end
+  end
+  d.line_count = vec_len ls
+  return d.line_count
+end
+
+fn ui_doc_new () -> UiDocument effects(read,write,alloc)
+  d = alloc UiDocument
+  d.text = bytes_new 256
+  d.line_starts = vec_new 32
+  vec_push d.line_starts 0
+  d.line_count = 1
+  d.version = 0
+  d.undo_snaps = vec_new 32
+  d.redo_snaps = vec_new 32
+  d.undo_bytes = 0
+  d.undo_budget = UI_DOC_UNDO_BUDGET
+  d.panes = vec_new 4
+  return d
+end
+
+fn ui_doc_pane_attach (d: UiDocument, anchor: i64, caret: i64) -> UiDocSelection effects(read,write,alloc)
+  n = bytes_len d.text
+  s = alloc UiDocSelection
+  s.anchor = ui_clamp_i64 anchor 0 n
+  s.caret  = ui_clamp_i64 caret  0 n
+  s.synced_version = d.version
+  vec_push d.panes s
+  return s
+end
+
+fn __ui_doc_remap_off (off: i64, edit_start: i64, old_end: i64, new_len: i64) -> i64 effects(pure)
+  if off <= edit_start; return off; end
+  if off >= old_end; return off - (old_end - edit_start) + new_len; end
+  // Inside replaced region -> clamp to end of inserted text
+  return edit_start + new_len
+end
+
+fn ui_doc_remap_selection (sel: UiDocSelection, edit_start: i64, old_end: i64, new_len: i64, new_ver: i64) -> i64 effects(read,write)
+  sel.anchor = __ui_doc_remap_off sel.anchor edit_start old_end new_len
+  sel.caret  = __ui_doc_remap_off sel.caret  edit_start old_end new_len
+  sel.synced_version = new_ver
+  return 0
+end
+
+fn __ui_doc_push_undo (d: UiDocument) -> i64 effects(read,write,alloc)
+  n = bytes_len d.text
+  cp = bytes_new n
+  for i in 0..n; bytes_push_u8 cp (bytes_get d.text i); end
+  sn = alloc UiDocSnap
+  sn.text = cp; sn.version = d.version
+  vec_push d.undo_snaps sn
+  d.undo_bytes = d.undo_bytes + n + 32
+  vec_clear d.redo_snaps
+  // Evict oldest snapshots if budget exceeded (keep at least 1)
+  us:vec = d.undo_snaps
+  while (vec_len us) > 1 && d.undo_bytes > d.undo_budget
+    old:UiDocSnap = us[0]
+    d.undo_bytes = d.undo_bytes - ((bytes_len old.text) + 32)
+    un = vec_len us
+    for i in 1..un; us[i - 1] = us[i]; end
+    vec_pop us
+  end
+  return vec_len us
+end
+
+// Replace byte range `[start..end_off)` with `ins_p[0..ins_l]`, bumping `version`
+// and remapping all attached multi-pane `UiDocSelection`s automatically!
+fn ui_doc_replace (d: UiDocument, start: i64, end_off: i64, ins_p: i64, ins_l: i64) -> i64 effects(read,write,alloc)
+  n = bytes_len d.text
+  s = ui_clamp_i64 start 0 n
+  e = ui_clamp_i64 end_off s n
+  il = if ins_l > 0 then ins_l else 0 end
+  __ui_doc_push_undo d
+
+  nb = bytes_new (n - (e - s) + il)
+  for i in 0..s; bytes_push_u8 nb (bytes_get d.text i); end
+  for i in 0..il; bytes_push_u8 nb (ptr_read_u8 ins_p i); end
+  for i in e..n; bytes_push_u8 nb (bytes_get d.text i); end
+  d.text = nb
+  d.version = d.version + 1
+  __ui_doc_rebuild_lines d
+
+  // Remap every attached pane selection!
+  ps:vec = d.panes
+  for i in 0..(vec_len ps)
+    ui_doc_remap_selection ps[i] s e il d.version
+  end
+  return d.version
+end
+
+fn ui_doc_insert (d: UiDocument, at: i64, ins_p: i64, ins_l: i64) -> i64 effects(read,write,alloc)
+  return ui_doc_replace d at at ins_p ins_l
+end
+
+fn ui_doc_delete (d: UiDocument, start: i64, end_off: i64) -> i64 effects(read,write,alloc)
+  return ui_doc_replace d start end_off 0 0
+end
+
+fn ui_doc_undo (d: UiDocument) -> i64 effects(read,write,alloc)
+  us:vec = d.undo_snaps
+  if (vec_len us) <= 0; return 0; end
+  // Save current into redo
+  cur_n = bytes_len d.text
+  cur_cp = bytes_new cur_n
+  for i in 0..cur_n; bytes_push_u8 cur_cp (bytes_get d.text i); end
+  rsn = alloc UiDocSnap; rsn.text = cur_cp; rsn.version = d.version
+  vec_push d.redo_snaps rsn
+
+  prev:UiDocSnap = vec_pop us
+  d.undo_bytes = d.undo_bytes - ((bytes_len prev.text) + 32)
+  if d.undo_bytes < 0; d.undo_bytes = 0; end
+  d.text = prev.text
+  d.version = d.version + 1
+  __ui_doc_rebuild_lines d
+  // Clamp all panes to restored length
+  nn = bytes_len d.text
+  ps:vec = d.panes
+  for i in 0..(vec_len ps)
+    sl:UiDocSelection = ps[i]
+    sl.anchor = ui_clamp_i64 sl.anchor 0 nn
+    sl.caret  = ui_clamp_i64 sl.caret  0 nn
+    sl.synced_version = d.version
+  end
+  return 1
+end
+
+fn ui_doc_redo (d: UiDocument) -> i64 effects(read,write,alloc)
+  rs:vec = d.redo_snaps
+  if (vec_len rs) <= 0; return 0; end
+  cur_n = bytes_len d.text
+  cur_cp = bytes_new cur_n
+  for i in 0..cur_n; bytes_push_u8 cur_cp (bytes_get d.text i); end
+  usn = alloc UiDocSnap; usn.text = cur_cp; usn.version = d.version
+  vec_push d.undo_snaps usn
+  d.undo_bytes = d.undo_bytes + cur_n + 32
+
+  nxt:UiDocSnap = vec_pop rs
+  d.text = nxt.text
+  d.version = d.version + 1
+  __ui_doc_rebuild_lines d
+  nn = bytes_len d.text
+  ps:vec = d.panes
+  for i in 0..(vec_len ps)
+    sl:UiDocSelection = ps[i]
+    sl.anchor = ui_clamp_i64 sl.anchor 0 nn
+    sl.caret  = ui_clamp_i64 sl.caret  0 nn
+    sl.synced_version = d.version
+  end
+  return 1
+end
+
+// ---- Line/Column Queries ----
+
+fn ui_doc_line_start (d: UiDocument, line: i64) -> i64 effects(read)
+  if d.line_count <= 0; return 0; end
+  li = ui_clamp_i64 line 0 (d.line_count - 1)
+  ls:vec = d.line_starts
+  return ls[li]
+end
+
+// End byte offset of `line` (excluding trailing '\n').
+fn ui_doc_line_end (d: UiDocument, line: i64) -> i64 effects(read)
+  if d.line_count <= 0; return 0; end
+  li = ui_clamp_i64 line 0 (d.line_count - 1)
+  ls:vec = d.line_starts
+  if li + 1 < d.line_count
+    e = ls[li + 1] - 1
+    if e < ls[li]; return ls[li]; end
+    return e
+  end
+  return bytes_len d.text
+end
+
+// Binary search byte offset -> `(line, col)` written into `out2[0]=line, out2[1]=col`.
+fn ui_doc_offset_to_pos (d: UiDocument, off: i64, out2: i64[]) -> i64 effects(read,write)
+  cl = ui_clamp_i64 off 0 (bytes_len d.text)
+  ls:vec = d.line_starts
+  lo = 0; hi = d.line_count - 1
+  while lo < hi
+    mid = lo + ((hi - lo + 1) >> 1)
+    if ls[mid] <= cl
+      lo = mid
+    else
+      hi = mid - 1
+    end
+  end
+  out2[0] = lo
+  out2[1] = cl - ls[lo]
+  return lo
+end
+
+fn ui_doc_pos_to_offset (d: UiDocument, line: i64, col: i64) -> i64 effects(read)
+  st = ui_doc_line_start d line
+  en = ui_doc_line_end d line
+  return ui_clamp_i64 (st + col) st en
+end
+
+// ---- Editor View (`ui_view_editor`): renders visible line window + gutter into `Ui` ----
+
+fn ui_view_editor (u: Ui, th: UiThemeSpec, d: UiDocument, sel: UiDocSelection, key_p: i64, key_l: i64, first_line: i64, vis_lines: i64, w_px: i64) -> i64 effects(read,write,alloc)
+  s_ed = ui_style_tmp u
+  s_ed.bg = th.surface_subtle; s_ed.border_w = ui_pt 1; s_ed.border_color = th.border
+  s_ed.radius = ui_pt th.radius_sm; ui_style_set_pad s_ed 6; s_ed.gap = ui_pt 2
+  sid_ed = ui_style u s_ed
+  pos2 = array i64 2
+  ui_doc_offset_to_pos d sel.caret pos2
+  caret_line = pos2[0]
+  ln_buf = bytes_new 12
+  rendered = 0
+  ui_col_begin u key_p key_l sid_ed UI_SIZE_FIXED (ui_pt w_px) UI_SIZE_HUG 0
+    last = ui_min_i64 d.line_count (first_line + vis_lines)
+    for ln in first_line..last
+      st = ui_doc_line_start d ln
+      en = ui_doc_line_end d ln
+      s_row = ui_style_tmp u; s_row.gap = ui_pt 8
+      if ln == caret_line; s_row.bg = th.surface_raised; end
+      sid_row = ui_style u s_row
+      ui_id_push_index u ln
+      ui_row_begin u "el" 2 sid_row UI_SIZE_FILL 0 UI_SIZE_HUG 0
+        __ui_format_i64 ln_buf (ln + 1)
+        ui_kit_text u "gn" 2 (bytes_ptr ln_buf) (bytes_len ln_buf) th.fg_muted
+        if en > st
+          ui_kit_text u "lt" 2 ((bytes_ptr d.text) + st) (en - st) th.fg
+        else
+          ui_kit_text u "lt" 2 " " 1 th.fg
+        end
+      ui_row_end u
+      ui_id_pop u
+      rendered += 1
+    end
+  ui_col_end u
+  return rendered
+end

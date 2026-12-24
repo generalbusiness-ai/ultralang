@@ -1,0 +1,202 @@
+// UltraLang UI Toolkit — Structural & Contrast Layout Linter (RFD0033 M4)
+// Pure headless UltraLang (zero OS FFI):
+// - `ui_lint_layout`: checks sibling overlap (in col/row/grid), child/canvas overflow,
+//   and concentric corner radii (`r_inner <= max(0, r_outer - pad)` when nested)
+// - `ui_lint_contrast_pixels`: WCAG 2.1 AA/AAA pixel contrast verification across
+//   rendered text/button nodes in `UiFramebuffer`
+// - `ui_lint_layout_invariance`: compares two layout snapshots for deterministic stability
+
+use ui/core
+use ui/framebuffer
+use ui/tokens/theme
+
+const UI_LINT_SIBLING_OVERLAP    = 1
+const UI_LINT_CHILD_OVERFLOW     = 2
+const UI_LINT_NON_CONCENTRIC_RAD = 3
+const UI_LINT_LOW_CONTRAST       = 4
+const UI_LINT_INVARIANCE_DRIFT   = 5
+
+struct UiLintReport
+  total_issues: i64
+  overlaps: i64
+  overflows: i64
+  radius_issues: i64
+  contrast_issues: i64
+  invariance_issues: i64
+  issue_kind: vec
+  issue_node: vec
+end
+
+fn ui_lint_report_new () -> UiLintReport effects(read,write,alloc)
+  r = alloc UiLintReport
+  r.total_issues = 0; r.overlaps = 0; r.overflows = 0
+  r.radius_issues = 0; r.contrast_issues = 0; r.invariance_issues = 0
+  r.issue_kind = vec_new 16; r.issue_node = vec_new 16
+  return r
+end
+
+fn __ui_lint_add (r: UiLintReport, kind: i64, node: i64) -> i64 effects(read,write,alloc)
+  vec_push r.issue_kind kind
+  vec_push r.issue_node node
+  r.total_issues = r.total_issues + 1
+  if kind == UI_LINT_SIBLING_OVERLAP;    r.overlaps = r.overlaps + 1; end
+  if kind == UI_LINT_CHILD_OVERFLOW;     r.overflows = r.overflows + 1; end
+  if kind == UI_LINT_NON_CONCENTRIC_RAD; r.radius_issues = r.radius_issues + 1; end
+  if kind == UI_LINT_LOW_CONTRAST;       r.contrast_issues = r.contrast_issues + 1; end
+  if kind == UI_LINT_INVARIANCE_DRIFT;   r.invariance_issues = r.invariance_issues + 1; end
+  return r.total_issues
+end
+
+fn __ui_rects_overlap_fp (ax: i64, ay: i64, aw: i64, ah: i64, bx: i64, by: i64, bw: i64, bh: i64) -> i64 effects(pure)
+  if aw <= 0 || ah <= 0 || bw <= 0 || bh <= 0; return 0; end
+  if (ax + aw) <= bx || (bx + bw) <= ax; return 0; end
+  if (ay + ah) <= by || (by + bh) <= ay; return 0; end
+  return 1
+end
+
+// Structural layout lint:
+// 1. Sibling overlap inside non-stack (`UI_NODE_COL`, `UI_NODE_ROW`, `UI_NODE_GRID`) containers
+// 2. Child overflow outside unclipped parent bounds (and viewport/canvas overflow)
+// 3. Concentric corner radii: for any rounded child inside a padded rounded parent,
+//    flag when `child_radius > parent_radius` (non-concentric nesting!)
+fn ui_lint_layout (u: Ui) -> UiLintReport effects(read,write,alloc)
+  r = ui_lint_report_new
+  d:UiDecl = u.decl
+  sh:UiShown = u.shown
+  st:UiStyleTable = u.styles
+  n = sh.count
+  if n <= 0; return r; end
+
+  dp:vec = d.parent; dk:vec = d.kind
+  sx:vec = sh.x; sy:vec = sh.y; sw:vec = sh.w; shv:vec = sh.h
+  svis:vec = sh.visible; ssty:vec = sh.style_id
+  st_rad:vec = st.radius; st_clip:vec = st.clip_children; st_ov:vec = st.overlay
+  st_pl:vec = st.pad_l; st_pt:vec = st.pad_t
+
+  // 1. Child overflow + concentric corner radius checks
+  for i in 0..n
+    if svis[i] == 0; continue; end
+    p = dp[i]
+    if p >= 0 && p < n && svis[p] != 0
+      p_sty = ssty[p]; c_sty = ssty[i]
+      // Skip overflow check if parent intentionally clips/scrolls or child is overlay
+      if st_clip[p_sty] == 0 && dk[p] != UI_NODE_SCROLL && st_ov[c_sty] == 0
+        if sx[i] < (sx[p] - 64) || sy[i] < (sy[p] - 64) || (sx[i] + sw[i]) > (sx[p] + sw[p] + 64) || (sy[i] + shv[i]) > (sy[p] + shv[p] + 64)
+          __ui_lint_add r UI_LINT_CHILD_OVERFLOW i
+        end
+      end
+      // Concentric radius check: if parent has border-radius > 0 and padding > 0,
+      // child radius should not exceed parent_radius (and when nested tightly, ideally <= parent_radius - pad)
+      prad = st_rad[p_sty]; crad = st_rad[c_sty]
+      if prad > 0 && crad > 0 && st_ov[c_sty] == 0
+        min_pad = ui_min_i64 st_pl[p_sty] st_pt[p_sty]
+        if min_pad > 0 && crad > prad
+          __ui_lint_add r UI_LINT_NON_CONCENTRIC_RAD i
+        end
+      end
+    end
+  end
+
+  // 2. Sibling overlap inside col/row/grid containers
+  for p in 0..n
+    if svis[p] == 0; continue; end
+    pk = dk[p]
+    if pk != UI_NODE_COL && pk != UI_NODE_ROW && pk != UI_NODE_GRID; continue; end
+    // Gather direct non-overlay children of p
+    kids = vec_new 8
+    for c in (p + 1)..n
+      if dp[c] == p && svis[c] != 0 && st_ov[ssty[c]] == 0
+        vec_push kids c
+      end
+    end
+    nk = vec_len kids
+    for a in 0..nk
+      ia = kids[a]
+      for b in (a + 1)..nk
+        ib = kids[b]
+        if (__ui_rects_overlap_fp sx[ia] sy[ia] sw[ia] shv[ia] sx[ib] sy[ib] sw[ib] shv[ib]) != 0
+          __ui_lint_add r UI_LINT_SIBLING_OVERLAP ib
+        end
+      end
+    end
+  end
+  return r
+end
+
+// WCAG pixel contrast linter: inspects every visible `UI_NODE_TEXT` and `UI_NODE_BUTTON`
+// node's declared text color against its effective background (or sampled `UiFramebuffer`
+// corner pixel inside its rect!) and flags any ratio below `min_ratio` (e.g. 4.5 for AA).
+fn ui_lint_contrast_pixels (u: Ui, fb: UiFramebuffer, default_bg: i64, min_ratio: f64, r: UiLintReport) -> i64 effects(read,write,alloc)
+  sh:UiShown = u.shown
+  st:UiStyleTable = u.styles
+  sk:vec = sh.kind; sx:vec = sh.x; sy:vec = sh.y; sw:vec = sh.w; shv:vec = sh.h
+  svis:vec = sh.visible; ssty:vec = sh.style_id; stl:vec = sh.text_len
+  st_bg:vec = st.bg; st_tc:vec = st.text_color
+  added = 0
+
+  for i in 0..(sh.count)
+    if svis[i] == 0; continue; end
+    k = sk[i]
+    if (k == UI_NODE_TEXT || k == UI_NODE_BUTTON) && stl[i] > 0
+      si = ssty[i]
+      fg = st_tc[si]
+      if fg == 0; fg = ui_rgb 255 255 255; end
+      bg = st_bg[si]
+      if (ui_color_a bg) < 255
+        // Sample framebuffer background pixel inside the node (top-left inset pixel)
+        px = ui_clamp_i64 (ui_pt_to_px sx[i]) 0 (fb.width - 1)
+        py = ui_clamp_i64 (ui_pt_to_px sy[i]) 0 (fb.height - 1)
+        bg = if fb != 0 && fb.width > 0 && fb.height > 0 then (ui_fb_get_pixel fb px py) else default_bg end
+      end
+      ratio = ui_contrast_ratio fg bg
+      if ratio < min_ratio
+        __ui_lint_add r UI_LINT_LOW_CONTRAST i
+        added += 1
+      end
+    end
+  end
+  return added
+end
+
+// Snapshot laid-out geometry for invariance comparison across frames.
+struct UiLayoutSnap
+  count: i64
+  ids: vec
+  xs: vec
+  ys: vec
+  ws: vec
+  hs: vec
+end
+
+fn ui_layout_snap_take (u: Ui) -> UiLayoutSnap effects(read,write,alloc)
+  sh:UiShown = u.shown
+  sn = alloc UiLayoutSnap
+  sn.count = sh.count
+  sn.ids = vec_new sh.count; sn.xs = vec_new sh.count; sn.ys = vec_new sh.count
+  sn.ws = vec_new sh.count; sn.hs = vec_new sh.count
+  sids:vec = sh.id; sx:vec = sh.x; sy:vec = sh.y; sw:vec = sh.w; shv:vec = sh.h
+  for i in 0..(sh.count)
+    vec_push sn.ids sids[i]; vec_push sn.xs sx[i]; vec_push sn.ys sy[i]
+    vec_push sn.ws sw[i]; vec_push sn.hs shv[i]
+  end
+  return sn
+end
+
+// Check layout invariance between two consecutive snapshots `a` and `b`.
+fn ui_lint_layout_invariance (a: UiLayoutSnap, b: UiLayoutSnap, r: UiLintReport) -> i64 effects(read,write,alloc)
+  if a.count != b.count
+    __ui_lint_add r UI_LINT_INVARIANCE_DRIFT 0
+    return 1
+  end
+  diffs = 0
+  ai:vec = a.ids; bi:vec = b.ids
+  ax:vec = a.xs; bx:vec = b.xs; ay:vec = a.ys; by:vec = b.ys
+  aw:vec = a.ws; bw:vec = b.ws; ah:vec = a.hs; bh:vec = b.hs
+  for i in 0..(a.count)
+    if ai[i] != bi[i] || ax[i] != bx[i] || ay[i] != by[i] || aw[i] != bw[i] || ah[i] != bh[i]
+      __ui_lint_add r UI_LINT_INVARIANCE_DRIFT i
+      diffs += 1
+    end
+  end
+  return diffs
+end

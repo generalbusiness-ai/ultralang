@@ -1,0 +1,121 @@
+// UltraLang UI Toolkit — Frame Latency Histograms & Warm-Frame Alloc Metrics (RFD0033 M4)
+// Pure headless UltraLang (zero OS FFI).
+
+use ui/core
+use ui/render/sw
+
+const UI_HISTO_BUCKETS = 32   // log2 buckets covering 0 us .. 2^31 us
+
+struct UiHisto
+  buckets: vec        // i64[32]
+  count: i64
+  sum_us: i64
+  min_us: i64
+  max_us: i64
+end
+
+fn ui_histo_new () -> UiHisto effects(read,write,alloc)
+  h = alloc UiHisto
+  h.buckets = vec_new UI_HISTO_BUCKETS
+  for i in 0..UI_HISTO_BUCKETS; vec_push h.buckets 0; end
+  h.count = 0; h.sum_us = 0
+  h.min_us = 9223372036854775807
+  h.max_us = 0
+  return h
+end
+
+fn ui_histo_reset (h: UiHisto) -> i64 effects(read,write)
+  bs:vec = h.buckets
+  for i in 0..UI_HISTO_BUCKETS; bs[i] = 0; end
+  h.count = 0; h.sum_us = 0
+  h.min_us = 9223372036854775807
+  h.max_us = 0
+  return 0
+end
+
+fn __ui_histo_bucket (v: i64) -> i64 effects(pure)
+  if v <= 0; return 0; end
+  b = 0
+  x = v
+  while x > 0 && b < (UI_HISTO_BUCKETS - 1)
+    x = x >> 1
+    b += 1
+  end
+  return b
+end
+
+fn ui_histo_record (h: UiHisto, us: i64) -> i64 effects(read,write)
+  v = if us < 0 then 0 else us end
+  bi = __ui_histo_bucket v
+  bs:vec = h.buckets
+  bs[bi] = bs[bi] + 1
+  h.count = h.count + 1
+  h.sum_us = h.sum_us + v
+  if v < h.min_us; h.min_us = v; end
+  if v > h.max_us; h.max_us = v; end
+  return h.count
+end
+
+// Query approximate `pct` percentile (0..100, e.g. 50, 95, 99) upper bound in microseconds.
+fn ui_histo_percentile_us (h: UiHisto, pct: i64) -> i64 effects(read,trap)
+  if h.count <= 0; return 0; end
+  p = ui_clamp_i64 pct 0 100
+  target = (h.count * p + 99) / 100
+  if target < 1; target = 1; end
+  bs:vec = h.buckets
+  acc = 0
+  for i in 0..UI_HISTO_BUCKETS
+    acc = acc + bs[i]
+    if acc >= target
+      if i == 0; return 0; end
+      ub = 1 << i
+      return if ub > h.max_us then h.max_us else ub end
+    end
+  end
+  return h.max_us
+end
+
+fn ui_histo_mean_us (h: UiHisto) -> i64 effects(read,trap)
+  if h.count <= 0; return 0; end
+  return h.sum_us / h.count
+end
+
+// ---- `UiFrameMetrics`: tracks warm-frame allocations, node counts, draw cmds, & latencies ----
+
+struct UiFrameMetrics
+  frames_total: i64
+  warm_frames: i64
+  max_warm_allocs: i64
+  total_warm_allocs: i64
+  last_nodes: i64
+  last_cmds: i64
+  layout_histo: UiHisto
+  render_histo: UiHisto
+end
+
+fn ui_metrics_new () -> UiFrameMetrics effects(read,write,alloc)
+  m = alloc UiFrameMetrics
+  m.frames_total = 0; m.warm_frames = 0
+  m.max_warm_allocs = 0; m.total_warm_allocs = 0
+  m.last_nodes = 0; m.last_cmds = 0
+  m.layout_histo = ui_histo_new
+  m.render_histo = ui_histo_new
+  return m
+end
+
+// Record frame statistics after frame >= 1 (`u.frame_num > 1` counts as a warm frame).
+fn ui_metrics_record_frame (m: UiFrameMetrics, u: Ui, dl: UiSwDrawList, layout_us: i64, render_us: i64) -> i64 effects(read,write)
+  m.frames_total = m.frames_total + 1
+  sh:UiShown = u.shown
+  m.last_nodes = sh.count
+  m.last_cmds = if dl != 0 then dl.cmd_cnt else 0 end
+  ui_histo_record m.layout_histo layout_us
+  ui_histo_record m.render_histo render_us
+  if u.frame_num > 1
+    m.warm_frames = m.warm_frames + 1
+    fa = u.frame_allocs
+    m.total_warm_allocs = m.total_warm_allocs + fa
+    if fa > m.max_warm_allocs; m.max_warm_allocs = fa; end
+  end
+  return m.frames_total
+end

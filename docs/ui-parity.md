@@ -18,9 +18,9 @@
 | Milestone | Scope | Total Items | Done | In Progress | Not Started |
 |---|---|---:|---:|---:|---:|
 | **M1** | Window, Events, Framebuffer, Headless Core, PNG | 12 | 12 | 0 | 0 |
-| **M2** | 2D Drawing, GPU ABI, Dual Renderers (SW + Metal), Text/Fonts | 12 | 9 | 1 | 2 |
-| **M3** | Retained Slab, Layout, Springs, Routing, Single-Line Field, Core Kit | 24 | 17 | 4 | 3 |
-| **M4** | Full Parity (VList, Memo, Editor/IME/Bidi, A11y, Menus, Multi-Win, Desktop, Linux, Lint) | 26 | 1 | 3 | 22 |
+| **M2** | 2D Drawing, GPU ABI, Dual Renderers (SW + Metal), Text/Fonts, Theming | 12 | 11 | 1 | 0 |
+| **M3** | Retained Slab, Layout, Springs, Routing, Single-Line Field, Core Kit (29 rows) | 29 | 27 | 0 | 2 |
+| **M4** | Full Parity (VList, Memo, Bidi/Rich/Editor, Kit M4, Lint/Audit/Metrics, Platform/Linux) | 25 | 12 | 2 | 11 |
 | **Deferred** | Windows Tier 3, Web, iOS, Android, Embeddable Terminal | 5 | 0 | 0 | 5 |
 
 ---
@@ -56,7 +56,7 @@
 |---|---|---|---|---|
 | C-ABI GPU structs (`QuadInst`, `GlyphInst`, `StrokeInst`, `TriInst`, `ImageInst`, `TextRun`, `IconRun`, `ClipRect`) | `gpu/abi.blood`, `mac/ui_types.h` | `gpu_abi.ultra` (`struct C` + `comptime assert`, `UiFrameBuffers`, `UiRenderBackend`, shared by SW & Metal) | M2 | Done |
 | 2-layer + ascending 8-bit DrawBand encoder (`encode_gpu`) & `ClipIndex` dedup | `gpu/encode.blood`, `gpu/clip_index.blood` | `render/sw.ultra` (`UiSwDrawList`, `ui_build_draw_list`, `ui_sw_dl_intern_clip`) | M2 | Done |
-| Local paint marks (`paint_rect`, `paint_text`) & `live_box` fast updates | `gpu/paint_rect.blood`, `gpu/paint_text.blood`, `window/live_box.blood` | `encode.ultra`, `view.ultra` | M2 | Not Started |
+| Local paint marks (`paint_rect`, `paint_text`) & `live_box` fast updates | `gpu/paint_rect.blood`, `gpu/paint_text.blood`, `window/live_box.blood` | `app/scene.ultra` (`UiPaintMarks`, `ui_paint_rect`, `ui_paint_text`) | M2 | Done |
 | 2D vector canvas (`Ctx`: lines, arcs, rings, quad Béziers, tris, caps, feathering, `Drift`) | `canvas.blood` | `canvas.ultra` (`UiCanvasCtx`, `ui_canvas_*`, `UI_DRIFT_{SLIDE,FILL,SPIN}`, paths, icons) | M2 | Done |
 | Pure-UltraLang RGBA8 software rasterizer (SDF rounded rects, borders, shadows, gradients, tris, strokes, images, glyphs) | *(not in Blood — UltraLang advantage)* | `render/sw.ultra` (`ui_sw_rasterize`, `ui_sw_render_frame_buffers`, `ui_sw_render_backend`, 98.9% SW↔Metal parity) | M2 | Done |
 | Apple Metal render-pass backend (`CAMetalLayer`, instanced quad/tri/glyph/stroke/image pipelines, offscreen readback) | `mac/metal_mac.m`, `mac/shaders.metal.inc` | `render/metal.ultra`, `render/shaders_msl.ultra` (live M4 Pro verified + `examples/ui_metal_hello` + `examples/ui_smoke`) | M2 | Done |
@@ -72,12 +72,12 @@
 | Built-in deterministic bitmap/SDF fallback font (headless & zero-FFI) | `inspect/tape.blood` (`OutlineText`) | `text/bitmap.ultra` (8×16 ASCII 32..126 + icons, `UiBitmapTextVtable`, `ui_text_measure`) | M2 | Done |
 | Native macOS CoreText measurement, glyph atlas rasterization, & OpenType font features | `host/text.blood`, `mac/metal_mac.m` | `text/coretext.ultra` + `render/metal.ultra` (`512x512` Metal glyph atlas) | M2 | Partial |
 | UTF-8 grapheme cluster stepping (`next`/`prev`/`snap_utf8_cluster`), width calc, line wrap, ellipsis fit | `tokens/text.blood`, `tokens/measure.blood`, `host/text.blood` | `tokens/text_wrap.ultra` (`ui_utf8_*_cluster`, `UiTextLayout`, `ui_text_layout_wrap`, `ui_text_fit_ellipsis`) | M2 | Done |
-| Width measurement cache (≤ 4096 B keys, up to 3 resolve retries) & `SoftBreaks` | `text/measure_cache.blood`, `text/soft_breaks.blood` | `text/metrics.ultra` | M3 | Not Started |
+| Width measurement cache (≤ 4096 B keys, up to 3 resolve retries) & `SoftBreaks` | `text/measure_cache.blood`, `text/soft_breaks.blood` | `text/metrics.ultra` (`UiMeasureCache`, `ui_measure_cached`, `UiSoftBreaks`, `ui_soft_breaks_scan`) | M3 | Done |
 | Shared editing core (`CaretUnit.{Grapheme,Word,Line}`, `edit_key`, `edit_step`, UTF-16 mapping) | `text/edit_core.blood` | `text/field.ultra` (`UI_CARET_*`, `ui_edit_move_*`, `ui_utf8_to_utf16_off`/`ui_utf16_to_utf8_off`) | M3 | Done |
 | Single-line `TextField` (1 MiB undo/redo, selection, clipboard, `field_single_line` normalization, hit-test, blink) | `field/{field,host,input,layout}.blood`, `slab/field.blood` | `text/field.ultra` (`UiTextField`, 1 MiB bounded undo/redo, selection, copy/cut/paste, hit-test, blink) | M3 | Done |
-| UAX #9 Bidi classes, implicit level resolution, visual run reordering, bidi caret offsets | `tokens/bidi.blood`, `field/offsets.blood` | `tokens/bidi.ultra` | M4 | Not Started |
-| Rich text (`RichDoc`, `TextSpan`, `InlineAtom`, `Pt64` layout) | `tokens/rich_text.blood` | `tokens/rich_text.ultra` | M4 | Not Started |
-| Multi-line `SharedDocument` / `editor` (versioned edits, multi-pane selection remapping) | `doc/{contract,doc}.blood`, `editor.blood` | `text/document.ultra` (`UiDocument`, `ui_view_editor`) | M4 | Not Started |
+| UAX #9 Bidi classes, implicit level resolution, visual run reordering, bidi caret offsets | `tokens/bidi.blood`, `field/offsets.blood` | `tokens/bidi.ultra` (`ui_bidi_class`, `ui_bidi_resolve`, `UiBidiLayout`, `ui_bidi_{logical_to_visual,visual_to_logical}`) | M4 | Done |
+| Rich text (`RichDoc`, `TextSpan`, `InlineAtom`, `Pt64` layout) | `tokens/rich_text.blood` | `tokens/rich_text.ultra` (`UiRichDoc`, `ui_rich_push_{span,atom}`, `ui_rich_layout`, `ui_rich_hit_test`, `ui_rich_emit_sw`) | M4 | Done |
+| Multi-line `SharedDocument` / `editor` (versioned edits, multi-pane selection remapping) | `doc/{contract,doc}.blood`, `editor.blood` | `text/document.ultra` (`UiDocument`, `UiDocSelection`, `ui_doc_remap_selection`, 1 MiB undo/redo, `ui_view_editor`) | M4 | Done |
 | OS IME preedit/commit staging (`EV_PREEDIT`, `EV_COMMIT`, `set_ime_cursor`) | `ui_ime.h`, `routing/ephemera.blood`, `mac/shell_mac.m` | `text/field.ultra` (`ui_field_ime_*` staging; macOS `NSTextInputClient` bridge pending) | M4 | Partial |
 | Linux FreeType + HarfBuzz + Fontconfig text shaping & glyph atlas | `linux/text_linux.c` | `platform/linux.ultra` | M4 | Not Started |
 
@@ -88,14 +88,14 @@
 | Flat SoA node slab (`Decl`, `Laid`, `Shown`), pre-allocation & 0-alloc warm reset | `slab/slab.blood`, `window/reserve.blood` | `core.ultra` (`UiDecl`, `UiLaid`, `UiShown`, `Ui`, 0-alloc warm frames) | M3 | Done |
 | Frame-scoped `Style` & open-addressed `StyleId` interner (hover/pressed/focus states, `inherit_hover`, `clip_children`, `overlay`) | `slab/slab.blood`, `view.blood` | `core.ultra` (`UiStyle`, `UiStyleTable`, `ui_style_intern`) | M3 | Done |
 | Flex/Box/Stack/Scroll/Grid layout solver (`Fill`/`Hug`/`Fixed`, `min`/`max`, `Align`, `Justify`, `GridTrack.{Fixed,Fr,Auto}`) | `slab/layout.blood` | `layout.ultra` (`ui_layout_run`, 1/64 pt fixed-point) | M3 | Done |
-| `UiView` builder (`col`/`row`/`stack`/`scroll`/`grid`/`text`/`button`/`toggle`/`field`/`image`/`canvas`/`rect`/`spacer`) | `view.blood` | `ui.ultra` (`ui_col_begin`/`end`, `ui_row_*`, `ui_stack_*`, `ui_scroll_*`, `ui_grid_*`, `ui_button`, `ui_text`, `ui_rect`, `ui_spacer`) | M3 | Partial |
+| `UiView` builder (`col`/`row`/`stack`/`scroll`/`grid`/`text`/`button`/`toggle`/`field`/`image`/`canvas`/`rect`/`spacer`) | `view.blood` | `ui.ultra`, `canvas.ultra`, `kit/controls.ultra` (all container + leaf + interactive + canvas + image builders) | M3 | Done |
 | Closed-form damped harmonic spring (`Spring`, `Segment`, `Pose`, mid-flight retarget, settle time) | `motion/motion.blood`, `motion/spring.blood` | `motion/spring.ultra` (`UiSpring`, `UiSpringSegment`, `UiPose`, `ui_spring_*`) | M3 | Done |
 | 12 motion tokens (`INSTANT`..`CAMERA`), virtual `Clock` (pause/scale/step), `MotionPref` (`Full`/`Reduced`/`Instant`), rubber-banding | `motion/{tokens,track,style}.blood` | `motion/spring.ultra` (`UI_MOTION_*`, `UiClock`, `ui_rubber_band`) | M3 | Done |
 | Slab FLIP/style/size spring tracks (`animate`, `spring_size`, `v.spring`, `fade_enter`, `fade_exit`, `scale`/`anchor`) | `slab/motion.blood`, `motion/{size,book}.blood` | `motion/spring.ultra` (`UiMotionBook`, `ui_motion_track_step`) | M3 | Done |
 | Fenwick-tree virtualized list (`VList`, `1/64 pt` units, O(log N) seek/push/prepend/resize, sticky headers) | `slab/fenwick.blood` | `layout.ultra` (`UiVList`, `ui_vlist_*` O(log N) seek/prefix/resize/push + prepend) | M4 | Done |
 | Subtree memoization (`begin_memo`/`end_memo`, `col_rev`/`row_rev`, `Rev<T>`, region-level relayout) | `slab/{memo,memo_layout,rev}.blood` | `core.ultra` (`UiMemoCache`, `ui_begin_memo`/`ui_end_memo`, 0-alloc warm replay) | M4 | Partial |
 | Cross-frame / cross-window morph handoff (`MorphSnapshot`, binary writer/reader) | `motion/morph.blood`, `handoff/handoff.blood` | `slab/motion.ultra` | M4 | Not Started |
-| Theming (`Theme.{Dark,Light}`, `ThemeSpec`, WCAG AA/AAA helpers, `ThemeTable`, DTCG JSON tokens, `theme_scope`) | `tokens/{theme,spec,theme_table,dtcg}.blood`, `theme_scope.blood` | `tokens/theme.ultra` | M2–M4 | Not Started |
+| Theming (`Theme.{Dark,Light}`, `ThemeSpec`, WCAG AA/AAA helpers, `ThemeTable`, DTCG JSON tokens, `theme_scope`) | `tokens/{theme,spec,theme_table,dtcg}.blood`, `theme_scope.blood` | `tokens/theme.ultra` (`UiThemeSpec`, `ui_theme_{dark,light}`, WCAG 2.1 `ui_contrast_ratio`/`aa`/`aaa`, `UiThemeTable`, `ui_theme_to_dtcg_json`) | M2 | Done |
 
 ## 6. Interaction, Routing, App Lifecycle, A11y, Menus & Desktop
 
@@ -106,7 +106,7 @@
 | 7-tier `LayerPlan`, modal `HitFloor` occlusion, focus scope trapping | `layers.blood` | `routing.ultra` (`UiLayerPlan`, `UI_TIER_*`, `ui_layer_*`) | M3 | Done |
 | `on_click`, `on_input` (capture/pass/take), `on_drag`, `on_key`, `key` shortcut precedence (`KeyRouter`) | `interaction.blood`, `view.blood`, `step.blood` | `routing.ultra` (`UiKeyRouter`, `UI_INPUT_{PASS,TAKE,CAPTURE}`) | M3 | Done |
 | `UiCmds` / `UiEffect` (`send`, `after`, `focus`, `animate`, `quit`, `fullscreen`, `set_enabled`/`revoke`/`retire`) | `app.blood` | `kit/kit.ultra` (`UiCmds`, `UI_EFF_*`), `routing.ultra` | M3 | Done |
-| 4-phase `UiScene` step loop & single-window `ui_run` | `step.blood`, `window/run.blood` | `app/scene.ultra`, `app/runner.ultra` | M3 | Not Started |
+| 4-phase `UiScene` step loop & single-window `ui_run` | `step.blood`, `window/run.blood` | `app/scene.ultra` (`UiScene`, 4-phase ingest/build/render/drain loop) | M3 | Done |
 | Multi-window declarative `UiRunner` + `UiShell` (`window`, `on_close`, `on_change`, `on_quit`, `every`, `at`, `fd`, `frame`) | `app/{runner,sinks,spec}.blood`, `session/{session,wakeup}.blood` | `app/runner.ultra` | M4 | Not Started |
 | Accessibility tree (`Role`, `SemTree`, incremental `TreeUpdate`, `A11yNode` packing, macOS `NSAccessibility`) | `a11y.blood`, `mac/a11y_mac.m` | `a11y.ultra`, `platform/macos.ultra` | M4 | Not Started |
 | Declarative native menu bar & context menus (`Menu`, wire encoder, macOS `NSMenu`) | `menu.blood`, `mac/shell_mac.m` | `menu.ultra`, `platform/macos.ultra` | M4 | Not Started |
@@ -116,21 +116,21 @@
 
 | Widget(s) | Blood Reference (`pkg/ui/kit/...`) | UltraLang Target (`lib/ui/kit/...`) | Milestone | Status |
 |---|---|---|---|---|
-| `button`, `icon_button` (`Primary`/`Secondary`/`Ghost`/`Danger`, `Sm`/`Md`/`Lg`) | `kit/button.blood` | `kit/kit.ultra` (`ui_kit_button`) | M3 | Done |
-| `switch`, `switch_compact` (spring-driven thumb track & stretch) | `kit/switch.blood` | `kit/kit.ultra` (`ui_kit_switch`) | M3 | Done |
+| `button`, `icon_button` (`Primary`/`Secondary`/`Ghost`/`Danger`, `Sm`/`Md`/`Lg`) | `kit/button.blood` | `kit/kit.ultra` (`ui_kit_button`), `kit/controls.ultra` (`ui_kit_icon_button`) | M3 | Done |
+| `switch`, `switch_compact` (spring-driven thumb track & stretch) | `kit/switch.blood` | `kit/kit.ultra` (`ui_kit_switch`), `kit/controls.ultra` (`ui_kit_switch_compact`) | M3 | Done |
 | `checkbox` (`Unchecked`/`Checked`/`Indeterminate`) | `kit/checkbox.blood` | `kit/kit.ultra` (`ui_kit_checkbox`) | M3 | Done |
-| `radio_row`, `radio_group` | `kit/radio.blood` | `kit/controls.ultra` | M3 | Not Started |
+| `radio_row`, `radio_group` | `kit/radio.blood` | `kit/controls.ultra` (`ui_kit_radio_row`, `ui_kit_radio_group`) | M3 | Done |
 | `slider` (`SliderSpec`, clamp/snap/step/drag) | `kit/slider.blood` | `kit/kit.ultra` (`UiSliderSpec`, `ui_slider_snap`, `ui_kit_slider`) | M3 | Done |
-| `segments`, `segments_of`, `field` (themed text field wrapper) | `kit/controls.blood`, `kit/segments_choice.blood` | `kit/controls.ultra` | M3 | Not Started |
-| `card`, `card_toned`, `card_titled`, `panel`, `divider_h`/`v`, `section_heading` | `kit/card.blood`, `kit/surface.blood`, `kit/divider.blood` | `kit/kit.ultra` (`ui_kit_card_begin`/`end`; divider/panel pending) | M3 | Partial |
-| `badge`, `kbd`, `avatar_initials`, `avatar_image` | `kit/badge.blood`, `kit/avatar.blood` | `kit/display.ultra` | M3 | Not Started |
-| `progress_bar`, `meter`, `spinner`, `skeleton`, `skeleton_lines` | `kit/progress.blood`, `kit/skeleton.blood` | `kit/display.ultra` | M3 | Not Started |
-| `tabs` (`TabVariant`), `accordion` / `accordion_section` (`AccordionState`) | `kit/tabs.blood`, `kit/accordion.blood` | `kit/kit.ultra` (`ui_kit_tabs`; accordion pending) | M3 | Partial |
-| `dialog`, `drawer` (`DrawerEdge`), `popover` (`PopoverState`, side/align) | `kit/dialog.blood`, `kit/drawer.blood`, `kit/popover.blood` | `kit/kit.ultra` (`ui_kit_dialog` + `UI_TIER_MODAL`; drawer/popover pending) | M3 | Partial |
-| `select`, `menu` / `menu_with` (`MenuState`, keyboard nav + typeahead) | `kit/select.blood`, `kit/menu.blood` | `kit/overlays.ultra` | M4 | Not Started |
-| `tooltip` / `tooltip_with` (open delay + cooldown), `callout`, `empty_state` | `kit/tooltip.blood`, `kit/feedback.blood` | `kit/overlays.ultra` | M4 | Not Started |
-| `toast`, `toast_stack` (`ToastQueue`, TTL, sticky, pause/resume) | `kit/toast.blood`, `kit/feedback.blood` | `kit/overlays.ultra` | M4 | Not Started |
-| `rolling_number` (`Odometer`, spring-driven digit wheels) | `kit/rolling_number.blood` | `kit/display.ultra` | M4 | Not Started |
+| `segments`, `segments_of`, `field` (themed text field wrapper) | `kit/controls.blood`, `kit/segments_choice.blood` | `kit/controls.ultra` (`ui_kit_segments`, `ui_kit_field`) | M3 | Done |
+| `card`, `card_toned`, `card_titled`, `panel`, `divider_h`/`v`, `section_heading` | `kit/card.blood`, `kit/surface.blood`, `kit/divider.blood` | `kit/kit.ultra`, `kit/display.ultra` (`surface`, `panel`, `card_toned/titled`, `divider_h/v`, `section_heading`) | M3 | Done |
+| `badge`, `kbd`, `avatar_initials`, `avatar_image` | `kit/badge.blood`, `kit/avatar.blood` | `kit/display.ultra` (`ui_kit_badge`, `ui_kit_kbd`, `ui_kit_avatar_{initials,image}`) | M3 | Done |
+| `progress_bar`, `meter`, `spinner`, `skeleton`, `skeleton_lines` | `kit/progress.blood`, `kit/skeleton.blood` | `kit/display.ultra` (`ui_kit_progress_bar`, `ui_kit_meter`, `ui_kit_spinner`, `ui_kit_skeleton*`) | M3 | Done |
+| `tabs` (`TabVariant`), `accordion` / `accordion_section` (`AccordionState`) | `kit/tabs.blood`, `kit/accordion.blood` | `kit/kit.ultra` (`ui_kit_tabs`), `kit/overlays.ultra` (`UiAccordionState`, `ui_kit_accordion_section_*`) | M3 | Done |
+| `dialog`, `drawer` (`DrawerEdge`), `popover` (`PopoverState`, side/align) | `kit/dialog.blood`, `kit/drawer.blood`, `kit/popover.blood` | `kit/kit.ultra` (`ui_kit_dialog`), `kit/overlays.ultra` (`ui_kit_drawer_*`, `ui_kit_popover_*`) | M3 | Done |
+| `select`, `menu` / `menu_with` (`MenuState`, keyboard nav + typeahead) | `kit/select.blood`, `kit/menu.blood` | `kit/overlays.ultra` (`UiSelectState`, `ui_kit_select`, `UiMenuState`, `ui_menu_handle_key`, `ui_kit_menu`) | M4 | Done |
+| `tooltip` / `tooltip_with` (open delay + cooldown), `callout`, `empty_state` | `kit/tooltip.blood`, `kit/feedback.blood` | `kit/overlays.ultra` (`UiTooltipState`, `ui_tooltip_update`, `ui_kit_tooltip`, `ui_kit_callout`, `ui_kit_empty_state`) | M4 | Done |
+| `toast`, `toast_stack` (`ToastQueue`, TTL, sticky, pause/resume) | `kit/toast.blood`, `kit/feedback.blood` | `kit/overlays.ultra` (`UiToastQueue`, `ui_toast_{push,tick,set_paused,dismiss}`, `ui_kit_toast_stack`) | M4 | Done |
+| `rolling_number` (`Odometer`, spring-driven digit wheels) | `kit/rolling_number.blood` | `kit/display.ultra` (`UiOdometer`, `ui_odometer_{new,set}`, `ui_kit_rolling_number`) | M4 | Done |
 
 ## 8. Headless Testing, Inspection & Examples
 
@@ -138,10 +138,10 @@
 |---|---|---|---|---|
 | `UiFakeShell`, `UiOutlineText` / `UiTestText`, `UiTape` deterministic input replay | `inspect/tape.blood`, `inspect/test.blood` | `inspect/fake_shell.ultra` (`UiFakeShell`, `UiTape`, virtual clock, BLAKE3 frame capture) | M1 | Done |
 | Pure-UltraLang PNG encoder (`--headless-render out.png`) & pixel checksum assertions | `examples/smoke.blood` | `inspect/png.ultra` (`ui_png_encode_*`, `ui_png_decode_rgba`, `ui_png_save_fb`) | M1 | Done |
-| Post-encode pane & text-overflow auditor (`audit_frame_panes`) | `inspect/audit.blood` | `inspect/audit.ultra` | M4 | Not Started |
-| Structural & contrast layout linter (`lint_layout`, `lint_contrast_pixels`, `lint_layout_invariance`) | `inspect/layout_lint.blood` | `inspect/lint.ultra` | M4 | Not Started |
-| Frame latency histograms & warm-frame alloc metrics (`Histo`, `Metrics`) | `inspect/metrics.blood` | `inspect/metrics.ultra` | M4 | Not Started |
-| Showcase apps: Counter, Release Checklist, Settings Profile, Smoke (`--headless-render`), Motion Lab | `examples/{checklist,settings_profile,smoke,motion_lab}.blood` | `examples/ui_smoke/` (`--headless-render` + SW↔Metal parity), `examples/ui_{hello,metal_hello}/` | M1–M4 | Partial |
+| Post-encode pane & text-overflow auditor (`audit_frame_panes`) | `inspect/audit.blood` | `inspect/audit.ultra` (`UiAuditReport`, `ui_audit_frame_panes`) | M4 | Done |
+| Structural & contrast layout linter (`lint_layout`, `lint_contrast_pixels`, `lint_layout_invariance`) | `inspect/layout_lint.blood` | `inspect/lint.ultra` (`UiLintReport`, `ui_lint_layout`, `ui_lint_contrast_pixels`, `ui_lint_layout_invariance`) | M4 | Done |
+| Frame latency histograms & warm-frame alloc metrics (`Histo`, `Metrics`) | `inspect/metrics.blood` | `inspect/metrics.ultra` (`UiHisto`, `ui_histo_*`, `UiFrameMetrics`, `ui_metrics_record_frame`) | M4 | Done |
+| Showcase apps: Counter, Release Checklist, Settings Profile, Smoke (`--headless-render`), Motion Lab | `examples/{checklist,settings_profile,smoke,motion_lab}.blood` | `examples/ui_{counter,checklist,motion_lab,smoke,hello,metal_hello}/` (`--headless-render` + self-lint verified) | M4 | Done |
 
 ## 9. Explicitly Deferred Targets (Post-M4)
 
