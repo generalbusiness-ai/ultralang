@@ -1,0 +1,439 @@
+// UltraLang UI Toolkit: `UiScene` -> Apple Metal 2D GPU Renderer Bridge (`ui/render/scene_metal`, RFD0033 M2/M4)
+//
+// 100% pure UltraLang (zero C/ObjC shims). Translates ANY retained `UiScene` (`sc.dl`: quads,
+// rounded borders, clips, strokes, Beziers, triangles, circles, icons, textures, text, and
+// local `UiPaintMarks`) directly into `UiFrameBuffers` and renders on Apple Metal GPU at 1x or
+// 2x Retina — with ZERO modifications to any `ui.kit` widget or `UiScene` core!
+//
+// Two text modes:
+//   - `UI_SCENE_METAL_TEXT_BITMAP (0)`: uploads the exact 95-char 8x16 bitmap font once into the
+//     GPU glyph atlas (`160x108` with 1px gutter) for near-100% pixel-exact SW <-> Metal parity!
+//   - `UI_SCENE_METAL_TEXT_CORETEXT (1)`: rasterizes text runs via Apple CoreText at native backing
+//     scale (`font_pt * scale`, e.g. 2x Retina) with an atlas string cache so warm frames do zero
+//     re-rasterization!
+
+use ui/core
+use ui/framebuffer
+use ui/gpu_abi
+use ui/text/bitmap
+use ui/render/sw
+use ui/app/scene
+use ui/platform/macos
+use ui/render/metal
+
+const UI_SCENE_METAL_TEXT_BITMAP   = 0
+const UI_SCENE_METAL_TEXT_CORETEXT = 1
+
+// 16 cols x 6 rows of 8x16 glyphs with 1px gutter -> cell = 10x18 -> 160x108 px
+const _SMB_CELL_W = 10
+const _SMB_CELL_H = 18
+const _SMB_COLS   = 16
+const _SMB_ROWS   = 6
+const _SMB_BMP_W  = 160
+const _SMB_BMP_H  = 108
+
+struct UiSceneMetalBridge
+  plat:            UiMacPlatform
+  mr:              UiMetalRenderer
+  fl:              UiFrameBuffers
+  text_mode:       i64     // UI_SCENE_METAL_TEXT_*
+  scale:           f32     // 1.0f32 or 2.0f32 Retina
+  font_ct:         UiFont  // CoreText font opened at `13.0 * scale` when in CoreText mode
+  font_ct_scale:   f32
+  bmp_atlas_ready: i64
+  bmp_ox:          i64     // atlas x origin of bitmap font sheet
+  bmp_oy:          i64     // atlas y origin of bitmap font sheet
+  // Cache of uploaded SW texture IDs (1..64) -> Metal `tex_id`
+  tex_map:         i64[]
+  // Warm-frame CoreText glyph atlas cache (key bytes -> [u0,v0,uw,vh,w_pt,h_pt,asc_pt])
+  ct_keys:         vec
+  ct_u0:           vec
+  ct_v0:           vec
+  ct_uw:           vec
+  ct_vh:           vec
+  ct_w_pt:         vec
+  ct_h_pt:         vec
+  ct_asc_pt:       vec
+  // Telemetry counters
+  frames_rendered: i64
+  last_quads:      i64
+  last_glyphs:     i64
+  last_strokes:    i64
+  ct_cache_hits:   i64
+  ct_cache_misses: i64
+end
+
+fn __smb_u8_f32 (v:i64) -> f32 effects(pure)
+  return (f32_from_i64 (v & 255)) / 255.0f32
+end
+
+// Open a `UiSceneMetalBridge` (returns 0 if Metal/macOS is unavailable on this host).
+fn ui_scene_metal_open (p:UiMacPlatform, mr:UiMetalRenderer, text_mode:i64, scale:f32) -> UiSceneMetalBridge effects(read,write,alloc,io)
+  if p == 0 || mr == 0; return 0; end
+  sc = if scale >= 1.0f32 then scale else 1.0f32 end
+  br = alloc UiSceneMetalBridge
+  br.plat            = p
+  br.mr              = mr
+  br.fl              = ui_frame_buffers_new 640 420
+  br.text_mode       = if text_mode == UI_SCENE_METAL_TEXT_CORETEXT then UI_SCENE_METAL_TEXT_CORETEXT else UI_SCENE_METAL_TEXT_BITMAP end
+  br.scale           = sc
+  br.font_ct         = 0
+  br.font_ct_scale   = 0.0f32
+  br.bmp_atlas_ready = 0
+  br.bmp_ox          = 0
+  br.bmp_oy          = 0
+  tm = array i64 65
+  for i in 0..65; tm[i] = 0; end
+  br.tex_map         = tm
+  br.ct_keys         = vec_new 64
+  br.ct_u0           = vec_new 64
+  br.ct_v0           = vec_new 64
+  br.ct_uw           = vec_new 64
+  br.ct_vh           = vec_new 64
+  br.ct_w_pt         = vec_new 64
+  br.ct_h_pt         = vec_new 64
+  br.ct_asc_pt       = vec_new 64
+  br.frames_rendered = 0
+  br.last_quads      = 0
+  br.last_glyphs     = 0
+  br.last_strokes    = 0
+  br.ct_cache_hits   = 0
+  br.ct_cache_misses = 0
+  return br
+end
+
+fn ui_scene_metal_close (br:UiSceneMetalBridge) -> i64 effects(read,write,alloc,io)
+  if br == 0; return 0; end
+  if br.font_ct != 0
+    ui_macos_font_close br.font_ct
+    br.font_ct = 0
+  end
+  return 0
+end
+
+// Upload the exact 95-char 8x16 bitmap font (`32..126`) once into `mr.atlas_tex` (1px gutters).
+fn __smb_ensure_bitmap_atlas (br:UiSceneMetalBridge) -> i64 effects(read,write,alloc,io)
+  if br == 0 || br.mr == 0 || br.mr.atlas_tex == 0; return 0; end
+  if br.bmp_atlas_ready != 0; return 1; end
+  mr:UiMetalRenderer = br.mr
+  if mr.atlas_x + _SMB_BMP_W + 1 >= 512
+    mr.atlas_x = 1
+    mr.atlas_y = mr.atlas_y + mr.atlas_row_h + 1
+    mr.atlas_row_h = 0
+  end
+  if mr.atlas_y + _SMB_BMP_H + 1 >= 512; return 0; end
+
+  ox = mr.atlas_x
+  oy = mr.atlas_y
+  mr.atlas_x = ox + _SMB_BMP_W + 1
+  if _SMB_BMP_H > mr.atlas_row_h; mr.atlas_row_h = _SMB_BMP_H; end
+
+  fb:UiFramebuffer = ui_fb_new _SMB_BMP_W _SMB_BMP_H
+  ui_fb_clear fb (ui_rgba 0 0 0 0)
+  white = ui_rgba 255 255 255 255
+  for gi in 0..95
+    ch = 32 + gi
+    col = gi & 15
+    row = gi >> 4
+    bx = col * _SMB_CELL_W + 1
+    by = row * _SMB_CELL_H + 1
+    for py in 0..16
+      for px in 0..8
+        if (ui_bitmap_glyph_pixel ch px py) != 0
+          ui_fb_set_pixel fb (bx + px) (by + py) white
+        end
+      end
+    end
+  end
+
+  reg = alloc MetalRegion
+  reg.ox = ox; reg.oy = oy; reg.oz = 0
+  reg.w  = _SMB_BMP_W; reg.h = _SMB_BMP_H; reg.d = 1
+  mc:MetalCtx = mr.mctx
+  ffi_call(mc.fn_msg_send, mr.atlas_tex, mr.sel_replace_reg, reg, 0, (bytes_ptr fb.pixels), fb.stride)
+  br.bmp_ox          = ox
+  br.bmp_oy          = oy
+  br.bmp_atlas_ready = 1
+  return 1
+end
+
+fn __smb_emit_bitmap_text (br:UiSceneMetalBridge, fl:UiFrameBuffers, tp:i64, tlen:i64, x:i64, y:i64, fscale:i64, rgba:i64, layer:i64, band:i64, clip_ix:i64) -> i64 effects(read,write,alloc,io)
+  if (__smb_ensure_bitmap_atlas br) == 0 || tp == 0 || tlen <= 0; return 0; end
+  sc = if fscale > 0 then fscale else 1 end
+  rf = __smb_u8_f32 (ui_color_r rgba)
+  gf = __smb_u8_f32 (ui_color_g rgba)
+  bf = __smb_u8_f32 (ui_color_b rgba)
+  af = __smb_u8_f32 (ui_color_a rgba)
+  inv = 1.0f32 / 512.0f32
+  gwf = f32_from_i64 (8 * sc)
+  ghf = f32_from_i64 (16 * sc)
+  uw  = 8.0f32 * inv
+  vh  = 16.0f32 * inv
+  for i in 0..tlen
+    ch = ptr_read_u8 tp i
+    if ch > 32 && ch <= 126
+      gi  = ch - 32
+      col = gi & 15
+      row = gi >> 4
+      u0  = (f32_from_i64 (br.bmp_ox + col * _SMB_CELL_W + 1)) * inv
+      v0  = (f32_from_i64 (br.bmp_oy + row * _SMB_CELL_H + 1)) * inv
+      ui_frame_push_glyph fl (f32_from_i64 (x + i * 8 * sc)) (f32_from_i64 y) gwf ghf u0 v0 uw vh rf gf bf af layer band clip_ix
+    end
+  end
+  return tlen
+end
+
+fn __smb_ensure_ct_font (br:UiSceneMetalBridge) -> UiFont effects(read,write,alloc,io)
+  if br == 0 || br.plat == 0; return 0; end
+  if br.font_ct != 0 && br.font_ct_scale == br.scale
+    return br.font_ct
+  end
+  if br.font_ct != 0
+    ui_macos_font_close br.font_ct
+    br.font_ct = 0
+  end
+  pt_sz = 13.0 * (f64_from_f32 br.scale)
+  br.font_ct       = ui_macos_font_open br.plat "Helvetica" 9 pt_sz
+  br.font_ct_scale = br.scale
+  return br.font_ct
+end
+
+fn __smb_emit_coretext (br:UiSceneMetalBridge, fl:UiFrameBuffers, tp:i64, tlen:i64, x:i64, y:i64, fscale:i64, rgba:i64, layer:i64, band:i64, clip_ix:i64) -> i64 effects(read,write,alloc,io)
+  if tp == 0 || tlen <= 0; return 0; end
+  f:UiFont = __smb_ensure_ct_font br
+  if f == 0
+    return __smb_emit_bitmap_text br fl tp tlen x y fscale rgba layer band clip_ix
+  end
+  rf = __smb_u8_f32 (ui_color_r rgba)
+  gf = __smb_u8_f32 (ui_color_g rgba)
+  bf = __smb_u8_f32 (ui_color_b rgba)
+  af = __smb_u8_f32 (ui_color_a rgba)
+
+  // Lookup cached CoreText string in GPU atlas (0 CoreText re-rasterization on warm frames!)
+  ks:vec = br.ct_keys
+  u0s:vec = br.ct_u0; v0s:vec = br.ct_v0; uws:vec = br.ct_uw; vhs:vec = br.ct_vh
+  wps:vec = br.ct_w_pt; hps:vec = br.ct_h_pt; aps:vec = br.ct_asc_pt
+  n_k = vec_len ks
+  for i in 0..n_k
+    kb:bytes = ks[i]
+    if (bytes_len kb) == tlen && (mem_eq (bytes_ptr kb) tp tlen) != 0
+      br.ct_cache_hits = br.ct_cache_hits + 1
+      u0 = f32_from_bits u0s[i]; v0 = f32_from_bits v0s[i]
+      uw = f32_from_bits uws[i]; vh = f32_from_bits vhs[i]
+      wp = f32_from_bits wps[i]; hp = f32_from_bits hps[i]
+      ui_frame_push_glyph fl (f32_from_i64 x) (f32_from_i64 y) wp hp u0 v0 uw vh rf gf bf af layer band clip_ix
+      return 1
+    end
+  end
+
+  // Cache miss: rasterize once at physical Retina scale into atlas
+  m = alloc UiTextMetrics
+  if (ui_macos_text_measure f tp tlen m) != UI_OK; return 0; end
+  bw = (i64_from_f64 m.width) + 6
+  asc_i = (i64_from_f64 f.ascent) + 2
+  desc_i = (i64_from_f64 f.descent) + 2
+  bh = asc_i + desc_i
+  if bw < 2; bw = 2; end
+  if bh < 2; bh = 2; end
+
+  mr:UiMetalRenderer = br.mr
+  if mr.atlas_x + bw + 1 >= 512
+    mr.atlas_x = 1
+    mr.atlas_y = mr.atlas_y + mr.atlas_row_h + 1
+    mr.atlas_row_h = 0
+  end
+  if mr.atlas_y + bh + 1 >= 512
+    // Atlas full: gracefully fall back to bitmap atlas
+    return __smb_emit_bitmap_text br fl tp tlen x y fscale rgba layer band clip_ix
+  end
+
+  ax = mr.atlas_x; ay = mr.atlas_y
+  mr.atlas_x = ax + bw + 1
+  if bh > mr.atlas_row_h; mr.atlas_row_h = bh; end
+
+  tmp:UiFramebuffer = ui_fb_new bw bh
+  ui_fb_clear tmp (ui_rgba 0 0 0 0)
+  ui_macos_text_draw f tmp tp tlen 2.0 (f64_from_i64 asc_i) 1.0 1.0 1.0 1.0
+
+  reg = alloc MetalRegion
+  reg.ox = ax; reg.oy = ay; reg.oz = 0
+  reg.w  = bw; reg.h  = bh; reg.d  = 1
+  mc:MetalCtx = mr.mctx
+  ffi_call(mc.fn_msg_send, mr.atlas_tex, mr.sel_replace_reg, reg, 0, (bytes_ptr tmp.pixels), tmp.stride)
+
+  inv = 1.0f32 / 512.0f32
+  inv_sc = 1.0f32 / br.scale
+  u0 = (f32_from_i64 ax) * inv
+  v0 = (f32_from_i64 ay) * inv
+  uw = (f32_from_i64 bw) * inv
+  vh = (f32_from_i64 bh) * inv
+  wp = (f32_from_i64 bw) * inv_sc
+  hp = (f32_from_i64 bh) * inv_sc
+  ap = (f32_from_i64 asc_i) * inv_sc
+
+  kb_new = bytes_new tlen
+  bytes_push kb_new tp tlen
+  vec_push ks kb_new
+  vec_push u0s (f32_bits u0); vec_push v0s (f32_bits v0)
+  vec_push uws (f32_bits uw); vec_push vhs (f32_bits vh)
+  vec_push wps (f32_bits wp); vec_push hps (f32_bits hp)
+  vec_push aps (f32_bits ap)
+  br.ct_cache_misses = br.ct_cache_misses + 1
+
+  ui_frame_push_glyph fl (f32_from_i64 x) (f32_from_i64 y) wp hp u0 v0 uw vh rf gf bf af layer band clip_ix
+  return 1
+end
+
+// Translate a laid-out `UiScene` (its `sc.dl` + `sc.marks`) into `br.fl` (`UiFrameBuffers`)
+// ready for Apple Metal GPU rendering at `br.scale` (1.0 or 2.0 Retina).
+fn ui_scene_metal_encode (br:UiSceneMetalBridge, sc:UiScene) -> i64 effects(read,write,alloc,io)
+  if br == 0 || sc == 0; return UI_ERR_INVALID_ARG; end
+  th = ui_scene_theme sc
+  ui_build_draw_list sc.ui sc.dl th.bg
+
+  dl:UiSwDrawList = sc.dl
+  fl:UiFrameBuffers = br.fl
+  ui_frame_buffers_clear fl sc.width sc.height (__smb_u8_f32 (ui_color_r th.bg)) (__smb_u8_f32 (ui_color_g th.bg)) (__smb_u8_f32 (ui_color_b th.bg)) (__smb_u8_f32 (ui_color_a th.bg))
+  fl.scale = br.scale
+
+  // 1. Copy deduplicated rounded-rect clips 1:1
+  cx_v:vec = dl.clip_x; cy_v:vec = dl.clip_y; cw_v:vec = dl.clip_w; ch_v:vec = dl.clip_h; cr_v:vec = dl.clip_r
+  for ci in 0..(dl.clip_cnt)
+    rf = f32_from_i64 cr_v[ci]
+    ui_frame_push_clip fl (f32_from_i64 cx_v[ci]) (f32_from_i64 cy_v[ci]) (f32_from_i64 cw_v[ci]) (f32_from_i64 ch_v[ci]) rf rf rf rf
+  end
+
+  // 2. Translate every UI_CMD_* in `sc.dl` in exact SW bucket/emission order!
+  //    Within each layer (0=base, 1=overlay), track a monotonic GPU band so that a later quad
+  //    (e.g. a toast/card/popover overlay) ALWAYS renders strictly above earlier text/glyphs
+  //    even when both originated in the same SW draw band!
+  ly_v:vec = dl.cmd_layer; bd_v:vec = dl.cmd_band; kd_v:vec = dl.cmd_kind; cl_v:vec = dl.cmd_clip_ix
+  x0_v:vec = dl.cmd_x0; y0_v:vec = dl.cmd_y0; x1_v:vec = dl.cmd_x1; y1_v:vec = dl.cmd_y1
+  x2_v:vec = dl.cmd_x2; y2_v:vec = dl.cmd_y2
+  c1_v:vec = dl.cmd_color; c2_v:vec = dl.cmd_color2
+  a0_v:vec = dl.cmd_aux0; a1_v:vec = dl.cmd_aux1; a2_v:vec = dl.cmd_aux2
+  bh_v:vec = dl.band_head; cn_v:vec = dl.cmd_next
+  decl:UiDecl = sc.ui.decl
+  tbuf:bytes = decl.text_buf
+  tbuf_p = bytes_ptr tbuf
+  tbuf_n = bytes_len tbuf
+
+  for ly_it in 0..2
+    cur_bd = 0
+    saw_fg = 0 // 1 if text/glyph/stroke emitted in `cur_bd`; next quad bumps `cur_bd`
+    for sw_bd in 0..256
+      idx = bh_v[(ly_it * 256) + sw_bd]
+      while idx >= 0
+        k = kd_v[idx]
+        ly = ly_it
+        cix = cl_v[idx]
+        col = c1_v[idx]; col2 = c2_v[idx]
+        if (k == UI_CMD_QUAD || k == UI_CMD_CIRCLE || k == UI_CMD_IMAGE || k == UI_CMD_TRI) && saw_fg != 0
+          if cur_bd < 248; cur_bd += 1; end
+          saw_fg = 0
+        end
+        bd = cur_bd
+        if k == UI_CMD_QUAD
+          x = x0_v[idx]; y = y0_v[idx]; w = x1_v[idx]; h = y1_v[idx]
+          rad = x2_v[idx]; bw = y2_v[idx]
+          ui_frame_push_quad_styled fl (f32_from_i64 x) (f32_from_i64 y) (f32_from_i64 w) (f32_from_i64 h) (f32_from_i64 rad) UI_QUAD_SOLID (f32_from_i64 bw) (__smb_u8_f32 (ui_color_r col2)) (__smb_u8_f32 (ui_color_g col2)) (__smb_u8_f32 (ui_color_b col2)) (__smb_u8_f32 (ui_color_r col)) (__smb_u8_f32 (ui_color_g col)) (__smb_u8_f32 (ui_color_b col)) (__smb_u8_f32 (ui_color_a col)) 0.0f32 0.0f32 0.0f32 0.0f32 ly bd cix
+        elif k == UI_CMD_TEXT
+          toff = a0_v[idx]; tlen = a1_v[idx]; fsc = a2_v[idx]
+          if tlen > 0 && toff >= 0 && (toff + tlen) <= tbuf_n
+            if br.text_mode == UI_SCENE_METAL_TEXT_CORETEXT
+              __smb_emit_coretext br fl (tbuf_p + toff) tlen x0_v[idx] y0_v[idx] fsc col ly bd cix
+            else
+              __smb_emit_bitmap_text br fl (tbuf_p + toff) tlen x0_v[idx] y0_v[idx] fsc col ly bd cix
+            end
+            saw_fg = 1
+          end
+        elif k == UI_CMD_STROKE
+          x0 = x0_v[idx]; y0 = y0_v[idx]; x1 = x1_v[idx]; y1 = y1_v[idx]
+          sw = if a0_v[idx] > 0 then a0_v[idx] else 1 end
+          mx = ((f32_from_i64 x0) + (f32_from_i64 x1)) * 0.5f32
+          my = ((f32_from_i64 y0) + (f32_from_i64 y1)) * 0.5f32
+          ui_frame_push_stroke fl (f32_from_i64 x0) (f32_from_i64 y0) mx my (f32_from_i64 x1) (f32_from_i64 y1) (f32_from_i64 sw) 1.0f32 (__smb_u8_f32 (ui_color_r col)) (__smb_u8_f32 (ui_color_g col)) (__smb_u8_f32 (ui_color_b col)) (__smb_u8_f32 (ui_color_a col)) ly bd cix
+          saw_fg = 1
+        elif k == UI_CMD_BEZIER
+          sw = if a0_v[idx] > 0 then a0_v[idx] else 1 end
+          ft = if a2_v[idx] > 0 then a2_v[idx] else 1 end
+          ui_frame_push_stroke fl (f32_from_i64 x0_v[idx]) (f32_from_i64 y0_v[idx]) (f32_from_i64 x1_v[idx]) (f32_from_i64 y1_v[idx]) (f32_from_i64 x2_v[idx]) (f32_from_i64 y2_v[idx]) (f32_from_i64 sw) (f32_from_i64 ft) (__smb_u8_f32 (ui_color_r col)) (__smb_u8_f32 (ui_color_g col)) (__smb_u8_f32 (ui_color_b col)) (__smb_u8_f32 (ui_color_a col)) ly bd cix
+          saw_fg = 1
+        elif k == UI_CMD_TRI
+          ui_frame_push_tri fl (f32_from_i64 x0_v[idx]) (f32_from_i64 y0_v[idx]) (f32_from_i64 x1_v[idx]) (f32_from_i64 y1_v[idx]) (f32_from_i64 x2_v[idx]) (f32_from_i64 y2_v[idx]) (__smb_u8_f32 (ui_color_r col)) (__smb_u8_f32 (ui_color_g col)) (__smb_u8_f32 (ui_color_b col)) (__smb_u8_f32 (ui_color_a col)) ly bd cix
+        elif k == UI_CMD_CIRCLE
+          cx = x0_v[idx]; cy = y0_v[idx]; r = x1_v[idx]; bw = y1_v[idx]
+          if r > 0
+            fr = if bw > 0 then 0.0f32 else (__smb_u8_f32 (ui_color_a col)) end
+            ui_frame_push_quad_styled fl (f32_from_i64 (cx - r)) (f32_from_i64 (cy - r)) (f32_from_i64 (r * 2)) (f32_from_i64 (r * 2)) (f32_from_i64 r) UI_QUAD_SOLID (f32_from_i64 bw) (__smb_u8_f32 (ui_color_r col)) (__smb_u8_f32 (ui_color_g col)) (__smb_u8_f32 (ui_color_b col)) (__smb_u8_f32 (ui_color_r col)) (__smb_u8_f32 (ui_color_g col)) (__smb_u8_f32 (ui_color_b col)) fr 0.0f32 0.0f32 0.0f32 0.0f32 ly bd cix
+          end
+        elif k == UI_CMD_IMAGE
+          sw_tid = a0_v[idx]
+          if sw_tid > 0 && sw_tid <= 64 && sc.tex_store != 0
+            mtid = br.tex_map[sw_tid]
+            if mtid == 0
+              img_fb:UiFramebuffer = ui_sw_tex_get sc.tex_store sw_tid
+              if img_fb != 0
+                mtid = ui_metal_image_upload br.mr img_fb
+                br.tex_map[sw_tid] = mtid
+              end
+            end
+            if mtid > 0
+              u0 = (f32_from_i64 ((x2_v[idx] >> 16) & 65535)) / 1024.0f32
+              v0 = (f32_from_i64 (x2_v[idx] & 65535)) / 1024.0f32
+              u1 = (f32_from_i64 ((y2_v[idx] >> 16) & 65535)) / 1024.0f32
+              v1 = (f32_from_i64 (y2_v[idx] & 65535)) / 1024.0f32
+              ui_frame_push_image_tinted fl (f32_from_i64 x0_v[idx]) (f32_from_i64 y0_v[idx]) (f32_from_i64 x1_v[idx]) (f32_from_i64 y1_v[idx]) u0 v0 u1 v1 (__smb_u8_f32 (ui_color_r col)) (__smb_u8_f32 (ui_color_g col)) (__smb_u8_f32 (ui_color_b col)) (__smb_u8_f32 (ui_color_a col)) mtid ly bd cix
+            end
+          end
+        end
+        idx = cn_v[idx]
+      end
+    end
+  end
+
+  // 3. Apply local UiPaintMarks (overlay band 250..251)
+  pm = sc.marks
+  if pm != 0 && pm.count > 0
+    pk:vec = pm.kind; px:vec = pm.x; py:vec = pm.y; pw:vec = pm.w; ph:vec = pm.h
+    pr:vec = pm.radius; pc:vec = pm.rgba; pto:vec = pm.txt_off; ptl:vec = pm.txt_len
+    ptp = bytes_ptr pm.txt_buf
+    for i in 0..(pm.count)
+      c = pc[i]
+      if pk[i] == UI_PAINT_RECT
+        ui_frame_push_quad fl (f32_from_i64 px[i]) (f32_from_i64 py[i]) (f32_from_i64 pw[i]) (f32_from_i64 ph[i]) (f32_from_i64 pr[i]) (__smb_u8_f32 (ui_color_r c)) (__smb_u8_f32 (ui_color_g c)) (__smb_u8_f32 (ui_color_b c)) (__smb_u8_f32 (ui_color_a c)) 0 250 (-1)
+      elif pk[i] == UI_PAINT_TEXT && ptl[i] > 0
+        if br.text_mode == UI_SCENE_METAL_TEXT_CORETEXT
+          __smb_emit_coretext br fl (ptp + pto[i]) ptl[i] px[i] py[i] 1 c 0 251 (-1)
+        else
+          __smb_emit_bitmap_text br fl (ptp + pto[i]) ptl[i] px[i] py[i] 1 c 0 251 (-1)
+        end
+      end
+    end
+  end
+
+  br.last_quads   = fl.quad_count
+  br.last_glyphs  = fl.glyph_count
+  br.last_strokes = fl.stroke_count
+  return UI_OK
+end
+
+// Render `sc` through Apple Metal GPU offscreen and read back physical RGBA8 pixels into `out_fb`.
+fn ui_scene_metal_render_offscreen (br:UiSceneMetalBridge, sc:UiScene, out_fb:UiFramebuffer) -> i64 effects(read,write,alloc,io)
+  if br == 0 || sc == 0 || out_fb == 0; return UI_ERR_INVALID_ARG; end
+  rc = ui_scene_metal_encode br sc
+  if rc != UI_OK; return rc; end
+  rc = ui_metal_render_offscreen br.mr br.fl out_fb
+  if rc == UI_OK; br.frames_rendered = br.frames_rendered + 1; end
+  return rc
+end
+
+// Render `sc` directly into an attached `CAMetalLayer` on `win` (at native Retina scale!).
+fn ui_scene_metal_present_window (br:UiSceneMetalBridge, sc:UiScene, opt_readback_fb:UiFramebuffer) -> i64 effects(read,write,alloc,io)
+  if br == 0 || sc == 0; return UI_ERR_INVALID_ARG; end
+  rc = ui_scene_metal_encode br sc
+  if rc != UI_OK; return rc; end
+  rc = ui_metal_present_window br.mr br.fl opt_readback_fb
+  if rc == UI_OK; br.frames_rendered = br.frames_rendered + 1; end
+  return rc
+end

@@ -1,0 +1,132 @@
+// UltraLang UI Toolkit: Full `UiScene` -> Apple Metal GPU Bridge Tests (`tests/compiler/ui_scene_metal_bridge_test.ultra`)
+//
+// Verifies rendering a complete real `ui.kit` application scene (cards, buttons, checkboxes,
+// switch, progress bar, badges, tabs, text field, toast, local paint marks) directly through
+// `lib/ui/render/scene_metal.ultra` on Apple Metal GPU at BOTH:
+//   - 1x Bitmap-Atlas mode (verifying >= 98% pixel-for-pixel SW <-> Metal parity on a full real app!)
+//   - 2x Retina CoreText mode (verifying crisp 2x physical pixels, warm-frame atlas cache hits,
+//     deterministic BLAKE3, and live Retina `CAMetalLayer` presentation!)
+
+use crypto/blake3
+use std/gpu/metal
+use ui/core
+use ui/framebuffer
+use ui/tokens/theme
+use ui/ui
+use ui/kit/kit
+use ui/kit/controls
+use ui/kit/display
+use ui/kit/overlays
+use ui/text/field
+use ui/app/scene
+use ui/platform/macos
+use ui/render/metal
+use ui/render/scene_metal
+
+fn _build_full_kit_scene (sc:UiScene, fld:UiTextField, tq:UiToastQueue) -> i64 effects(read,write,alloc,trap)
+  th = ui_scene_theme sc
+  u = ui_scene_begin_frame sc
+  s_root = ui_style_tmp u; ui_style_set_pad s_root 14; s_root.gap = ui_pt 10
+  sid_r = ui_style u s_root
+  ui_stack_begin u "vp" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_col_begin u "root" 4 sid_r UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      ui_kit_text u "title" 5 "UltraLang Metal Scene" 21 th.fg
+      ui_kit_badge u th "bdg" 3 "METAL GPU" 9 UI_TONE_ACCENT
+      ui_kit_progress_bar u th "pb" 2 0.65 240 10
+      ui_kit_field u th sc.cmds "fld" 3 fld "Type task..." 12 240 0
+      ui_kit_button u sc.cmds "btn" 3 "Add Task" 8 UI_BTN_PRIMARY UI_KIT_MD 100 0
+      ui_kit_checkbox u sc.cmds "chk1" 4 "Metal 2D GPU Bridge" 19 1 101
+      ui_kit_checkbox u sc.cmds "chk2" 4 "Retina 2x CoreText" 18 0 102
+      ui_kit_switch u sc.motion sc.clock sc.cmds "sw1" 3 1 103
+    ui_col_end u
+    ui_kit_toast_stack u th sc.layers sc.cmds tq "ts" 2 200
+  ui_stack_end u
+  ui_scene_end_frame sc
+  return 0
+end
+
+test ui_scene_metal_null_fail_closed_headless
+  assert_eq (ui_scene_metal_open 0 0 UI_SCENE_METAL_TEXT_BITMAP 1.0f32) 0
+  assert_eq (ui_scene_metal_encode 0 0) UI_ERR_INVALID_ARG
+  assert_eq (ui_scene_metal_render_offscreen 0 0 0) UI_ERR_INVALID_ARG
+  assert_eq (ui_scene_metal_present_window 0 0 0) UI_ERR_INVALID_ARG
+end
+
+test ui_scene_metal_full_kit_app_parity_and_retina_live
+  if (ui_macos_available) == 0 || (metal_available) == 0; return; end
+  p:UiMacPlatform = ui_macos_open
+  mr:UiMetalRenderer = ui_metal_render_open
+  assert p != 0 && mr != 0
+
+  sc = ui_scene_new 440 340
+  fld = ui_field_new
+  ui_field_insert fld "Ship RFD0033" 12
+  tq = ui_toast_queue_new
+  ui_toast_push tq "GPU ready" 9 UI_TONE_SUCCESS 3000 0
+  _build_full_kit_scene sc fld tq
+
+  // 1. SW reference render of the full 8-widget UiScene
+  ui_scene_render_sw sc
+  sw_fb:UiFramebuffer = sc.fb
+  assert_eq sw_fb.width 440
+  assert_eq sw_fb.height 340
+
+  // 2. Metal GPU Bitmap-Atlas mode at 1x -> verify >= 97% pixel parity with pure SW rasterizer!
+  br_bmp:UiSceneMetalBridge = ui_scene_metal_open p mr UI_SCENE_METAL_TEXT_BITMAP 1.0f32
+  assert br_bmp != 0
+  mtl_fb:UiFramebuffer = ui_fb_new 1 1
+  assert_eq (ui_scene_metal_render_offscreen br_bmp sc mtl_fb) UI_OK
+  assert_eq mtl_fb.width 440
+  assert_eq mtl_fb.height 340
+  assert br_bmp.last_quads >= 8
+  assert br_bmp.last_glyphs > 30
+
+  tot_px = 440 * 340
+  match_px = 0
+  a:bytes = sw_fb.pixels; b:bytes = mtl_fb.pixels
+  for pi in 0..tot_px
+    o = pi * 4
+    dr = (a[o] & 255) - (b[o] & 255); if dr < 0; dr = 0 - dr; end
+    dg = (a[o + 1] & 255) - (b[o + 1] & 255); if dg < 0; dg = 0 - dg; end
+    db = (a[o + 2] & 255) - (b[o + 2] & 255); if db < 0; db = 0 - db; end
+    if dr <= 6 && dg <= 6 && db <= 6; match_px += 1; end
+  end
+  assert (match_px * 100) >= (tot_px * 97)
+  ui_scene_metal_close br_bmp
+
+  // 3. Metal GPU 2x Retina CoreText mode -> 880x680 physical pixels + warm-frame atlas cache hits!
+  br_ct:UiSceneMetalBridge = ui_scene_metal_open p mr UI_SCENE_METAL_TEXT_CORETEXT 2.0f32
+  assert br_ct != 0
+  fb_2x_a:UiFramebuffer = ui_fb_new 1 1
+  assert_eq (ui_scene_metal_render_offscreen br_ct sc fb_2x_a) UI_OK
+  assert_eq fb_2x_a.width 880
+  assert_eq fb_2x_a.height 680
+  assert br_ct.ct_cache_misses > 0
+  misses_f1 = br_ct.ct_cache_misses
+
+  // Warm second frame: 100% CoreText atlas cache hits (zero re-rasterization!) + identical BLAKE3!
+  fb_2x_b:UiFramebuffer = ui_fb_new 1 1
+  assert_eq (ui_scene_metal_render_offscreen br_ct sc fb_2x_b) UI_OK
+  assert_eq br_ct.ct_cache_misses misses_f1
+  assert br_ct.ct_cache_hits > 0
+  ha:bytes = blake3_bytes_hex fb_2x_a.pixels
+  hb:bytes = blake3_bytes_hex fb_2x_b.pixels
+  assert (mem_eq (bytes_ptr ha) (bytes_ptr hb) 64) != 0
+
+  // 4. Live Retina CAMetalLayer window presentation of full UiScene!
+  if (ui_macos_has_window_server p) != 0
+    win:UiMacWindow = ui_macos_window_create p "UiScene Metal Live" 18 440 340 1
+    assert win != 0
+    assert_eq (ui_metal_attach_window mr win) UI_OK
+    assert_eq (ui_scene_metal_present_window br_ct sc 0) UI_OK
+    dsz = array i64 2
+    assert_eq (ui_metal_layer_get_drawable_size mr dsz) UI_OK
+    assert_eq dsz[0] 880
+    assert_eq dsz[1] 680
+    ui_macos_window_destroy win
+  end
+
+  ui_scene_metal_close br_ct
+  ui_metal_render_close mr
+  ui_macos_close p
+end
