@@ -35,16 +35,16 @@ Slice 3a adds **2D/3D grid intrinsics** (`gpu_{global_id,tid,gid,gsize,grid}_{x,
 | `max` | **0 ULP** (`0`) | **0 ULP** (`0`) | **0 ULP** (`max.f32`, IEEE `maxNum`) |
 | `fma` / `mad` | **0 ULP** (`1.86e-6`) | **0 ULP** (`1.86e-6`) | **0 ULP** (`fma.rn.f32`, single-rounded) |
 | `clamp` | **0 ULP** (`0`) | **0 ULP** (`0`) | **0 ULP** (`max.f32` + `min.f32`) |
-| `sin` | **2 ULP** (`8.76e-8`) | **2 ULP** (`8.76e-8`) | **0 ULP** interp (`sin.approx.f32`: ~1–2 ULP for `\|x\| ≤ 2π`; degrades at large `\|x\|`) |
-| `cos` | **2 ULP** (`1.02e-7`) | **2 ULP** (`1.02e-7`) | **0 ULP** interp (`cos.approx.f32`: ~1–2 ULP for `\|x\| ≤ 2π`; degrades at large `\|x\|`) |
-| `tan` | **2 ULP** (`1.44e-6`) | **2 ULP** (`8.55e-6`) | **1 ULP** interp (`sin.approx / cos.approx`; ~2–4 ULP near `\|x\| ≤ 2π`) |
+| `sin` | **2 ULP** (`8.76e-8`) | **2 ULP** (`8.76e-8`) | **1 ULP** interp to `\|x\| ≤ 100,000` (3-part `π/2` Cody-Waite FMA + `sin.approx.f32`: ~1–2 ULP HW) |
+| `cos` | **2 ULP** (`1.02e-7`) | **2 ULP** (`1.02e-7`) | **1 ULP** interp to `\|x\| ≤ 100,000` (3-part `π/2` Cody-Waite FMA + `cos.approx.f32`: ~1–2 ULP HW) |
+| `tan` | **2 ULP** (`1.44e-6`) | **2 ULP** (`8.55e-6`) | **1 ULP** interp (reduced `sin / cos`; ~2–4 ULP HW) |
 | `exp` (`x ≤ 50`) | **27 ULP** (`1.8e-6` rel) | **44 ULP** (`2.9e-6` rel) | **44 ULP** interp (`ex2.approx(x·log2(e))`, WGSL bound `3+2\|x\|` ULP) |
 | `log` | **2 ULP** (`4.30e-7`) | **2 ULP** (`4.30e-7`) | **1 ULP** interp (`lg2.approx(x)·ln(2)`: ~2–3 ULP on HW) |
 | `pow` (`a>0`) | **1 ULP** (`4.82e-5`) | **9 ULP** (`3.88e-4`) | **4 ULP** interp (`ex2(lg2(a)·b)`: ~4–8 ULP on HW) |
-| `tanh` | **2 ULP** (`9.62e-8`) | **906 ULP** near `1e-4` (`1.42e-7` abs; `≤ 2 ULP` for `\|x\| ≥ 0.1`) | **906 ULP** near `1e-4` (`8.50e-8` abs via `(e^{2x}-1)/(e^{2x}+1)`) |
-| `atan2` (4Q) | **1 ULP** (`2.03e-7`) | **3 ULP** (`2.21e-7`) | **1,741 ULP** (`2.97e-5` abs; branchless deg-7 minimax polynomial) |
+| `tanh` | **2 ULP** (`9.62e-8`) | **906 ULP** near `1e-4` (`1.42e-7` abs; `≤ 2 ULP` for `\|x\| ≥ 0.1`) | **3 ULP** (`8.50e-8` abs; `\|x\| < 0.125` Taylor + clamped `ex2` + `NaN` guard) |
+| `atan2` (4Q) | **1 ULP** (`2.03e-7`) | **3 ULP** (`2.21e-7`) | **1 ULP** (`2.01e-7` abs; deg-17 Remez minimax + IEEE-754 bit-sign/`Inf`/`NaN`) |
 
-> **Large trig range reduction (`|x| ∈ {100, 1000, 10000}`):** Both **Metal** (`metal::precise::sin`/`cos`) and **WGSL** achieve **0–1 ULP** up to `|x| = 10,000`. On real NVIDIA GPUs, PTX's `sin.approx.f32`/`cos.approx.f32` use fast SFU range reduction; kernels needing high accuracy at `|x| ≫ 2π` on PTX should reduce modulo `2π` explicitly.
+> **Large trig range reduction (`|x| ∈ {100, 1000, 10000, 100000}`):** **Metal** (`metal::precise::sin`/`cos`), **WGSL**, and **PTX** (3-part `π/2` Cody-Waite FMA reduction with 60-digit constants) all achieve **0–1 ULP** out to `|x| ≤ 100,000` (and `1 ULP` in `f32` FMA out to `|x| = 10^6`). On PTX, accuracy only degrades once `|k| = |round(x · 2/π)| > 2^23` (`|x| > 1.32 × 10^7`, where `cvt.rn.f32.s32` loses exact integer representation) or `|k| > 2^31 - 1` (`|x| > 3.37 × 10^9`, where `cvt.rni.s32.f32` saturates).
 
 ### 1.2 Edge-Case Behavior Matrix
 
@@ -56,18 +56,23 @@ Slice 3a adds **2D/3D grid intrinsics** (`gpu_{global_id,tid,gid,gsize,grid}_{x,
 | `floor`/`ceil` on `±0.0`, `±1e-6`, `±1.5` | Exact IEEE-754 | Exact IEEE-754 | Exact IEEE-754 |
 | Subnormals `±1e-40` | Flushed to `±0.0` (Apple GPU FTZ) | Flushed to `±0.0` (Apple GPU FTZ) | Preserved in interp; FTZ depends on PTX mode |
 | `tanh(88)`, `tanh(100)`, `tanh(+Inf)` | **`1.0`** | **`1.0`** *(fixed in audit!)* | **`1.0`** |
-| `tanh(NaN)` | **`NaN`** | **`NaN`** *(fixed in audit!)* | `-1.0` (PTX `min`/`max` suppress `NaN`) |
-| `atan2(0, 0)` | `0.0` | `NaN` | `0.0` |
-| `atan2(0, -1)` / `atan2(-0, -1)` | `+π` / `-π` | `+π` / `+π` | `+π` / `+π` |
-| `atan2(+Inf, 1)` / `atan2(NaN, 1)` | `+π/2` / `NaN` | `+π/2` / `NaN` | `+π/2` / finite *(PTX `min`/`max` suppress `NaN`)* |
+| `tanh(NaN)` | **`NaN`** | **`NaN`** *(fixed in audit!)* | **`NaN`** *(fixed with `setp.neu` guard!)* |
+| `atan2(±0, ±0)` | `0.0` | `NaN` | Exact IEEE-754 (`±0.0` / `±π`) |
+| `atan2(0, -1)` / `atan2(-0, -1)` | `+π` / `-π` | `+π` / `+π` | **`+π` / `-π`** *(exact bit sign)* |
+| `atan2(±Inf, ±Inf)` | `±π/4` / `±3π/4` | `NaN` | **`±π/4` / `±3π/4`** *(exact IEEE-754)* |
+| `atan2(+Inf, 1)` / `atan2(NaN, 1)` | `+π/2` / `NaN` | `+π/2` / `NaN` | **`+π/2` / `NaN`** *(exact IEEE-754)* |
 | `pow(0, 0)` / `pow(-2, 2)` / `pow(-2, 0.5)` | `1.0` / `4.0` / `NaN` | `1.0` / `4.0` / `NaN` | `NaN` / `NaN` / `NaN` *(via `ex2(lg2(x)·y)`; `x > 0` domain)* |
 | `clamp(3, 5, 1)` (`min > max`) | `1.0` (`min(max(x,5),1)`) | `1.0` (`min(max(x,5),1)`) | `1.0` (`min(max(x,5),1)`) |
 | `min(NaN, v)` / `max(NaN, v)` | `v` / `v` (IEEE `minNum`/`maxNum`) | `v` / `v` (IEEE `minNum`/`maxNum`) | `v` / `v` (IEEE `minNum`/`maxNum`) |
 
-### 1.3 Bug Found & Fixed During Audit
+### 1.3 Bugs Found & Fixed During Audit
 - **WGSL `tanh(x)` overflow on Apple Metal/Naga (`lib/compiler/wgsl.ultra`):**
   - Raw WGSL `tanh(x)` is lowered by Naga on macOS to Apple's fast-math `metal::tanh(x)`, which computes `(exp(2x)-1)/(exp(2x)+1)` and overflows to **`NaN`** for all `x > 44.36` (including `tanh(88)`, `tanh(100)`, and `tanh(+Infinity)`).
-  - **Fix:** `lib/compiler/wgsl.ultra` now emits `select(tanh(clamp(x, -20.0f, 20.0f)), x, (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u)` — clamping to `[-20, 20]` (where `tanh(±20) == ±1.0f32` exact) while using an integer-bit `NaN` check that fast-math cannot fold away. Verified live on Deno WebGPU: `tanh(88) = 1.0`, `tanh(+Inf) = 1.0`, `tanh(-Inf) = -1.0`, `tanh(NaN) = NaN`, zero Naga diagnostics, and **0 tokens** added to `same-files[681]`.
+  - **Fix:** `lib/compiler/wgsl.ultra` now emits `select(tanh(clamp(x, -20.0f, 20.0f)), x, (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u)` — clamping to `[-20, 20]` (where `tanh(±20) == ±1.0f32` exact) while using an integer-bit `NaN` check that fast-math cannot fold away. Verified live on Deno WebGPU: `tanh(88) = 1.0`, `tanh(+Inf) = 1.0`, `tanh(-Inf) = -1.0`, `tanh(NaN) = NaN`, zero Naga diagnostics.
+- **PTX `tanh(NaN)`, `atan2` accuracy & edges, and large-argument trig (`lib/compiler/ptx.ultra`):**
+  - **`tanh`:** Added `setp.neu.f32` `NaN` guard + `|x| < 0.125` 2-term odd Taylor polynomial (`max_ulp: 906 → 3`, `tanh(NaN): -1.0 → NaN`, `tanh(±88/±Inf) == ±1.0`).
+  - **`atan2`:** Replaced degree-7 polynomial with degree-17 Remez minimax `fma.rn.f32` polynomial + bit-level sign extraction and explicit `0/0`, `Inf/Inf`, and `NaN` handling (`max_ulp: 1,741 → 1`, `max_abs: 2.97e-5 → 2.01e-7`, all 16 IEEE-754 signed-zero/Inf/NaN cases exact).
+  - **Large trig (`sin`/`cos`/`tan`):** Added 3-part `π/2` Cody-Waite FMA range reduction (`max_ulp = 1` out to `|x| ≤ 100,000`, `±Inf`/`NaN → NaN`).
 
 ### 1.4 2D/3D Grids & Partial Workgroups
 All 15 grid intrinsics (`gpu_{global_id,tid,gid,gsize,grid}_{x,y,z}`) were audited on non-divisible grids with `0x5A5A5A5A` out-of-bounds sentinels:

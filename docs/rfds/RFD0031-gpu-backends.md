@@ -97,7 +97,7 @@ Inside `kernel fn`, standard math intrinsics (bare names or `gpu_*`-prefixed ali
   - `floor`, `ceil`, `abs`, `min`, `max`, `fma`, `clamp`, and `sqrt` are 0–1 ULP across all backends (`fma` is true hardware single-rounded fused multiply-add, verified via catastrophic cancellation).
   - Metal (`metal::precise::*`) achieves ≤ 2 ULP on all trig/log/tanh/atan2 ops (0–1 ULP for large trig up to `|x| = 10,000`).
   - WGSL clamps `tanh` input to `[-20, 20]` with an integer-bit `NaN` guard so `tanh(x)` never overflows to `NaN` on Apple Metal/Naga fast-math for `x > 44.36` while preserving `tanh(NaN) == NaN`.
-  - PTX uses SFU `.approx.f32` instructions (~1–2 ULP on `[-2π, 2π]`, degrading at large `|x|`), a branchless degree-7 minimax `atan2` (`max_abs ≤ 3e-5` across all 4 quadrants), and `ex2(lg2(x)·y)` for `pow` (`x > 0` domain); PTX `min`/`max` follow IEEE `minNum`/`maxNum` (suppressing `NaN` in `tanh(NaN)`/`atan2(NaN, x)`).
+  - PTX uses 3-part `π/2` Cody-Waite FMA range reduction for `sin`/`cos`/`tan` (`≤ 1–2 ULP` out to `|x| ≤ 10^6`, degrading past `|x| > 1.32 × 10^7` where `f32` integer `k` loses exactness), a small-`|x|` Taylor + clamped `ex2` + `setp.neu` `NaN` guard for `tanh` (`≤ 3–4 ULP`, `NaN → NaN`, `±Inf → ±1`), a branchless degree-17 Remez minimax `atan2` with bit-level IEEE-754 `±0`/`±Inf`/`NaN` handling (`≤ 1–2 ULP` across all 4 quadrants), and `ex2(lg2(x)·y)` for `pow` (`x > 0` domain).
 
 ### 3.3 Allowed vs. Forbidden Inside GPU Kernels (Fail-Closed)
 
