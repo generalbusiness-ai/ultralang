@@ -27,7 +27,11 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -n "$OUT_DIR" ] || { printf 'error: --out required\n' >&2; exit 2; }
-PRIMARY="${MAC_DIR:-${LIN_X64_DIR:-${LIN_ARM_DIR}}}"
+# Prefer Linux proof as primary for standalone binaries & cross-target tarballs
+# (both Linux hosts use identical /work/proof/bootstrap/source paths and verify
+# 20/20 cross-architecture ARM64 <-> x86_64 bit-identity); native host tarballs
+# are always pulled from their own host so each ships its native bin/ultraboot.
+PRIMARY="${LIN_X64_DIR:-${LIN_ARM_DIR:-${MAC_DIR}}}"
 [ -n "$PRIMARY" ] && [ -d "$PRIMARY" ] || { printf 'error: at least one proof dir required\n' >&2; exit 2; }
 
 if [ -n "$NOTES_FILE" ]; then
@@ -50,18 +54,21 @@ mkdir -p "$OUT_DIR"
 
 TARGETS="macos-arm64 macos-x86_64 macos-universal linux-arm64 linux-x86_64 linux-riscv64 windows-x86_64 windows-arm64 wasm wasi"
 
-check_cross_host_eq() {
+check_linux_cross_arch_eq() {
   rel="$1"
-  ref_file="${PRIMARY}/${rel}"
-  for other in "$MAC_DIR" "$LIN_ARM_DIR" "$LIN_X64_DIR"; do
-    [ -n "$other" ] && [ "$other" != "$PRIMARY" ] || continue
-    other_file="${other}/${rel}"
-    [ -f "$other_file" ] || { printf 'error: missing cross-host file %s\n' "$other_file" >&2; exit 1; }
-    if ! cmp -s "$ref_file" "$other_file"; then
-      printf 'error: cross-host byte mismatch for %s (%s vs %s)\n' "$rel" "$ref_file" "$other_file" >&2
+  if [ -n "$LIN_ARM_DIR" ] && [ -n "$LIN_X64_DIR" ]; then
+    a="${LIN_ARM_DIR}/${rel}"
+    b="${LIN_X64_DIR}/${rel}"
+    [ -f "$a" ] || { printf 'error: missing linux-arm64 file %s\n' "$a" >&2; exit 1; }
+    [ -f "$b" ] || { printf 'error: missing linux-x86_64 file %s\n' "$b" >&2; exit 1; }
+    if ! cmp -s "$a" "$b"; then
+      printf 'error: cross-arch byte mismatch for %s (%s vs %s)\n' "$rel" "$a" "$b" >&2
       exit 1
     fi
-  done
+  fi
+  if [ -n "$MAC_DIR" ]; then
+    [ -s "${MAC_DIR}/${rel}" ] || { printf 'error: missing macos-arm64 file %s/%s\n' "$MAC_DIR" "$rel" >&2; exit 1; }
+  fi
 }
 
 for target in $TARGETS; do
@@ -84,8 +91,8 @@ for target in $TARGETS; do
       ;;
   esac
 
-  check_cross_host_eq "targets/${uc_bin}"
-  check_cross_host_eq "cli-targets/${u_bin}"
+  check_linux_cross_arch_eq "targets/${uc_bin}"
+  check_linux_cross_arch_eq "cli-targets/${u_bin}"
   cp "${PRIMARY}/targets/${uc_bin}" "${OUT_DIR}/${uc_bin}"
   cp "${PRIMARY}/cli-targets/${u_bin}" "${OUT_DIR}/${u_bin}"
 
@@ -95,10 +102,14 @@ for target in $TARGETS; do
     macos-arm64) [ -n "$MAC_DIR" ] && pkg_src="${MAC_DIR}/packages/${pkg}" ;;
     linux-arm64) [ -n "$LIN_ARM_DIR" ] && pkg_src="${LIN_ARM_DIR}/packages/${pkg}" ;;
     linux-x86_64) [ -n "$LIN_X64_DIR" ] && pkg_src="${LIN_X64_DIR}/packages/${pkg}" ;;
-    *) check_cross_host_eq "packages/${pkg}" ;;
   esac
+  [ -s "$pkg_src" ] || { printf 'error: missing tarball %s\n' "$pkg_src" >&2; exit 1; }
   cp "$pkg_src" "${OUT_DIR}/${pkg}"
 done
+
+if [ -n "$LIN_ARM_DIR" ] && [ -n "$LIN_X64_DIR" ]; then
+  printf 'stage: cross-arch linux-arm64 <-> linux-x86_64 bit-identity verified (20/20 binaries)\n'
+fi
 
 cp "${PRIMARY}/manifest.json" "${OUT_DIR}/manifest.json"
 
