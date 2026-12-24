@@ -10,10 +10,6 @@
 //     `sym_k == 1` => `val(s) <= bytes_len(sym_h) + sym_off`
 //     `sym_k == 2` => `val(s) <= vec_len(sym_h) + sym_off`
 //     Invalidated whenever `sym_h` is reassigned or any potentially shrinking
-//     memory write / non-read-only call executes.
-//
-// Includes an independent post-fixed-point verifier (`ultra_range_verify_fn`)
-// that re-checks every CFG edge `transfer(in[u], edge u->v) <= in[v]`.
 
 use ./ir
 
@@ -121,7 +117,6 @@ fn __ur_min_i64 () effects(pure)
 fn __ur_max_i64 () effects(pure)
   return 9223372036854775807
 
-// Maximum possible byte/element length of a runtime collection allocation (2^48).
 fn __ur_max_coll_len () effects(pure)
   return 281474976710656
 
@@ -156,7 +151,6 @@ fn __ur_i64_mul_ok (a, b) effects(trap)
   if b > 0; return if a >= lo / b then 1 else 0 end; end
   return if a >= hi / b then 1 else 0 end
 
-// Tighten `(lo, hi, zmask)` mutually in-place for slot `s`.
 fn __ur_tighten (s, lo:i64[], hi:i64[], zmask:i64[]) effects(read,write)
   minv = (-9223372036854775807) - 1
   l = lo[s]
@@ -172,11 +166,9 @@ fn __ur_tighten (s, lo:i64[], hi:i64[], zmask:i64[]) effects(read,write)
   end
   if l >= 0
     z = z | minv
-    // Any bit strictly above `h` is guaranteed zero for non-negative `x in [l, h]`.
     if h == 0
       z = -1
     else
-      // Compute smallest (2^k - 1) >= h by smearing bits right.
       m = h
       m = m | (__u_eval_ushr m 1)
       m = m | (__u_eval_ushr m 2)
@@ -238,9 +230,6 @@ fn __ur_inval_sym_handle (h, sym_list:i64[], cur_ver_box:i64[], sym_h:i64[], sym
   cur_ver_box[2] = cnt
   return 0
 
-// Apply one instruction `(op, dst, a, b)` to current abstract state.
-// Also tracks staged `arg_slots` (for builtins) and intra-BB `cmp_*` facts (for branch refinement).
-// Fast zero-alloc check: returns 1 iff `fid` contains at least one `array_alloc` (`bid == 44`).
 fn __ur_has_arr_alloc (u:UltraEnv, fid) effects(read)
   cv:vec = u.code
   fpc:vec = u.fn_pc
@@ -255,9 +244,6 @@ fn __ur_has_arr_alloc (u:UltraEnv, fid) effects(read)
   end
   return 0
 
-// Identify freshly allocated local `array` slots (defined solely by `bid == 44` `array_alloc`,
-// non-parameter, never escaping to calls/builtins/stores/MOVs). Stores to such a slot (`op 38/40/42`)
-// cannot alias or resize any `bytes`/`vec` handle or any distinct fresh array.
 fn __ur_find_fresh_arrays (u:UltraEnv, fid, out_fresh:i64[]) effects(read,write,alloc,trap)
   cv:vec = u.code
   fpc:vec = u.fn_pc
@@ -293,8 +279,6 @@ fn __ur_find_fresh_arrays (u:UltraEnv, fid, out_fresh:i64[]) effects(read,write,
       end
     end
 
-    // Escape checks: only allow `s` as base pointer of ARR_GET (37/39/41) or ARR_SET (38/40/42),
-    // or returned directly (30). Any other read (ARG, MOV, arith, store value, etc.) fails closed.
     if op == 37 || op == 39 || op == 41
       if b >= 0 && b < nl; bad[b] = 1; end
     elif op == 38 || op == 40 || op == 42
@@ -307,7 +291,6 @@ fn __ur_find_fresh_arrays (u:UltraEnv, fid, out_fresh:i64[]) effects(read,write,
       if (op == 54 || op == 58) && a >= 0 && a < nl; bad[a] = 1; end
       if (op == 44 || op == 54 || op == 58) && b >= 0 && b < nl; bad[b] = 1; end
     elif op == 30 || op == 0 || op == 1 || op == 26 || op == 29 || op == 31 || op == 34 || op == 36 || op == 45 || op == 46 || op == 55 || op == 60 || op == 61
-      // No direct slot operands to mark escaping (ARG handled above).
       _ = 0
     else
       if a >= 0 && a < nl; bad[a] = 1; end
@@ -327,10 +310,6 @@ fn __ur_find_fresh_arrays (u:UltraEnv, fid, out_fresh:i64[]) effects(read,write,
   end
   return n_fresh
 
-// Single-predecessor fallthrough local CSE for pure arithmetic and unclobbered `OP_ARR_GET`.
-// Rewrites duplicate expressions (e.g., `vi + vk` across `&&` guards, or `vtable[vj - 1] + 1`
-// across `if` guards) into `OP_MOV` from the dominating result slot so range analysis inherits
-// branch-refined bounds and backends eliminate duplicate loads/adds.
 fn __ur_cse_local_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,trap)
   cv:vec = u.code
   fpc:vec = u.fn_pc
@@ -342,7 +321,6 @@ fn __ur_cse_local_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,tra
   nl = floc[fid]
   if n_insns < 8 || nl <= 0; return 0; end
 
-  // Fast zero-alloc pre-check: skip tiny functions with < 2 CSE-eligible ops.
   cand_cnt = 0
   p_c = s_pc
   while p_c < e_pc
@@ -590,10 +568,6 @@ fn __ur_cse_local_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,tra
     end
   end
 
-  // Dead-MOV copy-prop & dead-const compaction (runs ONLY when CSE fired):
-  // Propagates CSE-created `OP_MOV dst, hit` into same-BB uses when `dst` is a single-def
-  // local temp and `hit` is unmodified through the last use, then compacts dead MOVs/CONSTs
-  // so downstream if-conversion (`csel`/`cmov`) sees minimal 1-insn pure bodies with 0 dead spills.
   if n_cse > 0
     far:vec = u.fn_arity
     arity = far[fid]
@@ -612,13 +586,8 @@ fn __ur_cse_local_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,tra
     first_u = array i64 nl
     last_u_arr = array i64 nl
 
-    // Propagate CSE `OP_MOV dst, hit` in reverse-safe iterative passes (up to 3 passes for chains).
     for pass in 0..3
       prog = 0
-      // Linear O(n_insns) use summary per slot for this pass:
-      //   use_bb[s] == -2: unused
-      //   use_bb[s] >=  0: all uses in single BB with safe opcodes
-      //   use_bb[s] == -1: multi-BB or unsafe opcode (cannot propagate)
       for s in 0..nl
         use_bb[s] = -2
         first_u[s] = n_insns
@@ -704,7 +673,6 @@ fn __ur_cse_local_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,tra
           end
         end
         if ok_prop != 0
-          // Substitute `dst -> hit` in all uses `(i .. last_u]` and mark `i` dead!
           if last_u > i
             for k in (i + 1)..(last_u + 1)
               if dead_i[k] != 0; continue; end
@@ -741,7 +709,6 @@ fn __ur_cse_local_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,tra
       if prog == 0; break; end
     end
 
-    // Also drop dead single-def `OP_CONST` temps left unused after dead-MOV cleanup.
     if n_dead > 0
       use_cnt = array i64 nl
       for k in 0..n_insns
@@ -775,7 +742,6 @@ fn __ur_cse_local_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,tra
         end
       end
 
-      // Compact out dead instructions with exact jump target remapping!
       new_s_pc = vec_len cv
       old_to_new = array i64 (n_insns + 1)
       for i in 0..n_insns
@@ -816,20 +782,17 @@ fn __ur_step_insn (u:UltraEnv, effects:vec, op, dst, a, b, nl, fresh_arr:i64[], 
     end
     return 0
   end
-  // Array stores to a provably fresh local array cannot alias any bytes/vec handle.
   if op == 38 || op == 40 || op == 42
     if fresh_arr == 0 || dst < 0 || dst >= nl || fresh_arr[dst] == 0
       __ur_inval_sym_all sym_list cur_ver_box sym_h sym_k sym_off
     end
     return 0
   end
-  // Raw memory/struct/atomic stores invalidate symbolic collection bounds.
   if op == 44 || op == 54 || op == 58 || op == 59
     __ur_inval_sym_all sym_list cur_ver_box sym_h sym_k sym_off
     return 0
   end
 
-  // All remaining opcodes define `dst`.
   if dst < 0 || dst >= nl
     if op == 29 || op == 45 || op == 55 || op == 56 || op == 60 || op == 61 || op == 64
       __ur_inval_sym_all sym_list cur_ver_box sym_h sym_k sym_off
@@ -837,7 +800,6 @@ fn __ur_step_insn (u:UltraEnv, effects:vec, op, dst, a, b, nl, fresh_arr:i64[], 
     return 0
   end
 
-  // Snapshot input operand facts BEFORE overwriting `dst` (handles `dst == a` or `dst == b`).
   bb_base = cur_ver_box[1]
   la = minv; ha = maxv; za = 0; sha = -1; ska = 0; soa = 0; rsa = -1; roa = 0
   if a >= 0 && a < nl
@@ -886,7 +848,6 @@ fn __ur_step_insn (u:UltraEnv, effects:vec, op, dst, a, b, nl, fresh_arr:i64[], 
     end
   end
 
-  // Compute new abstract value into `(nl_r, nh_r, nz_r, nsh, nsk, nso, nrs, nro)`.
   nl_r = minv; nh_r = maxv; nz_r = 0; nsh = -1; nsk = 0; nso = 0
   nrs = -1; nro = 0
   new_cmp_op = 0; new_cmp_a = -1; new_cmp_b = -1; new_cmp_va = 0; new_cmp_vb = 0
@@ -918,7 +879,6 @@ fn __ur_step_insn (u:UltraEnv, effects:vec, op, dst, a, b, nl, fresh_arr:i64[], 
     if (((-1) ^ za) & ((-1) ^ zb)) == 0
       nz_r = za & zb
     end
-    // Symbolic upper bound: `a + c` where `a <= len(h) + soa` and no signed wrap.
     if sha >= 0 && sha != dst && lb == hb
       c = lb
       if c >= 0
@@ -946,7 +906,6 @@ fn __ur_step_insn (u:UltraEnv, effects:vec, op, dst, a, b, nl, fresh_arr:i64[], 
         end
       end
     end
-    // 2-variable relational proof: `(n - k) + i <= len(h) + off_n + rel_off(i <= k)` (e.g. `vs[vsize - vk + vi]`).
     if rel != 0 && nsh < 0 && la >= 0 && lb >= 0 && hb <= max_coll && ha <= max_coll
       if a_cmp_op == 4 && a_cmp_a >= 0 && a_cmp_a < nl && a_cmp_b >= 0 && a_cmp_b < nl && rsb == a_cmp_b
         rn = a_cmp_a; rk = a_cmp_b
@@ -981,7 +940,6 @@ fn __ur_step_insn (u:UltraEnv, effects:vec, op, dst, a, b, nl, fresh_arr:i64[], 
     if (__ur_i64_sub_ok la hb) != 0 && (__ur_i64_sub_ok ha lb) != 0
       nl_r = la - hb
       nh_r = ha - lb
-      // Relational lower-bound tightening: if `b <= a + rob`, then `a - b >= -rob`.
       if rel != 0 && rsb == a && rob > minv
         rl_lo = 0 - rob
         if rl_lo > nl_r; nl_r = rl_lo; end
@@ -1175,7 +1133,6 @@ fn __ur_step_insn (u:UltraEnv, effects:vec, op, dst, a, b, nl, fresh_arr:i64[], 
     end
   elif op == 24
     nl_r = 0; nh_r = 1; nz_r = (-1) ^ 1
-    // Negating a comparison flips its operator for branch refinement.
     if a_cmp_op == 8; new_cmp_op = 9
     elif a_cmp_op == 9; new_cmp_op = 8
     elif a_cmp_op == 10; new_cmp_op = 13
@@ -1203,7 +1160,6 @@ fn __ur_step_insn (u:UltraEnv, effects:vec, op, dst, a, b, nl, fresh_arr:i64[], 
       end
     end
   elif op == 29
-    // Call: preserve symbolic collection bounds only if callee contract forbids write/io/state.
     if effects == 0 || a < 0 || a >= u.fn_count
       inval_all_sym = 1
     else
@@ -1212,7 +1168,6 @@ fn __ur_step_insn (u:UltraEnv, effects:vec, op, dst, a, b, nl, fresh_arr:i64[], 
         inval_all_sym = 1
       end
     end
-    // Consume callee's declared narrow integer return width (enforced on every return path).
     if a >= 0 && a < u.fn_count && u.fn_ret_kind != 0
       frk:vec = u.fn_ret_kind
       if a < (vec_len frk)
@@ -1268,10 +1223,8 @@ fn __ur_step_insn (u:UltraEnv, effects:vec, op, dst, a, b, nl, fresh_arr:i64[], 
     elif bid == 55 || bid == 61 || bid == 27
       nl_r = 0; nh_r = 1; nz_r = (-1) ^ 1
     elif bid == 5 || bid == 206 || bid == 14 || bid == 207 || bid == 235 || bid == 237 || bid == 239 || bid == 241 || bid == 243 || bid == 245
-      // Element-only writes preserve collection lengths.
       nl_r = 0; nh_r = 0; nz_r = -1
     elif bid == 1 || bid == 10 || bid == 20 || bid == 37 || bid == 44 || bid == 230
-      // Fresh allocations cannot shrink existing collections.
       nl_r = minv
     else
       beff = __u_builtin_effects bid
@@ -1389,16 +1342,12 @@ fn __ur_restore_branch_slots (sv_k, sv_s:i64[], sv_lo:i64[], sv_hi:i64[], sv_zm:
   end
   return 0
 
-// Refine edge state in-place for condition `(cond_slot != 0)` if `take_true != 0`,
-// or `(cond_slot == 0)` if `take_true == 0`. Returns 1 if feasible, 0 if dead edge!
 fn __ur_refine_branch (cond_s, take_true, nl, lo:i64[], hi:i64[], zmask:i64[], sym_h:i64[], sym_k:i64[], sym_off:i64[], sym_list:i64[], sver:i64[], cur_ver_box:i64[], cmp_op:i64[], cmp_a:i64[], cmp_b:i64[], cmp_va:i64[], cmp_vb:i64[], rel:__UrRel) effects(read,write)
   if cond_s < 0 || cond_s >= nl; return 1; end
   if take_true == 0
-    // cond_s == 0
     if lo[cond_s] > 0 || hi[cond_s] < 0; return 0; end
     lo[cond_s] = 0; hi[cond_s] = 0; zmask[cond_s] = -1
   else
-    // cond_s != 0
     if lo[cond_s] == 0 && hi[cond_s] == 0; return 0; end
     if lo[cond_s] == 0; lo[cond_s] = 1; end
     if hi[cond_s] == 0; hi[cond_s] = -1; end
@@ -1431,7 +1380,6 @@ fn __ur_refine_branch (cond_s, take_true, nl, lo:i64[], hi:i64[], zmask:i64[], s
     end
   end
 
-  // Canonicalize `>` -> `<` and `>=` -> `<=` by swapping operands.
   if cop == 12
     t = a; a = b; b = t; cop = 10
   elif cop == 13
@@ -1446,7 +1394,6 @@ fn __ur_refine_branch (cond_s, take_true, nl, lo:i64[], hi:i64[], zmask:i64[], s
   maxv = 9223372036854775807
 
   if cop == 8
-    // a == b
     nl_m = max lo[a] lo[b]
     nh_m = min hi[a] hi[b]
     if nl_m > nh_m; return 0; end
@@ -1469,7 +1416,6 @@ fn __ur_refine_branch (cond_s, take_true, nl, lo:i64[], hi:i64[], zmask:i64[], s
       end
     end
   elif cop == 9
-    // a != b
     if a == b; return 0; end
     if lo[b] == hi[b]
       c = lo[b]
@@ -1487,7 +1433,6 @@ fn __ur_refine_branch (cond_s, take_true, nl, lo:i64[], hi:i64[], zmask:i64[], s
     end
     if lo[a] > hi[a] || lo[b] > hi[b]; return 0; end
   elif cop == 10
-    // a < b (signed)
     if a == b; return 0; end
     if hi[b] == minv; return 0; end
     if lo[a] == maxv; return 0; end
@@ -1510,7 +1455,6 @@ fn __ur_refine_branch (cond_s, take_true, nl, lo:i64[], hi:i64[], zmask:i64[], s
         rs_10[a] = b; ro_10[a] = -1
       end
     end
-    // If `a == xa + xb` with no signed overflow, `xa + xb <= hi[a]` refines `hi[xa]` and `hi[xb]`.
     if sver[a] > bb_base && cmp_op[a] == 3
       xa = cmp_a[a]; xb = cmp_b[a]
       if xa >= 0 && xa < nl && xb >= 0 && xb < nl
@@ -1529,8 +1473,6 @@ fn __ur_refine_branch (cond_s, take_true, nl, lo:i64[], hi:i64[], zmask:i64[], s
             if lo[xa] > hi[xa] || lo[xb] > hi[xb]; return 0; end
             __ur_tighten xa lo hi zmask
             __ur_tighten xb lo hi zmask
-            // Symbolic affine back-propagation: `xa + xb <= len(h) + off` with `lo[xb] >= 0`
-            // implies `xa <= len(h) + off - lo[xb]` (and symmetrically for `xb`).
             if sym_h[a] >= 0
               sh_a = sym_h[a]; sk_a = sym_k[a]; so_a = sym_off[a]
               if lo[xb] >= 0 && sh_a != xa && (__ur_i64_sub_ok so_a lo[xb]) != 0
@@ -1553,7 +1495,6 @@ fn __ur_refine_branch (cond_s, take_true, nl, lo:i64[], hi:i64[], zmask:i64[], s
       end
     end
   elif cop == 11
-    // a <= b (signed)
     if hi[a] > hi[b]; hi[a] = hi[b]; end
     if lo[b] < lo[a]; lo[b] = lo[a]; end
     if lo[a] > hi[a] || lo[b] > hi[b]; return 0; end
@@ -1613,7 +1554,6 @@ fn __ur_refine_branch (cond_s, take_true, nl, lo:i64[], hi:i64[], zmask:i64[], s
       end
     end
   elif cop == 49
-    // a <u b (unsigned): when `b >= 0`, implies `0 <= a < b`!
     if a == b; return 0; end
     if lo[b] >= 0
       if hi[b] == 0; return 0; end
@@ -1632,7 +1572,6 @@ fn __ur_refine_branch (cond_s, take_true, nl, lo:i64[], hi:i64[], zmask:i64[], s
       end
     end
   elif cop == 50
-    // a <=u b (unsigned): when `b >= 0`, implies `0 <= a <= b`!
     if lo[b] >= 0
       if lo[a] < 0; lo[a] = 0; end
       if hi[a] > hi[b]; hi[a] = hi[b]; end
@@ -1651,10 +1590,6 @@ fn __ur_refine_branch (cond_s, take_true, nl, lo:i64[], hi:i64[], zmask:i64[], s
   end
   return 1
 
-// Join edge state `(lo, hi, zmask, sym_*)` into `in_*[succ*n_live .. (succ+1)*n_live]`
-// over the compacted cross-BB live slot table `live_slots[0..n_live)`.
-// Applies widening on back-edges (`succ <= cur_bb` and `visits >= 2`) for fast guaranteed convergence.
-// Returns 1 if `in[succ]` changed, 0 otherwise.
 fn __ur_join_into (cur_bb, succ, visits, n_live, live_slots:i64[], in_reach:i64[], in_has_sym:i64[], in_lo:i64[], in_hi:i64[], in_zmask:i64[], in_sym_h:i64[], in_sym_k:i64[], in_sym_off:i64[], lo:i64[], hi:i64[], zmask:i64[], sym_h:i64[], sym_k:i64[], sym_off:i64[], edge_sym_cnt, edge_rel_cnt, rel:__UrRel) effects(read,write)
   base = succ * n_live
   if in_reach[succ] == 0
@@ -1716,7 +1651,6 @@ fn __ur_join_into (cur_bb, succ, visits, n_live, live_slots:i64[], in_reach:i64[
   widen = if succ <= cur_bb && visits >= 2 then 1 else 0 end
   changed = 0
   if in_has_sym[succ] == 0
-    // Fast path: destination has zero symbolic or relational bounds; join cannot introduce any!
     for li in 0..n_live
       s = live_slots[li]
       idx = base + li
@@ -1811,8 +1745,6 @@ fn __ur_join_into (cur_bb, succ, visits, n_live, live_slots:i64[], in_reach:i64[
   in_has_sym[succ] = any_sym_left
   return changed
 
-// Check whether edge state `(lo, hi, zmask, sym_*, rel_*)` is subsumed by (`<=`) `in_*[succ]`.
-// Used by the independent post-fixed-point verifier (`ultra_range_verify_fn`).
 fn __ur_edge_subsumed (succ, n_live, live_slots:i64[], in_reach:i64[], in_lo:i64[], in_hi:i64[], in_zmask:i64[], in_sym_h:i64[], in_sym_k:i64[], in_sym_off:i64[], lo:i64[], hi:i64[], zmask:i64[], sym_h:i64[], sym_k:i64[], sym_off:i64[], rel:__UrRel) effects(read)
   if in_reach[succ] == 0; return 0; end
   base = succ * n_live
@@ -1825,9 +1757,7 @@ fn __ur_edge_subsumed (succ, n_live, live_slots:i64[], in_reach:i64[], in_lo:i64
     idx = base + li
     if in_lo[idx] > lo[s]; return 0; end
     if in_hi[idx] < hi[s]; return 0; end
-    // Every bit claimed zero in `in_zmask[idx]` MUST also be proven zero on this incoming edge.
     if (in_zmask[idx] & zmask[s]) != in_zmask[idx]; return 0; end
-    // If `in` claims a symbolic upper bound, this edge MUST imply at least as tight a bound.
     if in_sym_h[idx] >= 0
       if sym_h[s] != in_sym_h[idx] || sym_k[s] != in_sym_k[idx] || sym_off[s] > in_sym_off[idx]
         return 0
@@ -1841,8 +1771,6 @@ fn __ur_edge_subsumed (succ, n_live, live_slots:i64[], in_reach:i64[], in_lo:i64
   end
   return 1
 
-// Run interval + known-zero-bits + symbolic-length analysis on function `fid`.
-// `effects` may be `0` (fail-closed on all OP_CALL) or `c.effect_bounds`.
 fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult effects(read,write,alloc,trap)
   res = alloc UltraRangeResult
   res.valid = 0
@@ -1865,12 +1793,10 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
     return res
   end
 
-  // Bound analysis memory for pathological gigantic functions (fail-closed).
   if nl > 2048 || n_insns > 16384
     return res
   end
 
-  // 1. Exact basic block discovery.
   is_leader = array i64 (n_insns + 1)
   is_leader[0] = 1
   for i in 0..n_insns
@@ -1907,8 +1833,6 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
   end
   if cur_bb >= 0; bb_end[cur_bb] = n_insns; end
 
-  // 2. Discover cross-BB live slots in O(n_insns): single-BB temps defined before every read
-  //    in their unique BB never need BB-entry storage or worklist joins (~5-10x smaller on big fns).
   def_cnt = array i64 nl
   def_bb = array i64 nl
   def_idx = array i64 nl
@@ -1936,7 +1860,6 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
     ip = s_pc + (i << 2)
     op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
     bb_i = bb_of_insn[i]
-    // Conservatively mark any potentially-read operand slot that could read across BBs or before its unique def.
     if op != 26 && op != 28 && (__ur_op_defines_dst op) == 0 && dst >= 0 && dst < nl
       if def_cnt[dst] == 0 || def_bb[dst] != bb_i || i <= def_idx[dst]; cross_bb[dst] = 1; end
     end
@@ -1944,7 +1867,6 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
       if a >= 0 && a < nl && (def_cnt[a] == 0 || def_bb[a] != bb_i || i <= def_idx[a]); cross_bb[a] = 1; end
     end
     if op == 32 && dst >= 0 && dst < nl
-      // OP_GET_FIELD reads obj in `a` (offset is in `b`, NOT `a`).
       if a >= 0 && a < nl && (def_cnt[a] == 0 || def_bb[a] != bb_i || i <= def_idx[a]); cross_bb[a] = 1; end
     end
     if op != 1 && op != 2 && op != 23 && op != 24 && op != 25 && op != 26 && op != 27 && op != 28 && op != 29 && op != 30 && op != 31 && op != 32 && op != 34 && op != 36 && op != 43 && op != 45 && op != 46 && op != 55 && op != 60 && op != 61 && op != 63 && op != 64 && op != 75 && op != 76 && op != 77 && op != 78 && op != 79 && op != 89 && op != 90 && op != 91 && op != 92 && op != 93
@@ -1973,7 +1895,6 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
     if li >= 0; live_slots[li] = s; end
   end
 
-  // 3. Allocate compacted per-block entry states (`n_bb * n_live`).
   tot = if n_bb * n_live > 0 then (n_bb * n_live) else 1 end
   in_reach = array i64 n_bb
   in_has_sym = array i64 n_bb
@@ -1987,7 +1908,6 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
   minv = (-9223372036854775807) - 1
   maxv = 9223372036854775807
 
-  // Entry block bb = 0: params are Top; non-param locals start zero-initialized.
   in_reach[0] = 1
   in_has_sym[0] = 0
   for li in 0..n_live
@@ -2006,7 +1926,6 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
     in_sym_off[li] = 0
   end
 
-  // Scratch working arrays for block simulation and O(1) branch save/restore.
   lo = array i64 nl
   hi = array i64 nl
   zmask = array i64 nl
@@ -2046,7 +1965,6 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
     __ur_find_fresh_arrays u fid fresh_arr
   end
 
-  // 3. Reverse-postorder-like sweep fixed-point iteration with bounded widening.
   max_sweeps = 16
   converged = 0
   did_widen = 0
@@ -2059,7 +1977,6 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
       visits[bb] = visits[bb] + 1
       if visits[bb] >= 2; did_widen = 1; end
 
-      // Clear any leftover active symbolic/relational bounds from prior BB in O(cnt).
       if cur_ver_box[2] > 0
         __ur_inval_sym_all sym_list cur_ver_box sym_h sym_k sym_off
       end
@@ -2067,7 +1984,6 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
         __ur_inval_rel_all rel cur_ver_box
       end
 
-      // Load entry state of `bb` over compacted cross-BB live slots.
       base = bb * n_live
       if in_has_sym[bb] == 0
         for li in 0..n_live
@@ -2133,7 +2049,6 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
       end
 
       if last_op == 30
-        // Return: no successor edges.
         continue
       elif last_op == 26
         ti = (last_a - s_pc) >> 2
@@ -2144,11 +2059,9 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
           end
         end
       elif last_op == 27
-        // Save at-most-7 branch-refined slots in O(1) instead of copying all 6*nl entries.
         saved_sc = cur_ver_box[2]
         saved_rc = cur_ver_box[3]
         sv_k = __ur_save_branch_slots last_dst nl sver cur_ver_box cmp_op cmp_a cmp_b lo hi zmask sym_h sym_k sym_off sv_s sv_lo sv_hi sv_zm sv_sh sv_sk sv_so rel
-        // Fallthrough edge: cond != 0 (true).
         if bb + 1 < n_bb
           if (__ur_refine_branch last_dst 1 nl lo hi zmask sym_h sym_k sym_off sym_list sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb rel) != 0
             if (__ur_join_into bb (bb + 1) visits[bb + 1] n_live live_slots in_reach in_has_sym in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off cur_ver_box[2] cur_ver_box[3] rel) != 0
@@ -2157,7 +2070,6 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
           end
         end
         __ur_restore_branch_slots sv_k sv_s sv_lo sv_hi sv_zm sv_sh sv_sk sv_so lo hi zmask sym_h sym_k sym_off saved_sc saved_rc cur_ver_box rel
-        // Taken edge: cond == 0 (false).
         ti = (last_a - s_pc) >> 2
         if ti >= 0 && ti < n_insns
           succ = bb_of_insn[ti]
@@ -2182,14 +2094,10 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
     end
   end
 
-  // Fail closed if fixed point did not converge within bounded sweeps!
   if converged == 0
     return res
   end
 
-  // 3b. Bounded Gauss-Seidel Cousot narrowing (3 passes, only when `OP_MOD` appears in a widened loop):
-  // propagates tight modular bounds (e.g. `[0, M-1]` after `% M`) through multi-BB loop bodies in 1 sweep
-  // per loop-carried recurrence depth so `0 <= a < 2*M` lowers to branchless `cmp; sub; csel`.
   if has_mod_op != 0 && did_widen != 0
     is_back_tgt = array i64 n_bb
     for b_i in 0..n_bb
@@ -2381,10 +2289,6 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
   res.in_rel_o = if rel != 0 then rel.in_o else 0 end
   return res
 
-// Independent post-fixed-point soundness verifier!
-// Checks that entry block `0` covers initial params/locals AND every reachable
-// CFG edge `u -> v` satisfies `transfer(in[u], edge u->v) <= in[v]`.
-// Returns 1 iff sound, 0 (fail-closed) if ANY edge violates soundness.
 fn ultra_range_verify_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effects(read,write,alloc,trap)
   if res == 0 || res.valid == 0 || res.fid != fid
     return 0
@@ -2417,7 +2321,6 @@ fn ultra_range_verify_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) ef
   minv = (-9223372036854775807) - 1
   maxv = 9223372036854775807
 
-  // 1. Verify entry block `0` is sound wrt initial state (params = Top, locals = 0).
   if in_reach[0] == 0; return 0; end
   for li in 0..n_live
     s = live_slots[li]
@@ -2435,7 +2338,6 @@ fn ultra_range_verify_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) ef
     end
   end
 
-  // 2. Re-simulate every reachable basic block and verify every outgoing edge is subsumed.
   lo = array i64 nl
   hi = array i64 nl
   zmask = array i64 nl
@@ -2577,9 +2479,6 @@ fn ultra_range_verify_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) ef
   res.verified = 1
   return 1
 
-// Query helper: replay basic block containing `target_idx` up to BEFORE `target_idx`
-// (or AFTER if `after != 0`) and fill `out_facts[0..6]` for `slot`:
-//   [0]=reach, [1]=lo, [2]=hi, [3]=zmask, [4]=sym_h, [5]=sym_k, [6]=sym_off.
 fn ultra_range_query_slot (u:UltraEnv, fid, effects:vec, res:UltraRangeResult, target_idx, slot, after, out_facts:i64[]) effects(read,write,alloc,trap)
   minv = (-9223372036854775807) - 1
   maxv = 9223372036854775807
@@ -2675,8 +2574,6 @@ fn ultra_range_query_slot (u:UltraEnv, fid, effects:vec, res:UltraRangeResult, t
   out_facts[6] = sym_off[slot]
   return 1
 
-// Soundness proof gate for collection bounds-check elision:
-// Proves `0 <= idx <= len(h) - 1`, which simultaneously proves `h != 0` and `0 <= idx < h.len`.
 fn __ur_prove_in_bounds (h_slot, idx_slot, want_kind, nl, lo:i64[], sym_h:i64[], sym_k:i64[], sym_off:i64[]) effects(read)
   if h_slot < 0 || h_slot >= nl || idx_slot < 0 || idx_slot >= nl
     return 0
@@ -2712,10 +2609,6 @@ fn __ur_op_defines_dst (op) // @effects(pure)
   end
   return 0
 
-// Step 3: Fail-closed innermost loop bounds-check versioning & hoisted `(ptr, len)` pass.
-// Ports BuildLang's `LoopVersionPlan` guard terms (`NonNeg`, `LimitLeLen`, `LimitPlusConstLeLen`,
-// `RowPlusLimitLeLen`, `ConstLtLen`, `CountdownPosLeLen`) over UltraLang's flat 4-word IR.
-// Returns number of loops versioned/hoisted.
 fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) // @effects(read,write,alloc,trap)
   if res == 0 || res.valid == 0 || res.verified == 0
     return 0
@@ -2750,7 +2643,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
   n_live = res.n_live
   s2l:i64[] = res.slot_to_live
 
-  // Up to 16 non-overlapping innermost loops per function.
   max_loops = 16
   lp_hdr = array i64 max_loops
   lp_back = array i64 max_loops
@@ -2764,33 +2656,24 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
   lp_need_slow = array i64 max_loops
   lp_req_min_iv = array i64 max_loops
   lp_skip_min_chk = array i64 max_loops
-  // Per-loop handles (max 4 handles/loop => 64 slots)
   lh_slot = array i64 64
   lh_kind = array i64 64
   lh_has_iv = array i64 64
   lh_min_off = array i64 64
   lh_max_off = array i64 64
   lh_proven = array i64 64
-  // Per-loop extra guard terms (1=RowPlusLimitPlusOffLeLen, 2=ConstLtLen, 3=InvPlusOffLtLen; max 4/loop => 64)
   lp_nextra = array i64 max_loops
   le_hidx = array i64 64
   le_kind = array i64 64
   le_val = array i64 64
   le_off = array i64 64
 
-  // Per-instruction rewrite tags (applied ONLY inside the fast loop clone):
-  //   insn_rw_bid[i] != 0 => builtin at `i` rewrites to `insn_rw_bid[i]`
-  //   insn_arg0_hidx[i] >= 0 => ARG 0 at `i` rewrites its src slot to `ptr_slot[hidx]`
   insn_rw_bid = array i64 n_insns
   insn_arg0_hidx = array i64 n_insns
   for i in 0..n_insns; insn_arg0_hidx[i] = -1; end
 
-  // Scratch arrays reused per candidate loop.
   def_in_lp = array i64 nl
   iv_def_cnt = 0
-  // Intra-BB index expression tracking inside loop body:
-  //   ek[s]: 0=unknown, 1=iv+off, 2=row+iv+off (row in er[s], off in eo[s]),
-  //          3=const (val in eo[s]), 4=inv+off (inv in er[s], off in eo[s])
   ek = array i64 nl
   eo = array i64 nl
   er = array i64 nl
@@ -2811,7 +2694,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
     if hdr_i < 0 || hdr_i >= back_i || (back_i - hdr_i) < 4 || (back_i - hdr_i) > 128
       continue
     end
-    // Must not overlap any previously selected loop.
     overlaps = 0
     for pl in 0..n_loops
       if !(back_i < lp_hdr[pl] || hdr_i > lp_back[pl])
@@ -2826,9 +2708,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
     hdr_bb = bb_of_insn[hdr_i]
     if in_reach[hdr_bb] == 0; continue; end
 
-    // 1. Verify single-entry natural loop CFG (allowing well-nested internal loops inside
-    //    `[hdr_i .. back_i]` so outer loops like `components` can be versioned when their IV
-    //    and guard are invariant across the inner loop).
     cfg_ok = 1
     has_inner_loop = 0
     for j in 0..n_insns
@@ -2842,14 +2721,12 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
           end
         else
           if ti <= j
-            // Allow latch/continue to `hdr_i` OR a strictly contained inner-loop back-edge.
             if ti < hdr_i
               cfg_ok = 0; break
             elif ti > hdr_i
               has_inner_loop = 1
             end
           else
-            // Forward jumps must stay inside the loop or exit to `exit_i`.
             if ti > exit_i; cfg_ok = 0; break; end
           end
         end
@@ -2857,8 +2734,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
     end
     if cfg_ok == 0; continue; end
 
-    // 2. Verify canonical header `hdr_i..jz_i` (allowing 1 leading `OP_CONST` for `while r > 0`
-    //    or 1 leading `OP_MOV t, inv_lim` emitted when frozen-hoisting `while i < bytes_len s`).
     cmp_i = hdr_i
     hdr_const_slot = -1
     hdr_const_val = 0
@@ -2895,7 +2770,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
         mode = 0
       end
     elif h_op == 12 && hdr_mov_dst < 0
-      // Countdown: `iv > zero_s` where `zero_s == 0` (either loop-invariant or defined at `hdr_i`).
       hb_li = if h_b >= 0 && h_b < nl then s2l[h_b] else (-1) end
       if h_b >= 0 && h_b < nl && ((hdr_const_slot == h_b && hdr_const_val == 0) || (hdr_const_slot < 0 && hb_li >= 0 && in_lo[hdr_base + hb_li] == 0 && in_hi[hdr_base + hb_li] == 0))
         mode = 2
@@ -2906,7 +2780,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
       continue
     end
 
-    // 3. Scan defs & check non-resizing body effects.
     for s in 0..nl; def_in_lp[s] = 0; end
     body_ok = 1
     iv_def_cnt = 0
@@ -2948,7 +2821,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
     if body_ok == 0 || lim_def_ok == 0 || iv_def_cnt != 1 || iv_def_i <= body_start_i - 1
       continue
     end
-    // When outer loop contains an inner loop, ensure `iv_def_i` is strictly outside every inner back-edge span.
     if has_inner_loop != 0
       iv_in_inner = 0
       for j in hdr_i..back_i
@@ -2964,16 +2836,12 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
       if iv_in_inner != 0; continue; end
     end
 
-    // 4. Verify unique IV step at `iv_def_i`:
-    //    - direct `iv = iv + step` (Mode 1, 1 <= step <= 16) / `iv = iv - 1` or `iv + (-1)` (Mode 2)
-    //    - OR LVN-CSE'd `t = iv +/- step; ...; iv = MOV t` in the same basic block!
     iv_bb = bb_of_insn[iv_def_i]
     step_ok = 0
     step_val = 1
     step_insn_i = iv_def_i
     ivp = s_pc + (iv_def_i << 2)
     if cv[ivp] == 2 && cv[ivp + 2] >= 0 && cv[ivp + 2] < nl
-      // Follow `MOV iv, src_t` back to its unique def in the same BB!
       src_t = cv[ivp + 2]
       k = iv_def_i - 1
       while k >= body_start_i && bb_of_insn[k] == iv_bb
@@ -2997,7 +2865,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
             has_sc = 1; sc_val = in_lo[hdr_base + st_li]
           end
         else
-          // Look backward in same BB for single `OP_CONST step_s, imm`.
           k = step_insn_i - 1
           while k >= hdr_i && bb_of_insn[k] == iv_bb
             kp = s_pc + (k << 2)
@@ -3019,7 +2886,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
     end
     if step_ok == 0; continue; end
 
-    // 5. Scan loop body `[body_start_i .. iv_def_i)` for eligible collection accesses and guard terms.
     nh = 0
     nextra = 0
     hb = n_loops * 4
@@ -3078,7 +2944,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
           end
 
           if acc_ok != 0
-            // Find or add handle `(hs, hk)` in this loop's handle table (max 4).
             hidx = -1
             for k in 0..nh
               if lh_slot[hb + k] == hs && lh_kind[hb + k] == hk
@@ -3097,7 +2962,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
             if hidx >= 0
               term_ok = 1
               if already_proven != 0
-                // Already statically proven in-bounds by range analysis; only hoist `ptr` for `hidx`.
                 _ = 0
               elif ik == 1
                 if lh_has_iv[hb + hidx] == 0
@@ -3109,7 +2973,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
                   if ioff > lh_max_off[hb + hidx]; lh_max_off[hb + hidx] = ioff; end
                 end
               else
-                // Extra term: 1=RowPlusLimitPlusOffLeLen, 2=ConstLtLen, 3=InvPlusOffLtLen (max 4).
                 ex_kind = if ik == 2 then 1 elif ik == 3 then 2 else 3 end
                 ex_val = if ik == 2 || ik == 4 then irow else ioff end
                 ex_off = if ik == 2 || ik == 4 then ioff else 0 end
@@ -3157,7 +3020,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
         for ai in 0..16; l_arg_s[ai] = -1; l_arg_i[ai] = -1; end
       end
 
-      // Update intra-BB expression tracker for `jdst`.
       if (__ur_op_defines_dst jop) != 0 && jdst >= 0 && jdst < nl
         nek = 0; neo = 0; ner = -1
         if jop == 1
@@ -3196,7 +3058,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
     end
 
     if n_rew_acc == 0 || n_useful_acc == 0 || nh == 0
-      // Clear any tentative marks from this skipped loop so they cannot leak into codegen.
       for cj in body_start_i..iv_def_i
         insn_rw_bid[cj] = 0
         insn_arg0_hidx[cj] = -1
@@ -3204,7 +3065,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
       continue
     end
 
-    // 6. Compute required `iv >= req_min_iv` and check whether all guard terms are statically proven!
     req_min_iv = 0
     if mode == 1
       for k in 0..nh
@@ -3253,11 +3113,8 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
     return 0
   end
 
-  // 7. Rebuild the function at the end of `u.code` with pre-loop O(1) guards + hoisted ptrs + fast/slow loops!
   new_s_pc = vec_len cv
   old_to_new = array i64 (n_insns + 1)
-  // Patch list for jumps targeting `exit_i` or `slow_hdr` of each loop.
-  // Patch entries: (jmp_pc, target_kind: 0=old_idx in target_val, 1=loop_exit[target_val], 2=loop_slow[target_val])
   patch_pc = vec_new 64
   patch_kind = vec_new 64
   patch_val = vec_new 64
@@ -3280,10 +3137,8 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
       need_slow = lp_need_slow[L]
       hb = L * 4; eb = L * 4
 
-      // Map original `hdr_i` to the pre-loop guard entry!
       old_to_new[hdr_i] = vec_len cv
 
-      // 7a. Pre-loop empty check: if loop executes 0 iterations, skip all hoisting & jump straight to exit!
       t_cmp = next_slot; next_slot += 1
       hdr_op = if mode == 2 then 12 elif is_le != 0 then 11 else 10 end
       cmp_rhs = lim_s
@@ -3295,7 +3150,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
       j_empty = __ur_emit4 cv 27 t_cmp 0 0
       vec_push patch_pc j_empty; vec_push patch_kind 1; vec_push patch_val L
 
-      // 7b. Pre-loop O(1) guard terms (only when `need_slow != 0`).
       if need_slow != 0
         if mode == 1 && lp_skip_min_chk[L] == 0
           t_c = next_slot; next_slot += 1
@@ -3317,7 +3171,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
             if mode == 1
               adj = lh_max_off[hb + k] + is_le
               if adj < 0
-                // Ensure handle is non-null / non-empty (`len > 0`).
                 t_z = next_slot; next_slot += 1
                 t_nz = next_slot; next_slot += 1
                 __ur_emit4 cv 1 t_z 0 0
@@ -3327,8 +3180,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
               end
               bnd_s = ls
               if lp_step[L] == 2 && adj == 1 && is_le == 0
-                // Step-2 parity guard: if both `iv` and `len` are even, `iv < len` implies `iv + 1 < len`;
-                // otherwise require `lim <= len - 1`.
                 t_or = next_slot; next_slot += 1
                 t_one = next_slot; next_slot += 1
                 t_odd = next_slot; next_slot += 1
@@ -3348,7 +3199,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
               j_s = __ur_emit4 cv 27 t_ok 0 0
               vec_push patch_pc j_s; vec_push patch_kind 2; vec_push patch_val L
             else
-              // Mode 2 (Countdown): `iv > 0` already checked above; guard `iv <= len(h)`.
               t_ok = next_slot; next_slot += 1
               __ur_emit4 cv 11 t_ok iv ls
               j_s = __ur_emit4 cv 27 t_ok 0 0
@@ -3364,12 +3214,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
           ex_o = le_off[eb + ek_i]
           ls = len_slots[hidx]
           if ex_k == 1
-            // RowPlusLimitPlusOffLeLen (`row + iv + ex_o` in `[0, len)`):
-            //   1. `len > 0` (proves handle non-null & non-empty)
-            //   2. `row >= 0`
-            //   3. `adj = is_le + ex_o; adj_len = len - adj; lim <= adj_len`
-            //   4. `row <= adj_len - lim`  (=> `row + lim + is_le + ex_o <= len`, overflow-safe)
-            //   5. if `ex_o < 0`: `row + iv >= -ex_o` (=> `row + iv + ex_o >= 0`, overflow-safe)
             t_z = next_slot; next_slot += 1
             __ur_emit4 cv 1 t_z 0 0
             t_nz = next_slot; next_slot += 1
@@ -3413,7 +3257,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
               vec_push patch_pc j_4; vec_push patch_kind 2; vec_push patch_val L
             end
           elif ex_k == 2
-            // ConstLtLen: `const_idx < len`
             t_c = next_slot; next_slot += 1
             t_ok = next_slot; next_slot += 1
             __ur_emit4 cv 1 t_c ex_v 0
@@ -3421,8 +3264,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
             j_c = __ur_emit4 cv 27 t_ok 0 0
             vec_push patch_pc j_c; vec_push patch_kind 2; vec_push patch_val L
           else
-            // InvPlusOffLtLen (`inv + ex_o` in `[0, len)`, overflow-safe):
-            //   `len > 0 && inv >= -ex_o && inv < len - ex_o`
             t_z = next_slot; next_slot += 1
             t_nz = next_slot; next_slot += 1
             __ur_emit4 cv 1 t_z 0 0
@@ -3455,7 +3296,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
         end
       end
 
-      // 7c. Hoist raw data pointers `ptr_k = bytes_ptr(h_k)` / `vec_ptr(h_k)` ONCE before the fast loop!
       for k in 0..nh
         hs = lh_slot[hb + k]; hk = lh_kind[hb + k]
         ps = next_slot; next_slot += 1
@@ -3464,9 +3304,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
         __ur_emit4 cv 45 ps (if hk == 1 then 3 else 12 end) 1
       end
 
-      // 7d. Emit SLOW fallback loop BEFORE the fast loop (jumped over via 1 pre-loop JMP)
-      // so the HOT fast loop sits immediately before `exit_label` (`jtgt == fast_back + 1`),
-      // enabling ARM64/x86-64 bottom-tested loop rotation (5 insns, 1 branch/iter)!
       lp_len = back_i - hdr_i + 1
       j_to_fast = -1
       if need_slow != 0
@@ -3540,7 +3377,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
         lp_slow_pc[L] = vec_len cv
       end
 
-      // 7e. Emit HOT FAST loop immediately before `exit_label` (unchecked + hoisted raw pointers `208..211`)!
       if j_to_fast >= 0
         cv[j_to_fast + 2] = vec_len cv
       end
@@ -3595,7 +3431,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
   new_e_pc = vec_len cv
   old_to_new[n_insns] = new_e_pc
 
-  // 8. Resolve all deferred jump patches.
   np = vec_len patch_pc
   for k in 0..np
     jpc = patch_pc[k]
@@ -3617,8 +3452,6 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
   floc[fid] = next_slot
   return n_loops
 
-// Step 4 shared proof: returns 1 iff no instruction in `fid` can resize or reallocate any
-// `bytes`/`vec` handle (backed by transitive `effects(read)` on all calls + builtin effect table).
 fn __ur_fn_is_non_resizing (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,trap)
   cv:vec = u.code
   fpc:vec = u.fn_pc
@@ -3634,7 +3467,6 @@ fn __ur_fn_is_non_resizing (u:UltraEnv, fid, effects:vec) effects(read,write,all
   for i in 0..n_insns
     ip = s_pc + (i << 2)
     op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]
-    // Allow stores to provably fresh local arrays (disjoint from all bytes/vec handles).
     if op == 38 || op == 40 || op == 42
       if has_fa == 0
         has_fa = 1
@@ -3646,7 +3478,6 @@ fn __ur_fn_is_non_resizing (u:UltraEnv, fid, effects:vec) effects(read,write,all
       if fresh_arr == 0 || dst < 0 || dst >= nl || fresh_arr[dst] == 0
         return 0
       end
-    // Reject raw memory/struct/atomic stores, threads, fibers, indirect fn-addr.
     elif op == 44 || op == 46 || (op >= 54 && op <= 63)
       return 0
     elif op == 29
@@ -3668,10 +3499,6 @@ fn __ur_fn_is_non_resizing (u:UltraEnv, fid, effects:vec) effects(read,write,all
   end
   return 1
 
-// Step 4A: Effect-backed frozen `(ptr, len)` latching across read-only regions, outer loops & calls.
-// When `fid` is non-resizing (all calls transitively forbid `write|io|state`), latch `len`/`ptr`
-// once at entry for frozen handle parameters used >= 2 times or inside any loop, and reuse them
-// across calls and loops (and rewrite `204..207` -> `208..211` with latched `ptr`).
 fn __ur_hoist_frozen_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,trap)
   cv:vec = u.code
   fpc:vec = u.fn_pc
@@ -3690,7 +3517,6 @@ fn __ur_hoist_frozen_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,
     return 0
   end
 
-  // Compute BB leaders and loop-membership (`in_loop[i] = 1` iff inside any back-edge span).
   is_ldr = array i64 n_insns
   in_loop = array i64 n_insns
   is_ldr[0] = 1
@@ -3711,7 +3537,6 @@ fn __ur_hoist_frozen_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,
     end
   end
 
-  // Track per-parameter safety & usage.
   p_redef = array i64 arity
   p_kind = array i64 arity
   p_bad_use = array i64 arity
@@ -3721,9 +3546,6 @@ fn __ur_hoist_frozen_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,
   p_len_lp = array i64 arity
   p_ptr_lp = array i64 arity
 
-  // Per-instruction rewrite tags:
-  //   tag_kind[i]: 0=keep, 1=skip_dead_arg, 2=mov_len(tag_p[i]), 3=mov_ptr(tag_p[i]),
-  //                4=rw_arg0_to_ptr(tag_p[i]), 5=rw_bid(tag_p[i] holds new bid)
   tag_kind = array i64 n_insns
   tag_p = array i64 n_insns
 
@@ -3855,9 +3677,6 @@ fn __ur_hoist_frozen_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,
     end
   end
 
-  // Identify hoisted `bytes_len`/`bytes_ptr`/`vec_len`/`vec_ptr` defs whose single-def temp `dst`
-  // can be replaced directly with the immutable entry-latched `len_slot`/`ptr_slot`, eliminating
-  // dead `OP_MOV`s (especially in `while i < bytes_len s` loop headers so backends can bottom-test rotate).
   bb_of_h = array i64 n_insns
   cur_bh = -1
   for i in 0..n_insns
@@ -3990,12 +3809,6 @@ fn __ur_hoist_frozen_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,
   floc[fid] = next_slot
   return n_hoisted
 
-// Step 4B: Self-recursive worker splitting (BuildLang `rec_fastpath.rs` shape).
-// Splits a non-resizing self-recursive function passing collection handle params unchanged into:
-//   - wrapper `fid`: loads `(ptr_k, len_k)` ONCE and tail-delegates to `wfid`
-//   - private worker `wfid`: receives `(orig_params..., ptr_0, len_0, ...)` in registers,
-//     eliminating all per-call header loads (`bytes_len`/`vec_len`/`bytes_ptr`/`vec_ptr`)
-//     and rewriting direct `bytes_get`/`vec_get` to single-compare `ULT` + `208`/`209`!
 fn __ur_split_recursive_fn (u:UltraEnv, fid, effects:vec, live_fn:vec, done:vec) effects(read,write,alloc,trap)
   cv:vec = u.code
   fpc:vec = u.fn_pc
@@ -4148,8 +3961,6 @@ fn __ur_split_recursive_fn (u:UltraEnv, fid, effects:vec, live_fn:vec, done:vec)
 
   if n_self <= 0; return 0; end
 
-  // Select frozen recursive handle parameters (keep total worker args <= 6 for register ABI!).
-  // When `p_needs_orig[p] == 0`, reuse param slot `p` in-place for `ptr_k` and append ONLY `len_k` (+1 arg)!
   p_to_h = array i64 arity
   for p in 0..arity; p_to_h[p] = -1; end
   h_param = array i64 2
@@ -4242,7 +4053,6 @@ fn __ur_split_recursive_fn (u:UltraEnv, fid, effects:vec, live_fn:vec, done:vec)
       end
       t_ok = w_next_slot; w_next_slot += 1
       __ur_emit4 cv 1 rdst 0 0
-      // 49 = OP_ULT (`(u64)use_idx < (u64)len_param`, single unsigned range check!)
       __ur_emit4 cv 49 t_ok use_idx h_len_slot[hidx]
       j_skip = __ur_emit4 cv 27 t_ok 0 0
       __ur_emit4 cv 28 0 h_ptr_slot[hidx] 0
@@ -4343,8 +4153,6 @@ fn __ur_split_recursive_fn (u:UltraEnv, fid, effects:vec, live_fn:vec, done:vec)
   floc[fid] = tr_next
   return 1
 
-// Independent proof verifier for emitted unchecked collection builtins (`bid == 204..207`).
-// Fails closed (returns 0) if ANY unchecked collection access lacks a valid proof in `res`.
 fn ultra_range_verify_unchecked_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effects(read,write,alloc,trap)
   if res == 0 || res.valid == 0 || res.verified == 0 || res.fid != fid
     return 0
@@ -4440,7 +4248,6 @@ fn ultra_range_verify_unchecked_fn (u:UltraEnv, fid, effects:vec, res:UltraRange
   end
   return 1
 
-// Helper: returns 1 iff instruction `(op, dst, a, b)` reads slot `s`.
 fn __ur_insn_reads_slot (op, dst, a, b, s) effects(pure)
   if op == 27 || op == 30 || op == 33 || op == 38 || op == 40 || op == 42 || op == 44 || op == 54 || op == 58
     if dst == s; return 1; end
@@ -4454,15 +4261,6 @@ fn __ur_insn_reads_slot (op, dst, a, b, s) effects(pure)
   if op == 47 && (dst == s || a == s || b == s); return 1; end
   return 0
 
-// Step 5: Sound inner-loop LICM for provably loop-invariant, unclobbered loads & pure expressions.
-// Hoists invariant `ptr_read_{u8,i64}_nn` (208/209), `bytes_get/vec_get_unchecked` (204/205),
-// `bytes_len/ptr`/`vec_len/ptr` (2/3/11/12), unclobbered fresh-array reads (`OP_ARR_GET` 37/39/41),
-// and pure invariant index/address arithmetic into the loop preheader.
-// Safety gate (fail-closed):
-//   - Memory loads require EITHER (P2) static in-bounds proof at loop header entry (0 extra branches!)
-//     OR (P1) unconditional execution in the first body BB behind a peeled pre-loop empty guard.
-//   - Pure `OP_CONST` is never hoisted standalone (preserves backend immediate folding for `i += 1`),
-//     and is re-materialized in the preheader only when feeding a hoisted op.
 fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effects(read,write,alloc,trap)
   if res == 0 || res.valid == 0 || res.verified == 0
     return 0
@@ -4495,7 +4293,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
     __ur_find_fresh_arrays u fid fresh_arr
   end
 
-  // Precompute function-wide def counts and single-def `bytes_ptr`/`vec_ptr` ownership.
   total_defs = array i64 nl
   for i in 0..n_insns
     ip = s_pc + (i << 2)
@@ -4545,8 +4342,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
   lp_need_guard = array i64 16
   lp_count = array i64 16
 
-  // Per-instruction hoisting metadata across all selected non-overlapping loops:
-  //   hoist_tag[j]: 0=stay, 1=hoist_insn, 2=skip_arg_of_hoisted_builtin
   hoist_tag = array i64 n_insns
   hoist_direct = array i64 n_insns
   hoist_a0 = array i64 n_insns
@@ -4603,7 +4398,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
     hdr_bb = bb_of_insn[hdr_i]
     if in_reach[hdr_bb] == 0; continue; end
 
-    // 1. Verify single-entry innermost natural loop CFG.
     cfg_ok = 1
     for j in 0..n_insns
       jip = s_pc + (j << 2)
@@ -4623,7 +4417,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
     end
     if cfg_ok == 0; continue; end
 
-    // 2. Identify canonical loop header `hdr_i .. jz_i` so `body_start_i` is the first body insn.
     cmp_i = hdr_i
     h0_op = cv[s_pc + (hdr_i << 2)]
     if (h0_op == 1 || h0_op == 2) && hdr_i + 2 <= back_i
@@ -4641,7 +4434,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
     end
     body_bb0 = bb_of_insn[body_start_i]
 
-    // 3. Scan defs and memory effects inside `[hdr_i .. back_i]`.
     for s in 0..nl
       def_in_lp[s] = 0
       arr_written[s] = 0
@@ -4686,7 +4478,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
       end
     end
 
-    // 4. Fixed-point invariant identification inside `[body_start_i .. back_i]` (up to 4 passes).
     n_live_lc = res.n_live
     s2l_lc:i64[] = res.slot_to_live
     hdr_base = hdr_bb * n_live_lc
@@ -4748,7 +4539,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
           continue
         end
 
-        // Common single-def & dominance gate for candidate `j`.
         can_try = 0
         if jdst >= 0 && jdst < nl && def_in_lp[jdst] == 1 && jdst >= arity
           dom_ok = 1
@@ -4760,7 +4550,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
               end
             end
           else
-            // Non-dominating BB: require all in-loop reads of `jdst` to be in `cur_bb` strictly after `j`.
             for k in hdr_i..(back_i + 1)
               kp = s_pc + (k << 2)
               if (__ur_insn_reads_slot cv[kp] cv[kp + 1] cv[kp + 2] cv[kp + 3] jdst) != 0
@@ -4775,7 +4564,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
 
         did_hoist = 0
         if can_try != 0
-          // Kind A: Pure non-trapping binary arithmetic (`+`, `-`, `*`, `&`, `|`, `^`, `<<`, `>>`, `>>>`, `min`, `max`).
           if (jop == 3 || jop == 4 || jop == 5 || jop == 14 || jop == 15 || jop == 16 || jop == 17 || jop == 18 || jop == 21 || jop == 22 || jop == 48) && ja >= 0 && ja < nl && jb >= 0 && jb < nl
             a_c = if bb_is_c[ja] != 0 && def_in_lp[ja] == 1 then 1 else 0 end
             b_c = if bb_is_c[jb] != 0 && def_in_lp[jb] == 1 then 1 else 0 end
@@ -4786,7 +4574,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
               hoist_a_is_c[j] = a_c; hoist_a_cval[j] = if a_c != 0 then bb_cval[ja] else 0 end
               hoist_b_is_c[j] = b_c; hoist_b_cval[j] = if b_c != 0 then bb_cval[jb] else 0 end
               slot_inv[jdst] = 1
-              // Propagate interval & symbolic upper bound for `a +/- const` to feed (P2) entry safety!
               la = if a_c != 0 then bb_cval[ja] else h_lo[ja] end
               ha = if a_c != 0 then bb_cval[ja] else h_hi[ja] end
               lb = if b_c != 0 then bb_cval[jb] else h_lo[jb] end
@@ -4828,7 +4615,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
               end
               did_hoist = 1
             end
-          // Kind B1: Unchecked collection loads (`204/205/208/209`).
           elif jop == 45 && (ja == 204 || ja == 205 || ja == 208 || ja == 209) && jb == 2
             a0 = l_arg_s[0]; a0_i = l_arg_i[0]
             a1 = l_arg_s[1]; a1_i = l_arg_i[1]
@@ -4837,7 +4623,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
             if unclob != 0 && a0 >= 0 && a0 < nl && a1 >= 0 && a1 < nl && a0_i >= body_start_i && a1_i >= body_start_i && bb_of_insn[a0_i] == cur_bb && bb_of_insn[a1_i] == cur_bb
               a1_c = if bb_is_c[a1] != 0 && def_in_lp[a1] == 1 then 1 else 0 end
               if slot_inv[a0] != 0 && (a1_c != 0 || slot_inv[a1] != 0)
-                // Check (P2) static entry safety first (zero extra branches!), then (P1) must-execute + guard!
                 p2_ok = 0
                 own_h = -1; own_k = 0
                 if ja == 204 || ja == 205
@@ -4868,7 +4653,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
                 end
               end
             end
-          // Kind B2: Header loads (`bytes_len/ptr` 2/3, `vec_len/ptr` 11/12) on invariant handles.
           elif jop == 45 && (ja == 2 || ja == 3 || ja == 11 || ja == 12) && jb == 1
             a0 = l_arg_s[0]; a0_i = l_arg_i[0]
             is_b = if ja == 2 || ja == 3 then 1 else 0 end
@@ -4882,7 +4666,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
               lp_loads_hoisted += 1
               did_hoist = 1
             end
-          // Kind B3: Unclobbered fresh-array reads (`OP_ARR_GET` 37/39/41) in first body BB behind guard.
           elif (jop == 37 || jop == 39 || jop == 41) && ja >= 0 && ja < nl && jb >= 0 && jb < nl
             if fresh_arr != 0 && fresh_arr[ja] != 0 && def_in_lp[ja] == 0 && arr_written[ja] == 0 && lp_clob_mem == 0 && cur_bb == body_bb0 && hdr_can_guard != 0
               b_c = if bb_is_c[jb] != 0 && def_in_lp[jb] == 1 then 1 else 0 end
@@ -4902,7 +4685,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
         if did_hoist != 0
           lp_hoisted += 1
           pass_added += 1
-          // Check direct-elimination eligibility (zero `MOV` left inside loop when `jdst` is a loop-local temp!).
           can_elim = if total_defs[jdst] == 1 then 1 else 0 end
           if can_elim != 0
             for k in 0..n_insns
@@ -4931,8 +4713,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
     end
 
     if lp_hoisted == 0 || lp_loads_hoisted == 0
-      // Only commit LICM on loops where at least one invariant memory load was hoisted
-      // (avoids unnecessary preheader code growth / register pressure on tiny arithmetic-only loops).
       for j in hdr_i..(back_i + 1)
         hoist_tag[j] = 0; hoist_direct[j] = 0
       end
@@ -4952,7 +4732,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
     return 0
   end
 
-  // 5. Rebuild function with preheader hoisted ops + clean loop bodies + exact jump remapping!
   new_s_pc = vec_len cv
   old_to_new = array i64 (n_insns + 1)
   patch_pc = vec_new 64
@@ -4973,10 +4752,8 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
       hdr_i = lp_hdr[L]; back_i = lp_back[L]; exit_i = back_i + 1
       body_start_i = lp_body_start[L]
 
-      // External jumps targeting `hdr_i` land on the preheader!
       old_to_new[hdr_i] = vec_len cv
 
-      // 5a. Optional peeled pre-loop empty guard (only when a hoisted load relies on P1).
       if lp_need_guard[L] != 0
         for g in hdr_i..body_start_i
           gp = s_pc + (g << 2)
@@ -4990,7 +4767,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
         end
       end
 
-      // 5b. Emit hoisted instructions into fresh preheader slots!
       for s in 0..nl
         subst_slot[s] = -1
         pre_subst[s] = -1
@@ -5044,7 +4820,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
         end
       end
 
-      // 5c. Emit loop body `[hdr_i .. back_i]`; back-edges to `hdr_i` land HERE (after preheader!).
       lp_hdr_pc[L] = vec_len cv
       for k in hdr_i..(back_i + 1)
         if k > hdr_i
@@ -5062,7 +4837,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
             continue
           end
         end
-        // Substitute any direct-eliminated hoisted operand slots inside this loop.
         if (kop == 27 || kop == 30 || kop == 33 || kop == 38 || kop == 40 || kop == 42 || kop == 44 || kop == 54 || kop == 58) && kdst >= 0 && kdst < nl && subst_slot[kdst] >= 0
           kdst = subst_slot[kdst]
         end
@@ -5127,15 +4901,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
   floc[fid] = next_slot
   return total_hoisted
 
-// Apply proven range-analysis consumers to function `fid`:
-//   0(a) Pre-range frozen `(ptr, len)` latching on non-recursive functions so `while i < bytes_len s`
-//        hoists `bytes_len` out of loop headers before range analysis & loop versioning.
-//   0(b) Single-predecessor fallthrough local CSE for pure arithmetic & unclobbered array loads.
-//   2(a) Elide proven-redundant `bytes_get`/`vec_get`/`bytes_set`/`vec_set` bounds checks (4/13/5/14 -> 204/205/206/207).
-//   2(b) Rewrite signed `a / 2^k` -> `a >>> k` and `a % 2^k` -> `a & (2^k - 1)` when `a >= 0` is proven.
-//   2(c) Fold `a % b` -> `a` and `a / b` -> `0` when `0 <= a < b` is proven.
-// Every rewrite is gated on an independent post-fixed-point verification (`ultra_range_verify_fn`).
-// `stats` (optional, may be 0): [0]=bce_elided, [1]=divmod_pow2, [2]=mod_id, [3]=loops_ver, [4]=hoisted, [5]=rec_split, [6]=verify_err.
 fn __ur_licm_has_cand_loop (u:UltraEnv, fid) effects(read)
   cv:vec = u.code
   fpc:vec = u.fn_pc
@@ -5176,7 +4941,6 @@ fn __ur_licm_has_cand_loop (u:UltraEnv, fid) effects(read)
   return if has_load != 0 && has_canon_loop != 0 then 1 else 0 end
 
 fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_fn:vec, done:vec) effects(read,write,alloc,trap)
-  // Step 0: Single-pass capability pre-scan for `fid`.
   n_hoist_pre = 0
   has_self_call = 0
   has_back_jmp0 = 0
@@ -5207,8 +4971,6 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
       end
       p0 += 4
     end
-    // Step 0(a): Hoist frozen `(len, ptr)` before range analysis on non-recursive functions that
-    // have a loop + `bytes_len/ptr` or `vec_len/ptr` so `while i < bytes_len s` becomes canonical.
     if has_self_call == 0 && has_back_jmp0 != 0 && has_len_ptr0 != 0
       ran_hoist_pre = 1
       n_hoist_pre = __ur_hoist_frozen_fn u fid effects
@@ -5216,11 +4978,8 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
     end
   end
 
-  // Step 0(b): Single-predecessor fallthrough CSE (propagates refined bounds to duplicate index exprs).
   __ur_cse_local_fn u fid effects
 
-  // Zero-candidate early-exit: when `fid` has no consumer ops (BCE/AND/DIV/MOD) and no loops,
-  // range analysis, consumer rewrites, loop versioning, and LICM are guaranteed no-ops.
   if verify_mode == 0 && has_cons_cand0 == 0 && has_back_jmp0 == 0
     n_rec_fast = 0
     if has_self_call != 0
@@ -5368,7 +5127,6 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
         ip = s_pc + (i << 2)
         op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
 
-        // Consumer 2(a): Proven-in-bounds `bytes_get`/`vec_get`/`bytes_set`/`vec_set` (and compact u16/u32 variants).
         if op == 45 && (a == 4 || a == 5 || a == 13 || a == 14 || (a >= 234 && a <= 237))
           wk = if a == 4 || a == 5 then 1 else 2 end
           if (__ur_prove_in_bounds arg_slots[0] arg_slots[1] wk nl lo sym_h sym_k sym_off) != 0
@@ -5387,7 +5145,6 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
             n_bce += 1
           end
         elif op == 14
-          // Consumer 2(d): redundant unsigned narrow/bitmask elision.
           if a >= 0 && a < nl && b >= 0 && b < nl
             if lo[b] == hi[b] && lo[b] >= 0 && (lo[b] & (lo[b] + 1)) == 0 && lo[a] >= 0 && hi[a] <= lo[b]
               if res.verified == 0
@@ -5413,7 +5170,6 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
           end
         elif op == 6 || op == 7
           if a >= 0 && a < nl && b >= 0 && b < nl
-            // Consumer 2(c): `0 <= a < b` => `a % b == a`, `a / b == 0`.
             if lo[a] >= 0 && lo[b] > 0 && hi[a] < lo[b]
               if res.verified == 0
                 if (ultra_range_verify_fn u fid effects res) == 0
@@ -5429,8 +5185,6 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
                 op = 1; a = 0; b = 0
               end
               n_mod_id += 1
-            // Consumer 2(b): `a >= 0` and constant `b == 2^k` (`k >= 1`) => logical shift / mask.
-            // Consumer 2(e): `0 <= a < 2*c` and constant `b == c > 1` (non-pow2) => `if a >= c then a - c else a`.
             elif lo[a] >= 0 && lo[b] == hi[b]
               c = lo[b]
               if c > 1 && (c & (c - 1)) == 0
@@ -5487,8 +5241,6 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
       stats[2] = stats[2] + n_mod_id
     end
 
-    // If any Consumer 2(b) rewrites need a fresh `OP_CONST` slot, append the rewritten function body
-    // to `u.code` with exact jump target remapping (never mutating any existing constant slot in place!).
     if n_expand > 0
       new_s_pc = vec_len cv
       old_to_new = array i64 (n_insns + 1)
@@ -5510,8 +5262,6 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
           vec_push cv cv[ip + 2]
           vec_push cv cs
         elif rk == 3
-          // Bounded mod `0 <= a < 2*c`: `dst = a; if dst >= c; dst -= c; end`
-          // Backends if-convert `OP_GE + OP_JZ + OP_SUB` into branchless `cmp; sub; csel`/`cmovge`.
           cs = next_slot
           cond_s = next_slot + 1
           next_slot += 2
@@ -5534,7 +5284,6 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
       new_e_pc = vec_len cv
       old_to_new[n_insns] = new_e_pc
 
-      // Remap all internal JMP (26) and JZ (27) targets.
       p = new_s_pc
       while p < new_e_pc
         op_p = cv[p]
@@ -5553,7 +5302,6 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
     end
   end
 
-  // Track cached analysis result across Steps 3..5 to avoid redundant re-analysis + re-verify.
   cur_res:UltraRangeResult = res
   need_final_verify = 0
   if n_expand > 0
@@ -5563,7 +5311,6 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
     need_final_verify = 1
   end
 
-  // Step 3: Loop bounds-check versioning + hoisted `(ptr, len)` for innermost loops.
   n_ver = 0
   if has_back_jmp0 != 0
     if cur_res == 0
@@ -5587,7 +5334,6 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
     end
   end
 
-  // Step 4B: Self-recursive worker splitting (hoists `(ptr, len)` into worker params once at root).
   n_rec = 0
   if has_self_call != 0
     n_rec = __ur_split_recursive_fn u fid effects live_fn done
@@ -5599,7 +5345,6 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
       need_final_verify = 1
     end
   end
-  // Step 4A: Effect-backed frozen `(ptr, len)` latching across read-only regions / outer loops / calls.
   n_hoist = 0
   if n_rec == 0 && (has_len_ptr0 != 0 || has_cons_cand0 != 0)
     n_hoist = __ur_hoist_frozen_fn u fid effects
@@ -5612,8 +5357,6 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
     end
   end
 
-  // Step 5: Sound inner-loop LICM for invariant loads & pure expressions.
-  // Zero-alloc pre-check: only re-analyze when a canonical LICM-eligible loop + load exists.
   n_licm = 0
   if n_rec == 0 && has_back_jmp0 != 0 && (__ur_licm_has_cand_loop u fid) != 0
     if cur_res == 0
@@ -5635,7 +5378,6 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
     end
   end
 
-  // Single post-pass verification in `verify_mode != 0` when any rewrite mutated `fid`.
   if verify_mode != 0 && need_final_verify != 0
     res_f:UltraRangeResult = cur_res
     if res_f == 0 || n_bce > 0 || n_pow2 > 0 || n_mod_id > 0
@@ -5656,7 +5398,6 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
 fn ultra_opt_range_fn (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode) effects(read,write,alloc,trap)
   return __ur_opt_fn_ex u fid effects stats verify_mode 0 0
 
-// Run range optimization once per live function on `u` (idempotent across multi-target emission).
 fn ultra_opt_range_env_live (u:UltraEnv, live_fn:vec) effects(read,write,alloc,trap)
   nf = u.fn_count
   if nf <= 0; return 0; end
@@ -5680,8 +5421,6 @@ fn ultra_opt_range_env_live (u:UltraEnv, live_fn:vec) effects(read,write,alloc,t
 fn ultra_opt_range_env (u:UltraEnv) effects(read,write,alloc,trap)
   return ultra_opt_range_env_live u 0
 
-// Test/diagnostic entry point: compile `src`, run range optimization + verification on every function,
-// fill `stats[0..7]`, and return 1 iff compile and verification succeeded.
 fn ultra_opt_range_stats (src_p, src_l, stats:i64[], verify_mode) effects(read,write,alloc,trap)
   for k in 0..8; stats[k] = 0; end
   u:UltraEnv = ultra_new
@@ -5699,18 +5438,6 @@ fn ultra_opt_range_stats (src_p, src_l, stats:i64[], verify_mode) effects(read,w
   return if stats[6] == 0 then 1 else 0 end
 end
 
-// Sound, fail-closed stack-array zero-initialization narrowing pass.
-// For each stack-promoted array at `ii` with byte size `stack_arr_sz[ii] > 0`, computes
-// an 8-byte-aligned sub-interval `[out_zero_lo[ii], out_zero_hi[ii])` to zero at allocation:
-//   1. Dead-prefix zeroing (`out_zero_lo`): skips leading bytes overwritten by an immediately
-//      dominating straight-line counted init loop before any read/branch/call/trap.
-//   2. Static max-index narrowing (`out_zero_hi`): uses independently verified interval range
-//      analysis (`ultra_range_verify_fn`) on non-escaping single-def arrays to clamp zeroing
-//      to `((max_hi_read + 1) * elem_sz)` rounded up to 8 bytes.
-//   3. Symbolic-prefix full elision: when an immediately dominating straight-line init writes
-//      `0..L` (or `0..=L`) for immutable `L` and verified relational bounds prove every read
-//      of the array falls within `[0..L]` (or `[0..L-1]`), elides zeroing completely (`[0, 0)`).
-// Fails closed to `[0, stack_arr_sz[ii])` on any escape, alias, unverified range, or uncertainty.
 fn ultra_range_stack_arr_zero_range (u:UltraEnv, fid, stack_arr_sz:i64[], out_zero_lo:i64[], out_zero_hi:i64[]) -> i64 effects(read,write,alloc,trap)
   if fid < 0 || fid >= u.fn_count
     return 0
@@ -5775,7 +5502,6 @@ fn ultra_range_stack_arr_zero_range (u:UltraEnv, fid, stack_arr_sz:i64[], out_ze
     if def_cnt[s] != 1 || def_idx[s] >= entry_end || def_idx[s] < 0; gconst_ok[s] = 0; end
   end
 
-  // Lazily run and independently verify range analysis once for `fid` if any array passes structural check.
   res:UltraRangeResult = 0
   res_tried = 0
   n_narrowed = 0
@@ -5801,9 +5527,6 @@ fn ultra_range_stack_arr_zero_range (u:UltraEnv, fid, stack_arr_sz:i64[], out_ze
       end
     end
 
-    // Structural soundness check for static max-index narrowing & symbolic-prefix elision:
-    // `raw_slot` and `arr_slot` must be single-def and `arr_slot` must NEVER escape or be used
-    // as anything other than the base of array get/set instructions.
     struct_ok = 1
     if def_cnt[raw_slot] != 1 || def_cnt[arr_slot] != 1
       struct_ok = 0
@@ -5817,10 +5540,8 @@ fn ultra_range_stack_arr_zero_range (u:UltraEnv, fid, stack_arr_sz:i64[], out_ze
           struct_ok = 0; break
         end
         if jop == 37 || jop == 39 || jop == 41
-          // OP_ARR_GET*: arr_slot allowed only as base `ja`.
           if jdst == arr_slot || jb == arr_slot; struct_ok = 0; break; end
         elif jop == 38 || jop == 40 || jop == 42
-          // OP_ARR_SET*: arr_slot allowed only as base `jdst`.
           if ja == arr_slot || jb == arr_slot; struct_ok = 0; break; end
         else
           if jdst == arr_slot || ja == arr_slot || jb == arr_slot; struct_ok = 0; break; end
@@ -5828,7 +5549,6 @@ fn ultra_range_stack_arr_zero_range (u:UltraEnv, fid, stack_arr_sz:i64[], out_ze
       end
     end
 
-    // Part A: Immediately dominating straight-line counted init prefix (`z_lo`, optional symbolic `pref_sym`).
     z_lo = 0
     pref_sym = -1
     pref_incl = 0
@@ -6004,7 +5724,6 @@ fn ultra_range_stack_arr_zero_range (u:UltraEnv, fid, stack_arr_sz:i64[], out_ze
       end
     end
 
-    // Fast path: dead-prefix alone already covers the entire array!
     if z_lo >= asz
       out_zero_lo[ii] = 0
       out_zero_hi[ii] = 0
@@ -6012,7 +5731,6 @@ fn ultra_range_stack_arr_zero_range (u:UltraEnv, fid, stack_arr_sz:i64[], out_ze
       continue
     end
 
-    // Part B: Verified range-based static max-read narrowing & symbolic-prefix elision.
     z_hi = asz
     if struct_ok != 0
       if res_tried == 0
