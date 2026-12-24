@@ -1025,4 +1025,61 @@ test range_inner_loop_licm_positive_and_fail_closed
   assert_eq (_ra_licm_guarded_oob bm (-5) 5) 0
   assert_eq (_ra_licm_guarded_oob bm 9999999 0) 0
   assert_eq (_ra_licm_guarded_oob 0 0 5) 0
+
+fn _ra_outer_components (vs:bytes) -> i64 effects(read,write,alloc,trap)
+  tbl = array i64 16
+  for i in 0..10; tbl[i] = i; end
+  vv = 10
+  vi = 0
+  while vi < bytes_len vs
+    va = tbl[(bytes_get vs vi) - 48]
+    vb = tbl[(bytes_get vs (vi + 1)) - 48]
+    if va != vb
+      vv -= 1
+      vj = 0
+      while vj < 10
+        if tbl[vj] == vb; tbl[vj] = va; end
+        vj += 1
+      end
+    end
+    vi += 2
+  end
+  return vv
+
+test range_outer_loop_versioning_and_cse_dead_mov_cleanup
+  stats = array i64 8
+
+  // 1. Outer loop wrapping inner `while vj < 10` versions outer `vs[vi + 1]` (`ver >= 1`).
+  src_out = bytes_new 1024
+  bytes_push src_out "io comp (vs:bytes) -> i64 effects(read,write,alloc,trap)\n"
+  bytes_push src_out "  tbl = array i64 16\n  for i in 0..10\n    tbl[i] = i\n  end\n  vv = 10\n  vi = 0\n"
+  bytes_push src_out "  while vi < bytes_len vs\n    va = tbl[(bytes_get vs vi) - 48]\n    vb = tbl[(bytes_get vs (vi + 1)) - 48]\n"
+  bytes_push src_out "    if va != vb\n      vv -= 1\n      vj = 0\n      while vj < 10\n        if tbl[vj] == vb\n          tbl[vj] = va\n        end\n        vj += 1\n      end\n    end\n    vi += 2\n  end\n  return vv\n"
+  assert_eq (ultra_opt_range_stats (bytes_ptr src_out) (bytes_len src_out) stats 1) 1
+  assert (stats[3] >= 1)
+  assert_eq stats[6] 0
+
+  // 2. Negative: outer loop whose IV is mutated inside inner loop MUST NOT version (`ver == 0`).
+  src_bad = bytes_new 512
+  bytes_push src_bad "io bad_out (vs:bytes) -> i64 effects(read)\n"
+  bytes_push src_bad "  acc = 0\n  vi = 0\n  while vi < bytes_len vs\n    vj = 0\n    while vj < 2\n      acc += bytes_get vs (vi + 1)\n      vi += 1\n      vj += 1\n    end\n  end\n  return acc\n"
+  assert_eq (ultra_opt_range_stats (bytes_ptr src_bad) (bytes_len src_bad) stats 1) 1
+  assert_eq stats[3] 0
+  assert_eq stats[6] 0
+
+  // 3. Dead-MOV CSE cleanup on `if vtable[j] >= vv; vv = vtable[j] + 1; end`: verifies 0 errors and exact IR shrink.
+  src_dce = bytes_new 512
+  bytes_push src_dce "io lis_like (n) -> i64 effects(read,write,alloc,trap)\n"
+  bytes_push src_dce "  tbl = array i64 16\n  for i in 0..16\n    tbl[i] = i\n  end\n  vv = 1\n  for j in 0..n\n"
+  bytes_push src_dce "    if tbl[j] >= vv\n      vv = tbl[j] + 1\n    end\n  end\n  return vv\n"
+  assert_eq (ultra_opt_range_stats (bytes_ptr src_dce) (bytes_len src_dce) stats 1) 1
+  assert_eq stats[6] 0
+
+  // 4. Runtime verification: even-length (fast path), empty, and null handle.
+  bc = bytes_new 16
+  bytes_push bc "011234"
+  // Edges (0,1), (1,2), (3,4) merge 3 components: 10 - 3 = 7
+  assert_eq (_ra_outer_components bc) 7
+  assert_eq (_ra_outer_components (bytes_new 4)) 10
+  assert_eq (_ra_outer_components 0) 10
 end

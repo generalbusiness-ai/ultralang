@@ -211,7 +211,7 @@ fn __ur_find_fresh_arrays (u:UltraEnv, fid, out_fresh:i64[]) effects(read,write,
       if a >= 0 && a < nl; bad[a] = 1; end
     elif op == 27 || op == 33 || op == 44 || op == 54 || op == 58
       if dst >= 0 && dst < nl; bad[dst] = 1; end
-      if (op == 44 || op == 54 || op == 58) && a >= 0 && a < nl; bad[a] = 1; end
+      if (op == 54 || op == 58) && a >= 0 && a < nl; bad[a] = 1; end
       if (op == 44 || op == 54 || op == 58) && b >= 0 && b < nl; bad[b] = 1; end
     elif op == 30 || op == 0 || op == 1 || op == 26 || op == 29 || op == 31 || op == 34 || op == 36 || op == 45 || op == 46 || op == 55 || op == 60 || op == 61
       // No direct slot operands to mark escaping (ARG handled above).
@@ -351,6 +351,7 @@ fn __ur_cse_local_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,tra
   cur_ver = 1
   mem_ver = 1
   n_cse = 0
+  cse_rew = array i64 n_insns
 
   for bb in 0..n_bb
     if bb == 0 || pred_cnt[bb] != 1 || pred_bb[bb] != (bb - 1)
@@ -428,6 +429,7 @@ fn __ur_cse_local_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,tra
 
         if hit >= 0 && hit != dst
           cv[ip] = 2; cv[ip + 2] = hit; cv[ip + 3] = 0
+          cse_rew[i] = 1
           n_cse += 1
           hc = is_c[hit]; hcv = cval[hit]; hv = sver[hit]
           cur_ver += 1; sver[dst] = cur_ver
@@ -470,6 +472,151 @@ fn __ur_cse_local_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,tra
           is_c[dst] = 0; alias[dst] = -1
         end
       end
+    end
+  end
+
+  // Dead-MOV copy-prop & dead-const compaction (runs ONLY when CSE fired):
+  // Propagates CSE-created `OP_MOV dst, hit` into same-BB uses when `dst` is a single-def
+  // local temp and `hit` is unmodified through the last use, then compacts dead MOVs/CONSTs
+  // so downstream if-conversion (`csel`/`cmov`) sees minimal 1-insn pure bodies with 0 dead spills.
+  if n_cse > 0
+    far:vec = u.fn_arity
+    arity = far[fid]
+    def_cnt = array i64 nl
+    for i in 0..n_insns
+      ip = s_pc + (i << 2)
+      op = cv[ip]; dst = cv[ip + 1]
+      if (__ur_op_defines_dst op) != 0 && dst >= 0 && dst < nl
+        def_cnt[dst] = def_cnt[dst] + 1
+      end
+    end
+
+    dead_i = array i64 n_insns
+    n_dead = 0
+
+    // Propagate CSE `OP_MOV dst, hit` in reverse-safe iterative passes (up to 3 passes for chains).
+    for pass in 0..3
+      prog = 0
+      for i in 0..n_insns
+        if dead_i[i] != 0 || cse_rew[i] == 0; continue; end
+        ip = s_pc + (i << 2)
+        if cv[ip] != 2; continue; end
+        dst = cv[ip + 1]; hit = cv[ip + 2]
+        if dst < arity || dst >= nl || hit < 0 || hit >= nl || dst == hit || def_cnt[dst] != 1
+          continue
+        end
+        bb_i = bb_of[i]
+        // Verify all live uses of `dst` are in `bb_i` strictly after `i` with safe opcodes,
+        // and `hit` is not redefined in `(i .. last_use]`.
+        ok_prop = 1
+        last_u = -1
+        for k in 0..n_insns
+          if dead_i[k] != 0; continue; end
+          kp = s_pc + (k << 2)
+          kop = cv[kp]; kdst = cv[kp + 1]; ka = cv[kp + 2]; kb = cv[kp + 3]
+          if (__ur_insn_reads_slot kop kdst ka kb dst) != 0
+            if bb_of[k] != bb_i || k <= i || kop == 47 || (kop >= 53 && kop <= 64)
+              ok_prop = 0; break
+            end
+            if k > last_u; last_u = k; end
+          end
+        end
+        if ok_prop != 0 && last_u > i
+          for k in (i + 1)..(last_u + 1)
+            if dead_i[k] != 0; continue; end
+            kp = s_pc + (k << 2)
+            kop = cv[kp]; kdst = cv[kp + 1]
+            if (__ur_op_defines_dst kop) != 0 && kdst == hit
+              if k < last_u
+                ok_prop = 0; break
+              end
+            end
+          end
+        end
+        if ok_prop != 0
+          // Substitute `dst -> hit` in all uses `(i .. last_u]` and mark `i` dead!
+          if last_u > i
+            for k in (i + 1)..(last_u + 1)
+              if dead_i[k] != 0; continue; end
+              kp = s_pc + (k << 2)
+              kop = cv[kp]; kdst = cv[kp + 1]; ka = cv[kp + 2]; kb = cv[kp + 3]
+              if (kop == 27 || kop == 30 || kop == 33 || kop == 38 || kop == 40 || kop == 42 || kop == 44) && kdst == dst
+                cv[kp + 1] = hit
+              end
+              if ((kop >= 2 && kop <= 25) || kop == 28 || kop == 32 || (kop >= 37 && kop <= 43) || (kop >= 48 && kop <= 52) || (kop >= 65 && kop <= 78)) && ka == dst
+                cv[kp + 2] = hit
+              end
+              if ((kop >= 3 && kop <= 22) || kop == 35 || (kop >= 37 && kop <= 42) || kop == 44 || (kop >= 48 && kop <= 52) || (kop >= 65 && kop <= 74)) && kb == dst
+                cv[kp + 3] = hit
+              end
+            end
+          end
+          dead_i[i] = 1
+          n_dead += 1
+          prog = 1
+        end
+      end
+      if prog == 0; break; end
+    end
+
+    // Also drop dead single-def `OP_CONST` temps left unused after dead-MOV cleanup.
+    if n_dead > 0
+      use_cnt = array i64 nl
+      for k in 0..n_insns
+        if dead_i[k] != 0; continue; end
+        kp = s_pc + (k << 2)
+        kop = cv[kp]; kdst = cv[kp + 1]; ka = cv[kp + 2]; kb = cv[kp + 3]
+        if (kop == 27 || kop == 30 || kop == 33 || kop == 38 || kop == 40 || kop == 42 || kop == 44 || kop == 54 || kop == 58) && kdst >= 0 && kdst < nl
+          use_cnt[kdst] = use_cnt[kdst] + 1
+        end
+        if ((kop >= 2 && kop <= 25) || kop == 28 || kop == 32 || (kop >= 37 && kop <= 43) || (kop >= 48 && kop <= 54) || (kop >= 56 && kop <= 59) || (kop >= 62 && kop <= 78)) && ka >= 0 && ka < nl
+          use_cnt[ka] = use_cnt[ka] + 1
+        end
+        if ((kop >= 3 && kop <= 22) || kop == 35 || (kop >= 37 && kop <= 42) || kop == 44 || (kop >= 48 && kop <= 54) || (kop >= 56 && kop <= 58) || kop == 62 || (kop >= 65 && kop <= 74)) && kb >= 0 && kb < nl
+          use_cnt[kb] = use_cnt[kb] + 1
+        end
+        if kop == 47
+          if kdst >= 0 && kdst < nl; use_cnt[kdst] = use_cnt[kdst] + 1; end
+          if ka >= 0 && ka < nl; use_cnt[ka] = use_cnt[ka] + 1; end
+          if kb >= 0 && kb < nl; use_cnt[kb] = use_cnt[kb] + 1; end
+        end
+      end
+      for i in 0..n_insns
+        if dead_i[i] != 0; continue; end
+        ip = s_pc + (i << 2)
+        if cv[ip] == 1
+          dst = cv[ip + 1]
+          if dst >= arity && dst < nl && def_cnt[dst] == 1 && use_cnt[dst] == 0
+            dead_i[i] = 1
+            n_dead += 1
+          end
+        end
+      end
+
+      // Compact out dead instructions with exact jump target remapping!
+      new_s_pc = vec_len cv
+      old_to_new = array i64 (n_insns + 1)
+      for i in 0..n_insns
+        old_to_new[i] = vec_len cv
+        if dead_i[i] != 0; continue; end
+        ip = s_pc + (i << 2)
+        __ur_emit4 cv cv[ip] cv[ip + 1] cv[ip + 2] cv[ip + 3]
+      end
+      new_e_pc = vec_len cv
+      old_to_new[n_insns] = new_e_pc
+      p_r = new_s_pc
+      while p_r < new_e_pc
+        op_r = cv[p_r]
+        if op_r == 26 || op_r == 27
+          oi = (cv[p_r + 2] - s_pc) >> 2
+          if oi >= 0 && oi <= n_insns
+            cv[p_r + 2] = old_to_new[oi]
+          end
+        end
+        p_r += 4
+      end
+      fpc[fid] = new_s_pc
+      fepc[fid] = new_e_pc
     end
   end
   return n_cse
@@ -1770,8 +1917,11 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
     hdr_bb = bb_of_insn[hdr_i]
     if in_reach[hdr_bb] == 0; continue; end
 
-    // 1. Verify single-entry innermost natural loop CFG.
+    // 1. Verify single-entry natural loop CFG (allowing well-nested internal loops inside
+    //    `[hdr_i .. back_i]` so outer loops like `components` can be versioned when their IV
+    //    and guard are invariant across the inner loop).
     cfg_ok = 1
+    has_inner_loop = 0
     for j in 0..n_insns
       jip = s_pc + (j << 2)
       jop = cv[jip]
@@ -1783,8 +1933,12 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
           end
         else
           if ti <= j
-            // Only backward jump allowed is latch back to `hdr_i`.
-            if ti != hdr_i; cfg_ok = 0; break; end
+            // Allow latch/continue to `hdr_i` OR a strictly contained inner-loop back-edge.
+            if ti < hdr_i
+              cfg_ok = 0; break
+            elif ti > hdr_i
+              has_inner_loop = 1
+            end
           else
             // Forward jumps must stay inside the loop or exit to `exit_i`.
             if ti > exit_i; cfg_ok = 0; break; end
@@ -1883,6 +2037,21 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
     lim_def_ok = if mode == 1 then (if def_in_lp[lim_s] == 0 then 1 else 0 end) else (if def_in_lp[lim_s] == 0 || (hdr_const_slot == lim_s && def_in_lp[lim_s] == 1) then 1 else 0 end) end
     if body_ok == 0 || lim_def_ok == 0 || iv_def_cnt != 1 || iv_def_i <= body_start_i - 1
       continue
+    end
+    // When outer loop contains an inner loop, ensure `iv_def_i` is strictly outside every inner back-edge span.
+    if has_inner_loop != 0
+      iv_in_inner = 0
+      for j in hdr_i..back_i
+        jip = s_pc + (j << 2)
+        jop = cv[jip]
+        if jop == 26 || jop == 27
+          ti = (cv[jip + 2] - s_pc) >> 2
+          if ti > hdr_i && ti <= j && iv_def_i >= ti && iv_def_i <= j
+            iv_in_inner = 1; break
+          end
+        end
+      end
+      if iv_in_inner != 0; continue; end
     end
 
     // 4. Verify unique IV step at `iv_def_i`:
@@ -3236,10 +3405,10 @@ fn __ur_insn_reads_slot (op, dst, a, b, s) effects(pure)
   if op == 27 || op == 30 || op == 33 || op == 38 || op == 40 || op == 42 || op == 44 || op == 54 || op == 58
     if dst == s; return 1; end
   end
-  if (op >= 2 && op <= 25) || op == 28 || op == 32 || (op >= 37 && op <= 44) || (op >= 48 && op <= 54) || (op >= 56 && op <= 59) || (op >= 62 && op <= 78)
+  if (op >= 2 && op <= 25) || op == 28 || op == 32 || (op >= 37 && op <= 43) || (op >= 48 && op <= 54) || (op >= 56 && op <= 59) || (op >= 62 && op <= 78)
     if a == s; return 1; end
   end
-  if (op >= 3 && op <= 22) || op == 35 || (op >= 37 && op <= 42) || (op >= 48 && op <= 54) || (op >= 56 && op <= 58) || op == 62 || (op >= 65 && op <= 74)
+  if (op >= 3 && op <= 22) || op == 35 || (op >= 37 && op <= 42) || op == 44 || (op >= 48 && op <= 54) || (op >= 56 && op <= 58) || op == 62 || (op >= 65 && op <= 74)
     if b == s; return 1; end
   end
   if op == 47 && (dst == s || a == s || b == s); return 1; end
@@ -3849,10 +4018,10 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
         if (kop == 27 || kop == 30 || kop == 33 || kop == 38 || kop == 40 || kop == 42 || kop == 44 || kop == 54 || kop == 58) && kdst >= 0 && kdst < nl && subst_slot[kdst] >= 0
           kdst = subst_slot[kdst]
         end
-        if ((kop >= 2 && kop <= 25) || kop == 28 || kop == 32 || (kop >= 37 && kop <= 44) || (kop >= 48 && kop <= 54) || (kop >= 56 && kop <= 59) || (kop >= 62 && kop <= 78)) && ka >= 0 && ka < nl && subst_slot[ka] >= 0
+        if ((kop >= 2 && kop <= 25) || kop == 28 || kop == 32 || (kop >= 37 && kop <= 43) || (kop >= 48 && kop <= 54) || (kop >= 56 && kop <= 59) || (kop >= 62 && kop <= 78)) && ka >= 0 && ka < nl && subst_slot[ka] >= 0
           ka = subst_slot[ka]
         end
-        if ((kop >= 3 && kop <= 22) || kop == 35 || (kop >= 37 && kop <= 42) || (kop >= 48 && kop <= 54) || (kop >= 56 && kop <= 58) || kop == 62 || (kop >= 65 && kop <= 74)) && kb >= 0 && kb < nl && subst_slot[kb] >= 0
+        if ((kop >= 3 && kop <= 22) || kop == 35 || (kop >= 37 && kop <= 42) || kop == 44 || (kop >= 48 && kop <= 54) || (kop >= 56 && kop <= 58) || kop == 62 || (kop >= 65 && kop <= 74)) && kb >= 0 && kb < nl && subst_slot[kb] >= 0
           kb = subst_slot[kb]
         end
         if kop == 26 || kop == 27
