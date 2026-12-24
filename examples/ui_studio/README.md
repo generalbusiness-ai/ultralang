@@ -8,9 +8,11 @@ The flagship multi-pane showcase application for UltraLang's pure-UltraLang GUI 
 |---|---|
 | ![UltraLang Studio Dark](screenshots/studio_dark.png) | ![UltraLang Studio Light](screenshots/studio_light.png) |
 
-### 2-Pass Gaussian Backdrop Frost & Liquid Glass (`--section 4`)
+| 2-Pass Metal Frost & Liquid Glass (`--section 4`) | Modal Sheet + Stacked Toasts (`--modal`) |
+|---|---|
+| ![UltraLang Studio Motion & Liquid Glass](screenshots/studio_motion_glass.png) | ![UltraLang Studio Modal & Toasts](screenshots/studio_modal_toast.png) |
 
-![UltraLang Studio Motion & Liquid Glass](screenshots/studio_motion_glass.png)
+Full 2×2 contact sheet: [`docs/screenshots/ui_studio_contact_sheet.png`](../../docs/screenshots/ui_studio_contact_sheet.png).
 
 ## Features Demonstrated
 
