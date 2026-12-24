@@ -1,0 +1,367 @@
+// Headless + Live Wayland (`xdg-shell` + `wl_shm` + `libxkbcommon`) & Linux Desktop Services tests
+// (`ui/platform/linux_wayland` + `ui/platform/linux_desktop` + `ui/platform/host`)
+//
+// Always runs deterministic protocol ABI, pixel swizzle, mock-vtable Wayland `UiHost`,
+// and Linux Desktop Services (`libnotify`/`libsecret`/`UiCredStore`/`xdg-open`) tests on any host.
+// When `WAYLAND_DISPLAY` + `libwayland-client.so.0` are active (e.g. Docker with
+// `weston --backend=headless-backend.so --socket=wayland-0`), also executes a full live
+// Wayland compositor connection, registry bind (`wl_compositor`/`wl_shm`/`wl_seat`/`xdg_wm_base`),
+// `xdg_surface`+`xdg_toplevel` configure/ack, `memfd_create`+`mmap` `wl_shm` present, frame callback,
+// and non-blocking `poll` event pump.
+
+use ui/event
+use ui/framebuffer
+use ui/caps
+use ui/platform/desktop
+use ui/platform/linux_wayland
+use ui/platform/linux_desktop
+use ui/platform/host
+
+// --- Injectable Mock Wayland Compositor (pure `read,write,alloc`) ---
+
+struct MockWlState
+  connected:      i64
+  win_created:    i64
+  win_destroyed:  i64
+  disconnected:   i64
+  title_len:      i64
+  present_count:  i64
+  last_w:         i64
+  last_h:         i64
+  last_px0:       i64
+  pending_ev:     UiEventQueue
+  seen_events:    i64
+  seen_resizes:   i64
+  seen_closes:    i64
+  seen_clicks:    i64
+  draw_count:     i64
+end
+
+fn _mwl_new () -> MockWlState effects(read,write,alloc)
+  s = alloc MockWlState
+  s.connected     = 0
+  s.win_created   = 0
+  s.win_destroyed = 0
+  s.disconnected  = 0
+  s.title_len     = 0
+  s.present_count = 0
+  s.last_w        = 0
+  s.last_h        = 0
+  s.last_px0      = 0
+  s.pending_ev    = ui_event_queue_new
+  s.seen_events   = 0
+  s.seen_resizes  = 0
+  s.seen_closes   = 0
+  s.seen_clicks   = 0
+  s.draw_count    = 0
+  return s
+end
+
+fn _mwl_connect (ctx:i64) -> i64 effects(read,write)
+  s:MockWlState = ctx; s.connected = 1; return 888
+end
+
+fn _mwl_create_win (ctx:i64, w:i64, h:i64, resiz:i64) -> i64 effects(read,write)
+  s:MockWlState = ctx; s.win_created = 1; s.last_w = w; s.last_h = h; return 301
+end
+
+fn _mwl_set_title (ctx:i64, sid:i64, tp:i64, tl:i64) -> i64 effects(read,write)
+  s:MockWlState = ctx; s.title_len = tl; return 0
+end
+
+fn _mwl_present (ctx:i64, sid:i64, req:i64) -> i64 effects(read,write)
+  s:MockWlState = ctx
+  p = ptr_read_i64 req 0
+  w = ptr_read_i64 req 8
+  h = ptr_read_i64 req 16
+  s.present_count = s.present_count + 1
+  s.last_w = w
+  s.last_h = h
+  b0 = ptr_read_u8 p 0
+  b1 = ptr_read_u8 p 1
+  b2 = ptr_read_u8 p 2
+  b3 = ptr_read_u8 p 3
+  s.last_px0 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+  return 0
+end
+
+fn _mwl_poll (ctx:i64, sid:i64, q:UiEventQueue) -> i64 effects(read,write,alloc)
+  s:MockWlState = ctx
+  n = 0
+  while (ui_event_queue_len s.pending_ev) > 0
+    ev:UiEvent = ui_event_queue_pop s.pending_ev
+    ui_event_queue_push q ev
+    n = n + 1
+  end
+  return n
+end
+
+fn _mwl_destroy_win (ctx:i64, sid:i64) -> i64 effects(read,write)
+  s:MockWlState = ctx; s.win_destroyed = 1; return 0
+end
+
+fn _mwl_disconnect (ctx:i64) -> i64 effects(read,write)
+  s:MockWlState = ctx; s.disconnected = 1; return 0
+end
+
+fn _mwl_ops (s:MockWlState) -> UiWaylandMockOps effects(read,write,alloc)
+  ops = alloc UiWaylandMockOps
+  ops.ctx               = s
+  ops.fn_connect        = fn_ref _mwl_connect
+  ops.fn_create_window  = fn_ref _mwl_create_win
+  ops.fn_set_title      = fn_ref _mwl_set_title
+  ops.fn_present        = fn_ref _mwl_present
+  ops.fn_poll           = fn_ref _mwl_poll
+  ops.fn_destroy_window = fn_ref _mwl_destroy_win
+  ops.fn_disconnect     = fn_ref _mwl_disconnect
+  return ops
+end
+
+fn _mwl_on_event (ctx:i64, ev:UiEvent) -> i64 effects(read,write)
+  s:MockWlState = ctx
+  s.seen_events = s.seen_events + 1
+  if ev.kind == UI_EVT_RESIZE;     s.seen_resizes = s.seen_resizes + 1; end
+  if ev.kind == UI_EVT_CLOSE;      s.seen_closes  = s.seen_closes + 1;  end
+  if ev.kind == UI_EVT_MOUSE_DOWN; s.seen_clicks  = s.seen_clicks + 1;  end
+  return 0
+end
+
+fn _mwl_on_draw (ctx:i64, fb:UiFramebuffer) -> i64 effects(read,write)
+  s:MockWlState = ctx
+  s.draw_count = s.draw_count + 1
+  ui_fb_clear fb (ui_rgba 20 80 180 128)
+  return 0
+end
+
+// --- Injectable Mock Linux Desktop Services ---
+
+struct MockDeskState
+  notif_cnt:  i64
+  open_cnt:   i64
+  last_cmd:   bytes
+  secret_val: bytes
+  secret_set: i64
+end
+
+fn _md_new () -> MockDeskState effects(read,write,alloc)
+  s = alloc MockDeskState
+  s.notif_cnt  = 0
+  s.open_cnt   = 0
+  s.last_cmd   = bytes_new 0
+  s.secret_val = bytes_new 0
+  s.secret_set = 0
+  return s
+end
+
+fn _md_notify (ctx:i64, tp:i64, tl:i64, bp:i64) -> i64 effects(read,write)
+  s:MockDeskState = ctx; s.notif_cnt = s.notif_cnt + 1; return 0
+end
+
+fn _md_open_cmd (ctx:i64, cp:i64, cl:i64) -> i64 effects(read,write,alloc)
+  s:MockDeskState = ctx
+  s.open_cnt = s.open_cnt + 1
+  bytes_clear s.last_cmd
+  if cp != 0 && cl > 0; bytes_push s.last_cmd cp cl; end
+  return 0
+end
+
+fn _md_sec_store (ctx:i64, sp:i64, ap:i64, vp:i64) -> i64 effects(read,write,alloc)
+  s:MockDeskState = ctx
+  bytes_clear s.secret_val
+  if vp != 0
+    n = str_len vp
+    if n > 0; bytes_push s.secret_val vp n; end
+  end
+  s.secret_set = 1
+  return 0
+end
+
+fn _md_sec_get (ctx:i64, sp:i64, ap:i64, out:bytes) -> i64 effects(read,write,alloc)
+  s:MockDeskState = ctx
+  if s.secret_set == 0; return -1; end
+  if (bytes_len s.secret_val) > 0
+    bytes_push out (bytes_ptr s.secret_val) (bytes_len s.secret_val)
+  end
+  return bytes_len s.secret_val
+end
+
+fn _md_sec_clear (ctx:i64, sp:i64, ap:i64) -> i64 effects(read,write)
+  s:MockDeskState = ctx
+  if s.secret_set == 0; return 0; end
+  s.secret_set = 0
+  bytes_clear s.secret_val
+  return 1
+end
+
+fn _md_ops (s:MockDeskState) -> UiLinuxDesktopMockOps effects(read,write,alloc)
+  ops = alloc UiLinuxDesktopMockOps
+  ops.ctx             = s
+  ops.fn_notify_send  = fn_ref _md_notify
+  ops.fn_open_cmd     = fn_ref _md_open_cmd
+  ops.fn_secret_store = fn_ref _md_sec_store
+  ops.fn_secret_get   = fn_ref _md_sec_get
+  ops.fn_secret_clear = fn_ref _md_sec_clear
+  return ops
+end
+
+// --- Tests ---
+
+test ui_wayland_protocol_tables_fixed_evdev_and_swizzle
+  // 1. Verify static xdg-shell wl_interface tables match LP64 ABI (40B interface, 24B message)
+  tbl:UiXdgProtocolTables = ui_wl_build_xdg_tables 12345
+  assert (bytes_len tbl.iface_wm_base)  == UI_WL_INTERFACE_SIZE
+  assert (bytes_len tbl.iface_surface)  == UI_WL_INTERFACE_SIZE
+  assert (bytes_len tbl.iface_toplevel) == UI_WL_INTERFACE_SIZE
+  assert (bytes_len tbl.wm_reqs)   == 4 * UI_WL_MESSAGE_SIZE
+  assert (bytes_len tbl.surf_reqs) == 5 * UI_WL_MESSAGE_SIZE
+  assert (bytes_len tbl.top_reqs)  == 14 * UI_WL_MESSAGE_SIZE
+  assert (bytes_len tbl.top_evts)  == 4 * UI_WL_MESSAGE_SIZE
+  // Check types_get_surf[1] == wl_surface_iface_ptr
+  assert (ptr_read_i64 (bytes_ptr tbl.types_get_surf) 8) == 12345
+
+  // 2. Wayland 24.8 signed fixed-point conversion
+  f_pos = ui_wl_fixed_to_f64 (100 * 256 + 128) // 100.5
+  assert (i64_from_f64 (f_pos * 2.0 + 0.5)) == 201
+  f_neg = ui_wl_fixed_to_f64 (0 - 512) // -2.0
+  assert (i64_from_f64 f_neg) == (-2)
+
+  // 3. Evdev mouse buttons & keys + XKB keysym mapping
+  assert (ui_wl_evdev_btn_to_ui UI_EVDEV_BTN_LEFT)   == UI_BTN_LEFT
+  assert (ui_wl_evdev_btn_to_ui UI_EVDEV_BTN_RIGHT)  == UI_BTN_RIGHT
+  assert (ui_wl_evdev_btn_to_ui UI_EVDEV_BTN_MIDDLE) == UI_BTN_MIDDLE
+  assert (ui_wl_evdev_key_to_ui UI_EVDEV_KEY_ESC)    == UI_KEY_ESCAPE
+  assert (ui_wl_evdev_key_to_ui UI_EVDEV_KEY_ENTER)  == UI_KEY_RETURN
+  assert (ui_wl_keysym_to_ui 65307) == UI_KEY_ESCAPE
+  assert (ui_wl_keysym_to_ui 65)    == UI_KEY_A
+
+  // 4. RGBA8888 -> WL_SHM_FORMAT_XRGB8888 ([B, G, R, 0xFF]) swizzle
+  fb = ui_fb_new 2 1
+  ui_fb_set_pixel fb 0 0 (ui_rgba 200 100 50 128)
+  ui_fb_set_pixel fb 1 0 (ui_rgba 10 20 30 0)
+  dst = bytes_new 8
+  for i in 0..8; bytes_push_u8 dst 0; end
+  assert (ui_wl_swizzle_rgba_to_xrgb_ptr fb (bytes_ptr dst)) == 8
+  assert dst[0] == 50 && dst[1] == 100 && dst[2] == 200 && dst[3] == 255
+  assert dst[4] == 30 && dst[5] == 20  && dst[6] == 10  && dst[7] == 255
+
+  // 5. Headless caps fallback when platform == 0
+  hc:UiCaps = ui_caps_detect_wayland 0
+  assert hc.os == UI_OS_LINUX && hc.has_window_server == 0 && (ui_caps_has hc UI_CAP_WINDOW) == 0
+end
+
+test ui_wayland_mock_host_lifecycle_present_and_events
+  st  = _mwl_new
+  ops = _mwl_ops st
+  host:UiHost = ui_host_open_wayland_with_ops ops "Wayland Mock" 12 320 240 1
+  assert host != 0
+  assert host.backend == UI_HOST_BACKEND_WAYLAND
+  assert st.connected == 1 && st.win_created == 1 && st.title_len == 12
+  assert host.caps.os == UI_OS_LINUX && (ui_caps_has host.caps UI_CAP_WINDOW) == 1
+
+  // Step 1: initial draw RGBA(20, 80, 180, 128) -> XRGB8888 [180, 80, 20, 255]
+  assert (ui_host_step host st (fn_ref _mwl_on_event) (fn_ref _mwl_on_draw)) == 1
+  assert st.draw_count == 1 && st.present_count == 1
+  assert st.last_w == 320 && st.last_h == 240
+  expected_xrgb = 180 | (80 << 8) | (20 << 16) | (255 << 24)
+  assert st.last_px0 == expected_xrgb
+
+  // Step 2: pointer click + xdg_toplevel resize (480x360)
+  ui_event_queue_push st.pending_ev (ui_event_mouse UI_EVT_MOUSE_DOWN 12.0 34.0 UI_BTN_LEFT 0)
+  ui_event_queue_push st.pending_ev (ui_event_resize 480 360)
+  assert (ui_host_step host st (fn_ref _mwl_on_event) (fn_ref _mwl_on_draw)) == 1
+  assert st.seen_clicks == 1 && st.seen_resizes == 1
+  assert host.fb.width == 480 && host.fb.height == 360
+  assert st.draw_count == 2 && st.present_count == 2 && st.last_w == 480
+
+  // Step 3: xdg_toplevel close stops host cleanly
+  ui_event_queue_push st.pending_ev (ui_event_new UI_EVT_CLOSE)
+  assert (ui_host_step host st (fn_ref _mwl_on_event) (fn_ref _mwl_on_draw)) == 0
+  assert host.running == 0 && st.seen_closes == 1
+
+  ui_host_close host
+  assert st.win_destroyed == 1 && st.disconnected == 1
+end
+
+test ui_linux_desktop_services_mock_and_fail_closed
+  ms  = _md_new
+  ops = _md_ops ms
+
+  // 1. Notifications (mock libnotify + UiNotification spec)
+  nc:UiLinuxNotifyCtx = ui_linux_notify_open_with_ops ops
+  assert nc != 0
+  assert (ui_linux_notify_send nc "Build Done" 10 "All green" 9) == UI_LDSK_OK
+  n_spec:UiNotification = ui_notification_new "id-1" 4 "UltraLang" 9 "Wayland ready" 13
+  assert (ui_linux_notify_send_spec nc n_spec) == UI_LDSK_OK
+  assert ms.notif_cnt == 2
+  ui_linux_notify_close nc
+
+  // 2. Credential store (`UiLinuxSecretCtx` mock + `UiCredStore` fallback)
+  cs:UiCredStore = ui_cred_store_new
+  sc:UiLinuxSecretCtx = ui_linux_secret_open_with_ops ops
+  assert (ui_linux_cred_store_set cs sc "ultra.svc" 9 "leo" 3 "s3cr3t!" 7) == UI_OK
+  got = bytes_new 16
+  assert (ui_linux_cred_store_get cs sc "ultra.svc" 9 "leo" 3 got) == 7
+  assert (mem_eq (bytes_ptr got) "s3cr3t!" 7) != 0
+  assert (ui_linux_cred_store_delete cs sc "ultra.svc" 9 "leo" 3) == 1
+  assert (ui_linux_cred_store_get cs sc "ultra.svc" 9 "leo" 3 got) == (-1)
+  ui_linux_secret_close sc
+
+  // Pure in-memory UiCredStore fallback when libsecret ctx == 0
+  assert (ui_linux_cred_store_set cs 0 "mem.svc" 7 "u1" 2 "tok99" 5) == UI_OK
+  assert (ui_linux_cred_store_get cs 0 "mem.svc" 7 "u1" 2 got) == 5
+  assert (mem_eq (bytes_ptr got) "tok99" 5) != 0
+
+  // 3. Shell-safe xdg-open / gio open command construction & reveal_file parent dir
+  assert (ui_linux_open_url_with_ops ops "https://example.com/a'b" 23) == UI_LDSK_OK
+  assert ms.open_cnt == 1
+  assert (bytes_len ms.last_cmd) > 40
+  assert (ui_linux_reveal_file_with_ops ops "/tmp/demo/file.png" 18) == UI_LDSK_OK
+  assert ms.open_cnt == 2
+  // Invalid empty URL fails closed
+  assert (ui_linux_open_url_with_ops ops "" 0) == UI_LDSK_ERR_INVALID_ARG
+
+  // Fail-closed probes on hosts lacking libnotify / libsecret
+  if (ui_linux_notify_available) == 0
+    assert (ui_linux_notify_open "Test" 4) == 0
+  end
+  if (ui_linux_secret_available) == 0
+    assert (ui_linux_secret_open) == 0
+  end
+end
+
+test ui_wayland_live_compositor_or_fail_closed
+  if (ui_wayland_available) == 0
+    h0:UiHost = ui_host_open_wayland "No Wayland" 10 320 240 1
+    assert h0 == 0
+    return 0
+  end
+
+  // Live Wayland compositor detected (e.g. `weston --backend=headless-backend.so --socket=wayland-0`)
+  host:UiHost = ui_host_open_wayland "UltraLang Live Wayland" 22 320 240 1
+  assert host != 0
+  assert host.backend == UI_HOST_BACKEND_WAYLAND
+  assert host.caps.os == UI_OS_LINUX && (ui_caps_has host.caps UI_CAP_WINDOW) == 1
+
+  p:UiWaylandPlatform = host.wl_plat
+  w:UiWaylandWindow   = host.wl_win
+  assert p.compositor != 0 && p.shm != 0 && p.xdg_wm_base != 0
+  assert w.wl_surface != 0 && w.xdg_surface != 0 && w.xdg_toplevel != 0
+  // Weston delivers initial xdg_surface.configure during ui_wayland_window_create roundtrip
+  assert w.configured >= 1
+
+  // Render colored frame and present via memfd_create + mmap + wl_shm_pool + wl_buffer
+  ui_fb_fill_rect host.fb 0 0 host.fb.width host.fb.height (ui_rgba 34 197 94 255)
+  assert (ui_host_present host) == UI_WL_OK
+  assert w.presents >= 1 && w.shm_addr != 0 && w.shm_buffer != 0
+  // Verify swizzled XRGB8888 pixel in mapped wl_shm memory ([B=94, G=197, R=34, 0xFF])
+  assert (ptr_read_u8 w.shm_addr 0) == 94
+  assert (ptr_read_u8 w.shm_addr 1) == 197
+  assert (ptr_read_u8 w.shm_addr 2) == 34
+  assert (ptr_read_u8 w.shm_addr 3) == 255
+
+  // Roundtrip with live Weston compositor to verify zero protocol errors and frame dispatch
+  assert (ffi_call(p.fn_display_roundtrip, p.display)) >= 0
+  ui_host_poll host
+
+  ui_host_close host
+end

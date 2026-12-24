@@ -1,0 +1,1303 @@
+// UltraLang UI Toolkit: Linux Wayland + xdg-shell Platform Backend (`ui/platform/linux_wayland`, RFD0033 M4)
+//
+// Zero external toolchain (`ext:0`), zero C glue, 0 bytes added to binaries that do not import it.
+// Dynamically loads `libwayland-client.so.0`, `libxkbcommon.so.0`, and `libc.so.6` via
+// `dl_open`/`dl_sym`/`ffi_call` + W^X `ffi_callback_ref` listener trampolines:
+//   - Core Wayland (`wl_display`, `wl_registry`, `wl_compositor`, `wl_surface`, `wl_shm`,
+//     `wl_shm_pool`, `wl_buffer`, `wl_region`, `wl_callback`, `wl_seat`, `wl_pointer`, `wl_keyboard`)
+//     via non-variadic `wl_proxy_marshal_array_flags` + `wl_proxy_add_listener`.
+//   - Pure-UltraLang static `xdg-shell` protocol tables (`xdg_wm_base`, `xdg_surface`, `xdg_toplevel`)
+//     matching `wayland-protocols` stable `xdg-shell.xml` byte-for-byte.
+//   - `memfd_create` + `ftruncate` + `mmap` `wl_shm` double-free-safe pixel pool presenting
+//     RGBA8888 `UiFramebuffer` swizzled to `WL_SHM_FORMAT_XRGB8888` (`[B, G, R, 0xFF]`).
+//   - Non-blocking event polling (`wl_display_dispatch_pending` + `wl_display_prepare_read` +
+//     `poll(fd, POLLIN, 0)` + `wl_display_read_events`) translating `wl_pointer`, `wl_keyboard`
+//     (via `libxkbcommon.so.0`), and `xdg_toplevel` configure/close into `UiEventQueue`.
+//   - Injectable `UiWaylandMockOps` vtable (`fn_ref`/`call_ind`, pure `read,write,alloc`) for
+//     deterministic headless testing on macOS, minimal Linux, and CI.
+//   - Fails closed cleanly (`ui_wayland_available() == 0`, `ui_caps_detect_wayland` -> `ui_caps_headless`)
+//     whenever `WAYLAND_DISPLAY` is unset or `libwayland-client.so.0` is unavailable.
+
+use ui/event
+use ui/framebuffer
+use ui/caps
+
+const UI_WL_OK              = 0
+const UI_WL_ERR_UNSUPPORTED = -1
+const UI_WL_ERR_NO_DISPLAY  = -2
+const UI_WL_ERR_WINDOW      = -3
+const UI_WL_ERR_INVALID_ARG = -4
+
+// Wayland protocol constants (<wayland-client-protocol.h>, verified on Debian Bookworm LP64)
+const UI_WL_MARSHAL_FLAG_DESTROY = 1
+const UI_WL_SHM_FORMAT_ARGB8888  = 0
+const UI_WL_SHM_FORMAT_XRGB8888  = 1
+
+const UI_WL_SEAT_CAP_POINTER  = 1
+const UI_WL_SEAT_CAP_KEYBOARD = 2
+
+const UI_WL_BTN_RELEASED = 0
+const UI_WL_BTN_PRESSED  = 1
+const UI_WL_KEY_RELEASED = 0
+const UI_WL_KEY_PRESSED  = 1
+const UI_WL_KEYMAP_XKB_V1 = 1
+
+// Linux evdev button & key codes (<linux/input-event-codes.h>)
+const UI_EVDEV_BTN_LEFT   = 272 // 0x110
+const UI_EVDEV_BTN_RIGHT  = 273 // 0x111
+const UI_EVDEV_BTN_MIDDLE = 274 // 0x112
+const UI_EVDEV_KEY_ESC    = 1
+const UI_EVDEV_KEY_BS     = 14
+const UI_EVDEV_KEY_TAB    = 15
+const UI_EVDEV_KEY_Q      = 16
+const UI_EVDEV_KEY_W      = 17
+const UI_EVDEV_KEY_ENTER  = 28
+const UI_EVDEV_KEY_A      = 30
+const UI_EVDEV_KEY_SPACE  = 57
+const UI_EVDEV_KEY_UP     = 103
+const UI_EVDEV_KEY_LEFT   = 105
+const UI_EVDEV_KEY_RIGHT  = 106
+const UI_EVDEV_KEY_DOWN   = 108
+
+// Core Wayland request opcodes
+const UI_WL_OP_DISPLAY_GET_REGISTRY   = 1
+const UI_WL_OP_REGISTRY_BIND          = 0
+const UI_WL_OP_COMP_CREATE_SURFACE    = 0
+const UI_WL_OP_COMP_CREATE_REGION     = 1
+const UI_WL_OP_REGION_DESTROY         = 0
+const UI_WL_OP_REGION_ADD             = 1
+const UI_WL_OP_SHM_CREATE_POOL        = 0
+const UI_WL_OP_POOL_CREATE_BUFFER     = 0
+const UI_WL_OP_POOL_DESTROY           = 1
+const UI_WL_OP_BUFFER_DESTROY         = 0
+const UI_WL_OP_SURF_DESTROY           = 0
+const UI_WL_OP_SURF_ATTACH            = 1
+const UI_WL_OP_SURF_DAMAGE            = 2
+const UI_WL_OP_SURF_FRAME             = 3
+const UI_WL_OP_SURF_SET_OPAQUE_REGION = 4
+const UI_WL_OP_SURF_COMMIT            = 6
+const UI_WL_OP_SEAT_GET_POINTER       = 0
+const UI_WL_OP_SEAT_GET_KEYBOARD      = 1
+
+// xdg-shell request opcodes (stable xdg-shell.xml)
+const UI_XDG_WM_BASE_DESTROY          = 0
+const UI_XDG_WM_BASE_GET_XDG_SURFACE  = 2
+const UI_XDG_WM_BASE_PONG             = 3
+const UI_XDG_SURF_DESTROY             = 0
+const UI_XDG_SURF_GET_TOPLEVEL        = 1
+const UI_XDG_SURF_SET_GEOMETRY        = 3
+const UI_XDG_SURF_ACK_CONFIGURE       = 4
+const UI_XDG_TOP_DESTROY              = 0
+const UI_XDG_TOP_SET_TITLE            = 2
+const UI_XDG_TOP_SET_APP_ID           = 3
+const UI_XDG_TOP_SET_MIN_SIZE         = 8
+
+// POSIX mmap/poll/xkb constants (Linux LP64)
+const UI_WL_PROT_READ   = 1
+const UI_WL_PROT_WRITE  = 2
+const UI_WL_MAP_SHARED  = 1
+const UI_WL_POLLIN      = 1
+const UI_XKB_FMT_TEXT_V1 = 1
+
+// C-ABI struct sizes (verified against <wayland-util.h>)
+const UI_WL_INTERFACE_SIZE = 40
+const UI_WL_MESSAGE_SIZE   = 24
+
+// LP64 static `struct wl_interface` / `struct wl_message` storage for xdg-shell
+struct UiXdgProtocolTables
+  types_null:      bytes // 4 * 8 zero ptrs
+  types_get_surf:  bytes // [xdg_surface_iface, wl_surface_iface]
+  types_get_top:   bytes // [xdg_toplevel_iface]
+  types_set_par:   bytes // [xdg_toplevel_iface]
+  wm_reqs:         bytes // 4 * 24 bytes
+  wm_evts:         bytes // 1 * 24 bytes
+  surf_reqs:       bytes // 5 * 24 bytes
+  surf_evts:       bytes // 1 * 24 bytes
+  top_reqs:        bytes // 14 * 24 bytes
+  top_evts:        bytes // 4 * 24 bytes
+  iface_wm_base:   bytes // 40 bytes
+  iface_surface:   bytes // 40 bytes
+  iface_toplevel:  bytes // 40 bytes
+end
+
+// Cached W^X `ffi_callback_ref` listener tables (allocated once per process, <= 14 slots)
+struct UiWlListenerTables
+  reg_tbl:  bytes // 2 * 8
+  seat_tbl: bytes // 2 * 8
+  ptr_tbl:  bytes // 9 * 8
+  kbd_tbl:  bytes // 6 * 8
+  wm_tbl:   bytes // 1 * 8
+  xs_tbl:   bytes // 1 * 8
+  xt_tbl:   bytes // 4 * 8
+  cb_tbl:   bytes // 1 * 8
+end
+
+// Injectable mock vtable for deterministic headless testing (pure `fn_ref`, no `io` effect).
+// Signatures (all <= 4 args for `call_ind`):
+//   fn_connect(ctx) -> display_id (!= 0)
+//   fn_create_window(ctx, width, height, resizable) -> surface_id (!= 0)
+//   fn_set_title(ctx, surf_id, title_p, title_len) -> 0
+//   fn_present(ctx, surf_id, req_arr_i64_4) -> status  // [xrgb_ptr, w, h, stride]
+//   fn_poll(ctx, surf_id, q:UiEventQueue) -> count
+//   fn_destroy_window(ctx, surf_id) -> 0
+//   fn_disconnect(ctx) -> 0
+struct UiWaylandMockOps
+  ctx:               i64
+  fn_connect:        i64
+  fn_create_window:  i64
+  fn_set_title:      i64
+  fn_present:        i64
+  fn_poll:           i64
+  fn_destroy_window: i64
+  fn_disconnect:     i64
+end
+
+struct UiWaylandPlatform
+  h_wl:             i64
+  h_xkb:            i64
+  h_libc:           i64
+  display:          i64
+  registry:         i64
+  compositor:       i64
+  shm:              i64
+  seat:             i64
+  pointer:          i64
+  keyboard:         i64
+  xdg_wm_base:      i64
+  xdg_wm_version:   i64
+  seat_caps:        i64
+  active_win:       i64 // UiWaylandWindow currently receiving seat/surface events
+  mock_ops:         UiWaylandMockOps
+  xdg_tables:       UiXdgProtocolTables
+  listeners:        UiWlListenerTables
+  // xkbcommon state
+  xkb_ctx:          i64
+  xkb_keymap:       i64
+  xkb_state:        i64
+  // Core libwayland-client functions
+  fn_display_connect:          i64
+  fn_display_disconnect:       i64
+  fn_display_dispatch_pending: i64
+  fn_display_flush:            i64
+  fn_display_roundtrip:        i64
+  fn_display_prepare_read:     i64
+  fn_display_read_events:      i64
+  fn_display_cancel_read:      i64
+  fn_display_get_fd:           i64
+  fn_marshal_array_flags:      i64
+  fn_add_listener:             i64
+  fn_proxy_destroy:            i64
+  fn_proxy_get_version:        i64
+  // Core libwayland-client wl_interface data pointers
+  iface_registry:   i64
+  iface_compositor: i64
+  iface_surface:    i64
+  iface_shm:        i64
+  iface_shm_pool:   i64
+  iface_buffer:     i64
+  iface_seat:       i64
+  iface_pointer:    i64
+  iface_keyboard:   i64
+  iface_callback:   i64
+  iface_region:     i64
+  // libxkbcommon functions
+  fn_xkb_ctx_new:   i64
+  fn_xkb_ctx_unref: i64
+  fn_xkb_km_str:    i64
+  fn_xkb_km_unref:  i64
+  fn_xkb_st_new:    i64
+  fn_xkb_st_unref:  i64
+  fn_xkb_st_mask:   i64
+  fn_xkb_st_sym:    i64
+  fn_xkb_st_utf8:   i64
+  // libc functions (memfd_create / ftruncate / mmap / munmap / close / poll)
+  fn_memfd_create:  i64
+  fn_ftruncate:     i64
+  fn_mmap:          i64
+  fn_munmap:        i64
+  fn_close:         i64
+  fn_poll:          i64
+end
+
+struct UiWaylandWindow
+  plat:           UiWaylandPlatform
+  wl_surface:     i64
+  xdg_surface:    i64
+  xdg_toplevel:   i64
+  frame_cb:       i64
+  width:          i64
+  height:         i64
+  pending_w:      i64
+  pending_h:      i64
+  resizable:      i64
+  configured:     i64
+  closed:         i64
+  frame_done:     i64
+  presents:       i64
+  // Pointer/keyboard state for translated events
+  ptr_x:          f64
+  ptr_y:          f64
+  ptr_buttons:    i64 // bitmask: 1=left, 2=right, 4=middle
+  kbd_mods:       i64 // UI_MOD_*
+  // Queue for listener-pushed events (drained by ui_wayland_poll_events)
+  ev_q:           UiEventQueue
+  // wl_shm backing pool + buffer
+  shm_fd:         i64
+  shm_addr:       i64
+  shm_size:       i64
+  shm_pool:       i64
+  shm_buffer:     i64
+  shm_w:          i64
+  shm_h:          i64
+  mock_xrgb_buf:  bytes
+end
+
+// Global cached W^X listener table pointer (allocated once so repeated opens reuse the same 14 thunks)
+reg _uwl_cached_listeners: i64 = 0
+
+// --- Pure Protocol, Fixed-Point, Evdev & Pixel Helpers (100% Headlessly Testable) ---
+
+fn __uwl_write_u32 (p:i64, off:i64, v:i64) -> i64 effects(write)
+  ptr_write_u8 p off (v & 255)
+  ptr_write_u8 p (off + 1) ((v >> 8) & 255)
+  ptr_write_u8 p (off + 2) ((v >> 16) & 255)
+  ptr_write_u8 p (off + 3) ((v >> 24) & 255)
+  return 0
+end
+
+fn __uwl_cstr (s_p:i64, s_len:i64) -> bytes effects(read,write,alloc)
+  n = if s_p != 0 && s_len > 0 then s_len else 0 end
+  b = bytes_new (n + 1)
+  if n > 0; bytes_push b s_p n; end
+  bytes_push_u8 b 0
+  return b
+end
+
+// Convert Wayland 24.8 signed fixed-point (`wl_fixed_t`) to f64.
+fn ui_wl_fixed_to_f64 (fx:i64) -> f64 effects(pure)
+  // Sign-extend 32-bit wl_fixed_t if caller passed u32 in lower 32 bits
+  v = fx & 4294967295
+  if (v & 2147483648) != 0
+    v = v - 4294967296
+  end
+  return (__f64_from_i64 v) / 256.0
+end
+
+// Map Linux evdev mouse button code to `UI_BTN_*`, or -1 if unsupported.
+fn ui_wl_evdev_btn_to_ui (btn:i64) -> i64 effects(pure)
+  if btn == UI_EVDEV_BTN_LEFT;   return UI_BTN_LEFT;   end
+  if btn == UI_EVDEV_BTN_RIGHT;  return UI_BTN_RIGHT;  end
+  if btn == UI_EVDEV_BTN_MIDDLE; return UI_BTN_MIDDLE; end
+  return -1
+end
+
+// Map Linux evdev keycode (fallback when xkbcommon is absent) to `UI_KEY_*`.
+fn ui_wl_evdev_key_to_ui (kc:i64) -> i64 effects(pure)
+  if kc == UI_EVDEV_KEY_ESC;   return UI_KEY_ESCAPE; end
+  if kc == UI_EVDEV_KEY_ENTER; return UI_KEY_RETURN; end
+  if kc == UI_EVDEV_KEY_TAB;   return UI_KEY_TAB;    end
+  if kc == UI_EVDEV_KEY_BS;    return UI_KEY_DELETE; end
+  if kc == UI_EVDEV_KEY_SPACE; return UI_KEY_SPACE;  end
+  if kc == UI_EVDEV_KEY_LEFT;  return UI_KEY_LEFT;   end
+  if kc == UI_EVDEV_KEY_RIGHT; return UI_KEY_RIGHT;  end
+  if kc == UI_EVDEV_KEY_UP;    return UI_KEY_UP;     end
+  if kc == UI_EVDEV_KEY_DOWN;  return UI_KEY_DOWN;   end
+  if kc == UI_EVDEV_KEY_A;     return UI_KEY_A;      end
+  if kc == UI_EVDEV_KEY_Q;     return UI_KEY_Q;      end
+  if kc == UI_EVDEV_KEY_W;     return UI_KEY_W;      end
+  return kc
+end
+
+// Map XKB keysym to `UI_KEY_*`.
+fn ui_wl_keysym_to_ui (ks:i64) -> i64 effects(pure)
+  if ks == 65307; return UI_KEY_ESCAPE; end // XKB_KEY_Escape
+  if ks == 65293; return UI_KEY_RETURN; end // XKB_KEY_Return
+  if ks == 65289; return UI_KEY_TAB;    end // XKB_KEY_Tab
+  if ks == 65288; return UI_KEY_DELETE; end // XKB_KEY_BackSpace
+  if ks == 32;    return UI_KEY_SPACE;  end
+  if ks == 65361; return UI_KEY_LEFT;   end
+  if ks == 65362; return UI_KEY_UP;     end
+  if ks == 65363; return UI_KEY_RIGHT;  end
+  if ks == 65364; return UI_KEY_DOWN;   end
+  if ks == 97 || ks == 65;  return UI_KEY_A; end
+  if ks == 113 || ks == 81; return UI_KEY_Q; end
+  if ks == 119 || ks == 87; return UI_KEY_W; end
+  return ks
+end
+
+// Swizzle RGBA8888 (`[R, G, B, A]`) into little-endian `WL_SHM_FORMAT_XRGB8888` (`[B, G, R, 0xFF]`).
+fn ui_wl_swizzle_rgba_to_xrgb_ptr (fb:UiFramebuffer, dst_ptr:i64) -> i64 effects(read,write)
+  if fb == 0 || dst_ptr == 0 || fb.pixels == 0; return UI_WL_ERR_INVALID_ARG; end
+  total = fb.width * fb.height * 4
+  if total <= 0; return 0; end
+  if (bytes_len fb.pixels) < total; return UI_WL_ERR_INVALID_ARG; end
+  src:bytes = fb.pixels
+  i = 0
+  while i + 4 <= total
+    ptr_write_u8 dst_ptr i       src[i + 2]
+    ptr_write_u8 dst_ptr (i + 1) src[i + 1]
+    ptr_write_u8 dst_ptr (i + 2) src[i]
+    ptr_write_u8 dst_ptr (i + 3) 255
+    i += 4
+  end
+  return total
+end
+
+// --- Pure-UltraLang Static `xdg-shell` `wl_interface` / `wl_message` Table Builder ---
+
+fn __uwl_zero_bytes (n:i64) -> bytes effects(read,write,alloc)
+  b = bytes_new n
+  for i in 0..n; bytes_push_u8 b 0; end
+  return b
+end
+
+fn __uwl_set_msg (tbl:bytes, idx:i64, name_cstr:i64, sig_cstr:i64, types_ptr:i64) -> i64 effects(read,write)
+  p = (bytes_ptr tbl) + idx * UI_WL_MESSAGE_SIZE
+  ptr_write_i64 p 0  name_cstr
+  ptr_write_i64 p 8  sig_cstr
+  ptr_write_i64 p 16 types_ptr
+  return 0
+end
+
+fn __uwl_set_iface (iface_b:bytes, name_cstr:i64, ver:i64, mcnt:i64, mptr:i64, ecnt:i64, eptr:i64) -> i64 effects(read,write)
+  p = bytes_ptr iface_b
+  ptr_write_i64  p 0  name_cstr
+  __uwl_write_u32 p 8  ver
+  __uwl_write_u32 p 12 mcnt
+  ptr_write_i64  p 16 mptr
+  __uwl_write_u32 p 24 ecnt
+  ptr_write_i64  p 32 eptr
+  return 0
+end
+
+fn ui_wl_build_xdg_tables (wl_surface_iface_ptr:i64) -> UiXdgProtocolTables effects(read,write,alloc)
+  t = alloc UiXdgProtocolTables
+  t.types_null     = __uwl_zero_bytes 32
+  t.types_get_surf = __uwl_zero_bytes 16
+  t.types_get_top  = __uwl_zero_bytes 8
+  t.types_set_par  = __uwl_zero_bytes 8
+  t.wm_reqs        = __uwl_zero_bytes (4 * UI_WL_MESSAGE_SIZE)
+  t.wm_evts        = __uwl_zero_bytes (1 * UI_WL_MESSAGE_SIZE)
+  t.surf_reqs      = __uwl_zero_bytes (5 * UI_WL_MESSAGE_SIZE)
+  t.surf_evts      = __uwl_zero_bytes (1 * UI_WL_MESSAGE_SIZE)
+  t.top_reqs       = __uwl_zero_bytes (14 * UI_WL_MESSAGE_SIZE)
+  t.top_evts       = __uwl_zero_bytes (4 * UI_WL_MESSAGE_SIZE)
+  t.iface_wm_base  = __uwl_zero_bytes UI_WL_INTERFACE_SIZE
+  t.iface_surface  = __uwl_zero_bytes UI_WL_INTERFACE_SIZE
+  t.iface_toplevel = __uwl_zero_bytes UI_WL_INTERFACE_SIZE
+
+  tn = bytes_ptr t.types_null
+  ptr_write_i64 (bytes_ptr t.types_get_surf) 0 (bytes_ptr t.iface_surface)
+  ptr_write_i64 (bytes_ptr t.types_get_surf) 8 wl_surface_iface_ptr
+  ptr_write_i64 (bytes_ptr t.types_get_top)  0 (bytes_ptr t.iface_toplevel)
+  ptr_write_i64 (bytes_ptr t.types_set_par)  0 (bytes_ptr t.iface_toplevel)
+
+  // xdg_wm_base requests (4) & events (1)
+  __uwl_set_msg t.wm_reqs 0 "destroy"           ""   tn
+  __uwl_set_msg t.wm_reqs 1 "create_positioner" "n"  tn
+  __uwl_set_msg t.wm_reqs 2 "get_xdg_surface"   "no" (bytes_ptr t.types_get_surf)
+  __uwl_set_msg t.wm_reqs 3 "pong"              "u"  tn
+  __uwl_set_msg t.wm_evts 0 "ping"              "u"  tn
+  __uwl_set_iface t.iface_wm_base "xdg_wm_base" 1 4 (bytes_ptr t.wm_reqs) 1 (bytes_ptr t.wm_evts)
+
+  // xdg_surface requests (5) & events (1)
+  __uwl_set_msg t.surf_reqs 0 "destroy"             ""     tn
+  __uwl_set_msg t.surf_reqs 1 "get_toplevel"        "n"    (bytes_ptr t.types_get_top)
+  __uwl_set_msg t.surf_reqs 2 "get_popup"           "n?oo" tn
+  __uwl_set_msg t.surf_reqs 3 "set_window_geometry" "iiii" tn
+  __uwl_set_msg t.surf_reqs 4 "ack_configure"       "u"    tn
+  __uwl_set_msg t.surf_evts 0 "configure"           "u"    tn
+  __uwl_set_iface t.iface_surface "xdg_surface" 1 5 (bytes_ptr t.surf_reqs) 1 (bytes_ptr t.surf_evts)
+
+  // xdg_toplevel requests (14) & events (4)
+  __uwl_set_msg t.top_reqs 0  "destroy"          ""     tn
+  __uwl_set_msg t.top_reqs 1  "set_parent"       "?o"   (bytes_ptr t.types_set_par)
+  __uwl_set_msg t.top_reqs 2  "set_title"        "s"    tn
+  __uwl_set_msg t.top_reqs 3  "set_app_id"       "s"    tn
+  __uwl_set_msg t.top_reqs 4  "show_window_menu" "ouii" tn
+  __uwl_set_msg t.top_reqs 5  "move"             "ou"   tn
+  __uwl_set_msg t.top_reqs 6  "resize"           "ouu"  tn
+  __uwl_set_msg t.top_reqs 7  "set_max_size"     "ii"   tn
+  __uwl_set_msg t.top_reqs 8  "set_min_size"     "ii"   tn
+  __uwl_set_msg t.top_reqs 9  "set_maximized"    ""     tn
+  __uwl_set_msg t.top_reqs 10 "unset_maximized"  ""     tn
+  __uwl_set_msg t.top_reqs 11 "set_fullscreen"   "?o"   tn
+  __uwl_set_msg t.top_reqs 12 "unset_fullscreen" ""     tn
+  __uwl_set_msg t.top_reqs 13 "set_minimized"    ""     tn
+  __uwl_set_msg t.top_evts 0  "configure"        "iia"  tn
+  __uwl_set_msg t.top_evts 1  "close"            ""     tn
+  __uwl_set_msg t.top_evts 2  "configure_bounds" "4ii"  tn
+  __uwl_set_msg t.top_evts 3  "wm_capabilities"  "5a"   tn
+  __uwl_set_iface t.iface_toplevel "xdg_toplevel" 1 14 (bytes_ptr t.top_reqs) 4 (bytes_ptr t.top_evts)
+  return t
+end
+
+// --- Core Marshal Helper (non-variadic `wl_proxy_marshal_array_flags`) ---
+
+fn __uwl_marshal (p:UiWaylandPlatform, proxy:i64, op:i64, iface:i64, ver:i64, flags:i64, args_ptr:i64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || proxy == 0 || p.fn_marshal_array_flags == 0; return 0; end
+  return ffi_call(p.fn_marshal_array_flags, proxy, op, iface, ver, flags, args_ptr)
+end
+
+// --- W^X `ffi_callback_ref` Listener Callbacks (<= 6 args each) ---
+
+fn __uwl_cb_noop (a0:i64, a1:i64, a2:i64, a3:i64, a4:i64, a5:i64) -> i64 effects(pure)
+  return 0
+end
+
+fn __uwl_cb_reg_global (data:i64, reg_p:i64, name:i64, iface_cstr:i64, ver:i64) -> i64 effects(read,write,alloc,io)
+  p:UiWaylandPlatform = data
+  if p == 0 || iface_cstr == 0; return 0; end
+  ilen = str_len iface_cstr
+  args = array i64 4
+  args[0] = name
+  if ilen == 13 && (mem_eq iface_cstr "wl_compositor" 13) != 0 && p.compositor == 0
+    bv = if ver < 4 then ver else 4 end
+    args[1] = ptr_read_i64 p.iface_compositor 0
+    args[2] = bv
+    args[3] = 0
+    p.compositor = __uwl_marshal p reg_p UI_WL_OP_REGISTRY_BIND p.iface_compositor bv 0 args
+  elif ilen == 6 && (mem_eq iface_cstr "wl_shm" 6) != 0 && p.shm == 0
+    args[1] = ptr_read_i64 p.iface_shm 0
+    args[2] = 1
+    args[3] = 0
+    p.shm = __uwl_marshal p reg_p UI_WL_OP_REGISTRY_BIND p.iface_shm 1 0 args
+  elif ilen == 7 && (mem_eq iface_cstr "wl_seat" 7) != 0 && p.seat == 0
+    bv = if ver < 5 then ver else 5 end
+    args[1] = ptr_read_i64 p.iface_seat 0
+    args[2] = bv
+    args[3] = 0
+    p.seat = __uwl_marshal p reg_p UI_WL_OP_REGISTRY_BIND p.iface_seat bv 0 args
+    if p.seat != 0 && p.listeners != 0
+      ffi_call(p.fn_add_listener, p.seat, (bytes_ptr p.listeners.seat_tbl), p)
+    end
+  elif ilen == 11 && (mem_eq iface_cstr "xdg_wm_base" 11) != 0 && p.xdg_wm_base == 0
+    wm_iface = bytes_ptr p.xdg_tables.iface_wm_base
+    args[1] = ptr_read_i64 wm_iface 0
+    args[2] = 1
+    args[3] = 0
+    p.xdg_wm_base = __uwl_marshal p reg_p UI_WL_OP_REGISTRY_BIND wm_iface 1 0 args
+    p.xdg_wm_version = 1
+    if p.xdg_wm_base != 0 && p.listeners != 0
+      ffi_call(p.fn_add_listener, p.xdg_wm_base, (bytes_ptr p.listeners.wm_tbl), p)
+    end
+  end
+  return 0
+end
+
+fn __uwl_cb_seat_caps (data:i64, seat_p:i64, caps:i64) -> i64 effects(read,write,alloc,io)
+  p:UiWaylandPlatform = data
+  if p == 0; return 0; end
+  p.seat_caps = caps
+  sver = if p.fn_proxy_get_version != 0 then ffi_call(p.fn_proxy_get_version, seat_p) else 1 end
+  args = array i64 1
+  args[0] = 0
+  if (caps & UI_WL_SEAT_CAP_POINTER) != 0 && p.pointer == 0
+    p.pointer = __uwl_marshal p seat_p UI_WL_OP_SEAT_GET_POINTER p.iface_pointer sver 0 args
+    if p.pointer != 0 && p.listeners != 0
+      ffi_call(p.fn_add_listener, p.pointer, (bytes_ptr p.listeners.ptr_tbl), p)
+    end
+  end
+  if (caps & UI_WL_SEAT_CAP_KEYBOARD) != 0 && p.keyboard == 0
+    p.keyboard = __uwl_marshal p seat_p UI_WL_OP_SEAT_GET_KEYBOARD p.iface_keyboard sver 0 args
+    if p.keyboard != 0 && p.listeners != 0
+      ffi_call(p.fn_add_listener, p.keyboard, (bytes_ptr p.listeners.kbd_tbl), p)
+    end
+  end
+  return 0
+end
+
+fn __uwl_cb_wm_ping (data:i64, wm_p:i64, serial:i64) -> i64 effects(read,write,alloc,io)
+  p:UiWaylandPlatform = data
+  if p == 0 || wm_p == 0; return 0; end
+  args = array i64 1
+  args[0] = serial
+  __uwl_marshal p wm_p UI_XDG_WM_BASE_PONG 0 1 0 args
+  return 0
+end
+
+fn __uwl_cb_xdg_surf_configure (data:i64, xsurf:i64, serial:i64) -> i64 effects(read,write,alloc,io)
+  w:UiWaylandWindow = data
+  if w == 0 || w.plat == 0; return 0; end
+  p:UiWaylandPlatform = w.plat
+  args = array i64 1
+  args[0] = serial
+  __uwl_marshal p xsurf UI_XDG_SURF_ACK_CONFIGURE 0 1 0 args
+  w.configured = w.configured + 1
+  if w.pending_w > 0 && w.pending_h > 0 && (w.pending_w != w.width || w.pending_h != w.height)
+    w.width  = w.pending_w
+    w.height = w.pending_h
+    if w.ev_q != 0
+      ui_event_queue_push w.ev_q (ui_event_resize w.width w.height)
+    end
+  end
+  return 0
+end
+
+fn __uwl_cb_xdg_top_configure (data:i64, xtop:i64, width:i64, height:i64, states:i64) -> i64 effects(read,write)
+  w:UiWaylandWindow = data
+  if w == 0; return 0; end
+  nw = width & 4294967295
+  nh = height & 4294967295
+  if nw > 0 && nh > 0
+    w.pending_w = nw
+    w.pending_h = nh
+  end
+  return 0
+end
+
+fn __uwl_cb_xdg_top_close (data:i64, xtop:i64) -> i64 effects(read,write,alloc)
+  w:UiWaylandWindow = data
+  if w == 0; return 0; end
+  w.closed = 1
+  if w.ev_q != 0
+    ui_event_queue_push w.ev_q (ui_event_new UI_EVT_CLOSE)
+  end
+  return 0
+end
+
+fn __uwl_cb_frame_done (data:i64, cb_p:i64, cb_data:i64) -> i64 effects(read,write,alloc,io)
+  w:UiWaylandWindow = data
+  if w != 0
+    w.frame_done = w.frame_done + 1
+    if w.frame_cb == cb_p; w.frame_cb = 0; end
+    if w.plat != 0 && w.plat.fn_proxy_destroy != 0 && cb_p != 0
+      ffi_call(w.plat.fn_proxy_destroy, cb_p)
+    end
+  end
+  return 0
+end
+
+fn __uwl_cb_ptr_enter (data:i64, ptr_p:i64, serial:i64, surf:i64, sx:i64, sy:i64) -> i64 effects(read,write,alloc)
+  p:UiWaylandPlatform = data
+  if p == 0 || p.active_win == 0; return 0; end
+  w:UiWaylandWindow = p.active_win
+  w.ptr_x = ui_wl_fixed_to_f64 sx
+  w.ptr_y = ui_wl_fixed_to_f64 sy
+  ui_event_queue_push w.ev_q (ui_event_mouse UI_EVT_MOUSE_MOVE w.ptr_x w.ptr_y 0 w.kbd_mods)
+  return 0
+end
+
+fn __uwl_cb_ptr_motion (data:i64, ptr_p:i64, time:i64, sx:i64, sy:i64) -> i64 effects(read,write,alloc)
+  p:UiWaylandPlatform = data
+  if p == 0 || p.active_win == 0; return 0; end
+  w:UiWaylandWindow = p.active_win
+  w.ptr_x = ui_wl_fixed_to_f64 sx
+  w.ptr_y = ui_wl_fixed_to_f64 sy
+  if w.ptr_buttons != 0
+    btn = if (w.ptr_buttons & 1) != 0 then UI_BTN_LEFT elif (w.ptr_buttons & 2) != 0 then UI_BTN_RIGHT else UI_BTN_MIDDLE end
+    ui_event_queue_push w.ev_q (ui_event_mouse UI_EVT_MOUSE_DRAG w.ptr_x w.ptr_y btn w.kbd_mods)
+  else
+    ui_event_queue_push w.ev_q (ui_event_mouse UI_EVT_MOUSE_MOVE w.ptr_x w.ptr_y 0 w.kbd_mods)
+  end
+  return 0
+end
+
+fn __uwl_cb_ptr_button (data:i64, ptr_p:i64, serial:i64, time:i64, button:i64, state:i64) -> i64 effects(read,write,alloc)
+  p:UiWaylandPlatform = data
+  if p == 0 || p.active_win == 0; return 0; end
+  w:UiWaylandWindow = p.active_win
+  btn = ui_wl_evdev_btn_to_ui (button & 4294967295)
+  if btn < 0; return 0; end
+  bit = if btn == UI_BTN_LEFT then 1 elif btn == UI_BTN_RIGHT then 2 else 4 end
+  st = state & 4294967295
+  if st == UI_WL_BTN_PRESSED
+    w.ptr_buttons = w.ptr_buttons | bit
+    ui_event_queue_push w.ev_q (ui_event_mouse UI_EVT_MOUSE_DOWN w.ptr_x w.ptr_y btn w.kbd_mods)
+  else
+    w.ptr_buttons = w.ptr_buttons & ((-1) ^ bit)
+    ui_event_queue_push w.ev_q (ui_event_mouse UI_EVT_MOUSE_UP w.ptr_x w.ptr_y btn w.kbd_mods)
+  end
+  return 0
+end
+
+fn __uwl_cb_ptr_axis (data:i64, ptr_p:i64, time:i64, axis:i64, val_fx:i64) -> i64 effects(read,write,alloc)
+  p:UiWaylandPlatform = data
+  if p == 0 || p.active_win == 0; return 0; end
+  w:UiWaylandWindow = p.active_win
+  v = ui_wl_fixed_to_f64 val_fx
+  ax = axis & 4294967295
+  dx = if ax == 1 then (0.0 - v) else 0.0 end
+  dy = if ax == 0 then (0.0 - v) else 0.0 end
+  ui_event_queue_push w.ev_q (ui_event_scroll w.ptr_x w.ptr_y dx dy w.kbd_mods)
+  return 0
+end
+
+fn __uwl_cb_kbd_keymap (data:i64, kbd_p:i64, fmt:i64, fd:i64, sz:i64) -> i64 effects(read,write,alloc,io)
+  p:UiWaylandPlatform = data
+  if p == 0; return 0; end
+  sz_u = sz & 4294967295
+  if (fmt & 4294967295) == UI_WL_KEYMAP_XKB_V1 && p.xkb_ctx != 0 && p.fn_mmap != 0 && p.fn_xkb_km_str != 0 && sz_u > 0
+    mptr = ffi_call(p.fn_mmap, 0, sz_u, UI_WL_PROT_READ, UI_WL_MAP_SHARED, fd, 0)
+    if mptr != 0 && mptr != (-1)
+      km = ffi_call(p.fn_xkb_km_str, p.xkb_ctx, mptr, UI_XKB_FMT_TEXT_V1, 0)
+      if km != 0
+        if p.xkb_state != 0 && p.fn_xkb_st_unref != 0; ffi_call(p.fn_xkb_st_unref, p.xkb_state); end
+        if p.xkb_keymap != 0 && p.fn_xkb_km_unref != 0; ffi_call(p.fn_xkb_km_unref, p.xkb_keymap); end
+        p.xkb_keymap = km
+        p.xkb_state  = if p.fn_xkb_st_new != 0 then ffi_call(p.fn_xkb_st_new, km) else 0 end
+      end
+      if p.fn_munmap != 0; ffi_call(p.fn_munmap, mptr, sz_u); end
+    end
+  end
+  if p.fn_close != 0 && fd >= 0
+    ffi_call(p.fn_close, fd)
+  end
+  return 0
+end
+
+fn __uwl_cb_kbd_key (data:i64, kbd_p:i64, serial:i64, time:i64, key:i64, state:i64) -> i64 effects(read,write,alloc,io)
+  p:UiWaylandPlatform = data
+  if p == 0 || p.active_win == 0; return 0; end
+  w:UiWaylandWindow = p.active_win
+  kc = key & 4294967295
+  st = state & 4294967295
+  kind = if st == UI_WL_KEY_PRESSED then UI_EVT_KEY_DOWN else UI_EVT_KEY_UP end
+  ui_key = ui_wl_evdev_key_to_ui kc
+  u_buf = bytes_new 8
+  u_len = 0
+  if p.xkb_state != 0 && p.fn_xkb_st_sym != 0
+    // XKB keycode = Linux evdev keycode + 8
+    sym = ffi_call(p.fn_xkb_st_sym, p.xkb_state, (kc + 8))
+    if sym != 0
+      ui_key = ui_wl_keysym_to_ui sym
+    end
+    if st == UI_WL_KEY_PRESSED && p.fn_xkb_st_utf8 != 0
+      for bi in 0..8; bytes_push_u8 u_buf 0; end
+      n = ffi_call(p.fn_xkb_st_utf8, p.xkb_state, (kc + 8), (bytes_ptr u_buf), 7)
+      if n > 0 && n <= 7; u_len = n; end
+    end
+  end
+  ui_event_queue_push w.ev_q (ui_event_key kind ui_key w.kbd_mods (if u_len > 0 then (bytes_ptr u_buf) else 0 end) u_len)
+  return 0
+end
+
+fn __uwl_cb_kbd_mods (data:i64, kbd_p:i64, serial:i64, dep:i64, lat:i64, lock:i64) -> i64 effects(read,write,alloc,io)
+  p:UiWaylandPlatform = data
+  if p == 0; return 0; end
+  d = dep & 4294967295
+  l = lat & 4294967295
+  k = lock & 4294967295
+  if p.xkb_state != 0 && p.fn_xkb_st_mask != 0
+    ffi_call(p.fn_xkb_st_mask, p.xkb_state, d, l, k, 0, 0, 0)
+  end
+  if p.active_win != 0
+    w:UiWaylandWindow = p.active_win
+    m = 0
+    if (d & 1) != 0;  m = m | UI_MOD_SHIFT; end
+    if (k & 2) != 0;  m = m | UI_MOD_CAPS;  end
+    if (d & 4) != 0;  m = m | UI_MOD_CTRL;  end
+    if (d & 8) != 0;  m = m | UI_MOD_ALT;   end
+    if (d & 64) != 0; m = m | UI_MOD_META;  end
+    w.kbd_mods = m
+  end
+  return 0
+end
+
+fn __uwl_get_or_init_listeners () -> UiWlListenerTables effects(read,write,alloc,io,state)
+  cached = reg_get _uwl_cached_listeners
+  if cached != 0
+    t:UiWlListenerTables = cached
+    return t
+  end
+  cb_noop   = ffi_callback_ref(__uwl_cb_noop)
+  cb_reg    = ffi_callback_ref(__uwl_cb_reg_global)
+  cb_seat   = ffi_callback_ref(__uwl_cb_seat_caps)
+  cb_ping   = ffi_callback_ref(__uwl_cb_wm_ping)
+  cb_xs_cfg = ffi_callback_ref(__uwl_cb_xdg_surf_configure)
+  cb_xt_cfg = ffi_callback_ref(__uwl_cb_xdg_top_configure)
+  cb_xt_cls = ffi_callback_ref(__uwl_cb_xdg_top_close)
+  cb_frame  = ffi_callback_ref(__uwl_cb_frame_done)
+  cb_p_ent  = ffi_callback_ref(__uwl_cb_ptr_enter)
+  cb_p_mot  = ffi_callback_ref(__uwl_cb_ptr_motion)
+  cb_p_btn  = ffi_callback_ref(__uwl_cb_ptr_button)
+  cb_p_ax   = ffi_callback_ref(__uwl_cb_ptr_axis)
+  cb_k_map  = ffi_callback_ref(__uwl_cb_kbd_keymap)
+  cb_k_key  = ffi_callback_ref(__uwl_cb_kbd_key)
+  cb_k_mod  = ffi_callback_ref(__uwl_cb_kbd_mods)
+
+  lt = alloc UiWlListenerTables
+  lt.reg_tbl  = __uwl_zero_bytes 16
+  lt.seat_tbl = __uwl_zero_bytes 16
+  lt.ptr_tbl  = __uwl_zero_bytes 72
+  lt.kbd_tbl  = __uwl_zero_bytes 48
+  lt.wm_tbl   = __uwl_zero_bytes 8
+  lt.xs_tbl   = __uwl_zero_bytes 8
+  lt.xt_tbl   = __uwl_zero_bytes 32
+  lt.cb_tbl   = __uwl_zero_bytes 8
+
+  ptr_write_i64 (bytes_ptr lt.reg_tbl)  0  cb_reg
+  ptr_write_i64 (bytes_ptr lt.reg_tbl)  8  cb_noop
+  ptr_write_i64 (bytes_ptr lt.seat_tbl) 0  cb_seat
+  ptr_write_i64 (bytes_ptr lt.seat_tbl) 8  cb_noop
+
+  pp = bytes_ptr lt.ptr_tbl
+  ptr_write_i64 pp 0  cb_p_ent
+  ptr_write_i64 pp 8  cb_noop
+  ptr_write_i64 pp 16 cb_p_mot
+  ptr_write_i64 pp 24 cb_p_btn
+  ptr_write_i64 pp 32 cb_p_ax
+  ptr_write_i64 pp 40 cb_noop
+  ptr_write_i64 pp 48 cb_noop
+  ptr_write_i64 pp 56 cb_noop
+  ptr_write_i64 pp 64 cb_noop
+
+  kp = bytes_ptr lt.kbd_tbl
+  ptr_write_i64 kp 0  cb_k_map
+  ptr_write_i64 kp 8  cb_noop
+  ptr_write_i64 kp 16 cb_noop
+  ptr_write_i64 kp 24 cb_k_key
+  ptr_write_i64 kp 32 cb_k_mod
+  ptr_write_i64 kp 40 cb_noop
+
+  ptr_write_i64 (bytes_ptr lt.wm_tbl) 0 cb_ping
+  ptr_write_i64 (bytes_ptr lt.xs_tbl) 0 cb_xs_cfg
+  ptr_write_i64 (bytes_ptr lt.xt_tbl) 0  cb_xt_cfg
+  ptr_write_i64 (bytes_ptr lt.xt_tbl) 8  cb_xt_cls
+  ptr_write_i64 (bytes_ptr lt.xt_tbl) 16 cb_noop
+  ptr_write_i64 (bytes_ptr lt.xt_tbl) 24 cb_noop
+  ptr_write_i64 (bytes_ptr lt.cb_tbl) 0 cb_frame
+
+  reg_set _uwl_cached_listeners lt
+  return lt
+end
+
+// --- Availability, Open/Close, Caps ---
+
+// Returns 1 iff `WAYLAND_DISPLAY` is set and `libwayland-client.so.0` is loadable.
+fn ui_wayland_available () -> i64 effects(read,write,alloc,io)
+  wd = env_get "WAYLAND_DISPLAY"
+  if wd == 0 || (bytes_len wd) == 0; return 0; end
+  h = dl_open "libwayland-client.so.0"
+  if h == 0; return 0; end
+  ok = if (dl_sym h "wl_display_connect") != 0 && (dl_sym h "wl_proxy_marshal_array_flags") != 0 then 1 else 0 end
+  dl_close h
+  return ok
+end
+
+fn ui_wayland_open_with_ops (ops:UiWaylandMockOps) -> UiWaylandPlatform effects(read,write,alloc)
+  if ops == 0; return 0; end
+  dpy = if ops.fn_connect != 0 then (call_ind ops.fn_connect ops.ctx) else 1 end
+  if dpy == 0; return 0; end
+  p = alloc UiWaylandPlatform
+  p.display     = dpy
+  p.compositor  = 1
+  p.shm         = 1
+  p.xdg_wm_base = 1
+  p.mock_ops    = ops
+  p.xdg_tables  = ui_wl_build_xdg_tables 0
+  return p
+end
+
+fn ui_wayland_open () -> UiWaylandPlatform effects(read,write,alloc,io,state)
+  wd = env_get "WAYLAND_DISPLAY"
+  if wd == 0 || (bytes_len wd) == 0; return 0; end
+  h_wl = dl_open "libwayland-client.so.0"
+  if h_wl == 0; return 0; end
+  h_lc = dl_open "libc.so.6"
+  if h_lc == 0
+    dl_close h_wl
+    return 0
+  end
+
+  p = alloc UiWaylandPlatform
+  p.h_wl   = h_wl
+  p.h_libc = h_lc
+  p.h_xkb  = 0
+
+  p.fn_display_connect          = dl_sym h_wl "wl_display_connect"
+  p.fn_display_disconnect       = dl_sym h_wl "wl_display_disconnect"
+  p.fn_display_dispatch_pending = dl_sym h_wl "wl_display_dispatch_pending"
+  p.fn_display_flush            = dl_sym h_wl "wl_display_flush"
+  p.fn_display_roundtrip        = dl_sym h_wl "wl_display_roundtrip"
+  p.fn_display_prepare_read     = dl_sym h_wl "wl_display_prepare_read"
+  p.fn_display_read_events      = dl_sym h_wl "wl_display_read_events"
+  p.fn_display_cancel_read      = dl_sym h_wl "wl_display_cancel_read"
+  p.fn_display_get_fd           = dl_sym h_wl "wl_display_get_fd"
+  p.fn_marshal_array_flags      = dl_sym h_wl "wl_proxy_marshal_array_flags"
+  p.fn_add_listener             = dl_sym h_wl "wl_proxy_add_listener"
+  p.fn_proxy_destroy            = dl_sym h_wl "wl_proxy_destroy"
+  p.fn_proxy_get_version        = dl_sym h_wl "wl_proxy_get_version"
+
+  p.iface_registry   = dl_sym h_wl "wl_registry_interface"
+  p.iface_compositor = dl_sym h_wl "wl_compositor_interface"
+  p.iface_surface    = dl_sym h_wl "wl_surface_interface"
+  p.iface_shm        = dl_sym h_wl "wl_shm_interface"
+  p.iface_shm_pool   = dl_sym h_wl "wl_shm_pool_interface"
+  p.iface_buffer     = dl_sym h_wl "wl_buffer_interface"
+  p.iface_seat       = dl_sym h_wl "wl_seat_interface"
+  p.iface_pointer    = dl_sym h_wl "wl_pointer_interface"
+  p.iface_keyboard   = dl_sym h_wl "wl_keyboard_interface"
+  p.iface_callback   = dl_sym h_wl "wl_callback_interface"
+  p.iface_region     = dl_sym h_wl "wl_region_interface"
+
+  p.fn_memfd_create = dl_sym h_lc "memfd_create"
+  p.fn_ftruncate    = dl_sym h_lc "ftruncate"
+  p.fn_mmap         = dl_sym h_lc "mmap"
+  p.fn_munmap       = dl_sym h_lc "munmap"
+  p.fn_close        = dl_sym h_lc "close"
+  p.fn_poll         = dl_sym h_lc "poll"
+
+  if p.fn_display_connect == 0 || p.fn_marshal_array_flags == 0 || p.fn_add_listener == 0 || p.iface_registry == 0 || p.iface_surface == 0 || p.fn_memfd_create == 0 || p.fn_mmap == 0
+    dl_close h_lc; dl_close h_wl
+    return 0
+  end
+
+  // Optional libxkbcommon.so.0 for keyboard keymaps & UTF-8 text input
+  h_xkb = dl_open "libxkbcommon.so.0"
+  if h_xkb != 0
+    p.h_xkb            = h_xkb
+    p.fn_xkb_ctx_new   = dl_sym h_xkb "xkb_context_new"
+    p.fn_xkb_ctx_unref = dl_sym h_xkb "xkb_context_unref"
+    p.fn_xkb_km_str    = dl_sym h_xkb "xkb_keymap_new_from_string"
+    p.fn_xkb_km_unref  = dl_sym h_xkb "xkb_keymap_unref"
+    p.fn_xkb_st_new    = dl_sym h_xkb "xkb_state_new"
+    p.fn_xkb_st_unref  = dl_sym h_xkb "xkb_state_unref"
+    p.fn_xkb_st_mask   = dl_sym h_xkb "xkb_state_update_mask"
+    p.fn_xkb_st_sym    = dl_sym h_xkb "xkb_state_key_get_one_sym"
+    p.fn_xkb_st_utf8   = dl_sym h_xkb "xkb_state_key_get_utf8"
+    if p.fn_xkb_ctx_new != 0
+      p.xkb_ctx = ffi_call(p.fn_xkb_ctx_new, 0)
+    end
+  end
+
+  dpy = ffi_call(p.fn_display_connect, 0)
+  if dpy == 0
+    if p.xkb_ctx != 0 && p.fn_xkb_ctx_unref != 0; ffi_call(p.fn_xkb_ctx_unref, p.xkb_ctx); end
+    if p.h_xkb != 0; dl_close p.h_xkb; end
+    dl_close h_lc; dl_close h_wl
+    return 0
+  end
+  p.display    = dpy
+  p.xdg_tables = ui_wl_build_xdg_tables p.iface_surface
+  p.listeners  = __uwl_get_or_init_listeners
+
+  // Fetch wl_registry, attach global listener, and roundtrip to bind compositor/shm/seat/xdg_wm_base
+  rargs = array i64 1
+  rargs[0] = 0
+  p.registry = __uwl_marshal p dpy UI_WL_OP_DISPLAY_GET_REGISTRY p.iface_registry 1 0 rargs
+  if p.registry != 0
+    ffi_call(p.fn_add_listener, p.registry, (bytes_ptr p.listeners.reg_tbl), p)
+    ffi_call(p.fn_display_roundtrip, dpy)
+    // Second roundtrip delivers wl_seat capabilities / wl_keyboard keymap
+    ffi_call(p.fn_display_roundtrip, dpy)
+  end
+
+  if p.compositor == 0 || p.shm == 0 || p.xdg_wm_base == 0
+    ui_wayland_close p
+    return 0
+  end
+  return p
+end
+
+fn ui_wayland_close (p:UiWaylandPlatform) -> i64 effects(read,write,alloc,io)
+  if p == 0; return 0; end
+  ops:UiWaylandMockOps = p.mock_ops
+  if ops != 0
+    if p.display != 0 && ops.fn_disconnect != 0
+      call_ind ops.fn_disconnect ops.ctx
+    end
+    p.display = 0
+    return 0
+  end
+  if p.fn_proxy_destroy != 0
+    if p.pointer != 0;     ffi_call(p.fn_proxy_destroy, p.pointer);     p.pointer = 0; end
+    if p.keyboard != 0;    ffi_call(p.fn_proxy_destroy, p.keyboard);    p.keyboard = 0; end
+    if p.seat != 0;        ffi_call(p.fn_proxy_destroy, p.seat);        p.seat = 0; end
+    if p.xdg_wm_base != 0; ffi_call(p.fn_proxy_destroy, p.xdg_wm_base); p.xdg_wm_base = 0; end
+    if p.shm != 0;         ffi_call(p.fn_proxy_destroy, p.shm);         p.shm = 0; end
+    if p.compositor != 0;  ffi_call(p.fn_proxy_destroy, p.compositor);  p.compositor = 0; end
+    if p.registry != 0;    ffi_call(p.fn_proxy_destroy, p.registry);    p.registry = 0; end
+  end
+  if p.xkb_state != 0 && p.fn_xkb_st_unref != 0; ffi_call(p.fn_xkb_st_unref, p.xkb_state); p.xkb_state = 0; end
+  if p.xkb_keymap != 0 && p.fn_xkb_km_unref != 0; ffi_call(p.fn_xkb_km_unref, p.xkb_keymap); p.xkb_keymap = 0; end
+  if p.xkb_ctx != 0 && p.fn_xkb_ctx_unref != 0; ffi_call(p.fn_xkb_ctx_unref, p.xkb_ctx); p.xkb_ctx = 0; end
+  if p.display != 0 && p.fn_display_disconnect != 0
+    ffi_call(p.fn_display_disconnect, p.display)
+    p.display = 0
+  end
+  if p.h_xkb != 0;  dl_close p.h_xkb;  p.h_xkb = 0; end
+  if p.h_libc != 0; dl_close p.h_libc; p.h_libc = 0; end
+  if p.h_wl != 0;   dl_close p.h_wl;   p.h_wl = 0; end
+  return 0
+end
+
+fn ui_caps_detect_wayland (p:UiWaylandPlatform) -> UiCaps effects(read,write,alloc)
+  if p == 0 || p.display == 0
+    hc:UiCaps = ui_caps_headless 800 600 1.0
+    hc.os = UI_OS_LINUX
+    return hc
+  end
+  dm = alloc UiDisplayMetrics
+  dm.width_px     = 1280
+  dm.height_px    = 800
+  dm.logical_w    = 1280.0
+  dm.logical_h    = 800.0
+  dm.scale        = 1.0
+  dm.refresh_hz   = 60.0
+  dm.dark_mode    = 0
+  dm.a11y_enabled = 0
+
+  c = alloc UiCaps
+  c.os                = UI_OS_LINUX
+  c.flags             = UI_CAP_WINDOW | UI_CAP_SW_RASTER | UI_CAP_TIMERS | UI_CAP_CURSORS
+  c.has_window_server = 1
+  c.has_metal         = 0
+  c.has_coretext      = 0
+  c.has_clipboard     = 0
+  c.dark_mode         = 0
+  c.a11y_enabled      = 0
+  c.scale             = 1.0
+  c.display           = dm
+  return c
+end
+
+// --- wl_shm Pool + Buffer Lifecycle ---
+
+fn __uwl_shm_destroy (w:UiWaylandWindow) -> i64 effects(read,write,alloc,io)
+  if w == 0 || w.plat == 0; return 0; end
+  p:UiWaylandPlatform = w.plat
+  empty = array i64 1
+  empty[0] = 0
+  if w.shm_buffer != 0
+    __uwl_marshal p w.shm_buffer UI_WL_OP_BUFFER_DESTROY 0 1 UI_WL_MARSHAL_FLAG_DESTROY empty
+    w.shm_buffer = 0
+  end
+  if w.shm_pool != 0
+    __uwl_marshal p w.shm_pool UI_WL_OP_POOL_DESTROY 0 1 UI_WL_MARSHAL_FLAG_DESTROY empty
+    w.shm_pool = 0
+  end
+  if w.shm_addr != 0 && w.shm_addr != (-1) && p.fn_munmap != 0
+    ffi_call(p.fn_munmap, w.shm_addr, w.shm_size)
+    w.shm_addr = 0
+  end
+  if w.shm_fd >= 0 && p.fn_close != 0
+    ffi_call(p.fn_close, w.shm_fd)
+    w.shm_fd = -1
+  end
+  w.shm_size = 0
+  w.shm_w    = 0
+  w.shm_h    = 0
+  return 0
+end
+
+fn __uwl_shm_ensure (w:UiWaylandWindow, width:i64, height:i64) -> i64 effects(read,write,alloc,io)
+  if w == 0 || w.plat == 0 || width <= 0 || height <= 0; return 0; end
+  if w.shm_buffer != 0 && w.shm_addr != 0 && w.shm_w == width && w.shm_h == height
+    return 1
+  end
+  p:UiWaylandPlatform = w.plat
+  __uwl_shm_destroy w
+  stride = width * 4
+  sz = stride * height
+  fd = ffi_call(p.fn_memfd_create, "ultralang-wl-shm", 0)
+  if fd < 0; return 0; end
+  if (ffi_call(p.fn_ftruncate, fd, sz)) != 0
+    ffi_call(p.fn_close, fd)
+    return 0
+  end
+  addr = ffi_call(p.fn_mmap, 0, sz, (UI_WL_PROT_READ | UI_WL_PROT_WRITE), UI_WL_MAP_SHARED, fd, 0)
+  if addr == 0 || addr == (-1)
+    ffi_call(p.fn_close, fd)
+    return 0
+  end
+
+  pargs = array i64 3
+  pargs[0] = 0
+  pargs[1] = fd
+  pargs[2] = sz
+  pool = __uwl_marshal p p.shm UI_WL_OP_SHM_CREATE_POOL p.iface_shm_pool 1 0 pargs
+  if pool == 0
+    ffi_call(p.fn_munmap, addr, sz)
+    ffi_call(p.fn_close, fd)
+    return 0
+  end
+
+  bargs = array i64 6
+  bargs[0] = 0
+  bargs[1] = 0      // offset
+  bargs[2] = width
+  bargs[3] = height
+  bargs[4] = stride
+  bargs[5] = UI_WL_SHM_FORMAT_XRGB8888
+  buf = __uwl_marshal p pool UI_WL_OP_POOL_CREATE_BUFFER p.iface_buffer 1 0 bargs
+  if buf == 0
+    empty = array i64 1
+    __uwl_marshal p pool UI_WL_OP_POOL_DESTROY 0 1 UI_WL_MARSHAL_FLAG_DESTROY empty
+    ffi_call(p.fn_munmap, addr, sz)
+    ffi_call(p.fn_close, fd)
+    return 0
+  end
+
+  w.shm_fd     = fd
+  w.shm_addr   = addr
+  w.shm_size   = sz
+  w.shm_pool   = pool
+  w.shm_buffer = buf
+  w.shm_w      = width
+  w.shm_h      = height
+  return 1
+end
+
+// --- Window Create, Present, Poll, Destroy ---
+
+fn ui_wayland_window_create (p:UiWaylandPlatform, title_p:i64, title_len:i64, width:i64, height:i64, resizable:i64) -> UiWaylandWindow effects(read,write,alloc,io)
+  if p == 0 || p.display == 0; return 0; end
+  w_px = if width > 0 then width else 640 end
+  h_px = if height > 0 then height else 420 end
+
+  w = alloc UiWaylandWindow
+  w.plat       = p
+  w.width      = w_px
+  w.height     = h_px
+  w.pending_w  = 0
+  w.pending_h  = 0
+  w.resizable  = if resizable != 0 then 1 else 0 end
+  w.configured = 0
+  w.closed     = 0
+  w.frame_done = 0
+  w.presents   = 0
+  w.ptr_x      = 0.0
+  w.ptr_y      = 0.0
+  w.ptr_buttons = 0
+  w.kbd_mods   = 0
+  w.ev_q       = ui_event_queue_new
+  w.shm_fd     = -1
+  w.shm_addr   = 0
+  w.shm_size   = 0
+  w.shm_pool   = 0
+  w.shm_buffer = 0
+  w.shm_w      = 0
+  w.shm_h      = 0
+  w.mock_xrgb_buf = 0
+
+  ops:UiWaylandMockOps = p.mock_ops
+  if ops != 0
+    sid = if ops.fn_create_window != 0 then (call_ind ops.fn_create_window ops.ctx w_px h_px resizable) else 101 end
+    if sid == 0; return 0; end
+    w.wl_surface   = sid
+    w.xdg_surface  = sid + 1
+    w.xdg_toplevel = sid + 2
+    w.configured   = 1
+    if ops.fn_set_title != 0 && title_p != 0 && title_len > 0
+      call_ind ops.fn_set_title ops.ctx sid title_p title_len
+    end
+    p.active_win = w
+    return w
+  end
+
+  // 1. wl_compositor.create_surface
+  sargs = array i64 1
+  sargs[0] = 0
+  surf = __uwl_marshal p p.compositor UI_WL_OP_COMP_CREATE_SURFACE p.iface_surface 1 0 sargs
+  if surf == 0; return 0; end
+  w.wl_surface = surf
+
+  // 2. xdg_wm_base.get_xdg_surface(surf)
+  xargs = array i64 2
+  xargs[0] = 0
+  xargs[1] = surf
+  xsurf = __uwl_marshal p p.xdg_wm_base UI_XDG_WM_BASE_GET_XDG_SURFACE (bytes_ptr p.xdg_tables.iface_surface) 1 0 xargs
+  if xsurf == 0; return 0; end
+  w.xdg_surface = xsurf
+  ffi_call(p.fn_add_listener, xsurf, (bytes_ptr p.listeners.xs_tbl), w)
+
+  // 3. xdg_surface.get_toplevel
+  targs = array i64 1
+  targs[0] = 0
+  xtop = __uwl_marshal p xsurf UI_XDG_SURF_GET_TOPLEVEL (bytes_ptr p.xdg_tables.iface_toplevel) 1 0 targs
+  if xtop == 0; return 0; end
+  w.xdg_toplevel = xtop
+  ffi_call(p.fn_add_listener, xtop, (bytes_ptr p.listeners.xt_tbl), w)
+
+  // 4. xdg_toplevel.set_title / set_app_id / set_min_size
+  if title_p != 0 && title_len > 0
+    ct = __uwl_cstr title_p title_len
+    a1 = array i64 1
+    a1[0] = bytes_ptr ct
+    __uwl_marshal p xtop UI_XDG_TOP_SET_TITLE 0 1 0 a1
+  end
+  aid = array i64 1
+  aid[0] = "dev.ultralang.ui"
+  __uwl_marshal p xtop UI_XDG_TOP_SET_APP_ID 0 1 0 aid
+  margs = array i64 2
+  margs[0] = 64
+  margs[1] = 64
+  __uwl_marshal p xtop UI_XDG_TOP_SET_MIN_SIZE 0 1 0 margs
+
+  // 5. Mark opaque region covering window bounds (optional optimization)
+  if p.iface_region != 0
+    r0 = array i64 1
+    r0[0] = 0
+    reg_o = __uwl_marshal p p.compositor UI_WL_OP_COMP_CREATE_REGION p.iface_region 1 0 r0
+    if reg_o != 0
+      ra = array i64 4
+      ra[0] = 0; ra[1] = 0; ra[2] = w_px; ra[3] = h_px
+      __uwl_marshal p reg_o UI_WL_OP_REGION_ADD 0 1 0 ra
+      so = array i64 1
+      so[0] = reg_o
+      __uwl_marshal p surf UI_WL_OP_SURF_SET_OPAQUE_REGION 0 1 0 so
+      __uwl_marshal p reg_o UI_WL_OP_REGION_DESTROY 0 1 UI_WL_MARSHAL_FLAG_DESTROY r0
+    end
+  end
+
+  p.active_win = w
+  // 6. Initial empty commit + roundtrip to receive initial xdg_surface.configure
+  empty = array i64 1
+  __uwl_marshal p surf UI_WL_OP_SURF_COMMIT 0 1 0 empty
+  ffi_call(p.fn_display_roundtrip, p.display)
+  return w
+end
+
+fn ui_wayland_present (w:UiWaylandWindow, fb:UiFramebuffer) -> i64 effects(read,write,alloc,io)
+  if w == 0 || w.plat == 0 || w.wl_surface == 0 || fb == 0; return UI_WL_ERR_INVALID_ARG; end
+  p:UiWaylandPlatform = w.plat
+  if p.display == 0; return UI_WL_ERR_NO_DISPLAY; end
+  fw = fb.width
+  fh = fb.height
+  if fw <= 0 || fh <= 0; return UI_WL_ERR_INVALID_ARG; end
+
+  ops:UiWaylandMockOps = p.mock_ops
+  if ops != 0
+    need = fw * fh * 4
+    if w.mock_xrgb_buf == 0 || (bytes_len w.mock_xrgb_buf) < need
+      w.mock_xrgb_buf = __uwl_zero_bytes need
+    end
+    sw = ui_wl_swizzle_rgba_to_xrgb_ptr fb (bytes_ptr w.mock_xrgb_buf)
+    if sw < 0; return sw; end
+    rc = 0
+    if ops.fn_present != 0
+      req = array i64 4
+      req[0] = bytes_ptr w.mock_xrgb_buf
+      req[1] = fw
+      req[2] = fh
+      req[3] = fw * 4
+      rc = call_ind ops.fn_present ops.ctx w.wl_surface req
+    end
+    w.presents = w.presents + 1
+    return rc
+  end
+
+  if (__uwl_shm_ensure w fw fh) == 0
+    return UI_WL_ERR_WINDOW
+  end
+  if (ui_wl_swizzle_rgba_to_xrgb_ptr fb w.shm_addr) < 0
+    return UI_WL_ERR_INVALID_ARG
+  end
+
+  // wl_surface.attach(buffer, 0, 0)
+  aargs = array i64 3
+  aargs[0] = w.shm_buffer
+  aargs[1] = 0
+  aargs[2] = 0
+  __uwl_marshal p w.wl_surface UI_WL_OP_SURF_ATTACH 0 1 0 aargs
+
+  // wl_surface.damage(0, 0, fw, fh)
+  dargs = array i64 4
+  dargs[0] = 0; dargs[1] = 0; dargs[2] = fw; dargs[3] = fh
+  __uwl_marshal p w.wl_surface UI_WL_OP_SURF_DAMAGE 0 1 0 dargs
+
+  // Optional frame callback (wl_surface.frame)
+  if w.frame_cb == 0 && p.iface_callback != 0
+    fargs = array i64 1
+    fargs[0] = 0
+    fcb = __uwl_marshal p w.wl_surface UI_WL_OP_SURF_FRAME p.iface_callback 1 0 fargs
+    if fcb != 0
+      w.frame_cb = fcb
+      ffi_call(p.fn_add_listener, fcb, (bytes_ptr p.listeners.cb_tbl), w)
+    end
+  end
+
+  // wl_surface.commit + wl_display_flush
+  empty = array i64 1
+  __uwl_marshal p w.wl_surface UI_WL_OP_SURF_COMMIT 0 1 0 empty
+  ffi_call(p.fn_display_flush, p.display)
+  w.presents = w.presents + 1
+  return UI_WL_OK
+end
+
+fn ui_wayland_poll_events (w:UiWaylandWindow, q:UiEventQueue) -> i64 effects(read,write,alloc,io)
+  if w == 0 || w.plat == 0 || q == 0; return 0; end
+  p:UiWaylandPlatform = w.plat
+  if p.display == 0; return 0; end
+
+  ops:UiWaylandMockOps = p.mock_ops
+  if ops != 0
+    if ops.fn_poll != 0
+      return call_ind ops.fn_poll ops.ctx w.wl_surface q
+    end
+    return 0
+  end
+
+  // Non-blocking Wayland event pump: dispatch_pending + prepare_read + poll(0ms) + read_events
+  if p.fn_display_dispatch_pending != 0
+    ffi_call(p.fn_display_dispatch_pending, p.display)
+  end
+  if p.fn_display_prepare_read != 0 && p.fn_poll != 0 && p.fn_display_get_fd != 0
+    if (ffi_call(p.fn_display_prepare_read, p.display)) == 0
+      if p.fn_display_flush != 0; ffi_call(p.fn_display_flush, p.display); end
+      fd = ffi_call(p.fn_display_get_fd, p.display)
+      pfd = __uwl_zero_bytes 8
+      __uwl_write_u32 (bytes_ptr pfd) 0 fd
+      ptr_write_u8 (bytes_ptr pfd) 4 UI_WL_POLLIN
+      ptr_write_u8 (bytes_ptr pfd) 5 0
+      rc = ffi_call(p.fn_poll, (bytes_ptr pfd), 1, 0)
+      if rc > 0
+        ffi_call(p.fn_display_read_events, p.display)
+        ffi_call(p.fn_display_dispatch_pending, p.display)
+      else
+        ffi_call(p.fn_display_cancel_read, p.display)
+      end
+    else
+      ffi_call(p.fn_display_dispatch_pending, p.display)
+    end
+  end
+
+  drained = 0
+  while (ui_event_queue_len w.ev_q) > 0
+    ev:UiEvent = ui_event_queue_pop w.ev_q
+    ui_event_queue_push q ev
+    drained = drained + 1
+  end
+  return drained
+end
+
+fn ui_wayland_window_destroy (w:UiWaylandWindow) -> i64 effects(read,write,alloc,io)
+  if w == 0; return 0; end
+  p:UiWaylandPlatform = w.plat
+  if p != 0
+    ops:UiWaylandMockOps = p.mock_ops
+    if ops != 0
+      if w.wl_surface != 0 && ops.fn_destroy_window != 0
+        call_ind ops.fn_destroy_window ops.ctx w.wl_surface
+      end
+      w.wl_surface = 0
+      w.closed = 1
+      return 0
+    end
+    __uwl_shm_destroy w
+    empty = array i64 1
+    if w.frame_cb != 0 && p.fn_proxy_destroy != 0
+      ffi_call(p.fn_proxy_destroy, w.frame_cb)
+      w.frame_cb = 0
+    end
+    if w.xdg_toplevel != 0
+      __uwl_marshal p w.xdg_toplevel UI_XDG_TOP_DESTROY 0 1 UI_WL_MARSHAL_FLAG_DESTROY empty
+      w.xdg_toplevel = 0
+    end
+    if w.xdg_surface != 0
+      __uwl_marshal p w.xdg_surface UI_XDG_SURF_DESTROY 0 1 UI_WL_MARSHAL_FLAG_DESTROY empty
+      w.xdg_surface = 0
+    end
+    if w.wl_surface != 0
+      __uwl_marshal p w.wl_surface UI_WL_OP_SURF_DESTROY 0 1 UI_WL_MARSHAL_FLAG_DESTROY empty
+      w.wl_surface = 0
+    end
+    if p.display != 0 && p.fn_display_flush != 0
+      ffi_call(p.fn_display_flush, p.display)
+    end
+    if p.active_win == w; p.active_win = 0; end
+  end
+  w.closed = 1
+  return 0
+end

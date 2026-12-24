@@ -1,0 +1,400 @@
+// UltraLang UI Toolkit: Linux Desktop Services (`ui/platform/linux_desktop`, RFD0033 M4)
+//
+// Pure dynamic ELF64 (`ext:0`, zero C glue, 0 bytes for non-UI binaries).
+// Mirrors macOS `ui/platform/desktop` on Linux:
+//   - Desktop notifications via `libnotify.so.4` (`notify_init`, `notify_notification_new`,
+//     `notify_notification_show`, `notify_uninit`) accepting `UiNotification` or raw strings.
+//   - System secret / credential storage via `libsecret-1.so.0` (`secret_password_store_sync`,
+//     `secret_password_lookup_sync`, `secret_password_clear_sync`, `secret_password_free`)
+//     integrated with `UiCredStore` (seamless fallback to in-memory `UiCredStore` when absent).
+//   - Open external URL & reveal file in file manager via shell-escaped `xdg-open` / `gio open`
+//     using `proc_exec` (zero shell injection; fail-closed on empty/invalid inputs).
+//   - Injectable `UiLinuxDesktopMockOps` (`fn_ref`/`call_ind`, pure `read,write,alloc`) for
+//     deterministic headless tests on macOS, minimal Linux, and CI.
+
+use ui/platform/macos
+use ui/platform/desktop
+
+const UI_LDSK_OK              = 0
+const UI_LDSK_ERR_UNAVAILABLE = -1
+const UI_LDSK_ERR_INVALID_ARG = -2
+const UI_LDSK_ERR_FAILED      = -3
+
+// `SecretSchema` LP64 struct (libsecret-1.so.0) for generic password storage.
+// `SecretSchema`: name (const gchar*), flags (i32 + 4B pad), attributes[32] (each 16B: {name, type}).
+const UI_SECRET_SCHEMA_SIZE     = 528 // 8 + 8 + 32 * 16
+const UI_SECRET_ATTR_STRING     = 0   // SECRET_SCHEMA_ATTRIBUTE_STRING
+
+struct UiLinuxDesktopMockOps
+  ctx:             i64
+  fn_notify_send:  i64 // (ctx, title_p, title_l, body_p) -> status (0 = ok)
+  fn_open_cmd:     i64 // (ctx, cmd_p, cmd_l) -> exit_code
+  fn_secret_store: i64 // (ctx, svc_p, acc_p, sec_p) -> status
+  fn_secret_get:   i64 // (ctx, svc_p, acc_p, out_b:bytes) -> len (-1 not found)
+  fn_secret_clear: i64 // (ctx, svc_p, acc_p) -> status (1 deleted, 0 not found)
+end
+
+struct UiLinuxNotifyCtx
+  h_notify:      i64
+  inited:        i64
+  mock_ops:      UiLinuxDesktopMockOps
+  fn_init:       i64
+  fn_uninit:     i64
+  fn_new:        i64
+  fn_show:       i64
+end
+
+struct UiLinuxSecretCtx
+  h_secret:         i64
+  mock_ops:         UiLinuxDesktopMockOps
+  schema_buf:       bytes // LP64 SecretSchema for "dev.ultralang.ui.Secret"
+  fn_store_sync:    i64
+  fn_lookup_sync:   i64
+  fn_clear_sync:    i64
+  fn_password_free: i64
+end
+
+// --- Pure Helpers (NUL-terminated C string & POSIX single-quote shell escaping) ---
+
+fn __uld_cstr (p:i64, n:i64) -> bytes effects(read,write,alloc)
+  ln = if p != 0 && n > 0 then n else 0 end
+  b = bytes_new (ln + 1)
+  if ln > 0; bytes_push b p ln; end
+  bytes_push_u8 b 0
+  return b
+end
+
+// Append a POSIX single-quoted string (`'...'`, escaping `'` as `'\''`) to `out`.
+fn ui_linux_shell_quote_push (out:bytes, p:i64, n:i64) -> i64 effects(read,write,alloc)
+  if out == 0 || p == 0 || n < 0; return UI_LDSK_ERR_INVALID_ARG; end
+  bytes_push_u8 out 39 // '
+  for i in 0..n
+    c = ptr_read_u8 p i
+    if c == 0; continue; end
+    if c == 39
+      // '\''
+      bytes_push out "'\\''" 4
+    else
+      bytes_push_u8 out c
+    end
+  end
+  bytes_push_u8 out 39 // '
+  return UI_LDSK_OK
+end
+
+// Extract parent directory of a file path (for `reveal_file` via `xdg-open <dir>`).
+fn ui_linux_parent_dir (path_p:i64, path_l:i64) -> bytes effects(read,write,alloc)
+  out = bytes_new 0
+  if path_p == 0 || path_l <= 0; return out; end
+  last_slash = -1
+  for i in 0..path_l
+    if (ptr_read_u8 path_p i) == 47
+      last_slash = i
+    end
+  end
+  if last_slash <= 0
+    bytes_push_u8 out 47 // "/"
+    return out
+  end
+  bytes_push out path_p last_slash
+  return out
+end
+
+// Build shell-safe `xdg-open` / `gio open` command string for opening a URL or directory.
+fn ui_linux_build_open_cmd (target_p:i64, target_l:i64) -> bytes effects(read,write,alloc)
+  cmd = bytes_new (target_l + 64)
+  bytes_push cmd "if command -v xdg-open >/dev/null 2>&1; then xdg-open " 54
+  ui_linux_shell_quote_push cmd target_p target_l
+  bytes_push cmd "; else gio open " 16
+  ui_linux_shell_quote_push cmd target_p target_l
+  bytes_push cmd "; fi" 4
+  return cmd
+end
+
+// =============================================================================
+// 1. Desktop Notifications (`libnotify.so.4`)
+// =============================================================================
+
+fn ui_linux_notify_available () -> i64 effects(read,write,alloc,io)
+  h = dl_open "libnotify.so.4"
+  if h == 0; return 0; end
+  ok = if (dl_sym h "notify_init") != 0 && (dl_sym h "notify_notification_new") != 0 && (dl_sym h "notify_notification_show") != 0 then 1 else 0 end
+  dl_close h
+  return ok
+end
+
+fn ui_linux_notify_open_with_ops (ops:UiLinuxDesktopMockOps) -> UiLinuxNotifyCtx effects(read,write,alloc)
+  if ops == 0; return 0; end
+  c = alloc UiLinuxNotifyCtx
+  c.h_notify = 0
+  c.inited   = 1
+  c.mock_ops = ops
+  return c
+end
+
+fn ui_linux_notify_open (app_name_p:i64, app_name_l:i64) -> UiLinuxNotifyCtx effects(read,write,alloc,io)
+  h = dl_open "libnotify.so.4"
+  if h == 0; return 0; end
+  f_init   = dl_sym h "notify_init"
+  f_uninit = dl_sym h "notify_uninit"
+  f_new    = dl_sym h "notify_notification_new"
+  f_show   = dl_sym h "notify_notification_show"
+  if f_init == 0 || f_new == 0 || f_show == 0
+    dl_close h
+    return 0
+  end
+  an = if app_name_p != 0 && app_name_l > 0 then (__uld_cstr app_name_p app_name_l) else (__uld_cstr "UltraLang" 9) end
+  ok = ffi_call(f_init, (bytes_ptr an))
+  if ok == 0
+    dl_close h
+    return 0
+  end
+  c = alloc UiLinuxNotifyCtx
+  c.h_notify  = h
+  c.inited    = 1
+  c.mock_ops  = 0
+  c.fn_init   = f_init
+  c.fn_uninit = f_uninit
+  c.fn_new    = f_new
+  c.fn_show   = f_show
+  return c
+end
+
+fn ui_linux_notify_close (c:UiLinuxNotifyCtx) -> i64 effects(read,write,alloc,io)
+  if c == 0; return 0; end
+  if c.mock_ops != 0
+    c.inited = 0
+    return 0
+  end
+  if c.inited != 0 && c.fn_uninit != 0
+    ffi_call(c.fn_uninit)
+    c.inited = 0
+  end
+  if c.h_notify != 0
+    dl_close c.h_notify
+    c.h_notify = 0
+  end
+  return 0
+end
+
+fn ui_linux_notify_send (c:UiLinuxNotifyCtx, title_p:i64, title_l:i64, body_p:i64, body_l:i64) -> i64 effects(read,write,alloc,io)
+  if c == 0 || c.inited == 0; return UI_LDSK_ERR_UNAVAILABLE; end
+  if title_p == 0 || title_l <= 0; return UI_LDSK_ERR_INVALID_ARG; end
+
+  ops:UiLinuxDesktopMockOps = c.mock_ops
+  if ops != 0
+    if ops.fn_notify_send != 0
+      cb = __uld_cstr body_p body_l
+      return call_ind ops.fn_notify_send ops.ctx title_p title_l (bytes_ptr cb)
+    end
+    return UI_LDSK_OK
+  end
+
+  ct = __uld_cstr title_p title_l
+  cb = __uld_cstr body_p body_l
+  notif = ffi_call(c.fn_new, (bytes_ptr ct), (bytes_ptr cb), 0)
+  if notif == 0; return UI_LDSK_ERR_FAILED; end
+  gerr = array i64 1
+  gerr[0] = 0
+  ok = ffi_call(c.fn_show, notif, gerr)
+  return if ok != 0 then UI_LDSK_OK else UI_LDSK_ERR_FAILED end
+end
+
+fn ui_linux_notify_send_spec (c:UiLinuxNotifyCtx, n:UiNotification) -> i64 effects(read,write,alloc,io)
+  if c == 0 || n == 0; return UI_LDSK_ERR_INVALID_ARG; end
+  tp = if n.title != 0 then (bytes_ptr n.title) else 0 end
+  tl = if n.title != 0 then (bytes_len n.title) else 0 end
+  bp = if n.body != 0 then (bytes_ptr n.body) else 0 end
+  bl = if n.body != 0 then (bytes_len n.body) else 0 end
+  return ui_linux_notify_send c tp tl bp bl
+end
+
+// =============================================================================
+// 2. Credential Store (`libsecret-1.so.0` + `UiCredStore` Fallback)
+// =============================================================================
+
+fn __uld_build_secret_schema () -> bytes effects(read,write,alloc)
+  sb = bytes_new UI_SECRET_SCHEMA_SIZE
+  for i in 0..UI_SECRET_SCHEMA_SIZE; bytes_push_u8 sb 0; end
+  p = bytes_ptr sb
+  // SecretSchema.name = "dev.ultralang.ui.Secret"
+  ptr_write_i64 p 0 "dev.ultralang.ui.Secret"
+  // attributes[0] = { "service", SECRET_SCHEMA_ATTRIBUTE_STRING (0) }
+  ptr_write_i64 p 16 "service"
+  // attributes[1] = { "account", SECRET_SCHEMA_ATTRIBUTE_STRING (0) }
+  ptr_write_i64 p 32 "account"
+  // attributes[2] = { NULL, 0 } (already zeroed)
+  return sb
+end
+
+fn ui_linux_secret_available () -> i64 effects(read,write,alloc,io)
+  h = dl_open "libsecret-1.so.0"
+  if h == 0; return 0; end
+  ok = if (dl_sym h "secret_password_store_sync") != 0 && (dl_sym h "secret_password_lookup_sync") != 0 && (dl_sym h "secret_password_clear_sync") != 0 && (dl_sym h "secret_password_free") != 0 then 1 else 0 end
+  dl_close h
+  return ok
+end
+
+fn ui_linux_secret_open_with_ops (ops:UiLinuxDesktopMockOps) -> UiLinuxSecretCtx effects(read,write,alloc)
+  if ops == 0; return 0; end
+  sc = alloc UiLinuxSecretCtx
+  sc.h_secret   = 0
+  sc.mock_ops   = ops
+  sc.schema_buf = __uld_build_secret_schema
+  return sc
+end
+
+fn ui_linux_secret_open () -> UiLinuxSecretCtx effects(read,write,alloc,io)
+  h = dl_open "libsecret-1.so.0"
+  if h == 0; return 0; end
+  f_st = dl_sym h "secret_password_store_sync"
+  f_lu = dl_sym h "secret_password_lookup_sync"
+  f_cl = dl_sym h "secret_password_clear_sync"
+  f_fr = dl_sym h "secret_password_free"
+  if f_st == 0 || f_lu == 0 || f_cl == 0 || f_fr == 0
+    dl_close h
+    return 0
+  end
+  sc = alloc UiLinuxSecretCtx
+  sc.h_secret         = h
+  sc.mock_ops         = 0
+  sc.schema_buf       = __uld_build_secret_schema
+  sc.fn_store_sync    = f_st
+  sc.fn_lookup_sync   = f_lu
+  sc.fn_clear_sync    = f_cl
+  sc.fn_password_free = f_fr
+  return sc
+end
+
+fn ui_linux_secret_close (sc:UiLinuxSecretCtx) -> i64 effects(read,write,alloc,io)
+  if sc == 0; return 0; end
+  if sc.h_secret != 0
+    dl_close sc.h_secret
+    sc.h_secret = 0
+  end
+  return 0
+end
+
+// Store credential in `libsecret-1.so.0` (or mock ops).
+fn ui_linux_secret_set (sc:UiLinuxSecretCtx, svc_p:i64, svc_l:i64, acc_p:i64, acc_l:i64, sec_p:i64, sec_l:i64) -> i64 effects(read,write,alloc,io)
+  if sc == 0 || svc_p == 0 || svc_l <= 0 || acc_p == 0 || acc_l <= 0; return UI_LDSK_ERR_INVALID_ARG; end
+  cs = __uld_cstr svc_p svc_l
+  ca = __uld_cstr acc_p acc_l
+  cv = __uld_cstr sec_p sec_l
+
+  ops:UiLinuxDesktopMockOps = sc.mock_ops
+  if ops != 0
+    if ops.fn_secret_store != 0
+      return call_ind ops.fn_secret_store ops.ctx (bytes_ptr cs) (bytes_ptr ca) (bytes_ptr cv)
+    end
+    return UI_LDSK_OK
+  end
+
+  gerr = array i64 1
+  gerr[0] = 0
+  // secret_password_store_sync(schema, collection, label, password, cancellable, &error, "service", svc, "account", acc, NULL)
+  ok = ffi_call(sc.fn_store_sync, (bytes_ptr sc.schema_buf), "default", (bytes_ptr cs), (bytes_ptr cv), 0, gerr, "service", (bytes_ptr cs), "account", (bytes_ptr ca), 0)
+  return if ok != 0 then UI_LDSK_OK else UI_LDSK_ERR_FAILED end
+end
+
+// Lookup credential in `libsecret-1.so.0` (or mock ops). Returns byte length (>= 0) or -1 if not found.
+fn ui_linux_secret_get (sc:UiLinuxSecretCtx, svc_p:i64, svc_l:i64, acc_p:i64, acc_l:i64, out:bytes) -> i64 effects(read,write,alloc,io)
+  if sc == 0 || out == 0 || svc_p == 0 || svc_l <= 0 || acc_p == 0 || acc_l <= 0; return -1; end
+  bytes_clear out
+  cs = __uld_cstr svc_p svc_l
+  ca = __uld_cstr acc_p acc_l
+
+  ops:UiLinuxDesktopMockOps = sc.mock_ops
+  if ops != 0
+    if ops.fn_secret_get != 0
+      return call_ind ops.fn_secret_get ops.ctx (bytes_ptr cs) (bytes_ptr ca) out
+    end
+    return -1
+  end
+
+  gerr = array i64 1
+  gerr[0] = 0
+  // secret_password_lookup_sync(schema, cancellable, &error, "service", svc, "account", acc, NULL)
+  pw = ffi_call(sc.fn_lookup_sync, (bytes_ptr sc.schema_buf), 0, gerr, "service", (bytes_ptr cs), "account", (bytes_ptr ca), 0)
+  if pw == 0; return -1; end
+  n = str_len pw
+  if n > 0; bytes_push out pw n; end
+  ffi_call(sc.fn_password_free, pw)
+  return n
+end
+
+// Delete credential from `libsecret-1.so.0` (or mock ops). Returns 1 if removed, 0 if absent.
+fn ui_linux_secret_delete (sc:UiLinuxSecretCtx, svc_p:i64, svc_l:i64, acc_p:i64, acc_l:i64) -> i64 effects(read,write,alloc,io)
+  if sc == 0 || svc_p == 0 || svc_l <= 0 || acc_p == 0 || acc_l <= 0; return 0; end
+  cs = __uld_cstr svc_p svc_l
+  ca = __uld_cstr acc_p acc_l
+
+  ops:UiLinuxDesktopMockOps = sc.mock_ops
+  if ops != 0
+    if ops.fn_secret_clear != 0
+      return call_ind ops.fn_secret_clear ops.ctx (bytes_ptr cs) (bytes_ptr ca)
+    end
+    return 0
+  end
+
+  gerr = array i64 1
+  gerr[0] = 0
+  ok = ffi_call(sc.fn_clear_sync, (bytes_ptr sc.schema_buf), 0, gerr, "service", (bytes_ptr cs), "account", (bytes_ptr ca), 0)
+  return if ok != 0 then 1 else 0 end
+end
+
+// Unified `UiCredStore` + optional `UiLinuxSecretCtx` wrappers (falls back cleanly to in-memory `UiCredStore`).
+fn ui_linux_cred_store_set (cs:UiCredStore, sc:UiLinuxSecretCtx, svc_p:i64, svc_l:i64, acc_p:i64, acc_l:i64, sec_p:i64, sec_l:i64) -> i64 effects(read,write,alloc,io)
+  if sc != 0
+    rc = ui_linux_secret_set sc svc_p svc_l acc_p acc_l sec_p sec_l
+    if rc == UI_LDSK_OK; return UI_OK; end
+  end
+  return ui_cred_store_set cs svc_p svc_l acc_p acc_l sec_p sec_l
+end
+
+fn ui_linux_cred_store_get (cs:UiCredStore, sc:UiLinuxSecretCtx, svc_p:i64, svc_l:i64, acc_p:i64, acc_l:i64, out:bytes) -> i64 effects(read,write,alloc,io)
+  if sc != 0
+    n = ui_linux_secret_get sc svc_p svc_l acc_p acc_l out
+    if n >= 0; return n; end
+  end
+  return ui_cred_store_get cs svc_p svc_l acc_p acc_l out
+end
+
+fn ui_linux_cred_store_delete (cs:UiCredStore, sc:UiLinuxSecretCtx, svc_p:i64, svc_l:i64, acc_p:i64, acc_l:i64) -> i64 effects(read,write,alloc,io)
+  r_mem = ui_cred_store_delete cs svc_p svc_l acc_p acc_l
+  if sc != 0
+    r_sec = ui_linux_secret_delete sc svc_p svc_l acc_p acc_l
+    if r_sec != 0; return 1; end
+  end
+  return r_mem
+end
+
+// =============================================================================
+// 3. Open External URL & Reveal File (`xdg-open` / `gio open` via `proc_exec`)
+// =============================================================================
+
+fn ui_linux_open_url_with_ops (ops:UiLinuxDesktopMockOps, url_p:i64, url_l:i64) -> i64 effects(read,write,alloc,io)
+  if url_p == 0 || url_l <= 0; return UI_LDSK_ERR_INVALID_ARG; end
+  cmd = ui_linux_build_open_cmd url_p url_l
+  if ops != 0 && ops.fn_open_cmd != 0
+    rc = call_ind ops.fn_open_cmd ops.ctx (bytes_ptr cmd) (bytes_len cmd)
+    return if rc == 0 then UI_LDSK_OK else UI_LDSK_ERR_FAILED end
+  end
+  out = bytes_new 64
+  rc = proc_exec (bytes_ptr cmd) (bytes_len cmd) out
+  return if rc == 0 then UI_LDSK_OK else UI_LDSK_ERR_FAILED end
+end
+
+fn ui_linux_open_url (url_p:i64, url_l:i64) -> i64 effects(read,write,alloc,io)
+  return ui_linux_open_url_with_ops 0 url_p url_l
+end
+
+fn ui_linux_reveal_file_with_ops (ops:UiLinuxDesktopMockOps, path_p:i64, path_l:i64) -> i64 effects(read,write,alloc,io)
+  if path_p == 0 || path_l <= 0; return UI_LDSK_ERR_INVALID_ARG; end
+  dir_b = ui_linux_parent_dir path_p path_l
+  return ui_linux_open_url_with_ops ops (bytes_ptr dir_b) (bytes_len dir_b)
+end
+
+fn ui_linux_reveal_file (path_p:i64, path_l:i64) -> i64 effects(read,write,alloc,io)
+  return ui_linux_reveal_file_with_ops 0 path_p path_l
+end

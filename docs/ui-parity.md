@@ -20,7 +20,7 @@
 | **M1** | Window, Events, Framebuffer, Headless Core, PNG | 12 | 12 | 0 | 0 |
 | **M2** | 2D Drawing, GPU ABI, Dual Renderers (SW + Metal), Text/Fonts, Theming | 12 | 12 | 0 | 0 |
 | **M3** | Retained Slab, Layout, Springs, Routing, Single-Line Field, Core Kit (29 rows) | 29 | 29 | 0 | 0 |
-| **M4** | Full Parity (VList, Memo, Bidi/Rich/Editor, Morph, Multi-Win, Kit M4, Lint/Audit/Metrics, Platform/Linux, Packaging) | 26 | 25 | 0 | 1 |
+| **M4** | Full Parity (VList, Memo, Bidi/Rich/Editor, Morph, Multi-Win, Kit M4, Lint/Audit/Metrics, Platform/Linux, Packaging) | 26 | 26 | 0 | 0 |
 | **Deferred** | Windows Tier 3, Web, iOS, Android, Embeddable Terminal | 5 | 0 | 0 | 5 |
 
 ---
@@ -48,7 +48,7 @@
 | macOS clipboard (text), cursor shapes, fullscreen toggle, global hotkeys, haptics | `mac/shell_mac.m`, `slab/field.blood` | `platform/macos_ext.ultra` (`NSPasteboard`, `NSCursor`, `toggleFullScreen:`, Carbon `RegisterEventHotKey`, `NSHapticFeedbackManager`) | M3 | Done |
 | macOS `SurfaceMode` (`FloatingPanel`, `OverlayHud`, `WindowLevel`, `set_overlay_hits`) | `host/abi.blood`, `mac/shell_mac.m` | `platform/macos_ext.ultra` (`ui_macos_window_set_surface_mode`, `set_overlay_hits`) | M4 | Done |
 | Linux X11/XCB window + event loop + software framebuffer (`XPutImage`/SHM) | `linux/x11_linux.c`, `linux/shell_linux.c` | `platform/linux.ultra` + `platform/host.ultra` (`ui_host_open_linux`, `libX11.so.6` polling + MIT-SHM `XShmPutImage`/`XPutImage` fallback + `CLIPBOARD`/`UTF8_STRING`/`TARGETS` copy/paste, live Xvfb + mock vtable verified, `examples/ui_linux_hello`) | M4 | Done |
-| Linux Wayland (`xdg-shell`, `wlr-layer-shell`, `xkbcommon`) + Vulkan/wgpu | `linux/wayland_linux.c`, `linux/wgpu_linux.c` | `platform/linux.ultra` (`libwayland-client.so.0` + `xdg-shell` deferred to follow-up slice) | M4 | Not Started |
+| Linux Wayland (`xdg-shell`, `wlr-layer-shell`, `xkbcommon`) + Vulkan/wgpu | `linux/wayland_linux.c`, `linux/wgpu_linux.c` | `platform/linux_wayland.ultra` + `platform/host.ultra` (`ui_host_open_wayland`, `libwayland-client.so.0` + W^X `ffi_callback_ref` listeners + `xdg-shell` + `memfd_create`/`wl_shm` + `libxkbcommon.so.0`, live `weston --backend=headless-backend.so` + mock vtable verified; `examples/ui_linux_hello --wayland`) | M4 | Done |
 
 ## 3. GPU Draw-List ABI, 2D Canvas & Renderers
 
@@ -110,7 +110,7 @@
 | Multi-window declarative `UiRunner` + `UiShell` (`window`, `on_close`, `on_change`, `on_quit`, `every`, `at`, `fd`, `frame`) | `app/{runner,sinks,spec}.blood`, `session/{session,wakeup}.blood` | `app/runner.ultra` (`UiRunner`, `UiPlatformDriver`, `UiFakeRunner`), `app/driver_macos.ultra` (`UiMacRunner`), `app/driver_linux.ultra` (`UiLinuxRunner` + `UiX11MockOps`) | M4 | Done |
 | Accessibility tree (`Role`, `SemTree`, incremental `TreeUpdate`, `A11yNode` packing, macOS `NSAccessibility`) | `a11y.blood`, `mac/a11y_mac.m` | `sem.ultra` (auto-emitted by all 25 `ui.kit` widgets into `UiScene` + `ui_lint_a11y`), `a11y.ultra` (`UiSemTree`, 48B `UiA11yNode`, `ui_sem_tree_diff`), `app/a11y_bridge.ultra` (`ui_scene_sem_tree`, live macOS `ui_macos_sync_scene_a11y`) | M4 | Done |
 | Declarative native menu bar & context menus (`Menu`, wire encoder, macOS `NSMenu`) | `menu.blood`, `mac/shell_mac.m` | `menu.ultra` (`UiNativeMenu`, wire encode/decode, live `NSMenu` + `ffi_callback_ref` action dispatch) | M4 | Done |
-| Optional desktop services (open/save file dialogs, dock badge, `open_url`, `reveal_file`, notifications, clipboard files/PNG, Keychain) | `desktop/{desktop,cred,system,memory}.blood`, `desktop/mac/` | `platform/desktop.ultra` (`NSOpenPanel`/`NSSavePanel`, dock badge, `open_url`, `reveal_file`, clipboard PNG, `UNUserNotificationCenter`/`NSUserNotificationCenter`, live Keychain `SecItem*` CRUD) | M4 | Done |
+| Optional desktop services (open/save file dialogs, dock badge, `open_url`, `reveal_file`, notifications, clipboard files/PNG, Keychain) | `desktop/{desktop,cred,system,memory}.blood`, `desktop/mac/` | `platform/desktop.ultra` (macOS: `NSOpenPanel`/`NSSavePanel`, dock badge, `open_url`, `reveal_file`, clipboard PNG, `UNUserNotificationCenter`/`NSUserNotificationCenter`, live Keychain `SecItem*` CRUD) + `platform/linux_desktop.ultra` (Linux: `libnotify.so.4`, `libsecret-1.so.0` + `UiCredStore`, shell-safe `xdg-open`/`gio open`) | M4 | Done |
 | Native app packaging (macOS `.app` bundle, `Info.plist`/`PkgInfo`, pure `.icns` encoder, ad-hoc `codesign`, Linux `.desktop` + `hicolor` PNG) | _(UltraLang extension)_ | `app/bundle.ultra` (`UiAppBundleSpec`, `ui_icns_encode_*`, `ui_app_bundle_write`, `ui_app_bundle_verify_codesign`, `ui_app_bundle_write_linux`), `examples/ui_bundle/main.ultra` (`ui_metal_hello` & `ui_todo` `.app` bundles; Retina/HiDPI 2× Metal & CG/SW scaling, standard App/Window menu, `NSApplicationDelegate`, system Dark/Light `ui_macos_system_theme`) | M4 | Done |
 
 ## 7. `ui.kit` Widget Library (25 Widgets)

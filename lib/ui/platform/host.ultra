@@ -11,9 +11,11 @@ use ui/framebuffer
 use ui/caps
 use ui/platform/macos
 use ui/platform/linux
+use ui/platform/linux_wayland
 
-const UI_HOST_BACKEND_MACOS = 0
-const UI_HOST_BACKEND_LINUX = 1
+const UI_HOST_BACKEND_MACOS   = 0
+const UI_HOST_BACKEND_LINUX   = 1
+const UI_HOST_BACKEND_WAYLAND = 2
 
 // Exact 24-byte C-ABI wire event struct (RFD0033 §2.3 & §6):
 //   offset 0..2:   kind (UI_EVT_*)
@@ -100,13 +102,15 @@ fn ui_host_event_unpack (h:UiHostEvent) -> UiEvent effects(read,write,alloc)
   return ev
 end
 
-// Callback-free polling host event loop driver (macOS Cocoa + Linux X11; extensible to FakeShell)
+// Callback-free polling host event loop driver (macOS Cocoa + Linux X11 + Linux Wayland)
 struct UiHost
   backend:       i64
   plat:          UiMacPlatform
   win:           UiMacWindow
   linux_plat:    UiLinuxPlatform
   linux_win:     UiLinuxWindow
+  wl_plat:       UiWaylandPlatform
+  wl_win:        UiWaylandWindow
   fb:            UiFramebuffer
   queue:         UiEventQueue
   caps:          UiCaps
@@ -139,6 +143,8 @@ fn ui_host_open_macos (title_p:i64, title_len:i64, width:i64, height:i64, resiza
   h.win           = win
   h.linux_plat    = 0
   h.linux_win     = 0
+  h.wl_plat       = 0
+  h.wl_win        = 0
   h.fb            = fb
   h.queue         = ui_event_queue_new
   h.caps          = caps
@@ -168,6 +174,8 @@ fn __ui_host_wrap_linux (p:UiLinuxPlatform, title_p:i64, title_len:i64, width:i6
   h.win           = 0
   h.linux_plat    = p
   h.linux_win     = win
+  h.wl_plat       = 0
+  h.wl_win        = 0
   h.fb            = fb
   h.queue         = ui_event_queue_new
   h.caps          = caps
@@ -194,9 +202,57 @@ fn ui_host_open_linux_with_ops (ops:UiX11MockOps, title_p:i64, title_len:i64, wi
   return __ui_host_wrap_linux p title_p title_len width height resizable
 end
 
+fn __ui_host_wrap_wayland (p:UiWaylandPlatform, title_p:i64, title_len:i64, width:i64, height:i64, resizable:i64) -> UiHost effects(read,write,alloc,io)
+  if p == 0; return 0; end
+  caps:UiCaps = ui_caps_detect_wayland p
+  win:UiWaylandWindow = ui_wayland_window_create p title_p title_len width height resizable
+  if win == 0
+    ui_wayland_close p
+    return 0
+  end
+  fb:UiFramebuffer = ui_fb_new win.width win.height
+  fb.scale = caps.scale
+
+  h = alloc UiHost
+  h.backend       = UI_HOST_BACKEND_WAYLAND
+  h.plat          = 0
+  h.win           = 0
+  h.linux_plat    = 0
+  h.linux_win     = 0
+  h.wl_plat       = p
+  h.wl_win        = win
+  h.fb            = fb
+  h.queue         = ui_event_queue_new
+  h.caps          = caps
+  h.running       = 1
+  h.dirty         = 1
+  h.frame_count   = 0
+  h.max_frames    = 0
+  h.target_dt_sec = 0.016
+  h.last_status   = UI_OK
+  return h
+end
+
+// Open a live Linux Wayland + xdg-shell host window and detect platform capabilities.
+// Returns 0 if `WAYLAND_DISPLAY` is unset or `libwayland-client.so.0` is unavailable (fail-closed).
+fn ui_host_open_wayland (title_p:i64, title_len:i64, width:i64, height:i64, resizable:i64) -> UiHost effects(read,write,alloc,io,state)
+  if (ui_wayland_available) == 0; return 0; end
+  p:UiWaylandPlatform = ui_wayland_open
+  return __ui_host_wrap_wayland p title_p title_len width height resizable
+end
+
+// Open a headless/mock Linux Wayland host backed by an injectable `UiWaylandMockOps` vtable.
+fn ui_host_open_wayland_with_ops (ops:UiWaylandMockOps, title_p:i64, title_len:i64, width:i64, height:i64, resizable:i64) -> UiHost effects(read,write,alloc,io)
+  p:UiWaylandPlatform = ui_wayland_open_with_ops ops
+  return __ui_host_wrap_wayland p title_p title_len width height resizable
+end
+
 fn ui_host_request_redraw (h:UiHost) -> i64 effects(read,write,alloc,io)
   if h == 0; return UI_ERR_INVALID_ARG; end
   h.dirty = 1
+  if h.backend == UI_HOST_BACKEND_WAYLAND
+    return UI_OK
+  end
   if h.backend == UI_HOST_BACKEND_LINUX
     if h.linux_win != 0
       return ui_linux_post_redraw h.linux_win
@@ -220,7 +276,9 @@ end
 // Returns 1 if a frame redraw is needed, 0 otherwise.
 fn ui_host_poll (h:UiHost) -> i64 effects(read,write,alloc,io)
   if h == 0 || h.running == 0; return 0; end
-  if h.backend == UI_HOST_BACKEND_LINUX
+  if h.backend == UI_HOST_BACKEND_WAYLAND
+    ui_wayland_poll_events h.wl_win h.queue
+  elif h.backend == UI_HOST_BACKEND_LINUX
     ui_linux_poll_events h.linux_win h.queue
   else
     ui_macos_poll_events h.win h.queue h.target_dt_sec
@@ -233,7 +291,10 @@ fn ui_host_present (h:UiHost) -> i64 effects(read,write,alloc,io)
   if h == 0; return UI_ERR_INVALID_ARG; end
   h.dirty = 0
   rc = UI_ERR_INVALID_ARG
-  if h.backend == UI_HOST_BACKEND_LINUX
+  if h.backend == UI_HOST_BACKEND_WAYLAND
+    if h.wl_win == 0; return UI_ERR_INVALID_ARG; end
+    rc = ui_wayland_present h.wl_win h.fb
+  elif h.backend == UI_HOST_BACKEND_LINUX
     if h.linux_win == 0; return UI_ERR_INVALID_ARG; end
     rc = ui_linux_present h.linux_win h.fb
   else
@@ -253,7 +314,9 @@ end
 // Both callbacks are optional (pass `0` to skip; must satisfy `fn_ref` pure/read/write/alloc bounds).
 fn ui_host_step (h:UiHost, user_ctx:i64, on_event_fn:i64, on_draw_fn:i64) -> i64 effects(read,write,alloc,io)
   if h == 0 || h.running == 0; return 0; end
-  if h.backend == UI_HOST_BACKEND_LINUX
+  if h.backend == UI_HOST_BACKEND_WAYLAND
+    ui_wayland_poll_events h.wl_win h.queue
+  elif h.backend == UI_HOST_BACKEND_LINUX
     ui_linux_poll_events h.linux_win h.queue
   else
     ui_macos_poll_events h.win h.queue h.target_dt_sec
@@ -280,7 +343,9 @@ fn ui_host_step (h:UiHost, user_ctx:i64, on_event_fn:i64, on_draw_fn:i64) -> i64
     if on_draw_fn != 0
       call_ind on_draw_fn user_ctx h.fb
     end
-    if h.backend == UI_HOST_BACKEND_LINUX
+    if h.backend == UI_HOST_BACKEND_WAYLAND
+      h.last_status = ui_wayland_present h.wl_win h.fb
+    elif h.backend == UI_HOST_BACKEND_LINUX
       h.last_status = ui_linux_present h.linux_win h.fb
     else
       h.last_status = ui_macos_present h.win h.fb
@@ -304,6 +369,17 @@ end
 fn ui_host_close (h:UiHost) -> i64 effects(read,write,alloc,io)
   if h == 0; return 0; end
   h.running = 0
+  if h.backend == UI_HOST_BACKEND_WAYLAND
+    if h.wl_win != 0
+      ui_wayland_window_destroy h.wl_win
+      h.wl_win = 0
+    end
+    if h.wl_plat != 0
+      ui_wayland_close h.wl_plat
+      h.wl_plat = 0
+    end
+    return 0
+  end
   if h.backend == UI_HOST_BACKEND_LINUX
     if h.linux_win != 0
       ui_linux_window_destroy h.linux_win
