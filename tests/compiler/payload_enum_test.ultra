@@ -1,0 +1,428 @@
+// RFD0030: Payload enums (Design B) — syntax, inline overlaid layout, niche hook,
+// exhaustive destructuring match, arm-local scoping, Result/Option interop, and fail-closed errors.
+use compiler
+
+// ---- 1. Unit-only enum stays unchanged (tag-only scalar, 8 B) ----
+enum UnitColor { Red, Green = 10, Blue }
+comptime assert size_of(UnitColor) == 8 && align_of(UnitColor) == 8
+
+// ---- 2. JSON-like value (T1 from evals/sum-types) ----
+enum JVal
+  Null
+  Bool(b: i64)
+  Int(n: i64)
+  Str(s: bytes)
+  Pair(k: bytes, v: i64)
+end
+
+comptime assert size_of(JVal) == 24 && align_of(JVal) == 8
+
+fn render_val (x: JVal) -> bytes effects(read,write,alloc)
+  match x
+    Null => return fmt "null"
+    Bool(b) => return if b != 0 then fmt "true" else fmt "false" end
+    Int(n) => return fmt "{n}"
+    Str(s) =>
+      o = bytes_new 16
+      bytes_push_u8 o '"'
+      bytes_push o s
+      bytes_push_u8 o '"'
+      return o
+    Pair(k, v) =>
+      o = bytes_new 32
+      bytes_push o "{\""
+      bytes_push o k
+      bytes_push o "\":"
+      bytes_push_i64 o v
+      bytes_push_u8 o '}'
+      return o
+  end
+end
+
+fn is_truthy (x: JVal) -> i64 effects(read)
+  match x
+    Null => return 0
+    Bool(b) => return if b != 0 then 1 else 0 end
+    Int(n) => return if n != 0 then 1 else 0 end
+    Str(s) => return if s.len > 0 then 1 else 0 end
+    Pair(_, _) => return 1
+  end
+end
+
+// ---- 3. Lexer token (T2 from evals/sum-types) ----
+enum Tok
+  Eof
+  IntLit(n: i64)
+  Ident(name: bytes)
+  Op(ch: i64)
+  Err(pos: i64, code: i64)
+end
+
+comptime assert size_of(Tok) == 24
+
+fn lex_one (src: bytes, pos: i64) -> Tok effects(read,write,alloc,trap)
+  i = pos
+  while i < src.len && src[i] == ' '
+    i += 1
+  end
+  if i >= src.len
+    return Tok.Eof
+  end
+  c = src[i]
+  if c >= '0' && c <= '9'
+    acc = 0
+    while i < src.len && src[i] >= '0' && src[i] <= '9'
+      acc = acc * 10 + (src[i] - '0')
+      i += 1
+    end
+    return Tok.IntLit(acc)
+  end
+  if c >= 'a' && c <= 'z'
+    b = bytes_new 16
+    while i < src.len && src[i] >= 'a' && src[i] <= 'z'
+      bytes_push_u8 b src[i]
+      i += 1
+    end
+    return Tok.Ident(b)
+  end
+  if c == '+' || c == '-' || c == '*'
+    return Tok.Op(c)
+  end
+  return Tok.Err(i, c)
+end
+
+fn tok_score (t: Tok) -> i64 effects(read,trap)
+  match t
+    Eof => return 0
+    IntLit(n) => return n
+    Ident(name) => return name.len * 10 + name[0]
+    Op(ch) => return ch
+    Err(p, code) => return -(p * 100 + code)
+  end
+end
+
+// ---- 4. Recursive AST (T3 from evals/sum-types) ----
+enum Expr
+  Lit(n: i64)
+  Neg(x: Expr)
+  Add(l: Expr, r: Expr)
+  Mul(l: Expr, r: Expr)
+  IfZero(c: Expr, t: Expr, f: Expr)
+end
+
+comptime assert size_of(Expr) == 32 && align_of(Expr) == 8
+
+fn eval_expr (e: Expr) -> i64 effects(read)
+  match e
+    Lit(n) => return n
+    Neg(x) => return -eval_expr(x)
+    Add(l, r) => return eval_expr(l) + eval_expr(r)
+    Mul(l, r) => return eval_expr(l) * eval_expr(r)
+    IfZero(c, t, f) => return if eval_expr(c) == 0 then eval_expr(t) else eval_expr(f) end
+  end
+end
+
+fn node_count (e: Expr) -> i64 effects(read)
+  match e
+    Lit(_) => return 1
+    Neg(x) => return 1 + node_count(x)
+    Add(l, r) => return 1 + node_count(l) + node_count(r)
+    Mul(l, r) => return 1 + node_count(l) + node_count(r)
+    IfZero(c, t, f) => return 1 + node_count(c) + node_count(t) + node_count(f)
+  end
+end
+
+// ---- 5. Rich Error / Outcome + Result<T, E> / Option<T> interop (T4) ----
+enum Outcome
+  OkVal(val: i64)
+  Io(fd: i64, errno: i64)
+  Parse(line: i64, col: i64, msg: bytes)
+  Timeout(ms: i64)
+end
+
+comptime assert size_of(Outcome) == 32
+
+fn format_outcome (r: Outcome) -> bytes effects(read,write,alloc)
+  match r
+    OkVal(val) => return fmt "ok:{val}"
+    Io(fd, errno) => return fmt "io:fd={fd},e={errno}"
+    Parse(line, col, msg) => return fmt "parse:{line}:{col}:{msg}"
+    Timeout(ms) => return fmt "timeout:{ms}ms"
+  end
+end
+
+fn parse_jval_checked (flag: i64) -> Result<JVal, Outcome> effects(read,write,alloc)
+  if flag == 0
+    return Err(Outcome.Parse(2, 9, "eof"))
+  end
+  return Ok(JVal.Pair("ok", flag))
+end
+
+fn use_jval_result (flag: i64) -> Result<i64, Outcome> effects(read,write,alloc)
+  jv = parse_jval_checked(flag)?
+  match jv
+    Pair(_, v) => return Ok(v * 2)
+    _ => return Ok(0)
+  end
+end
+
+// ---- 6. Connection State Machine + OR-patterns + nested match (T5) ----
+enum ConnState
+  Disconnected
+  Connecting(fd: i64, attempt: i64)
+  Authed(fd: i64, uid: i64, token: bytes)
+  Failed(code: i64, retry_ms: i64)
+end
+
+fn on_auth_ok (st: ConnState, uid: i64, tok: bytes) -> ConnState effects(read,write,alloc)
+  match st
+    Connecting(fd, _) => return ConnState.Authed(fd, uid, tok)
+    Disconnected | Authed(_, _, _) | Failed(_, _) => return ConnState.Failed(400, 0)
+  end
+end
+
+fn active_fd (st: ConnState) -> i64 effects(read)
+  match st
+    Connecting(fd, _) => return fd
+    Authed(fd, _, _) => return fd
+    Disconnected | Failed(_, _) => return -1
+  end
+end
+
+// ---- 7. Single-line paren/brace syntax, unnamed payloads, f64/narrow payloads, Option-style niche ----
+enum OptBytes (Empty, Present(bytes))
+enum ScalarBox { Int8(u8), Float(f64) }
+
+comptime assert size_of(OptBytes) == 16
+comptime assert size_of(ScalarBox) == 16
+
+fn nested_shadow_test (a: JVal, b: JVal) -> i64 effects(read)
+  n = 100
+  out = 0
+  match a
+    Int(n) =>
+      match b
+        Int(n) => out += n
+        _ => out += 1
+      end
+      // Outer arm's `n` must be restored after inner match ends!
+      out += n * 10
+    _ => out = -1
+  end
+  // Function-scope `n` (100) must be restored after outer match ends!
+  return out + n
+end
+
+fn _assert_pe_err (src: bytes, needle: bytes) -> i64 effects(read,write,alloc,io,trap)
+  u = ultra_new
+  rc = ultra_compile u (bytes_ptr src) (bytes_len src)
+  assert_eq rc 0
+  ep = ultra_err_ptr u
+  el = ultra_err_len u
+  assert (el > 0)
+  found = mem_find ep el (bytes_ptr needle) (bytes_len needle)
+  assert (found >= 0)
+  return 1
+end
+
+test payload_enum_t1_json_val
+  assert_eq (str_eq (render_val JVal.Null) "null") 1
+  assert_eq (str_eq (render_val (JVal.Bool(1))) "true") 1
+  assert_eq (str_eq (render_val (JVal.Bool(0))) "false") 1
+  assert_eq (str_eq (render_val (JVal.Int(-42))) "-42") 1
+  // Auto-materializes string literal `"hi"` for `bytes` payload field
+  assert_eq (str_eq (render_val (JVal.Str("hi"))) "\"hi\"") 1
+  assert_eq (str_eq (render_val (JVal.Pair("age", 30))) "{\"age\":30}") 1
+  assert_eq (is_truthy JVal.Null) 0
+  assert_eq (is_truthy (JVal.Bool(5))) 1
+  assert_eq (is_truthy (JVal.Int(0))) 0
+  assert_eq (is_truthy (JVal.Str(""))) 0
+  assert_eq (is_truthy (JVal.Str("a"))) 1
+  assert_eq (is_truthy (JVal.Pair("k", 0))) 1
+end
+
+test payload_enum_t2_tok_eval
+  s = fmt "  123 foo + @"
+  assert_eq (tok_score (lex_one s 0)) 123
+  assert_eq (tok_score (lex_one s 5)) (3 * 10 + 'f')
+  assert_eq (tok_score (lex_one s 9)) '+'
+  assert_eq (tok_score (lex_one s 11)) (-(12 * 100 + '@'))
+  assert_eq (tok_score (lex_one s 13)) 0
+end
+
+test payload_enum_t3_recursive_ast
+  z = Expr.Add(Expr.Lit(3), Expr.Neg(Expr.Lit(3)))
+  t = Expr.Mul(Expr.Lit(6), Expr.Lit(7))
+  tree = Expr.IfZero(z, t, Expr.Lit(99))
+  assert_eq (eval_expr tree) 42
+  assert_eq (node_count tree) 9
+  alt = Expr.IfZero(Expr.Lit(1), Expr.Lit(10), Expr.Lit(20))
+  assert_eq (eval_expr alt) 20
+  assert_eq (node_count alt) 4
+end
+
+test payload_enum_t4_outcome_and_result_interop
+  assert_eq (str_eq (format_outcome (Outcome.OkVal(9))) "ok:9") 1
+  assert_eq (str_eq (format_outcome (Outcome.Io(3, 11))) "io:fd=3,e=11") 1
+  assert_eq (str_eq (format_outcome (Outcome.Parse(4, 12, "bad"))) "parse:4:12:bad") 1
+  assert_eq (str_eq (format_outcome (Outcome.Timeout(50))) "timeout:50ms") 1
+  r1 = use_jval_result 21
+  assert_eq (r1.is_ok()) 1
+  assert_eq (r1.unwrap_or(0)) 42
+  r2 = use_jval_result 0
+  assert_eq (r2.is_err()) 1
+  match r2
+    Ok(_) => assert 0
+    Err(o) => assert_eq (str_eq (format_outcome o) "parse:2:9:eof") 1
+  end
+end
+
+test payload_enum_t5_fsm_nested_and_scalars
+  c = ConnState.Connecting(7, 2)
+  a = on_auth_ok c 99 (fmt "jwt")
+  assert_eq (active_fd c) 7
+  assert_eq (active_fd a) 7
+  assert_eq (active_fd ConnState.Disconnected) -1
+  assert_eq (active_fd (on_auth_ok ConnState.Disconnected 1 (fmt "x"))) -1
+  // Nested match shadowing & lexical scope restoration: inner=5, outer=3*10=30, fn=100 -> 135
+  assert_eq (nested_shadow_test (JVal.Int(3)) (JVal.Int(5))) 135
+  // Unnamed tuple payload + single-line paren enum
+  ob = OptBytes.Present("abc")
+  match ob
+    Empty => assert 0
+    Present(b) => assert_eq b.len 3
+  end
+  // Narrow u8 & f64 payload variants
+  sb1 = ScalarBox.Int8(200)
+  sb2 = ScalarBox.Float(2.5)
+  match sb1
+    Int8(v) => assert_eq v 200
+    Float(_) => assert 0
+  end
+  match sb2
+    Int8(_) => assert 0
+    Float(fv) => assert_eq (i64_from_f64 (fv * 4.0)) 10
+  end
+  // Runtime sizeof/alignof on payload & unit enums
+  assert_eq (sizeof JVal) 24
+  assert_eq (alignof JVal) 8
+  assert_eq (sizeof UnitColor) 8
+end
+
+test payload_enum_print_layout_and_niche_hook
+  src = bytes_new 256
+  bytes_push src "enum OptH (Empty, Some(h: bytes))\nenum PairE\n  A\n  B(x: i64, y: bytes)\nend\nfn main () effects(pure)\n  return 0\n"
+  u = ultra_new()
+  rc = ultra_compile u (bytes_ptr src) (bytes_len src)
+  assert_eq rc 1
+  out = bytes_new 512
+  ok = ultra_print_layout u 0 0 out
+  assert_eq ok 1
+  assert ((mem_find (bytes_ptr out) (bytes_len out) "layout enum OptH (payload, size=16, align=8, max_slots=1, niche_eligible=nonnull)" 81) >= 0)
+  assert ((mem_find (bytes_ptr out) (bytes_len out) "layout enum PairE (payload, size=24, align=8, max_slots=2)" 58) >= 0)
+  // Filtered layout lookup by enum name
+  filt = bytes_new 256
+  ok2 = ultra_print_layout u "OptH" 4 filt
+  assert_eq ok2 1
+  assert ((mem_find (bytes_ptr filt) (bytes_len filt) "layout enum OptH" 16) >= 0)
+  assert ((mem_find (bytes_ptr filt) (bytes_len filt) "PairE" 5) < 0)
+end
+
+test payload_enum_negative_compile_errors
+  s = bytes_new 512
+  n = bytes_new 64
+
+  // 1. Missing match arm (non-exhaustive)
+  bytes_clear s; bytes_push s "enum E\n  A\n  B(x: i64)\nend\nfn f (e: E) -> i64 effects(read)\n  match e\n    A => return 1\n  end\nend\n"
+  bytes_clear n; bytes_push n "non-exhaustive match on E: missing B"
+  _assert_pe_err s n
+
+  // 2. Wrong arm access (sibling arm variable out of scope!)
+  bytes_clear s; bytes_push s "enum E\n  S(txt: bytes)\n  N(num: i64)\nend\nfn f (e: E) -> i64 effects(read)\n  match e\n    S(txt) => return txt.len\n    N(num) => return txt.len\n  end\nend\n"
+  bytes_clear n; bytes_push n "unknown"
+  _assert_pe_err s n
+
+  bytes_clear s; bytes_push s "enum E\n  A(x: i64)\n  B(y: i64)\nend\nfn f (e: E) -> i64 effects(read)\n  match e\n    A(x) => return x\n    B(y) => return x + y\n  end\nend\n"
+  bytes_clear n; bytes_push n "undefined identifier"
+  _assert_pe_err s n
+
+  // 3. Post-match binding leak (out of scope after `match ... end`)
+  bytes_clear s; bytes_push s "enum E\n  A\n  N(num: i64)\nend\nfn f (e: E) -> i64 effects(read)\n  match e\n    A => 0\n    N(num) => num\n  end\n  return num\nend\n"
+  bytes_clear n; bytes_push n "undefined identifier"
+  _assert_pe_err s n
+
+  // 4. Constructor arity mismatch (too few args)
+  bytes_clear s; bytes_push s "enum E\n  Pair(a: i64, b: i64)\nend\nfn f () -> E effects(read,write,alloc)\n  return E.Pair(1)\nend\n"
+  bytes_clear n; bytes_push n "arity mismatch"
+  _assert_pe_err s n
+
+  // 5. Match pattern arity mismatch
+  bytes_clear s; bytes_push s "enum E\n  Pair(a: i64, b: i64)\nend\nfn f (e: E) -> i64 effects(read)\n  match e\n    Pair(a) => return a\n  end\nend\n"
+  bytes_clear n; bytes_push n "pattern arity mismatch"
+  _assert_pe_err s n
+
+  // 6. Unit variant given payload args
+  bytes_clear s; bytes_push s "enum E\n  A\n  B(x: i64)\nend\nfn f () -> E effects(read,write,alloc)\n  return E.A(1)\nend\n"
+  bytes_clear n; bytes_push n "no payload arguments"
+  _assert_pe_err s n
+
+  // 7. Payload variant missing parentheses/args
+  bytes_clear s; bytes_push s "enum E\n  A\n  B(x: i64)\nend\nfn f () -> E effects(read,write,alloc)\n  return E.B\nend\n"
+  bytes_clear n; bytes_push n "requires 1 payload"
+  _assert_pe_err s n
+
+  // 8. Wrong payload type (bytes passed to i64 field)
+  bytes_clear s; bytes_push s "enum E\n  N(x: i64)\nend\nfn f () -> E effects(read,write,alloc)\n  return E.N(fmt \"hi\")\nend\n"
+  bytes_clear n; bytes_push n "payload type mismatch"
+  _assert_pe_err s n
+
+  // 9. Wrong payload type (i64 passed to bytes field)
+  bytes_clear s; bytes_push s "enum E\n  S(s: bytes)\nend\nfn f () -> E effects(read,write,alloc)\n  return E.S(42)\nend\n"
+  bytes_clear n; bytes_push n "payload type mismatch"
+  _assert_pe_err s n
+
+  // 10. Direct field access on payload enum rejected
+  bytes_clear s; bytes_push s "enum E\n  N(x: i64)\nend\nfn f (e: E) -> i64 effects(read)\n  return e.x\nend\n"
+  bytes_clear n; bytes_push n "cannot access field directly on payload enum"
+  _assert_pe_err s n
+
+  // 11. Binary operator `==` on payload enum rejected
+  bytes_clear s; bytes_push s "enum E\n  A\n  N(x: i64)\nend\nfn f (e: E) -> i64 effects(read,write,alloc)\n  return if e == E.A then 1 else 0 end\nend\n"
+  bytes_clear n; bytes_push n "cannot apply binary operator to payload enum"
+  _assert_pe_err s n
+
+  // 12. Return type mismatch (`i64` returned from `-> E`)
+  bytes_clear s; bytes_push s "enum E\n  A\n  N(x: i64)\nend\nfn f () -> E effects(pure)\n  return 42\nend\n"
+  bytes_clear n; bytes_push n "return type mismatch"
+  _assert_pe_err s n
+
+  // 13. Duplicate match arm
+  bytes_clear s; bytes_push s "enum E\n  A\n  N(x: i64)\nend\nfn f (e: E) -> i64 effects(read)\n  match e\n    A => return 0\n    N(a) => return a\n    N(b) => return b\n  end\nend\n"
+  bytes_clear n; bytes_push n "duplicate enum variant"
+  _assert_pe_err s n
+
+  // 14. Duplicate binder in same pattern
+  bytes_clear s; bytes_push s "enum E\n  P(a: i64, b: i64)\nend\nfn f (e: E) -> i64 effects(read)\n  match e\n    P(x, x) => return x\n  end\nend\n"
+  bytes_clear n; bytes_push n "duplicate binding name"
+  _assert_pe_err s n
+
+  // 15. OR-pattern binding non-`_` variable rejected
+  bytes_clear s; bytes_push s "enum E\n  A(x: i64)\n  B(y: i64)\nend\nfn f (e: E) -> i64 effects(read)\n  match e\n    A(v) | B(v) => return v\n  end\nend\n"
+  bytes_clear n; bytes_push n "OR-pattern arms in payload enum match cannot bind"
+  _assert_pe_err s n
+
+  // 16. Unknown type in enum payload fails closed
+  bytes_clear s; bytes_push s "enum E\n  A(x: NoSuchType)\nend\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "unknown type 'NoSuchType'"
+  _assert_pe_err s n
+
+  // 17. Effect enforcement: constructing payload enum in `effects(pure)` fails closed
+  bytes_clear s; bytes_push s "enum E\n  N(x: i64)\nend\nfn f () -> E effects(pure)\n  return E.N(1)\nend\n"
+  bytes_clear n; bytes_push n "effect contract violated"
+  _assert_pe_err s n
+
+  // 18. Top-level `union C Name` parser hint
+  bytes_clear s; bytes_push s "union C Reg\n  a: u64\nend\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "use 'struct(union) C Name'"
+  _assert_pe_err s n
+end
