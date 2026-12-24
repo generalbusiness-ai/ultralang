@@ -813,16 +813,16 @@ fn ui_macos_post_redraw (win:UiMacWindow) -> i64 effects(read,write,alloc,io)
   return UI_OK
 end
 
-// Construct a real Cocoa synthetic mouse `NSEvent*` (works headlessly for event-translation tests!).
+// Construct a real Cocoa synthetic mouse `NSEvent*` targeting a specific `windowNumber` (0 = unattached).
 // Uses exact AAPCS64 register mapping: x0..x7 (8 int args), d0..d2 (NSPoint + NSTimeInterval), s3 (0.0f).
-fn ui_macos_make_synthetic_mouse_event (p:UiMacPlatform, ns_evt_type:i64, x:f64, y_cocoa:f64, ns_mods:i64) -> i64 effects(read,write,alloc,io)
+fn ui_macos_make_synthetic_mouse_event_for_window (p:UiMacPlatform, ns_evt_type:i64, x:f64, y_cocoa:f64, ns_mods:i64, window_number:i64) -> i64 effects(read,write,alloc,io)
   if p == 0 || p.cls_nsevent == 0 || p.sel_evt_mouse_make == 0; return 0; end
   ia = p.iargs; fa = p.fargs
   ia[0] = p.cls_nsevent
   ia[1] = p.sel_evt_mouse_make
   ia[2] = ns_evt_type
   ia[3] = ns_mods
-  ia[4] = 0 // windowNumber
+  ia[4] = window_number
   ia[5] = 0 // context
   ia[6] = 1 // eventNumber
   ia[7] = 1 // clickCount
@@ -831,6 +831,26 @@ fn ui_macos_make_synthetic_mouse_event (p:UiMacPlatform, ns_evt_type:i64, x:f64,
   fa[2] = f64_bits 0.0 // timestamp
   fa[3] = 0            // pressure = 0.0f
   return ffi_call_fp(p.fn_msg_send, ia, 8, fa, 4, 0)
+end
+
+// Construct a real Cocoa synthetic mouse `NSEvent*` (works headlessly for event-translation tests!).
+fn ui_macos_make_synthetic_mouse_event (p:UiMacPlatform, ns_evt_type:i64, x:f64, y_cocoa:f64, ns_mods:i64) -> i64 effects(read,write,alloc,io)
+  return ui_macos_make_synthetic_mouse_event_for_window p ns_evt_type x y_cocoa ns_mods 0
+end
+
+// Return Cocoa `[win.ns_window windowNumber]`, or 0 if invalid.
+fn ui_macos_window_number (win:UiMacWindow) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.ns_window == 0 || win.plat == 0; return 0; end
+  p:UiMacPlatform = win.plat
+  return ffi_call(p.fn_msg_send, win.ns_window, (ffi_call(p.fn_reg_sel, "windowNumber")))
+end
+
+// Post a Cocoa `NSEvent*` into `[NSApplication sharedApplication]` (`at_start`: 0=queue tail, 1=queue head).
+fn ui_macos_post_nsevent (p:UiMacPlatform, ns_evt:i64, at_start:i64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.ns_app == 0 || ns_evt == 0; return UI_ERR_INVALID_ARG; end
+  sel_post = ffi_call(p.fn_reg_sel, "postEvent:atStart:")
+  ffi_call(p.fn_msg_send, p.ns_app, sel_post, ns_evt, (if at_start != 0 then 1 else 0 end))
+  return UI_OK
 end
 
 // Translate a Cocoa `NSEvent*` into a `UiEvent` (returns 0 for ignored event types).
@@ -892,64 +912,23 @@ fn ui_macos_translate_nsevent (p:UiMacPlatform, ns_evt:i64, win_height:i64) -> U
   return 0
 end
 
-// Pump Cocoa events into `queue` (waits up to `timeout_sec` for first event, then drains all pending).
-// Also checks window resize (`[contentView bounds]`), window close (`![window isVisible]`),
-// Cmd+Q quit, and `redraw_requested`. Returns number of events pushed.
-fn ui_macos_poll_events (win:UiMacWindow, queue:UiEventQueue, timeout_sec:f64) -> i64 effects(read,write,alloc,io)
-  if win == 0 || queue == 0; return 0; end
-  p:UiMacPlatform = win.plat
-  if p == 0 || p.ns_app == 0; return 0; end
+// Internal helper: return 1 if `ns_evt` targets `target_ns_win` (with `target_wn`), or is unattached (window==0 && windowNumber==0).
+fn __uim_evt_matches_window (p:UiMacPlatform, ns_evt:i64, sel_win:i64, sel_wn:i64, target_ns_win:i64, target_wn:i64) -> i64 effects(read,write,alloc,io)
+  if target_ns_win == 0; return 1; end
+  ev_win = ffi_call(p.fn_msg_send, ns_evt, sel_win)
+  if ev_win != 0
+    return if ev_win == target_ns_win then 1 else 0 end
+  end
+  ev_wn = ffi_call(p.fn_msg_send, ns_evt, sel_wn)
+  if ev_wn != 0 && target_wn != 0
+    return if ev_wn == target_wn then 1 else 0 end
+  end
+  return 1
+end
 
+// Internal helper: emit per-window close / resize / timer / redraw synthetic events.
+fn __uim_poll_window_lifecycle (p:UiMacPlatform, win:UiMacWindow, queue:UiEventQueue) -> i64 effects(read,write,alloc,io)
   pushed = 0
-  pool = ffi_call(p.fn_pool_push)
-  distant_past = ffi_call(p.fn_msg_send, p.cls_nsdate, p.sel_distant_past)
-  eff_timeout = timeout_sec
-  if win.timer_interval_ns > 0 && win.timer_next_ns > 0
-    now_ns = clock_ns
-    rem_ns = win.timer_next_ns - now_ns
-    if rem_ns <= 0
-      eff_timeout = 0.0
-    else
-      rem_sec = (f64_from_i64 rem_ns) * 1.0e-9
-      if eff_timeout <= 0.0 || rem_sec < eff_timeout
-        eff_timeout = rem_sec
-      end
-    end
-  end
-  first_date = distant_past
-  if eff_timeout > 0.0 && win.redraw_requested == 0
-    ia = p.iargs; fa = p.fargs
-    ia[0] = p.cls_nsdate
-    ia[1] = p.sel_date_since_now
-    fa[0] = f64_bits eff_timeout
-    d = ffi_call_fp(p.fn_msg_send, ia, 2, fa, 1, 0)
-    if d != 0; first_date = d; end
-  end
-
-  until_date = first_date
-  iter = 0
-  while iter < 128
-    ns_evt = ffi_call(p.fn_msg_send, p.ns_app, p.sel_next_event, (-1), until_date, p.sym_default_mode, 1)
-    if ns_evt == 0; break; end
-    until_date = distant_past
-
-    ev:UiEvent = ui_macos_translate_nsevent p ns_evt win.height
-    if ev != 0
-      ui_event_queue_push queue ev
-      pushed += 1
-      if ev.kind == UI_EVT_KEY_DOWN && (ev.modifiers & UI_MOD_META) != 0 && ev.key == UI_KEY_Q
-        ui_event_queue_push queue (ui_event_new UI_EVT_QUIT)
-        pushed += 1
-      end
-    end
-
-    ffi_call(p.fn_msg_send, p.ns_app, p.sel_send_event, ns_evt)
-    iter += 1
-  end
-
-  ffi_call(p.fn_msg_send, p.ns_app, p.sel_update_windows)
-
-  // Check window close (red button clicked -> window ordered out while releasedWhenClosed == NO)
   if win.ns_window != 0 && win.closed == 0
     vis = ffi_call(p.fn_msg_send, win.ns_window, p.sel_is_visible)
     if vis == 0
@@ -959,7 +938,6 @@ fn ui_macos_poll_events (win:UiMacWindow, queue:UiEventQueue, timeout_sec:f64) -
     end
   end
 
-  // Check content view resize via [contentView bounds]
   if win.content_view != 0 && win.closed == 0
     ia = p.iargs; fo = p.fout
     ia[0] = win.content_view
@@ -990,7 +968,178 @@ fn ui_macos_poll_events (win:UiMacWindow, queue:UiEventQueue, timeout_sec:f64) -
     ui_event_queue_push queue (ui_event_new UI_EVT_REDRAW)
     pushed += 1
   end
+  return pushed
+end
 
+// Pump Cocoa events into `queue`, optionally filtering by `filter_ns_window`:
+//   - `filter_ns_window == 0`: accept all windows (identical to `ui_macos_poll_events`).
+//   - `filter_ns_window != 0`: deliver only events targeting `filter_ns_window` (`[ns_evt window] == filter_ns_window`
+//     or matching `windowNumber`, plus app-wide unattached events); events belonging to other active windows are
+//     retained and re-posted cleanly to `NSApp` via `[NSApp postEvent:atStart:NO]` so no sibling window loses input.
+fn ui_macos_poll_events_window (win:UiMacWindow, queue:UiEventQueue, filter_ns_window:i64, timeout_sec:f64) -> i64 effects(read,write,alloc,io)
+  if win == 0 || queue == 0; return 0; end
+  p:UiMacPlatform = win.plat
+  if p == 0 || p.ns_app == 0; return 0; end
+
+  pushed = 0
+  pool = ffi_call(p.fn_pool_push)
+  distant_past = ffi_call(p.fn_msg_send, p.cls_nsdate, p.sel_distant_past)
+  eff_timeout = timeout_sec
+  if win.timer_interval_ns > 0 && win.timer_next_ns > 0
+    now_ns = clock_ns
+    rem_ns = win.timer_next_ns - now_ns
+    if rem_ns <= 0
+      eff_timeout = 0.0
+    else
+      rem_sec = (f64_from_i64 rem_ns) * 1.0e-9
+      if eff_timeout <= 0.0 || rem_sec < eff_timeout
+        eff_timeout = rem_sec
+      end
+    end
+  end
+  first_date = distant_past
+  if eff_timeout > 0.0 && win.redraw_requested == 0
+    ia = p.iargs; fa = p.fargs
+    ia[0] = p.cls_nsdate
+    ia[1] = p.sel_date_since_now
+    fa[0] = f64_bits eff_timeout
+    d = ffi_call_fp(p.fn_msg_send, ia, 2, fa, 1, 0)
+    if d != 0; first_date = d; end
+  end
+
+  sel_win  = if filter_ns_window != 0 then ffi_call(p.fn_reg_sel, "window") else 0 end
+  sel_wn   = if filter_ns_window != 0 then ffi_call(p.fn_reg_sel, "windowNumber") else 0 end
+  sel_post = if filter_ns_window != 0 then ffi_call(p.fn_reg_sel, "postEvent:atStart:") else 0 end
+  target_wn = if filter_ns_window != 0 then ffi_call(p.fn_msg_send, filter_ns_window, sel_wn) else 0 end
+  deferred = array i64 128
+  n_def = 0
+
+  until_date = first_date
+  iter = 0
+  while iter < 128
+    ns_evt = ffi_call(p.fn_msg_send, p.ns_app, p.sel_next_event, (-1), until_date, p.sym_default_mode, 1)
+    if ns_evt == 0; break; end
+    until_date = distant_past
+
+    if filter_ns_window != 0 && (__uim_evt_matches_window p ns_evt sel_win sel_wn filter_ns_window target_wn) == 0
+      if n_def < 128
+        deferred[n_def] = ns_evt
+        n_def += 1
+      end
+      iter += 1
+      continue
+    end
+
+    ev:UiEvent = ui_macos_translate_nsevent p ns_evt win.height
+    if ev != 0
+      ui_event_queue_push queue ev
+      pushed += 1
+      if ev.kind == UI_EVT_KEY_DOWN && (ev.modifiers & UI_MOD_META) != 0 && ev.key == UI_KEY_Q
+        ui_event_queue_push queue (ui_event_new UI_EVT_QUIT)
+        pushed += 1
+      end
+    end
+
+    ffi_call(p.fn_msg_send, p.ns_app, p.sel_send_event, ns_evt)
+    iter += 1
+  end
+
+  // Re-post deferred sibling-window events in original FIFO order
+  if n_def > 0 && sel_post != 0
+    for di in 0..n_def
+      ffi_call(p.fn_msg_send, p.ns_app, sel_post, deferred[di], 0)
+    end
+  end
+
+  ffi_call(p.fn_msg_send, p.ns_app, p.sel_update_windows)
+  pushed += __uim_poll_window_lifecycle p win queue
+  ffi_call(p.fn_pool_pop, pool)
+  return pushed
+end
+
+// Pump Cocoa events into `queue` (waits up to `timeout_sec` for first event, then drains all pending).
+// Preserved signature for backward compatibility (routes all windows; use `ui_macos_poll_events_window`
+// or `ui_macos_dispatch_events_multi` for multi-window isolation).
+fn ui_macos_poll_events (win:UiMacWindow, queue:UiEventQueue, timeout_sec:f64) -> i64 effects(read,write,alloc,io)
+  return ui_macos_poll_events_window win queue 0 timeout_sec
+end
+
+// Single-pass multi-window Cocoa event pump for `UiMacRunner`:
+// Drains `NSApp` once and dispatches each `NSEvent` directly to the matching `queues[i]` where
+// `[ns_evt window] == wins[i].ns_window` (or matching `windowNumber`), plus per-window lifecycle events.
+fn ui_macos_dispatch_events_multi (p:UiMacPlatform, wins:UiMacWindow[], queues:UiEventQueue[], n_wins:i64, timeout_sec:f64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.ns_app == 0 || n_wins <= 0; return 0; end
+  pushed = 0
+  pool = ffi_call(p.fn_pool_push)
+  distant_past = ffi_call(p.fn_msg_send, p.cls_nsdate, p.sel_distant_past)
+  first_date = distant_past
+  if timeout_sec > 0.0
+    ia = p.iargs; fa = p.fargs
+    ia[0] = p.cls_nsdate
+    ia[1] = p.sel_date_since_now
+    fa[0] = f64_bits timeout_sec
+    d = ffi_call_fp(p.fn_msg_send, ia, 2, fa, 1, 0)
+    if d != 0; first_date = d; end
+  end
+
+  sel_win = ffi_call(p.fn_reg_sel, "window")
+  sel_wn  = ffi_call(p.fn_reg_sel, "windowNumber")
+  wns = array i64 n_wins
+  for i in 0..n_wins
+    w:UiMacWindow = wins[i]
+    wns[i] = if w != 0 && w.ns_window != 0 then ffi_call(p.fn_msg_send, w.ns_window, sel_wn) else 0 end
+  end
+
+  until_date = first_date
+  iter = 0
+  while iter < 128
+    ns_evt = ffi_call(p.fn_msg_send, p.ns_app, p.sel_next_event, (-1), until_date, p.sym_default_mode, 1)
+    if ns_evt == 0; break; end
+    until_date = distant_past
+
+    ev_win = ffi_call(p.fn_msg_send, ns_evt, sel_win)
+    ev_wn  = if ev_win == 0 then ffi_call(p.fn_msg_send, ns_evt, sel_wn) else 0 end
+    target_idx = -1
+    for i in 0..n_wins
+      w:UiMacWindow = wins[i]
+      if w == 0 || w.ns_window == 0; continue; end
+      if (ev_win != 0 && ev_win == w.ns_window) || (ev_win == 0 && ev_wn != 0 && ev_wn == wns[i])
+        target_idx = i
+        break
+      end
+    end
+    // Unattached app-wide events (ev_win==0 && ev_wn==0) route to window 0
+    if target_idx < 0 && ev_win == 0 && ev_wn == 0
+      target_idx = 0
+    end
+    if target_idx >= 0
+      tw:UiMacWindow = wins[target_idx]
+      tq:UiEventQueue = queues[target_idx]
+      if tw != 0 && tq != 0
+        ev:UiEvent = ui_macos_translate_nsevent p ns_evt tw.height
+        if ev != 0
+          ui_event_queue_push tq ev
+          pushed += 1
+          if ev.kind == UI_EVT_KEY_DOWN && (ev.modifiers & UI_MOD_META) != 0 && ev.key == UI_KEY_Q
+            ui_event_queue_push tq (ui_event_new UI_EVT_QUIT)
+            pushed += 1
+          end
+        end
+      end
+    end
+
+    ffi_call(p.fn_msg_send, p.ns_app, p.sel_send_event, ns_evt)
+    iter += 1
+  end
+
+  ffi_call(p.fn_msg_send, p.ns_app, p.sel_update_windows)
+  for i in 0..n_wins
+    w:UiMacWindow = wins[i]
+    q:UiEventQueue = queues[i]
+    if w != 0 && q != 0
+      pushed += __uim_poll_window_lifecycle p w q
+    end
+  end
   ffi_call(p.fn_pool_pop, pool)
   return pushed
 end
