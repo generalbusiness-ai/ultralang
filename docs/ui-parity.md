@@ -20,7 +20,7 @@
 | **M1** | Window, Events, Framebuffer, Headless Core, PNG | 12 | 12 | 0 | 0 |
 | **M2** | 2D Drawing, GPU ABI, Dual Renderers (SW + Metal), Text/Fonts, Theming | 12 | 12 | 0 | 0 |
 | **M3** | Retained Slab, Layout, Springs, Routing, Single-Line Field, Core Kit (29 rows) | 29 | 29 | 0 | 0 |
-| **M4** | Full Parity (VList, Memo, Bidi/Rich/Editor, Morph, Multi-Win, Kit M4, Lint/Audit/Metrics, Platform/Linux) | 25 | 23 | 0 | 2 |
+| **M4** | Full Parity (VList, Memo, Bidi/Rich/Editor, Morph, Multi-Win, Kit M4, Lint/Audit/Metrics, Platform/Linux) | 25 | 24 | 0 | 1 |
 | **Deferred** | Windows Tier 3, Web, iOS, Android, Embeddable Terminal | 5 | 0 | 0 | 5 |
 
 ---
@@ -47,7 +47,7 @@
 | macOS live-resize modal relayout callback & `NSWindowDelegate` trampoline | `window/shell.blood`, `mac/shell_mac.m` | `platform/macos_ext.ultra` (`UltraUiWindowDelegate` via W^X `ffi_callback_ref`) | M3 | Done |
 | macOS clipboard (text), cursor shapes, fullscreen toggle, global hotkeys, haptics | `mac/shell_mac.m`, `slab/field.blood` | `platform/macos_ext.ultra` (`NSPasteboard`, `NSCursor`, `toggleFullScreen:`, Carbon `RegisterEventHotKey`, `NSHapticFeedbackManager`) | M3 | Done |
 | macOS `SurfaceMode` (`FloatingPanel`, `OverlayHud`, `WindowLevel`, `set_overlay_hits`) | `host/abi.blood`, `mac/shell_mac.m` | `platform/macos_ext.ultra` (`ui_macos_window_set_surface_mode`, `set_overlay_hits`) | M4 | Done |
-| Linux X11/XCB window + event loop + software framebuffer (`XPutImage`/SHM) | `linux/x11_linux.c`, `linux/shell_linux.c` | `platform/linux.ultra` + `platform/host.ultra` (`ui_host_open_linux`, `libX11.so.6` polling + RGBA->BGRA `XPutImage`, live Xvfb + mock vtable verified, `examples/ui_linux_hello`) | M4 | Done |
+| Linux X11/XCB window + event loop + software framebuffer (`XPutImage`/SHM) | `linux/x11_linux.c`, `linux/shell_linux.c` | `platform/linux.ultra` + `platform/host.ultra` (`ui_host_open_linux`, `libX11.so.6` polling + MIT-SHM `XShmPutImage`/`XPutImage` fallback + `CLIPBOARD`/`UTF8_STRING`/`TARGETS` copy/paste, live Xvfb + mock vtable verified, `examples/ui_linux_hello`) | M4 | Done |
 | Linux Wayland (`xdg-shell`, `wlr-layer-shell`, `xkbcommon`) + Vulkan/wgpu | `linux/wayland_linux.c`, `linux/wgpu_linux.c` | `platform/linux.ultra` (`libwayland-client.so.0` + `xdg-shell` deferred to follow-up slice) | M4 | Not Started |
 
 ## 3. GPU Draw-List ABI, 2D Canvas & Renderers
@@ -79,7 +79,7 @@
 | Rich text (`RichDoc`, `TextSpan`, `InlineAtom`, `Pt64` layout) | `tokens/rich_text.blood` | `tokens/rich_text.ultra` (`UiRichDoc`, `ui_rich_push_{span,atom}`, `ui_rich_layout`, `ui_rich_hit_test`, `ui_rich_emit_sw`) | M4 | Done |
 | Multi-line `SharedDocument` / `editor` (versioned edits, multi-pane selection remapping) | `doc/{contract,doc}.blood`, `editor.blood` | `text/document.ultra` (`UiDocument`, `UiDocSelection`, `ui_doc_remap_selection`, 1 MiB undo/redo, `ui_view_editor`) | M4 | Done |
 | OS IME preedit/commit staging (`EV_PREEDIT`, `EV_COMMIT`, `set_ime_cursor`) | `ui_ime.h`, `routing/ephemera.blood`, `mac/shell_mac.m` | `text/field.ultra` + `platform/macos_ext.ultra` (`UltraUiImeClient` `NSTextInputClient` W^X `ffi_callback_ref` bridge) | M4 | Done |
-| Linux FreeType + HarfBuzz + Fontconfig text shaping & glyph atlas | `linux/text_linux.c` | `platform/linux.ultra` | M4 | Not Started |
+| Linux FreeType + HarfBuzz + Fontconfig text shaping & glyph atlas | `linux/text_linux.c` | `text/linux.ultra` (`UI_TEXT_BACKEND_HARFBUZZ`, dynamic `libfontconfig.so.1` + `libfreetype.so.6` + `libharfbuzz.so.0`, 1/64-pt linear advances, RGBA8 `UiLinuxGlyphAtlas` -> `UiGlyphInst`, bitmap fallback + mock vtable + live Debian DejaVu Sans verified) | M4 | Done |
 
 ## 5. Retained Slab Engine, Layout, Styling & Motion
 

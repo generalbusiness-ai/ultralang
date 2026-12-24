@@ -1,0 +1,291 @@
+// Headless + Live Linux Text Shaping & Glyph Atlas tests (`ui/text/linux`, RFD0033 M4)
+//
+// Always runs deterministic unit, bitmap-fallback, and injectable-mock-vtable tests on every host.
+// When `libfontconfig.so.1`, `libfreetype.so.6`, and `libharfbuzz.so.0` are installed (e.g. Docker
+// with `libfreetype6 libharfbuzz0b libfontconfig1 fonts-dejavu-core`), also runs live Fontconfig
+// resolution, FreeType rasterization, HarfBuzz shaping, direct framebuffer blending, and RGBA8
+// glyph atlas -> `UiFrameBuffers` (`UiGlyphInst`) emission.
+
+use ui/framebuffer
+use ui/gpu_abi
+use ui/text/coretext
+use ui/text/linux
+
+// --- Injectable Mock Text Stack (pure `read,write,alloc`, zero FFI) ---
+
+struct MockTextState
+  resolved_cnt: i64
+  opened_cnt:   i64
+  closed_cnt:   i64
+  shaped_cnt:   i64
+  raster_cnt:   i64
+end
+
+fn _mt_new () -> MockTextState effects(read,write,alloc)
+  s = alloc MockTextState
+  s.resolved_cnt = 0
+  s.opened_cnt   = 0
+  s.closed_cnt   = 0
+  s.shaped_cnt   = 0
+  s.raster_cnt   = 0
+  return s
+end
+
+fn _mt_resolve (ctx:i64, fam_p:i64, fam_l:i64, out_b:bytes) -> i64 effects(read,write,alloc)
+  s:MockTextState = ctx
+  s.resolved_cnt = s.resolved_cnt + 1
+  bytes_push out_b "/mock/DejaVuSans.ttf" 20
+  return 20
+end
+
+fn _mt_open_face (ctx:i64, path_p:i64, path_l:i64, req_arr:i64) -> i64 effects(read,write)
+  s:MockTextState = ctx
+  s.opened_cnt = s.opened_cnt + 1
+  sz64 = ptr_read_i64 req_arr 0
+  // Ascender = 0.8 * sz, Descender = -0.2 * sz, Height = 1.2 * sz
+  ptr_write_i64 req_arr 8  ((sz64 * 4) >> 2)
+  ptr_write_i64 req_arr 16 (0 - (sz64 >> 2))
+  ptr_write_i64 req_arr 24 (sz64 + (sz64 >> 1))
+  ptr_write_i64 req_arr 32 sz64
+  return 4242
+end
+
+fn _mt_close_face (ctx:i64, face_id:i64) -> i64 effects(read,write)
+  s:MockTextState = ctx
+  s.closed_cnt = s.closed_cnt + 1
+  return 0
+end
+
+fn _mt_shape (ctx:i64, face_id:i64, req_arr:i64, run:UiLinuxShapedRun) -> i64 effects(read,write,alloc)
+  s:MockTextState = ctx
+  s.shaped_cnt = s.shaped_cnt + 1
+  tp = ptr_read_i64 req_arr 0
+  tl = ptr_read_i64 req_arr 8
+  for i in 0..tl
+    ch = ptr_read_u8 tp i
+    // 10.5 pt (672 / 64) per non-space char, 5.0 pt (320 / 64) for space
+    adv = if ch == 32 then 320 else 672 end
+    ui_linux_shaped_run_push run (ch + 100) i adv 0 0 0
+  end
+  return run.count
+end
+
+fn _mt_raster (ctx:i64, face_id:i64, gid:i64, out:UiLinuxRasterGlyph) -> i64 effects(read,write,alloc)
+  s:MockTextState = ctx
+  s.raster_cnt = s.raster_cnt + 1
+  if gid == 132
+    // Space glyph: empty bitmap
+    out.width = 0; out.height = 0; out.bearing_x = 0; out.bearing_y = 0
+    return 1
+  end
+  // 6x8 anti-aliased glyph block (edges 128, interior 255)
+  gw = 6; gh = 8
+  ab = bytes_new (gw * gh)
+  for y in 0..gh
+    for x in 0..gw
+      is_edge = if x == 0 || y == 0 || x == gw - 1 || y == gh - 1 then 1 else 0 end
+      bytes_push_u8 ab (if is_edge != 0 then 128 else 255 end)
+    end
+  end
+  out.width     = gw
+  out.height    = gh
+  out.bearing_x = 1
+  out.bearing_y = 7
+  out.alpha     = ab
+  return 1
+end
+
+fn _mt_build_ops (s:MockTextState) -> UiLinuxTextMockOps effects(read,write,alloc)
+  ops = alloc UiLinuxTextMockOps
+  ops.ctx                = s
+  ops.fn_resolve_family  = fn_ref _mt_resolve
+  ops.fn_open_face       = fn_ref _mt_open_face
+  ops.fn_close_face      = fn_ref _mt_close_face
+  ops.fn_shape           = fn_ref _mt_shape
+  ops.fn_rasterize_glyph = fn_ref _mt_raster
+  return ops
+end
+
+// --- Tests ---
+
+test ui_linux_text_mock_shape_measure_draw_and_atlas
+  st  = _mt_new
+  ops = _mt_build_ops st
+  ctx:UiLinuxTextCtx = ui_linux_text_open_with_ops ops
+  assert ctx != 0
+
+  vt:UiTextVtable = ui_linux_text_vtable ctx
+  assert vt != 0 && vt.kind == UI_TEXT_BACKEND_HARFBUZZ
+
+  fh = ui_linux_vt_open vt "DejaVu Sans" 11 16.0
+  assert fh != 0
+  f:UiLinuxFont = fh
+  assert f.is_bitmap == 0
+  assert st.resolved_cnt == 1 && st.opened_cnt == 1
+  assert (bytes_len f.font_path) == 20
+
+  // Shape "Hi A" -> 3 non-space (672) + 1 space (320) = 2336 / 64 = 36.5 pt
+  run:UiLinuxShapedRun = ui_linux_text_shape f "Hi A" 4
+  assert run.count == 4
+  assert run.advance_64 == 2336
+  assert (i64_from_f64 (run.advance_pt * 2.0 + 0.5)) == 73
+
+  // Measure via UiTextVtable
+  m = alloc UiTextMetrics
+  assert (ui_linux_vt_measure vt fh "Hi A" 4 m) == UI_LTXT_OK
+  assert (i64_from_f64 (m.width * 2.0 + 0.5)) == 73
+  assert m.ascent > 10.0 && m.descent > 0.0
+
+  // Direct alpha-blended draw onto UiFramebuffer
+  fb = ui_fb_new 80 32
+  ui_fb_clear fb (ui_rgba 0 0 0 255)
+  req = alloc UiTextDrawReq
+  req.font = fh; req.fb = fb; req.text_p = "Hi"; req.text_len = 2
+  req.x = 4.0; req.baseline_y = 20.0
+  req.r = 1.0; req.g = 0.5; req.b = 0.25; req.a = 1.0
+  assert (ui_linux_vt_draw vt req) == UI_LTXT_OK
+  // Interior pixel of 'H' at x = 4 + 1 + 2 = 7, y = 20 - 7 + 2 = 15 should be full color
+  px_in = ui_fb_get_pixel fb 7 15
+  assert (ui_color_r px_in) == 255
+  assert (ui_color_g px_in) >= 126 && (ui_color_g px_in) <= 130
+  // Edge pixel at x = 5, y = 13 should be ~50% anti-aliased
+  px_edge = ui_fb_get_pixel fb 5 13
+  assert (ui_color_r px_edge) >= 120 && (ui_color_r px_edge) <= 136
+
+  // RGBA8 Glyph Atlas + UiFrameBuffers UiGlyphInst emission + cache deduplication
+  atlas:UiLinuxGlyphAtlas = ui_linux_atlas_new 128 128
+  fl:UiFrameBuffers = ui_frame_buffers_new 128 128
+  em1 = ui_linux_atlas_push_text atlas fl f "AA A" 4 10.0 24.0 (f32_from_f64 1.0) (f32_from_f64 1.0) (f32_from_f64 1.0) (f32_from_f64 1.0) 0 1 (-1)
+  // 3 visible 'A' glyphs (space emits 0 quads), but only 1 unique glyph entry cached in atlas!
+  assert em1 == 3
+  assert atlas.glyph_cnt == 1
+  assert fl.glyph_count == 3
+
+  // Pushing "AA" again reuses the cached atlas glyph (glyph_cnt stays 1)
+  em2 = ui_linux_atlas_push_text atlas fl f "AA" 2 10.0 24.0 (f32_from_f64 1.0) (f32_from_f64 1.0) (f32_from_f64 1.0) (f32_from_f64 1.0) 0 1 (-1)
+  assert em2 == 2
+  assert atlas.glyph_cnt == 1
+  assert fl.glyph_count == 5
+
+  ui_linux_vt_close vt fh
+  assert st.closed_cnt == 1
+  ui_linux_text_close ctx
+end
+
+test ui_linux_text_bitmap_fallback_when_libs_absent
+  // Passing ctx = 0 constructs the pure-UltraLang bitmap fallback UiTextVtable
+  vt:UiTextVtable = ui_linux_text_vtable 0
+  assert vt != 0 && vt.kind == UI_TEXT_BACKEND_VTABLE
+
+  fh = ui_linux_vt_open vt "NonExistentFont" 15 16.0
+  assert fh != 0
+  f:UiLinuxFont = fh
+  assert f.is_bitmap == 1
+
+  m = alloc UiTextMetrics
+  assert (ui_linux_vt_measure vt fh "Ultra" 5 m) == UI_LTXT_OK
+  // 5 chars * 8 px * scale 1 = 40 px
+  assert (i64_from_f64 (m.width + 0.5)) == 40
+  assert m.ascent > 0.0
+
+  // Draw via bitmap fallback vtable into UiFramebuffer
+  fb = ui_fb_new 64 24
+  ui_fb_clear fb (ui_rgba 0 0 0 255)
+  req = alloc UiTextDrawReq
+  req.font = fh; req.fb = fb; req.text_p = "H"; req.text_len = 1
+  req.x = 2.0; req.baseline_y = 18.0
+  req.r = 1.0; req.g = 1.0; req.b = 1.0; req.a = 1.0
+  assert (ui_linux_vt_draw vt req) == UI_LTXT_OK
+  lit = 0
+  for yy in 0..24
+    for xx in 0..16
+      if (ui_color_r (ui_fb_get_pixel fb xx yy)) > 0
+        lit = lit + 1
+      end
+    end
+  end
+  assert lit > 8
+
+  // Atlas push also works cleanly on bitmap fallback fonts
+  atlas:UiLinuxGlyphAtlas = ui_linux_atlas_new 128 128
+  fl:UiFrameBuffers = ui_frame_buffers_new 128 128
+  em = ui_linux_atlas_push_text atlas fl f "HI" 2 0.0 16.0 (f32_from_f64 1.0) (f32_from_f64 1.0) (f32_from_f64 1.0) (f32_from_f64 1.0) 0 1 (-1)
+  assert em == 2 && atlas.glyph_cnt == 2
+
+  ui_linux_vt_close vt fh
+end
+
+test ui_linux_text_live_harfbuzz_freetype_fontconfig_or_fail_closed
+  if (ui_linux_text_available) == 0
+    // On macOS or minimal Linux containers without libfontconfig/libfreetype/libharfbuzz, fail closed cleanly
+    c0:UiLinuxTextCtx = ui_linux_text_open
+    assert c0 == 0
+    return 0
+  end
+
+  // Live Linux Fontconfig + FreeType + HarfBuzz stack detected
+  ctx:UiLinuxTextCtx = ui_linux_text_open
+  assert ctx != 0
+
+  path_b = ui_linux_text_resolve_font ctx "DejaVu Sans" 11
+  assert (bytes_len path_b) > 4
+
+  vt:UiTextVtable = ui_linux_text_vtable ctx
+  assert vt.kind == UI_TEXT_BACKEND_HARFBUZZ
+
+  fh = ui_linux_vt_open vt "DejaVu Sans" 11 20.0
+  assert fh != 0
+  f:UiLinuxFont = fh
+  assert f.is_bitmap == 0
+  assert f.ascent > 10.0 && f.descent > 1.0
+
+  // Live HarfBuzz shaping with FT_LOAD_NO_HINTING (1/64 pt advances)
+  run:UiLinuxShapedRun = ui_linux_text_shape f "UltraLang AV" 12
+  assert run.count >= 10
+  assert run.advance_64 > 0 && run.advance_pt > 60.0
+
+  // Measure via UiTextVtable
+  m = alloc UiTextMetrics
+  assert (ui_linux_vt_measure vt fh "UltraLang AV" 12 m) == UI_LTXT_OK
+  assert m.width > 60.0
+
+  // Direct FreeType rasterize + alpha blend onto UiFramebuffer (verify AA pixels exist!)
+  fb = ui_fb_new 240 48
+  ui_fb_clear fb (ui_rgba 0 0 0 255)
+  req = alloc UiTextDrawReq
+  req.font = fh; req.fb = fb; req.text_p = "UltraLang"; req.text_len = 9
+  req.x = 8.0; req.baseline_y = 32.0
+  req.r = 1.0; req.g = 1.0; req.b = 1.0; req.a = 1.0
+  assert (ui_linux_vt_draw vt req) == UI_LTXT_OK
+
+  full_px = 0
+  aa_px   = 0
+  for yy in 0..48
+    for xx in 0..240
+      rv = ui_color_r (ui_fb_get_pixel fb xx yy)
+      if rv >= 240
+        full_px = full_px + 1
+      elif rv > 10 && rv < 240
+        aa_px = aa_px + 1
+      end
+    end
+  end
+  assert full_px > 40 && aa_px > 20
+
+  // Live RGBA8 glyph atlas + UiGlyphInst emission + glyph cache hit check
+  atlas:UiLinuxGlyphAtlas = ui_linux_atlas_new 512 512
+  fl:UiFrameBuffers = ui_frame_buffers_new 512 512
+  em1 = ui_linux_atlas_push_text atlas fl f "Hello!" 6 12.0 30.0 (f32_from_f64 1.0) (f32_from_f64 1.0) (f32_from_f64 1.0) (f32_from_f64 1.0) 0 1 (-1)
+  assert em1 == 6
+  assert atlas.glyph_cnt == 5 // H, e, l (cached!), o, !
+  assert fl.glyph_count == 6
+  assert atlas.dirty == 1
+
+  // Re-pushing same text hits cache (zero new atlas glyphs allocated)
+  em2 = ui_linux_atlas_push_text atlas fl f "Hello!" 6 12.0 30.0 (f32_from_f64 1.0) (f32_from_f64 1.0) (f32_from_f64 1.0) (f32_from_f64 1.0) 0 1 (-1)
+  assert em2 == 6
+  assert atlas.glyph_cnt == 5
+
+  ui_linux_vt_close vt fh
+  ui_linux_text_close ctx
+end

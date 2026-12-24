@@ -1,0 +1,1116 @@
+// UltraLang UI Toolkit: Linux Text Shaping & Glyph Atlas (`ui/text/linux`, RFD0033 M4)
+//
+// Zero external toolchain (`ext:0`): dynamically loads Linux text stack via `dl_open`/`dl_sym`/`ffi_call`:
+//   - `libfontconfig.so.1`: `FcInit`, `FcConfigGetCurrent`, `FcNameParse`, `FcConfigSubstitute`,
+//     `FcDefaultSubstitute`, `FcFontMatch`, `FcPatternGetString`, `FcPatternDestroy`
+//   - `libfreetype.so.6`: `FT_Init_FreeType`, `FT_Done_FreeType`, `FT_New_Face`, `FT_Done_Face`,
+//     `FT_Set_Char_Size`, `FT_Set_Pixel_Sizes`, `FT_Load_Char`, `FT_Load_Glyph`,
+//     `FT_Render_Glyph`, `FT_Get_Char_Index`
+//   - `libharfbuzz.so.0`: `hb_ft_font_create_referenced`, `hb_ft_font_set_load_flags`,
+//     `hb_buffer_create`, `hb_buffer_add_utf8`, `hb_buffer_guess_segment_properties`, `hb_shape`,
+//     `hb_buffer_get_glyph_infos`, `hb_buffer_get_glyph_positions`, `hb_buffer_destroy`,
+//     `hb_font_destroy`
+//
+// Features:
+//   - `UiTextVtable`-compatible backend (`UI_TEXT_BACKEND_HARFBUZZ = 2`) with seamless fallback
+//     to `ui/text/bitmap` (`UI_TEXT_BACKEND_VTABLE`) whenever native libraries are unavailable.
+//   - Shapes UTF-8 text into glyph IDs + 1/64-pt `(x_advance, y_advance, x_offset, y_offset)`.
+//   - Rasterizes anti-aliased glyphs into both direct `UiFramebuffer` alpha-blended draws AND
+//     a shelf-packed RGBA8 glyph atlas (`UiLinuxGlyphAtlas`) emitting `UiGlyphInst` into `UiFrameBuffers`.
+//   - Injectable `UiLinuxTextMockOps` vtable (`fn_ref`/`call_ind`, pure `read,write,alloc`) for
+//     100% deterministic headless testing on macOS, minimal Linux, and CI.
+
+use ui/framebuffer
+use ui/gpu_abi
+use ui/text/bitmap
+use ui/text/coretext
+
+const UI_TEXT_BACKEND_HARFBUZZ = 2
+
+const UI_LTXT_OK              = 0
+const UI_LTXT_ERR_UNAVAILABLE = -1
+const UI_LTXT_ERR_INVALID_ARG = -2
+const UI_LTXT_ERR_FONT_OPEN   = -3
+const UI_LTXT_ERR_ATLAS_FULL  = -4
+
+// Fontconfig constants (<fontconfig/fontconfig.h>)
+const UI_FC_MATCH_PATTERN = 0
+const UI_FC_RESULT_MATCH  = 0
+
+// FreeType load/render constants (<freetype/freetype.h>)
+const UI_FT_LOAD_DEFAULT       = 0
+const UI_FT_LOAD_NO_HINTING    = 2
+const UI_FT_LOAD_RENDER        = 4
+const UI_FT_RENDER_MODE_NORMAL = 0
+const UI_FT_PIXEL_MODE_MONO    = 1
+const UI_FT_PIXEL_MODE_GRAY    = 2
+
+// LP64 Linux x86-64 / ARM64 byte offsets (verified against Debian Bookworm headers)
+const UI_FT_FACE_OFF_GLYPH       = 152 // FT_FaceRec.glyph (FT_GlyphSlot)
+const UI_FT_FACE_OFF_SIZE        = 160 // FT_FaceRec.size  (FT_Size)
+const UI_FT_SIZE_OFF_ASCENDER    = 48  // FT_SizeRec.metrics (24) + ascender (24)
+const UI_FT_SIZE_OFF_DESCENDER   = 56  // FT_SizeRec.metrics (24) + descender (32)
+const UI_FT_SIZE_OFF_HEIGHT      = 64  // FT_SizeRec.metrics (24) + height (40)
+const UI_FT_SIZE_OFF_MAX_ADV     = 72  // FT_SizeRec.metrics (24) + max_advance (48)
+const UI_FT_SLOT_OFF_ADV_X       = 128 // FT_GlyphSlotRec.advance.x
+const UI_FT_SLOT_OFF_BM_ROWS     = 152 // FT_GlyphSlotRec.bitmap.rows (u32)
+const UI_FT_SLOT_OFF_BM_WIDTH    = 156 // FT_GlyphSlotRec.bitmap.width (u32)
+const UI_FT_SLOT_OFF_BM_PITCH    = 160 // FT_GlyphSlotRec.bitmap.pitch (i32)
+const UI_FT_SLOT_OFF_BM_BUFFER   = 168 // FT_GlyphSlotRec.bitmap.buffer (u8*)
+const UI_FT_SLOT_OFF_BM_MODE     = 178 // FT_GlyphSlotRec.bitmap.pixel_mode (u8)
+const UI_FT_SLOT_OFF_BM_LEFT     = 192 // FT_GlyphSlotRec.bitmap_left (i32)
+const UI_FT_SLOT_OFF_BM_TOP      = 196 // FT_GlyphSlotRec.bitmap_top (i32)
+
+// HarfBuzz LP64 struct sizes & offsets (<hb.h>)
+const UI_HB_GLYPH_INFO_SIZE = 20
+const UI_HB_INFO_OFF_CODEPT = 0
+const UI_HB_INFO_OFF_CLUST  = 8
+const UI_HB_GLYPH_POS_SIZE  = 20
+const UI_HB_POS_OFF_X_ADV   = 0
+const UI_HB_POS_OFF_Y_ADV   = 4
+const UI_HB_POS_OFF_X_OFF   = 8
+const UI_HB_POS_OFF_Y_OFF   = 12
+
+// Shaped glyph output (1/64 pt fixed-point advances & offsets, matching HarfBuzz 26.6 & RFD0033)
+struct UiLinuxShapedRun
+  count:      i64
+  glyph_ids:  vec // i64 glyph indices
+  clusters:   vec // i64 UTF-8 byte cluster indices
+  x_adv_64:   vec // i64 1/64 pt x advance
+  y_adv_64:   vec // i64 1/64 pt y advance
+  x_off_64:   vec // i64 1/64 pt x offset
+  y_off_64:   vec // i64 1/64 pt y offset
+  advance_64: i64
+  advance_pt: f64
+end
+
+// Rasterized single glyph coverage bitmap (8-bit alpha coverage 0..255)
+struct UiLinuxRasterGlyph
+  width:     i64
+  height:    i64
+  bearing_x: i64
+  bearing_y: i64
+  alpha:     bytes // width * height bytes (0..255 coverage)
+end
+
+// Injectable mock vtable for deterministic headless testing (pure `fn_ref`, no `io` effect).
+// Signatures (all <= 4 args for `call_ind`):
+//   fn_resolve_family(ctx, family_p, family_len, out_path_bytes) -> len
+//   fn_open_face(ctx, path_p, path_len, out_req_arr) -> face_id
+//     out_req_arr is i64[5]: in[0]=size_64; out[1]=asc_64, out[2]=desc_64, out[3]=height_64, out[4]=max_adv_64
+//   fn_close_face(ctx, face_id) -> 0
+//   fn_shape(ctx, face_id, req_arr, out_run:UiLinuxShapedRun) -> count
+//     req_arr is i64[2]: text_p, text_len
+//   fn_rasterize_glyph(ctx, face_id, glyph_id, out_glyph:UiLinuxRasterGlyph) -> ok (1/0)
+struct UiLinuxTextMockOps
+  ctx:                i64
+  fn_resolve_family:  i64
+  fn_open_face:       i64
+  fn_close_face:      i64
+  fn_shape:           i64
+  fn_rasterize_glyph: i64
+end
+
+struct UiLinuxTextCtx
+  // Shared library handles
+  h_fc:     i64
+  h_ft:     i64
+  h_hb:     i64
+  ft_lib:   i64
+  next_fid: i64
+  // Optional injectable mock vtable (0 = live libfontconfig/libfreetype/libharfbuzz)
+  mock_ops: UiLinuxTextMockOps
+  // Fontconfig symbols
+  fn_fc_init:         i64
+  fn_fc_cfg_cur:      i64
+  fn_fc_name_parse:   i64
+  fn_fc_cfg_sub:      i64
+  fn_fc_def_sub:      i64
+  fn_fc_font_match:   i64
+  fn_fc_pat_get_str:  i64
+  fn_fc_pat_destroy:  i64
+  // FreeType symbols
+  fn_ft_init:         i64
+  fn_ft_done:         i64
+  fn_ft_new_face:     i64
+  fn_ft_done_face:    i64
+  fn_ft_set_char_sz:  i64
+  fn_ft_set_px_sz:    i64
+  fn_ft_load_char:    i64
+  fn_ft_load_glyph:   i64
+  fn_ft_render_glyph: i64
+  fn_ft_get_char_idx: i64
+  // HarfBuzz symbols
+  fn_hb_ft_create:    i64
+  fn_hb_ft_set_flags: i64
+  fn_hb_buf_create:   i64
+  fn_hb_buf_add_utf8: i64
+  fn_hb_buf_guess:    i64
+  fn_hb_shape:        i64
+  fn_hb_buf_infos:    i64
+  fn_hb_buf_pos:      i64
+  fn_hb_buf_destroy:  i64
+  fn_hb_font_destroy: i64
+end
+
+struct UiLinuxFont
+  ctx:          UiLinuxTextCtx
+  font_id:      i64
+  ft_face:      i64
+  hb_font:      i64
+  size_pt:      f64
+  ascent_64:    i64
+  descent_64:   i64
+  height_64:    i64
+  ascent:       f64
+  descent:      f64
+  leading:      f64
+  is_bitmap:    i64
+  bitmap_scale: i64
+  font_path:    bytes
+end
+
+// Shelf-packed RGBA8 glyph atlas entry & atlas container
+struct UiLinuxAtlasEntry
+  glyph_id:  i64
+  x:         i64
+  y:         i64
+  w:         i64
+  h:         i64
+  bearing_x: i64
+  bearing_y: i64
+  u0:        f32
+  v0:        f32
+  uw:        f32
+  vh:        f32
+end
+
+struct UiLinuxGlyphAtlas
+  width:      i64
+  height:     i64
+  pixels:     bytes // width * height * 4 RGBA8 (white RGB, glyph coverage in A)
+  cur_x:      i64
+  cur_y:      i64
+  row_h:      i64
+  entry_map:  map   // key "<font_id>:<glyph_id>" -> UiLinuxAtlasEntry
+  glyph_cnt:  i64
+  dirty:      i64
+end
+
+// --- Low-level LP64 memory & arithmetic helpers (zero `effects(trap)`) ---
+
+fn __ult_read_u32 (p:i64, off:i64) -> i64 effects(read)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b2 = ptr_read_u8 p (off + 2)
+  b3 = ptr_read_u8 p (off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+fn __ult_read_i32 (p:i64, off:i64) -> i64 effects(read)
+  v = __ult_read_u32 p off
+  if (v & 2147483648) != 0
+    return v - 4294967296
+  end
+  return v
+end
+
+fn __ult_cstr (s_p:i64, s_len:i64) -> bytes effects(read,write,alloc)
+  n = if s_p != 0 && s_len > 0 then s_len else 0 end
+  b = bytes_new (n + 1)
+  if n > 0; bytes_push b s_p n; end
+  bytes_push_u8 b 0
+  return b
+end
+
+// Exact division by 255 for x in 0..65025 without `OP_DIV` (`effects(pure)`).
+fn __ult_div255 (x:i64) -> i64 effects(pure)
+  if x <= 0; return 0; end
+  v = ((x * 257) + 32768) >> 16
+  return if v > 255 then 255 else v end
+end
+
+fn __ult_clamp255 (x:i64) -> i64 effects(pure)
+  if x <= 0; return 0; end
+  if x >= 255; return 255; end
+  return x
+end
+
+fn __ult_bitmap_scale_for_pt (size_pt:f64) -> i64 effects(pure)
+  px = i64_from_f64 (size_pt + 0.5)
+  sc = px >> 4
+  return if sc >= 1 then sc else 1 end
+end
+
+fn __ult_shaped_run_new () -> UiLinuxShapedRun effects(read,write,alloc)
+  r = alloc UiLinuxShapedRun
+  r.count      = 0
+  r.glyph_ids  = vec_new 16
+  r.clusters   = vec_new 16
+  r.x_adv_64   = vec_new 16
+  r.y_adv_64   = vec_new 16
+  r.x_off_64   = vec_new 16
+  r.y_off_64   = vec_new 16
+  r.advance_64 = 0
+  r.advance_pt = 0.0
+  return r
+end
+
+fn ui_linux_shaped_run_push (r:UiLinuxShapedRun, gid:i64, cluster:i64, xadv64:i64, yadv64:i64, xoff64:i64, yoff64:i64) -> i64 effects(read,write,alloc)
+  if r == 0; return -1; end
+  vec_push r.glyph_ids gid
+  vec_push r.clusters  cluster
+  vec_push r.x_adv_64  xadv64
+  vec_push r.y_adv_64  yadv64
+  vec_push r.x_off_64  xoff64
+  vec_push r.y_off_64  yoff64
+  r.count      = r.count + 1
+  r.advance_64 = r.advance_64 + xadv64
+  r.advance_pt = (__f64_from_i64 r.advance_64) / 64.0
+  return r.count
+end
+
+// --- Availability, Context Open/Close & Fontconfig Resolution ---
+
+// Returns 1 iff `libfontconfig.so.1`, `libfreetype.so.6`, and `libharfbuzz.so.0` are all
+// loadable with required entry points. Fail-closed (returns 0) on macOS / minimal containers.
+fn ui_linux_text_available () -> i64 effects(read,write,alloc,io)
+  h_fc = dl_open "libfontconfig.so.1"
+  if h_fc == 0; return 0; end
+  h_ft = dl_open "libfreetype.so.6"
+  if h_ft == 0
+    dl_close h_fc
+    return 0
+  end
+  h_hb = dl_open "libharfbuzz.so.0"
+  if h_hb == 0
+    dl_close h_ft
+    dl_close h_fc
+    return 0
+  end
+  ok = 0
+  if (dl_sym h_fc "FcFontMatch") != 0 && (dl_sym h_ft "FT_Init_FreeType") != 0 && (dl_sym h_hb "hb_ft_font_create_referenced") != 0 && (dl_sym h_hb "hb_shape") != 0
+    ok = 1
+  end
+  dl_close h_hb
+  dl_close h_ft
+  dl_close h_fc
+  return ok
+end
+
+// Open a deterministic headless/mock Linux text context backed by `UiLinuxTextMockOps`.
+fn ui_linux_text_open_with_ops (ops:UiLinuxTextMockOps) -> UiLinuxTextCtx effects(read,write,alloc)
+  if ops == 0; return 0; end
+  ctx = alloc UiLinuxTextCtx
+  ctx.h_fc     = 0
+  ctx.h_ft     = 0
+  ctx.h_hb     = 0
+  ctx.ft_lib   = 1
+  ctx.next_fid = 1
+  ctx.mock_ops = ops
+  return ctx
+end
+
+// Open live Fontconfig + FreeType + HarfBuzz text context via dynamic ELF64 FFI.
+// Returns 0 (fail-closed) when any library or symbol is missing.
+fn ui_linux_text_open () -> UiLinuxTextCtx effects(read,write,alloc,io)
+  h_fc = dl_open "libfontconfig.so.1"
+  if h_fc == 0; return 0; end
+  h_ft = dl_open "libfreetype.so.6"
+  if h_ft == 0
+    dl_close h_fc
+    return 0
+  end
+  h_hb = dl_open "libharfbuzz.so.0"
+  if h_hb == 0
+    dl_close h_ft
+    dl_close h_fc
+    return 0
+  end
+
+  c = alloc UiLinuxTextCtx
+  c.h_fc     = h_fc
+  c.h_ft     = h_ft
+  c.h_hb     = h_hb
+  c.ft_lib   = 0
+  c.next_fid = 1
+  c.mock_ops = 0
+
+  c.fn_fc_init        = dl_sym h_fc "FcInit"
+  c.fn_fc_cfg_cur     = dl_sym h_fc "FcConfigGetCurrent"
+  c.fn_fc_name_parse  = dl_sym h_fc "FcNameParse"
+  c.fn_fc_cfg_sub     = dl_sym h_fc "FcConfigSubstitute"
+  c.fn_fc_def_sub     = dl_sym h_fc "FcDefaultSubstitute"
+  c.fn_fc_font_match  = dl_sym h_fc "FcFontMatch"
+  c.fn_fc_pat_get_str = dl_sym h_fc "FcPatternGetString"
+  c.fn_fc_pat_destroy = dl_sym h_fc "FcPatternDestroy"
+
+  c.fn_ft_init         = dl_sym h_ft "FT_Init_FreeType"
+  c.fn_ft_done         = dl_sym h_ft "FT_Done_FreeType"
+  c.fn_ft_new_face     = dl_sym h_ft "FT_New_Face"
+  c.fn_ft_done_face    = dl_sym h_ft "FT_Done_Face"
+  c.fn_ft_set_char_sz  = dl_sym h_ft "FT_Set_Char_Size"
+  c.fn_ft_set_px_sz    = dl_sym h_ft "FT_Set_Pixel_Sizes"
+  c.fn_ft_load_char    = dl_sym h_ft "FT_Load_Char"
+  c.fn_ft_load_glyph   = dl_sym h_ft "FT_Load_Glyph"
+  c.fn_ft_render_glyph = dl_sym h_ft "FT_Render_Glyph"
+  c.fn_ft_get_char_idx = dl_sym h_ft "FT_Get_Char_Index"
+
+  c.fn_hb_ft_create    = dl_sym h_hb "hb_ft_font_create_referenced"
+  c.fn_hb_ft_set_flags = dl_sym h_hb "hb_ft_font_set_load_flags"
+  c.fn_hb_buf_create   = dl_sym h_hb "hb_buffer_create"
+  c.fn_hb_buf_add_utf8 = dl_sym h_hb "hb_buffer_add_utf8"
+  c.fn_hb_buf_guess    = dl_sym h_hb "hb_buffer_guess_segment_properties"
+  c.fn_hb_shape        = dl_sym h_hb "hb_shape"
+  c.fn_hb_buf_infos    = dl_sym h_hb "hb_buffer_get_glyph_infos"
+  c.fn_hb_buf_pos      = dl_sym h_hb "hb_buffer_get_glyph_positions"
+  c.fn_hb_buf_destroy  = dl_sym h_hb "hb_buffer_destroy"
+  c.fn_hb_font_destroy = dl_sym h_hb "hb_font_destroy"
+
+  if c.fn_fc_init == 0 || c.fn_fc_name_parse == 0 || c.fn_fc_font_match == 0 || c.fn_fc_pat_get_str == 0 || c.fn_ft_init == 0 || c.fn_ft_new_face == 0 || c.fn_ft_load_glyph == 0 || c.fn_ft_render_glyph == 0 || c.fn_hb_ft_create == 0 || c.fn_hb_shape == 0 || c.fn_hb_buf_create == 0
+    dl_close h_hb; dl_close h_ft; dl_close h_fc
+    return 0
+  end
+
+  ffi_call(c.fn_fc_init)
+  ft_out = array i64 1
+  ft_out[0] = 0
+  ft_err = ffi_call(c.fn_ft_init, ft_out)
+  if ft_err != 0 || ft_out[0] == 0
+    dl_close h_hb; dl_close h_ft; dl_close h_fc
+    return 0
+  end
+  c.ft_lib = ft_out[0]
+  return c
+end
+
+fn ui_linux_text_close (c:UiLinuxTextCtx) -> i64 effects(read,write,alloc,io)
+  if c == 0; return 0; end
+  if c.mock_ops != 0
+    c.ft_lib = 0
+    return 0
+  end
+  if c.ft_lib != 0 && c.fn_ft_done != 0
+    ffi_call(c.fn_ft_done, c.ft_lib)
+    c.ft_lib = 0
+  end
+  if c.h_hb != 0; dl_close c.h_hb; c.h_hb = 0; end
+  if c.h_ft != 0; dl_close c.h_ft; c.h_ft = 0; end
+  if c.h_fc != 0; dl_close c.h_fc; c.h_fc = 0; end
+  return 0
+end
+
+// Resolve a Fontconfig family/pattern (e.g. "DejaVu Sans", "sans-serif", "monospace")
+// into an on-disk font file path (`bytes`, NUL-free), or empty `bytes` on miss.
+fn ui_linux_text_resolve_font (c:UiLinuxTextCtx, family_p:i64, family_len:i64) -> bytes effects(read,write,alloc,io)
+  out = bytes_new 0
+  if c == 0; return out; end
+  fp = if family_p != 0 && family_len > 0 then family_p else "sans-serif" end
+  fl = if family_p != 0 && family_len > 0 then family_len else 10 end
+
+  // Direct absolute font path passthrough (e.g. "/usr/share/fonts/.../DejaVuSans.ttf")
+  if fl > 0 && (ptr_read_u8 fp 0) == 47
+    bytes_push out fp fl
+    return out
+  end
+
+  ops:UiLinuxTextMockOps = c.mock_ops
+  if ops != 0
+    if ops.fn_resolve_family != 0
+      call_ind ops.fn_resolve_family ops.ctx fp fl out
+    end
+    return out
+  end
+
+  c_fam = __ult_cstr fp fl
+  pat = ffi_call(c.fn_fc_name_parse, (bytes_ptr c_fam))
+  if pat == 0; return out; end
+  cfg = if c.fn_fc_cfg_cur != 0 then ffi_call(c.fn_fc_cfg_cur) else 0 end
+  if c.fn_fc_cfg_sub != 0
+    ffi_call(c.fn_fc_cfg_sub, cfg, pat, UI_FC_MATCH_PATTERN)
+  end
+  if c.fn_fc_def_sub != 0
+    ffi_call(c.fn_fc_def_sub, pat)
+  end
+  res_arr = array i64 1
+  res_arr[0] = 0
+  matched = ffi_call(c.fn_fc_font_match, cfg, pat, res_arr)
+  if matched != 0
+    str_out = array i64 1
+    str_out[0] = 0
+    rc = ffi_call(c.fn_fc_pat_get_str, matched, "file", 0, str_out)
+    if rc == UI_FC_RESULT_MATCH && str_out[0] != 0
+      sp = str_out[0]
+      sl = str_len sp
+      if sl > 0
+        bytes_push out sp sl
+      end
+    end
+    if c.fn_fc_pat_destroy != 0
+      ffi_call(c.fn_fc_pat_destroy, matched)
+    end
+  end
+  if c.fn_fc_pat_destroy != 0
+    ffi_call(c.fn_fc_pat_destroy, pat)
+  end
+  return out
+end
+
+// --- Font Open/Close (with Graceful Bitmap Fallback) ---
+
+fn ui_linux_font_open_fallback (size_pt:f64) -> UiLinuxFont effects(read,write,alloc)
+  sz = if size_pt > 0.0 then size_pt else 16.0 end
+  sc = __ult_bitmap_scale_for_pt sz
+  lh64 = ui_bitmap_line_h sc
+  lh = (__f64_from_i64 lh64) / 64.0
+  f = alloc UiLinuxFont
+  f.ctx          = 0
+  f.font_id      = 100000 + sc
+  f.ft_face      = 0
+  f.hb_font      = 0
+  f.size_pt      = sz
+  f.ascent       = lh * 0.8
+  f.descent      = lh * 0.2
+  f.leading      = 0.0
+  f.ascent_64    = i64_from_f64 (f.ascent * 64.0)
+  f.descent_64   = i64_from_f64 (f.descent * 64.0)
+  f.height_64    = lh64
+  f.is_bitmap    = 1
+  f.bitmap_scale = sc
+  f.font_path    = bytes_new 0
+  return f
+end
+
+fn ui_linux_font_open (c:UiLinuxTextCtx, family_p:i64, family_len:i64, size_pt:f64) -> UiLinuxFont effects(read,write,alloc,io)
+  sz = if size_pt > 0.0 then size_pt else 16.0 end
+  if c == 0
+    return ui_linux_font_open_fallback sz
+  end
+
+  path_b = ui_linux_text_resolve_font c family_p family_len
+  if (bytes_len path_b) == 0
+    return ui_linux_font_open_fallback sz
+  end
+
+  size_64 = i64_from_f64 (sz * 64.0 + 0.5)
+  if size_64 < 64; size_64 = 64; end
+
+  ops:UiLinuxTextMockOps = c.mock_ops
+  if ops != 0
+    req = array i64 5
+    req[0] = size_64
+    req[1] = size_64
+    req[2] = size_64 >> 2
+    req[3] = size_64 + (size_64 >> 2)
+    req[4] = size_64
+    fid = if ops.fn_open_face != 0 then (call_ind ops.fn_open_face ops.ctx (bytes_ptr path_b) (bytes_len path_b) req) else 1 end
+    if fid == 0
+      return ui_linux_font_open_fallback sz
+    end
+    f = alloc UiLinuxFont
+    f.ctx          = c
+    f.font_id      = c.next_fid
+    c.next_fid     = c.next_fid + 1
+    f.ft_face      = fid
+    f.hb_font      = fid
+    f.size_pt      = sz
+    f.ascent_64    = req[1]
+    f.descent_64   = if req[2] < 0 then (0 - req[2]) else req[2] end
+    f.height_64    = req[3]
+    f.ascent       = (__f64_from_i64 f.ascent_64) / 64.0
+    f.descent      = (__f64_from_i64 f.descent_64) / 64.0
+    lead64         = f.height_64 - f.ascent_64 - f.descent_64
+    f.leading      = if lead64 > 0 then ((__f64_from_i64 lead64) / 64.0) else 0.0 end
+    f.is_bitmap    = 0
+    f.bitmap_scale = __ult_bitmap_scale_for_pt sz
+    f.font_path    = path_b
+    return f
+  end
+
+  c_path = __ult_cstr (bytes_ptr path_b) (bytes_len path_b)
+  face_out = array i64 1
+  face_out[0] = 0
+  err = ffi_call(c.fn_ft_new_face, c.ft_lib, (bytes_ptr c_path), 0, face_out)
+  if err != 0 || face_out[0] == 0
+    return ui_linux_font_open_fallback sz
+  end
+  face = face_out[0]
+
+  if c.fn_ft_set_char_sz != 0
+    ffi_call(c.fn_ft_set_char_sz, face, 0, size_64, 72, 72)
+  elif c.fn_ft_set_px_sz != 0
+    px = i64_from_f64 (sz + 0.5)
+    if px < 1; px = 1; end
+    ffi_call(c.fn_ft_set_px_sz, face, 0, px)
+  end
+
+  hbf = ffi_call(c.fn_hb_ft_create, face)
+  if hbf == 0
+    if c.fn_ft_done_face != 0; ffi_call(c.fn_ft_done_face, face); end
+    return ui_linux_font_open_fallback sz
+  end
+  if c.fn_hb_ft_set_flags != 0
+    // FT_LOAD_NO_HINTING gives linear, resolution-independent 1/64-pt advances
+    ffi_call(c.fn_hb_ft_set_flags, hbf, UI_FT_LOAD_NO_HINTING)
+  end
+
+  // Read FT_Size_Metrics (26.6 fixed point)
+  asc64  = size_64
+  desc64 = size_64 >> 2
+  h64    = size_64 + desc64
+  ft_size = ptr_read_i64 face UI_FT_FACE_OFF_SIZE
+  if ft_size != 0
+    ra = ptr_read_i64 ft_size UI_FT_SIZE_OFF_ASCENDER
+    rd = ptr_read_i64 ft_size UI_FT_SIZE_OFF_DESCENDER
+    rh = ptr_read_i64 ft_size UI_FT_SIZE_OFF_HEIGHT
+    if ra > 0; asc64 = ra; end
+    if rd < 0; desc64 = 0 - rd; elif rd > 0; desc64 = rd; end
+    if rh > 0; h64 = rh; end
+  end
+
+  f = alloc UiLinuxFont
+  f.ctx          = c
+  f.font_id      = c.next_fid
+  c.next_fid     = c.next_fid + 1
+  f.ft_face      = face
+  f.hb_font      = hbf
+  f.size_pt      = sz
+  f.ascent_64    = asc64
+  f.descent_64   = desc64
+  f.height_64    = h64
+  f.ascent       = (__f64_from_i64 asc64) / 64.0
+  f.descent      = (__f64_from_i64 desc64) / 64.0
+  lead64         = h64 - asc64 - desc64
+  f.leading      = if lead64 > 0 then ((__f64_from_i64 lead64) / 64.0) else 0.0 end
+  f.is_bitmap    = 0
+  f.bitmap_scale = __ult_bitmap_scale_for_pt sz
+  f.font_path    = path_b
+  return f
+end
+
+fn ui_linux_font_close (f:UiLinuxFont) -> i64 effects(read,write,alloc,io)
+  if f == 0 || f.is_bitmap != 0; return 0; end
+  c:UiLinuxTextCtx = f.ctx
+  if c == 0; return 0; end
+  ops:UiLinuxTextMockOps = c.mock_ops
+  if ops != 0
+    if f.ft_face != 0 && ops.fn_close_face != 0
+      call_ind ops.fn_close_face ops.ctx f.ft_face
+    end
+    f.ft_face = 0
+    f.hb_font = 0
+    return 0
+  end
+  if f.hb_font != 0 && c.fn_hb_font_destroy != 0
+    ffi_call(c.fn_hb_font_destroy, f.hb_font)
+    f.hb_font = 0
+  end
+  if f.ft_face != 0 && c.fn_ft_done_face != 0
+    ffi_call(c.fn_ft_done_face, f.ft_face)
+    f.ft_face = 0
+  end
+  return 0
+end
+
+// --- Shaping (HarfBuzz / Mock / Bitmap Fallback) ---
+
+fn ui_linux_text_shape (f:UiLinuxFont, text_p:i64, text_len:i64) -> UiLinuxShapedRun effects(read,write,alloc,io)
+  run = __ult_shaped_run_new
+  if f == 0 || text_p == 0 || text_len <= 0; return run; end
+
+  if f.is_bitmap != 0
+    adv64 = (8 * f.bitmap_scale) << 6
+    for i in 0..text_len
+      ch = ptr_read_u8 text_p i
+      ui_linux_shaped_run_push run ch i adv64 0 0 0
+    end
+    return run
+  end
+
+  c:UiLinuxTextCtx = f.ctx
+  if c == 0; return run; end
+  ops:UiLinuxTextMockOps = c.mock_ops
+  if ops != 0
+    if ops.fn_shape != 0
+      req = array i64 2
+      req[0] = text_p
+      req[1] = text_len
+      call_ind ops.fn_shape ops.ctx f.ft_face req run
+    end
+    return run
+  end
+
+  buf = ffi_call(c.fn_hb_buf_create)
+  if buf == 0; return run; end
+  ffi_call(c.fn_hb_buf_add_utf8, buf, text_p, text_len, 0, text_len)
+  if c.fn_hb_buf_guess != 0
+    ffi_call(c.fn_hb_buf_guess, buf)
+  end
+  ffi_call(c.fn_hb_shape, f.hb_font, buf, 0, 0)
+
+  len_info = array i64 1
+  len_pos  = array i64 1
+  len_info[0] = 0
+  len_pos[0]  = 0
+  infos = ffi_call(c.fn_hb_buf_infos, buf, len_info)
+  pos   = ffi_call(c.fn_hb_buf_pos, buf, len_pos)
+  cnt   = len_info[0] & 4294967295
+  if infos != 0 && pos != 0 && cnt > 0
+    for i in 0..cnt
+      ioff = i * UI_HB_GLYPH_INFO_SIZE
+      poff = i * UI_HB_GLYPH_POS_SIZE
+      gid   = __ult_read_u32 infos (ioff + UI_HB_INFO_OFF_CODEPT)
+      clust = __ult_read_u32 infos (ioff + UI_HB_INFO_OFF_CLUST)
+      xadv  = __ult_read_i32 pos (poff + UI_HB_POS_OFF_X_ADV)
+      yadv  = __ult_read_i32 pos (poff + UI_HB_POS_OFF_Y_ADV)
+      xoff  = __ult_read_i32 pos (poff + UI_HB_POS_OFF_X_OFF)
+      yoff  = __ult_read_i32 pos (poff + UI_HB_POS_OFF_Y_OFF)
+      ui_linux_shaped_run_push run gid clust xadv yadv xoff yoff
+    end
+  end
+  if c.fn_hb_buf_destroy != 0
+    ffi_call(c.fn_hb_buf_destroy, buf)
+  end
+  return run
+end
+
+fn ui_linux_text_measure (f:UiLinuxFont, text_p:i64, text_len:i64, out:UiTextMetrics) -> i64 effects(read,write,alloc,io)
+  if f == 0 || out == 0; return UI_LTXT_ERR_INVALID_ARG; end
+  if f.is_bitmap != 0
+    wh = array i64 2
+    wh[0] = 0; wh[1] = 0
+    ui_bitmap_measure text_p text_len f.bitmap_scale wh
+    out.width   = (__f64_from_i64 wh[0]) / 64.0
+    out.ascent  = f.ascent
+    out.descent = f.descent
+    out.leading = f.leading
+    return UI_LTXT_OK
+  end
+  run:UiLinuxShapedRun = ui_linux_text_shape f text_p text_len
+  out.width   = run.advance_pt
+  out.ascent  = f.ascent
+  out.descent = f.descent
+  out.leading = f.leading
+  return UI_LTXT_OK
+end
+
+// --- Glyph Rasterization (FreeType / Mock / Bitmap Fallback) ---
+
+fn ui_linux_glyph_rasterize (f:UiLinuxFont, glyph_id:i64, out:UiLinuxRasterGlyph) -> i64 effects(read,write,alloc,io)
+  if f == 0 || out == 0; return 0; end
+  out.width     = 0
+  out.height    = 0
+  out.bearing_x = 0
+  out.bearing_y = 0
+  out.alpha     = bytes_new 0
+
+  if f.is_bitmap != 0
+    sc = f.bitmap_scale
+    gw = 8 * sc
+    gh = 16 * sc
+    ab = bytes_new (gw * gh)
+    for y in 0..gh
+      gy = if sc == 1 then y else (i64_from_f64 ((__f64_from_i64 y) / (__f64_from_i64 sc))) end
+      for x in 0..gw
+        gx = if sc == 1 then x else (i64_from_f64 ((__f64_from_i64 x) / (__f64_from_i64 sc))) end
+        cov = if (ui_bitmap_glyph_pixel glyph_id gx gy) != 0 then 255 else 0 end
+        bytes_push_u8 ab cov
+      end
+    end
+    out.width     = gw
+    out.height    = gh
+    out.bearing_x = 0
+    out.bearing_y = i64_from_f64 (f.ascent + 0.5)
+    out.alpha     = ab
+    return 1
+  end
+
+  c:UiLinuxTextCtx = f.ctx
+  if c == 0; return 0; end
+  ops:UiLinuxTextMockOps = c.mock_ops
+  if ops != 0
+    if ops.fn_rasterize_glyph != 0
+      return call_ind ops.fn_rasterize_glyph ops.ctx f.ft_face glyph_id out
+    end
+    return 0
+  end
+
+  err = ffi_call(c.fn_ft_load_glyph, f.ft_face, glyph_id, UI_FT_LOAD_NO_HINTING)
+  if err != 0; return 0; end
+  slot = ptr_read_i64 f.ft_face UI_FT_FACE_OFF_GLYPH
+  if slot == 0; return 0; end
+  rerr = ffi_call(c.fn_ft_render_glyph, slot, UI_FT_RENDER_MODE_NORMAL)
+  if rerr != 0; return 0; end
+
+  rows  = __ult_read_u32 slot UI_FT_SLOT_OFF_BM_ROWS
+  bw    = __ult_read_u32 slot UI_FT_SLOT_OFF_BM_WIDTH
+  pitch = __ult_read_i32 slot UI_FT_SLOT_OFF_BM_PITCH
+  bptr  = ptr_read_i64 slot UI_FT_SLOT_OFF_BM_BUFFER
+  pmode = ptr_read_u8 slot UI_FT_SLOT_OFF_BM_MODE
+  bleft = __ult_read_i32 slot UI_FT_SLOT_OFF_BM_LEFT
+  btop  = __ult_read_i32 slot UI_FT_SLOT_OFF_BM_TOP
+
+  out.width     = bw
+  out.height    = rows
+  out.bearing_x = bleft
+  out.bearing_y = btop
+  if bw <= 0 || rows <= 0 || bptr == 0
+    return 1
+  end
+
+  ab = bytes_new (bw * rows)
+  apitch = if pitch < 0 then (0 - pitch) else pitch end
+  for y in 0..rows
+    src_y = if pitch < 0 then (rows - 1 - y) else y end
+    row_base = src_y * apitch
+    for x in 0..bw
+      cov = 0
+      if pmode == UI_FT_PIXEL_MODE_MONO
+        bval = ptr_read_u8 bptr (row_base + (x >> 3))
+        bit  = (bval >> (7 - (x & 7))) & 1
+        cov  = if bit != 0 then 255 else 0 end
+      else
+        cov = ptr_read_u8 bptr (row_base + x)
+      end
+      bytes_push_u8 ab cov
+    end
+  end
+  out.alpha = ab
+  return 1
+end
+
+// --- Direct Alpha-Blended Draw into `UiFramebuffer` ---
+
+fn __ult_blend_glyph_fb (fb:UiFramebuffer, g:UiLinuxRasterGlyph, gx0:i64, gy0:i64, cr:i64, cg:i64, cb:i64, ca:i64) -> i64 effects(read,write)
+  if fb == 0 || g == 0 || g.width <= 0 || g.height <= 0 || g.alpha == 0; return 0; end
+  ab:bytes = g.alpha
+  pix:bytes = fb.pixels
+  fw = fb.width
+  fh = fb.height
+  st = fb.stride
+  gw = g.width
+  gh = g.height
+
+  for ry in 0..gh
+    dy = gy0 + ry
+    if dy < 0 || dy >= fh; continue; end
+    row_off = dy * st
+    g_row   = ry * gw
+    for rx in 0..gw
+      dx = gx0 + rx
+      if dx < 0 || dx >= fw; continue; end
+      cov = ab[g_row + rx]
+      if cov == 0; continue; end
+      sa = __ult_div255 (cov * ca)
+      if sa == 0; continue; end
+      off = row_off + (dx << 2)
+      if sa == 255
+        pix[off]     = cr
+        pix[off + 1] = cg
+        pix[off + 2] = cb
+        pix[off + 3] = 255
+      else
+        inv = 255 - sa
+        dr = pix[off]
+        dg = pix[off + 1]
+        db = pix[off + 2]
+        da = pix[off + 3]
+        pix[off]     = __ult_clamp255 (__ult_div255 (cr * sa + dr * inv))
+        pix[off + 1] = __ult_clamp255 (__ult_div255 (cg * sa + dg * inv))
+        pix[off + 2] = __ult_clamp255 (__ult_div255 (cb * sa + db * inv))
+        pix[off + 3] = __ult_clamp255 (sa + (__ult_div255 (da * inv)))
+      end
+    end
+  end
+  return 0
+end
+
+fn ui_linux_text_draw (f:UiLinuxFont, fb:UiFramebuffer, text_p:i64, text_len:i64, x:f64, baseline_y:f64, r:f64, g:f64, b:f64, a:f64) -> i64 effects(read,write,alloc,io)
+  if f == 0 || fb == 0 || text_p == 0 || text_len <= 0; return UI_LTXT_OK; end
+  cr = __ult_clamp255 (i64_from_f64 (r * 255.0 + 0.5))
+  cg = __ult_clamp255 (i64_from_f64 (g * 255.0 + 0.5))
+  cb = __ult_clamp255 (i64_from_f64 (b * 255.0 + 0.5))
+  ca = __ult_clamp255 (i64_from_f64 (a * 255.0 + 0.5))
+
+  run:UiLinuxShapedRun = ui_linux_text_shape f text_p text_len
+  pen_x_64 = i64_from_f64 (x * 64.0 + 0.5)
+  pen_y_64 = i64_from_f64 (baseline_y * 64.0 + 0.5)
+
+  gids:vec = run.glyph_ids
+  xadv:vec = run.x_adv_64
+  yadv:vec = run.y_adv_64
+  xoff:vec = run.x_off_64
+  yoff:vec = run.y_off_64
+  rg = alloc UiLinuxRasterGlyph
+
+  for i in 0..run.count
+    gid = gids[i]
+    if (ui_linux_glyph_rasterize f gid rg) != 0 && rg.width > 0 && rg.height > 0
+      // FreeType/HarfBuzz Y-up offsets -> framebuffer Y-down coordinates
+      gx = ((pen_x_64 + xoff[i] + 32) >> 6) + rg.bearing_x
+      gy = ((pen_y_64 - yoff[i] + 32) >> 6) - rg.bearing_y
+      __ult_blend_glyph_fb fb rg gx gy cr cg cb ca
+    end
+    pen_x_64 = pen_x_64 + xadv[i]
+    pen_y_64 = pen_y_64 - yadv[i]
+  end
+  return UI_LTXT_OK
+end
+
+// --- RGBA8 Shelf-Packed Glyph Atlas & `UiGlyphInst` Draw-List Push ---
+
+fn __ult_atlas_key (font_id:i64, glyph_id:i64) -> bytes effects(read,write,alloc)
+  kb = bytes_new 16
+  bytes_push_u8 kb ((font_id) & 255)
+  bytes_push_u8 kb ((font_id >> 8) & 255)
+  bytes_push_u8 kb ((font_id >> 16) & 255)
+  bytes_push_u8 kb ((font_id >> 24) & 255)
+  bytes_push_u8 kb ((glyph_id) & 255)
+  bytes_push_u8 kb ((glyph_id >> 8) & 255)
+  bytes_push_u8 kb ((glyph_id >> 16) & 255)
+  bytes_push_u8 kb ((glyph_id >> 24) & 255)
+  return kb
+end
+
+fn ui_linux_atlas_new (width:i64, height:i64) -> UiLinuxGlyphAtlas effects(read,write,alloc)
+  w = if width > 0 then width else 512 end
+  h = if height > 0 then height else 512 end
+  n = w * h * 4
+  pix = bytes_new n
+  for i in 0..n
+    bytes_push_u8 pix 0
+  end
+  a = alloc UiLinuxGlyphAtlas
+  a.width     = w
+  a.height    = h
+  a.pixels    = pix
+  a.cur_x     = 1
+  a.cur_y     = 1
+  a.row_h     = 0
+  a.entry_map = map_new
+  a.glyph_cnt = 0
+  a.dirty     = 0
+  return a
+end
+
+fn ui_linux_atlas_get_or_insert (atlas:UiLinuxGlyphAtlas, f:UiLinuxFont, glyph_id:i64) -> UiLinuxAtlasEntry effects(read,write,alloc,io)
+  if atlas == 0 || f == 0; return 0; end
+  kb = __ult_atlas_key f.font_id glyph_id
+  kp = bytes_ptr kb
+  kl = bytes_len kb
+  if (map_has atlas.entry_map kp kl) != 0
+    ent:UiLinuxAtlasEntry = map_get_i64 atlas.entry_map kp kl 0
+    return ent
+  end
+
+  rg = alloc UiLinuxRasterGlyph
+  if (ui_linux_glyph_rasterize f glyph_id rg) == 0
+    return 0
+  end
+
+  ent = alloc UiLinuxAtlasEntry
+  ent.glyph_id  = glyph_id
+  ent.w         = rg.width
+  ent.h         = rg.height
+  ent.bearing_x = rg.bearing_x
+  ent.bearing_y = rg.bearing_y
+  ent.x         = 0
+  ent.y         = 0
+  ent.u0        = f32_from_f64 0.0
+  ent.v0        = f32_from_f64 0.0
+  ent.uw        = f32_from_f64 0.0
+  ent.vh        = f32_from_f64 0.0
+
+  if rg.width > 0 && rg.height > 0 && rg.alpha != 0
+    if atlas.cur_x + rg.width + 1 > atlas.width
+      atlas.cur_x = 1
+      atlas.cur_y = atlas.cur_y + atlas.row_h + 1
+      atlas.row_h = 0
+    end
+    if atlas.cur_y + rg.height + 1 > atlas.height
+      return 0
+    end
+
+    ax = atlas.cur_x
+    ay = atlas.cur_y
+    atlas.cur_x = atlas.cur_x + rg.width + 1
+    if rg.height > atlas.row_h; atlas.row_h = rg.height; end
+
+    pix:bytes = atlas.pixels
+    ab:bytes  = rg.alpha
+    aw = atlas.width
+    for ry in 0..rg.height
+      dst_row = (ay + ry) * aw * 4
+      src_row = ry * rg.width
+      for rx in 0..rg.width
+        cov = ab[src_row + rx]
+        off = dst_row + ((ax + rx) << 2)
+        pix[off]     = 255
+        pix[off + 1] = 255
+        pix[off + 2] = 255
+        pix[off + 3] = cov
+      end
+    end
+
+    inv_w = 1.0 / (__f64_from_i64 atlas.width)
+    inv_h = 1.0 / (__f64_from_i64 atlas.height)
+    ent.x  = ax
+    ent.y  = ay
+    ent.u0 = f32_from_f64 ((__f64_from_i64 ax) * inv_w)
+    ent.v0 = f32_from_f64 ((__f64_from_i64 ay) * inv_h)
+    ent.uw = f32_from_f64 ((__f64_from_i64 rg.width) * inv_w)
+    ent.vh = f32_from_f64 ((__f64_from_i64 rg.height) * inv_h)
+    atlas.glyph_cnt = atlas.glyph_cnt + 1
+    atlas.dirty     = 1
+  end
+
+  map_set_i64 atlas.entry_map kp kl ent
+  return ent
+end
+
+// Shape UTF-8 text, cache/rasterize every glyph into `atlas` (RGBA8), and emit `UiGlyphInst`
+// quads into `fl:UiFrameBuffers`. Returns number of emitted glyph quads (>= 0).
+fn ui_linux_atlas_push_text (atlas:UiLinuxGlyphAtlas, fl:UiFrameBuffers, f:UiLinuxFont, text_p:i64, text_len:i64, x:f64, baseline_y:f64, r:f32, g:f32, b:f32, a:f32, layer:i64, band:i64, clip_ix:i64) -> i64 effects(read,write,alloc,io)
+  if atlas == 0 || fl == 0 || f == 0 || text_p == 0 || text_len <= 0; return 0; end
+  run:UiLinuxShapedRun = ui_linux_text_shape f text_p text_len
+  pen_x_64 = i64_from_f64 (x * 64.0 + 0.5)
+  pen_y_64 = i64_from_f64 (baseline_y * 64.0 + 0.5)
+  gids:vec = run.glyph_ids
+  xadv:vec = run.x_adv_64
+  yadv:vec = run.y_adv_64
+  xoff:vec = run.x_off_64
+  yoff:vec = run.y_off_64
+  emitted = 0
+
+  for i in 0..run.count
+    gid = gids[i]
+    ent:UiLinuxAtlasEntry = ui_linux_atlas_get_or_insert atlas f gid
+    if ent != 0 && ent.w > 0 && ent.h > 0
+      px = ((__f64_from_i64 (pen_x_64 + xoff[i])) / 64.0) + (__f64_from_i64 ent.bearing_x)
+      py = ((__f64_from_i64 (pen_y_64 - yoff[i])) / 64.0) - (__f64_from_i64 ent.bearing_y)
+      ui_frame_push_glyph fl (f32_from_f64 px) (f32_from_f64 py) (f32_from_f64 (__f64_from_i64 ent.w)) (f32_from_f64 (__f64_from_i64 ent.h)) ent.u0 ent.v0 ent.uw ent.vh r g b a layer band clip_ix
+      emitted = emitted + 1
+    end
+    pen_x_64 = pen_x_64 + xadv[i]
+    pen_y_64 = pen_y_64 - yadv[i]
+  end
+  return emitted
+end
+
+// --- `UiTextVtable` Adapter (`UI_TEXT_BACKEND_HARFBUZZ` + Pure Bitmap Fallback) ---
+
+fn __ult_bm_vt_open (ctx:i64, req:UiTextOpenReq) -> i64 effects(read,write,alloc)
+  sz = if req != 0 && req.size_pt > 0.0 then req.size_pt else 16.0 end
+  return ui_linux_font_open_fallback sz
+end
+
+fn __ult_bm_vt_close (ctx:i64, font:i64) -> i64 effects(pure)
+  return 0
+end
+
+fn __ult_bm_vt_measure (ctx:i64, req:UiTextMeasureReq) -> i64 effects(read,write,alloc)
+  if req == 0 || req.font == 0 || req.out == 0; return UI_LTXT_ERR_INVALID_ARG; end
+  f:UiLinuxFont = req.font
+  wh = array i64 2
+  wh[0] = 0; wh[1] = 0
+  ui_bitmap_measure req.text_p req.text_len f.bitmap_scale wh
+  out:UiTextMetrics = req.out
+  out.width   = (__f64_from_i64 wh[0]) / 64.0
+  out.ascent  = f.ascent
+  out.descent = f.descent
+  out.leading = f.leading
+  return UI_LTXT_OK
+end
+
+fn __ult_bm_vt_draw (ctx:i64, req:UiTextDrawReq) -> i64 effects(read,write,alloc)
+  if req == 0 || req.font == 0 || req.fb == 0 || req.text_p == 0 || req.text_len <= 0
+    return UI_LTXT_OK
+  end
+  f:UiLinuxFont = req.font
+  cr = __ult_clamp255 (i64_from_f64 (req.r * 255.0 + 0.5))
+  cg = __ult_clamp255 (i64_from_f64 (req.g * 255.0 + 0.5))
+  cb = __ult_clamp255 (i64_from_f64 (req.b * 255.0 + 0.5))
+  ca = __ult_clamp255 (i64_from_f64 (req.a * 255.0 + 0.5))
+  sc = f.bitmap_scale
+  gw = 8 * sc
+  gh = 16 * sc
+  gx = i64_from_f64 (req.x + 0.5)
+  gy = i64_from_f64 (req.baseline_y - f.ascent + 0.5)
+  for i in 0..req.text_len
+    ch = ptr_read_u8 req.text_p i
+    rg = alloc UiLinuxRasterGlyph
+    ab = bytes_new (gw * gh)
+    for y in 0..gh
+      by = if sc == 1 then y else (i64_from_f64 ((__f64_from_i64 y) / (__f64_from_i64 sc))) end
+      for x in 0..gw
+        bx = if sc == 1 then x else (i64_from_f64 ((__f64_from_i64 x) / (__f64_from_i64 sc))) end
+        bytes_push_u8 ab (if (ui_bitmap_glyph_pixel ch bx by) != 0 then 255 else 0 end)
+      end
+    end
+    rg.width = gw; rg.height = gh; rg.bearing_x = 0; rg.bearing_y = 0; rg.alpha = ab
+    __ult_blend_glyph_fb req.fb rg gx gy cr cg cb ca
+    gx = gx + gw
+  end
+  return UI_LTXT_OK
+end
+
+// Build a `UiTextVtable` backed by `UiLinuxTextCtx` (`UI_TEXT_BACKEND_HARFBUZZ`),
+// falling back automatically to the pure-UltraLang bitmap vtable (`UI_TEXT_BACKEND_VTABLE`)
+// when `c == 0`.
+fn ui_linux_text_vtable (c:UiLinuxTextCtx) -> UiTextVtable effects(read,write,alloc)
+  vt = alloc UiTextVtable
+  if c != 0
+    vt.kind          = UI_TEXT_BACKEND_HARFBUZZ
+    vt.ctx           = c
+    vt.fn_open_font  = 0
+    vt.fn_close_font = 0
+    vt.fn_measure    = 0
+    vt.fn_draw       = 0
+    return vt
+  end
+  vt.kind          = UI_TEXT_BACKEND_VTABLE
+  vt.ctx           = 0
+  vt.fn_open_font  = fn_ref __ult_bm_vt_open
+  vt.fn_close_font = fn_ref __ult_bm_vt_close
+  vt.fn_measure    = fn_ref __ult_bm_vt_measure
+  vt.fn_draw       = fn_ref __ult_bm_vt_draw
+  return vt
+end
+
+// Unified `UiTextVtable` dispatch supporting HarfBuzz (`UI_TEXT_BACKEND_HARFBUZZ`),
+// CoreText (`UI_TEXT_BACKEND_CORETEXT`), and pure `fn_ref` vtables (`UI_TEXT_BACKEND_VTABLE`).
+fn ui_linux_vt_open (vt:UiTextVtable, family_p:i64, family_len:i64, size_pt:f64) -> i64 effects(read,write,alloc,io)
+  if vt == 0; return 0; end
+  if vt.kind == UI_TEXT_BACKEND_HARFBUZZ
+    c:UiLinuxTextCtx = vt.ctx
+    return ui_linux_font_open c family_p family_len size_pt
+  end
+  return ui_text_vtable_open vt family_p family_len size_pt
+end
+
+fn ui_linux_vt_close (vt:UiTextVtable, font:i64) -> i64 effects(read,write,alloc,io)
+  if vt == 0 || font == 0; return 0; end
+  if vt.kind == UI_TEXT_BACKEND_HARFBUZZ
+    f:UiLinuxFont = font
+    return ui_linux_font_close f
+  end
+  return ui_text_vtable_close vt font
+end
+
+fn ui_linux_vt_measure (vt:UiTextVtable, font:i64, text_p:i64, text_len:i64, out:UiTextMetrics) -> i64 effects(read,write,alloc,io)
+  if vt == 0 || out == 0; return UI_LTXT_ERR_INVALID_ARG; end
+  if vt.kind == UI_TEXT_BACKEND_HARFBUZZ
+    f:UiLinuxFont = font
+    return ui_linux_text_measure f text_p text_len out
+  end
+  return ui_text_vtable_measure vt font text_p text_len out
+end
+
+fn ui_linux_vt_draw (vt:UiTextVtable, req:UiTextDrawReq) -> i64 effects(read,write,alloc,io)
+  if vt == 0 || req == 0; return UI_LTXT_ERR_INVALID_ARG; end
+  if vt.kind == UI_TEXT_BACKEND_HARFBUZZ
+    f:UiLinuxFont = req.font
+    return ui_linux_text_draw f req.fb req.text_p req.text_len req.x req.baseline_y req.r req.g req.b req.a
+  end
+  return ui_text_vtable_draw vt req
+end

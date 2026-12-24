@@ -8,6 +8,7 @@
 use ui/event
 use ui/framebuffer
 use ui/caps
+use ui/text/field
 use ui/platform/linux
 use ui/platform/host
 
@@ -56,6 +57,11 @@ struct MockX11Server
   seen_keys:     i64
   seen_clicks:   i64
   draw_count:    i64
+  // Mock clipboard state
+  sel_owner:     i64
+  last_prop_buf: bytes
+  notify_cnt:    i64
+  last_notify_prop: i64
 end
 
 fn _mx_new () -> MockX11Server effects(read,write,alloc)
@@ -83,6 +89,10 @@ fn _mx_new () -> MockX11Server effects(read,write,alloc)
   s.seen_keys      = 0
   s.seen_clicks    = 0
   s.draw_count     = 0
+  s.sel_owner      = 0
+  s.last_prop_buf  = bytes_new 0
+  s.notify_cnt     = 0
+  s.last_notify_prop = 0
   return s
 end
 
@@ -128,9 +138,11 @@ fn _mx_select_input (ctx:i64, xwin:i64, mask:i64) -> i64 effects(read,write)
 end
 
 fn _mx_intern_atom (ctx:i64, np:i64, nl:i64) -> i64 effects(read)
-  if nl == 16 && (mem_eq np "WM_DELETE_WINDOW" 16) != 0
-    return 9001
-  end
+  if nl == 16 && (mem_eq np "WM_DELETE_WINDOW" 16) != 0; return 9001; end
+  if nl == 9  && (mem_eq np "CLIPBOARD" 9) != 0;         return 9002; end
+  if nl == 11 && (mem_eq np "UTF8_STRING" 11) != 0;      return 9003; end
+  if nl == 7  && (mem_eq np "TARGETS" 7) != 0;           return 9004; end
+  if nl == 15 && (mem_eq np "ULTRA_CLIPBOARD" 15) != 0;  return 9005; end
   return 9000
 end
 
@@ -204,6 +216,51 @@ fn _mx_close_display (ctx:i64) -> i64 effects(read,write)
   return 0
 end
 
+fn _mx_set_sel_owner (ctx:i64, sel_atom:i64, xwin:i64) -> i64 effects(read,write)
+  s:MockX11Server = ctx
+  s.sel_owner = xwin
+  return 0
+end
+
+fn _mx_convert_sel (ctx:i64, sel_atom:i64, target_atom:i64, prop_atom:i64) -> i64 effects(read,write,alloc)
+  s:MockX11Server = ctx
+  // Simulate peer replying with SelectionNotify carrying prop_atom
+  en = _xl_new_ev_buf
+  ep = bytes_ptr en
+  _xl_put_u32 ep UI_X11_OFF_TYPE UI_X11_EVT_SELECTION_NOTIF
+  ptr_write_i64 ep UI_X11_OFF_SELNOT_SEL    sel_atom
+  ptr_write_i64 ep UI_X11_OFF_SELNOT_TARGET target_atom
+  ptr_write_i64 ep UI_X11_OFF_SELNOT_PROP   prop_atom
+  vec_push s.ev_queue en
+  return 0
+end
+
+fn _mx_change_prop (ctx:i64, xwin:i64, prop_atom:i64, data:bytes) -> i64 effects(read,write,alloc)
+  s:MockX11Server = ctx
+  b = bytes_new (if data != 0 then (bytes_len data) else 0 end)
+  if data != 0 && (bytes_len data) > 0
+    bytes_push b (bytes_ptr data) (bytes_len data)
+  end
+  s.last_prop_buf = b
+  return 0
+end
+
+fn _mx_get_prop (ctx:i64, xwin:i64, prop_atom:i64, out:bytes) -> i64 effects(read,write,alloc)
+  s:MockX11Server = ctx
+  if s.last_prop_buf != 0 && (bytes_len s.last_prop_buf) > 0
+    bytes_push out (bytes_ptr s.last_prop_buf) (bytes_len s.last_prop_buf)
+    return bytes_len s.last_prop_buf
+  end
+  return 0
+end
+
+fn _mx_send_sel_notify (ctx:i64, req_win:i64, target:i64, prop:i64) -> i64 effects(read,write)
+  s:MockX11Server = ctx
+  s.notify_cnt       = s.notify_cnt + 1
+  s.last_notify_prop = prop
+  return 0
+end
+
 fn _mx_build_ops (s:MockX11Server) -> UiX11MockOps effects(read,write,alloc)
   ops = alloc UiX11MockOps
   ops.ctx                 = s
@@ -223,6 +280,11 @@ fn _mx_build_ops (s:MockX11Server) -> UiX11MockOps effects(read,write,alloc)
   ops.fn_flush            = fn_ref _mx_flush
   ops.fn_destroy_window   = fn_ref _mx_destroy_window
   ops.fn_close_display    = fn_ref _mx_close_display
+  ops.fn_set_sel_owner    = fn_ref _mx_set_sel_owner
+  ops.fn_convert_sel      = fn_ref _mx_convert_sel
+  ops.fn_change_prop      = fn_ref _mx_change_prop
+  ops.fn_get_prop         = fn_ref _mx_get_prop
+  ops.fn_send_sel_notify  = fn_ref _mx_send_sel_notify
   return ops
 end
 
@@ -462,6 +524,70 @@ test ui_linux_mock_host_lifecycle_present_and_events
   assert srv.win_destroyed == 1 && srv.display_closed == 1
 end
 
+test ui_linux_mock_clipboard_and_text_field_roundtrip
+  srv = _mx_new
+  ops = _mx_build_ops srv
+  host:UiHost = ui_host_open_linux_with_ops ops "Clip Test" 9 320 240 1
+  assert host != 0
+  assert (ui_caps_has host.caps UI_CAP_CLIPBOARD) == 1
+  w:UiLinuxWindow = host.linux_win
+
+  // 1. Copy from UiTextField -> X11 CLIPBOARD ownership
+  f1:UiTextField = ui_field_new
+  ui_field_insert f1 "Hello X11 Copy!" 15
+  ui_field_select_all f1
+  clip_out = bytes_new 32
+  assert (ui_field_copy f1 clip_out) == 15
+  assert (ui_linux_clipboard_set w (bytes_ptr clip_out) (bytes_len clip_out)) == UI_LINUX_OK
+  assert srv.sel_owner == w.xwin && w.clip_owned == 1
+
+  // 2. Peer requests TARGETS -> SelectionRequest answered with [TARGETS, UTF8_STRING, XA_STRING]
+  er_t = _xl_new_ev_buf
+  pt = bytes_ptr er_t
+  _xl_put_u32 pt UI_X11_OFF_TYPE UI_X11_EVT_SELECTION_REQ
+  ptr_write_i64 pt UI_X11_OFF_SELREQ_REQ    7777
+  ptr_write_i64 pt UI_X11_OFF_SELREQ_SEL    9002 // CLIPBOARD
+  ptr_write_i64 pt UI_X11_OFF_SELREQ_TARGET 9004 // TARGETS
+  ptr_write_i64 pt UI_X11_OFF_SELREQ_PROP   9005
+  vec_push srv.ev_queue er_t
+  assert (ui_linux_poll_events w host.queue) == 1
+  assert srv.notify_cnt == 1 && srv.last_notify_prop == 9005
+  assert (bytes_len srv.last_prop_buf) == 24
+  assert (ptr_read_i64 (bytes_ptr srv.last_prop_buf) 8) == 9003 // UTF8_STRING
+
+  // 3. Peer requests UTF8_STRING -> SelectionRequest writes clipboard bytes to property
+  er_u = _xl_new_ev_buf
+  pu = bytes_ptr er_u
+  _xl_put_u32 pu UI_X11_OFF_TYPE UI_X11_EVT_SELECTION_REQ
+  ptr_write_i64 pu UI_X11_OFF_SELREQ_REQ    7777
+  ptr_write_i64 pu UI_X11_OFF_SELREQ_SEL    9002
+  ptr_write_i64 pu UI_X11_OFF_SELREQ_TARGET 9003 // UTF8_STRING
+  ptr_write_i64 pu UI_X11_OFF_SELREQ_PROP   9005
+  vec_push srv.ev_queue er_u
+  assert (ui_linux_poll_events w host.queue) == 1
+  assert srv.notify_cnt == 2 && (bytes_len srv.last_prop_buf) == 15
+  assert (mem_eq (bytes_ptr srv.last_prop_buf) "Hello X11 Copy!" 15) != 0
+
+  // 4. SelectionClear drops local ownership; ui_linux_clipboard_get fetches via XConvertSelection -> SelectionNotify
+  ec = _xl_new_ev_buf
+  _xl_put_u32 (bytes_ptr ec) UI_X11_OFF_TYPE UI_X11_EVT_SELECTION_CLEAR
+  vec_push srv.ev_queue ec
+  assert (ui_linux_poll_events w host.queue) == 1
+  assert w.clip_owned == 0
+
+  pasted = ui_linux_clipboard_get w host.queue
+  assert (bytes_len pasted) == 15
+  assert (mem_eq (bytes_ptr pasted) "Hello X11 Copy!" 15) != 0
+
+  // 5. Paste into second UiTextField
+  f2:UiTextField = ui_field_new
+  ui_field_paste f2 (bytes_ptr pasted) (bytes_len pasted)
+  assert (bytes_len f2.text) == 15
+  assert (mem_eq (bytes_ptr f2.text) "Hello X11 Copy!" 15) != 0
+
+  ui_host_close host
+end
+
 test ui_linux_live_x11_or_fail_closed
   if (ui_linux_available) == 0
     // On macOS or headless Linux without DISPLAY/libX11, host open must fail closed cleanly.
@@ -486,11 +612,14 @@ test ui_linux_live_x11_or_fail_closed
     ffi_call(p.fn_sync, p.display, 0)
   end
 
-  // Draw 3 distinct RGB color bands into UiFramebuffer and present via XPutImage
+  // Draw 3 distinct RGB color bands into UiFramebuffer and present (MIT-SHM fast path if supported)
   ui_fb_fill_rect host.fb 0 0 160 40 (ui_rgba 255 32 64 255)
   ui_fb_fill_rect host.fb 0 40 160 40 (ui_rgba 16 224 80 255)
   ui_fb_fill_rect host.fb 0 80 160 40 (ui_rgba 34 102 255 255)
   assert (ui_host_present host) == UI_LINUX_OK
+  if p.has_shm != 0
+    assert w.shm_presents >= 1
+  end
 
   // Verify live server-side X11 pixel readback via XGetImage + XGetPixel (0x00RRGGBB)
   px_r = ui_linux_readback_pixel w 20 20
@@ -499,6 +628,38 @@ test ui_linux_live_x11_or_fail_closed
   assert px_r == ((255 << 16) | (32 << 8) | 64)
   assert px_g == ((16 << 16) | (224 << 8) | 80)
   assert px_b == ((34 << 16) | (102 << 8) | 255)
+
+  // Also explicitly verify the graceful XPutImage fallback path produces identical server pixels
+  w.shm_disabled = 1
+  ui_fb_fill_rect host.fb 0 0 160 40 (ui_rgba 128 64 32 255)
+  assert (ui_host_present host) == UI_LINUX_OK
+  assert w.xput_presents >= 1
+  assert (ui_linux_readback_pixel w 20 20) == ((128 << 16) | (64 << 8) | 32)
+
+  // Live two-window X11 CLIPBOARD transfer over the real Xvfb wire protocol
+  p2:UiLinuxPlatform = ui_linux_open
+  if p2 != 0
+    w2:UiLinuxWindow = ui_linux_window_create p2 "Clip Peer" 9 64 64 0
+    if w2 != 0
+      assert (ui_linux_clipboard_set w "Live X11 Clipboard!" 19) == UI_LINUX_OK
+      if p.fn_sync != 0;  ffi_call(p.fn_sync, p.display, 0);   end
+      assert (ui_linux_clipboard_request w2) == UI_LINUX_OK
+      if p2.fn_sync != 0; ffi_call(p2.fn_sync, p2.display, 0); end
+      if p.fn_sync != 0;  ffi_call(p.fn_sync, p.display, 0);   end
+      q_peer = ui_event_queue_new
+      // Owner polls and serves SelectionRequest -> XChangeProperty + XSendEvent(SelectionNotify)
+      ui_linux_poll_events w host.queue
+      if p.fn_sync != 0;  ffi_call(p.fn_sync, p.display, 0);   end
+      if p2.fn_sync != 0; ffi_call(p2.fn_sync, p2.display, 0); end
+      // Requester polls SelectionNotify -> XGetTextProperty
+      ui_linux_poll_events w2 q_peer
+      assert w2.clip_recv_done == 1
+      assert (bytes_len w2.clip_recv_buf) == 19
+      assert (mem_eq (bytes_ptr w2.clip_recv_buf) "Live X11 Clipboard!" 19) != 0
+      ui_linux_window_destroy w2
+    end
+    ui_linux_close p2
+  end
 
   // Send live wire X11 events (KeyPress + ButtonPress + WM_DELETE_WINDOW ClientMessage) via XSendEvent
   if p.fn_send_event != 0
