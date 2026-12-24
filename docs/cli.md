@@ -36,7 +36,7 @@ Each GitHub Release publishes **32 verified assets**:
 ### `ultra` (native-only user CLI)
 
 - `ultra help | --help | -h` — top-level help (per-subcommand `--help` / `-h` also supported on every subcommand).
-- `ultra version | --version | -V` — print the toolchain version (e.g. `ultra v0.88.0`).
+- `ultra version | --version | -V` — print the toolchain version (e.g. `ultra v0.88.1`).
 - `ultra spec` — print the compact language specification.
 - `ultra effects <path> [--lib-dir <dir>]` — print declared/inferred effect summary.
 - `ultra check <path> [--lib-dir <dir>] [-q|--summary] [--verify-opt] [--max-stack-bytes <N>] [--stack-report] [--ct-audit] [--print-layout [Struct]]` — compile, scalar-check, model-check (`std/checker`), verify stack budgets / constant-time crypto / struct layouts.
