@@ -1,0 +1,244 @@
+// UltraLang UI Toolkit: M3/M4 macOS Platform, Menus, Accessibility & Desktop Services Tests
+//
+// Headless & CI safe:
+//   - Menu declarative tree + deterministic binary wire encode/decode round-trip (all targets)
+//   - A11y SemTree + 48 B C-ABI UiA11yNode wire packing + incremental UiTreeUpdate diff + AX role map (all targets)
+//   - UiCredStore secret storage + zero-on-delete (all targets)
+//   - Live Apple Silicon macOS tests (skip cleanly on Linux/non-macOS):
+//     * Isolated NSPasteboard UTF-8 text & `public.png` NSData round-trip
+//     * NSCursor shapes, NSHapticFeedbackManager, Carbon global hotkey register/unregister
+//     * NSWindow SurfaceMode (FloatingPanel/OverlayHud) + overlay mouse pass-through
+//     * Live W^X `ffi_callback_ref` NSWindowDelegate (`windowDidResize:`, `windowWillClose:`, focus)
+//     * Live AppKit `NSMenu` + `NSMenuItem` build & W^X `ffi_callback_ref` menu action dispatch
+//     * Live NSAccessibility window label sync, Dock badge, NSOpenPanel/NSSavePanel, Keychain probe
+
+use ui/event
+use ui/framebuffer
+use ui/inspect/png
+use ui/platform/macos
+use ui/platform/macos_ext
+use ui/platform/desktop
+use ui/menu
+use ui/a11y
+
+struct _PlatCtx
+  last_w:    i64
+  last_h:    i64
+  closed:    i64
+  menu_tag:  i64
+end
+
+fn _on_win_resize (ctx_raw:i64, w:i64, h:i64) -> i64 effects(read,write)
+  c:_PlatCtx = ctx_raw
+  c.last_w = w
+  c.last_h = h
+  return 0
+end
+
+fn _on_win_close (ctx_raw:i64) -> i64 effects(read,write)
+  c:_PlatCtx = ctx_raw
+  c.closed = c.closed + 1
+  return 0
+end
+
+fn _on_menu_action (ctx_raw:i64, tag:i64) -> i64 effects(read,write)
+  c:_PlatCtx = ctx_raw
+  c.menu_tag = tag
+  return 0
+end
+
+test ui_menu_wire_roundtrip_and_cred_store
+  // 1. Declarative menu tree with items, separator, and nested submenu
+  root:UiNativeMenu = ui_native_menu_new "Main" 4
+  file_m:UiNativeMenu = ui_native_menu_new "File" 4
+  ui_native_menu_add_item file_m "New" 3 "n" 1 UI_MOD_META 101 0
+  ui_native_menu_add_item file_m "Auto Save" 9 "s" 1 (UI_MOD_META | UI_MOD_SHIFT) 102 UI_MENU_FLAG_CHECKED
+  ui_native_menu_add_separator file_m
+  ui_native_menu_add_item file_m "Export" 6 "e" 1 UI_MOD_META 103 UI_MENU_FLAG_DISABLED
+  ui_native_menu_add_submenu root file_m
+  assert_eq (ui_native_menu_item_count root) 1
+  assert_eq (ui_native_menu_item_count file_m) 4
+
+  // Binary wire encode -> decode roundtrip
+  wire:bytes = ui_native_menu_encode root
+  assert (bytes_len wire) > 40
+  dec:UiNativeMenu = ui_native_menu_decode wire
+  assert dec != 0
+  assert_eq (ui_native_menu_item_count dec) 1
+  sub_it:UiNativeMenuItem = dec.items[0]
+  assert_eq sub_it.kind UI_MENU_ITEM_SUBMENU
+  sub_m:UiNativeMenu = sub_it.submenu
+  assert sub_m != 0
+  assert_eq (ui_native_menu_item_count sub_m) 4
+  i1:UiNativeMenuItem = sub_m.items[1]
+  assert_eq i1.tag 102
+  assert_eq i1.flags UI_MENU_FLAG_CHECKED
+  i2:UiNativeMenuItem = sub_m.items[2]
+  assert_eq i2.kind UI_MENU_ITEM_SEPARATOR
+
+  // Reject corrupt wire magic
+  bad = bytes_new 16
+  bytes_push bad "NOPE1234" 8
+  assert_eq (ui_native_menu_decode bad) 0
+
+  // 2. Credential store set/get/overwrite/delete
+  cs:UiCredStore = ui_cred_store_new
+  assert_eq (ui_cred_store_set cs "ultralang" 9 "leo" 3 "secret-v1" 9) UI_OK
+  out = bytes_new 32
+  assert_eq (ui_cred_store_get cs "ultralang" 9 "leo" 3 out) 9
+  assert (mem_eq (bytes_ptr out) "secret-v1" 9) != 0
+  assert_eq (ui_cred_store_set cs "ultralang" 9 "leo" 3 "secret-v2" 9) UI_OK
+  assert_eq (ui_cred_store_get cs "ultralang" 9 "leo" 3 out) 9
+  assert (mem_eq (bytes_ptr out) "secret-v2" 9) != 0
+  assert_eq (ui_cred_store_delete cs "ultralang" 9 "leo" 3) 1
+  assert_eq (ui_cred_store_get cs "ultralang" 9 "leo" 3 out) (-1)
+end
+
+test ui_a11y_sem_tree_pack_and_incremental_diff
+  t1:UiSemTree = ui_sem_tree_new 1
+  ui_sem_tree_push t1 1 0 UI_ROLE_WINDOW 0 0.0f32 0.0f32 640.0f32 420.0f32 "Demo" 4
+  ui_sem_tree_push t1 2 1 UI_ROLE_BUTTON UI_A11Y_FOCUSED 12.0f32 12.0f32 100.0f32 32.0f32 "Save" 4
+  ui_sem_tree_push t1 3 1 UI_ROLE_CHECKBOX 0 12.0f32 56.0f32 120.0f32 24.0f32 "Auto" 4
+
+  // Verify 48 B C-ABI packing
+  packed:bytes = ui_sem_tree_pack_nodes t1
+  assert_eq (bytes_len packed) (3 * 48)
+  assert_eq t1.focus_id 2
+
+  // Next frame: node 2 unchanged (except focus moves to 4), node 3 removed, node 4 added
+  t2:UiSemTree = ui_sem_tree_new 1
+  ui_sem_tree_push t2 1 0 UI_ROLE_WINDOW 0 0.0f32 0.0f32 640.0f32 420.0f32 "Demo" 4
+  ui_sem_tree_push t2 2 1 UI_ROLE_BUTTON 0 12.0f32 12.0f32 100.0f32 32.0f32 "Save" 4
+  ui_sem_tree_push t2 4 1 UI_ROLE_SLIDER UI_A11Y_FOCUSED 12.0f32 90.0f32 160.0f32 24.0f32 "Vol" 3
+
+  up:UiTreeUpdate = ui_sem_tree_diff t1 t2
+  assert_eq up.focus_changed 1
+  assert_eq up.new_focus_id 4
+  assert_eq (vec_len up.added_ids) 1
+  assert_eq up.added_ids[0] 4
+  assert_eq (vec_len up.changed_ids) 1
+  assert_eq up.changed_ids[0] 2
+  assert_eq (vec_len up.removed_ids) 1
+  assert_eq up.removed_ids[0] 3
+
+  // Verify AX role names
+  ax_btn = ui_a11y_role_to_ax UI_ROLE_BUTTON
+  assert (mem_eq ax_btn "AXButton" 8) != 0
+  ax_tf = ui_a11y_role_to_ax UI_ROLE_TEXT_FIELD
+  assert (mem_eq ax_tf "AXTextField" 11) != 0
+end
+
+test ui_macos_live_m3_and_m4_platform_integration
+  if (ui_macos_available) == 0
+    return 0
+  end
+  p:UiMacPlatform = ui_macos_open
+  assert p != 0
+
+  // 1. Isolated NSPasteboard: UTF-8 text + PNG binary round-trip (never touches user clipboard!)
+  pb = ui_macos_pasteboard_named p "com.ultralang.ui.m3m4.test" 26
+  assert pb != 0
+  assert_eq (ui_macos_pasteboard_set_text p pb "UltraLang M3/M4 OK" 18) UI_OK
+  out_t = bytes_new 64
+  assert_eq (ui_macos_pasteboard_get_text p pb out_t) 18
+  assert (mem_eq (bytes_ptr out_t) "UltraLang M3/M4 OK" 18) != 0
+
+  fb:UiFramebuffer = ui_fb_new 8 8
+  ui_fb_clear fb (ui_rgba 34 197 94 255)
+  png_b = bytes_new 256
+  ui_png_encode_fb fb png_b
+  assert (bytes_len png_b) > 32
+  assert_eq (ui_desktop_pasteboard_set_png p pb png_b) UI_OK
+  out_png = bytes_new 256
+  got_png = ui_desktop_pasteboard_get_png p pb out_png
+  assert_eq got_png (bytes_len png_b)
+  assert (mem_eq (bytes_ptr out_png) (bytes_ptr png_b) got_png) != 0
+
+  // 2. Cursor shapes, haptics, Keychain probe & Carbon global hotkey register/unregister
+  assert_eq (ui_macos_set_cursor p UI_CURSOR_IBEAM) UI_OK
+  assert_eq (ui_macos_set_cursor p UI_CURSOR_POINTER) UI_OK
+  assert_eq (ui_macos_set_cursor p UI_CURSOR_ARROW) UI_OK
+  assert_eq (ui_macos_haptic p UI_HAPTIC_ALIGNMENT) UI_OK
+  assert_eq (ui_desktop_keychain_available) 1
+
+  // Register & immediately unregister an unused Ctrl+Opt+Shift+Cmd+F18-like hotkey (keycode 79)
+  hk:UiMacHotkey = ui_macos_hotkey_register 79 (UI_MOD_META | UI_MOD_ALT | UI_MOD_CTRL | UI_MOD_SHIFT) 42
+  if hk != 0
+    assert_eq hk.hotkey_id 42
+    ui_macos_hotkey_unregister hk
+  end
+
+  // 3. Live WindowServer tests: SurfaceMode, NSWindowDelegate trampoline, NSMenu, Dock badge, Panels, A11y
+  if (ui_macos_has_window_server p) != 0
+    win:UiMacWindow = ui_macos_window_create p "M3/M4 Live Test" 15 360 240 1
+    assert win != 0
+    assert_eq (ui_macos_window_is_fullscreen win) 0
+
+    // SurfaceMode & overlay hits
+    assert_eq (ui_macos_window_set_surface_mode win UI_SURFACE_FLOATING_PANEL) UI_OK
+    assert_eq (ui_macos_window_get_level win) 3
+    assert_eq (ui_macos_window_set_surface_mode win UI_SURFACE_OVERLAY_HUD) UI_OK
+    assert_eq (ui_macos_window_get_level win) 25
+    assert_eq (ui_macos_window_set_overlay_hits win 1) UI_OK
+    assert_eq (ui_macos_window_get_overlay_hits win) 1
+    assert_eq (ui_macos_window_set_overlay_hits win 0) UI_OK
+    assert_eq (ui_macos_window_get_overlay_hits win) 0
+
+    // NSAccessibility window label sync
+    assert_eq (ui_macos_a11y_sync_window win "UltraLang Accessible Window" 27) UI_OK
+
+    // Dock badge set & clear
+    assert_eq (ui_desktop_set_dock_badge p "3" 1) UI_OK
+    assert_eq (ui_desktop_set_dock_badge p "" 0) UI_OK
+
+    // Non-blocking NSOpenPanel & NSSavePanel builders
+    sp:UiFileDialogSpec = ui_file_dialog_spec_new "Choose File" 11
+    bytes_push sp.default_name "out.png" 7
+    op = ui_desktop_build_open_panel p sp
+    sv = ui_desktop_build_save_panel p sp
+    assert op != 0
+    assert sv != 0
+
+    // Live NSWindowDelegate W^X ffi_callback_ref trampoline
+    // (Note: inside combined `tests/compiler`, `ffi_callback_pool_exhaustion_fails_closed` runs earlier
+    //  and intentionally drains the 64-slot static pool; standalone runs always have slots available.)
+    ctx = alloc _PlatCtx
+    ctx.last_w = 0; ctx.last_h = 0; ctx.closed = 0; ctx.menu_tag = 0
+    del:UiMacWindowDelegate = ui_macos_window_install_delegate win (fn_ref(_on_win_resize)) (fn_ref(_on_win_close)) ctx
+    if del != 0
+      assert del.objc_delegate != 0
+      ffi_call(p.fn_msg_send, del.objc_delegate, (ffi_call(p.fn_reg_sel, "windowDidBecomeKey:")), 0)
+      assert_eq del.is_key 1
+      ffi_call(p.fn_msg_send, del.objc_delegate, (ffi_call(p.fn_reg_sel, "windowDidResize:")), 0)
+      assert_eq del.resize_count 1
+      assert_eq ctx.last_w 360
+      assert_eq ctx.last_h 240
+      ffi_call(p.fn_msg_send, del.objc_delegate, (ffi_call(p.fn_reg_sel, "windowWillClose:")), 0)
+      assert_eq del.close_count 1
+      assert_eq ctx.closed 1
+      ui_macos_window_remove_delegate win del
+    end
+
+    // Live AppKit NSMenu + W^X ffi_callback_ref menu action dispatch!
+    mb:UiNativeMenu = ui_native_menu_new "Main" 4
+    fm:UiNativeMenu = ui_native_menu_new "File" 4
+    ui_native_menu_add_item fm "Save" 4 "s" 1 UI_MOD_META 777 0
+    ui_native_menu_add_submenu mb fm
+    ns_mm = ui_macos_menu_set_main p mb (fn_ref(_on_menu_action)) ctx
+    assert ns_mm != 0
+    if del != 0
+      sel_item_at = ffi_call(p.fn_reg_sel, "itemAtIndex:")
+      sel_submenu = ffi_call(p.fn_reg_sel, "submenu")
+      sel_perf    = ffi_call(p.fn_reg_sel, "performActionForItemAtIndex:")
+      top_it = ffi_call(p.fn_msg_send, ns_mm, sel_item_at, 0)
+      sub_m  = if top_it != 0 then ffi_call(p.fn_msg_send, top_it, sel_submenu) else 0 end
+      assert sub_m != 0
+      ffi_call(p.fn_msg_send, sub_m, sel_perf, 0)
+      assert_eq ctx.menu_tag 777
+    end
+
+    ui_macos_window_destroy win
+  end
+
+  ui_macos_close p
+end

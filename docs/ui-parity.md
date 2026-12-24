@@ -19,8 +19,8 @@
 |---|---|---:|---:|---:|---:|
 | **M1** | Window, Events, Framebuffer, Headless Core, PNG | 12 | 12 | 0 | 0 |
 | **M2** | 2D Drawing, GPU ABI, Dual Renderers (SW + Metal), Text/Fonts, Theming | 12 | 11 | 1 | 0 |
-| **M3** | Retained Slab, Layout, Springs, Routing, Single-Line Field, Core Kit (29 rows) | 29 | 27 | 0 | 2 |
-| **M4** | Full Parity (VList, Memo, Bidi/Rich/Editor, Kit M4, Lint/Audit/Metrics, Platform/Linux) | 25 | 12 | 2 | 11 |
+| **M3** | Retained Slab, Layout, Springs, Routing, Single-Line Field, Core Kit (29 rows) | 29 | 29 | 0 | 0 |
+| **M4** | Full Parity (VList, Memo, Bidi/Rich/Editor, Kit M4, Lint/Audit/Metrics, Platform/Linux) | 25 | 15 | 3 | 7 |
 | **Deferred** | Windows Tier 3, Web, iOS, Android, Embeddable Terminal | 5 | 0 | 0 | 5 |
 
 ---
@@ -44,9 +44,9 @@
 | Unified `WindowHost` vtable (open/close/visible/title/theme/cursor/poll/present/readback) | `host/abi.blood`, `window/shell.blood` | `platform/host.ultra` (`UiHostEvent` 24B C-ABI, `UiHost` polling driver) | M1 | Done |
 | macOS AppKit window, event loop, Retina scale & framebuffer present (pure FFI) | `mac/shell_mac.m` | `platform/macos.ultra` (`ui_macos_*`: AppKit window, event loop, timer, CALayer present, offscreen CG) | M1 | Done |
 | Compiler FP/HFA FFI (`ffi_call_fp`) for `NSRect`/`CGFloat`/CoreText calls | *(native `.m` in Blood)* | `lib/compiler/{ir,arm64,x86_64,c99}.ultra` (`ffi_call_fp`, RFD0032 Slice 2) | M1 | Done |
-| macOS live-resize modal relayout callback & `NSWindowDelegate` trampoline | `window/shell.blood`, `mac/shell_mac.m` | `platform/macos.ultra` + `ffi_callback_ref` | M3 | Not Started |
-| macOS clipboard (text), cursor shapes, fullscreen toggle, global hotkeys, haptics | `mac/shell_mac.m`, `slab/field.blood` | `platform/macos.ultra` | M3 | Not Started |
-| macOS `SurfaceMode` (`FloatingPanel`, `OverlayHud`, `WindowLevel`, `set_overlay_hits`) | `host/abi.blood`, `mac/shell_mac.m` | `platform/macos.ultra` | M4 | Not Started |
+| macOS live-resize modal relayout callback & `NSWindowDelegate` trampoline | `window/shell.blood`, `mac/shell_mac.m` | `platform/macos_ext.ultra` (`UltraUiWindowDelegate` via W^X `ffi_callback_ref`) | M3 | Done |
+| macOS clipboard (text), cursor shapes, fullscreen toggle, global hotkeys, haptics | `mac/shell_mac.m`, `slab/field.blood` | `platform/macos_ext.ultra` (`NSPasteboard`, `NSCursor`, `toggleFullScreen:`, Carbon `RegisterEventHotKey`, `NSHapticFeedbackManager`) | M3 | Done |
+| macOS `SurfaceMode` (`FloatingPanel`, `OverlayHud`, `WindowLevel`, `set_overlay_hits`) | `host/abi.blood`, `mac/shell_mac.m` | `platform/macos_ext.ultra` (`ui_macos_window_set_surface_mode`, `set_overlay_hits`) | M4 | Done |
 | Linux X11/XCB window + event loop + software framebuffer (`XPutImage`/SHM) | `linux/x11_linux.c`, `linux/shell_linux.c` | `platform/linux.ultra` (dynamic ELF64 `bd04f3d`) | M4 | Not Started |
 | Linux Wayland (`xdg-shell`, `wlr-layer-shell`, `xkbcommon`) + Vulkan/wgpu | `linux/wayland_linux.c`, `linux/wgpu_linux.c` | `platform/linux.ultra` | M4 | Not Started |
 
@@ -108,9 +108,9 @@
 | `UiCmds` / `UiEffect` (`send`, `after`, `focus`, `animate`, `quit`, `fullscreen`, `set_enabled`/`revoke`/`retire`) | `app.blood` | `kit/kit.ultra` (`UiCmds`, `UI_EFF_*`), `routing.ultra` | M3 | Done |
 | 4-phase `UiScene` step loop & single-window `ui_run` | `step.blood`, `window/run.blood` | `app/scene.ultra` (`UiScene`, 4-phase ingest/build/render/drain loop) | M3 | Done |
 | Multi-window declarative `UiRunner` + `UiShell` (`window`, `on_close`, `on_change`, `on_quit`, `every`, `at`, `fd`, `frame`) | `app/{runner,sinks,spec}.blood`, `session/{session,wakeup}.blood` | `app/runner.ultra` | M4 | Not Started |
-| Accessibility tree (`Role`, `SemTree`, incremental `TreeUpdate`, `A11yNode` packing, macOS `NSAccessibility`) | `a11y.blood`, `mac/a11y_mac.m` | `a11y.ultra`, `platform/macos.ultra` | M4 | Not Started |
-| Declarative native menu bar & context menus (`Menu`, wire encoder, macOS `NSMenu`) | `menu.blood`, `mac/shell_mac.m` | `menu.ultra`, `platform/macos.ultra` | M4 | Not Started |
-| Optional desktop services (open/save file dialogs, dock badge, `open_url`, `reveal_file`, notifications, clipboard files/PNG, Keychain) | `desktop/{desktop,cred,system,memory}.blood`, `desktop/mac/` | `platform/desktop.ultra` | M4 | Not Started |
+| Accessibility tree (`Role`, `SemTree`, incremental `TreeUpdate`, `A11yNode` packing, macOS `NSAccessibility`) | `a11y.blood`, `mac/a11y_mac.m` | `a11y.ultra` (`UiSemTree`, 48B `UiA11yNode`, `ui_sem_tree_diff`, `NSAccessibility` bridge) | M4 | Done |
+| Declarative native menu bar & context menus (`Menu`, wire encoder, macOS `NSMenu`) | `menu.blood`, `mac/shell_mac.m` | `menu.ultra` (`UiNativeMenu`, wire encode/decode, live `NSMenu` + `ffi_callback_ref` action dispatch) | M4 | Done |
+| Optional desktop services (open/save file dialogs, dock badge, `open_url`, `reveal_file`, notifications, clipboard files/PNG, Keychain) | `desktop/{desktop,cred,system,memory}.blood`, `desktop/mac/` | `platform/desktop.ultra` (`NSOpenPanel`/`NSSavePanel`, dock badge, `open_url`, `reveal_file`, clipboard PNG, `UiCredStore` + Keychain probe; notifications pending) | M4 | Partial |
 
 ## 7. `ui.kit` Widget Library (25 Widgets)
 

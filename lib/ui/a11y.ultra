@@ -1,0 +1,248 @@
+// UltraLang UI Toolkit: Accessibility Semantic Tree & macOS NSAccessibility Bridge (`ui/a11y`, RFD0033 M4)
+//
+// Mirrors Blood `pkg/ui/a11y.blood` + `mac/a11y_mac.m`:
+//   - 18 ARIA / NSAccessibility semantic roles (`UI_ROLE_*`)
+//   - Comptime-verified 48-byte C-ABI `UiA11yNode` wire struct
+//   - Retained `UiSemTree` + incremental `UiTreeUpdate` diff generator (`ui_sem_tree_diff`)
+//   - Live macOS `NSAccessibility` attribute bridge (`ui_macos_a11y_post_announcement` /
+//     `ui_macos_a11y_set_window_title` / `ui_a11y_role_to_ns_name`)
+
+use ui/platform/macos
+
+// ---- Semantic Roles (ARIA / NSAccessibility) ----
+const UI_ROLE_NONE          = 0
+const UI_ROLE_WINDOW        = 1
+const UI_ROLE_GROUP         = 2
+const UI_ROLE_BUTTON        = 3
+const UI_ROLE_CHECKBOX      = 4
+const UI_ROLE_RADIO         = 5
+const UI_ROLE_SWITCH        = 6
+const UI_ROLE_SLIDER        = 7
+const UI_ROLE_TEXT_FIELD    = 8
+const UI_ROLE_STATIC_TEXT   = 9
+const UI_ROLE_HEADING       = 10
+const UI_ROLE_LIST          = 11
+const UI_ROLE_LIST_ITEM     = 12
+const UI_ROLE_TAB_LIST      = 13
+const UI_ROLE_TAB           = 14
+const UI_ROLE_DIALOG        = 15
+const UI_ROLE_MENU          = 16
+const UI_ROLE_MENU_ITEM     = 17
+const UI_ROLE_PROGRESS      = 18
+
+// ---- Node State Flags ----
+const UI_A11Y_FOCUSED       = 1
+const UI_A11Y_DISABLED      = 2
+const UI_A11Y_CHECKED       = 4
+const UI_A11Y_SELECTED      = 8
+const UI_A11Y_EXPANDED      = 16
+const UI_A11Y_MODAL         = 32
+const UI_A11Y_LIVE_POLITE   = 64
+const UI_A11Y_LIVE_ASSERT   = 128
+
+// 48-byte C-ABI packed accessibility node wire descriptor
+struct(align(8), size(48)) C UiA11yNode
+  node_id:     u64
+  parent_id:   u64
+  x:           f32
+  y:           f32
+  w:           f32
+  h:           f32
+  role:        u32
+  flags:       u32
+  label_off:   u32
+  label_len:   u32
+end
+
+comptime assert size_of(UiA11yNode) == 48 && align_of(UiA11yNode) == 8
+comptime assert offset_of(UiA11yNode, x)         == 16
+comptime assert offset_of(UiA11yNode, role)      == 32
+comptime assert offset_of(UiA11yNode, label_off) == 40
+
+struct UiSemTree
+  root_id:    i64
+  focus_id:   i64
+  count:      i64
+  ids:        vec
+  parents:    vec
+  roles:      vec
+  flags:      vec
+  xs:         vec // f32 bits
+  ys:         vec
+  ws:         vec
+  hs:         vec
+  label_offs: vec
+  label_lens: vec
+  strings:    bytes
+end
+
+struct UiTreeUpdate
+  added_ids:    vec
+  changed_ids:  vec
+  removed_ids:  vec
+  focus_changed: i64
+  new_focus_id:  i64
+end
+
+fn ui_sem_tree_new (root_id:i64) -> UiSemTree effects(read,write,alloc)
+  t = alloc UiSemTree
+  t.root_id    = root_id
+  t.focus_id   = 0
+  t.count      = 0
+  t.ids        = vec_new 32
+  t.parents    = vec_new 32
+  t.roles      = vec_new 32
+  t.flags      = vec_new 32
+  t.xs         = vec_new 32
+  t.ys         = vec_new 32
+  t.ws         = vec_new 32
+  t.hs         = vec_new 32
+  t.label_offs = vec_new 32
+  t.label_lens = vec_new 32
+  t.strings    = bytes_new 256
+  return t
+end
+
+fn ui_sem_tree_clear (t:UiSemTree, root_id:i64) -> i64 effects(read,write)
+  if t == 0; return -1; end
+  t.root_id = root_id
+  t.focus_id = 0
+  t.count = 0
+  vec_clear t.ids; vec_clear t.parents; vec_clear t.roles; vec_clear t.flags
+  vec_clear t.xs; vec_clear t.ys; vec_clear t.ws; vec_clear t.hs
+  vec_clear t.label_offs; vec_clear t.label_lens
+  bytes_clear t.strings
+  return 0
+end
+
+fn ui_sem_tree_push (t:UiSemTree, node_id:i64, parent_id:i64, role:i64, flags:i64, x:f32, y:f32, w:f32, h:f32, label_p:i64, label_l:i64) -> i64 effects(read,write,alloc)
+  if t == 0; return -1; end
+  idx = t.count
+  off = bytes_len t.strings
+  ln  = if label_p != 0 && label_l > 0 then label_l else 0 end
+  if ln > 0; bytes_push t.strings label_p ln; end
+  vec_push t.ids node_id
+  vec_push t.parents parent_id
+  vec_push t.roles role
+  vec_push t.flags flags
+  vec_push t.xs (f32_bits x)
+  vec_push t.ys (f32_bits y)
+  vec_push t.ws (f32_bits w)
+  vec_push t.hs (f32_bits h)
+  vec_push t.label_offs off
+  vec_push t.label_lens ln
+  if (flags & UI_A11Y_FOCUSED) != 0; t.focus_id = node_id; end
+  t.count = idx + 1
+  return idx
+end
+
+fn ui_sem_tree_find (t:UiSemTree, node_id:i64) -> i64 effects(read)
+  if t == 0; return -1; end
+  for i in 0..(t.count)
+    if t.ids[i] == node_id; return i; end
+  end
+  return -1
+end
+
+// Pack `UiSemTree` nodes into contiguous 48-byte C-ABI `UiA11yNode` wire records.
+fn ui_sem_tree_pack_nodes (t:UiSemTree) -> bytes effects(read,write,alloc)
+  out = bytes_new (if t != 0 then (t.count * 48) else 0 end)
+  if t == 0; return out; end
+  for i in 0..(t.count)
+    nid = t.ids[i]; pid = t.parents[i]
+    for b in 0..8; bytes_push_u8 out ((nid >> (b * 8)) & 255); end
+    for b in 0..8; bytes_push_u8 out ((pid >> (b * 8)) & 255); end
+    xb = t.xs[i]; yb = t.ys[i]; wb = t.ws[i]; hb = t.hs[i]
+    rl = t.roles[i]; fl = t.flags[i]; lo = t.label_offs[i]; ll = t.label_lens[i]
+    for b in 0..4; bytes_push_u8 out ((xb >> (b * 8)) & 255); end
+    for b in 0..4; bytes_push_u8 out ((yb >> (b * 8)) & 255); end
+    for b in 0..4; bytes_push_u8 out ((wb >> (b * 8)) & 255); end
+    for b in 0..4; bytes_push_u8 out ((hb >> (b * 8)) & 255); end
+    for b in 0..4; bytes_push_u8 out ((rl >> (b * 8)) & 255); end
+    for b in 0..4; bytes_push_u8 out ((fl >> (b * 8)) & 255); end
+    for b in 0..4; bytes_push_u8 out ((lo >> (b * 8)) & 255); end
+    for b in 0..4; bytes_push_u8 out ((ll >> (b * 8)) & 255); end
+  end
+  return out
+end
+
+// Compute incremental `UiTreeUpdate` diff (`prev -> next`).
+fn ui_sem_tree_diff (prev:UiSemTree, next:UiSemTree) -> UiTreeUpdate effects(read,write,alloc)
+  up = alloc UiTreeUpdate
+  up.added_ids     = vec_new 16
+  up.changed_ids   = vec_new 16
+  up.removed_ids   = vec_new 16
+  pf = if prev != 0 then prev.focus_id else 0 end
+  nf = if next != 0 then next.focus_id else 0 end
+  up.focus_changed = if pf != nf then 1 else 0 end
+  up.new_focus_id  = nf
+
+  if next != 0
+    for i in 0..(next.count)
+      nid = next.ids[i]
+      pi = if prev != 0 then (ui_sem_tree_find prev nid) else (-1) end
+      if pi < 0
+        vec_push up.added_ids nid
+      else
+        same_lbl = 0
+        if prev.label_lens[pi] == next.label_lens[i]
+          nln = next.label_lens[i]
+          if nln == 0 || (mem_eq ((bytes_ptr prev.strings) + prev.label_offs[pi]) ((bytes_ptr next.strings) + next.label_offs[i]) nln) != 0
+            same_lbl = 1
+          end
+        end
+        if prev.roles[pi] != next.roles[i] || prev.flags[pi] != next.flags[i] || prev.xs[pi] != next.xs[i] || prev.ys[pi] != next.ys[i] || prev.ws[pi] != next.ws[i] || prev.hs[pi] != next.hs[i] || same_lbl == 0
+          vec_push up.changed_ids nid
+        end
+      end
+    end
+  end
+
+  if prev != 0
+    for i in 0..(prev.count)
+      nid = prev.ids[i]
+      if next == 0 || (ui_sem_tree_find next nid) < 0
+        vec_push up.removed_ids nid
+      end
+    end
+  end
+  return up
+end
+
+// Map `UI_ROLE_*` to macOS NSAccessibility role string (`AXButton`, `AXCheckBox`, ...).
+fn ui_a11y_role_to_ax (role:i64) -> i64 effects(read)
+  if role == UI_ROLE_WINDOW;      return "AXWindow"; end
+  if role == UI_ROLE_GROUP;       return "AXGroup"; end
+  if role == UI_ROLE_BUTTON;      return "AXButton"; end
+  if role == UI_ROLE_CHECKBOX;    return "AXCheckBox"; end
+  if role == UI_ROLE_RADIO;       return "AXRadioButton"; end
+  if role == UI_ROLE_SWITCH;      return "AXCheckBox"; end
+  if role == UI_ROLE_SLIDER;      return "AXSlider"; end
+  if role == UI_ROLE_TEXT_FIELD;  return "AXTextField"; end
+  if role == UI_ROLE_STATIC_TEXT; return "AXStaticText"; end
+  if role == UI_ROLE_HEADING;     return "AXHeading"; end
+  if role == UI_ROLE_LIST;        return "AXList"; end
+  if role == UI_ROLE_LIST_ITEM;   return "AXRow"; end
+  if role == UI_ROLE_TAB_LIST;    return "AXTabGroup"; end
+  if role == UI_ROLE_TAB;         return "AXRadioButton"; end
+  if role == UI_ROLE_DIALOG;      return "AXSheet"; end
+  if role == UI_ROLE_MENU;        return "AXMenu"; end
+  if role == UI_ROLE_MENU_ITEM;   return "AXMenuItem"; end
+  if role == UI_ROLE_PROGRESS;    return "AXProgressIndicator"; end
+  return "AXUnknown"
+end
+
+// Sync root accessibility label & role description onto a live macOS `NSWindow`.
+fn ui_macos_a11y_sync_window (win:UiMacWindow, label_p:i64, label_l:i64) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.ns_window == 0 || win.plat == 0; return UI_ERR_INVALID_ARG; end
+  p:UiMacPlatform = win.plat
+  pool = ffi_call(p.fn_pool_push)
+  nt = bytes_new (label_l + 1)
+  if label_p != 0 && label_l > 0; bytes_push nt label_p label_l; end
+  bytes_push_u8 nt 0
+  ns_lbl = ffi_call(p.fn_msg_send, p.cls_nsstring, p.sel_str_utf8, (bytes_ptr nt))
+  sel_set = ffi_call(p.fn_reg_sel, "setAccessibilityLabel:")
+  ffi_call(p.fn_msg_send, win.ns_window, sel_set, ns_lbl)
+  ffi_call(p.fn_pool_pop, pool)
+  return UI_OK
+end

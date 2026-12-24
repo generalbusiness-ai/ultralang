@@ -1,0 +1,340 @@
+// UltraLang UI Toolkit: Declarative Native Menu Bar & Context Menus (`ui/menu`, RFD0033 M4)
+//
+// Mirrors Blood `pkg/ui/menu.blood` + `mac/shell_mac.m`:
+//   - Pure-UltraLang declarative `UiMenu` / `UiMenuItem` model (items, separators, submenus,
+//     keyboard equivalents, modifier masks, checked/disabled flags, action tags)
+//   - Deterministic binary wire encoder & decoder (`ui_menu_encode` / `ui_menu_decode`)
+//   - Live macOS AppKit `NSMenu` / `NSMenuItem` materializer (`ui_macos_menu_build`,
+//     `ui_macos_menu_set_main`) backed by W^X `ffi_callback_ref` action dispatch!
+
+use ui/event
+use ui/platform/macos
+
+const UI_MENU_ITEM_ACTION    = 0
+const UI_MENU_ITEM_SEPARATOR = 1
+const UI_MENU_ITEM_SUBMENU   = 2
+
+const UI_MENU_FLAG_DISABLED  = 1
+const UI_MENU_FLAG_CHECKED   = 2
+
+struct UiNativeMenuItem
+  kind:      i64 // UI_MENU_ITEM_*
+  tag:       i64 // app action msg_tag
+  flags:     i64 // UI_MENU_FLAG_*
+  mods:      i64 // UI_MOD_*
+  key_equiv: bytes
+  title:     bytes
+  submenu:   i64 // UiNativeMenu (when kind == UI_MENU_ITEM_SUBMENU)
+end
+
+struct UiNativeMenu
+  title: bytes
+  items: vec // vec<UiNativeMenuItem>
+end
+
+fn ui_native_menu_new (title_p:i64, title_l:i64) -> UiNativeMenu effects(read,write,alloc)
+  m = alloc UiNativeMenu
+  m.title = bytes_new (if title_l > 0 then title_l else 8 end)
+  if title_p != 0 && title_l > 0; bytes_push m.title title_p title_l; end
+  m.items = vec_new 8
+  return m
+end
+
+fn ui_native_menu_add_item (m:UiNativeMenu, title_p:i64, title_l:i64, key_p:i64, key_l:i64, mods:i64, tag:i64, flags:i64) -> UiNativeMenuItem effects(read,write,alloc)
+  if m == 0; return 0; end
+  it = alloc UiNativeMenuItem
+  it.kind      = UI_MENU_ITEM_ACTION
+  it.tag       = tag
+  it.flags     = flags
+  it.mods      = mods
+  it.title     = bytes_new (if title_l > 0 then title_l else 4 end)
+  if title_p != 0 && title_l > 0; bytes_push it.title title_p title_l; end
+  it.key_equiv = bytes_new (if key_l > 0 then key_l else 2 end)
+  if key_p != 0 && key_l > 0; bytes_push it.key_equiv key_p key_l; end
+  it.submenu   = 0
+  vec_push m.items it
+  return it
+end
+
+fn ui_native_menu_add_separator (m:UiNativeMenu) -> UiNativeMenuItem effects(read,write,alloc)
+  if m == 0; return 0; end
+  it = alloc UiNativeMenuItem
+  it.kind      = UI_MENU_ITEM_SEPARATOR
+  it.tag       = 0
+  it.flags     = 0
+  it.mods      = 0
+  it.title     = bytes_new 0
+  it.key_equiv = bytes_new 0
+  it.submenu   = 0
+  vec_push m.items it
+  return it
+end
+
+fn ui_native_menu_add_submenu (m:UiNativeMenu, sub:UiNativeMenu) -> UiNativeMenuItem effects(read,write,alloc)
+  if m == 0 || sub == 0; return 0; end
+  it = alloc UiNativeMenuItem
+  it.kind      = UI_MENU_ITEM_SUBMENU
+  it.tag       = 0
+  it.flags     = 0
+  it.mods      = 0
+  it.title     = bytes_new (bytes_len sub.title)
+  if (bytes_len sub.title) > 0; bytes_push it.title (bytes_ptr sub.title) (bytes_len sub.title); end
+  it.key_equiv = bytes_new 0
+  it.submenu   = sub
+  vec_push m.items it
+  return it
+end
+
+fn ui_native_menu_item_count (m:UiNativeMenu) -> i64 effects(read)
+  if m == 0; return 0; end
+  return vec_len m.items
+end
+
+// =============================================================================
+// 1. Deterministic Binary Wire Encoder & Decoder
+// =============================================================================
+
+fn __um_w_u32 (b:bytes, v:i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 b (v & 255)
+  bytes_push_u8 b ((v >> 8) & 255)
+  bytes_push_u8 b ((v >> 16) & 255)
+  bytes_push_u8 b ((v >> 24) & 255)
+  return 0
+end
+
+fn __um_w_str (b:bytes, s:bytes) -> i64 effects(read,write,alloc)
+  n = if s != 0 then (bytes_len s) else 0 end
+  __um_w_u32 b n
+  if n > 0; bytes_push b (bytes_ptr s) n; end
+  return 0
+end
+
+fn __um_r_u32 (b:bytes, pos:i64[]) -> i64 effects(read,write)
+  o = pos[0]
+  if o + 4 > (bytes_len b); return -1; end
+  v = (b[o] & 255) | ((b[o + 1] & 255) << 8) | ((b[o + 2] & 255) << 16) | ((b[o + 3] & 255) << 24)
+  pos[0] = o + 4
+  return v
+end
+
+fn __um_encode_rec (m:UiNativeMenu, out:bytes, depth:i64) -> i64 effects(read,write,alloc)
+  if m == 0 || depth > 16; return -1; end
+  __um_w_str out m.title
+  n = vec_len m.items
+  __um_w_u32 out n
+  for i in 0..n
+    it:UiNativeMenuItem = m.items[i]
+    bytes_push_u8 out (it.kind & 255)
+    __um_w_u32 out it.tag
+    __um_w_u32 out it.flags
+    __um_w_u32 out it.mods
+    __um_w_str out it.title
+    __um_w_str out it.key_equiv
+    if it.kind == UI_MENU_ITEM_SUBMENU && it.submenu != 0
+      sub:UiNativeMenu = it.submenu
+      __um_encode_rec sub out (depth + 1)
+    end
+  end
+  return 0
+end
+
+// Wire format: magic "UMNU" (4 B) + version u32 (1) + recursive menu tree.
+fn ui_native_menu_encode (m:UiNativeMenu) -> bytes effects(read,write,alloc)
+  out = bytes_new 256
+  if m == 0; return out; end
+  bytes_push out "UMNU" 4
+  __um_w_u32 out 1
+  __um_encode_rec m out 0
+  return out
+end
+
+fn __um_decode_rec (b:bytes, pos:i64[], depth:i64) -> UiNativeMenu effects(read,write,alloc)
+  if depth > 16; return 0; end
+  tlen = __um_r_u32 b pos
+  if tlen < 0 || pos[0] + tlen > (bytes_len b); return 0; end
+  m:UiNativeMenu = ui_native_menu_new ((bytes_ptr b) + pos[0]) tlen
+  pos[0] = pos[0] + tlen
+  cnt = __um_r_u32 b pos
+  if cnt < 0 || cnt > 1024; return 0; end
+  for i in 0..cnt
+    if pos[0] >= (bytes_len b); return 0; end
+    knd = b[pos[0]] & 255
+    pos[0] = pos[0] + 1
+    tg  = __um_r_u32 b pos
+    fl  = __um_r_u32 b pos
+    md  = __um_r_u32 b pos
+    il  = __um_r_u32 b pos
+    if il < 0 || pos[0] + il > (bytes_len b); return 0; end
+    ip = (bytes_ptr b) + pos[0]
+    pos[0] = pos[0] + il
+    kl = __um_r_u32 b pos
+    if kl < 0 || pos[0] + kl > (bytes_len b); return 0; end
+    kp = (bytes_ptr b) + pos[0]
+    pos[0] = pos[0] + kl
+    if knd == UI_MENU_ITEM_SEPARATOR
+      ui_native_menu_add_separator m
+    elif knd == UI_MENU_ITEM_SUBMENU
+      sub:UiNativeMenu = __um_decode_rec b pos (depth + 1)
+      if sub == 0; return 0; end
+      ui_native_menu_add_submenu m sub
+    else
+      ui_native_menu_add_item m ip il kp kl md tg fl
+    end
+  end
+  return m
+end
+
+fn ui_native_menu_decode (b:bytes) -> UiNativeMenu effects(read,write,alloc)
+  if b == 0 || (bytes_len b) < 8; return 0; end
+  if (mem_eq (bytes_ptr b) "UMNU" 4) == 0; return 0; end
+  pos = array i64 1
+  pos[0] = 4
+  ver = __um_r_u32 b pos
+  if ver != 1; return 0; end
+  return __um_decode_rec b pos 0
+end
+
+// =============================================================================
+// 2. Live macOS AppKit `NSMenu` / `NSMenuItem` Materializer (`ffi_callback_ref`)
+// =============================================================================
+
+reg _uimn_action_fn  = 0
+reg _uimn_action_ctx = 0
+reg _uimn_last_tag   = 0
+reg _uimn_plat_ref   = 0
+
+fn __uimn_imp_on_action (self_id:i64, sel_id:i64, sender:i64) -> i64 effects(read,write,alloc,io,state)
+  p_raw = reg_get _uimn_plat_ref
+  tg = 0
+  if p_raw != 0 && sender != 0
+    p:UiMacPlatform = p_raw
+    sel_tag = ffi_call(p.fn_reg_sel, "tag")
+    tg = ffi_call(p.fn_msg_send, sender, sel_tag)
+  end
+  reg_set _uimn_last_tag tg
+  af = reg_get _uimn_action_fn
+  if af != 0
+    call_ind af (reg_get _uimn_action_ctx) tg
+  end
+  return 0
+end
+
+fn __uimn_nsstr_b (p:UiMacPlatform, b:bytes) -> i64 effects(read,write,alloc,io)
+  n = if b != 0 then (bytes_len b) else 0 end
+  nt = bytes_new (n + 1)
+  if n > 0; bytes_push nt (bytes_ptr b) n; end
+  bytes_push_u8 nt 0
+  return ffi_call(p.fn_msg_send, p.cls_nsstring, p.sel_str_utf8, (bytes_ptr nt))
+end
+
+fn __uimn_mods_to_ns (mods:i64) -> i64 effects(pure)
+  ns = 0
+  if (mods & UI_MOD_SHIFT) != 0; ns = ns | (1 << 17); end
+  if (mods & UI_MOD_CTRL)  != 0; ns = ns | (1 << 18); end
+  if (mods & UI_MOD_ALT)   != 0; ns = ns | (1 << 19); end
+  if (mods & UI_MOD_META)  != 0; ns = ns | (1 << 20); end
+  return ns
+end
+
+fn __uimn_ensure_target (p:UiMacPlatform) -> i64 effects(read,write,alloc,io,state)
+  if p == 0 || p.h_objc == 0; return 0; end
+  cls = ffi_call(p.fn_get_class, "UltraUiMenuTarget")
+  if cls == 0
+    fn_ap = dl_sym(p.h_objc, "objc_allocateClassPair")
+    fn_am = dl_sym(p.h_objc, "class_addMethod")
+    fn_rp = dl_sym(p.h_objc, "objc_registerClassPair")
+    ns_obj = ffi_call(p.fn_get_class, "NSObject")
+    if fn_ap == 0 || fn_am == 0 || fn_rp == 0 || ns_obj == 0; return 0; end
+    cls = ffi_call(fn_ap, ns_obj, "UltraUiMenuTarget", 0)
+    if cls == 0; return 0; end
+    imp = ffi_callback_ref(__uimn_imp_on_action)
+    if imp == 0; return 0; end
+    ffi_call(fn_am, cls, (ffi_call(p.fn_reg_sel, "ultraMenuAction:")), imp, "v@:@")
+    ffi_call(fn_rp, cls)
+  end
+  return ffi_call(p.fn_msg_send, ffi_call(p.fn_msg_send, cls, p.sel_alloc), p.sel_init)
+end
+
+// Build a live AppKit `NSMenu` tree from `m`. Returns the `NSMenu*` pointer (or 0 if unavailable).
+fn ui_macos_menu_build (p:UiMacPlatform, m:UiNativeMenu, target_obj:i64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || m == 0 || p.fn_get_class == 0; return 0; end
+  cls_menu = ffi_call(p.fn_get_class, "NSMenu")
+  cls_item = ffi_call(p.fn_get_class, "NSMenuItem")
+  if cls_menu == 0 || cls_item == 0; return 0; end
+
+  pool = ffi_call(p.fn_pool_push)
+  sel_init_t  = ffi_call(p.fn_reg_sel, "initWithTitle:")
+  sel_init_mi = ffi_call(p.fn_reg_sel, "initWithTitle:action:keyEquivalent:")
+  sel_sep     = ffi_call(p.fn_reg_sel, "separatorItem")
+  sel_add     = ffi_call(p.fn_reg_sel, "addItem:")
+  sel_set_sub = ffi_call(p.fn_reg_sel, "setSubmenu:")
+  sel_set_tag = ffi_call(p.fn_reg_sel, "setTag:")
+  sel_set_tgt = ffi_call(p.fn_reg_sel, "setTarget:")
+  sel_set_en  = ffi_call(p.fn_reg_sel, "setEnabled:")
+  sel_set_st  = ffi_call(p.fn_reg_sel, "setState:")
+  sel_set_km  = ffi_call(p.fn_reg_sel, "setKeyEquivalentModifierMask:")
+  sel_set_ae  = ffi_call(p.fn_reg_sel, "setAutoenablesItems:")
+  sel_act     = ffi_call(p.fn_reg_sel, "ultraMenuAction:")
+
+  ns_t = __uimn_nsstr_b p m.title
+  ns_menu = ffi_call(p.fn_msg_send, ffi_call(p.fn_msg_send, cls_menu, p.sel_alloc), sel_init_t, ns_t)
+  if ns_menu == 0
+    ffi_call(p.fn_pool_pop, pool)
+    return 0
+  end
+  ffi_call(p.fn_msg_send, ns_menu, sel_set_ae, 0)
+
+  n = vec_len m.items
+  for i in 0..n
+    it:UiNativeMenuItem = m.items[i]
+    if it.kind == UI_MENU_ITEM_SEPARATOR
+      sep = ffi_call(p.fn_msg_send, cls_item, sel_sep)
+      if sep != 0; ffi_call(p.fn_msg_send, ns_menu, sel_add, sep); end
+    elif it.kind == UI_MENU_ITEM_SUBMENU && it.submenu != 0
+      sub_m:UiNativeMenu = it.submenu
+      ns_sub = ui_macos_menu_build p sub_m target_obj
+      ns_it_t = __uimn_nsstr_b p it.title
+      ns_eq   = __uimn_nsstr_b p (bytes_new 0)
+      mi = ffi_call(p.fn_msg_send, ffi_call(p.fn_msg_send, cls_item, p.sel_alloc), sel_init_mi, ns_it_t, 0, ns_eq)
+      if mi != 0
+        if ns_sub != 0; ffi_call(p.fn_msg_send, mi, sel_set_sub, ns_sub); end
+        ffi_call(p.fn_msg_send, ns_menu, sel_add, mi)
+      end
+    else
+      ns_it_t = __uimn_nsstr_b p it.title
+      ns_eq   = __uimn_nsstr_b p it.key_equiv
+      act_sel = if target_obj != 0 then sel_act else 0 end
+      mi = ffi_call(p.fn_msg_send, ffi_call(p.fn_msg_send, cls_item, p.sel_alloc), sel_init_mi, ns_it_t, act_sel, ns_eq)
+      if mi != 0
+        ffi_call(p.fn_msg_send, mi, sel_set_tag, it.tag)
+        if target_obj != 0; ffi_call(p.fn_msg_send, mi, sel_set_tgt, target_obj); end
+        if it.mods != 0; ffi_call(p.fn_msg_send, mi, sel_set_km, (__uimn_mods_to_ns it.mods)); end
+        ffi_call(p.fn_msg_send, mi, sel_set_en, (if (it.flags & UI_MENU_FLAG_DISABLED) != 0 then 0 else 1 end))
+        ffi_call(p.fn_msg_send, mi, sel_set_st, (if (it.flags & UI_MENU_FLAG_CHECKED)  != 0 then 1 else 0 end))
+        ffi_call(p.fn_msg_send, ns_menu, sel_add, mi)
+      end
+    end
+  end
+
+  ffi_call(p.fn_pool_pop, pool)
+  return ns_menu
+end
+
+// Install `m` as `[NSApp setMainMenu:]` with W^X `ffi_callback_ref` action handler `on_action_fn(ctx, tag)`.
+// Returns the live `NSMenu*` pointer (or 0 if unavailable).
+fn ui_macos_menu_set_main (p:UiMacPlatform, m:UiNativeMenu, on_action_fn:i64, user_ctx:i64) -> i64 effects(read,write,alloc,io,state)
+  if p == 0 || m == 0; return 0; end
+  if p.ns_app == 0 && p.cls_nsapp != 0
+    p.ns_app = ffi_call(p.fn_msg_send, p.cls_nsapp, p.sel_shared_app)
+  end
+  if p.ns_app == 0; return 0; end
+  reg_set _uimn_plat_ref p
+  reg_set _uimn_action_fn on_action_fn
+  reg_set _uimn_action_ctx user_ctx
+  tgt = __uimn_ensure_target p
+  ns_menu = ui_macos_menu_build p m tgt
+  if ns_menu == 0; return 0; end
+  sel_set_mm = ffi_call(p.fn_reg_sel, "setMainMenu:")
+  ffi_call(p.fn_msg_send, p.ns_app, sel_set_mm, ns_menu)
+  return ns_menu
+end

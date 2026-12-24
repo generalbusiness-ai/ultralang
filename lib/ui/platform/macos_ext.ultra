@@ -1,0 +1,471 @@
+// UltraLang UI Toolkit: macOS M3/M4 Platform Extensions (`ui/platform/macos_ext`, RFD0033 M3/M4)
+//
+// 100% pure UltraLang (`dl_open`/`dl_sym`/`ffi_call`/`ffi_call_fp`/`ffi_callback_ref`, zero `.m`/`.c`).
+// Extends `ui/platform/macos` with:
+//   - Clipboard (`NSPasteboard`: general + isolated named pasteboards, UTF-8 text get/set)
+//   - Cursor shapes (`NSCursor`: arrow, ibeam, pointer, crosshair, resize EW/NS, open/closed hand, not-allowed)
+//   - Fullscreen toggle & query (`toggleFullScreen:`, `NSWindowStyleMaskFullScreen`)
+//   - Haptic feedback (`NSHapticFeedbackManager`: generic, alignment, level-change)
+//   - `SurfaceMode` (`Normal`, `FloatingPanel`, `OverlayHud`) + `set_overlay_hits` (`ignoresMouseEvents`)
+//   - Live `NSWindowDelegate` trampoline via W^X `ffi_callback_ref` (`windowDidResize:`,
+//     `windowWillClose:`, `windowDidBecomeKey:`, `windowDidResignKey:`) for modal live-resize relayout!
+
+use ui/event
+use ui/platform/macos
+
+// ---- Cursor shape constants ----
+const UI_CURSOR_ARROW       = 0
+const UI_CURSOR_IBEAM       = 1
+const UI_CURSOR_POINTER     = 2
+const UI_CURSOR_CROSSHAIR   = 3
+const UI_CURSOR_RESIZE_EW   = 4
+const UI_CURSOR_RESIZE_NS   = 5
+const UI_CURSOR_OPEN_HAND   = 6
+const UI_CURSOR_CLOSED_HAND = 7
+const UI_CURSOR_NOT_ALLOWED = 8
+
+// ---- Haptic feedback patterns (NSHapticFeedbackPattern) ----
+const UI_HAPTIC_GENERIC      = 0
+const UI_HAPTIC_ALIGNMENT    = 1
+const UI_HAPTIC_LEVEL_CHANGE = 2
+
+// ---- SurfaceMode & NSWindowLevel constants (M4) ----
+const UI_SURFACE_NORMAL         = 0
+const UI_SURFACE_FLOATING_PANEL = 1
+const UI_SURFACE_OVERLAY_HUD    = 2
+
+const _NS_LEVEL_NORMAL   = 0
+const _NS_LEVEL_FLOATING = 3
+const _NS_LEVEL_STATUS   = 25
+const _NS_MASK_FULLSCREEN = 16384 // 1 << 14 (NSWindowStyleMaskFullScreen)
+
+// ---- Shared NSWindowDelegate trampoline state (active delegate registry) ----
+// Stored in module registers so W^X `ffi_callback_ref` ObjC IMPs can safely route
+// `windowDidResize:` / `windowWillClose:` / key-focus callbacks back to the exact `UiMacWindowDelegate`.
+reg _uime_active_del    = 0
+reg _uime_resize_count  = 0
+reg _uime_close_count   = 0
+reg _uime_focus_events  = 0
+
+struct UiMacWindowDelegate
+  plat:           UiMacPlatform
+  win:            UiMacWindow
+  objc_delegate:  i64
+  on_resize_fn:   i64 // pure fn_ref (ctx, new_w, new_h) -> i64
+  on_close_fn:    i64 // pure fn_ref (ctx) -> i64
+  user_ctx:       i64
+  last_w:         i64
+  last_h:         i64
+  is_key:         i64
+  resize_count:   i64
+  close_count:    i64
+end
+
+fn __uime_nsstr (p:UiMacPlatform, ptr:i64, n:i64) -> i64 effects(read,write,alloc,io)
+  nt = bytes_new (n + 1)
+  if ptr != 0 && n > 0; bytes_push nt ptr n; end
+  bytes_push_u8 nt 0
+  return ffi_call(p.fn_msg_send, p.cls_nsstring, p.sel_str_utf8, (bytes_ptr nt))
+end
+
+// =============================================================================
+// 1. Clipboard (`NSPasteboard`)
+// =============================================================================
+
+// Return `[NSPasteboard generalPasteboard]` (0 on non-macOS).
+fn ui_macos_pasteboard_general (p:UiMacPlatform) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.fn_get_class == 0; return 0; end
+  cls_pb = ffi_call(p.fn_get_class, "NSPasteboard")
+  if cls_pb == 0; return 0; end
+  sel_gp = ffi_call(p.fn_reg_sel, "generalPasteboard")
+  return ffi_call(p.fn_msg_send, cls_pb, sel_gp)
+end
+
+// Return `[NSPasteboard pasteboardWithName:...]` (isolated pasteboard for safe tests).
+fn ui_macos_pasteboard_named (p:UiMacPlatform, name_p:i64, name_l:i64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.fn_get_class == 0 || name_p == 0 || name_l <= 0; return 0; end
+  cls_pb = ffi_call(p.fn_get_class, "NSPasteboard")
+  if cls_pb == 0; return 0; end
+  pool = ffi_call(p.fn_pool_push)
+  sel_pw = ffi_call(p.fn_reg_sel, "pasteboardWithName:")
+  ns_name = __uime_nsstr p name_p name_l
+  pb = ffi_call(p.fn_msg_send, cls_pb, sel_pw, ns_name)
+  ffi_call(p.fn_pool_pop, pool)
+  return pb
+end
+
+fn ui_macos_pasteboard_set_text (p:UiMacPlatform, pb:i64, text_p:i64, text_l:i64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || pb == 0; return UI_ERR_INVALID_ARG; end
+  pool = ffi_call(p.fn_pool_push)
+  sel_clr = ffi_call(p.fn_reg_sel, "clearContents")
+  sel_set = ffi_call(p.fn_reg_sel, "setString:forType:")
+  ffi_call(p.fn_msg_send, pb, sel_clr)
+  ns_val  = __uime_nsstr p text_p text_l
+  ns_type = __uime_nsstr p "public.utf8-plain-text" 22
+  ok = ffi_call(p.fn_msg_send, pb, sel_set, ns_val, ns_type)
+  ffi_call(p.fn_pool_pop, pool)
+  return if (ok & 1) != 0 then UI_OK else UI_ERR_UNSUPPORTED end
+end
+
+fn ui_macos_pasteboard_get_text (p:UiMacPlatform, pb:i64, out:bytes) -> i64 effects(read,write,alloc,io)
+  if p == 0 || pb == 0 || out == 0; return -1; end
+  bytes_clear out
+  pool = ffi_call(p.fn_pool_push)
+  sel_get = ffi_call(p.fn_reg_sel, "stringForType:")
+  ns_type = __uime_nsstr p "public.utf8-plain-text" 22
+  ns_s = ffi_call(p.fn_msg_send, pb, sel_get, ns_type)
+  if ns_s != 0
+    cs = ffi_call(p.fn_msg_send, ns_s, p.sel_utf8)
+    if cs != 0
+      n = str_len cs
+      if n > 0; bytes_push out cs n; end
+    end
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return bytes_len out
+end
+
+fn ui_macos_clipboard_set_text (p:UiMacPlatform, text_p:i64, text_l:i64) -> i64 effects(read,write,alloc,io)
+  pb = ui_macos_pasteboard_general p
+  if pb == 0; return UI_ERR_UNSUPPORTED; end
+  return ui_macos_pasteboard_set_text p pb text_p text_l
+end
+
+fn ui_macos_clipboard_get_text (p:UiMacPlatform, out:bytes) -> i64 effects(read,write,alloc,io)
+  pb = ui_macos_pasteboard_general p
+  if pb == 0; return -1; end
+  return ui_macos_pasteboard_get_text p pb out
+end
+
+// =============================================================================
+// 2. Cursor Shapes (`NSCursor`), Fullscreen Toggle, Haptics & `SurfaceMode`
+// =============================================================================
+
+fn ui_macos_set_cursor (p:UiMacPlatform, cursor_kind:i64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.fn_get_class == 0; return UI_ERR_UNSUPPORTED; end
+  if p.ns_app == 0 && p.cls_nsapp != 0 && (ui_macos_has_window_server p) != 0
+    p.ns_app = ffi_call(p.fn_msg_send, p.cls_nsapp, p.sel_shared_app)
+  end
+  cls_cur = ffi_call(p.fn_get_class, "NSCursor")
+  if cls_cur == 0; return UI_ERR_UNSUPPORTED; end
+  sel_name = "arrowCursor"
+  if cursor_kind == UI_CURSOR_IBEAM;           sel_name = "IBeamCursor"
+  elif cursor_kind == UI_CURSOR_POINTER;       sel_name = "pointingHandCursor"
+  elif cursor_kind == UI_CURSOR_CROSSHAIR;     sel_name = "crosshairCursor"
+  elif cursor_kind == UI_CURSOR_RESIZE_EW;     sel_name = "resizeLeftRightCursor"
+  elif cursor_kind == UI_CURSOR_RESIZE_NS;     sel_name = "resizeUpDownCursor"
+  elif cursor_kind == UI_CURSOR_OPEN_HAND;     sel_name = "openHandCursor"
+  elif cursor_kind == UI_CURSOR_CLOSED_HAND;   sel_name = "closedHandCursor"
+  elif cursor_kind == UI_CURSOR_NOT_ALLOWED;   sel_name = "operationNotAllowedCursor"
+  end
+  pool = ffi_call(p.fn_pool_push)
+  sel_k   = ffi_call(p.fn_reg_sel, sel_name)
+  sel_set = ffi_call(p.fn_reg_sel, "set")
+  cur = ffi_call(p.fn_msg_send, cls_cur, sel_k)
+  rc = UI_ERR_UNSUPPORTED
+  if cur != 0
+    ffi_call(p.fn_msg_send, cur, sel_set)
+    rc = UI_OK
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return rc
+end
+
+fn ui_macos_window_is_fullscreen (win:UiMacWindow) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.ns_window == 0 || win.plat == 0; return 0; end
+  p:UiMacPlatform = win.plat
+  sel_sm = ffi_call(p.fn_reg_sel, "styleMask")
+  sm = ffi_call(p.fn_msg_send, win.ns_window, sel_sm)
+  return if (sm & _NS_MASK_FULLSCREEN) != 0 then 1 else 0 end
+end
+
+fn ui_macos_window_toggle_fullscreen (win:UiMacWindow) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.ns_window == 0 || win.plat == 0; return UI_ERR_INVALID_ARG; end
+  p:UiMacPlatform = win.plat
+  sel_tf = ffi_call(p.fn_reg_sel, "toggleFullScreen:")
+  ffi_call(p.fn_msg_send, win.ns_window, sel_tf, 0)
+  return UI_OK
+end
+
+fn ui_macos_haptic (p:UiMacPlatform, pattern:i64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.fn_get_class == 0; return UI_ERR_UNSUPPORTED; end
+  cls_hm = ffi_call(p.fn_get_class, "NSHapticFeedbackManager")
+  if cls_hm == 0; return UI_ERR_UNSUPPORTED; end
+  pool = ffi_call(p.fn_pool_push)
+  sel_dp = ffi_call(p.fn_reg_sel, "defaultPerformer")
+  sel_pf = ffi_call(p.fn_reg_sel, "performFeedbackPattern:performanceTime:")
+  perf = ffi_call(p.fn_msg_send, cls_hm, sel_dp)
+  rc = UI_ERR_UNSUPPORTED
+  if perf != 0
+    pat = if pattern >= 0 && pattern <= 2 then pattern else 0 end
+    ffi_call(p.fn_msg_send, perf, sel_pf, pat, 0)
+    rc = UI_OK
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return rc
+end
+
+// Configure macOS SurfaceMode (`Normal`, `FloatingPanel`, `OverlayHud`) & window level (M4).
+fn ui_macos_window_set_surface_mode (win:UiMacWindow, mode:i64) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.ns_window == 0 || win.plat == 0; return UI_ERR_INVALID_ARG; end
+  p:UiMacPlatform = win.plat
+  sel_lvl  = ffi_call(p.fn_reg_sel, "setLevel:")
+  sel_hide = ffi_call(p.fn_reg_sel, "setHidesOnDeactivate:")
+  sel_shd  = ffi_call(p.fn_reg_sel, "setHasShadow:")
+  if mode == UI_SURFACE_FLOATING_PANEL
+    ffi_call(p.fn_msg_send, win.ns_window, sel_lvl, _NS_LEVEL_FLOATING)
+    ffi_call(p.fn_msg_send, win.ns_window, sel_hide, 0)
+    ffi_call(p.fn_msg_send, win.ns_window, sel_shd, 1)
+  elif mode == UI_SURFACE_OVERLAY_HUD
+    ffi_call(p.fn_msg_send, win.ns_window, sel_lvl, _NS_LEVEL_STATUS)
+    ffi_call(p.fn_msg_send, win.ns_window, sel_hide, 0)
+    ffi_call(p.fn_msg_send, win.ns_window, sel_shd, 0)
+  else
+    ffi_call(p.fn_msg_send, win.ns_window, sel_lvl, _NS_LEVEL_NORMAL)
+    ffi_call(p.fn_msg_send, win.ns_window, sel_hide, 0)
+    ffi_call(p.fn_msg_send, win.ns_window, sel_shd, 1)
+  end
+  return UI_OK
+end
+
+fn ui_macos_window_get_level (win:UiMacWindow) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.ns_window == 0 || win.plat == 0; return 0; end
+  p:UiMacPlatform = win.plat
+  sel_lv = ffi_call(p.fn_reg_sel, "level")
+  return ffi_call(p.fn_msg_send, win.ns_window, sel_lv)
+end
+
+// Control overlay mouse pass-through (`ignoresMouseEvents`: 1 = click-through, 0 = interactive).
+fn ui_macos_window_set_overlay_hits (win:UiMacWindow, pass_through:i64) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.ns_window == 0 || win.plat == 0; return UI_ERR_INVALID_ARG; end
+  p:UiMacPlatform = win.plat
+  sel_ig = ffi_call(p.fn_reg_sel, "setIgnoresMouseEvents:")
+  ffi_call(p.fn_msg_send, win.ns_window, sel_ig, (if pass_through != 0 then 1 else 0 end))
+  return UI_OK
+end
+
+fn ui_macos_window_get_overlay_hits (win:UiMacWindow) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.ns_window == 0 || win.plat == 0; return 0; end
+  p:UiMacPlatform = win.plat
+  sel_ig = ffi_call(p.fn_reg_sel, "ignoresMouseEvents")
+  return (ffi_call(p.fn_msg_send, win.ns_window, sel_ig)) & 1
+end
+
+// =============================================================================
+// 3. Live `NSWindowDelegate` Trampoline via W^X `ffi_callback_ref` (M3)
+// =============================================================================
+
+fn __uime_imp_did_resize (self_id:i64, sel_id:i64, notif:i64) -> i64 effects(read,write,alloc,io,state)
+  reg_set _uime_resize_count ((reg_get _uime_resize_count) + 1)
+  d_raw = reg_get _uime_active_del
+  if d_raw == 0; return 0; end
+  d:UiMacWindowDelegate = d_raw
+  d.resize_count = d.resize_count + 1
+  w:UiMacWindow = d.win
+  p:UiMacPlatform = d.plat
+  if w != 0 && p != 0 && w.content_view != 0
+    ia = p.iargs; fo = p.fout
+    ia[0] = w.content_view
+    ia[1] = p.sel_bounds
+    ffi_call_fp(p.fn_msg_send, ia, 2, 0, 0, fo)
+    bw = i64_from_f64 (f64_from_bits fo[2])
+    bh = i64_from_f64 (f64_from_bits fo[3])
+    if bw > 0 && bh > 0
+      w.width  = bw
+      w.height = bh
+      w.redraw_requested = 1
+      d.last_w = bw
+      d.last_h = bh
+    end
+  end
+  if d.on_resize_fn != 0
+    call_ind d.on_resize_fn d.user_ctx d.last_w d.last_h
+  end
+  return 0
+end
+
+fn __uime_imp_will_close (self_id:i64, sel_id:i64, notif:i64) -> i64 effects(read,write,alloc,io,state)
+  reg_set _uime_close_count ((reg_get _uime_close_count) + 1)
+  d_raw = reg_get _uime_active_del
+  if d_raw == 0; return 0; end
+  d:UiMacWindowDelegate = d_raw
+  d.close_count = d.close_count + 1
+  w:UiMacWindow = d.win
+  if w != 0; w.closed = 1; end
+  if d.on_close_fn != 0
+    call_ind d.on_close_fn d.user_ctx
+  end
+  return 0
+end
+
+fn __uime_imp_become_key (self_id:i64, sel_id:i64, notif:i64) -> i64 effects(read,write,state)
+  reg_set _uime_focus_events ((reg_get _uime_focus_events) + 1)
+  d_raw = reg_get _uime_active_del
+  if d_raw != 0
+    d:UiMacWindowDelegate = d_raw
+    d.is_key = 1
+  end
+  return 0
+end
+
+fn __uime_imp_resign_key (self_id:i64, sel_id:i64, notif:i64) -> i64 effects(read,write,state)
+  reg_set _uime_focus_events ((reg_get _uime_focus_events) + 1)
+  d_raw = reg_get _uime_active_del
+  if d_raw != 0
+    d:UiMacWindowDelegate = d_raw
+    d.is_key = 0
+  end
+  return 0
+end
+
+// Install a live `NSWindowDelegate` on `win` backed by W^X `ffi_callback_ref` IMP trampolines.
+// Fires synchronously during AppKit live-resize (`windowDidResize:`), close (`windowWillClose:`),
+// and focus transitions (`windowDidBecomeKey:` / `windowDidResignKey:`).
+fn ui_macos_window_install_delegate (win:UiMacWindow, on_resize_fn:i64, on_close_fn:i64, user_ctx:i64) -> UiMacWindowDelegate effects(read,write,alloc,io,state)
+  if win == 0 || win.ns_window == 0 || win.plat == 0; return 0; end
+  p:UiMacPlatform = win.plat
+  if p.h_objc == 0; return 0; end
+
+  fn_alloc_pair = dl_sym(p.h_objc, "objc_allocateClassPair")
+  fn_add_method = dl_sym(p.h_objc, "class_addMethod")
+  fn_reg_pair   = dl_sym(p.h_objc, "objc_registerClassPair")
+  if fn_alloc_pair == 0 || fn_add_method == 0 || fn_reg_pair == 0; return 0; end
+
+  cls = ffi_call(p.fn_get_class, "UltraUiWindowDelegate")
+  if cls == 0
+    ns_obj = ffi_call(p.fn_get_class, "NSObject")
+    if ns_obj == 0; return 0; end
+    cls = ffi_call(fn_alloc_pair, ns_obj, "UltraUiWindowDelegate", 0)
+    if cls == 0; return 0; end
+
+    imp_rz = ffi_callback_ref(__uime_imp_did_resize)
+    imp_cl = ffi_callback_ref(__uime_imp_will_close)
+    imp_bk = ffi_callback_ref(__uime_imp_become_key)
+    imp_rk = ffi_callback_ref(__uime_imp_resign_key)
+    if imp_rz == 0 || imp_cl == 0 || imp_bk == 0 || imp_rk == 0; return 0; end
+
+    ffi_call(fn_add_method, cls, (ffi_call(p.fn_reg_sel, "windowDidResize:")),     imp_rz, "v@:@")
+    ffi_call(fn_add_method, cls, (ffi_call(p.fn_reg_sel, "windowWillClose:")),     imp_cl, "v@:@")
+    ffi_call(fn_add_method, cls, (ffi_call(p.fn_reg_sel, "windowDidBecomeKey:")),  imp_bk, "v@:@")
+    ffi_call(fn_add_method, cls, (ffi_call(p.fn_reg_sel, "windowDidResignKey:")),  imp_rk, "v@:@")
+    ffi_call(fn_reg_pair, cls)
+  end
+
+  inst = ffi_call(p.fn_msg_send, ffi_call(p.fn_msg_send, cls, p.sel_alloc), p.sel_init)
+  if inst == 0; return 0; end
+
+  del = alloc UiMacWindowDelegate
+  del.plat          = p
+  del.win           = win
+  del.objc_delegate = inst
+  del.on_resize_fn  = on_resize_fn
+  del.on_close_fn   = on_close_fn
+  del.user_ctx      = user_ctx
+  del.last_w        = win.width
+  del.last_h        = win.height
+  del.is_key        = 0
+  del.resize_count  = 0
+  del.close_count   = 0
+  reg_set _uime_active_del del
+
+  sel_set_del = ffi_call(p.fn_reg_sel, "setDelegate:")
+  ffi_call(p.fn_msg_send, win.ns_window, sel_set_del, inst)
+  return del
+end
+
+fn ui_macos_window_remove_delegate (win:UiMacWindow, del:UiMacWindowDelegate) -> i64 effects(read,write,alloc,io,state)
+  if win != 0 && win.ns_window != 0 && win.plat != 0
+    p:UiMacPlatform = win.plat
+    sel_set_del = ffi_call(p.fn_reg_sel, "setDelegate:")
+    ffi_call(p.fn_msg_send, win.ns_window, sel_set_del, 0)
+  end
+  if del != 0
+    if (reg_get _uime_active_del) == del
+      reg_set _uime_active_del 0
+    end
+    if del.objc_delegate != 0 && del.plat != 0
+      p:UiMacPlatform = del.plat
+      ffi_call(p.fn_msg_send, del.objc_delegate, p.sel_release)
+      del.objc_delegate = 0
+    end
+  end
+  return 0
+end
+
+// =============================================================================
+// 4. Global Hotkeys (macOS Carbon `RegisterEventHotKey` / `UnregisterEventHotKey`)
+// =============================================================================
+
+const UI_HOTKEY_MOD_CMD   = 256   // cmdKey
+const UI_HOTKEY_MOD_SHIFT = 512   // shiftKey
+const UI_HOTKEY_MOD_OPT   = 2048  // optionKey
+const UI_HOTKEY_MOD_CTRL  = 4096  // controlKey
+
+struct UiMacHotkey
+  h_carbon:   i64
+  fn_unreg:   i64
+  hotkey_ref: i64
+  hotkey_id:  i64
+  keycode:    i64
+  modifiers:  i64
+end
+
+// Convert `UI_MOD_*` bitmask into Carbon hotkey modifier bits.
+fn ui_macos_mods_to_carbon (mods:i64) -> i64 effects(pure)
+  cm = 0
+  if (mods & UI_MOD_META)  != 0; cm = cm | UI_HOTKEY_MOD_CMD;   end
+  if (mods & UI_MOD_SHIFT) != 0; cm = cm | UI_HOTKEY_MOD_SHIFT; end
+  if (mods & UI_MOD_ALT)   != 0; cm = cm | UI_HOTKEY_MOD_OPT;   end
+  if (mods & UI_MOD_CTRL)  != 0; cm = cm | UI_HOTKEY_MOD_CTRL;  end
+  return cm
+end
+
+// Register a system-wide global hotkey via Carbon `RegisterEventHotKey`.
+// Returns `UiMacHotkey` handle on success, 0 on non-macOS or failure.
+fn ui_macos_hotkey_register (keycode:i64, ui_mods:i64, hotkey_id:i64) -> UiMacHotkey effects(read,write,alloc,io)
+  hc = dl_open "/System/Library/Frameworks/Carbon.framework/Carbon"
+  if hc == 0; return 0; end
+  fn_reg  = dl_sym hc "RegisterEventHotKey"
+  fn_unr  = dl_sym hc "UnregisterEventHotKey"
+  fn_tgt  = dl_sym hc "GetApplicationEventTarget"
+  if fn_reg == 0 || fn_unr == 0 || fn_tgt == 0
+    dl_close hc
+    return 0
+  end
+  tgt = ffi_call(fn_tgt)
+  if tgt == 0
+    dl_close hc
+    return 0
+  end
+  // EventHotKeyID = { OSType sig ('ULTR' = 0x554C5452), UInt32 id } packed in 8-byte x2
+  hk_id_packed = 0x554C5452 | ((hotkey_id & 0xFFFFFFFF) << 32)
+  cmods = ui_macos_mods_to_carbon ui_mods
+  out_ref = array i64 1
+  out_ref[0] = 0
+  st = ffi_call(fn_reg, (keycode & 0xFFFFFFFF), cmods, hk_id_packed, tgt, 0, out_ref)
+  if (st & 0xFFFFFFFF) != 0 || out_ref[0] == 0
+    dl_close hc
+    return 0
+  end
+  hk = alloc UiMacHotkey
+  hk.h_carbon   = hc
+  hk.fn_unreg   = fn_unr
+  hk.hotkey_ref = out_ref[0]
+  hk.hotkey_id  = hotkey_id
+  hk.keycode    = keycode
+  hk.modifiers  = ui_mods
+  return hk
+end
+
+fn ui_macos_hotkey_unregister (hk:UiMacHotkey) -> i64 effects(read,write,alloc,io)
+  if hk == 0; return 0; end
+  if hk.hotkey_ref != 0 && hk.fn_unreg != 0
+    ffi_call(hk.fn_unreg, hk.hotkey_ref)
+    hk.hotkey_ref = 0
+  end
+  if hk.h_carbon != 0
+    dl_close hk.h_carbon
+    hk.h_carbon = 0
+  end
+  return 0
+end

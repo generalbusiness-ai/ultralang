@@ -1,0 +1,263 @@
+// UltraLang UI Toolkit: macOS Desktop Services (`ui/platform/desktop`, RFD0033 M4)
+//
+// 100% pure UltraLang dynamic FFI (`dl_open`/`dl_sym`/`ffi_call`, zero `.m`/`.c`).
+// Mirrors Blood `pkg/ui/desktop/{desktop,cred,system,memory}.blood` + `desktop/mac/`:
+//   - Dock badge (`[[NSApp dockTile] setBadgeLabel:]`)
+//   - Open URL & reveal file in Finder (`NSWorkspace openURL:` / `selectFile:inFileViewerRootedAtPath:`)
+//   - Open/Save file dialog specs & live `NSOpenPanel` / `NSSavePanel` constructors
+//   - Clipboard PNG (`NSPasteboard` `public.png` `NSData` round-trip!)
+//   - In-memory & Keychain credential store (`UiCredStore` pure fallback + macOS `Security.framework` probe)
+
+use ui/framebuffer
+use ui/inspect/png
+use ui/platform/macos
+use ui/platform/macos_ext
+
+fn __udsk_nsstr (p:UiMacPlatform, ptr:i64, n:i64) -> i64 effects(read,write,alloc,io)
+  nt = bytes_new (n + 1)
+  if ptr != 0 && n > 0; bytes_push nt ptr n; end
+  bytes_push_u8 nt 0
+  return ffi_call(p.fn_msg_send, p.cls_nsstring, p.sel_str_utf8, (bytes_ptr nt))
+end
+
+// =============================================================================
+// 1. Dock Badge, Open URL & Reveal File (`NSWorkspace`)
+// =============================================================================
+
+// Set or clear (`label_l == 0`) the macOS Dock icon badge text.
+fn ui_desktop_set_dock_badge (p:UiMacPlatform, label_p:i64, label_l:i64) -> i64 effects(read,write,alloc,io)
+  if p == 0; return UI_ERR_UNSUPPORTED; end
+  if p.ns_app == 0 && p.cls_nsapp != 0 && (ui_macos_has_window_server p) != 0
+    p.ns_app = ffi_call(p.fn_msg_send, p.cls_nsapp, p.sel_shared_app)
+  end
+  if p.ns_app == 0; return UI_ERR_UNSUPPORTED; end
+  pool = ffi_call(p.fn_pool_push)
+  sel_dt = ffi_call(p.fn_reg_sel, "dockTile")
+  sel_sb = ffi_call(p.fn_reg_sel, "setBadgeLabel:")
+  tile = ffi_call(p.fn_msg_send, p.ns_app, sel_dt)
+  rc = UI_ERR_UNSUPPORTED
+  if tile != 0
+    ns_lbl = if label_p != 0 && label_l > 0 then (__udsk_nsstr p label_p label_l) else 0 end
+    ffi_call(p.fn_msg_send, tile, sel_sb, ns_lbl)
+    rc = UI_OK
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return rc
+end
+
+// Open an external URL (`https://...`, `mailto:...`) via `NSWorkspace`.
+fn ui_desktop_open_url (p:UiMacPlatform, url_p:i64, url_l:i64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || url_p == 0 || url_l <= 0; return UI_ERR_INVALID_ARG; end
+  cls_ws  = ffi_call(p.fn_get_class, "NSWorkspace")
+  cls_url = ffi_call(p.fn_get_class, "NSURL")
+  if cls_ws == 0 || cls_url == 0; return UI_ERR_UNSUPPORTED; end
+  pool = ffi_call(p.fn_pool_push)
+  ws = ffi_call(p.fn_msg_send, cls_ws, (ffi_call(p.fn_reg_sel, "sharedWorkspace")))
+  ns_u = ffi_call(p.fn_msg_send, cls_url, (ffi_call(p.fn_reg_sel, "URLWithString:")), (__udsk_nsstr p url_p url_l))
+  rc = UI_ERR_INVALID_ARG
+  if ws != 0 && ns_u != 0
+    ok = ffi_call(p.fn_msg_send, ws, (ffi_call(p.fn_reg_sel, "openURL:")), ns_u)
+    rc = if (ok & 1) != 0 then UI_OK else UI_ERR_UNSUPPORTED end
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return rc
+end
+
+// Reveal a file in Finder via `[[NSWorkspace sharedWorkspace] selectFile:inFileViewerRootedAtPath:]`.
+fn ui_desktop_reveal_file (p:UiMacPlatform, path_p:i64, path_l:i64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || path_p == 0 || path_l <= 0; return UI_ERR_INVALID_ARG; end
+  cls_ws = ffi_call(p.fn_get_class, "NSWorkspace")
+  if cls_ws == 0; return UI_ERR_UNSUPPORTED; end
+  pool = ffi_call(p.fn_pool_push)
+  ws = ffi_call(p.fn_msg_send, cls_ws, (ffi_call(p.fn_reg_sel, "sharedWorkspace")))
+  ns_p = __udsk_nsstr p path_p path_l
+  ns_e = __udsk_nsstr p "" 0
+  rc = UI_ERR_UNSUPPORTED
+  if ws != 0
+    ok = ffi_call(p.fn_msg_send, ws, (ffi_call(p.fn_reg_sel, "selectFile:inFileViewerRootedAtPath:")), ns_p, ns_e)
+    rc = if (ok & 1) != 0 then UI_OK else UI_ERR_UNSUPPORTED end
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return rc
+end
+
+// =============================================================================
+// 2. Open / Save File Dialog Builders (`NSOpenPanel` / `NSSavePanel`)
+// =============================================================================
+
+struct UiFileDialogSpec
+  title:            bytes
+  default_name:     bytes
+  allow_multiple:   i64
+  can_choose_dirs:  i64
+  can_choose_files: i64
+end
+
+fn ui_file_dialog_spec_new (title_p:i64, title_l:i64) -> UiFileDialogSpec effects(read,write,alloc)
+  sp = alloc UiFileDialogSpec
+  sp.title = bytes_new (if title_l > 0 then title_l else 8 end)
+  if title_p != 0 && title_l > 0; bytes_push sp.title title_p title_l; end
+  sp.default_name     = bytes_new 16
+  sp.allow_multiple   = 0
+  sp.can_choose_dirs  = 0
+  sp.can_choose_files = 1
+  return sp
+end
+
+// Construct and configure a live `NSOpenPanel` (does NOT call blocking `runModal` so tests can inspect it).
+fn ui_desktop_build_open_panel (p:UiMacPlatform, spec:UiFileDialogSpec) -> i64 effects(read,write,alloc,io)
+  if p == 0 || spec == 0 || (ui_macos_has_window_server p) == 0; return 0; end
+  if p.ns_app == 0 && p.cls_nsapp != 0
+    p.ns_app = ffi_call(p.fn_msg_send, p.cls_nsapp, p.sel_shared_app)
+  end
+  cls_op = ffi_call(p.fn_get_class, "NSOpenPanel")
+  if cls_op == 0; return 0; end
+  pool = ffi_call(p.fn_pool_push)
+  panel = ffi_call(p.fn_msg_send, cls_op, (ffi_call(p.fn_reg_sel, "openPanel")))
+  if panel != 0
+    if (bytes_len spec.title) > 0
+      ns_t = __udsk_nsstr p (bytes_ptr spec.title) (bytes_len spec.title)
+      ffi_call(p.fn_msg_send, panel, (ffi_call(p.fn_reg_sel, "setTitle:")), ns_t)
+    end
+    ffi_call(p.fn_msg_send, panel, (ffi_call(p.fn_reg_sel, "setAllowsMultipleSelection:")), (if spec.allow_multiple != 0 then 1 else 0 end))
+    ffi_call(p.fn_msg_send, panel, (ffi_call(p.fn_reg_sel, "setCanChooseDirectories:")), (if spec.can_choose_dirs != 0 then 1 else 0 end))
+    ffi_call(p.fn_msg_send, panel, (ffi_call(p.fn_reg_sel, "setCanChooseFiles:")), (if spec.can_choose_files != 0 then 1 else 0 end))
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return panel
+end
+
+// Construct and configure a live `NSSavePanel` (non-blocking builder).
+fn ui_desktop_build_save_panel (p:UiMacPlatform, spec:UiFileDialogSpec) -> i64 effects(read,write,alloc,io)
+  if p == 0 || spec == 0 || (ui_macos_has_window_server p) == 0; return 0; end
+  if p.ns_app == 0 && p.cls_nsapp != 0
+    p.ns_app = ffi_call(p.fn_msg_send, p.cls_nsapp, p.sel_shared_app)
+  end
+  cls_sp = ffi_call(p.fn_get_class, "NSSavePanel")
+  if cls_sp == 0; return 0; end
+  pool = ffi_call(p.fn_pool_push)
+  panel = ffi_call(p.fn_msg_send, cls_sp, (ffi_call(p.fn_reg_sel, "savePanel")))
+  if panel != 0
+    if (bytes_len spec.title) > 0
+      ns_t = __udsk_nsstr p (bytes_ptr spec.title) (bytes_len spec.title)
+      ffi_call(p.fn_msg_send, panel, (ffi_call(p.fn_reg_sel, "setTitle:")), ns_t)
+    end
+    if (bytes_len spec.default_name) > 0
+      ns_n = __udsk_nsstr p (bytes_ptr spec.default_name) (bytes_len spec.default_name)
+      ffi_call(p.fn_msg_send, panel, (ffi_call(p.fn_reg_sel, "setNameFieldStringValue:")), ns_n)
+    end
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return panel
+end
+
+// =============================================================================
+// 3. Clipboard PNG (`NSPasteboard` `public.png` via `NSData`)
+// =============================================================================
+
+fn ui_desktop_pasteboard_set_png (p:UiMacPlatform, pb:i64, png_bytes:bytes) -> i64 effects(read,write,alloc,io)
+  if p == 0 || pb == 0 || png_bytes == 0 || (bytes_len png_bytes) <= 0; return UI_ERR_INVALID_ARG; end
+  cls_data = ffi_call(p.fn_get_class, "NSData")
+  if cls_data == 0; return UI_ERR_UNSUPPORTED; end
+  pool = ffi_call(p.fn_pool_push)
+  ffi_call(p.fn_msg_send, pb, (ffi_call(p.fn_reg_sel, "clearContents")))
+  ns_data = ffi_call(p.fn_msg_send, cls_data, (ffi_call(p.fn_reg_sel, "dataWithBytes:length:")), (bytes_ptr png_bytes), (bytes_len png_bytes))
+  ns_type = __udsk_nsstr p "public.png" 10
+  ok = if ns_data != 0 then ffi_call(p.fn_msg_send, pb, (ffi_call(p.fn_reg_sel, "setData:forType:")), ns_data, ns_type) else 0 end
+  ffi_call(p.fn_pool_pop, pool)
+  return if (ok & 1) != 0 then UI_OK else UI_ERR_UNSUPPORTED end
+end
+
+fn ui_desktop_pasteboard_get_png (p:UiMacPlatform, pb:i64, out:bytes) -> i64 effects(read,write,alloc,io)
+  if p == 0 || pb == 0 || out == 0; return -1; end
+  bytes_clear out
+  pool = ffi_call(p.fn_pool_push)
+  ns_type = __udsk_nsstr p "public.png" 10
+  ns_data = ffi_call(p.fn_msg_send, pb, (ffi_call(p.fn_reg_sel, "dataForType:")), ns_type)
+  if ns_data != 0
+    ln = ffi_call(p.fn_msg_send, ns_data, (ffi_call(p.fn_reg_sel, "length")))
+    bp = ffi_call(p.fn_msg_send, ns_data, (ffi_call(p.fn_reg_sel, "bytes")))
+    if ln > 0 && bp != 0; bytes_push out bp ln; end
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return bytes_len out
+end
+
+// =============================================================================
+// 4. Credential Store (`UiCredStore` memory backend + macOS `Security.framework` probe)
+// =============================================================================
+
+struct UiCredStore
+  services: vec // bytes
+  accounts: vec // bytes
+  secrets:  vec // bytes
+end
+
+fn ui_cred_store_new () -> UiCredStore effects(read,write,alloc)
+  cs = alloc UiCredStore
+  cs.services = vec_new 8
+  cs.accounts = vec_new 8
+  cs.secrets  = vec_new 8
+  return cs
+end
+
+fn __ucrd_find (cs:UiCredStore, svc_p:i64, svc_l:i64, acc_p:i64, acc_l:i64) -> i64 effects(read)
+  if cs == 0; return -1; end
+  n = vec_len cs.services
+  for i in 0..n
+    sb:bytes = cs.services[i]
+    ab:bytes = cs.accounts[i]
+    if (bytes_len sb) == svc_l && (bytes_len ab) == acc_l && (mem_eq (bytes_ptr sb) svc_p svc_l) != 0 && (mem_eq (bytes_ptr ab) acc_p acc_l) != 0
+      return i
+    end
+  end
+  return -1
+end
+
+fn ui_cred_store_set (cs:UiCredStore, svc_p:i64, svc_l:i64, acc_p:i64, acc_l:i64, sec_p:i64, sec_l:i64) -> i64 effects(read,write,alloc)
+  if cs == 0 || svc_p == 0 || acc_p == 0; return UI_ERR_INVALID_ARG; end
+  idx = __ucrd_find cs svc_p svc_l acc_p acc_l
+  if idx >= 0
+    vb:bytes = cs.secrets[idx]
+    bytes_clear vb
+    if sec_p != 0 && sec_l > 0; bytes_push vb sec_p sec_l; end
+    return UI_OK
+  end
+  sb = bytes_new svc_l; if svc_l > 0; bytes_push sb svc_p svc_l; end
+  ab = bytes_new acc_l; if acc_l > 0; bytes_push ab acc_p acc_l; end
+  vb = bytes_new sec_l; if sec_p != 0 && sec_l > 0; bytes_push vb sec_p sec_l; end
+  vec_push cs.services sb; vec_push cs.accounts ab; vec_push cs.secrets vb
+  return UI_OK
+end
+
+fn ui_cred_store_get (cs:UiCredStore, svc_p:i64, svc_l:i64, acc_p:i64, acc_l:i64, out:bytes) -> i64 effects(read,write,alloc)
+  if cs == 0 || out == 0; return -1; end
+  bytes_clear out
+  idx = __ucrd_find cs svc_p svc_l acc_p acc_l
+  if idx < 0; return -1; end
+  vb:bytes = cs.secrets[idx]
+  if (bytes_len vb) > 0; bytes_push out (bytes_ptr vb) (bytes_len vb); end
+  return bytes_len out
+end
+
+fn ui_cred_store_delete (cs:UiCredStore, svc_p:i64, svc_l:i64, acc_p:i64, acc_l:i64) -> i64 effects(read,write)
+  idx = __ucrd_find cs svc_p svc_l acc_p acc_l
+  if idx < 0; return 0; end
+  // Zero secret bytes in place before removing
+  vb:bytes = cs.secrets[idx]
+  for i in 0..(bytes_len vb); vb[i] = 0; end
+  bytes_clear vb
+  sb:bytes = cs.services[idx]; bytes_clear sb
+  ab:bytes = cs.accounts[idx]; bytes_clear ab
+  return 1
+end
+
+// Probe whether macOS Security.framework Keychain APIs are available on this host.
+fn ui_desktop_keychain_available () -> i64 effects(read,write,alloc,io)
+  h = dl_open "/System/Library/Frameworks/Security.framework/Security"
+  if h == 0; return 0; end
+  f1 = dl_sym h "SecItemCopyMatching"
+  f2 = dl_sym h "SecItemAdd"
+  dl_close h
+  return if f1 != 0 && f2 != 0 then 1 else 0 end
+end
