@@ -3181,6 +3181,682 @@ fn ultra_range_verify_unchecked_fn (u:UltraEnv, fid, effects:vec, res:UltraRange
   end
   return 1
 
+// Helper: returns 1 iff instruction `(op, dst, a, b)` reads slot `s`.
+fn __ur_insn_reads_slot (op, dst, a, b, s) effects(pure)
+  if op == 27 || op == 30 || op == 33 || op == 38 || op == 40 || op == 42 || op == 44 || op == 54 || op == 58
+    if dst == s; return 1; end
+  end
+  if (op >= 2 && op <= 25) || op == 28 || op == 32 || (op >= 37 && op <= 44) || (op >= 48 && op <= 54) || (op >= 56 && op <= 59) || (op >= 62 && op <= 78)
+    if a == s; return 1; end
+  end
+  if (op >= 3 && op <= 22) || op == 35 || (op >= 37 && op <= 42) || (op >= 48 && op <= 54) || (op >= 56 && op <= 58) || op == 62 || (op >= 65 && op <= 74)
+    if b == s; return 1; end
+  end
+  if op == 47 && (dst == s || a == s || b == s); return 1; end
+  return 0
+
+// Step 5: Sound inner-loop LICM for provably loop-invariant, unclobbered loads & pure expressions.
+// Hoists invariant `ptr_read_{u8,i64}_nn` (208/209), `bytes_get/vec_get_unchecked` (204/205),
+// `bytes_len/ptr`/`vec_len/ptr` (2/3/11/12), unclobbered fresh-array reads (`OP_ARR_GET` 37/39/41),
+// and pure invariant index/address arithmetic into the loop preheader.
+// Safety gate (fail-closed):
+//   - Memory loads require EITHER (P2) static in-bounds proof at loop header entry (0 extra branches!)
+//     OR (P1) unconditional execution in the first body BB behind a peeled pre-loop empty guard.
+//   - Pure `OP_CONST` is never hoisted standalone (preserves backend immediate folding for `i += 1`),
+//     and is re-materialized in the preheader only when feeding a hoisted op.
+fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effects(read,write,alloc,trap)
+  if res == 0 || res.valid == 0 || res.verified == 0
+    return 0
+  end
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  far:vec = u.fn_arity
+  floc:vec = u.fn_locals
+  s_pc = fpc[fid]
+  e_pc = fepc[fid]
+  n_insns = (e_pc - s_pc) >> 2
+  nl = floc[fid]
+  arity = far[fid]
+  if n_insns < 6 || nl <= 0 || n_insns != res.n_insns || nl != res.nl
+    return 0
+  end
+
+  bb_of_insn:i64[] = res.bb_of_insn
+  in_reach:i64[] = res.in_reach
+  in_lo:i64[] = res.in_lo
+  in_hi:i64[] = res.in_hi
+  in_sym_h:i64[] = res.in_sym_h
+  in_sym_k:i64[] = res.in_sym_k
+  in_sym_off:i64[] = res.in_sym_off
+
+  fresh_arr = array i64 nl
+  __ur_find_fresh_arrays u fid fresh_arr
+
+  // Precompute function-wide def counts and single-def `bytes_ptr`/`vec_ptr` ownership.
+  total_defs = array i64 nl
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    op = cv[ip]; dst = cv[ip + 1]
+    if (__ur_op_defines_dst op) != 0 && dst >= 0 && dst < nl
+      total_defs[dst] = total_defs[dst] + 1
+    end
+  end
+
+  ptr_owner_h = array i64 nl
+  ptr_owner_k = array i64 nl
+  for s in 0..nl; ptr_owner_h[s] = -1; end
+  cur_bb_p = -1
+  a0_p = -1
+  for i in 0..n_insns
+    if bb_of_insn[i] != cur_bb_p
+      cur_bb_p = bb_of_insn[i]
+      a0_p = -1
+    end
+    ip = s_pc + (i << 2)
+    op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]
+    if op == 28
+      if dst == 0; a0_p = a; end
+    elif op == 45
+      if (a == 3 || a == 12) && dst >= 0 && dst < nl && total_defs[dst] == 1 && a0_p >= 0 && a0_p < nl && total_defs[a0_p] == 0
+        ptr_owner_h[dst] = a0_p
+        ptr_owner_k[dst] = if a == 3 then 1 else 2 end
+      end
+      a0_p = -1
+    elif op == 29 || op == 64
+      a0_p = -1
+    end
+  end
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]
+    if op == 2 && dst >= 0 && dst < nl && total_defs[dst] == 1 && a >= 0 && a < nl && ptr_owner_h[a] >= 0
+      ptr_owner_h[dst] = ptr_owner_h[a]
+      ptr_owner_k[dst] = ptr_owner_k[a]
+    end
+  end
+
+  max_loops = 16
+  lp_hdr = array i64 max_loops
+  lp_back = array i64 max_loops
+  lp_body_start = array i64 max_loops
+  lp_need_guard = array i64 max_loops
+  lp_count = array i64 max_loops
+
+  // Per-instruction hoisting metadata across all selected non-overlapping loops:
+  //   hoist_tag[j]: 0=stay, 1=hoist_insn, 2=skip_arg_of_hoisted_builtin
+  hoist_tag = array i64 n_insns
+  hoist_direct = array i64 n_insns
+  hoist_a0 = array i64 n_insns
+  hoist_a1 = array i64 n_insns
+  hoist_a_is_c = array i64 n_insns
+  hoist_a_cval = array i64 n_insns
+  hoist_b_is_c = array i64 n_insns
+  hoist_b_cval = array i64 n_insns
+  hoist_a1_is_c = array i64 n_insns
+  hoist_a1_cval = array i64 n_insns
+  for j in 0..n_insns
+    hoist_a0[j] = -1; hoist_a1[j] = -1
+  end
+
+  def_in_lp = array i64 nl
+  arr_written = array i64 nl
+  slot_inv = array i64 nl
+  h_lo = array i64 nl
+  h_hi = array i64 nl
+  h_sym_h = array i64 nl
+  h_sym_k = array i64 nl
+  h_sym_off = array i64 nl
+  bb_is_c = array i64 nl
+  bb_cval = array i64 nl
+  l_arg_s = array i64 16
+  l_arg_i = array i64 16
+  minv = (-9223372036854775807) - 1
+  maxv = 9223372036854775807
+
+  n_loops = 0
+  total_hoisted = 0
+  scan_i = 0
+  while scan_i < n_insns && n_loops < max_loops
+    ip_b = s_pc + (scan_i << 2)
+    if cv[ip_b] != 26
+      scan_i += 1
+      continue
+    end
+    hdr_i = (cv[ip_b + 2] - s_pc) >> 2
+    back_i = scan_i
+    scan_i += 1
+    if hdr_i < 0 || hdr_i >= back_i || (back_i - hdr_i) < 4 || (back_i - hdr_i) > 192
+      continue
+    end
+    overlaps = 0
+    for pl in 0..n_loops
+      if !(back_i < lp_hdr[pl] || hdr_i > lp_back[pl])
+        overlaps = 1; break
+      end
+    end
+    if overlaps != 0; continue; end
+    exit_i = back_i + 1
+    if exit_i >= n_insns; continue; end
+    hdr_bb = bb_of_insn[hdr_i]
+    if in_reach[hdr_bb] == 0; continue; end
+
+    // 1. Verify single-entry innermost natural loop CFG.
+    cfg_ok = 1
+    for j in 0..n_insns
+      jip = s_pc + (j << 2)
+      jop = cv[jip]
+      if jop == 26 || jop == 27
+        ti = (cv[jip + 2] - s_pc) >> 2
+        if j < hdr_i || j > back_i
+          if ti > hdr_i && ti <= back_i
+            cfg_ok = 0; break
+          end
+        else
+          if ti <= j && ti != hdr_i
+            cfg_ok = 0; break
+          end
+        end
+      end
+    end
+    if cfg_ok == 0; continue; end
+
+    // 2. Identify canonical loop header `hdr_i .. jz_i` so `body_start_i` is the first body insn.
+    cmp_i = hdr_i
+    h0_op = cv[s_pc + (hdr_i << 2)]
+    if (h0_op == 1 || h0_op == 2) && hdr_i + 2 <= back_i
+      cmp_i = hdr_i + 1
+    end
+    hp = s_pc + (cmp_i << 2)
+    h_op = cv[hp]; h_cmp = cv[hp + 1]
+    jp = hp + 4
+    body_start_i = cmp_i + 2
+    hdr_can_guard = 0
+    if body_start_i <= back_i && ((h_op >= 8 && h_op <= 13) || (h_op >= 49 && h_op <= 52)) && cv[jp] == 27 && cv[jp + 1] == h_cmp && ((cv[jp + 2] - s_pc) >> 2) == exit_i
+      hdr_can_guard = 1
+    else
+      continue
+    end
+    body_bb0 = bb_of_insn[body_start_i]
+
+    // 3. Scan defs and memory effects inside `[hdr_i .. back_i]`.
+    for s in 0..nl
+      def_in_lp[s] = 0
+      arr_written[s] = 0
+    end
+    lp_clob_bytes = 0
+    lp_clob_vec = 0
+    lp_clob_mem = 0
+    for j in hdr_i..(back_i + 1)
+      jip = s_pc + (j << 2)
+      jop = cv[jip]; jdst = cv[jip + 1]; ja = cv[jip + 2]
+      if (__ur_op_defines_dst jop) != 0 && jdst >= 0 && jdst < nl
+        def_in_lp[jdst] = def_in_lp[jdst] + 1
+      end
+      if jop == 38 || jop == 40 || jop == 42
+        if jdst >= 0 && jdst < nl && fresh_arr[jdst] != 0
+          arr_written[jdst] = 1
+        else
+          lp_clob_bytes = 1; lp_clob_vec = 1; lp_clob_mem = 1
+        end
+      elif jop == 44 || (jop >= 54 && jop <= 61) || jop == 64
+        lp_clob_bytes = 1; lp_clob_vec = 1; lp_clob_mem = 1
+      elif jop == 29
+        if effects == 0 || ja < 0 || ja >= u.fn_count
+          lp_clob_bytes = 1; lp_clob_vec = 1; lp_clob_mem = 1
+        else
+          ceff = effects[ja] - 1
+          if ceff < 0 || (ceff & 26) != 0
+            lp_clob_bytes = 1; lp_clob_vec = 1; lp_clob_mem = 1
+          end
+        end
+      elif jop == 45
+        if ja == 5 || ja == 206 || ja == 210
+          lp_clob_bytes = 1
+        elif ja == 14 || ja == 207 || ja == 211
+          lp_clob_vec = 1
+        elif !(ja == 2 || ja == 3 || ja == 4 || ja == 11 || ja == 12 || ja == 13 || ja == 204 || ja == 205 || ja == 208 || ja == 209 || ja == 44)
+          beff = __u_builtin_effects ja
+          if (beff & 26) != 0
+            lp_clob_bytes = 1; lp_clob_vec = 1; lp_clob_mem = 1
+          end
+        end
+      end
+    end
+
+    // 4. Fixed-point invariant identification inside `[body_start_i .. back_i]` (up to 4 passes).
+    hdr_base = hdr_bb * nl
+    for s in 0..nl
+      if def_in_lp[s] == 0
+        slot_inv[s] = 1
+        h_lo[s] = in_lo[hdr_base + s]
+        h_hi[s] = in_hi[hdr_base + s]
+        h_sym_h[s] = in_sym_h[hdr_base + s]
+        h_sym_k[s] = in_sym_k[hdr_base + s]
+        h_sym_off[s] = in_sym_off[hdr_base + s]
+      else
+        slot_inv[s] = 0
+        h_lo[s] = minv; h_hi[s] = maxv
+        h_sym_h[s] = -1; h_sym_k[s] = 0; h_sym_off[s] = 0
+      end
+    end
+
+    lp_hoisted = 0
+    lp_loads_hoisted = 0
+    need_guard = 0
+
+    for pass in 0..4
+      pass_added = 0
+      cur_bb = -1
+      for j in body_start_i..back_i
+        if bb_of_insn[j] != cur_bb
+          cur_bb = bb_of_insn[j]
+          for s in 0..nl; bb_is_c[s] = 0; end
+          for ai in 0..16; l_arg_s[ai] = -1; l_arg_i[ai] = -1; end
+        end
+
+        jip = s_pc + (j << 2)
+        jop = cv[jip]; jdst = cv[jip + 1]; ja = cv[jip + 2]; jb = cv[jip + 3]
+
+        if jop == 28
+          if jdst >= 0 && jdst < 16
+            l_arg_s[jdst] = ja; l_arg_i[jdst] = j
+          end
+          continue
+        end
+        if jop == 1
+          if jdst >= 0 && jdst < nl
+            bb_is_c[jdst] = 1; bb_cval[jdst] = ja
+          end
+          continue
+        end
+
+        if hoist_tag[j] != 0
+          if jop == 29 || jop == 45 || jop == 64
+            for ai in 0..16; l_arg_s[ai] = -1; l_arg_i[ai] = -1; end
+          end
+          continue
+        end
+
+        // Common single-def & dominance gate for candidate `j`.
+        can_try = 0
+        if jdst >= 0 && jdst < nl && def_in_lp[jdst] == 1 && jdst >= arity
+          dom_ok = 1
+          if cur_bb == body_bb0
+            for k in hdr_i..j
+              kp = s_pc + (k << 2)
+              if (__ur_insn_reads_slot cv[kp] cv[kp + 1] cv[kp + 2] cv[kp + 3] jdst) != 0
+                dom_ok = 0; break
+              end
+            end
+          else
+            // Non-dominating BB: require all in-loop reads of `jdst` to be in `cur_bb` strictly after `j`.
+            for k in hdr_i..(back_i + 1)
+              kp = s_pc + (k << 2)
+              if (__ur_insn_reads_slot cv[kp] cv[kp + 1] cv[kp + 2] cv[kp + 3] jdst) != 0
+                if bb_of_insn[k] != cur_bb || k <= j
+                  dom_ok = 0; break
+                end
+              end
+            end
+          end
+          if dom_ok != 0; can_try = 1; end
+        end
+
+        did_hoist = 0
+        if can_try != 0
+          // Kind A: Pure non-trapping binary arithmetic (`+`, `-`, `*`, `&`, `|`, `^`, `<<`, `>>`, `>>>`, `min`, `max`).
+          if (jop == 3 || jop == 4 || jop == 5 || jop == 14 || jop == 15 || jop == 16 || jop == 17 || jop == 18 || jop == 21 || jop == 22 || jop == 48) && ja >= 0 && ja < nl && jb >= 0 && jb < nl
+            a_c = if bb_is_c[ja] != 0 && def_in_lp[ja] == 1 then 1 else 0 end
+            b_c = if bb_is_c[jb] != 0 && def_in_lp[jb] == 1 then 1 else 0 end
+            a_ok = if a_c != 0 || slot_inv[ja] != 0 then 1 else 0 end
+            b_ok = if b_c != 0 || slot_inv[jb] != 0 then 1 else 0 end
+            if a_ok != 0 && b_ok != 0 && !(a_c != 0 && b_c != 0)
+              hoist_tag[j] = 1
+              hoist_a_is_c[j] = a_c; hoist_a_cval[j] = if a_c != 0 then bb_cval[ja] else 0 end
+              hoist_b_is_c[j] = b_c; hoist_b_cval[j] = if b_c != 0 then bb_cval[jb] else 0 end
+              slot_inv[jdst] = 1
+              // Propagate interval & symbolic upper bound for `a +/- const` to feed (P2) entry safety!
+              la = if a_c != 0 then bb_cval[ja] else h_lo[ja] end
+              ha = if a_c != 0 then bb_cval[ja] else h_hi[ja] end
+              lb = if b_c != 0 then bb_cval[jb] else h_lo[jb] end
+              hb = if b_c != 0 then bb_cval[jb] else h_hi[jb] end
+              sha = if a_c != 0 then (-1) else h_sym_h[ja] end
+              ska = if a_c != 0 then 0 else h_sym_k[ja] end
+              soa = if a_c != 0 then 0 else h_sym_off[ja] end
+              shb = if b_c != 0 then (-1) else h_sym_h[jb] end
+              skb = if b_c != 0 then 0 else h_sym_k[jb] end
+              sob = if b_c != 0 then 0 else h_sym_off[jb] end
+              if jop == 3
+                if (__ur_i64_add_ok la lb) != 0 && (__ur_i64_add_ok ha hb) != 0
+                  h_lo[jdst] = la + lb; h_hi[jdst] = ha + hb
+                end
+                if sha >= 0 && lb == hb
+                  if lb >= 0 && soa <= 0 && (__ur_i64_add_ok soa lb) != 0 && (soa + lb) <= 0
+                    h_sym_h[jdst] = sha; h_sym_k[jdst] = ska; h_sym_off[jdst] = soa + lb
+                  elif lb < 0 && (__ur_i64_add_ok la lb) != 0 && (__ur_i64_add_ok soa lb) != 0
+                    h_sym_h[jdst] = sha; h_sym_k[jdst] = ska; h_sym_off[jdst] = soa + lb
+                  end
+                elif shb >= 0 && la == ha
+                  if la >= 0 && sob <= 0 && (__ur_i64_add_ok sob la) != 0 && (sob + la) <= 0
+                    h_sym_h[jdst] = shb; h_sym_k[jdst] = skb; h_sym_off[jdst] = sob + la
+                  elif la < 0 && (__ur_i64_add_ok lb la) != 0 && (__ur_i64_add_ok sob la) != 0
+                    h_sym_h[jdst] = shb; h_sym_k[jdst] = skb; h_sym_off[jdst] = sob + la
+                  end
+                end
+              elif jop == 4
+                if (__ur_i64_sub_ok la hb) != 0 && (__ur_i64_sub_ok ha lb) != 0
+                  h_lo[jdst] = la - hb; h_hi[jdst] = ha - lb
+                end
+                if sha >= 0 && lb == hb
+                  if lb >= 0 && (__ur_i64_sub_ok la lb) != 0 && (__ur_i64_sub_ok soa lb) != 0
+                    h_sym_h[jdst] = sha; h_sym_k[jdst] = ska; h_sym_off[jdst] = soa - lb
+                  elif lb < 0 && (__ur_i64_sub_ok ha lb) != 0 && (__ur_i64_sub_ok soa lb) != 0
+                    h_sym_h[jdst] = sha; h_sym_k[jdst] = ska; h_sym_off[jdst] = soa - lb
+                  end
+                end
+              end
+              did_hoist = 1
+            end
+          // Kind B1: Unchecked collection loads (`204/205/208/209`).
+          elif jop == 45 && (ja == 204 || ja == 205 || ja == 208 || ja == 209) && jb == 2
+            a0 = l_arg_s[0]; a0_i = l_arg_i[0]
+            a1 = l_arg_s[1]; a1_i = l_arg_i[1]
+            is_b = if ja == 204 || ja == 208 then 1 else 0 end
+            unclob = if is_b != 0 then (if lp_clob_bytes == 0 then 1 else 0 end) else (if lp_clob_vec == 0 then 1 else 0 end) end
+            if unclob != 0 && a0 >= 0 && a0 < nl && a1 >= 0 && a1 < nl && a0_i >= body_start_i && a1_i >= body_start_i && bb_of_insn[a0_i] == cur_bb && bb_of_insn[a1_i] == cur_bb
+              a1_c = if bb_is_c[a1] != 0 && def_in_lp[a1] == 1 then 1 else 0 end
+              if slot_inv[a0] != 0 && (a1_c != 0 || slot_inv[a1] != 0)
+                // Check (P2) static entry safety first (zero extra branches!), then (P1) must-execute + guard!
+                p2_ok = 0
+                own_h = -1; own_k = 0
+                if ja == 204 || ja == 205
+                  own_h = a0; own_k = if ja == 204 then 1 else 2 end
+                else
+                  own_h = ptr_owner_h[a0]; own_k = ptr_owner_k[a0]
+                end
+                want_k = if is_b != 0 then 1 else 2 end
+                if own_h >= 0 && own_k == want_k && def_in_lp[own_h] == 0 && a1_c == 0
+                  if h_lo[a1] >= 0 && h_sym_h[a1] == own_h && h_sym_k[a1] == want_k && h_sym_off[a1] <= (-1)
+                    p2_ok = 1
+                  end
+                end
+                p1_ok = if cur_bb == body_bb0 && hdr_can_guard != 0 then 1 else 0 end
+                if p2_ok != 0 || p1_ok != 0
+                  hoist_tag[j] = 1
+                  hoist_tag[a0_i] = 2
+                  hoist_tag[a1_i] = 2
+                  hoist_a0[j] = a0; hoist_a1[j] = a1
+                  hoist_a1_is_c[j] = a1_c; hoist_a1_cval[j] = if a1_c != 0 then bb_cval[a1] else 0 end
+                  slot_inv[jdst] = 1
+                  if ja == 204 || ja == 208
+                    h_lo[jdst] = 0; h_hi[jdst] = 255
+                  end
+                  if p2_ok == 0; need_guard = 1; end
+                  lp_loads_hoisted += 1
+                  did_hoist = 1
+                end
+              end
+            end
+          // Kind B2: Header loads (`bytes_len/ptr` 2/3, `vec_len/ptr` 11/12) on invariant handles.
+          elif jop == 45 && (ja == 2 || ja == 3 || ja == 11 || ja == 12) && jb == 1
+            a0 = l_arg_s[0]; a0_i = l_arg_i[0]
+            is_b = if ja == 2 || ja == 3 then 1 else 0 end
+            unclob = if is_b != 0 then (if lp_clob_bytes == 0 then 1 else 0 end) else (if lp_clob_vec == 0 then 1 else 0 end) end
+            if unclob != 0 && a0 >= 0 && a0 < nl && slot_inv[a0] != 0 && a0_i >= body_start_i && bb_of_insn[a0_i] == cur_bb && cur_bb == body_bb0 && hdr_can_guard != 0
+              hoist_tag[j] = 1
+              hoist_tag[a0_i] = 2
+              hoist_a0[j] = a0
+              slot_inv[jdst] = 1
+              need_guard = 1
+              lp_loads_hoisted += 1
+              did_hoist = 1
+            end
+          // Kind B3: Unclobbered fresh-array reads (`OP_ARR_GET` 37/39/41) in first body BB behind guard.
+          elif (jop == 37 || jop == 39 || jop == 41) && ja >= 0 && ja < nl && jb >= 0 && jb < nl
+            if fresh_arr[ja] != 0 && def_in_lp[ja] == 0 && arr_written[ja] == 0 && lp_clob_mem == 0 && cur_bb == body_bb0 && hdr_can_guard != 0
+              b_c = if bb_is_c[jb] != 0 && def_in_lp[jb] == 1 then 1 else 0 end
+              if b_c != 0 || slot_inv[jb] != 0
+                hoist_tag[j] = 1
+                hoist_b_is_c[j] = b_c; hoist_b_cval[j] = if b_c != 0 then bb_cval[jb] else 0 end
+                slot_inv[jdst] = 1
+                if jop == 39; h_lo[jdst] = 0; h_hi[jdst] = 255; end
+                need_guard = 1
+                lp_loads_hoisted += 1
+                did_hoist = 1
+              end
+            end
+          end
+        end
+
+        if did_hoist != 0
+          lp_hoisted += 1
+          pass_added += 1
+          // Check direct-elimination eligibility (zero `MOV` left inside loop when `jdst` is a loop-local temp!).
+          can_elim = if total_defs[jdst] == 1 then 1 else 0 end
+          if can_elim != 0
+            for k in 0..n_insns
+              kp = s_pc + (k << 2)
+              kop = cv[kp]
+              if (__ur_insn_reads_slot kop cv[kp + 1] cv[kp + 2] cv[kp + 3] jdst) != 0
+                if k < hdr_i || k > back_i
+                  can_elim = 0; break
+                elif kop == 47 || (kop >= 53 && kop <= 64)
+                  can_elim = 0; break
+                end
+              end
+            end
+          end
+          hoist_direct[j] = can_elim
+        end
+
+        if jop == 29 || jop == 45 || jop == 64
+          for ai in 0..16; l_arg_s[ai] = -1; l_arg_i[ai] = -1; end
+        end
+        if (__ur_op_defines_dst jop) != 0 && jdst >= 0 && jdst < nl && jop != 1
+          bb_is_c[jdst] = 0
+        end
+      end
+      if pass_added == 0; break; end
+    end
+
+    if lp_hoisted == 0 || lp_loads_hoisted == 0
+      // Only commit LICM on loops where at least one invariant memory load was hoisted
+      // (avoids unnecessary preheader code growth / register pressure on tiny arithmetic-only loops).
+      for j in hdr_i..(back_i + 1)
+        hoist_tag[j] = 0; hoist_direct[j] = 0
+      end
+      continue
+    end
+
+    lp_hdr[n_loops] = hdr_i
+    lp_back[n_loops] = back_i
+    lp_body_start[n_loops] = body_start_i
+    lp_need_guard[n_loops] = need_guard
+    lp_count[n_loops] = lp_hoisted
+    total_hoisted += lp_hoisted
+    n_loops += 1
+  end
+
+  if n_loops == 0
+    return 0
+  end
+
+  // 5. Rebuild function with preheader hoisted ops + clean loop bodies + exact jump remapping!
+  new_s_pc = vec_len cv
+  old_to_new = array i64 (n_insns + 1)
+  patch_pc = vec_new 64
+  patch_kind = vec_new 64
+  patch_val = vec_new 64
+  lp_hdr_pc = array i64 max_loops
+  lp_exit_pc = array i64 max_loops
+  next_slot = nl
+  subst_slot = array i64 nl
+  pre_subst = array i64 nl
+
+  cur_lp = 0
+  i = 0
+  while i < n_insns
+    if cur_lp < n_loops && i == lp_hdr[cur_lp]
+      L = cur_lp
+      cur_lp += 1
+      hdr_i = lp_hdr[L]; back_i = lp_back[L]; exit_i = back_i + 1
+      body_start_i = lp_body_start[L]
+
+      // External jumps targeting `hdr_i` land on the preheader!
+      old_to_new[hdr_i] = vec_len cv
+
+      // 5a. Optional peeled pre-loop empty guard (only when a hoisted load relies on P1).
+      if lp_need_guard[L] != 0
+        for g in hdr_i..body_start_i
+          gp = s_pc + (g << 2)
+          gop = cv[gp]; gdst = cv[gp + 1]; ga = cv[gp + 2]; gb = cv[gp + 3]
+          if gop == 27
+            jg = __ur_emit4 cv 27 gdst 0 0
+            vec_push patch_pc jg; vec_push patch_kind 1; vec_push patch_val L
+          else
+            __ur_emit4 cv gop gdst ga gb
+          end
+        end
+      end
+
+      // 5b. Emit hoisted instructions into fresh preheader slots!
+      for s in 0..nl
+        subst_slot[s] = -1
+        pre_subst[s] = -1
+      end
+      for j in body_start_i..back_i
+        if hoist_tag[j] != 1; continue; end
+        jp = s_pc + (j << 2)
+        jop = cv[jp]; jdst = cv[jp + 1]; ja = cv[jp + 2]; jb = cv[jp + 3]
+        hs = next_slot; next_slot += 1
+        if jop == 45
+          ra0 = hoist_a0[j]
+          if ra0 >= 0 && ra0 < nl && pre_subst[ra0] >= 0; ra0 = pre_subst[ra0]; end
+          if jb == 2
+            ra1 = hoist_a1[j]
+            if hoist_a1_is_c[j] != 0
+              tc = next_slot; next_slot += 1
+              __ur_emit4 cv 1 tc hoist_a1_cval[j] 0
+              ra1 = tc
+            elif ra1 >= 0 && ra1 < nl && pre_subst[ra1] >= 0
+              ra1 = pre_subst[ra1]
+            end
+            __ur_emit4 cv 28 0 ra0 0
+            __ur_emit4 cv 28 1 ra1 0
+            __ur_emit4 cv 45 hs ja 2
+          else
+            __ur_emit4 cv 28 0 ra0 0
+            __ur_emit4 cv 45 hs ja 1
+          end
+        else
+          ra = ja
+          if hoist_a_is_c[j] != 0
+            tc = next_slot; next_slot += 1
+            __ur_emit4 cv 1 tc hoist_a_cval[j] 0
+            ra = tc
+          elif ra >= 0 && ra < nl && pre_subst[ra] >= 0
+            ra = pre_subst[ra]
+          end
+          rb = jb
+          if hoist_b_is_c[j] != 0
+            tc = next_slot; next_slot += 1
+            __ur_emit4 cv 1 tc hoist_b_cval[j] 0
+            rb = tc
+          elif rb >= 0 && rb < nl && pre_subst[rb] >= 0
+            rb = pre_subst[rb]
+          end
+          __ur_emit4 cv jop hs ra rb
+        end
+        pre_subst[jdst] = hs
+        if hoist_direct[j] != 0
+          subst_slot[jdst] = hs
+        end
+      end
+
+      // 5c. Emit loop body `[hdr_i .. back_i]`; back-edges to `hdr_i` land HERE (after preheader!).
+      lp_hdr_pc[L] = vec_len cv
+      for k in hdr_i..(back_i + 1)
+        if k > hdr_i
+          old_to_new[k] = vec_len cv
+        end
+        ht = hoist_tag[k]
+        if ht == 2; continue; end
+        kp = s_pc + (k << 2)
+        kop = cv[kp]; kdst = cv[kp + 1]; ka = cv[kp + 2]; kb = cv[kp + 3]
+        if ht == 1
+          if hoist_direct[k] != 0
+            continue
+          else
+            __ur_emit4 cv 2 kdst pre_subst[kdst] 0
+            continue
+          end
+        end
+        // Substitute any direct-eliminated hoisted operand slots inside this loop.
+        if (kop == 27 || kop == 30 || kop == 33 || kop == 38 || kop == 40 || kop == 42 || kop == 44 || kop == 54 || kop == 58) && kdst >= 0 && kdst < nl && subst_slot[kdst] >= 0
+          kdst = subst_slot[kdst]
+        end
+        if ((kop >= 2 && kop <= 25) || kop == 28 || kop == 32 || (kop >= 37 && kop <= 44) || (kop >= 48 && kop <= 54) || (kop >= 56 && kop <= 59) || (kop >= 62 && kop <= 78)) && ka >= 0 && ka < nl && subst_slot[ka] >= 0
+          ka = subst_slot[ka]
+        end
+        if ((kop >= 3 && kop <= 22) || kop == 35 || (kop >= 37 && kop <= 42) || (kop >= 48 && kop <= 54) || (kop >= 56 && kop <= 58) || kop == 62 || (kop >= 65 && kop <= 74)) && kb >= 0 && kb < nl && subst_slot[kb] >= 0
+          kb = subst_slot[kb]
+        end
+        if kop == 26 || kop == 27
+          ti = (cv[kp + 2] - s_pc) >> 2
+          jpc = __ur_emit4 cv kop kdst 0 0
+          vec_push patch_pc jpc
+          if ti == hdr_i
+            vec_push patch_kind 2; vec_push patch_val L
+          elif ti == exit_i
+            vec_push patch_kind 1; vec_push patch_val L
+          else
+            vec_push patch_kind 0; vec_push patch_val ti
+          end
+        else
+          __ur_emit4 cv kop kdst ka kb
+        end
+      end
+      lp_exit_pc[L] = vec_len cv
+      i = exit_i
+    else
+      old_to_new[i] = vec_len cv
+      ip = s_pc + (i << 2)
+      op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
+      if op == 26 || op == 27
+        ti = (a - s_pc) >> 2
+        jpc = __ur_emit4 cv op dst 0 0
+        vec_push patch_pc jpc; vec_push patch_kind 0; vec_push patch_val ti
+      else
+        __ur_emit4 cv op dst a b
+      end
+      i += 1
+    end
+  end
+  new_e_pc = vec_len cv
+  old_to_new[n_insns] = new_e_pc
+
+  n_patch = vec_len patch_pc
+  for pi in 0..n_patch
+    jpc = patch_pc[pi]
+    pk = patch_kind[pi]
+    pv = patch_val[pi]
+    if pk == 0
+      if pv >= 0 && pv <= n_insns
+        cv[jpc + 2] = old_to_new[pv]
+      end
+    elif pk == 1
+      cv[jpc + 2] = lp_exit_pc[pv]
+    else
+      cv[jpc + 2] = lp_hdr_pc[pv]
+    end
+  end
+
+  fpc[fid] = new_s_pc
+  fepc[fid] = new_e_pc
+  floc[fid] = next_slot
+  return total_hoisted
+
 // Apply proven range-analysis consumers to function `fid`:
 //   0(a) Pre-range frozen `(ptr, len)` latching on non-recursive functions so `while i < bytes_len s`
 //        hoists `bytes_len` out of loop headers before range analysis & loop versioning.
@@ -3439,15 +4115,38 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
       stats[4] = stats[4] + n_hoist
     end
   end
+  res4:UltraRangeResult = 0
   if verify_mode != 0 && (n_rec > 0 || n_hoist > 0)
-    res4:UltraRangeResult = ultra_range_analyze_fn u fid effects
+    res4 = ultra_range_analyze_fn u fid effects
     if res4.valid == 0 || (ultra_range_verify_fn u fid effects res4) == 0
       if stats != 0; stats[6] = stats[6] + 1; end
       return -1
     end
   end
 
-  return n_hoist_pre + n_bce + n_pow2 + n_mod_id + n_ver + n_hoist + n_rec
+  // Step 5: Sound inner-loop LICM for invariant loads & pure expressions.
+  n_licm = 0
+  if n_rec == 0
+    res5:UltraRangeResult = res4
+    if res5 == 0
+      res5 = ultra_range_analyze_fn u fid effects
+    end
+    if res5.valid != 0 && (ultra_range_verify_fn u fid effects res5) != 0
+      n_licm = __ur_licm_loops_fn u fid effects res5
+      if stats != 0
+        stats[7] = stats[7] + n_licm
+      end
+      if verify_mode != 0 && n_licm > 0
+        res6:UltraRangeResult = ultra_range_analyze_fn u fid effects
+        if res6.valid == 0 || (ultra_range_verify_fn u fid effects res6) == 0
+          if stats != 0; stats[6] = stats[6] + 1; end
+          return -1
+        end
+      end
+    end
+  end
+
+  return n_hoist_pre + n_bce + n_pow2 + n_mod_id + n_ver + n_hoist + n_rec + n_licm
 
 fn ultra_opt_range_fn (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode) effects(read,write,alloc,trap)
   return __ur_opt_fn_ex u fid effects stats verify_mode 0 0
@@ -3479,7 +4178,7 @@ fn ultra_opt_range_env (u:UltraEnv) effects(read,write,alloc,trap)
 // Test/diagnostic entry point: compile `src`, run range optimization + verification on every function,
 // fill `stats[0..7]`, and return 1 iff compile and verification succeeded.
 fn ultra_opt_range_stats (src_p, src_l, stats:i64[], verify_mode) effects(read,write,alloc,trap)
-  for k in 0..7; stats[k] = 0; end
+  for k in 0..8; stats[k] = 0; end
   u:UltraEnv = ultra_new
   if (ultra_compile u src_p src_l) == 0
     return 0
