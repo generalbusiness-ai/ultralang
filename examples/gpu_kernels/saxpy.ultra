@@ -1,0 +1,88 @@
+// GPU Cookbook Recipe 1: SAXPY (`y[i] = a * x[i] + y[i]`) — 1D Grid + FMA
+//
+// Run natively on Apple Metal:
+//   ultra run examples/gpu_kernels/saxpy.ultra
+// Emit standalone shaders for all three GPU backends:
+//   ultrac build --target metal examples/gpu_kernels/saxpy.ultra -o /tmp/saxpy.metal
+//   ultrac build --target wgsl  examples/gpu_kernels/saxpy.ultra -o /tmp/saxpy.wgsl
+//   ultrac build --target ptx   examples/gpu_kernels/saxpy.ultra -o /tmp/saxpy.ptx
+
+use std/gpu/metal
+use std/float64 as sf
+
+kernel fn saxpy (y: f32[], x: f32[], a: f32, n: i32) effects(read, write)
+  i = gpu_global_id_x
+  if i < n
+    y[i] = fma(a, x[i], y[i])
+  end
+end
+
+fn main () -> i64 effects(read, write, alloc, io, trap)
+  n = 1048576
+  a = 2.5f32
+  x = array f32 1048576
+  y_cpu = array f32 1048576
+  y_gpu = array f32 1048576
+  for i in 0..n
+    xv = f32_from_f64 ((f64_from_i64 (i % 1024)) * 0.01)
+    yv = f32_from_f64 ((f64_from_i64 ((i * 7) % 512)) * 0.02)
+    x[i] = xv; y_cpu[i] = yv; y_gpu[i] = yv
+  end
+
+  t0 = clock_ns
+  for i in 0..n
+    y_cpu[i] = f32_from_f64 (((f64_from_f32 a) * (f64_from_f32 x[i])) + (f64_from_f32 y_cpu[i]))
+  end
+  cpu_ms = (f64_from_i64 ((clock_ns) - t0)) / 1000000.0
+
+  if (metal_available) == 0
+    msg = bytes_new 128
+    bytes_push msg "saxpy: CPU n=1048576 y[0]="; sf.f64_fmt (f64_bits (f64_from_f32 y_cpu[0])) msg
+    bytes_push msg " y[1]="; sf.f64_fmt (f64_bits (f64_from_f32 y_cpu[1])) msg
+    bytes_push msg " (Metal unavailable)\n"
+    io_write 1 (bytes_ptr msg) (bytes_len msg)
+    return 0
+  end
+
+  ctx:MetalCtx = metal_open
+  pso = metal_pipeline_embedded ctx "saxpy"
+  if pso == 0; metal_close ctx; return 1; end
+
+  bx = metal_buffer_from_f32 ctx x n
+  by = metal_buffer_from_f32 ctx y_gpu n
+  bufs = vec_new 2; vec_push bufs by; vec_push bufs bx
+  scal = vec_new 2; vec_push scal (f32_bits a); vec_push scal n
+
+  // Warmup on a fresh copy, then time 10 launches (16384 groups x 64 threads = 1,048,576)
+  metal_launch ctx pso 16384 64 bufs scal
+  metal_buffer_write ctx by y_gpu (n * 4)
+
+  t1 = clock_ns
+  metal_launch ctx pso 16384 64 bufs scal
+  gpu_ms = (f64_from_i64 ((clock_ns) - t1)) / 1000000.0
+  metal_buffer_read_f32 ctx by y_gpu n
+
+  max_err = 0.0
+  for i in 0..n
+    d = (f64_from_f32 y_gpu[i]) - (f64_from_f32 y_cpu[i])
+    if d < 0.0; d = 0.0 - d; end
+    if d > max_err; max_err = d; end
+  end
+
+  // Effective bandwidth: read x (4 MiB) + read y (4 MiB) + write y (4 MiB) = 12 MiB
+  gb_s = 0.012582912 / (gpu_ms / 1000.0)
+  out = bytes_new 256
+  bytes_push out "saxpy (n=1048576): y[0]="; sf.f64_fmt (f64_bits (f64_from_f32 y_gpu[0])) out
+  bytes_push out " y[1]="; sf.f64_fmt (f64_bits (f64_from_f32 y_gpu[1])) out
+  bytes_push out " y[1048575]="; sf.f64_fmt (f64_bits (f64_from_f32 y_gpu[1048575])) out
+  bytes_push out " max_err="; sf.f64_fmt (f64_bits max_err) out
+  bytes_push out " cpu_ms="; sf.f64_fmt (f64_bits cpu_ms) out
+  bytes_push out " gpu_ms="; sf.f64_fmt (f64_bits gpu_ms) out
+  bytes_push out " bw_GBs="; sf.f64_fmt (f64_bits gb_s) out
+  bytes_push out "\n"
+  io_write 1 (bytes_ptr out) (bytes_len out)
+
+  metal_release ctx by; metal_release ctx bx; metal_release ctx pso; metal_close ctx
+  if max_err > 1e-5; return 2; end
+  return 0
+end

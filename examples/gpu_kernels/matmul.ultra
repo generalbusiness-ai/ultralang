@@ -1,0 +1,102 @@
+// GPU Cookbook Recipe 5: 2D Matrix Multiply (`C = A * B`, FMA)
+//
+// Launches a 2D grid where thread `(col, row)` computes `C[row * n + col]`
+// using hardware fused multiply-add (`fma`). Measures 256x256 f32 GEMM
+// throughput (GFLOP/s) on Apple Metal and verifies all 65,536 outputs vs CPU.
+//
+// Run natively on Apple Metal:
+//   ultra run examples/gpu_kernels/matmul.ultra
+
+use std/gpu/metal
+use std/float64 as sf
+
+kernel fn matmul_f32 (c: f32[], a: f32[], b: f32[], n: i32) effects(read, write)
+  col = gpu_global_id_x
+  row = gpu_global_id_y
+  if row < n && col < n
+    acc = 0.0f32
+    k = 0
+    while k < n
+      acc = fma(a[(row * n) + k], b[(k * n) + col], acc)
+      k += 1
+    end
+    c[(row * n) + col] = acc
+  end
+end
+
+fn main () -> i64 effects(read, write, alloc, io, trap)
+  n = 256
+  nn = 65536
+  a = array f32 65536
+  b = array f32 65536
+  c_cpu = array f32 65536
+  c_gpu = array f32 65536
+
+  for i in 0..nn
+    a[i] = f32_from_f64 ((f64_from_i64 ((i * 13 + 7) % 31) - 15.0) * 0.05)
+    b[i] = f32_from_f64 ((f64_from_i64 ((i * 17 + 3) % 29) - 14.0) * 0.05)
+  end
+
+  t0 = clock_ns
+  for r in 0..n
+    for col in 0..n
+      acc = 0.0
+      for k in 0..n
+        acc = acc + ((f64_from_f32 a[(r * n) + k]) * (f64_from_f32 b[(k * n) + col]))
+      end
+      c_cpu[(r * n) + col] = f32_from_f64 acc
+    end
+  end
+  cpu_ms = (f64_from_i64 ((clock_ns) - t0)) / 1000000.0
+
+  if (metal_available) == 0
+    msg = bytes_new 128
+    bytes_push msg "matmul (256x256): CPU c[0]="; sf.f64_fmt (f64_bits (f64_from_f32 c_cpu[0])) msg
+    bytes_push msg " cpu_ms="; sf.f64_fmt (f64_bits cpu_ms) msg
+    bytes_push msg " (Metal unavailable)\n"
+    io_write 1 (bytes_ptr msg) (bytes_len msg)
+    return 0
+  end
+
+  ctx:MetalCtx = metal_open
+  pso = metal_pipeline_embedded ctx "matmul_f32"
+  if pso == 0; metal_close ctx; return 1; end
+
+  ba = metal_buffer_from_f32 ctx a nn
+  bb = metal_buffer_from_f32 ctx b nn
+  bc = metal_buffer_from_f32 ctx c_gpu nn
+  bufs = vec_new 3; vec_push bufs bc; vec_push bufs ba; vec_push bufs bb
+  scal = vec_new 1; vec_push scal n
+
+  // Warmup + 10-dispatch timing (32 x 32 groups of 8 x 8 = 256 x 256 threads)
+  metal_launch_2d ctx pso 32 32 8 8 bufs scal
+  t1 = clock_ns
+  for rep in 0..10
+    metal_launch_2d ctx pso 32 32 8 8 bufs scal
+  end
+  gpu_ms = ((f64_from_i64 ((clock_ns) - t1)) / 1000000.0) / 10.0
+  metal_buffer_read_f32 ctx bc c_gpu nn
+
+  max_err = 0.0
+  for i in 0..nn
+    d = (f64_from_f32 c_gpu[i]) - (f64_from_f32 c_cpu[i])
+    if d < 0.0; d = 0.0 - d; end
+    if d > max_err; max_err = d; end
+  end
+
+  // 2 * N^3 FLOPs for NxN matmul = 33,554,432 FLOPs
+  gflops = 0.033554432 / (gpu_ms / 1000.0)
+  out = bytes_new 256
+  bytes_push out "matmul (256x256): c[0]="; sf.f64_fmt (f64_bits (f64_from_f32 c_gpu[0])) out
+  bytes_push out " max_err="; sf.f64_fmt (f64_bits max_err) out
+  bytes_push out " cpu_ms="; sf.f64_fmt (f64_bits cpu_ms) out
+  bytes_push out " gpu_ms="; sf.f64_fmt (f64_bits gpu_ms) out
+  bytes_push out " GFLOP/s="; sf.f64_fmt (f64_bits gflops) out
+  bytes_push out "\n"
+  io_write 1 (bytes_ptr out) (bytes_len out)
+
+  metal_release ctx bc; metal_release ctx bb; metal_release ctx ba
+  metal_release ctx pso; metal_close ctx
+  if max_err > 1e-4; return 2; end
+  return 0
+end

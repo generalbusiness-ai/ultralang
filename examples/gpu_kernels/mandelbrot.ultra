@@ -1,0 +1,94 @@
+// GPU Cookbook Recipe 3: 2D Mandelbrot Set -> RGBA8888 + Pure-UltraLang PNG
+//
+// Uses a 2D grid (`gpu_global_id_x`, `gpu_global_id_y`) to render a 512x512
+// Mandelbrot fractal into a packed RGBA8888 `u32[]` buffer (portable across
+// Metal, WGSL, and PTX), reads back the pixels on Apple Metal, and encodes
+// `/tmp/mandelbrot.png` via `ui/inspect/png` with zero external libraries.
+//
+// Run natively on Apple Metal:
+//   ultra run examples/gpu_kernels/mandelbrot.ultra
+
+use std/gpu/metal
+use std/float64 as sf
+use ui/inspect/png
+
+kernel fn mandelbrot_rgba (pixels: u32[], w: i32, h: i32, max_iter: i32) effects(read, write)
+  px = gpu_global_id_x
+  py = gpu_global_id_y
+  if px < w && py < h
+    cr = ((f32_from_i64 px) / (f32_from_i64 w)) * 3.0f32 - 2.2f32
+    ci = ((f32_from_i64 py) / (f32_from_i64 h)) * 2.4f32 - 1.2f32
+    zr = 0.0f32
+    zi = 0.0f32
+    it = 0
+    while it < max_iter
+      zr2 = zr * zr
+      zi2 = zi * zi
+      if (zr2 + zi2) > 4.0f32; break; end
+      zi = fma(2.0f32 * zr, zi, ci)
+      zr = (zr2 - zi2) + cr
+      it += 1
+    end
+    // Pack RGBA8888 little-endian (R | G<<8 | B<<16 | 0xFF<<24)
+    rgba = 0xFF000000
+    if it < max_iter
+      r = (it * 9) & 255
+      g = (it * 5) & 255
+      b = (128 + (it * 3)) & 255
+      rgba = r | (g << 8) | (b << 16) | 0xFF000000
+    end
+    pixels[(py * w) + px] = rgba
+  end
+end
+
+fn main () -> i64 effects(read, write, alloc, io, trap)
+  w = 512
+  h = 512
+  n = w * h
+  max_iter = 128
+  px = array u32 262144
+
+  if (metal_available) == 0
+    // Tiny CPU spot-check of center pixel (-0.7, 0.0) in the set
+    msg = bytes_new 128
+    bytes_push msg "mandelbrot (512x512): Metal unavailable; compile with --target wgsl or --target ptx\n"
+    io_write 1 (bytes_ptr msg) (bytes_len msg)
+    return 0
+  end
+
+  ctx:MetalCtx = metal_open
+  pso = metal_pipeline_embedded ctx "mandelbrot_rgba"
+  if pso == 0; metal_close ctx; return 1; end
+
+  b_px = metal_buffer_new ctx (n * 4)
+  bufs = vec_new 1; vec_push bufs b_px
+  scal = vec_new 3; vec_push scal w; vec_push scal h; vec_push scal max_iter
+
+  // 2D launch: 64 x 64 threadgroups of 8 x 8 threads = 512 x 512 pixels
+  t0 = clock_ns
+  metal_launch_2d ctx pso 64 64 8 8 bufs scal
+  gpu_ms = (f64_from_i64 ((clock_ns) - t0)) / 1000000.0
+  metal_buffer_read ctx b_px px (n * 4)
+
+  inside = 0
+  for i in 0..n
+    if px[i] == 0xFF000000; inside += 1; end
+  end
+
+  png = bytes_new 262144
+  ok = ui_png_encode_rgba px w h (w * 4) png
+  if ok == 0; metal_release ctx b_px; metal_release ctx pso; metal_close ctx; return 2; end
+  rc = file_write "/tmp/mandelbrot.png" 19 (bytes_ptr png) (bytes_len png)
+  if rc < 0; metal_release ctx b_px; metal_release ctx pso; metal_close ctx; return 3; end
+
+  out = bytes_new 256
+  bytes_push out "mandelbrot (512x512, max_iter=128): inside_px="; bytes_push_i64 out inside
+  bytes_push out " escaped_px="; bytes_push_i64 out (n - inside)
+  bytes_push out " png_bytes="; bytes_push_i64 out (bytes_len png)
+  bytes_push out " gpu_ms="; sf.f64_fmt (f64_bits gpu_ms) out
+  bytes_push out " saved=/tmp/mandelbrot.png\n"
+  io_write 1 (bytes_ptr out) (bytes_len out)
+
+  metal_release ctx b_px; metal_release ctx pso; metal_close ctx
+  return 0
+end

@@ -1,0 +1,100 @@
+// GPU Cookbook Recipe 2: Two-Pass Parallel Sum Reduction
+//
+// Shared/threadgroup memory is not yet exposed in `kernel fn`, so reductions
+// compose two kernels in one file using a small global scratch buffer:
+//   Pass 1 (`reduce_blocks`): 256 threads each sum a 256-element slice -> partials[256]
+//   Pass 2 (`reduce_final`):  1 thread sums the 256 partials -> out[0]
+//
+// Run natively on Apple Metal:
+//   ultra run examples/gpu_kernels/sum_reduce.ultra
+
+use std/gpu/metal
+use std/float64 as sf
+
+kernel fn reduce_blocks (partials: f32[], inp: f32[], n: i32, chunk: i32) effects(read, write)
+  b = gpu_global_id_x
+  start = b * chunk
+  if start < n
+    stop = start + chunk
+    if stop > n; stop = n; end
+    acc = 0.0f32
+    i = start
+    while i < stop
+      acc = acc + inp[i]
+      i += 1
+    end
+    partials[b] = acc
+  end
+end
+
+kernel fn reduce_final (out: f32[], partials: f32[], blocks: i32) effects(read, write)
+  if gpu_global_id_x == 0
+    acc = 0.0f32
+    i = 0
+    while i < blocks
+      acc = acc + partials[i]
+      i += 1
+    end
+    out[0] = acc
+  end
+end
+
+fn main () -> i64 effects(read, write, alloc, io, trap)
+  n = 65536
+  chunk = 256
+  blocks = 256
+  inp = array f32 65536
+  cpu_sum = 0.0
+  for i in 0..n
+    v = f32_from_f64 ((f64_from_i64 ((i % 97) + 1)) * 0.25)
+    inp[i] = v
+    cpu_sum = cpu_sum + (f64_from_f32 v)
+  end
+
+  if (metal_available) == 0
+    msg = bytes_new 128
+    bytes_push msg "sum_reduce: CPU n=65536 sum="; sf.f64_fmt (f64_bits cpu_sum) msg
+    bytes_push msg " (Metal unavailable)\n"
+    io_write 1 (bytes_ptr msg) (bytes_len msg)
+    return 0
+  end
+
+  ctx:MetalCtx = metal_open
+  pso1 = metal_pipeline_embedded ctx "reduce_blocks"
+  pso2 = metal_pipeline_embedded ctx "reduce_final"
+  if pso1 == 0 || pso2 == 0; metal_close ctx; return 1; end
+
+  partials = array f32 256
+  result = array f32 1
+  b_in = metal_buffer_from_f32 ctx inp n
+  b_part = metal_buffer_from_f32 ctx partials blocks
+  b_out = metal_buffer_from_f32 ctx result 1
+
+  bufs1 = vec_new 2; vec_push bufs1 b_part; vec_push bufs1 b_in
+  scal1 = vec_new 2; vec_push scal1 n; vec_push scal1 chunk
+  bufs2 = vec_new 2; vec_push bufs2 b_out; vec_push bufs2 b_part
+  scal2 = vec_new 1; vec_push scal2 blocks
+
+  t0 = clock_ns
+  metal_launch ctx pso1 4 64 bufs1 scal1
+  metal_launch ctx pso2 1 64 bufs2 scal2
+  gpu_ms = (f64_from_i64 ((clock_ns) - t0)) / 1000000.0
+  metal_buffer_read_f32 ctx b_out result 1
+
+  gpu_sum = f64_from_f32 result[0]
+  rel = (gpu_sum - cpu_sum) / cpu_sum
+  if rel < 0.0; rel = 0.0 - rel; end
+
+  out = bytes_new 256
+  bytes_push out "sum_reduce (n=65536, 256x256): cpu="; sf.f64_fmt (f64_bits cpu_sum) out
+  bytes_push out " gpu="; sf.f64_fmt (f64_bits gpu_sum) out
+  bytes_push out " rel_err="; sf.f64_fmt (f64_bits rel) out
+  bytes_push out " gpu_ms="; sf.f64_fmt (f64_bits gpu_ms) out
+  bytes_push out "\n"
+  io_write 1 (bytes_ptr out) (bytes_len out)
+
+  metal_release ctx b_out; metal_release ctx b_part; metal_release ctx b_in
+  metal_release ctx pso2; metal_release ctx pso1; metal_close ctx
+  if rel > 1e-5; return 2; end
+  return 0
+end

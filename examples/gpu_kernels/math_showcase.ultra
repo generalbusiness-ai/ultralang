@@ -1,0 +1,135 @@
+// GPU Cookbook Recipe 6: GPU Math Showcase (17 Intrinsics + Max ULP Audit)
+//
+// Exercises the transcendental & algebraic GPU f32 math library (`sin`, `cos`,
+// `tan`, `exp`, `log`, `pow`, `tanh`, `atan2`, `sqrt`, `rsqrt`, `floor`, `ceil`,
+// `abs`, `min`, `max`, `fma`, `clamp`) in a single portable kernel and prints
+// measured max ULP vs f64 reference on Apple Metal (see `docs/gpu-v0.88.0.md`).
+//
+// Run natively on Apple Metal:
+//   ultra run examples/gpu_kernels/math_showcase.ultra
+
+use std/gpu/metal
+use std/float64 as sf
+
+kernel fn math_showcase (out: f32[], x: f32[], y: f32[], n: i32) effects(read, write)
+  i = gpu_global_id_x
+  if i < n
+    vx = x[i]
+    vy = y[i]
+    o = i * 10
+    out[o + 0] = sin(vx)
+    out[o + 1] = cos(vx)
+    out[o + 2] = tan(vx)
+    out[o + 3] = exp(vx)
+    out[o + 4] = log(vy)
+    out[o + 5] = pow(vy, vx)
+    out[o + 6] = tanh(vx)
+    out[o + 7] = atan2(vx, vy)
+    out[o + 8] = rsqrt(vy)
+    out[o + 9] = clamp(fma(sqrt(vy), abs(vx), floor(vx) - ceil(vx)), min(vx, vy), max(vx, vy))
+  end
+end
+
+fn ulp32 (a: f32, b: f32) -> i64 effects(pure)
+  ba = f32_bits a; bb = f32_bits b
+  ia = if (ba & 0x80000000) != 0 then (0x80000000 - (ba & 0x7FFFFFFF)) else (0x80000000 + ba) end
+  ib = if (bb & 0x80000000) != 0 then (0x80000000 - (bb & 0x7FFFFFFF)) else (0x80000000 + bb) end
+  d = ia - ib
+  return if d < 0 then (0 - d) else d end
+end
+
+fn ref_tanh (x: f64) -> f64 effects(trap)
+  if x > 20.0; return 1.0; end
+  if x < -20.0; return -1.0; end
+  e2 = f64_from_bits (sf.f64_exp (f64_bits (2.0 * x)))
+  return (e2 - 1.0) / (e2 + 1.0)
+end
+
+fn ref_atan2 (y: f64, x: f64) -> f64 effects(trap)
+  pi = 3.14159265358979323846
+  ay = if y < 0.0 then (0.0 - y) else y end
+  ax = if x < 0.0 then (0.0 - x) else x end
+  r = if ay <= ax then (ay / ax) else (ax / ay) end
+  r1 = r / (1.0 + (sqrt (1.0 + (r * r))))
+  r2 = r1 / (1.0 + (sqrt (1.0 + (r1 * r1))))
+  t = r2 * r2
+  s = r2 * (1.0 - (t * (0.3333333333333333 - (t * (0.2 - (t * (0.14285714285714285 - (t * (0.1111111111111111 - (t * 0.09090909090909091))))))))))
+  a = 4.0 * s
+  if ay > ax; a = (pi * 0.5) - a; end
+  if x < 0.0; a = pi - a; end
+  if y < 0.0; a = 0.0 - a; end
+  return a
+end
+
+fn main () -> i64 effects(read, write, alloc, io, trap)
+  n = 256
+  x = array f32 256
+  y = array f32 256
+  res = array f32 2560
+  for i in 0..n
+    // x in [-3.0, 3.0] avoiding tan poles, y in [0.5, 4.5]
+    x[i] = f32_from_f64 (-3.0 + ((6.0 * (f64_from_i64 i)) / 255.0))
+    y[i] = f32_from_f64 (0.5 + ((4.0 * (f64_from_i64 i)) / 255.0))
+  end
+
+  if (metal_available) == 0
+    io_write 1 "math_showcase (256 pts): Metal unavailable; emit with --target wgsl or --target ptx\n" 84
+    return 0
+  end
+
+  ctx:MetalCtx = metal_open
+  pso = metal_pipeline_embedded ctx "math_showcase"
+  if pso == 0; metal_close ctx; return 1; end
+
+  bx = metal_buffer_from_f32 ctx x n
+  by = metal_buffer_from_f32 ctx y n
+  bo = metal_buffer_from_f32 ctx res 2560
+  bufs = vec_new 3; vec_push bufs bo; vec_push bufs bx; vec_push bufs by
+  scal = vec_new 1; vec_push scal n
+
+  metal_launch ctx pso 4 64 bufs scal
+  metal_buffer_read_f32 ctx bo res 2560
+
+  max_u = array i64 9
+  for k in 0..9; max_u[k] = 0; end
+  for i in 0..n
+    vx = f64_from_f32 x[i]
+    vy = f64_from_f32 y[i]
+    o = i * 10
+    rs = f64_from_bits (sf.f64_sin (f64_bits vx))
+    rc = f64_from_bits (sf.f64_cos (f64_bits vx))
+    rt = rs / rc
+    re = f64_from_bits (sf.f64_exp (f64_bits vx))
+    rl = f64_from_bits (sf.f64_log (f64_bits vy))
+    rp = f64_from_bits (sf.f64_exp (f64_bits (rl * vx)))
+    rth = ref_tanh vx
+    ra2 = ref_atan2 vx vy
+    rrs = 1.0 / (sqrt vy)
+    u0 = ulp32 res[o + 0] (f32_from_f64 rs);  if u0 > max_u[0]; max_u[0] = u0; end
+    u1 = ulp32 res[o + 1] (f32_from_f64 rc);  if u1 > max_u[1]; max_u[1] = u1; end
+    u2 = ulp32 res[o + 2] (f32_from_f64 rt);  if u2 > max_u[2]; max_u[2] = u2; end
+    u3 = ulp32 res[o + 3] (f32_from_f64 re);  if u3 > max_u[3]; max_u[3] = u3; end
+    u4 = ulp32 res[o + 4] (f32_from_f64 rl);  if u4 > max_u[4]; max_u[4] = u4; end
+    u5 = ulp32 res[o + 5] (f32_from_f64 rp);  if u5 > max_u[5]; max_u[5] = u5; end
+    u6 = ulp32 res[o + 6] (f32_from_f64 rth); if u6 > max_u[6]; max_u[6] = u6; end
+    u7 = ulp32 res[o + 7] (f32_from_f64 ra2); if u7 > max_u[7]; max_u[7] = u7; end
+    u8 = ulp32 res[o + 8] (f32_from_f64 rrs); if u8 > max_u[8]; max_u[8] = u8; end
+  end
+
+  out = bytes_new 256
+  bytes_push out "math_showcase (Metal, 256 pts) max ULP: sin="; bytes_push_i64 out max_u[0]
+  bytes_push out " cos="; bytes_push_i64 out max_u[1]
+  bytes_push out " tan="; bytes_push_i64 out max_u[2]
+  bytes_push out " exp="; bytes_push_i64 out max_u[3]
+  bytes_push out " log="; bytes_push_i64 out max_u[4]
+  bytes_push out " pow="; bytes_push_i64 out max_u[5]
+  bytes_push out " tanh="; bytes_push_i64 out max_u[6]
+  bytes_push out " atan2="; bytes_push_i64 out max_u[7]
+  bytes_push out " rsqrt="; bytes_push_i64 out max_u[8]
+  bytes_push out "\n"
+  io_write 1 (bytes_ptr out) (bytes_len out)
+
+  metal_release ctx bo; metal_release ctx by; metal_release ctx bx
+  metal_release ctx pso; metal_close ctx
+  return 0
+end

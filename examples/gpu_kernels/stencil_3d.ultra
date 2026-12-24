@@ -1,0 +1,103 @@
+// GPU Cookbook Recipe 7: 3D 7-Point Heat Diffusion Stencil (`gpu_global_id_{x,y,z}`)
+//
+// Dispatches a 3D grid (32x32x32 = 32,768 voxels) using `metal_launch_3d`
+// (WGSL `@workgroup_size(4, 4, 4)`, PTX `%tid.{x,y,z}`/`%ctaid.{x,y,z}`).
+// Each interior voxel updates to `0.5 * center + (1/12) * sum(6 face neighbors)`.
+//
+// Run natively on Apple Metal:
+//   ultra run examples/gpu_kernels/stencil_3d.ultra
+
+use std/gpu/metal
+use std/float64 as sf
+
+kernel fn heat_stencil_3d (dst: f32[], src: f32[], nx: i32, ny: i32, nz: i32) effects(read, write)
+  x = gpu_global_id_x
+  y = gpu_global_id_y
+  z = gpu_global_id_z
+  if x < nx && y < ny && z < nz
+    idx = ((z * ny) + y) * nx + x
+    if x == 0 || y == 0 || z == 0 || x == (nx - 1) || y == (ny - 1) || z == (nz - 1)
+      dst[idx] = src[idx]
+    else
+      nb = src[idx - 1] + src[idx + 1] + src[idx - nx] + src[idx + nx] + src[idx - (nx * ny)] + src[idx + (nx * ny)]
+      dst[idx] = fma(0.5f32, src[idx], nb * 0.083333336f32)
+    end
+  end
+end
+
+fn main () -> i64 effects(read, write, alloc, io, trap)
+  nx = 32; ny = 32; nz = 32
+  n = 32768
+  src = array f32 32768
+  dst_cpu = array f32 32768
+  dst_gpu = array f32 32768
+
+  // Hot cube in the center of the 32x32x32 volume
+  for z in 0..nz
+    for y in 0..ny
+      for x in 0..nx
+        idx = ((z * ny) + y) * nx + x
+        src[idx] = if x >= 12 && x < 20 && y >= 12 && y < 20 && z >= 12 && z < 20 then 100.0f32 else 0.0f32 end
+      end
+    end
+  end
+
+  for z in 0..nz
+    for y in 0..ny
+      for x in 0..nx
+        idx = ((z * ny) + y) * nx + x
+        if x == 0 || y == 0 || z == 0 || x == (nx - 1) || y == (ny - 1) || z == (nz - 1)
+          dst_cpu[idx] = src[idx]
+        else
+          nb = (f64_from_f32 src[idx - 1]) + (f64_from_f32 src[idx + 1]) + (f64_from_f32 src[idx - nx]) + (f64_from_f32 src[idx + nx]) + (f64_from_f32 src[idx - (nx * ny)]) + (f64_from_f32 src[idx + (nx * ny)])
+          dst_cpu[idx] = f32_from_f64 ((0.5 * (f64_from_f32 src[idx])) + (nb * 0.083333336))
+        end
+      end
+    end
+  end
+
+  c_idx = ((16 * ny) + 16) * nx + 16
+  e_idx = ((12 * ny) + 12) * nx + 12
+  if (metal_available) == 0
+    msg = bytes_new 128
+    bytes_push msg "stencil_3d (32x32x32): CPU center="; sf.f64_fmt (f64_bits (f64_from_f32 dst_cpu[c_idx])) msg
+    bytes_push msg " corner="; sf.f64_fmt (f64_bits (f64_from_f32 dst_cpu[e_idx])) msg
+    bytes_push msg " (Metal unavailable)\n"
+    io_write 1 (bytes_ptr msg) (bytes_len msg)
+    return 0
+  end
+
+  ctx:MetalCtx = metal_open
+  pso = metal_pipeline_embedded ctx "heat_stencil_3d"
+  if pso == 0; metal_close ctx; return 1; end
+
+  b_src = metal_buffer_from_f32 ctx src n
+  b_dst = metal_buffer_from_f32 ctx dst_gpu n
+  bufs = vec_new 2; vec_push bufs b_dst; vec_push bufs b_src
+  scal = vec_new 3; vec_push scal nx; vec_push scal ny; vec_push scal nz
+
+  // 3D launch: 8 x 8 x 8 threadgroups of 4 x 4 x 4 threads = 32 x 32 x 32 voxels
+  t0 = clock_ns
+  metal_launch_3d ctx pso 8 8 8 4 4 4 bufs scal
+  gpu_ms = (f64_from_i64 ((clock_ns) - t0)) / 1000000.0
+  metal_buffer_read_f32 ctx b_dst dst_gpu n
+
+  max_err = 0.0
+  for i in 0..n
+    d = (f64_from_f32 dst_gpu[i]) - (f64_from_f32 dst_cpu[i])
+    if d < 0.0; d = 0.0 - d; end
+    if d > max_err; max_err = d; end
+  end
+
+  out = bytes_new 256
+  bytes_push out "stencil_3d (32x32x32): center="; sf.f64_fmt (f64_bits (f64_from_f32 dst_gpu[c_idx])) out
+  bytes_push out " corner="; sf.f64_fmt (f64_bits (f64_from_f32 dst_gpu[e_idx])) out
+  bytes_push out " max_err="; sf.f64_fmt (f64_bits max_err) out
+  bytes_push out " gpu_ms="; sf.f64_fmt (f64_bits gpu_ms) out
+  bytes_push out "\n"
+  io_write 1 (bytes_ptr out) (bytes_len out)
+
+  metal_release ctx b_dst; metal_release ctx b_src; metal_release ctx pso; metal_close ctx
+  if max_err > 1e-4; return 2; end
+  return 0
+end

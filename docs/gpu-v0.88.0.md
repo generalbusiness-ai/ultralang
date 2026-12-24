@@ -6,7 +6,7 @@ UltraLang compiles single-source `kernel fn` compute kernels from one shared fla
 - **WebGPU WGSL (`--target wgsl`)** — zero-`goto` 4-mode structured WGSL 1.0 compute shaders runnable in Deno (`--unstable-webgpu`) and WebGPU browsers.
 - **CUDA PTX 7.5 / `sm_75` (`--target ptx`)** — standalone PTX text validated by `ultra_verify_ptx` and a pure-UltraLang 1D/2D/3D PTX CPU grid interpreter.
 
-Slice 3a adds **2D/3D grid intrinsics** (`gpu_{global_id,tid,gid,gsize,grid}_{x,y,z}`), **17 GPU math intrinsics** (`sqrt`, `rsqrt`, `floor`, `ceil`, `abs`, `min`, `max`, `fma`/`mad`, `sin`, `cos`, `tan`, `exp`, `log`, `pow`, `tanh`, `clamp`, `atan2`), and the flagship single-source **`examples/gpu_nbody/`** simulation.
+Slice 3a adds **2D/3D grid intrinsics** (`gpu_{global_id,tid,gid,gsize,grid}_{x,y,z}`), **17 GPU math intrinsics** (`sqrt`, `rsqrt`, `floor`, `ceil`, `abs`, `min`, `max`, `fma`/`mad`, `sin`, `cos`, `tan`, `exp`, `log`, `pow`, `tanh`, `clamp`, `atan2`), and the flagship single-source **`examples/gpu_nbody/`** simulation. For runnable single-source kernel examples and backend launch recipes, see the **[GPU Compute Cookbook](gpu-cookbook.md)**.
 
 ---
 
