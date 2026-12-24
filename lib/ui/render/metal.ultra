@@ -133,6 +133,16 @@ struct UiMetalRenderer
   // Reusable FFI scratch buffers
   iargs:            i64[]
   fargs:            i64[]
+  // Reusable dynamic MTLBuffer ring (7 slots: 0=uniforms,1=clips,2=quads,3=tris,4=images,5=strokes,6=glyphs)
+  dyn_bufs:         vec
+  dyn_ptrs:         vec
+  dyn_caps:         vec
+  // Reusable per-frame draw command lists
+  cmd_kind:         vec
+  cmd_off:          vec
+  cmd_cnt:          vec
+  cmd_tex:          vec
+  cmd_ly:           vec
   last_err:         bytes
 end
 
@@ -252,6 +262,9 @@ fn ui_metal_render_open () -> UiMetalRenderer effects(read,write,alloc,io)
   mr.img_textures = vec_new 8
   mr.icon_keys    = vec_new 16
   mr.icon_tex_ids = vec_new 16
+  mr.dyn_bufs = vec_new 7; mr.dyn_ptrs = vec_new 7; mr.dyn_caps = vec_new 7
+  for si in 0..7; vec_push mr.dyn_bufs 0; vec_push mr.dyn_ptrs 0; vec_push mr.dyn_caps 0; end
+  mr.cmd_kind = vec_new 64; mr.cmd_off = vec_new 64; mr.cmd_cnt = vec_new 64; mr.cmd_tex = vec_new 64; mr.cmd_ly = vec_new 64
   mr.off_tex = 0; mr.off_w = 0; mr.off_h = 0
   mr.blur_tex_a = 0; mr.blur_tex_b = 0; mr.blur_w = 0; mr.blur_h = 0
   mr.metal_layer = 0
@@ -355,6 +368,13 @@ fn ui_metal_render_close (mr:UiMetalRenderer) -> i64 effects(read,write,alloc,io
     if mr.blur_tex_a != 0; metal_release mc mr.blur_tex_a; mr.blur_tex_a = 0; end
     if mr.blur_tex_b != 0; metal_release mc mr.blur_tex_b; mr.blur_tex_b = 0; end
     if mr.atlas_tex  != 0; metal_release mc mr.atlas_tex;  mr.atlas_tex  = 0; end
+    db:vec = mr.dyn_bufs; dp:vec = mr.dyn_ptrs; dc:vec = mr.dyn_caps
+    if db != 0
+      ndb = vec_len db
+      for si in 0..ndb
+        if db[si] != 0; metal_release mc db[si]; db[si] = 0; dp[si] = 0; dc[si] = 0; end
+      end
+    end
     it:vec = mr.img_textures
     ni = vec_len it
     for ii in 0..ni
@@ -463,18 +483,33 @@ end
 // 2. Band-Sorted Instanced Render Pass Execution (2 Layers x 256 DrawBands)
 // =============================================================================
 
-fn __uimtl_upload_raw (mc:MetalCtx, ptr:i64, n:i64) -> i64 effects(read,write,alloc,io)
-  if ptr == 0 || n <= 0; return 0; end
-  buf = metal_buffer_new mc n
-  if buf == 0; return 0; end
-  metal_buffer_write mc buf ptr n
-  return buf
+// Ensure reusable dynamic MTLBuffer `slot` has capacity >= `need` bytes; returns MTLBuffer handle (0 on error).
+fn __uimtl_ensure_slot (mr:UiMetalRenderer, slot:i64, need:i64) -> i64 effects(read,write,alloc,io)
+  if need <= 0; return 0; end
+  db:vec = mr.dyn_bufs; dp:vec = mr.dyn_ptrs; dc:vec = mr.dyn_caps
+  buf = db[slot]
+  cap = dc[slot]
+  if buf != 0 && cap >= need
+    return buf
+  end
+  mc:MetalCtx = mr.mctx
+  if buf != 0; metal_release mc buf; end
+  ncap = if cap > 0 then (cap * 2) else 256 end
+  if ncap < need; ncap = need; end
+  nbuf = metal_buffer_new mc ncap
+  if nbuf == 0
+    db[slot] = 0; dp[slot] = 0; dc[slot] = 0
+    return 0
+  end
+  nptr = metal_buffer_ptr mc nbuf
+  db[slot] = nbuf; dp[slot] = nptr; dc[slot] = ncap
+  return nbuf
 end
 
-// O(N) 512-bucket stable radix pack by `(layer << 8) | band` (replaces O(512 * N) per-band rescans).
+// O(N) 512-bucket stable radix pack directly into reusable shared MTLBuffer `slot` (zero per-frame alloc/copy!).
 // Fills `cnt[512]` (instance counts), `boff[512]` (byte offsets in packed buffer), marks `active[512]`,
-// and returns raw packed buffer pointer (length = `count * stride`), or 0 if `count <= 0`.
-fn __uimtl_radix_pack (src:bytes, count:i64, stride:i64, flags_off:i64, active:i64[], cnt:i64[], boff:i64[]) -> i64 effects(read,write,alloc)
+// and returns the bound MTLBuffer handle (or 0 if `count <= 0`).
+fn __uimtl_radix_pack_slot (mr:UiMetalRenderer, slot:i64, src:bytes, count:i64, stride:i64, flags_off:i64, active:i64[], cnt:i64[], boff:i64[]) -> i64 effects(read,write,alloc,io)
   if count <= 0 || src == 0; return 0; end
   sp = bytes_ptr src
   if sp == 0 || (bytes_len src) < (count * stride); return 0; end
@@ -491,7 +526,10 @@ fn __uimtl_radix_pack (src:bytes, count:i64, stride:i64, flags_off:i64, active:i
     cur[bk] = acc
     acc += cnt[bk] * stride
   end
-  dst = buf_alloc acc
+  buf = __uimtl_ensure_slot mr slot acc
+  if buf == 0; return 0; end
+  dp_v:vec = mr.dyn_ptrs
+  dst = dp_v[slot]
   if dst == 0; return 0; end
   for i in 0..count
     soff = i * stride
@@ -501,13 +539,7 @@ fn __uimtl_radix_pack (src:bytes, count:i64, stride:i64, flags_off:i64, active:i
     mem_copy (dst + doff) (sp + soff) stride
     cur[bk] = doff + stride
   end
-  return dst
-end
-
-fn __uimtl_upload_buf (mc:MetalCtx, b:bytes) -> i64 effects(read,write,alloc,io)
-  n = bytes_len b
-  if n <= 0; return 0; end
-  return __uimtl_upload_raw mc (bytes_ptr b) n
+  return buf
 end
 
 fn __uimtl_ensure_blur_texs (mr:UiMetalRenderer, w:i64, h:i64) -> i64 effects(read,write,alloc,io)
@@ -586,29 +618,32 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
   ms = mc.fn_msg_send
   pool = ffi_call(mc.fn_pool_push)
 
-  // 1. FrameUniforms (16 bytes: float2 viewport, uint clip_count, uint pad0)
-  ub = bytes_new 16
-  vw_b = f32_bits (f32_from_i64 fl.width)
-  vh_b = f32_bits (f32_from_i64 fl.height)
-  bytes_push_u8 ub (vw_b & 255); bytes_push_u8 ub ((vw_b >> 8) & 255); bytes_push_u8 ub ((vw_b >> 16) & 255); bytes_push_u8 ub ((vw_b >> 24) & 255)
-  bytes_push_u8 ub (vh_b & 255); bytes_push_u8 ub ((vh_b >> 8) & 255); bytes_push_u8 ub ((vh_b >> 16) & 255); bytes_push_u8 ub ((vh_b >> 24) & 255)
-  cc = fl.clip_count
-  bytes_push_u8 ub (cc & 255); bytes_push_u8 ub ((cc >> 8) & 255); bytes_push_u8 ub ((cc >> 16) & 255); bytes_push_u8 ub ((cc >> 24) & 255)
-  for zi in 0..4; bytes_push_u8 ub 0; end
-  u_buf = __uimtl_upload_buf mc ub
-
-  // Clips buffer (always non-empty 32B minimum so buffer(2) binding is valid even with 0 clips)
-  c_src:bytes = fl.clips
-  c_buf = 0
-  if (bytes_len c_src) > 0
-    c_buf = __uimtl_upload_buf mc c_src
-  else
-    z32 = bytes_new 32
-    for zi in 0..32; bytes_push_u8 z32 0; end
-    c_buf = __uimtl_upload_buf mc z32
+  // 1. FrameUniforms (16 bytes: float2 viewport, uint clip_count, uint pad0) -> reusable slot 0
+  u_buf = __uimtl_ensure_slot mr 0 16
+  dp_v:vec = mr.dyn_ptrs
+  up = dp_v[0]
+  if up != 0
+    ptr_write_u32 up 0 (f32_bits (f32_from_i64 fl.width))
+    ptr_write_u32 up 4 (f32_bits (f32_from_i64 fl.height))
+    ptr_write_u32 up 8 (fl.clip_count & 0xFFFFFFFF)
+    ptr_write_u32 up 12 0
   end
 
-  // 2. O(N) 512-bucket stable radix pack into contiguous band-ordered GPU buffers
+  // Clips buffer (always non-empty 32B minimum so buffer(2) binding is valid even with 0 clips) -> reusable slot 1
+  c_src:bytes = fl.clips
+  clen = bytes_len c_src
+  c_buf = 0
+  if clen > 0
+    c_buf = __uimtl_ensure_slot mr 1 clen
+    cp = dp_v[1]
+    if cp != 0; mem_copy cp (bytes_ptr c_src) clen; end
+  else
+    c_buf = __uimtl_ensure_slot mr 1 32
+    cp = dp_v[1]
+    if cp != 0; mem_set cp 0 32; end
+  end
+
+  // 2. O(N) 512-bucket stable radix pack directly into reusable GPU slots 2..6
   active = array i64 512
   q_cnt = array i64 512; q_off = array i64 512
   t_cnt = array i64 512; t_off = array i64 512
@@ -616,18 +651,18 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
   s_cnt = array i64 512; s_off = array i64 512
   g_cnt = array i64 512; g_off = array i64 512
 
-  q_raw = __uimtl_radix_pack fl.quads   fl.quad_count   80 36 active q_cnt q_off
-  t_raw = __uimtl_radix_pack fl.tris    fl.tri_count    64 48 active t_cnt t_off
-  i_raw = __uimtl_radix_pack fl.images  fl.image_count  64 60 active i_cnt i_off
-  s_raw = __uimtl_radix_pack fl.strokes fl.stroke_count 64 56 active s_cnt s_off
-  g_raw = __uimtl_radix_pack fl.glyphs  fl.glyph_count  32 28 active g_cnt g_off
+  q_buf = __uimtl_radix_pack_slot mr 2 fl.quads   fl.quad_count   80 36 active q_cnt q_off
+  t_buf = __uimtl_radix_pack_slot mr 3 fl.tris    fl.tri_count    64 48 active t_cnt t_off
+  i_buf = __uimtl_radix_pack_slot mr 4 fl.images  fl.image_count  64 60 active i_cnt i_off
+  s_buf = __uimtl_radix_pack_slot mr 5 fl.strokes fl.stroke_count 64 56 active s_cnt s_off
+  g_buf = __uimtl_radix_pack_slot mr 6 fl.glyphs  fl.glyph_count  32 28 active g_cnt g_off
+  q_raw = dp_v[2]
+  i_raw = dp_v[4]
 
-  // Draw command list: kind 0=quad,1=tri,2=img,3=stroke,4=glyph,5=frost,6=glass
-  cmd_kind = vec_new 32
-  cmd_off  = vec_new 32
-  cmd_cnt  = vec_new 32
-  cmd_tex  = vec_new 32
-  cmd_ly   = vec_new 32
+  // Reuse per-frame draw command lists: kind 0=quad,1=tri,2=img,3=stroke,4=glyph,5=frost,6=glass
+  cmd_kind:vec = mr.cmd_kind; cmd_off:vec = mr.cmd_off
+  cmd_cnt:vec  = mr.cmd_cnt;  cmd_tex:vec = mr.cmd_tex; cmd_ly:vec = mr.cmd_ly
+  vec_clear cmd_kind; vec_clear cmd_off; vec_clear cmd_cnt; vec_clear cmd_tex; vec_clear cmd_ly
   has_frost_or_glass = 0
   frost_emitted = 0
 
@@ -688,12 +723,6 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
     end
   end
 
-  q_buf = __uimtl_upload_raw mc q_raw (fl.quad_count * 80)
-  t_buf = __uimtl_upload_raw mc t_raw (fl.tri_count * 64)
-  i_buf = __uimtl_upload_raw mc i_raw (fl.image_count * 64)
-  s_buf = __uimtl_upload_raw mc s_raw (fl.stroke_count * 64)
-  g_buf = __uimtl_upload_raw mc g_raw (fl.glyph_count * 32)
-
   // 3. Configure Pass 1 MTLRenderPassDescriptor (clear target_tex to fl.clear_rgba)
   rpd = ffi_call(ms, mr.cls_pass_desc, mr.sel_pass_desc)
   atts = ffi_call(ms, rpd, mr.sel_color_atts)
@@ -714,13 +743,6 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
   cb  = ffi_call(ms, mc.queue, mc.sel_cmd_buf)
   enc = ffi_call(ms, cb, mr.sel_render_enc, rpd)
   if cb == 0 || enc == 0
-    if u_buf != 0; metal_release mc u_buf; end
-    if c_buf != 0; metal_release mc c_buf; end
-    if q_buf != 0; metal_release mc q_buf; end
-    if t_buf != 0; metal_release mc t_buf; end
-    if i_buf != 0; metal_release mc i_buf; end
-    if s_buf != 0; metal_release mc s_buf; end
-    if g_buf != 0; metal_release mc g_buf; end
     ffi_call(mc.fn_pool_pop, pool)
     return UI_ERR_WINDOW_CREATE
   end
@@ -789,14 +811,6 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
   end
   ffi_call(ms, cb, mc.sel_commit)
   ffi_call(ms, cb, mc.sel_wait)
-
-  if u_buf != 0; metal_release mc u_buf; end
-  if c_buf != 0; metal_release mc c_buf; end
-  if q_buf != 0; metal_release mc q_buf; end
-  if t_buf != 0; metal_release mc t_buf; end
-  if i_buf != 0; metal_release mc i_buf; end
-  if s_buf != 0; metal_release mc s_buf; end
-  if g_buf != 0; metal_release mc g_buf; end
   ffi_call(mc.fn_pool_pop, pool)
   return UI_OK
 end
