@@ -1,0 +1,180 @@
+use compiler/ir
+use compiler/c99
+use compiler/arm64
+use compiler/x86_64
+use compiler/wasm
+
+fn _adv_poison_stack () -> i64 effects(read,write,alloc)
+  p = array i64 32
+  for i in 0..32
+    p[i] = 0x5555555555555555
+  end
+  return p[0] + p[31]
+end
+
+fn _adv_cond_nozero (flag) -> i64 effects(read,write,alloc)
+  if flag != 0
+    n = 16
+  end
+  a = array i64 16
+  for i in 0..n
+    a[i] = 99
+  end
+  return a[0] + a[15]
+end
+
+fn _adv_jt_cond_const (flag, x) -> i64 effects(pure)
+  if flag != 0
+    k = 5
+  end
+  if x == 0
+    return 10
+  elif x == 1
+    return 11
+  elif x == 2
+    return 12
+  elif x == 3
+    return 13
+  elif x == 4
+    return 14
+  elif x == k
+    return 15
+  elif x == 6
+    return 16
+  elif x == 7
+    return 17
+  else
+    return -1
+  end
+end
+
+fn _adv_jt_f32_redef (x, y) -> i64 effects(pure)
+  k = 5
+  if y >= 0
+    k = i64_from_f32 (f32_from_i64 y)
+  end
+  if x == 0
+    return 10
+  elif x == 1
+    return 11
+  elif x == 2
+    return 12
+  elif x == 3
+    return 13
+  elif x == 4
+    return 14
+  elif x == k
+    return 15
+  elif x == 6
+    return 16
+  elif x == 7
+    return 17
+  else
+    return -1
+  end
+end
+
+test stack_arr_nozero_rejects_non_dominating_conditional_bound
+  _ = _adv_poison_stack()
+  // When flag == 0, n is 0 (loop executes 0 times); zeroing must NOT be elided.
+  assert_eq (_adv_cond_nozero 0) 0
+  assert_eq (_adv_cond_nozero 1) 198
+end
+
+test jumptable_rejects_non_dominating_const_and_tracks_f32_ops
+  // Conditional key `k = 5` must NOT be folded into jump table when flag == 0.
+  assert_eq (_adv_jt_cond_const 0 5) (-1)
+  assert_eq (_adv_jt_cond_const 0 0) 10
+  assert_eq (_adv_jt_cond_const 1 5) 15
+  assert_eq (_adv_jt_cond_const 1 7) 17
+
+  // `k` redefined by `i64_from_f32` (op 91) must be tracked in `jt_analyze_fn_simple` (C99).
+  assert_eq (_adv_jt_f32_redef 5 9) (-1)
+  assert_eq (_adv_jt_f32_redef 9 9) 15
+  assert_eq (_adv_jt_f32_redef 5 (-1)) 15
+
+  // Verify C99 emitter does NOT miscompile `k = i64_from_f32(...)` into a switch with `case 5LL:`.
+  src = bytes_new 512
+  bytes_push src "fn f (x, y) -> i64 effects(pure)\n  k = 5\n  if y >= 0\n    k = i64_from_f32 (f32_from_i64 y)\n  end\n  if x == 0\n    return 10\n  elif x == 1\n    return 11\n  elif x == 2\n    return 12\n  elif x == 3\n    return 13\n  elif x == 4\n    return 14\n  elif x == k\n    return 15\n  elif x == 6\n    return 16\n  elif x == 7\n    return 17\n  else\n    return -1\n  end\nend\nio main () effects(pure)\n  0\nend\n"
+  u:UltraEnv = ultra_new()
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  c_out:bytes = ultra_emit_c u
+  // Must NOT contain `switch (` because `k` has def_cnt == 2 (including op 91) so chain breaks at `elif x == k`!
+  cp = bytes_ptr c_out
+  cl = bytes_len c_out
+  has_sw = 0
+  for i in 0..(cl - 8)
+    if (mem_eq (cp + i) "switch (" 8) != 0
+      has_sw = 1
+      break
+    end
+  end
+  assert_eq has_sw 0
+
+  // Also verify C99 __urt_assert_fail flushes stdout before writing stderr!
+  has_ff = 0
+  for i in 0..(cl - 20)
+    if (mem_eq (cp + i) "__urt_assert_fail(" 18) != 0
+      // Look for `fflush(stdout);` within next 120 bytes
+      lim = i + 120
+      if lim > cl - 15; lim = cl - 15; end
+      for j in i..lim
+        if (mem_eq (cp + j) "fflush(stdout);" 15) != 0
+          has_ff = 1
+          break
+        end
+      end
+      break
+    end
+  end
+  assert_eq has_ff 1
+end
+
+test ffi_null_guards_non_nul_bytes_and_float_rejection
+  // Null-handle / null-symbol safety (must never segfault or return unsigned 4294967295)
+  assert_eq (dl_close 0) 0
+  assert_eq (dl_sym(0, 0)) 0
+  assert_eq (ffi_call(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)) 0
+
+  // Open system libc if available and verify non-NUL-terminated `bytes` buffer in `dl_sym` + `dl_sym(h, 0)`
+  h = dl_open("/usr/lib/libSystem.B.dylib", 2)
+  if h == 0
+    h = dl_open("libc.so.6", 2)
+  end
+  if h != 0
+    assert_eq (dl_sym(h, 0)) 0
+    sym_b = bytes_new 16
+    bytes_push sym_b "strlenXXXX"
+    bytes_clear sym_b
+    bytes_push sym_b "strlen"
+    // Backing buffer still has stale 'X' (88) right after len=6!
+    assert_eq (ptr_read_u8 (bytes_ptr sym_b) 6) 88
+    p_strlen = dl_sym(h, sym_b)
+    assert (p_strlen != 0)
+    assert_eq (ffi_call(p_strlen, "adversarial")) 11
+    assert_eq (dl_close h) 0
+  end
+
+  // Compile-time negative checks: `ffi_call` must reject `f64` and `f32` arguments fail-closed.
+  s_f64 = bytes_new 128
+  bytes_push s_f64 "io main () effects(read,write,alloc,io)\n  x = 1.5\n  _ = ffi_call(0, x)\n  0\nend\n"
+  u1:UltraEnv = ultra_new()
+  assert_eq (ultra_compile u1 (bytes_ptr s_f64) (bytes_len s_f64)) 0
+
+  s_f32 = bytes_new 128
+  bytes_push s_f32 "io main () effects(read,write,alloc,io)\n  y = 2.5f32\n  _ = ffi_call(0, y)\n  0\nend\n"
+  u2:UltraEnv = ultra_new()
+  assert_eq (ultra_compile u2 (bytes_ptr s_f32) (bytes_len s_f32)) 0
+
+  // Verify 11-arg ffi_call compiles cleanly across ARM64, x86-64, Wasm, and C99!
+  s_11 = bytes_new 256
+  bytes_push s_11 "io main () effects(read,write,alloc,io)\n  r = ffi_call(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)\n  r\nend\n"
+  u3:UltraEnv = ultra_new()
+  assert_eq (ultra_compile u3 (bytes_ptr s_11) (bytes_len s_11)) 1
+  b_a64:bytes = ultra_emit_native_arm64 u3
+  assert ((bytes_len b_a64) > 0)
+  b_x64:bytes = ultra_emit_native_x86_64 u3
+  assert ((bytes_len b_x64) > 0)
+  b_wasm:bytes = ultra_emit_native_wasm u3
+  assert ((bytes_len b_wasm) > 0)
+end

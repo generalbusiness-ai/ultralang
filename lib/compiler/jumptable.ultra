@@ -26,7 +26,7 @@ struct JumpTablePlan
   jt_targets: vec
 end
 
-fn __jt_lookup_const (cv:vec, start_pc, head_idx, def_cnt:i64[], first_def_idx:i64[], blk_c_slot:i64[], blk_c_val:i64[], blk_c_n, s, out_val:i64[]) -> i64 effects(read,write)
+fn __jt_lookup_const (cv:vec, start_pc, head_idx, entry_end, def_cnt:i64[], first_def_idx:i64[], blk_c_slot:i64[], blk_c_val:i64[], blk_c_n, s, out_val:i64[]) -> i64 effects(read,write)
   for ci in 0..blk_c_n
     if blk_c_slot[ci] == s
       out_val[0] = blk_c_val[ci]
@@ -35,7 +35,7 @@ fn __jt_lookup_const (cv:vec, start_pc, head_idx, def_cnt:i64[], first_def_idx:i
   end
   if s >= 0 && def_cnt[s] == 1
     di = first_def_idx[s]
-    if di >= 0 && di < head_idx
+    if di >= 0 && di < head_idx && di < entry_end
       dpc = start_pc + (di << 2)
       if cv[dpc] == 1
         out_val[0] = cv[dpc + 2]
@@ -53,13 +53,14 @@ end
 //   out_meta[0] = scrutinee slot
 //   out_meta[1] = next_idx (OP_JZ branch target)
 //   out_meta[2] = count of case values appended into `out_vals[0..]`
-fn __jt_match_block (cv:vec, start_pc, n_insns, nl, head_idx, b_start, want_scrut, pred_cnt:i64[], def_cnt:i64[], first_def_idx:i64[], last_use_idx:i64[], has_dead_sc, dead_sc:i64[], out_meta:i64[], out_vals:i64[]) -> i64 effects(read,write,alloc)
+fn __jt_match_block (cv:vec, start_pc, n_insns, nl, head_idx, entry_end, b_start, want_scrut, pred_cnt:i64[], def_cnt:i64[], first_def_idx:i64[], last_use_idx:i64[], has_dead_sc, dead_sc:i64[], out_meta:i64[], out_vals:i64[]) -> i64 effects(read,write,alloc)
   blk_c_slot = array i64 32
   blk_c_val = array i64 32
   blk_c_n = 0
   blk_def = array i64 64
   blk_def_n = 0
   blk_eq = array i64 32
+  blk_eq_used = array i64 32
   blk_eq_n = 0
   val_cnt = 0
   or_cnt = 0
@@ -108,7 +109,7 @@ fn __jt_match_block (cv:vec, start_pc, n_insns, nl, head_idx, b_start, want_scru
       // Check (a == scrut, b == const) or (b == scrut, a == const)
       found_c = 0
       sc = -1
-      if (__jt_lookup_const cv start_pc head_idx def_cnt first_def_idx blk_c_slot blk_c_val blk_c_n b cval_box) != 0
+      if (__jt_lookup_const cv start_pc head_idx entry_end def_cnt first_def_idx blk_c_slot blk_c_val blk_c_n b cval_box) != 0
         // Ensure `a` is not itself a block-local constant slot
         a_is_bc = 0
         for ci in 0..blk_c_n
@@ -119,7 +120,7 @@ fn __jt_match_block (cv:vec, start_pc, n_insns, nl, head_idx, b_start, want_scru
           sc = a
         end
       end
-      if found_c == 0 && (__jt_lookup_const cv start_pc head_idx def_cnt first_def_idx blk_c_slot blk_c_val blk_c_n a cval_box) != 0
+      if found_c == 0 && (__jt_lookup_const cv start_pc head_idx entry_end def_cnt first_def_idx blk_c_slot blk_c_val blk_c_n a cval_box) != 0
         b_is_bc = 0
         for ci in 0..blk_c_n
           if blk_c_slot[ci] == b; b_is_bc = 1; end
@@ -141,6 +142,7 @@ fn __jt_match_block (cv:vec, start_pc, n_insns, nl, head_idx, b_start, want_scru
       val_cnt += 1
       eq_cnt += 1
       blk_eq[blk_eq_n] = dst
+      blk_eq_used[blk_eq_n] = 0
       blk_eq_n += 1
       blk_def[blk_def_n] = dst
       blk_def_n += 1
@@ -151,17 +153,20 @@ fn __jt_match_block (cv:vec, start_pc, n_insns, nl, head_idx, b_start, want_scru
       if blk_eq_n >= 32 || blk_def_n >= 64
         return -1
       end
-      // Both operands must be eq/or results produced in this block
-      ha = 0; hb = 0
+      // Both operands must be distinct, unconsumed eq/or results produced in this block
+      ia = -1; ib = -1
       for ei in 0..blk_eq_n
-        if blk_eq[ei] == a; ha = 1; end
-        if blk_eq[ei] == b; hb = 1; end
+        if blk_eq[ei] == a; ia = ei; end
+        if blk_eq[ei] == b; ib = ei; end
       end
-      if ha == 0 || hb == 0 || a == b
+      if ia < 0 || ib < 0 || ia == ib || blk_eq_used[ia] != 0 || blk_eq_used[ib] != 0
         return -1
       end
+      blk_eq_used[ia] = 1
+      blk_eq_used[ib] = 1
       or_cnt += 1
       blk_eq[blk_eq_n] = dst
+      blk_eq_used[blk_eq_n] = 0
       blk_eq_n += 1
       blk_def[blk_def_n] = dst
       blk_def_n += 1
@@ -221,20 +226,33 @@ fn jt_analyze_fn (cv:vec, start_pc, n_insns, nl, min_head_idx, def_cnt:i64[], fi
     return plan
   end
 
-  // Compute exact CFG predecessor counts (branches + fallthrough)
+  // Compute exact CFG predecessor counts (branches + fallthrough) and straight-line entry block `[0..entry_end)`
   pred_cnt = array i64 sz
+  is_j_tgt = array i64 sz
   for i in 0..n_insns
     pc = start_pc + (i << 2)
     op = cv[pc]
     if op == 26
       t = (cv[pc + 2] - start_pc) >> 2
-      if t >= 0 && t <= n_insns; pred_cnt[t] = pred_cnt[t] + 1; end
+      if t >= 0 && t <= n_insns; pred_cnt[t] = pred_cnt[t] + 1; is_j_tgt[t] = 1; end
     elif op == 27
       t = (cv[pc + 2] - start_pc) >> 2
-      if t >= 0 && t <= n_insns; pred_cnt[t] = pred_cnt[t] + 1; end
+      if t >= 0 && t <= n_insns; pred_cnt[t] = pred_cnt[t] + 1; is_j_tgt[t] = 1; end
       pred_cnt[i + 1] = pred_cnt[i + 1] + 1
     elif op != 30
       pred_cnt[i + 1] = pred_cnt[i + 1] + 1
+    end
+  end
+  entry_end = n_insns
+  for i in 0..n_insns
+    if i > 0 && is_j_tgt[i] != 0
+      entry_end = i
+      break
+    end
+    eop = cv[start_pc + (i << 2)]
+    if eop == 26 || eop == 27 || eop == 30
+      entry_end = i
+      break
     end
   end
 
@@ -257,7 +275,7 @@ fn jt_analyze_fn (cv:vec, start_pc, n_insns, nl, min_head_idx, def_cnt:i64[], fi
       hi += 1
       continue
     end
-    jz0 = __jt_match_block cv start_pc n_insns nl hi hi (-1) pred_cnt def_cnt first_def_idx last_use_idx has_dead_sc dead_sc meta bvals
+    jz0 = __jt_match_block cv start_pc n_insns nl hi entry_end hi (-1) pred_cnt def_cnt first_def_idx last_use_idx has_dead_sc dead_sc meta bvals
     if jz0 < 0
       hi += 1
       continue
@@ -284,7 +302,7 @@ fn jt_analyze_fn (cv:vec, start_pc, n_insns, nl, min_head_idx, def_cnt:i64[], fi
       if pred_cnt[cur] != 1 || jt_skip[cur] != 0
         break
       end
-      jzk = __jt_match_block cv start_pc n_insns nl hi cur scrut pred_cnt def_cnt first_def_idx last_use_idx has_dead_sc dead_sc meta bvals
+      jzk = __jt_match_block cv start_pc n_insns nl hi entry_end cur scrut pred_cnt def_cnt first_def_idx last_use_idx has_dead_sc dead_sc meta bvals
       if jzk < 0
         break
       end
@@ -406,10 +424,10 @@ fn jt_analyze_fn_simple (cv:vec, start_pc, n_insns, nl) -> JumpTablePlan effects
     sa = cv[pc + 2]
     sb = cv[pc + 3]
     u0 = (-1); u1 = (-1); u2 = (-1); d0 = (-1)
-    if (sop >= 1 && sop <= 25) || (sop >= 48 && sop <= 52) || sop == 62 || sop == 63 || (sop >= 65 && sop <= 78)
+    if (sop >= 1 && sop <= 25) || (sop >= 48 && sop <= 52) || sop == 62 || sop == 63 || (sop >= 65 && sop <= 94)
       d0 = sdst
       if sop >= 2; u0 = sa; end
-      if (sop >= 3 && sop <= 22) || (sop >= 48 && sop <= 52) || sop == 62 || (sop >= 65 && sop <= 74); u1 = sb; end
+      if (sop >= 3 && sop <= 22) || (sop >= 48 && sop <= 52) || sop == 62 || (sop >= 65 && sop <= 74) || (sop >= 79 && sop <= 88); u1 = sb; end
     elif sop == 27 || sop == 30 || sop == 33
       u0 = sdst
     elif sop == 28 || sop == 32
