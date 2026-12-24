@@ -25,13 +25,13 @@ All **16** reference PNGs below are verified **100% byte-for-byte identical** ac
 
 | Reference PNG | Example | Theme | Dims | Mean Lum | RGBA BLAKE3 (16) |
 | --- | --- | --- | --- | ---: | --- |
-| `reference/ui_gallery-dark-sw-1x.png` | `examples/ui_gallery/main.ultra` | Dark | 540×450 | 37.82 | `742c49c20f9e536d` |
-| `reference/ui_gallery-light-sw-1x.png` | `examples/ui_gallery/main.ultra` | Light | 540×450 | 232.97 | `4f61717b98f79581` |
+| `reference/ui_gallery-dark-sw-1x.png` | `examples/ui_gallery/main.ultra` | Dark | 540×450 | 37.82 | `fec8a4ca02d6de03` |
+| `reference/ui_gallery-light-sw-1x.png` | `examples/ui_gallery/main.ultra` | Light | 540×450 | 232.97 | `6397300ba0c43722` |
 | `reference/ui_gallery_kit2-dark-sw-1x.png` | `examples/ui_gallery/main.ultra` (`--kit2`) | Dark | 640×480 | 41.72 | `5cd0bb1a8a26511c` |
 | `reference/ui_gallery_kit2-light-sw-1x.png` | `examples/ui_gallery/main.ultra` (`--kit2`) | Light | 640×480 | 226.21 | `63e85a8f54e3240e` |
 | `reference/ui_gallery_kit2_palette-dark-sw-1x.png` | `examples/ui_gallery/main.ultra` (`--kit2 --palette`) | Dark | 640×480 | 24.65 | `90507c00a675bb88` |
-| `reference/ui_studio-dark-sw-1x.png` | `examples/ui_studio/main.ultra` (v0.88) | Dark | 960×620 | 39.64 | `cf4e7736e71c7c9d` |
-| `reference/ui_studio-light-sw-1x.png` | `examples/ui_studio/main.ultra` (v0.88) | Light | 960×620 | 237.03 | `62a7cf8ebea9720b` |
+| `reference/ui_studio-dark-sw-1x.png` | `examples/ui_studio/main.ultra` (v0.88) | Dark | 960×620 | 39.64 | `1f72d06356b86338` |
+| `reference/ui_studio-light-sw-1x.png` | `examples/ui_studio/main.ultra` (v0.88) | Light | 960×620 | 237.03 | `3e8968681dadf48c` |
 | `reference/ui_web_gallery-dark-sw-1x.png` | `examples/ui_web/gallery.ultra` (SW == Wasm) | Dark | 640×460 | 37.13 | `82e38c37dea9d94c` |
 | `reference/ui_todo-dark-sw-1x.png` | `examples/ui_todo/main.ultra` | Dark | 460×380 | 32.60 | `011f6ba5a108c51d` |
 | `reference/ui_checklist-dark-sw-1x.png` | `examples/ui_checklist/main.ultra` | Dark | 440×340 | 29.35 | `51a59d1c10007517` |
