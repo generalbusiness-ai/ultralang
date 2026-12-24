@@ -17,9 +17,10 @@ Real rendered frames captured across all UltraLang UI examples on:
 | `ui_gallery-dark-metalbmp-1x.png` | `ui_gallery` | Dark | Metal (Bitmap) | 1× | 540×450 | 37.9 | 76.3% | 3.3% | 82 |
 | `ui_gallery-dark-sw-1x.png` | `ui_gallery` | Dark | SW | 1× | 540×450 | 37.9 | 76.3% | 3.3% | 69 |
 | `ui_gallery-light-sw-1x.png` | `ui_gallery` | Light | SW | 1× | 540×450 | 232.9 | 38.9% | 7.1% | 71 |
-| `ui_gallery-modal-glass-metal-2x.png` | `ui_gallery` (modal + glass) | Dark | Metal (CoreText) | 2× | 1080×900 | 30.4 | 96.6% | 1.5% | 240 |
-| `ui_metal_hello-dark-metal-1x.png` | `ui_metal_hello` | Dark | Metal (SDF/Glass) | 1× | 640×420 | 49.0 | 66.0% | 5.3% | 509 |
-| `ui_todo-dark-sw-1x.png` | `ui_todo` | Dark | SW | 1× | 460×380 | 31.9 | 49.5% | 3.8% | 30 |
+| `ui_gallery-modal-glass-metal-2x.png` | `ui_gallery` (modal + glass) | Dark | Metal (CoreText) | 2× | 1080×900 | 30.4 | 96.4% | 1.5% | 222 |
+| `ui_metal_hello-dark-metal-1x.png` | `ui_metal_hello` | Dark | Metal (SDF/Glass) | 1× | 640×420 | 49.0 | 66.0% | 5.3% | 492 |
+| `ui_metal_hello-dark-metal-2x.png` | `ui_metal_hello` | Dark | Metal (SDF/Glass) | 2× | 1280×840 | 48.2 | 60.6% | 9.5% | 491 |
+| `ui_todo-dark-sw-1x.png` | `ui_todo` | Dark | SW | 1× | 460×380 | 32.6 | 49.1% | 3.9% | 37 |
 | `ui_checklist-dark-sw-1x.png` | `ui_checklist` | Dark | SW | 1× | 440×340 | 29.3 | 31.1% | 3.2% | 34 |
 | `ui_counter-dark-sw-1x.png` | `ui_counter` | Dark | SW | 1× | 380×180 | 33.8 | 48.6% | 3.2% | 30 |
 | `ui_motion_lab-dark-sw-1x.png` | `ui_motion_lab` | Dark | SW | 1× | 380×240 | 32.2 | 64.3% | 4.0% | 192 |
@@ -40,6 +41,7 @@ Real rendered frames captured across all UltraLang UI examples on:
 | `ui_gallery` Dark SW 1× vs Light SW 1× | 5.10% | 5.10% | 94.90% | Clear dark/light separation (`mean_lum` 37.9 vs 232.9; WCAG AA `contrast=0`) |
 | `ui_smoke` Dark SW 1× vs Metal 1× | 98.85% | 98.93% | 1.07% | Triangle & rounded-clip edge AA only |
 | `ui_linux_hello` Headless SW vs Xvfb Vulkan 1.0 | 45.15% | 61.60% | 38.40% | Expected: Vulkan renders live cyan triangle + purple `"EMBEDDED SPIR-V"` pill + green `"LIVE VULKAN GPU"` pill vs SW yellow `"HEADLESS MODE"` pill |
+| `ui_metal_hello` Frosted Blur 1× vs 2× Retina | — | — | — | Right-edge 90→10% green transition width: **12 phys px (12.00 logical pt)** at 1× vs **22 phys px (11.00 logical pt)** at 2×; synthetic sharp-edge test: `12.00` vs `11.50` logical pt with **0** staircase flat steps (down from 18/28 before LIB-4 fix) |
 
 > Note: `examples/ui_bench` is a throughput benchmark without a screenshot output path and was intentionally not modified.
 

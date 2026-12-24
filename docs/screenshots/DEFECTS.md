@@ -41,20 +41,15 @@ Defects in example files were fixed and re-captured; defects inside `lib/ui/**` 
 
 ---
 
-## Part 2 — Library-Level Defects (`lib/ui/**` — Filed, Not Edited)
+## Part 2 — Library-Level Defects (`lib/ui/**`)
 
-### LIB-1 (High): `ui_begin_memo` replays stale `style_id`s from a previous frame's cleared style arena
-- **Location**: `lib/ui/core.ultra:920` (`ui_begin_memo`), `lib/ui/slab/memo.ultra:216` (`ui_memo_replay_into`)
-- **Visible in**: `docs/screenshots/ui_todo-dark-sw-1x.png` (top header row: `"UltraLang Todo"`, `"ACTIVE"`, `"ON"`)
-- **Symptom**: On any frame after the first memo capture (when `rm.stats.hits >= 1`), `ui_begin_frame` resets the frame's `styles` arena, so the numeric `style_id`s stored inside the memoized `UiNode` slab now point to whatever unrelated styles happen to be interned at those indices on the new frame.
-  In `ui_todo`:
-  - `"UltraLang Todo"` loses its bright `th.fg` text color and turns muted grey.
-  - `"ACTIVE"` badge loses its blue accent fill + pill radius (`UI_TONE_ACCENT`) and renders as a dark rectangular box with a thin border.
-  - `"ON"` switch loses its green rounded pill style and renders as a dark misaligned rectangle with `"ON"` clipped near the top-left corner.
-- **Root Cause**: `ui_memo_capture` records raw `node.style_id` integers without snapshotting/re-interning the referenced `UiStyle` structs during `ui_memo_replay_into`.
-- **Suggested Fix**: Snapshot the referenced `UiStyle` entries alongside memoized nodes (or store a style table inside `UiMemoEntry`) and re-intern them into `u.styles` on replay, remapping each replayed node's `style_id`.
+### LIB-1 (High) — FIXED: `ui_begin_memo` replayed stale `style_id`s from a previous frame's cleared style arena
+- **Location**: `lib/ui/core.ultra` (`UiMemoCache`, `ui_style_read_into`, `ui_core_style_hash`, `ui_begin_memo`, `ui_end_memo`), `lib/ui/slab/memo.ultra` (`ui_col_rev_begin`, `ui_row_rev_begin`)
+- **Before (`ui_todo-dark-sw-1x.png`, BLAKE3 `e7d17f43d852...`)**: On frame 2+ (`memo_hits >= 1`), `ui_core_begin_frame` reset `u.styles`, causing replayed numeric `style_id`s to resolve to wrong styles: `"UltraLang Todo"` turned muted grey, `"ACTIVE"` lost its blue accent pill fill, and `"ON"` rendered as a misaligned dark rectangle.
+- **Fix**: Added a persistent content-deduplicated `styles: UiStyleTable` + pre-allocated scratch `tmp_style: UiStyle` to `UiMemoCache` (0 warm-frame heap allocations). On memo miss (`ui_end_memo`), each node's resolved `UiStyle` value is copied into `m.styles` by value. On memo hit (`ui_begin_memo`), each replayed node's `UiStyle` value is re-interned into the current frame's `u.styles` in O(1) with 0 heap allocs. Updated `ui_col_rev_begin` / `ui_row_rev_begin` to hash the container style's content (`ui_core_style_hash u style_id`) rather than raw arena index so style mutations invalidate cleanly and shifted frame indices never cause spurious misses.
+- **After (`ui_todo-dark-sw-1x.png`, BLAKE3 `011f6ba5a108...`)**: `"UltraLang Todo"` is crisp white `th.fg`, `"ACTIVE"` is a blue accent rounded pill, and `"ON"` is a green rounded switch with centered text; `ui_bench` `todo/sw/1x` holds **0 Alloc B/f | 0 FrameAllocs**; `tests/compiler/ui_visual_gallery_test.ultra` verifies bit-identical BLAKE3 between memoized and non-memoized renders across 4 frames with shifting style IDs plus style & prop invalidation.
 
-### LIB-2 (High): CoreText `13pt` Helvetica overflows compact 8px-per-char layout boxes in `UiSceneMetalBridge`
+### LIB-2 (High) — Open (owned by `lib/ui/render/scene_metal.ultra`): CoreText `13pt` Helvetica overflows compact 8px-per-char layout boxes in `UiSceneMetalBridge`
 - **Location**: `lib/ui/render/scene_metal.ultra:59` (`__smb_ensure_coretext`, `13.0f32 * br.scale`), `lib/ui/render/scene_metal.ultra:136–185` (`__smb_emit_coretext`)
 - **Visible in**: `docs/screenshots/ui_gallery-dark-metal-2x.png`, `docs/screenshots/ui_gallery-light-metal-2x.png`, `docs/screenshots/ui_gallery-dark-metal-1x.png`
 - **Symptom**: Layout (`ui_measure_text`) sizes boxes for the 8×16 monospace bitmap font, while `UiSceneMetalBridge` renders CoreText Helvetica at `13pt` without scaling/fitting to the layout width or clipping to the widget box:
@@ -74,13 +69,16 @@ Defects in example files were fixed and re-captured; defects inside `lib/ui/**` 
   1. Skip frost/glass promotion for fullscreen dim scrims (e.g. when `qw >= vp_w && qh >= vp_h`, or add a dedicated `UI_STYLE_GLASS` flag instead of promoting all `layer > 0` quads).
   2. Reserve `UI_LAYER_MODAL` (above `UI_LAYER_OVERLAY`) for modal dialogs/scrims so popovers/menus/tooltips never render above or punch through an active modal scrim.
 
-### LIB-4 (Medium): `ui_scene_metal` 2-pass blur step size is unscaled at `2×` Retina
-- **Location**: `lib/ui/render/shaders_msl.ultra:215, 224` (`step_uv = 2.25f / max(u.viewport.*, 1.0f)`)
-- **Visible in**: `docs/screenshots/ui_gallery-modal-glass-metal-2x.png`
-- **Symptom**: Because `blur_h_fs` / `blur_v_fs` step by a fixed `2.25` physical pixels regardless of HiDPI scale, a 2× Retina frosted surface has half the logical blur radius of a 1× surface, leaving underlying controls only mildly softened.
-- **Suggested Fix**: Pass `scale` (or `blur_radius_px`) in `UiMetalUniforms` and scale `step_uv` by `br.scale`.
+### LIB-4 (Medium) — FIXED: HiDPI blur undersampling & scale handling in Metal separable Gaussian
+- **Location**: `lib/ui/render/shaders_msl.ultra` (`gauss_sep`, `blur_h_fs`, `blur_v_fs`)
+- **Before (`ui_metal_hello-dark-metal-1x.png` BLAKE3 `72fa0830ab61...`, `ui_gallery-modal-glass-metal-2x.png`)**: `gauss9` used a fixed 9-tap stride of `2.25f / u.viewport` (logical viewport), which stepped by **4.5 physical texels per tap at 2× Retina**, skipping 3.5 texels between every tap and producing quantized staircase bands (`18/28` flat `d==0` steps, `max_step = 57/255`) and double-image ghosting on 2× frosted overlays.
+- **Fix**: Replaced `gauss9` with scale-aware hardware-bilinear-paired `gauss_sep(src, uv, axis, u.scale)` using actual physical texel size `1 / src.get_{width,height}()` and physical `sigma = 4.5f * max(u.scale, 1.0f)` (`rad = min(ceil(2.5 * sigma), 28)`), covering every physical texel continuously at any HiDPI scale (`1×`, `2×`, `3×`).
+- **After (`ui_metal_hello-dark-metal-1x.png` BLAKE3 `82f858addb77...`, `ui_metal_hello-dark-metal-2x.png`, `ui_gallery-modal-glass-metal-2x.png`)**:
+  - Synthetic sharp-edge blur gradient (10–90% / 2–98%): **12 phys px (12.00 logical pt) / 18.00 pt** at 1× (`flat_steps = 0`, `max_step = 23`) vs **23 phys px (11.50 logical pt) / 17.50 pt** at 2× (`flat_steps = 0`, `max_step = 12`).
+  - Live `ui_metal_hello` frosted green right-edge 90→10% width: **12 phys px (12.00 logical pt)** at 1× vs **22 phys px (11.00 logical pt)** at 2×.
+  - Cross-backend comparison: neither `lib/ui/render/sw.ultra` nor `lib/ui/render/vulkan.ultra` / `shaders_spirv.ultra` implements a backdrop Gaussian blur shader (`UI_QUAD_FROST` / `UI_QUAD_GLASS` are Metal-only today), so there is no SW/Vulkan radius discrepancy.
 
-### LIB-5 (Medium): `ui_kit_switch_compact` renders `"O"` instead of a circular thumb indicator, and `ui_kit_radio_group` renders `"*"`
+### LIB-5 (Medium) — Open (owned by `lib/ui/kit/controls.ultra`): `ui_kit_switch_compact` renders `"O"` instead of a circular thumb indicator, and `ui_kit_radio_group` renders `"*"`
 - **Location**: `lib/ui/kit/controls.ultra` (`ui_kit_switch_compact`, `ui_kit_radio_group`)
 - **Visible in**: `docs/screenshots/ui_gallery-dark-metal-2x.png`, `docs/screenshots/ui_gallery-light-metal-2x.png`
 - **Symptom**: Using ASCII `"O"` and `"*"` as glyphs inside rounded shapes looks noticeably off-center under proportional CoreText (`"*"` sits near the top of the radio circle, `"O"` is off-center in the compact switch).

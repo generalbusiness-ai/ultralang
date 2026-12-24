@@ -416,6 +416,26 @@ fn ui_style_table_reset (st: UiStyleTable) -> i64 effects(read,write)
   return 0
 end
 
+fn ui_style_read_into (st: UiStyleTable, idx: i64, dst: UiStyle) -> i64 effects(read,write)
+  if idx < 0 || idx >= st.count
+    ui_style_reset dst
+    return 0
+  end
+  v_bg:vec = st.bg; v_bc:vec = st.border_color; v_tc:vec = st.text_color
+  dst.bg = v_bg[idx]; dst.border_color = v_bc[idx]; dst.text_color = v_tc[idx]
+  v_bw:vec = st.border_w; v_rd:vec = st.radius
+  dst.border_w = v_bw[idx]; dst.radius = v_rd[idx]
+  v_pt:vec = st.pad_t; v_pr:vec = st.pad_r; v_pb:vec = st.pad_b; v_pl:vec = st.pad_l
+  dst.pad_t = v_pt[idx]; dst.pad_r = v_pr[idx]; dst.pad_b = v_pb[idx]; dst.pad_l = v_pl[idx]
+  v_g:vec = st.gap; v_al:vec = st.align; v_ju:vec = st.justify
+  dst.gap = v_g[idx]; dst.align = v_al[idx]; dst.justify = v_ju[idx]
+  v_mw:vec = st.min_w; v_mh:vec = st.min_h; v_xw:vec = st.max_w; v_xh:vec = st.max_h
+  dst.min_w = v_mw[idx]; dst.min_h = v_mh[idx]; dst.max_w = v_xw[idx]; dst.max_h = v_xh[idx]
+  v_op:vec = st.opacity_u8; v_cl:vec = st.clip_children; v_ov:vec = st.overlay; v_db:vec = st.draw_band; v_fs:vec = st.font_scale
+  dst.opacity_u8 = v_op[idx]; dst.clip_children = v_cl[idx]; dst.overlay = v_ov[idx]; dst.draw_band = v_db[idx]; dst.font_scale = v_fs[idx]
+  return 1
+end
+
 fn __ui_style_eq_at (st: UiStyleTable, idx: i64, s: UiStyle) -> i64 effects(read)
   v_bg:vec = st.bg; v_bc:vec = st.border_color; v_tc:vec = st.text_color
   if v_bg[idx] != s.bg || v_bc[idx] != s.border_color || v_tc[idx] != s.text_color; return 0; end
@@ -651,6 +671,8 @@ struct UiMemoCache
   n_grid_cols: i64
   n_scroll_y:  i64
   text_buf:    i64   // bytes
+  styles:      i64   // UiStyleTable (persistent memo style snapshots by value)
+  tmp_style:   i64   // UiStyle (pre-allocated scratch, 0 allocs on replay)
   rec_active:  i64
   rec_key:     i64
   rec_rev:     i64
@@ -674,6 +696,8 @@ fn ui_memo_new () -> UiMemoCache effects(read,write,alloc)
   m.n_msg_tag = vec_new nc; m.n_msg_arg = vec_new nc
   m.n_grid_cols = vec_new nc; m.n_scroll_y = vec_new nc
   m.text_buf = bytes_new UI_INIT_TEXT
+  m.styles = ui_style_table_new
+  m.tmp_style = ui_style_new
   m.rec_active = 0; m.rec_key = 0; m.rec_rev = 0; m.rec_start = 0
   m.hits = 0; m.misses = 0
   return m
@@ -916,6 +940,13 @@ fn ui_core_push_grid_track (u: Ui, node_idx: i64, track_kind: i64, track_val: i6
   return 0
 end
 
+fn ui_core_style_hash (u: Ui, sid: i64) -> i64 effects(read,write)
+  m:UiMemoCache = u.memo
+  mts:UiStyle = m.tmp_style
+  ui_style_read_into u.styles sid mts
+  return __ui_style_hash mts
+end
+
 // --- Subtree Memoization (`ui_begin_memo` / `ui_end_memo`) ---
 fn ui_begin_memo (u: Ui, key_p: i64, key_l: i64, rev: i64) -> i64 effects(read,write,alloc)
   m:UiMemoCache = u.memo
@@ -939,16 +970,20 @@ fn ui_begin_memo (u: Ui, key_p: i64, key_l: i64, rev: i64) -> i64 effects(read,w
       ngc:vec = m.n_grid_cols; nsy:vec = m.n_scroll_y
       mtb:bytes = m.text_buf
       mtp = bytes_ptr mtb
+      mst:UiStyleTable = m.styles
+      mts:UiStyle = m.tmp_style
       for j in 0..cnt
         ci = off + j
         pr = npr[ci]
+        ui_style_read_into mst nsi[ci] mts
+        fsid = ui_core_intern_style u mts
         if pr < 0
-          ni = ui_core_push_node u nk[ci] nid[ci] nsi[ci] nwm[ci] nwv[ci] nhm[ci] nhv[ci] (mtp + nto[ci]) ntl[ci] nmt[ci] nma[ci]
+          ni = ui_core_push_node u nk[ci] nid[ci] fsid nwm[ci] nwv[ci] nhm[ci] nhv[ci] (mtp + nto[ci]) ntl[ci] nmt[ci] nma[ci]
           gc_v:vec = d.grid_cols; sy_v:vec = d.scroll_y
           gc_v[ni] = ngc[ci]; sy_v[ni] = nsy[ci]
         else
           vec_push u.parent_stk (base_decl + pr)
-          ni = ui_core_push_node u nk[ci] nid[ci] nsi[ci] nwm[ci] nwv[ci] nhm[ci] nhv[ci] (mtp + nto[ci]) ntl[ci] nmt[ci] nma[ci]
+          ni = ui_core_push_node u nk[ci] nid[ci] fsid nwm[ci] nwv[ci] nhm[ci] nhv[ci] (mtp + nto[ci]) ntl[ci] nmt[ci] nma[ci]
           gc_v:vec = d.grid_cols; sy_v:vec = d.scroll_y
           gc_v[ni] = ngc[ci]; sy_v[ni] = nsy[ci]
           vec_pop u.parent_stk
@@ -994,6 +1029,8 @@ fn ui_end_memo (u: Ui) -> i64 effects(read,write,alloc)
   dtb:bytes = d.text_buf
   dtp = bytes_ptr dtb
   mtb:bytes = m.text_buf
+  mst:UiStyleTable = m.styles
+  mts:UiStyle = m.tmp_style
 
   for j in 0..cnt
     di = start + j
@@ -1004,10 +1041,12 @@ fn ui_end_memo (u: Ui) -> i64 effects(read,write,alloc)
     if tl > 0
       bytes_push mtb (dtp + dto[di]) tl
     end
+    ui_style_read_into u.styles dsi[di] mts
+    msid = ui_style_intern mst mts
     vec_push m.n_kind dk[di]
     vec_push m.n_id did[di]
     vec_push m.n_par_rel par_rel
-    vec_push m.n_style_id dsi[di]
+    vec_push m.n_style_id msid
     vec_push m.n_w_mode dwm[di]; vec_push m.n_w_val dwv[di]
     vec_push m.n_h_mode dhm[di]; vec_push m.n_h_val dhv[di]
     vec_push m.n_text_off mtoff; vec_push m.n_text_len tl
