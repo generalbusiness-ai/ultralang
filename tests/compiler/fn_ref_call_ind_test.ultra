@@ -1,0 +1,129 @@
+# Tests for first-class `fn_ref` + `call_ind` (`OP_FN_ADDR` + `OP_CALL_IND`),
+# effect bounds, stack-budget & CT-taint verification, and VM/native/Wasm parity.
+
+use compiler/ir
+use compiler/verify
+use compiler/arm64
+use compiler/x86_64
+use compiler/wasm
+use binfmt/wasm
+
+struct DispatchOps
+  f0: i64
+  f1: i64
+  f2: i64
+  f3: i64
+  f4: i64
+end
+
+io _ci_zero () effects(pure)
+  return 42
+
+io _ci_inc (x) effects(pure)
+  return x + 1
+
+io _ci_add (a, b) effects(pure)
+  return a + b
+
+io _ci_mix3 (a, b, c) effects(read,write,alloc)
+  return (a * 10) + (b * 2) + c
+
+io _ci_sum4 (a, b, c, d) effects(pure)
+  return a + b + c + d
+
+io _ci_has (hay_p, hay_l, ndl_p, ndl_l) effects(read)
+  if hay_p == 0 || ndl_p == 0 || ndl_l <= 0 || hay_l < ndl_l
+    return 0
+  end
+  return if (mem_find hay_p hay_l ndl_p ndl_l) >= 0 then 1 else 0 end
+
+test fn_ref_and_call_ind_native_0_to_4_args_and_null
+  ops = alloc DispatchOps
+  ops.f0 = fn_ref(_ci_zero)
+  ops.f1 = fn_ref(_ci_inc)
+  ops.f2 = fn_ref(_ci_add)
+  ops.f3 = fn_ref(_ci_mix3)
+  ops.f4 = fn_ref(_ci_sum4)
+  assert_ne ops.f0 0
+  assert_ne ops.f1 0
+  assert_eq (call_ind(ops.f0)) 42
+  assert_eq (call_ind(ops.f1, 41)) 42
+  assert_eq (call_ind(ops.f2, 19, 23)) 42
+  assert_eq (call_ind(ops.f3, 3, 5, 2)) 42
+  assert_eq (call_ind(ops.f4, 10, 11, 12, 9)) 42
+  # Null function handle (0) fails closed by returning 0 (never traps/crashes).
+  z = 0
+  assert_eq (call_ind(z)) 0
+  assert_eq (call_ind(z, 1, 2, 3)) 0
+end
+
+test fn_ref_effect_bounds_and_call_ind_effects_fail_closed
+  # 1. fn_ref rejects io-effect target
+  src_io = "io bad () effects(io)\n  io_write 1 \"x\" 1\n  return 0\nio main () effects(read,write,alloc)\n  f = fn_ref(bad)\n  return call_ind(f)\n"
+  u1:UltraEnv = ultra_new
+  assert_eq (ultra_compile u1 src_io (str_len src_io)) 0
+  assert_eq (_ci_has (ultra_err_ptr u1) (ultra_err_len u1) "effect contract violated" 24) 1
+
+  # 2. fn_ref rejects trap-effect target
+  src_trap = "io bad (x) effects(trap)\n  return 100 / x\nio main () effects(read,write,alloc)\n  f = fn_ref(bad)\n  return call_ind(f, 2)\n"
+  u2:UltraEnv = ultra_new
+  assert_eq (ultra_compile u2 src_trap (str_len src_trap)) 0
+  assert_eq (_ci_has (ultra_err_ptr u2) (ultra_err_len u2) "effect contract violated" 24) 1
+
+  # 3. fn_ref rejects custom user effect target
+  src_custom = "effect net\nio bad () effects(net)\n  return 1\nio main () effects(read,write,alloc,net)\n  f = fn_ref(bad)\n  return call_ind(f)\n"
+  u3:UltraEnv = ultra_new
+  assert_eq (ultra_compile u3 src_custom (str_len src_custom)) 0
+  assert_eq (_ci_has (ultra_err_ptr u3) (ultra_err_len u3) "effect contract violated" 24) 1
+
+  # 4. call_ind requires effects(read,write,alloc) on caller
+  src_caller = "io ok (x) effects(pure)\n  return x + 1\nio main () effects(pure)\n  f = fn_ref(ok)\n  return call_ind(f, 5)\n"
+  u4:UltraEnv = ultra_new
+  assert_eq (ultra_compile u4 src_caller (str_len src_caller)) 0
+  assert_eq (_ci_has (ultra_err_ptr u4) (ultra_err_len u4) "effect contract violated" 24) 1
+end
+
+test fn_ref_call_ind_vm_wasm_and_verifiers
+  src = "io add2 (a, b) effects(pure)\n  return a + b\nio mul2 (a, b) effects(pure)\n  return a * b\nio run (sel, x, y) effects(read,write,alloc)\n  f = if sel != 0 then fn_ref(mul2) else fn_ref(add2) end\n  return call_ind(f, x, y)\nio main () effects(read,write,alloc)\n  return (run 0 6 7) + (run 1 6 7)\n"
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u src (str_len src)) 1
+  # VM parity
+  assert_eq (ultra_call0 u "main" 4) 55
+  assert_eq (ultra_call3 u "run" 3 0 10 5) 15
+  assert_eq (ultra_call3 u "run" 3 1 10 5) 50
+
+  # Regalloc verifier on both ARM64 & x86-64
+  ultra_set_verify_opt u 1
+  exe_a64:bytes = ultra_emit_native_arm64_os u 0
+  assert (exe_a64 != 0 && (bytes_len exe_a64) > 0)
+  exe_x64:bytes = ultra_emit_native_x86_64 u
+  assert (exe_x64 != 0 && (bytes_len exe_x64) > 0)
+
+  # Wasm emission with funcref table + call_indirect validates cleanly
+  wm_b:bytes = ultra_emit_native_wasm u
+  assert (wm_b != 0 && (bytes_len wm_b) > 0)
+  assert_eq (wasm_validate_basic (bytes_ptr wm_b) (bytes_len wm_b)) 1
+
+  # Stack-budget verifier accepts acyclic indirect call graph and bounds it
+  sr:UltraStackReport = ultra_stack_verify u 4096 0
+  assert_eq sr.ok 1
+  assert_eq sr.has_cycle 0
+
+  # Stack-budget verifier fails closed on indirect call with NO address-taken targets
+  src_no_at = "io main () effects(read,write,alloc)\n  f = 0\n  return call_ind(f)\n"
+  u_na:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_na src_no_at (str_len src_no_at)) 1
+  sr_na:UltraStackReport = ultra_stack_verify u_na 4096 0
+  assert_eq sr_na.ok 0
+  s_na:bytes = sr_na.summary
+  assert_eq (_ci_has (bytes_ptr s_na) (bytes_len s_na) "unresolved indirect call" 24) 1
+
+  # CT taint audit catches secret-dependent fn_ptr in call_ind
+  src_ct = "io f1 (x) effects(pure)\n  return x + 1\nio f2 (x) effects(pure)\n  return x + 2\nio bad (secret_sel, x) effects(read,write,alloc)\n  f = (fn_ref(f1)) ^ (secret_sel & 1)\n  return call_ind(f, x)\n"
+  u_ct:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_ct src_ct (str_len src_ct)) 1
+  cr:UltraCtReport = ultra_ct_audit u_ct
+  assert_eq cr.ok 0
+  s_ct:bytes = cr.summary
+  assert_eq (_ci_has (bytes_ptr s_ct) (bytes_len s_ct) "secret_dependent_indirect_call" 30) 1
+end

@@ -239,6 +239,26 @@ io ultra_stack_verify (u:UltraEnv, budget_bytes, arch) # @effects(read,write,all
   adj = array i64 nf
   rt_extra = array i64 nf
   frame_b = array i64 nf
+  # Collect all address-taken functions (`OP_FN_ADDR = 60`) for sound closed-world `OP_CALL_IND` edges.
+  addr_taken = vec_new 16
+  addr_seen = array i64 nf
+  for i in 0..nf; addr_seen[i] = 0; end
+  for f in 0..nf
+    pc = fpc[f]
+    epc = fepc[f]
+    while pc < epc
+      if cv[pc] == 60
+        tf = cv[pc + 2]
+        if tf >= 0 && tf < nf && addr_seen[tf] == 0
+          addr_seen[tf] = 1
+          vec_push addr_taken tf
+        end
+      end
+      pc += 4
+    end
+  end
+  n_at = vec_len addr_taken
+
   for f in 0..nf
     adj[f] = vec_new 4
     fb = ultra_fn_frame_bytes u f
@@ -252,6 +272,27 @@ io ultra_stack_verify (u:UltraEnv, budget_bytes, arch) # @effects(read,write,all
       if op == 29
         callee = cv[pc + 2]
         if callee >= 0 && callee < nf
+          seen = 0
+          ne = vec_len ev
+          for ei in 0..ne
+            if ev[ei] == callee; seen = 1; break; end
+          end
+          if seen == 0
+            vec_push ev callee
+          end
+        end
+      elif op == 64
+        # OP_CALL_IND: fail closed if no address-taken targets exist; otherwise add sound
+        # conservative edges to every address-taken function in the module.
+        if n_at == 0
+          rep.ok = 0
+          bytes_push out "stack-budget FAIL: unresolved indirect call in "
+          __uv_push_fn_name u f out
+          bytes_push out " (no address-taken targets)"
+          return rep
+        end
+        for ati in 0..n_at
+          callee = addr_taken[ati]
           seen = 0
           ne = vec_len ev
           for ei in 0..ne
@@ -758,6 +799,26 @@ io ultra_ct_audit (u:UltraEnv) # @effects(read,write,alloc)
 
   rep.secret_sources = __uv_seed_ct_sources u fn_taint fn_nl
 
+  # Collect address-taken functions (`OP_FN_ADDR = 60`) for conservative `OP_CALL_IND` taint propagation.
+  ct_at = vec_new 16
+  ct_at_seen = array i64 nf
+  for i in 0..nf; ct_at_seen[i] = 0; end
+  for f in 0..nf
+    pc = fpc[f]
+    epc = fepc[f]
+    while pc < epc
+      if cv[pc] == 60
+        tf = cv[pc + 2]
+        if tf >= 0 && tf < nf && ct_at_seen[tf] == 0
+          ct_at_seen[tf] = 1
+          vec_push ct_at tf
+        end
+      end
+      pc += 4
+    end
+  end
+  n_ct_at = vec_len ct_at
+
   # Inter-procedural fixed-point propagation (TAINT_VAL = 1, TAINT_MEM = 2).
   pend = array i64 32
   for round in 0..64
@@ -805,6 +866,38 @@ io ultra_ct_audit (u:UltraEnv) # @effects(read,write,alloc)
           if dst >= 0 && dst < 32
             pend[dst] = a
           end
+        elif op == 64
+          # OP_CALL_IND: conservatively propagate staged-arg taint to all address-taken targets
+          # and merge their return/out-param taint back.
+          argc = b
+          for ati in 0..n_ct_at
+            f_at = ct_at[ati]
+            c_ar = far[f_at]
+            c_nl = fn_nl[f_at]
+            cft:i64[] = fn_taint[f_at]
+            copt:i64[] = out_param_taint[f_at]
+            pa_lim = if argc < 32 then argc else 32 end
+            if c_ar < pa_lim; pa_lim = c_ar; end
+            if c_nl < pa_lim; pa_lim = c_nl; end
+            for ai in 0..pa_lim
+              ps = pend[ai]
+              if ps >= 0 && ps < nl
+                ct = cft[ai] | ft[ps]
+                if ct != cft[ai]; cft[ai] = ct; changed = 1; end
+                bt = ft[ps] | copt[ai]
+                if bt != ft[ps]; ft[ps] = bt; changed = 1; end
+              end
+            end
+            if dst >= 0 && dst < nl
+              nt = ft[dst] | ret_taint[f_at]
+              if nt != ft[dst]; ft[dst] = nt; changed = 1; end
+            end
+          end
+          if dst >= 0 && dst < nl && a >= 0 && a < nl && (ft[a] & 1) != 0
+            nt = ft[dst] | 1
+            if nt != ft[dst]; ft[dst] = nt; changed = 1; end
+          end
+          for ai in 0..32; pend[ai] = (-1); end
         elif op == 29
           callee = a
           argc = b
@@ -1015,6 +1108,12 @@ io ultra_ct_audit (u:UltraEnv) # @effects(read,write,alloc)
             __uv_append_ct_violation out u f idx "secret_dependent_memory_index" 29 "builtin_index" 13 s1
             v_cnt += 1
           end
+        end
+        for ai in 0..32; pend[ai] = (-1); end
+      elif op == 64
+        if a >= 0 && a < nl && (ft[a] & 1) != 0
+          __uv_append_ct_violation out u f idx "secret_dependent_indirect_call" 30 "OP_CALL_IND" 11 a
+          v_cnt += 1
         end
         for ai in 0..32; pend[ai] = (-1); end
       elif op == 29 || op == 55

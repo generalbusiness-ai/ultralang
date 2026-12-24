@@ -217,6 +217,12 @@ io wasm_call (code:bytes, func_idx) effects(read,write,alloc)
   wasm_push_uleb code func_idx
   return 0
 
+io wasm_call_indirect (code:bytes, type_idx, table_idx) effects(read,write,alloc)
+  bytes_push_u8 code 0x11
+  wasm_push_uleb code type_idx
+  wasm_push_uleb code table_idx
+  return 0
+
 io wasm_drop (code:bytes) effects(read,write,alloc)
   bytes_push_u8 code 0x1A
   return 0
@@ -707,6 +713,7 @@ struct WasmMod
   code_body:i64
   data_count:i64
   data_body:i64
+  elem_fids:i64
   custom_buf:i64
 end
 
@@ -733,8 +740,17 @@ io wasm_mod_new () effects(write,alloc)
   m.code_body = bytes_new 256
   m.data_count = 0
   m.data_body = bytes_new 128
+  m.elem_fids = vec_new 8
   m.custom_buf = bytes_new 64
   return m
+
+# Appends a function index to the default `funcref` table's active element segment.
+# Returns its 0-based table slot index. Table/Element sections are only emitted when non-empty.
+io wasm_mod_add_elem_func (m:WasmMod, func_idx) effects(read,write,alloc)
+  ef:vec = m.elem_fids
+  slot = vec_len ef
+  vec_push ef func_idx
+  return slot
 
 # Adds a deduplicated function signature `params -> results` to the TYPE section.
 # `params` and `results` are `bytes` buffers containing valtype bytes (or 0 if empty).
@@ -1001,6 +1017,18 @@ io wasm_mod_finish (m:WasmMod, out:bytes) effects(read,write,alloc)
   fb:bytes = m.func_body
   __wasm_emit_vec_section out (WASM_SEC_FUNCTION) m.func_count fb
 
+  # Section 4: TABLE (only emitted when indirect-call elements exist)
+  ef:vec = m.elem_fids
+  n_ef = if ef != 0 then (vec_len ef) else 0 end
+  if n_ef > 0
+    tsec = bytes_new 16
+    wasm_push_uleb tsec 1
+    bytes_push_u8 tsec 0x70
+    bytes_push_u8 tsec 0x00
+    wasm_push_uleb tsec n_ef
+    wasm_push_section out (WASM_SEC_TABLE) tsec
+  end
+
   # Section 5: MEMORY
   if m.has_mem != 0
     msec = bytes_new 16
@@ -1023,6 +1051,21 @@ io wasm_mod_finish (m:WasmMod, out:bytes) effects(read,write,alloc)
   # Section 7: EXPORT
   eb:bytes = m.export_body
   __wasm_emit_vec_section out (WASM_SEC_EXPORT) m.export_count eb
+
+  # Section 9: ELEMENT (active segment populating table 0 starting at offset 0)
+  if n_ef > 0
+    esec = bytes_new (16 + n_ef * 4)
+    wasm_push_uleb esec 1
+    wasm_push_uleb esec 0
+    bytes_push_u8 esec 0x41
+    wasm_push_sleb esec 0
+    bytes_push_u8 esec 0x0B
+    wasm_push_uleb esec n_ef
+    for ei in 0..n_ef
+      wasm_push_uleb esec ef[ei]
+    end
+    wasm_push_section out (WASM_SEC_ELEMENT) esec
+  end
 
   # Section 10: CODE
   cb:bytes = m.code_body
@@ -1219,6 +1262,13 @@ io __wasm_decode_insn (buf_p, pos, end_pos) effects(read)
       return -1
     end
     return r >> 32
+  end
+  if op == 0x11
+    r1 = __wasm_read_uleb32 buf_p p end_pos
+    if r1 < 0; return -1; end
+    r2 = __wasm_read_uleb32 buf_p (r1 >> 32) end_pos
+    if r2 < 0; return -1; end
+    return r2 >> 32
   end
   if op == 0x0E
     r = __wasm_read_uleb32 buf_p p end_pos
