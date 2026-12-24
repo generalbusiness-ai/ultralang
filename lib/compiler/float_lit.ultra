@@ -1,0 +1,385 @@
+// UltraLang Native IEEE-754 binary64 (`f64`) Literal Parser & Constant/VM Evaluator
+//
+// Provides:
+//   - `f64_lit_parse(p, l) -> i64`: exact 0-ULP round-to-nearest-even decimal->binary64
+//     parser supporting `_` separators, scientific notation (`1e9`, `1.5e-3`), subnormals
+//     (`5e-324`), `-0.0`, overflow to `±inf`, and exact halfway ties (up to 768 digits + sticky).
+//   - `f64_eval_binop(op, a, b) -> i64`: pure IEEE-754 evaluator for IR opcodes 65..74
+//     (FADD/FSUB/FMUL/FDIV/FEQ/FNE/FLT/FLE/FGT/FGE), shared by const-folding and VM.
+//   - `f64_eval_unop(op, a) -> i64`: pure IEEE-754 evaluator for IR opcodes 75..77
+//     (FNEG/F64_FROM_I64/I64_FROM_F64), shared by const-folding and VM.
+
+use std/float64 as sf
+
+// -----------------------------------------------------------------------------
+// Base-2^30 Big-Integer Helpers (trap-free, max 160 limbs = 4800 bits)
+// -----------------------------------------------------------------------------
+
+fn __fl_bi_trim (a:i64[], alen) -> i64 effects(read)
+  n = alen
+  while n > 0 && a[n - 1] == 0
+    n -= 1
+  end
+  return n
+
+fn __fl_bi_mul_add (a:i64[], alen, mul, add) -> i64 effects(read,write)
+  carry = add
+  n = alen
+  for i in 0..n
+    v = a[i] * mul + carry
+    a[i] = v & 0x3FFFFFFF
+    carry = v >> 30
+  end
+  while carry > 0 && n < 160
+    a[n] = carry & 0x3FFFFFFF
+    carry = carry >> 30
+    n += 1
+  end
+  return n
+
+fn __fl_bi_shl (a:i64[], alen, bits) -> i64 effects(read,write)
+  if alen <= 0 || bits <= 0
+    return alen
+  end
+  words = 0
+  rem = bits
+  while rem >= 30
+    rem -= 30
+    words += 1
+  end
+  n = alen
+  if rem > 0
+    carry = 0
+    for i in 0..n
+      v = (a[i] << rem) | carry
+      a[i] = v & 0x3FFFFFFF
+      carry = v >> 30
+    end
+    if carry > 0 && n < 160
+      a[n] = carry
+      n += 1
+    end
+  end
+  if words > 0
+    if n + words > 160
+      n = 160 - words
+    end
+    if n > 0
+      i = n - 1
+      while i >= 0
+        a[i + words] = a[i]
+        i -= 1
+      end
+    end
+    for z in 0..words
+      a[z] = 0
+    end
+    n += words
+  end
+  return __fl_bi_trim a n
+
+fn __fl_bi_shr1 (a:i64[], alen) -> i64 effects(read,write)
+  carry = 0
+  i = alen - 1
+  while i >= 0
+    v = a[i] | (carry << 30)
+    a[i] = v >> 1
+    carry = v & 1
+    i -= 1
+  end
+  return __fl_bi_trim a alen
+
+fn __fl_bi_bitlen (a:i64[], alen) -> i64 effects(read)
+  n = __fl_bi_trim a alen
+  if n == 0
+    return 0
+  end
+  top = a[n - 1]
+  b = 0
+  while top > 0
+    top = top >> 1
+    b += 1
+  end
+  return (n - 1) * 30 + b
+
+fn __fl_bi_cmp (a:i64[], alen, b:i64[], blen) -> i64 effects(read)
+  na = __fl_bi_trim a alen
+  nb = __fl_bi_trim b blen
+  if na != nb
+    return if na > nb then 1 else -1 end
+  end
+  i = na - 1
+  while i >= 0
+    if a[i] != b[i]
+      return if a[i] > b[i] then 1 else -1 end
+    end
+    i -= 1
+  end
+  return 0
+
+fn __fl_bi_sub (a:i64[], alen, b:i64[], blen) -> i64 effects(read,write)
+  borrow = 0
+  for i in 0..alen
+    bv = if i < blen then b[i] else 0 end
+    v = a[i] - bv - borrow
+    if v < 0
+      v += 0x40000000
+      borrow = 1
+    else
+      borrow = 0
+    end
+    a[i] = v
+  end
+  return __fl_bi_trim a alen
+
+fn __fl_bi_copy (dst:i64[], src:i64[], slen) -> i64 effects(read,write)
+  for i in 0..slen
+    dst[i] = src[i]
+  end
+  return slen
+
+// -----------------------------------------------------------------------------
+// Exact 0-ULP IEEE-754 Decimal-to-Binary64 Literal Parser
+// -----------------------------------------------------------------------------
+
+fn f64_lit_parse (p, l) -> i64 effects(read,write,alloc)
+  i = 0
+  neg = 0
+  if i < l
+    c0 = ptr_read_u8 p i
+    if c0 == '-'
+      neg = 1
+      i += 1
+    elif c0 == '+'
+      i += 1
+    end
+  end
+  sgn_bit = if neg != 0 then (1 << 63) else 0 end
+  digs = array u8 768
+  ndigs = 0
+  dec_exp = 0
+  sticky = 0
+  in_frac = 0
+  while i < l
+    c = ptr_read_u8 p i
+    if c == '_'
+      i += 1
+      continue
+    end
+    if c == '.'
+      in_frac = 1
+      i += 1
+      continue
+    end
+    if c == 'e' || c == 'E'
+      i += 1
+      eneg = 0
+      if i < l
+        ec = ptr_read_u8 p i
+        if ec == '-'
+          eneg = 1
+          i += 1
+        elif ec == '+'
+          i += 1
+        end
+      end
+      ev = 0
+      while i < l
+        ed = ptr_read_u8 p i
+        if ed == '_'
+          i += 1
+        elif ed >= '0' && ed <= '9'
+          if ev < 100000
+            ev = ev * 10 + (ed - '0')
+          end
+          i += 1
+        else
+          break
+        end
+      end
+      dec_exp += if eneg != 0 then (0 - ev) else ev end
+      break
+    end
+    if c >= '0' && c <= '9'
+      d = c - '0'
+      if d != 0 || ndigs > 0
+        if ndigs < 768
+          digs[ndigs] = d
+          ndigs += 1
+          if in_frac != 0
+            dec_exp -= 1
+          end
+        else
+          if d != 0
+            sticky = 1
+          end
+          if in_frac == 0
+            dec_exp += 1
+          end
+        end
+      else
+        if in_frac != 0
+          dec_exp -= 1
+        end
+      end
+      i += 1
+    else
+      break
+    end
+  end
+  while ndigs > 0 && digs[ndigs - 1] == 0
+    ndigs -= 1
+    dec_exp += 1
+  end
+  if ndigs == 0
+    return sgn_bit
+  end
+  top_exp10 = dec_exp + ndigs - 1
+  if top_exp10 > 309
+    return sgn_bit | 0x7FF0000000000000
+  end
+  if top_exp10 < -325
+    return sgn_bit
+  end
+  num = array i64 160
+  nlen = 0
+  for di in 0..ndigs
+    nlen = __fl_bi_mul_add num nlen 10 digs[di]
+  end
+  denom = array i64 160
+  denom[0] = 1
+  dlen = 1
+  if dec_exp >= 0
+    for _k in 0..dec_exp
+      nlen = __fl_bi_mul_add num nlen 5 0
+    end
+  else
+    neg_e = 0 - dec_exp
+    for _k in 0..neg_e
+      dlen = __fl_bi_mul_add denom dlen 5 0
+    end
+  end
+  pow2 = dec_exp
+  e2 = (__fl_bi_bitlen num nlen) - (__fl_bi_bitlen denom dlen) + pow2
+  s_exp = e2 - 52
+  shift = pow2 - s_exp
+  if shift > 0
+    nlen = __fl_bi_shl num nlen shift
+  elif shift < 0
+    dlen = __fl_bi_shl denom dlen (0 - shift)
+  end
+  tmp = array i64 160
+  tlen = __fl_bi_copy tmp denom dlen
+  tlen = __fl_bi_shl tmp tlen 53
+  while (__fl_bi_cmp num nlen tmp tlen) >= 0
+    dlen = __fl_bi_shl denom dlen 1
+    tlen = __fl_bi_shl tmp tlen 1
+    s_exp += 1
+  end
+  tlen = __fl_bi_copy tmp denom dlen
+  tlen = __fl_bi_shl tmp tlen 52
+  while (__fl_bi_cmp num nlen tmp tlen) < 0
+    nlen = __fl_bi_shl num nlen 1
+    s_exp -= 1
+  end
+  if s_exp < -1074
+    dlen = __fl_bi_shl denom dlen (-1074 - s_exp)
+    s_exp = -1074
+  end
+  dsh = array i64 160
+  dsh_len = __fl_bi_copy dsh denom dlen
+  dsh_len = __fl_bi_shl dsh dsh_len 52
+  q = 0
+  bit = 52
+  while bit >= 0
+    if (__fl_bi_cmp num nlen dsh dsh_len) >= 0
+      nlen = __fl_bi_sub num nlen dsh dsh_len
+      q = q | (1 << bit)
+    end
+    if bit > 0
+      dsh_len = __fl_bi_shr1 dsh dsh_len
+    end
+    bit -= 1
+  end
+  nlen = __fl_bi_shl num nlen 1
+  cmp = __fl_bi_cmp num nlen denom dlen
+  if cmp > 0 || (cmp == 0 && (sticky != 0 || (q & 1) != 0))
+    q += 1
+    if s_exp > -1074 && q == (1 << 53)
+      q = q >> 1
+      s_exp += 1
+    end
+  end
+  e_biased = if s_exp == -1074 && q < (1 << 52) then 0 else (s_exp + 1075) end
+  if e_biased >= 2047
+    return sgn_bit | 0x7FF0000000000000
+  end
+  return sgn_bit | (e_biased << 52) | (q & 0x000FFFFFFFFFFFFF)
+
+// -----------------------------------------------------------------------------
+// Pure IEEE-754 Binary/Unary IR Evaluators (Const-Folding & VM Interpreter)
+// -----------------------------------------------------------------------------
+
+fn f64_eval_binop (op, a, b) -> i64 effects(pure)
+  if op == 65; return sf.f64_add a b; end
+  if op == 66; return sf.f64_sub a b; end
+  if op == 67; return sf.f64_mul a b; end
+  if op == 68; return sf.f64_div a b; end
+  c = sf.f64_cmp a b
+  if op == 69; return if c == 0 then 1 else 0 end; end
+  if op == 70; return if c != 0 then 1 else 0 end; end
+  if op == 71; return if c == -1 then 1 else 0 end; end
+  if op == 72; return if c == -1 || c == 0 then 1 else 0 end; end
+  if op == 73; return if c == 1 then 1 else 0 end; end
+  if op == 74; return if c == 1 || c == 0 then 1 else 0 end; end
+  return 0
+
+fn f64_eval_unop (op, a) -> i64 effects(pure)
+  if op == 75; return sf.f64_neg a; end
+  if op == 76; return sf.f64_from_i64 a; end
+  if op == 77; return sf.f64_trunc_i64 a; end
+  return 0
+
+// -----------------------------------------------------------------------------
+// Self-Tests (0-ULP Boundary Literals & IEEE-754 Eval Parity)
+// -----------------------------------------------------------------------------
+
+test f64_lit_parse_exact_boundaries
+  assert_eq (f64_lit_parse "0.0" 3) 0
+  assert_eq (f64_lit_parse "-0.0" 4) (1 << 63)
+  assert_eq (f64_lit_parse "0.5" 3) 0x3FE0000000000000
+  assert_eq (f64_lit_parse "1.5" 3) 0x3FF8000000000000
+  assert_eq (f64_lit_parse "0.1" 3) 0x3FB999999999999A
+  assert_eq (f64_lit_parse "0.2" 3) 0x3FC999999999999A
+  assert_eq (f64_lit_parse "1e9" 3) 0x41CDCD6500000000
+  assert_eq (f64_lit_parse "1.5e-3" 6) 0x3F589374BC6A7EFA
+  assert_eq (f64_lit_parse "1_000.25_5" 10) 0x408F420A3D70A3D7
+  assert_eq (f64_lit_parse "1e308" 5) 0x7FE1CCF385EBC8A0
+  assert_eq (f64_lit_parse "1.7976931348623157e308" 22) 0x7FEFFFFFFFFFFFFF
+  assert_eq (f64_lit_parse "1.7976931348623159e308" 22) 0x7FF0000000000000
+  assert_eq (f64_lit_parse "2.2250738585072014e-308" 23) 0x0010000000000000
+  assert_eq (f64_lit_parse "2.2250738585072009e-308" 23) 0x000FFFFFFFFFFFFF
+  assert_eq (f64_lit_parse "5e-324" 6) 1
+  assert_eq (f64_lit_parse "2.4e-324" 8) 0
+  assert_eq (f64_lit_parse "2.5e-324" 8) 1
+  assert_eq (f64_lit_parse "9007199254740993.0" 18) 0x4340000000000000
+  assert_eq (f64_lit_parse "9007199254740995.0" 18) 0x4340000000000002
+
+test f64_eval_ops_ieee
+  p01 = f64_lit_parse "0.1" 3
+  p02 = f64_lit_parse "0.2" 3
+  assert_eq (f64_eval_binop 65 p01 p02) 0x3FD3333333333334
+  p1e308 = f64_lit_parse "1e308" 5
+  p10 = f64_lit_parse "10.0" 4
+  assert_eq (f64_eval_binop 67 p1e308 p10) 0x7FF0000000000000
+  nan = f64_eval_binop 68 0 0
+  assert_eq (f64_eval_binop 69 nan nan) 0
+  assert_eq (f64_eval_binop 70 nan nan) 1
+  assert_eq (f64_eval_binop 71 nan p01) 0
+  assert_eq (f64_eval_binop 72 nan p01) 0
+  assert_eq (f64_eval_binop 73 nan p01) 0
+  assert_eq (f64_eval_binop 74 nan p01) 0
+  assert_eq (f64_eval_binop 69 0 (1 << 63)) 1
+  assert_eq (f64_eval_unop 76 -42) 0xC045000000000000
+  assert_eq (f64_eval_unop 77 (f64_lit_parse "-3.9" 4)) -3
+  assert_eq (f64_eval_unop 77 nan) 0
