@@ -1,0 +1,243 @@
+// Apple Metal Shading Language (MSL) Backend & Structural Verifier Tests (RFD0031)
+// Compiles real UltraLang kernels -> structured MSL text -> validates via `ultra_verify_msl`
+// (zero `goto`, zero labeled statements, zero `double`, balanced delimiters, deterministic bytes).
+
+use compiler/ir
+use compiler/metal
+
+fn _mt_has (buf:bytes, lit_p, lit_len) -> i64 effects(read)
+  if (mem_find (bytes_ptr buf) (bytes_len buf) lit_p lit_len) >= 0; return 1; end
+  return 0
+end
+
+test metal_vec_fma_i64_structured_dag_and_determinism
+  src = bytes_new 1024
+  bytes_push src "fn gpu_global_id_x () -> i64 effects(pure)\n"
+  bytes_push src "  if 0 != 0; return gpu_global_id_x; end\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "fn vec_fma_i64 (out:i64[], a:i64[], b:i64[], n:i64) -> i64 effects(read,write)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    out[i] = (a[i] * 2) + b[i]\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return 0\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  msl = bytes_new 2048
+  err = bytes_new 256
+  assert_eq (ultra_emit_metal_kernel u "vec_fma_i64" 11 msl err) 1
+  assert_eq (ultra_verify_msl msl err) 1
+
+  // Required MSL header, typed device buffers, scalar arg struct, and grid attribute
+  assert_eq (_mt_has msl "#include <metal_stdlib>" 23) 1
+  assert_eq (_mt_has msl "using namespace metal;" 22) 1
+  assert_eq (_mt_has msl "struct __uk_args_vec_fma_i64 {" 30) 1
+  assert_eq (_mt_has msl "kernel void vec_fma_i64(" 24) 1
+  assert_eq (_mt_has msl "device long* p0 [[buffer(0)]]" 29) 1
+  assert_eq (_mt_has msl "device long* p1 [[buffer(1)]]" 29) 1
+  assert_eq (_mt_has msl "device long* p2 [[buffer(2)]]" 29) 1
+  assert_eq (_mt_has msl "constant __uk_args_vec_fma_i64& _a [[buffer(3)]]" 48) 1
+  assert_eq (_mt_has msl "uint _gid [[thread_position_in_grid]]" 37) 1
+  // Mode 1 structured DAG: native `if`, zero `switch`, zero `__pc`, zero `goto`
+  assert_eq (_mt_has msl "if (" 4) 1
+  assert_eq (_mt_has msl "switch (" 8) 0
+  assert_eq (_mt_has msl "__pc" 4) 0
+  assert_eq (_mt_has msl "goto" 4) 0
+
+  // Determinism: repeated emission is byte-identical
+  msl2 = bytes_new 2048
+  assert_eq (ultra_emit_metal_kernel u "vec_fma_i64" 11 msl2 err) 1
+  assert_eq (bytes_len msl) (bytes_len msl2)
+  assert_eq (mem_eq (bytes_ptr msl) (bytes_ptr msl2) (bytes_len msl)) 1
+end
+
+test metal_linear_i32_u8_mode0_and_all_gpu_intrinsics
+  src = bytes_new 2048
+  bytes_push src "fn gpu_global_id_x () -> i64 effects(pure)\n  if 0 != 0; return gpu_global_id_x; end\n  return 0\n"
+  bytes_push src "fn gpu_tid_x () -> i64 effects(pure)\n  if 0 != 0; return gpu_tid_x; end\n  return 0\n"
+  bytes_push src "fn gpu_gid_x () -> i64 effects(pure)\n  if 0 != 0; return gpu_gid_x; end\n  return 0\n"
+  bytes_push src "fn gpu_gsize_x () -> i64 effects(pure)\n  if 0 != 0; return gpu_gsize_x; end\n  return 0\n"
+  bytes_push src "fn gpu_grid_x () -> i64 effects(pure)\n  if 0 != 0; return gpu_grid_x; end\n  return 0\n"
+  bytes_push src "fn linear_mix (out32:i32[], bytes_io:u8[], inp32:i32[]) -> i64 effects(read,write)\n"
+  bytes_push src "  gid = gpu_global_id_x\n"
+  bytes_push src "  acc = ((gpu_tid_x ^ gpu_gid_x) + (gpu_gsize_x | gpu_grid_x))\n"
+  bytes_push src "  v = inp32[gid]\n"
+  bytes_push src "  b = bytes_io[gid]\n"
+  bytes_push src "  r = (min (max (abs v) b) 1000) + (rotr acc 3) + (bswap acc) + (ult v b)\n"
+  bytes_push src "  out32[gid] = r\n"
+  bytes_push src "  bytes_io[gid] = r & 255\n"
+  bytes_push src "  return 0\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  msl = bytes_new 4096
+  err = bytes_new 256
+  assert_eq (ultra_emit_metal_kernel u "linear_mix" 10 msl err) 1
+  assert_eq (ultra_verify_msl msl err) 1
+
+  // Typed buffer params (`device int*` and `device uchar*`), zero scalar struct (all params are buffers)
+  assert_eq (_mt_has msl "device int* p0 [[buffer(0)]]" 28) 1
+  assert_eq (_mt_has msl "device uchar* p1 [[buffer(1)]]" 30) 1
+  assert_eq (_mt_has msl "device int* p2 [[buffer(2)]]" 28) 1
+  assert_eq (_mt_has msl "__uk_args_" 10) 0
+  // All 5 Metal grid/thread attributes present
+  assert_eq (_mt_has msl "[[thread_position_in_grid]]" 27) 1
+  assert_eq (_mt_has msl "[[thread_position_in_threadgroup]]" 34) 1
+  assert_eq (_mt_has msl "[[threadgroup_position_in_grid]]" 32) 1
+  assert_eq (_mt_has msl "[[threads_per_threadgroup]]" 27) 1
+  assert_eq (_mt_has msl "[[threadgroups_per_grid]]" 25) 1
+  // Mode 0 linear: zero `if`, zero `while`, zero `switch`
+  assert_eq (_mt_has msl "if (" 4) 0
+  assert_eq (_mt_has msl "while (" 7) 0
+  assert_eq (_mt_has msl "switch (" 8) 0
+end
+
+test metal_collatz_steps_mode15_single_loop_with_if_else
+  src = bytes_new 1024
+  bytes_push src "fn gpu_global_id_x () -> i64 effects(pure)\n"
+  bytes_push src "  if 0 != 0; return gpu_global_id_x; end\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "fn collatz_steps (out:i64[], inp:i64[], n:i64) -> i64 effects(read,write,trap)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    v = inp[i]\n"
+  bytes_push src "    steps = 0\n"
+  bytes_push src "    while v > 1\n"
+  bytes_push src "      if (v % 2) == 0\n"
+  bytes_push src "        v = v / 2\n"
+  bytes_push src "      else\n"
+  bytes_push src "        v = (v * 3) + 1\n"
+  bytes_push src "      end\n"
+  bytes_push src "      steps += 1\n"
+  bytes_push src "    end\n"
+  bytes_push src "    out[i] = steps\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return 0\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  msl = bytes_new 4096
+  err = bytes_new 256
+  assert_eq (ultra_emit_metal_kernel u "collatz_steps" 13 msl err) 1
+  assert_eq (ultra_verify_msl msl err) 1
+
+  // Mode 1.5 single natural loop inside `if`: native `while (true)`, `if`/`else`, `break`, zero `switch`/`__pc`!
+  assert_eq (_mt_has msl "while (true) {" 14) 1
+  assert_eq (_mt_has msl "} else {" 8) 1
+  assert_eq (_mt_has msl "break;" 6) 1
+  assert_eq (_mt_has msl "switch (" 8) 0
+  assert_eq (_mt_has msl "__pc" 4) 0
+end
+
+test metal_nested_loops_mode2_switch_fallback_and_struct_fields
+  src = bytes_new 1024
+  bytes_push src "struct Pair\n  a: i64\n  b: i64\nend\n"
+  bytes_push src "fn gpu_global_id_x () -> i64 effects(pure)\n"
+  bytes_push src "  if 0 != 0; return gpu_global_id_x; end\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "fn nested_sum (out:i64[], pair:Pair, rows:i64, cols:i64) -> i64 effects(read,write)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  acc = pair.a + pair.b\n"
+  bytes_push src "  r = 0\n"
+  bytes_push src "  while r < rows\n"
+  bytes_push src "    c = 0\n"
+  bytes_push src "    while c < cols\n"
+  bytes_push src "      acc = acc + (r * cols) + c\n"
+  bytes_push src "      c += 1\n"
+  bytes_push src "    end\n"
+  bytes_push src "    r += 1\n"
+  bytes_push src "  end\n"
+  bytes_push src "  out[i] = acc\n"
+  bytes_push src "  return 0\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  msl = bytes_new 4096
+  err = bytes_new 256
+  assert_eq (ultra_emit_metal_kernel u "nested_sum" 10 msl err) 1
+  assert_eq (ultra_verify_msl msl err) 1
+
+  // Mode 2 nested loops emit compact structured `switch (__pc)` with zero `goto` and zero labels
+  assert_eq (_mt_has msl "int __pc = 0;" 13) 1
+  assert_eq (_mt_has msl "switch (__pc) {" 15) 1
+  assert_eq (_mt_has msl "device uchar* p1 [[buffer(1)]]" 30) 1
+  assert_eq (_mt_has msl "goto" 4) 0
+end
+
+test metal_fail_closed_emitter_and_msl_verifier
+  msl = bytes_new 1024
+  err = bytes_new 256
+
+  // 1. Rejects `f64` fail-closed (Metal GPUs have no hardware double)
+  bad_f64 = bytes_new 512
+  bytes_push bad_f64 "fn bad_f64 (out:f64[], a:f64[], n:i64) -> i64 effects(read,write)\n"
+  bytes_push bad_f64 "  if n > 0; out[0] = a[0] * 2.0; end\n"
+  bytes_push bad_f64 "  return 0\n"
+  u_f64:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_f64 (bytes_ptr bad_f64) (bytes_len bad_f64)) 1
+  assert_eq (ultra_emit_metal_kernel u_f64 "bad_f64" 7 msl err) 0
+  assert_eq (_mt_has err "f64" 3) 1
+
+  // 2. Rejects heap allocation (`bytes_new` / `alloc` effect)
+  bad_alloc = bytes_new 512
+  bytes_push bad_alloc "fn bad_alloc (n:i64) -> i64 effects(read,write,alloc)\n"
+  bytes_push bad_alloc "  b = bytes_new n\n"
+  bytes_push bad_alloc "  return bytes_len b\n"
+  u_al:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_al (bytes_ptr bad_alloc) (bytes_len bad_alloc)) 1
+  assert_eq (ultra_emit_metal_kernel u_al "bad_alloc" 9 msl err) 0
+  assert (bytes_len err) > 0
+
+  // 3. Rejects host IO (`io_write` / `io` effect)
+  bad_io = bytes_new 512
+  bytes_push bad_io "fn bad_io () -> i64 effects(read,io)\n"
+  bytes_push bad_io "  io_write 1 \"hi\"\n"
+  bytes_push bad_io "  return 0\n"
+  u_io:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_io (bytes_ptr bad_io) (bytes_len bad_io)) 1
+  assert_eq (ultra_emit_metal_kernel u_io "bad_io" 6 msl err) 0
+  assert (bytes_len err) > 0
+
+  // 4. Rejects recursion / non-intrinsic function calls (non-TCO tree recursion keeps OP_CALL)
+  bad_rec = bytes_new 512
+  bytes_push bad_rec "fn fib (n:i64) -> i64 effects(pure)\n"
+  bytes_push bad_rec "  if n <= 1; return n; end\n"
+  bytes_push bad_rec "  return (fib (n - 1)) + (fib (n - 2))\n"
+  u_rec:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_rec (bytes_ptr bad_rec) (bytes_len bad_rec)) 1
+  assert_eq (ultra_emit_metal_kernel u_rec "fib" 3 msl err) 0
+  assert_eq (_mt_has err "recursion" 9) 1
+
+  // 5. Rejects unknown kernel name
+  assert_eq (ultra_emit_metal_kernel u_rec "missing_k" 9 msl err) 0
+
+  // 6. Structural verifier rejects `goto`, labels, `double`, unbalanced braces, and missing headers
+  v_goto = bytes_new 256
+  bytes_push v_goto "#include <metal_stdlib>\nusing namespace metal;\nkernel void k() { goto end; }\n"
+  assert_eq (ultra_verify_msl v_goto err) 0
+  assert_eq (_mt_has err "goto" 4) 1
+
+  v_lbl = bytes_new 256
+  bytes_push v_lbl "#include <metal_stdlib>\nusing namespace metal;\nkernel void k() {\nL_0:\n  return;\n}\n"
+  assert_eq (ultra_verify_msl v_lbl err) 0
+  assert_eq (_mt_has err "labeled" 7) 1
+
+  v_dbl = bytes_new 256
+  bytes_push v_dbl "#include <metal_stdlib>\nusing namespace metal;\nkernel void k() { double x = 1.0; }\n"
+  assert_eq (ultra_verify_msl v_dbl err) 0
+  assert_eq (_mt_has err "double" 6) 1
+
+  v_brace = bytes_new 256
+  bytes_push v_brace "#include <metal_stdlib>\nusing namespace metal;\nkernel void k() { if (1) { return; }\n"
+  assert_eq (ultra_verify_msl v_brace err) 0
+  assert_eq (_mt_has err "unbalanced" 10) 1
+
+  v_hdr = bytes_new 256
+  bytes_push v_hdr "using namespace metal;\nkernel void k() { return; }\n"
+  assert_eq (ultra_verify_msl v_hdr err) 0
+end

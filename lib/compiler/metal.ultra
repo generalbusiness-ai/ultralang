@@ -1,0 +1,1047 @@
+// UltraLang -> Apple Metal Shading Language (MSL) GPU Backend & Structural Verifier (RFD0031)
+// Zero external build-time toolchain: lowers UltraLang's flat 4-word IR (`u:UltraEnv`) to
+// deterministic, structured MSL text (zero `goto`, zero labels) compiled at runtime by
+// `Metal.framework` (`-[MTLDevice newLibraryWithSource:options:error:]`).
+//
+// Design invariants:
+// - 4-mode structured CFG (mirroring `lib/compiler/wasm.ultra`):
+//     Mode 0   (Linear):          1 basic block, 0 branches -> sequential statements
+//     Mode 1   (Structured DAG):  acyclic forward branches -> native `if` / `if-else`
+//     Mode 1.5 (Single Loop):     single natural loop header -> native `while (true)` + `break`/`continue`
+//     Mode 2   (General CFG):     nested/multi-loop/irreducible -> compact `switch (__pc)` state machine
+// - Typed `device` pointer dataflow: buffer parameters stay in `device <T>*` (`long*`/`int*`/`uchar*`)
+//   without illegal MSL pointer<->integer round-trips; scalar parameters pack into
+//   `constant __uk_args_<entry>& _a [[buffer(N_BUFS)]]`.
+// - Fail-closed: rejects `f64` (unsupported on Apple GPUs; use `f32`), heap `alloc`, host IO,
+//   state registers, indirect calls, and non-intrinsic calls/recursion with clear diagnostics.
+
+use compiler/ir
+
+fn __msl_set_err (err:bytes, msg_p, msg_len) -> i64 effects(read,write,alloc)
+  if err != 0
+    bytes_clear err
+    bytes_push err msg_p msg_len
+  end
+  return 0
+
+fn __msl_set_err_op (err:bytes, msg_p, msg_len, op) -> i64 effects(read,write,alloc)
+  if err != 0
+    bytes_clear err
+    bytes_push err msg_p msg_len
+    bytes_push_i64 err op
+  end
+  return 0
+
+fn __msl_indent (out:bytes, depth) -> i64 effects(read,write,alloc)
+  for k in 0..depth
+    bytes_push out "  "
+  end
+  return 0
+
+fn __msl_push_v (out:bytes, slot) -> i64 effects(read,write,alloc)
+  bytes_push out "v"
+  bytes_push_i64 out slot
+  return 0
+
+fn __msl_push_i64_lit (out:bytes, v) -> i64 effects(read,write,alloc)
+  // Avoid C++/MSL literal overflow warning on INT64_MIN (-9223372036854775808).
+  if v == (-9223372036854775807 - 1)
+    bytes_push out "(-9223372036854775807L - 1L)"
+    return 0
+  end
+  bytes_push_i64 out v
+  bytes_push out "L"
+  return 0
+
+// Match GPU thread/grid intrinsic helper names (`gpu_global_id_x`, `gpu_tid_x`, `gpu_gid_x`,
+// `gpu_gsize_x`, `gpu_grid_x`, plus optional `__m<N>_` module-mangled prefix).
+// Returns: 1=global_id_x, 2=tid_x, 3=gid_x, 4=gsize_x, 5=grid_x, 0=none.
+fn __msl_match_intrinsic (name_p, name_len) -> i64 effects(read)
+  p = name_p
+  n = name_len
+  if n > 4 && (ptr_read_u8 p 0) == 95 && (ptr_read_u8 p 1) == 95 && (ptr_read_u8 p 2) == 109
+    k = 3
+    while k < n && (ptr_read_u8 p k) >= 48 && (ptr_read_u8 p k) <= 57
+      k += 1
+    end
+    if k > 3 && k < n && (ptr_read_u8 p k) == 95
+      p = p + k + 1
+      n = n - k - 1
+    end
+  end
+  if n == 15 && (mem_eq p "gpu_global_id_x" 15) != 0; return 1; end
+  if n == 9 && (mem_eq p "gpu_tid_x" 9) != 0; return 2; end
+  if n == 9 && (mem_eq p "gpu_gid_x" 9) != 0; return 3; end
+  if n == 11 && (mem_eq p "gpu_gsize_x" 11) != 0; return 4; end
+  if n == 10 && (mem_eq p "gpu_grid_x" 10) != 0; return 5; end
+  return 0
+
+// Merge two inferred device-pointer element kinds for a slot:
+// 0=scalar, 1=uchar*, 4=int*, 8=long*, 9=generic byte-addressed uchar* (mixed or struct field).
+fn __msl_merge_ptr_kind (cur, req) -> i64 effects(pure)
+  if cur == 0; return req; end
+  if cur == req; return cur; end
+  return 9
+
+fn __msl_push_ptr_ctype (out:bytes, pk) -> i64 effects(read,write,alloc)
+  if pk == 8
+    bytes_push out "device long*"
+  elif pk == 4
+    bytes_push out "device int*"
+  else
+    bytes_push out "device uchar*"
+  end
+  return 0
+
+// Emit MSL file header.
+fn ultra_metal_emit_header (out:bytes) -> i64 effects(read,write,alloc)
+  bytes_push out "#include <metal_stdlib>\nusing namespace metal;\n"
+  return 0
+
+// Emit one non-branch IR instruction at `pc` inside the structured MSL body.
+fn __msl_emit_insn (u:UltraEnv, cv:vec, pc, slot_pk:i64[], out:bytes, depth) -> i64 effects(read,write,alloc)
+  op = cv[pc]
+  dst = cv[pc + 1]
+  a = cv[pc + 2]
+  b = cv[pc + 3]
+
+  if op == 28
+    // 0-arg GPU intrinsic call staging: no-op.
+    return 0
+  end
+
+  __msl_indent out depth
+  if op == 1
+    __msl_push_v out dst; bytes_push out " = "; __msl_push_i64_lit out a; bytes_push out ";\n"
+  elif op == 2
+    __msl_push_v out dst; bytes_push out " = "
+    if slot_pk[dst] != 0 && slot_pk[a] != 0 && slot_pk[dst] != slot_pk[a]
+      bytes_push out "("; __msl_push_ptr_ctype out slot_pk[dst]; bytes_push out ")"; __msl_push_v out a
+    else
+      __msl_push_v out a
+    end
+    bytes_push out ";\n"
+  elif op == 3
+    __msl_push_v out dst; bytes_push out " = (long)((ulong)"; __msl_push_v out a; bytes_push out " + (ulong)"; __msl_push_v out b; bytes_push out ");\n"
+  elif op == 4
+    __msl_push_v out dst; bytes_push out " = (long)((ulong)"; __msl_push_v out a; bytes_push out " - (ulong)"; __msl_push_v out b; bytes_push out ");\n"
+  elif op == 5
+    __msl_push_v out dst; bytes_push out " = (long)((ulong)"; __msl_push_v out a; bytes_push out " * (ulong)"; __msl_push_v out b; bytes_push out ");\n"
+  elif op == 6
+    // Safe signed division matching UltraLang CPU semantics: b==0 -> 0, INT64_MIN/-1 -> INT64_MIN.
+    __msl_push_v out dst; bytes_push out " = ("; __msl_push_v out b
+    bytes_push out " == 0L) ? 0L : (("; __msl_push_v out a
+    bytes_push out " == (-9223372036854775807L - 1L) && "; __msl_push_v out b
+    bytes_push out " == -1L) ? "; __msl_push_v out a; bytes_push out " : ("; __msl_push_v out a
+    bytes_push out " / "; __msl_push_v out b; bytes_push out "));\n"
+  elif op == 7
+    // Safe signed remainder: b==0 || b==-1 -> 0.
+    __msl_push_v out dst; bytes_push out " = ("; __msl_push_v out b
+    bytes_push out " == 0L || "; __msl_push_v out b
+    bytes_push out " == -1L) ? 0L : ("; __msl_push_v out a
+    bytes_push out " % "; __msl_push_v out b; bytes_push out ");\n"
+  elif op >= 8 && op <= 13
+    __msl_push_v out dst; bytes_push out " = ("; __msl_push_v out a
+    if op == 8; bytes_push out " == "
+    elif op == 9; bytes_push out " != "
+    elif op == 10; bytes_push out " < "
+    elif op == 11; bytes_push out " <= "
+    elif op == 12; bytes_push out " > "
+    else; bytes_push out " >= "
+    end
+    __msl_push_v out b; bytes_push out ") ? 1L : 0L;\n"
+  elif op >= 49 && op <= 52
+    __msl_push_v out dst; bytes_push out " = ((ulong)"; __msl_push_v out a
+    if op == 49; bytes_push out " < (ulong)"
+    elif op == 50; bytes_push out " <= (ulong)"
+    elif op == 51; bytes_push out " > (ulong)"
+    else; bytes_push out " >= (ulong)"
+    end
+    __msl_push_v out b; bytes_push out ") ? 1L : 0L;\n"
+  elif op == 14
+    __msl_push_v out dst; bytes_push out " = "; __msl_push_v out a; bytes_push out " & "; __msl_push_v out b; bytes_push out ";\n"
+  elif op == 15
+    __msl_push_v out dst; bytes_push out " = "; __msl_push_v out a; bytes_push out " | "; __msl_push_v out b; bytes_push out ";\n"
+  elif op == 16
+    __msl_push_v out dst; bytes_push out " = "; __msl_push_v out a; bytes_push out " ^ "; __msl_push_v out b; bytes_push out ";\n"
+  elif op == 17
+    __msl_push_v out dst; bytes_push out " = (long)((ulong)"; __msl_push_v out a; bytes_push out " << ((ulong)"; __msl_push_v out b; bytes_push out " & 63UL));\n"
+  elif op == 18
+    __msl_push_v out dst; bytes_push out " = "; __msl_push_v out a; bytes_push out " >> ((ulong)"; __msl_push_v out b; bytes_push out " & 63UL);\n"
+  elif op == 48
+    __msl_push_v out dst; bytes_push out " = (long)((ulong)"; __msl_push_v out a; bytes_push out " >> ((ulong)"; __msl_push_v out b; bytes_push out " & 63UL));\n"
+  elif op == 21
+    __msl_push_v out dst; bytes_push out " = min("; __msl_push_v out a; bytes_push out ", "; __msl_push_v out b; bytes_push out ");\n"
+  elif op == 22
+    __msl_push_v out dst; bytes_push out " = max("; __msl_push_v out a; bytes_push out ", "; __msl_push_v out b; bytes_push out ");\n"
+  elif op == 23
+    __msl_push_v out dst; bytes_push out " = (long)(0UL - (ulong)"; __msl_push_v out a; bytes_push out ");\n"
+  elif op == 24
+    __msl_push_v out dst; bytes_push out " = ("; __msl_push_v out a; bytes_push out " == 0L) ? 1L : 0L;\n"
+  elif op == 25
+    __msl_push_v out dst; bytes_push out " = ("; __msl_push_v out a; bytes_push out " < 0L) ? (long)(0UL - (ulong)"; __msl_push_v out a; bytes_push out ") : "; __msl_push_v out a; bytes_push out ";\n"
+  elif op == 62
+    // 64-bit rotate-right (shift == 0 safe)
+    bytes_push out "{ ulong _ra = (ulong)"; __msl_push_v out a
+    bytes_push out "; ulong _rs = (ulong)"; __msl_push_v out b
+    bytes_push out " & 63UL; "; __msl_push_v out dst
+    bytes_push out " = (long)((_rs == 0UL) ? _ra : ((_ra >> _rs) | (_ra << (64UL - _rs)))); }\n"
+  elif op == 63
+    // 64-bit byte swap
+    bytes_push out "{ ulong _x = (ulong)"; __msl_push_v out a
+    bytes_push out "; "; __msl_push_v out dst
+    bytes_push out " = (long)(((_x & 0x00000000000000FFUL) << 56) | ((_x & 0x000000000000FF00UL) << 40) | ((_x & 0x0000000000FF0000UL) << 24) | ((_x & 0x00000000FF000000UL) << 8) | ((_x & 0x000000FF00000000UL) >> 8) | ((_x & 0x0000FF0000000000UL) >> 24) | ((_x & 0x00FF000000000000UL) >> 40) | ((_x & 0xFF00000000000000UL) >> 56)); }\n"
+  elif op == 29
+    fnb:bytes = u.fn_names
+    fno:vec = u.fn_name_off
+    fnl:vec = u.fn_name_len
+    ik = __msl_match_intrinsic ((bytes_ptr fnb) + fno[a]) fnl[a]
+    __msl_push_v out dst
+    if ik == 1; bytes_push out " = (long)_gid;\n"
+    elif ik == 2; bytes_push out " = (long)_tid;\n"
+    elif ik == 3; bytes_push out " = (long)_bid;\n"
+    elif ik == 4; bytes_push out " = (long)_bsz;\n"
+    else; bytes_push out " = (long)_grd;\n"
+    end
+  elif op == 30
+    bytes_push out "return;\n"
+  elif op == 37
+    // ARR_GET_I64: dst = base[idx]
+    __msl_push_v out dst; bytes_push out " = "
+    if slot_pk[a] == 8
+      __msl_push_v out a; bytes_push out "["; __msl_push_v out b; bytes_push out "];\n"
+    else
+      bytes_push out "*(const device long*)((const device uchar*)"; __msl_push_v out a
+      bytes_push out " + ((ulong)"; __msl_push_v out b; bytes_push out " << 3));\n"
+    end
+  elif op == 38
+    // ARR_SET_I64: dst[a] = b
+    if slot_pk[dst] == 8
+      __msl_push_v out dst; bytes_push out "["; __msl_push_v out a; bytes_push out "] = "; __msl_push_v out b; bytes_push out ";\n"
+    else
+      bytes_push out "*(device long*)((device uchar*)"; __msl_push_v out dst
+      bytes_push out " + ((ulong)"; __msl_push_v out a; bytes_push out " << 3)) = "; __msl_push_v out b; bytes_push out ";\n"
+    end
+  elif op == 39
+    // ARR_GET_U8: dst = (long)(ulong)u8_base[idx]
+    __msl_push_v out dst; bytes_push out " = (long)(ulong)"
+    if slot_pk[a] == 1 || slot_pk[a] == 9
+      __msl_push_v out a; bytes_push out "["; __msl_push_v out b; bytes_push out "];\n"
+    else
+      bytes_push out "((const device uchar*)"; __msl_push_v out a; bytes_push out ")["; __msl_push_v out b; bytes_push out "];\n"
+    end
+  elif op == 40
+    // ARR_SET_U8: u8_base[idx] = (uchar)val
+    if slot_pk[dst] == 1 || slot_pk[dst] == 9
+      __msl_push_v out dst; bytes_push out "["; __msl_push_v out a; bytes_push out "] = (uchar)"; __msl_push_v out b; bytes_push out ";\n"
+    else
+      bytes_push out "((device uchar*)"; __msl_push_v out dst; bytes_push out ")["; __msl_push_v out a; bytes_push out "] = (uchar)"; __msl_push_v out b; bytes_push out ";\n"
+    end
+  elif op == 41
+    // ARR_GET_I32: dst = (long)i32_base[idx]
+    __msl_push_v out dst; bytes_push out " = (long)"
+    if slot_pk[a] == 4
+      __msl_push_v out a; bytes_push out "["; __msl_push_v out b; bytes_push out "];\n"
+    else
+      bytes_push out "*(const device int*)((const device uchar*)"; __msl_push_v out a
+      bytes_push out " + ((ulong)"; __msl_push_v out b; bytes_push out " << 2));\n"
+    end
+  elif op == 42
+    // ARR_SET_I32: i32_base[idx] = (int)val
+    if slot_pk[dst] == 4
+      __msl_push_v out dst; bytes_push out "["; __msl_push_v out a; bytes_push out "] = (int)"; __msl_push_v out b; bytes_push out ";\n"
+    else
+      bytes_push out "*(device int*)((device uchar*)"; __msl_push_v out dst
+      bytes_push out " + ((ulong)"; __msl_push_v out a; bytes_push out " << 2)) = (int)"; __msl_push_v out b; bytes_push out ";\n"
+    end
+  elif op == 43
+    // FIELD_GET: dst = *(long*)(base + byte_off)
+    __msl_push_v out dst; bytes_push out " = *(const device long*)((const device uchar*)"; __msl_push_v out a
+    bytes_push out " + "; bytes_push_i64 out b; bytes_push out ");\n"
+  elif op == 44
+    // FIELD_SET: *(long*)(base + byte_off) = val
+    bytes_push out "*(device long*)((device uchar*)"; __msl_push_v out dst
+    bytes_push out " + "; bytes_push_i64 out a; bytes_push out ") = "; __msl_push_v out b; bytes_push out ";\n"
+  end
+  return 0
+
+// Emit all non-branch body instructions of basic block `bb` (stopping before trailing JMP/JZ/RET).
+fn __msl_emit_bb_body (u:UltraEnv, cv:vec, start_pc, bs, be, slot_pk:i64[], out:bytes, depth) -> i64 effects(read,write,alloc)
+  for idx in bs..be
+    pc = start_pc + (idx << 2)
+    op = cv[pc]
+    if op == 26 || op == 27 || op == 30
+      break
+    end
+    __msl_emit_insn u cv pc slot_pk out depth
+  end
+  return 0
+
+// Inspect whether basic blocks `[lo .. hi)` form a clean structured forward region
+// (with optional enclosing loop `loop_hdr >= 0` and `loop_exit >= 0` so jumps to `loop_hdr`
+// become `continue` and jumps to `loop_exit` become `break`, and jumps to `n_bb` become `return`).
+// Returns 1 if structured emission without `switch` is exact, 0 if caller should use Mode 2 `switch`.
+fn __msl_can_struct_region (bb_term_op:i64[], bb_tgt:i64[], lo, hi, n_bb, loop_hdr, loop_exit, rec_depth) -> i64 effects(read)
+  if rec_depth > 32; return 0; end
+  b = lo
+  while b < hi
+    top = bb_term_op[b]
+    tgt = bb_tgt[b]
+    if top == 0
+      // Fallthrough to `b + 1`
+      b += 1
+    elif top == 30
+      // Return
+      b += 1
+    elif top == 26
+      // Unconditional jump
+      if tgt == b + 1 || tgt == hi || tgt == n_bb || (loop_hdr >= 0 && (tgt == loop_hdr || tgt == loop_exit))
+        b += 1
+      else
+        return 0
+      end
+    elif top == 27
+      // Conditional JZ (branch taken when cond == 0)
+      if tgt == n_bb || (loop_hdr >= 0 && (tgt == loop_hdr || tgt == loop_exit))
+        // Guarded early return / break / continue
+        b += 1
+      elif tgt > b + 1 && tgt <= hi
+        // Check for if-then-else: block `tgt - 1` ends with `jmp join` where `tgt < join <= hi`
+        prev = tgt - 1
+        if bb_term_op[prev] == 26 && bb_tgt[prev] > tgt && bb_tgt[prev] <= hi
+          join_b = bb_tgt[prev]
+          // Validate both arms `[b+1 .. tgt)` (with `prev`'s trailing jmp to `join_b` allowed) and `[tgt .. join_b)`.
+          // Check all blocks in `[b+1 .. tgt-1)` stay within `[b+1 .. tgt)` (or return/loop control).
+          if (__msl_can_struct_region bb_term_op bb_tgt (b + 1) prev n_bb loop_hdr loop_exit (rec_depth + 1)) == 0
+            return 0
+          end
+          if (__msl_can_struct_region bb_term_op bb_tgt tgt join_b n_bb loop_hdr loop_exit (rec_depth + 1)) == 0
+            return 0
+          end
+          b = join_b
+        else
+          // Simple if-then: body `[b+1 .. tgt)`
+          if (__msl_can_struct_region bb_term_op bb_tgt (b + 1) tgt n_bb loop_hdr loop_exit (rec_depth + 1)) == 0
+            return 0
+          end
+          b = tgt
+        end
+      else
+        return 0
+      end
+    else
+      return 0
+    end
+  end
+  return 1
+
+// Emit a validated structured region `[lo .. hi)` using native MSL `if`/`else`/`break`/`continue`/`return`.
+fn __msl_emit_struct_region (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_end:i64[], bb_term_op:i64[], bb_cond:i64[], bb_tgt:i64[], slot_pk:i64[], lo, hi, n_bb, loop_hdr, loop_exit, out:bytes, depth) -> i64 effects(read,write,alloc)
+  b = lo
+  while b < hi
+    __msl_emit_bb_body u cv start_pc bb_start[b] bb_end[b] slot_pk out depth
+    top = bb_term_op[b]
+    cond = bb_cond[b]
+    tgt = bb_tgt[b]
+    if top == 0
+      b += 1
+    elif top == 30
+      __msl_indent out depth
+      bytes_push out "return;\n"
+      b += 1
+    elif top == 26
+      if tgt == n_bb
+        __msl_indent out depth; bytes_push out "return;\n"
+      elif loop_hdr >= 0 && tgt == loop_hdr
+        __msl_indent out depth; bytes_push out "continue;\n"
+      elif loop_hdr >= 0 && tgt == loop_exit
+        __msl_indent out depth; bytes_push out "break;\n"
+      end
+      b += 1
+    elif top == 27
+      if tgt == n_bb
+        __msl_indent out depth
+        bytes_push out "if ("; __msl_push_v out cond; bytes_push out " == 0L) { return; }\n"
+        b += 1
+      elif loop_hdr >= 0 && tgt == loop_hdr
+        __msl_indent out depth
+        bytes_push out "if ("; __msl_push_v out cond; bytes_push out " == 0L) { continue; }\n"
+        b += 1
+      elif loop_hdr >= 0 && tgt == loop_exit
+        __msl_indent out depth
+        bytes_push out "if ("; __msl_push_v out cond; bytes_push out " == 0L) { break; }\n"
+        b += 1
+      else
+        prev = tgt - 1
+        if bb_term_op[prev] == 26 && bb_tgt[prev] > tgt && bb_tgt[prev] <= hi
+          join_b = bb_tgt[prev]
+          __msl_indent out depth
+          bytes_push out "if ("; __msl_push_v out cond; bytes_push out " != 0L) {\n"
+          __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk (b + 1) prev n_bb loop_hdr loop_exit out (depth + 1)
+          __msl_emit_bb_body u cv start_pc bb_start[prev] bb_end[prev] slot_pk out (depth + 1)
+          __msl_indent out depth
+          bytes_push out "} else {\n"
+          __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk tgt join_b n_bb loop_hdr loop_exit out (depth + 1)
+          __msl_indent out depth
+          bytes_push out "}\n"
+          b = join_b
+        else
+          __msl_indent out depth
+          bytes_push out "if ("; __msl_push_v out cond; bytes_push out " != 0L) {\n"
+          __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk (b + 1) tgt n_bb loop_hdr loop_exit out (depth + 1)
+          __msl_indent out depth
+          bytes_push out "}\n"
+          b = tgt
+        end
+      end
+    else
+      b += 1
+    end
+  end
+  return 0
+
+// Emit Mode 2 general CFG fallback: `int __pc = 0; while (true) { switch (__pc) { ... } }`.
+// Handles arbitrary nested loops, multiple loops, and irreducible CFGs with zero `goto`/labels.
+fn __msl_emit_switch_cfg (u:UltraEnv, cv:vec, start_pc, bb_start:i64[], bb_end:i64[], bb_term_op:i64[], bb_cond:i64[], bb_tgt:i64[], slot_pk:i64[], n_bb, out:bytes) -> i64 effects(read,write,alloc)
+  bytes_push out "  int __pc = 0;\n"
+  bytes_push out "  while (true) {\n"
+  bytes_push out "    switch (__pc) {\n"
+  for b in 0..n_bb
+    bytes_push out "      case "
+    bytes_push_i64 out b
+    bytes_push out ":\n"
+    __msl_emit_bb_body u cv start_pc bb_start[b] bb_end[b] slot_pk out 4
+    top = bb_term_op[b]
+    cond = bb_cond[b]
+    tgt = bb_tgt[b]
+    if top == 30
+      bytes_push out "        return;\n"
+    elif top == 26
+      if tgt >= n_bb
+        bytes_push out "        return;\n"
+      else
+        bytes_push out "        __pc = "; bytes_push_i64 out tgt; bytes_push out ";\n"
+        bytes_push out "        break;\n"
+      end
+    elif top == 27
+      fall_b = b + 1
+      bytes_push out "        if ("; __msl_push_v out cond; bytes_push out " == 0L) { "
+      if tgt >= n_bb
+        bytes_push out "return; "
+      else
+        bytes_push out "__pc = "; bytes_push_i64 out tgt; bytes_push out "; break; "
+      end
+      bytes_push out "}\n"
+      if fall_b >= n_bb
+        bytes_push out "        return;\n"
+      else
+        bytes_push out "        __pc = "; bytes_push_i64 out fall_b; bytes_push out ";\n"
+        bytes_push out "        break;\n"
+      end
+    else
+      fall_b = b + 1
+      if fall_b >= n_bb
+        bytes_push out "        return;\n"
+      else
+        bytes_push out "        __pc = "; bytes_push_i64 out fall_b; bytes_push out ";\n"
+        bytes_push out "        break;\n"
+      end
+    end
+  end
+  bytes_push out "      default:\n"
+  bytes_push out "        return;\n"
+  bytes_push out "    }\n"
+  bytes_push out "  }\n"
+  return 0
+
+// Lower one UltraLang IR function (`fid`) into a Metal Shading Language `kernel void <entry>(...)`.
+// Returns 1 on success, 0 on fail-closed error (reason written to `err`).
+fn ultra_emit_metal_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  if fid < 0 || fid >= u.fn_count
+    __msl_set_err err "metal: function id out of range" 31
+    return 0
+  end
+  // Check declared effects fail-closed if effect metadata is present (forbid alloc=4, io=8, state=16).
+  if u.fn_effects != 0
+    fev:vec = u.fn_effects
+    if fid < (vec_len fev) && fev[fid] > 0
+      em = fev[fid] - 1
+      if (em & 4) != 0
+        __msl_set_err err "metal: alloc effect is not supported in GPU kernel" 50
+        return 0
+      end
+      if (em & 8) != 0
+        __msl_set_err err "metal: io effect is not supported in GPU kernel" 47
+        return 0
+      end
+      if (em & 16) != 0
+        __msl_set_err err "metal: state effect is not supported in GPU kernel" 50
+        return 0
+      end
+    end
+  end
+
+  far:vec = u.fn_arity
+  floc:vec = u.fn_locals
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  fnb:bytes = u.fn_names
+  fno:vec = u.fn_name_off
+  fnl:vec = u.fn_name_len
+  cv:vec = u.code
+
+  ar = far[fid]
+  nl_raw = floc[fid]
+  nl = if nl_raw > ar then nl_raw else ar end
+  if nl < 1; nl = 1; end
+  start_pc = fpc[fid]
+  end_pc = fepc[fid]
+  n_insns = (end_pc - start_pc) >> 2
+
+  // Pass 1: Fail-closed opcode validation, intrinsic discovery, pointer inference, and BB leader scan.
+  is_leader = array i64 (n_insns + 1)
+  if n_insns > 0; is_leader[0] = 1; end
+  slot_pk = array i64 nl
+  used_intr = array i64 6
+  has_any_br = 0
+
+  pc = start_pc
+  idx = 0
+  while pc < end_pc
+    op = cv[pc]
+    dst = cv[pc + 1]
+    a = cv[pc + 2]
+    b = cv[pc + 3]
+
+    if op >= 65 && op <= 78
+      __msl_set_err err "metal: f64 is not supported on Metal GPUs; use f32" 50
+      return 0
+    elif op == 45
+      __msl_set_err err "metal: host runtime/alloc/IO builtin is not supported in GPU kernel" 67
+      return 0
+    elif op == 31 || op == 32
+      __msl_set_err err "metal: state register access is not supported in GPU kernel" 59
+      return 0
+    elif op == 64
+      __msl_set_err err "metal: indirect call is not supported in GPU kernel" 51
+      return 0
+    elif op == 26 || op == 27
+      has_any_br = 1
+      ti = (a - start_pc) >> 2
+      if ti < 0 || ti > n_insns
+        __msl_set_err err "metal: branch target out of function bounds" 43
+        return 0
+      end
+      is_leader[ti] = 1
+      if idx + 1 < n_insns; is_leader[idx + 1] = 1; end
+    elif op == 30
+      if idx + 1 < n_insns; is_leader[idx + 1] = 1; end
+    elif op == 29
+      if a < 0 || a >= u.fn_count
+        __msl_set_err err "metal: call target out of range" 31
+        return 0
+      end
+      ik = __msl_match_intrinsic ((bytes_ptr fnb) + fno[a]) fnl[a]
+      if ik == 0 || b != 0
+        __msl_set_err err "metal: unsupported function call or recursion inside GPU kernel" 63
+        return 0
+      end
+      used_intr[ik] = 1
+    elif op == 37
+      if a >= 0 && a < nl; slot_pk[a] = __msl_merge_ptr_kind slot_pk[a] 8; end
+    elif op == 38
+      if dst >= 0 && dst < nl; slot_pk[dst] = __msl_merge_ptr_kind slot_pk[dst] 8; end
+    elif op == 39
+      if a >= 0 && a < nl; slot_pk[a] = __msl_merge_ptr_kind slot_pk[a] 1; end
+    elif op == 40
+      if dst >= 0 && dst < nl; slot_pk[dst] = __msl_merge_ptr_kind slot_pk[dst] 1; end
+    elif op == 41
+      if a >= 0 && a < nl; slot_pk[a] = __msl_merge_ptr_kind slot_pk[a] 4; end
+    elif op == 42
+      if dst >= 0 && dst < nl; slot_pk[dst] = __msl_merge_ptr_kind slot_pk[dst] 4; end
+    elif op == 43
+      if a >= 0 && a < nl; slot_pk[a] = __msl_merge_ptr_kind slot_pk[a] 9; end
+    elif op == 44
+      if dst >= 0 && dst < nl; slot_pk[dst] = __msl_merge_ptr_kind slot_pk[dst] 9; end
+    elif op == 1 || op == 2 || (op >= 3 && op <= 18) || op == 21 || op == 22 || op == 23 || op == 24 || op == 25 || op == 28 || (op >= 48 && op <= 52) || op == 62 || op == 63
+      op = op
+    else
+      __msl_set_err_op err "metal: unsupported IR opcode in GPU kernel: " 44 op
+      return 0
+    end
+    pc += 4
+    idx += 1
+  end
+
+  // Fixpoint pointer-kind propagation through `OP_MOV` (`dst = a`) so device pointers stay typed.
+  changed = 1
+  iters = 0
+  while changed != 0 && iters < 32
+    changed = 0
+    iters += 1
+    pc = start_pc
+    while pc < end_pc
+      if cv[pc] == 2
+        d_m = cv[pc + 1]
+        a_m = cv[pc + 2]
+        if d_m >= 0 && d_m < nl && a_m >= 0 && a_m < nl
+          if slot_pk[d_m] != 0 && slot_pk[a_m] == 0
+            slot_pk[a_m] = slot_pk[d_m]
+            changed = 1
+          elif slot_pk[a_m] != 0 && slot_pk[d_m] == 0
+            slot_pk[d_m] = slot_pk[a_m]
+            changed = 1
+          elif slot_pk[d_m] != 0 && slot_pk[a_m] != 0 && slot_pk[d_m] != slot_pk[a_m]
+            mk = __msl_merge_ptr_kind slot_pk[d_m] slot_pk[a_m]
+            if slot_pk[d_m] != mk; slot_pk[d_m] = mk; changed = 1; end
+            if slot_pk[a_m] != mk; slot_pk[a_m] = mk; changed = 1; end
+          end
+        end
+      end
+      pc += 4
+    end
+  end
+
+  // Verify no slot inferred as a `device` pointer is overwritten by a scalar constant/arith op.
+  pc = start_pc
+  while pc < end_pc
+    op = cv[pc]
+    dst = cv[pc + 1]
+    if dst >= 0 && dst < nl && slot_pk[dst] != 0
+      if op == 1 || (op >= 3 && op <= 18) || op == 21 || op == 22 || op == 23 || op == 24 || op == 25 || (op >= 48 && op <= 52) || op == 62 || op == 63 || op == 29 || op == 37 || op == 39 || op == 41 || op == 43
+        __msl_set_err err "metal: cannot mix device pointer and integer arithmetic in same slot" 68
+        return 0
+      end
+    end
+    pc += 4
+  end
+
+  // Partition basic blocks `0..n_bb-1`.
+  bb_of_idx = array i64 (n_insns + 1)
+  n_bb = 0
+  for i in 0..n_insns
+    if is_leader[i] != 0
+      n_bb += 1
+    end
+    bb_of_idx[i] = n_bb - 1
+  end
+  bb_of_idx[n_insns] = n_bb
+  if n_bb == 0; n_bb = 1; end
+
+  bb_start = array i64 n_bb
+  bb_end = array i64 n_bb
+  bb_term_op = array i64 n_bb
+  bb_cond = array i64 n_bb
+  bb_tgt = array i64 n_bb
+
+  cur_b = 0
+  for i in 0..n_insns
+    if is_leader[i] != 0
+      if cur_b > 0
+        bb_end[cur_b - 1] = i
+      end
+      bb_start[cur_b] = i
+      cur_b += 1
+    end
+  end
+  if cur_b > 0
+    bb_end[cur_b - 1] = n_insns
+  else
+    bb_start[0] = 0
+    bb_end[0] = 0
+  end
+
+  // Classify terminators and collect backedges for 4-mode structured CFG dispatch.
+  is_dag = 1
+  be_src = vec_new 8
+  be_tgt = vec_new 8
+  for b in 0..n_bb
+    bs = bb_start[b]
+    be = bb_end[b]
+    bb_term_op[b] = 0
+    bb_cond[b] = 0
+    bb_tgt[b] = b + 1
+    for i in bs..be
+      pc = start_pc + (i << 2)
+      op = cv[pc]
+      if op == 26
+        ti = (cv[pc + 2] - start_pc) >> 2
+        tb = bb_of_idx[ti]
+        bb_term_op[b] = 26
+        bb_tgt[b] = tb
+        if tb <= b
+          is_dag = 0
+          vec_push be_src b
+          vec_push be_tgt tb
+        end
+        break
+      elif op == 27
+        ti = (cv[pc + 2] - start_pc) >> 2
+        tb = bb_of_idx[ti]
+        bb_term_op[b] = 27
+        bb_cond[b] = cv[pc + 1]
+        bb_tgt[b] = tb
+        if tb <= b
+          is_dag = 0
+          vec_push be_src b
+          vec_push be_tgt tb
+        end
+        break
+      elif op == 30
+        bb_term_op[b] = 30
+        bb_tgt[b] = n_bb
+        break
+      end
+    end
+  end
+
+  // Count buffer vs scalar parameters (scalars pack into `constant __uk_args_<entry>& _a`).
+  n_bufs = 0
+  n_scalars = 0
+  for pi in 0..ar
+    if slot_pk[pi] != 0
+      n_bufs += 1
+    else
+      n_scalars += 1
+    end
+  end
+
+  // Emit scalar argument struct if needed.
+  if n_scalars > 0
+    bytes_push out "\nstruct __uk_args_"
+    bytes_push out entry_p entry_len
+    bytes_push out " {\n"
+    si = 0
+    for pi in 0..ar
+      if slot_pk[pi] == 0
+        bytes_push out "  long s"
+        bytes_push_i64 out si
+        bytes_push out ";\n"
+        si += 1
+      end
+    end
+    bytes_push out "};\n"
+  end
+
+  // Emit `kernel void <entry>(...)`.
+  bytes_push out "\nkernel void "
+  bytes_push out entry_p entry_len
+  bytes_push out "(\n"
+  emitted_param = 0
+  bidx = 0
+  for pi in 0..ar
+    if slot_pk[pi] != 0
+      if emitted_param != 0; bytes_push out ",\n"; end
+      bytes_push out "    "
+      __msl_push_ptr_ctype out slot_pk[pi]
+      bytes_push out " p"
+      bytes_push_i64 out pi
+      bytes_push out " [[buffer("
+      bytes_push_i64 out bidx
+      bytes_push out ")]]"
+      bidx += 1
+      emitted_param += 1
+    end
+  end
+  if n_scalars > 0
+    if emitted_param != 0; bytes_push out ",\n"; end
+    bytes_push out "    constant __uk_args_"
+    bytes_push out entry_p entry_len
+    bytes_push out "& _a [[buffer("
+    bytes_push_i64 out bidx
+    bytes_push out ")]]"
+    bidx += 1
+    emitted_param += 1
+  end
+  if used_intr[1] != 0
+    if emitted_param != 0; bytes_push out ",\n"; end
+    bytes_push out "    uint _gid [[thread_position_in_grid]]"
+    emitted_param += 1
+  end
+  if used_intr[2] != 0
+    if emitted_param != 0; bytes_push out ",\n"; end
+    bytes_push out "    uint _tid [[thread_position_in_threadgroup]]"
+    emitted_param += 1
+  end
+  if used_intr[3] != 0
+    if emitted_param != 0; bytes_push out ",\n"; end
+    bytes_push out "    uint _bid [[threadgroup_position_in_grid]]"
+    emitted_param += 1
+  end
+  if used_intr[4] != 0
+    if emitted_param != 0; bytes_push out ",\n"; end
+    bytes_push out "    uint _bsz [[threads_per_threadgroup]]"
+    emitted_param += 1
+  end
+  if used_intr[5] != 0
+    if emitted_param != 0; bytes_push out ",\n"; end
+    bytes_push out "    uint _grd [[threadgroups_per_grid]]"
+    emitted_param += 1
+  end
+  if emitted_param != 0
+    bytes_push out "\n"
+  end
+  bytes_push out ") {\n"
+
+  // Declare all IR slots `v0..v<nl-1>` cleanly in `thread` space (params initialized from buffers/`_a`).
+  si = 0
+  for s in 0..nl
+    bytes_push out "  "
+    if slot_pk[s] != 0
+      __msl_push_ptr_ctype out slot_pk[s]
+      bytes_push out " "
+      __msl_push_v out s
+      if s < ar
+        bytes_push out " = p"
+        bytes_push_i64 out s
+        bytes_push out ";\n"
+      else
+        bytes_push out " = nullptr;\n"
+      end
+    else
+      bytes_push out "long "
+      __msl_push_v out s
+      if s < ar
+        bytes_push out " = _a.s"
+        bytes_push_i64 out si
+        bytes_push out ";\n"
+        si += 1
+      else
+        bytes_push out " = 0L;\n"
+      end
+    end
+  end
+
+  // Dispatch across the 4 structured CFG modes (zero `goto`, zero labels):
+  emitted_cfg = 0
+  if n_bb == 1 && has_any_br == 0
+    // Mode 0: Linear single basic block
+    __msl_emit_bb_body u cv start_pc bb_start[0] bb_end[0] slot_pk out 1
+    if bb_term_op[0] == 30
+      bytes_push out "  return;\n"
+    end
+    emitted_cfg = 1
+  elif is_dag != 0
+    // Mode 1: Forward acyclic DAG -> native structured `if` / `if-else`
+    if (__msl_can_struct_region bb_term_op bb_tgt 0 n_bb n_bb -1 -1 0) != 0
+      __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk 0 n_bb n_bb -1 -1 out 1
+      emitted_cfg = 1
+    end
+  else
+    // Mode 1.5: Single natural loop header -> native `while (true)` + `break`/`continue`
+    n_be = vec_len be_src
+    if n_be > 0
+      h = be_tgt[0]
+      max_be = be_src[0]
+      single_ok = 1
+      for bi in 1..n_be
+        if be_tgt[bi] != h
+          single_ok = 0
+          break
+        end
+        if be_src[bi] > max_be
+          max_be = be_src[bi]
+        end
+      end
+      lend = max_be + 1
+      // Ensure pre-loop does not jump into the middle of the loop `(h, lend)`.
+      if single_ok != 0
+        for b in 0..h
+          if (bb_term_op[b] == 26 || bb_term_op[b] == 27) && bb_tgt[b] > h && bb_tgt[b] < lend
+            single_ok = 0
+            break
+          end
+        end
+      end
+      // Check that pre-loop `[0..h)`, loop body `[h..lend)`, and post-loop `[lend..n_bb)` structure cleanly!
+      if single_ok != 0 && (__msl_can_struct_region bb_term_op bb_tgt h lend n_bb h lend 0) != 0
+        pre_jumps_past = 0
+        for b in 0..h
+          if (bb_term_op[b] == 26 || bb_term_op[b] == 27) && bb_tgt[b] >= lend && bb_tgt[b] < n_bb
+            pre_jumps_past = 1
+            break
+          end
+        end
+        if pre_jumps_past == 0
+          if (__msl_can_struct_region bb_term_op bb_tgt 0 h n_bb -1 -1 0) != 0 && (__msl_can_struct_region bb_term_op bb_tgt lend n_bb n_bb -1 -1 0) != 0
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk 0 h n_bb -1 -1 out 1
+            bytes_push out "  while (true) {\n"
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk h lend n_bb h lend out 2
+            if bb_term_op[lend - 1] == 0
+              bytes_push out "    break;\n"
+            end
+            bytes_push out "  }\n"
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk lend n_bb n_bb -1 -1 out 1
+            emitted_cfg = 1
+          end
+        elif h >= 1 && bb_term_op[0] == 27 && bb_tgt[0] >= lend && bb_tgt[0] <= n_bb
+          // Guarded GPU kernel pattern: `if (i < n) { <setup>; while (...) { ... }; <store>; }`!
+          guard_end = bb_tgt[0]
+          inner_pre_ok = 1
+          for b in 1..h
+            if (bb_term_op[b] == 26 || bb_term_op[b] == 27) && bb_tgt[b] >= lend && bb_tgt[b] < n_bb
+              inner_pre_ok = 0
+              break
+            end
+          end
+          if inner_pre_ok != 0 && (__msl_can_struct_region bb_term_op bb_tgt 1 h n_bb -1 -1 0) != 0 && (__msl_can_struct_region bb_term_op bb_tgt lend guard_end n_bb -1 -1 0) != 0 && (__msl_can_struct_region bb_term_op bb_tgt guard_end n_bb n_bb -1 -1 0) != 0
+            __msl_emit_bb_body u cv start_pc bb_start[0] bb_end[0] slot_pk out 1
+            bytes_push out "  if ("; __msl_push_v out bb_cond[0]; bytes_push out " != 0L) {\n"
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk 1 h n_bb -1 -1 out 2
+            bytes_push out "    while (true) {\n"
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk h lend n_bb h lend out 3
+            if bb_term_op[lend - 1] == 0
+              bytes_push out "      break;\n"
+            end
+            bytes_push out "    }\n"
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk lend guard_end n_bb -1 -1 out 2
+            bytes_push out "  }\n"
+            __msl_emit_struct_region u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk guard_end n_bb n_bb -1 -1 out 1
+            emitted_cfg = 1
+          end
+        end
+      end
+    end
+  end
+
+  if emitted_cfg == 0
+    // Mode 2: General structured `switch (__pc)` state machine fallback (zero `goto`, zero labels).
+    __msl_emit_switch_cfg u cv start_pc bb_start bb_end bb_term_op bb_cond bb_tgt slot_pk n_bb out
+  end
+
+  bytes_push out "}\n"
+  return 1
+
+// Convenience entrypoint: emit a complete MSL module for a named kernel function in `u`.
+// Returns 1 on success (MSL text in `out`), 0 on fail-closed error (message in `err`).
+fn ultra_emit_metal_kernel (u:UltraEnv, fn_p, fn_len, out:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  fid = map_get_i64 u.fn_map fn_p fn_len -1
+  if fid < 0
+    __msl_set_err err "metal: kernel function not found" 32
+    return 0
+  end
+  bytes_clear out
+  ultra_metal_emit_header out
+  return ultra_emit_metal_fn u fid fn_p fn_len out err
+
+// --- Deterministic Structural MSL Verifier (zero external toolchain required) ---
+
+fn __mv_is_ident (c) -> i64 effects(pure)
+  if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+    return 1
+  end
+  return 0
+
+fn __mv_is_ws (c) -> i64 effects(pure)
+  if c == 32 || c == 9 || c == 13 || c == 10; return 1; end
+  return 0
+
+// Verify structural MSL invariants fail-closed:
+//   - `#include <metal_stdlib>` and `using namespace metal;` present
+//   - At least one `kernel void ` entry point present
+//   - Zero `goto` keyword tokens
+//   - Zero `double` keyword tokens (forbidden on Metal GPUs)
+//   - Zero labeled statements (only `case ...:` and `default:` permitted)
+//   - Balanced `{}` braces, `()` parens, and `[]` brackets
+fn ultra_verify_msl (msl:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  p = bytes_ptr msl
+  n = bytes_len msl
+  if n <= 0
+    __msl_set_err err "msl_verify: empty MSL source" 28
+    return 0
+  end
+  if (mem_find p n "#include <metal_stdlib>" 23) < 0
+    __msl_set_err err "msl_verify: missing #include <metal_stdlib>" 43
+    return 0
+  end
+  if (mem_find p n "using namespace metal;" 22) < 0
+    __msl_set_err err "msl_verify: missing using namespace metal;" 42
+    return 0
+  end
+  if (mem_find p n "kernel void " 12) < 0
+    __msl_set_err err "msl_verify: missing kernel void entry" 37
+    return 0
+  end
+
+  // Token & delimiter scan
+  braces = 0
+  parens = 0
+  brackets = 0
+  i = 0
+  while i < n
+    c = ptr_read_u8 p i
+    // Skip `//` line comments
+    if c == 47 && i + 1 < n && (ptr_read_u8 p (i + 1)) == 47
+      while i < n && (ptr_read_u8 p i) != 10; i += 1; end
+      continue
+    end
+    if c == 123; braces += 1
+    elif c == 125
+      braces -= 1
+      if braces < 0
+        __msl_set_err err "msl_verify: unmatched '}'" 25
+        return 0
+      end
+    elif c == 40; parens += 1
+    elif c == 41
+      parens -= 1
+      if parens < 0
+        __msl_set_err err "msl_verify: unmatched ')'" 25
+        return 0
+      end
+    elif c == 91; brackets += 1
+    elif c == 93
+      brackets -= 1
+      if brackets < 0
+        __msl_set_err err "msl_verify: unmatched ']'" 25
+        return 0
+      end
+    elif (__mv_is_ident c) != 0
+      s = i
+      while i < n && (__mv_is_ident (ptr_read_u8 p i)) != 0; i += 1; end
+      tl = i - s
+      if tl == 4 && (mem_eq (p + s) "goto" 4) != 0
+        __msl_set_err err "msl_verify: forbidden 'goto' statement in MSL" 45
+        return 0
+      end
+      if tl == 6 && (mem_eq (p + s) "double" 6) != 0
+        __msl_set_err err "msl_verify: forbidden 'double' type in MSL" 42
+        return 0
+      end
+      // Check for forbidden labeled statement `<ident>:` at start of line (only `case` / `default` allowed)
+      k = i
+      while k < n && ((ptr_read_u8 p k) == 32 || (ptr_read_u8 p k) == 9); k += 1; end
+      if k < n && (ptr_read_u8 p k) == 58 && !(k + 1 < n && (ptr_read_u8 p (k + 1)) == 58)
+        // Check whether only whitespace precedes `s` on this line (distinguishes label from ternary `a ? b : c`).
+        bol = s
+        while bol > 0 && (ptr_read_u8 p (bol - 1)) != 10
+          bol -= 1
+        end
+        only_ws = 1
+        for j in bol..s
+          ch_j = ptr_read_u8 p j
+          if ch_j != 32 && ch_j != 9; only_ws = 0; break; end
+        end
+        if only_ws != 0 && !(tl == 7 && (mem_eq (p + s) "default" 7) != 0)
+          __msl_set_err err "msl_verify: forbidden labeled statement in MSL" 46
+          return 0
+        end
+      end
+      continue
+    end
+    i += 1
+  end
+
+  if braces != 0
+    __msl_set_err err "msl_verify: unbalanced '{}'" 26
+    return 0
+  end
+  if parens != 0
+    __msl_set_err err "msl_verify: unbalanced '()'" 26
+    return 0
+  end
+  if brackets != 0
+    __msl_set_err err "msl_verify: unbalanced '[]'" 26
+    return 0
+  end
+  return 1
