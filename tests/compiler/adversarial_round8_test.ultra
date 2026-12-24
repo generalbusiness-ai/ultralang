@@ -1,0 +1,176 @@
+// Round 8 adversarial correctness regression tests:
+//   1. range.ultra __ur_cse_local_fn: atomic_fetch_add_i64 (op 56) & atomic_cas_i64 (op 55) memory invalidation
+//   2. range.ultra __ur_fn_is_non_resizing: call_ind (op 64) prevents stale vec_len/vec_ptr hoisting
+//   3. range.ultra __ur_version_loops_fn: slow-path slot renaming preserves slots read by call_ind (op 64)
+//   4. verify.ultra --ct-audit: taint propagation through atomic_cas_i64 (op 55) & atomic_fetch_add_i64 (op 56)
+//   5. divmagic + IEEE-754 + compact Vec<T> sort & range dominance stress
+//   6. GPU Slice 3a (41b5342) 2D/3D grids + 16 math intrinsics across WGSL, Metal, and PTX
+//   7. scene_metal.ultra (f0ffcaa LIB-2) fitted CoreText glyph clip intersection with parent clip_ix
+
+use compiler/ir
+use compiler/verify
+use compiler/metal
+use compiler/ptx
+use compiler/ptx_verify
+use compiler/wgsl
+use compiler/wgsl_verify
+use ui/gpu_abi
+use ui/render/scene_metal
+
+fn _r8_cse_atomic_add (a:i64[]) -> i64 effects(read,write,io)
+  a[0] = 10
+  before = a[0]
+  _ = atomic_fetch_add_i64 a 0 5
+  after = a[0]
+  return before * 1000 + after
+end
+
+fn _r8_cse_atomic_cas (a:i64[]) -> i64 effects(read,write,io)
+  a[0] = 20
+  before = a[0]
+  _ = atomic_cas_i64 a 0 20 99
+  after = a[0]
+  return before * 1000 + after
+end
+
+fn _r8_grower (v:vec) -> i64 effects(read,write,alloc)
+  for i in 0..32
+    vec_push v (1000 + i)
+  end
+  return 1
+end
+
+fn _r8_hoist_indirect (v:vec, cb:i64) -> i64 effects(read,write,alloc,io,state,trap)
+  s = vec_len v
+  _ = call_ind cb v
+  for i in 0..(vec_len v)
+    s = s + v[i]
+  end
+  return s
+end
+
+fn _r8_add_1000 (x:i64) -> i64 effects(pure)
+  return x + 1000
+end
+
+fn _r8_ver_callind (b:bytes, n:i64, p_cb:i64) -> i64 effects(read,write,alloc,io,state,trap)
+  s = 0
+  for i in 0..n
+    s = s + b[i]
+    cb = p_cb
+  end
+  return call_ind cb s
+end
+
+fn _r8_dom_div_trap (flag:i64, v:i64) -> i64 effects(pure)
+  x = 0
+  if flag != 0
+    x = if v >= 0 then v else (-v) end
+  else
+    x = v
+  end
+  return (x / 10) * 100 + (x % 10) + (x / 7) * 1000 + (x % 7)
+end
+
+fn _r8_divmagic_bb0_redef (p:i64, q:i64) -> i64 effects(pure)
+  // Reassigning a BB0 constant before `p = p & x` must not fool param narrowing
+  x = 1
+  x = q
+  p = p & x
+  return (p / 7) * 10 + (p % 7)
+end
+
+test r8_cse_atomic_fetch_add_and_cas
+  a = array i64 4
+  assert_eq (_r8_cse_atomic_add a) 10015
+  assert_eq (_r8_cse_atomic_cas a) 20099
+end
+
+test r8_hoist_frozen_call_ind
+  v = vec_new 2
+  vec_push v 10
+  vec_push v 20
+  // 2 + 10 + 20 + sum(1000..1031) = 32 + 32496 = 32528
+  assert_eq (_r8_hoist_indirect v (fn_ref _r8_grower)) 32528
+end
+
+test r8_loop_version_slow_call_ind
+  b = bytes_new 8
+  bytes_push b "ABCD" 4
+  // n=6 > len=4 forces slow loop path; s = 65+66+67+68+0+0 = 266 -> 1266
+  assert_eq (_r8_ver_callind b 6 (fn_ref _r8_add_1000)) 1266
+end
+
+test r8_divmagic_and_compact_sort_stress
+  assert_eq (_r8_dom_div_trap 0 (-37)) (-5309)
+  assert_eq (_r8_dom_div_trap 1 (-37)) 5309
+  assert_eq (_r8_divmagic_bb0_redef (-29) (-1)) (-41)
+
+  vf: Vec<f32> = vec_new 8
+  vec_push vf (1.0f32 / 0.0f32)
+  vec_push vf (0.0f32 / 0.0f32)
+  vec_push vf (-0.0f32)
+  vec_push vf 0.0f32
+  vec_push vf (-1.0f32 / 0.0f32)
+  vec_push vf (f32_from_bits 1)
+  vec_sort vf
+  assert_eq (f32_bits vf[0]) 0xFF800000
+  assert_eq (f32_bits vf[1]) 0x80000000
+  assert_eq (f32_bits vf[2]) 0
+  assert_eq (f32_bits vf[3]) 1
+  assert_eq (f32_bits vf[4]) 0x7F800000
+  assert (((f32_bits vf[5]) & 0x7FFFFFFF) > 0x7F800000)
+end
+
+test r8_ct_audit_atomic_taint
+  src = "fn leak_fadd (secret_v:i64, buf:i64[]) -> i64 effects(read,write,io)\n  _ = atomic_fetch_add_i64 buf 0 secret_v\n  v = atomic_load_i64 buf 0\n  if v != 0; return 1; end\n  return 0\nend\nfn leak_cas (secret_v:i64, buf:i64[]) -> i64 effects(read,write,io)\n  _ = atomic_cas_i64 buf 0 0 secret_v\n  v = atomic_load_i64 buf 0\n  if v != 0; return 1; end\n  return 0\nend\n"
+  u = ultra_new
+  assert_eq (ultra_compile u src (str_len src)) 1
+  cr:UltraCtReport = ultra_ct_audit u
+  assert_eq cr.ok 0
+  assert (cr.violation_count >= 2)
+end
+
+test r8_gpu_slice3a_grid_and_math
+  src = "kernel fn k3d (a:f32[], out:f32[], s:f32, w:i32, h:i32, d:i32) effects(read,write)\n  gx = gpu_global_id_x; gy = gpu_global_id_y; gz = gpu_global_id_z\n  if gx >= w || gy >= h || gz >= d; return; end\n  idx = (gz * h + gy) * w + gx\n  x = a[idx]\n  out[idx] = fma(sin(x), cos(s), rsqrt(abs(x) + 1.0f32)) + clamp(tanh(x), -1.0f32, 1.0f32)\nend\n"
+  u = ultra_new
+  assert_eq (ultra_compile u src (str_len src)) 1
+
+  wg = bytes_new 1024; we = bytes_new 128
+  assert_eq (ultra_emit_wgsl_kernel u "k3d" 3 wg we) 1
+  verr = bytes_new 128
+  assert_eq (ultra_verify_wgsl wg verr) 1
+
+  ms = bytes_new 1024; me = bytes_new 128
+  assert_eq (ultra_emit_metal_kernel u "k3d" 3 ms me) 1
+  assert ((bytes_len ms) > 64)
+
+  px = bytes_new 1024; pe = bytes_new 128
+  assert_eq (ultra_emit_ptx_kernel u "k3d" 3 px pe) 1
+  pverr = bytes_new 128
+  assert_eq (ultra_verify_ptx px pverr) 1
+end
+
+test r8_scene_metal_fitted_clip_intersect
+  fl = ui_frame_buffers_new 320 200
+  // Parent scroll viewport: [10, 20, 100, 50] -> x in [10, 110], y in [20, 70]
+  pcix = ui_frame_push_clip fl 10.0f32 20.0f32 100.0f32 50.0f32 0.0f32 0.0f32 0.0f32 0.0f32
+  assert_eq pcix 0
+
+  // 1. Wide glyph partially overlapping parent clip: box [50, 30, 80, 20] (adv=200 > max_w=80 -> triggers clip)
+  // Intersection with [10, 20, 110, 70] must be [50, 30, 60, 20] (x1 clamped to 110, NOT 130!)
+  rc1 = __smb_push_fitted_ct_glyph fl 50 30 80 20 1 200.0f32 14.0f32 200.0f32 0.5f32 0.0f32 0.0f32 0.1f32 0.1f32 1.0f32 1.0f32 1.0f32 1.0f32 0 10 pcix
+  assert_eq rc1 1
+  assert_eq fl.glyph_count 1
+  assert_eq fl.clip_count 2
+  cp = (bytes_ptr fl.clips) + 32
+  assert_eq (i64_from_f64 (f64_from_f32 (f32_from_bits (ptr_read_u32 cp 0)))) 50
+  assert_eq (i64_from_f64 (f64_from_f32 (f32_from_bits (ptr_read_u32 cp 4)))) 30
+  assert_eq (i64_from_f64 (f64_from_f32 (f32_from_bits (ptr_read_u32 cp 8)))) 60
+  assert_eq (i64_from_f64 (f64_from_f32 (f32_from_bits (ptr_read_u32 cp 12)))) 20
+
+  // 2. Wide glyph completely outside parent clip (y=120 > 70): must be culled (returns 0, no glyph pushed!)
+  rc2 = __smb_push_fitted_ct_glyph fl 50 120 80 20 1 200.0f32 14.0f32 200.0f32 0.5f32 0.0f32 0.0f32 0.1f32 0.1f32 1.0f32 1.0f32 1.0f32 1.0f32 0 10 pcix
+  assert_eq rc2 0
+  assert_eq fl.glyph_count 1
+end
