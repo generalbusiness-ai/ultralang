@@ -1,273 +1,165 @@
-// Dependency-Free Metal GPU Compute Example in Pure UltraLang (RFD0032)
+// Dependency-Free Metal GPU Compute Example in Pure UltraLang (RFD0031 + RFD0032)
 //
 // Build & run with ZERO external toolchain (no clang, xcrun, Xcode, Swift, or ObjC compiler):
-//   ultrac build --target macos-arm64 examples/metal_compute/main.ultra -o /tmp/metal_compute
+//   ultrac build --native --lib-dir lib examples/metal_compute/main.ultra -o /tmp/metal_compute
 //   /tmp/metal_compute
 //
-// Drives Apple's system Metal.framework via the Objective-C runtime (`dl_open`, `dl_sym`, `ffi_call`),
-// compiles an embedded MSL compute shader at runtime (`newLibraryWithSource:options:error:`),
-// dispatches `out[i] = a[i] * 2.0f + b[i]` over 1,048,576 float32 elements in unified shared memory,
-// verifies every single output bit on the host, and compares steady-state GPU vs CPU latency.
+// Compiles an UltraLang compute kernel (`out[i] = a[i] * 2 + b[i]`) to structured Metal Shading
+// Language via `compiler/metal` (`ultra_emit_metal_kernel`), compiles the MSL in-process via
+// `Metal.framework` (`std/gpu/metal`), dispatches over 1,048,576 i64 elements in unified shared
+// memory, verifies every output bit on the host, and compares steady-state GPU vs CPU latency.
 
-struct C MTLSize
-  width:  u64
-  height: u64
-  depth:  u64
-end
-
-// IEEE-754 f64 -> f32 bits (round-to-nearest-even for normal values & +/-0.0)
-fn f64_to_f32_bits (x: f64) -> i64 effects(pure)
-  b = f64_bits x
-  sign = (b >> 63) & 1
-  exp64 = (b >> 52) & 0x7ff
-  frac64 = b & 0xfffffffffffff
-  if exp64 == 0
-    return sign << 31
-  end
-  exp32 = exp64 - 1023 + 127
-  if exp32 <= 0
-    return sign << 31
-  end
-  if exp32 >= 255
-    return (sign << 31) | 0x7f800000
-  end
-  mant = frac64 >> 29
-  rem  = frac64 & 0x1fffffff
-  if rem > 0x10000000 || (rem == 0x10000000 && (mant & 1) != 0)
-    mant = mant + 1
-    if mant >= 0x800000
-      mant = 0
-      exp32 = exp32 + 1
-    end
-  end
-  return (sign << 31) | (exp32 << 23) | mant
-
-// IEEE-754 f32 bits -> f64
-fn f32_bits_to_f64 (b: i64) -> f64 effects(pure)
-  sign = (b >> 31) & 1
-  exp32 = (b >> 23) & 0xff
-  frac32 = b & 0x7fffff
-  if exp32 == 0
-    return f64_from_bits (sign << 63)
-  end
-  exp64 = exp32 - 127 + 1023
-  bits64 = (sign << 63) | (exp64 << 52) | (frac32 << 29)
-  return f64_from_bits bits64
-
-fn print_cstr (p: i64) effects(read,write,alloc,io)
-  if p == 0
-    println "(null)"
-    return 0
-  end
-  b = bytes_new 64
-  mem: u8[] = p
-  i = 0
-  while mem[i] != 0 && i < 4096
-    bytes_push_u8 b mem[i]
-    i += 1
-  end
-  println b
-  return 0
+use compiler/ir
+use compiler/metal
+use std/gpu/metal
 
 fn main () -> i64 effects(read,write,alloc,io,trap)
-  // 1. Dynamically load Apple's system Objective-C runtime, Foundation, and Metal frameworks
-  h_objc  = dl_open "/usr/lib/libobjc.A.dylib"
-  h_found = dl_open "/System/Library/Frameworks/Foundation.framework/Foundation"
-  h_metal = dl_open "/System/Library/Frameworks/Metal.framework/Metal"
-  if h_objc == 0 || h_found == 0 || h_metal == 0
-    println "ERROR: dl_open failed (requires macOS ARM64)"
+  if (metal_available) == 0
+    println "ERROR: Apple Metal is not available on this host (requires macOS ARM64)"
     return 1
   end
 
-  fn_get_class = dl_sym h_objc  "objc_getClass"
-  fn_reg_sel   = dl_sym h_objc  "sel_registerName"
-  fn_msg_send  = dl_sym h_objc  "objc_msgSend"
-  fn_pool_push = dl_sym h_objc  "objc_autoreleasePoolPush"
-  fn_pool_pop  = dl_sym h_objc  "objc_autoreleasePoolPop"
-  fn_mtl_dev   = dl_sym h_metal "MTLCreateSystemDefaultDevice"
-  if fn_get_class == 0 || fn_reg_sel == 0 || fn_msg_send == 0 || fn_mtl_dev == 0
-    println "ERROR: dl_sym failed"
+  // 1. Emit structured MSL directly from an UltraLang kernel (no hand-written shader string)
+  t_emit0 = clock_ns
+  ksrc = bytes_new 1024
+  bytes_push ksrc "fn gpu_global_id_x () -> i64 effects(pure)\n"
+  bytes_push ksrc "  if 0 != 0; return gpu_global_id_x; end\n"
+  bytes_push ksrc "  return 0\n"
+  bytes_push ksrc "fn vec_fma_i64 (out:i64[], a:i64[], b:i64[], n:i64) -> i64 effects(read,write)\n"
+  bytes_push ksrc "  i = gpu_global_id_x\n"
+  bytes_push ksrc "  if i < n\n"
+  bytes_push ksrc "    out[i] = (a[i] * 2) + b[i]\n"
+  bytes_push ksrc "  end\n"
+  bytes_push ksrc "  return 0\n"
+
+  u:UltraEnv = ultra_new
+  if (ultra_compile u (bytes_ptr ksrc) (bytes_len ksrc)) == 0
+    println "ERROR: UltraLang kernel compile failed"
     return 2
   end
-
-  pool = ffi_call(fn_pool_push)
-
-  // 2. Acquire the default Metal GPU device
-  dev = ffi_call(fn_mtl_dev)
-  if dev == 0
-    println "ERROR: MTLCreateSystemDefaultDevice returned NULL"
-    ffi_call(fn_pool_pop, pool)
+  msl = bytes_new 4096
+  err = bytes_new 256
+  if (ultra_emit_metal_kernel u "vec_fma_i64" 11 msl err) == 0
+    print "ERROR: MSL emit failed: "
+    println err
     return 3
   end
-
-  cls_nsstring = ffi_call(fn_get_class, "NSString")
-  sel_str_utf8 = ffi_call(fn_reg_sel, "stringWithUTF8String:")
-  sel_utf8     = ffi_call(fn_reg_sel, "UTF8String")
-  sel_name     = ffi_call(fn_reg_sel, "name")
-  sel_loc_desc = ffi_call(fn_reg_sel, "localizedDescription")
-  sel_new_lib  = ffi_call(fn_reg_sel, "newLibraryWithSource:options:error:")
-  sel_new_fn   = ffi_call(fn_reg_sel, "newFunctionWithName:")
-  sel_new_pso  = ffi_call(fn_reg_sel, "newComputePipelineStateWithFunction:error:")
-  sel_max_tg   = ffi_call(fn_reg_sel, "maxTotalThreadsPerThreadgroup")
-  sel_new_buf  = ffi_call(fn_reg_sel, "newBufferWithLength:options:")
-  sel_contents = ffi_call(fn_reg_sel, "contents")
-  sel_new_q    = ffi_call(fn_reg_sel, "newCommandQueue")
-  sel_cmd_buf  = ffi_call(fn_reg_sel, "commandBuffer")
-  sel_comp_enc = ffi_call(fn_reg_sel, "computeCommandEncoder")
-  sel_set_pso  = ffi_call(fn_reg_sel, "setComputePipelineState:")
-  sel_set_buf  = ffi_call(fn_reg_sel, "setBuffer:offset:atIndex:")
-  sel_dispatch = ffi_call(fn_reg_sel, "dispatchThreadgroups:threadsPerThreadgroup:")
-  sel_end_enc  = ffi_call(fn_reg_sel, "endEncoding")
-  sel_commit   = ffi_call(fn_reg_sel, "commit")
-  sel_wait     = ffi_call(fn_reg_sel, "waitUntilCompleted")
-  sel_release  = ffi_call(fn_reg_sel, "release")
-
-  dev_name_ns = ffi_call(fn_msg_send, dev, sel_name)
-  print "Metal GPU device: "
-  print_cstr (ffi_call(fn_msg_send, dev_name_ns, sel_utf8))
-
-  // 3. Compile embedded MSL compute kernel at runtime via Metal.framework
-  t_comp0 = clock_ns
-  msl_src = "#include <metal_stdlib>\nusing namespace metal;\nkernel void vec_fma2(device const float* a [[buffer(0)]], device const float* b [[buffer(1)]], device float* out [[buffer(2)]], uint id [[thread_position_in_grid]]) { out[id] = a[id] * 2.0f + b[id]; }\n"
-  ns_src = ffi_call(fn_msg_send, cls_nsstring, sel_str_utf8, msl_src)
-  err_box = array i64 1
-  err_box[0] = 0
-  lib = ffi_call(fn_msg_send, dev, sel_new_lib, ns_src, 0, err_box)
-  if lib == 0
-    print "ERROR: MSL compile failed: "
-    if err_box[0] != 0
-      ed = ffi_call(fn_msg_send, err_box[0], sel_loc_desc)
-      print_cstr (ffi_call(fn_msg_send, ed, sel_utf8))
-    end
-    ffi_call(fn_pool_pop, pool)
+  if (ultra_verify_msl msl err) == 0
+    print "ERROR: MSL verify failed: "
+    println err
     return 4
   end
+  t_emit1 = clock_ns
 
-  ns_kname = ffi_call(fn_msg_send, cls_nsstring, sel_str_utf8, "vec_fma2")
-  kfn = ffi_call(fn_msg_send, lib, sel_new_fn, ns_kname)
-  if kfn == 0
-    println "ERROR: newFunctionWithName returned NULL"
-    ffi_call(fn_pool_pop, pool)
+  // 2. Open Metal device and compile the emitted MSL in-process via Metal.framework
+  ctx:MetalCtx = metal_open
+  if ctx == 0
+    println "ERROR: metal_open failed"
     return 5
   end
+  dname = bytes_new 64
+  metal_device_name ctx dname
+  print "Metal GPU device: "
+  println dname
 
-  err_box[0] = 0
-  pso = ffi_call(fn_msg_send, dev, sel_new_pso, kfn, err_box)
-  if pso == 0
-    print "ERROR: pipeline state creation failed: "
-    if err_box[0] != 0
-      ed = ffi_call(fn_msg_send, err_box[0], sel_loc_desc)
-      print_cstr (ffi_call(fn_msg_send, ed, sel_utf8))
-    end
-    ffi_call(fn_pool_pop, pool)
+  t_comp0 = clock_ns
+  lib = metal_compile_library ctx msl
+  if lib == 0
+    print "ERROR: Metal.framework MSL compile failed: "
+    println (metal_last_error ctx)
+    metal_close ctx
     return 6
   end
-  t_comp1 = clock_ns
-  max_tg = ffi_call(fn_msg_send, pso, sel_max_tg)
-
-  // 4. Allocate 1,048,576 f32 elements (4 MiB x 3 = 12 MiB) in unified shared memory
-  n = 1048576
-  nbytes = n * 4
-  buf_a   = ffi_call(fn_msg_send, dev, sel_new_buf, nbytes, 0)
-  buf_b   = ffi_call(fn_msg_send, dev, sel_new_buf, nbytes, 0)
-  buf_out = ffi_call(fn_msg_send, dev, sel_new_buf, nbytes, 0)
-  if buf_a == 0 || buf_b == 0 || buf_out == 0
-    println "ERROR: newBufferWithLength failed"
-    ffi_call(fn_pool_pop, pool)
+  pso = metal_pipeline ctx lib "vec_fma_i64" 11
+  if pso == 0
+    print "ERROR: pipeline creation failed: "
+    println (metal_last_error ctx)
+    metal_release ctx lib
+    metal_close ctx
     return 7
   end
+  t_comp1 = clock_ns
+  max_tg = metal_pipeline_max_threads ctx pso
 
-  a_u32:   u32[] = ffi_call(fn_msg_send, buf_a,   sel_contents)
-  b_u32:   u32[] = ffi_call(fn_msg_send, buf_b,   sel_contents)
-  out_u32: u32[] = ffi_call(fn_msg_send, buf_out, sel_contents)
-
-  for i in 0..n
-    af = (f64_from_i64 (i & 1023)) + 0.5
-    bf = (f64_from_i64 ((i * 3) & 511)) + 0.25
-    a_u32[i] = f64_to_f32_bits af
-    b_u32[i] = f64_to_f32_bits bf
-    out_u32[i] = 0
+  // 3. Allocate 1,048,576 i64 elements (8 MiB x 3 = 24 MiB) in unified shared memory
+  n = 1048576
+  nbytes = n * 8
+  b_out = metal_buffer_new ctx nbytes
+  b_a   = metal_buffer_new ctx nbytes
+  b_b   = metal_buffer_new ctx nbytes
+  if b_out == 0 || b_a == 0 || b_b == 0
+    println "ERROR: metal_buffer_new failed"
+    metal_release ctx pso
+    metal_release ctx lib
+    metal_close ctx
+    return 8
   end
 
-  // 5. Create command queue and dispatch (MTLSize is 24 B -> passed by pointer in x2/x3 on ARM64)
-  queue = ffi_call(fn_msg_send, dev, sel_new_q)
+  p_out:i64[] = metal_buffer_ptr ctx b_out
+  p_a:i64[]   = metal_buffer_ptr ctx b_a
+  p_b:i64[]   = metal_buffer_ptr ctx b_b
+  for i in 0..n
+    p_a[i] = (i * 17) - 100
+    p_b[i] = (i * -3) + 42
+    p_out[i] = 0
+  end
+
+  bufs = vec_new 4
+  vec_push bufs b_out
+  vec_push bufs b_a
+  vec_push bufs b_b
+  scalars = vec_new 2
+  vec_push scalars n
   tg_w = if max_tg >= 256 then 256 else max_tg end
-  grid = alloc MTLSize
-  grid.width  = n / tg_w
-  grid.height = 1
-  grid.depth  = 1
+  grid_x = n / tg_w
 
-  tg = alloc MTLSize
-  tg.width  = tg_w
-  tg.height = 1
-  tg.depth  = 1
-
-  // Cold / warm-up dispatch
+  // 4. Cold / warm-up dispatch
   t_gpu_cold0 = clock_ns
-  cb0  = ffi_call(fn_msg_send, queue, sel_cmd_buf)
-  enc0 = ffi_call(fn_msg_send, cb0, sel_comp_enc)
-  ffi_call(fn_msg_send, enc0, sel_set_pso, pso)
-  ffi_call(fn_msg_send, enc0, sel_set_buf, buf_a,   0, 0)
-  ffi_call(fn_msg_send, enc0, sel_set_buf, buf_b,   0, 1)
-  ffi_call(fn_msg_send, enc0, sel_set_buf, buf_out, 0, 2)
-  ffi_call(fn_msg_send, enc0, sel_dispatch, grid, tg)
-  ffi_call(fn_msg_send, enc0, sel_end_enc)
-  ffi_call(fn_msg_send, cb0, sel_commit)
-  ffi_call(fn_msg_send, cb0, sel_wait)
+  if (metal_launch ctx pso grid_x tg_w bufs scalars) != 0
+    print "ERROR: metal_launch failed: "
+    println (metal_last_error ctx)
+    return 9
+  end
   t_gpu_cold1 = clock_ns
 
-  // 6. Verify all 1,048,576 GPU output floats bit-for-bit on host
+  // 5. Verify all 1,048,576 GPU output values bit-for-bit on host
   mismatches = 0
   for i in 0..n
-    af = (f64_from_i64 (i & 1023)) + 0.5
-    bf = (f64_from_i64 ((i * 3) & 511)) + 0.25
-    exp_bits = f64_to_f32_bits (af * 2.0 + bf)
-    if out_u32[i] != exp_bits
+    if p_out[i] != ((p_a[i] * 2) + p_b[i])
       mismatches += 1
     end
   end
 
-  // 7. Timed steady-state GPU dispatches (20 runs)
+  // 6. Timed steady-state GPU dispatches (20 runs)
   runs = 20
   t_gpu0 = clock_ns
   for r in 0..runs
-    cb  = ffi_call(fn_msg_send, queue, sel_cmd_buf)
-    enc = ffi_call(fn_msg_send, cb, sel_comp_enc)
-    ffi_call(fn_msg_send, enc, sel_set_pso, pso)
-    ffi_call(fn_msg_send, enc, sel_set_buf, buf_a,   0, 0)
-    ffi_call(fn_msg_send, enc, sel_set_buf, buf_b,   0, 1)
-    ffi_call(fn_msg_send, enc, sel_set_buf, buf_out, 0, 2)
-    ffi_call(fn_msg_send, enc, sel_dispatch, grid, tg)
-    ffi_call(fn_msg_send, enc, sel_end_enc)
-    ffi_call(fn_msg_send, cb, sel_commit)
-    ffi_call(fn_msg_send, cb, sel_wait)
+    metal_launch ctx pso grid_x tg_w bufs scalars
   end
   t_gpu1 = clock_ns
 
-  // 8. Pure-CPU UltraLang baseline (1,048,576 elements, 20 runs)
-  cpu_a = array f64 1048576
-  cpu_b = array f64 1048576
-  cpu_o = array f64 1048576
+  // 7. Pure-CPU UltraLang baseline (1,048,576 elements, 20 runs)
+  cpu_a = array i64 1048576
+  cpu_b = array i64 1048576
+  cpu_o = array i64 1048576
   for i in 0..n
-    cpu_a[i] = (f64_from_i64 (i & 1023)) + 0.5
-    cpu_b[i] = (f64_from_i64 ((i * 3) & 511)) + 0.25
+    cpu_a[i] = (i * 17) - 100
+    cpu_b[i] = (i * -3) + 42
   end
   t_cpu0 = clock_ns
   for r in 0..runs
     for i in 0..n
-      cpu_o[i] = cpu_a[i] * 2.0 + cpu_b[i]
+      cpu_o[i] = (cpu_a[i] * 2) + cpu_b[i]
     end
   end
   t_cpu1 = clock_ns
-
-  s0 = f32_bits_to_f64 out_u32[0]
-  s1 = f32_bits_to_f64 out_u32[1]
-  sl = f32_bits_to_f64 out_u32[n - 1]
 
   print "Elements:       "
   println n
   print "Max TG threads: "
   println max_tg
+  print "IR->MSL emit us:"
+  println ((t_emit1 - t_emit0) / 1000)
   print "MSL compile us: "
   println ((t_comp1 - t_comp0) / 1000)
   print "GPU cold us:    "
@@ -279,24 +171,21 @@ fn main () -> i64 effects(read,write,alloc,io,trap)
   print "Bit mismatches: "
   println mismatches
   print "Sample out[0]:  "
-  println (i64_from_f64 (s0 * 100.0))
+  println p_out[0]
   print "Sample out[1]:  "
-  println (i64_from_f64 (s1 * 100.0))
+  println p_out[1]
   print "Sample out[N-1]:"
-  println (i64_from_f64 (sl * 100.0))
+  println p_out[n - 1]
 
-  // Release Metal objects cleanly
-  ffi_call(fn_msg_send, queue,   sel_release)
-  ffi_call(fn_msg_send, buf_out, sel_release)
-  ffi_call(fn_msg_send, buf_b,   sel_release)
-  ffi_call(fn_msg_send, buf_a,   sel_release)
-  ffi_call(fn_msg_send, pso,     sel_release)
-  ffi_call(fn_msg_send, kfn,     sel_release)
-  ffi_call(fn_msg_send, lib,     sel_release)
-  ffi_call(fn_msg_send, dev,     sel_release)
-  ffi_call(fn_pool_pop, pool)
+  metal_release ctx b_b
+  metal_release ctx b_a
+  metal_release ctx b_out
+  metal_release ctx pso
+  metal_release ctx lib
+  metal_close ctx
 
   if mismatches != 0
     return 10
   end
   return 0
+end

@@ -1,0 +1,435 @@
+// Pure-UltraLang Apple Metal GPU Runtime (`std/gpu/metal`, RFD0031 + RFD0032)
+// Zero external toolchain: drives Apple's system `Metal.framework` and `libobjc.A.dylib`
+// dynamically via `dl_open`, `dl_sym`, and `ffi_call`. Pairs directly with
+// `compiler/metal` (`ultra_emit_metal_kernel`) so UltraLang programs compile and launch
+// GPU compute kernels in-process with zero embedded strings and zero build tools.
+
+struct C MetalSize
+  width:  u64
+  height: u64
+  depth:  u64
+end
+
+struct MetalCtx
+  dev:           i64
+  queue:         i64
+  h_objc:        i64
+  h_found:       i64
+  h_metal:       i64
+  fn_get_class:  i64
+  fn_reg_sel:    i64
+  fn_msg_send:   i64
+  fn_pool_push:  i64
+  fn_pool_pop:   i64
+  cls_nsstring:  i64
+  sel_str_utf8:  i64
+  sel_utf8:      i64
+  sel_name:      i64
+  sel_loc_desc:  i64
+  sel_new_lib:   i64
+  sel_new_fn:    i64
+  sel_new_pso:   i64
+  sel_max_tg:    i64
+  sel_new_buf:   i64
+  sel_contents:  i64
+  sel_cmd_buf:   i64
+  sel_comp_enc:  i64
+  sel_set_pso:   i64
+  sel_set_buf:   i64
+  sel_dispatch:  i64
+  sel_end_enc:   i64
+  sel_commit:    i64
+  sel_wait:      i64
+  sel_retain:    i64
+  sel_release:   i64
+  last_cb:       i64
+  last_arg_buf:  i64
+  last_err:      i64
+end
+
+fn __mt_set_err (ctx:MetalCtx, msg_p, msg_len) -> i64 effects(read,write,alloc)
+  eb:bytes = ctx.last_err
+  bytes_clear eb
+  if msg_p != 0 && msg_len > 0
+    bytes_push eb msg_p msg_len
+  end
+  return 0
+end
+
+fn __mt_set_err_cstr (ctx:MetalCtx, cstr_p) -> i64 effects(read,write,alloc)
+  eb:bytes = ctx.last_err
+  bytes_clear eb
+  if cstr_p == 0
+    bytes_push eb "metal: unknown error"
+    return 0
+  end
+  n = str_len cstr_p
+  if n > 4096; n = 4096; end
+  bytes_push eb cstr_p n
+  return 0
+end
+
+fn __mt_capture_nserror (ctx:MetalCtx, ns_err) -> i64 effects(read,write,alloc,io)
+  if ns_err == 0
+    __mt_set_err ctx "metal: operation returned null without NSError" 46
+    return 0
+  end
+  ed = ffi_call(ctx.fn_msg_send, ns_err, ctx.sel_loc_desc)
+  if ed == 0
+    __mt_set_err ctx "metal: NSError had null localizedDescription" 44
+    return 0
+  end
+  cs = ffi_call(ctx.fn_msg_send, ed, ctx.sel_utf8)
+  __mt_set_err_cstr ctx cs
+  return 0
+end
+
+// Return 1 if Apple Metal is available on this host, 0 otherwise (safe on Linux/Windows/headless).
+fn metal_available () -> i64 effects(read,write,alloc,io)
+  h_objc  = dl_open "/usr/lib/libobjc.A.dylib"
+  if h_objc == 0; return 0; end
+  h_found = dl_open "/System/Library/Frameworks/Foundation.framework/Foundation"
+  if h_found == 0
+    dl_close h_objc
+    return 0
+  end
+  h_metal = dl_open "/System/Library/Frameworks/Metal.framework/Metal"
+  if h_metal == 0
+    dl_close h_found
+    dl_close h_objc
+    return 0
+  end
+  fn_reg_sel   = dl_sym h_objc  "sel_registerName"
+  fn_msg_send  = dl_sym h_objc  "objc_msgSend"
+  fn_pool_push = dl_sym h_objc  "objc_autoreleasePoolPush"
+  fn_pool_pop  = dl_sym h_objc  "objc_autoreleasePoolPop"
+  fn_mtl_dev   = dl_sym h_metal "MTLCreateSystemDefaultDevice"
+  if fn_reg_sel == 0 || fn_msg_send == 0 || fn_pool_push == 0 || fn_pool_pop == 0 || fn_mtl_dev == 0
+    dl_close h_metal
+    dl_close h_found
+    dl_close h_objc
+    return 0
+  end
+  pool = ffi_call(fn_pool_push)
+  dev = ffi_call(fn_mtl_dev)
+  ok = 0
+  if dev != 0
+    sel_rel = ffi_call(fn_reg_sel, "release")
+    ffi_call(fn_msg_send, dev, sel_rel)
+    ok = 1
+  end
+  ffi_call(fn_pool_pop, pool)
+  dl_close h_metal
+  dl_close h_found
+  dl_close h_objc
+  return ok
+end
+
+// Open the default Metal GPU device and command queue. Returns 0 if unavailable.
+fn metal_open () -> MetalCtx effects(read,write,alloc,io)
+  h_objc  = dl_open "/usr/lib/libobjc.A.dylib"
+  if h_objc == 0; return 0; end
+  h_found = dl_open "/System/Library/Frameworks/Foundation.framework/Foundation"
+  if h_found == 0; dl_close h_objc; return 0; end
+  h_metal = dl_open "/System/Library/Frameworks/Metal.framework/Metal"
+  if h_metal == 0; dl_close h_found; dl_close h_objc; return 0; end
+
+  fn_get_class = dl_sym h_objc  "objc_getClass"
+  fn_reg_sel   = dl_sym h_objc  "sel_registerName"
+  fn_msg_send  = dl_sym h_objc  "objc_msgSend"
+  fn_pool_push = dl_sym h_objc  "objc_autoreleasePoolPush"
+  fn_pool_pop  = dl_sym h_objc  "objc_autoreleasePoolPop"
+  fn_mtl_dev   = dl_sym h_metal "MTLCreateSystemDefaultDevice"
+  if fn_get_class == 0 || fn_reg_sel == 0 || fn_msg_send == 0 || fn_pool_push == 0 || fn_pool_pop == 0 || fn_mtl_dev == 0
+    dl_close h_metal; dl_close h_found; dl_close h_objc
+    return 0
+  end
+
+  pool = ffi_call(fn_pool_push)
+  dev = ffi_call(fn_mtl_dev)
+  if dev == 0
+    ffi_call(fn_pool_pop, pool)
+    dl_close h_metal; dl_close h_found; dl_close h_objc
+    return 0
+  end
+
+  sel_new_q   = ffi_call(fn_reg_sel, "newCommandQueue")
+  sel_release = ffi_call(fn_reg_sel, "release")
+  queue = ffi_call(fn_msg_send, dev, sel_new_q)
+  if queue == 0
+    ffi_call(fn_msg_send, dev, sel_release)
+    ffi_call(fn_pool_pop, pool)
+    dl_close h_metal; dl_close h_found; dl_close h_objc
+    return 0
+  end
+
+  ctx = alloc MetalCtx
+  ctx.dev           = dev
+  ctx.queue         = queue
+  ctx.h_objc        = h_objc
+  ctx.h_found       = h_found
+  ctx.h_metal       = h_metal
+  ctx.fn_get_class  = fn_get_class
+  ctx.fn_reg_sel    = fn_reg_sel
+  ctx.fn_msg_send   = fn_msg_send
+  ctx.fn_pool_push  = fn_pool_push
+  ctx.fn_pool_pop   = fn_pool_pop
+  ctx.cls_nsstring  = ffi_call(fn_get_class, "NSString")
+  ctx.sel_str_utf8  = ffi_call(fn_reg_sel, "stringWithUTF8String:")
+  ctx.sel_utf8      = ffi_call(fn_reg_sel, "UTF8String")
+  ctx.sel_name      = ffi_call(fn_reg_sel, "name")
+  ctx.sel_loc_desc  = ffi_call(fn_reg_sel, "localizedDescription")
+  ctx.sel_new_lib   = ffi_call(fn_reg_sel, "newLibraryWithSource:options:error:")
+  ctx.sel_new_fn    = ffi_call(fn_reg_sel, "newFunctionWithName:")
+  ctx.sel_new_pso   = ffi_call(fn_reg_sel, "newComputePipelineStateWithFunction:error:")
+  ctx.sel_max_tg    = ffi_call(fn_reg_sel, "maxTotalThreadsPerThreadgroup")
+  ctx.sel_new_buf   = ffi_call(fn_reg_sel, "newBufferWithLength:options:")
+  ctx.sel_contents  = ffi_call(fn_reg_sel, "contents")
+  ctx.sel_cmd_buf   = ffi_call(fn_reg_sel, "commandBuffer")
+  ctx.sel_comp_enc  = ffi_call(fn_reg_sel, "computeCommandEncoder")
+  ctx.sel_set_pso   = ffi_call(fn_reg_sel, "setComputePipelineState:")
+  ctx.sel_set_buf   = ffi_call(fn_reg_sel, "setBuffer:offset:atIndex:")
+  ctx.sel_dispatch  = ffi_call(fn_reg_sel, "dispatchThreadgroups:threadsPerThreadgroup:")
+  ctx.sel_end_enc   = ffi_call(fn_reg_sel, "endEncoding")
+  ctx.sel_commit    = ffi_call(fn_reg_sel, "commit")
+  ctx.sel_wait      = ffi_call(fn_reg_sel, "waitUntilCompleted")
+  ctx.sel_retain    = ffi_call(fn_reg_sel, "retain")
+  ctx.sel_release   = sel_release
+  ctx.last_cb       = 0
+  ctx.last_arg_buf  = 0
+  ctx.last_err      = bytes_new 256
+  ffi_call(fn_pool_pop, pool)
+  return ctx
+end
+
+// Wait for any pending asynchronous GPU command buffer to finish and release temporary arg buffer.
+fn metal_sync (ctx:MetalCtx) -> i64 effects(read,write,alloc,io)
+  if ctx == 0; return -1; end
+  if ctx.last_cb != 0
+    ffi_call(ctx.fn_msg_send, ctx.last_cb, ctx.sel_wait)
+    ffi_call(ctx.fn_msg_send, ctx.last_cb, ctx.sel_release)
+    ctx.last_cb = 0
+  end
+  if ctx.last_arg_buf != 0
+    ffi_call(ctx.fn_msg_send, ctx.last_arg_buf, ctx.sel_release)
+    ctx.last_arg_buf = 0
+  end
+  return 0
+end
+
+// Release command queue, Metal device, and dylib handles.
+fn metal_close (ctx:MetalCtx) -> i64 effects(read,write,alloc,io)
+  if ctx == 0; return 0; end
+  metal_sync ctx
+  pool = ffi_call(ctx.fn_pool_push)
+  if ctx.queue != 0
+    ffi_call(ctx.fn_msg_send, ctx.queue, ctx.sel_release)
+    ctx.queue = 0
+  end
+  if ctx.dev != 0
+    ffi_call(ctx.fn_msg_send, ctx.dev, ctx.sel_release)
+    ctx.dev = 0
+  end
+  ffi_call(ctx.fn_pool_pop, pool)
+  if ctx.h_metal != 0; dl_close ctx.h_metal; ctx.h_metal = 0; end
+  if ctx.h_found != 0; dl_close ctx.h_found; ctx.h_found = 0; end
+  if ctx.h_objc  != 0; dl_close ctx.h_objc;  ctx.h_objc  = 0; end
+  return 0
+end
+
+// Copy the Metal GPU device name (e.g. "Apple M4 Pro") into `out`.
+fn metal_device_name (ctx:MetalCtx, out:bytes) -> i64 effects(read,write,alloc,io)
+  bytes_clear out
+  if ctx == 0 || ctx.dev == 0; return 0; end
+  pool = ffi_call(ctx.fn_pool_push)
+  ns_name = ffi_call(ctx.fn_msg_send, ctx.dev, ctx.sel_name)
+  if ns_name != 0
+    cs = ffi_call(ctx.fn_msg_send, ns_name, ctx.sel_utf8)
+    if cs != 0
+      n = str_len cs
+      if n > 256; n = 256; end
+      bytes_push out cs n
+    end
+  end
+  ffi_call(ctx.fn_pool_pop, pool)
+  return bytes_len out
+end
+
+// Return the `bytes` handle containing the last Metal error text.
+fn metal_last_error (ctx:MetalCtx) -> bytes effects(read)
+  return ctx.last_err
+end
+
+// Release any Metal object (`MTLLibrary`, `MTLComputePipelineState`, `MTLBuffer`).
+fn metal_release (ctx:MetalCtx, obj) -> i64 effects(read,write,alloc,io)
+  if ctx != 0 && obj != 0
+    ffi_call(ctx.fn_msg_send, obj, ctx.sel_release)
+  end
+  return 0
+end
+
+// Compile MSL source text (`msl:bytes`) in-process via `-[MTLDevice newLibraryWithSource:options:error:]`.
+// Returns non-zero `MTLLibrary` handle on success, or 0 on error (message stored in `metal_last_error`).
+fn metal_compile_library (ctx:MetalCtx, msl:bytes) -> i64 effects(read,write,alloc,io)
+  if ctx == 0 || ctx.dev == 0; return 0; end
+  __mt_set_err ctx 0 0
+  // Guarantee NUL termination for `stringWithUTF8String:`.
+  nt = bytes_new ((bytes_len msl) + 1)
+  bytes_push nt (bytes_ptr msl) (bytes_len msl)
+  bytes_push_u8 nt 0
+
+  pool = ffi_call(ctx.fn_pool_push)
+  ns_src = ffi_call(ctx.fn_msg_send, ctx.cls_nsstring, ctx.sel_str_utf8, (bytes_ptr nt))
+  if ns_src == 0
+    __mt_set_err ctx "metal: NSString creation failed for MSL source" 46
+    ffi_call(ctx.fn_pool_pop, pool)
+    return 0
+  end
+  err_box = array i64 1
+  err_box[0] = 0
+  lib = ffi_call(ctx.fn_msg_send, ctx.dev, ctx.sel_new_lib, ns_src, 0, err_box)
+  if lib == 0
+    __mt_capture_nserror ctx err_box[0]
+  end
+  ffi_call(ctx.fn_pool_pop, pool)
+  return lib
+end
+
+// Build an `MTLComputePipelineState` for entry function `entry_p[0..entry_len)` in `lib`.
+// Returns non-zero pipeline handle on success, or 0 on error (message stored in `metal_last_error`).
+fn metal_pipeline (ctx:MetalCtx, lib, entry_p, entry_len) -> i64 effects(read,write,alloc,io)
+  if ctx == 0 || ctx.dev == 0 || lib == 0
+    if ctx != 0; __mt_set_err ctx "metal: null library or device in metal_pipeline" 47; end
+    return 0
+  end
+  __mt_set_err ctx 0 0
+  nt = bytes_new (entry_len + 1)
+  bytes_push nt entry_p entry_len
+  bytes_push_u8 nt 0
+
+  pool = ffi_call(ctx.fn_pool_push)
+  ns_name = ffi_call(ctx.fn_msg_send, ctx.cls_nsstring, ctx.sel_str_utf8, (bytes_ptr nt))
+  kfn = ffi_call(ctx.fn_msg_send, lib, ctx.sel_new_fn, ns_name)
+  if kfn == 0
+    __mt_set_err ctx "metal: kernel entry function not found in MTLLibrary" 52
+    ffi_call(ctx.fn_pool_pop, pool)
+    return 0
+  end
+  err_box = array i64 1
+  err_box[0] = 0
+  pso = ffi_call(ctx.fn_msg_send, ctx.dev, ctx.sel_new_pso, kfn, err_box)
+  if pso == 0
+    __mt_capture_nserror ctx err_box[0]
+  end
+  ffi_call(ctx.fn_msg_send, kfn, ctx.sel_release)
+  ffi_call(ctx.fn_pool_pop, pool)
+  return pso
+end
+
+// Query `maxTotalThreadsPerThreadgroup` of a compiled pipeline state.
+fn metal_pipeline_max_threads (ctx:MetalCtx, pso) -> i64 effects(read,write,alloc,io)
+  if ctx == 0 || pso == 0; return 0; end
+  return ffi_call(ctx.fn_msg_send, pso, ctx.sel_max_tg)
+end
+
+// Allocate an `MTLResourceStorageModeShared` (unified memory) GPU buffer of `byte_len` bytes.
+fn metal_buffer_new (ctx:MetalCtx, byte_len) -> i64 effects(read,write,alloc,io)
+  if ctx == 0 || ctx.dev == 0 || byte_len <= 0; return 0; end
+  return ffi_call(ctx.fn_msg_send, ctx.dev, ctx.sel_new_buf, byte_len, 0)
+end
+
+// Return the host-accessible raw pointer (`[buf contents]`) of a shared `MTLBuffer`.
+fn metal_buffer_ptr (ctx:MetalCtx, buf) -> i64 effects(read,write,alloc,io)
+  if ctx == 0 || buf == 0; return 0; end
+  return ffi_call(ctx.fn_msg_send, buf, ctx.sel_contents)
+end
+
+// Copy `byte_len` bytes from host `src_ptr` into shared `MTLBuffer`.
+fn metal_buffer_write (ctx:MetalCtx, buf, src_ptr, byte_len) -> i64 effects(read,write,alloc,io)
+  if ctx == 0 || buf == 0 || src_ptr == 0 || byte_len <= 0; return -1; end
+  dst = metal_buffer_ptr ctx buf
+  if dst == 0; return -1; end
+  mem_copy dst src_ptr byte_len
+  return 0
+end
+
+// Copy `byte_len` bytes from shared `MTLBuffer` into host `dst_ptr`.
+fn metal_buffer_read (ctx:MetalCtx, buf, dst_ptr, byte_len) -> i64 effects(read,write,alloc,io)
+  if ctx == 0 || buf == 0 || dst_ptr == 0 || byte_len <= 0; return -1; end
+  src = metal_buffer_ptr ctx buf
+  if src == 0; return -1; end
+  mem_copy dst_ptr src byte_len
+  return 0
+end
+
+// Dispatch a 1D grid of `grid_x` threadgroups x `block_x` threads asynchronously (call `metal_sync`).
+// Binds `bufs[0..nb-1]` to `[[buffer(0..nb-1)]]` and packs `scalars[0..ns-1]` (if non-empty)
+// into a shared `MTLBuffer` matching `struct __uk_args_<entry>` at `[[buffer(nb)]]`.
+fn metal_launch_async (ctx:MetalCtx, pso, grid_x, block_x, bufs:vec, scalars:vec) -> i64 effects(read,write,alloc,io)
+  if ctx == 0 || ctx.queue == 0 || pso == 0 || grid_x <= 0 || block_x <= 0
+    if ctx != 0; __mt_set_err ctx "metal: invalid launch parameters" 32; end
+    return -1
+  end
+  // Drain any previous pending async command buffer before replacing `last_cb`/`last_arg_buf`.
+  metal_sync ctx
+
+  pool = ffi_call(ctx.fn_pool_push)
+  arg_buf = 0
+  ns = if scalars != 0 then (vec_len scalars) else 0 end
+  if ns > 0
+    arg_buf = metal_buffer_new ctx (ns * 8)
+    if arg_buf == 0
+      __mt_set_err ctx "metal: failed to allocate scalar args buffer" 44
+      ffi_call(ctx.fn_pool_pop, pool)
+      return -1
+    end
+    ap:i64[] = metal_buffer_ptr ctx arg_buf
+    for si in 0..ns
+      ap[si] = scalars[si]
+    end
+  end
+
+  cb  = ffi_call(ctx.fn_msg_send, ctx.queue, ctx.sel_cmd_buf)
+  enc = ffi_call(ctx.fn_msg_send, cb, ctx.sel_comp_enc)
+  if cb == 0 || enc == 0
+    if arg_buf != 0; metal_release ctx arg_buf; end
+    __mt_set_err ctx "metal: failed to create command buffer/encoder" 46
+    ffi_call(ctx.fn_pool_pop, pool)
+    return -1
+  end
+
+  ffi_call(ctx.fn_msg_send, enc, ctx.sel_set_pso, pso)
+  nb = if bufs != 0 then (vec_len bufs) else 0 end
+  for bi in 0..nb
+    ffi_call(ctx.fn_msg_send, enc, ctx.sel_set_buf, bufs[bi], 0, bi)
+  end
+  if arg_buf != 0
+    ffi_call(ctx.fn_msg_send, enc, ctx.sel_set_buf, arg_buf, 0, nb)
+  end
+
+  grid = alloc MetalSize
+  grid.width  = grid_x
+  grid.height = 1
+  grid.depth  = 1
+  tg = alloc MetalSize
+  tg.width  = block_x
+  tg.height = 1
+  tg.depth  = 1
+  ffi_call(ctx.fn_msg_send, enc, ctx.sel_dispatch, grid, tg)
+  ffi_call(ctx.fn_msg_send, enc, ctx.sel_end_enc)
+
+  // Retain `cb` across autorelease pool pop so `metal_sync` can safely wait + release it.
+  ffi_call(ctx.fn_msg_send, cb, ctx.sel_retain)
+  ffi_call(ctx.fn_msg_send, cb, ctx.sel_commit)
+  ctx.last_cb = cb
+  ctx.last_arg_buf = arg_buf
+  ffi_call(ctx.fn_pool_pop, pool)
+  return 0
+end
+
+// Synchronous 1D Metal kernel launch (dispatches and waits for GPU completion).
+fn metal_launch (ctx:MetalCtx, pso, grid_x, block_x, bufs:vec, scalars:vec) -> i64 effects(read,write,alloc,io)
+  rc = metal_launch_async ctx pso grid_x block_x bufs scalars
+  if rc != 0; return rc; end
+  return metal_sync ctx
+end

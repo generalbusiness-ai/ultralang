@@ -1,0 +1,242 @@
+// End-to-End Live Apple Metal GPU Compute Tests in Pure UltraLang (RFD0031 + RFD0032)
+// Compiles real UltraLang kernels -> emits structured MSL via `compiler/metal` ->
+// compiles in-process via `Metal.framework` (`std/gpu/metal`) -> dispatches on the live
+// Apple GPU -> verifies every output element bit-for-bit on the host.
+// Gracefully skips on hosts without Apple Metal (Linux/Windows/headless).
+
+use compiler/ir
+use compiler/metal
+use std/gpu/metal
+
+test gpu_metal_live_vec_fma_i64_end_to_end
+  if (metal_available) == 0
+    return 0
+  end
+
+  src = bytes_new 1024
+  bytes_push src "fn gpu_global_id_x () -> i64 effects(pure)\n"
+  bytes_push src "  if 0 != 0; return gpu_global_id_x; end\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "fn vec_fma_i64 (out:i64[], a:i64[], b:i64[], n:i64) -> i64 effects(read,write)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    out[i] = (a[i] * 2) + b[i]\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return 0\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  msl = bytes_new 2048
+  err = bytes_new 256
+  assert_eq (ultra_emit_metal_kernel u "vec_fma_i64" 11 msl err) 1
+  assert_eq (ultra_verify_msl msl err) 1
+
+  ctx:MetalCtx = metal_open
+  assert (ctx != 0)
+  dname = bytes_new 64
+  assert ((metal_device_name ctx dname) > 0)
+
+  lib = metal_compile_library ctx msl
+  assert (lib != 0)
+  pso = metal_pipeline ctx lib "vec_fma_i64" 11
+  assert (pso != 0)
+  assert ((metal_pipeline_max_threads ctx pso) >= 64)
+
+  // Launch 17 x 256 = 4352 threads for N = 4096 so threads 4096..4351 prove bounds guard safety!
+  n = 4096
+  total = 4352
+  b_out = metal_buffer_new ctx (total * 8)
+  b_a   = metal_buffer_new ctx (total * 8)
+  b_b   = metal_buffer_new ctx (total * 8)
+  assert (b_out != 0 && b_a != 0 && b_b != 0)
+
+  p_out:i64[] = metal_buffer_ptr ctx b_out
+  p_a:i64[]   = metal_buffer_ptr ctx b_a
+  p_b:i64[]   = metal_buffer_ptr ctx b_b
+  for i in 0..total
+    p_a[i] = (i * 17) - 100
+    p_b[i] = (i * -3) + 42
+    p_out[i] = -999999
+  end
+
+  bufs = vec_new 4
+  vec_push bufs b_out
+  vec_push bufs b_a
+  vec_push bufs b_b
+  scalars = vec_new 2
+  vec_push scalars n
+
+  assert_eq (metal_launch ctx pso 17 256 bufs scalars) 0
+
+  // Verify via `metal_buffer_read` into a host array
+  host_out = array i64 4352
+  assert_eq (metal_buffer_read ctx b_out host_out (total * 8)) 0
+  for i in 0..n
+    assert_eq host_out[i] (((p_a[i] * 2) + p_b[i]))
+  end
+  for i in n..total
+    assert_eq host_out[i] (-999999)
+  end
+
+  metal_release ctx b_b
+  metal_release ctx b_a
+  metal_release ctx b_out
+  metal_release ctx pso
+  metal_release ctx lib
+  metal_close ctx
+end
+
+test gpu_metal_live_collatz_steps_mode15
+  if (metal_available) == 0
+    return 0
+  end
+
+  src = bytes_new 1024
+  bytes_push src "fn gpu_global_id_x () -> i64 effects(pure)\n"
+  bytes_push src "  if 0 != 0; return gpu_global_id_x; end\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "fn collatz_steps (out:i64[], inp:i64[], n:i64) -> i64 effects(read,write,trap)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    v = inp[i]\n"
+  bytes_push src "    steps = 0\n"
+  bytes_push src "    while v > 1\n"
+  bytes_push src "      if (v % 2) == 0\n"
+  bytes_push src "        v = v / 2\n"
+  bytes_push src "      else\n"
+  bytes_push src "        v = (v * 3) + 1\n"
+  bytes_push src "      end\n"
+  bytes_push src "      steps += 1\n"
+  bytes_push src "    end\n"
+  bytes_push src "    out[i] = steps\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return 0\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  msl = bytes_new 4096
+  err = bytes_new 256
+  assert_eq (ultra_emit_metal_kernel u "collatz_steps" 13 msl err) 1
+  assert_eq (ultra_verify_msl msl err) 1
+
+  ctx:MetalCtx = metal_open
+  assert (ctx != 0)
+  lib = metal_compile_library ctx msl
+  assert (lib != 0)
+  pso = metal_pipeline ctx lib "collatz_steps" 13
+  assert (pso != 0)
+
+  n = 256
+  b_out = metal_buffer_new ctx (n * 8)
+  b_in  = metal_buffer_new ctx (n * 8)
+  assert (b_out != 0 && b_in != 0)
+
+  host_in = array i64 256
+  for i in 0..n; host_in[i] = i + 1; end
+  assert_eq (metal_buffer_write ctx b_in host_in (n * 8)) 0
+
+  bufs = vec_new 2
+  vec_push bufs b_out
+  vec_push bufs b_in
+  scalars = vec_new 1
+  vec_push scalars n
+  assert_eq (metal_launch ctx pso 4 64 bufs scalars) 0
+
+  p_out:i64[] = metal_buffer_ptr ctx b_out
+  for i in 0..n
+    v = i + 1
+    st = 0
+    while v > 1
+      if (v % 2) == 0; v = v / 2; else; v = (v * 3) + 1; end
+      st += 1
+    end
+    assert_eq p_out[i] st
+  end
+
+  metal_release ctx b_in
+  metal_release ctx b_out
+  metal_release ctx pso
+  metal_release ctx lib
+  metal_close ctx
+end
+
+test gpu_metal_live_nested_loops_and_runtime_error_surfacing
+  if (metal_available) == 0
+    return 0
+  end
+
+  src = bytes_new 1024
+  bytes_push src "struct Pair\n  a: i64\n  b: i64\nend\n"
+  bytes_push src "fn gpu_global_id_x () -> i64 effects(pure)\n"
+  bytes_push src "  if 0 != 0; return gpu_global_id_x; end\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "fn nested_sum (out:i64[], pair:Pair, rows:i64, cols:i64) -> i64 effects(read,write)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  acc = pair.a + pair.b + i\n"
+  bytes_push src "  r = 0\n"
+  bytes_push src "  while r < rows\n"
+  bytes_push src "    c = 0\n"
+  bytes_push src "    while c < cols\n"
+  bytes_push src "      acc = acc + (r * cols) + c\n"
+  bytes_push src "      c += 1\n"
+  bytes_push src "    end\n"
+  bytes_push src "    r += 1\n"
+  bytes_push src "  end\n"
+  bytes_push src "  out[i] = acc\n"
+  bytes_push src "  return 0\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  msl = bytes_new 4096
+  err = bytes_new 256
+  assert_eq (ultra_emit_metal_kernel u "nested_sum" 10 msl err) 1
+  assert_eq (ultra_verify_msl msl err) 1
+
+  ctx:MetalCtx = metal_open
+  assert (ctx != 0)
+  lib = metal_compile_library ctx msl
+  assert (lib != 0)
+  pso = metal_pipeline ctx lib "nested_sum" 10
+  assert (pso != 0)
+
+  n = 64
+  b_out  = metal_buffer_new ctx (n * 8)
+  b_pair = metal_buffer_new ctx 16
+  assert (b_out != 0 && b_pair != 0)
+  pp:i64[] = metal_buffer_ptr ctx b_pair
+  pp[0] = 100
+  pp[1] = 23
+
+  bufs = vec_new 2
+  vec_push bufs b_out
+  vec_push bufs b_pair
+  scalars = vec_new 2
+  vec_push scalars 5
+  vec_push scalars 7
+  assert_eq (metal_launch_async ctx pso 2 32 bufs scalars) 0
+  assert_eq (metal_sync ctx) 0
+
+  base_exp = 123
+  for r in 0..5
+    for c in 0..7
+      base_exp += (r * 7) + c
+    end
+  end
+  p_out:i64[] = metal_buffer_ptr ctx b_out
+  for i in 0..n
+    assert_eq p_out[i] (base_exp + i)
+  end
+
+  // Runtime error surfacing: invalid MSL fails cleanly and populates `metal_last_error`
+  bad_msl = bytes_new 128
+  bytes_push bad_msl "#include <metal_stdlib>\nusing namespace metal;\nkernel void broken() { THIS_IS_NOT_VALID_MSL; }\n"
+  assert_eq (metal_compile_library ctx bad_msl) 0
+  merr:bytes = metal_last_error ctx
+  assert ((bytes_len merr) > 0)
+
+  metal_release ctx b_pair
+  metal_release ctx b_out
+  metal_release ctx pso
+  metal_release ctx lib
+  metal_close ctx
+end
