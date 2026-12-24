@@ -297,6 +297,69 @@ fn native_test_unit_for_line (loader:UltracLoader, line) effects(read)
 end
 
 // Compile through the EXISTING parser, not a second test/language parser. The
+fn _nt_is_ident_ch (ch) effects(pure)
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+end
+
+// Collects pre-lowering `test <name>` header offsets/lengths and 1-based line
+// numbers from `merged` while ignoring strings and `//`/`#` comments.
+fn _nt_collect_orig_test_headers (merged:bytes, out_off:vec, out_len:vec, out_line:vec) effects(read,write,alloc)
+  p0 = bytes_ptr merged
+  sz = bytes_len merged
+  quoted = 0
+  start = 0
+  line_no = 1
+  while start < sz
+    stop = start
+    while stop < sz && (ptr_read_u8 p0 stop) != 10
+      stop += 1
+    end
+    if quoted == 0
+      p = start
+      while p < stop && ((ptr_read_u8 p0 p) == 32 || (ptr_read_u8 p0 p) == 9)
+        p += 1
+      end
+      if p + 5 <= stop && (mem_eq (p0 + p) "test" 4) != 0
+        sep = ptr_read_u8 p0 (p + 4)
+        if sep == 32 || sep == 9
+          q = p + 5
+          while q < stop && ((ptr_read_u8 p0 q) == 32 || (ptr_read_u8 p0 q) == 9)
+            q += 1
+          end
+          ne = q
+          while ne < stop && (_nt_is_ident_ch (ptr_read_u8 p0 ne)) != 0
+            ne += 1
+          end
+          if ne > q
+            vec_push out_off q
+            vec_push out_len (ne - q)
+            vec_push out_line line_no
+          end
+        end
+      end
+    end
+    k = start
+    while k < stop
+      c = ptr_read_u8 p0 k
+      if quoted != 0
+        if c == 92
+          k += 1
+        elif c == quoted
+          quoted = 0
+        end
+      elif c == 35 || (c == 47 && k + 1 < stop && (ptr_read_u8 p0 (k + 1)) == 47)
+        break
+      elif c == 34 || c == 39
+        quoted = c
+      end
+      k += 1
+    end
+    start = stop + 1
+    line_no += 1
+  end
+  return if quoted == 0 then 1 else 0 end
+end
+
 // public UltraEnv omits fn_hdr_line; __u_compile_raw retains that existing table.
 // Every explicit raw target gets a fresh loader/catalog in the caller.
 fn native_test_catalog (loader:UltracLoader, label:bytes, filter:bytes) effects(read,write,alloc,trap)
@@ -324,9 +387,13 @@ fn native_test_catalog (loader:UltracLoader, label:bytes, filter:bytes) effects(
     return catalog
   end
   // __u_compile_raw can replace the source through fiber lowering BEFORE it
-  // captures header lines. A unique mapping of those shifted lines is unsafe.
-  // Reuse that existing lowering pass; reject actual replacement until the
-  // compiler supplies original-source origins. Identifier-only uses remain valid.
+  // captures header lines. When fiber lowering rewrites the source, verify a
+  // strict 1-to-1 name-and-order correspondence against pre-lowering `test`
+  // headers in `merged` so original unit provenance remains exact.
+  fiber_lowered = 0
+  orig_off = vec_new 8
+  orig_len = vec_new 8
+  orig_line = vec_new 8
   if (__u_src_uses_ident (bytes_ptr merged) (bytes_len merged) "fiber" 5) != 0
     lowered = bytes_new ((bytes_len merged) + 4096)
     lowering = __u_lower_fibers_src (bytes_ptr merged) (bytes_len merged) lowered catalog.diagnostic
@@ -335,9 +402,12 @@ fn native_test_catalog (loader:UltracLoader, label:bytes, filter:bytes) effects(
       return catalog
     end
     if lowering != 2
-      message = bytes_new 96
-      bytes_push message "test header provenance after source lowering is unsupported"
-      return native_test_catalog_error catalog (bytes_ptr message) (bytes_len message)
+      if (_nt_collect_orig_test_headers merged orig_off orig_len orig_line) == 0
+        message = bytes_new 96
+        bytes_push message "test header provenance after source lowering is unsupported"
+        return native_test_catalog_error catalog (bytes_ptr message) (bytes_len message)
+      end
+      fiber_lowered = 1
     end
   end
   u:__UComp = __u_compile_raw (bytes_ptr merged) (bytes_len merged) catalog.diagnostic
@@ -356,6 +426,11 @@ fn native_test_catalog (loader:UltracLoader, label:bytes, filter:bytes) effects(
   if count < 0 || count > (vec_len fids) || count > (vec_len offsets) || count > (vec_len lengths)
     return native_test_catalog_error catalog "invalid compiler test metadata" 30
   end
+  if fiber_lowered != 0 && (vec_len orig_line) != count
+    message = bytes_new 96
+    bytes_push message "test header provenance after source lowering is unsupported"
+    return native_test_catalog_error catalog (bytes_ptr message) (bytes_len message)
+  end
   seen_names = map_new
   cases:vec = catalog.cases
   for i in 0..count
@@ -371,7 +446,18 @@ fn native_test_catalog (loader:UltracLoader, label:bytes, filter:bytes) effects(
     if arities[fid] != 0 || fid >= (vec_len lines)
       return native_test_catalog_error catalog "invalid compiler test metadata" 30
     end
-    unit:LoaderUnit = native_test_unit_for_line loader lines[fid]
+    hdr_line = lines[fid]
+    if fiber_lowered != 0
+      mp = (bytes_ptr merged) + orig_off[i]
+      ml = orig_len[i]
+      if ml != length || (mem_eq mp ((bytes_ptr names) + offset) length) == 0
+        message = bytes_new 96
+        bytes_push message "test header provenance after source lowering is unsupported"
+        return native_test_catalog_error catalog (bytes_ptr message) (bytes_len message)
+      end
+      hdr_line = orig_line[i]
+    end
+    unit:LoaderUnit = native_test_unit_for_line loader hdr_line
     if unit == 0
       return native_test_catalog_error catalog "invalid test source provenance" 30
     end
@@ -391,7 +477,7 @@ fn native_test_catalog (loader:UltracLoader, label:bytes, filter:bytes) effects(
     selected = alloc NativeTestCase
     selected.function_id = fid
     selected.source_path = unit.resolved_path
-    selected.header_line = lines[fid]
+    selected.header_line = hdr_line
     name = bytes_new length
     bytes_push name p length
     selected.name = name
