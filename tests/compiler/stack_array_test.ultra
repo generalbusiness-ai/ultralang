@@ -1,0 +1,461 @@
+// Stack-allocated fixed-size `array T N` and call-local array heap reclamation tests.
+// Covers:
+//   1. Escape analysis & per-function stack budget classification (`ultra_fn_stack_arrays` + `ultra_fn_reclaims_heap`).
+//   2. Element widths (`u8`, `u16`, `u32`, `i32`, `i64`), per-call zero-init, `ptr_read_*`/`ptr_write_*`, and helper calls.
+//   3. Escaping arrays (returned, stored in struct/array/vec, loop-carried alias) stay heap-allocated.
+//   4. Large `N` at and above the stack budget + honest `ultra_stack_verify` + `--verify-opt` on ARM64 and x86-64.
+//   5. 160x / 4000x `array i64 257` constant-RSS process probe (`ru_maxrss` / `VmHWM`).
+
+use compiler/ir
+use compiler/lifetime
+use compiler/arm64
+use compiler/x86_64
+use compiler/verify
+use compiler/target_desc
+
+struct _SaBox
+  ptr: i64
+  tag: i64
+end
+
+fn _sa_fill_pair (p:i64[], a:i64, b:i64) -> i64 effects(read,write)
+  p[0] = a
+  p[1] = b
+  return a + b
+end
+
+fn _sa_vtable_step (seed:i64) -> i64 effects(read,write,alloc)
+  vtable = array i64 257
+  // Verify zero-initialization on first and last elements before writing.
+  if vtable[0] != 0 || vtable[128] != 0 || vtable[256] != 0
+    return -1
+  end
+  for i in 0..257
+    vtable[i] = (seed + i) * 3
+  end
+  acc = 0
+  for i in 0..257
+    acc += vtable[i]
+  end
+  return acc
+end
+
+fn _sa_in_loop_vtable (iters:i64) -> i64 effects(read,write,alloc)
+  total = 0
+  for k in 0..iters
+    vtable = array i64 257
+    if vtable[0] != 0 || vtable[256] != 0
+      return -1
+    end
+    vtable[0] = k + 1
+    vtable[256] = k + 7
+    total += vtable[0] + vtable[256]
+  end
+  return total
+end
+
+fn _sa_widths_roundtrip (seed:i64) -> i64 effects(read,write,alloc)
+  a8 = array u8 13
+  a16 = array u16 17
+  a32 = array u32 19
+  ai32 = array i32 23
+  a64 = array i64 9
+  pair = array i64 2
+
+  // Every element of every array must start zero-initialized even on repeated calls.
+  for i in 0..13
+    if a8[i] != 0; return -10; end
+  end
+  for i in 0..17
+    if a16[i] != 0; return -11; end
+  end
+  for i in 0..19
+    if a32[i] != 0; return -12; end
+  end
+  for i in 0..23
+    if ai32[i] != 0; return -13; end
+  end
+  for i in 0..9
+    if a64[i] != 0; return -14; end
+  end
+  if pair[0] != 0 || pair[1] != 0; return -15; end
+
+  // Exercise both typed indexing and raw `ptr_read_*`/`ptr_write_*` semantics.
+  for i in 0..13; a8[i] = (seed + i) & 255; end
+  ptr_write_u8 a8 12 200
+  for i in 0..17; a16[i] = (seed + i * 257) & 65535; end
+  ptr_write_u16 a16 32 45678
+  for i in 0..19; a32[i] = (seed + i * 70000) & 0xFFFFFFFF; end
+  ptr_write_u32 a32 72 3000000000
+  for i in 0..23; ai32[i] = 0 - (seed + i + 1); end
+  ptr_write_i32 ai32 88 (-123456)
+  for i in 0..9; a64[i] = (seed + i) * 1000003; end
+  ptr_write_i64 a64 64 9876543210
+
+  // Non-escaping helper call writing through stack array pointer.
+  s_pair = _sa_fill_pair pair (seed + 11) (seed + 29)
+  if s_pair != (seed * 2 + 40) || pair[0] != (seed + 11) || pair[1] != (seed + 29)
+    return -16
+  end
+
+  sum = 0
+  sum += ptr_read_u8 a8 12
+  sum += ptr_read_u16 a16 32
+  sum += ptr_read_u32 a32 72
+  sum += ptr_read_i32 ai32 88
+  sum += ptr_read_i64 a64 64
+  sum += a8[0] + a16[0] + a32[0] + ai32[0] + a64[0] + pair[0] + pair[1]
+  return sum
+end
+
+fn _sa_escape_return (base:i64) -> i64[] effects(read,write,alloc)
+  arr = array i64 16
+  for i in 0..16
+    arr[i] = base + i
+  end
+  return arr
+end
+
+fn _sa_escape_struct (b:_SaBox, base:i64) -> i64 effects(read,write,alloc)
+  arr = array i64 8
+  for i in 0..8
+    arr[i] = base + i * 10
+  end
+  b.ptr = arr
+  b.tag = base
+  return 1
+end
+
+fn _sa_escape_loop_alias () -> i64 effects(read,write,alloc)
+  prev:i64[] = 0
+  acc = 0
+  for i in 0..10
+    cur = array i64 8
+    cur[0] = (i + 1) * 100
+    cur[7] = (i + 1) * 100 + 7
+    if prev != 0
+      // `prev` MUST still hold iteration i-1's values, not iteration i's!
+      if prev[0] != i * 100 || prev[7] != i * 100 + 7
+        return -1
+      end
+      acc += prev[0] + prev[7]
+    end
+    prev = cur
+  end
+  return acc
+end
+
+fn _sa_exact_budget_2048 (seed:i64) -> i64 effects(read,write,alloc)
+  // 2048 * 8 = 16384 bytes == ULTRA_STACK_ARRAY_MAX_BYTES
+  big = array i64 2048
+  if big[0] != 0 || big[1024] != 0 || big[2047] != 0
+    return -1
+  end
+  big[0] = seed
+  big[1024] = seed + 1024
+  big[2047] = seed + 2047
+  return big[0] + big[1024] + big[2047]
+end
+
+fn _sa_over_budget_2049 (seed:i64) -> i64 effects(read,write,alloc)
+  // 2049 * 8 = 16392 bytes > ULTRA_STACK_ARRAY_MAX_BYTES -> heap + call-local reclaim!
+  huge = array i64 2049
+  if huge[0] != 0 || huge[2048] != 0
+    return -1
+  end
+  huge[0] = seed
+  huge[2048] = seed + 2048
+  return huge[0] + huge[2048]
+end
+
+fn _sa_dynamic_reclaim (n:i64, seed:i64) -> i64 effects(read,write,alloc)
+  dyn = array i64 n
+  if dyn[0] != 0 || dyn[n - 1] != 0
+    return -1
+  end
+  dyn[0] = seed
+  dyn[n - 1] = seed + n
+  return dyn[0] + dyn[n - 1]
+end
+
+fn _sa_count_stack (src:bytes, budget:i64) -> i64 effects(read,write,alloc,io,trap)
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  n_insns = (fepc[0] - fpc[0]) >> 2
+  out_sz = array i64 (if n_insns > 0 then n_insns else 1 end)
+  return ultra_fn_stack_arrays u 0 budget out_sz
+end
+
+fn _sa_total_stack_bytes (src:bytes, budget:i64) -> i64 effects(read,write,alloc,io,trap)
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  n_insns = (fepc[0] - fpc[0]) >> 2
+  out_sz = array i64 (if n_insns > 0 then n_insns else 1 end)
+  cnt = ultra_fn_stack_arrays u 0 budget out_sz
+  if cnt <= 0; return 0; end
+  tot = 0
+  for i in 0..n_insns
+    tot += out_sz[i]
+  end
+  return tot
+end
+
+fn _sa_reclaim_class (src:bytes) -> i64 effects(read,write,alloc,io,trap)
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  return ultra_fn_reclaims_heap u 0
+end
+
+test stack_array_escape_analysis_and_budget
+  unix_b = ULTRA_STACK_ARRAY_MAX_BYTES
+  win_b = ULTRA_STACK_ARRAY_WIN_MAX_BYTES
+  src = bytes_new 1024
+
+  // 1. Call-local `array i64 257` -> 2056B on stack
+  bytes_push src "fn work (n:i64) -> i64 effects(read,write,alloc)\n  v = array i64 257\n  v[0] = n\n  return v[0]\nend\n"
+  assert_eq (_sa_count_stack src unix_b) 1
+  assert_eq (_sa_total_stack_bytes src unix_b) 2056
+  assert_eq (_sa_reclaim_class src) 1
+
+  // 2. All element widths rounded up to 8-byte alignment
+  bytes_clear src
+  bytes_push src "fn work () -> i64 effects(read,write,alloc)\n  a = array u8 13\n  b = array u16 5\n  c = array u32 3\n  d = array i32 7\n  e = array i64 9\n  return a[0] + b[0] + c[0] + d[0] + e[0]\nend\n"
+  assert_eq (_sa_count_stack src unix_b) 5
+  assert_eq (_sa_total_stack_bytes src unix_b) (16 + 16 + 16 + 32 + 72)
+
+  // 3. Loop-local array without alias -> promoted; with loop-carried alias -> rejected
+  bytes_clear src
+  bytes_push src "fn work (n:i64) -> i64 effects(read,write,alloc)\n  s = 0\n  for i in 0..n\n    a = array i64 257\n    a[0] = i\n    s += a[0]\n  end\n  return s\nend\n"
+  assert_eq (_sa_count_stack src unix_b) 1
+  bytes_clear src
+  bytes_push src "fn work (n:i64) -> i64 effects(read,write,alloc)\n  prev:i64[] = 0\n  s = 0\n  for i in 0..n\n    a = array i64 8\n    a[0] = i\n    if prev != 0; s += prev[0]; end\n    prev = a\n  end\n  return s\nend\n"
+  assert_eq (_sa_count_stack src unix_b) 0
+
+  // 4. Escaping forms: return, struct field, outer array, vec_push, global reg -> all rejected
+  bytes_clear src
+  bytes_push src "fn work () -> i64[] effects(read,write,alloc)\n  a = array i64 16\n  return a\nend\n"
+  assert_eq (_sa_count_stack src unix_b) 0
+  assert_eq (_sa_reclaim_class src) 0
+
+  bytes_clear src
+  bytes_push src "struct Box\n  p: i64\nend\nfn work (b:Box) -> i64 effects(read,write,alloc)\n  a = array i64 16\n  b.p = a\n  return 0\nend\n"
+  assert_eq (_sa_count_stack src unix_b) 0
+
+  bytes_clear src
+  bytes_push src "fn work (out:i64[]) -> i64 effects(read,write,alloc)\n  a = array i64 16\n  out[0] = a\n  return 0\nend\n"
+  assert_eq (_sa_count_stack src unix_b) 0
+  assert_eq (_sa_reclaim_class src) 0
+
+  bytes_clear src
+  bytes_push src "fn work (v:vec) -> i64 effects(read,write,alloc)\n  a = array i64 16\n  vec_push v a\n  return 0\nend\n"
+  assert_eq (_sa_count_stack src unix_b) 0
+  assert_eq (_sa_reclaim_class src) 0
+
+  // 5. Callee non-escape vs callee retaining argument
+  bytes_clear src
+  bytes_push src "fn work () -> i64 effects(read,write,alloc)\n  a = array i64 8\n  return helper a\nend\nfn helper (p:i64[]) -> i64 effects(read,write)\n  p[0] = 7\n  return p[0]\nend\n"
+  assert_eq (_sa_count_stack src unix_b) 1
+
+  bytes_clear src
+  bytes_push src "fn work (out:i64[]) -> i64 effects(read,write,alloc)\n  a = array i64 8\n  return retainer out a\nend\nfn retainer (out:i64[], p:i64[]) -> i64 effects(read,write)\n  out[0] = p\n  return 0\nend\n"
+  assert_eq (_sa_count_stack src unix_b) 0
+
+  // 6. Self-recursive call passing array must not stack-allocate (TCO-safe)
+  bytes_clear src
+  bytes_push src "fn work (n:i64, prev:i64[]) -> i64 effects(read,write,alloc)\n  if n <= 0; return 0; end\n  a = array i64 8\n  return work (n - 1) a\nend\n"
+  assert_eq (_sa_count_stack src unix_b) 0
+
+  // 7. Dynamic size & conditional non-dominating constant -> rejected by stack pass, dynamic reclaimed by heap pass
+  bytes_clear src
+  bytes_push src "fn work (n:i64) -> i64 effects(read,write,alloc)\n  a = array i64 n\n  a[0] = 5\n  return a[0]\nend\n"
+  assert_eq (_sa_count_stack src unix_b) 0
+  assert_eq (_sa_reclaim_class src) 1
+
+  bytes_clear src
+  bytes_push src "fn work (c:i64) -> i64 effects(read,write,alloc)\n  if c != 0; n = 16; end\n  a = array i64 n\n  return 0\nend\n"
+  assert_eq (_sa_count_stack src unix_b) 0
+
+  // 8. Exact stack budget boundary (Unix 16384B vs Windows 3072B) and over-budget fallback
+  bytes_clear src
+  bytes_push src "fn work () -> i64 effects(read,write,alloc)\n  a = array i64 2048\n  a[0] = 1\n  return a[0]\nend\n"
+  assert_eq (_sa_count_stack src unix_b) 1
+  assert_eq (_sa_total_stack_bytes src unix_b) 16384
+  assert_eq (_sa_count_stack src win_b) 0
+
+  bytes_clear src
+  bytes_push src "fn work () -> i64 effects(read,write,alloc)\n  a = array i64 2049\n  a[0] = 1\n  return a[0]\nend\n"
+  assert_eq (_sa_count_stack src unix_b) 0
+  assert_eq (_sa_reclaim_class src) 1
+end
+
+test stack_array_element_widths_zero_init_and_ptr_semantics
+  // Warm up and measure heap cursor stride.
+  r0 = _sa_widths_roundtrip 1
+  assert (r0 > 0)
+  probe = buf_alloc 8
+  before = buf_alloc 8
+  stride = before - probe
+
+  // Call 160x with varying seeds; every call must observe zero-initialized arrays
+  // and allocate ZERO bytes on the bump heap.
+  for k in 0..160
+    rk = _sa_widths_roundtrip (k + 1)
+    assert (rk > 0)
+  end
+  assert_eq (_sa_in_loop_vtable 160) (160 * 159 + 160 * 8)
+
+  total = 0
+  for k in 0..160
+    v = _sa_vtable_step k
+    assert (v > 0)
+    total += v
+  end
+  assert_eq total 25597200
+
+  after = buf_alloc 8
+  assert_eq (after - before) stride
+end
+
+test stack_array_escaping_stays_heap_allocated
+  a = _sa_escape_return 100
+  // Clobber stack thoroughly with stack-allocated vtable calls between allocations.
+  for k in 0..16
+    assert ((_sa_vtable_step (k + 50)) > 0)
+  end
+  b = _sa_escape_return 500
+  assert_ne a b
+  for i in 0..16
+    assert_eq a[i] (100 + i)
+    assert_eq b[i] (500 + i)
+  end
+
+  box = alloc _SaBox
+  assert_eq (_sa_escape_struct box 700) 1
+  for k in 0..16
+    assert ((_sa_vtable_step (k + 99)) > 0)
+  end
+  sp:i64[] = box.ptr
+  for i in 0..8
+    assert_eq sp[i] (700 + i * 10)
+  end
+
+  // Loop-carried alias must NOT reuse the same stack slot across iterations.
+  assert_eq (_sa_escape_loop_alias) 9063
+end
+
+test stack_array_large_near_budget_and_verify_opt_both_arches
+  // 1. Runtime: 160x exact-budget (16384B on stack), over-budget (16392B heap+reclaim),
+  //    and dynamic size (heap+reclaim) all keep bump heap constant.
+  assert_eq (_sa_exact_budget_2048 10) 3101
+  assert_eq (_sa_over_budget_2049 10) 2068
+  assert_eq (_sa_dynamic_reclaim 300 10) 320
+
+  probe = buf_alloc 8
+  before = buf_alloc 8
+  stride = before - probe
+  for k in 0..160
+    assert_eq (_sa_exact_budget_2048 k) (k * 3 + 3071)
+    assert_eq (_sa_over_budget_2049 k) (k * 2 + 2048)
+    assert_eq (_sa_dynamic_reclaim 300 k) (k * 2 + 300)
+  end
+  after = buf_alloc 8
+  assert_eq (after - before) stride
+
+  // 2. Stack-budget verifier (`ultra_stack_verify`) & `--verify-opt` on ARM64 + x86-64.
+  src = bytes_new 1024
+  bytes_push src "fn near_budget (n:i64) -> i64 effects(read,write,alloc)\n  big = array i64 2048\n  big[0] = n\n  big[2047] = n + 1\n  return big[0] + big[2047]\nend\n"
+  bytes_push src "fn over_budget (n:i64) -> i64 effects(read,write,alloc)\n  huge = array i64 2049\n  huge[0] = n\n  return huge[0]\nend\n"
+  bytes_push src "fn main () -> i64 effects(read,write,alloc)\n  return (near_budget 5) + (over_budget 7)\nend\n"
+
+  // ARM64 with verify_opt enabled
+  u_arm = ultra_new
+  ultra_set_verify_opt u_arm 1
+  assert_eq (ultra_compile u_arm (bytes_ptr src) (bytes_len src)) 1
+  img_arm:bytes = ultra_emit_native_arm64_os u_arm 0
+  assert ((bytes_len img_arm) > 0)
+  sr_arm_ok:UltraStackReport = ultra_stack_verify u_arm 18000 (TD_ARCH_ARM64)
+  assert_eq sr_arm_ok.ok 1
+  assert (sr_arm_ok.max_stack_bytes >= 16384 && sr_arm_ok.max_stack_bytes <= 18000)
+  sr_arm_fail:UltraStackReport = ultra_stack_verify u_arm 16000 (TD_ARCH_ARM64)
+  assert_eq sr_arm_fail.ok 0
+  // Over-budget function `fid == 1` stays heap-allocated with small frame (< 512B).
+  assert ((ultra_fn_frame_bytes u_arm 0) >= 16384)
+  assert ((ultra_fn_frame_bytes u_arm 1) < 512)
+
+  // x86-64 with verify_opt enabled
+  u_x64 = ultra_new
+  ultra_set_verify_opt u_x64 1
+  assert_eq (ultra_compile u_x64 (bytes_ptr src) (bytes_len src)) 1
+  img_x64:bytes = ultra_emit_native_x86_64 u_x64
+  assert ((bytes_len img_x64) > 0)
+  sr_x64_ok:UltraStackReport = ultra_stack_verify u_x64 18000 (TD_ARCH_X86_64)
+  assert_eq sr_x64_ok.ok 1
+  assert (sr_x64_ok.max_stack_bytes >= 16384 && sr_x64_ok.max_stack_bytes <= 18000)
+  sr_x64_fail:UltraStackReport = ultra_stack_verify u_x64 16000 (TD_ARCH_X86_64)
+  assert_eq sr_x64_fail.ok 0
+  assert ((ultra_fn_frame_bytes u_x64 0) >= 16384)
+  assert ((ultra_fn_frame_bytes u_x64 1) < 512)
+end
+
+test stack_array_160x_constant_rss_process_probe
+  // Build a standalone native executable that runs `array i64 257` N times and measure
+  // OS peak RSS (`ru_maxrss` via Python `os.wait4`) at N=1 vs N=160 vs N=4000.
+  tgt = native_image_target
+  if tgt < 0; return 0; end
+
+  src = bytes_new 1024
+  bytes_push src "fn kernel_step (seed:i64) -> i64 effects(read,write,alloc)\n"
+  bytes_push src "  vtable = array i64 257\n"
+  bytes_push src "  for i in 0..257; vtable[i] = (seed + i) * 3; end\n"
+  bytes_push src "  acc = 0\n"
+  bytes_push src "  for i in 0..257; acc += vtable[i]; end\n"
+  bytes_push src "  return acc\n"
+  bytes_push src "end\n"
+  bytes_push src "fn main () -> i64 effects(read,write,alloc,io,trap)\n"
+  bytes_push src "  iters = 160\n"
+  bytes_push src "  if (arg_count) >= 1; iters = parse_i64 (arg_ptr 0) (arg_len 0); end\n"
+  bytes_push src "  probe = buf_alloc 8; before = buf_alloc 8; stride = before - probe\n"
+  bytes_push src "  total = 0\n"
+  bytes_push src "  for k in 0..iters; total += kernel_step k; end\n"
+  bytes_push src "  after = buf_alloc 8\n"
+  bytes_push src "  leaked = (after - before) - stride\n"
+  bytes_push src "  if leaked != 0; exit 2; end\n"
+  bytes_push src "  print_i64 total\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "end\n"
+
+  u = ultra_new
+  ultra_set_verify_opt u 1
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  ep = bytes_new 64
+  bytes_push ep "/tmp/ul_stack_arr_rss_probe"
+  img:bytes = 0
+  if tgt == 0
+    img = ultra_emit_native_arm64_os u 0
+  elif tgt == 1
+    img = ultra_emit_native_arm64_os u 1
+  elif tgt == 2
+    img = ultra_emit_native_x86_64 u
+  else
+    return 0
+  end
+  assert ((bytes_len img) > 0)
+  assert ((file_write (bytes_ptr ep) (bytes_len ep) (bytes_ptr img) (bytes_len img)) >= 0)
+  chmod_cmd = bytes_new 128
+  bytes_push chmod_cmd "chmod +x /tmp/ul_stack_arr_rss_probe"
+  assert_eq (proc_exec chmod_cmd) 0
+
+  // Measure `ru_maxrss` via `os.wait4` across 1, 160, and 4000 iterations.
+  // Before this fix, 4000x leaked ~8 MiB of RSS (and 160x leaked ~321 KiB).
+  // With stack allocation, RSS stays constant across 1, 160, and 4000 iterations.
+  py_cmd = bytes_new 512
+  bytes_push py_cmd "python3 -c 'import os, sys\ndef run(n):\n  p = os.fork()\n  if p == 0: os.execv(\"/tmp/ul_stack_arr_rss_probe\", [\"/tmp/ul_stack_arr_rss_probe\", str(n)])\n  _, st, ru = os.wait4(p, 0)\n  assert os.waitstatus_to_exitcode(st) == 0\n  return ru.ru_maxrss\nr1, r160, r4000 = run(1), run(160), run(4000)\nunit = 1 if sys.platform == \"darwin\" else 1024\nd160 = (r160 - r1) * unit\nd4000 = (r4000 - r1) * unit\nassert d160 <= 131072, f\"160x RSS grew by {d160}B\"\nassert d4000 <= 262144, f\"4000x RSS grew by {d4000}B\"\n'"
+  out = bytes_new 256
+  rc = proc_exec py_cmd out
+  path_remove ep
+  assert_eq rc 0
+end
