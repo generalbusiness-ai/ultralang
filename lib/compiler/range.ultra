@@ -35,6 +35,9 @@ struct UltraRangeResult
   in_sym_k: i64
   in_sym_off: i64
   in_has_sym: i64
+  n_live: i64
+  live_slots: i64
+  slot_to_live: i64
 end
 
 fn __ur_min_i64 () effects(pure)
@@ -1418,17 +1421,19 @@ fn __ur_refine_branch (cond_s, take_true, nl, lo:i64[], hi:i64[], zmask:i64[], s
   end
   return 1
 
-// Join edge state `(lo, hi, zmask, sym_*)` into `in_*[succ*nl .. (succ+1)*nl]`.
+// Join edge state `(lo, hi, zmask, sym_*)` into `in_*[succ*n_live .. (succ+1)*n_live]`
+// over the compacted cross-BB live slot table `live_slots[0..n_live)`.
 // Applies widening on back-edges (`succ <= cur_bb` and `visits >= 2`) for fast guaranteed convergence.
 // Returns 1 if `in[succ]` changed, 0 otherwise.
-fn __ur_join_into (cur_bb, succ, visits, nl, in_reach:i64[], in_has_sym:i64[], in_lo:i64[], in_hi:i64[], in_zmask:i64[], in_sym_h:i64[], in_sym_k:i64[], in_sym_off:i64[], lo:i64[], hi:i64[], zmask:i64[], sym_h:i64[], sym_k:i64[], sym_off:i64[], edge_sym_cnt) effects(read,write)
-  base = succ * nl
+fn __ur_join_into (cur_bb, succ, visits, n_live, live_slots:i64[], in_reach:i64[], in_has_sym:i64[], in_lo:i64[], in_hi:i64[], in_zmask:i64[], in_sym_h:i64[], in_sym_k:i64[], in_sym_off:i64[], lo:i64[], hi:i64[], zmask:i64[], sym_h:i64[], sym_k:i64[], sym_off:i64[], edge_sym_cnt) effects(read,write)
+  base = succ * n_live
   if in_reach[succ] == 0
     in_reach[succ] = 1
     if edge_sym_cnt == 0
       in_has_sym[succ] = 0
-      for s in 0..nl
-        idx = base + s
+      for li in 0..n_live
+        s = live_slots[li]
+        idx = base + li
         in_lo[idx] = lo[s]
         in_hi[idx] = hi[s]
         in_zmask[idx] = zmask[s]
@@ -1436,8 +1441,9 @@ fn __ur_join_into (cur_bb, succ, visits, nl, in_reach:i64[], in_has_sym:i64[], i
       end
     else
       hs = 0
-      for s in 0..nl
-        idx = base + s
+      for li in 0..n_live
+        s = live_slots[li]
+        idx = base + li
         in_lo[idx] = lo[s]
         in_hi[idx] = hi[s]
         in_zmask[idx] = zmask[s]
@@ -1461,8 +1467,9 @@ fn __ur_join_into (cur_bb, succ, visits, nl, in_reach:i64[], in_has_sym:i64[], i
   changed = 0
   if in_has_sym[succ] == 0
     // Fast path: destination has zero symbolic bounds; join cannot introduce any!
-    for s in 0..nl
-      idx = base + s
+    for li in 0..n_live
+      s = live_slots[li]
+      idx = base + li
       ol = in_lo[idx]; oh = in_hi[idx]; oz = in_zmask[idx]
       nl_v = min ol lo[s]
       nh_v = max oh hi[s]
@@ -1489,8 +1496,9 @@ fn __ur_join_into (cur_bb, succ, visits, nl, in_reach:i64[], in_has_sym:i64[], i
   end
 
   any_sym_left = 0
-  for s in 0..nl
-    idx = base + s
+  for li in 0..n_live
+    s = live_slots[li]
+    idx = base + li
     ol = in_lo[idx]; oh = in_hi[idx]; oz = in_zmask[idx]
     osh = in_sym_h[idx]; osk = in_sym_k[idx]; oso = in_sym_off[idx]
 
@@ -1534,11 +1542,12 @@ fn __ur_join_into (cur_bb, succ, visits, nl, in_reach:i64[], in_has_sym:i64[], i
 
 // Check whether edge state `(lo, hi, zmask, sym_*)` is subsumed by (`<=`) `in_*[succ]`.
 // Used by the independent post-fixed-point verifier (`ultra_range_verify_fn`).
-fn __ur_edge_subsumed (succ, nl, in_reach:i64[], in_lo:i64[], in_hi:i64[], in_zmask:i64[], in_sym_h:i64[], in_sym_k:i64[], in_sym_off:i64[], lo:i64[], hi:i64[], zmask:i64[], sym_h:i64[], sym_k:i64[], sym_off:i64[]) effects(read)
+fn __ur_edge_subsumed (succ, n_live, live_slots:i64[], in_reach:i64[], in_lo:i64[], in_hi:i64[], in_zmask:i64[], in_sym_h:i64[], in_sym_k:i64[], in_sym_off:i64[], lo:i64[], hi:i64[], zmask:i64[], sym_h:i64[], sym_k:i64[], sym_off:i64[]) effects(read)
   if in_reach[succ] == 0; return 0; end
-  base = succ * nl
-  for s in 0..nl
-    idx = base + s
+  base = succ * n_live
+  for li in 0..n_live
+    s = live_slots[li]
+    idx = base + li
     if in_lo[idx] > lo[s]; return 0; end
     if in_hi[idx] < hi[s]; return 0; end
     // Every bit claimed zero in `in_zmask[idx]` MUST also be proven zero on this incoming edge.
@@ -1618,8 +1627,70 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
   end
   if cur_bb >= 0; bb_end[cur_bb] = n_insns; end
 
-  // 2. Allocate per-block entry states.
-  tot = n_bb * nl
+  // 2. Discover cross-BB live slots in O(n_insns): single-BB temps defined before every read
+  //    in their unique BB never need BB-entry storage or worklist joins (~5-10x smaller on big fns).
+  def_cnt = array i64 nl
+  def_bb = array i64 nl
+  def_idx = array i64 nl
+  cross_bb = array i64 nl
+  for s in 0..nl
+    def_bb[s] = -1
+    if s < ar; cross_bb[s] = 1; end
+  end
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    op = cv[ip]; dst = cv[ip + 1]
+    if (__ur_op_defines_dst op) != 0 && dst >= 0 && dst < nl
+      dc = def_cnt[dst] + 1
+      def_cnt[dst] = dc
+      def_bb[dst] = bb_of_insn[i]
+      def_idx[dst] = i
+      if dc > 1; cross_bb[dst] = 1; end
+    end
+  end
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
+    bb_i = bb_of_insn[i]
+    // Conservatively mark any potentially-read operand slot that could read across BBs or before its unique def.
+    if op != 26 && op != 28 && (__ur_op_defines_dst op) == 0 && dst >= 0 && dst < nl
+      if def_cnt[dst] == 0 || def_bb[dst] != bb_i || i <= def_idx[dst]; cross_bb[dst] = 1; end
+    end
+    if op != 1 && op != 26 && op != 27 && op != 29 && op != 30 && op != 31 && op != 32 && op != 33 && op != 34 && op != 45 && op != 55 && op != 64 && op != 79
+      if a >= 0 && a < nl && (def_cnt[a] == 0 || def_bb[a] != bb_i || i <= def_idx[a]); cross_bb[a] = 1; end
+    end
+    if op == 32 && dst >= 0 && dst < nl
+      // OP_GET_FIELD reads obj in `a` (offset is in `b`, NOT `a`).
+      if a >= 0 && a < nl && (def_cnt[a] == 0 || def_bb[a] != bb_i || i <= def_idx[a]); cross_bb[a] = 1; end
+    end
+    if op != 1 && op != 2 && op != 23 && op != 24 && op != 25 && op != 26 && op != 27 && op != 28 && op != 29 && op != 30 && op != 31 && op != 32 && op != 34 && op != 36 && op != 43 && op != 45 && op != 46 && op != 55 && op != 60 && op != 61 && op != 63 && op != 64 && op != 75 && op != 76 && op != 77 && op != 78 && op != 79 && op != 89 && op != 90 && op != 91 && op != 92 && op != 93
+      if b >= 0 && b < nl && (def_cnt[b] == 0 || def_bb[b] != bb_i || i <= def_idx[b]); cross_bb[b] = 1; end
+    end
+    if op == 47
+      if dst >= 0 && dst < nl && (def_cnt[dst] == 0 || def_bb[dst] != bb_i || i <= def_idx[dst]); cross_bb[dst] = 1; end
+      if a >= 0 && a < nl && (def_cnt[a] == 0 || def_bb[a] != bb_i || i <= def_idx[a]); cross_bb[a] = 1; end
+      if b >= 0 && b < nl && (def_cnt[b] == 0 || def_bb[b] != bb_i || i <= def_idx[b]); cross_bb[b] = 1; end
+    end
+  end
+
+  n_live = 0
+  slot_to_live = array i64 nl
+  for s in 0..nl
+    if cross_bb[s] != 0
+      slot_to_live[s] = n_live
+      n_live += 1
+    else
+      slot_to_live[s] = -1
+    end
+  end
+  live_slots = array i64 (if n_live > 0 then n_live else 1 end)
+  for s in 0..nl
+    li = slot_to_live[s]
+    if li >= 0; live_slots[li] = s; end
+  end
+
+  // 3. Allocate compacted per-block entry states (`n_bb * n_live`).
+  tot = if n_bb * n_live > 0 then (n_bb * n_live) else 1 end
   in_reach = array i64 n_bb
   in_has_sym = array i64 n_bb
   in_lo = array i64 tot
@@ -1635,19 +1706,20 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
   // Entry block bb = 0: params are Top; non-param locals start zero-initialized.
   in_reach[0] = 1
   in_has_sym[0] = 0
-  for s in 0..nl
+  for li in 0..n_live
+    s = live_slots[li]
     if s < ar
-      in_lo[s] = minv
-      in_hi[s] = maxv
-      in_zmask[s] = 0
+      in_lo[li] = minv
+      in_hi[li] = maxv
+      in_zmask[li] = 0
     else
-      in_lo[s] = 0
-      in_hi[s] = 0
-      in_zmask[s] = -1
+      in_lo[li] = 0
+      in_hi[li] = 0
+      in_zmask[li] = -1
     end
-    in_sym_h[s] = -1
-    in_sym_k[s] = 0
-    in_sym_off[s] = 0
+    in_sym_h[li] = -1
+    in_sym_k[li] = 0
+    in_sym_off[li] = 0
   end
 
   // Scratch working arrays for block simulation and O(1) branch save/restore.
@@ -1658,7 +1730,10 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
   sym_k = array i64 nl
   sym_off = array i64 nl
   sym_list = array i64 nl
-  for s in 0..nl; sym_h[s] = -1; end
+  for s in 0..nl
+    zmask[s] = -1
+    sym_h[s] = -1
+  end
 
   sv_s = array i64 8
   sv_lo = array i64 8
@@ -1702,19 +1777,21 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
         __ur_inval_sym_all sym_list cur_ver_box sym_h sym_k sym_off
       end
 
-      // Load entry state of `bb`.
-      base = bb * nl
+      // Load entry state of `bb` over compacted cross-BB live slots.
+      base = bb * n_live
       if in_has_sym[bb] == 0
-        for s in 0..nl
-          idx = base + s
+        for li in 0..n_live
+          s = live_slots[li]
+          idx = base + li
           lo[s] = in_lo[idx]
           hi[s] = in_hi[idx]
           zmask[s] = in_zmask[idx]
         end
       else
         sc = 0
-        for s in 0..nl
-          idx = base + s
+        for li in 0..n_live
+          s = live_slots[li]
+          idx = base + li
           lo[s] = in_lo[idx]
           hi[s] = in_hi[idx]
           zmask[s] = in_zmask[idx]
@@ -1755,7 +1832,7 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
         ti = (last_a - s_pc) >> 2
         if ti >= 0 && ti < n_insns
           succ = bb_of_insn[ti]
-          if (__ur_join_into bb succ visits[succ] nl in_reach in_has_sym in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off cur_ver_box[2]) != 0
+          if (__ur_join_into bb succ visits[succ] n_live live_slots in_reach in_has_sym in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off cur_ver_box[2]) != 0
             dirty[succ] = 1
           end
         end
@@ -1766,7 +1843,7 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
         // Fallthrough edge: cond != 0 (true).
         if bb + 1 < n_bb
           if (__ur_refine_branch last_dst 1 nl lo hi zmask sym_h sym_k sym_off sym_list sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb) != 0
-            if (__ur_join_into bb (bb + 1) visits[bb + 1] nl in_reach in_has_sym in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off cur_ver_box[2]) != 0
+            if (__ur_join_into bb (bb + 1) visits[bb + 1] n_live live_slots in_reach in_has_sym in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off cur_ver_box[2]) != 0
               dirty[bb + 1] = 1
             end
           end
@@ -1777,7 +1854,7 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
         if ti >= 0 && ti < n_insns
           succ = bb_of_insn[ti]
           if (__ur_refine_branch last_dst 0 nl lo hi zmask sym_h sym_k sym_off sym_list sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb) != 0
-            if (__ur_join_into bb succ visits[succ] nl in_reach in_has_sym in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off cur_ver_box[2]) != 0
+            if (__ur_join_into bb succ visits[succ] n_live live_slots in_reach in_has_sym in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off cur_ver_box[2]) != 0
               dirty[succ] = 1
             end
           end
@@ -1785,7 +1862,7 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
         __ur_restore_branch_slots sv_k sv_s sv_lo sv_hi sv_zm sv_sh sv_sk sv_so lo hi zmask sym_h sym_k sym_off saved_sc cur_ver_box
       else
         if bb + 1 < n_bb
-          if (__ur_join_into bb (bb + 1) visits[bb + 1] nl in_reach in_has_sym in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off cur_ver_box[2]) != 0
+          if (__ur_join_into bb (bb + 1) visits[bb + 1] n_live live_slots in_reach in_has_sym in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off cur_ver_box[2]) != 0
             dirty[bb + 1] = 1
           end
         end
@@ -1817,6 +1894,9 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
   res.in_sym_k = in_sym_k
   res.in_sym_off = in_sym_off
   res.in_has_sym = in_has_sym
+  res.n_live = n_live
+  res.live_slots = live_slots
+  res.slot_to_live = slot_to_live
   return res
 
 // Independent post-fixed-point soundness verifier!
@@ -1846,19 +1926,23 @@ fn ultra_range_verify_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) ef
   in_sym_h:i64[] = res.in_sym_h
   in_sym_k:i64[] = res.in_sym_k
   in_sym_off:i64[] = res.in_sym_off
+  n_live = res.n_live
+  live_slots:i64[] = res.live_slots
+  in_has_sym:i64[] = res.in_has_sym
 
   minv = (-9223372036854775807) - 1
   maxv = 9223372036854775807
 
   // 1. Verify entry block `0` is sound wrt initial state (params = Top, locals = 0).
   if in_reach[0] == 0; return 0; end
-  for s in 0..nl
+  for li in 0..n_live
+    s = live_slots[li]
     if s < ar
-      if in_lo[s] != minv || in_hi[s] != maxv || in_zmask[s] != 0 || in_sym_h[s] >= 0
+      if in_lo[li] != minv || in_hi[li] != maxv || in_zmask[li] != 0 || in_sym_h[li] >= 0
         return 0
       end
     else
-      if in_lo[s] > 0 || in_hi[s] < 0 || in_sym_h[s] >= 0
+      if in_lo[li] > 0 || in_hi[li] < 0 || in_sym_h[li] >= 0
         return 0
       end
     end
@@ -1872,6 +1956,10 @@ fn ultra_range_verify_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) ef
   sym_k = array i64 nl
   sym_off = array i64 nl
   sym_list = array i64 nl
+  for s in 0..nl
+    zmask[s] = -1
+    sym_h[s] = -1
+  end
   sv_s = array i64 8
   sv_lo = array i64 8
   sv_hi = array i64 8
@@ -1895,30 +1983,42 @@ fn ultra_range_verify_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) ef
 
   for bb in 0..n_bb
     if in_reach[bb] == 0; continue; end
-    base = bb * nl
-    sc = 0
-    for s in 0..nl
-      idx = base + s
-      lo[s] = in_lo[idx]
-      hi[s] = in_hi[idx]
-      zmask[s] = in_zmask[idx]
-      sh = in_sym_h[idx]
-      sym_h[s] = sh
-      if sh >= 0
-        sym_k[s] = in_sym_k[idx]
-        sym_off[s] = in_sym_off[idx]
-        sym_list[sc] = s
-        sc += 1
-      else
-        sym_k[s] = 0
-        sym_off[s] = 0
+    if cur_ver_box[2] > 0
+      __ur_inval_sym_all sym_list cur_ver_box sym_h sym_k sym_off
+    end
+    base = bb * n_live
+    if in_has_sym[bb] == 0
+      for li in 0..n_live
+        s = live_slots[li]
+        idx = base + li
+        lo[s] = in_lo[idx]
+        hi[s] = in_hi[idx]
+        zmask[s] = in_zmask[idx]
+        if lo[s] > hi[s]; return 0; end
       end
-      if lo[s] > hi[s]; return 0; end
+    else
+      sc = 0
+      for li in 0..n_live
+        s = live_slots[li]
+        idx = base + li
+        lo[s] = in_lo[idx]
+        hi[s] = in_hi[idx]
+        zmask[s] = in_zmask[idx]
+        sh = in_sym_h[idx]
+        if sh >= 0
+          sym_h[s] = sh
+          sym_k[s] = in_sym_k[idx]
+          sym_off[s] = in_sym_off[idx]
+          sym_list[sc] = s
+          sc += 1
+        end
+        if lo[s] > hi[s]; return 0; end
+      end
+      cur_ver_box[2] = sc
     end
     for ai in 0..16; arg_slots[ai] = -1; end
     cur_ver_box[0] = cur_ver_box[0] + 1
     cur_ver_box[1] = cur_ver_box[0]
-    cur_ver_box[2] = sc
 
     bs = bb_start[bb]
     be = bb_end[bb]
@@ -1936,7 +2036,7 @@ fn ultra_range_verify_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) ef
       ti = (last_a - s_pc) >> 2
       if ti >= 0 && ti < n_insns
         succ = bb_of_insn[ti]
-        if (__ur_edge_subsumed succ nl in_reach in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off) == 0
+        if (__ur_edge_subsumed succ n_live live_slots in_reach in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off) == 0
           return 0
         end
       end
@@ -1945,7 +2045,7 @@ fn ultra_range_verify_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) ef
       sv_k = __ur_save_branch_slots last_dst nl sver cur_ver_box cmp_op cmp_a cmp_b lo hi zmask sym_h sym_k sym_off sv_s sv_lo sv_hi sv_zm sv_sh sv_sk sv_so
       if bb + 1 < n_bb
         if (__ur_refine_branch last_dst 1 nl lo hi zmask sym_h sym_k sym_off sym_list sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb) != 0
-          if (__ur_edge_subsumed (bb + 1) nl in_reach in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off) == 0
+          if (__ur_edge_subsumed (bb + 1) n_live live_slots in_reach in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off) == 0
             return 0
           end
         end
@@ -1955,14 +2055,14 @@ fn ultra_range_verify_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) ef
       if ti >= 0 && ti < n_insns
         succ = bb_of_insn[ti]
         if (__ur_refine_branch last_dst 0 nl lo hi zmask sym_h sym_k sym_off sym_list sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb) != 0
-          if (__ur_edge_subsumed succ nl in_reach in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off) == 0
+          if (__ur_edge_subsumed succ n_live live_slots in_reach in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off) == 0
             return 0
           end
         end
       end
     else
       if bb + 1 < n_bb
-        if (__ur_edge_subsumed (bb + 1) nl in_reach in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off) == 0
+        if (__ur_edge_subsumed (bb + 1) n_live live_slots in_reach in_lo in_hi in_zmask in_sym_h in_sym_k in_sym_off lo hi zmask sym_h sym_k sym_off) == 0
           return 0
         end
       end
@@ -2013,12 +2113,20 @@ fn ultra_range_query_slot (u:UltraEnv, fid, effects:vec, res:UltraRangeResult, t
   cmp_va = array i64 nl
   cmp_vb = array i64 nl
 
-  base = bb * nl
-  sc = 0
+  n_live = res.n_live
+  live_slots:i64[] = res.live_slots
   for s in 0..nl
-    lo[s] = in_lo[base + s]; hi[s] = in_hi[base + s]; zmask[s] = in_zmask[base + s]
-    sh = in_sym_h[base + s]
-    sym_h[s] = sh; sym_k[s] = in_sym_k[base + s]; sym_off[s] = in_sym_off[base + s]
+    zmask[s] = -1
+    sym_h[s] = -1
+  end
+  base = bb * n_live
+  sc = 0
+  for li in 0..n_live
+    s = live_slots[li]
+    idx = base + li
+    lo[s] = in_lo[idx]; hi[s] = in_hi[idx]; zmask[s] = in_zmask[idx]
+    sh = in_sym_h[idx]
+    sym_h[s] = sh; sym_k[s] = in_sym_k[idx]; sym_off[s] = in_sym_off[idx]
     if sh >= 0
       sym_list[sc] = s
       sc += 1
@@ -2122,6 +2230,8 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
   in_sym_h:i64[] = res.in_sym_h
   in_sym_k:i64[] = res.in_sym_k
   in_sym_off:i64[] = res.in_sym_off
+  n_live = res.n_live
+  s2l:i64[] = res.slot_to_live
 
   // Up to 16 non-overlapping innermost loops per function.
   max_loops = 16
@@ -2258,7 +2368,7 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
     is_le = 0
     iv = -1
     lim_s = -1
-    hdr_base = hdr_bb * nl
+    hdr_base = hdr_bb * n_live
     if (h_op == 10 || h_op == 11) && hdr_const_slot < 0
       mode = 1
       is_le = if h_op == 11 then 1 else 0 end
@@ -2269,7 +2379,8 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
       end
     elif h_op == 12 && hdr_mov_dst < 0
       // Countdown: `iv > zero_s` where `zero_s == 0` (either loop-invariant or defined at `hdr_i`).
-      if h_b >= 0 && h_b < nl && ((hdr_const_slot == h_b && hdr_const_val == 0) || (hdr_const_slot < 0 && in_lo[hdr_base + h_b] == 0 && in_hi[hdr_base + h_b] == 0))
+      hb_li = if h_b >= 0 && h_b < nl then s2l[h_b] else (-1) end
+      if h_b >= 0 && h_b < nl && ((hdr_const_slot == h_b && hdr_const_val == 0) || (hdr_const_slot < 0 && hb_li >= 0 && in_lo[hdr_base + hb_li] == 0 && in_hi[hdr_base + hb_li] == 0))
         mode = 2
         iv = h_a; lim_s = h_b
       end
@@ -2364,8 +2475,9 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
       if step_s >= 0 && step_s < nl
         has_sc = 0; sc_val = 0
         if def_in_lp[step_s] == 0
-          if in_lo[hdr_base + step_s] == in_hi[hdr_base + step_s]
-            has_sc = 1; sc_val = in_lo[hdr_base + step_s]
+          st_li = s2l[step_s]
+          if st_li >= 0 && in_lo[hdr_base + st_li] == in_hi[hdr_base + st_li]
+            has_sc = 1; sc_val = in_lo[hdr_base + st_li]
           end
         else
           // Look backward in same BB for single `OP_CONST step_s, imm`.
@@ -2405,8 +2517,8 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
           ek[s] = 0; eo[s] = 0; er[s] = -1
           if s == iv
             ek[s] = 1; eo[s] = 0
-          elif def_in_lp[s] == 0 && in_lo[hdr_base + s] == in_hi[hdr_base + s]
-            ek[s] = 3; eo[s] = in_lo[hdr_base + s]
+          elif def_in_lp[s] == 0 && s2l[s] >= 0 && in_lo[hdr_base + s2l[s]] == in_hi[hdr_base + s2l[s]]
+            ek[s] = 3; eo[s] = in_lo[hdr_base + s2l[s]]
           elif def_in_lp[s] == 0
             ek[s] = 4; er[s] = s; eo[s] = 0
           end
@@ -2585,16 +2697,18 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
         end
       end
     end
-    skip_min_chk = if mode == 1 && in_lo[hdr_base + iv] >= req_min_iv then 1 else 0 end
+    iv_li = s2l[iv]
+    skip_min_chk = if mode == 1 && iv_li >= 0 && in_lo[hdr_base + iv_li] >= req_min_iv then 1 else 0 end
 
     need_slow = 0
     if mode == 2 || is_le != 0 || skip_min_chk == 0 || nextra > 0
       need_slow = 1
     end
+    lim_li = s2l[lim_s]
     for k in 0..nh
       if lh_has_iv[hb + k] != 0
         hs = lh_slot[hb + k]; hk = lh_kind[hb + k]; mo = lh_max_off[hb + k]
-        if mode == 1 && is_le == 0 && mo >= 0 && in_sym_h[hdr_base + lim_s] == hs && in_sym_k[hdr_base + lim_s] == hk && in_sym_off[hdr_base + lim_s] <= (0 - mo)
+        if mode == 1 && is_le == 0 && mo >= 0 && lim_li >= 0 && in_sym_h[hdr_base + lim_li] == hs && in_sym_k[hdr_base + lim_li] == hk && in_sym_off[hdr_base + lim_li] <= (0 - mo)
           lh_proven[hb + k] = 1
         else
           need_slow = 1
@@ -3678,10 +3792,13 @@ fn ultra_range_verify_unchecked_fn (u:UltraEnv, fid, effects:vec, res:UltraRange
     if cur_ver_box[2] > 0
       __ur_inval_sym_all sym_list cur_ver_box sym_h sym_k sym_off
     end
-    base = bb * nl
+    n_live_u = res.n_live
+    live_u:i64[] = res.live_slots
+    base = bb * n_live_u
     sc = 0
-    for s in 0..nl
-      idx = base + s
+    for li in 0..n_live_u
+      s = live_u[li]
+      idx = base + li
       lo[s] = in_lo[idx]; hi[s] = in_hi[idx]; zmask[s] = in_zmask[idx]
       sh = in_sym_h[idx]
       if sh >= 0
@@ -3955,15 +4072,23 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
     end
 
     // 4. Fixed-point invariant identification inside `[body_start_i .. back_i]` (up to 4 passes).
-    hdr_base = hdr_bb * nl
+    n_live_lc = res.n_live
+    s2l_lc:i64[] = res.slot_to_live
+    hdr_base = hdr_bb * n_live_lc
     for s in 0..nl
       if def_in_lp[s] == 0
         slot_inv[s] = 1
-        h_lo[s] = in_lo[hdr_base + s]
-        h_hi[s] = in_hi[hdr_base + s]
-        h_sym_h[s] = in_sym_h[hdr_base + s]
-        h_sym_k[s] = in_sym_k[hdr_base + s]
-        h_sym_off[s] = in_sym_off[hdr_base + s]
+        li_lc = s2l_lc[s]
+        if li_lc >= 0
+          h_lo[s] = in_lo[hdr_base + li_lc]
+          h_hi[s] = in_hi[hdr_base + li_lc]
+          h_sym_h[s] = in_sym_h[hdr_base + li_lc]
+          h_sym_k[s] = in_sym_k[hdr_base + li_lc]
+          h_sym_off[s] = in_sym_off[hdr_base + li_lc]
+        else
+          h_lo[s] = minv; h_hi[s] = maxv
+          h_sym_h[s] = -1; h_sym_k[s] = 0; h_sym_off[s] = 0
+        end
       else
         slot_inv[s] = 0
         h_lo[s] = minv; h_hi[s] = maxv
@@ -4576,16 +4701,20 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
       if cur_ver_box[2] > 0
         __ur_inval_sym_all sym_list cur_ver_box sym_h sym_k sym_off
       end
-      base = bb * nl
+      n_live_o = res.n_live
+      live_o:i64[] = res.live_slots
+      base = bb * n_live_o
       if in_has_sym[bb] == 0
-        for s in 0..nl
-          idx = base + s
+        for li in 0..n_live_o
+          s = live_o[li]
+          idx = base + li
           lo[s] = in_lo[idx]; hi[s] = in_hi[idx]; zmask[s] = in_zmask[idx]
         end
       else
         sc = 0
-        for s in 0..nl
-          idx = base + s
+        for li in 0..n_live_o
+          s = live_o[li]
+          idx = base + li
           lo[s] = in_lo[idx]; hi[s] = in_hi[idx]; zmask[s] = in_zmask[idx]
           sh = in_sym_h[idx]
           if sh >= 0
