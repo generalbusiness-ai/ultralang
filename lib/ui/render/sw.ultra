@@ -774,6 +774,16 @@ fn __ui_point_in_clip (px: i64, py: i64, cx: i64, cy: i64, cw: i64, ch: i64, cra
   return if (__ui_rrect_sdf16 px py cx cy cw ch crad) <= 0 then 1 else 0 end
 end
 
+fn __sw_blend_pre (bp: i64, off: i64, sr_a: i64, sg_a: i64, sb_a: i64, sa_255: i64, inv: i64) -> i64 effects(read,write)
+  d = ptr_read_u32 bp off
+  ur = sr_a + (d & 255) * inv
+  ug = sg_a + ((d >> 8) & 255) * inv
+  ub = sb_a + ((d >> 16) & 255) * inv
+  ua = sa_255 + ((d >> 24) & 255) * inv
+  ptr_write_u32 bp off (((ur + (ur >> 8)) >> 8) | (((ug + (ug >> 8)) >> 8) << 8) | (((ub + (ub >> 8)) >> 8) << 16) | (((ua + (ua >> 8)) >> 8) << 24))
+  return 1
+end
+
 fn __sw_paint_span (dst: i64, cnt: i64, rgba: i64, a0: i64) -> i64 effects(read,write)
   if cnt <= 0; return 0; end
   if a0 == 255
@@ -905,12 +915,14 @@ fn ui_sw_draw_rounded_rect (fb: UiFramebuffer, x: i64, y: i64, w: i64, h: i64, r
         lcnt = ix0 - x0
         mcnt = ix1 - ix0
         rcnt = x1 - ix1
-        for py in sy0..sy1
+        my0 = ui_max_i64 sy0 by_lo
+        my1 = ui_min_i64 sy1 by_hi
+        if my0 > my1; my0 = sy1; my1 = sy1; end
+        for py in sy0..my0
+          __sw_paint_span (bp + py * st + (x0 << 2)) cnt border_rgba ba0
+        end
+        for py in my0..my1
           row = py * st
-          if py < by_lo || py >= by_hi
-            __sw_paint_span (bp + row + (x0 << 2)) cnt border_rgba ba0
-            continue
-          end
           if lcnt == 1 && ba0 == 255
             ptr_write_u32 bp (row + (x0 << 2)) bdr_u32
           elif lcnt > 0
@@ -924,6 +936,9 @@ fn ui_sw_draw_rounded_rect (fb: UiFramebuffer, x: i64, y: i64, w: i64, h: i64, r
           elif rcnt > 0
             if ba0 == 255; __sw_fill_u32_span (bp + row + (ix1 << 2)) rcnt bdr_u32; else; __sw_blend_u32_span (bp + row + (ix1 << 2)) rcnt border_rgba; end
           end
+        end
+        for py in my1..sy1
+          __sw_paint_span (bp + py * st + (x0 << 2)) cnt border_rgba ba0
         end
       end
     end
@@ -985,13 +1000,21 @@ fn ui_sw_draw_rounded_rect (fb: UiFramebuffer, x: i64, y: i64, w: i64, h: i64, r
             if r_ok; ptr_write_u32 bp (row_b + (px_r << 2)) out_u32; end
           end
         else
-          if t_ok
-            if l_ok; __sw_blend_raw bp (row_t + (px_l << 2)) out_c; end
-            if r_ok; __sw_blend_raw bp (row_t + (px_r << 2)) out_c; end
-          end
-          if b_ok
-            if l_ok; __sw_blend_raw bp (row_b + (px_l << 2)) out_c; end
-            if r_ok; __sw_blend_raw bp (row_b + (px_r << 2)) out_c; end
+          osa = (out_c >> 24) & 255
+          if osa > 0
+            oinv = 255 - osa
+            osr_a = (out_c & 255) * osa + 128
+            osg_a = ((out_c >> 8) & 255) * osa + 128
+            osb_a = ((out_c >> 16) & 255) * osa + 128
+            osa_255 = 255 * osa + 128
+            if t_ok
+              if l_ok; __sw_blend_pre bp (row_t + (px_l << 2)) osr_a osg_a osb_a osa_255 oinv; end
+              if r_ok; __sw_blend_pre bp (row_t + (px_r << 2)) osr_a osg_a osb_a osa_255 oinv; end
+            end
+            if b_ok
+              if l_ok; __sw_blend_pre bp (row_b + (px_l << 2)) osr_a osg_a osb_a osa_255 oinv; end
+              if r_ok; __sw_blend_pre bp (row_b + (px_r << 2)) osr_a osg_a osb_a osa_255 oinv; end
+            end
           end
         end
       end
@@ -1682,7 +1705,26 @@ fn __sw_full_repaint (fb_out: UiFramebuffer, dl: UiSwDrawList, tp: i64, tex_stor
   cx0:vec = dl.cmd_x0; cy0:vec = dl.cmd_y0; cx1:vec = dl.cmd_x1; cy1:vec = dl.cmd_y1
   clx:vec = dl.clip_x; cly:vec = dl.clip_y; clw:vec = dl.clip_w; clh:vec = dl.clip_h; clr:vec = dl.clip_r
   fb_w = fb_out.width; fb_h = fb_out.height
-  ui_fb_clear fb_out clear_rgba
+  skip_clr = 0
+  if nu_b > 0 && ub[0] < 256
+    i0 = bh[ub[0]]
+    if i0 >= 0 && ck[i0] == UI_CMD_QUAD
+      ccol_f:vec = dl.cmd_color; cx2_f:vec = dl.cmd_x2; cy2_f:vec = dl.cmd_y2; ca0_f:vec = dl.cmd_aux0
+      if ca0_f[i0] == 0 && cx2_f[i0] == 0 && cy2_f[i0] == 0 && ((ccol_f[i0] >> 24) & 255) == 255
+        if cx0[i0] <= 0 && cy0[i0] <= 0 && (cx0[i0] + cx1[i0]) >= fb_w && (cy0[i0] + cy1[i0]) >= fb_h
+          cix0 = cci[i0]
+          if cix0 < 0 || cix0 >= dl.clip_cnt || (clr[cix0] == 0 && clx[cix0] <= 0 && cly[cix0] <= 0 && (clx[cix0] + clw[cix0]) >= fb_w && (cly[cix0] + clh[cix0]) >= fb_h)
+            if has_glass == 0 || (ui_sw_glass_promote_kind dl.frost_overlays ub[0] cx0[i0] cy0[i0] cx1[i0] cy1[i0] fb_w fb_h 0 -1 -1) == 0
+              skip_clr = 1
+            end
+          end
+        end
+      end
+    end
+  end
+  if skip_clr == 0
+    ui_fb_clear fb_out clear_rgba
+  end
   sp = if has_glass != 0 && dl.frost_overlays > 0 then (ui_sw_find_scrim_packed bh cn ub nu_b ck cx0 cy0 cx1 cy1 fb_w fb_h) else -1 end
   scrim_idx = if sp >= 0 then (sp >> 8) else -1 end
   scrim_band = if sp >= 0 then (sp & 255) else -1 end
@@ -1789,60 +1831,76 @@ fn ui_sw_rasterize_ex (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes,
     tcur:vec = dl.tile_cur
     tprev:vec = dl.tile_prev
     tdirty:vec = dl.tile_dirty
-    seed = __sw_mix64 0xCBF29CE484222325 clear_rgba
+    tcur_p = vec_ptr tcur
+    tprev_p = vec_ptr tprev
+    tdirty_p = vec_ptr tdirty
+    bh_p = vec_ptr bh; cn_p = vec_ptr cn; ck_p = vec_ptr ck; cci_p = vec_ptr cci
+    cx0_p = vec_ptr cx0; cy0_p = vec_ptr cy0; cx1_p = vec_ptr cx1; cy1_p = vec_ptr cy1
+    cx2_p = vec_ptr cx2; cy2_p = vec_ptr cy2
+    ccol_p = vec_ptr ccol; ccol2_p = vec_ptr ccol2
+    ca0_p = vec_ptr ca0; ca1_p = vec_ptr ca1; ca2_p = vec_ptr ca2
+    clx_p = vec_ptr clx; cly_p = vec_ptr cly; clw_p = vec_ptr clw; clh_p = vec_ptr clh; clr_p = vec_ptr clr
+    clip_cnt = dl.clip_cnt
+    fnv_p = 1099511628211
+    seed = (0xCBF29CE484222325 ^ clear_rgba) * fnv_p
     for ti in 0..n_tiles
-      tcur[ti] = seed
+      ptr_write_i64 tcur_p (ti << 3) seed
     end
     has_rclip = 0
     has_img = 0
-    has_glass = if dl.frost_overlays > 0 && dl.blur_ptr != 0 && (bh[456] >= 0 || bh[461] >= 0) then 1 else 0 end
+    has_glass = if dl.frost_overlays > 0 && dl.blur_ptr != 0 && ((ptr_read_i64 bh_p (456 << 3)) >= 0 || (ptr_read_i64 bh_p (461 << 3)) >= 0) then 1 else 0 end
     bb_p = bytes_ptr dl.gpu_tmp
     for ubi in 0..nu_b
       bucket = ub[ubi]
-      idx = bh[bucket]
+      idx = ptr_read_i64 bh_p (bucket << 3)
       while idx >= 0
-        cix = cci[idx]
-        clip_x = if cix >= 0 && cix < dl.clip_cnt then clx[cix] else 0 end
-        clip_y = if cix >= 0 && cix < dl.clip_cnt then cly[cix] else 0 end
-        clip_w = if cix >= 0 && cix < dl.clip_cnt then clw[cix] else fb_w end
-        clip_h = if cix >= 0 && cix < dl.clip_cnt then clh[cix] else fb_h end
-        clip_r = if cix >= 0 && cix < dl.clip_cnt then clr[cix] else 0 end
-        if clip_r > 0; has_rclip = 1; end
-        k = ck[idx]
-        vx0 = cx0[idx]; vy0 = cy0[idx]; vx1 = cx1[idx]; vy1 = cy1[idx]; vx2 = cx2[idx]; vy2 = cy2[idx]
-        va0 = ca0[idx]; va1 = ca1[idx]; va2 = ca2[idx]
+        io = idx << 3
+        cix = ptr_read_i64 cci_p io
+        clip_x = 0; clip_y = 0; clip_w = fb_w; clip_h = fb_h; clip_r = 0
+        if cix >= 0 && cix < clip_cnt
+          co = cix << 3
+          clip_x = ptr_read_i64 clx_p co; clip_y = ptr_read_i64 cly_p co
+          clip_w = ptr_read_i64 clw_p co; clip_h = ptr_read_i64 clh_p co
+          clip_r = ptr_read_i64 clr_p co
+          if clip_r > 0; has_rclip = 1; end
+        end
+        k = ptr_read_i64 ck_p io
+        vx0 = ptr_read_i64 cx0_p io; vy0 = ptr_read_i64 cy0_p io
+        vx1 = ptr_read_i64 cx1_p io; vy1 = ptr_read_i64 cy1_p io
+        vx2 = ptr_read_i64 cx2_p io; vy2 = ptr_read_i64 cy2_p io
+        va0 = ptr_read_i64 ca0_p io; va1 = ptr_read_i64 ca1_p io; va2 = ptr_read_i64 ca2_p io
         if k == UI_CMD_QUAD && (va0 == UI_QUAD_FROST || va0 == UI_QUAD_GLASS); has_glass = 1; end
         if k == UI_CMD_IMAGE; has_img = 1; end
         __sw_cmd_bbox k vx0 vy0 vx1 vy1 vx2 vy2 va0 va1 va2 tp clip_x clip_y clip_w clip_h fb_w fb_h bb_p
         bx0 = ptr_read_i64 bb_p 0; by0 = ptr_read_i64 bb_p 8; bx1 = ptr_read_i64 bb_p 16; by1 = ptr_read_i64 bb_p 24
         if bx0 < bx1 && by0 < by1
-          h = __sw_mix64 0x9E3779B97F4A7C15 ((bucket << 4) | k)
-          h = __sw_mix64 h ((vx0 << 32) ^ (vy0 & 0xFFFFFFFF))
-          h = __sw_mix64 h ((vx1 << 32) ^ (vy1 & 0xFFFFFFFF))
-          h = __sw_mix64 h ((vx2 << 32) ^ (vy2 & 0xFFFFFFFF))
-          h = __sw_mix64 h ((ccol[idx] << 32) ^ (ccol2[idx] & 0xFFFFFFFF))
-          h = __sw_mix64 h ((clip_x << 32) ^ (clip_y & 0xFFFFFFFF))
-          h = __sw_mix64 h ((clip_w << 32) ^ (clip_h & 0xFFFFFFFF))
-          if clip_r != 0; h = __sw_mix64 h clip_r; end
+          h = (0x9E3779B97F4A7C15 ^ ((bucket << 4) | k)) * fnv_p
+          h = (h ^ ((vx0 << 32) ^ (vy0 & 0xFFFFFFFF))) * fnv_p
+          h = (h ^ ((vx1 << 32) ^ (vy1 & 0xFFFFFFFF))) * fnv_p
+          h = (h ^ ((vx2 << 32) ^ (vy2 & 0xFFFFFFFF))) * fnv_p
+          h = (h ^ (((ptr_read_i64 ccol_p io) << 32) ^ ((ptr_read_i64 ccol2_p io) & 0xFFFFFFFF))) * fnv_p
+          h = (h ^ ((clip_x << 32) ^ (clip_y & 0xFFFFFFFF))) * fnv_p
+          h = (h ^ ((clip_w << 32) ^ (clip_h & 0xFFFFFFFF))) * fnv_p
+          if clip_r != 0; h = (h ^ clip_r) * fnv_p; end
           if k == UI_CMD_TEXT
             th = if va1 > 0 && tp != 0 then (mem_hash (tp + va0) va1) else 0 end
-            h = __sw_mix64 h ((va1 << 16) ^ va2)
-            h = __sw_mix64 h th
+            h = (h ^ ((va1 << 16) ^ va2)) * fnv_p
+            h = (h ^ th) * fnv_p
           else
-            h = __sw_mix64 h ((va0 << 32) ^ (va1 & 0xFFFFFFFF))
-            if va2 != 0; h = __sw_mix64 h va2; end
+            h = (h ^ ((va0 << 32) ^ (va1 & 0xFFFFFFFF))) * fnv_p
+            if va2 != 0; h = (h ^ va2) * fnv_p; end
           end
           tx0 = bx0 >> 6; tx1 = (bx1 - 1) >> 6
           ty0 = by0 >> 6; ty1 = (by1 - 1) >> 6
           for ty in ty0..(ty1 + 1)
-            trow = ty * tx_cnt
+            trow_o = (ty * tx_cnt) << 3
             for tx in tx0..(tx1 + 1)
-              ti = trow + tx
-              tcur[ti] = __sw_mix64 tcur[ti] h
+              to_t = trow_o + (tx << 3)
+              ptr_write_i64 tcur_p to_t (((ptr_read_i64 tcur_p to_t) ^ h) * fnv_p)
             end
           end
         end
-        idx = cn[idx]
+        idx = ptr_read_i64 cn_p io
       end
     end
 
@@ -1856,15 +1914,16 @@ fn ui_sw_rasterize_ex (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes,
         trow = ty * tx_cnt
         for tx in 0..tx_cnt
           ti = trow + tx
-          if tcur[ti] != tprev[ti]
-            tdirty[ti] = 1
+          to_t = ti << 3
+          if (ptr_read_i64 tcur_p to_t) != (ptr_read_i64 tprev_p to_t)
+            ptr_write_i64 tdirty_p to_t 1
             dirty_cnt += 1
             if tx < dtx0; dtx0 = tx; end
             if tx > dtx1; dtx1 = tx; end
             if ty < dty0; dty0 = ty; end
             if ty > dty1; dty1 = ty; end
           else
-            tdirty[ti] = 0
+            ptr_write_i64 tdirty_p to_t 0
           end
         end
       end
