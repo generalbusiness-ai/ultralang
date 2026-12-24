@@ -78,3 +78,10 @@ Defects in example files were fixed and re-captured; defects inside `lib/ui/**` 
 - **Visible in**: `docs/screenshots/ui_gallery-dark-metal-2x.png`, `docs/screenshots/ui_gallery-light-metal-2x.png`, `examples/ui_studio/screenshots/studio_dark.png`
 - **Fix Applied**: Replaced `"O"`/`"."` in `ui_kit_switch_compact` with a `28×16` capsule pill + spring-animated `10×10` circular white thumb (`radius = 5`), and replaced `"*"` in `ui_kit_radio_row` with a `16×16` circular ring (`radius = 8`) + pixel-centered `6×6` circular white inner dot (`radius = 3`, offset `5,5`).
 - **Verification**: `tests/compiler/ui_metal_text_fit_test.ultra` (`lib5_geometric_compact_switch_and_radio_dot_centered`) verifies zero `"O"`/`"*"` text commands and centered white dot geometry across SW and Metal 1×/2×; visually confirmed in re-captured `ui_gallery` and `ui_studio` screenshots.
+
+---
+
+## Part 3 — Cross-Backend Feature Gaps Routed
+
+### AUDIT-1 (Routed to `lib/ui/render/sw.ultra` & `lib/ui/render/vulkan.ultra` owners): Backdrop Gaussian blur (`UI_QUAD_FROST` / `UI_QUAD_GLASS`) is Metal-only
+- **Finding**: Neither `lib/ui/render/sw.ultra` nor `lib/ui/render/vulkan.ultra` / `shaders_spirv.ultra` currently implements a 2-pass backdrop Gaussian blur pass for `UI_QUAD_FROST` / `UI_QUAD_GLASS`. When backdrop blur is added to SW or Vulkan, match Metal's scale-aware logical `sigma = 4.5` pt (`12.0` pt 10–90% edge gradient width at both 1× and 2×).

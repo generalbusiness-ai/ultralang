@@ -1,0 +1,350 @@
+// UltraLang UI Toolkit — Headless Visual Reference Golden Test
+// (`tests/compiler/ui_visual_reference_test.ultra`)
+//
+// Pure-headless, zero Node dependency, macOS Seatbelt + Linux Landlock safe:
+//   - Compiles each of the 8 reference UI examples in-process (`uc_loader_new` +
+//     `ultra_compile` + `native_target_emit`) into `/tmp/ultra_vr_<name>_<ts>.bin`.
+//   - Executes each binary's `--headless-render` SW path to produce all 10
+//     reference PNGs (`ui_gallery` dark+light, `ui_todo`, `ui_checklist`,
+//     `ui_counter`, `ui_motion_lab`, `ui_smoke`, `ui_runner_demo` win1+win2,
+//     `ui_metal_hello` SW fallback).
+//   - Verifies exact PNG decode, dimensions, RGBA pixel BLAKE3, PNG file BLAKE3,
+//     byte-for-byte match against `docs/screenshots/reference/<file>`, and
+//     non-empty/non-uniform luminance + color histogram bounds against
+//     `docs/screenshots/reference/reference.json`.
+//   - Set `UI_VISUAL_UPDATE=1` (local dev only, never in CI) to regenerate all
+//     reference PNGs and `docs/screenshots/reference/reference.json`.
+
+use compiler/loader
+use compiler/ir
+use compiler/targets
+use crypto/blake3
+use ui/inspect/png
+
+fn __vr_find_sub (hay_p: i64, hay_l: i64, start: i64, ned_p: i64, ned_l: i64) -> i64 effects(read)
+  if ned_l <= 0 || start < 0 || start + ned_l > hay_l; return -1; end
+  lim = hay_l - ned_l + 1
+  for i in start..lim
+    if (mem_eq (hay_p + i) ned_p ned_l) != 0; return i; end
+  end
+  return -1
+end
+
+// Extract a JSON string value for `"key": "value"` starting from `pos` in `json`.
+fn __vr_json_str (json: bytes, pos: i64, key_p: i64, key_l: i64, out: bytes) -> i64 effects(read,write,alloc)
+  jp = bytes_ptr json
+  jl = bytes_len json
+  pat = bytes_new (key_l + 3)
+  bytes_push_u8 pat 34
+  bytes_push pat key_p key_l
+  bytes_push_u8 pat 34
+  k = __vr_find_sub jp jl pos (bytes_ptr pat) (bytes_len pat)
+  if k < 0; return 0; end
+  i = k + (bytes_len pat)
+  while i < jl && (ptr_read_u8 jp i) != 58; i += 1; end // ':'
+  i += 1
+  while i < jl && (ptr_read_u8 jp i) != 34; i += 1; end // opening '"'
+  i += 1
+  bytes_clear out
+  while i < jl && (ptr_read_u8 jp i) != 34
+    bytes_push_u8 out (ptr_read_u8 jp i)
+    i += 1
+  end
+  return 1
+end
+
+// Extract an integer value for `"key": 123` starting from `pos` in `json`.
+fn __vr_json_int (json: bytes, pos: i64, key_p: i64, key_l: i64) -> i64 effects(read,write,alloc)
+  jp = bytes_ptr json
+  jl = bytes_len json
+  pat = bytes_new (key_l + 3)
+  bytes_push_u8 pat 34
+  bytes_push pat key_p key_l
+  bytes_push_u8 pat 34
+  k = __vr_find_sub jp jl pos (bytes_ptr pat) (bytes_len pat)
+  if k < 0; return -1; end
+  i = k + (bytes_len pat)
+  while i < jl && (ptr_read_u8 jp i) != 58; i += 1; end
+  i += 1
+  while i < jl
+    c = ptr_read_u8 jp i
+    if c >= 48 && c <= 57; break; end
+    i += 1
+  end
+  v = 0
+  while i < jl
+    c = ptr_read_u8 jp i
+    if c < 48 || c > 57; break; end
+    v = v * 10 + (c - 48)
+    i += 1
+  end
+  return v
+end
+
+fn __vr_bytes_eq (a: bytes, b: bytes) -> i64 effects(read)
+  na = bytes_len a
+  if na != (bytes_len b); return 0; end
+  return mem_eq (bytes_ptr a) (bytes_ptr b) na
+end
+
+fn __vr_abs (v: i64) -> i64 effects(pure)
+  if v < 0; return 0 - v; end
+  return v
+end
+
+fn __vr_lum_u8 (r: i64, g: i64, b: i64) -> i64 effects(pure)
+  return (r * 54 + g * 183 + b * 19) >> 8
+end
+
+// Compile `src_path` in-process and write executable to `/tmp/ultra_vr_<tag>_<ts>.bin`.
+fn __vr_compile_example (src_p: i64, src_l: i64, tag_p: i64, tag_l: i64, ts: i64, out_bin: bytes) -> i64 effects(read,write,alloc,io,trap)
+  proj = bytes_new 4096
+  ld:UltracLoader = uc_loader_new "lib" 3
+  ld.skip_raw_digest = 1
+  if (uc_load_target ld src_p src_l proj) != 1; return 0; end
+  src:bytes = ld.merged
+  u = ultra_new
+  if (ultra_compile u (bytes_ptr src) (bytes_len src)) != 1; return 0; end
+  nb = native_target_emit u (native_image_target)
+  if (bytes_len nb) <= 4096; return 0; end
+
+  bytes_clear out_bin
+  bytes_push out_bin "/tmp/ultra_vr_" 14
+  bytes_push out_bin tag_p tag_l
+  bytes_push_u8 out_bin 95
+  bytes_push_i64 out_bin ts
+  bytes_push out_bin ".bin" 4
+  if (file_write (bytes_ptr out_bin) (bytes_len out_bin) (bytes_ptr nb) (bytes_len nb)) < 0; return 0; end
+  return 1
+end
+
+fn __vr_run_headless (bin_p: bytes, out_arg: bytes, extra_p: i64, extra_l: i64) -> i64 effects(read,write,alloc,io,trap)
+  cmd = bytes_new 256
+  bytes_push cmd (bytes_ptr bin_p) (bytes_len bin_p)
+  bytes_push cmd " --headless-render " 19
+  bytes_push cmd (bytes_ptr out_arg) (bytes_len out_arg)
+  if extra_p != 0 && extra_l > 0
+    bytes_push_u8 cmd 32
+    bytes_push cmd extra_p extra_l
+  end
+  out = bytes_new 512
+  return proc_exec (bytes_ptr cmd) (bytes_len cmd) out
+end
+
+// Analyze decoded RGBA buffer: returns `mean_lum_x100` and fills `out_stats[0..2]` = [mean_lum, non_bg_pct, color_buckets].
+fn __vr_pixel_stats (px: bytes, w: i64, h: i64, out_stats: i64[]) -> i64 effects(read,write,alloc,trap)
+  tot = w * h
+  p = bytes_ptr px
+  bg_r = ptr_read_u8 p 0; bg_g = ptr_read_u8 p 1; bg_b = ptr_read_u8 p 2
+  hist = array i64 4096
+  lum_sum = 0; non_bg = 0; nbuckets = 0
+  for i in 0..tot
+    off = i * 4
+    r = ptr_read_u8 p off; g = ptr_read_u8 p (off + 1); b = ptr_read_u8 p (off + 2)
+    lum_sum += __vr_lum_u8 r g b
+    if (__vr_abs (r - bg_r)) + (__vr_abs (g - bg_g)) + (__vr_abs (b - bg_b)) > 18
+      non_bg += 1
+    end
+    bix = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4)
+    if hist[bix] == 0
+      hist[bix] = 1
+      nbuckets += 1
+    end
+  end
+  out_stats[0] = lum_sum / tot
+  out_stats[1] = (non_bg * 100) / tot
+  out_stats[2] = nbuckets
+  return (lum_sum * 100) / tot
+end
+
+fn __vr_verify_one (manifest: bytes, name_p: i64, name_l: i64, png_path: bytes, update_mode: i64, upd_buf: bytes, example_p: i64, example_l: i64, theme_p: i64, theme_l: i64, cmd_p: i64, cmd_l: i64, is_last: i64) -> i64 effects(read,write,alloc,io,trap)
+  png = file_read (bytes_ptr png_path) (bytes_len png_path)
+  assert ((bytes_len png) > 512)
+
+  meta = array i64 2
+  rgba = bytes_new 262144
+  assert_eq (ui_png_decode_rgba png meta rgba) 1
+  w = meta[0]; h = meta[1]
+  assert (w > 0 && h > 0)
+  assert_eq (bytes_len rgba) (w * h * 4)
+
+  b3_rgba = blake3_bytes_hex rgba
+  b3_png  = blake3_bytes_hex png
+  st = array i64 3
+  lum_x100 = __vr_pixel_stats rgba w h st
+  // Non-empty, non-uniform sanity guards
+  assert (st[1] >= 15)
+  assert (st[2] >= 4)
+
+  ref_p = bytes_new 128
+  bytes_push ref_p "docs/screenshots/reference/" 27
+  bytes_push ref_p name_p name_l
+  bytes_push ref_p ".png" 4
+
+  if update_mode != 0
+    assert ((file_write (bytes_ptr ref_p) (bytes_len ref_p) (bytes_ptr png) (bytes_len png)) >= 0)
+    // Append JSON entry
+    lum_i = lum_x100 / 100
+    lum_f = lum_x100 - lum_i * 100
+    bytes_push upd_buf "    {\n      \"name\": \"" 21
+    bytes_push upd_buf name_p name_l
+    bytes_push upd_buf "\",\n      \"file\": \"" 18
+    bytes_push upd_buf name_p name_l
+    bytes_push upd_buf ".png\",\n      \"example\": \"" 25
+    bytes_push upd_buf example_p example_l
+    bytes_push upd_buf "\",\n      \"theme\": \"" 19
+    bytes_push upd_buf theme_p theme_l
+    bytes_push upd_buf "\",\n      \"width\": " 18
+    bytes_push_i64 upd_buf w
+    bytes_push upd_buf ",\n      \"height\": " 18
+    bytes_push_i64 upd_buf h
+    bytes_push upd_buf ",\n      \"blake3\": \"" 19
+    bytes_push upd_buf (bytes_ptr b3_rgba) (bytes_len b3_rgba)
+    bytes_push upd_buf "\",\n      \"blake3_png\": \"" 24
+    bytes_push upd_buf (bytes_ptr b3_png) (bytes_len b3_png)
+    bytes_push upd_buf "\",\n      \"mean_lum\": " 21
+    bytes_push_i64 upd_buf lum_i
+    bytes_push_u8 upd_buf 46
+    if lum_f < 10; bytes_push_u8 upd_buf 48; end
+    bytes_push_i64 upd_buf lum_f
+    bytes_push upd_buf ",\n      \"bytes\": " 17
+    bytes_push_i64 upd_buf (bytes_len png)
+    bytes_push upd_buf ",\n      \"command\": \"" 20
+    bytes_push upd_buf cmd_p cmd_l
+    if is_last != 0
+      bytes_push upd_buf "\"\n    }\n" 8
+    else
+      bytes_push upd_buf "\"\n    },\n" 9
+    end
+    return 1
+  end
+
+  // Locate entry in reference.json by `"name": "<name>"`
+  pat = bytes_new (name_l + 12)
+  bytes_push pat "\"name\": \"" 9
+  bytes_push pat name_p name_l
+  bytes_push_u8 pat 34
+  epos = __vr_find_sub (bytes_ptr manifest) (bytes_len manifest) 0 (bytes_ptr pat) (bytes_len pat)
+  assert (epos >= 0)
+
+  exp_w = __vr_json_int manifest epos "width" 5
+  exp_h = __vr_json_int manifest epos "height" 6
+  assert_eq w exp_w
+  assert_eq h exp_h
+
+  exp_b3 = bytes_new 80
+  exp_b3_png = bytes_new 80
+  assert_eq (__vr_json_str manifest epos "blake3" 6 exp_b3) 1
+  assert_eq (__vr_json_str manifest epos "blake3_png" 10 exp_b3_png) 1
+  assert_eq (__vr_bytes_eq b3_rgba exp_b3) 1
+  assert_eq (__vr_bytes_eq b3_png exp_b3_png) 1
+
+  // Exact luminance sanity vs manifest integer part (within +-2)
+  exp_lum = __vr_json_int manifest epos "mean_lum" 8
+  assert ((__vr_abs (st[0] - exp_lum)) <= 2)
+
+  // Verify checked-in reference PNG on disk matches byte-for-byte
+  ref_bytes = file_read (bytes_ptr ref_p) (bytes_len ref_p)
+  assert_eq (__vr_bytes_eq png ref_bytes) 1
+  return 1
+end
+
+fn __vr_mk_path (tag_p: i64, tag_l: i64, ts: i64, suf_p: i64, suf_l: i64, out: bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out
+  bytes_push out "/tmp/ultra_vr_" 14
+  bytes_push out tag_p tag_l
+  bytes_push_u8 out 95
+  bytes_push_i64 out ts
+  bytes_push out suf_p suf_l
+  return 0
+end
+
+test ui_visual_reference_sw_goldens_exact_blake3
+  man_p = "docs/screenshots/reference/reference.json"
+  man_l = 41
+  if (path_stat "examples/ui_gallery/main.ultra" 30) <= 0
+    return 0
+  end
+
+  upd_env = env_get "UI_VISUAL_UPDATE"
+  update_mode = if upd_env != 0 && (bytes_len upd_env) == 1 && (bytes_get upd_env 0) == 49 then 1 else 0 end
+
+  manifest = if update_mode == 0 then (file_read man_p man_l) else (bytes_new 16) end
+  if update_mode == 0
+    assert ((bytes_len manifest) > 100)
+  end
+
+  upd_buf = bytes_new 8192
+  if update_mode != 0
+    bytes_push upd_buf "{\n  \"version\": 1,\n  \"backend\": \"sw\",\n  \"scale\": 1,\n  \"entries\": [\n" 66
+  end
+
+  ts = clock_ns
+  bin_p = bytes_new 128
+  out_p = bytes_new 128
+  p1    = bytes_new 128
+  p2    = bytes_new 128
+
+  // 1. ui_gallery (Dark + Light)
+  assert_eq (__vr_compile_example "examples/ui_gallery/main.ultra" 30 "gallery" 7 ts bin_p) 1
+  __vr_mk_path "gallery" 7 ts "" 0 out_p
+  assert_eq (__vr_run_headless bin_p out_p 0 0) 0
+  __vr_mk_path "gallery" 7 ts "_dark.png" 9 p1
+  __vr_mk_path "gallery" 7 ts "_light.png" 10 p2
+  __vr_verify_one manifest "ui_gallery-dark-sw-1x" 21 p1 update_mode upd_buf "examples/ui_gallery/main.ultra" 30 "dark" 4 "ui_gallery --headless-render <prefix> -> <prefix>_dark.png" 58 0
+  __vr_verify_one manifest "ui_gallery-light-sw-1x" 22 p2 update_mode upd_buf "examples/ui_gallery/main.ultra" 30 "light" 5 "ui_gallery --headless-render <prefix> -> <prefix>_light.png" 59 0
+
+  // 2. ui_todo
+  assert_eq (__vr_compile_example "examples/ui_todo/main.ultra" 27 "todo" 4 ts bin_p) 1
+  __vr_mk_path "todo" 4 ts ".png" 4 out_p
+  todo_db = bytes_new 96
+  bytes_push todo_db "--db /tmp/ultra_vr_todo_db_" 27
+  bytes_push_i64 todo_db ts
+  bytes_push todo_db ".txt" 4
+  assert_eq (__vr_run_headless bin_p out_p (bytes_ptr todo_db) (bytes_len todo_db)) 0
+  __vr_verify_one manifest "ui_todo-dark-sw-1x" 18 out_p update_mode upd_buf "examples/ui_todo/main.ultra" 27 "dark" 4 "ui_todo --headless-render <out.png>" 35 0
+
+  // 3. ui_checklist
+  assert_eq (__vr_compile_example "examples/ui_checklist/main.ultra" 32 "checklist" 9 ts bin_p) 1
+  __vr_mk_path "checklist" 9 ts ".png" 4 out_p
+  assert_eq (__vr_run_headless bin_p out_p 0 0) 0
+  __vr_verify_one manifest "ui_checklist-dark-sw-1x" 23 out_p update_mode upd_buf "examples/ui_checklist/main.ultra" 32 "dark" 4 "ui_checklist --headless-render <out.png>" 40 0
+
+  // 4. ui_counter
+  assert_eq (__vr_compile_example "examples/ui_counter/main.ultra" 30 "counter" 7 ts bin_p) 1
+  __vr_mk_path "counter" 7 ts ".png" 4 out_p
+  assert_eq (__vr_run_headless bin_p out_p 0 0) 0
+  __vr_verify_one manifest "ui_counter-dark-sw-1x" 21 out_p update_mode upd_buf "examples/ui_counter/main.ultra" 30 "dark" 4 "ui_counter --headless-render <out.png>" 38 0
+
+  // 5. ui_motion_lab
+  assert_eq (__vr_compile_example "examples/ui_motion_lab/main.ultra" 33 "motion" 6 ts bin_p) 1
+  __vr_mk_path "motion" 6 ts ".png" 4 out_p
+  assert_eq (__vr_run_headless bin_p out_p 0 0) 0
+  __vr_verify_one manifest "ui_motion_lab-dark-sw-1x" 24 out_p update_mode upd_buf "examples/ui_motion_lab/main.ultra" 33 "dark" 4 "ui_motion_lab --headless-render <out.png>" 41 0
+
+  // 6. ui_smoke
+  assert_eq (__vr_compile_example "examples/ui_smoke/main.ultra" 28 "smoke" 5 ts bin_p) 1
+  __vr_mk_path "smoke" 5 ts ".png" 4 out_p
+  assert_eq (__vr_run_headless bin_p out_p 0 0) 0
+  __vr_verify_one manifest "ui_smoke-dark-sw-1x" 19 out_p update_mode upd_buf "examples/ui_smoke/main.ultra" 28 "dark" 4 "ui_smoke --headless-render <out.png>" 36 0
+
+  // 7. ui_runner_demo (win1 + win2)
+  assert_eq (__vr_compile_example "examples/ui_runner_demo/main.ultra" 34 "runner" 6 ts bin_p) 1
+  __vr_mk_path "runner" 6 ts "" 0 out_p
+  assert_eq (__vr_run_headless bin_p out_p 0 0) 0
+  __vr_mk_path "runner" 6 ts "_win1.png" 9 p1
+  __vr_mk_path "runner" 6 ts "_win2.png" 9 p2
+  __vr_verify_one manifest "ui_runner_demo_win1-dark-sw-1x" 30 p1 update_mode upd_buf "examples/ui_runner_demo/main.ultra" 34 "dark" 4 "ui_runner_demo --headless-render <prefix> -> <prefix>_win1.png" 62 0
+  __vr_verify_one manifest "ui_runner_demo_win2-dark-sw-1x" 30 p2 update_mode upd_buf "examples/ui_runner_demo/main.ultra" 34 "dark" 4 "ui_runner_demo --headless-render <prefix> -> <prefix>_win2.png" 62 0
+
+  // 8. ui_metal_hello (headless SW fallback)
+  assert_eq (__vr_compile_example "examples/ui_metal_hello/main.ultra" 34 "metalhello" 10 ts bin_p) 1
+  __vr_mk_path "metalhello" 10 ts ".png" 4 out_p
+  assert_eq (__vr_run_headless bin_p out_p 0 0) 0
+  __vr_verify_one manifest "ui_metal_hello-dark-sw-1x" 25 out_p update_mode upd_buf "examples/ui_metal_hello/main.ultra" 34 "dark" 4 "ui_metal_hello --headless-render <out.png>" 42 1
+
+  if update_mode != 0
+    bytes_push upd_buf "  ]\n}\n" 6
+    assert ((file_write man_p man_l (bytes_ptr upd_buf) (bytes_len upd_buf)) >= 0)
+  end
+end
