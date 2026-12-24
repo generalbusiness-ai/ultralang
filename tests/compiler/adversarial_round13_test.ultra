@@ -1,0 +1,217 @@
+// Adversarial Correctness Sweep — Round 13 Regression & Stress Suite
+// Covers:
+//  1. High-arity calls (20 and 36 args) across native, IR VM, C99, Wasm, x86-64 PE, and RISC-V 64
+//  2. IR VM mem_eq / mem_cmp / str_eq / mem_cmp_ci / mem_hash / mem_crc32 / mem_find parity
+//  3. mem_compress (__uz_deflate_raw) tail-match guard-page OOB read + mem_decompress fuzz
+//  4. Win64 ffi_callback_ref 5th/6th stack arg loading + C99 x86-64 ffi_call_fp 8-int-arg ABI
+//  5. Perf Round 8 (7158b61 __UrScratch/__NwScratch/zero-copy tokenizer, c46d186 sw.ultra) + stdlib fuzz
+
+use compiler/ir
+use compiler/c99
+use compiler/wasm
+use compiler/x86_64
+use compiler/riscv64
+use binfmt/wasm
+use ui/framebuffer
+use ui/render/sw
+use std/json
+use encoding/base64
+use encoding/hex
+use net/dns
+use std/utf8
+use std/regex
+
+fn _r13_sum20 (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19) -> i64 effects(pure)
+  s = 0
+  for i in 0..1
+    s = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19
+  end
+  return s
+
+fn _r13_sum36 (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35) -> i64 effects(pure)
+  s = 0
+  for i in 0..1
+    s = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17 + a18 + a19 + a20 + a21 + a22 + a23 + a24 + a25 + a26 + a27 + a28 + a29 + a30 + a31 + a32 + a33 + a34 + a35
+  end
+  return s
+
+test r13_high_arity_calls_all_backends
+  x = 1
+  assert_eq (_r13_sum20 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 (x + 19)) 210
+  assert_eq (_r13_sum36 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 (x + 35)) 666
+
+  src = bytes_new 1024
+  bytes_push src "fn s36 (a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,a17,a18,a19,a20,a21,a22,a23,a24,a25,a26,a27,a28,a29,a30,a31,a32,a33,a34,a35) -> i64 effects(pure)\n"
+  bytes_push src "  s = 0\n  for i in 0..1\n    s = a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+a10+a11+a12+a13+a14+a15+a16+a17+a18+a19+a20+a21+a22+a23+a24+a25+a26+a27+a28+a29+a30+a31+a32+a33+a34+a35\n  end\n  return s\n"
+  bytes_push src "fn main () -> i64 effects(pure)\n  x = 1\n  return s36 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 (x + 35)\n"
+  u = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  // IR VM must return exact 666 (not OOB heap garbage!)
+  assert_eq (ultra_call0 u "main" 4) 666
+  // C99 must emit int64_t ag[36] (not ag[32] stack overflow!)
+  c_out = ultra_emit_c u
+  assert (mem_find (bytes_ptr c_out) (bytes_len c_out) "ag[36]" 6) >= 0
+  // Wasm, Linux x86-64, and RISC-V 64 must compile without crashing
+  wm = ultra_emit_native_wasi u
+  assert (bytes_len wm) > 8 && (wasm_validate_basic (bytes_ptr wm) (bytes_len wm)) != 0
+  lx = ultra_emit_native_x86_64 u
+  assert (bytes_len lx) > 64
+  rv = ultra_emit_native_riscv64 u
+  assert (bytes_len rv) > 64
+
+test r13_ir_vm_mem_builtins_parity
+  src = bytes_new 1024
+  bytes_push src "fn check_all () -> i64 effects(read,write,alloc,trap)\n"
+  bytes_push src "  b = bytes_new 64\n  bytes_push b \"Hello World foo bar\" 19\n  p = bytes_ptr b\n"
+  bytes_push src "  r0 = mem_eq p \"Hello\" 5\n"
+  bytes_push src "  r1 = if (mem_cmp p 5 \"Hellz\" 5) < 0 then 1 else 0 end\n"
+  bytes_push src "  r2 = str_eq p 5 \"Hello\" 5\n"
+  bytes_push src "  r3 = if (mem_cmp_ci p 5 \"hElLo\" 5) == 0 then 1 else 0 end\n"
+  bytes_push src "  r4 = mem_find p 19 \"World\" 5\n"
+  bytes_push src "  r5 = mem_hash p 19\n"
+  bytes_push src "  r6 = mem_crc32 p 19 0\n"
+  bytes_push src "  return (r0 + r1 * 2 + r2 * 4 + r3 * 8 + r4 * 16) ^ r5 ^ r6\n"
+  u = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  vm_res = ultra_call0 u "check_all" 9
+  b = bytes_new 64
+  bytes_push b "Hello World foo bar" 19
+  p = bytes_ptr b
+  r0 = mem_eq p "Hello" 5
+  r1 = if (mem_cmp p 5 "Hellz" 5) < 0 then 1 else 0 end
+  r2 = str_eq p 5 "Hello" 5
+  r3 = if (mem_cmp_ci p 5 "hElLo" 5) == 0 then 1 else 0 end
+  r4 = mem_find p 19 "World" 5
+  r5 = mem_hash p 19
+  r6 = mem_crc32 p 19 0
+  nat_res = (r0 + r1 * 2 + r2 * 4 + r3 * 8 + r4 * 16) ^ r5 ^ r6
+  assert_eq vm_res nat_res
+
+test r13_mem_compress_guard_page_and_fuzz
+  // Tail repeated-match roundtrip across all 3 formats (0=raw, 1=zlib, 2=gzip)
+  pat = "ABCDEFGHXABCDEFGHYABCDEFGH"
+  for m in 0..3
+    c = mem_compress pat 26 m
+    assert c != 0
+    d = mem_decompress c m
+    assert d != 0 && (bytes_len d) == 26 && (mem_eq (bytes_ptr d) pat 26) != 0
+  end
+  // On macOS ARM64 native target, place the 26-byte tail-match input right before a PROT_NONE guard page!
+  if (native_image_target) == 0
+    lib = dl_open "/usr/lib/libSystem.B.dylib"
+    if lib != 0
+      p_mmap = dl_sym lib "mmap"
+      p_mprot = dl_sym lib "mprotect"
+      p_munmap = dl_sym lib "munmap"
+      pg = ffi_call(p_mmap, 0, 32768, 3, 0x1002, -1, 0)
+      if pg > 0
+        rc = ffi_call(p_mprot, pg + 16384, 16384, 0)
+        assert_eq rc 0
+        base = pg + 16384 - 26
+        mem_copy base pat 26
+        cg = mem_compress base 26 0
+        assert cg != 0
+        dg = mem_decompress cg 0
+        assert dg != 0 && (bytes_len dg) == 26 && (mem_eq (bytes_ptr dg) pat 26) != 0
+        _ = ffi_call(p_munmap, pg, 32768)
+      end
+    end
+  end
+  // Truncation & bit-flip fuzz on compressed data
+  bm = bytes_new 512
+  for i in 0..512; bytes_push_u8 bm ((i * 73 + (i >> 3)) & 255); end
+  for m in 0..3
+    cm = mem_compress bm m
+    dm = mem_decompress cm m
+    assert dm != 0 && (bytes_len dm) == 512 && (mem_eq (bytes_ptr dm) (bytes_ptr bm) 512) != 0
+    cl = bytes_len cm
+    for t in 0..cl
+      tr = bytes_new (t + 1)
+      if t > 0; bytes_push tr (bytes_ptr cm) t; end
+      dt = mem_decompress tr m
+      assert dt == 0 || (bytes_len dt) >= 0
+    end
+  end
+
+test r13_win64_cb_args56_and_c99_ffifp_8int
+  // 1. Verify Win64 PE32+ ffi_callback_ref dispatcher loads 5th/6th stack args ([rbp+48]->r8, [rbp+56]->r9)
+  src = "fn cb6 (a, b, c, d, e, f) -> i64 effects(pure)\n  return a + b + c + d + e + f\nend\nfn main () -> i64 effects(read,write,alloc,io)\n  cb = ffi_callback_ref(fn_ref(cb6))\n  return cb\nend\n"
+  u = ultra_new
+  assert_eq (ultra_compile u src (str_len src)) 1
+  exe = ultra_emit_native_pe_x86_64 u
+  assert (bytes_len exe) > 512
+  // 4C 8B 45 30 = mov r8, [rbp+0x30]; 4C 8B 4D 38 = mov r9, [rbp+0x38]
+  seq = bytes_new 8
+  bytes_push_u8 seq 0x4C; bytes_push_u8 seq 0x8B; bytes_push_u8 seq 0x45; bytes_push_u8 seq 0x30
+  bytes_push_u8 seq 0x4C; bytes_push_u8 seq 0x8B; bytes_push_u8 seq 0x4D; bytes_push_u8 seq 0x38
+  assert (mem_find (bytes_ptr exe) (bytes_len exe) (bytes_ptr seq) 8) >= 0
+  // 2. Verify C99 __urt_ffi_call_fp passes ia[6],ia[7] on both aarch64 and x86_64 SysV
+  c_out = ultra_emit_c u
+  assert (mem_find (bytes_ptr c_out) (bytes_len c_out) "(defined(__aarch64__) || defined(__x86_64__))" 45) >= 0
+
+test r13_perf_r8_sw_and_stdlib_fuzz
+  // 1. c46d186 sw.ultra: full-screen skip_clr, border my0 > my1, AA corners, dirty-tile parity
+  fb1 = ui_fb_new 96 64
+  fb2 = ui_fb_new 96 64
+  dl = ui_sw_dl_new 96 64
+  dl2 = ui_sw_dl_new 96 64
+  tbuf = bytes_new 64
+  tex = ui_sw_tex_store_new
+  ui_sw_dl_reset dl 96 64 0xFF000000
+  ui_sw_dl_emit_quad dl 0 0 (-1) 0 0 96 64 0 0xFF112233 0 0
+  ui_sw_dl_emit_quad dl 0 10 (-1) 10 10 30 24 6 0xCC445566 2 0x80FFFFFF
+  ui_sw_dl_emit_quad dl 0 10 (-1) 50 10 30 6 0 0xFF11AA22 4 0xAAFF00FF
+  ui_sw_rasterize_ex fb1 dl tbuf tex 0xFF000000
+  ui_sw_rasterize_ex fb1 dl tbuf tex 0xFF000000
+  assert_eq (ui_sw_dl_last_dirty_tiles dl) 0
+  ui_sw_dl_reset dl 96 64 0xFF000000
+  ui_sw_dl_emit_quad dl 0 0 (-1) 0 0 96 64 0 0xFF112233 0 0
+  ui_sw_dl_emit_quad dl 0 10 (-1) 14 10 30 24 6 0xCC445566 2 0x80FFFFFF
+  ui_sw_dl_emit_quad dl 0 10 (-1) 50 10 30 6 0 0xFF11AA22 4 0xAAFF00FF
+  ui_sw_rasterize_ex fb1 dl tbuf tex 0xFF000000
+  ui_sw_dl_reset dl2 96 64 0xFF000000
+  ui_sw_dl_emit_quad dl2 0 0 (-1) 0 0 96 64 0 0xFF112233 0 0
+  ui_sw_dl_emit_quad dl2 0 10 (-1) 14 10 30 24 6 0xCC445566 2 0x80FFFFFF
+  ui_sw_dl_emit_quad dl2 0 10 (-1) 50 10 30 6 0 0xFF11AA22 4 0xAAFF00FF
+  ui_sw_rasterize_ex fb2 dl2 tbuf tex 0xFF000000
+  assert (mem_eq (bytes_ptr fb1.pixels) (bytes_ptr fb2.pixels) (96 * 64 * 4)) != 0
+  // Rounded clip must NOT skip clear!
+  ui_sw_dl_reset dl2 96 64 0xFFABCDEF
+  rcix = ui_sw_dl_intern_clip dl2 0 0 96 64 16
+  ui_sw_dl_emit_quad dl2 0 0 rcix 0 0 96 64 0 0xFF000000 0 0
+  ui_sw_rasterize_ex fb2 dl2 tbuf tex 0xFFABCDEF
+  assert_eq ((ptr_read_u32 (bytes_ptr fb2.pixels) 0) & 0xFFFFFFFF) (0xFFABCDEF & 0xFFFFFFFF)
+
+  // 2. 7158b61 zero-copy tokenizer > 260 tokens on a single line (forces __u_tok_grow!)
+  long_e = 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1
+  assert_eq long_e 135
+
+  // 3. Stdlib adversarial fuzz: JSON, DNS pointer loop, Base64/Hex, UTF-8, Regex
+  dp = bytes_new 32
+  for i in 0..12; bytes_push_u8 dp 0; end
+  bytes_set dp 7 1; bytes_push_u8 dp 0xC0; bytes_push_u8 dp 0x0C
+  oname = bytes_new 64; recs = vec_new 8
+  _ = dns_decode_name dp 12 oname
+  _ = dns_parse_answers dp recs
+  b = bytes_new 64; oh = bytes_new 128; caps = vec_new 8; rout = bytes_new 64
+  for k in 0..64
+    bytes_clear b
+    rng = (k * 6364136223846793005 + 1442695040888963407) ^ 0xABCDEF0123456789
+    n = 1 + (k & 31)
+    for j in 0..n
+      rng = rng * 6364136223846793005 + 1442695040888963407
+      bytes_push_u8 b ((rng >> 24) & 255)
+    end
+    _ = json_parse (bytes_ptr b) n
+    enc = base64_encode b; dec = base64_decode enc
+    assert (bytes_len dec) == n && (mem_eq (bytes_ptr dec) (bytes_ptr b) n) != 0
+    henc = hex_encode b; bytes_clear oh
+    assert (hex_decode henc oh) >= 0 && (bytes_len oh) == n && (mem_eq (bytes_ptr oh) (bytes_ptr b) n) != 0
+    _ = utf8_is_valid b
+    re = regex_compile (bytes_ptr b) n
+    if (regex_ok re) != 0
+      _ = regex_is_match re "aabbaabbaa" 10
+      vec_clear caps; _ = regex_find re "aabbaabbaa" 10 caps
+      bytes_clear rout; _ = regex_replace_all re "aabbaabbaa" 10 "X" 1 rout
+    end
+  end
