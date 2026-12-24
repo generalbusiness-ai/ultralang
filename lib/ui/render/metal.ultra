@@ -300,13 +300,12 @@ fn ui_metal_render_open () -> UiMetalRenderer effects(read,write,alloc,io)
   mr.atlas_y     = 1
   mr.atlas_row_h = 0
   if mr.atlas_tex != 0
-    zrow = bytes_new (_MTL_ATLAS_DIM * 4)
-    for zi in 0..(_MTL_ATLAS_DIM * 4); bytes_push_u8 zrow 0; end
+    zrow = buf_alloc (_MTL_ATLAS_DIM * 4)
     reg = alloc MetalRegion
     reg.ox = 0; reg.oz = 0; reg.w = _MTL_ATLAS_DIM; reg.h = 1; reg.d = 1
     for ry in 0.._MTL_ATLAS_DIM
       reg.oy = ry
-      ffi_call(mc.fn_msg_send, mr.atlas_tex, mr.sel_replace_reg, reg, 0, (bytes_ptr zrow), (_MTL_ATLAS_DIM * 4))
+      ffi_call(mc.fn_msg_send, mr.atlas_tex, mr.sel_replace_reg, reg, 0, zrow, (_MTL_ATLAS_DIM * 4))
     end
   end
 
@@ -439,41 +438,51 @@ end
 // 2. Band-Sorted Instanced Render Pass Execution (2 Layers x 256 DrawBands)
 // =============================================================================
 
-fn __uimtl_read_u32 (b:bytes, off:i64) -> i64 effects(read)
-  return (b[off] & 255) | ((b[off + 1] & 255) << 8) | ((b[off + 2] & 255) << 16) | ((b[off + 3] & 255) << 24)
+fn __uimtl_upload_raw (mc:MetalCtx, ptr:i64, n:i64) -> i64 effects(read,write,alloc,io)
+  if ptr == 0 || n <= 0; return 0; end
+  buf = metal_buffer_new mc n
+  if buf == 0; return 0; end
+  metal_buffer_write mc buf ptr n
+  return buf
 end
 
-fn __uimtl_mark_bands (src:bytes, count:i64, stride:i64, flags_off:i64, active:i64[]) -> i64 effects(read,write)
-  for i in 0..count
-    fl = __uimtl_read_u32 src (i * stride + flags_off)
-    ly = (fl >> 8) & 1
-    bd = fl & 255
-    active[ly * 256 + bd] = 1
-  end
-  return 0
-end
-
-fn __uimtl_pack_band (src:bytes, count:i64, stride:i64, flags_off:i64, want_ly:i64, want_bd:i64, dst:bytes) -> i64 effects(read,write,alloc)
-  matched = 0
+// O(N) 512-bucket stable radix pack by `(layer << 8) | band` (replaces O(512 * N) per-band rescans).
+// Fills `cnt[512]` (instance counts), `boff[512]` (byte offsets in packed buffer), marks `active[512]`,
+// and returns raw packed buffer pointer (length = `count * stride`), or 0 if `count <= 0`.
+fn __uimtl_radix_pack (src:bytes, count:i64, stride:i64, flags_off:i64, active:i64[], cnt:i64[], boff:i64[]) -> i64 effects(read,write,alloc)
+  if count <= 0 || src == 0; return 0; end
   sp = bytes_ptr src
+  if sp == 0 || (bytes_len src) < (count * stride); return 0; end
   for i in 0..count
-    off = i * stride
-    fl = __uimtl_read_u32 src (off + flags_off)
-    if ((fl >> 8) & 1) == want_ly && (fl & 255) == want_bd
-      bytes_push dst (sp + off) stride
-      matched += 1
-    end
+    fl = ptr_read_u32 sp (i * stride + flags_off)
+    bk = (((fl >> 8) & 1) << 8) | (fl & 255)
+    cnt[bk] = cnt[bk] + 1
+    active[bk] = 1
   end
-  return matched
+  cur = array i64 512
+  acc = 0
+  for bk in 0..512
+    boff[bk] = acc
+    cur[bk] = acc
+    acc += cnt[bk] * stride
+  end
+  dst = buf_alloc acc
+  if dst == 0; return 0; end
+  for i in 0..count
+    soff = i * stride
+    fl = ptr_read_u32 sp (soff + flags_off)
+    bk = (((fl >> 8) & 1) << 8) | (fl & 255)
+    doff = cur[bk]
+    mem_copy (dst + doff) (sp + soff) stride
+    cur[bk] = doff + stride
+  end
+  return dst
 end
 
 fn __uimtl_upload_buf (mc:MetalCtx, b:bytes) -> i64 effects(read,write,alloc,io)
   n = bytes_len b
   if n <= 0; return 0; end
-  buf = metal_buffer_new mc n
-  if buf == 0; return 0; end
-  metal_buffer_write mc buf (bytes_ptr b) n
-  return buf
+  return __uimtl_upload_raw mc (bytes_ptr b) n
 end
 
 // Encode a complete instanced render pass for `fl` targeting `target_tex` (`pipes` must match target pixel format).
@@ -506,19 +515,19 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
     c_buf = __uimtl_upload_buf mc z32
   end
 
-  // 2. Discover active (layer, band) slots and pack contiguous band-ordered GPU buffers
+  // 2. O(N) 512-bucket stable radix pack into contiguous band-ordered GPU buffers
   active = array i64 512
-  __uimtl_mark_bands fl.quads   fl.quad_count   80 36 active
-  __uimtl_mark_bands fl.tris    fl.tri_count    64 48 active
-  __uimtl_mark_bands fl.images  fl.image_count  64 60 active
-  __uimtl_mark_bands fl.strokes fl.stroke_count 64 56 active
-  __uimtl_mark_bands fl.glyphs  fl.glyph_count  32 28 active
+  q_cnt = array i64 512; q_off = array i64 512
+  t_cnt = array i64 512; t_off = array i64 512
+  i_cnt = array i64 512; i_off = array i64 512
+  s_cnt = array i64 512; s_off = array i64 512
+  g_cnt = array i64 512; g_off = array i64 512
 
-  q_pack = bytes_new ((bytes_len fl.quads) + 80)
-  t_pack = bytes_new ((bytes_len fl.tris) + 64)
-  i_pack = bytes_new ((bytes_len fl.images) + 64)
-  s_pack = bytes_new ((bytes_len fl.strokes) + 64)
-  g_pack = bytes_new ((bytes_len fl.glyphs) + 32)
+  q_raw = __uimtl_radix_pack fl.quads   fl.quad_count   80 36 active q_cnt q_off
+  t_raw = __uimtl_radix_pack fl.tris    fl.tri_count    64 48 active t_cnt t_off
+  i_raw = __uimtl_radix_pack fl.images  fl.image_count  64 60 active i_cnt i_off
+  s_raw = __uimtl_radix_pack fl.strokes fl.stroke_count 64 56 active s_cnt s_off
+  g_raw = __uimtl_radix_pack fl.glyphs  fl.glyph_count  32 28 active g_cnt g_off
 
   // Draw command list: (kind: 0=quad,1=tri,2=img,3=stroke,4=glyph, byte_off, count, extra_tex_id)
   cmd_kind = vec_new 32
@@ -526,61 +535,38 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
   cmd_cnt  = vec_new 32
   cmd_tex  = vec_new 32
 
-  for ly in 0..2
-    for bd in 0..256
-      if active[ly * 256 + bd] == 0; continue; end
-      // Exact RFD0033 painter order per band: quad -> tri -> image -> stroke -> glyph
-      if fl.quad_count > 0
-        bo = bytes_len q_pack
-        mc_q = __uimtl_pack_band fl.quads fl.quad_count 80 36 ly bd q_pack
-        if mc_q > 0
-          vec_push cmd_kind 0; vec_push cmd_off bo; vec_push cmd_cnt mc_q; vec_push cmd_tex 0
-        end
+  for bk in 0..512
+    if active[bk] == 0; continue; end
+    // Exact RFD0033 painter order per band: quad -> tri -> image -> stroke -> glyph
+    if q_cnt[bk] > 0
+      vec_push cmd_kind 0; vec_push cmd_off q_off[bk]; vec_push cmd_cnt q_cnt[bk]; vec_push cmd_tex 0
+    end
+    if t_cnt[bk] > 0
+      vec_push cmd_kind 1; vec_push cmd_off t_off[bk]; vec_push cmd_cnt t_cnt[bk]; vec_push cmd_tex 0
+    end
+    if i_cnt[bk] > 0 && i_raw != 0
+      // Emit packed image instances individually per tex_id within band
+      ic = i_cnt[bk]
+      base_io = i_off[bk]
+      for ii in 0..ic
+        ioff = base_io + ii * 64
+        tid = ptr_read_u32 i_raw (ioff + 56)
+        vec_push cmd_kind 2; vec_push cmd_off ioff; vec_push cmd_cnt 1; vec_push cmd_tex tid
       end
-      if fl.tri_count > 0
-        bo = bytes_len t_pack
-        mc_t = __uimtl_pack_band fl.tris fl.tri_count 64 48 ly bd t_pack
-        if mc_t > 0
-          vec_push cmd_kind 1; vec_push cmd_off bo; vec_push cmd_cnt mc_t; vec_push cmd_tex 0
-        end
-      end
-      if fl.image_count > 0
-        // Group image instances individually per tex_id within band
-        ib:bytes = fl.images
-        ip = bytes_ptr ib
-        for ii in 0..(fl.image_count)
-          ioff = ii * 64
-          ifl = __uimtl_read_u32 ib (ioff + 60)
-          if ((ifl >> 8) & 1) == ly && (ifl & 255) == bd
-            tid = __uimtl_read_u32 ib (ioff + 56)
-            bo = bytes_len i_pack
-            bytes_push i_pack (ip + ioff) 64
-            vec_push cmd_kind 2; vec_push cmd_off bo; vec_push cmd_cnt 1; vec_push cmd_tex tid
-          end
-        end
-      end
-      if fl.stroke_count > 0
-        bo = bytes_len s_pack
-        mc_s = __uimtl_pack_band fl.strokes fl.stroke_count 64 56 ly bd s_pack
-        if mc_s > 0
-          vec_push cmd_kind 3; vec_push cmd_off bo; vec_push cmd_cnt mc_s; vec_push cmd_tex 0
-        end
-      end
-      if fl.glyph_count > 0
-        bo = bytes_len g_pack
-        mc_g = __uimtl_pack_band fl.glyphs fl.glyph_count 32 28 ly bd g_pack
-        if mc_g > 0
-          vec_push cmd_kind 4; vec_push cmd_off bo; vec_push cmd_cnt mc_g; vec_push cmd_tex 0
-        end
-      end
+    end
+    if s_cnt[bk] > 0
+      vec_push cmd_kind 3; vec_push cmd_off s_off[bk]; vec_push cmd_cnt s_cnt[bk]; vec_push cmd_tex 0
+    end
+    if g_cnt[bk] > 0
+      vec_push cmd_kind 4; vec_push cmd_off g_off[bk]; vec_push cmd_cnt g_cnt[bk]; vec_push cmd_tex 0
     end
   end
 
-  q_buf = __uimtl_upload_buf mc q_pack
-  t_buf = __uimtl_upload_buf mc t_pack
-  i_buf = __uimtl_upload_buf mc i_pack
-  s_buf = __uimtl_upload_buf mc s_pack
-  g_buf = __uimtl_upload_buf mc g_pack
+  q_buf = __uimtl_upload_raw mc q_raw (fl.quad_count * 80)
+  t_buf = __uimtl_upload_raw mc t_raw (fl.tri_count * 64)
+  i_buf = __uimtl_upload_raw mc i_raw (fl.image_count * 64)
+  s_buf = __uimtl_upload_raw mc s_raw (fl.stroke_count * 64)
+  g_buf = __uimtl_upload_raw mc g_raw (fl.glyph_count * 32)
 
   // 3. Configure MTLRenderPassDescriptor (clear target_tex to fl.clear_rgba)
   rpd = ffi_call(ms, mr.cls_pass_desc, mr.sel_pass_desc)
