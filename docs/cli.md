@@ -3,7 +3,19 @@
 UltraLang ships two 100% pure-UltraLang, zero-extern (`ext:0`) command-line binaries compiled directly from the pinned v0.83.0 seed with no Rust, Cargo, C compiler, LLVM, Python, or system linker:
 
 - **`ultrac`** (`examples/ultrac/main.ultra`): the self-hosting compiler driver proven across `S0 -> S1 -> S2 == S3` in `tools/ultraboot/run.sh`, emitting all 10 targets and packaged into deterministic release capsules (`bin/ultrac`).
-- **`ultra`** (`examples/ultra/main.ultra` + `lib/cli/*.ultra`): the production native user CLI compiled by both Stage 2 and Stage 3 (`ultra-S2 == ultra-S3`) in `tools/ultraboot/ci/run-candidate.sh` (`tools/ultraboot/ci/native-cli/main.ultra`), native-only (no C99 fallback) with exclusive create-new artifact writes (`file_write_new`), `proc_execv` argv launching, and isolated per-case test execution.
+- **`ultra`** (`examples/ultra/main.ultra` + `lib/cli/*.ultra`): the production native user CLI built separately from `examples/ultra` across all 10 targets (never an alias for `ultrac`), packaged into deterministic release capsules (`bin/ultra`, `.exe` on Windows), and additionally verified across `ultra-S2 == ultra-S3` in `tools/ultraboot/ci/run-candidate.sh` (`tools/ultraboot/ci/native-cli/main.ultra`). Native-only (no C99 fallback) with exclusive create-new artifact writes (`file_write_new`), `proc_execv` argv launching, and isolated per-case test execution.
+
+## Installing Prebuilt Releases
+
+```sh
+# macOS (arm64 / x86_64) & Linux (x86_64 / arm64)
+curl -fsSL https://ultra.leostera.dev/install.sh | sh
+
+# Windows (x86_64 / arm64) PowerShell
+irm https://ultra.leostera.dev/install.ps1 | iex
+```
+
+`install.sh` verifies `SHA256SUMS.txt`, extracts `share/ultralang/lib` into `<prefix>/share/ultralang/lib` (default `~/.local/share/ultralang/lib`), installs `ultra` and `ultrac` into `$ULTRA_INSTALL_DIR` (default `~/.local/bin`), and configures them so standalone builds and tests outside a repository checkout find the installed standard library automatically without passing `--lib-dir`. Explicit `--lib-dir`/`--std-dir`, user-set `ULTRA_LIB_PATH` entries, and local repository `lib/` checkouts continue to take precedence. Set `ULTRA_ARCHIVE=/path/to/ultralang-<target>.tar.gz` (and optional `ULTRA_SHA256SUMS=...`) to install offline from a local tarball.
 
 ## Bootstrap Pipeline
 
@@ -16,7 +28,7 @@ UltraLang ships two 100% pure-UltraLang, zero-extern (`ext:0`) command-line bina
 ### `ultra` (native-only user CLI)
 
 - `ultra help | --help | -h` — top-level help (per-subcommand `--help` / `-h` also supported on every subcommand).
-- `ultra version | --version | -V` — print `ultra v0.83.0`.
+- `ultra version | --version | -V` — print the toolchain version (e.g. `ultra v0.87.0`).
 - `ultra spec` — print the compact language specification.
 - `ultra effects <path> [--lib-dir <dir>]` — print declared/inferred effect summary.
 - `ultra check <path> [--lib-dir <dir>] [-q|--summary] [--verify-opt] [--max-stack-bytes <N>] [--stack-report] [--ct-audit] [--print-layout [Struct]]` — compile, scalar-check, model-check (`std/checker`), verify stack budgets / constant-time crypto / struct layouts.

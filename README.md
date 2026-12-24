@@ -134,6 +134,20 @@ Numbers below come from the audited Mac Studio benchmark suite at `c84c86e` (122
 
 ## Getting started & bootstrapping
 
+### Quick install (prebuilt releases)
+
+```sh
+# macOS & Linux — installs `ultra`, `ultrac`, and the standard library (`share/ultralang/lib`)
+curl -fsSL https://ultra.leostera.dev/install.sh | sh
+
+# Windows (x86_64 / arm64) PowerShell
+irm https://ultra.leostera.dev/install.ps1 | iex
+```
+
+`install.sh` verifies `SHA256SUMS.txt` and installs the standard library alongside the binaries so `ultra` and `ultrac` work outside a repository checkout with no `--lib-dir` flag.
+
+### Bootstrapping from source
+
 UltraLang builds natively on macOS ARM64, Linux ARM64, and Linux x86_64 with no host C compiler, Rust toolchain, or scripting runtime.
 
 The primary source bootstrapper lives in [`tools/ultraboot/`](tools/ultraboot/). Authenticate the host-specific pinned seed listed in [`bootstrap/seed.json`](bootstrap/seed.json) before first execution, then run the offline confined bootstrap (`S0 → S1 → S2 == S3`) into a fresh directory outside the checkout:

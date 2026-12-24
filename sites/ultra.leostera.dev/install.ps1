@@ -1,14 +1,16 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  UltraLang installer for Windows x86_64 — installs `ultra.exe` and `ultrac.exe`.
+  UltraLang installer for Windows (x86_64 / arm64) — installs `ultra.exe`, `ultrac.exe`, and stdlib.
 .EXAMPLE
   irm https://ultra.leostera.dev/install.ps1 | iex
 .NOTES
   Optional environment variables:
-    ULTRA_INSTALL_DIR     Destination directory (default: $HOME\.local\bin)
-    ULTRA_VERSION         Release tag, e.g. v0.71.0 (default: latest)
+    ULTRA_INSTALL_DIR     Destination bin directory (default: $HOME\.local\bin)
+    ULTRA_SHARE_DIR       Destination share directory (default: <prefix>\share\ultralang)
+    ULTRA_VERSION         Release tag, e.g. v0.87.0 (default: latest)
     ULTRA_REPO            GitHub repository (default: leostera/ultralang)
+    ULTRA_ARCHIVE         Install from a local .tar.gz or .zip archive
     ULTRA_NO_MODIFY_PATH  Set to "1" to skip adding ULTRA_INSTALL_DIR to User PATH
 #>
 
@@ -20,6 +22,14 @@ $ErrorActionPreference = "Stop"
 $Repo = if ($env:ULTRA_REPO) { $env:ULTRA_REPO } else { "leostera/ultralang" }
 $Version = if ($env:ULTRA_VERSION) { $env:ULTRA_VERSION } else { "latest" }
 $InstallDir = if ($env:ULTRA_INSTALL_DIR) { $env:ULTRA_INSTALL_DIR } else { Join-Path $HOME ".local\bin" }
+$ShareDir = if ($env:ULTRA_SHARE_DIR) {
+  $env:ULTRA_SHARE_DIR
+} elseif ($InstallDir.TrimEnd('\', '/') -like "*\bin" -or $InstallDir.TrimEnd('\', '/') -like "*/bin") {
+  Join-Path (Split-Path -Parent $InstallDir.TrimEnd('\', '/')) "share\ultralang"
+} else {
+  Join-Path $InstallDir "share\ultralang"
+}
+$LocalArchive = $env:ULTRA_ARCHIVE
 
 function Write-Info([string]$Message) {
   Write-Host $Message
@@ -35,8 +45,9 @@ function Get-Arch {
   switch ($arch.ToUpperInvariant()) {
     "X64" { return "x86_64" }
     "AMD64" { return "x86_64" }
+    "ARM64" { return "arm64" }
     default {
-      Fail "Unsupported Windows architecture: $arch (UltraLang Windows binaries target x86_64)."
+      Fail "Unsupported Windows architecture: $arch (UltraLang Windows binaries target x86_64 and arm64)."
     }
   }
 }
@@ -90,31 +101,39 @@ try {
 
   Write-Info "UltraLang installer"
   Write-Info "  platform:    windows/$Arch"
-  Write-Info "  release:     $BaseUrl"
-  Write-Info "  destination: $InstallDir"
+  if ($LocalArchive) {
+    if (-not (Test-Path $LocalArchive)) { Fail "Local archive not found: $LocalArchive" }
+    $ArchiveName = Split-Path -Leaf $LocalArchive
+    $ArchivePath = $LocalArchive
+    Write-Info "  archive:     $ArchivePath"
+    Write-Info "  destination: $InstallDir"
+  } else {
+    Write-Info "  release:     $BaseUrl"
+    Write-Info "  destination: $InstallDir"
 
-  $SumsPath = Join-Path $TempDir "SHA256SUMS.txt"
-  Write-Info "Fetching SHA256SUMS.txt..."
-  Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
+    $SumsPath = Join-Path $TempDir "SHA256SUMS.txt"
+    Write-Info "Fetching SHA256SUMS.txt..."
+    Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
 
-  $Checksums = Parse-Checksums -Path $SumsPath
-  $ArchiveName = Select-Archive -Checksums $Checksums -Arch $Arch
-  if (-not $ArchiveName) {
-    Fail "No Windows $Arch archive found in SHA256SUMS.txt."
+    $Checksums = Parse-Checksums -Path $SumsPath
+    $ArchiveName = Select-Archive -Checksums $Checksums -Arch $Arch
+    if (-not $ArchiveName) {
+      Fail "No Windows $Arch archive found in SHA256SUMS.txt."
+    }
+
+    $ExpectedHash = $Checksums[$ArchiveName]
+    $ArchiveUrl = "$BaseUrl/$ArchiveName"
+    $ArchivePath = Join-Path $TempDir $ArchiveName
+
+    Write-Info "Downloading $ArchiveName..."
+    Invoke-WebRequest -UseBasicParsing -Uri $ArchiveUrl -OutFile $ArchivePath
+
+    $ActualHash = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($ActualHash -ne $ExpectedHash) {
+      Fail "SHA-256 verification failed for $ArchiveName!`n  expected: $ExpectedHash`n  actual:   $ActualHash"
+    }
+    Write-Info "Verified SHA-256: $ActualHash"
   }
-
-  $ExpectedHash = $Checksums[$ArchiveName]
-  $ArchiveUrl = "$BaseUrl/$ArchiveName"
-  $ArchivePath = Join-Path $TempDir $ArchiveName
-
-  Write-Info "Downloading $ArchiveName..."
-  Invoke-WebRequest -UseBasicParsing -Uri $ArchiveUrl -OutFile $ArchivePath
-
-  $ActualHash = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
-  if ($ActualHash -ne $ExpectedHash) {
-    Fail "SHA-256 verification failed for $ArchiveName!`n  expected: $ExpectedHash`n  actual:   $ActualHash"
-  }
-  Write-Info "Verified SHA-256: $ActualHash"
 
   $ExtractDir = Join-Path $TempDir "extract"
   New-Item -ItemType Directory -Path $ExtractDir -Force | Out-Null
@@ -129,6 +148,18 @@ try {
   }
 
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+
+  $InstalledLib = $null
+  $foundLib = Get-ChildItem -Path $ExtractDir -Recurse -Directory | Where-Object {
+    $_.FullName -match '[/\\]share[/\\]ultralang[/\\]lib$'
+  } | Select-Object -First 1
+  if ($null -ne $foundLib) {
+    New-Item -ItemType Directory -Path $ShareDir -Force | Out-Null
+    $LibDest = Join-Path $ShareDir "lib"
+    if (Test-Path $LibDest) { Remove-Item -Path $LibDest -Recurse -Force }
+    Copy-Item -Path $foundLib.FullName -Destination $LibDest -Recurse -Force
+    $InstalledLib = $LibDest
+  }
 
   $Installed = @()
   foreach ($bin in @("ultra.exe", "ultrac.exe")) {
@@ -146,6 +177,10 @@ try {
 
   Write-Info ""
   Write-Info ("Installed: " + ($Installed -join ", ") + " -> $InstallDir")
+  if ($InstalledLib) {
+    Write-Info "Stdlib:    $InstalledLib"
+    Write-Info "Pass '--lib-dir `"$InstalledLib`"' when compiling outside a repository checkout."
+  }
 
   if ($env:ULTRA_NO_MODIFY_PATH -ne "1") {
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -170,8 +205,14 @@ try {
     }
   }
 
+  $hasUltra = $Installed -contains "ultra.exe"
+  $hasUltrac = $Installed -contains "ultrac.exe"
+  $readyCmd = if ($hasUltra -and $hasUltrac) { "'ultra --help' or 'ultrac --help'" }
+    elseif ($hasUltra) { "'ultra --help'" }
+    else { "'ultrac --help'" }
+
   Write-Info ""
-  Write-Info "Ready! Run 'ultra --help' or 'ultrac --help' to get started."
+  Write-Info "Ready! Run $readyCmd to get started."
 } finally {
   if (Test-Path $TempDir) {
     Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue
