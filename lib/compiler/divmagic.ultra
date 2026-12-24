@@ -32,7 +32,7 @@ io _dm_ctz_pow2 (d:i64) -> i64 effects(pure)
 #   - `valid == 1 && multiplier == 0`: power-of-two `d == (1 << shift)` (including `d == 1`).
 #   - `valid == 1 && multiplier != 0`: reciprocal multiply-high + shift parameters.
 # Uses trap-free binary long division (zero `/` or `%` instructions) so every
-# compiler backend can call it without requiring `@effects(trap)`.
+# compiler backend can call it without requiring `effects(trap)`.
 io divmagic_plan (d:i64, is_unsigned:i64) -> DivMagic effects(write,alloc)
   dm = alloc DivMagic
   dm.valid = 0
@@ -98,6 +98,288 @@ io divmagic_plan (d:i64, is_unsigned:i64) -> DivMagic effects(write,alloc)
   dm.halve_input = halve
   dm.average = avg
   return dm
+
+# Computes 32-bit narrow reciprocal parameters for `1 <= d <= 0x7FFFFFFF`.
+# For any dividend proven `0 <= x <= 2^31 - 1`, `floor(x / d) == (x * m) >>u shift`
+# with a single 64-bit multiply and zero overflow (ideal for Wasm without mulhi).
+io divmagic_plan32 (d:i64) -> DivMagic effects(write,alloc)
+  dm = alloc DivMagic
+  dm.valid = 0
+  dm.divisor = d
+  dm.multiplier = 0
+  dm.shift = 0
+  dm.is_unsigned = 1
+  dm.halve_input = 0
+  dm.average = 0
+  if d <= 0 || d > 0x7FFFFFFF
+    return dm
+  end
+  dm.valid = 1
+  if (d & (d - 1)) == 0
+    dm.shift = _dm_ctz_pow2 d
+    return dm
+  end
+  bits = d
+  shifts = 0
+  while bits != 0
+    bits = bits >> 1
+    shifts += 1
+  end
+  sh = shifts - 1
+  q = 0
+  r = 1
+  steps = 32 + sh
+  i = 0
+  while i < steps
+    q = q << 1
+    r = r + r
+    if r >= d
+      q += 1
+      r -= d
+    end
+    i += 1
+  end
+  dm.multiplier = q + 1
+  dm.shift = 32 + sh
+  return dm
+
+# Helper: join two upper bounds in the lattice `[0..0x3FFFFFFF] U {-1 (Top)}`.
+io _dm_join_ub (cur:i64, v:i64) -> i64 effects(pure)
+  if cur < 0 || v < 0
+    return -1
+  end
+  if v > cur
+    return v
+  end
+  return cur
+
+# Sound whole-function Kleene fixed-point non-negative upper-bound analysis.
+# Returns `ub: i64[]` of length `max(nl, 1)` where:
+#   - `ub[s] >= 0` (and `<= 0x3FFFFFFF`) PROVES `0 <= val(s) <= ub[s]` at every
+#     program point in the function (global inductive invariant over all defs).
+#   - `ub[s] == -1` means unknown (may be negative or > 0x3FFFFFFF).
+# Trap-free (`effects(read,write,alloc)`) so all backends can call it directly.
+io divmagic_compute_ub (cv:vec, start_pc:i64, n_insns:i64, ar:i64, nl:i64) -> i64[] effects(read,write,alloc)
+  nl_sz = if nl > 0 then nl else 1 end
+  ub = array i64 nl_sz
+  ub_next = array i64 nl_sz
+  is_tgt = array i64 (n_insns + 1)
+  def_cnt = array i64 nl_sz
+  cdef = array i64 nl_sz
+  cval = array i64 nl_sz
+  gconst_ok = array i64 nl_sz
+  gconst_val = array i64 nl_sz
+
+  # Pre-scan jump targets, def counts, and BB-0 single-def constants.
+  bb = 0
+  used_in_bb0 = array i64 nl_sz
+  for ii in 0..n_insns
+    pc = start_pc + (ii << 2)
+    op = cv[pc]
+    if op == 26 || op == 27
+      ti = (cv[pc + 2] - start_pc) >> 2
+      if ti >= 0 && ti <= n_insns
+        is_tgt[ti] = 1
+      end
+    end
+  end
+  for ii in 0..n_insns
+    if is_tgt[ii] != 0
+      bb += 1
+    end
+    pc = start_pc + (ii << 2)
+    op = cv[pc]
+    dst = cv[pc + 1]
+    a = cv[pc + 2]
+    b = cv[pc + 3]
+    if bb == 0
+      if op == 2 || op == 23 || op == 24 || op == 25 || op == 28 || op == 32 || op == 43 || op == 63
+        if a >= 0 && a < nl; used_in_bb0[a] = 1; end
+      elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 37 || op == 39 || op == 41 || op == 53 || op == 56 || op == 57 || op == 62
+        if a >= 0 && a < nl; used_in_bb0[a] = 1; end
+        if b >= 0 && b < nl; used_in_bb0[b] = 1; end
+      elif op == 27 || op == 30 || op == 33
+        if dst >= 0 && dst < nl; used_in_bb0[dst] = 1; end
+      elif op == 35
+        if b >= 0 && b < nl; used_in_bb0[b] = 1; end
+      elif op == 38 || op == 40 || op == 42 || op == 54 || op == 58
+        if dst >= 0 && dst < nl; used_in_bb0[dst] = 1; end
+        if a >= 0 && a < nl; used_in_bb0[a] = 1; end
+        if b >= 0 && b < nl; used_in_bb0[b] = 1; end
+      end
+    end
+    if (op >= 1 && op <= 25) || (op >= 48 && op <= 52) || op == 29 || op == 31 || op == 34 || op == 35 || op == 36 || op == 37 || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || op == 53 || op == 55 || op == 56 || op == 57 || op == 60 || op == 61 || op == 62 || op == 63
+      if dst >= 0 && dst < nl
+        def_cnt[dst] += 1
+        if op == 1 && bb == 0 && used_in_bb0[dst] == 0
+          gconst_ok[dst] = 1
+          gconst_val[dst] = a
+        end
+      end
+    end
+    if op == 26 || op == 27 || op == 30
+      bb += 1
+    end
+  end
+  for s in 0..nl
+    if s < ar || def_cnt[s] != 1
+      gconst_ok[s] = 0
+    end
+  end
+
+  # Initialize lattice: args = Top (-1), locals = 0 (UltraLang locals zero-init).
+  for s in 0..nl
+    ub[s] = if s < ar then (-1) else 0 end
+  end
+
+  # Kleene fixed-point iteration with guaranteed widening to Top (-1).
+  widening = 0
+  for iter in 0..16
+    for s in 0..nl
+      if s < ar
+        ub_next[s] = -1
+      elif widening != 0 && ub[s] < 0
+        ub_next[s] = -1
+      else
+        ub_next[s] = 0
+      end
+    end
+    bb = 0
+    for s in 0..nl
+      cdef[s] = 0
+    end
+    for ii in 0..n_insns
+      if is_tgt[ii] != 0
+        bb += 1
+      end
+      pc = start_pc + (ii << 2)
+      op = cv[pc]
+      dst = cv[pc + 1]
+      a = cv[pc + 2]
+      b = cv[pc + 3]
+
+      if dst >= ar && dst < nl && ((op >= 1 && op <= 25) || (op >= 48 && op <= 52) || op == 29 || op == 31 || op == 34 || op == 35 || op == 36 || op == 37 || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || op == 53 || op == 55 || op == 56 || op == 57 || op == 60 || op == 61 || op == 62 || op == 63)
+        res = -1
+        if op == 1
+          if a >= 0 && a <= 0x3FFFFFFF
+            res = a
+          end
+        elif op == 2
+          if a >= 0 && a < nl
+            res = ub[a]
+          end
+        elif op == 3
+          if a >= 0 && a < nl && b >= 0 && b < nl
+            ua = ub[a]
+            ub_b = ub[b]
+            if ua >= 0 && ub_b >= 0 && (ua + ub_b) <= 0x3FFFFFFF
+              res = ua + ub_b
+            end
+          end
+        elif op == 5
+          if a >= 0 && a < nl && b >= 0 && b < nl
+            ua = ub[a]
+            ub_b = ub[b]
+            if ua >= 0 && ub_b >= 0 && ua <= 0x7FFF && ub_b <= 0x7FFF && (ua * ub_b) <= 0x3FFFFFFF
+              res = ua * ub_b
+            end
+          end
+        elif op == 6
+          if a >= 0 && a < nl && b >= 0 && b < nl
+            ua = ub[a]
+            bc = if cdef[b] == (bb + 1) || gconst_ok[b] != 0 then 1 else 0 end
+            bv = if cdef[b] == (bb + 1) then cval[b] else gconst_val[b] end
+            if ua >= 0 && bc != 0 && bv > 0
+              res = if bv >= 2 then (ua >> 1) else ua end
+            end
+          end
+        elif op == 7
+          if a >= 0 && a < nl && b >= 0 && b < nl
+            ua = ub[a]
+            bc = if cdef[b] == (bb + 1) || gconst_ok[b] != 0 then 1 else 0 end
+            bv = if cdef[b] == (bb + 1) then cval[b] else gconst_val[b] end
+            if ua >= 0 && bc != 0 && bv > 0 && bv <= 0x3FFFFFFF
+              if def_cnt[dst] == 1 && ua < (bv - 1)
+                res = ua
+              else
+                res = bv - 1
+              end
+            end
+          end
+        elif op == 14
+          ac = if a >= 0 && a < nl && (cdef[a] == (bb + 1) || gconst_ok[a] != 0) then 1 else 0 end
+          av = if ac != 0 then (if cdef[a] == (bb + 1) then cval[a] else gconst_val[a] end) else 0 end
+          bc = if b >= 0 && b < nl && (cdef[b] == (bb + 1) || gconst_ok[b] != 0) then 1 else 0 end
+          bv = if bc != 0 then (if cdef[b] == (bb + 1) then cval[b] else gconst_val[b] end) else 0 end
+          if bc != 0 && bv >= 0 && bv <= 0x3FFFFFFF
+            res = bv
+          elif ac != 0 && av >= 0 && av <= 0x3FFFFFFF
+            res = av
+          elif a >= 0 && a < nl && b >= 0 && b < nl && ub[a] >= 0 && ub[b] >= 0
+            res = if ub[a] < ub[b] then ub[a] else ub[b] end
+          end
+        elif op == 18 || op == 48
+          bc = if b >= 0 && b < nl && (cdef[b] == (bb + 1) || gconst_ok[b] != 0) then 1 else 0 end
+          bv = if bc != 0 then (if cdef[b] == (bb + 1) then cval[b] else gconst_val[b] end) else 0 end
+          if a >= 0 && a < nl && ub[a] >= 0 && bc != 0 && bv >= 0 && bv < 64
+            res = ub[a] >> bv
+          elif op == 48 && bc != 0 && bv >= 34 && bv < 64
+            res = (1 << (64 - bv)) - 1
+          end
+        elif (op >= 8 && op <= 13) || op == 19 || op == 20 || op == 24 || (op >= 49 && op <= 52)
+          res = 1
+        elif op == 21
+          if a >= 0 && a < nl && b >= 0 && b < nl && ub[a] >= 0 && ub[b] >= 0
+            res = if ub[a] < ub[b] then ub[a] else ub[b] end
+          end
+        elif op == 22
+          if a >= 0 && a < nl && b >= 0 && b < nl && ub[a] >= 0 && ub[b] >= 0
+            res = if ub[a] > ub[b] then ub[a] else ub[b] end
+          end
+        elif op == 39
+          res = 255
+        elif op == 45
+          if a == 4 || a == 31 || a == 38
+            res = 255
+          end
+        end
+        ub_next[dst] = _dm_join_ub ub_next[dst] res
+      end
+
+      # Track per-BB exact constants
+      if op == 1 && dst >= 0 && dst < nl
+        cdef[dst] = bb + 1
+        cval[dst] = a
+      elif dst >= 0 && dst < nl && cdef[dst] == (bb + 1) && ((op >= 2 && op <= 25) || (op >= 48 && op <= 52) || op == 29 || op == 31 || op == 34 || op == 35 || op == 36 || op == 37 || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || op == 53 || op == 55 || op == 56 || op == 57 || op == 60 || op == 61 || op == 62 || op == 63)
+        cdef[dst] = 0
+      end
+      if op == 26 || op == 27 || op == 30
+        bb += 1
+      end
+    end
+
+    changed = 0
+    for s in ar..nl
+      if ub_next[s] != ub[s]
+        changed = 1
+        if iter >= 6
+          widening = 1
+          ub[s] = -1
+        else
+          ub[s] = ub_next[s]
+        end
+      end
+    end
+    if changed == 0
+      return ub
+    end
+  end
+
+  # Fail-closed safety fallback: if not converged after widening, mark all Top (-1).
+  for s in 0..nl
+    ub[s] = -1
+  end
+  return ub
 
 test divmagic_plan_boundaries_and_known_constants
   # Out-of-range divisors rejected cleanly

@@ -3,6 +3,7 @@
 
 use ./ir
 use ./range
+use ./divmagic
 use ./lifetime
 use binfmt/wasm
 use std/pull
@@ -51,6 +52,8 @@ struct __UWFn
   out_cnt: i64
   last_term: i64
   heap_mark_loc: i64
+  div_tmp_loc: i64
+  slot_ub: i64
 end
 
 # =============================================================================
@@ -5636,13 +5639,102 @@ io __nw_emit_tree_val (c:bytes, st:__UWFn, tidx) # @effects(read,write,alloc)
     end
   elif op == 6 || op == 7
     b_safe_k = 0
+    bkv = 0
     if b >= 0 && b < st.nl && (ptr_read_i64 ec_p (b << 3)) != 0
       bkv = ptr_read_i64 kv_p (b << 3)
       if bkv != 0 && bkv != -1
         b_safe_k = 1
       end
     end
-    if b_safe_k != 0
+    if b_safe_k != 0 && bkv > 0 && bkv <= 0x7FFFFFFF && (bkv == 1 || st.div_tmp_loc >= 0)
+      dm = divmagic_plan bkv 0
+      a_ub = if st.slot_ub != 0 && a >= 0 && a < st.nl then (ptr_read_i64 st.slot_ub (a << 3)) else (-1) end
+      if dm.multiplier == 0
+        sh = dm.shift
+        __nw_push_slot c st a
+        if sh == 0
+          if op == 7
+            wasm_drop c
+            wasm_i64_const c 0
+          end
+        elif a_ub >= 0
+          if op == 6
+            wasm_i64_const c sh
+            wasm_i64_shr_u c
+          else
+            wasm_i64_const c (bkv - 1)
+            wasm_i64_and c
+          end
+        else
+          loc_x = st.div_tmp_loc
+          loc_b = loc_x + 1
+          wasm_local_tee c loc_x
+          wasm_i64_const c 63
+          wasm_i64_shr_s c
+          wasm_i64_const c (64 - sh)
+          wasm_i64_shr_u c
+          wasm_local_tee c loc_b
+          wasm_local_get c loc_x
+          wasm_i64_add c
+          if op == 6
+            wasm_i64_const c sh
+            wasm_i64_shr_s c
+          else
+            wasm_i64_const c (bkv - 1)
+            wasm_i64_and c
+            wasm_local_get c loc_b
+            wasm_i64_sub c
+          end
+        end
+      elif op == 7 && a_ub >= 0 && bkv <= 0x1FFFFFFF && a_ub < (bkv << 2)
+        # Bounded-modulo conditional subtract: 0 <= a <= a_ub < k * bkv (k <= 4).
+        __nw_push_slot c st a
+        if a_ub >= bkv
+          loc_x = st.div_tmp_loc
+          steps = if a_ub < (bkv << 1) then 1 elif a_ub < (bkv + (bkv << 1)) then 2 else 3 end
+          si = 0
+          while si < steps
+            wasm_local_tee c loc_x
+            wasm_local_get c loc_x
+            wasm_i64_const c bkv
+            wasm_i64_sub c
+            wasm_local_get c loc_x
+            wasm_i64_const c bkv
+            wasm_i64_lt_u c
+            wasm_select c
+            si += 1
+          end
+        end
+      elif a_ub >= 0
+        # Range-bounded 32-bit narrow reciprocal: 0 <= a <= 0x3FFFFFFF -> single i64.mul + i64.shr_u!
+        dm32 = divmagic_plan32 bkv
+        __nw_push_slot c st a
+        if op == 6
+          wasm_i64_const c dm32.multiplier
+          wasm_i64_mul c
+          wasm_i64_const c dm32.shift
+          wasm_i64_shr_u c
+        else
+          loc_x = st.div_tmp_loc
+          wasm_local_tee c loc_x
+          wasm_i64_const c dm32.multiplier
+          wasm_i64_mul c
+          wasm_i64_const c dm32.shift
+          wasm_i64_shr_u c
+          wasm_i64_const c (0 - bkv)
+          wasm_i64_mul c
+          wasm_local_get c loc_x
+          wasm_i64_add c
+        end
+      else
+        # Unbounded full 64-bit non-power-of-two constant: emit literal i64.const
+        # without zero/INT64_MIN guards so Wasm JITs (V8 TurboFan / Wasmtime) lower
+        # directly to hardware 1-instruction smulh/imul instead of 4-mul software widening.
+        __nw_push_slot c st a
+        wasm_i64_const c bkv
+        if op == 6; wasm_i64_div_s c; else; wasm_i64_rem_s c; end
+      end
+    elif b_safe_k != 0
       __nw_push_slot c st a
       __nw_push_slot c st b
       if op == 6; wasm_i64_div_s c; else; wasm_i64_rem_s c; end
@@ -7818,6 +7910,8 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid) # @effects(read,write,alloc,trap)
   st.arg_slots = arg_slots
   st.stack_slot = -1
   st.heap_mark_loc = -1
+  st.div_tmp_loc = -1
+  st.slot_ub = 0
   st.ar = ar
   st.nl = nl
   st.is_wasi = nw.is_wasi
@@ -8054,6 +8148,28 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid) # @effects(read,write,alloc,trap)
   end
 
   # ---- Pass 3.5: O(N) Reverse-Pass Pure DCE & exact elide_const ----
+  # Always elide constant divisors `1 <= d <= 2^31 - 1` so divmagic lowers them
+  # even when the divisor exceeds 8191 and is reused multiple times in a function.
+  for lb in 0..n_live
+    ob = live_orig[lb]
+    bs = bb_start[ob]
+    be = bb_eff_end[ob]
+    for idx in bs..be
+      if insn_skip[idx] == 0
+        pc = start_pc + (idx << 2)
+        op = cv[pc]
+        if op == 6 || op == 7
+          bv = cv[pc + 3]
+          if bv >= ar && bv < nl && is_const[bv] != 0 && def_cnt[bv] == 1 && (same_bb_ok[bv] != 0 || (def_bb[bv] == 0 && used_before_def[bv] == 0))
+            kv = const_val[bv]
+            if kv > 0 && kv <= 0x7FFFFFFF
+              elide_const[bv] = 1
+            end
+          end
+        end
+      end
+    end
+  end
   for dce_iter in 0..2
     for s in ar..nl
       if is_const[s] != 0 && def_cnt[s] == 1 && elide_const[s] == 0
@@ -8198,6 +8314,40 @@ io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid) # @effects(read,write,alloc,trap)
   if (ultra_fn_reclaims_heap u fid) != 0
     st.heap_mark_loc = ar + extra_i64
     extra_i64 += 1
+  end
+  need_div_tmps = 0
+  has_const_div = 0
+  for lb in 0..n_live
+    ob = live_orig[lb]
+    bs = bb_start[ob]
+    be = bb_eff_end[ob]
+    for idx in bs..be
+      if insn_skip[idx] == 0
+        pc = start_pc + (idx << 2)
+        op = cv[pc]
+        if op == 6 || op == 7
+          bv = cv[pc + 3]
+          if bv >= 0 && bv < nl && elide_const[bv] != 0
+            kv = const_val[bv]
+            if kv > 1 && kv <= 0x7FFFFFFF
+              has_const_div = 1
+              if (kv & (kv - 1)) == 0
+                need_div_tmps = 2
+              elif need_div_tmps < 1
+                need_div_tmps = 1
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+  if has_const_div != 0
+    st.slot_ub = divmagic_compute_ub cv start_pc n_insns ar nl
+  end
+  if need_div_tmps > 0
+    st.div_tmp_loc = ar + extra_i64
+    extra_i64 += need_div_tmps
   end
   next_loc = ar + extra_i64
 
