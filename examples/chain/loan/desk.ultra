@@ -1,0 +1,124 @@
+// A single tool, a loan desk and a separate pickup locker. Time, deadlines
+// and refusal reports are ordinary inputs. No scheduler or storage is needed.
+use chain
+
+const DESK = 31
+const LOCKER = 32
+const COURIER = 33
+const CLOCK = 34
+const UNAVAILABLE = 1
+const EXPIRED = 2
+const WRONG_REQUEST = 3
+const BAD_REPORT = 4
+const OLD_CLOCK = 5
+const PEER_ADDRESS = 1
+
+fn loan_id (label) -> bytes effects(read,write,alloc)
+  b = bytes_new 16
+  bytes_push b "loan"
+  chain_word b label
+  return chain_hash b
+
+fn loan_state (tick, borrower:bytes) -> bytes effects(read,write,alloc)
+  b = bytes_new 16
+  chain_word b tick
+  if borrower != 0
+    bytes_push b (bytes_ptr borrower) 32
+  end
+  return b
+
+// The two exported functions in this module have distinct identities.
+fn loan_rule (label, module_id:bytes) -> bytes effects(read,write,alloc)
+  b = bytes_new 40
+  chain_word b label
+  bytes_push b (bytes_ptr module_id) (bytes_len module_id)
+  return chain_hash b
+
+fn loan_root (label, rule:bytes) -> ChainEntry effects(read,write,alloc,trap)
+  return chain_start (loan_id label) (loan_rule label rule) (loan_state 0 0)
+
+fn _occupant (state:bytes) -> bytes effects(read,write,alloc)
+  if (bytes_len state) != 40
+    return 0
+  end
+  return bytes_slice_copy state 8 32
+
+fn loan_request (who, key, value) -> ChainInput effects(read,write,alloc)
+  b = bytes_new 8
+  chain_word b value
+  return chain_request (loan_id who) key b
+
+// One send per reservation. The courier must retry the same observation.
+// A timeout alone is never evidence that the locker refused a reservation.
+fn report_failure (reservation:ChainEntry, reason, tick) -> ChainInput effects(read,write,alloc)
+  b = bytes_new 24
+  chain_word b 0
+  chain_word b reason
+  chain_word b tick
+  return chain_request_at (loan_id COURIER) reservation.seq b reservation.head
+
+// Only a reservation can create an occupied desk. Its only permitted
+// successor is a report pinned to that exact reservation, checked by the
+// generic owner. An acknowledgement of refusal is a new, accepted act.
+fn desk_rule (state:bytes, q:ChainInput, peer:bytes) -> ChainDecision effects(read,write,alloc)
+  if q.ordinal != -1
+    return chain_refuse WRONG_REQUEST
+  end
+  p = bytes_ptr q.body
+  occupant = _occupant state
+  if bytes_eq q.who (loan_id COURIER)
+    if occupant == 0 || q.based_on == 0 || (bytes_len q.body) != 24 || (ptr_read_i64 p 0) != 0
+      return chain_refuse BAD_REPORT
+    end
+    reason = ptr_read_i64 p 8
+    now = ptr_read_i64 p 16
+    until = ptr_read_i64 (bytes_ptr state) 0
+    if now < 0 || (now > until && reason != EXPIRED) || (now <= until && reason != UNAVAILABLE)
+      return chain_refuse BAD_REPORT
+    end
+    return chain_accept (loan_state 0 0) reason
+  end
+  if occupant != 0
+    return chain_refuse UNAVAILABLE
+  end
+  if (bytes_len q.body) != 8 || (ptr_read_i64 p 0) <= 0
+    return chain_refuse WRONG_REQUEST
+  end
+  if (chain_digest peer) == 0
+    return chain_need PEER_ADDRESS
+  end
+  loan = loan_state (ptr_read_i64 p 0) q.who
+  d = chain_accept loan 0
+  chain_send d peer loan
+  return d
+
+fn locker_rule (state:bytes, q:ChainInput, peer:bytes) -> ChainDecision effects(read,write,alloc)
+  now = ptr_read_i64 (bytes_ptr state) 0
+  occupant = _occupant state
+  p = bytes_ptr q.body
+  if (bytes_eq q.who (loan_id CLOCK)) && q.ordinal == -1 && (bytes_len q.body) == 8
+    tick = ptr_read_i64 p 0
+    if tick <= now
+      return chain_refuse OLD_CLOCK
+    end
+    return chain_accept (loan_state tick occupant) 0
+  end
+  if (chain_digest peer) == 0
+    return chain_need PEER_ADDRESS
+  end
+  if (bytes_eq q.who peer) == 0 || q.ordinal != 0 || (bytes_len q.body) != 40
+    return chain_refuse WRONG_REQUEST
+  end
+  if now > (ptr_read_i64 p 0)
+    return chain_refuse EXPIRED
+  end
+  if occupant != 0
+    return chain_refuse UNAVAILABLE
+  end
+  return chain_accept (loan_state now (_occupant q.body)) 0
+
+fn loan_rules (module_id:bytes) -> ChainRules effects(read,write,alloc)
+  r = chain_rules
+  chain_define r (loan_rule DESK module_id) (fn_ref(desk_rule))
+  chain_define r (loan_rule LOCKER module_id) (fn_ref(locker_rule))
+  return r

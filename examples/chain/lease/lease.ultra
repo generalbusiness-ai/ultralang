@@ -1,0 +1,129 @@
+// One client at a time owns a shard, until a deadline it was told. The same
+// functions run in a test, in a search, at the owner and in a replay.
+use chain
+
+const TEN = 1
+const FIVE = 2
+const FIVE_FOR_NEW = 3
+const STORE = 4
+const OPERATOR = 5
+
+const ASK_CLOCK = 1
+
+const HELD = 1
+const MALFORMED = 2
+const CUTS_SHORT = 3
+const OLD_TOKEN = 4
+
+// Local names for people and rules. A durable host derives a rule's ID from
+// its code, as the loan desk does.
+fn lease_id (label) -> bytes effects(read,write,alloc)
+  b = bytes_new 16
+  bytes_push b "lease"
+  chain_word b label
+  return chain_hash b
+
+fn tick (now) -> bytes effects(read,write,alloc)
+  b = bytes_new 8
+  chain_word b now
+  return b
+
+// An empty state means the shard is free. Otherwise it is a holder and one
+// tick. The first two rules store when the lease began. The third stores
+// when it ends.
+fn _lease (who:bytes, at) -> bytes effects(read,write,alloc)
+  b = bytes_new 40
+  bytes_push b (bytes_ptr who) 32
+  chain_word b at
+  return b
+
+fn lease_holder (state:bytes) -> bytes effects(read,write,alloc)
+  if (bytes_len state) != 40; return bytes_new 0; end
+  return bytes_slice_copy state 0 32
+
+fn _at (state:bytes) effects(read)
+  if (bytes_len state) != 40; return 0; end
+  return ptr_read_i64 (bytes_ptr state) 32
+
+// `ends` is when the current lease runs out. `until` is what the caller will
+// be told, and `at` is what the state will keep.
+fn _answer (state:bytes, q:ChainInput, now, ends, until, at) -> ChainDecision effects(read,write,alloc)
+  if (bytes_eq q.who (lease_id OPERATOR)) && (bytes_len q.body) == 32
+    change = chain_accept state 0
+    chain_adopt change q.body
+    return change
+  elif (bytes_len q.body) != 0
+    return chain_refuse MALFORMED
+  elif (bytes_len state) != 0 && now < ends && (bytes_eq q.who (lease_holder state)) == 0
+    return chain_refuse HELD
+  end
+  return chain_accept (_lease q.who at) until
+
+// Every lease lasts ten ticks from when it began.
+fn ten (state:bytes, q:ChainInput, clock:bytes) -> ChainDecision effects(read,write,alloc)
+  if (bytes_len clock) != 8; return chain_need ASK_CLOCK; end
+  now = ptr_read_i64 (bytes_ptr clock) 0
+  return _answer state q now ((_at state) + 10) (now + 10) now
+
+// The obvious edit. It also shortens a lease that somebody already holds.
+fn five (state:bytes, q:ChainInput, clock:bytes) -> ChainDecision effects(read,write,alloc)
+  if (bytes_len clock) != 8; return chain_need ASK_CLOCK; end
+  now = ptr_read_i64 (bytes_ptr clock) 0
+  return _answer state q now ((_at state) + 5) (now + 5) now
+
+// Keep each deadline, so a new term covers only new leases. A renewal never
+// moves a deadline closer, because its reply can be lost.
+fn five_for_new (state:bytes, q:ChainInput, clock:bytes) -> ChainDecision effects(read,write,alloc)
+  if (bytes_len clock) != 8; return chain_need ASK_CLOCK; end
+  now = ptr_read_i64 (bytes_ptr clock) 0
+  until = max (_at state) (now + 5)
+  return _answer state q now (_at state) until until
+
+// Carry a ten-tick lease into the format that keeps its deadline.
+fn deadlines (state:bytes) -> bytes effects(read,write,alloc)
+  if (bytes_len state) == 0; return state; end
+  return _lease (lease_holder state) ((_at state) + 10)
+
+// Run the successor on the lease it would inherit. It must refuse a rival at
+// each tick the holder was promised, then admit one when the lease ends.
+fn keeps_the_lease (approved:bytes, carried:bytes, successor:i64) effects(read,write,alloc)
+  if (bytes_len approved) == 0; return (bytes_len carried) == 0; end
+  rival = chain_request (chain_hash approved) 1 (bytes_new 0)
+  for t in 0..11
+    d = chain_decide successor carried rival (tick ((_at approved) + t))
+    if (chain_outcome d) != (if t < 10 then CHAIN_REFUSED else CHAIN_OK end)
+      return 0
+    end
+  end
+  return 1
+
+// A store that accepts a write only from the newest lease it has seen.
+fn store (state:bytes, q:ChainInput, facts:bytes) -> ChainDecision effects(read,write,alloc)
+  if (bytes_len q.body) != 16; return chain_refuse MALFORMED; end
+  if (bytes_len state) != 0 && (ptr_read_i64 (bytes_ptr q.body) 0) < (ptr_read_i64 (bytes_ptr state) 0)
+    return chain_refuse OLD_TOKEN
+  end
+  return chain_accept q.body 0
+
+fn lease_rules () -> ChainRules effects(read,write,alloc)
+  r = chain_rules
+  chain_define r (lease_id TEN) (fn_ref(ten))
+  chain_define r (lease_id FIVE) (fn_ref(five))
+  chain_define r (lease_id FIVE_FOR_NEW) (fn_ref(five_for_new))
+  chain_define r (lease_id STORE) (fn_ref(store))
+  check = fn_ref(keeps_the_lease)
+  chain_transfer r (lease_id TEN) (lease_id FIVE) (fn_ref(chain_keep)) check CUTS_SHORT
+  chain_transfer r (lease_id TEN) (lease_id FIVE_FOR_NEW) (fn_ref(deadlines)) check CUTS_SHORT
+  return r
+
+fn acquire (who, key) -> ChainInput effects(read,write,alloc)
+  return chain_request (lease_id who) key (bytes_new 0)
+
+fn change_to (rule, key) -> ChainInput effects(read,write,alloc)
+  return chain_request (lease_id OPERATOR) key (lease_id rule)
+
+fn put (who, key, token, value) -> ChainInput effects(read,write,alloc)
+  b = bytes_new 16
+  chain_word b token
+  chain_word b value
+  return chain_request (lease_id who) key b

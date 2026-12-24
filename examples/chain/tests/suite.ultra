@@ -1,0 +1,229 @@
+use study
+use ../loan/desk
+use ../lease/futures as lease
+use ../lease/lease as shard
+use ../lease/models/five as model
+
+test the_sender_records_only_a_report_about_the_exact_outstanding_send
+  rule = loan_id 99
+  rules = loan_rules rule
+  root = loan_root DESK rule
+  desk = chain_open root
+  locker = chain_open (loan_root LOCKER rule)
+  advance = chain_submit locker rules (loan_request CLOCK 1 11) desk.tip.actor
+  assert_eq advance.code CHAIN_OK
+  one = chain_submit desk rules (loan_request 1 1 10) locker.tip.actor
+  two = chain_submit desk rules (loan_request 2 1 20) locker.tip.actor
+  assert_eq two.code CHAIN_REFUSED
+  late = chain_submit locker rules (chain_message one.entry 0 locker.tip.actor) desk.tip.actor
+  assert_eq late.code CHAIN_REFUSED
+  assert_eq late.reason EXPIRED
+  assert_eq locker.tip.seq 1
+  // A different reservation at the same position cannot release this one.
+  branch = chain_open root
+  other = chain_submit branch rules (loan_request 3 1 10) locker.tip.actor
+  wrong = chain_submit desk rules (report_failure other.entry EXPIRED 11) locker.tip.actor
+  assert_eq wrong.code CHAIN_STALE
+  early = chain_submit desk rules (report_failure one.entry EXPIRED 10) locker.tip.actor
+  assert_eq early.code CHAIN_REFUSED
+  q = report_failure one.entry EXPIRED 11
+  released = chain_submit desk rules q locker.tip.actor
+  assert_eq released.code CHAIN_OK
+  assert_eq released.entry.reply EXPIRED
+  reserved = chain_submit desk rules (loan_request 2 1 20) locker.tip.actor
+  assert_eq reserved.code CHAIN_OK
+  copy = chain_open root
+  for i in 1..4
+    row:ChainEntry = vec_get desk.rows i
+    check = chain_replay copy rules row
+    assert_eq check.code CHAIN_OK
+  end
+  duplicate = chain_submit copy rules q locker.tip.actor
+  assert_eq duplicate.code CHAIN_REPEAT
+  assert_eq duplicate.entry.seq 2
+  assert_eq copy.tip.seq 3
+  assert_eq (bytes_eq copy.tip.head desk.tip.head) 1
+end
+
+test the_deadline_includes_the_last_tick_and_a_late_retry_returns_the_first_answer
+  rule = loan_id 99
+  rules = loan_rules rule
+  desk = chain_open (loan_root DESK rule)
+  root = loan_root LOCKER rule
+  locker = chain_open root
+  one = chain_submit desk rules (loan_request 1 1 10) locker.tip.actor
+  msg = chain_message one.entry 0 locker.tip.actor
+  chain_submit locker rules (loan_request CLOCK 1 10) desk.tip.actor
+  pickup = chain_submit locker rules msg desk.tip.actor
+  assert_eq pickup.code CHAIN_OK
+  chain_submit locker rules (loan_request CLOCK 2 11) desk.tip.actor
+  again = chain_submit locker rules msg desk.tip.actor
+  assert_eq again.code CHAIN_REPEAT
+  assert_eq again.entry.seq 2
+  copy = chain_open root
+  for i in 1..4
+    row:ChainEntry = vec_get locker.rows i
+    check = chain_replay copy rules row
+    assert_eq check.code CHAIN_OK
+  end
+  assert_eq (bytes_eq copy.tip.head locker.tip.head) 1
+end
+
+test a_new_desk_rule_keeps_the_original_locker_address
+  desk = chain_open (loan_root DESK (loan_id 99))
+  locker = chain_open (loan_root LOCKER (loan_id 98))
+  // A host supplies an upgrade decision. Neither identity follows the new code.
+  t = chain_turn desk.tip (loan_request 7 1 0) locker.tip.actor
+  rules = loan_rules (loan_id 98)
+  next = loan_rule DESK (loan_id 100)
+  assert (chain_define rules next (fn_ref(desk_rule)))
+  change = chain_accept desk.tip.state 0
+  chain_adopt change next
+  upgraded = chain_commit desk (chain_bind t change)
+  assert_eq upgraded.code CHAIN_OK
+  loan = chain_submit desk rules (loan_request 1 1 10) locker.tip.actor
+  assert_eq loan.code CHAIN_OK
+  msg = chain_message loan.entry 0 locker.tip.actor
+  assert (msg != 0)
+  ok = chain_submit locker rules msg desk.tip.actor
+  assert_eq ok.code CHAIN_OK
+end
+
+test a_missing_peer_is_a_question_and_an_unbound_report_cannot_release_a_loan
+  module_id = loan_id 99
+  rules = loan_rules module_id
+  book = chain_open (loan_root DESK module_id)
+  locker = loan_root LOCKER module_id
+  q = loan_request 1 1 10
+  ask = chain_submit book rules q (bytes_new 0)
+  assert_eq ask.code CHAIN_NEED
+  assert_eq ask.question PEER_ADDRESS
+  assert_eq book.tip.seq 0
+  reservation = chain_submit book rules q locker.actor
+  assert_eq reservation.code CHAIN_OK
+  report = report_failure reservation.entry EXPIRED 11
+  report.based_on = 0
+  denied = chain_submit book rules report locker.actor
+  assert_eq denied.code CHAIN_REFUSED
+  assert_eq denied.reason BAD_REPORT
+  assert_eq book.tip.seq 1
+end
+
+fn _applicants (p:StudyPoint) -> vec effects(read,write,alloc)
+  moves = vec_new 2
+  for borrower in 1..3
+    q = loan_request borrower 1 10
+    vec_push moves (study_move q p.world 0)
+  end
+  return moves
+
+fn _one_pickup (a:StudyPoint, m:StudyMove, b:StudyPoint, c:ChainChange) effects(read)
+  if (bytes_len a.state) != 8 || (bytes_len b.state) != 40 || (vec_len c.sends) != 1
+    return 0
+  end
+  send:ChainSend = vec_get c.sends 0
+  return (bytes_eq send.to m.facts) && (bytes_eq send.body b.state) && (mem_eq ((bytes_ptr b.state) + 8) (bytes_ptr m.request.who) 32)
+
+test search_the_desk_rule_from_genesis_and_again_from_the_live_booking
+  module_id = loan_id 99
+  rules = loan_rules module_id
+  book = chain_open (loan_root DESK module_id)
+  peer = loan_root LOCKER module_id
+  from = study_point book.tip.rules book.tip.state peer.actor
+  trial = study rules from (fn_ref(_applicants)) STUDY_STEP (fn_ref(_one_pickup)) 6
+  assert_eq trial.verdict STUDY_HOLDS
+  assert_eq trial.states 3
+  assert_eq trial.attempts 6
+  assert_eq trial.accepted 2
+  assert_eq book.tip.seq 0
+  saved = chain_submit book rules (loan_request 1 1 10) peer.actor
+  assert_eq saved.code CHAIN_OK
+  now = study_point book.tip.rules book.tip.state peer.actor
+  busy = study rules now (fn_ref(_applicants)) STUDY_STEP (fn_ref(_one_pickup)) 6
+  assert_eq busy.verdict STUDY_HOLDS
+  assert_eq busy.accepted 0
+  assert_eq busy.attempts 2
+  assert_eq book.tip.seq 1
+end
+
+// Both lease models pass `ultra check` from their defaults. Start the second
+// one from a lease that the first one granted.
+test a_shorter_lease_breaks_the_promise_it_inherits
+  reg_set model.now 6
+  reg_set model.holder 1
+  reg_set model.told_a 10
+  assert_eq (reg_get model.told_b) 0
+  model.ACQUIRE_B
+  assert_eq (reg_get model.holder) 2
+  assert ((reg_get model.told_a) > 6 && (reg_get model.told_b) > 6)
+end
+
+fn _held (at) -> bytes effects(read,write,alloc)
+  d = chain_decide (fn_ref(shard.ten)) (bytes_new 0) (shard.acquire lease.A 1) (shard.tick at)
+  c = chain_change d
+  return c.state
+
+fn _unchecked (approved:bytes, carried:bytes, successor:i64) effects(pure)
+  return 1
+
+test the_same_edit_is_safe_when_the_shard_is_free_and_refused_when_it_is_held
+  r = shard.lease_rules
+  free = chain_trial r (shard.lease_id shard.TEN) (bytes_new 0) (shard.change_to shard.FIVE 1) (shard.tick 3)
+  assert_eq (chain_outcome free) CHAIN_OK
+  held = chain_trial r (shard.lease_id shard.TEN) (_held 0) (shard.change_to shard.FIVE 1) (shard.tick 3)
+  assert_eq (chain_outcome held) CHAIN_REFUSED
+  assert_eq (chain_detail held) shard.CUTS_SHORT
+  kept = chain_trial r (shard.lease_id shard.TEN) (_held 0) (shard.change_to shard.FIVE_FOR_NEW 1) (shard.tick 3)
+  assert_eq (chain_outcome kept) CHAIN_OK
+end
+
+test search_finds_the_cut_lease_only_when_the_handover_is_unchecked
+  r = shard.lease_rules
+  moves = fn_ref(lease.next_requests)
+  safe = fn_ref(lease.a_is_never_cut_short)
+  start = lease.lease_point shard.TEN (_held 0) 3 10
+  good = study r start moves STUDY_ALWAYS safe 4000
+  assert_eq good.verdict STUDY_HOLDS
+  later = study r start moves STUDY_CAN (fn_ref(lease.b_holds_the_shard)) 4000
+  assert_eq later.verdict STUDY_HOLDS
+  loose = chain_rules
+  for id in 1..4
+    chain_define loose (shard.lease_id id) (chain_resolve r (shard.lease_id id))
+  end
+  chain_transfer loose (shard.lease_id shard.TEN) (shard.lease_id shard.FIVE) (fn_ref(chain_keep)) (fn_ref(_unchecked)) 1
+  chain_transfer loose (shard.lease_id shard.TEN) (shard.lease_id shard.FIVE_FOR_NEW) (fn_ref(shard.deadlines)) (fn_ref(_unchecked)) 1
+  bad = study loose start moves STUDY_ALWAYS safe 4000
+  assert_eq bad.verdict STUDY_BROKEN
+  assert_eq (vec_len bad.path) 2
+end
+
+test a_retry_keeps_its_token_and_a_reader_checks_both_rules
+  r = shard.lease_rules
+  owner = chain_open (chain_start (shard.lease_id 7) (shard.lease_id shard.TEN) (bytes_new 0))
+  first = chain_submit owner r (shard.acquire lease.A 1) (shard.tick 0)
+  assert_eq first.entry.reply 10
+  again = chain_submit owner r (shard.acquire lease.A 1) (shard.tick 9)
+  assert_eq again.code CHAIN_REPEAT
+  assert_eq again.entry.reply 10
+  change = chain_submit owner r (shard.change_to shard.FIVE_FOR_NEW 1) (shard.tick 4)
+  assert_eq change.code CHAIN_OK
+  renewed = chain_submit owner r (shard.acquire lease.A 2) (shard.tick 4)
+  assert_eq renewed.entry.reply 10
+  early = chain_submit owner r (shard.acquire lease.B 1) (shard.tick 9)
+  assert_eq early.reason shard.HELD
+  next = chain_submit owner r (shard.acquire lease.B 1) (shard.tick 10)
+  assert_eq next.entry.reply 15
+  assert (next.entry.seq > renewed.entry.seq)
+  files = chain_open (chain_start (shard.lease_id 8) (shard.lease_id shard.STORE) (bytes_new 0))
+  written = chain_submit files r (shard.put lease.B 1 next.entry.seq 20) (bytes_new 0)
+  assert_eq written.code CHAIN_OK
+  late = chain_submit files r (shard.put lease.A 1 first.entry.seq 10) (bytes_new 0)
+  assert_eq late.reason shard.OLD_TOKEN
+  reader = chain_open (chain_start (shard.lease_id 7) (shard.lease_id shard.TEN) (bytes_new 0))
+  for i in 1..5
+    row:ChainEntry = vec_get owner.rows i
+    copy = chain_replay reader r (chain_fold reader.tip row.frame)
+    assert_eq copy.code CHAIN_OK
+  end
+  assert_eq (bytes_eq reader.tip.head owner.tip.head) 1
+end
