@@ -1,0 +1,344 @@
+// UltraLang Native GUI Toolkit: Authoring API, Hit-Testing, & Headless Runner (RFD0033)
+// Pure UltraLang, strictly headless, zero OS FFI.
+//
+// Integrates seamlessly with:
+//   - `ui/event` (`UiEvent`, `UI_EVT_*`, `UI_MOD_*`)
+//   - `ui/framebuffer` (`UiFramebuffer` — zero-copy with macOS `ui_macos_present` & `ui_png_save_fb`)
+//   - `ui/inspect/fake_shell` (`UiFakeShell`, `UiTape`, deterministic BLAKE3 frame capture)
+
+use ui/core
+use ui/text/bitmap
+use ui/layout
+use ui/render/sw
+use ui/inspect/fake_shell
+
+// --- Lifecycle ---
+fn ui_new (vp_w_px: i64, vp_h_px: i64) -> Ui effects(read,write,alloc)
+  return ui_core_new vp_w_px vp_h_px
+end
+
+fn ui_begin (u: Ui, vp_w_px: i64, vp_h_px: i64) -> i64 effects(read,write,alloc)
+  return ui_core_begin_frame u vp_w_px vp_h_px
+end
+
+fn ui_end (u: Ui) -> i64 effects(read,write,alloc,trap)
+  ui_layout_run u
+  return ui_core_commit_shown u
+end
+
+// --- Zero-Alloc Scratch Style Authoring ---
+fn ui_style_tmp (u: Ui) -> UiStyle effects(read,write)
+  s:UiStyle = u.tmp_style
+  ui_style_reset s
+  return s
+end
+
+fn ui_style (u: Ui, s: UiStyle) -> i64 effects(read,write,alloc)
+  return ui_core_intern_style u s
+end
+
+// --- Containers ---
+fn __ui_container_begin (u: Ui, kind: i64, name_p: i64, name_l: i64, style_id: i64, w_mode: i64, w_val: i64, h_mode: i64, h_val: i64) -> i64 effects(read,write,alloc)
+  cid = ui_id_push u name_p name_l
+  idx = ui_core_push_node u kind cid style_id w_mode w_val h_mode h_val 0 0 0 0
+  vec_push u.parent_stk idx
+  return idx
+end
+
+fn __ui_container_end (u: Ui) -> i64 effects(read,write)
+  ps:vec = u.parent_stk
+  if (vec_len ps) > 0
+    vec_pop ps
+  end
+  ui_id_pop u
+  return 0
+end
+
+fn ui_col_begin (u: Ui, name_p: i64, name_l: i64, style_id: i64, w_mode: i64, w_val: i64, h_mode: i64, h_val: i64) -> i64 effects(read,write,alloc)
+  return __ui_container_begin u UI_NODE_COL name_p name_l style_id w_mode w_val h_mode h_val
+end
+
+fn ui_col_end (u: Ui) -> i64 effects(read,write)
+  return __ui_container_end u
+end
+
+fn ui_row_begin (u: Ui, name_p: i64, name_l: i64, style_id: i64, w_mode: i64, w_val: i64, h_mode: i64, h_val: i64) -> i64 effects(read,write,alloc)
+  return __ui_container_begin u UI_NODE_ROW name_p name_l style_id w_mode w_val h_mode h_val
+end
+
+fn ui_row_end (u: Ui) -> i64 effects(read,write)
+  return __ui_container_end u
+end
+
+fn ui_stack_begin (u: Ui, name_p: i64, name_l: i64, style_id: i64, w_mode: i64, w_val: i64, h_mode: i64, h_val: i64) -> i64 effects(read,write,alloc)
+  return __ui_container_begin u UI_NODE_STACK name_p name_l style_id w_mode w_val h_mode h_val
+end
+
+fn ui_stack_end (u: Ui) -> i64 effects(read,write)
+  return __ui_container_end u
+end
+
+fn ui_scroll_begin (u: Ui, name_p: i64, name_l: i64, style_id: i64, w_mode: i64, w_val: i64, h_mode: i64, h_val: i64, scroll_y_fp: i64) -> i64 effects(read,write,alloc)
+  idx = __ui_container_begin u UI_NODE_SCROLL name_p name_l style_id w_mode w_val h_mode h_val
+  d:UiDecl = u.decl
+  sy:vec = d.scroll_y
+  sy[idx] = scroll_y_fp
+  return idx
+end
+
+fn ui_scroll_end (u: Ui) -> i64 effects(read,write)
+  return __ui_container_end u
+end
+
+fn ui_grid_begin (u: Ui, name_p: i64, name_l: i64, style_id: i64, w_mode: i64, w_val: i64, h_mode: i64, h_val: i64, cols: i64) -> i64 effects(read,write,alloc)
+  idx = __ui_container_begin u UI_NODE_GRID name_p name_l style_id w_mode w_val h_mode h_val
+  d:UiDecl = u.decl
+  gc:vec = d.grid_cols
+  gc[idx] = if cols > 0 then cols else 1 end
+  return idx
+end
+
+fn ui_grid_track (u: Ui, grid_node: i64, track_kind: i64, track_val: i64) -> i64 effects(read,write,alloc)
+  return ui_core_push_grid_track u grid_node track_kind track_val
+end
+
+fn ui_grid_end (u: Ui) -> i64 effects(read,write)
+  return __ui_container_end u
+end
+
+// --- Leaf Widgets ---
+fn ui_rect (u: Ui, name_p: i64, name_l: i64, style_id: i64, w_mode: i64, w_val: i64, h_mode: i64, h_val: i64) -> i64 effects(read,write,alloc)
+  cid = ui_id_child (ui_id_cur u) name_p name_l
+  return ui_core_push_node u UI_NODE_RECT cid style_id w_mode w_val h_mode h_val 0 0 0 0
+end
+
+fn ui_spacer (u: Ui, w_mode: i64, w_val: i64, h_mode: i64, h_val: i64) -> i64 effects(read,write,alloc)
+  d:UiDecl = u.decl
+  cid = ui_id_index (ui_id_cur u) (d.count + 900000)
+  return ui_core_push_node u UI_NODE_SPACER cid 0 w_mode w_val h_mode h_val 0 0 0 0
+end
+
+fn ui_text (u: Ui, name_p: i64, name_l: i64, style_id: i64, text_p: i64, text_l: i64) -> i64 effects(read,write,alloc)
+  cid = ui_id_child (ui_id_cur u) name_p name_l
+  return ui_core_push_node u UI_NODE_TEXT cid style_id UI_SIZE_HUG 0 UI_SIZE_HUG 0 text_p text_l 0 0
+end
+
+fn ui_msg_count (u: Ui) -> i64 effects(read)
+  q:UiMsgQueue = u.msgs
+  return q.count
+end
+
+fn ui_msg_clear (u: Ui) -> i64 effects(read,write)
+  q:UiMsgQueue = u.msgs
+  return ui_msg_queue_clear q
+end
+
+fn ui_was_clicked (u: Ui, node_id: i64) -> i64 effects(read)
+  q:UiMsgQueue = u.msgs
+  qids:vec = q.node_id
+  for i in 0..(q.count)
+    if qids[i] == node_id
+      return 1
+    end
+  end
+  return 0
+end
+
+// Declare an interactive button. Returns 1 if clicked by pending events, else 0.
+fn ui_button (u: Ui, name_p: i64, name_l: i64, style_id: i64, label_p: i64, label_l: i64, msg_tag: i64, msg_arg: i64) -> i64 effects(read,write,alloc)
+  cid = ui_id_child (ui_id_cur u) name_p name_l
+  ui_core_push_node u UI_NODE_BUTTON cid style_id UI_SIZE_HUG 0 UI_SIZE_HUG 0 label_p label_l msg_tag msg_arg
+  return ui_was_clicked u cid
+end
+
+// --- Hit Testing & UiEvent Dispatch ---
+fn ui_hit_test (u: Ui, x_fp: i64, y_fp: i64) -> i64 effects(read)
+  s:UiShown = u.shown
+  st:UiStyleTable = u.styles
+  n = s.count
+  if n <= 0; return -1; end
+
+  svis:vec = s.visible
+  sx:vec = s.x; sy:vec = s.y; sw:vec = s.w; sh:vec = s.h
+  scx:vec = s.clip_x; scy:vec = s.clip_y; scw:vec = s.clip_w; sch:vec = s.clip_h
+  ssi:vec = s.style_id
+  st_ov:vec = st.overlay; st_db:vec = st.draw_band
+
+  best = -1
+  best_rank = -1
+  for i in 0..n
+    if svis[i] == 0; continue; end
+    if (ui_rect_contains scx[i] scy[i] scw[i] sch[i] x_fp y_fp) == 0; continue; end
+    if (ui_rect_contains sx[i] sy[i] sw[i] sh[i] x_fp y_fp) == 0; continue; end
+    sid = ssi[i]
+    rank = (st_ov[sid] * 256 + st_db[sid]) * 65536 + i
+    if rank >= best_rank
+      best_rank = rank
+      best = i
+    end
+  end
+  return best
+end
+
+fn ui_hit_test_interactive (u: Ui, x_fp: i64, y_fp: i64) -> i64 effects(read)
+  s:UiShown = u.shown
+  st:UiStyleTable = u.styles
+  n = s.count
+  if n <= 0; return -1; end
+  svis:vec = s.visible; sk:vec = s.kind; smt:vec = s.msg_tag
+  sx:vec = s.x; sy:vec = s.y; sw:vec = s.w; sh:vec = s.h
+  scx:vec = s.clip_x; scy:vec = s.clip_y; scw:vec = s.clip_w; sch:vec = s.clip_h
+  ssi:vec = s.style_id
+  st_ov:vec = st.overlay; st_db:vec = st.draw_band
+
+  best = -1
+  best_rank = -1
+  for i in 0..n
+    if svis[i] == 0; continue; end
+    if sk[i] != UI_NODE_BUTTON && smt[i] == 0; continue; end
+    if (ui_rect_contains scx[i] scy[i] scw[i] sch[i] x_fp y_fp) == 0; continue; end
+    if (ui_rect_contains sx[i] sy[i] sw[i] sh[i] x_fp y_fp) == 0; continue; end
+    sid = ssi[i]
+    rank = (st_ov[sid] * 256 + st_db[sid]) * 65536 + i
+    if rank >= best_rank
+      best_rank = rank
+      best = i
+    end
+  end
+  return best
+end
+
+// Dispatch a `UiEvent` (from `ui/event`, `ui/platform/host`, or `UiFakeShell`) against `u.shown`.
+fn ui_handle_event (u: Ui, ev: UiEvent) -> i64 effects(read,write,alloc)
+  if u == 0 || ev == 0; return 0; end
+  k = ev.kind
+  if k == UI_EVT_MOUSE_MOVE || k == UI_EVT_MOUSE_DRAG
+    u.mouse_x = i64_from_f64 (ev.x * 64.0)
+    u.mouse_y = i64_from_f64 (ev.y * 64.0)
+    hit = ui_hit_test_interactive u u.mouse_x u.mouse_y
+    if hit >= 0
+      s:UiShown = u.shown
+      sids:vec = s.id
+      u.hover_id = sids[hit]
+    else
+      u.hover_id = UI_NO_KEY
+    end
+    return 1
+  elif k == UI_EVT_MOUSE_DOWN
+    u.mouse_x = i64_from_f64 (ev.x * 64.0)
+    u.mouse_y = i64_from_f64 (ev.y * 64.0)
+    u.mouse_down = 1
+    hit = ui_hit_test_interactive u u.mouse_x u.mouse_y
+    if hit >= 0
+      s:UiShown = u.shown
+      sids:vec = s.id
+      u.hover_id = sids[hit]
+      u.press_id = sids[hit]
+      u.focus_id = sids[hit]
+    else
+      u.press_id = UI_NO_KEY
+    end
+    return 1
+  elif k == UI_EVT_MOUSE_UP
+    u.mouse_x = i64_from_f64 (ev.x * 64.0)
+    u.mouse_y = i64_from_f64 (ev.y * 64.0)
+    u.mouse_down = 0
+    hit = ui_hit_test_interactive u u.mouse_x u.mouse_y
+    if hit >= 0
+      s:UiShown = u.shown
+      sids:vec = s.id
+      smt:vec = s.msg_tag
+      sma:vec = s.msg_arg
+      if sids[hit] == u.press_id && u.press_id != UI_NO_KEY
+        ui_msg_queue_push u.msgs smt[hit] sids[hit] sma[hit] ev.modifiers
+      end
+      u.hover_id = sids[hit]
+    end
+    u.press_id = UI_NO_KEY
+    return 1
+  elif k == UI_EVT_RESIZE
+    u.viewport_w = (if ev.width > 0 then ev.width else 1 end) * 64
+    u.viewport_h = (if ev.height > 0 then ev.height else 1 end) * 64
+    return 1
+  end
+  return 0
+end
+
+// Build GPU display list (Phase 4) and software-rasterize directly into `UiFramebuffer`.
+fn ui_render_sw (u: Ui, dl: UiSwDrawList, fb: UiFramebuffer, clear_rgba: i64) -> i64 effects(read,write,alloc,trap)
+  ui_build_draw_list u dl clear_rgba
+  d:UiDecl = u.decl
+  return ui_sw_rasterize fb dl d.text_buf clear_rgba
+end
+
+// =============================================================================
+// Headless Retained Harness (`UiHarness`, integrates `Ui` + `UiSwDrawList` + `UiFakeShell`)
+// =============================================================================
+
+struct UiHarness
+  shell:           UiFakeShell
+  ui:              Ui
+  dl:              UiSwDrawList
+  clear_rgba:      i64
+  last_allocs:     i64
+  max_warm_allocs: i64
+end
+
+fn ui_harness_new (w: i64, h: i64, clear_rgba: i64) -> UiHarness effects(read,write,alloc)
+  hr = alloc UiHarness
+  sh = ui_fake_shell_new w h
+  hr.shell = sh
+  hr.ui = ui_new sh.fb.width sh.fb.height
+  hr.dl = ui_sw_dl_new sh.fb.width sh.fb.height
+  hr.clear_rgba = clear_rgba
+  hr.last_allocs = 0
+  hr.max_warm_allocs = 0
+  return hr
+end
+
+fn ui_harness_begin (hr: UiHarness) -> Ui effects(read,write,alloc)
+  sh:UiFakeShell = hr.shell
+  u:Ui = hr.ui
+  // Drain any queued events from UiFakeShell into Ui before declaring the frame
+  q:UiEventQueue = sh.queue
+  while (ui_event_queue_len q) > 0
+    ev:UiEvent = ui_event_queue_pop q
+    sh.events_processed = sh.events_processed + 1
+    if ev.kind == UI_EVT_RESIZE
+      ui_fb_resize sh.fb ev.width ev.height
+    end
+    ui_handle_event u ev
+  end
+  ui_begin u sh.fb.width sh.fb.height
+  return u
+end
+
+fn ui_harness_end_and_render (hr: UiHarness) -> i64 effects(read,write,alloc,trap)
+  sh:UiFakeShell = hr.shell
+  u:Ui = hr.ui
+  ui_end u
+  exec_cnt = ui_render_sw u hr.dl sh.fb hr.clear_rgba
+  ui_fake_capture_frame sh
+  hr.last_allocs = u.frame_allocs
+  if sh.frames_presented >= 2 && u.frame_allocs > hr.max_warm_allocs
+    hr.max_warm_allocs = u.frame_allocs
+  end
+  ui_msg_clear u
+  return exec_cnt
+end
+
+fn ui_harness_click (hr: UiHarness, x_px: i64, y_px: i64) -> i64 effects(read,write,alloc)
+  sh:UiFakeShell = hr.shell
+  xf = f64_from_i64 x_px
+  yf = f64_from_i64 y_px
+  ui_fake_advance_ms sh 16
+  ui_fake_inject sh (ui_event_mouse UI_EVT_MOUSE_MOVE xf yf UI_BTN_LEFT 0)
+  ui_fake_inject sh (ui_event_mouse UI_EVT_MOUSE_DOWN xf yf UI_BTN_LEFT 0)
+  ui_fake_inject sh (ui_event_mouse UI_EVT_MOUSE_UP   xf yf UI_BTN_LEFT 0)
+  return 0
+end
+
+fn ui_harness_checksum_hex (hr: UiHarness) -> bytes effects(read)
+  sh:UiFakeShell = hr.shell
+  return sh.last_frame_hash
+end

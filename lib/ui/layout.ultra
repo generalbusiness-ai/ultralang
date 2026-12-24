@@ -1,0 +1,598 @@
+// UltraLang Native GUI Toolkit: Fixed-Point (1/64 pt) Layout Engine & Fenwick VList (RFD0033)
+// Pure UltraLang, zero OS FFI, zero recursion (flat reverse measure + forward arrange passes),
+// zero heap allocations on warm frames.
+//
+// Supports:
+//   - Containers: col, row, stack, scroll, grid (Fixed / Fr / Auto column tracks)
+//   - Sizing: UI_SIZE_HUG, UI_SIZE_FIXED, UI_SIZE_FILL + min_w/max_w/min_h/max_h
+//   - Alignment: pad_t/r/b/l, gap, align (START/CENTER/END/STRETCH), justify (START/CENTER/END/BETWEEN)
+//   - Virtualized list: UiVList backed by a 1/64-pt Fenwick tree (O(log N) seek/prefix/resize/push)
+
+use ui/core
+use ui/text/bitmap
+
+fn __ui_apply_minmax (v: i64, mn: i64, mx: i64) -> i64 effects(pure)
+  r = if v < mn then mn else v end
+  if mx > 0 && r > mx; r = mx; end
+  return if r > 0 then r else 0 end
+end
+
+// Resolve grid column widths (up to 64 columns) into `col_w[0..ncols-1]` (in 1/64 pt).
+fn __ui_resolve_grid_cols (d: UiDecl, l: UiLaid, node: i64, avail_w: i64, gap: i64, col_w: i64[]) -> i64 effects(read,write,alloc,trap)
+  gcols_v:vec = d.grid_cols
+  gto_v:vec = d.grid_track_off
+  gtc_v:vec = d.grid_track_cnt
+  tk_v:vec = d.track_kind
+  tv_v:vec = d.track_val
+  fc_v:vec = d.first_child
+  ns_v:vec = d.next_sib
+  mw_v:vec = l.meas_w
+
+  ncols = gcols_v[node]
+  if ncols <= 0; ncols = 1; end
+  if ncols > 64; ncols = 64; end
+  toff = gto_v[node]
+  tcnt = gtc_v[node]
+
+  // Pass 1: measure intrinsic content width per column (for AUTO tracks)
+  auto_w = array i64 64
+  for c in 0..ncols; auto_w[c] = 0; end
+  ch = fc_v[node]
+  ci = 0
+  while ch >= 0
+    col = ci % ncols
+    if mw_v[ch] > auto_w[col]
+      auto_w[col] = mw_v[ch]
+    end
+    ci += 1
+    ch = ns_v[ch]
+  end
+
+  // Pass 2: assign FIXED and AUTO tracks, sum FR weights
+  total_gap = if ncols > 1 then ((ncols - 1) * gap) else 0 end
+  used_w = total_gap
+  total_fr = 0
+  last_fr_col = -1
+  for c in 0..ncols
+    tk = if c < tcnt then tk_v[toff + c] else UI_TRACK_FR end
+    tv = if c < tcnt then tv_v[toff + c] else 1 end
+    if tk == UI_TRACK_FIXED
+      col_w[c] = if tv > 0 then tv else 0 end
+      used_w += col_w[c]
+    elif tk == UI_TRACK_AUTO
+      col_w[c] = auto_w[c]
+      used_w += col_w[c]
+    else
+      w_fr = if tv > 0 then tv else 1 end
+      col_w[c] = 0
+      total_fr += w_fr
+      last_fr_col = c
+    end
+  end
+
+  // Pass 3: distribute remaining space across FR tracks (exact integer remainder to last FR track)
+  if total_fr > 0
+    rem = if avail_w > used_w then (avail_w - used_w) else 0 end
+    dist = 0
+    for c in 0..ncols
+      tk = if c < tcnt then tk_v[toff + c] else UI_TRACK_FR end
+      tv = if c < tcnt then tv_v[toff + c] else 1 end
+      if tk == UI_TRACK_FR
+        w_fr = if tv > 0 then tv else 1 end
+        if c == last_fr_col
+          col_w[c] = if rem > dist then (rem - dist) else 0 end
+        else
+          share = (rem * w_fr) / total_fr
+          col_w[c] = share
+          dist += share
+        end
+      end
+    end
+  end
+  return ncols
+end
+
+// Phase 2: Measure (bottom-up) and Arrange (top-down) Decl -> Laid in 1/64 pt fixed-point units.
+fn ui_layout_run (u: Ui) -> i64 effects(read,write,alloc,trap)
+  d:UiDecl = u.decl
+  l:UiLaid = u.laid
+  st:UiStyleTable = u.styles
+  n = d.count
+  ui_laid_prepare l n
+  if n <= 0; return 0; end
+
+  dk:vec = d.kind
+  dpar:vec = d.parent
+  dfc:vec = d.first_child
+  dns:vec = d.next_sib
+  dsi:vec = d.style_id
+  dwm:vec = d.w_mode; dwv:vec = d.w_val
+  dhm:vec = d.h_mode; dhv:vec = d.h_val
+  dto:vec = d.text_off; dtl:vec = d.text_len
+  dgc:vec = d.grid_cols; dsy:vec = d.scroll_y
+  dtb:bytes = d.text_buf
+  dtp = bytes_ptr dtb
+
+  st_pt:vec = st.pad_t; st_pr:vec = st.pad_r; st_pb:vec = st.pad_b; st_pl:vec = st.pad_l
+  st_gap:vec = st.gap; st_al:vec = st.align; st_ju:vec = st.justify
+  st_minw:vec = st.min_w; st_minh:vec = st.min_h
+  st_maxw:vec = st.max_w; st_maxh:vec = st.max_h
+  st_fs:vec = st.font_scale
+
+  lmw:vec = l.meas_w; lmh:vec = l.meas_h
+  lx:vec = l.x; ly:vec = l.y; lw:vec = l.w; lh:vec = l.h
+  lch:vec = l.content_h; lsmy:vec = l.scroll_max_y
+
+  wh = array i64 2
+  col_w = array i64 64
+  row_h = array i64 64
+
+  // --- Pass 2A: Bottom-up intrinsic measurement (reverse index order: children before parents!) ---
+  i = n - 1
+  while i >= 0
+    k = dk[i]
+    sid = dsi[i]
+    px = st_pl[sid] + st_pr[sid]
+    py = st_pt[sid] + st_pb[sid]
+    gap = st_gap[sid]
+    mw = 0
+    mh = 0
+
+    if k == UI_NODE_TEXT || k == UI_NODE_BUTTON
+      ui_text_measure u.text_vtable (dtp + dto[i]) dtl[i] st_fs[sid] wh
+      mw = wh[0] + px
+      mh = wh[1] + py
+    elif k == UI_NODE_RECT || k == UI_NODE_SPACER
+      mw = px
+      mh = py
+    elif k == UI_NODE_COL || k == UI_NODE_SCROLL
+      ch = dfc[i]
+      cnt = 0
+      sum_h = 0
+      max_w = 0
+      while ch >= 0
+        if lmw[ch] > max_w; max_w = lmw[ch]; end
+        sum_h += lmh[ch]
+        cnt += 1
+        ch = dns[ch]
+      end
+      if cnt > 1; sum_h += (cnt - 1) * gap; end
+      mw = max_w + px
+      mh = sum_h + py
+      lch[i] = sum_h
+    elif k == UI_NODE_ROW
+      ch = dfc[i]
+      cnt = 0
+      sum_w = 0
+      max_h = 0
+      while ch >= 0
+        sum_w += lmw[ch]
+        if lmh[ch] > max_h; max_h = lmh[ch]; end
+        cnt += 1
+        ch = dns[ch]
+      end
+      if cnt > 1; sum_w += (cnt - 1) * gap; end
+      mw = sum_w + px
+      mh = max_h + py
+    elif k == UI_NODE_STACK
+      ch = dfc[i]
+      max_w = 0
+      max_h = 0
+      while ch >= 0
+        if lmw[ch] > max_w; max_w = lmw[ch]; end
+        if lmh[ch] > max_h; max_h = lmh[ch]; end
+        ch = dns[ch]
+      end
+      mw = max_w + px
+      mh = max_h + py
+    elif k == UI_NODE_GRID
+      ncols = dgc[i]
+      if ncols <= 0; ncols = 1; end
+      if ncols > 64; ncols = 64; end
+      for c in 0..ncols; col_w[c] = 0; end
+      gto_v:vec = d.grid_track_off; gtc_v:vec = d.grid_track_cnt
+      tk_v:vec = d.track_kind; tv_v:vec = d.track_val
+      toff = gto_v[i]; tcnt = gtc_v[i]
+      for c in 0..ncols
+        if c < tcnt && tk_v[toff + c] == UI_TRACK_FIXED
+          col_w[c] = tv_v[toff + c]
+        end
+      end
+      ch = dfc[i]
+      ci = 0
+      nrows = 0
+      for r in 0..64; row_h[r] = 0; end
+      while ch >= 0
+        col = ci % ncols
+        row = ci / ncols
+        if row < 64
+          if row + 1 > nrows; nrows = row + 1; end
+          if lmh[ch] > row_h[row]; row_h[row] = lmh[ch]; end
+        end
+        if !(col < tcnt && tk_v[toff + col] == UI_TRACK_FIXED)
+          if lmw[ch] > col_w[col]; col_w[col] = lmw[ch]; end
+        end
+        ci += 1
+        ch = dns[ch]
+      end
+      sum_cw = 0
+      for c in 0..ncols; sum_cw += col_w[c]; end
+      if ncols > 1; sum_cw += (ncols - 1) * gap; end
+      sum_rh = 0
+      for r in 0..nrows; sum_rh += row_h[r]; end
+      if nrows > 1; sum_rh += (nrows - 1) * gap; end
+      mw = sum_cw + px
+      mh = sum_rh + py
+    end
+
+    if dwm[i] == UI_SIZE_FIXED; mw = dwv[i]; end
+    if dhm[i] == UI_SIZE_FIXED; mh = dhv[i]; end
+    lmw[i] = __ui_apply_minmax mw st_minw[sid] st_maxw[sid]
+    lmh[i] = __ui_apply_minmax mh st_minh[sid] st_maxh[sid]
+    i -= 1
+  end
+
+  // --- Pass 2B: Top-down constraint placement (forward order: parents before children!) ---
+  for i in 0..n
+    sid = dsi[i]
+    if dpar[i] < 0
+      // Root node: size against viewport
+      rw = if dwm[i] == UI_SIZE_FILL then u.viewport_w elif dwm[i] == UI_SIZE_FIXED then dwv[i] else lmw[i] end
+      rh = if dhm[i] == UI_SIZE_FILL then u.viewport_h elif dhm[i] == UI_SIZE_FIXED then dhv[i] else lmh[i] end
+      lx[i] = 0
+      ly[i] = 0
+      lw[i] = __ui_apply_minmax rw st_minw[sid] st_maxw[sid]
+      lh[i] = __ui_apply_minmax rh st_minh[sid] st_maxh[sid]
+    end
+
+    k = dk[i]
+    inner_x = lx[i] + st_pl[sid]
+    inner_y = ly[i] + st_pt[sid]
+    inner_w = lw[i] - st_pl[sid] - st_pr[sid]
+    inner_h = lh[i] - st_pt[sid] - st_pb[sid]
+    if inner_w < 0; inner_w = 0; end
+    if inner_h < 0; inner_h = 0; end
+    gap = st_gap[sid]
+    al = st_al[sid]
+    ju = st_ju[sid]
+
+    if k == UI_NODE_COL || k == UI_NODE_SCROLL
+      // Count children, sum fixed/hug heights, count FILL children
+      cnt = 0
+      fill_cnt = 0
+      fixed_h = 0
+      ch = dfc[i]
+      while ch >= 0
+        cnt += 1
+        if dhm[ch] == UI_SIZE_FILL && k == UI_NODE_COL
+          fill_cnt += 1
+        else
+          fixed_h += lmh[ch]
+        end
+        ch = dns[ch]
+      end
+      total_gap = if cnt > 1 then ((cnt - 1) * gap) else 0 end
+      rem_h = if inner_h > (fixed_h + total_gap) then (inner_h - fixed_h - total_gap) else 0 end
+      fill_h = if fill_cnt > 0 then (rem_h / fill_cnt) else 0 end
+      fill_rem = if fill_cnt > 0 then (rem_h - (fill_h * fill_cnt)) else 0 end
+
+      // Compute justify start offset & extra gap
+      used_h = fixed_h + total_gap + (if fill_cnt > 0 then rem_h else 0 end)
+      cur_y = inner_y
+      step_gap = gap
+      if k == UI_NODE_SCROLL
+        smax = if used_h > inner_h then (used_h - inner_h) else 0 end
+        lsmy[i] = smax
+        sy = ui_clamp_i64 dsy[i] 0 smax
+        cur_y = inner_y - sy
+      else
+        if ju == UI_JUSTIFY_CENTER && inner_h > used_h
+          cur_y = inner_y + ((inner_h - used_h) / 2)
+        elif ju == UI_JUSTIFY_END && inner_h > used_h
+          cur_y = inner_y + (inner_h - used_h)
+        elif ju == UI_JUSTIFY_BETWEEN && cnt > 1 && inner_h > used_h
+          step_gap = gap + ((inner_h - used_h) / (cnt - 1))
+        end
+      end
+
+      ch = dfc[i]
+      fi = 0
+      while ch >= 0
+        csid = dsi[ch]
+        cw = if dwm[ch] == UI_SIZE_FILL || al == UI_ALIGN_STRETCH then inner_w else lmw[ch] end
+        cw = __ui_apply_minmax cw st_minw[csid] st_maxw[csid]
+        ch_h = lmh[ch]
+        if dhm[ch] == UI_SIZE_FILL && k == UI_NODE_COL
+          fi += 1
+          ch_h = fill_h + (if fi == fill_cnt then fill_rem else 0 end)
+          ch_h = __ui_apply_minmax ch_h st_minh[csid] st_maxh[csid]
+        end
+        cx = inner_x
+        if al == UI_ALIGN_CENTER && inner_w > cw
+          cx = inner_x + ((inner_w - cw) / 2)
+        elif al == UI_ALIGN_END && inner_w > cw
+          cx = inner_x + (inner_w - cw)
+        end
+        lx[ch] = cx
+        ly[ch] = cur_y
+        lw[ch] = cw
+        lh[ch] = ch_h
+        cur_y += ch_h + step_gap
+        ch = dns[ch]
+      end
+
+    elif k == UI_NODE_ROW
+      cnt = 0
+      fill_cnt = 0
+      fixed_w = 0
+      ch = dfc[i]
+      while ch >= 0
+        cnt += 1
+        if dwm[ch] == UI_SIZE_FILL
+          fill_cnt += 1
+        else
+          fixed_w += lmw[ch]
+        end
+        ch = dns[ch]
+      end
+      total_gap = if cnt > 1 then ((cnt - 1) * gap) else 0 end
+      rem_w = if inner_w > (fixed_w + total_gap) then (inner_w - fixed_w - total_gap) else 0 end
+      fill_w = if fill_cnt > 0 then (rem_w / fill_cnt) else 0 end
+      fill_rem = if fill_cnt > 0 then (rem_w - (fill_w * fill_cnt)) else 0 end
+
+      used_w = fixed_w + total_gap + (if fill_cnt > 0 then rem_w else 0 end)
+      cur_x = inner_x
+      step_gap = gap
+      if ju == UI_JUSTIFY_CENTER && inner_w > used_w
+        cur_x = inner_x + ((inner_w - used_w) / 2)
+      elif ju == UI_JUSTIFY_END && inner_w > used_w
+        cur_x = inner_x + (inner_w - used_w)
+      elif ju == UI_JUSTIFY_BETWEEN && cnt > 1 && inner_w > used_w
+        step_gap = gap + ((inner_w - used_w) / (cnt - 1))
+      end
+
+      ch = dfc[i]
+      fi = 0
+      while ch >= 0
+        csid = dsi[ch]
+        cw = lmw[ch]
+        if dwm[ch] == UI_SIZE_FILL
+          fi += 1
+          cw = fill_w + (if fi == fill_cnt then fill_rem else 0 end)
+          cw = __ui_apply_minmax cw st_minw[csid] st_maxw[csid]
+        end
+        ch_h = if dhm[ch] == UI_SIZE_FILL || al == UI_ALIGN_STRETCH then inner_h else lmh[ch] end
+        ch_h = __ui_apply_minmax ch_h st_minh[csid] st_maxh[csid]
+        cy = inner_y
+        if al == UI_ALIGN_CENTER && inner_h > ch_h
+          cy = inner_y + ((inner_h - ch_h) / 2)
+        elif al == UI_ALIGN_END && inner_h > ch_h
+          cy = inner_y + (inner_h - ch_h)
+        end
+        lx[ch] = cur_x
+        ly[ch] = cy
+        lw[ch] = cw
+        lh[ch] = ch_h
+        cur_x += cw + step_gap
+        ch = dns[ch]
+      end
+
+    elif k == UI_NODE_STACK
+      ch = dfc[i]
+      while ch >= 0
+        csid = dsi[ch]
+        cw = if dwm[ch] == UI_SIZE_FILL || al == UI_ALIGN_STRETCH then inner_w else lmw[ch] end
+        ch_h = if dhm[ch] == UI_SIZE_FILL || al == UI_ALIGN_STRETCH then inner_h else lmh[ch] end
+        cw = __ui_apply_minmax cw st_minw[csid] st_maxw[csid]
+        ch_h = __ui_apply_minmax ch_h st_minh[csid] st_maxh[csid]
+        cx = inner_x
+        cy = inner_y
+        if ju == UI_JUSTIFY_CENTER && inner_w > cw; cx = inner_x + ((inner_w - cw) / 2);
+        elif ju == UI_JUSTIFY_END && inner_w > cw; cx = inner_x + (inner_w - cw); end
+        if al == UI_ALIGN_CENTER && inner_h > ch_h; cy = inner_y + ((inner_h - ch_h) / 2);
+        elif al == UI_ALIGN_END && inner_h > ch_h; cy = inner_y + (inner_h - ch_h); end
+        lx[ch] = cx; ly[ch] = cy; lw[ch] = cw; lh[ch] = ch_h
+        ch = dns[ch]
+      end
+
+    elif k == UI_NODE_GRID
+      ncols = __ui_resolve_grid_cols d l i inner_w gap col_w
+      for r in 0..64; row_h[r] = 0; end
+      ch = dfc[i]
+      ci = 0
+      while ch >= 0
+        row = ci / ncols
+        if row < 64 && lmh[ch] > row_h[row]
+          row_h[row] = lmh[ch]
+        end
+        ci += 1
+        ch = dns[ch]
+      end
+      // Place each child into its (col, row) cell
+      ch = dfc[i]
+      ci = 0
+      while ch >= 0
+        col = ci % ncols
+        row = ci / ncols
+        cell_x = inner_x
+        for c in 0..col; cell_x += col_w[c] + gap; end
+        cell_y = inner_y
+        r_lim = if row < 64 then row else 64 end
+        for r in 0..r_lim; cell_y += row_h[r] + gap; end
+        cell_w = col_w[col]
+        cell_h = if row < 64 then row_h[row] else lmh[ch] end
+        csid = dsi[ch]
+        cw = if dwm[ch] == UI_SIZE_HUG || dwm[ch] == UI_SIZE_FIXED then (ui_min_i64 lmw[ch] cell_w) else cell_w end
+        ch_h = if dhm[ch] == UI_SIZE_FILL || al == UI_ALIGN_STRETCH then cell_h else lmh[ch] end
+        cw = __ui_apply_minmax cw st_minw[csid] st_maxw[csid]
+        ch_h = __ui_apply_minmax ch_h st_minh[csid] st_maxh[csid]
+        lx[ch] = cell_x
+        ly[ch] = cell_y
+        lw[ch] = cw
+        lh[ch] = ch_h
+        ci += 1
+        ch = dns[ch]
+      end
+    end
+  end
+  return n
+end
+
+// =============================================================================
+// Fenwick-Tree Virtualized List (`UiVList`, 1/64 pt fixed-point units)
+// O(log N) prefix sum, O(log N) binary-lifting seek, O(log N) resize & push.
+// =============================================================================
+
+struct UiVList
+  count:   i64
+  cap:     i64
+  total_h: i64   // total height in 1/64 pt
+  heights: i64   // vec<i64> (0-indexed item heights in 1/64 pt)
+  bit:     i64   // vec<i64> (1-indexed Fenwick tree of length cap + 1)
+end
+
+fn ui_vlist_new (cap: i64) -> UiVList effects(read,write,alloc)
+  c = if cap > 8 then cap else 8 end
+  vl = alloc UiVList
+  vl.count = 0
+  vl.cap = c
+  vl.total_h = 0
+  h = vec_new c
+  b = vec_new (c + 1)
+  for i in 0..(c + 1)
+    vec_push b 0
+  end
+  vl.heights = h
+  vl.bit = b
+  return vl
+end
+
+fn __ui_vlist_bit_add (vl: UiVList, idx1: i64, delta: i64) -> i64 effects(read,write)
+  b:vec = vl.bit
+  lim = vl.cap
+  i = idx1
+  while i <= lim
+    b[i] = b[i] + delta
+    i = i + (i & (0 - i))
+  end
+  return 0
+end
+
+fn __ui_vlist_grow (vl: UiVList) -> i64 effects(read,write,alloc)
+  new_cap = vl.cap * 2
+  nb = vec_new (new_cap + 1)
+  for i in 0..(new_cap + 1)
+    vec_push nb 0
+  end
+  vl.bit = nb
+  vl.cap = new_cap
+  h:vec = vl.heights
+  for i in 0..(vl.count)
+    __ui_vlist_bit_add vl (i + 1) h[i]
+  end
+  return 0
+end
+
+// Append an item of height `h_fp` (1/64 pt) in O(log N).
+fn ui_vlist_push (vl: UiVList, h_fp: i64) -> i64 effects(read,write,alloc)
+  hv = if h_fp > 0 then h_fp else 0 end
+  if vl.count >= vl.cap
+    __ui_vlist_grow vl
+  end
+  vec_push vl.heights hv
+  vl.count = vl.count + 1
+  vl.total_h = vl.total_h + hv
+  __ui_vlist_bit_add vl vl.count hv
+  return vl.count - 1
+end
+
+// Update item `idx` height to `new_h_fp` (1/64 pt) in O(log N).
+fn ui_vlist_set_height (vl: UiVList, idx: i64, new_h_fp: i64) -> i64 effects(read,write)
+  if idx < 0 || idx >= vl.count; return 0; end
+  hv = if new_h_fp > 0 then new_h_fp else 0 end
+  h:vec = vl.heights
+  delta = hv - h[idx]
+  if delta == 0; return 0; end
+  h[idx] = hv
+  vl.total_h = vl.total_h + delta
+  __ui_vlist_bit_add vl (idx + 1) delta
+  return 1
+end
+
+// Prepend an item of height `h_fp` at index 0 (shifts heights and rebuilds BIT in O(N)).
+fn ui_vlist_prepend (vl: UiVList, h_fp: i64) -> i64 effects(read,write,alloc)
+  hv = if h_fp > 0 then h_fp else 0 end
+  if vl.count >= vl.cap
+    __ui_vlist_grow vl
+  end
+  h:vec = vl.heights
+  vec_push h 0
+  i = vl.count
+  while i > 0
+    h[i] = h[i - 1]
+    i -= 1
+  end
+  h[0] = hv
+  vl.count = vl.count + 1
+  vl.total_h = vl.total_h + hv
+  b:vec = vl.bit
+  for j in 0..(vl.cap + 1); b[j] = 0; end
+  for j in 0..(vl.count)
+    __ui_vlist_bit_add vl (j + 1) h[j]
+  end
+  return 0
+end
+
+// Exact Y offset (sum of heights `[0..idx)`) in O(log N).
+fn ui_vlist_offset_of (vl: UiVList, idx: i64) -> i64 effects(read)
+  if idx <= 0; return 0; end
+  i = if idx > vl.count then vl.count else idx end
+  b:vec = vl.bit
+  sum = 0
+  while i > 0
+    sum += b[i]
+    i = i - (i & (0 - i))
+  end
+  return sum
+end
+
+// O(log N) binary-lifting seek: returns the first item index whose bottom > `y_fp`
+// (or `vl.count` if `y_fp >= vl.total_h`).
+fn ui_vlist_seek (vl: UiVList, y_fp: i64) -> i64 effects(read)
+  if y_fp <= 0 || vl.count <= 0; return 0; end
+  if y_fp >= vl.total_h; return vl.count; end
+  b:vec = vl.bit
+  n = vl.count
+  // Highest power of two <= n
+  step = 1
+  while (step << 1) <= n
+    step = step << 1
+  end
+  pos = 0
+  acc = 0
+  while step > 0
+    nxt = pos + step
+    if nxt <= n && (acc + b[nxt]) <= y_fp
+      acc += b[nxt]
+      pos = nxt
+    end
+    step = step >> 1
+  end
+  return pos
+end
+
+// Compute visible item range `[out_range[0] .. out_range[1])` for `[scroll_y_fp, scroll_y_fp + view_h_fp)` in O(log N).
+fn ui_vlist_visible_range (vl: UiVList, scroll_y_fp: i64, view_h_fp: i64, out_range: i64[]) -> i64 effects(read,write)
+  if vl.count <= 0 || view_h_fp <= 0
+    out_range[0] = 0
+    out_range[1] = 0
+    return 0
+  end
+  sy = if scroll_y_fp > 0 then scroll_y_fp else 0 end
+  first = ui_vlist_seek vl sy
+  last_inc = ui_vlist_seek vl (sy + view_h_fp - 1)
+  end_ex = if last_inc < vl.count then (last_inc + 1) else vl.count end
+  out_range[0] = first
+  out_range[1] = end_ex
+  return end_ex - first
+end

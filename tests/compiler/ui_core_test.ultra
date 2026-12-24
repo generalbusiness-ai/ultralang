@@ -1,0 +1,456 @@
+// UltraLang Native GUI Toolkit: Headless M1/M2 Core Verification Suite (RFD0033)
+// Pure UltraLang, zero OS FFI, zero network, deterministic across every platform.
+
+use ui/core
+use ui/text/bitmap
+use ui/layout
+use ui/render/sw
+use ui/inspect/fake_shell
+use ui/inspect/png
+use ui/ui
+
+// Custom UiBitmapTextVtable callbacks for vtable seam test (12 pt/char, 20 pt line height)
+fn custom_vt_measure_w (ctx: i64, text_p: i64, text_l: i64, font_scale: i64) -> i64 effects(read)
+  if text_p == 0 || text_l <= 0; return 0; end
+  return text_l * (12 * font_scale * 64) + ctx
+end
+
+fn custom_vt_line_h (ctx: i64, font_scale: i64) -> i64 effects(pure)
+  if ctx < -999999; return 0; end
+  return 20 * font_scale * 64
+end
+
+fn eq_bytes (a: bytes, b: bytes) -> i64 effects(read)
+  la = bytes_len a
+  if la != (bytes_len b); return 0; end
+  pa = bytes_ptr a
+  pb = bytes_ptr b
+  for i in 0..la
+    if (ptr_read_u8 pa i) != (ptr_read_u8 pb i); return 0; end
+  end
+  return 1
+end
+
+// Build a realistic dashboard scene inside `hr` with memoized sidebar, interactive button, & overlay badge.
+fn build_demo_scene (hr: UiHarness, counter: i64, sidebar_rev: i64, out_clicked: i64[]) -> i64 effects(read,write,alloc,trap)
+  u = ui_harness_begin hr
+
+  s = ui_style_tmp u
+  s.bg = ui_rgb 18 22 30
+  ui_style_set_pad s 8
+  s.gap = ui_pt 8
+  sid_root = ui_style u s
+
+  s = ui_style_tmp u
+  s.bg = ui_rgb 30 38 54
+  s.radius = ui_pt 6
+  s.border_w = ui_pt 1
+  s.border_color = ui_rgb 70 90 120
+  ui_style_set_pad_xy s 8 4
+  s.gap = ui_pt 8
+  s.align = UI_ALIGN_CENTER
+  sid_hdr = ui_style u s
+
+  s = ui_style_tmp u
+  s.text_color = ui_rgb 240 245 255
+  sid_title = ui_style u s
+
+  s = ui_style_tmp u
+  s.gap = ui_pt 8
+  sid_body = ui_style u s
+
+  s = ui_style_tmp u
+  s.bg = ui_rgb 24 30 42
+  s.radius = ui_pt 4
+  ui_style_set_pad s 6
+  s.gap = ui_pt 4
+  sid_side = ui_style u s
+
+  s = ui_style_tmp u
+  s.bg = ui_rgb 50 120 220
+  s.border_color = ui_rgb 120 180 255
+  s.border_w = ui_pt 1
+  s.radius = ui_pt 4
+  s.text_color = ui_rgb 255 255 255
+  ui_style_set_pad_xy s 8 4
+  sid_btn = ui_style u s
+
+  s = ui_style_tmp u
+  s.bg = ui_rgba 230 80 90 255
+  s.radius = ui_pt 3
+  s.overlay = 1
+  s.draw_band = 200
+  sid_badge = ui_style u s
+
+  ui_col_begin u "root" 4 sid_root UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_row_begin u "hdr" 3 sid_hdr UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 32)
+      ui_text u "ttl" 3 sid_title "UltraUI" 7
+    ui_row_end u
+
+    ui_row_begin u "body" 4 sid_body UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      if (ui_begin_memo u "sidebar" 7 sidebar_rev) != 0
+        ui_col_begin u "sb_col" 6 sid_side UI_SIZE_FIXED (ui_pt 64) UI_SIZE_FILL 0
+          ui_text u "s0" 2 sid_title "Nav" 3
+          ui_text u "s1" 2 sid_title "Log" 3
+        ui_col_end u
+        ui_end_memo u
+      end
+
+      ui_col_begin u "main" 4 sid_body UI_SIZE_FILL 0 UI_SIZE_FILL 0
+        clicked = ui_button u "inc" 3 sid_btn "Click" 5 42 counter
+        out_clicked[0] = clicked
+        ui_rect u "badge" 5 sid_badge UI_SIZE_FIXED (ui_pt 20) UI_SIZE_FIXED (ui_pt 12)
+      ui_col_end u
+    ui_row_end u
+  ui_col_end u
+
+  return ui_harness_end_and_render hr
+end
+
+test ui_abi_structs_and_geometry
+  assert (sizeof UiQuadInst)   == 80 && (alignof UiQuadInst)   == 16
+  assert (sizeof UiGlyphInst)  == 32 && (alignof UiGlyphInst)  == 8
+  assert (sizeof UiStrokeInst) == 64 && (alignof UiStrokeInst) == 16
+  assert (sizeof UiTriInst)    == 64 && (alignof UiTriInst)    == 16
+  assert (sizeof UiImageInst)  == 64 && (alignof UiImageInst)  == 16
+  assert (sizeof UiTextRun)    == 64 && (alignof UiTextRun)    == 16
+  assert (sizeof UiIconRun)    == 48 && (alignof UiIconRun)    == 16
+  assert (sizeof UiClipRect)   == 32 && (alignof UiClipRect)   == 16
+
+  // Geometry helpers: inset, intersect, split_left/top, snapped_edge, mix_srgb
+  r = ui_rect_new (ui_pt 10) (ui_pt 20) (ui_pt 100) (ui_pt 80)
+  ins = ui_insets_xy (ui_pt 5) (ui_pt 10)
+  ri = ui_rect_inset r ins
+  assert ri.x == (ui_pt 15) && ri.y == (ui_pt 30) && ri.w == (ui_pt 90) && ri.h == (ui_pt 60)
+
+  rb = ui_rect_new (ui_pt 50) (ui_pt 50) (ui_pt 100) (ui_pt 100)
+  rx = ui_rect_intersect r rb
+  assert rx.x == (ui_pt 50) && rx.y == (ui_pt 50) && rx.w == (ui_pt 60) && rx.h == (ui_pt 50)
+
+  rest = ui_rect_new 0 0 0 0
+  left = ui_rect_split_left r (ui_pt 30) rest
+  assert left.w == (ui_pt 30) && rest.x == (ui_pt 40) && rest.w == (ui_pt 70)
+  top = ui_rect_split_top r (ui_pt 25) rest
+  assert top.h == (ui_pt 25) && rest.y == (ui_pt 45) && rest.h == (ui_pt 55)
+
+  // Snap to 1x (64) and 2x Retina (128) pixel grid
+  assert (ui_snapped_edge 96 64) == 128
+  assert (ui_snapped_edge 96 128) == 96
+
+  // Color sRGB mix
+  cm = ui_color_mix_srgb (ui_rgb 0 0 200) (ui_rgb 200 100 0) 128
+  assert (ui_color_r cm) == 100 && (ui_color_g cm) == 50 && (ui_color_b cm) == 100
+end
+
+test ui_hierarchical_id_and_style_interning
+  r = ui_id_root
+  id_a1 = ui_id_child r "alpha" 5
+  id_a2 = ui_id_child r "alpha" 5
+  id_b  = ui_id_child r "beta" 4
+  id_ab = ui_id_child id_a1 "beta" 4
+  id_ba = ui_id_child id_b "alpha" 5
+  id_c0 = ui_id_child r "0" 1
+  id_i0 = ui_id_index r 0
+  assert id_a1 != 0 && id_a1 == id_a2
+  assert id_a1 != id_b
+  assert id_ab != id_ba
+  assert id_c0 != id_i0
+
+  u_id = ui_new 100 100
+  assert (ui_id_cur u_id) == r
+  p1 = ui_id_push u_id "panel" 5
+  p2 = ui_id_push_index u_id 3
+  assert p1 != r && p2 != p1 && (ui_id_cur u_id) == p2
+  ui_id_pop u_id
+  assert (ui_id_cur u_id) == p1
+  ui_id_pop u_id
+  assert (ui_id_cur u_id) == r
+
+  ui_begin u_id 100 100
+  s = ui_style_tmp u_id
+  s.bg = ui_rgb 10 20 30
+  s.radius = ui_pt 4
+  sid1 = ui_style u_id s
+  s = ui_style_tmp u_id
+  s.bg = ui_rgb 10 20 30
+  s.radius = ui_pt 4
+  sid2 = ui_style u_id s
+  s = ui_style_tmp u_id
+  s.bg = ui_rgb 10 20 31
+  s.radius = ui_pt 4
+  sid3 = ui_style u_id s
+  assert sid1 == sid2 && sid1 != sid3
+end
+
+test ui_layout_col_row_stack_scroll_grid
+  u_lay = ui_new 200 120
+  ui_begin u_lay 200 120
+  s = ui_style_tmp u_lay
+  ui_style_set_pad s 10
+  s.gap = ui_pt 10
+  sid_col = ui_style u_lay s
+
+  s = ui_style_tmp u_lay
+  s.gap = ui_pt 6
+  s.align = UI_ALIGN_CENTER
+  sid_row = ui_style u_lay s
+
+  s = ui_style_tmp u_lay
+  s.min_w = ui_pt 40
+  s.max_w = ui_pt 60
+  sid_clamp = ui_style u_lay s
+
+  ui_col_begin u_lay "root" 4 sid_col UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    n_top = ui_rect u_lay "top" 3 0 UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 30)
+    n_row = ui_row_begin u_lay "row" 3 sid_row UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      n_r0 = ui_rect u_lay "r0" 2 0 UI_SIZE_FIXED (ui_pt 50) UI_SIZE_FIXED (ui_pt 20)
+      n_r1 = ui_rect u_lay "r1" 2 0 UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 40)
+      n_r2 = ui_rect u_lay "r2" 2 sid_clamp UI_SIZE_FIXED (ui_pt 20) UI_SIZE_FIXED (ui_pt 20)
+    ui_row_end u_lay
+  ui_col_end u_lay
+  ui_end u_lay
+
+  l:UiLaid = u_lay.laid
+  lx:vec = l.x; ly:vec = l.y; lw:vec = l.w; lh:vec = l.h
+  assert lx[n_top] == (ui_pt 10) && ly[n_top] == (ui_pt 10) && lw[n_top] == (ui_pt 180) && lh[n_top] == (ui_pt 30)
+  assert lx[n_row] == (ui_pt 10) && ly[n_row] == (ui_pt 50) && lw[n_row] == (ui_pt 180) && lh[n_row] == (ui_pt 60)
+  assert lw[n_r0] == (ui_pt 50) && lw[n_r1] == (ui_pt 78) && lw[n_r2] == (ui_pt 40)
+  assert ly[n_r0] == (ui_pt 70) && ly[n_r1] == (ui_pt 60) && lx[n_r1] == (ui_pt 66) && lx[n_r2] == (ui_pt 150)
+
+  // Grid with Fixed(40) + Fr(1) + Fr(2) + Auto(30)
+  u_grid = ui_new 200 100
+  ui_begin u_grid 200 100
+  s = ui_style_tmp u_grid
+  s.gap = ui_pt 10
+  sid_g = ui_style u_grid s
+  gn = ui_grid_begin u_grid "g" 1 sid_g UI_SIZE_FILL 0 UI_SIZE_FILL 0 4
+  ui_grid_track u_grid gn UI_TRACK_FIXED (ui_pt 40)
+  ui_grid_track u_grid gn UI_TRACK_FR 1
+  ui_grid_track u_grid gn UI_TRACK_FR 2
+  ui_grid_track u_grid gn UI_TRACK_AUTO 0
+    g0 = ui_rect u_grid "g0" 2 0 UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 20)
+    g1 = ui_rect u_grid "g1" 2 0 UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 25)
+    g2 = ui_rect u_grid "g2" 2 0 UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 15)
+    g3 = ui_rect u_grid "g3" 2 0 UI_SIZE_FIXED (ui_pt 30) UI_SIZE_FIXED (ui_pt 20)
+    g4 = ui_rect u_grid "g4" 2 0 UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 10)
+  ui_grid_end u_grid
+  ui_end u_grid
+  lg:UiLaid = u_grid.laid
+  glx:vec = lg.x; gly:vec = lg.y; glw:vec = lg.w
+  assert glw[g0] == (ui_pt 40) && glw[g3] == (ui_pt 30)
+  assert (glw[g1] + glw[g2]) == (ui_pt 100) && glw[g2] > glw[g1] * 2 - 2 && glw[g2] < glw[g1] * 2 + 2
+  assert gly[g4] == (ui_pt 35) && glx[g4] == 0
+
+  // Stack (centered) + Scroll (offset + scroll_max_y + child clipping)
+  u_ss = ui_new 100 50
+  ui_begin u_ss 100 50
+  s = ui_style_tmp u_ss
+  s.align = UI_ALIGN_CENTER
+  s.justify = UI_JUSTIFY_CENTER
+  sid_stk = ui_style u_ss s
+  ui_stack_begin u_ss "stk" 3 sid_stk UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    st_ch = ui_rect u_ss "mid" 3 0 UI_SIZE_FIXED (ui_pt 20) UI_SIZE_FIXED (ui_pt 10)
+    sc_n = ui_scroll_begin u_ss "scr" 3 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0 (ui_pt 30)
+      sc0 = ui_rect u_ss "i0" 2 0 UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 40)
+      sc1 = ui_rect u_ss "i1" 2 0 UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 40)
+      sc2 = ui_rect u_ss "i2" 2 0 UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 40)
+    ui_scroll_end u_ss
+  ui_stack_end u_ss
+  ui_end u_ss
+  ls:UiLaid = u_ss.laid
+  slx:vec = ls.x; sly:vec = ls.y; lsmy:vec = ls.scroll_max_y
+  shs:UiShown = u_ss.shown
+  svis:vec = shs.visible
+  assert slx[st_ch] == (ui_pt 40) && sly[st_ch] == (ui_pt 20)
+  assert lsmy[sc_n] == (ui_pt 70) && sly[sc0] == (ui_pt -30) && sly[sc1] == (ui_pt 10) && sly[sc2] == (ui_pt 50)
+  assert svis[sc0] == 1 && svis[sc1] == 1 && svis[sc2] == 0
+end
+
+test ui_vlist_fenwick_tree
+  vl = ui_vlist_new 32
+  for i in 0..200
+    h_pt = 20 + ((i % 3) * 10)
+    ui_vlist_push vl (ui_pt h_pt)
+  end
+  assert vl.count == 200 && vl.total_h == (ui_pt 5990)
+  assert (ui_vlist_offset_of vl 0) == 0 && (ui_vlist_offset_of vl 3) == (ui_pt 90)
+  assert (ui_vlist_seek vl 0) == 0
+  assert (ui_vlist_seek vl (ui_pt 19)) == 0
+  assert (ui_vlist_seek vl (ui_pt 20)) == 1
+  assert (ui_vlist_seek vl (ui_pt 89)) == 2
+  assert (ui_vlist_seek vl (ui_pt 90)) == 3
+
+  ui_vlist_set_height vl 1 (ui_pt 50)
+  assert vl.total_h == (ui_pt 6010) && (ui_vlist_offset_of vl 3) == (ui_pt 110) && (ui_vlist_seek vl (ui_pt 109)) == 2
+
+  vr = array i64 2
+  ui_vlist_visible_range vl (ui_pt 110) (ui_pt 90) vr
+  assert vr[0] == 3 && vr[1] == 6
+
+  ui_vlist_prepend vl (ui_pt 10)
+  assert vl.count == 201 && (ui_vlist_offset_of vl 1) == (ui_pt 10)
+  assert (ui_vlist_seek vl (ui_pt 5)) == 0 && (ui_vlist_seek vl (ui_pt 10)) == 1
+end
+
+test ui_sw_rasterizer_primitives_blend_clip_bands
+  sw = ui_fb_new 64 64
+  dl = ui_sw_dl_new 64 64
+  empty_tb = bytes_new 16
+  bg_col = ui_rgb 0 0 255
+
+  c0 = ui_sw_dl_intern_clip dl 0 0 64 64 0
+  c0_dup = ui_sw_dl_intern_clip dl 0 0 64 64 0
+  c_clip = ui_sw_dl_intern_clip dl 10 10 20 20 6
+  assert c0 == 0 && c0_dup == 0 && c_clip == 1 && dl.clip_cnt == 2
+
+  // Src-over 128/255 red over blue bg
+  ui_sw_dl_emit_quad dl UI_LAYER_BASE 50 c0 2 2 10 10 0 (ui_rgba 255 0 0 128) 0 0
+  // DrawBand ascending: band 20 green emitted BEFORE band 5 red -> band 20 green wins
+  ui_sw_dl_emit_quad dl UI_LAYER_BASE 20 c0 40 2 8 8 0 (ui_rgb 0 255 0) 0 0
+  ui_sw_dl_emit_quad dl UI_LAYER_BASE 5  c0 40 2 8 8 0 (ui_rgb 255 0 0) 0 0
+  // 2-layer base vs overlay: overlay band 0 emitted BEFORE base band 255 -> overlay yellow wins
+  ui_sw_dl_emit_quad dl UI_LAYER_OVERLAY 0   c0 50 2 8 8 0 (ui_rgb 255 255 0) 0 0
+  ui_sw_dl_emit_quad dl UI_LAYER_BASE    255 c0 50 2 8 8 0 (ui_rgb 0 255 255) 0 0
+
+  // Rounded rect with radius=6 and 2px white border at (10,20,20,20)
+  ui_sw_dl_emit_quad dl UI_LAYER_BASE 10 c0 10 20 20 20 6 (ui_rgb 200 100 50) 2 (ui_rgb 255 255 255)
+  // 1px line & 2px line
+  ui_sw_dl_emit_line dl UI_LAYER_BASE 10 c0 2 45 12 45 1 (ui_rgb 255 255 255)
+  ui_sw_dl_emit_line dl UI_LAYER_BASE 10 c0 2 50 12 50 2 (ui_rgb 0 255 0)
+  // Quarter arc (0..90 deg) centered at (48,48) radius 8
+  ui_sw_dl_emit_arc dl UI_LAYER_BASE 10 c0 48 48 8 0 90 0 (ui_rgb 255 128 0)
+  // Filled triangle (20,45), (34,45), (27,58)
+  ui_sw_dl_emit_tri dl UI_LAYER_BASE 10 c0 20 45 34 45 27 58 (ui_rgb 180 40 220)
+  // Rounded-rect clipped fill (clip = 10,10,20,20 r=6)
+  ui_sw_dl_emit_quad dl UI_LAYER_BASE 30 c_clip 0 0 64 64 0 (ui_rgb 10 200 10) 0 0
+  // Icon glyph
+  ui_sw_dl_emit_icon dl UI_LAYER_BASE 40 c0 2 24 1 UI_ICON_CHECK (ui_rgb 255 255 255)
+
+  gpu:UiFrameBuffers = dl.gpu
+  assert (bytes_len gpu.quads)     == gpu.quad_count * 80
+  assert (bytes_len gpu.strokes)   == gpu.stroke_count * 64
+  assert (bytes_len gpu.tris)      == gpu.tri_count * 64
+  assert (bytes_len gpu.icon_runs) == gpu.icon_run_count * 48
+  assert (bytes_len gpu.clips)     == gpu.clip_count * 32
+
+  ui_sw_rasterize sw dl empty_tb bg_col
+
+  p_blend = ui_fb_get_pixel sw 5 5
+  assert (ui_color_r p_blend) == 128 && (ui_color_g p_blend) == 0 && (ui_color_b p_blend) == 127 && (ui_color_a p_blend) == 255
+  assert (ui_fb_get_pixel sw 44 5) == (ui_rgb 0 255 0)
+  assert (ui_fb_get_pixel sw 54 5) == (ui_rgb 255 255 0)
+  assert (ui_fb_get_pixel sw 29 10) == bg_col
+  assert (ui_fb_get_pixel sw 20 20) == (ui_rgb 10 200 10)
+  assert (ui_fb_get_pixel sw 29 39) == bg_col && (ui_fb_get_pixel sw 20 39) == (ui_rgb 255 255 255)
+  assert (ui_fb_get_pixel sw 7 45) == (ui_rgb 255 255 255) && (ui_fb_get_pixel sw 7 44) == bg_col
+  assert (ui_fb_get_pixel sw 7 50) == (ui_rgb 0 255 0)
+  assert (ui_fb_get_pixel sw 51 51) == (ui_rgb 255 128 0) && (ui_fb_get_pixel sw 45 45) == bg_col
+  assert (ui_fb_get_pixel sw 27 49) == (ui_rgb 180 40 220) && (ui_fb_get_pixel sw 20 58) == bg_col
+end
+
+test ui_bitmap_font_and_text_vtable
+  sp_lit = 0
+  for r_y in 0..16
+    for c_x in 0..8
+      sp_lit += ui_bitmap_glyph_pixel 32 c_x r_y
+    end
+  end
+  assert sp_lit == 0
+
+  for ch in 33..127
+    lit = 0
+    for r_y in 0..16
+      for c_x in 0..8
+        lit += ui_bitmap_glyph_pixel ch c_x r_y
+      end
+    end
+    assert lit > 0
+  end
+
+  wh = array i64 2
+  ui_text_measure 0 "Hi\nWorld" 8 1 wh
+  assert wh[0] == (ui_pt 40) && wh[1] == (ui_pt 32)
+
+  vt = alloc UiBitmapTextVtable
+  vt.ctx = 0
+  vt.measure_w_fn = fn_ref custom_vt_measure_w
+  vt.line_h_fn = fn_ref custom_vt_line_h
+  ui_text_measure vt "Hi\nWorld" 8 1 wh
+  assert wh[0] == (ui_pt 60) && wh[1] == (ui_pt 40)
+
+  sw_txt = ui_fb_new 40 24
+  ui_fb_clear sw_txt (ui_rgb 0 0 0)
+  ui_sw_draw_text sw_txt "A" 1 4 2 1 (ui_rgb 255 255 255) 0 0 40 24 0
+  txt_lit = 0
+  for py in 2..18
+    for px in 4..12
+      if (ui_fb_get_pixel sw_txt px py) == (ui_rgb 255 255 255)
+        txt_lit += 1
+      end
+    end
+  end
+  assert txt_lit > 10
+end
+
+test ui_fake_shell_memo_zero_alloc_click_png_and_checksum
+  hr1 = ui_harness_new 200 140 (ui_rgb 10 12 16)
+  hr2 = ui_harness_new 200 140 (ui_rgb 10 12 16)
+  clk = array i64 1
+  clk[0] = 0
+  counter = 0
+
+  // Frame 1 (cold): identical scenes -> bit-identical 64-hex BLAKE3 frame checksums
+  build_demo_scene hr1 counter 1 clk
+  build_demo_scene hr2 counter 1 clk
+  h1_f1 = ui_harness_checksum_hex hr1
+  h2_f1 = ui_harness_checksum_hex hr2
+  assert (bytes_len h1_f1) == 64 && (eq_bytes h1_f1 h2_f1) == 1
+
+  // Zero-copy PNG encode round-trip directly from the software-rasterized UiFramebuffer!
+  sh1:UiFakeShell = hr1.shell
+  png_bytes = bytes_new 4096
+  assert (ui_png_encode_fb sh1.fb png_bytes) != 0 && (bytes_len png_bytes) > 64
+  dec_meta = array i64 4
+  dec_px = bytes_new (200 * 140 * 4)
+  assert (ui_png_decode_rgba png_bytes dec_meta dec_px) == 1
+  assert dec_meta[0] == 200 && dec_meta[1] == 140
+  assert (eq_bytes (blake3_bytes_hex dec_px) h1_f1) == 1
+
+  // Frames 2..5 (warm): sidebar memo HITs + STRICT ZERO warm-frame heap allocs!
+  for fr in 0..4
+    build_demo_scene hr1 counter 1 clk
+  end
+  u1:Ui = hr1.ui
+  m1:UiMemoCache = u1.memo
+  assert m1.misses == 1 && m1.hits == 4
+  assert hr1.max_warm_allocs == 0 && hr1.last_allocs == 0
+
+  // GPU ABI text & glyph stream lengths (shared with render/metal.ultra via ui/gpu_abi!)
+  dl1:UiSwDrawList = hr1.dl
+  gpu1:UiFrameBuffers = dl1.gpu
+  assert gpu1.text_run_count >= 4 && (bytes_len gpu1.text_runs) == gpu1.text_run_count * 64
+  assert gpu1.glyph_count >= 18 && (bytes_len gpu1.glyphs) == gpu1.glyph_count * 32
+
+  // Hit-test & click the interactive button via UiFakeShell
+  s1:UiShown = u1.shown
+  sk1:vec = s1.kind; sx1:vec = s1.x; sy1:vec = s1.y; sw1:vec = s1.w; sh_v1:vec = s1.h
+  btn_x = 0; btn_y = 0
+  for i in 0..(s1.count)
+    if sk1[i] == UI_NODE_BUTTON
+      btn_x = ui_pt_to_px (sx1[i] + sw1[i] / 2)
+      btn_y = ui_pt_to_px (sy1[i] + sh_v1[i] / 2)
+      break
+    end
+  end
+  assert btn_x > 64 && btn_y > 40
+  ui_harness_click hr1 btn_x btn_y
+  build_demo_scene hr1 counter 1 clk
+  assert clk[0] == 1
+
+  // Hover/click visual update changes deterministic BLAKE3 checksum
+  h1_hover = ui_harness_checksum_hex hr1
+  assert (eq_bytes h1_f1 h1_hover) == 0
+
+  // Warm allocs remain STRICTLY 0 after event dispatch & re-render
+  assert hr1.max_warm_allocs == 0
+end

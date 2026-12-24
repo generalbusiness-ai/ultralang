@@ -1,0 +1,1077 @@
+// UltraLang Native GUI Toolkit: Platform-Independent Retained Core (RFD0033)
+// Pure UltraLang, strictly headless (`effects(pure)` / `effects(read,write,alloc)`), zero OS FFI.
+//
+// Integrates directly with `ui/event` (`UiEvent`, `UI_EVT_*`, `UI_MOD_*`) and
+// `ui/framebuffer` (`UiFramebuffer`, premultiplied RGBA8888 `ui_rgba`, `ui_color_r/g/b/a`).
+//
+// 4-phase retained SoA slab engine:
+//   Phase 1: Decl  (node tree, hierarchical 64-bit Id, interned StyleId, text bytes, grid tracks)
+//   Phase 2: Laid  (measured intrinsic sizes + arranged 1/64 pt rects)
+//   Phase 3: Shown (committed rects, inherited clip bounds, hover/press/focus state)
+//   Phase 4: FrameBuffers (2-layer + 8-bit DrawBands GPU display list + software rasterizer)
+
+use ui/event
+use ui/framebuffer
+use ui/gpu_abi
+
+// --- Fixed-point 1/64 pt geometry scale (exact layout math, zero float drift) ---
+const UI_PT_SCALE = 64
+
+// --- 64-bit Hierarchical Id constants ---
+const UI_ROOT_KEY = 14695981039346656037
+const UI_NO_KEY   = 0
+const UI_NO_NODE  = -1
+
+// --- Axis ---
+const UI_AXIS_X = 0
+const UI_AXIS_Y = 1
+
+// --- Node kinds ---
+const UI_NODE_COL    = 1
+const UI_NODE_ROW    = 2
+const UI_NODE_STACK  = 3
+const UI_NODE_SCROLL = 4
+const UI_NODE_GRID   = 5
+const UI_NODE_RECT   = 6
+const UI_NODE_TEXT   = 7
+const UI_NODE_BUTTON = 8
+const UI_NODE_SPACER = 9
+
+// --- Sizing modes ---
+const UI_SIZE_HUG   = 0
+const UI_SIZE_FIXED = 1
+const UI_SIZE_FILL  = 2
+
+// --- Cross-axis alignment & main-axis justify ---
+const UI_ALIGN_START   = 0
+const UI_ALIGN_CENTER  = 1
+const UI_ALIGN_END     = 2
+const UI_ALIGN_STRETCH = 3
+
+const UI_JUSTIFY_START   = 0
+const UI_JUSTIFY_CENTER  = 1
+const UI_JUSTIFY_END     = 2
+const UI_JUSTIFY_BETWEEN = 3
+
+// --- Grid track sizing kinds ---
+const UI_TRACK_FIXED = 0
+const UI_TRACK_FR    = 1
+const UI_TRACK_AUTO  = 2
+
+// --- Default pre-allocated slab capacities (zero heap allocs on warm frames) ---
+const UI_INIT_NODES  = 512
+const UI_INIT_STYLES = 256
+const UI_STYLE_HTCAP = 1024
+const UI_INIT_TEXT   = 4096
+const UI_INIT_TRACKS = 128
+const UI_INIT_MSGS   = 64
+const UI_INIT_MEMOS  = 64
+
+// --- Fixed-point 1/64 pt helpers ---
+fn ui_pt (pts: i64) -> i64 effects(pure)
+  return pts * 64
+end
+
+fn ui_pt_to_px (fp: i64) -> i64 effects(pure)
+  if fp >= 0
+    return (fp + 32) >> 6
+  end
+  return -(((0 - fp) + 32) >> 6)
+end
+
+fn ui_pt_floor_px (fp: i64) -> i64 effects(pure)
+  return fp >> 6
+end
+
+fn ui_f32_from_pt (fp: i64) -> f32 effects(pure)
+  return (f32_from_i64 fp) / 64.0f32
+end
+
+fn ui_pt_from_f32 (v: f32) -> i64 effects(pure)
+  return i64_from_f32 (v * 64.0f32)
+end
+
+// Snap a 1/64-pt coordinate to physical pixel grid for `scale_fp` (64 = 1x, 128 = 2x Retina).
+fn ui_snapped_edge (fp: i64, scale_fp: i64) -> i64 effects(trap)
+  sc = if scale_fp > 0 then scale_fp else 64 end
+  // Convert to physical pixels, round to nearest, convert back to 1/64 pt
+  phys = ((fp * sc) + 2048) / 4096
+  return (phys * 4096) / sc
+end
+
+// --- Geometry ---
+struct UiRect
+  x: i64
+  y: i64
+  w: i64
+  h: i64
+end
+
+struct UiInsets
+  top:    i64
+  right:  i64
+  bottom: i64
+  left:   i64
+end
+
+fn ui_min_i64 (a: i64, b: i64) -> i64 effects(pure)
+  return if a < b then a else b end
+end
+
+fn ui_max_i64 (a: i64, b: i64) -> i64 effects(pure)
+  return if a > b then a else b end
+end
+
+fn ui_clamp_i64 (v: i64, lo: i64, hi: i64) -> i64 effects(pure)
+  if v < lo; return lo; end
+  if v > hi; return hi; end
+  return v
+end
+
+fn ui_rect_new (x: i64, y: i64, w: i64, h: i64) -> UiRect effects(write,alloc)
+  r = alloc UiRect
+  r.x = x
+  r.y = y
+  r.w = if w > 0 then w else 0 end
+  r.h = if h > 0 then h else 0 end
+  return r
+end
+
+fn ui_rect_contains (rx: i64, ry: i64, rw: i64, rh: i64, px: i64, py: i64) -> i64 effects(pure)
+  if rw <= 0 || rh <= 0; return 0; end
+  if px >= rx && px < rx + rw && py >= ry && py < ry + rh
+    return 1
+  end
+  return 0
+end
+
+fn ui_rect_inset (r: UiRect, ins: UiInsets) -> UiRect effects(read,write,alloc)
+  nw = r.w - ins.left - ins.right
+  nh = r.h - ins.top - ins.bottom
+  return ui_rect_new (r.x + ins.left) (r.y + ins.top) nw nh
+end
+
+fn ui_rect_intersect (a: UiRect, b: UiRect) -> UiRect effects(read,write,alloc)
+  x0 = ui_max_i64 a.x b.x
+  y0 = ui_max_i64 a.y b.y
+  x1 = ui_min_i64 (a.x + a.w) (b.x + b.w)
+  y1 = ui_min_i64 (a.y + a.h) (b.y + b.h)
+  return ui_rect_new x0 y0 (x1 - x0) (y1 - y0)
+end
+
+fn ui_rect_split_left (r: UiRect, w: i64, out_rest: UiRect) -> UiRect effects(read,write,alloc)
+  cl = ui_clamp_i64 w 0 r.w
+  if out_rest != 0
+    out_rest.x = r.x + cl
+    out_rest.y = r.y
+    out_rest.w = r.w - cl
+    out_rest.h = r.h
+  end
+  return ui_rect_new r.x r.y cl r.h
+end
+
+fn ui_rect_split_top (r: UiRect, h: i64, out_rest: UiRect) -> UiRect effects(read,write,alloc)
+  cl = ui_clamp_i64 h 0 r.h
+  if out_rest != 0
+    out_rest.x = r.x
+    out_rest.y = r.y + cl
+    out_rest.w = r.w
+    out_rest.h = r.h - cl
+  end
+  return ui_rect_new r.x r.y r.w cl
+end
+
+fn ui_insets_all (v: i64) -> UiInsets effects(write,alloc)
+  ins = alloc UiInsets
+  ins.top = v; ins.right = v; ins.bottom = v; ins.left = v
+  return ins
+end
+
+fn ui_insets_xy (x: i64, y: i64) -> UiInsets effects(write,alloc)
+  ins = alloc UiInsets
+  ins.top = y; ins.bottom = y; ins.left = x; ins.right = x
+  return ins
+end
+
+// --- Color helpers (built directly on `ui/framebuffer`'s RGBA8888 `0xAABBGGRR` packing!) ---
+fn ui_rgb (r: i64, g: i64, b: i64) -> i64 effects(pure)
+  return ui_rgba r g b 255
+end
+
+// Linear sRGB mix (t_u8 in 0..255: 0 = a, 255 = b).
+fn ui_color_mix_srgb (a: i64, b: i64, t_u8: i64) -> i64 effects(pure)
+  t = ui_clamp_i64 t_u8 0 255
+  inv = 255 - t
+  r = ((ui_color_r a) * inv + (ui_color_r b) * t + 127) / 255
+  g = ((ui_color_g a) * inv + (ui_color_g b) * t + 127) / 255
+  bl = ((ui_color_b a) * inv + (ui_color_b b) * t + 127) / 255
+  al = ((ui_color_a a) * inv + (ui_color_a b) * t + 127) / 255
+  return ui_rgba r g bl al
+end
+
+// Src-over alpha blend of straight-alpha `src` over `dst` (both `ui_rgba` 0xAABBGGRR).
+fn ui_blend_over (dst: i64, src: i64) -> i64 effects(pure)
+  sa = ui_color_a src
+  if sa == 0; return dst; end
+  if sa == 255; return src; end
+  sr = ui_color_r src; sg = ui_color_g src; sb = ui_color_b src
+  dr = ui_color_r dst; dg = ui_color_g dst; db = ui_color_b dst; da = ui_color_a dst
+  inv = 255 - sa
+  or_v = ((sr * sa) + (dr * inv) + 127) / 255
+  og_v = ((sg * sa) + (dg * inv) + 127) / 255
+  ob_v = ((sb * sa) + (db * inv) + 127) / 255
+  oa_v = sa + ((da * inv + 127) / 255)
+  return ui_rgba or_v og_v ob_v oa_v
+end
+
+fn ui_u8_to_f16 (v: i64) -> i64 effects(pure)
+  return ui_f32_to_f16 ((f32_from_i64 (v & 255)) / 255.0f32)
+end
+
+// --- 64-bit Order-Sensitive Hierarchical Id (RFD0033 §2.2 / §3.3) ---
+fn __ui_rotl64 (x: i64, r: i64) -> i64 effects(pure)
+  return (x << r) | (ushr x (64 - r))
+end
+
+fn __ui_mix64 (x: i64) -> i64 effects(pure)
+  v = x ^ (ushr x 30)
+  v = v * (-4658895280553007687)
+  v = v ^ (ushr v 27)
+  v = v * (-7723592293110705685)
+  return v ^ (ushr v 31)
+end
+
+fn ui_id_root () -> i64 effects(pure)
+  return UI_ROOT_KEY
+end
+
+fn ui_id_child (parent: i64, name_p: i64, name_l: i64) -> i64 effects(read)
+  // FNV-1a + splitmix64 avalanche with domain tag 0x43 ('C')
+  h = -3750763034362895579
+  for i in 0..name_l
+    h = h ^ (ptr_read_u8 name_p i)
+    h = h * 1099511628211
+  end
+  out = (__ui_rotl64 parent 13) ^ (__ui_mix64 (h ^ 0x4300000000000001))
+  return if out == 0 then 1 else out end
+end
+
+fn ui_id_index (parent: i64, ix: i64) -> i64 effects(pure)
+  // Distinct domain tag 0x49 ('I') so index(p, 0) never collides with child(p, "0")
+  out = (__ui_rotl64 parent 13) ^ (__ui_mix64 (ix ^ 0x4900000000000007))
+  return if out == 0 then 1 else out end
+end
+
+// --- Style descriptor & frame-scoped open-addressed StyleInterner ---
+struct UiStyle
+  bg:            i64
+  border_color:  i64
+  text_color:    i64
+  border_w:      i64   // 1/64 pt
+  radius:        i64   // 1/64 pt
+  pad_t:         i64   // 1/64 pt
+  pad_r:         i64   // 1/64 pt
+  pad_b:         i64   // 1/64 pt
+  pad_l:         i64   // 1/64 pt
+  gap:           i64   // 1/64 pt
+  align:         i64
+  justify:       i64
+  min_w:         i64   // 1/64 pt
+  min_h:         i64   // 1/64 pt
+  max_w:         i64   // 1/64 pt (0 = unbounded)
+  max_h:         i64   // 1/64 pt (0 = unbounded)
+  opacity_u8:    i64   // 0..255 (255 = opaque)
+  clip_children: i64   // 0/1
+  overlay:       i64   // 0 = base layer, 1 = overlay layer
+  draw_band:     i64   // 0..255 ascending draw band
+  font_scale:    i64   // >= 1 (1 = 8x16 px)
+end
+
+fn ui_style_reset (s: UiStyle) -> i64 effects(write)
+  s.bg = 0
+  s.border_color = 0
+  s.text_color = ui_rgb 240 242 248
+  s.border_w = 0
+  s.radius = 0
+  s.pad_t = 0; s.pad_r = 0; s.pad_b = 0; s.pad_l = 0
+  s.gap = 0
+  s.align = UI_ALIGN_START
+  s.justify = UI_JUSTIFY_START
+  s.min_w = 0; s.min_h = 0
+  s.max_w = 0; s.max_h = 0
+  s.opacity_u8 = 255
+  s.clip_children = 0
+  s.overlay = 0
+  s.draw_band = 0
+  s.font_scale = 1
+  return 0
+end
+
+fn ui_style_new () -> UiStyle effects(write,alloc)
+  s = alloc UiStyle
+  ui_style_reset s
+  return s
+end
+
+fn ui_style_set_pad (s: UiStyle, all_pt: i64) -> i64 effects(write)
+  p = all_pt * 64
+  s.pad_t = p; s.pad_r = p; s.pad_b = p; s.pad_l = p
+  return 0
+end
+
+fn ui_style_set_pad_xy (s: UiStyle, x_pt: i64, y_pt: i64) -> i64 effects(write)
+  px = x_pt * 64
+  py = y_pt * 64
+  s.pad_t = py; s.pad_b = py; s.pad_l = px; s.pad_r = px
+  return 0
+end
+
+fn __ui_style_hash (s: UiStyle) -> i64 effects(read)
+  h = __ui_mix64 (s.bg ^ (s.border_color << 1))
+  h = __ui_mix64 (h ^ s.text_color ^ (s.border_w << 7) ^ (s.radius << 13))
+  h = __ui_mix64 (h ^ s.pad_t ^ (s.pad_r << 5) ^ (s.pad_b << 11) ^ (s.pad_l << 17))
+  h = __ui_mix64 (h ^ s.gap ^ (s.align << 3) ^ (s.justify << 6))
+  h = __ui_mix64 (h ^ s.min_w ^ (s.min_h << 9) ^ (s.max_w << 15) ^ (s.max_h << 21))
+  h = __ui_mix64 (h ^ s.opacity_u8 ^ (s.clip_children << 8) ^ (s.overlay << 9) ^ (s.draw_band << 10) ^ (s.font_scale << 19))
+  return h
+end
+
+// Pre-allocated SoA StyleInterner (zero heap allocations on warm frames)
+struct UiStyleTable
+  count:         i64
+  cap:           i64
+  ht_cap:        i64
+  ht_slot:       i64   // vec<i64> of size ht_cap: -1 = empty, else style_id
+  ht_hash:       i64   // vec<i64>
+  bg:            i64   // vec<i64>
+  border_color:  i64
+  text_color:    i64
+  border_w:      i64
+  radius:        i64
+  pad_t:         i64
+  pad_r:         i64
+  pad_b:         i64
+  pad_l:         i64
+  gap:           i64
+  align:         i64
+  justify:       i64
+  min_w:         i64
+  min_h:         i64
+  max_w:         i64
+  max_h:         i64
+  opacity_u8:    i64
+  clip_children: i64
+  overlay:       i64
+  draw_band:     i64
+  font_scale:    i64
+end
+
+fn ui_style_table_new () -> UiStyleTable effects(read,write,alloc)
+  st = alloc UiStyleTable
+  cap = UI_INIT_STYLES
+  htc = UI_STYLE_HTCAP
+  st.count = 0
+  st.cap = cap
+  st.ht_cap = htc
+  hs = vec_new htc
+  hh = vec_new htc
+  for i in 0..htc
+    vec_push hs -1
+    vec_push hh 0
+  end
+  st.ht_slot = hs
+  st.ht_hash = hh
+  st.bg = vec_new cap
+  st.border_color = vec_new cap
+  st.text_color = vec_new cap
+  st.border_w = vec_new cap
+  st.radius = vec_new cap
+  st.pad_t = vec_new cap; st.pad_r = vec_new cap; st.pad_b = vec_new cap; st.pad_l = vec_new cap
+  st.gap = vec_new cap
+  st.align = vec_new cap; st.justify = vec_new cap
+  st.min_w = vec_new cap; st.min_h = vec_new cap; st.max_w = vec_new cap; st.max_h = vec_new cap
+  st.opacity_u8 = vec_new cap
+  st.clip_children = vec_new cap
+  st.overlay = vec_new cap
+  st.draw_band = vec_new cap
+  st.font_scale = vec_new cap
+  return st
+end
+
+fn ui_style_table_reset (st: UiStyleTable) -> i64 effects(read,write)
+  st.count = 0
+  hs:vec = st.ht_slot
+  for i in 0..(st.ht_cap)
+    hs[i] = -1
+  end
+  vec_clear st.bg; vec_clear st.border_color; vec_clear st.text_color
+  vec_clear st.border_w; vec_clear st.radius
+  vec_clear st.pad_t; vec_clear st.pad_r; vec_clear st.pad_b; vec_clear st.pad_l
+  vec_clear st.gap; vec_clear st.align; vec_clear st.justify
+  vec_clear st.min_w; vec_clear st.min_h; vec_clear st.max_w; vec_clear st.max_h
+  vec_clear st.opacity_u8; vec_clear st.clip_children
+  vec_clear st.overlay; vec_clear st.draw_band; vec_clear st.font_scale
+  return 0
+end
+
+fn __ui_style_eq_at (st: UiStyleTable, idx: i64, s: UiStyle) -> i64 effects(read)
+  v_bg:vec = st.bg; v_bc:vec = st.border_color; v_tc:vec = st.text_color
+  if v_bg[idx] != s.bg || v_bc[idx] != s.border_color || v_tc[idx] != s.text_color; return 0; end
+  v_bw:vec = st.border_w; v_rd:vec = st.radius
+  if v_bw[idx] != s.border_w || v_rd[idx] != s.radius; return 0; end
+  v_pt:vec = st.pad_t; v_pr:vec = st.pad_r; v_pb:vec = st.pad_b; v_pl:vec = st.pad_l
+  if v_pt[idx] != s.pad_t || v_pr[idx] != s.pad_r || v_pb[idx] != s.pad_b || v_pl[idx] != s.pad_l; return 0; end
+  v_g:vec = st.gap; v_al:vec = st.align; v_ju:vec = st.justify
+  if v_g[idx] != s.gap || v_al[idx] != s.align || v_ju[idx] != s.justify; return 0; end
+  v_mw:vec = st.min_w; v_mh:vec = st.min_h; v_xw:vec = st.max_w; v_xh:vec = st.max_h
+  if v_mw[idx] != s.min_w || v_mh[idx] != s.min_h || v_xw[idx] != s.max_w || v_xh[idx] != s.max_h; return 0; end
+  v_op:vec = st.opacity_u8; v_cl:vec = st.clip_children; v_ov:vec = st.overlay; v_db:vec = st.draw_band; v_fs:vec = st.font_scale
+  if v_op[idx] != s.opacity_u8 || v_cl[idx] != s.clip_children || v_ov[idx] != s.overlay || v_db[idx] != s.draw_band || v_fs[idx] != s.font_scale; return 0; end
+  return 1
+end
+
+fn ui_style_intern (st: UiStyleTable, s: UiStyle) -> i64 effects(read,write,alloc)
+  h = __ui_style_hash s
+  mask = st.ht_cap - 1
+  hs:vec = st.ht_slot
+  hh:vec = st.ht_hash
+  pos = h & mask
+  for probe in 0..(st.ht_cap)
+    sid = hs[pos]
+    if sid < 0
+      new_id = st.count
+      hs[pos] = new_id
+      hh[pos] = h
+      vec_push st.bg s.bg
+      vec_push st.border_color s.border_color
+      vec_push st.text_color s.text_color
+      vec_push st.border_w s.border_w
+      vec_push st.radius s.radius
+      vec_push st.pad_t s.pad_t; vec_push st.pad_r s.pad_r; vec_push st.pad_b s.pad_b; vec_push st.pad_l s.pad_l
+      vec_push st.gap s.gap
+      vec_push st.align s.align; vec_push st.justify s.justify
+      vec_push st.min_w s.min_w; vec_push st.min_h s.min_h; vec_push st.max_w s.max_w; vec_push st.max_h s.max_h
+      vec_push st.opacity_u8 s.opacity_u8
+      vec_push st.clip_children s.clip_children
+      vec_push st.overlay s.overlay
+      vec_push st.draw_band (s.draw_band & 255)
+      vec_push st.font_scale (if s.font_scale > 0 then s.font_scale else 1 end)
+      st.count = new_id + 1
+      return new_id
+    end
+    if hh[pos] == h && (__ui_style_eq_at st sid s) != 0
+      return sid
+    end
+    pos = (pos + 1) & mask
+  end
+  return 0
+end
+
+// --- Phase 1: Decl SoA Slab ---
+struct UiDecl
+  count:          i64
+  cap:            i64
+  kind:           i64   // vec<i64>
+  id:             i64
+  parent:         i64
+  first_child:    i64
+  last_child:     i64
+  next_sib:       i64
+  style_id:       i64
+  w_mode:         i64
+  w_val:          i64   // 1/64 pt
+  h_mode:         i64
+  h_val:          i64   // 1/64 pt
+  text_off:       i64
+  text_len:       i64
+  msg_tag:        i64
+  msg_arg:        i64
+  grid_cols:      i64
+  grid_track_off: i64
+  grid_track_cnt: i64
+  scroll_y:       i64   // 1/64 pt
+  text_buf:       i64   // bytes
+  text_cap:       i64
+  track_kind:     i64   // vec<i64> (UI_TRACK_FIXED/FR/AUTO)
+  track_val:      i64   // vec<i64> (1/64 pt or fr weight)
+  track_cap:      i64
+end
+
+fn ui_decl_new () -> UiDecl effects(read,write,alloc)
+  d = alloc UiDecl
+  c = UI_INIT_NODES
+  d.count = 0
+  d.cap = c
+  d.kind = vec_new c; d.id = vec_new c
+  d.parent = vec_new c; d.first_child = vec_new c; d.last_child = vec_new c; d.next_sib = vec_new c
+  d.style_id = vec_new c
+  d.w_mode = vec_new c; d.w_val = vec_new c; d.h_mode = vec_new c; d.h_val = vec_new c
+  d.text_off = vec_new c; d.text_len = vec_new c
+  d.msg_tag = vec_new c; d.msg_arg = vec_new c
+  d.grid_cols = vec_new c; d.grid_track_off = vec_new c; d.grid_track_cnt = vec_new c
+  d.scroll_y = vec_new c
+  d.text_buf = bytes_new UI_INIT_TEXT
+  d.text_cap = UI_INIT_TEXT
+  d.track_kind = vec_new UI_INIT_TRACKS
+  d.track_val = vec_new UI_INIT_TRACKS
+  d.track_cap = UI_INIT_TRACKS
+  return d
+end
+
+fn ui_decl_reset (d: UiDecl) -> i64 effects(read,write)
+  d.count = 0
+  vec_clear d.kind; vec_clear d.id
+  vec_clear d.parent; vec_clear d.first_child; vec_clear d.last_child; vec_clear d.next_sib
+  vec_clear d.style_id
+  vec_clear d.w_mode; vec_clear d.w_val; vec_clear d.h_mode; vec_clear d.h_val
+  vec_clear d.text_off; vec_clear d.text_len
+  vec_clear d.msg_tag; vec_clear d.msg_arg
+  vec_clear d.grid_cols; vec_clear d.grid_track_off; vec_clear d.grid_track_cnt
+  vec_clear d.scroll_y
+  bytes_clear d.text_buf
+  vec_clear d.track_kind; vec_clear d.track_val
+  return 0
+end
+
+// --- Phase 2: Laid SoA Slab ---
+struct UiLaid
+  count:        i64
+  cap:          i64
+  meas_w:       i64   // vec<i64> (1/64 pt)
+  meas_h:       i64
+  x:            i64
+  y:            i64
+  w:            i64
+  h:            i64
+  content_h:    i64
+  scroll_max_y: i64
+end
+
+fn ui_laid_new () -> UiLaid effects(read,write,alloc)
+  l = alloc UiLaid
+  c = UI_INIT_NODES
+  l.count = 0
+  l.cap = c
+  l.meas_w = vec_new c; l.meas_h = vec_new c
+  l.x = vec_new c; l.y = vec_new c; l.w = vec_new c; l.h = vec_new c
+  l.content_h = vec_new c; l.scroll_max_y = vec_new c
+  return l
+end
+
+fn ui_laid_prepare (l: UiLaid, n: i64) -> i64 effects(read,write,alloc)
+  vec_clear l.meas_w; vec_clear l.meas_h
+  vec_clear l.x; vec_clear l.y; vec_clear l.w; vec_clear l.h
+  vec_clear l.content_h; vec_clear l.scroll_max_y
+  for i in 0..n
+    vec_push l.meas_w 0; vec_push l.meas_h 0
+    vec_push l.x 0; vec_push l.y 0; vec_push l.w 0; vec_push l.h 0
+    vec_push l.content_h 0; vec_push l.scroll_max_y 0
+  end
+  l.count = n
+  return 0
+end
+
+// --- Phase 3: Shown SoA Slab (committed geometry, clips, interaction state) ---
+struct UiShown
+  count:       i64
+  cap:         i64
+  id:          i64
+  kind:        i64
+  style_id:    i64
+  x:           i64
+  y:           i64
+  w:           i64
+  h:           i64
+  clip_x:      i64
+  clip_y:      i64
+  clip_w:      i64
+  clip_h:      i64
+  clip_radius: i64
+  visible:     i64
+  hovered:     i64
+  pressed:     i64
+  focused:     i64
+  msg_tag:     i64
+  msg_arg:     i64
+  text_off:    i64
+  text_len:    i64
+end
+
+fn ui_shown_new () -> UiShown effects(read,write,alloc)
+  s = alloc UiShown
+  c = UI_INIT_NODES
+  s.count = 0
+  s.cap = c
+  s.id = vec_new c; s.kind = vec_new c; s.style_id = vec_new c
+  s.x = vec_new c; s.y = vec_new c; s.w = vec_new c; s.h = vec_new c
+  s.clip_x = vec_new c; s.clip_y = vec_new c; s.clip_w = vec_new c; s.clip_h = vec_new c; s.clip_radius = vec_new c
+  s.visible = vec_new c; s.hovered = vec_new c; s.pressed = vec_new c; s.focused = vec_new c
+  s.msg_tag = vec_new c; s.msg_arg = vec_new c
+  s.text_off = vec_new c; s.text_len = vec_new c
+  return s
+end
+
+fn ui_shown_reset (s: UiShown) -> i64 effects(read,write)
+  s.count = 0
+  vec_clear s.id; vec_clear s.kind; vec_clear s.style_id
+  vec_clear s.x; vec_clear s.y; vec_clear s.w; vec_clear s.h
+  vec_clear s.clip_x; vec_clear s.clip_y; vec_clear s.clip_w; vec_clear s.clip_h; vec_clear s.clip_radius
+  vec_clear s.visible; vec_clear s.hovered; vec_clear s.pressed; vec_clear s.focused
+  vec_clear s.msg_tag; vec_clear s.msg_arg
+  vec_clear s.text_off; vec_clear s.text_len
+  return 0
+end
+
+// --- Subtree Memoization Cache (pre-allocated, 0 heap allocs on warm cache hit) ---
+struct UiMemoCache
+  entry_cnt:   i64
+  entry_key:   i64   // vec<i64>
+  entry_rev:   i64   // vec<i64>
+  entry_off:   i64   // start index in cached node arrays
+  entry_len:   i64   // number of nodes in subtree
+  n_count:     i64
+  n_kind:      i64
+  n_id:        i64
+  n_par_rel:   i64
+  n_style_id:  i64
+  n_w_mode:    i64
+  n_w_val:     i64
+  n_h_mode:    i64
+  n_h_val:     i64
+  n_text_off:  i64
+  n_text_len:  i64
+  n_msg_tag:   i64
+  n_msg_arg:   i64
+  n_grid_cols: i64
+  n_scroll_y:  i64
+  text_buf:    i64   // bytes
+  rec_active:  i64
+  rec_key:     i64
+  rec_rev:     i64
+  rec_start:   i64
+  hits:        i64
+  misses:      i64
+end
+
+fn ui_memo_new () -> UiMemoCache effects(read,write,alloc)
+  m = alloc UiMemoCache
+  mc = UI_INIT_MEMOS
+  nc = UI_INIT_NODES
+  m.entry_cnt = 0
+  m.entry_key = vec_new mc; m.entry_rev = vec_new mc
+  m.entry_off = vec_new mc; m.entry_len = vec_new mc
+  m.n_count = 0
+  m.n_kind = vec_new nc; m.n_id = vec_new nc; m.n_par_rel = vec_new nc
+  m.n_style_id = vec_new nc
+  m.n_w_mode = vec_new nc; m.n_w_val = vec_new nc; m.n_h_mode = vec_new nc; m.n_h_val = vec_new nc
+  m.n_text_off = vec_new nc; m.n_text_len = vec_new nc
+  m.n_msg_tag = vec_new nc; m.n_msg_arg = vec_new nc
+  m.n_grid_cols = vec_new nc; m.n_scroll_y = vec_new nc
+  m.text_buf = bytes_new UI_INIT_TEXT
+  m.rec_active = 0; m.rec_key = 0; m.rec_rev = 0; m.rec_start = 0
+  m.hits = 0; m.misses = 0
+  return m
+end
+
+// --- Dispatched UI Message queue (zero-alloc flat SoA) ---
+struct UiMsgQueue
+  count:   i64
+  tag:     i64   // vec<i64>
+  node_id: i64   // vec<i64>
+  arg0:    i64   // vec<i64>
+  arg1:    i64   // vec<i64>
+end
+
+fn ui_msg_queue_new () -> UiMsgQueue effects(read,write,alloc)
+  q = alloc UiMsgQueue
+  c = UI_INIT_MSGS
+  q.count = 0
+  q.tag = vec_new c; q.node_id = vec_new c; q.arg0 = vec_new c; q.arg1 = vec_new c
+  return q
+end
+
+fn ui_msg_queue_clear (q: UiMsgQueue) -> i64 effects(read,write)
+  q.count = 0
+  vec_clear q.tag; vec_clear q.node_id; vec_clear q.arg0; vec_clear q.arg1
+  return 0
+end
+
+fn ui_msg_queue_push (q: UiMsgQueue, tag: i64, node_id: i64, arg0: i64, arg1: i64) -> i64 effects(read,write,alloc)
+  vec_push q.tag tag
+  vec_push q.node_id node_id
+  vec_push q.arg0 arg0
+  vec_push q.arg1 arg1
+  q.count = q.count + 1
+  return 0
+end
+
+// --- Main Retained Ui Context ---
+struct Ui
+  frame_num:     i64
+  viewport_w:    i64   // 1/64 pt
+  viewport_h:    i64   // 1/64 pt
+  scale_fp:      i64   // 1/64 scale (64 = 1x, 128 = 2x Retina)
+  decl:          i64   // UiDecl
+  laid:          i64   // UiLaid
+  shown:         i64   // UiShown
+  styles:        i64   // UiStyleTable
+  memo:          i64   // UiMemoCache
+  msgs:          i64   // UiMsgQueue
+  tmp_style:     i64   // Reusable scratch UiStyle (0 allocs per call!)
+  parent_stk:    i64   // vec<i64>
+  id_stk:        i64   // vec<i64>
+  mouse_x:       i64   // 1/64 pt
+  mouse_y:       i64   // 1/64 pt
+  mouse_down:    i64   // 0/1
+  hover_id:      i64
+  press_id:      i64
+  focus_id:      i64
+  frame_allocs:  i64   // incremented on any slab grow beyond initial capacity
+  total_allocs:  i64
+  text_vtable:   i64   // optional UiBitmapTextVtable (0 = built-in 8x16 bitmap font)
+end
+
+fn ui_core_new (vp_w_px: i64, vp_h_px: i64) -> Ui effects(read,write,alloc)
+  u = alloc Ui
+  u.frame_num = 0
+  u.viewport_w = vp_w_px * 64
+  u.viewport_h = vp_h_px * 64
+  u.scale_fp = 64
+  u.decl = ui_decl_new
+  u.laid = ui_laid_new
+  u.shown = ui_shown_new
+  u.styles = ui_style_table_new
+  u.memo = ui_memo_new
+  u.msgs = ui_msg_queue_new
+  u.tmp_style = ui_style_new
+  ps = vec_new 64
+  ids = vec_new 64
+  vec_push ids (ui_id_root)
+  u.parent_stk = ps
+  u.id_stk = ids
+  u.mouse_x = -64
+  u.mouse_y = -64
+  u.mouse_down = 0
+  u.hover_id = UI_NO_KEY
+  u.press_id = UI_NO_KEY
+  u.focus_id = UI_NO_KEY
+  u.frame_allocs = 0
+  u.total_allocs = 1
+  u.text_vtable = 0
+  return u
+end
+
+// --- Hierarchical Id Stack on Ui ---
+fn ui_id_cur (u: Ui) -> i64 effects(read)
+  ids:vec = u.id_stk
+  n = vec_len ids
+  if n <= 0; return UI_ROOT_KEY; end
+  return ids[n - 1]
+end
+
+fn ui_id_push (u: Ui, name_p: i64, name_l: i64) -> i64 effects(read,write,alloc)
+  cid = ui_id_child (ui_id_cur u) name_p name_l
+  vec_push u.id_stk cid
+  return cid
+end
+
+fn ui_id_push_index (u: Ui, ix: i64) -> i64 effects(read,write,alloc)
+  cid = ui_id_index (ui_id_cur u) ix
+  vec_push u.id_stk cid
+  return cid
+end
+
+fn ui_id_pop (u: Ui) -> i64 effects(read,write)
+  ids:vec = u.id_stk
+  if (vec_len ids) > 1
+    vec_pop ids
+  end
+  return ui_id_cur u
+end
+
+// --- Phase 1 Frame Reset & Node Insertion (0 heap allocs when within slab cap) ---
+fn ui_core_begin_frame (u: Ui, vp_w_px: i64, vp_h_px: i64) -> i64 effects(read,write,alloc)
+  u.frame_num = u.frame_num + 1
+  u.frame_allocs = 0
+  u.viewport_w = vp_w_px * 64
+  u.viewport_h = vp_h_px * 64
+  ui_decl_reset u.decl
+  ui_style_table_reset u.styles
+  vec_clear u.parent_stk
+  vec_clear u.id_stk
+  vec_push u.id_stk (ui_id_root)
+  ts:UiStyle = u.tmp_style
+  ui_style_reset ts
+  ui_style_intern u.styles ts
+  m:UiMemoCache = u.memo
+  m.rec_active = 0
+  return 0
+end
+
+fn ui_core_cur_parent (u: Ui) -> i64 effects(read)
+  ps:vec = u.parent_stk
+  n = vec_len ps
+  if n <= 0; return UI_NO_NODE; end
+  return ps[n - 1]
+end
+
+fn ui_core_intern_style (u: Ui, s: UiStyle) -> i64 effects(read,write,alloc)
+  st:UiStyleTable = u.styles
+  if st.count >= st.cap
+    st.cap = st.cap * 2
+    u.frame_allocs = u.frame_allocs + 1
+    u.total_allocs = u.total_allocs + 1
+  end
+  return ui_style_intern st s
+end
+
+fn ui_core_push_node (u: Ui, kind: i64, id: i64, style_id: i64, w_mode: i64, w_val: i64, h_mode: i64, h_val: i64, text_p: i64, text_l: i64, msg_tag: i64, msg_arg: i64) -> i64 effects(read,write,alloc)
+  d:UiDecl = u.decl
+  idx = d.count
+  if idx >= d.cap
+    d.cap = d.cap * 2
+    u.frame_allocs = u.frame_allocs + 1
+    u.total_allocs = u.total_allocs + 1
+  end
+  par = ui_core_cur_parent u
+  tb:bytes = d.text_buf
+  toff = bytes_len tb
+  if text_p != 0 && text_l > 0
+    if toff + text_l > d.text_cap
+      d.text_cap = (toff + text_l) * 2
+      u.frame_allocs = u.frame_allocs + 1
+      u.total_allocs = u.total_allocs + 1
+    end
+    bytes_push tb text_p text_l
+  else
+    text_l = 0
+  end
+  vec_push d.kind kind
+  vec_push d.id id
+  vec_push d.parent par
+  vec_push d.first_child UI_NO_NODE
+  vec_push d.last_child UI_NO_NODE
+  vec_push d.next_sib UI_NO_NODE
+  vec_push d.style_id style_id
+  vec_push d.w_mode w_mode
+  vec_push d.w_val w_val
+  vec_push d.h_mode h_mode
+  vec_push d.h_val h_val
+  vec_push d.text_off toff
+  vec_push d.text_len text_l
+  vec_push d.msg_tag msg_tag
+  vec_push d.msg_arg msg_arg
+  vec_push d.grid_cols 0
+  vec_push d.grid_track_off 0
+  vec_push d.grid_track_cnt 0
+  vec_push d.scroll_y 0
+  d.count = idx + 1
+
+  if par >= 0
+    fc:vec = d.first_child
+    lc:vec = d.last_child
+    ns:vec = d.next_sib
+    if fc[par] < 0
+      fc[par] = idx
+      lc[par] = idx
+    else
+      prev = lc[par]
+      ns[prev] = idx
+      lc[par] = idx
+    end
+  end
+  return idx
+end
+
+fn ui_core_push_grid_track (u: Ui, node_idx: i64, track_kind: i64, track_val: i64) -> i64 effects(read,write,alloc)
+  d:UiDecl = u.decl
+  tk:vec = d.track_kind
+  tv:vec = d.track_val
+  gto:vec = d.grid_track_off
+  gtc:vec = d.grid_track_cnt
+  if gtc[node_idx] == 0
+    gto[node_idx] = vec_len tk
+  end
+  if (vec_len tk) >= d.track_cap
+    d.track_cap = d.track_cap * 2
+    u.frame_allocs = u.frame_allocs + 1
+    u.total_allocs = u.total_allocs + 1
+  end
+  vec_push tk track_kind
+  vec_push tv track_val
+  gtc[node_idx] = gtc[node_idx] + 1
+  return 0
+end
+
+// --- Subtree Memoization (`ui_begin_memo` / `ui_end_memo`) ---
+fn ui_begin_memo (u: Ui, key_p: i64, key_l: i64, rev: i64) -> i64 effects(read,write,alloc)
+  m:UiMemoCache = u.memo
+  mk = ui_id_child (ui_id_cur u) key_p key_l
+  ek:vec = m.entry_key
+  er:vec = m.entry_rev
+  eo:vec = m.entry_off
+  el:vec = m.entry_len
+  for ei in 0..(m.entry_cnt)
+    if ek[ei] == mk && er[ei] == rev
+      m.hits = m.hits + 1
+      off = eo[ei]
+      cnt = el[ei]
+      d:UiDecl = u.decl
+      base_decl = d.count
+      nk:vec = m.n_kind; nid:vec = m.n_id; npr:vec = m.n_par_rel
+      nsi:vec = m.n_style_id
+      nwm:vec = m.n_w_mode; nwv:vec = m.n_w_val; nhm:vec = m.n_h_mode; nhv:vec = m.n_h_val
+      nto:vec = m.n_text_off; ntl:vec = m.n_text_len
+      nmt:vec = m.n_msg_tag; nma:vec = m.n_msg_arg
+      ngc:vec = m.n_grid_cols; nsy:vec = m.n_scroll_y
+      mtb:bytes = m.text_buf
+      mtp = bytes_ptr mtb
+      for j in 0..cnt
+        ci = off + j
+        pr = npr[ci]
+        if pr < 0
+          ni = ui_core_push_node u nk[ci] nid[ci] nsi[ci] nwm[ci] nwv[ci] nhm[ci] nhv[ci] (mtp + nto[ci]) ntl[ci] nmt[ci] nma[ci]
+          gc_v:vec = d.grid_cols; sy_v:vec = d.scroll_y
+          gc_v[ni] = ngc[ci]; sy_v[ni] = nsy[ci]
+        else
+          vec_push u.parent_stk (base_decl + pr)
+          ni = ui_core_push_node u nk[ci] nid[ci] nsi[ci] nwm[ci] nwv[ci] nhm[ci] nhv[ci] (mtp + nto[ci]) ntl[ci] nmt[ci] nma[ci]
+          gc_v:vec = d.grid_cols; sy_v:vec = d.scroll_y
+          gc_v[ni] = ngc[ci]; sy_v[ni] = nsy[ci]
+          vec_pop u.parent_stk
+        end
+      end
+      return 0
+    end
+  end
+  m.misses = m.misses + 1
+  d:UiDecl = u.decl
+  m.rec_active = 1
+  m.rec_key = mk
+  m.rec_rev = rev
+  m.rec_start = d.count
+  return 1
+end
+
+fn ui_end_memo (u: Ui) -> i64 effects(read,write,alloc)
+  m:UiMemoCache = u.memo
+  if m.rec_active == 0; return 0; end
+  m.rec_active = 0
+  d:UiDecl = u.decl
+  start = m.rec_start
+  cnt = d.count - start
+  if cnt <= 0; return 0; end
+
+  ek:vec = m.entry_key
+  er:vec = m.entry_rev
+  eo:vec = m.entry_off
+  el:vec = m.entry_len
+  slot = -1
+  for ei in 0..(m.entry_cnt)
+    if ek[ei] == m.rec_key
+      slot = ei
+      break
+    end
+  end
+  off = m.n_count
+  dk:vec = d.kind; did:vec = d.id; dpar:vec = d.parent; dsi:vec = d.style_id
+  dwm:vec = d.w_mode; dwv:vec = d.w_val; dhm:vec = d.h_mode; dhv:vec = d.h_val
+  dto:vec = d.text_off; dtl:vec = d.text_len; dmt:vec = d.msg_tag; dma:vec = d.msg_arg
+  dgc:vec = d.grid_cols; dsy:vec = d.scroll_y
+  dtb:bytes = d.text_buf
+  dtp = bytes_ptr dtb
+  mtb:bytes = m.text_buf
+
+  for j in 0..cnt
+    di = start + j
+    p = dpar[di]
+    par_rel = if p >= start && p < d.count then (p - start) else -1 end
+    mtoff = bytes_len mtb
+    tl = dtl[di]
+    if tl > 0
+      bytes_push mtb (dtp + dto[di]) tl
+    end
+    vec_push m.n_kind dk[di]
+    vec_push m.n_id did[di]
+    vec_push m.n_par_rel par_rel
+    vec_push m.n_style_id dsi[di]
+    vec_push m.n_w_mode dwm[di]; vec_push m.n_w_val dwv[di]
+    vec_push m.n_h_mode dhm[di]; vec_push m.n_h_val dhv[di]
+    vec_push m.n_text_off mtoff; vec_push m.n_text_len tl
+    vec_push m.n_msg_tag dmt[di]; vec_push m.n_msg_arg dma[di]
+    vec_push m.n_grid_cols dgc[di]; vec_push m.n_scroll_y dsy[di]
+  end
+  m.n_count = off + cnt
+
+  if slot >= 0
+    er[slot] = m.rec_rev
+    eo[slot] = off
+    el[slot] = cnt
+  else
+    vec_push ek m.rec_key
+    vec_push er m.rec_rev
+    vec_push eo off
+    vec_push el cnt
+    m.entry_cnt = m.entry_cnt + 1
+  end
+  return 0
+end
+
+// --- Phase 3: Commit Laid -> Shown (with inherited clip rects & hover/press/focus) ---
+fn ui_core_commit_shown (u: Ui) -> i64 effects(read,write,alloc)
+  d:UiDecl = u.decl
+  l:UiLaid = u.laid
+  s:UiShown = u.shown
+  st:UiStyleTable = u.styles
+  ui_shown_reset s
+
+  n = d.count
+  dk:vec = d.kind; did:vec = d.id; dpar:vec = d.parent; dsi:vec = d.style_id
+  dmt:vec = d.msg_tag; dma:vec = d.msg_arg; dto:vec = d.text_off; dtl:vec = d.text_len
+  lx:vec = l.x; ly:vec = l.y; lw:vec = l.w; lh:vec = l.h
+  st_clip:vec = st.clip_children; st_rad:vec = st.radius
+
+  for i in 0..n
+    cx = 0; cy = 0; cw = u.viewport_w; ch = u.viewport_h; crad = 0
+    par = dpar[i]
+    if par >= 0
+      scx:vec = s.clip_x; scy:vec = s.clip_y; scw:vec = s.clip_w; sch:vec = s.clip_h; scr:vec = s.clip_radius
+      cx = scx[par]; cy = scy[par]; cw = scw[par]; ch = sch[par]; crad = scr[par]
+      psid = dsi[par]
+      if st_clip[psid] != 0 || dk[par] == UI_NODE_SCROLL
+        nx0 = ui_max_i64 cx lx[par]
+        ny0 = ui_max_i64 cy ly[par]
+        nx1 = ui_min_i64 (cx + cw) (lx[par] + lw[par])
+        ny1 = ui_min_i64 (cy + ch) (ly[par] + lh[par])
+        cx = nx0; cy = ny0
+        cw = if nx1 > nx0 then (nx1 - nx0) else 0 end
+        ch = if ny1 > ny0 then (ny1 - ny0) else 0 end
+        if st_rad[psid] > crad
+          crad = st_rad[psid]
+        end
+      end
+    end
+    nx = lx[i]; ny = ly[i]; nw = lw[i]; nh = lh[i]
+    vis = if nw > 0 && nh > 0 && cw > 0 && ch > 0 && (nx + nw) > cx && nx < (cx + cw) && (ny + nh) > cy && ny < (cy + ch) then 1 else 0 end
+    nid = did[i]
+    hov = if nid != UI_NO_KEY && nid == u.hover_id then 1 else 0 end
+    prs = if nid != UI_NO_KEY && nid == u.press_id then 1 else 0 end
+    foc = if nid != UI_NO_KEY && nid == u.focus_id then 1 else 0 end
+
+    vec_push s.id nid
+    vec_push s.kind dk[i]
+    vec_push s.style_id dsi[i]
+    vec_push s.x nx; vec_push s.y ny; vec_push s.w nw; vec_push s.h nh
+    vec_push s.clip_x cx; vec_push s.clip_y cy; vec_push s.clip_w cw; vec_push s.clip_h ch; vec_push s.clip_radius crad
+    vec_push s.visible vis
+    vec_push s.hovered hov
+    vec_push s.pressed prs
+    vec_push s.focused foc
+    vec_push s.msg_tag dmt[i]
+    vec_push s.msg_arg dma[i]
+    vec_push s.text_off dto[i]
+    vec_push s.text_len dtl[i]
+  end
+  s.count = n
+  return n
+end

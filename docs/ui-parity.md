@@ -17,10 +17,10 @@
 
 | Milestone | Scope | Total Items | Done | In Progress | Not Started |
 |---|---|---:|---:|---:|---:|
-| **M1** | Window, Events, Framebuffer, Headless Core, PNG | 12 | 8 | 0 | 4 |
-| **M2** | 2D Drawing, GPU ABI, Dual Renderers (SW + Metal), Text/Fonts | 12 | 2 | 2 | 8 |
-| **M3** | Retained Slab, Layout, Springs, Routing, Single-Line Field, Core Kit | 24 | 0 | 0 | 24 |
-| **M4** | Full Parity (VList, Memo, Editor/IME/Bidi, A11y, Menus, Multi-Win, Desktop, Linux, Lint) | 26 | 0 | 0 | 26 |
+| **M1** | Window, Events, Framebuffer, Headless Core, PNG | 12 | 12 | 0 | 0 |
+| **M2** | 2D Drawing, GPU ABI, Dual Renderers (SW + Metal), Text/Fonts | 12 | 5 | 2 | 5 |
+| **M3** | Retained Slab, Layout, Springs, Routing, Single-Line Field, Core Kit | 24 | 3 | 1 | 20 |
+| **M4** | Full Parity (VList, Memo, Editor/IME/Bidi, A11y, Menus, Multi-Win, Desktop, Linux, Lint) | 26 | 1 | 1 | 24 |
 | **Deferred** | Windows Tier 3, Web, iOS, Android, Embeddable Terminal | 5 | 0 | 0 | 5 |
 
 ---
@@ -29,10 +29,10 @@
 
 | Feature | Blood Reference (`pkg/ui/...`) | UltraLang Target (`lib/ui/...`) | Milestone | Status |
 |---|---|---|---|---|
-| `Rect`, `nonneg_f32`, `contains`, `inset`, `split_left`/`top`, `intersect`, `snapped_edge` | `ui.blood` | `core.ultra` (`UiRect`, `ui_rect_*`, `ui_snapped_edge`) | M1 | Not Started |
-| 64-bit order-sensitive hierarchical `Id` (`ROOT_KEY`, `child`, `child_bytes`, `index`) | `ui.blood` | `core.ultra` (`ui_id_root`, `ui_id_child`, `ui_id_index`) | M1 | Not Started |
-| `Color` (sRGB ↔ linear, `from_rgb`, `over_srgb`, `mix_srgb`, premultiplied packing) | `gpu/abi.blood` | `core.ultra` (`UiColor`, `ui_color_*`) | M1 | Not Started |
-| `Axis`, `Size`, `Insets` (`unset`/`zero`/`all`/`xy`), `OpacityWindow` | `ui.blood`, `slab/slab.blood` | `core.ultra`, `style.ultra` | M1 | Not Started |
+| `Rect`, `nonneg_f32`, `contains`, `inset`, `split_left`/`top`, `intersect`, `snapped_edge` | `ui.blood` | `core.ultra` (`UiRect`, `ui_rect_*`, `ui_snapped_edge`) | M1 | Done |
+| 64-bit order-sensitive hierarchical `Id` (`ROOT_KEY`, `child`, `child_bytes`, `index`) | `ui.blood` | `core.ultra` (`ui_id_root`, `ui_id_child`, `ui_id_index`, `ui_id_push`/`pop`) | M1 | Done |
+| `Color` (sRGB ↔ linear, `from_rgb`, `over_srgb`, `mix_srgb`, premultiplied packing) | `gpu/abi.blood` | `core.ultra`, `framebuffer.ultra` (`ui_rgba`, `ui_rgb`, `ui_blend_over`, `ui_color_mix_srgb`, binary16) | M1 | Done |
+| `Axis`, `Size`, `Insets` (`unset`/`zero`/`all`/`xy`), `OpacityWindow` | `ui.blood`, `slab/slab.blood` | `core.ultra` (`UI_AXIS_*`, `UI_SIZE_*`, `UiInsets`, `ui_insets_*`) | M1 | Done |
 | `UiFramebuffer` (RGBA8/BGRA8 buffer, pixel probes, BLAKE3 checksum) | `window/shell.blood` (`read_pixels`) | `framebuffer.ultra` (`UiFramebuffer`, `ui_fb_*`) | M1 | Done |
 
 ## 2. Events, Window Lifecycle & Platform Hosts
@@ -54,11 +54,11 @@
 
 | Feature | Blood Reference (`pkg/ui/...`) | UltraLang Target (`lib/ui/...`) | Milestone | Status |
 |---|---|---|---|---|
-| C-ABI GPU structs (`QuadInst`, `GlyphInst`, `StrokeInst`, `TriInst`, `ImageInst`, `TextRun`, `IconRun`, `ClipRect`) | `gpu/abi.blood`, `mac/ui_types.h` | `gpu_abi.ultra` (`struct C` + `comptime assert`, `UiFrameBuffers`, `UiRenderBackend`) | M2 | Done |
-| 2-layer + ascending 8-bit DrawBand encoder (`encode_gpu`) & `ClipIndex` dedup | `gpu/encode.blood`, `gpu/clip_index.blood` | `encode.ultra` (`ui_encode_frame`, `UiDrawBands`) | M2 | Not Started |
+| C-ABI GPU structs (`QuadInst`, `GlyphInst`, `StrokeInst`, `TriInst`, `ImageInst`, `TextRun`, `IconRun`, `ClipRect`) | `gpu/abi.blood`, `mac/ui_types.h` | `gpu_abi.ultra` (`struct C` + `comptime assert`, `UiFrameBuffers`, `UiRenderBackend`, shared by SW & Metal) | M2 | Done |
+| 2-layer + ascending 8-bit DrawBand encoder (`encode_gpu`) & `ClipIndex` dedup | `gpu/encode.blood`, `gpu/clip_index.blood` | `render/sw.ultra` (`UiSwDrawList`, `ui_build_draw_list`, `ui_sw_dl_intern_clip`) | M2 | Done |
 | Local paint marks (`paint_rect`, `paint_text`) & `live_box` fast updates | `gpu/paint_rect.blood`, `gpu/paint_text.blood`, `window/live_box.blood` | `encode.ultra`, `view.ultra` | M2 | Not Started |
 | 2D vector canvas (`Ctx`: lines, arcs, rings, quad Béziers, tris, caps, feathering, `Drift`) | `canvas.blood` | `canvas.ultra` (`UiCanvasCtx`, `ui_canvas_*`) | M2 | Not Started |
-| Pure-UltraLang RGBA8 software rasterizer (SDF rounded rects, borders, shadows, gradients, tris, strokes, images, glyphs) | *(not in Blood — UltraLang advantage)* | `render/sw.ultra` (`ui_sw_render_frame`) | M2 | Not Started |
+| Pure-UltraLang RGBA8 software rasterizer (SDF rounded rects, borders, shadows, gradients, tris, strokes, images, glyphs) | *(not in Blood — UltraLang advantage)* | `render/sw.ultra` (`ui_sw_rasterize`, `ui_sw_draw_*` targeting `UiFramebuffer`) | M2 | Done |
 | Apple Metal render-pass backend (`CAMetalLayer`, instanced quad/tri/glyph/stroke/image pipelines, offscreen readback) | `mac/metal_mac.m`, `mac/shaders.metal.inc` | `render/metal.ultra`, `render/shaders_msl.ultra` (live M4 Pro verified + `examples/ui_metal_hello`) | M2 | Done |
 | Image upload/release & external texture slots (`UI_IMAGE_EXTERNAL`, 1..64) + `RenderQueue` fences | `gpu/render_queue.blood`, `render_plan/plan.blood` | `render/metal.ultra` (`ui_metal_image_upload` + `UiImageInst`), `render/sw.ultra` | M2 | Partial |
 | macOS 2-pass frosted overlay blur (`QUAD_FROST`, max 8/frame) & Liquid Glass rim (`QUAD_GLASS`) | `mac/metal_mac.m`, `mac/shaders.metal.inc` | `render/metal.ultra`, `render/shaders_msl.ultra` | M4 | Not Started |
@@ -69,7 +69,7 @@
 | Feature | Blood Reference (`pkg/ui/...`) | UltraLang Target (`lib/ui/...`) | Milestone | Status |
 |---|---|---|---|---|
 | `Font` spec (`size`, `face`, `weight`, `line_height`, `trim_line_height`, `letter_spacing`, `tabular_digits`) & `FontMetrics` | `text/metrics.blood`, `slab/slab.blood` | `style.ultra`, `text/metrics.ultra` | M2 | Not Started |
-| Built-in deterministic bitmap/SDF fallback font (headless & zero-FFI) | `inspect/tape.blood` (`OutlineText`) | `render/sw.ultra`, `inspect/fake_shell.ultra` | M2 | Not Started |
+| Built-in deterministic bitmap/SDF fallback font (headless & zero-FFI) | `inspect/tape.blood` (`OutlineText`) | `text/bitmap.ultra` (8×16 ASCII 32..126 + icons, `UiBitmapTextVtable`, `ui_text_measure`) | M2 | Done |
 | Native macOS CoreText measurement, glyph atlas rasterization, & OpenType font features | `host/text.blood`, `mac/metal_mac.m` | `text/coretext.ultra` + `render/metal.ultra` (`512x512` Metal glyph atlas) | M2 | Partial |
 | UTF-8 grapheme cluster stepping (`next`/`prev`/`snap_utf8_cluster`), width calc, line wrap, ellipsis fit | `tokens/text.blood`, `tokens/measure.blood`, `host/text.blood` | `tokens/text_wrap.ultra` | M2 | Not Started |
 | Width measurement cache (≤ 4096 B keys, up to 3 resolve retries) & `SoftBreaks` | `text/measure_cache.blood`, `text/soft_breaks.blood` | `text/metrics.ultra` | M3 | Not Started |
@@ -85,15 +85,15 @@
 
 | Feature | Blood Reference (`pkg/ui/...`) | UltraLang Target (`lib/ui/...`) | Milestone | Status |
 |---|---|---|---|---|
-| Flat SoA node slab (`Decl`, `Laid`, `Shown`), pre-allocation & 0-alloc warm reset | `slab/slab.blood`, `window/reserve.blood` | `slab/slab.ultra` (`UiDecl`, `UiLaid`, `UiShown`) | M3 | Not Started |
-| Frame-scoped `Style` & open-addressed `StyleId` interner (hover/pressed/focus states, `inherit_hover`, `clip_children`, `overlay`) | `slab/slab.blood`, `view.blood` | `style.ultra` (`UiStyle`, `UiStyleInterner`) | M3 | Not Started |
-| Flex/Box/Stack/Scroll/Grid layout solver (`Fill`/`Hug`/`Fixed`, `min`/`max`, `Align`, `Justify`, `GridTrack.{Fixed,Fr,Auto}`) | `slab/layout.blood` | `slab/layout.ultra` (`ui_layout_place`) | M3 | Not Started |
-| `UiView` builder (`col`/`row`/`stack`/`scroll`/`grid`/`text`/`button`/`toggle`/`field`/`image`/`canvas`/`rect`/`spacer`) | `view.blood` | `view.ultra` (`ui_col_begin`/`end`, `ui_button`, ...) | M3 | Not Started |
+| Flat SoA node slab (`Decl`, `Laid`, `Shown`), pre-allocation & 0-alloc warm reset | `slab/slab.blood`, `window/reserve.blood` | `core.ultra` (`UiDecl`, `UiLaid`, `UiShown`, `Ui`, 0-alloc warm frames) | M3 | Done |
+| Frame-scoped `Style` & open-addressed `StyleId` interner (hover/pressed/focus states, `inherit_hover`, `clip_children`, `overlay`) | `slab/slab.blood`, `view.blood` | `core.ultra` (`UiStyle`, `UiStyleTable`, `ui_style_intern`) | M3 | Done |
+| Flex/Box/Stack/Scroll/Grid layout solver (`Fill`/`Hug`/`Fixed`, `min`/`max`, `Align`, `Justify`, `GridTrack.{Fixed,Fr,Auto}`) | `slab/layout.blood` | `layout.ultra` (`ui_layout_run`, 1/64 pt fixed-point) | M3 | Done |
+| `UiView` builder (`col`/`row`/`stack`/`scroll`/`grid`/`text`/`button`/`toggle`/`field`/`image`/`canvas`/`rect`/`spacer`) | `view.blood` | `ui.ultra` (`ui_col_begin`/`end`, `ui_row_*`, `ui_stack_*`, `ui_scroll_*`, `ui_grid_*`, `ui_button`, `ui_text`, `ui_rect`, `ui_spacer`) | M3 | Partial |
 | Closed-form damped harmonic spring (`Spring`, `Segment`, `Pose`, mid-flight retarget, settle time) | `motion/motion.blood`, `motion/spring.blood` | `motion/spring.ultra` | M3 | Not Started |
 | 12 motion tokens (`INSTANT`..`CAMERA`), virtual `Clock` (pause/scale/step), `MotionPref` (`Full`/`Reduced`/`Instant`), rubber-banding | `motion/{tokens,track,style}.blood` | `motion/tokens.ultra` | M3 | Not Started |
 | Slab FLIP/style/size spring tracks (`animate`, `spring_size`, `v.spring`, `fade_enter`, `fade_exit`, `scale`/`anchor`) | `slab/motion.blood`, `motion/{size,book}.blood` | `slab/motion.ultra` | M3 | Not Started |
-| Fenwick-tree virtualized list (`VList`, `1/64 pt` units, O(log N) seek/push/prepend/resize, sticky headers) | `slab/fenwick.blood` | `slab/fenwick.ultra` (`UiVList`, `ui_vlist_*`) | M4 | Not Started |
-| Subtree memoization (`begin_memo`/`end_memo`, `col_rev`/`row_rev`, `Rev<T>`, region-level relayout) | `slab/{memo,memo_layout,rev}.blood` | `slab/memo.ultra` | M4 | Not Started |
+| Fenwick-tree virtualized list (`VList`, `1/64 pt` units, O(log N) seek/push/prepend/resize, sticky headers) | `slab/fenwick.blood` | `layout.ultra` (`UiVList`, `ui_vlist_*` O(log N) seek/prefix/resize/push + prepend) | M4 | Done |
+| Subtree memoization (`begin_memo`/`end_memo`, `col_rev`/`row_rev`, `Rev<T>`, region-level relayout) | `slab/{memo,memo_layout,rev}.blood` | `core.ultra` (`UiMemoCache`, `ui_begin_memo`/`ui_end_memo`, 0-alloc warm replay) | M4 | Partial |
 | Cross-frame / cross-window morph handoff (`MorphSnapshot`, binary writer/reader) | `motion/morph.blood`, `handoff/handoff.blood` | `slab/motion.ultra` | M4 | Not Started |
 | Theming (`Theme.{Dark,Light}`, `ThemeSpec`, WCAG AA/AAA helpers, `ThemeTable`, DTCG JSON tokens, `theme_scope`) | `tokens/{theme,spec,theme_table,dtcg}.blood`, `theme_scope.blood` | `tokens/theme.ultra` | M2–M4 | Not Started |
 

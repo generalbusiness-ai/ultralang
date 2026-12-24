@@ -1,0 +1,681 @@
+// UltraLang Native GUI Toolkit: Dual-Renderer Display List & RGBA8 Software Rasterizer (RFD0033)
+// Pure UltraLang, strictly headless, zero OS FFI.
+//
+// Shares the exact GPU ABI (`lib/ui/gpu_abi.ultra`) with the Apple Metal backend (`lib/ui/render/metal.ultra`):
+//   - All 8 fixed @repr(C, nopad) GPU ABI structs (`UiQuadInst` 80B, `UiGlyphInst` 32B,
+//     `UiStrokeInst` 64B, `UiTriInst` 64B, `UiImageInst` 64B, `UiTextRun` 64B,
+//     `UiIconRun` 48B, `UiClipRect` 32B) come directly from `ui/gpu_abi`.
+//   - `UiSwDrawList` populates a shared `gpu: UiFrameBuffers` alongside a 2-layer x 256-DrawBand
+//     indexed command stream with deduplicated rounded-rect `ClipIndex` — zero-alloc on warm frames!
+//   - Software rasterizer targets `UiFramebuffer` (`ui/framebuffer`, RGBA8888 0xAABBGGRR):
+//     filled & analytic-AA SDF rounded rects with borders, 1px/2px/thick lines, circles/arcs,
+//     filled triangles, 8x16 bitmap text & icons, src-over alpha blend, rect & rounded-rect clip,
+//     plus deterministic BLAKE3 checksums — zero-copy compatible with `ui_macos_present`,
+//     `ui_png_encode_fb`, `ui_metal_render_offscreen`, and `UiFakeShell`!
+
+use ui/core
+use ui/gpu_abi
+use ui/text/bitmap
+use crypto/blake3
+
+// =============================================================================
+// 1. Ordered 2-Layer x 256-DrawBand Display List (`UiSwDrawList` + `UiFrameBuffers`)
+// =============================================================================
+
+const UI_STROKE_LINE = 0
+const UI_STROKE_ARC  = 1
+
+const UI_CMD_QUAD   = 1
+const UI_CMD_TEXT   = 2
+const UI_CMD_STROKE = 3
+const UI_CMD_TRI    = 4
+const UI_CMD_ICON   = 5
+const UI_CMD_CIRCLE = 6
+
+const UI_DL_INIT_CMDS  = 512
+const UI_DL_INIT_CLIPS = 128
+
+fn __sw_u8_f32 (v: i64) -> f32 effects(pure)
+  return (f32_from_i64 (v & 255)) / 255.0f32
+end
+
+struct UiSwDrawList
+  // Shared GPU ABI display list (ready for `render/metal.ultra` or any GPU backend!)
+  gpu:         UiFrameBuffers
+
+  // Deduplicated ClipIndex table (SoA matching `gpu.clips` 1-to-1)
+  clip_cnt:    i64
+  clip_x:      i64   // vec<i64> (px)
+  clip_y:      i64
+  clip_w:      i64
+  clip_h:      i64
+  clip_r:      i64   // px radius
+
+  // Ordered command stream (2 layers x 8-bit DrawBand 0..255 + fast SW raster params)
+  cmd_cnt:     i64
+  cmd_layer:   i64   // vec<i64> (0=base, 1=overlay)
+  cmd_band:    i64   // vec<i64> (0..255)
+  cmd_kind:    i64   // vec<i64> (UI_CMD_*)
+  cmd_clip_ix: i64   // vec<i64>
+  cmd_x0:      i64   // vec<i64>
+  cmd_y0:      i64
+  cmd_x1:      i64
+  cmd_y1:      i64
+  cmd_x2:      i64
+  cmd_y2:      i64
+  cmd_color:   i64   // vec<i64> (RGBA8 fill/stroke)
+  cmd_color2:  i64   // vec<i64> (RGBA8 border)
+  cmd_aux0:    i64   // vec<i64> (text_off / icon_id / line_w)
+  cmd_aux1:    i64   // vec<i64> (text_len / font_scale / stroke_kind)
+  cmd_aux2:    i64   // vec<i64> (font_scale for text)
+
+  // Band bucket heads for O(N) radix traversal across 512 buckets (layer*256 + band)
+  band_head:   i64   // vec<i64> (512)
+  band_tail:   i64   // vec<i64> (512)
+  cmd_next:    i64   // vec<i64>
+end
+
+fn ui_sw_dl_new (w: i64, h: i64) -> UiSwDrawList effects(read,write,alloc)
+  dl = alloc UiSwDrawList
+  c = UI_DL_INIT_CMDS
+  cc = UI_DL_INIT_CLIPS
+  dl.gpu = ui_frame_buffers_new w h
+  dl.clip_cnt = 0
+  dl.clip_x = vec_new cc; dl.clip_y = vec_new cc
+  dl.clip_w = vec_new cc; dl.clip_h = vec_new cc; dl.clip_r = vec_new cc
+
+  dl.cmd_cnt = 0
+  dl.cmd_layer = vec_new c; dl.cmd_band = vec_new c; dl.cmd_kind = vec_new c
+  dl.cmd_clip_ix = vec_new c
+  dl.cmd_x0 = vec_new c; dl.cmd_y0 = vec_new c
+  dl.cmd_x1 = vec_new c; dl.cmd_y1 = vec_new c
+  dl.cmd_x2 = vec_new c; dl.cmd_y2 = vec_new c
+  dl.cmd_color = vec_new c; dl.cmd_color2 = vec_new c
+  dl.cmd_aux0 = vec_new c; dl.cmd_aux1 = vec_new c; dl.cmd_aux2 = vec_new c
+
+  bh = vec_new 512
+  bt = vec_new 512
+  for i in 0..512
+    vec_push bh -1
+    vec_push bt -1
+  end
+  dl.band_head = bh
+  dl.band_tail = bt
+  dl.cmd_next = vec_new c
+  return dl
+end
+
+fn ui_sw_dl_reset (dl: UiSwDrawList, w: i64, h: i64, clear_rgba: i64) -> i64 effects(read,write)
+  ui_frame_buffers_clear dl.gpu w h (__sw_u8_f32 (ui_color_r clear_rgba)) (__sw_u8_f32 (ui_color_g clear_rgba)) (__sw_u8_f32 (ui_color_b clear_rgba)) (__sw_u8_f32 (ui_color_a clear_rgba))
+  dl.clip_cnt = 0
+  vec_clear dl.clip_x; vec_clear dl.clip_y; vec_clear dl.clip_w; vec_clear dl.clip_h; vec_clear dl.clip_r
+
+  dl.cmd_cnt = 0
+  vec_clear dl.cmd_layer; vec_clear dl.cmd_band; vec_clear dl.cmd_kind; vec_clear dl.cmd_clip_ix
+  vec_clear dl.cmd_x0; vec_clear dl.cmd_y0; vec_clear dl.cmd_x1; vec_clear dl.cmd_y1
+  vec_clear dl.cmd_x2; vec_clear dl.cmd_y2
+  vec_clear dl.cmd_color; vec_clear dl.cmd_color2
+  vec_clear dl.cmd_aux0; vec_clear dl.cmd_aux1; vec_clear dl.cmd_aux2
+  vec_clear dl.cmd_next
+
+  bh:vec = dl.band_head
+  bt:vec = dl.band_tail
+  for i in 0..512
+    bh[i] = -1
+    bt[i] = -1
+  end
+  return 0
+end
+
+// Deduplicate a rounded-rect clip into both `UiSwDrawList` and `dl.gpu` (`UiClipRect`, 32 B).
+fn ui_sw_dl_intern_clip (dl: UiSwDrawList, cx: i64, cy: i64, cw: i64, ch: i64, rad: i64) -> i64 effects(read,write,alloc)
+  vx:vec = dl.clip_x; vy:vec = dl.clip_y; vw:vec = dl.clip_w; vh:vec = dl.clip_h; vr:vec = dl.clip_r
+  for i in 0..(dl.clip_cnt)
+    if vx[i] == cx && vy[i] == cy && vw[i] == cw && vh[i] == ch && vr[i] == rad
+      return i
+    end
+  end
+  idx = dl.clip_cnt
+  vec_push vx cx; vec_push vy cy; vec_push vw cw; vec_push vh ch; vec_push vr rad
+  rf = f32_from_i64 rad
+  ui_frame_push_clip dl.gpu (f32_from_i64 cx) (f32_from_i64 cy) (f32_from_i64 cw) (f32_from_i64 ch) rf rf rf rf
+  dl.clip_cnt = idx + 1
+  return idx
+end
+
+fn __ui_sw_dl_push_cmd (dl: UiSwDrawList, layer: i64, band: i64, kind: i64, clip_ix: i64, x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64, col: i64, col2: i64, aux0: i64, aux1: i64, aux2: i64) -> i64 effects(read,write,alloc)
+  ly = if layer != 0 then 1 else 0 end
+  bd = band & 255
+  idx = dl.cmd_cnt
+  vec_push dl.cmd_layer ly; vec_push dl.cmd_band bd; vec_push dl.cmd_kind kind
+  vec_push dl.cmd_clip_ix clip_ix
+  vec_push dl.cmd_x0 x0; vec_push dl.cmd_y0 y0; vec_push dl.cmd_x1 x1; vec_push dl.cmd_y1 y1
+  vec_push dl.cmd_x2 x2; vec_push dl.cmd_y2 y2
+  vec_push dl.cmd_color col; vec_push dl.cmd_color2 col2
+  vec_push dl.cmd_aux0 aux0; vec_push dl.cmd_aux1 aux1; vec_push dl.cmd_aux2 aux2
+  vec_push dl.cmd_next -1
+
+  bucket = (ly * 256) + bd
+  bh:vec = dl.band_head
+  bt:vec = dl.band_tail
+  cn:vec = dl.cmd_next
+  if bh[bucket] < 0
+    bh[bucket] = idx
+    bt[bucket] = idx
+  else
+    prev = bt[bucket]
+    cn[prev] = idx
+    bt[bucket] = idx
+  end
+  dl.cmd_cnt = idx + 1
+  return idx
+end
+
+// Emit a filled/rounded rect (+ optional border) into both `dl.gpu` (`UiQuadInst`, 80 B) and SW command list.
+fn ui_sw_dl_emit_quad (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x: i64, y: i64, w: i64, h: i64, radius: i64, fill_rgba: i64, border_w: i64, border_rgba: i64) -> i64 effects(read,write,alloc)
+  ui_frame_push_quad_styled dl.gpu (f32_from_i64 x) (f32_from_i64 y) (f32_from_i64 w) (f32_from_i64 h) (f32_from_i64 radius) UI_QUAD_SOLID (f32_from_i64 border_w) (__sw_u8_f32 (ui_color_r border_rgba)) (__sw_u8_f32 (ui_color_g border_rgba)) (__sw_u8_f32 (ui_color_b border_rgba)) (__sw_u8_f32 (ui_color_r fill_rgba)) (__sw_u8_f32 (ui_color_g fill_rgba)) (__sw_u8_f32 (ui_color_b fill_rgba)) (__sw_u8_f32 (ui_color_a fill_rgba)) 0.0f32 0.0f32 0.0f32 0.0f32 layer band clip_ix
+  return __ui_sw_dl_push_cmd dl layer band UI_CMD_QUAD clip_ix x y w h radius border_w fill_rgba border_rgba 0 0 0
+end
+
+// Emit a line segment into both `dl.gpu` (`UiStrokeInst`, 64 B) and SW command list.
+fn ui_sw_dl_emit_line (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x0: i64, y0: i64, x1: i64, y1: i64, width: i64, rgba: i64) -> i64 effects(read,write,alloc)
+  mx = ((f32_from_i64 x0) + (f32_from_i64 x1)) * 0.5f32
+  my = ((f32_from_i64 y0) + (f32_from_i64 y1)) * 0.5f32
+  ui_frame_push_stroke dl.gpu (f32_from_i64 x0) (f32_from_i64 y0) mx my (f32_from_i64 x1) (f32_from_i64 y1) (f32_from_i64 width) 1.0f32 (__sw_u8_f32 (ui_color_r rgba)) (__sw_u8_f32 (ui_color_g rgba)) (__sw_u8_f32 (ui_color_b rgba)) (__sw_u8_f32 (ui_color_a rgba)) layer band clip_ix
+  return __ui_sw_dl_push_cmd dl layer band UI_CMD_STROKE clip_ix x0 y0 x1 y1 0 0 rgba 0 width UI_STROKE_LINE 0
+end
+
+// Emit a circle (filled or stroked) / arc into both `dl.gpu` (`UiStrokeInst`, 64 B) and SW command list.
+fn ui_sw_dl_emit_arc (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, cx_p: i64, cy_p: i64, radius: i64, start_deg: i64, end_deg: i64, stroke_w: i64, rgba: i64) -> i64 effects(read,write,alloc)
+  ui_frame_push_stroke dl.gpu (f32_from_i64 cx_p) (f32_from_i64 cy_p) (f32_from_i64 radius) (f32_from_i64 stroke_w) (f32_from_i64 start_deg) (f32_from_i64 end_deg) (f32_from_i64 stroke_w) 1.0f32 (__sw_u8_f32 (ui_color_r rgba)) (__sw_u8_f32 (ui_color_g rgba)) (__sw_u8_f32 (ui_color_b rgba)) (__sw_u8_f32 (ui_color_a rgba)) layer band clip_ix
+  return __ui_sw_dl_push_cmd dl layer band UI_CMD_CIRCLE clip_ix cx_p cy_p radius stroke_w start_deg end_deg rgba 0 0 UI_STROKE_ARC 0
+end
+
+// Emit a filled triangle into both `dl.gpu` (`UiTriInst`, 64 B) and SW command list.
+fn ui_sw_dl_emit_tri (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64, rgba: i64) -> i64 effects(read,write,alloc)
+  ui_frame_push_tri dl.gpu (f32_from_i64 x0) (f32_from_i64 y0) (f32_from_i64 x1) (f32_from_i64 y1) (f32_from_i64 x2) (f32_from_i64 y2) (__sw_u8_f32 (ui_color_r rgba)) (__sw_u8_f32 (ui_color_g rgba)) (__sw_u8_f32 (ui_color_b rgba)) (__sw_u8_f32 (ui_color_a rgba)) layer band clip_ix
+  return __ui_sw_dl_push_cmd dl layer band UI_CMD_TRI clip_ix x0 y0 x1 y1 x2 y2 rgba 0 0 0 0
+end
+
+fn __sw_push_u16 (b: bytes, v: i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 b (v & 255)
+  bytes_push_u8 b ((v >> 8) & 255)
+  return 0
+end
+
+fn __sw_push_u32 (b: bytes, v: i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 b (v & 255)
+  bytes_push_u8 b ((v >> 8) & 255)
+  bytes_push_u8 b ((v >> 16) & 255)
+  bytes_push_u8 b ((v >> 24) & 255)
+  return 0
+end
+
+fn __sw_push_f32 (b: bytes, x: f32) -> i64 effects(read,write,alloc)
+  return __sw_push_u32 b (f32_bits x)
+end
+
+// Emit a text run as `UiTextRun` (64 B) + per-glyph `UiGlyphInst` (32 B) into `dl.gpu` + SW draw command.
+fn ui_sw_dl_emit_text (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x: i64, y: i64, w: i64, h: i64, text_off: i64, text_len: i64, font_scale: i64, rgba: i64) -> i64 effects(read,write,alloc)
+  sc = if font_scale > 0 then font_scale else 1 end
+  fl:UiFrameBuffers = dl.gpu
+  tr:bytes = fl.text_runs
+  __sw_push_f32 tr (f32_from_i64 x); __sw_push_f32 tr (f32_from_i64 y)
+  __sw_push_f32 tr (f32_from_i64 w); __sw_push_f32 tr (f32_from_i64 h)
+  __sw_push_f32 tr 0.0f32; __sw_push_f32 tr 0.0f32
+  __sw_push_u16 tr (ui_u8_to_f16 (ui_color_r rgba))
+  __sw_push_u16 tr (ui_u8_to_f16 (ui_color_g rgba))
+  __sw_push_u16 tr (ui_u8_to_f16 (ui_color_b rgba))
+  __sw_push_u16 tr (ui_u8_to_f16 (ui_color_a rgba))
+  __sw_push_u32 tr 0
+  __sw_push_u32 tr text_off
+  __sw_push_u32 tr text_len
+  __sw_push_u32 tr (ui_gpu_pack_flags layer band clip_ix)
+  __sw_push_f32 tr (f32_from_i64 (UI_FONT_GLYPH_H * sc))
+  __sw_push_u32 tr 0; __sw_push_u32 tr 0; __sw_push_u32 tr 0
+  fl.text_run_count = fl.text_run_count + 1
+
+  rf = __sw_u8_f32 (ui_color_r rgba); gf = __sw_u8_f32 (ui_color_g rgba)
+  bf = __sw_u8_f32 (ui_color_b rgba); af = __sw_u8_f32 (ui_color_a rgba)
+  gwf = f32_from_i64 (UI_FONT_GLYPH_W * sc)
+  ghf = f32_from_i64 (UI_FONT_GLYPH_H * sc)
+  for gi in 0..text_len
+    ui_frame_push_glyph fl (f32_from_i64 (x + gi * UI_FONT_GLYPH_W * sc)) (f32_from_i64 y) gwf ghf 0.0f32 0.0f32 1.0f32 1.0f32 rf gf bf af layer band clip_ix
+  end
+
+  return __ui_sw_dl_push_cmd dl layer band UI_CMD_TEXT clip_ix x y w h 0 0 rgba 0 text_off text_len sc
+end
+
+// Emit an icon run as `UiIconRun` (48 B) into `dl.gpu` + SW draw command.
+fn ui_sw_dl_emit_icon (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x: i64, y: i64, scale: i64, icon_id: i64, rgba: i64) -> i64 effects(read,write,alloc)
+  sc = if scale > 0 then scale else 1 end
+  fl:UiFrameBuffers = dl.gpu
+  ib:bytes = fl.icon_runs
+  __sw_push_f32 ib (f32_from_i64 x); __sw_push_f32 ib (f32_from_i64 y)
+  __sw_push_f32 ib (f32_from_i64 (UI_FONT_GLYPH_W * sc)); __sw_push_f32 ib (f32_from_i64 (UI_FONT_GLYPH_H * sc))
+  __sw_push_u16 ib (ui_u8_to_f16 (ui_color_r rgba))
+  __sw_push_u16 ib (ui_u8_to_f16 (ui_color_g rgba))
+  __sw_push_u16 ib (ui_u8_to_f16 (ui_color_b rgba))
+  __sw_push_u16 ib (ui_u8_to_f16 (ui_color_a rgba))
+  __sw_push_u32 ib icon_id
+  __sw_push_u32 ib (ui_gpu_pack_flags layer band clip_ix)
+  __sw_push_u32 ib 0; __sw_push_u32 ib 0; __sw_push_u32 ib 0; __sw_push_u32 ib 0
+  fl.icon_run_count = fl.icon_run_count + 1
+  return __ui_sw_dl_push_cmd dl layer band UI_CMD_ICON clip_ix x y (UI_FONT_GLYPH_W * sc) (UI_FONT_GLYPH_H * sc) 0 0 rgba 0 icon_id sc 0
+end
+
+// =============================================================================
+// 2. Build Dual Display List from Retained Shown Slab (Phase 3 -> Phase 4)
+// =============================================================================
+
+fn __ui_with_alpha (rgba: i64, new_a: i64) -> i64 effects(pure)
+  return (rgba & 0x00ffffff) | ((new_a & 255) << 24)
+end
+
+fn __ui_apply_opacity (rgba: i64, op_u8: i64) -> i64 effects(pure)
+  if op_u8 >= 255; return rgba; end
+  if op_u8 <= 0; return __ui_with_alpha rgba 0; end
+  a = ((ui_color_a rgba) * op_u8 + 127) / 255
+  return __ui_with_alpha rgba a
+end
+
+fn ui_build_draw_list (u: Ui, dl: UiSwDrawList, clear_rgba: i64) -> i64 effects(read,write,alloc)
+  ui_sw_dl_reset dl (ui_pt_to_px u.viewport_w) (ui_pt_to_px u.viewport_h) clear_rgba
+  s:UiShown = u.shown
+  st:UiStyleTable = u.styles
+  n = s.count
+
+  sk:vec = s.kind; ssi:vec = s.style_id
+  sx:vec = s.x; sy:vec = s.y; sw:vec = s.w; sh:vec = s.h
+  scx:vec = s.clip_x; scy:vec = s.clip_y; scw:vec = s.clip_w; sch:vec = s.clip_h; scr:vec = s.clip_radius
+  svis:vec = s.visible; shov:vec = s.hovered; sprs:vec = s.pressed
+  sto:vec = s.text_off; stl:vec = s.text_len
+
+  st_bg:vec = st.bg; st_bc:vec = st.border_color; st_tc:vec = st.text_color
+  st_bw:vec = st.border_w; st_rd:vec = st.radius
+  st_pt:vec = st.pad_t; st_pl:vec = st.pad_l
+  st_op:vec = st.opacity_u8; st_ov:vec = st.overlay; st_db:vec = st.draw_band; st_fs:vec = st.font_scale
+
+  for i in 0..n
+    if svis[i] == 0; continue; end
+    sid = ssi[i]
+    layer = st_ov[sid]
+    band = st_db[sid]
+    op = st_op[sid]
+
+    cix = ui_sw_dl_intern_clip dl (ui_pt_to_px scx[i]) (ui_pt_to_px scy[i]) (ui_pt_to_px scw[i]) (ui_pt_to_px sch[i]) (ui_pt_to_px scr[i])
+    px = ui_pt_to_px sx[i]
+    py = ui_pt_to_px sy[i]
+    pw = ui_pt_to_px sw[i]
+    ph = ui_pt_to_px sh[i]
+    rad = ui_pt_to_px st_rd[sid]
+    bw = ui_pt_to_px st_bw[sid]
+    bg = __ui_apply_opacity st_bg[sid] op
+    bc = __ui_apply_opacity st_bc[sid] op
+    tc = __ui_apply_opacity st_tc[sid] op
+
+    k = sk[i]
+    if k == UI_NODE_BUTTON && (ui_color_a bg) > 0
+      if sprs[i] != 0
+        r = ui_max_i64 0 ((ui_color_r bg) - 24)
+        g = ui_max_i64 0 ((ui_color_g bg) - 24)
+        b = ui_max_i64 0 ((ui_color_b bg) - 24)
+        bg = ui_rgba r g b (ui_color_a bg)
+      elif shov[i] != 0
+        r = ui_min_i64 255 ((ui_color_r bg) + 18)
+        g = ui_min_i64 255 ((ui_color_g bg) + 18)
+        b = ui_min_i64 255 ((ui_color_b bg) + 18)
+        bg = ui_rgba r g b (ui_color_a bg)
+      end
+    end
+
+    if (ui_color_a bg) > 0 || (bw > 0 && (ui_color_a bc) > 0)
+      ui_sw_dl_emit_quad dl layer band cix px py pw ph rad bg bw bc
+    end
+
+    if (k == UI_NODE_TEXT || k == UI_NODE_BUTTON) && stl[i] > 0 && (ui_color_a tc) > 0
+      tx = px + (ui_pt_to_px st_pl[sid])
+      ty = py + (ui_pt_to_px st_pt[sid])
+      tw = pw - (ui_pt_to_px st_pl[sid])
+      th = ph - (ui_pt_to_px st_pt[sid])
+      ui_sw_dl_emit_text dl layer band cix tx ty tw th sto[i] stl[i] st_fs[sid] tc
+    end
+  end
+  return dl.cmd_cnt
+end
+
+// =============================================================================
+// 3. Pixel-Exact Software Rasterizer Targeting `UiFramebuffer` (`ui/framebuffer`)
+// =============================================================================
+
+fn ui_sw_blend_pixel (fb: UiFramebuffer, x: i64, y: i64, rgba: i64) -> i64 effects(read,write)
+  if fb == 0 || x < 0 || y < 0 || x >= fb.width || y >= fb.height; return 0; end
+  sa = ui_color_a rgba
+  if sa == 0; return 0; end
+  if sa == 255
+    return ui_fb_set_pixel fb x y rgba
+  end
+  dst = ui_fb_get_pixel fb x y
+  return ui_fb_set_pixel fb x y (ui_blend_over dst rgba)
+end
+
+// Compute deterministic 64-hex BLAKE3 checksum of a `UiFramebuffer`.
+fn ui_sw_checksum_hex (fb: UiFramebuffer) -> bytes effects(read,write,alloc)
+  return blake3_bytes_hex fb.pixels
+end
+
+fn __ui_isqrt (n: i64) -> i64 effects(trap)
+  if n <= 0; return 0; end
+  x = n
+  y = (x + 1) >> 1
+  while y < x
+    x = y
+    y = (x + (n / x)) >> 1
+  end
+  return x
+end
+
+fn __ui_rrect_sdf16 (px: i64, py: i64, rx: i64, ry: i64, rw: i64, rh: i64, rad: i64) -> i64 effects(trap)
+  if rw <= 0 || rh <= 0; return 10000; end
+  r = ui_min_i64 rad (ui_min_i64 (rw / 2) (rh / 2))
+  cx = rx * 16 + rw * 8
+  cy = ry * 16 + rh * 8
+  dx = (px * 16 + 8) - cx
+  dy = (py * 16 + 8) - cy
+  if dx < 0; dx = 0 - dx; end
+  if dy < 0; dy = 0 - dy; end
+  hx = (rw - 2 * r) * 8
+  hy = (rh - 2 * r) * 8
+  qx = dx - hx
+  qy = dy - hy
+  r16 = r * 16
+  if qx > 0 && qy > 0
+    return (__ui_isqrt (qx * qx + qy * qy)) - r16
+  end
+  mx = if qx > qy then qx else qy end
+  return mx - r16
+end
+
+fn __ui_point_in_clip (px: i64, py: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(trap)
+  if px < cx || py < cy || px >= (cx + cw) || py >= (cy + ch); return 0; end
+  if crad <= 0; return 1; end
+  return if (__ui_rrect_sdf16 px py cx cy cw ch crad) <= 0 then 1 else 0 end
+end
+
+fn ui_sw_draw_rounded_rect (fb: UiFramebuffer, x: i64, y: i64, w: i64, h: i64, rad: i64, fill_rgba: i64, border_w: i64, border_rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write,trap)
+  if fb == 0 || w <= 0 || h <= 0 || cw <= 0 || ch <= 0; return 0; end
+  x0 = ui_max_i64 0 (ui_max_i64 x cx)
+  y0 = ui_max_i64 0 (ui_max_i64 y cy)
+  x1 = ui_min_i64 fb.width (ui_min_i64 (x + w) (cx + cw))
+  y1 = ui_min_i64 fb.height (ui_min_i64 (y + h) (cy + ch))
+  if x0 >= x1 || y0 >= y1; return 0; end
+
+  r = if rad > 0 then (ui_min_i64 rad (ui_min_i64 (w / 2) (h / 2))) else 0 end
+  bw = if border_w > 0 then border_w else 0 end
+  has_fill = (ui_color_a fill_rgba) > 0
+  has_border = bw > 0 && (ui_color_a border_rgba) > 0
+  if !has_fill && !has_border; return 0; end
+
+  if r == 0 && crad == 0
+    for py in y0..y1
+      for px in x0..x1
+        on_border = has_border && (px < x + bw || px >= x + w - bw || py < y + bw || py >= y + h - bw)
+        if on_border
+          ui_sw_blend_pixel fb px py border_rgba
+        elif has_fill
+          ui_sw_blend_pixel fb px py fill_rgba
+        end
+      end
+    end
+    return 0
+  end
+
+  bw16 = bw * 16
+  for py in y0..y1
+    for px in x0..x1
+      if crad > 0 && (__ui_point_in_clip px py cx cy cw ch crad) == 0
+        continue
+      end
+      d = __ui_rrect_sdf16 px py x y w h r
+      if d >= 8; continue; end
+      cov = if d <= -8 then 255 else (((8 - d) * 255) / 16) end
+      if cov <= 0; continue; end
+      if has_border && d > (0 - bw16)
+        ba = ((ui_color_a border_rgba) * cov + 127) / 255
+        ui_sw_blend_pixel fb px py (__ui_with_alpha border_rgba ba)
+      elif has_fill
+        fa = ((ui_color_a fill_rgba) * cov + 127) / 255
+        ui_sw_blend_pixel fb px py (__ui_with_alpha fill_rgba fa)
+      end
+    end
+  end
+  return 0
+end
+
+fn ui_sw_draw_line (fb: UiFramebuffer, x0: i64, y0: i64, x1: i64, y1: i64, width: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write,trap)
+  if fb == 0 || (ui_color_a rgba) == 0 || cw <= 0 || ch <= 0; return 0; end
+  lw = if width > 0 then width else 1 end
+
+  if lw == 1
+    dx = x1 - x0
+    if dx < 0; dx = 0 - dx; end
+    sx = if x0 < x1 then 1 else -1 end
+    dy = y1 - y0
+    if dy > 0; dy = 0 - dy; end
+    sy = if y0 < y1 then 1 else -1 end
+    err = dx + dy
+    px = x0
+    py = y0
+    steps = dx - dy + 2
+    for s in 0..steps
+      if (__ui_point_in_clip px py cx cy cw ch crad) != 0
+        ui_sw_blend_pixel fb px py rgba
+      end
+      if px == x1 && py == y1; break; end
+      e2 = err * 2
+      if e2 >= dy
+        err += dy
+        px += sx
+      end
+      if e2 <= dx
+        err += dx
+        py += sy
+      end
+    end
+    return 0
+  end
+
+  pad = (lw / 2) + 2
+  bx0 = ui_max_i64 0 (ui_max_i64 cx ((ui_min_i64 x0 x1) - pad))
+  by0 = ui_max_i64 0 (ui_max_i64 cy ((ui_min_i64 y0 y1) - pad))
+  bx1 = ui_min_i64 fb.width (ui_min_i64 (cx + cw) ((ui_max_i64 x0 x1) + pad + 1))
+  by1 = ui_min_i64 fb.height (ui_min_i64 (cy + ch) ((ui_max_i64 y0 y1) + pad + 1))
+  ax = x0 * 16 + 8; ay = y0 * 16 + 8
+  abx = (x1 - x0) * 16; aby = (y1 - y0) * 16
+  ab_len2 = abx * abx + aby * aby
+  half_w = lw * 8
+  for py in by0..by1
+    for px in bx0..bx1
+      if (__ui_point_in_clip px py cx cy cw ch crad) == 0; continue; end
+      apx = (px * 16 + 8) - ax
+      apy = (py * 16 + 8) - ay
+      dx = apx
+      dy = apy
+      if ab_len2 > 0
+        t256 = ((apx * abx + apy * aby) * 256) / ab_len2
+        t256 = ui_clamp_i64 t256 0 256
+        dx = apx - ((abx * t256) / 256)
+        dy = apy - ((aby * t256) / 256)
+      end
+      dist = __ui_isqrt (dx * dx + dy * dy)
+      if dist <= half_w
+        ui_sw_blend_pixel fb px py rgba
+      end
+    end
+  end
+  return 0
+end
+
+fn __ui_atan2_deg (dy: i64, dx: i64) -> i64 effects(trap)
+  if dx == 0 && dy == 0; return 0; end
+  adx = if dx < 0 then (0 - dx) else dx end
+  ady = if dy < 0 then (0 - dy) else dy end
+  deg = 0
+  if adx >= ady
+    r100 = (ady * 100) / (if adx > 0 then adx else 1 end)
+    deg = (r100 * (450 + ((156 * (100 - r100)) / 100))) / 1000
+  else
+    r100 = (adx * 100) / (if ady > 0 then ady else 1 end)
+    deg = 90 - ((r100 * (450 + ((156 * (100 - r100)) / 100))) / 1000)
+  end
+  if dx < 0 && dy >= 0; return 180 - deg; end
+  if dx < 0 && dy < 0;  return 180 + deg; end
+  if dx >= 0 && dy < 0; return 360 - deg; end
+  return deg
+end
+
+fn ui_sw_draw_arc (fb: UiFramebuffer, cx_p: i64, cy_p: i64, radius: i64, stroke_w: i64, start_deg: i64, end_deg: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write,trap)
+  if fb == 0 || radius <= 0 || (ui_color_a rgba) == 0 || cw <= 0 || ch <= 0; return 0; end
+  x0 = ui_max_i64 0 (ui_max_i64 cx (cx_p - radius - 1))
+  y0 = ui_max_i64 0 (ui_max_i64 cy (cy_p - radius - 1))
+  x1 = ui_min_i64 fb.width (ui_min_i64 (cx + cw) (cx_p + radius + 2))
+  y1 = ui_min_i64 fb.height (ui_min_i64 (cy + ch) (cy_p + radius + 2))
+  full = if (end_deg - start_deg) >= 360 || (end_deg - start_deg) <= 0 then 1 else 0 end
+  r_out = radius * 16
+  r_in = if stroke_w > 0 && stroke_w < radius then ((radius - stroke_w) * 16) else -16 end
+  for py in y0..y1
+    for px in x0..x1
+      if (__ui_point_in_clip px py cx cy cw ch crad) == 0; continue; end
+      dx = (px - cx_p) * 16
+      dy = (py - cy_p) * 16
+      dist = __ui_isqrt (dx * dx + dy * dy)
+      if dist > r_out || (r_in >= 0 && dist < r_in); continue; end
+      if full == 0
+        ang = __ui_atan2_deg dy dx
+        rel = (ang - start_deg) % 360
+        if rel < 0; rel += 360; end
+        span = end_deg - start_deg
+        if rel > span; continue; end
+      end
+      ui_sw_blend_pixel fb px py rgba
+    end
+  end
+  return 0
+end
+
+fn ui_sw_draw_triangle (fb: UiFramebuffer, x0: i64, y0: i64, x1: i64, y1: i64, x2: i64, y2: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write,trap)
+  if fb == 0 || (ui_color_a rgba) == 0 || cw <= 0 || ch <= 0; return 0; end
+  minx = ui_min_i64 x0 (ui_min_i64 x1 x2)
+  maxx = ui_max_i64 x0 (ui_max_i64 x1 x2)
+  miny = ui_min_i64 y0 (ui_min_i64 y1 y2)
+  maxy = ui_max_i64 y0 (ui_max_i64 y1 y2)
+  bx0 = ui_max_i64 0 (ui_max_i64 cx minx)
+  by0 = ui_max_i64 0 (ui_max_i64 cy miny)
+  bx1 = ui_min_i64 fb.width (ui_min_i64 (cx + cw) (maxx + 1))
+  by1 = ui_min_i64 fb.height (ui_min_i64 (cy + ch) (maxy + 1))
+  if bx0 >= bx1 || by0 >= by1; return 0; end
+  area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+  if area == 0; return 0; end
+  for py in by0..by1
+    for px in bx0..bx1
+      if (__ui_point_in_clip px py cx cy cw ch crad) == 0; continue; end
+      e0 = (x1 - x0) * (py - y0) - (y1 - y0) * (px - x0)
+      e1 = (x2 - x1) * (py - y1) - (y2 - y1) * (px - x1)
+      e2 = (x0 - x2) * (py - y2) - (y0 - y2) * (px - x2)
+      inside = if area > 0 then (e0 >= 0 && e1 >= 0 && e2 >= 0) else (e0 <= 0 && e1 <= 0 && e2 <= 0) end
+      if inside
+        ui_sw_blend_pixel fb px py rgba
+      end
+    end
+  end
+  return 0
+end
+
+fn ui_sw_draw_glyph (fb: UiFramebuffer, ch: i64, gx: i64, gy: i64, sc: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch_h: i64, crad: i64) -> i64 effects(read,write,trap)
+  scale = if sc > 0 then sc else 1 end
+  for row in 0..16
+    for col in 0..8
+      if (ui_bitmap_glyph_pixel ch col row) != 0
+        for sy in 0..scale
+          py = gy + row * scale + sy
+          for sx in 0..scale
+            px = gx + col * scale + sx
+            if (__ui_point_in_clip px py cx cy cw ch_h crad) != 0
+              ui_sw_blend_pixel fb px py rgba
+            end
+          end
+        end
+      end
+    end
+  end
+  return 0
+end
+
+fn ui_sw_draw_text (fb: UiFramebuffer, text_p: i64, text_l: i64, x: i64, y: i64, sc: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write,trap)
+  if fb == 0 || text_p == 0 || text_l <= 0 || (ui_color_a rgba) == 0; return 0; end
+  scale = if sc > 0 then sc else 1 end
+  adv_x = UI_FONT_GLYPH_W * scale
+  adv_y = UI_FONT_GLYPH_H * scale
+  cur_x = x
+  cur_y = y
+  for i in 0..text_l
+    b = ptr_read_u8 text_p i
+    if b == 10
+      cur_x = x
+      cur_y += adv_y
+    elif b != 13
+      if b != 32
+        ui_sw_draw_glyph fb b cur_x cur_y scale rgba cx cy cw ch crad
+      end
+      cur_x += adv_x
+    end
+  end
+  return 0
+end
+
+// Execute `UiSwDrawList` into `UiFramebuffer`:
+// Strictly walks Layer 0 (base) DrawBands 0..255 ascending, then Layer 1 (overlay) DrawBands 0..255 ascending!
+fn ui_sw_rasterize (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes, clear_rgba: i64) -> i64 effects(read,write,trap)
+  ui_fb_clear fb_out clear_rgba
+  bh:vec = dl.band_head
+  cn:vec = dl.cmd_next
+  ck:vec = dl.cmd_kind
+  cci:vec = dl.cmd_clip_ix
+  cx0:vec = dl.cmd_x0; cy0:vec = dl.cmd_y0; cx1:vec = dl.cmd_x1; cy1:vec = dl.cmd_y1
+  cx2:vec = dl.cmd_x2; cy2:vec = dl.cmd_y2
+  ccol:vec = dl.cmd_color; ccol2:vec = dl.cmd_color2
+  ca0:vec = dl.cmd_aux0; ca1:vec = dl.cmd_aux1; ca2:vec = dl.cmd_aux2
+  clx:vec = dl.clip_x; cly:vec = dl.clip_y; clw:vec = dl.clip_w; clh:vec = dl.clip_h; clr:vec = dl.clip_r
+  tp = bytes_ptr text_buf
+
+  executed = 0
+  for bucket in 0..512
+    idx = bh[bucket]
+    while idx >= 0
+      cix = cci[idx]
+      clip_x = if cix >= 0 && cix < dl.clip_cnt then clx[cix] else 0 end
+      clip_y = if cix >= 0 && cix < dl.clip_cnt then cly[cix] else 0 end
+      clip_w = if cix >= 0 && cix < dl.clip_cnt then clw[cix] else fb_out.width end
+      clip_h = if cix >= 0 && cix < dl.clip_cnt then clh[cix] else fb_out.height end
+      clip_r = if cix >= 0 && cix < dl.clip_cnt then clr[cix] else 0 end
+
+      k = ck[idx]
+      if k == UI_CMD_QUAD
+        ui_sw_draw_rounded_rect fb_out cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] ccol[idx] cy2[idx] ccol2[idx] clip_x clip_y clip_w clip_h clip_r
+      elif k == UI_CMD_TEXT
+        ui_sw_draw_text fb_out (tp + ca0[idx]) ca1[idx] cx0[idx] cy0[idx] ca2[idx] ccol[idx] clip_x clip_y clip_w clip_h clip_r
+      elif k == UI_CMD_STROKE
+        ui_sw_draw_line fb_out cx0[idx] cy0[idx] cx1[idx] cy1[idx] ca0[idx] ccol[idx] clip_x clip_y clip_w clip_h clip_r
+      elif k == UI_CMD_CIRCLE
+        ui_sw_draw_arc fb_out cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] cy2[idx] ccol[idx] clip_x clip_y clip_w clip_h clip_r
+      elif k == UI_CMD_TRI
+        ui_sw_draw_triangle fb_out cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] cy2[idx] ccol[idx] clip_x clip_y clip_w clip_h clip_r
+      elif k == UI_CMD_ICON
+        ui_sw_draw_glyph fb_out ca0[idx] cx0[idx] cy0[idx] ca1[idx] ccol[idx] clip_x clip_y clip_w clip_h clip_r
+      end
+      executed += 1
+      idx = cn[idx]
+    end
+  end
+  return executed
+end
