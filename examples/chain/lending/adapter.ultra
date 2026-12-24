@@ -1,0 +1,151 @@
+use std/bytes
+use ./format
+use ./lending
+
+// The local owner attests to a key, member, role and day. An absent
+// answer and a witnessed absence of membership have different meanings.
+fn visitor (who:bytes, seen:bytes) -> Visitor effects(read,write,alloc)
+  by = alloc Visitor
+  by.member = UNKNOWN
+  by.steward = 0
+  by.today = UNKNOWN
+  by.departed = UNKNOWN
+  if (bytes_len seen) == 0
+    return by
+  end
+  if ((bytes_len seen) != 35 && (bytes_len seen) != 36) || (bytes_len who) != 32 || (mem_eq (bytes_ptr who) (bytes_ptr seen) 32) == 0
+    return 0
+  end
+  if seen[33] > 1 || seen[34] > 100
+    return 0
+  end
+  by.member = seen[32]
+  by.steward = seen[33]
+  if (bytes_len seen) == 36
+    by.departed = seen[35]
+    if by.departed != 0 && by.departed == by.member
+      return 0
+    end
+  end
+  if seen[34] > 0
+    by.today = seen[34]
+  end
+  return by
+
+fn proposed_definition (act:bytes) -> bytes effects(read,write,alloc)
+  if (bytes_len act) == 38 && act[0] == 3
+    target:bytes = bytes_slice_copy act 1 37
+    if definition_ok target; return target; end
+  end
+  return 0
+
+fn interpret (policy:Limit, cal:Calendar, by:Visitor, act:bytes) -> Decision effects(read,write,alloc)
+  if by == 0
+    return Decision.Refuse(NOT_MEMBER)
+  end
+  if (bytes_len act) == 2 && act[1] >= 1 && act[1] <= 100
+    if act[0] == 1
+      return decide policy cal by (Request.Reserve(act[1]))
+    elif act[0] == 2
+      return decide policy cal by (Request.Release(act[1]))
+    elif act[0] == 4
+      return decide policy cal by (Request.Reclaim(act[1]))
+    end
+  else
+    target = proposed_definition act
+    if target != 0
+      return decide policy cal by (Request.Change(target))
+    end
+  end
+  return Decision.Refuse(BAD_REQUEST)
+
+fn answers (free:i64, yours:i64, mine:i64, total:i64) -> Calendar effects(write,alloc)
+  cal = alloc Calendar
+  cal.free = free
+  cal.yours = yours
+  cal.abandoned = UNKNOWN
+  cal.mine = mine
+  cal.total = total
+  return cal
+
+// Full answers come from state at this particular entry.
+fn calendar (holds:bytes, by:Visitor, day:i64) -> Calendar effects(read,write,alloc)
+  cal = answers 1 0 0 0
+  for i in 0..((bytes_len holds) / 2)
+    holder = holds[2*i+1]
+    if holds[2*i] >= by.today
+      cal.total += 1
+      cal.mine += (holder == by.member)
+    end
+    if holds[2*i] == day
+      cal.free = 0
+      cal.yours = holder == by.member
+      if by.departed != UNKNOWN
+        cal.abandoned = holder == by.departed
+      end
+    end
+  end
+  return cal
+
+fn judge_book (policy:Limit, holds:bytes, who:bytes, seen:bytes, act:bytes) -> Decision effects(read,write,alloc)
+  by = visitor who seen
+  cal:Calendar = 0
+  if by != 0 && (bytes_len act) == 2
+    cal = calendar holds by act[1]
+  end
+  return interpret policy cal by act
+
+// A partial calendar may yield advice, never a new book or a receipt.
+fn consult (policy:Limit, cal:Calendar, who:bytes, seen:bytes, act:bytes) -> Decision effects(read,write,alloc)
+  return interpret policy cal (visitor who seen) act
+
+fn missing (d:Decision) effects(read)
+  match d
+    Need(q) => return q
+    _ => return 0
+  end
+fn refused (d:Decision) effects(read)
+  match d
+    Refuse(reason) => return reason
+    _ => return 0
+  end
+fn changed_to (d:Decision) effects(read)
+  match d
+    Adopt(proposal) => return proposal
+    _ => return 0
+  end
+fn answer (d:Decision) effects(read)
+  match d
+    Hold(day, _) => return day
+    GiveBack(day) => return day
+    _ => return 0
+  end
+
+// Apply only to a complete, private state. The day is the sort key.
+fn edit (holds:bytes, day:i64, member:i64) -> bytes effects(read,write,alloc)
+  at = 0
+  n = bytes_len holds
+  while at < n && holds[at] < day
+    at += 2
+  end
+  out:bytes = bytes_slice_copy holds 0 at
+  if member != 0
+    bytes_push_u8 out day
+    bytes_push_u8 out member
+  else
+    if at >= n || holds[at] != day
+      return 0
+    end
+    at += 2
+  end
+  bytes_push out ((bytes_ptr holds) + at) (n - at)
+  return out
+
+fn apply (d:Decision, holds:bytes) -> bytes effects(read,write,alloc)
+  match d
+    Hold(day, member) => return edit holds day member
+    GiveBack(day) => return edit holds day 0
+    Adopt(_) => return holds
+    Need(_) => return 0
+    Refuse(_) => return 0
+  end
