@@ -48,7 +48,25 @@ const _VK_STYPE_DEVICE_CI        = 3
 const _VK_STYPE_SUBMIT_INFO      = 4
 const _VK_STYPE_MEM_ALLOC_INFO   = 5
 const _VK_STYPE_FENCE_CI         = 8
+const _VK_STYPE_SEMAPHORE_CI     = 9
 const _VK_STYPE_BUFFER_CI        = 12
+
+// 6-deep in-flight ring & 4-slot offscreen target pool (eliminates CPU<->GPU sync stall & multi-win thrash)
+const _VK_RING_N      = 6
+const _VK_OFF_POOL_N  = 4
+// Fixed 256B-aligned SSBO sub-regions inside each 1 MiB ring instance buffer (zero vkUpdateDescriptorSets/frame)
+const _VK_OFF_QUAD    = 0
+const _VK_SZ_QUAD     = 393216 // 384 KiB (4915 quads)
+const _VK_OFF_TRI     = 393216
+const _VK_SZ_TRI      = 131072 // 128 KiB (2048 tris)
+const _VK_OFF_STROKE  = 524288
+const _VK_SZ_STROKE   = 131072 // 128 KiB (2048 strokes)
+const _VK_OFF_GLYPH   = 655360
+const _VK_SZ_GLYPH    = 262144 // 256 KiB (8192 glyphs)
+const _VK_OFF_IMAGE   = 917504
+const _VK_SZ_IMAGE    = 131072 // 128 KiB (2048 images)
+const _VK_SZ_INST_TOT = 1048576
+const _VK_SZ_CLIPS    = 65536
 const _VK_STYPE_IMAGE_CI         = 14
 const _VK_STYPE_IMAGE_VIEW_CI    = 15
 const _VK_STYPE_SHADER_MOD_CI    = 16
@@ -198,22 +216,31 @@ struct UiVulkanCtx
   pipe_stroke:       i64
   pipe_glyph:        i64
   pipe_image:        i64
-  // Reusable host-visible SSBOs for instances + clips
-  ssbo_inst:         UiVulkanBuffer
-  ssbo_clips:        UiVulkanBuffer
-  // Zero-alloc steady-state scratch arena (1024B) + active bucket table + 2-slot cached offscreen target
+  // 6-deep in-flight command/fence/semaphore/SSBO ring (persistently mapped, zero per-frame sync stall)
+  ring_idx:          i64
+  ring_cmds:         i64[] // 6 VkCommandBuffer handles
+  ring_fences:       i64[] // 6 VkFence handles
+  ring_in_flight:    i64[] // 6 in-flight flags (wait only when wrapping around 6 submits later)
+  ring_sem_acq:      i64[] // 6 VkSemaphore (swapchain acquire)
+  ring_sem_ren:      i64[] // 6 VkSemaphore (render finished -> present)
+  ring_inst:         vec   // 6 x 1 MiB UiVulkanBuffer
+  ring_inst_ptr:     i64[] // 6 persistently mapped CPU pointers
+  ring_clips:        vec   // 6 x 64 KiB UiVulkanBuffer
+  ring_clips_ptr:    i64[] // 6 persistently mapped CPU pointers
+  ring_ds_ok:        i64[] // 6 descriptor-init flags (avoid per-frame vkUpdateDescriptorSets)
+  ring_atlas_v:      i64[] // 6 cached atlas VkImageView per ring slot
+  // Zero-alloc steady-state scratch arena (1024B) + sparse active-bucket table + 4-slot offscreen pool
   scr:               bytes
-  scr_active:        i64[]
-  off_rt:            UiVulkanTexture
-  off_fb_h:          i64
-  off_stg:           UiVulkanBuffer
-  off_w:             i64
-  off_h:             i64
-  off2_rt:           UiVulkanTexture
-  off2_fb_h:         i64
-  off2_stg:          UiVulkanBuffer
-  off2_w:            i64
-  off2_h:            i64
+  scr_bmark:         i64[] // 512 generation-stamped marks (zero 512-entry clear loop/frame)
+  scr_blist:         i64[] // sparse list of active bucket ids
+  scr_bgen:          i64
+  pool_rt:           vec   // 4 UiVulkanTexture slots keyed by (w, h)
+  pool_fb:           i64[] // 4 VkFramebuffer handles
+  pool_stg:          vec   // 4 UiVulkanBuffer staging buffers (persistently mapped)
+  pool_stg_ptr:      i64[] // 4 persistently mapped staging CPU pointers
+  pool_w:            i64[]
+  pool_h:            i64[]
+  pool_next:         i64
   // Shader modules (kept for creating swapchain-format pipelines on demand)
   sm_quad_vs:        i64
   sm_quad_fs:        i64
@@ -297,6 +324,8 @@ struct UiVulkanCtx
   fn_destroy_fence:     i64
   fn_wait_fences:       i64
   fn_reset_fences:      i64
+  fn_create_sem:        i64
+  fn_destroy_sem:       i64
   // WSI extension symbols (loaded via vkGetInstanceProcAddr / vkGetDeviceProcAddr)
   fn_create_xlib_surf:  i64
   fn_create_xcb_surf:   i64
@@ -813,10 +842,44 @@ fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
 
   c = alloc UiVulkanCtx
   c.h_vk = h
-  c.scr        = __uvk_z 1024
-  c.scr_active = array i64 512
+  c.scr           = __uvk_z 1024
+  c.scr_bmark     = array i64 512
+  c.scr_blist     = array i64 512
+  c.scr_bgen      = 1
+  c.ring_idx      = 0
+  c.ring_cmds     = array i64 _VK_RING_N
+  c.ring_fences   = array i64 _VK_RING_N
+  c.ring_in_flight = array i64 _VK_RING_N
+  c.ring_sem_acq  = array i64 _VK_RING_N
+  c.ring_sem_ren  = array i64 _VK_RING_N
+  c.ring_inst     = vec_new _VK_RING_N
+  c.ring_inst_ptr = array i64 _VK_RING_N
+  c.ring_clips    = vec_new _VK_RING_N
+  c.ring_clips_ptr = array i64 _VK_RING_N
+  c.ring_ds_ok    = array i64 _VK_RING_N
+  c.ring_atlas_v  = array i64 _VK_RING_N
+  c.pool_rt       = vec_new _VK_OFF_POOL_N
+  c.pool_fb       = array i64 _VK_OFF_POOL_N
+  c.pool_stg      = vec_new _VK_OFF_POOL_N
+  c.pool_stg_ptr  = array i64 _VK_OFF_POOL_N
+  c.pool_w        = array i64 _VK_OFF_POOL_N
+  c.pool_h        = array i64 _VK_OFF_POOL_N
+  c.pool_next     = 0
+  for pi in 0.._VK_OFF_POOL_N
+    vec_push c.pool_rt 0
+    vec_push c.pool_stg 0
+    c.pool_fb[pi] = 0; c.pool_stg_ptr[pi] = 0; c.pool_w[pi] = 0; c.pool_h[pi] = 0
+  end
+  for ri in 0.._VK_RING_N
+    vec_push c.ring_inst 0
+    vec_push c.ring_clips 0
+    c.ring_cmds[ri] = 0; c.ring_fences[ri] = 0; c.ring_in_flight[ri] = 0
+    c.ring_sem_acq[ri] = 0; c.ring_sem_ren[ri] = 0
+    c.ring_inst_ptr[ri] = 0; c.ring_clips_ptr[ri] = 0
+    c.ring_ds_ok[ri] = 0; c.ring_atlas_v[ri] = 0
+  end
   c.ext_texs   = vec_new 64
-  c.desc_sets  = vec_new 16
+  c.desc_sets  = vec_new 96
   for i in 0..65; vec_push c.ext_texs 0; end
 
   c.fn_create_inst      = dl_sym h "vkCreateInstance"
@@ -888,6 +951,8 @@ fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
   c.fn_destroy_fence    = dl_sym h "vkDestroyFence"
   c.fn_wait_fences      = dl_sym h "vkWaitForFences"
   c.fn_reset_fences     = dl_sym h "vkResetFences"
+  c.fn_create_sem       = dl_sym h "vkCreateSemaphore"
+  c.fn_destroy_sem      = dl_sym h "vkDestroySemaphore"
 
   if c.fn_create_inst == 0 || c.fn_create_dev == 0 || c.fn_create_gfx_pipes == 0 || c.fn_cmd_draw == 0
     dl_close h
@@ -1049,7 +1114,7 @@ fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
     c.fn_queue_present     = ffi_call(c.fn_get_dev_proc, c.device, "vkQueuePresentKHR")
   end
 
-  // 4. Command pool, primary command buffer & fence
+  // 4. Command pool, dedicated upload cmd/fence + 6-deep in-flight cmd/fence/semaphore ring
   cpci = __uvk_z 24
   __uvk_w32 (bytes_ptr cpci) 0  _VK_STYPE_CMD_POOL_CI
   __uvk_w32 (bytes_ptr cpci) 16 2 // VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
@@ -1065,13 +1130,14 @@ fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
   __uvk_w32 (bytes_ptr cbai) 0 _VK_STYPE_CMD_ALLOC_INFO
   ptr_write_i64 (bytes_ptr cbai) 16 c.cmd_pool
   __uvk_w32 (bytes_ptr cbai) 24 0 // PRIMARY
-  __uvk_w32 (bytes_ptr cbai) 28 1
-  cb_out = array i64 1
-  if (ffi_call(c.fn_alloc_cb, c.device, (bytes_ptr cbai), cb_out)) != 0
+  __uvk_w32 (bytes_ptr cbai) 28 (1 + _VK_RING_N)
+  cbs_out = array i64 7
+  if (ffi_call(c.fn_alloc_cb, c.device, (bytes_ptr cbai), cbs_out)) != 0
     ui_vk_close c
     return 0
   end
-  c.cmd_buf = cb_out[0]
+  c.cmd_buf = cbs_out[0]
+  for ri in 0.._VK_RING_N; c.ring_cmds[ri] = cbs_out[1 + ri]; end
 
   fci = __uvk_z 24
   __uvk_w32 (bytes_ptr fci) 0 _VK_STYPE_FENCE_CI
@@ -1081,6 +1147,24 @@ fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
     return 0
   end
   c.fence = f_out[0]
+
+  sci_sem = __uvk_z 24
+  __uvk_w32 (bytes_ptr sci_sem) 0 _VK_STYPE_SEMAPHORE_CI
+  for ri in 0.._VK_RING_N
+    if (ffi_call(c.fn_create_fence, c.device, (bytes_ptr fci), 0, f_out)) != 0
+      ui_vk_close c
+      return 0
+    end
+    c.ring_fences[ri] = f_out[0]
+    if c.fn_create_sem != 0
+      if (ffi_call(c.fn_create_sem, c.device, (bytes_ptr sci_sem), 0, f_out)) == 0
+        c.ring_sem_acq[ri] = f_out[0]
+      end
+      if (ffi_call(c.fn_create_sem, c.device, (bytes_ptr sci_sem), 0, f_out)) == 0
+        c.ring_sem_ren[ri] = f_out[0]
+      end
+    end
+  end
 
   // 5. Shared Descriptor Set Layout (b0=SSBO insts, b1=SSBO clips, b2=sampler2D) & Pipeline Layout (16B push constants)
   binds = __uvk_z (3 * 24)
@@ -1120,13 +1204,13 @@ fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
   end
   c.pipe_layout = pl_out[0]
 
-  // 6. Descriptor Pool + 64 reusable descriptor sets
+  // 6. Descriptor Pool + 96 reusable descriptor sets (6 ring slots x 16 sets: 0..4 fixed, 5..15 ext textures)
   psizes = __uvk_z 16
-  __uvk_w32 (bytes_ptr psizes) 0  _VK_DESC_STORAGE_BUF;  __uvk_w32 (bytes_ptr psizes) 4  128
-  __uvk_w32 (bytes_ptr psizes) 8  _VK_DESC_COMBINED_IMG; __uvk_w32 (bytes_ptr psizes) 12 64
+  __uvk_w32 (bytes_ptr psizes) 0  _VK_DESC_STORAGE_BUF;  __uvk_w32 (bytes_ptr psizes) 4  192
+  __uvk_w32 (bytes_ptr psizes) 8  _VK_DESC_COMBINED_IMG; __uvk_w32 (bytes_ptr psizes) 12 96
   dpci = __uvk_z 40
   __uvk_w32 (bytes_ptr dpci) 0  _VK_STYPE_DESC_POOL_CI
-  __uvk_w32 (bytes_ptr dpci) 20 64
+  __uvk_w32 (bytes_ptr dpci) 20 96
   __uvk_w32 (bytes_ptr dpci) 24 2
   ptr_write_i64 (bytes_ptr dpci) 32 (bytes_ptr psizes)
   dp_out = array i64 1
@@ -1136,7 +1220,7 @@ fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
   end
   c.desc_pool = dp_out[0]
 
-  for di in 0..64
+  for di in 0..96
     dsai = __uvk_z 40
     __uvk_w32 (bytes_ptr dsai) 0 _VK_STYPE_DESC_ALLOC_INFO
     ptr_write_i64 (bytes_ptr dsai) 16 c.desc_pool
@@ -1169,9 +1253,30 @@ fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
   bytes_push_u8 wpx 255; bytes_push_u8 wpx 255; bytes_push_u8 wpx 255; bytes_push_u8 wpx 255
   c.white_tex = __uvk_upload_texture_rgba c (bytes_ptr wpx) 1 1
 
-  // 8. Reusable SSBOs (1 MiB instances + 64 KiB clips)
-  c.ssbo_inst  = __uvk_buf_create c 1048576 _VK_BUF_STORAGE (_VK_MEM_HOST_VISIBLE | _VK_MEM_HOST_COHERENT)
-  c.ssbo_clips = __uvk_buf_create c 65536   _VK_BUF_STORAGE (_VK_MEM_HOST_VISIBLE | _VK_MEM_HOST_COHERENT)
+  // 8. 6-deep persistently mapped host-visible SSBOs (6 x 1 MiB instances + 6 x 64 KiB clips)
+  mp_init = array i64 1
+  for ri in 0.._VK_RING_N
+    ib = __uvk_buf_create c _VK_SZ_INST_TOT _VK_BUF_STORAGE (_VK_MEM_HOST_VISIBLE | _VK_MEM_HOST_COHERENT)
+    cb = __uvk_buf_create c _VK_SZ_CLIPS    _VK_BUF_STORAGE (_VK_MEM_HOST_VISIBLE | _VK_MEM_HOST_COHERENT)
+    if ib == 0 || cb == 0
+      ui_vk_close c
+      return 0
+    end
+    c.ring_inst[ri]  = ib
+    c.ring_clips[ri] = cb
+    mp_init[0] = 0
+    if (ffi_call(c.fn_map_mem, c.device, ib.mem, 0, _VK_SZ_INST_TOT, 0, mp_init)) != 0 || mp_init[0] == 0
+      ui_vk_close c
+      return 0
+    end
+    c.ring_inst_ptr[ri] = mp_init[0]
+    mp_init[0] = 0
+    if (ffi_call(c.fn_map_mem, c.device, cb.mem, 0, _VK_SZ_CLIPS, 0, mp_init)) != 0 || mp_init[0] == 0
+      ui_vk_close c
+      return 0
+    end
+    c.ring_clips_ptr[ri] = mp_init[0]
+  end
 
   // 9. Compile embedded SPIR-V shader modules & build offscreen RGBA8 pipelines
   c.sm_quad_vs   = __uvk_create_shader c (ui_vk_spirv_quad_vs)
@@ -1208,14 +1313,35 @@ fn ui_vk_close (c:UiVulkanCtx) -> i64 effects(read,write,alloc,io)
   end
   if c.device != 0
     if c.fn_dev_wait_idle != 0; ffi_call(c.fn_dev_wait_idle, c.device); end
-    if c.off_stg != 0;   __uvk_buf_destroy c c.off_stg; c.off_stg = 0; end
-    if c.off_fb_h != 0;  ffi_call(c.fn_destroy_fb, c.device, c.off_fb_h, 0); c.off_fb_h = 0; end
-    if c.off_rt != 0;    __uvk_tex_destroy c c.off_rt; c.off_rt = 0; end
-    if c.off2_stg != 0;  __uvk_buf_destroy c c.off2_stg; c.off2_stg = 0; end
-    if c.off2_fb_h != 0; ffi_call(c.fn_destroy_fb, c.device, c.off2_fb_h, 0); c.off2_fb_h = 0; end
-    if c.off2_rt != 0;   __uvk_tex_destroy c c.off2_rt; c.off2_rt = 0; end
-    __uvk_buf_destroy c c.ssbo_inst
-    __uvk_buf_destroy c c.ssbo_clips
+    if c.pool_rt != 0
+      for pi in 0.._VK_OFF_POOL_N
+        st:UiVulkanBuffer = c.pool_stg[pi]
+        if st != 0
+          if c.pool_stg_ptr[pi] != 0; ffi_call(c.fn_unmap_mem, c.device, st.mem); c.pool_stg_ptr[pi] = 0; end
+          __uvk_buf_destroy c st; c.pool_stg[pi] = 0
+        end
+        if c.pool_fb[pi] != 0; ffi_call(c.fn_destroy_fb, c.device, c.pool_fb[pi], 0); c.pool_fb[pi] = 0; end
+        rt:UiVulkanTexture = c.pool_rt[pi]
+        if rt != 0; __uvk_tex_destroy c rt; c.pool_rt[pi] = 0; end
+      end
+    end
+    if c.ring_inst != 0
+      for ri in 0.._VK_RING_N
+        ib:UiVulkanBuffer = c.ring_inst[ri]
+        if ib != 0
+          if c.ring_inst_ptr[ri] != 0; ffi_call(c.fn_unmap_mem, c.device, ib.mem); c.ring_inst_ptr[ri] = 0; end
+          __uvk_buf_destroy c ib; c.ring_inst[ri] = 0
+        end
+        cb:UiVulkanBuffer = c.ring_clips[ri]
+        if cb != 0
+          if c.ring_clips_ptr[ri] != 0; ffi_call(c.fn_unmap_mem, c.device, cb.mem); c.ring_clips_ptr[ri] = 0; end
+          __uvk_buf_destroy c cb; c.ring_clips[ri] = 0
+        end
+        if c.ring_fences[ri] != 0; ffi_call(c.fn_destroy_fence, c.device, c.ring_fences[ri], 0); c.ring_fences[ri] = 0; end
+        if c.ring_sem_acq[ri] != 0 && c.fn_destroy_sem != 0; ffi_call(c.fn_destroy_sem, c.device, c.ring_sem_acq[ri], 0); c.ring_sem_acq[ri] = 0; end
+        if c.ring_sem_ren[ri] != 0 && c.fn_destroy_sem != 0; ffi_call(c.fn_destroy_sem, c.device, c.ring_sem_ren[ri], 0); c.ring_sem_ren[ri] = 0; end
+      end
+    end
     __uvk_tex_destroy c c.white_tex
     __uvk_tex_destroy c c.atlas_tex
     if c.ext_texs != 0
@@ -1263,7 +1389,11 @@ fn ui_vk_texture_upload (c:UiVulkanCtx, tex_id:i64, pixels_p:i64, w:i64, h:i64) 
   end
   if c.mock_ops != 0; return UI_VK_OK; end
   old:UiVulkanTexture = c.ext_texs[tex_id]
-  if old != 0; __uvk_tex_destroy c old; end
+  if old != 0
+    if c.fn_dev_wait_idle != 0; ffi_call(c.fn_dev_wait_idle, c.device); end
+    for ri in 0.._VK_RING_N; c.ring_in_flight[ri] = 0; end
+    __uvk_tex_destroy c old
+  end
   nt = __uvk_upload_texture_rgba c pixels_p w h
   if nt == 0; return UI_VK_ERR_RENDER; end
   c.ext_texs[tex_id] = nt
@@ -1274,7 +1404,14 @@ end
 fn ui_vk_atlas_upload (c:UiVulkanCtx, pixels_p:i64, w:i64, h:i64) -> i64 effects(read,write,alloc,io)
   if c == 0 || pixels_p == 0 || w <= 0 || h <= 0; return UI_VK_ERR_INVALID_ARG; end
   if c.mock_ops != 0; return UI_VK_OK; end
-  if c.atlas_tex != 0; __uvk_tex_destroy c c.atlas_tex; end
+  if c.atlas_tex != 0
+    if c.fn_dev_wait_idle != 0; ffi_call(c.fn_dev_wait_idle, c.device); end
+    for ri in 0.._VK_RING_N
+      c.ring_in_flight[ri] = 0
+      c.ring_atlas_v[ri]   = 0
+    end
+    __uvk_tex_destroy c c.atlas_tex
+  end
   nt = __uvk_upload_texture_rgba c pixels_p w h
   if nt == 0; return UI_VK_ERR_RENDER; end
   c.atlas_tex = nt
@@ -1283,7 +1420,7 @@ end
 
 // --- Core Draw-List Recording (shared by Offscreen & Swapchain Render Passes) ---
 
-fn __uvk_update_ds (c:UiVulkanCtx, ds:i64, inst_off:i64, inst_sz:i64, clip_sz:i64, tex_view:i64) -> i64 effects(read,write,alloc,io)
+fn __uvk_update_ds_slot (c:UiVulkanCtx, slot:i64, ds:i64, inst_off:i64, inst_sz:i64, tex_view:i64) -> i64 effects(read,write,alloc,io)
   base = bytes_ptr c.scr
   bi0 = base + 0
   bi1 = base + 32
@@ -1291,13 +1428,16 @@ fn __uvk_update_ds (c:UiVulkanCtx, ds:i64, inst_off:i64, inst_sz:i64, clip_sz:i6
   w0  = base + 96
   __uvk_zero_mem base 288
 
-  ptr_write_i64 bi0 0  c.ssbo_inst.buf
-  ptr_write_i64 bi0 8  inst_off
-  ptr_write_i64 bi0 16 (if inst_sz > 0 then inst_sz else 64 end)
+  ib:UiVulkanBuffer = c.ring_inst[slot]
+  cb:UiVulkanBuffer = c.ring_clips[slot]
 
-  ptr_write_i64 bi1 0  c.ssbo_clips.buf
+  ptr_write_i64 bi0 0  ib.buf
+  ptr_write_i64 bi0 8  inst_off
+  ptr_write_i64 bi0 16 inst_sz
+
+  ptr_write_i64 bi1 0  cb.buf
   ptr_write_i64 bi1 8  0
-  ptr_write_i64 bi1 16 (if clip_sz > 0 then clip_sz else 32 end)
+  ptr_write_i64 bi1 16 _VK_SZ_CLIPS
 
   ptr_write_i64 ii2 0  c.sampler
   ptr_write_i64 ii2 8  tex_view
@@ -1321,75 +1461,67 @@ fn __uvk_update_ds (c:UiVulkanCtx, ds:i64, inst_off:i64, inst_sz:i64, clip_sz:i6
   return 0
 end
 
-fn __uvk_record_frame (c:UiVulkanCtx, rp:i64, fb_h:i64, width:i64, height:i64, fl:UiFrameBuffers, clear_r:f32, clear_g:f32, clear_b:f32, clear_a:f32, p_quad:i64, p_tri:i64, p_stroke:i64, p_glyph:i64, p_image:i64) -> i64 effects(read,write,alloc,io)
+// Acquire the next slot in the 6-deep in-flight ring, waiting ONLY if that slot from 6 frames ago is still in flight.
+fn __uvk_ring_acquire (c:UiVulkanCtx) -> i64 effects(read,write,alloc,io)
+  slot = c.ring_idx
+  next = slot + 1
+  if next >= _VK_RING_N; next = 0; end
+  c.ring_idx = next
+  if c.ring_in_flight[slot] != 0
+    f_arr = (bytes_ptr c.scr) + 736
+    ptr_write_i64 f_arr 0 c.ring_fences[slot]
+    ffi_call(c.fn_wait_fences, c.device, 1, f_arr, 1, (-1))
+    c.ring_in_flight[slot] = 0
+  end
+  return slot
+end
+
+// Record `fl` into `ring_cmds[slot]` using persistently mapped `ring_inst[slot]` / `ring_clips[slot]`,
+// sparse generation-stamped active buckets, contiguous-run instanced `vkCmdDraw`, and cached binds.
+fn __uvk_record_frame (c:UiVulkanCtx, slot:i64, cmd:i64, rp:i64, fb_h:i64, width:i64, height:i64, fl:UiFrameBuffers, clear_r:f32, clear_g:f32, clear_b:f32, clear_a:f32, p_quad:i64, p_tri:i64, p_stroke:i64, p_glyph:i64, p_image:i64) -> i64 effects(read,write,alloc,io)
   base = bytes_ptr c.scr
 
-  // Upload clips SSBO
+  // 1. Copy clips & instances directly into persistently mapped ring SSBOs (ZERO vkMapMemory!)
   clip_bytes = if fl.clips != 0 then (bytes_len fl.clips) else 0 end
-  if clip_bytes > 0 && clip_bytes <= c.ssbo_clips.size
-    __uvk_buf_upload c c.ssbo_clips (bytes_ptr fl.clips) clip_bytes
+  if clip_bytes > 0 && clip_bytes <= _VK_SZ_CLIPS
+    mem_copy c.ring_clips_ptr[slot] (bytes_ptr fl.clips) clip_bytes
   end
 
-  // Pack all 5 instance arrays into c.ssbo_inst with 256-byte aligned sub-offsets
-  mp = base + 728
-  ptr_write_i64 mp 0 0
-  if (ffi_call(c.fn_map_mem, c.device, c.ssbo_inst.mem, 0, c.ssbo_inst.size, 0, mp)) != 0
-    return UI_VK_ERR_RENDER
-  end
-  dst_base = ptr_read_i64 mp 0
-  cur_off = 0
+  dst_base = c.ring_inst_ptr[slot]
+  q_bytes  = if fl.quads   != 0 then (bytes_len fl.quads)   else 0 end
+  t_bytes  = if fl.tris    != 0 then (bytes_len fl.tris)    else 0 end
+  s_bytes  = if fl.strokes != 0 then (bytes_len fl.strokes) else 0 end
+  g_bytes  = if fl.glyphs  != 0 then (bytes_len fl.glyphs)  else 0 end
+  im_bytes = if fl.images  != 0 then (bytes_len fl.images)  else 0 end
+  if q_bytes  > 0 && q_bytes  <= _VK_SZ_QUAD;   mem_copy (dst_base + _VK_OFF_QUAD)   (bytes_ptr fl.quads)   q_bytes;  end
+  if t_bytes  > 0 && t_bytes  <= _VK_SZ_TRI;    mem_copy (dst_base + _VK_OFF_TRI)    (bytes_ptr fl.tris)    t_bytes;  end
+  if s_bytes  > 0 && s_bytes  <= _VK_SZ_STROKE; mem_copy (dst_base + _VK_OFF_STROKE) (bytes_ptr fl.strokes) s_bytes;  end
+  if g_bytes  > 0 && g_bytes  <= _VK_SZ_GLYPH;  mem_copy (dst_base + _VK_OFF_GLYPH)  (bytes_ptr fl.glyphs)  g_bytes;  end
+  if im_bytes > 0 && im_bytes <= _VK_SZ_IMAGE;  mem_copy (dst_base + _VK_OFF_IMAGE)  (bytes_ptr fl.images)  im_bytes; end
 
-  q_off = cur_off
-  q_bytes = if fl.quads != 0 then (bytes_len fl.quads) else 0 end
-  if q_bytes > 0 && cur_off + q_bytes <= c.ssbo_inst.size
-    mem_copy (dst_base + q_off) (bytes_ptr fl.quads) q_bytes
-    cur_off = (cur_off + q_bytes + 255) & (-256)
-  end
-
-  t_off = cur_off
-  t_bytes = if fl.tris != 0 then (bytes_len fl.tris) else 0 end
-  if t_bytes > 0 && cur_off + t_bytes <= c.ssbo_inst.size
-    mem_copy (dst_base + t_off) (bytes_ptr fl.tris) t_bytes
-    cur_off = (cur_off + t_bytes + 255) & (-256)
-  end
-
-  s_off = cur_off
-  s_bytes = if fl.strokes != 0 then (bytes_len fl.strokes) else 0 end
-  if s_bytes > 0 && cur_off + s_bytes <= c.ssbo_inst.size
-    mem_copy (dst_base + s_off) (bytes_ptr fl.strokes) s_bytes
-    cur_off = (cur_off + s_bytes + 255) & (-256)
-  end
-
-  g_off = cur_off
-  g_bytes = if fl.glyphs != 0 then (bytes_len fl.glyphs) else 0 end
-  if g_bytes > 0 && cur_off + g_bytes <= c.ssbo_inst.size
-    mem_copy (dst_base + g_off) (bytes_ptr fl.glyphs) g_bytes
-    cur_off = (cur_off + g_bytes + 255) & (-256)
-  end
-
-  im_off = cur_off
-  im_bytes = if fl.images != 0 then (bytes_len fl.images) else 0 end
-  if im_bytes > 0 && cur_off + im_bytes <= c.ssbo_inst.size
-    mem_copy (dst_base + im_off) (bytes_ptr fl.images) im_bytes
-    cur_off = (cur_off + im_bytes + 255) & (-256)
-  end
-  ffi_call(c.fn_unmap_mem, c.device, c.ssbo_inst.mem)
-
-  // Update 5 descriptor sets (0=quad, 1=tri, 2=stroke, 3=glyph, 4=image-default)
+  // 2. Lazily initialize the 5 fixed descriptor sets for this ring slot ONCE (ZERO vkUpdateDescriptorSets/frame!)
   wview = if c.white_tex != 0 then c.white_tex.view else 0 end
   aview = if c.atlas_tex != 0 then c.atlas_tex.view else wview end
-  ds_q  = c.desc_sets[0]
-  ds_t  = c.desc_sets[1]
-  ds_s  = c.desc_sets[2]
-  ds_g  = c.desc_sets[3]
-  ds_im = c.desc_sets[4]
-  __uvk_update_ds c ds_q  q_off  q_bytes  clip_bytes wview
-  __uvk_update_ds c ds_t  t_off  t_bytes  clip_bytes wview
-  __uvk_update_ds c ds_s  s_off  s_bytes  clip_bytes wview
-  __uvk_update_ds c ds_g  g_off  g_bytes  clip_bytes aview
-  __uvk_update_ds c ds_im im_off im_bytes clip_bytes wview
+  ds_base = slot * 16
+  ds_q  = c.desc_sets[ds_base + 0]
+  ds_t  = c.desc_sets[ds_base + 1]
+  ds_s  = c.desc_sets[ds_base + 2]
+  ds_g  = c.desc_sets[ds_base + 3]
+  ds_im = c.desc_sets[ds_base + 4]
+  if c.ring_ds_ok[slot] == 0
+    __uvk_update_ds_slot c slot ds_q  _VK_OFF_QUAD   _VK_SZ_QUAD   wview
+    __uvk_update_ds_slot c slot ds_t  _VK_OFF_TRI    _VK_SZ_TRI    wview
+    __uvk_update_ds_slot c slot ds_s  _VK_OFF_STROKE _VK_SZ_STROKE wview
+    __uvk_update_ds_slot c slot ds_g  _VK_OFF_GLYPH  _VK_SZ_GLYPH  aview
+    __uvk_update_ds_slot c slot ds_im _VK_OFF_IMAGE  _VK_SZ_IMAGE  wview
+    c.ring_ds_ok[slot]   = 1
+    c.ring_atlas_v[slot] = aview
+  elif c.ring_atlas_v[slot] != aview
+    __uvk_update_ds_slot c slot ds_g  _VK_OFF_GLYPH  _VK_SZ_GLYPH  aview
+    c.ring_atlas_v[slot] = aview
+  end
 
-  // Begin render pass (zero-alloc scratch)
+  // 3. Begin render pass (zero-alloc scratch)
   clr = base + 288
   __uvk_wf32 clr 0  clear_r
   __uvk_wf32 clr 4  clear_g
@@ -1405,7 +1537,7 @@ fn __uvk_record_frame (c:UiVulkanCtx, rp:i64, fb_h:i64, width:i64, height:i64, f
   __uvk_w32 rpp 44 height
   __uvk_w32 rpp 48 1
   ptr_write_i64 rpp 56 clr
-  ffi_call(c.fn_cmd_begin_rp, c.cmd_buf, rpp, 0)
+  ffi_call(c.fn_cmd_begin_rp, cmd, rpp, 0)
 
   // Dynamic viewport + scissor
   vp = base + 368
@@ -1413,13 +1545,13 @@ fn __uvk_record_frame (c:UiVulkanCtx, rp:i64, fb_h:i64, width:i64, height:i64, f
   __uvk_wf32 vp 8  (f32_from_f64 (__f64_from_i64 width))
   __uvk_wf32 vp 12 (f32_from_f64 (__f64_from_i64 height))
   __uvk_wf32 vp 20 (f32_from_f64 1.0)
-  ffi_call(c.fn_cmd_set_vp, c.cmd_buf, 0, 1, vp)
+  ffi_call(c.fn_cmd_set_vp, cmd, 0, 1, vp)
 
   sc = base + 392
   __uvk_zero_mem sc 16
   __uvk_w32 sc 8  width
   __uvk_w32 sc 12 height
-  ffi_call(c.fn_cmd_set_sc, c.cmd_buf, 0, 1, sc)
+  ffi_call(c.fn_cmd_set_sc, cmd, 0, 1, sc)
 
   // Push constants: { vec2 viewport, u32 clip_count, f32 scale }
   pc = base + 408
@@ -1428,84 +1560,154 @@ fn __uvk_record_frame (c:UiVulkanCtx, rp:i64, fb_h:i64, width:i64, height:i64, f
   __uvk_w32  pc 8  fl.clip_count
   sc_f = if fl.scale > 0.0f32 then fl.scale else 1.0f32 end
   __uvk_wf32 pc 12 sc_f
-  ffi_call(c.fn_cmd_push_const, c.cmd_buf, c.pipe_layout, _VK_STAGE_ALL_GFX, 0, 16, pc)
+  ffi_call(c.fn_cmd_push_const, cmd, c.pipe_layout, _VK_STAGE_ALL_GFX, 0, 16, pc)
 
-  ds_arr = base + 752
+  // 4. Sparse generation-stamped active bucket discovery (ZERO 512-entry clear/scan!)
+  gen = c.scr_bgen + 1
+  c.scr_bgen = gen
+  bmark = c.scr_bmark
+  blist = c.scr_blist
+  act_cnt = 0
 
-  // Exact 2-layer x 256-DrawBand ascending painter order matching `sw.ultra` and `metal.ultra`!
-  active = c.scr_active
-  for ai in 0..512; active[ai] = 0; end
-  qp = if fl.quads != 0 then (bytes_ptr fl.quads) else 0 end
-  tp = if fl.tris != 0 then (bytes_ptr fl.tris) else 0 end
+  qp = if fl.quads   != 0 then (bytes_ptr fl.quads)   else 0 end
+  tp = if fl.tris    != 0 then (bytes_ptr fl.tris)    else 0 end
   sp = if fl.strokes != 0 then (bytes_ptr fl.strokes) else 0 end
-  ip = if fl.images != 0 then (bytes_ptr fl.images) else 0 end
-  gp = if fl.glyphs != 0 then (bytes_ptr fl.glyphs) else 0 end
-  for qi in 0..fl.quad_count;   flg = __uvk_r32 qp (qi * 80 + 36); active[((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)] = 1; end
-  for ti in 0..fl.tri_count;    flg = __uvk_r32 tp (ti * 64 + 48); active[((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)] = 1; end
-  for si in 0..fl.stroke_count; flg = __uvk_r32 sp (si * 64 + 56); active[((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)] = 1; end
-  for ii in 0..fl.image_count;  flg = __uvk_r32 ip (ii * 64 + 60); active[((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)] = 1; end
-  for gi in 0..fl.glyph_count;  flg = __uvk_r32 gp (gi * 32 + 28); active[((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)] = 1; end
+  ip = if fl.images  != 0 then (bytes_ptr fl.images)  else 0 end
+  gp = if fl.glyphs  != 0 then (bytes_ptr fl.glyphs)  else 0 end
 
-  next_ds = 5
-  for bucket in 0..512
-    if active[bucket] == 0; continue; end
+  for qi in 0..fl.quad_count
+    flg = __uvk_r32 qp (qi * 80 + 36)
+    bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
+    if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
+  end
+  for ti in 0..fl.tri_count
+    flg = __uvk_r32 tp (ti * 64 + 48)
+    bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
+    if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
+  end
+  for si in 0..fl.stroke_count
+    flg = __uvk_r32 sp (si * 64 + 56)
+    bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
+    if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
+  end
+  for ii in 0..fl.image_count
+    flg = __uvk_r32 ip (ii * 64 + 60)
+    bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
+    if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
+  end
+  for gi in 0..fl.glyph_count
+    flg = __uvk_r32 gp (gi * 32 + 28)
+    bk = ((ui_gpu_flags_layer flg) << 8) | (ui_gpu_flags_band flg)
+    if bmark[bk] != gen; bmark[bk] = gen; blist[act_cnt] = bk; act_cnt += 1; end
+  end
+
+  // Insertion-sort sparse active buckets (typically 1..6 entries)
+  for ai in 1..act_cnt
+    kv = blist[ai]
+    aj = ai - 1
+    while aj >= 0 && blist[aj] > kv
+      blist[aj + 1] = blist[aj]
+      aj -= 1
+    end
+    blist[aj + 1] = kv
+  end
+
+  // 5. Emit contiguous instanced draw runs per sparse active bucket with bind deduplication!
+  ds_arr    = base + 752
+  last_pipe = 0
+  last_ds   = 0
+  next_ds   = ds_base + 5
+  ds_lim    = ds_base + 16
+
+  for ai in 0..act_cnt
+    bucket = blist[ai]
     lay = bucket >> 8
     bnd = bucket & 255
 
+    // Quads: collapse contiguous matching indices into ONE instanced `vkCmdDraw`!
     if fl.quad_count > 0
-      bound_q = 0
-      for qi in 0..fl.quad_count
+      qi = 0
+      while qi < fl.quad_count
         flg = __uvk_r32 qp (qi * 80 + 36)
-        if (ui_gpu_flags_layer flg) != lay || (ui_gpu_flags_band flg) != bnd; continue; end
-        if bound_q == 0
-          ptr_write_i64 ds_arr 0 ds_q
-          ffi_call(c.fn_cmd_bind_pipe, c.cmd_buf, 0, p_quad)
-          ffi_call(c.fn_cmd_bind_ds, c.cmd_buf, 0, c.pipe_layout, 0, 1, ds_arr, 0, 0)
-          bound_q = 1
+        if (ui_gpu_flags_layer flg) == lay && (ui_gpu_flags_band flg) == bnd
+          run_s = qi
+          qi += 1
+          while qi < fl.quad_count
+            f2 = __uvk_r32 qp (qi * 80 + 36)
+            if (ui_gpu_flags_layer f2) != lay || (ui_gpu_flags_band f2) != bnd; break; end
+            qi += 1
+          end
+          if last_pipe != p_quad; ffi_call(c.fn_cmd_bind_pipe, cmd, 0, p_quad); last_pipe = p_quad; end
+          if last_ds != ds_q
+            ptr_write_i64 ds_arr 0 ds_q
+            ffi_call(c.fn_cmd_bind_ds, cmd, 0, c.pipe_layout, 0, 1, ds_arr, 0, 0)
+            last_ds = ds_q
+          end
+          ffi_call(c.fn_cmd_draw, cmd, 6, (qi - run_s), 0, run_s)
+        else
+          qi += 1
         end
-        ffi_call(c.fn_cmd_draw, c.cmd_buf, 6, 1, 0, qi)
       end
     end
 
+    // Triangles: contiguous instanced run
     if fl.tri_count > 0
-      bound_t = 0
-      for ti in 0..fl.tri_count
+      ti = 0
+      while ti < fl.tri_count
         flg = __uvk_r32 tp (ti * 64 + 48)
-        if (ui_gpu_flags_layer flg) != lay || (ui_gpu_flags_band flg) != bnd; continue; end
-        if bound_t == 0
-          ptr_write_i64 ds_arr 0 ds_t
-          ffi_call(c.fn_cmd_bind_pipe, c.cmd_buf, 0, p_tri)
-          ffi_call(c.fn_cmd_bind_ds, c.cmd_buf, 0, c.pipe_layout, 0, 1, ds_arr, 0, 0)
-          bound_t = 1
+        if (ui_gpu_flags_layer flg) == lay && (ui_gpu_flags_band flg) == bnd
+          run_s = ti
+          ti += 1
+          while ti < fl.tri_count
+            f2 = __uvk_r32 tp (ti * 64 + 48)
+            if (ui_gpu_flags_layer f2) != lay || (ui_gpu_flags_band f2) != bnd; break; end
+            ti += 1
+          end
+          if last_pipe != p_tri; ffi_call(c.fn_cmd_bind_pipe, cmd, 0, p_tri); last_pipe = p_tri; end
+          if last_ds != ds_t
+            ptr_write_i64 ds_arr 0 ds_t
+            ffi_call(c.fn_cmd_bind_ds, cmd, 0, c.pipe_layout, 0, 1, ds_arr, 0, 0)
+            last_ds = ds_t
+          end
+          ffi_call(c.fn_cmd_draw, cmd, 3, (ti - run_s), 0, run_s)
+        else
+          ti += 1
         end
-        ffi_call(c.fn_cmd_draw, c.cmd_buf, 3, 1, 0, ti)
       end
     end
 
+    // Strokes: contiguous instanced run
     if fl.stroke_count > 0
-      bound_s = 0
-      for si in 0..fl.stroke_count
+      si = 0
+      while si < fl.stroke_count
         flg = __uvk_r32 sp (si * 64 + 56)
-        if (ui_gpu_flags_layer flg) != lay || (ui_gpu_flags_band flg) != bnd; continue; end
-        if bound_s == 0
-          ptr_write_i64 ds_arr 0 ds_s
-          ffi_call(c.fn_cmd_bind_pipe, c.cmd_buf, 0, p_stroke)
-          ffi_call(c.fn_cmd_bind_ds, c.cmd_buf, 0, c.pipe_layout, 0, 1, ds_arr, 0, 0)
-          bound_s = 1
+        if (ui_gpu_flags_layer flg) == lay && (ui_gpu_flags_band flg) == bnd
+          run_s = si
+          si += 1
+          while si < fl.stroke_count
+            f2 = __uvk_r32 sp (si * 64 + 56)
+            if (ui_gpu_flags_layer f2) != lay || (ui_gpu_flags_band f2) != bnd; break; end
+            si += 1
+          end
+          if last_pipe != p_stroke; ffi_call(c.fn_cmd_bind_pipe, cmd, 0, p_stroke); last_pipe = p_stroke; end
+          if last_ds != ds_s
+            ptr_write_i64 ds_arr 0 ds_s
+            ffi_call(c.fn_cmd_bind_ds, cmd, 0, c.pipe_layout, 0, 1, ds_arr, 0, 0)
+            last_ds = ds_s
+          end
+          ffi_call(c.fn_cmd_draw, cmd, 6, (si - run_s), 0, run_s)
+        else
+          si += 1
         end
-        ffi_call(c.fn_cmd_draw, c.cmd_buf, 6, 1, 0, si)
       end
     end
 
+    // Images (external texture per instance)
     if fl.image_count > 0
-      bound_i = 0
       for ii in 0..fl.image_count
         flg = __uvk_r32 ip (ii * 64 + 60)
         if (ui_gpu_flags_layer flg) != lay || (ui_gpu_flags_band flg) != bnd; continue; end
-        if bound_i == 0
-          ffi_call(c.fn_cmd_bind_pipe, c.cmd_buf, 0, p_image)
-          bound_i = 1
-        end
+        if last_pipe != p_image; ffi_call(c.fn_cmd_bind_pipe, cmd, 0, p_image); last_pipe = p_image; end
         tid = __uvk_r32 ip (ii * 64 + 56)
         tview = wview
         if tid >= 1 && tid <= 64
@@ -1513,79 +1715,129 @@ fn __uvk_record_frame (c:UiVulkanCtx, rp:i64, fb_h:i64, width:i64, height:i64, f
           if et != 0 && et.view != 0; tview = et.view; end
         end
         use_ds = ds_im
-        if tview != wview && next_ds < 64
+        if tview != wview && next_ds < ds_lim
           use_ds = c.desc_sets[next_ds]
-          __uvk_update_ds c use_ds im_off im_bytes clip_bytes tview
+          __uvk_update_ds_slot c slot use_ds _VK_OFF_IMAGE _VK_SZ_IMAGE tview
           next_ds += 1
         end
-        ptr_write_i64 ds_arr 0 use_ds
-        ffi_call(c.fn_cmd_bind_ds, c.cmd_buf, 0, c.pipe_layout, 0, 1, ds_arr, 0, 0)
-        ffi_call(c.fn_cmd_draw, c.cmd_buf, 6, 1, 0, ii)
+        if last_ds != use_ds
+          ptr_write_i64 ds_arr 0 use_ds
+          ffi_call(c.fn_cmd_bind_ds, cmd, 0, c.pipe_layout, 0, 1, ds_arr, 0, 0)
+          last_ds = use_ds
+        end
+        ffi_call(c.fn_cmd_draw, cmd, 6, 1, 0, ii)
       end
     end
 
+    // Glyphs: collapse contiguous matching indices into ONE instanced `vkCmdDraw`!
     if fl.glyph_count > 0
-      bound_g = 0
-      for gi in 0..fl.glyph_count
+      gi = 0
+      while gi < fl.glyph_count
         flg = __uvk_r32 gp (gi * 32 + 28)
-        if (ui_gpu_flags_layer flg) != lay || (ui_gpu_flags_band flg) != bnd; continue; end
-        if bound_g == 0
-          ptr_write_i64 ds_arr 0 ds_g
-          ffi_call(c.fn_cmd_bind_pipe, c.cmd_buf, 0, p_glyph)
-          ffi_call(c.fn_cmd_bind_ds, c.cmd_buf, 0, c.pipe_layout, 0, 1, ds_arr, 0, 0)
-          bound_g = 1
+        if (ui_gpu_flags_layer flg) == lay && (ui_gpu_flags_band flg) == bnd
+          run_s = gi
+          gi += 1
+          while gi < fl.glyph_count
+            f2 = __uvk_r32 gp (gi * 32 + 28)
+            if (ui_gpu_flags_layer f2) != lay || (ui_gpu_flags_band f2) != bnd; break; end
+            gi += 1
+          end
+          if last_pipe != p_glyph; ffi_call(c.fn_cmd_bind_pipe, cmd, 0, p_glyph); last_pipe = p_glyph; end
+          if last_ds != ds_g
+            ptr_write_i64 ds_arr 0 ds_g
+            ffi_call(c.fn_cmd_bind_ds, cmd, 0, c.pipe_layout, 0, 1, ds_arr, 0, 0)
+            last_ds = ds_g
+          end
+          ffi_call(c.fn_cmd_draw, cmd, 6, (gi - run_s), 0, run_s)
+        else
+          gi += 1
         end
-        ffi_call(c.fn_cmd_draw, c.cmd_buf, 6, 1, 0, gi)
       end
     end
   end
 
-  ffi_call(c.fn_cmd_end_rp, c.cmd_buf)
+  ffi_call(c.fn_cmd_end_rp, cmd)
   return UI_VK_OK
 end
 
-// Ensure cached 2-slot offscreen render target, framebuffer, and staging buffer match `(w, h)`.
-// Supports 2-window alternating sizes (e.g. `runner_2win`) with zero steady-state allocations.
-fn __uvk_ensure_offscreen_target (c:UiVulkanCtx, w:i64, h:i64) -> i64 effects(read,write,alloc,io)
-  if c.off_rt != 0 && c.off_fb_h != 0 && c.off_stg != 0 && c.off_w == w && c.off_h == h
-    return UI_VK_OK
+// 4-slot pooled offscreen render target/framebuffer/persistently-mapped staging buffer keyed by `(w, h)`.
+// Returns pool slot index `0..3` or `-1` on error. Zero allocations on cache hit!
+fn __uvk_pool_get (c:UiVulkanCtx, w:i64, h:i64) -> i64 effects(read,write,alloc,io)
+  for pi in 0.._VK_OFF_POOL_N
+    if c.pool_w[pi] == w && c.pool_h[pi] == h && c.pool_fb[pi] != 0
+      return pi
+    end
   end
-  if c.off2_rt != 0 && c.off2_fb_h != 0 && c.off2_stg != 0 && c.off2_w == w && c.off2_h == h
-    // O(1) swap slot 0 <-> slot 1 (zero allocations)
-    t_rt = c.off_rt; t_fb = c.off_fb_h; t_st = c.off_stg; t_w = c.off_w; t_h = c.off_h
-    c.off_rt = c.off2_rt; c.off_fb_h = c.off2_fb_h; c.off_stg = c.off2_stg; c.off_w = c.off2_w; c.off_h = c.off2_h
-    c.off2_rt = t_rt; c.off2_fb_h = t_fb; c.off2_stg = t_st; c.off2_w = t_w; c.off2_h = t_h
-    return UI_VK_OK
+  // Wait for any in-flight GPU work before evicting an existing pool slot
+  ps = c.pool_next
+  c.pool_next = (ps + 1) & 3
+  if c.pool_fb[ps] != 0 && c.fn_dev_wait_idle != 0
+    ffi_call(c.fn_dev_wait_idle, c.device)
+    for ri in 0.._VK_RING_N; c.ring_in_flight[ri] = 0; end
   end
-  // Evict slot 1, demote slot 0 -> slot 1, and allocate new target in slot 0
-  if c.off2_stg != 0;  __uvk_buf_destroy c c.off2_stg; c.off2_stg = 0; end
-  if c.off2_fb_h != 0; ffi_call(c.fn_destroy_fb, c.device, c.off2_fb_h, 0); c.off2_fb_h = 0; end
-  if c.off2_rt != 0;   __uvk_tex_destroy c c.off2_rt; c.off2_rt = 0; end
-  c.off2_rt = c.off_rt; c.off2_fb_h = c.off_fb_h; c.off2_stg = c.off_stg; c.off2_w = c.off_w; c.off2_h = c.off_h
-  c.off_rt = 0; c.off_fb_h = 0; c.off_stg = 0; c.off_w = 0; c.off_h = 0
+  old_st:UiVulkanBuffer = c.pool_stg[ps]
+  if old_st != 0
+    if c.pool_stg_ptr[ps] != 0; ffi_call(c.fn_unmap_mem, c.device, old_st.mem); c.pool_stg_ptr[ps] = 0; end
+    __uvk_buf_destroy c old_st; c.pool_stg[ps] = 0
+  end
+  if c.pool_fb[ps] != 0; ffi_call(c.fn_destroy_fb, c.device, c.pool_fb[ps], 0); c.pool_fb[ps] = 0; end
+  old_rt:UiVulkanTexture = c.pool_rt[ps]
+  if old_rt != 0; __uvk_tex_destroy c old_rt; c.pool_rt[ps] = 0; end
 
   rt = __uvk_img_create c w h _VK_FMT_R8G8B8A8_UNORM (_VK_IMG_COLOR_ATT | _VK_IMG_TRANSFER_SRC)
-  if rt == 0; return UI_VK_ERR_RENDER; end
+  if rt == 0; return -1; end
   fb_h = __uvk_create_fb c c.rp_offscreen rt.view w h
   if fb_h == 0
     __uvk_tex_destroy c rt
-    return UI_VK_ERR_RENDER
+    return -1
   end
-  stg = __uvk_buf_create c (w * h * 4) _VK_BUF_TRANSFER_DST (_VK_MEM_HOST_VISIBLE | _VK_MEM_HOST_COHERENT)
+  nbytes = w * h * 4
+  stg = __uvk_buf_create c nbytes _VK_BUF_TRANSFER_DST (_VK_MEM_HOST_VISIBLE | _VK_MEM_HOST_COHERENT)
   if stg == 0
     ffi_call(c.fn_destroy_fb, c.device, fb_h, 0)
     __uvk_tex_destroy c rt
+    return -1
+  end
+  mp = (bytes_ptr c.scr) + 728
+  ptr_write_i64 mp 0 0
+  if (ffi_call(c.fn_map_mem, c.device, stg.mem, 0, nbytes, 0, mp)) != 0 || (ptr_read_i64 mp 0) == 0
+    __uvk_buf_destroy c stg
+    ffi_call(c.fn_destroy_fb, c.device, fb_h, 0)
+    __uvk_tex_destroy c rt
+    return -1
+  end
+  c.pool_rt[ps]      = rt
+  c.pool_fb[ps]      = fb_h
+  c.pool_stg[ps]     = stg
+  c.pool_stg_ptr[ps] = ptr_read_i64 mp 0
+  c.pool_w[ps]       = w
+  c.pool_h[ps]       = h
+  return ps
+end
+
+// Submit `ring_cmds[slot]` asynchronously (waits ONLY when slot wraps around 6 frames later!).
+fn __uvk_submit_ring_async (c:UiVulkanCtx, slot:i64, cmd:i64) -> i64 effects(read,write,alloc,io)
+  base   = bytes_ptr c.scr
+  f_arr  = base + 736
+  cb_arr = base + 744
+  sp     = base + 584
+  fen    = c.ring_fences[slot]
+  ptr_write_i64 f_arr 0 fen
+  ffi_call(c.fn_reset_fences, c.device, 1, f_arr)
+  ptr_write_i64 cb_arr 0 cmd
+  __uvk_zero_mem sp 72
+  __uvk_w32 sp 0 _VK_STYPE_SUBMIT_INFO
+  __uvk_w32 sp 40 1
+  ptr_write_i64 sp 48 cb_arr
+  if (ffi_call(c.fn_queue_submit, c.queue, 1, sp, fen)) != 0
     return UI_VK_ERR_RENDER
   end
-  c.off_rt   = rt
-  c.off_fb_h = fb_h
-  c.off_stg  = stg
-  c.off_w    = w
-  c.off_h    = h
+  c.ring_in_flight[slot] = 1
   return UI_VK_OK
 end
 
-// Render offscreen on GPU without CPU readback (zero steady-state heap allocations; matches `ui_metal_render_gpu_only`).
+// Render offscreen on GPU without CPU readback using the 6-deep async fence/SSBO ring
+// (zero steady-state heap allocations; never stalls on the current frame's submit!).
 fn ui_vk_render_gpu_only (c:UiVulkanCtx, fl:UiFrameBuffers) -> i64 effects(read,write,alloc,io)
   if c == 0 || fl == 0; return UI_VK_ERR_INVALID_ARG; end
   if c.mock_ops != 0
@@ -1596,23 +1848,26 @@ fn ui_vk_render_gpu_only (c:UiVulkanCtx, fl:UiFrameBuffers) -> i64 effects(read,
   w = i64_from_f32 ((f32_from_i64 fl.width) * sc_f + 0.5f32)
   h = i64_from_f32 ((f32_from_i64 fl.height) * sc_f + 0.5f32)
   if w <= 0 || h <= 0; return UI_VK_ERR_INVALID_ARG; end
-  if (__uvk_ensure_offscreen_target c w h) != UI_VK_OK; return UI_VK_ERR_RENDER; end
+  ps = __uvk_pool_get c w h
+  if ps < 0; return UI_VK_ERR_RENDER; end
 
+  slot = __uvk_ring_acquire c
+  cmd  = c.ring_cmds[slot]
   base = bytes_ptr c.scr
-  ffi_call(c.fn_reset_cb, c.cmd_buf, 0)
+  ffi_call(c.fn_reset_cb, cmd, 0)
   bi = base + 424
   __uvk_zero_mem bi 32
   __uvk_w32 bi 0  _VK_STYPE_CMD_BEGIN_INFO
   __uvk_w32 bi 16 1
-  ffi_call(c.fn_begin_cb, c.cmd_buf, bi)
-  __uvk_record_frame c c.rp_offscreen c.off_fb_h w h fl fl.clear_r fl.clear_g fl.clear_b fl.clear_a c.pipe_quad c.pipe_tri c.pipe_stroke c.pipe_glyph c.pipe_image
-  ffi_call(c.fn_end_cb, c.cmd_buf)
-  rc = __uvk_submit_and_wait c
+  ffi_call(c.fn_begin_cb, cmd, bi)
+  __uvk_record_frame c slot cmd c.rp_offscreen c.pool_fb[ps] w h fl fl.clear_r fl.clear_g fl.clear_b fl.clear_a c.pipe_quad c.pipe_tri c.pipe_stroke c.pipe_glyph c.pipe_image
+  ffi_call(c.fn_end_cb, cmd)
+  rc = __uvk_submit_ring_async c slot cmd
   if rc == UI_VK_OK; c.offscreen_renders = c.offscreen_renders + 1; end
   return rc
 end
 
-// --- Offscreen Render & Staging Buffer Readback (`vkCmdCopyImageToBuffer` + `vkMapMemory`) ---
+// --- Offscreen Render & Staging Buffer Readback (`vkCmdCopyImageToBuffer`, sync only on CPU readback) ---
 
 fn ui_vk_render_offscreen (c:UiVulkanCtx, fl:UiFrameBuffers, out_fb:UiFramebuffer) -> i64 effects(read,write,alloc,io)
   if c == 0 || fl == 0 || out_fb == 0; return UI_VK_ERR_INVALID_ARG; end
@@ -1637,22 +1892,27 @@ fn ui_vk_render_offscreen (c:UiVulkanCtx, fl:UiFrameBuffers, out_fb:UiFramebuffe
   if out_fb.width != w || out_fb.height != h
     ui_fb_resize out_fb w h
   end
-  if (__uvk_ensure_offscreen_target c w h) != UI_VK_OK; return UI_VK_ERR_RENDER; end
+  ps = __uvk_pool_get c w h
+  if ps < 0; return UI_VK_ERR_RENDER; end
 
+  slot = __uvk_ring_acquire c
+  cmd  = c.ring_cmds[slot]
+  rt:UiVulkanTexture = c.pool_rt[ps]
+  stg:UiVulkanBuffer = c.pool_stg[ps]
   base = bytes_ptr c.scr
   nbytes = w * h * 4
 
-  ffi_call(c.fn_reset_cb, c.cmd_buf, 0)
+  ffi_call(c.fn_reset_cb, cmd, 0)
   bi = base + 424
   __uvk_zero_mem bi 32
   __uvk_w32 bi 0  _VK_STYPE_CMD_BEGIN_INFO
   __uvk_w32 bi 16 1
-  ffi_call(c.fn_begin_cb, c.cmd_buf, bi)
+  ffi_call(c.fn_begin_cb, cmd, bi)
 
-  __uvk_record_frame c c.rp_offscreen c.off_fb_h w h fl fl.clear_r fl.clear_g fl.clear_b fl.clear_a c.pipe_quad c.pipe_tri c.pipe_stroke c.pipe_glyph c.pipe_image
+  __uvk_record_frame c slot cmd c.rp_offscreen c.pool_fb[ps] w h fl fl.clear_r fl.clear_g fl.clear_b fl.clear_a c.pipe_quad c.pipe_tri c.pipe_stroke c.pipe_glyph c.pipe_image
 
-  // Transition render target -> TRANSFER_SRC and copy to cached host-visible staging buffer
-  __uvk_cmd_barrier c c.cmd_buf c.off_rt.img _VK_LAYOUT_COLOR_ATT _VK_LAYOUT_TRANSFER_SRC _VK_ACCESS_COLOR_WRITE _VK_ACCESS_XFER_READ _VK_PSTAGE_COLOR _VK_PSTAGE_XFER
+  // Transition render target -> TRANSFER_SRC and copy to persistently mapped staging buffer
+  __uvk_cmd_barrier c cmd rt.img _VK_LAYOUT_COLOR_ATT _VK_LAYOUT_TRANSFER_SRC _VK_ACCESS_COLOR_WRITE _VK_ACCESS_XFER_READ _VK_PSTAGE_COLOR _VK_PSTAGE_XFER
   rp = base + 528
   __uvk_zero_mem rp 56
   __uvk_w32 rp 16 1 // COLOR_BIT
@@ -1660,22 +1920,19 @@ fn ui_vk_render_offscreen (c:UiVulkanCtx, fl:UiFrameBuffers, out_fb:UiFramebuffe
   __uvk_w32 rp 44 w
   __uvk_w32 rp 48 h
   __uvk_w32 rp 52 1
-  ffi_call(c.fn_cmd_copy_i2b, c.cmd_buf, c.off_rt.img, _VK_LAYOUT_TRANSFER_SRC, c.off_stg.buf, 1, rp)
-  ffi_call(c.fn_end_cb, c.cmd_buf)
+  ffi_call(c.fn_cmd_copy_i2b, cmd, rt.img, _VK_LAYOUT_TRANSFER_SRC, stg.buf, 1, rp)
+  ffi_call(c.fn_end_cb, cmd)
 
-  rc = __uvk_submit_and_wait c
+  rc = __uvk_submit_ring_async c slot cmd
   if rc == UI_VK_OK
-    mp = base + 728
-    ptr_write_i64 mp 0 0
-    if (ffi_call(c.fn_map_mem, c.device, c.off_stg.mem, 0, nbytes, 0, mp)) == 0 && (ptr_read_i64 mp 0) != 0
-      mem_copy (bytes_ptr out_fb.pixels) (ptr_read_i64 mp 0) nbytes
-      ffi_call(c.fn_unmap_mem, c.device, c.off_stg.mem)
-    else
-      rc = UI_VK_ERR_RENDER
-    end
+    // Sync ONLY when reading pixels back to CPU `UiFramebuffer`
+    f_arr = base + 736
+    ptr_write_i64 f_arr 0 c.ring_fences[slot]
+    ffi_call(c.fn_wait_fences, c.device, 1, f_arr, 1, (-1))
+    c.ring_in_flight[slot] = 0
+    mem_copy (bytes_ptr out_fb.pixels) c.pool_stg_ptr[ps] nbytes
+    c.offscreen_renders = c.offscreen_renders + 1
   end
-
-  if rc == UI_VK_OK; c.offscreen_renders = c.offscreen_renders + 1; end
   return rc
 end
 
@@ -1853,35 +2110,69 @@ fn ui_vk_present_frame (c:UiVulkanCtx, sw:UiVulkanSwapchain, fl:UiFrameBuffers) 
     return UI_VK_OK
   end
 
+  // Async 6-deep semaphore-pipelined swapchain present (never stalls on the current submit!)
+  slot   = __uvk_ring_acquire c
+  cmd    = c.ring_cmds[slot]
+  fen    = c.ring_fences[slot]
+  s_acq  = c.ring_sem_acq[slot]
+  s_ren  = c.ring_sem_ren[slot]
   base   = bytes_ptr c.scr
-  f_arr  = base + 736
   idx_b  = base + 720
-  ptr_write_i64 f_arr 0 c.fence
-  ffi_call(c.fn_reset_fences, c.device, 1, f_arr)
   __uvk_w32 idx_b 0 0
-  arc = ffi_call(c.fn_acquire_next_img, c.device, sw.swapchain, (-1), 0, c.fence, idx_b)
+  arc = ffi_call(c.fn_acquire_next_img, c.device, sw.swapchain, (-1), s_acq, 0, idx_b)
   if arc < 0; return UI_VK_ERR_RENDER; end
-  ffi_call(c.fn_wait_fences, c.device, 1, f_arr, 1, (-1))
   img_idx = __uvk_r32 idx_b 0
   if img_idx < 0 || img_idx >= sw.img_count; return UI_VK_ERR_RENDER; end
 
-  ffi_call(c.fn_reset_cb, c.cmd_buf, 0)
+  ffi_call(c.fn_reset_cb, cmd, 0)
   bi = base + 424
   __uvk_zero_mem bi 32
   __uvk_w32 bi 0  _VK_STYPE_CMD_BEGIN_INFO
   __uvk_w32 bi 16 1
-  ffi_call(c.fn_begin_cb, c.cmd_buf, bi)
-  __uvk_record_frame c sw.render_pass sw.fbs[img_idx] sw.width sw.height fl fl.clear_r fl.clear_g fl.clear_b fl.clear_a sw.pipe_quad sw.pipe_tri sw.pipe_stroke sw.pipe_glyph sw.pipe_image
-  ffi_call(c.fn_end_cb, c.cmd_buf)
+  ffi_call(c.fn_begin_cb, cmd, bi)
+  __uvk_record_frame c slot cmd sw.render_pass sw.fbs[img_idx] sw.width sw.height fl fl.clear_r fl.clear_g fl.clear_b fl.clear_a sw.pipe_quad sw.pipe_tri sw.pipe_stroke sw.pipe_glyph sw.pipe_image
+  ffi_call(c.fn_end_cb, cmd)
 
-  rc = __uvk_submit_and_wait c
-  if rc != UI_VK_OK; return rc; end
+  f_arr   = base + 736
+  cb_arr  = base + 744
+  sa_arr  = base + 768
+  sr_arr  = base + 776
+  wst_arr = base + 784
+  ptr_write_i64 f_arr 0 fen
+  ffi_call(c.fn_reset_fences, c.device, 1, f_arr)
+  ptr_write_i64 cb_arr 0 cmd
+  ptr_write_i64 sa_arr 0 s_acq
+  ptr_write_i64 sr_arr 0 s_ren
+  __uvk_w32 wst_arr 0 _VK_PSTAGE_COLOR
+
+  sp = base + 584
+  __uvk_zero_mem sp 72
+  __uvk_w32 sp 0 _VK_STYPE_SUBMIT_INFO
+  if s_acq != 0
+    __uvk_w32 sp 16 1
+    ptr_write_i64 sp 24 sa_arr
+    ptr_write_i64 sp 32 wst_arr
+  end
+  __uvk_w32 sp 40 1
+  ptr_write_i64 sp 48 cb_arr
+  if s_ren != 0
+    __uvk_w32 sp 56 1
+    ptr_write_i64 sp 64 sr_arr
+  end
+  if (ffi_call(c.fn_queue_submit, c.queue, 1, sp, fen)) != 0
+    return UI_VK_ERR_RENDER
+  end
+  c.ring_in_flight[slot] = 1
 
   sw_arr = base + 760
   ptr_write_i64 sw_arr 0 sw.swapchain
   pi = base + 656
   __uvk_zero_mem pi 64
   __uvk_w32 pi 0 _VK_STYPE_PRESENT_INFO
+  if s_ren != 0
+    __uvk_w32 pi 16 1
+    ptr_write_i64 pi 24 sr_arr
+  end
   __uvk_w32 pi 32 1
   ptr_write_i64 pi 40 sw_arr
   ptr_write_i64 pi 48 idx_b
