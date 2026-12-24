@@ -9466,6 +9466,618 @@ fn __na_v_mark_def (slot, s_idx, nl, v_first_def:i64[], v_last_def:i64[], v_def_
 //   (c) No slot is assigned a fixed scratch/clobber/reserved register (x0/x9..x12/x18/x28..x31, or x16..x17 when !allow_ip)
 //   (d) Every used callee-saved register (x19..x27) is saved/restored by n_callee
 //   (e) No prologue incoming-arg move clobbers a later live incoming ABI arg register
+// Load an f64 operand into a D-register: returns resident FP reg directly (0 insns),
+// or falls back to GPR/const/stack load + `fmov d_scratch, x_scratch`.
+fn __na_load_fp (na:__UNative, slot, scratch_d, scratch_x, fp_reg_of_slot:i64[], cache_slot, const_seen:i64[], const_val:i64[], const_gen, reg_of_slot:i64[], slot_off:i64[]) // @effects(read,write,alloc)
+  fp_r = fp_reg_of_slot[slot]
+  if fp_r >= 0
+    return fp_r
+  end
+  rx = __na_load_op na slot scratch_x cache_slot const_seen const_val const_gen reg_of_slot slot_off
+  arm64_fmov_d_x na.code scratch_d rx
+  return scratch_d
+
+// ARM64 caller-saved FP64 pool (14 regs: d2..d7, d16..d23; d0..d1 scratch, d8..d15 callee-saved untouched).
+fn __na_fp_pool_reg (idx) -> i64 effects(pure)
+  if idx < 6; return 2 + idx; end
+  return 16 + (idx - 6)
+
+fn __na_fp_is_valid_reg (r) -> i64 effects(pure)
+  if (r >= 2 && r <= 7) || (r >= 16 && r <= 31); return 1; end
+  return 0
+
+// Allocate caller-saved ARM64 FP64 registers (`d2..d7, d16..d23`) for pure-FP slots whose
+// loop-extended live ranges cross zero calls/builtins/allocations.
+// Returns count of FP-allocated slots.
+fn ultra_arm64_alloc_fp_regs (u:UltraEnv, fid, fp_reg_of_slot:i64[], skip_const:i64[], glob_const:i64[], skip_slot:i64[], dead_imm:i64[], elide_cand:i64[], slot_wt:i64[], sw_end) // @effects(read,write,alloc)
+  fpcs:vec = u.fn_pc
+  fends:vec = u.fn_end_pc
+  fars:vec = u.fn_arity
+  floc:vec = u.fn_locals
+  cv:vec = u.code
+  start_pc = fpcs[fid]
+  end_pc = fends[fid]
+  n_insns = (end_pc - start_pc) >> 2
+  ar = fars[fid]
+  nl = floc[fid]
+  if nl < ar; nl = ar; end
+  if n_insns <= 0 || nl <= ar
+    return 0
+  end
+  nl_sz = if nl > 0 then nl else 1 end
+
+  // Fast exit: scan for any FP64 op (65..78) before doing any allocations.
+  has_fp_op = 0
+  scan = start_pc
+  while scan < end_pc
+    sop = cv[scan]
+    if sop >= 65 && sop <= 78
+      has_fp_op = 1
+      break
+    end
+    scan += 4
+  end
+  if has_fp_op == 0
+    return 0
+  end
+
+  // 1. CFG targets, loop back-edges, and conservative FP-clobbering call prefix sums.
+  v_is_tgt = array i64 (n_insns + 1)
+  v_back_end = array i64 (n_insns + 1)
+  v_tgt_min = array i64 (n_insns + 1)
+  v_tgt_max = array i64 (n_insns + 1)
+  for ti in 0..(n_insns + 1)
+    v_tgt_min[ti] = n_insns + 1
+    v_tgt_max[ti] = (-1)
+  end
+  v_call_pref = array i64 (n_insns + 1)
+  scan = start_pc
+  s_idx = 0
+  while scan < end_pc
+    sop = cv[scan]
+    is_c = 0
+    if sop == 29 || sop == 33 || sop == 35 || sop == 44 || sop == 45 || sop == 47 || sop == 55 || sop == 64
+      is_c = 1
+    elif sop == 26 || sop == 27
+      ti = (cv[scan + 2] - start_pc) >> 2
+      if ti >= 0 && ti <= n_insns
+        v_is_tgt[ti] = 1
+        if s_idx < v_tgt_min[ti]; v_tgt_min[ti] = s_idx; end
+        if s_idx > v_tgt_max[ti]; v_tgt_max[ti] = s_idx; end
+        if ti <= s_idx && (s_idx + 1) > v_back_end[ti]
+          v_back_end[ti] = s_idx + 1
+        end
+      end
+    end
+    v_call_pref[s_idx + 1] = v_call_pref[s_idx] + is_c
+    scan += 4
+    s_idx += 1
+  end
+
+  v_n_loops = 0
+  for ti in 0..n_insns
+    if v_back_end[ti] > 0; v_n_loops += 1; end
+  end
+  v_lp_s = array i64 (if v_n_loops > 0 then v_n_loops else 1 end)
+  v_lp_e = array i64 (if v_n_loops > 0 then v_n_loops else 1 end)
+  if v_n_loops > 0
+    lpi = 0
+    for ti in 0..n_insns
+      be = v_back_end[ti]
+      if be > 0
+        v_lp_s[lpi] = ti
+        v_lp_e[lpi] = be
+        lpi += 1
+      end
+    end
+  end
+
+  // Per-instruction loop weight (1 outside loops, 10^depth capped at 1000 inside loops).
+  fp_iwt = array i64 n_insns
+  for ii in 0..n_insns
+    w = 1
+    for li in 0..v_n_loops
+      if ii >= v_lp_s[li] && ii < v_lp_e[li]
+        w = w * 10
+        if w > 1000; w = 1000; end
+      end
+    end
+    fp_iwt[ii] = w
+  end
+
+  // 2. Scan FP eligibility, def/use bounds, and loop-weighted priority.
+  fp_ok = array i64 nl_sz
+  fp_ops = array i64 nl_sz
+  fp_w = array i64 nl_sz
+  fp_const_only = array i64 nl_sz
+  fp_loop_use = array i64 nl_sz
+  v_first_def = array i64 nl_sz
+  v_last_def = array i64 nl_sz
+  v_first_use = array i64 nl_sz
+  v_last_use = array i64 nl_sz
+  v_def_cnt = array i64 nl_sz
+  v_use_cnt = array i64 nl_sz
+  for si in 0..nl
+    v_first_def[si] = (-1)
+    v_last_def[si] = (-1)
+    v_first_use[si] = (-1)
+    v_last_use[si] = (-1)
+    if si >= ar && elide_cand[si] == 0
+      fp_ok[si] = 1
+      fp_const_only[si] = 1
+    end
+  end
+  for a in 0..ar
+    v_def_cnt[a] = 1
+  end
+
+  scan = start_pc
+  s_idx = 0
+  while scan < end_pc
+    sop = cv[scan]
+    sdst = cv[scan + 1]
+    sa = cv[scan + 2]
+    sb = cv[scan + 3]
+    iw = fp_iwt[s_idx]
+    if sop == 1
+      __na_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+      if sdst >= 0 && sdst < nl; fp_w[sdst] = fp_w[sdst] + iw; end
+    elif sop == 2
+      __na_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      if sdst >= 0 && sdst < nl && sdst != sa
+        fp_const_only[sdst] = 0
+        eff_d = s_idx
+        if s_idx > 0 && v_is_tgt[s_idx] == 0 && sa >= 0 && sa < nl && elide_cand[sa] != 0
+          prev_op = cv[scan - 4]
+          if cv[scan - 3] == sa
+            if prev_op == 1 || (prev_op >= 65 && prev_op <= 68) || prev_op == 75 || prev_op == 76 || prev_op == 78
+              eff_d = s_idx - 1
+              fp_ops[sdst] = fp_ops[sdst] + 1
+            else
+              fp_ok[sdst] = 0
+            end
+          end
+        end
+        __na_v_mark_def sdst eff_d nl v_first_def v_last_def v_def_cnt
+        fp_w[sdst] = fp_w[sdst] + iw
+      end
+      if sa >= 0 && sa < nl
+        fp_w[sa] = fp_w[sa] + iw
+        if iw > 1; fp_loop_use[sa] = 1; end
+      end
+    elif sop >= 65 && sop <= 68
+      __na_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      __na_v_mark_use sb s_idx nl v_first_use v_last_use v_use_cnt
+      __na_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+      if sa >= 0 && sa < nl; fp_ops[sa] += 1; fp_w[sa] = fp_w[sa] + iw; if iw > 1; fp_loop_use[sa] = 1; end; end
+      if sb >= 0 && sb < nl; fp_ops[sb] += 1; fp_w[sb] = fp_w[sb] + iw; if iw > 1; fp_loop_use[sb] = 1; end; end
+      if sdst >= 0 && sdst < nl; fp_ops[sdst] += 1; fp_const_only[sdst] = 0; fp_w[sdst] = fp_w[sdst] + iw; end
+    elif sop >= 69 && sop <= 74
+      __na_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      __na_v_mark_use sb s_idx nl v_first_use v_last_use v_use_cnt
+      __na_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+      if sa >= 0 && sa < nl; fp_ops[sa] += 1; fp_w[sa] = fp_w[sa] + iw; if iw > 1; fp_loop_use[sa] = 1; end; end
+      if sb >= 0 && sb < nl; fp_ops[sb] += 1; fp_w[sb] = fp_w[sb] + iw; if iw > 1; fp_loop_use[sb] = 1; end; end
+      if sdst >= 0 && sdst < nl; fp_ok[sdst] = 0; end
+    elif sop == 75 || sop == 78
+      __na_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      __na_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+      if sa >= 0 && sa < nl; fp_ops[sa] += 1; fp_w[sa] = fp_w[sa] + iw; if iw > 1; fp_loop_use[sa] = 1; end; end
+      if sdst >= 0 && sdst < nl; fp_ops[sdst] += 1; fp_const_only[sdst] = 0; fp_w[sdst] = fp_w[sdst] + iw; end
+    elif sop == 76
+      __na_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      __na_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+      if sa >= 0 && sa < nl; fp_ok[sa] = 0; end
+      if sdst >= 0 && sdst < nl; fp_ops[sdst] += 1; fp_const_only[sdst] = 0; fp_w[sdst] = fp_w[sdst] + iw; end
+    elif sop == 77
+      __na_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      __na_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+      if sa >= 0 && sa < nl; fp_ops[sa] += 1; fp_w[sa] = fp_w[sa] + iw; if iw > 1; fp_loop_use[sa] = 1; end; end
+      if sdst >= 0 && sdst < nl; fp_ok[sdst] = 0; end
+    elif sop == 30
+      __na_v_mark_use sdst s_idx nl v_first_use v_last_use v_use_cnt
+      if sdst >= 0 && sdst < nl; fp_w[sdst] = fp_w[sdst] + iw; end
+    else
+      if sdst >= 0 && sdst < nl && sop != 26 && sop != 28 && sop != 59; fp_ok[sdst] = 0; end
+      if sa >= 0 && sa < nl && (sop == 23 || sop == 24 || sop == 25 || sop == 28 || sop == 32 || sop == 43 || sop == 47 || sop == 63 || sop == 64 || (sop >= 3 && sop <= 22) || (sop >= 48 && sop <= 52) || sop == 37 || sop == 38 || sop == 39 || sop == 40 || sop == 41 || sop == 42 || (sop >= 53 && sop <= 58) || sop == 62)
+        fp_ok[sa] = 0
+      end
+      if sb >= 0 && sb < nl && ((sop >= 3 && sop <= 22) || (sop >= 48 && sop <= 52) || sop == 35 || (sop >= 37 && sop <= 42) || sop == 44 || sop == 47 || (sop >= 53 && sop <= 58) || sop == 62)
+        fp_ok[sb] = 0
+      end
+    end
+    scan += 4
+    s_idx += 1
+  end
+
+  // 3. Compute sound loop-extended live intervals `[fp_lo, fp_hi]` & filter candidates.
+  fp_lo = array i64 nl_sz
+  fp_hi = array i64 nl_sz
+  cands = vec_new 16
+  for si in ar..nl
+    if fp_ok[si] == 0 || fp_ops[si] == 0 || v_def_cnt[si] == 0 || v_use_cnt[si] == 0
+      continue
+    end
+    if fp_const_only[si] != 0 && fp_loop_use[si] == 0 && v_use_cnt[si] < 2
+      continue
+    end
+    lo = 0
+    hi = v_last_use[si]
+    if v_last_def[si] > hi; hi = v_last_def[si]; end
+    if hi < 0; continue; end
+    ok_d = 0
+    di = v_first_def[si]
+    if di >= sw_end && (v_first_use[si] < 0 || v_first_use[si] > di)
+      ok_d = 1
+      lo = di
+      for li in 0..v_n_loops
+        if di < v_lp_s[li] && hi >= v_lp_s[li] && (v_lp_e[li] - 1) > hi
+          hi = v_lp_e[li] - 1
+        end
+      end
+      ti = di + 1
+      while ti <= hi
+        if v_is_tgt[ti] != 0
+          if v_tgt_min[ti] <= di
+            ok_d = 0
+            break
+          end
+          if v_tgt_max[ti] > hi
+            hi = v_tgt_max[ti]
+          end
+        end
+        ti += 1
+      end
+      if ok_d == 0; lo = 0; end
+    end
+    if lo < sw_end; continue; end
+    def_pt = if ok_d == 0 then (-1) else lo end
+    for lp_pass in 0..3
+      changed = 0
+      for li in 0..v_n_loops
+        ls = v_lp_s[li]
+        le = v_lp_e[li]
+        if def_pt < ls && hi >= ls && (le - 1) > hi
+          hi = le - 1
+          changed = 1
+        end
+        if lo >= ls && lo < le && hi >= le
+          lo = ls
+          if def_pt > ls; def_pt = ls; end
+          changed = 1
+        end
+      end
+      if changed == 0; break; end
+    end
+    if lo < sw_end; continue; end
+    if (v_call_pref[hi + 1] - v_call_pref[lo]) != 0
+      continue
+    end
+    fp_lo[si] = lo
+    fp_hi[si] = hi
+    vec_push cands si
+  end
+
+  nc = vec_len cands
+  if nc == 0
+    return 0
+  end
+
+  // 4. Greedy coloring by descending loop-weighted priority into 14 caller-saved FP regs.
+  pool_slots = array i64 14
+  for pi in 0..14
+    pool_slots[pi] = vec_new 4
+  end
+  used_c = array i64 nc
+  n_alloc = 0
+  for _step in 0..nc
+    best_ci = -1
+    best_w = -1
+    for ci in 0..nc
+      if used_c[ci] == 0
+        cs = cands[ci]
+        if fp_w[cs] > best_w
+          best_w = fp_w[cs]
+          best_ci = ci
+        end
+      end
+    end
+    if best_ci < 0; break; end
+    used_c[best_ci] = 1
+    cs = cands[best_ci]
+    lo = fp_lo[cs]
+    hi = fp_hi[cs]
+    for pi in 0..14
+      bv:vec = pool_slots[pi]
+      bn = vec_len bv
+      conflict = 0
+      for bi in 0..bn
+        os = bv[bi]
+        if !(fp_hi[os] < lo || hi < fp_lo[os])
+          conflict = 1
+          break
+        end
+      end
+      if conflict == 0
+        vec_push bv cs
+        fp_reg_of_slot[cs] = __na_fp_pool_reg pi
+        skip_const[cs] = 0
+        glob_const[cs] = 0
+        dead_imm[cs] = 0
+        skip_slot[cs] = 0
+        slot_wt[cs] = 0
+        n_alloc += 1
+        break
+      end
+    end
+  end
+  return n_alloc
+
+// Independent post-pass verifier for ARM64 caller-saved FP64 register allocation.
+// Verifies: (a) valid caller-saved FP reg (d2..d7, d16..d31; never d0..d1 scratch or d8..d15 callee-saved),
+// (b) never simultaneously GPR-assigned or skipped or parameter slot,
+// (c) never touched by a non-FP-aware opcode,
+// (d) loop-extended live range [lo..hi] crosses ZERO call/builtin/alloc instructions,
+// (e) no two distinct slots sharing an FP reg have overlapping live ranges.
+// Returns 0 if valid, 1 with diagnostic in `u.err_buf` otherwise.
+fn ultra_arm64_verify_fp_regalloc (u:UltraEnv, fid, reg_of_slot:i64[], fp_reg_of_slot:i64[], skip_slot:i64[], fn_sym_id) // @effects(read,write,alloc)
+  fpcs:vec = u.fn_pc
+  fends:vec = u.fn_end_pc
+  fars:vec = u.fn_arity
+  floc:vec = u.fn_locals
+  cv:vec = u.code
+  n_fns = vec_len fpcs
+  if fid < 0 || fid >= n_fns; return 1; end
+  start_pc = fpcs[fid]
+  end_pc = fends[fid]
+  n_insns = (end_pc - start_pc) >> 2
+  ar = fars[fid]
+  nl = floc[fid]
+  if nl < ar; nl = ar; end
+  nl_sz = if nl > 0 then nl else 1 end
+
+  any_fp = 0
+  for si in 0..nl
+    if fp_reg_of_slot[si] >= 0
+      any_fp = 1
+      break
+    end
+  end
+  if any_fp == 0
+    return 0
+  end
+
+  v_is_tgt = array i64 (n_insns + 1)
+  v_back_end = array i64 (n_insns + 1)
+  v_tgt_min = array i64 (n_insns + 1)
+  v_tgt_max = array i64 (n_insns + 1)
+  for ti in 0..(n_insns + 1)
+    v_tgt_min[ti] = n_insns + 1
+    v_tgt_max[ti] = (-1)
+  end
+  v_call_pref = array i64 (n_insns + 1)
+  scan = start_pc
+  s_idx = 0
+  while scan < end_pc
+    sop = cv[scan]
+    is_c = 0
+    if sop == 29 || sop == 33 || sop == 35 || sop == 44 || sop == 45 || sop == 47 || sop == 55 || sop == 64
+      is_c = 1
+    elif sop == 26 || sop == 27
+      ti = (cv[scan + 2] - start_pc) >> 2
+      if ti >= 0 && ti <= n_insns
+        v_is_tgt[ti] = 1
+        if s_idx < v_tgt_min[ti]; v_tgt_min[ti] = s_idx; end
+        if s_idx > v_tgt_max[ti]; v_tgt_max[ti] = s_idx; end
+        if ti <= s_idx && (s_idx + 1) > v_back_end[ti]
+          v_back_end[ti] = s_idx + 1
+        end
+      end
+    end
+    v_call_pref[s_idx + 1] = v_call_pref[s_idx] + is_c
+    scan += 4
+    s_idx += 1
+  end
+
+  v_n_loops = 0
+  for ti in 0..n_insns
+    if v_back_end[ti] > 0; v_n_loops += 1; end
+  end
+  v_lp_s = array i64 (if v_n_loops > 0 then v_n_loops else 1 end)
+  v_lp_e = array i64 (if v_n_loops > 0 then v_n_loops else 1 end)
+  if v_n_loops > 0
+    lpi = 0
+    for ti in 0..n_insns
+      be = v_back_end[ti]
+      if be > 0
+        v_lp_s[lpi] = ti
+        v_lp_e[lpi] = be
+        lpi += 1
+      end
+    end
+  end
+
+  v_first_def = array i64 nl_sz
+  v_last_def = array i64 nl_sz
+  v_first_use = array i64 nl_sz
+  v_last_use = array i64 nl_sz
+  v_def_cnt = array i64 nl_sz
+  v_use_cnt = array i64 nl_sz
+  for si in 0..nl
+    v_first_def[si] = (-1)
+    v_last_def[si] = (-1)
+    v_first_use[si] = (-1)
+    v_last_use[si] = (-1)
+  end
+  for a in 0..ar
+    v_def_cnt[a] = 1
+  end
+
+  scan = start_pc
+  s_idx = 0
+  while scan < end_pc
+    sop = cv[scan]
+    sdst = cv[scan + 1]
+    sa = cv[scan + 2]
+    sb = cv[scan + 3]
+    if sop == 1
+      __na_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+    elif sop == 2
+      __na_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      if sdst >= 0 && sdst < nl && sdst != sa
+        eff_d = s_idx
+        if s_idx > 0 && v_is_tgt[s_idx] == 0 && sa >= 0 && sa < nl && skip_slot[sa] != 0
+          prev_op = cv[scan - 4]
+          if cv[scan - 3] == sa
+            if prev_op == 1 || (prev_op >= 65 && prev_op <= 68) || prev_op == 75 || prev_op == 76 || prev_op == 78
+              eff_d = s_idx - 1
+            elif fp_reg_of_slot[sdst] >= 0
+              eb:bytes = u.err_buf; bytes_clear eb
+              bytes_push eb "fp regalloc verify [arm64] fn "; __na_v_push_fn_name u fid eb
+              bytes_push eb ": slot "; bytes_push_i64 eb sdst
+              bytes_push eb " fused from non-FP op "; bytes_push_i64 eb prev_op
+              return 1
+            end
+          end
+        end
+        __na_v_mark_def sdst eff_d nl v_first_def v_last_def v_def_cnt
+      end
+    elif sop >= 65 && sop <= 68
+      __na_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      __na_v_mark_use sb s_idx nl v_first_use v_last_use v_use_cnt
+      __na_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+    elif sop >= 69 && sop <= 74
+      __na_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      __na_v_mark_use sb s_idx nl v_first_use v_last_use v_use_cnt
+      __na_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+      if sdst >= 0 && sdst < nl && fp_reg_of_slot[sdst] >= 0
+        eb:bytes = u.err_buf; bytes_clear eb
+        bytes_push eb "fp regalloc verify [arm64] fn "; __na_v_push_fn_name u fid eb
+        bytes_push eb ": integer cmp dst slot "; bytes_push_i64 eb sdst; bytes_push eb " in FP reg"
+        return 1
+      end
+    elif sop == 75 || sop == 78
+      __na_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      __na_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+    elif sop == 76
+      __na_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      __na_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+      if sa >= 0 && sa < nl && fp_reg_of_slot[sa] >= 0
+        eb:bytes = u.err_buf; bytes_clear eb
+        bytes_push eb "fp regalloc verify [arm64] fn "; __na_v_push_fn_name u fid eb
+        bytes_push eb ": i64 src slot "; bytes_push_i64 eb sa; bytes_push eb " of F64_FROM_I64 in FP reg"
+        return 1
+      end
+    elif sop == 77
+      __na_v_mark_use sa s_idx nl v_first_use v_last_use v_use_cnt
+      __na_v_mark_def sdst s_idx nl v_first_def v_last_def v_def_cnt
+      if sdst >= 0 && sdst < nl && fp_reg_of_slot[sdst] >= 0
+        eb:bytes = u.err_buf; bytes_clear eb
+        bytes_push eb "fp regalloc verify [arm64] fn "; __na_v_push_fn_name u fid eb
+        bytes_push eb ": i64 dst slot "; bytes_push_i64 eb sdst; bytes_push eb " of I64_FROM_F64 in FP reg"
+        return 1
+      end
+    elif sop == 30
+      __na_v_mark_use sdst s_idx nl v_first_use v_last_use v_use_cnt
+    else
+      bad_s = -1
+      if sdst >= 0 && sdst < nl && sop != 26 && sop != 28 && sop != 59 && fp_reg_of_slot[sdst] >= 0; bad_s = sdst; end
+      if bad_s < 0 && sa >= 0 && sa < nl && fp_reg_of_slot[sa] >= 0 && (sop == 23 || sop == 24 || sop == 25 || sop == 28 || sop == 32 || sop == 43 || sop == 47 || sop == 63 || sop == 64 || (sop >= 3 && sop <= 22) || (sop >= 48 && sop <= 52) || sop == 37 || sop == 38 || sop == 39 || sop == 40 || sop == 41 || sop == 42 || (sop >= 53 && sop <= 58) || sop == 62)
+        bad_s = sa
+      end
+      if bad_s < 0 && sb >= 0 && sb < nl && fp_reg_of_slot[sb] >= 0 && ((sop >= 3 && sop <= 22) || (sop >= 48 && sop <= 52) || sop == 35 || (sop >= 37 && sop <= 42) || sop == 44 || sop == 47 || (sop >= 53 && sop <= 58) || sop == 62)
+        bad_s = sb
+      end
+      if bad_s >= 0
+        eb:bytes = u.err_buf; bytes_clear eb
+        bytes_push eb "fp regalloc verify [arm64] fn "; __na_v_push_fn_name u fid eb
+        bytes_push eb ": FP-resident slot "; bytes_push_i64 eb bad_s
+        bytes_push eb " used by non-FP op "; bytes_push_i64 eb sop
+        return 1
+      end
+    end
+    scan += 4
+    s_idx += 1
+  end
+
+  v_lo = array i64 nl_sz
+  v_hi = array i64 nl_sz
+  reg_buckets = array i64 32
+  for r in 0..32
+    reg_buckets[r] = vec_new 4
+  end
+  for si in 0..nl
+    fr = fp_reg_of_slot[si]
+    if fr < 0; continue; end
+    if si < ar || skip_slot[si] != 0 || reg_of_slot[si] >= 0 || (__na_fp_is_valid_reg fr) == 0
+      eb:bytes = u.err_buf; bytes_clear eb
+      bytes_push eb "fp regalloc verify [arm64] fn "; __na_v_push_fn_name u fid eb
+      bytes_push eb ": invalid FP reg d"; bytes_push_i64 eb fr
+      bytes_push eb " for slot "; bytes_push_i64 eb si
+      return 1
+    end
+    lo = 0
+    hi = v_last_use[si]
+    if v_last_def[si] > hi; hi = v_last_def[si]; end
+    if hi < 0; hi = 0; end
+    ok_d = 0
+    di = v_first_def[si]
+    if di >= 0 && (v_first_use[si] < 0 || v_first_use[si] > di)
+      ok_d = 1
+      lo = di
+      for li in 0..v_n_loops
+        if di < v_lp_s[li] && hi >= v_lp_s[li] && (v_lp_e[li] - 1) > hi
+          hi = v_lp_e[li] - 1
+        end
+      end
+      ti = di + 1
+      while ti <= hi
+        if v_is_tgt[ti] != 0
+          if v_tgt_min[ti] <= di; ok_d = 0; break; end
+          if v_tgt_max[ti] > hi; hi = v_tgt_max[ti]; end
+        end
+        ti += 1
+      end
+      if ok_d == 0; lo = 0; end
+    end
+    def_pt = if ok_d == 0 then (-1) else lo end
+    for lp_pass in 0..3
+      changed = 0
+      for li in 0..v_n_loops
+        ls = v_lp_s[li]
+        le = v_lp_e[li]
+        if def_pt < ls && hi >= ls && (le - 1) > hi; hi = le - 1; changed = 1; end
+        if lo >= ls && lo < le && hi >= le; lo = ls; if def_pt > ls; def_pt = ls; end; changed = 1; end
+      end
+      if changed == 0; break; end
+    end
+    v_lo[si] = lo
+    v_hi[si] = hi
+    if (v_call_pref[hi + 1] - v_call_pref[lo]) != 0
+      eb:bytes = u.err_buf; bytes_clear eb
+      bytes_push eb "fp regalloc verify [arm64] fn "; __na_v_push_fn_name u fid eb
+      bytes_push eb ": slot "; bytes_push_i64 eb si
+      bytes_push eb " ["; bytes_push_i64 eb lo; bytes_push eb ".."; bytes_push_i64 eb hi
+      bytes_push eb "] crosses call in caller-saved FP reg d"; bytes_push_i64 eb fr
+      return 1
+    end
+    bv:vec = reg_buckets[fr]
+    bn = vec_len bv
+    for bi in 0..bn
+      os = bv[bi]
+      if !(v_hi[os] < lo || hi < v_lo[os])
+        eb:bytes = u.err_buf; bytes_clear eb
+        bytes_push eb "fp regalloc verify [arm64] fn "; __na_v_push_fn_name u fid eb
+        bytes_push eb ": overlapping slots "; bytes_push_i64 eb os
+        bytes_push eb " and "; bytes_push_i64 eb si
+        bytes_push eb " on FP reg d"; bytes_push_i64 eb fr
+        return 1
+      end
+    end
+    vec_push bv si
+  end
+  return 0
+
 fn ultra_arm64_verify_regalloc (u:UltraEnv, fid, reg_of_slot:i64[], skip_slot:i64[], n_callee, allow_ip, fn_sym_id) // @effects(read,write,alloc)
   if fid < 0 || fid >= u.fn_count
     eb:bytes = u.err_buf
@@ -10668,10 +11280,16 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
       end
     end
   end
+  // Allocate caller-saved FP64 registers (`d2..d7, d16..d23`) for hot non-call-crossing FP slots.
+  fp_reg_of_slot = array i64 nl_sz
+  for si in 0..nl
+    fp_reg_of_slot[si] = (-1)
+  end
+  n_fp_alloc = ultra_arm64_alloc_fp_regs u fid fp_reg_of_slot skip_const glob_const skip_slot dead_imm elide_cand slot_wt 0
   // Refine `dead_imm`: allow single-def/single-use temps in the same BB to remain in `x0` across
   // zero-emission deferred constants (`op == 1 || op == 36` with `skip_const`) and `ARG_SET` (`op == 28`)!
   for si in ar..nl
-    if def_cnt[si] == 1 && use_cnt[si] == 1 && elide_cand[si] == 0 && skip_const[si] == 0 && dead_imm[si] == 0 && def_idx[si] >= 0 && use_bb[si] == def_bb[si] && first_use_idx[si] > def_idx[si]
+    if fp_reg_of_slot[si] < 0 && def_cnt[si] == 1 && use_cnt[si] == 1 && elide_cand[si] == 0 && skip_const[si] == 0 && dead_imm[si] == 0 && def_idx[si] >= 0 && use_bb[si] == def_bb[si] && first_use_idx[si] > def_idx[si]
       ui = first_use_idx[si]
       ok_chain = 1
       ji = def_idx[si] + 1
@@ -10858,7 +11476,7 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
   end
   n_ib_cand = 0
   for si in ar..nl
-    if skip_slot[si] == 0 && def_cnt[si] == 1 && use_cnt[si] >= 1 && def_bb[si] >= 0 && use_bb[si] == def_bb[si] && s_def_idx[si] >= 0 && first_use_idx[si] > s_def_idx[si] && last_use_idx[si] >= first_use_idx[si]
+    if fp_reg_of_slot[si] < 0 && skip_slot[si] == 0 && def_cnt[si] == 1 && use_cnt[si] >= 1 && def_bb[si] >= 0 && use_bb[si] == def_bb[si] && s_def_idx[si] >= 0 && first_use_idx[si] > s_def_idx[si] && last_use_idx[si] >= first_use_idx[si]
       di = s_def_idx[si]
       ui = last_use_idx[si]
       if call_prefix[ui] == call_prefix[di + 1]
@@ -11403,6 +12021,11 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
   // Independent post-pass register allocation validation (fail closed before machine-code emission)
   if na.verify_opt != 0
     if (ultra_arm64_verify_regalloc u fid reg_of_slot skip_slot n_callee allow_ip fn_sym_id) != 0
+      return -1
+    end
+  end
+  if n_fp_alloc > 0 || na.verify_opt != 0
+    if (ultra_arm64_verify_fp_regalloc u fid reg_of_slot fp_reg_of_slot skip_slot fn_sym_id) != 0
       return -1
     end
   end
@@ -12269,6 +12892,21 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
       if dst == a
         // Identity move: no-op!
         is_const_res = 0
+      elif fp_reg_of_slot[dst] >= 0
+        fp_d = fp_reg_of_slot[dst]
+        if fp_reg_of_slot[a] >= 0
+          fp_a = fp_reg_of_slot[a]
+          if fp_d != fp_a
+            arm64_fmov_d_d code fp_d fp_a
+          end
+        else
+          ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          arm64_fmov_d_x code fp_d ra
+        end
+        const_seen[dst] = 0
+      elif fp_reg_of_slot[a] >= 0
+        arm64_fmov_x_d code dest_reg fp_reg_of_slot[a]
+        emit_store_res = 1
       elif (const_seen[a] == const_gen || const_seen[a] == (-1))
         is_const_res = 1
         c_res = const_val[a]
@@ -13339,24 +13977,30 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
         emit_store_res = 1
       elif op >= 65 && op <= 74
         // Native ARM64 scalar IEEE-754 double-precision FP64 arithmetic & NaN-exact comparisons
-        ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-        rb = __na_load_op na b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
-        arm64_fmov_d_x code 0 ra
-        arm64_fmov_d_x code 1 rb
-        if op == 65
-          arm64_fadd_d code 0 0 1
-          arm64_fmov_x_d code dest_reg 0
-        elif op == 66
-          arm64_fsub_d code 0 0 1
-          arm64_fmov_x_d code dest_reg 0
-        elif op == 67
-          arm64_fmul_d code 0 0 1
-          arm64_fmov_x_d code dest_reg 0
-        elif op == 68
-          arm64_fdiv_d code 0 0 1
-          arm64_fmov_x_d code dest_reg 0
+        // with caller-saved D-register residency (0 `fmov` for resident operands & destinations!)
+        da = __na_load_fp na a 0 9 fp_reg_of_slot cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        db = __na_load_fp na b 1 10 fp_reg_of_slot cache_slot const_seen const_val const_gen reg_of_slot slot_off
+        if op <= 68
+          fp_d = if fuse_ret == 0 && eff_dst >= 0 && eff_dst < nl then fp_reg_of_slot[eff_dst] else (-1) end
+          dd = if fp_d >= 0 then fp_d else 0 end
+          if op == 65; arm64_fadd_d code dd da db
+          elif op == 66; arm64_fsub_d code dd da db
+          elif op == 67; arm64_fmul_d code dd da db
+          else; arm64_fdiv_d code dd da db
+          end
+          if fp_d >= 0
+            const_seen[eff_dst] = 0
+            if fuse_mov != 0
+              pc += 4
+              idx += 1
+              pc_offs[idx] = bytes_len code
+            end
+          else
+            arm64_fmov_x_d code dest_reg dd
+            emit_store_res = 1
+          end
         else
-          arm64_fcmp_d code 0 1
+          arm64_fcmp_d code da db
           fcc = 0
           if op == 70; fcc = 1; end
           if op == 71; fcc = 4; end
@@ -13364,8 +14008,8 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
           if op == 73; fcc = 12; end
           if op == 74; fcc = 10; end
           arm64_cset code dest_reg fcc
+          emit_store_res = 1
         end
-        emit_store_res = 1
       else
         ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
         rb = __na_load_op na b 10 cache_slot const_seen const_val const_gen reg_of_slot slot_off
@@ -13518,19 +14162,35 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
         is_const_res = 1
         c_res = f64_eval_unop op const_val[a]
       else
-        ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
         if op == 75
-          arm64_fmov_d_x code 0 ra
-          arm64_fneg_d code 0 0
-          arm64_fmov_x_d code dest_reg 0
+          da = __na_load_fp na a 0 9 fp_reg_of_slot cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          fp_d = if fuse_ret == 0 && eff_dst >= 0 && eff_dst < nl then fp_reg_of_slot[eff_dst] else (-1) end
+          dd = if fp_d >= 0 then fp_d else 0 end
+          arm64_fneg_d code dd da
+          if fp_d >= 0
+            const_seen[eff_dst] = 0
+            if fuse_mov != 0; pc += 4; idx += 1; pc_offs[idx] = bytes_len code; end
+          else
+            arm64_fmov_x_d code dest_reg dd
+            emit_store_res = 1
+          end
         elif op == 76
-          arm64_scvtf_d_x code 0 ra
-          arm64_fmov_x_d code dest_reg 0
+          ra = __na_load_op na a 9 cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          fp_d = if fuse_ret == 0 && eff_dst >= 0 && eff_dst < nl then fp_reg_of_slot[eff_dst] else (-1) end
+          dd = if fp_d >= 0 then fp_d else 0 end
+          arm64_scvtf_d_x code dd ra
+          if fp_d >= 0
+            const_seen[eff_dst] = 0
+            if fuse_mov != 0; pc += 4; idx += 1; pc_offs[idx] = bytes_len code; end
+          else
+            arm64_fmov_x_d code dest_reg dd
+            emit_store_res = 1
+          end
         else
-          arm64_fmov_d_x code 0 ra
-          arm64_fcvtzs_x_d code dest_reg 0
+          da = __na_load_fp na a 0 9 fp_reg_of_slot cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          arm64_fcvtzs_x_d code dest_reg da
+          emit_store_res = 1
         end
-        emit_store_res = 1
       end
     elif op == 26
       jtgt = __na_resolve_jmp cv start_pc n_insns ((a - start_pc) >> 2)
@@ -13815,7 +14475,9 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
       __na_st_clear na
       emit_store_res = 1
     elif op == 30
-      if reg_of_slot[dst] >= 0
+      if fp_reg_of_slot[dst] >= 0
+        arm64_fmov_x_d code 0 fp_reg_of_slot[dst]
+      elif reg_of_slot[dst] >= 0
         __na_mov_reg code 0 reg_of_slot[dst]
       elif dst == cache_slot
         // Value is already in x0!
@@ -14479,39 +15141,45 @@ fn __na_emit_fn (u:UltraEnv, na:__UNative, fid) // @effects(read,write,alloc,tra
         cache_slot = (-1)
         __na_st_clear na
       else
-        if eff_dst >= 0 && eff_dst < nl && glob_const[eff_dst] == 0
-          const_seen[eff_dst] = const_gen
-          const_val[eff_dst] = c_res
-        end
-        if dest_reg != 0
-          arm64_mov_imm64 code dest_reg c_res
-          __na_st_inval_reg na dest_reg
-          __na_st_inval_slot na eff_dst
+        if eff_dst >= 0 && eff_dst < nl && fp_reg_of_slot[eff_dst] >= 0
+          arm64_mov_imm64 code 9 c_res
+          arm64_fmov_d_x code fp_reg_of_slot[eff_dst] 9
+          const_seen[eff_dst] = 0
         else
-          can_defer = 0
-          if eff_dst >= 0 && eff_dst < nl
-            if use_cnt[eff_dst] == 0 || glob_const[eff_dst] != 0
-              can_defer = 1
-            elif def_cnt[eff_dst] == 1 && use_bb[eff_dst] == cur_bb && first_use_idx[eff_dst] > eff_idx
-              can_defer = 1
-            end
+          if eff_dst >= 0 && eff_dst < nl && glob_const[eff_dst] == 0
+            const_seen[eff_dst] = const_gen
+            const_val[eff_dst] = c_res
           end
-          if can_defer != 0
-            if cache_slot == eff_dst
-              cache_slot = (-1)
-            end
+          if dest_reg != 0
+            arm64_mov_imm64 code dest_reg c_res
+            __na_st_inval_reg na dest_reg
             __na_st_inval_slot na eff_dst
-          elif c_res == 0
-            __na_store_sp code 31 slot_off[eff_dst]
-            __na_st_set na eff_dst 31
-            if cache_slot == eff_dst
-              cache_slot = (-1)
-            end
           else
-            arm64_mov_imm64 code 0 c_res
-            __na_store_sp code 0 slot_off[eff_dst]
-            __na_st_inval_slot na eff_dst
-            cache_slot = eff_dst
+            can_defer = 0
+            if eff_dst >= 0 && eff_dst < nl
+              if use_cnt[eff_dst] == 0 || glob_const[eff_dst] != 0
+                can_defer = 1
+              elif def_cnt[eff_dst] == 1 && use_bb[eff_dst] == cur_bb && first_use_idx[eff_dst] > eff_idx
+                can_defer = 1
+              end
+            end
+            if can_defer != 0
+              if cache_slot == eff_dst
+                cache_slot = (-1)
+              end
+              __na_st_inval_slot na eff_dst
+            elif c_res == 0
+              __na_store_sp code 31 slot_off[eff_dst]
+              __na_st_set na eff_dst 31
+              if cache_slot == eff_dst
+                cache_slot = (-1)
+              end
+            else
+              arm64_mov_imm64 code 0 c_res
+              __na_store_sp code 0 slot_off[eff_dst]
+              __na_st_inval_slot na eff_dst
+              cache_slot = eff_dst
+            end
           end
         end
         if fuse_mov != 0

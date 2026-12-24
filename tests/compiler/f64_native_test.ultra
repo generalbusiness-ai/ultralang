@@ -288,3 +288,128 @@ test f64_vm_interpreter_and_codegen_parity
   // 10 * 0.5 + 0.1 + 0.2 = 5.0 + 0.1 + 0.2
   exp = f64_bits (rt_fadd (rt_fadd (rt_fmul (rt_f64_from_i64 10) 0.5) 0.1) 0.2)
   assert_eq vm_res exp
+
+test f64_fp_regalloc_verifier_arm64_and_x64
+  // Compile a 2-function program: `leaf_fp` (pure FP loop, 0 calls) and `call_fp` (FP value live across call).
+  src = bytes_new 1024
+  bytes_push src "fn helper (x:i64) -> i64 effects(pure)\n"
+  bytes_push src "  s = 0\n"
+  bytes_push src "  for k in 0..x\n"
+  bytes_push src "    s += (k ^ 7) + (s >> 1)\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return s\n"
+  bytes_push src "end\n"
+  bytes_push src "fn leaf_fp (n:i64) -> f64 effects(pure)\n"
+  bytes_push src "  acc = 1.0\n"
+  bytes_push src "  a = 1.0001\n"
+  bytes_push src "  for i in 0..n\n"
+  bytes_push src "    acc = acc * a + 0.5\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return acc\n"
+  bytes_push src "end\n"
+  bytes_push src "fn call_fp (n:i64) -> f64 effects(pure)\n"
+  bytes_push src "  acc = 1.5\n"
+  bytes_push src "  h = helper n\n"
+  bytes_push src "  return acc + (f64_from_i64 h)\n"
+  bytes_push src "end\n"
+  u:UltraEnv = ultra_new
+  rc = ultra_compile u (bytes_ptr src) (bytes_len src)
+  assert_eq rc 1
+
+  // Inspect `leaf_fp` (fid 1): FP allocator must allocate >= 1 FP reg and pass BOTH verifiers!
+  floc:vec = u.fn_locals
+  nl1 = floc[1]
+  reg1 = array i64 nl1
+  fp1 = array i64 nl1
+  sc1 = array i64 nl1
+  gc1 = array i64 nl1
+  sk1 = array i64 nl1
+  di1 = array i64 nl1
+  ec1 = array i64 nl1
+  wt1 = array i64 nl1
+  for i in 0..nl1; reg1[i] = -1; fp1[i] = -1; end
+  n_a64 = ultra_arm64_alloc_fp_regs u 1 fp1 sc1 gc1 sk1 di1 ec1 wt1 0
+  assert (n_a64 >= 2)
+  assert_eq (ultra_arm64_verify_fp_regalloc u 1 reg1 fp1 sk1 -1) 0
+
+  // Negative 1 (ARM64): callee-saved d8 must be rejected!
+  first_s = -1
+  second_s = -1
+  for i in 0..nl1
+    if fp1[i] >= 0
+      if first_s < 0; first_s = i; elif second_s < 0; second_s = i; end
+    end
+  end
+  assert (first_s >= 0 && second_s >= 0)
+  saved_r = fp1[first_s]
+  fp1[first_s] = 8
+  assert_ne (ultra_arm64_verify_fp_regalloc u 1 reg1 fp1 sk1 -1) 0
+  // Negative 2 (ARM64): scratch d0 must be rejected!
+  fp1[first_s] = 0
+  assert_ne (ultra_arm64_verify_fp_regalloc u 1 reg1 fp1 sk1 -1) 0
+  // Negative 3 (ARM64): simultaneous GPR + FP assignment must be rejected!
+  fp1[first_s] = saved_r
+  reg1[first_s] = 19
+  assert_ne (ultra_arm64_verify_fp_regalloc u 1 reg1 fp1 sk1 -1) 0
+  reg1[first_s] = -1
+  // Negative 4 (ARM64): two overlapping live slots (assigned distinct FP regs by greedy coloring)
+  // forced onto the same FP reg must be rejected!
+  s_acc = -1
+  s_a = -1
+  for i in 0..nl1
+    if fp1[i] >= 0
+      if s_acc < 0
+        s_acc = i
+      elif fp1[i] != fp1[s_acc] && s_a < 0
+        s_a = i
+      end
+    end
+  end
+  assert (s_acc >= 0 && s_a >= 0)
+  saved_acc = fp1[s_acc]
+  fp1[s_acc] = fp1[s_a]
+  assert_ne (ultra_arm64_verify_fp_regalloc u 1 reg1 fp1 sk1 -1) 0
+  fp1[s_acc] = saved_acc
+  assert_eq (ultra_arm64_verify_fp_regalloc u 1 reg1 fp1 sk1 -1) 0
+
+  // x86-64 SysV & Win64 verifier checks on `leaf_fp` (fid 1)
+  for i in 0..nl1; fp1[i] = -1; end
+  n_x64 = ultra_x64_alloc_fp_regs u 1 fp1 sc1 gc1 sk1 di1 ec1 wt1 0 0
+  assert (n_x64 >= 2)
+  assert_eq (ultra_x64_verify_fp_regalloc u 1 reg1 fp1 sk1 0) 0
+  // Negative 5 (x86-64 Win64): xmm6 is callee-saved on Win64 and must be rejected when is_windows=1!
+  fp1[s_acc] = 6
+  assert_ne (ultra_x64_verify_fp_regalloc u 1 reg1 fp1 sk1 1) 0
+
+  // Negative 6 (ARM64 + x86-64): `call_fp` (fid 2) has `acc` live across `call helper`!
+  // Allocator MUST NOT place `acc` in a caller-saved FP reg, and forcing it MUST fail both verifiers!
+  nl2 = floc[2]
+  reg2 = array i64 nl2
+  fp2 = array i64 nl2
+  sc2 = array i64 nl2
+  gc2 = array i64 nl2
+  sk2 = array i64 nl2
+  di2 = array i64 nl2
+  ec2 = array i64 nl2
+  wt2 = array i64 nl2
+  for i in 0..nl2; reg2[i] = -1; fp2[i] = -1; end
+  n_c_a64 = ultra_arm64_alloc_fp_regs u 2 fp2 sc2 gc2 sk2 di2 ec2 wt2 0
+  assert_eq (ultra_arm64_verify_fp_regalloc u 2 reg2 fp2 sk2 -1) 0
+  // Find the `OP_FADD` (65) left operand (`acc`, defined before `call helper` and used after):
+  cv:vec = u.code
+  fpcs:vec = u.fn_pc
+  fends:vec = u.fn_end_pc
+  call_cross_s = -1
+  pc2 = fpcs[2]
+  while pc2 < fends[2]
+    if cv[pc2] == 65
+      call_cross_s = cv[pc2 + 2]
+      break
+    end
+    pc2 += 4
+  end
+  assert (call_cross_s >= 1)
+  assert_eq fp2[call_cross_s] -1
+  fp2[call_cross_s] = 2
+  assert_ne (ultra_arm64_verify_fp_regalloc u 2 reg2 fp2 sk2 -1) 0
+  assert_ne (ultra_x64_verify_fp_regalloc u 2 reg2 fp2 sk2 0) 0
