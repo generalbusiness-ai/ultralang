@@ -41,21 +41,21 @@ Recorded on Apple M4 Pro (`macos-arm64`, 80 measured frames, best-of-5 runs, **0
 
 | Scene | Backend | Scale | Median (µs) | p95 (µs) | FPS | Alloc B/f | Linux x86-64 SW (µs) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `kit8` | `sw` | 1× | 118 | 140 | 8,474 | 0 | 169 |
-| `kit8` | `metal` | 1× | 162 | 191 | 6,172 | 0 | — |
-| `kit8` | `metal` | 2× | 187 | 221 | 5,347 | 0 | — |
-| `gallery_dark` | `sw` | 1× | 400 | 404 | 2,500 | 0 | 584 |
-| `gallery_dark` | `metal` | 1× | 328 | 359 | 3,048 | 0 | — |
-| `gallery_dark` | `metal` | 2× | 535 | 562 | 1,869 | 0 | — |
-| `gallery_light` | `sw` | 1× | 411 | 424 | 2,433 | 0 | 556 |
-| `gallery_light` | `metal` | 1× | 324 | 367 | 3,086 | 0 | — |
-| `gallery_light` | `metal` | 2× | 536 | 560 | 1,865 | 0 | — |
-| `todo` | `sw` | 1× | 202 | 215 | 4,950 | 0 | 280 |
-| `todo` | `metal` | 1× | 258 | 323 | 3,875 | 0 | — |
-| `todo` | `metal` | 2× | 316 | 348 | 3,164 | 0 | — |
-| `runner_2win` | `sw` | 1× | 79 | 81 | 12,658 | 0 | 113 |
-| `runner_2win` | `metal` | 1× | 313 | 402 | 3,194 | 0 | — |
-| `runner_2win` | `metal` | 2× | 390 | 430 | 2,564 | 0 | — |
+| `kit8` | `sw` | 1× | 120 | 153 | 8,333 | 0 | 169 |
+| `kit8` | `metal` | 1× | 24 | 72 | 41,666 | 0 | — |
+| `kit8` | `metal` | 2× | 27 | 40 | 37,037 | 0 | — |
+| `gallery_dark` | `sw` | 1× | 398 | 442 | 2,512 | 0 | 576 |
+| `gallery_dark` | `metal` | 1× | 59 | 63 | 16,949 | 0 | — |
+| `gallery_dark` | `metal` | 2× | 64 | 73 | 15,625 | 0 | — |
+| `gallery_light` | `sw` | 1× | 397 | 405 | 2,518 | 0 | 578 |
+| `gallery_light` | `metal` | 1× | 56 | 69 | 17,857 | 0 | — |
+| `gallery_light` | `metal` | 2× | 64 | 75 | 15,625 | 0 | — |
+| `todo` | `sw` | 1× | 198 | 202 | 5,050 | 0 | 291 |
+| `todo` | `metal` | 1× | 40 | 52 | 25,000 | 0 | — |
+| `todo` | `metal` | 2× | 39 | 49 | 25,641 | 0 | — |
+| `runner_2win` | `sw` | 1× | 79 | 79 | 12,658 | 0 | 115 |
+| `runner_2win` | `metal` | 1× | 54 | 117 | 18,518 | 0 | — |
+| `runner_2win` | `metal` | 2× | 42 | 96 | 23,809 | 0 | — |
 
 **Regression policy:**
 - **Always hard-enforced (all architectures):** `alloc_bytes == 0`, `frame_allocs == 0`, exact `BLAKE3` match (all 5 SW rows are bit-identical across `macos-arm64` and `linux-x86_64`).

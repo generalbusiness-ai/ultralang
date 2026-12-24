@@ -31,6 +31,7 @@ const _SMB_COLS   = 16
 const _SMB_ROWS   = 6
 const _SMB_BMP_W  = 160
 const _SMB_BMP_H  = 108
+const _SMB_CT_HT  = 256 // power-of-2 open-addressed hash table for O(1) CoreText cache lookup
 
 struct UiSceneMetalBridge
   plat:            UiMacPlatform
@@ -54,6 +55,7 @@ struct UiSceneMetalBridge
   ct_w_pt:         vec
   ct_h_pt:         vec
   ct_asc_pt:       vec
+  ct_ht_idx:       i64[]   // 256-slot O(1) hash table -> 1-based index into ct_keys (0 = empty)
   // Telemetry counters
   frames_rendered: i64
   last_quads:      i64
@@ -105,6 +107,9 @@ fn ui_scene_metal_open (p:UiMacPlatform, mr:UiMetalRenderer, text_mode:i64, scal
   br.ct_w_pt         = vec_new 64
   br.ct_h_pt         = vec_new 64
   br.ct_asc_pt       = vec_new 64
+  ht = array i64 _SMB_CT_HT
+  for hi in 0.._SMB_CT_HT; ht[hi] = 0; end
+  br.ct_ht_idx       = ht
   br.frames_rendered = 0
   br.last_quads      = 0
   br.last_glyphs     = 0
@@ -252,6 +257,14 @@ fn __smb_ensure_ct_font (br:UiSceneMetalBridge) -> UiFont effects(read,write,all
   return br.font_ct
 end
 
+fn __smb_fnv1a (p:i64, n:i64) -> i64 effects(read)
+  h = 2166136261
+  for i in 0..n
+    h = (h ^ (ptr_read_u8 p i)) * 16777619
+  end
+  return h
+end
+
 fn __smb_emit_coretext (br:UiSceneMetalBridge, fl:UiFrameBuffers, tp:i64, tlen:i64, x:i64, y:i64, fscale:i64, rgba:i64, layer:i64, band:i64, clip_ix:i64) -> i64 effects(read,write,alloc,io)
   if tp == 0 || tlen <= 0; return 0; end
   f:UiFont = __smb_ensure_ct_font br
@@ -263,21 +276,31 @@ fn __smb_emit_coretext (br:UiSceneMetalBridge, fl:UiFrameBuffers, tp:i64, tlen:i
   bf = __smb_u8_f32 (ui_color_b rgba)
   af = __smb_u8_f32 (ui_color_a rgba)
 
-  // Lookup cached CoreText string in GPU atlas (0 CoreText re-rasterization on warm frames!)
+  // O(1) open-addressed hash lookup in GPU glyph atlas (0 CoreText re-rasterization on warm frames!)
   ks:vec = br.ct_keys
   u0s:vec = br.ct_u0; v0s:vec = br.ct_v0; uws:vec = br.ct_uw; vhs:vec = br.ct_vh
   wps:vec = br.ct_w_pt; hps:vec = br.ct_h_pt; aps:vec = br.ct_asc_pt
-  n_k = vec_len ks
-  for i in 0..n_k
-    kb:bytes = ks[i]
+  ht = br.ct_ht_idx
+  mask = _SMB_CT_HT - 1
+  slot = (__smb_fnv1a tp tlen) & mask
+  ins_slot = -1
+  for probe in 0.._SMB_CT_HT
+    ent = ht[slot]
+    if ent == 0
+      ins_slot = slot
+      break
+    end
+    idx = ent - 1
+    kb:bytes = ks[idx]
     if (bytes_len kb) == tlen && (mem_eq (bytes_ptr kb) tp tlen) != 0
       br.ct_cache_hits = br.ct_cache_hits + 1
-      u0 = f32_from_bits u0s[i]; v0 = f32_from_bits v0s[i]
-      uw = f32_from_bits uws[i]; vh = f32_from_bits vhs[i]
-      wp = f32_from_bits wps[i]; hp = f32_from_bits hps[i]
+      u0 = f32_from_bits u0s[idx]; v0 = f32_from_bits v0s[idx]
+      uw = f32_from_bits uws[idx]; vh = f32_from_bits vhs[idx]
+      wp = f32_from_bits wps[idx]; hp = f32_from_bits hps[idx]
       ui_frame_push_glyph fl (f32_from_i64 x) (f32_from_i64 y) wp hp u0 v0 uw vh rf gf bf af layer band clip_ix
       return 1
     end
+    slot = (slot + 1) & mask
   end
 
   // Cache miss: rasterize once at physical Retina scale into atlas
@@ -332,6 +355,7 @@ fn __smb_emit_coretext (br:UiSceneMetalBridge, fl:UiFrameBuffers, tp:i64, tlen:i
   vec_push uws (f32_bits uw); vec_push vhs (f32_bits vh)
   vec_push wps (f32_bits wp); vec_push hps (f32_bits hp)
   vec_push aps (f32_bits ap)
+  if ins_slot >= 0; ht[ins_slot] = vec_len ks; end
   br.ct_cache_misses = br.ct_cache_misses + 1
 
   ui_frame_push_glyph fl (f32_from_i64 x) (f32_from_i64 y) wp hp u0 v0 uw vh rf gf bf af layer band clip_ix
@@ -374,7 +398,8 @@ fn ui_scene_metal_encode (br:UiSceneMetalBridge, sc:UiScene) -> i64 effects(read
 
   for ly_it in 0..2
     cur_bd = 0
-    saw_fg = 0 // 1 if text/glyph/stroke emitted in `cur_bd`; next quad bumps `cur_bd`
+    saw_fg = 0
+    fg_x0 = 0x7FFFFFFF; fg_y0 = 0x7FFFFFFF; fg_x1 = -0x7FFFFFFF; fg_y1 = -0x7FFFFFFF
     for sw_bd in 0..256
       idx = bh_v[(ly_it * 256) + sw_bd]
       while idx >= 0
@@ -382,9 +407,26 @@ fn ui_scene_metal_encode (br:UiSceneMetalBridge, sc:UiScene) -> i64 effects(read
         ly = ly_it
         cix = cl_v[idx]
         col = c1_v[idx]; col2 = c2_v[idx]
-        if (k == UI_CMD_QUAD || k == UI_CMD_CIRCLE || k == UI_CMD_IMAGE || k == UI_CMD_TRI) && saw_fg != 0
-          if cur_bd < 248; cur_bd += 1; end
-          saw_fg = 0
+        // Spatial-overlap band splitting: only bump GPU `cur_bd` when a subsequent bg primitive
+        // actually overlaps the bounding box of earlier text/strokes in `cur_bd`!
+        // Collapses non-overlapping sibling widgets into a single instanced draw call while
+        // preserving 100% exact occlusion order for overlapping overlays (toasts/popovers/modals).
+        if saw_fg != 0
+          need_bump = 0
+          if k == UI_CMD_QUAD || k == UI_CMD_IMAGE
+            qx0 = x0_v[idx]; qy0 = y0_v[idx]; qx1 = qx0 + x1_v[idx]; qy1 = qy0 + y1_v[idx]
+            if qx0 < fg_x1 && qx1 > fg_x0 && qy0 < fg_y1 && qy1 > fg_y0; need_bump = 1; end
+          elif k == UI_CMD_CIRCLE
+            cx = x0_v[idx]; cy = y0_v[idx]; r = x1_v[idx]
+            if (cx - r) < fg_x1 && (cx + r) > fg_x0 && (cy - r) < fg_y1 && (cy + r) > fg_y0; need_bump = 1; end
+          elif k == UI_CMD_TRI
+            need_bump = 1
+          end
+          if need_bump != 0
+            if cur_bd < 248; cur_bd += 1; end
+            saw_fg = 0
+            fg_x0 = 0x7FFFFFFF; fg_y0 = 0x7FFFFFFF; fg_x1 = -0x7FFFFFFF; fg_y1 = -0x7FFFFFFF
+          end
         end
         bd = cur_bd
         if k == UI_CMD_QUAD
@@ -400,16 +442,28 @@ fn ui_scene_metal_encode (br:UiSceneMetalBridge, sc:UiScene) -> i64 effects(read
         elif k == UI_CMD_TEXT
           toff = a0_v[idx]; tlen = a1_v[idx]; fsc = a2_v[idx]
           if tlen > 0 && toff >= 0 && (toff + tlen) <= tbuf_n
+            tx0 = x0_v[idx]; ty0 = y0_v[idx]
+            tsc = if fsc > 0 then fsc else 1 end
+            tx1 = tx0 + tlen * 10 * tsc + 8
+            ty1 = ty0 + 20 * tsc + 4
+            if tx0 < fg_x0; fg_x0 = tx0; end
+            if ty0 < fg_y0; fg_y0 = ty0; end
+            if tx1 > fg_x1; fg_x1 = tx1; end
+            if ty1 > fg_y1; fg_y1 = ty1; end
             if br.text_mode == UI_SCENE_METAL_TEXT_CORETEXT
-              __smb_emit_coretext br fl (tbuf_p + toff) tlen x0_v[idx] y0_v[idx] fsc col ly bd cix
+              __smb_emit_coretext br fl (tbuf_p + toff) tlen tx0 ty0 fsc col ly bd cix
             else
-              __smb_emit_bitmap_text br fl (tbuf_p + toff) tlen x0_v[idx] y0_v[idx] fsc col ly bd cix
+              __smb_emit_bitmap_text br fl (tbuf_p + toff) tlen tx0 ty0 fsc col ly bd cix
             end
             saw_fg = 1
           end
         elif k == UI_CMD_STROKE
           x0 = x0_v[idx]; y0 = y0_v[idx]; x1 = x1_v[idx]; y1 = y1_v[idx]
           sw = if a0_v[idx] > 0 then a0_v[idx] else 1 end
+          sx0 = (if x0 < x1 then x0 else x1 end) - sw; sx1 = (if x0 > x1 then x0 else x1 end) + sw
+          sy0 = (if y0 < y1 then y0 else y1 end) - sw; sy1 = (if y0 > y1 then y0 else y1 end) + sw
+          if sx0 < fg_x0; fg_x0 = sx0; end; if sy0 < fg_y0; fg_y0 = sy0; end
+          if sx1 > fg_x1; fg_x1 = sx1; end; if sy1 > fg_y1; fg_y1 = sy1; end
           mx = ((f32_from_i64 x0) + (f32_from_i64 x1)) * 0.5f32
           my = ((f32_from_i64 y0) + (f32_from_i64 y1)) * 0.5f32
           ui_frame_push_stroke fl (f32_from_i64 x0) (f32_from_i64 y0) mx my (f32_from_i64 x1) (f32_from_i64 y1) (f32_from_i64 sw) 1.0f32 (__smb_u8_f32 (ui_color_r col)) (__smb_u8_f32 (ui_color_g col)) (__smb_u8_f32 (ui_color_b col)) (__smb_u8_f32 (ui_color_a col)) ly bd cix
@@ -417,6 +471,7 @@ fn ui_scene_metal_encode (br:UiSceneMetalBridge, sc:UiScene) -> i64 effects(read
         elif k == UI_CMD_BEZIER
           sw = if a0_v[idx] > 0 then a0_v[idx] else 1 end
           ft = if a2_v[idx] > 0 then a2_v[idx] else 1 end
+          fg_x0 = 0; fg_y0 = 0; fg_x1 = sc.width; fg_y1 = sc.height
           ui_frame_push_stroke fl (f32_from_i64 x0_v[idx]) (f32_from_i64 y0_v[idx]) (f32_from_i64 x1_v[idx]) (f32_from_i64 y1_v[idx]) (f32_from_i64 x2_v[idx]) (f32_from_i64 y2_v[idx]) (f32_from_i64 sw) (f32_from_i64 ft) (__smb_u8_f32 (ui_color_r col)) (__smb_u8_f32 (ui_color_g col)) (__smb_u8_f32 (ui_color_b col)) (__smb_u8_f32 (ui_color_a col)) ly bd cix
           saw_fg = 1
         elif k == UI_CMD_TRI

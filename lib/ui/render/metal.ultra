@@ -32,6 +32,9 @@ const _MTL_BLEND_ONE = 1
 const _MTL_BLEND_SRC_ALPHA = 4
 const _MTL_BLEND_ONE_MINUS_SRC_ALPHA = 5
 const _MTL_ATLAS_DIM = 512
+const _MTL_RING_N    = 6 // 3-frame triple-buffered ring for up to 2 simultaneous windows
+const _MTL_SLOTS_PER = 7
+const _MTL_OFF_POOL  = 4
 
 // 48-byte C-ABI `MTLRegion` ({ origin: {x,y,z}, size: {w,h,d} }, passed by ptr on AAPCS64)
 struct C MetalRegion
@@ -110,10 +113,23 @@ struct UiMetalRenderer
   sel_get_bytes:    i64
   sel_set_layer:    i64
   sel_set_wants_l:  i64
-  // Offscreen render target cache
+  sel_retain:       i64
+  // Offscreen render target cache (active + 4-slot multi-window pool)
   off_tex:          i64
   off_w:            i64
   off_h:            i64
+  off_texs:         i64[]
+  off_ws:           i64[]
+  off_hs:           i64[]
+  off_lru:          i64
+  // Triple-buffered in-flight command buffer ring (prevents CPU-GPU sync stalls)
+  cb_ring:          i64[]
+  ring_idx:         i64
+  // Cached CAMetalLayer state to skip redundant ObjC property updates
+  last_ml:          i64
+  last_ml_w:        i64
+  last_ml_h:        i64
+  last_ml_sc_bits:  i64
   // 2-pass separable Gaussian blur scratch textures (RGBA8Unorm)
   blur_tex_a:       i64
   blur_tex_b:       i64
@@ -149,6 +165,8 @@ struct UiMetalRenderer
   rad_s_off:        i64[]
   rad_g_cnt:        i64[]
   rad_g_off:        i64[]
+  rad_act_list:     i64[] // compact list of active bucket indices (avoids 512-wide scans!)
+  rad_act_cnt:      i64
   // Reusable dynamic MTLBuffer ring (7 slots: 0=uniforms,1=clips,2=quads,3=tris,4=images,5=strokes,6=glyphs)
   dyn_bufs:         vec
   dyn_ptrs:         vec
@@ -283,16 +301,33 @@ fn ui_metal_render_open () -> UiMetalRenderer effects(read,write,alloc,io)
   mr.rad_i_cnt  = array i64 512; mr.rad_i_off = array i64 512
   mr.rad_s_cnt  = array i64 512; mr.rad_s_off = array i64 512
   mr.rad_g_cnt  = array i64 512; mr.rad_g_off = array i64 512
+  mr.rad_act_list = array i64 512
+  mr.rad_act_cnt  = 0
+  for zb in 0..512
+    mr.rad_active[zb] = 0; mr.rad_q_cnt[zb] = 0; mr.rad_t_cnt[zb] = 0
+    mr.rad_i_cnt[zb] = 0; mr.rad_s_cnt[zb] = 0; mr.rad_g_cnt[zb] = 0
+  end
   mr.img_textures = vec_new 8
   mr.icon_keys    = vec_new 16
   mr.icon_tex_ids = vec_new 16
   mr.icon_map     = map_new
   mr.icon_key_scratch = bytes_new 64
   mr.off_reg      = alloc MetalRegion
-  mr.dyn_bufs = vec_new 7; mr.dyn_ptrs = vec_new 7; mr.dyn_caps = vec_new 7
-  for si in 0..7; vec_push mr.dyn_bufs 0; vec_push mr.dyn_ptrs 0; vec_push mr.dyn_caps 0; end
+  mr.dyn_bufs = vec_new (_MTL_RING_N * _MTL_SLOTS_PER)
+  mr.dyn_ptrs = vec_new (_MTL_RING_N * _MTL_SLOTS_PER)
+  mr.dyn_caps = vec_new (_MTL_RING_N * _MTL_SLOTS_PER)
+  for si in 0..(_MTL_RING_N * _MTL_SLOTS_PER); vec_push mr.dyn_bufs 0; vec_push mr.dyn_ptrs 0; vec_push mr.dyn_caps 0; end
   mr.cmd_kind = vec_new 64; mr.cmd_off = vec_new 64; mr.cmd_cnt = vec_new 64; mr.cmd_tex = vec_new 64; mr.cmd_ly = vec_new 64
   mr.off_tex = 0; mr.off_w = 0; mr.off_h = 0
+  mr.off_texs = array i64 _MTL_OFF_POOL
+  mr.off_ws   = array i64 _MTL_OFF_POOL
+  mr.off_hs   = array i64 _MTL_OFF_POOL
+  for oi in 0.._MTL_OFF_POOL; mr.off_texs[oi] = 0; mr.off_ws[oi] = 0; mr.off_hs[oi] = 0; end
+  mr.off_lru  = 0
+  mr.cb_ring  = array i64 _MTL_RING_N
+  for ri in 0.._MTL_RING_N; mr.cb_ring[ri] = 0; end
+  mr.ring_idx = 0
+  mr.last_ml = 0; mr.last_ml_w = 0; mr.last_ml_h = 0; mr.last_ml_sc_bits = 0
   mr.blur_tex_a = 0; mr.blur_tex_b = 0; mr.blur_w = 0; mr.blur_h = 0
   mr.metal_layer = 0
 
@@ -345,6 +380,7 @@ fn ui_metal_render_open () -> UiMetalRenderer effects(read,write,alloc,io)
   mr.sel_get_bytes    = ffi_call(rs, "getBytes:bytesPerRow:fromRegion:mipmapLevel:")
   mr.sel_set_layer    = ffi_call(rs, "setLayer:")
   mr.sel_set_wants_l  = ffi_call(rs, "setWantsLayer:")
+  mr.sel_retain       = ffi_call(rs, "retain")
 
   mr.pipe_rgba = __uimtl_build_pipelines mr _MTL_PX_RGBA8_UNORM
   mr.pipe_bgra = __uimtl_build_pipelines mr _MTL_PX_BGRA8_UNORM
@@ -385,13 +421,38 @@ fn __uimtl_release_pipes (mc:MetalCtx, ps:UiMetalPipelines) -> i64 effects(read,
   return 0
 end
 
+// Drain all in-flight triple-buffered GPU command buffers.
+fn ui_metal_wait_idle (mr:UiMetalRenderer) -> i64 effects(read,write,alloc,io)
+  if mr == 0 || mr.mctx == 0 || mr.cb_ring == 0; return 0; end
+  mc:MetalCtx = mr.mctx
+  ms = mc.fn_msg_send
+  cbr = mr.cb_ring
+  for ri in 0.._MTL_RING_N
+    if cbr[ri] != 0
+      ffi_call(ms, cbr[ri], mc.sel_wait)
+      metal_release mc cbr[ri]
+      cbr[ri] = 0
+    end
+  end
+  return 0
+end
+
 fn ui_metal_render_close (mr:UiMetalRenderer) -> i64 effects(read,write,alloc,io)
   if mr == 0; return 0; end
   mc:MetalCtx = mr.mctx
   if mc != 0
+    ui_metal_wait_idle mr
     __uimtl_release_pipes mc mr.pipe_rgba
     __uimtl_release_pipes mc mr.pipe_bgra
-    if mr.off_tex    != 0; metal_release mc mr.off_tex;    mr.off_tex    = 0; end
+    if mr.off_texs != 0
+      for oi in 0.._MTL_OFF_POOL
+        if mr.off_texs[oi] != 0
+          metal_release mc mr.off_texs[oi]
+          mr.off_texs[oi] = 0; mr.off_ws[oi] = 0; mr.off_hs[oi] = 0
+        end
+      end
+    end
+    mr.off_tex = 0; mr.off_w = 0; mr.off_h = 0
     if mr.blur_tex_a != 0; metal_release mc mr.blur_tex_a; mr.blur_tex_a = 0; end
     if mr.blur_tex_b != 0; metal_release mc mr.blur_tex_b; mr.blur_tex_b = 0; end
     if mr.atlas_tex  != 0; metal_release mc mr.atlas_tex;  mr.atlas_tex  = 0; end
@@ -594,18 +655,31 @@ fn __uimtl_radix_pack_slot (mr:UiMetalRenderer, slot:i64, src:bytes, count:i64, 
   if count <= 0 || src == 0; return 0; end
   sp = bytes_ptr src
   if sp == 0 || (bytes_len src) < (count * stride); return 0; end
+  al = mr.rad_act_list
+  ac = mr.rad_act_cnt
+  min_bk = 511; max_bk = 0
   for i in 0..count
     fl = ptr_read_u32 sp (i * stride + flags_off)
     bk = (((fl >> 8) & 1) << 8) | (fl & 255)
+    if active[bk] == 0
+      active[bk] = 1
+      al[ac] = bk
+      ac += 1
+    end
     cnt[bk] = cnt[bk] + 1
-    active[bk] = 1
+    if bk < min_bk; min_bk = bk; end
+    if bk > max_bk; max_bk = bk; end
   end
+  mr.rad_act_cnt = ac
   cur = mr.rad_cur
   acc = 0
-  for bk in 0..512
-    boff[bk] = acc
-    cur[bk] = acc
-    acc += cnt[bk] * stride
+  for bk in min_bk..(max_bk + 1)
+    c = cnt[bk]
+    if c > 0
+      boff[bk] = acc
+      cur[bk] = acc
+      acc += c * stride
+    end
   end
   buf = __uimtl_ensure_slot mr slot acc
   if buf == 0; return 0; end
@@ -644,45 +718,48 @@ fn __uimtl_emit_range (mr:UiMetalRenderer, enc:i64, pipes:UiMetalPipelines, cmd_
   ncmd = vec_len cmd_kind
   itexs:vec = mr.img_textures
   ntex = vec_len itexs
+  last_pso = 0
+  last_ftex = 0
   for ci in 0..ncmd
     if want_ly >= 0 && cmd_ly[ci] != want_ly; continue; end
     ck = cmd_kind[ci]
     co = cmd_off[ci]
     cn = cmd_cnt[ci]
     if ck == 0 && q_buf != 0
-      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_quad)
+      if last_pso != pipes.pso_quad; ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_quad); last_pso = pipes.pso_quad; end
       ffi_call(ms, enc, mr.sel_set_vbuf, q_buf, co, 1)
       ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
     elif ck == 1 && t_buf != 0
-      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_tri)
+      if last_pso != pipes.pso_tri; ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_tri); last_pso = pipes.pso_tri; end
       ffi_call(ms, enc, mr.sel_set_vbuf, t_buf, co, 1)
       ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 3, cn)
     elif ck == 2 && i_buf != 0
       tid = cmd_tex[ci]
       if tid >= 1 && tid <= ntex && itexs[tid - 1] != 0
-        ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_image)
+        ftx = itexs[tid - 1]
+        if last_pso != pipes.pso_image; ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_image); last_pso = pipes.pso_image; end
         ffi_call(ms, enc, mr.sel_set_vbuf, i_buf, co, 1)
-        ffi_call(ms, enc, mr.sel_set_ftex, itexs[tid - 1], 0)
+        if last_ftex != ftx; ffi_call(ms, enc, mr.sel_set_ftex, ftx, 0); last_ftex = ftx; end
         ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
       end
     elif ck == 3 && s_buf != 0
-      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_stroke)
+      if last_pso != pipes.pso_stroke; ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_stroke); last_pso = pipes.pso_stroke; end
       ffi_call(ms, enc, mr.sel_set_vbuf, s_buf, co, 1)
       ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
     elif ck == 4 && g_buf != 0 && mr.atlas_tex != 0
-      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_glyph)
+      if last_pso != pipes.pso_glyph; ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_glyph); last_pso = pipes.pso_glyph; end
       ffi_call(ms, enc, mr.sel_set_vbuf, g_buf, co, 1)
-      ffi_call(ms, enc, mr.sel_set_ftex, mr.atlas_tex, 0)
+      if last_ftex != mr.atlas_tex; ffi_call(ms, enc, mr.sel_set_ftex, mr.atlas_tex, 0); last_ftex = mr.atlas_tex; end
       ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
     elif ck == 5 && q_buf != 0 && mr.blur_tex_b != 0 && pipes.pso_frost != 0
-      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_frost)
+      if last_pso != pipes.pso_frost; ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_frost); last_pso = pipes.pso_frost; end
       ffi_call(ms, enc, mr.sel_set_vbuf, q_buf, co, 1)
-      ffi_call(ms, enc, mr.sel_set_ftex, mr.blur_tex_b, 0)
+      if last_ftex != mr.blur_tex_b; ffi_call(ms, enc, mr.sel_set_ftex, mr.blur_tex_b, 0); last_ftex = mr.blur_tex_b; end
       ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
     elif ck == 6 && q_buf != 0 && mr.blur_tex_b != 0 && pipes.pso_glass != 0
-      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_glass)
+      if last_pso != pipes.pso_glass; ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_glass); last_pso = pipes.pso_glass; end
       ffi_call(ms, enc, mr.sel_set_vbuf, q_buf, co, 1)
-      ffi_call(ms, enc, mr.sel_set_ftex, mr.blur_tex_b, 0)
+      if last_ftex != mr.blur_tex_b; ffi_call(ms, enc, mr.sel_set_ftex, mr.blur_tex_b, 0); last_ftex = mr.blur_tex_b; end
       ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
     end
   end
@@ -725,21 +802,32 @@ end
 // Encode a complete instanced render pass for `fl` targeting `target_tex` (`pipes` must match target pixel format).
 // Automatically runs 2-pass separable Gaussian blur + `MTLLoadActionLoad` composite when any
 // `UI_QUAD_FROST` (max 8/frame) or `UI_QUAD_GLASS` overlay quads are present; zero overhead otherwise.
-// If `present_drawable != 0`, calls `[cb presentDrawable:present_drawable]` before commit.
-fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, pipes:UiMetalPipelines, present_drawable:i64) -> i64 effects(read,write,alloc,io)
+// Uses a 3-deep triple-buffered MTLBuffer + command-buffer ring to overlap CPU encoding with GPU execution;
+// pass `wait_sync != 0` when CPU pixel readback (`getBytes:`) follows immediately.
+fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, pipes:UiMetalPipelines, present_drawable:i64, wait_sync:i64) -> i64 effects(read,write,alloc,io)
   if mr == 0 || fl == 0 || target_tex == 0 || pipes == 0; return UI_ERR_INVALID_ARG; end
   mc:MetalCtx = mr.mctx
   ms = mc.fn_msg_send
   pool = ffi_call(mc.fn_pool_push)
 
+  // Acquire triple-buffered ring slot: wait ONLY for the command buffer from 3 frames ago before reusing its MTLBuffers!
+  ri = mr.ring_idx
+  cbr = mr.cb_ring
+  if cbr[ri] != 0
+    ffi_call(ms, cbr[ri], mc.sel_wait)
+    metal_release mc cbr[ri]
+    cbr[ri] = 0
+  end
+  sbase = ri * _MTL_SLOTS_PER
+
   eff_scale = if fl.scale > 0.5f32 then fl.scale else 1.0f32 end
   phys_w = ui_metal_phys_dim fl.width eff_scale
   phys_h = ui_metal_phys_dim fl.height eff_scale
 
-  // 1. FrameUniforms (16 bytes: float2 viewport, uint clip_count, float scale) -> reusable slot 0
-  u_buf = __uimtl_ensure_slot mr 0 16
+  // 1. FrameUniforms (16 bytes: float2 viewport, uint clip_count, float scale) -> ring slot 0
+  u_buf = __uimtl_ensure_slot mr (sbase + 0) 16
   dp_v:vec = mr.dyn_ptrs
-  up = dp_v[0]
+  up = dp_v[sbase + 0]
   if up != 0
     ptr_write_u32 up 0 (f32_bits (f32_from_i64 fl.width))
     ptr_write_u32 up 4 (f32_bits (f32_from_i64 fl.height))
@@ -747,38 +835,55 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
     ptr_write_u32 up 12 (f32_bits eff_scale)
   end
 
-  // Clips buffer (always non-empty 32B minimum so buffer(2) binding is valid even with 0 clips) -> reusable slot 1
+  // Clips buffer (always non-empty 32B minimum so buffer(2) binding is valid even with 0 clips) -> ring slot 1
   c_src:bytes = fl.clips
   clen = bytes_len c_src
   c_buf = 0
   if clen > 0
-    c_buf = __uimtl_ensure_slot mr 1 clen
-    cp = dp_v[1]
+    c_buf = __uimtl_ensure_slot mr (sbase + 1) clen
+    cp = dp_v[sbase + 1]
     if cp != 0; mem_copy cp (bytes_ptr c_src) clen; end
   else
-    c_buf = __uimtl_ensure_slot mr 1 32
-    cp = dp_v[1]
+    c_buf = __uimtl_ensure_slot mr (sbase + 1) 32
+    cp = dp_v[sbase + 1]
     if cp != 0; mem_set cp 0 32; end
   end
 
-  // 2. O(N) 512-bucket stable radix pack directly into reusable GPU slots 2..6 (zero per-frame alloc!)
+  // 2. O(N) sparse-bucket stable radix pack directly into ring GPU slots 2..6 (zero per-frame alloc!)
   active = mr.rad_active
   q_cnt = mr.rad_q_cnt; q_off = mr.rad_q_off
   t_cnt = mr.rad_t_cnt; t_off = mr.rad_t_off
   i_cnt = mr.rad_i_cnt; i_off = mr.rad_i_off
   s_cnt = mr.rad_s_cnt; s_off = mr.rad_s_off
   g_cnt = mr.rad_g_cnt; g_off = mr.rad_g_off
-  for zb in 0..512
+  // Clear ONLY the buckets touched on the previous frame (typically 1..6 instead of 512!)
+  al = mr.rad_act_list
+  prev_ac = mr.rad_act_cnt
+  for ai in 0..prev_ac
+    zb = al[ai]
     active[zb] = 0; q_cnt[zb] = 0; t_cnt[zb] = 0; i_cnt[zb] = 0; s_cnt[zb] = 0; g_cnt[zb] = 0
   end
+  mr.rad_act_cnt = 0
 
-  q_buf = __uimtl_radix_pack_slot mr 2 fl.quads   fl.quad_count   80 36 active q_cnt q_off
-  t_buf = __uimtl_radix_pack_slot mr 3 fl.tris    fl.tri_count    64 48 active t_cnt t_off
-  i_buf = __uimtl_radix_pack_slot mr 4 fl.images  fl.image_count  64 60 active i_cnt i_off
-  s_buf = __uimtl_radix_pack_slot mr 5 fl.strokes fl.stroke_count 64 56 active s_cnt s_off
-  g_buf = __uimtl_radix_pack_slot mr 6 fl.glyphs  fl.glyph_count  32 28 active g_cnt g_off
-  q_raw = dp_v[2]
-  i_raw = dp_v[4]
+  q_buf = __uimtl_radix_pack_slot mr (sbase + 2) fl.quads   fl.quad_count   80 36 active q_cnt q_off
+  t_buf = __uimtl_radix_pack_slot mr (sbase + 3) fl.tris    fl.tri_count    64 48 active t_cnt t_off
+  i_buf = __uimtl_radix_pack_slot mr (sbase + 4) fl.images  fl.image_count  64 60 active i_cnt i_off
+  s_buf = __uimtl_radix_pack_slot mr (sbase + 5) fl.strokes fl.stroke_count 64 56 active s_cnt s_off
+  g_buf = __uimtl_radix_pack_slot mr (sbase + 6) fl.glyphs  fl.glyph_count  32 28 active g_cnt g_off
+  q_raw = dp_v[sbase + 2]
+  i_raw = dp_v[sbase + 4]
+
+  // Sort the tiny active bucket list (usually 1..6 entries) so painter order is strictly monotonic
+  ac = mr.rad_act_cnt
+  for si in 1..ac
+    key = al[si]
+    sj = si - 1
+    while sj >= 0 && al[sj] > key
+      al[sj + 1] = al[sj]
+      sj -= 1
+    end
+    al[sj + 1] = key
+  end
 
   // Reuse per-frame draw command lists: kind 0=quad,1=tri,2=img,3=stroke,4=glyph,5=frost,6=glass
   cmd_kind:vec = mr.cmd_kind; cmd_off:vec = mr.cmd_off
@@ -787,8 +892,8 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
   has_frost_or_glass = 0
   frost_emitted = 0
 
-  for bk in 0..512
-    if active[bk] == 0; continue; end
+  for ai in 0..ac
+    bk = al[ai]
     ly = (bk >> 8) & 1
     // Exact RFD0033 painter order per band: quad(solid/frost/glass) -> tri -> image -> stroke -> glyph
     if q_cnt[bk] > 0 && q_raw != 0
@@ -930,8 +1035,15 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
   if present_drawable != 0
     ffi_call(ms, cb, mr.sel_present_draw, present_drawable)
   end
-  ffi_call(ms, cb, mc.sel_commit)
-  ffi_call(ms, cb, mc.sel_wait)
+  if wait_sync != 0
+    ffi_call(ms, cb, mc.sel_commit)
+    ffi_call(ms, cb, mc.sel_wait)
+  else
+    ffi_call(ms, cb, mr.sel_retain)
+    ffi_call(ms, cb, mc.sel_commit)
+    cbr[ri] = cb
+  end
+  mr.ring_idx = (ri + 1) % _MTL_RING_N
   ffi_call(mc.fn_pool_pop, pool)
   return UI_OK
 end
@@ -940,37 +1052,62 @@ end
 // 3. Offscreen Render + Readback & Live `CAMetalLayer` Presentation
 // =============================================================================
 
-// Render `fl` into the cached offscreen RGBA8888 `MTLTexture` without CPU pixel readback.
+// Lookup or allocate an offscreen RGBA8888 `MTLTexture` from the 4-slot multi-window cache
+// (eliminates texture destroy/recreate thrashing when alternating windows of different sizes).
+fn __uimtl_acquire_off_tex (mr:UiMetalRenderer, w:i64, h:i64) -> i64 effects(read,write,alloc,io)
+  if mr.off_tex != 0 && mr.off_w == w && mr.off_h == h
+    return mr.off_tex
+  end
+  ts = mr.off_texs; ws = mr.off_ws; hs = mr.off_hs
+  for oi in 0.._MTL_OFF_POOL
+    if ts[oi] != 0 && ws[oi] == w && hs[oi] == h
+      mr.off_tex = ts[oi]; mr.off_w = w; mr.off_h = h
+      return ts[oi]
+    end
+  end
+  // Find empty slot or evict LRU (after draining GPU so evicted texture is idle)
+  slot = -1
+  for oi in 0.._MTL_OFF_POOL
+    if ts[oi] == 0; slot = oi; break; end
+  end
+  if slot < 0
+    ui_metal_wait_idle mr
+    slot = mr.off_lru % _MTL_OFF_POOL
+    mr.off_lru = mr.off_lru + 1
+    if ts[slot] != 0; metal_release mr.mctx ts[slot]; ts[slot] = 0; end
+  end
+  tex = __uimtl_create_tex_rgba mr w h
+  if tex == 0; return 0; end
+  ts[slot] = tex; ws[slot] = w; hs[slot] = h
+  mr.off_tex = tex; mr.off_w = w; mr.off_h = h
+  return tex
+end
+
+// Render `fl` into the cached offscreen RGBA8888 `MTLTexture` without CPU pixel readback (triple-buffered pipelined!).
 // Automatically sizes the physical GPU render target to `(fl.width * fl.scale, fl.height * fl.scale)`.
 fn ui_metal_render_gpu_only (mr:UiMetalRenderer, fl:UiFrameBuffers) -> i64 effects(read,write,alloc,io)
   if mr == 0 || fl == 0; return UI_ERR_INVALID_ARG; end
   w = ui_metal_phys_dim fl.width fl.scale
   h = ui_metal_phys_dim fl.height fl.scale
   if w <= 0 || h <= 0; return UI_ERR_INVALID_ARG; end
-
-  if mr.off_tex == 0 || mr.off_w != w || mr.off_h != h
-    if mr.off_tex != 0
-      metal_release mr.mctx mr.off_tex
-      mr.off_tex = 0
-    end
-    mr.off_tex = __uimtl_create_tex_rgba mr w h
-    if mr.off_tex == 0; return UI_ERR_WINDOW_CREATE; end
-    mr.off_w = w
-    mr.off_h = h
-  end
-  return __uimtl_render_pass mr fl mr.off_tex mr.pipe_rgba 0
+  tex = __uimtl_acquire_off_tex mr w h
+  if tex == 0; return UI_ERR_WINDOW_CREATE; end
+  return __uimtl_render_pass mr fl tex mr.pipe_rgba 0 0
 end
 
-// Render `fl` into an offscreen RGBA8888 `MTLTexture` and read back into `out_fb` (zero swizzle!).
+// Render `fl` into an offscreen RGBA8888 `MTLTexture` and read back into `out_fb` (zero swizzle, synchronous wait!).
 // Works 100% headlessly without any NSWindow or WindowServer!
 // Produces physical dimensions `(fl.width * fl.scale, fl.height * fl.scale)` in `out_fb`.
 fn ui_metal_render_offscreen (mr:UiMetalRenderer, fl:UiFrameBuffers, out_fb:UiFramebuffer) -> i64 effects(read,write,alloc,io)
   if mr == 0 || fl == 0 || out_fb == 0; return UI_ERR_INVALID_ARG; end
-  rc = ui_metal_render_gpu_only mr fl
-  if rc != UI_OK; return rc; end
-
   pw = ui_metal_phys_dim fl.width fl.scale
   ph = ui_metal_phys_dim fl.height fl.scale
+  if pw <= 0 || ph <= 0; return UI_ERR_INVALID_ARG; end
+  tex = __uimtl_acquire_off_tex mr pw ph
+  if tex == 0; return UI_ERR_WINDOW_CREATE; end
+  rc = __uimtl_render_pass mr fl tex mr.pipe_rgba 0 1
+  if rc != UI_OK; return rc; end
+
   if out_fb.width != pw || out_fb.height != ph
     ui_fb_resize out_fb pw ph
   end
@@ -978,7 +1115,7 @@ fn ui_metal_render_offscreen (mr:UiMetalRenderer, fl:UiFrameBuffers, out_fb:UiFr
   reg.ox = 0; reg.oy = 0; reg.oz = 0
   reg.w = pw; reg.h = ph; reg.d = 1
   mc:MetalCtx = mr.mctx
-  ffi_call(mc.fn_msg_send, mr.off_tex, mr.sel_get_bytes, (bytes_ptr out_fb.pixels), out_fb.stride, reg, 0)
+  ffi_call(mc.fn_msg_send, tex, mr.sel_get_bytes, (bytes_ptr out_fb.pixels), out_fb.stride, reg, 0)
   return UI_OK
 end
 
@@ -1038,16 +1175,21 @@ fn ui_metal_present_window (mr:UiMetalRenderer, fl:UiFrameBuffers, opt_readback_
   eff_sc = if fl.scale > 0.5f32 then fl.scale else 1.0f32 end
   pw = ui_metal_phys_dim fl.width eff_sc
   ph = ui_metal_phys_dim fl.height eff_sc
+  sc_bits = f32_bits eff_sc
 
-  ia = mr.iargs; fa = mr.fargs
-  ia[0] = mr.metal_layer; ia[1] = mr.sel_set_scale
-  fa[0] = f64_bits (f64_from_f32 eff_sc)
-  ffi_call_fp(ms, ia, 2, fa, 1, 0)
+  // Skip redundant CAMetalLayer property ObjC calls when layer/size/scale are unchanged
+  if mr.last_ml != mr.metal_layer || mr.last_ml_w != pw || mr.last_ml_h != ph || mr.last_ml_sc_bits != sc_bits
+    ia = mr.iargs; fa = mr.fargs
+    ia[0] = mr.metal_layer; ia[1] = mr.sel_set_scale
+    fa[0] = f64_bits (f64_from_f32 eff_sc)
+    ffi_call_fp(ms, ia, 2, fa, 1, 0)
 
-  ia[0] = mr.metal_layer; ia[1] = mr.sel_set_draw_sz
-  fa[0] = f64_bits (f64_from_i64 pw)
-  fa[1] = f64_bits (f64_from_i64 ph)
-  ffi_call_fp(ms, ia, 2, fa, 2, 0)
+    ia[0] = mr.metal_layer; ia[1] = mr.sel_set_draw_sz
+    fa[0] = f64_bits (f64_from_i64 pw)
+    fa[1] = f64_bits (f64_from_i64 ph)
+    ffi_call_fp(ms, ia, 2, fa, 2, 0)
+    mr.last_ml = mr.metal_layer; mr.last_ml_w = pw; mr.last_ml_h = ph; mr.last_ml_sc_bits = sc_bits
+  end
 
   drawable = ffi_call(ms, mr.metal_layer, mr.sel_next_draw)
   if drawable == 0
@@ -1060,7 +1202,8 @@ fn ui_metal_present_window (mr:UiMetalRenderer, fl:UiFrameBuffers, opt_readback_
     return UI_ERR_WINDOW_CREATE
   end
 
-  rc = __uimtl_render_pass mr fl tex mr.pipe_bgra drawable
+  need_sync = if opt_readback_fb != 0 then 1 else 0 end
+  rc = __uimtl_render_pass mr fl tex mr.pipe_bgra drawable need_sync
 
   if rc == UI_OK && opt_readback_fb != 0
     ui_fb_resize opt_readback_fb pw ph
