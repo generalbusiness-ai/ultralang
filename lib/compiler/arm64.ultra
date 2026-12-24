@@ -61,7 +61,88 @@ struct __UNative
   heap_unmap_nr: i64 // Zero keeps unsupported wrappers on same-slab reclamation.
   verify_opt: i64
   active_alloc_off: i64
+  rt_need: i64
+  rt_done: i64
+  rt_changed: i64
 end
+
+fn __na_rt_take (na:__UNative, rid) effects(read,write)
+  if na.rt_need == 0; return 1; end
+  rn:i64[] = na.rt_need
+  rd:i64[] = na.rt_done
+  if rn[rid] == 0 || rd[rid] != 0; return 0; end
+  rd[rid] = 1
+  na.rt_changed = 1
+  return 1
+
+fn __na_rt_take_range (na:__UNative, lo, hi) effects(read,write)
+  if na.rt_need == 0; return 1; end
+  rn:i64[] = na.rt_need
+  rd:i64[] = na.rt_done
+  want = 0
+  for r in lo..(hi + 1)
+    if rn[r] != 0 && rd[r] == 0; want = 1; end
+  end
+  if want == 0; return 0; end
+  for r in lo..(hi + 1)
+    rd[r] = 1
+  end
+  na.rt_changed = 1
+  return 1
+
+fn __na_ensure_sha256_k (na:__UNative) effects(read,write,alloc)
+  if na.sha256_k_doff >= 0; return 0; end
+  data:bytes = na.data
+  while ((bytes_len data) & 3) != 0
+    bytes_push_u8 data 0
+  end
+  na.sha256_k_doff = bytes_len data
+  for ki in 0..64
+    __macho_u32_le data (const_get SHA256_K ki)
+  end
+  return 0
+
+fn __na_rt_scan_calls (na:__UNative, from_idx) effects(read,write)
+  bf:vec = na.bl_fid
+  nbl = vec_len bf
+  rn:i64[] = na.rt_need
+  rd:i64[] = na.rt_done
+  for i in from_idx..nbl
+    tf = bf[i]
+    if tf < 0
+      rid = 0 - tf
+      if rid > 0 && rid < 104 && rn[rid] == 0
+        rn[rid] = 1
+        if rd[rid] == 0; na.rt_changed = 1; end
+      end
+    end
+  end
+  return nbl
+
+fn __na_live_needs_slab (u:UltraEnv, live_fn:vec, is_test, trace_mode, uses_threads) effects(read)
+  if is_test != 0 || trace_mode != 0 || uses_threads != 0 || u.reg_count > 0; return 1; end
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  nf = u.fn_count
+  for f in 0..nf
+    if live_fn[f] != 0
+      pc = fpc[f]
+      epc = fepc[f]
+      while pc < epc
+        op = cv[pc]
+        if op == 31 || op == 32 || op == 34 || op == 44 || op == 46 || (op >= 53 && op <= 61)
+          return 1
+        elif op == 45
+          bid = cv[pc + 2]
+          ok_ns = if bid == 45 || bid == 56 || bid == 62 || (bid >= 31 && bid <= 36) || (bid >= 38 && bid <= 43) || (bid >= 80 && bid <= 82) || bid == 87 || bid == 88 || (bid >= 92 && bid <= 94) || (bid >= 200 && bid <= 211) then 1 else 0 end
+          if ok_ns == 0; return 1; end
+        end
+        pc += 4
+      end
+    end
+  end
+  return 0
 
 // ---- Self-Hosted Direct ARM64 Machine-Code Backend (via std/arm64) ----
 // Compiles function `fid` into real AArch64 machine code (AAPCS64 calling convention).
@@ -669,6 +750,7 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   rto:vec = na.rt_offs
 
   // --- rid 1: __rt_alloc(x0=size) -> x0=zero-filled 16B-aligned pointer ---
+  if (__na_rt_take na 1) != 0
   rto[1] = bytes_len code
   # Custom allocator hook: if [x28 + active_alloc_off] != 0 && alloc_fn != 0,
   # temporarily clear active_alloc, call alloc_fn(ctx, aligned_sz, 16), restore active_alloc.
@@ -809,8 +891,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_ret code
   arm64_patch_b_cond code j_mfail 2 (bytes_len code)
   arm64_emit code 0xD4200000 // Mapping failure must not publish or zero invalid storage.
+  end
 
   // --- rid 103: __rt_alloc_with(x0=sz, x1=alloc_ptr) -> x0=ptr|0 ---
+  if (__na_rt_take na 103) != 0
   rto[103] = bytes_len code
   j_aw_def = bytes_len code
   arm64_cbz code 1 0
@@ -828,8 +912,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   __na_emit_bl na (-1)
   arm64_ldp_post code 29 30 31 16
   arm64_ret code
+  end
 
   // --- rid 2: __rt_bytes_new(x0=cap) -> x0=UBytes* [0=ptr, 8=len, 16=cap, 24=alloc_ptr] ---
+  if (__na_rt_take na 2) != 0
   rto[2] = bytes_len code
   arm64_stp_pre code 29 30 31 (-16)
   arm64_stp_pre code 19 20 31 (-16)
@@ -860,8 +946,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_ldp_post code 19 20 31 16
   arm64_ldp_post code 29 30 31 16
   arm64_ret code
+  end
 
   // --- rid 3: __rt_bytes_grow(x0=UBytes*, x1=need) ---
+  if (__na_rt_take na 3) != 0
   rto[3] = bytes_len code
   arm64_ldr code 9 0 8
   arm64_ldr code 10 0 16
@@ -899,8 +987,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_ldp_post code 29 30 31 16
   arm64_patch_b_cond code j_gok 13 (bytes_len code)
   arm64_ret code
+  end
 
   // --- rid 4: __rt_bytes_get(x0=b, x1=idx) -> x0 ---
+  if (__na_rt_take na 4) != 0
   rto[4] = bytes_len code
   j_bg0 = bytes_len code
   arm64_cbz code 0 0
@@ -920,8 +1010,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_bg2 10 bg_z
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 5: __rt_bytes_set(x0=b, x1=idx, x2=val) -> 0 ---
+  if (__na_rt_take na 5) != 0
   rto[5] = bytes_len code
   j_bs0 = bytes_len code
   arm64_cbz code 0 0
@@ -940,8 +1032,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_bs2 10 bs_done
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 6: __rt_bytes_push(x0=b, x1=ptr, x2=len) -> 0 ---
+  if (__na_rt_take na 6) != 0
   rto[6] = bytes_len code
   j_bp0 = bytes_len code
   arm64_cbz code 0 0
@@ -982,8 +1076,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_bp2 13 bp_done
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 7: __rt_bytes_push_u8(x0=b, x1=byte) -> 0 ---
+  if (__na_rt_take na 7) != 0
   rto[7] = bytes_len code
   j_bu0 = bytes_len code
   arm64_cbz code 0 0
@@ -1017,8 +1113,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_cbz code j_bu0 0 (bytes_len code)
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 8: __rt_fmt_i64(x0=val, x1=dst, x2=cap) -> x0=written_len ---
+  if (__na_rt_take na 8) != 0
   rto[8] = bytes_len code
   j_fi0 = bytes_len code
   arm64_cbz code 1 0
@@ -1073,8 +1171,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_fi1 13 fi_z
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 9: __rt_bytes_push_i64(x0=b, x1=val) -> 0 ---
+  if (__na_rt_take na 9) != 0
   rto[9] = bytes_len code
   j_bpi0 = bytes_len code
   arm64_cbz code 0 0
@@ -1096,8 +1196,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_cbz code j_bpi0 0 (bytes_len code)
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 10: __rt_print_i64(x0=val) -> 0 ---
+  if (__na_rt_take na 10) != 0
   rto[10] = bytes_len code
   arm64_stp_pre code 29 30 31 (-16)
   arm64_sub_imm code 31 31 32
@@ -1115,8 +1217,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_ldp_post code 29 30 31 16
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 11: __rt_vec_new(x0=cap) -> x0=UVec* [0=ptr, 8=len, 16=cap, 24=alloc_ptr] ---
+  if (__na_rt_take na 11) != 0
   rto[11] = bytes_len code
   arm64_stp_pre code 29 30 31 (-16)
   arm64_stp_pre code 19 20 31 (-16)
@@ -1148,8 +1252,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_ldp_post code 19 20 31 16
   arm64_ldp_post code 29 30 31 16
   arm64_ret code
+  end
 
   // --- rid 12: __rt_vec_get(x0=v, x1=idx) -> x0 ---
+  if (__na_rt_take na 12) != 0
   rto[12] = bytes_len code
   j_vg0 = bytes_len code
   arm64_cbz code 0 0
@@ -1169,8 +1275,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_vg2 10 vg_z
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 13: __rt_vec_set(x0=v, x1=idx, x2=val) -> 0 ---
+  if (__na_rt_take na 13) != 0
   rto[13] = bytes_len code
   j_vs0 = bytes_len code
   arm64_cbz code 0 0
@@ -1189,8 +1297,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_vs2 10 vs_done
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 14: __rt_vec_push(x0=v, x1=val) -> 0 ---
+  if (__na_rt_take na 14) != 0
   rto[14] = bytes_len code
   j_vp0 = bytes_len code
   arm64_cbz code 0 0
@@ -1244,8 +1354,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_cbz code j_vp0 0 (bytes_len code)
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 15: __rt_vec_pop(x0=v) -> x0 ---
+  if (__na_rt_take na 15) != 0
   rto[15] = bytes_len code
   j_vpop0 = bytes_len code
   arm64_cbz code 0 0
@@ -1262,8 +1374,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_cbz code j_vpop1 9 vpop_z
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 16: __rt_vec_trunc(x0=v, x1=nl) -> 0 ---
+  if (__na_rt_take na 16) != 0
   rto[16] = bytes_len code
   j_vt0 = bytes_len code
   arm64_cbz code 0 0
@@ -1279,8 +1393,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_vt1 10 vt_done
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 17: __rt_vec_sort(x0=v) -> 0 (in-place bottom-up Heapsort, O(N log N), 0 allocs) ---
+  if (__na_rt_take na 17) != 0
   rto[17] = bytes_len code
   j_vso0 = bytes_len code
   arm64_cbz code 0 0
@@ -1318,8 +1434,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_cbz code j_vso_done 13 vso_end
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 18: __rt_io_write(x0=fd, x1=ptr, x2=len) -> x0=written ---
+  if (__na_rt_take na 18) != 0
   rto[18] = bytes_len code
   j_iw0 = bytes_len code
   arm64_cbz code 1 0
@@ -1367,8 +1485,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_iw1 13 iw_z
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 19: __rt_io_read(x0=fd, x1=ptr, x2=cap) -> x0=nread|0(EOF)|-2(EAGAIN)|-1(err) ---
+  if (__na_rt_take na 19) != 0
   rto[19] = bytes_len code
   j_ir0 = bytes_len code
   arm64_cbz code 1 0
@@ -1406,8 +1526,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_ir1 13 ir_z
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 20: __rt_mem_eq(x0=a, x1=b, x2=len) -> x0=0|1 ---
+  if (__na_rt_take na 20) != 0
   rto[20] = bytes_len code
   arm64_cmp_imm code 2 0
   j_me_yes = bytes_len code
@@ -1439,8 +1561,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_me_no2 1 me_f
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 21: __rt_mem_copy(x0=dst, x1=src, x2=len) -> 0 (overlap-safe) ---
+  if (__na_rt_take na 21) != 0
   rto[21] = bytes_len code
   j_mc0 = bytes_len code
   arm64_cbz code 0 0
@@ -1489,8 +1613,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_cbz code j_mc_bdone 9 mc_done
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 22: __rt_mem_set(x0=dst, x1=byte, x2=len) -> 0 (64B + 16B NEON + overlapping tail) ---
+  if (__na_rt_take na 22) != 0
   rto[22] = bytes_len code
   j_ms0 = bytes_len code
   arm64_cbz code 0 0
@@ -1560,8 +1686,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_ms2 10 ms_done
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 23: __rt_mem_find_u8(x0=ptr, x1=len, x2=byte) -> x0=idx|-1 (fast-16B + 64B zero-reload NEON) ---
+  if (__na_rt_take na 23) != 0
   rto[23] = bytes_len code
   j_mf0 = bytes_len code
   arm64_cbz code 0 0
@@ -1678,8 +1806,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_mf2 10 mf_miss
   arm64_movn code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 24: __rt_mem_cmp(x0=a, x1=al, x2=b, x3=bl) -> x0=-1|0|1 ---
+  if (__na_rt_take na 24) != 0
   rto[24] = bytes_len code
   arm64_cmp_imm code 0 0
   arm64_csel code 1 31 1 0
@@ -1723,8 +1853,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_mcmp_gt2 12 mcmp_ret_gt
   arm64_movz code 0 1 0
   arm64_ret code
+  end
 
   // --- rid 25: __rt_str_len(x0=p) -> x0=len ---
+  if (__na_rt_take na 25) != 0
   rto[25] = bytes_len code
   j_sl0 = bytes_len code
   arm64_cbz code 0 0
@@ -1741,8 +1873,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_cbz code j_sl0 0 (bytes_len code)
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 26: __rt_parse_i64(x0=p, x1=len) -> x0=val ---
+  if (__na_rt_take na 26) != 0
   rto[26] = bytes_len code
   j_pi0 = bytes_len code
   arm64_cbz code 0 0
@@ -1822,10 +1956,12 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_pi_z 10 pi_ret0
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 27: __rt_assert_fail(x0=kind, x1=a, x2=b, x3=line) ---
   // Formats exact assertion diagnostic to stderr. In native test mode (`[x28+16] != 0`),
   // marks `[x28+16] = 2`, restores test harness SP `[x28+48]`, and jumps to `[x28+56]`.
+  if (__na_rt_take na 27) != 0
   rto[27] = bytes_len code
   s_ind = __na_add_rostr na "    " 4
   s_af1 = __na_add_rostr na "assert failed at line " 22
@@ -1931,8 +2067,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_ret code
   arm64_patch_cbz code j_af_exit 24 (bytes_len code)
   __na_emit_exit_imm na 1
+  end
 
   // --- rid 28: __rt_bytes_append(x0=dst, x1=src) -> 0 ---
+  if (__na_rt_take na 28) != 0
   rto[28] = bytes_len code
   j_ba0 = bytes_len code
   arm64_cbz code 0 0
@@ -1948,8 +2086,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_cbz code j_ba1 1 ba_done
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 29: __rt_str_eq(x0=p1, x1=l1, x2=p2, x3=l2) -> 0|1 ---
+  if (__na_rt_take na 29) != 0
   rto[29] = bytes_len code
   arm64_cmp code 1 3
   j_seq_ne = bytes_len code
@@ -1964,8 +2104,10 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_seq_ne 1 (bytes_len code)
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 30: __rt_arg_ptr(x0=idx) -> x0=ptr ---
+  if (__na_rt_take na 30) != 0
   rto[30] = bytes_len code
   arm64_cmp_imm code 0 0
   j_ap0 = bytes_len code
@@ -1983,14 +2125,17 @@ fn __na_emit_runtime (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_ap1 10 ap_z
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 31: __rt_arg_len(x0=idx) -> x0=len ---
+  if (__na_rt_take na 31) != 0
   rto[31] = bytes_len code
   arm64_stp_pre code 29 30 31 (-16)
   __na_emit_bl na (-30)
   __na_emit_bl na (-25)
   arm64_ldp_post code 29 30 31 16
   arm64_ret code
+  end
   return 0
 
 // Emits pure-ARM64 open-addressed power-of-2 FNV-1a UltraMap runtime helpers (rids 32..45).
@@ -2001,6 +2146,7 @@ fn __na_emit_runtime_map (na:__UNative) // @effects(read,write,alloc)
   rto:vec = na.rt_offs
 
   // --- rid 32: __rt_hash(x0=k, x1=kl) -> x0=fnv1a_64 ---
+  if (__na_rt_take na 32) != 0
   rto[32] = bytes_len code
   arm64_movz code 12 0x2325 0
   arm64_movk code 12 0x8422 1
@@ -2028,8 +2174,10 @@ fn __na_emit_runtime_map (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_h2 10 h_done
   arm64_mov_reg code 0 12
   arm64_ret code
+  end
 
   // --- rid 33: __rt_map_rehash(x0=m, x1=nc) ---
+  if (__na_rt_take na 33) != 0
   rto[33] = bytes_len code
   arm64_stp_pre code 29 30 31 (-16)
   arm64_stp_pre code 19 20 31 (-16)
@@ -2077,8 +2225,10 @@ fn __na_emit_runtime_map (na:__UNative) // @effects(read,write,alloc)
   arm64_ldp_post code 19 20 31 16
   arm64_ldp_post code 29 30 31 16
   arm64_ret code
+  end
 
   // --- rid 34: __rt_map_find(x0=m, x1=k, x2=kl, x3=hash) -> x0=idx|-1 ---
+  if (__na_rt_take na 34) != 0
   rto[34] = bytes_len code
   j_mf_m0 = bytes_len code
   arm64_cbz code 0 0
@@ -2157,8 +2307,10 @@ fn __na_emit_runtime_map (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_cbz code j_mf_bc0 9 mfd_nf
   arm64_movn code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 35: __rt_map_upsert(x0=m, x1=k, x2=kl) -> x0=UMapEnt* ---
+  if (__na_rt_take na 35) != 0
   rto[35] = bytes_len code
   arm64_cmp_imm code 1 0
   arm64_csel code 2 31 2 0
@@ -2362,8 +2514,10 @@ fn __na_emit_runtime_map (na:__UNative) // @effects(read,write,alloc)
   arm64_ldp_post code 19 20 31 16
   arm64_ldp_post code 29 30 31 16
   arm64_ret code
+  end
 
   // --- rid 36: __rt_map_new() -> x0=UMap* [48=alloc_ptr] ---
+  if (__na_rt_take na 36) != 0
   rto[36] = bytes_len code
   arm64_stp_pre code 29 30 31 (-16)
   arm64_stp_pre code 19 20 31 (-16)
@@ -2390,8 +2544,10 @@ fn __na_emit_runtime_map (na:__UNative) // @effects(read,write,alloc)
   arm64_ldp_post code 19 20 31 16
   arm64_ldp_post code 29 30 31 16
   arm64_ret code
+  end
 
   // --- rid 37: __rt_map_set(x0=h, x1=kp, x2=kl, x3=vp, x4=vl) -> 0 ---
+  if (__na_rt_take na 37) != 0
   rto[37] = bytes_len code
   j_ms_h0 = bytes_len code
   arm64_cbz code 0 0
@@ -2438,8 +2594,10 @@ fn __na_emit_runtime_map (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_cbz code j_ms_h0 0 (bytes_len code)
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 38: __rt_map_set_i64(x0=h, x1=kp, x2=kl, x3=val) -> 0 ---
+  if (__na_rt_take na 38) != 0
   rto[38] = bytes_len code
   j_msi_h0 = bytes_len code
   arm64_cbz code 0 0
@@ -2458,8 +2616,10 @@ fn __na_emit_runtime_map (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_cbz code j_msi_h0 0 (bytes_len code)
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 39: __rt_map_get_ptr(x0=h, x1=kp, x2=kl) -> x0=ptr|0 ---
+  if (__na_rt_take na 39) != 0
   rto[39] = bytes_len code
   j_mgp_h0 = bytes_len code
   arm64_cbz code 0 0
@@ -2507,8 +2667,10 @@ fn __na_emit_runtime_map (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_cbz code j_mgp_h0 0 (bytes_len code)
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 40: __rt_map_get_len(x0=h, x1=kp, x2=kl) -> x0=vlen|-1 ---
+  if (__na_rt_take na 40) != 0
   rto[40] = bytes_len code
   j_mgl_h0 = bytes_len code
   arm64_cbz code 0 0
@@ -2556,8 +2718,10 @@ fn __na_emit_runtime_map (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_cbz code j_mgl_h0 0 (bytes_len code)
   arm64_movn code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 41: __rt_map_get_i64(x0=h, x1=kp, x2=kl, x3=def) -> x0=ival|def ---
+  if (__na_rt_take na 41) != 0
   rto[41] = bytes_len code
   j_mgi_h0 = bytes_len code
   arm64_cbz code 0 0
@@ -2606,8 +2770,10 @@ fn __na_emit_runtime_map (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_cbz code j_mgi_h0 0 (bytes_len code)
   arm64_mov_reg code 0 3
   arm64_ret code
+  end
 
   // --- rid 42: __rt_map_add_i64(x0=h, x1=kp, x2=kl, x3=delta) -> x0=new_ival ---
+  if (__na_rt_take na 42) != 0
   rto[42] = bytes_len code
   j_ma_h0 = bytes_len code
   arm64_cbz code 0 0
@@ -2639,8 +2805,10 @@ fn __na_emit_runtime_map (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_cbz code j_ma_h0 0 (bytes_len code)
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 43: __rt_map_has(x0=h, x1=kp, x2=kl) -> x0=0|1 ---
+  if (__na_rt_take na 43) != 0
   rto[43] = bytes_len code
   j_mh_h0 = bytes_len code
   arm64_cbz code 0 0
@@ -2672,8 +2840,10 @@ fn __na_emit_runtime_map (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_cbz code j_mh_h0 0 (bytes_len code)
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 44: __rt_map_del(x0=h, x1=kp, x2=kl) -> x0=0|1 ---
+  if (__na_rt_take na 44) != 0
   rto[44] = bytes_len code
   j_md_h0 = bytes_len code
   arm64_cbz code 0 0
@@ -2790,8 +2960,10 @@ fn __na_emit_runtime_map (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_cbz code j_md_bc0 9 md_ret0
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 45: __rt_map_clear(x0=h) -> 0 ---
+  if (__na_rt_take na 45) != 0
   rto[45] = bytes_len code
   j_mcl_h0 = bytes_len code
   arm64_cbz code 0 0
@@ -2808,6 +2980,7 @@ fn __na_emit_runtime_map (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_cbz code j_mcl_h0 0 (bytes_len code)
   arm64_movz code 0 0 0
   arm64_ret code
+  end
   return 0
 
 // Emits pure-ARM64 direct macOS `svc #0x80` OS syscall helpers (rids 46..53, ZERO libc!).
@@ -2815,6 +2988,7 @@ fn __na_emit_runtime_map (na:__UNative) // @effects(read,write,alloc)
 // macOS arm64 struct dirent: d_ino=u64@0, d_reclen=u16@16, d_namlen=u16@18, d_name=@21
 // Fresh-only write: one exclusive open, FD-bound writes/chmod/close, never unlink.
 fn __na_emit_file_write_new (na:__UNative) // @effects(read,write,alloc,trap)
+  if (__na_rt_take na 95) == 0; return 0; end
   code:bytes = na.code
   rto:vec = na.rt_offs
   rto[95] = bytes_len code
@@ -2937,6 +3111,7 @@ end
 //   - Child execve errors report exact -errno over the O_CLOEXEC pipe; child exits 127 and is always reaped.
 //   - Successful execve closes the pipe atomically; parent sees EOF and returns child exit/signal status (incl. 127).
 fn __na_emit_linux_execv (na:__UNative) // @effects(read,write,alloc,trap)
+  if (__na_rt_take na 96) == 0; return 0; end
   code:bytes = na.code
   rto:vec = na.rt_offs
   rto[96] = bytes_len code
@@ -3325,6 +3500,7 @@ end
 //   rto[99]: temp_artifact_dispose(cap, policy) -> policy | -1 | -3
 // Internal ABI: x0..x3 public args, x4 backend-private 32B cell, x5 op (0=new,1=seal,2=dispose).
 fn __na_emit_linux_temp_artifact (na:__UNative) // @effects(read,write,alloc,trap)
+  if (__na_rt_take_range na 97 99) == 0; return 0; end
   code:bytes = na.code
   rto:vec = na.rt_offs
 
@@ -4173,6 +4349,7 @@ fn __na_emit_runtime_os (na:__UNative) // @effects(read,write,alloc,trap)
   __na_emit_file_write_new na
 
   // --- rid 46: __rt_cstr(x0=ptr, x1=len) -> x0=nul_terminated_ptr ---
+  if (__na_rt_take na 46) != 0
   rto[46] = bytes_len code
   arm64_stp_pre code 29 30 31 (-16)
   arm64_stp_pre code 19 20 31 (-16)
@@ -4190,8 +4367,10 @@ fn __na_emit_runtime_os (na:__UNative) // @effects(read,write,alloc,trap)
   arm64_ldp_post code 19 20 31 16
   arm64_ldp_post code 29 30 31 16
   arm64_ret code
+  end
 
   // --- rid 47: __rt_io_read_all(x0=fd) -> x0=UBytes* ---
+  if (__na_rt_take na 47) != 0
   rto[47] = bytes_len code
   arm64_stp_pre code 29 30 31 (-16)
   arm64_stp_pre code 19 20 31 (-16)
@@ -4219,8 +4398,10 @@ fn __na_emit_runtime_os (na:__UNative) // @effects(read,write,alloc,trap)
   arm64_ldp_post code 19 20 31 16
   arm64_ldp_post code 29 30 31 16
   arm64_ret code
+  end
 
   // --- rid 91: __rt_fd_open(x0=pp, x1=pl, x2=flags) -> x0=fd|-1 ---
+  if (__na_rt_take na 91) != 0
   rto[91] = bytes_len code
   j_fo0 = bytes_len code
   arm64_cbz code 0 0
@@ -4255,8 +4436,10 @@ fn __na_emit_runtime_os (na:__UNative) // @effects(read,write,alloc,trap)
   arm64_patch_b_cond code j_fo1 13 fo_err
   arm64_movn code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 48: __rt_file_read(x0=pp, x1=pl) -> x0=UBytes*|0 ---
+  if (__na_rt_take na 48) != 0
   rto[48] = bytes_len code
   j_fr0 = bytes_len code
   arm64_cbz code 0 0
@@ -4371,8 +4554,10 @@ fn __na_emit_runtime_os (na:__UNative) // @effects(read,write,alloc,trap)
   arm64_patch_b_cond code j_fr1 13 fr_z
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 49: __rt_file_write(x0=pp, x1=pl, x2=dp, x3=dl) -> x0=0|-1|755 ---
+  if (__na_rt_take na 49) != 0
   rto[49] = bytes_len code
   j_fw_p0 = bytes_len code
   arm64_cbz code 0 0
@@ -4494,8 +4679,10 @@ fn __na_emit_runtime_os (na:__UNative) // @effects(read,write,alloc,trap)
   arm64_patch_b_cond code j_fw_err 1 fw_ret_err
   arm64_movn code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 50: __rt_path_remove(x0=pp, x1=pl) -> x0=0|-1 ---
+  if (__na_rt_take na 50) != 0
   rto[50] = bytes_len code
   j_pr0 = bytes_len code
   arm64_cbz code 0 0
@@ -4554,8 +4741,10 @@ fn __na_emit_runtime_os (na:__UNative) // @effects(read,write,alloc,trap)
   arm64_patch_b_cond code j_pr1 13 pr_z
   arm64_movn code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 51: __rt_path_stat(x0=pp, x1=pl) -> x0=-1|-2|-3|size ---
+  if (__na_rt_take na 51) != 0
   rto[51] = bytes_len code
   j_ps0 = bytes_len code
   arm64_cbz code 0 0
@@ -4622,8 +4811,10 @@ fn __na_emit_runtime_os (na:__UNative) // @effects(read,write,alloc,trap)
   arm64_patch_b_cond code j_ps1 13 ps_z
   arm64_movn code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 52: __rt_file_size(x0=pp, x1=pl) -> x0=size|-1 ---
+  if (__na_rt_take na 52) != 0
   rto[52] = bytes_len code
   arm64_stp_pre code 29 30 31 (-16)
   __na_emit_bl na (-51)
@@ -4632,8 +4823,10 @@ fn __na_emit_runtime_os (na:__UNative) // @effects(read,write,alloc,trap)
   arm64_csel code 0 9 0 11
   arm64_ldp_post code 29 30 31 16
   arm64_ret code
+  end
 
   // --- rid 53: __rt_dir_list(x0=pp, x1=pl) -> x0=UBytes*|0 ---
+  if (__na_rt_take na 53) != 0
   rto[53] = bytes_len code
   j_dl0 = bytes_len code
   arm64_cbz code 0 0
@@ -4772,8 +4965,10 @@ fn __na_emit_runtime_os (na:__UNative) // @effects(read,write,alloc,trap)
   arm64_patch_b_cond code j_dl1 13 dl_z
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 54: __rt_env_get(x0=np, x1=nl) -> x0=UBytes*|0 ---
+  if (__na_rt_take na 54) != 0
   rto[54] = bytes_len code
   j_eg0 = bytes_len code
   arm64_cbz code 0 0
@@ -4845,8 +5040,10 @@ fn __na_emit_runtime_os (na:__UNative) // @effects(read,write,alloc,trap)
   arm64_patch_cbz code j_eg_end 10 eg_ret0
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 55: __rt_mem_cmp_ci(x0=a, x1=al, x2=b, x3=bl) -> x0=-1|0|1 ---
+  if (__na_rt_take na 55) != 0
   rto[55] = bytes_len code
   arm64_cmp_imm code 0 0
   arm64_csel code 1 31 1 0
@@ -4898,8 +5095,10 @@ fn __na_emit_runtime_os (na:__UNative) // @effects(read,write,alloc,trap)
   arm64_patch_b_cond code j_mci_gt2 12 mci_ret_gt
   arm64_movz code 0 1 0
   arm64_ret code
+  end
 
   // --- rid 56: __rt_clock_ns() -> x0=monotonic nanoseconds via CNTVCT_EL0/CNTFRQ_EL0 ---
+  if (__na_rt_take na 56) != 0
   rto[56] = bytes_len code
   arm64_mrs_cntvct code 9
   arm64_mrs_cntfrq code 10
@@ -4916,8 +5115,10 @@ fn __na_emit_runtime_os (na:__UNative) // @effects(read,write,alloc,trap)
   arm64_patch_cbz code j_clk0 10 (bytes_len code)
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 57: __rt_mem_count_u8(x0=ptr, x1=len, x2=byte) -> x0=count (64B+16B ARM64 NEON) ---
+  if (__na_rt_take na 57) != 0
   rto[57] = bytes_len code
   j_mcu0 = bytes_len code
   arm64_cbz code 0 0
@@ -5008,9 +5209,11 @@ fn __na_emit_runtime_os (na:__UNative) // @effects(read,write,alloc,trap)
   arm64_patch_b_cond code j_mcu1 13 mcu_z
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 58: __rt_mem_count_runs(x0=ptr, x1=len, x2=lut_ptr, x3=init_in) -> (runs<<1)|in_run ---
   // 32B-unrolled batched ARM64 NEON 256-bit `TBL` LUT classifier (`ext` + `bic` run-start transition) + 16B NEON + scalar tail.
+  if (__na_rt_take na 58) != 0
   rto[58] = bytes_len code
   arm64_cmp_imm code 3 0
   arm64_cset code 9 1
@@ -5121,9 +5324,11 @@ fn __na_emit_runtime_os (na:__UNative) // @effects(read,write,alloc,trap)
   arm64_patch_cbz code j_mcr2 2 mcr_z
   arm64_mov_reg code 0 9
   arm64_ret code
+  end
 
   // --- rid 59: __rt_mem_find_class(x0=ptr, x1=len, x2=lut_ptr) -> idx|-1 ---
   // 32B-unrolled ARM64 NEON 256-bit `TBL` LUT classifier + 16B NEON (`shrn`/`rbit`/`clz`) + scalar tail.
+  if (__na_rt_take na 59) != 0
   rto[59] = bytes_len code
   j_mfc0 = bytes_len code
   arm64_cbz code 0 0
@@ -5210,9 +5415,11 @@ fn __na_emit_runtime_os (na:__UNative) // @effects(read,write,alloc,trap)
   arm64_patch_b_cond code j_mfc_nf 10 mfc_nf
   arm64_movn code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 60: __rt_mem_count_class(x0=ptr, x1=len, x2=lut_ptr) -> count ---
   // 32B-unrolled batched ARM64 NEON 256-bit `TBL` LUT classifier + 16B NEON + scalar tail.
+  if (__na_rt_take na 60) != 0
   rto[60] = bytes_len code
   j_mcc0 = bytes_len code
   arm64_cbz code 0 0
@@ -5302,11 +5509,13 @@ fn __na_emit_runtime_os (na:__UNative) // @effects(read,write,alloc,trap)
   arm64_patch_cbz code j_mcc2 2 mcc_z
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 61: __rt_proc_exec(x0=cp, x1=cl, x2=out_h) -> x0=exit_code|-1 ---
   // Zero-`/bin/sh` direct `SYS_fork`+`SYS_execve`+`SYS_wait4` when `out_h == 0` and
   // command invokes an absolute binary path with no shell metacharacters; otherwise
   // falls back to `SYS_pipe` + `SYS_fork` + `SYS_execve("/bin/sh", ["-c", cmd])` + `SYS_wait4`.
+  if (__na_rt_take na 61) != 0
   rto[61] = bytes_len code
   j_pe_bad0 = bytes_len code
   arm64_cbz code 0 0
@@ -5739,6 +5948,7 @@ fn __na_emit_runtime_os (na:__UNative) // @effects(read,write,alloc,trap)
   arm64_patch_b_cond code j_pe_bad1 11 pe_bad
   arm64_movn code 0 0 0
   arm64_ret code
+  end
   return 0
 
 // Emits extended pure-ARM64 runtime helpers (rids 62..70):
@@ -5750,6 +5960,7 @@ fn __na_emit_runtime_ext (na:__UNative) // @effects(read,write,alloc)
 
   // --- rid 62: __rt_dir_list_typed(x0=pp, x1=pl) -> x0=UBytes*|0 ---
   // Emits lines `<kind>\t<name>\n` where kind is 'f'(DT_REG=8), 'd'(DT_DIR=4), 'l'(DT_LNK=10), '?'
+  if (__na_rt_take na 62) != 0
   rto[62] = bytes_len code
   j_dt0 = bytes_len code
   arm64_cbz code 0 0
@@ -5908,8 +6119,10 @@ fn __na_emit_runtime_ext (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_dt1 13 dt_z
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 67: __rt_map_cmp(x0=ent_a, x1=ent_b, x2=mode) -> x0 (<0, 0, >0) ---
+  if (__na_rt_take na 67) != 0
   rto[67] = bytes_len code
   arm64_stp_pre code 29 30 31 (-16)
   arm64_stp_pre code 19 20 31 (-16)
@@ -5957,8 +6170,10 @@ fn __na_emit_runtime_ext (na:__UNative) // @effects(read,write,alloc)
   arm64_ldp_post code 19 20 31 16
   arm64_ldp_post code 29 30 31 16
   arm64_ret code
+  end
 
   // --- rid 68: __rt_map_swap64(x0=ent_a, x1=ent_b) ---
+  if (__na_rt_take na 68) != 0
   rto[68] = bytes_len code
   for wi in 0..8
     wo = wi << 3
@@ -5968,8 +6183,10 @@ fn __na_emit_runtime_ext (na:__UNative) // @effects(read,write,alloc)
     arm64_str code 9 1 wo
   end
   arm64_ret code
+  end
 
   // --- rid 69: __rt_map_sift(x0=entries, x1=root, x2=end, x3=mode) ---
+  if (__na_rt_take na 69) != 0
   rto[69] = bytes_len code
   arm64_stp_pre code 29 30 31 (-16)
   arm64_stp_pre code 19 20 31 (-16)
@@ -6026,8 +6243,10 @@ fn __na_emit_runtime_ext (na:__UNative) // @effects(read,write,alloc)
   arm64_ldp_post code 19 20 31 16
   arm64_ldp_post code 29 30 31 16
   arm64_ret code
+  end
 
   // --- rid 63: __rt_map_sort(x0=m, x1=mode) -> 0 ---
+  if (__na_rt_take na 63) != 0
   rto[63] = bytes_len code
   j_mso_m0 = bytes_len code
   arm64_cbz code 0 0
@@ -6092,8 +6311,10 @@ fn __na_emit_runtime_ext (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_mso_le1 13 mso_ret
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 64: __rt_mem_crc32(x0=ptr, x1=len, x2=seed) -> x0=u32_crc ---
+  if (__na_rt_take na 64) != 0
   rto[64] = bytes_len code
   arm64_mvn_w code 9 2
   j_crc_p0 = bytes_len code
@@ -6162,9 +6383,12 @@ fn __na_emit_runtime_ext (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_crc_l0 13 crc_fin
   arm64_mvn_w code 0 9
   arm64_ret code
+  end
 
   // --- rid 70: __rt_sha256_compress(x0=st[8], x1=blk[64]) ---
+  if (__na_rt_take na 70) != 0
   rto[70] = bytes_len code
+  __na_ensure_sha256_k na
   if na.target_os == 0
     // Apple Silicon ARMv8 hardware SHA-256 (`sha256h`/`sha256h2`/`sha256su0`/`sha256su1`)
     // Fully unrolled 64 rounds; leaf function using caller-saved x9 and v0..v7, v16..v17 only.
@@ -6306,8 +6530,10 @@ fn __na_emit_runtime_ext (na:__UNative) // @effects(read,write,alloc)
     arm64_ldp_post code 29 30 31 16
     arm64_ret code
   end
+  end
 
   // --- rid 65: __rt_mem_sha256(x0=ptr, x1=len) -> x0=UBytes*(64 hex chars) ---
+  if (__na_rt_take na 65) != 0
   rto[65] = bytes_len code
   arm64_stp_pre code 29 30 31 (-16)
   arm64_stp_pre code 19 20 31 (-16)
@@ -6421,9 +6647,12 @@ fn __na_emit_runtime_ext (na:__UNative) // @effects(read,write,alloc)
   arm64_ldp_post code 19 20 31 16
   arm64_ldp_post code 29 30 31 16
   arm64_ret code
+  end
 
   // --- rid 92: __rt_mem_sha256_blocks(x0=st[8], x1=data, x2=nblocks) -> x0=0 ---
+  if (__na_rt_take na 92) != 0
   rto[92] = bytes_len code
+  __na_ensure_sha256_k na
   j_sb0 = bytes_len code
   arm64_cbz code 0 0
   j_sb1 = bytes_len code
@@ -6491,8 +6720,10 @@ fn __na_emit_runtime_ext (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_sb2 13 sb_done
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 66: __rt_mem_find(x0=hp, x1=hl, x2=np, x3=nl) -> x0=idx|-1 ---
+  if (__na_rt_take na 66) != 0
   rto[66] = bytes_len code
   j_mf_n0 = bytes_len code
   arm64_cbz code 3 0
@@ -6550,8 +6781,10 @@ fn __na_emit_runtime_ext (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_mf_nf 10 mfn_retm1
   arm64_movn code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 71: __rt_file_append(x0=pp, x1=pl, x2=dp, x3=dl) -> x0=0|-1 ---
+  if (__na_rt_take na 71) != 0
   rto[71] = bytes_len code
   j_fa_p0 = bytes_len code
   arm64_cbz code 0 0
@@ -6612,8 +6845,10 @@ fn __na_emit_runtime_ext (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_fa_l0 13 fa_err
   arm64_movn code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 72: __rt_dir_create(x0=pp, x1=pl) -> x0=0|-1 (recursive mkdir -p, mode 0755) ---
+  if (__na_rt_take na 72) != 0
   rto[72] = bytes_len code
   j_dc_p0 = bytes_len code
   arm64_cbz code 0 0
@@ -6684,8 +6919,10 @@ fn __na_emit_runtime_ext (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_dc_l0 13 dc_err
   arm64_movn code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 73: __rt_path_rename(x0=op, x1=ol, x2=np, x3=nl) -> x0=0|-1 ---
+  if (__na_rt_take na 73) != 0
   rto[73] = bytes_len code
   j_rn_0 = bytes_len code
   arm64_cbz code 0 0
@@ -6733,6 +6970,7 @@ fn __na_emit_runtime_ext (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_rn_3 13 rn_err
   arm64_movn code 0 0 0
   arm64_ret code
+  end
   return 0
 
 // Emits direct-syscall TCP socket setup helpers (rids 76..78: tcp_listen, tcp_accept, tcp_connect; macOS svc #0x80 + Linux svc #0).
@@ -6741,6 +6979,7 @@ fn __na_emit_runtime_tcp_sock (na:__UNative) // @effects(read,write,alloc)
   rto:vec = na.rt_offs
 
   // --- rid 76: __rt_tcp_listen(x0=port) -> x0=fd|-1 ---
+  if (__na_rt_take na 76) != 0
   rto[76] = bytes_len code
   arm64_stp_pre code 29 30 31 (-16)
   arm64_stp_pre code 19 20 31 (-16)
@@ -6810,8 +7049,10 @@ fn __na_emit_runtime_tcp_sock (na:__UNative) // @effects(read,write,alloc)
   arm64_ldp_post code 19 20 31 16
   arm64_ldp_post code 29 30 31 16
   arm64_ret code
+  end
 
   // --- rid 77: __rt_tcp_accept(x0=listen_fd) -> x0=client_fd|-2(EAGAIN)|-1(err) ---
+  if (__na_rt_take na 77) != 0
   rto[77] = bytes_len code
   arm64_stp_pre code 19 20 31 (-16)
   arm64_mov_reg code 19 0
@@ -6835,8 +7076,10 @@ fn __na_emit_runtime_tcp_sock (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_ta_ok 3 (bytes_len code)
   arm64_ldp_post code 19 20 31 16
   arm64_ret code
+  end
 
   // --- rid 78: __rt_tcp_connect(x0=ip_u32_be, x1=port) -> x0=fd|-1 ---
+  if (__na_rt_take na 78) != 0
   rto[78] = bytes_len code
   arm64_stp_pre code 19 20 31 (-16)
   arm64_stp_pre code 21 22 31 (-16)
@@ -6885,6 +7128,7 @@ fn __na_emit_runtime_tcp_sock (na:__UNative) // @effects(read,write,alloc)
   arm64_ldp_post code 21 22 31 16
   arm64_ldp_post code 19 20 31 16
   arm64_ret code
+  end
   return 0
 
 // Emits direct-syscall TCP I/O helpers (rids 79..81: tcp_read, tcp_write, tcp_close; macOS svc #0x80 + Linux svc #0).
@@ -6893,6 +7137,7 @@ fn __na_emit_runtime_tcp_io (na:__UNative) // @effects(read,write,alloc)
   rto:vec = na.rt_offs
 
   // --- rid 79: __rt_tcp_read(x0=fd, x1=buf:UBytes*, x2=max_len) -> x0=n_bytes|-1 ---
+  if (__na_rt_take na 79) != 0
   rto[79] = bytes_len code
   j_tr_null = bytes_len code
   arm64_cbz code 1 0
@@ -6930,8 +7175,10 @@ fn __na_emit_runtime_tcp_io (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_tr_zero 13 (bytes_len code)
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 80: __rt_tcp_write(x0=fd, x1=data:UBytes*) -> x0=n_bytes|-1 ---
+  if (__na_rt_take na 80) != 0
   rto[80] = bytes_len code
   j_tw_null = bytes_len code
   arm64_cbz code 1 0
@@ -6999,14 +7246,17 @@ fn __na_emit_runtime_tcp_io (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b_cond code j_tw_zero 13 (bytes_len code)
   arm64_movz code 0 0 0
   arm64_ret code
+  end
 
   // --- rid 81: __rt_tcp_close(x0=fd) -> x0=0|-1 ---
+  if (__na_rt_take na 81) != 0
   rto[81] = bytes_len code
   __na_emit_syscall na 6 57
   arm64_movz code 9 0 0
   arm64_movn code 10 0 0
   arm64_csel code 0 9 10 3
   arm64_ret code
+  end
   return 0
 
 // Emits direct-syscall non-blocking reactor helpers (rids 82..86: net_set_nonblock, net_poll_new, net_poll_add, net_poll_wait, net_poll_close; macOS kqueue svc #0x80 + Linux epoll svc #0).
@@ -7015,6 +7265,7 @@ fn __na_emit_runtime_net_poll (na:__UNative) // @effects(read,write,alloc)
   rto:vec = na.rt_offs
 
   // --- rid 82: __rt_net_set_nonblock(x0=fd) -> x0=0|-1 ---
+  if (__na_rt_take na 82) != 0
   rto[82] = bytes_len code
   arm64_stp_pre code 19 20 31 (-16)
   arm64_mov_reg code 19 0
@@ -7044,16 +7295,20 @@ fn __na_emit_runtime_net_poll (na:__UNative) // @effects(read,write,alloc)
   arm64_patch_b code j_nsnb_ok (bytes_len code)
   arm64_ldp_post code 19 20 31 16
   arm64_ret code
+  end
 
   // --- rid 83: __rt_net_poll_new() -> x0=poll_fd|-1 ---
+  if (__na_rt_take na 83) != 0
   rto[83] = bytes_len code
   arm64_movz code 0 0 0
   __na_emit_syscall na 362 20
   arm64_movn code 9 0 0
   arm64_csel code 0 0 9 3
   arm64_ret code
+  end
 
   // --- rid 84: __rt_net_poll_add(x0=poll_fd, x1=fd, x2=events_mask) -> x0=0|-1 ---
+  if (__na_rt_take na 84) != 0
   rto[84] = bytes_len code
   if na.target_os == 0
     arm64_stp_pre code 19 20 31 (-16)
@@ -7201,8 +7456,10 @@ fn __na_emit_runtime_net_poll (na:__UNative) // @effects(read,write,alloc)
     arm64_ldp_post code 19 20 31 16
     arm64_ret code
   end
+  end
 
   // --- rid 85: __rt_net_poll_wait(x0=poll_fd, x1=out_fds:vec, x2=out_ev:vec, x3=timeout_ms) -> x0=n_ready|-1 ---
+  if (__na_rt_take na 85) != 0
   rto[85] = bytes_len code
   arm64_stp_pre code 29 30 31 (-16)
   arm64_stp_pre code 19 20 31 (-16)
@@ -7343,14 +7600,17 @@ fn __na_emit_runtime_net_poll (na:__UNative) // @effects(read,write,alloc)
   arm64_ldp_post code 19 20 31 16
   arm64_ldp_post code 29 30 31 16
   arm64_ret code
+  end
 
   // --- rid 86: __rt_net_poll_close(x0=poll_fd) -> x0=0|-1 ---
+  if (__na_rt_take na 86) != 0
   rto[86] = bytes_len code
   __na_emit_syscall na 6 57
   arm64_movz code 9 0 0
   arm64_movn code 10 0 0
   arm64_csel code 0 9 10 3
   arm64_ret code
+  end
   return 0
 
 // Emits UltraTrace Tier-1 lock-free ring-buffer helpers (`rid 87..90`) when `--trace` is enabled.
@@ -7368,6 +7628,7 @@ fn __na_emit_runtime_trace (na:__UNative) // @effects(read,write,alloc)
 
   // --- rid 87: __rt_trace_rec_0(x16=TraceState*, x17=kind_sym) ---
   // Clobbers ONLY x14, x15, x16, x17! Preserves x0..x13, x19..x28, x29, x30.
+  if (__na_rt_take na 87) != 0
   rto[87] = bytes_len code
   arm64_ldr code 14 16 16
   arm64_add_imm code 15 14 1
@@ -7383,9 +7644,11 @@ fn __na_emit_runtime_trace (na:__UNative) // @effects(read,write,alloc)
   arm64_str code 31 14 16
   arm64_str code 31 14 24
   arm64_ret code
+  end
 
   // --- rid 88: __rt_trace_rec_2(x16=TraceState*, x17=kind_sym, x12=a0, x13=a1) ---
   // Clobbers ONLY x14, x15, x16, x17! Preserves x0..x13, x19..x28, x29, x30.
+  if (__na_rt_take na 88) != 0
   rto[88] = bytes_len code
   arm64_ldr code 14 16 16
   arm64_add_imm code 15 14 1
@@ -7401,8 +7664,10 @@ fn __na_emit_runtime_trace (na:__UNative) // @effects(read,write,alloc)
   arm64_str code 12 14 16
   arm64_str code 13 14 24
   arm64_ret code
+  end
 
   // --- rid 89: __rt_trace_exit_dump(x0=exit_code) -> noreturn SYS_exit ---
+  if (__na_rt_take na 89) != 0
   rto[89] = bytes_len code
   __na_trace_load_state na 16
   j_ex_raw = bytes_len code
@@ -7434,8 +7699,10 @@ fn __na_emit_runtime_trace (na:__UNative) // @effects(read,write,alloc)
   else
     elf_emit_exit_reg code 0
   end
+  end
 
   // --- rid 90: __rt_trace_init() -> sets [x28 + trace_off] if ULTRA_TRACE is non-empty ---
+  if (__na_rt_take na 90) != 0
   rto[90] = bytes_len code
   arm64_stp_pre code 29 30 31 (-16)
   arm64_stp_pre code 19 20 31 (-16)
@@ -7498,6 +7765,7 @@ fn __na_emit_runtime_trace (na:__UNative) // @effects(read,write,alloc)
   arm64_ldp_post code 19 20 31 16
   arm64_ldp_post code 29 30 31 16
   arm64_ret code
+  end
   return 0
 
 // Helper: emit `adrp rd, 0; add rd, rd, #0` and record GOT slot fixup (macOS __DATA_CONST __got[slot]).
@@ -7568,6 +7836,7 @@ fn __na_emit_runtime_threads (na:__UNative) // @effects(read,write,alloc)
   hdr_sz = na.hdr_sz
 
   // --- rid 102: __rt_cpu_count() -> x0 = logical CPU count (>= 1) ---
+  if (__na_rt_take na 102) != 0
   rto[102] = bytes_len code
   if na.target_os == 0
     // macOS ARM64: raw SYS_sysctl(202) with mib={CTL_HW=6, HW_NCPU=3}
@@ -7632,19 +7901,25 @@ fn __na_emit_runtime_threads (na:__UNative) // @effects(read,write,alloc)
     arm64_csel code 0 9 0 11
     arm64_ret code
   end
+  end
 
   if na.uses_threads == 0
     // Non-threaded binary: emit tiny safe stubs with ZERO GOT references (`nm -u` stays empty!).
+    if (__na_rt_take na 100) != 0
     rto[100] = bytes_len code
     arm64_movz code 0 0 0
     arm64_ret code
+    end
+    if (__na_rt_take na 101) != 0
     rto[101] = bytes_len code
     arm64_movn code 0 0 0
     arm64_ret code
+    end
     return 0
   end
 
   // --- Helper: __rt_thread_trampoline (entered by pthread_create on macOS OR SYS_clone child on Linux) ---
+  if (__na_rt_take na 100) != 0
   tramp_off = bytes_len code
   if na.target_os == 0
     arm64_stp_pre code 29 30 31 (-16)
@@ -7882,8 +8157,10 @@ fn __na_emit_runtime_threads (na:__UNative) // @effects(read,write,alloc)
   arm64_ldp_post code 19 20 31 16
   arm64_ldp_post code 29 30 31 16
   arm64_ret code
+  end
 
   // --- rid 101: __rt_thread_join(x0 = tid) -> x0 = result | -1 ---
+  if (__na_rt_take na 101) != 0
   rto[101] = bytes_len code
   arm64_stp_pre code 29 30 31 (-16)
   arm64_stp_pre code 19 20 31 (-16)
@@ -7964,6 +8241,7 @@ fn __na_emit_runtime_threads (na:__UNative) // @effects(read,write,alloc)
   arm64_ldp_post code 19 20 31 16
   arm64_ldp_post code 29 30 31 16
   arm64_ret code
+  end
   return 0
 
 fn __na_mov_reg (code:bytes, rd, rm) // @effects(read,write,alloc)
@@ -15486,11 +15764,8 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
     end
   end
 
-  // Emit 4B-aligned SHA-256 K[64] round constants table into rodata (256 bytes).
-  na.sha256_k_doff = bytes_len data
-  for ki in 0..64
-    __macho_u32_le data (const_get SHA256_K ki)
-  end
+  // SHA-256 K[64] is emitted lazily inside rto[70]/rto[92] only when SHA-256 is reachable.
+  na.sha256_k_doff = (-1)
 
   sd:bytes = u.str_data
   sdp = bytes_ptr sd
@@ -15508,22 +15783,15 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
     bytes_push_u8 data 0
   end
 
+  // Pre-compute whole-program call-graph reachability so `_start` skips the 64 MiB mmap slab
+  // for pure scalar/stack programs (saves both code bytes and a 4/16 KiB anonymous RSS page).
+  live_fn:vec = ultra_opt_dce u is_test
+  ultra_opt_range_env_live u live_fn
+  needs_slab = __na_live_needs_slab u live_fn is_test na.trace_mode na.uses_threads
+
   // 2. Emit _start (entry at code offset 0: Mach-O 0x400 / Linux ELF64 0x100):
-  //    Saves argc/argv/envp, mmaps 64 MiB virtual anonymous bump slab into x28, initializes global regs!
+  //    Saves argc/argv/envp, mmaps 64 MiB virtual anonymous bump slab into x28 (when needed), initializes global regs!
   code:bytes = na.code
-  if target_os == 0
-    // macOS LC_MAIN ABI: x0=argc, x1=argv, x2=envp
-    arm64_mov_reg code 19 0
-    arm64_mov_reg code 20 1
-    arm64_mov_reg code 21 2
-  else
-    // Linux AArch64 ELF64 _start ABI: [sp]=argc, sp+8=argv, argv+(argc+1)*8=envp
-    arm64_ldr code 19 31 0
-    arm64_add_imm code 20 31 8
-    arm64_add_imm code 9 19 1
-    arm64_lsl_imm code 9 9 3
-    arm64_add code 21 20 9
-  end
   slab_sz = 0x4000000
   hdr_extra = if na.trace_mode != 0 then 16 else 0 end
   // Append a private 32B zeroed temp state cell AFTER existing reg/trace fields.
@@ -15536,27 +15804,42 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
   if hdr_sz + 65536 > slab_sz
     slab_sz = ((hdr_sz + 0x4000000 + 16383) >> 14) << 14
   end
-  arm64_movz code 0 0 0
-  arm64_mov_imm64 code 1 slab_sz
-  arm64_movz code 2 3 0
-  if target_os == 0
-    arm64_movz code 3 0x1002 0
-  else
-    arm64_movz code 3 0x22 0
+  if needs_slab != 0
+    if target_os == 0
+      // macOS LC_MAIN ABI: x0=argc, x1=argv, x2=envp
+      arm64_mov_reg code 19 0
+      arm64_mov_reg code 20 1
+      arm64_mov_reg code 21 2
+    else
+      // Linux AArch64 ELF64 _start ABI: [sp]=argc, sp+8=argv, argv+(argc+1)*8=envp
+      arm64_ldr code 19 31 0
+      arm64_add_imm code 20 31 8
+      arm64_add_imm code 9 19 1
+      arm64_lsl_imm code 9 9 3
+      arm64_add code 21 20 9
+    end
+    arm64_movz code 0 0 0
+    arm64_mov_imm64 code 1 slab_sz
+    arm64_movz code 2 3 0
+    if target_os == 0
+      arm64_movz code 3 0x1002 0
+    else
+      arm64_movz code 3 0x22 0
+    end
+    arm64_movn code 4 0 0
+    arm64_movz code 5 0 0
+    __na_emit_syscall na 197 222
+    arm64_mov_reg code 28 0
+    arm64_mov_imm64 code 9 hdr_sz
+    arm64_add code 9 28 9
+    arm64_str code 9 28 0
+    arm64_mov_imm64 code 9 slab_sz
+    arm64_add code 9 28 9
+    arm64_str code 9 28 8
+    arm64_str code 19 28 24
+    arm64_str code 20 28 32
+    arm64_str code 21 28 40
   end
-  arm64_movn code 4 0 0
-  arm64_movz code 5 0 0
-  __na_emit_syscall na 197 222
-  arm64_mov_reg code 28 0
-  arm64_mov_imm64 code 9 hdr_sz
-  arm64_add code 9 28 9
-  arm64_str code 9 28 0
-  arm64_mov_imm64 code 9 slab_sz
-  arm64_add code 9 28 9
-  arm64_str code 9 28 8
-  arm64_str code 19 28 24
-  arm64_str code 20 28 32
-  arm64_str code 21 28 40
 
   rn:bytes = u.reg_names
   rno:vec = u.reg_name_off
@@ -15674,8 +15957,6 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
   end
 
   // 3. Emit reachable user functions (whole-program call-graph DCE).
-  live_fn:vec = ultra_opt_dce u is_test
-  ultra_opt_range_env_live u live_fn
   _lim_f = u.fn_count
   while (vec_len foffs) < _lim_f
     vec_push foffs 0
@@ -15711,34 +15992,54 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
     end
   end
 
-  // 4. Emit inline pure-ARM64 runtime routines (core, UltraMap, OS syscalls, extended helpers, TCP syscalls, UltraTrace).
-  __na_emit_runtime na
-  __na_emit_runtime_map na
-  __na_emit_runtime_os na
-  if target_os == 0
-    rto[96] = bytes_len code
-    emit_macos_arm64_execv code
-    // Separate public runtime entries select an operation of one shared core.
-    rto[97] = bytes_len code
-    arm64_movz code 5 0 0
-    arm64_b code 20
-    rto[98] = bytes_len code
-    arm64_movz code 5 1 0
-    arm64_b code 12
-    rto[99] = bytes_len code
-    arm64_movz code 5 2 0
-    arm64_b code 4
-    emit_macos_arm64_temp_artifact code
-  else
-    __na_emit_linux_execv na
-    __na_emit_linux_temp_artifact na
+  // 4. Emit ONLY transitively reachable inline pure-ARM64 runtime routines (exact fixpoint over `na.bl_fid`).
+  rt_need_a = array i64 104
+  rt_done_a = array i64 104
+  na.rt_need = rt_need_a
+  na.rt_done = rt_done_a
+  rt_scan_pos = 0
+  na.rt_changed = 1
+  while na.rt_changed != 0
+    na.rt_changed = 0
+    rt_scan_pos = __na_rt_scan_calls na rt_scan_pos
+    __na_emit_runtime na
+    __na_emit_runtime_map na
+    __na_emit_runtime_os na
+    if target_os == 0
+      if (__na_rt_take na 96) != 0
+        rto[96] = bytes_len code
+        emit_macos_arm64_execv code
+      end
+      // Separate public runtime entries select an operation of one shared core.
+      if (__na_rt_take_range na 97 99) != 0
+        rto[97] = bytes_len code
+        arm64_movz code 5 0 0
+        arm64_b code 20
+        rto[98] = bytes_len code
+        arm64_movz code 5 1 0
+        arm64_b code 12
+        rto[99] = bytes_len code
+        arm64_movz code 5 2 0
+        arm64_b code 4
+        emit_macos_arm64_temp_artifact code
+      end
+    else
+      __na_emit_linux_execv na
+      __na_emit_linux_temp_artifact na
+    end
+    __na_emit_runtime_ext na
+    __na_emit_runtime_tcp_sock na
+    __na_emit_runtime_tcp_io na
+    __na_emit_runtime_net_poll na
+    __na_emit_runtime_trace na
+    __na_emit_runtime_threads na
+    rt_scan_pos = __na_rt_scan_calls na rt_scan_pos
   end
-  __na_emit_runtime_ext na
-  __na_emit_runtime_tcp_sock na
-  __na_emit_runtime_tcp_io na
-  __na_emit_runtime_net_poll na
-  __na_emit_runtime_trace na
-  __na_emit_runtime_threads na
+
+  // Fail closed if a slab-free `_start` ever reached a slab-dependent runtime helper.
+  if needs_slab == 0 && (rt_done_a[1] != 0 || rt_done_a[24] != 0 || rt_done_a[25] != 0 || rt_done_a[27] != 0 || rt_done_a[30] != 0 || rt_done_a[31] != 0 || rt_done_a[54] != 0 || rt_done_a[97] != 0 || rt_done_a[98] != 0 || rt_done_a[99] != 0 || rt_done_a[100] != 0 || rt_done_a[101] != 0)
+    return 0
+  end
 
   // 5. Pad `code` so `data` (const i64 arrays) has exact alignment:
   //    macOS Mach-O: 8-byte aligned (text base 0x400); Linux ELF64: 16-byte aligned (text base 0x100).
@@ -15759,7 +16060,15 @@ fn __na_emit_native_arm64_os_trace_profile_ex (u:UltraEnv, is_test, target_os, t
   nbl = vec_len bo
   for bi in 0..nbl
     tf = bf[bi]
-    tgt = if tf >= 0 then foffs[tf] else rto[0 - tf] end
+    if tf < 0
+      rid = 0 - tf
+      if rid <= 0 || rid >= 104 || rt_done_a[rid] == 0
+        return 0
+      end
+      tgt = rto[rid]
+    else
+      tgt = foffs[tf]
+    end
     arm64_patch_bl code bo[bi] tgt
   end
 
