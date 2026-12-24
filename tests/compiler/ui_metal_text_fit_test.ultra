@@ -1,0 +1,249 @@
+// Visual QA Regression Tests for LIB-2 (CoreText fit/clip/multi-line), LIB-3 (Glass/Modal
+// Z-Order & Isolation), and LIB-5 (Geometric compact switch + radio dot indicators).
+// Runs cross-arch on macOS ARM64 (full Metal 1x & 2x GPU ink-bbox + modal glass proof)
+// and Linux x86-64 (headless SW geometric indicator & overlay band hierarchy proof).
+
+use std/gpu/metal
+use ui/core
+use ui/framebuffer
+use ui/gpu_abi
+use ui/event
+use ui/ui
+use ui/routing
+use ui/tokens/theme
+use ui/motion/spring
+use ui/kit/kit
+use ui/kit/controls
+use ui/kit/display
+use ui/kit/overlays
+use ui/app/scene
+use ui/platform/macos
+use ui/render/sw
+use ui/render/metal
+use ui/render/scene_metal
+
+fn __tf_mk_b (s: i64, l: i64) -> bytes effects(read,write,alloc)
+  b = bytes_new l; bytes_push b s l; return b
+end
+
+// Measure bright-ink horizontal bounding box [min_x, max_x] inside a scan region of `fb`.
+fn __tf_ink_bbox_x (fb: UiFramebuffer, sx0: i64, sy0: i64, sx1: i64, sy1: i64, min_luma: i64, out: i64[]) -> i64 effects(read,write)
+  lo = 999999; hi = -1; cnt = 0
+  x0 = if sx0 < 0 then 0 else sx0 end
+  y0 = if sy0 < 0 then 0 else sy0 end
+  x1 = if sx1 > fb.width then fb.width else sx1 end
+  y1 = if sy1 > fb.height then fb.height else sy1 end
+  for y in y0..y1
+    for x in x0..x1
+      c = ui_fb_get_pixel fb x y
+      r = ui_color_r c; g = ui_color_g c; b = ui_color_b c
+      luma = (r * 3 + g * 6 + b) / 10
+      if luma >= min_luma
+        if x < lo; lo = x; end
+        if x > hi; hi = x; end
+        cnt += 1
+      end
+    end
+  end
+  out[0] = lo; out[1] = hi; out[2] = cnt
+  return cnt
+end
+
+test lib5_geometric_compact_switch_and_radio_dot_centered
+  sc = ui_scene_new 240 120
+  ui_scene_set_theme_mode sc UI_THEME_DARK
+  ui_clock_step sc.clock 0.5
+  rads = vec_new 2
+  vec_push rads (__tf_mk_b "Fast" 4)
+  vec_push rads (__tf_mk_b "Safe" 4)
+
+  u = ui_scene_begin_frame sc
+  s = ui_style_tmp u; ui_style_set_pad s 12; s.gap = ui_pt 10
+  ui_col_begin u "root" 4 (ui_style u s) UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_kit_switch_compact u sc.motion sc.clock sc.cmds "sc" 2 1 1
+    ui_kit_radio_group u sc.cmds "rg" 2 rads 0 2
+  ui_col_end u
+  ui_scene_end_frame sc
+  ui_scene_render_sw sc
+
+  // Assert zero ASCII "O" or "*" text commands were emitted for compact switch / radio!
+  dl:UiSwDrawList = sc.dl
+  kd:vec = dl.cmd_kind; a0:vec = dl.cmd_aux0; a1:vec = dl.cmd_aux1
+  decl:UiDecl = sc.ui.decl
+  tbuf_p = bytes_ptr decl.text_buf
+  txt_cnt = 0
+  for i in 0..(vec_len kd)
+    if kd[i] == UI_CMD_TEXT
+      tl = a1[i]
+      if tl == 1
+        ch = ptr_read_u8 (tbuf_p + a0[i]) 0
+        assert (ch != 79) // not 'O'
+        assert (ch != 42) // not '*'
+      end
+      txt_cnt += 1
+    end
+  end
+  assert_eq txt_cnt 2 // Only "Fast" and "Safe" labels!
+
+  // Assert white circular thumb exists in compact switch [12..40, 12..28] and radio dot in [12..28, 38..54]
+  bb = array i64 3
+  sw_ink = __tf_ink_bbox_x sc.fb 12 12 40 28 220 bb
+  assert (sw_ink >= 50)
+  rd_ink = __tf_ink_bbox_x sc.fb 12 38 28 54 220 bb
+  assert (rd_ink >= 16)
+  // Radio dot must be horizontally centered inside [12..28] (center = 19.5..20.0)
+  mid2 = bb[0] + bb[1]
+  assert (mid2 >= 37 && mid2 <= 42)
+  return 0
+end
+
+test lib3_overlay_band_hierarchy_tooltip_below_modal
+  sc = ui_scene_new 320 220
+  ui_scene_set_theme_mode sc UI_THEME_DARK
+  th = ui_scene_theme sc
+  pop = ui_popover_new UI_SIDE_BOTTOM; pop.is_open = 1
+  tt = ui_tooltip_new 0.0 0.0; tt.visible = 1
+
+  u = ui_scene_begin_frame sc
+  ui_stack_begin u "vp" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_col_begin u "bg" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      if (ui_kit_popover_begin u th sc.layers pop "po" 2) != 0
+        ui_kit_text u "pt" 2 "Pop" 3 th.fg
+        ui_kit_popover_end u
+      end
+      ui_kit_tooltip u th sc.layers tt "tt" 2 "Tip" 3
+    ui_col_end u
+    ui_kit_dialog u sc.layers sc.cmds "dl" 2 1 "Modal" 5 "Body" 4 1 2
+  ui_stack_end u
+  ui_scene_end_frame sc
+  ui_build_draw_list sc.ui sc.dl th.bg
+
+  // Verify modal scrim is at overlay band 200 and tooltip is strictly below (< 200)!
+  bh:vec = sc.dl.band_head
+  assert (bh[256 + 200] >= 0) // modal scrim
+  assert (bh[256 + 205] >= 0) // modal card
+  assert (bh[256 + 196] >= 0) // tooltip moved below modal scrim!
+  assert_eq bh[256 + 230] (-1) // old above-modal tooltip band is gone!
+  return 0
+end
+
+test lib2_and_lib3_metal_coretext_ink_bbox_and_modal_glass_isolation
+  if (ui_macos_available) == 0 || (metal_available) == 0; return 0; end
+  mp = ui_macos_open
+  mr = ui_metal_render_open
+  if mp == 0 || mr == 0; return 0; end
+
+  // --- PART A (LIB-2): Measure rendered CoreText ink bbox at BOTH 1x and 2x ---
+  // Render DARK (32pt box), Cmd+G (40pt box), UL (16pt box), and multi-line text on dark canvas!
+  sc = ui_scene_new 260 120
+  ui_scene_set_theme_mode sc UI_THEME_DARK
+  th = ui_scene_theme sc
+  u = ui_scene_begin_frame sc
+  s_r = ui_style_tmp u; ui_style_set_pad s_r 16; s_r.gap = ui_pt 12
+  ui_col_begin u "root" 4 (ui_style u s_r) UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    s_row = ui_style_tmp u; s_row.gap = ui_pt 20; s_row.align = UI_ALIGN_CENTER
+    ui_row_begin u "r1" 2 (ui_style u s_row) UI_SIZE_HUG 0 UI_SIZE_HUG 0
+      s_t = ui_style_tmp u; s_t.text_color = ui_rgb 255 255 255
+      sid_t = ui_style u s_t
+      ui_text u "t1" 2 sid_t "DARK" 4
+      ui_text u "t2" 2 sid_t "Cmd+G" 5
+      ui_text u "t3" 2 sid_t "UL" 2
+    ui_row_end u
+    s_ml = ui_style_tmp u; s_ml.text_color = ui_rgb 255 255 255
+    ui_text u "ml" 2 (ui_style u s_ml) "Row1\nRow2" 9
+  ui_col_end u
+  ui_scene_end_frame sc
+  ui_build_draw_list sc.ui sc.dl th.bg
+
+  // Capture exact layout rects (x, y, w, h) for the 3 tight single-line labels
+  dl:UiSwDrawList = sc.dl
+  kd:vec = dl.cmd_kind; x0:vec = dl.cmd_x0; y0:vec = dl.cmd_y0; x1:vec = dl.cmd_x1; y1:vec = dl.cmd_y1
+  lx = array i64 4; ly = array i64 4; lw = array i64 4; lh = array i64 4
+  li = 0
+  for i in 0..(vec_len kd)
+    if kd[i] == UI_CMD_TEXT && li < 4
+      lx[li] = x0[i]; ly[li] = y0[i]; lw[li] = x1[i]; lh[li] = y1[i]
+      li += 1
+    end
+  end
+  assert_eq li 4
+
+  bb = array i64 3
+  for scl in 1..3
+    mr.atlas_x = 1; mr.atlas_y = 1; mr.atlas_row_h = 0
+    br = ui_scene_metal_open mp mr UI_SCENE_METAL_TEXT_CORETEXT (f32_from_i64 scl)
+    ui_scene_metal_encode br sc
+    fb = ui_fb_new (260 * scl) (120 * scl)
+    rc = ui_metal_render_offscreen mr br.fl fb
+    assert_eq rc UI_OK
+
+    // Check every tight label's rendered ink bbox stays strictly inside its layout box [x, x+w] (+1px AA)!
+    for k in 0..3
+      bx0 = lx[k] * scl; by0 = ly[k] * scl; bx1 = (lx[k] + lw[k]) * scl; by1 = (ly[k] + lh[k]) * scl
+      // Scan with generous +-8px horizontal search window to detect ANY overflow!
+      n_ink = __tf_ink_bbox_x fb (bx0 - 8 * scl) (by0 - 4 * scl) (bx1 + 8 * scl) (by1 + 4 * scl) 140 bb
+      assert (n_ink > 10)
+      assert (bb[0] >= (bx0 - 2 * scl))
+      assert (bb[1] <= (bx1 + 1 * scl))
+    end
+    // Check multi-line text rendered both lines (ink present in both top & bottom halves)!
+    ml_top = __tf_ink_bbox_x fb (lx[3] * scl - 2) (ly[3] * scl - 2) ((lx[3] + 80) * scl) ((ly[3] + 15) * scl) 140 bb
+    ml_bot = __tf_ink_bbox_x fb (lx[3] * scl - 2) ((ly[3] + 15) * scl) ((lx[3] + 80) * scl) ((ly[3] + 36) * scl) 140 bb
+    assert (ml_top > 5 && ml_bot > 5)
+    ui_scene_metal_close br
+  end
+
+  // --- PART B (LIB-3): Modal Glass Isolation (only dialog card frosted, no fullscreen glass, no overlay bleed) ---
+  sc2 = ui_scene_new 360 260
+  ui_scene_set_theme_mode sc2 UI_THEME_DARK
+  th2 = ui_scene_theme sc2
+  pop = ui_popover_new UI_SIDE_BOTTOM; pop.is_open = 1
+  tt = ui_tooltip_new 0.0 0.0; tt.visible = 1
+  u2 = ui_scene_begin_frame sc2
+  ui_stack_begin u2 "vp" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    s_p = ui_style_tmp u2; ui_style_set_pad s_p 12
+    ui_col_begin u2 "bg" 2 (ui_style u2 s_p) UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      if (ui_kit_popover_begin u2 th2 sc2.layers pop "po" 2) != 0
+        sp_t = ui_style_tmp u2; sp_t.text_color = ui_rgb 255 255 255; sp_t.overlay = 1; sp_t.draw_band = 185
+        ui_text u2 "pt" 2 (ui_style u2 sp_t) "BRIGHT_POPOVER" 14
+        ui_kit_popover_end u2
+      end
+      ui_kit_tooltip u2 th2 sc2.layers tt "tt" 2 "BRIGHT_TIP" 10
+    ui_col_end u2
+    ui_kit_dialog u2 sc2.layers sc2.cmds "dl" 2 1 "Modal" 5 "Glass Panel" 11 1 2
+  ui_stack_end u2
+  ui_scene_end_frame sc2
+
+  mr.atlas_x = 1; mr.atlas_y = 1; mr.atlas_row_h = 0
+  br2 = ui_scene_metal_open mp mr UI_SCENE_METAL_TEXT_CORETEXT 2.0f32
+  ui_scene_metal_set_frost_overlays br2 2
+  ui_scene_metal_encode br2 sc2
+
+  // Exactly 1 glass pass (ONLY the modal card — NEVER the fullscreen scrim, NEVER the OK/Cancel buttons!)
+  qp = bytes_ptr br2.fl.quads
+  glass_cnt = 0
+  for qi in 0..(br2.fl.quad_count)
+    off = qi * 80
+    qkind = ptr_read_u32 qp (off + 32)
+    if qkind == UI_QUAD_FROST || qkind == UI_QUAD_GLASS
+      glass_cnt += 1
+    end
+  end
+  assert_eq glass_cnt 1
+  fb2 = ui_fb_new 720 520
+  assert_eq (ui_metal_render_offscreen mr br2.fl fb2) UI_OK
+
+  // Verify viewport border pixel (2, 2) is dark dimmed (NO white fullscreen glass refraction border!)
+  edge_c = ui_fb_get_pixel fb2 2 2
+  edge_luma = ((ui_color_r edge_c) * 3 + (ui_color_g edge_c) * 6 + (ui_color_b edge_c)) / 10
+  assert (edge_luma < 40)
+
+  // Verify Popover region (top-left x=24..180, y=24..90) has ZERO bright un-dimmed white text bleeding through!
+  pop_bright = __tf_ink_bbox_x fb2 24 24 180 90 160 bb
+  assert_eq pop_bright 0
+
+  ui_scene_metal_close br2
+  ui_metal_render_close mr
+  ui_macos_close mp
+  return 0
+end

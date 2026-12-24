@@ -49,25 +49,20 @@ Defects in example files were fixed and re-captured; defects inside `lib/ui/**` 
 - **Fix**: Added a persistent content-deduplicated `styles: UiStyleTable` + pre-allocated scratch `tmp_style: UiStyle` to `UiMemoCache` (0 warm-frame heap allocations). On memo miss (`ui_end_memo`), each node's resolved `UiStyle` value is copied into `m.styles` by value. On memo hit (`ui_begin_memo`), each replayed node's `UiStyle` value is re-interned into the current frame's `u.styles` in O(1) with 0 heap allocs. Updated `ui_col_rev_begin` / `ui_row_rev_begin` to hash the container style's content (`ui_core_style_hash u style_id`) rather than raw arena index so style mutations invalidate cleanly and shifted frame indices never cause spurious misses.
 - **After (`ui_todo-dark-sw-1x.png`, BLAKE3 `011f6ba5a108...`)**: `"UltraLang Todo"` is crisp white `th.fg`, `"ACTIVE"` is a blue accent rounded pill, and `"ON"` is a green rounded switch with centered text; `ui_bench` `todo/sw/1x` holds **0 Alloc B/f | 0 FrameAllocs**; `tests/compiler/ui_visual_gallery_test.ultra` verifies bit-identical BLAKE3 between memoized and non-memoized renders across 4 frames with shifting style IDs plus style & prop invalidation.
 
-### LIB-2 (High) — Open (owned by `lib/ui/render/scene_metal.ultra`): CoreText `13pt` Helvetica overflows compact 8px-per-char layout boxes in `UiSceneMetalBridge`
-- **Location**: `lib/ui/render/scene_metal.ultra:59` (`__smb_ensure_coretext`, `13.0f32 * br.scale`), `lib/ui/render/scene_metal.ultra:136–185` (`__smb_emit_coretext`)
+### LIB-2 (High) — **FIXED**: CoreText `13pt` Helvetica overflows compact 8px-per-char layout boxes in `UiSceneMetalBridge`
+- **Location**: `lib/ui/render/scene_metal.ultra` (`__smb_ensure_ct_font`, `__smb_push_fitted_ct_glyph`, `__smb_emit_coretext_line`, `__smb_emit_coretext`)
 - **Visible in**: `docs/screenshots/ui_gallery-dark-metal-2x.png`, `docs/screenshots/ui_gallery-light-metal-2x.png`, `docs/screenshots/ui_gallery-dark-metal-1x.png`
-- **Symptom**: Layout (`ui_measure_text`) sizes boxes for the 8×16 monospace bitmap font, while `UiSceneMetalBridge` renders CoreText Helvetica at `13pt` without scaling/fitting to the layout width or clipping to the widget box:
-  - Header `"DARK"` pill: the `'K'` touches/clips the right edge of the blue capsule.
-  - Header `"Cmd+G"` kbd badge: the `'G'` clips right across the right border.
-  - Header `"UL"` avatar: `'U'`/`'L'` sits slightly right of center.
-  - `"Primary"` button: left-aligned with extra trailing space compared to `"Second"`/`"Danger"`.
-- **Suggested Fix**: Either measure CoreText advances in layout when CoreText is active, or pick a matching font size (~`11.5pt * scale`) and center/clip glyph quads within `[qx, qx + qw]` in `__smb_emit_coretext`.
+- **Fix Applied**: Sized CoreText Helvetica to `12.5pt * scale`, cached exact CoreText typographic advance `adv_pt = m.width / scale` alongside tight `bw = ceil(m.width) + 2` in the O(1) atlas cache (0 warm allocs), fit-scaled glyphs uniformly (`clamp(box_w / adv_pt, 0.72, 1.0)`) + clipped when exceeding the layout box `[x, y, max_w, max_h]`, centered short single-word pills/avatars (`max_w <= 48`) horizontally & vertically, and added multi-line `\n` splitting.
+- **Verification**: `tests/compiler/ui_metal_text_fit_test.ultra` (`lib2_and_lib3_metal_coretext_ink_bbox_and_modal_glass_isolation`) measures actual GPU-rendered ink bboxes at 1× and 2× for `"DARK"`, `"Cmd+G"`, `"UL"`, and `"Row1\nRow2"` and asserts zero overflow; visually confirmed clean margins in re-captured `ui_gallery-*-metal-{1x,2x}.png` and `ui_studio_*.png`.
 
-### LIB-3 (High): `ui_scene_metal_set_frost_overlays(_, 2)` blurs the modal backdrop and exposes lower-band overlays above the scrim
-- **Location**: `lib/ui/render/scene_metal.ultra:294–318` (`ui_scene_metal_encode`), `lib/ui/kit/overlays.ultra:137` (popover `band=180`), `:177` (menu `band=190`), `:253` (tooltip `band=230`), `:284` (toast `band=240`) vs `:68` (dialog backdrop `band=200`, card `band=210`)
+### LIB-3 (High) — **FIXED**: `ui_scene_metal_set_frost_overlays(_, 2)` blurs the modal backdrop and exposes lower-band overlays above the scrim
+- **Location**: `lib/ui/render/scene_metal.ultra` (`ui_scene_metal_encode`), `lib/ui/kit/overlays.ultra` (band hierarchy + `ui_kit_tooltip` moved `230/235 → 196/197`), `lib/ui/kit/kit.ultra` (`ui_kit_dialog` scrim moved `180 → 200`, card `200 → 205`)
 - **Visible in**: `docs/screenshots/ui_gallery-modal-glass-metal-2x.png`
-- **Symptom**: Two compounding issues appear when a modal dialog opens with `frost_overlays = 2`:
-  1. The fullscreen dialog scrim quad (`band = 200`, `layer = 1`) is itself translated into a full-viewport `ui_frame_push_glass` pass, causing the entire viewport edge to display a rectangular glass refraction border instead of just frosting the dialog card.
-  2. Non-modal overlays (`Popover` at `band=180`, `Menu` at `band=190`, `Tooltip` at `band=230`) sit in the same `UI_LAYER_OVERLAY` layer: `Tooltip` (`230`) and `Toast` (`240`) sit *above* the dialog (`210`), while `Popover` (`180`) and `Menu` (`190`) bleed sharply on top of the blurred backdrop because `ui_frame_push_glass` only captures/blurs `UI_LAYER_BASE` content (leaving overlay quads unblurred).
-- **Suggested Fix**:
-  1. Skip frost/glass promotion for fullscreen dim scrims (e.g. when `qw >= vp_w && qh >= vp_h`, or add a dedicated `UI_STYLE_GLASS` flag instead of promoting all `layer > 0` quads).
-  2. Reserve `UI_LAYER_MODAL` (above `UI_LAYER_OVERLAY`) for modal dialogs/scrims so popovers/menus/tooltips never render above or punch through an active modal scrim.
+- **Fix Applied**:
+  1. Codified strict overlay z-order (`180..199` non-modal transient overlays including Popover/Select/Menu/Tooltip; `200..219` Modal tier: band `200` scrim, band `205` card, band `208..210` text/buttons; `240..249` system toasts).
+  2. Never promote fullscreen dim scrims (`draw_band == 200` or viewport-sized) or small buttons (`< 96×44`) to `UI_QUAD_FROST` / `UI_QUAD_GLASS` — only sheet/dialog panels get the glass pass while the scrim stays a clean dark translucent dim.
+  3. When a modal is active (`band 200` present), hide non-modal overlays below modal z (`band < 200`) in `ui_scene_metal_encode` so Popover/Select/Menu/Tooltip never cut through the scrim.
+- **Verification**: `tests/compiler/ui_metal_text_fit_test.ultra` asserts `glass_cnt == 1` (card only), dark viewport edge pixel (`luma < 40`), and `0` un-dimmed bright Popover/Tooltip pixels above the scrim; visually confirmed in re-captured `ui_gallery-modal-glass-metal-2x.png`. (SW also now dims Tooltip behind the band-200 scrim automatically.)
 
 ### LIB-4 (Medium) — FIXED: HiDPI blur undersampling & scale handling in Metal separable Gaussian
 - **Location**: `lib/ui/render/shaders_msl.ultra` (`gauss_sep`, `blur_h_fs`, `blur_v_fs`)
@@ -78,8 +73,8 @@ Defects in example files were fixed and re-captured; defects inside `lib/ui/**` 
   - Live `ui_metal_hello` frosted green right-edge 90→10% width: **12 phys px (12.00 logical pt)** at 1× vs **22 phys px (11.00 logical pt)** at 2×.
   - Cross-backend comparison: neither `lib/ui/render/sw.ultra` nor `lib/ui/render/vulkan.ultra` / `shaders_spirv.ultra` implements a backdrop Gaussian blur shader (`UI_QUAD_FROST` / `UI_QUAD_GLASS` are Metal-only today), so there is no SW/Vulkan radius discrepancy.
 
-### LIB-5 (Medium) — Open (owned by `lib/ui/kit/controls.ultra`): `ui_kit_switch_compact` renders `"O"` instead of a circular thumb indicator, and `ui_kit_radio_group` renders `"*"`
-- **Location**: `lib/ui/kit/controls.ultra` (`ui_kit_switch_compact`, `ui_kit_radio_group`)
-- **Visible in**: `docs/screenshots/ui_gallery-dark-metal-2x.png`, `docs/screenshots/ui_gallery-light-metal-2x.png`
-- **Symptom**: Using ASCII `"O"` and `"*"` as glyphs inside rounded shapes looks noticeably off-center under proportional CoreText (`"*"` sits near the top of the radio circle, `"O"` is off-center in the compact switch).
-- **Suggested Fix**: Render inner rounded quad dots (`radius = h/2`) for the compact switch thumb and selected radio dot so they stay geometrically centered across SW, Metal CoreText, and Vulkan.
+### LIB-5 (Medium) — **FIXED**: `ui_kit_switch_compact` renders `"O"` instead of a circular thumb indicator, and `ui_kit_radio_group` renders `"*"`
+- **Location**: `lib/ui/kit/controls.ultra` (`ui_kit_switch_compact`, `ui_kit_radio_row`)
+- **Visible in**: `docs/screenshots/ui_gallery-dark-metal-2x.png`, `docs/screenshots/ui_gallery-light-metal-2x.png`, `examples/ui_studio/screenshots/studio_dark.png`
+- **Fix Applied**: Replaced `"O"`/`"."` in `ui_kit_switch_compact` with a `28×16` capsule pill + spring-animated `10×10` circular white thumb (`radius = 5`), and replaced `"*"` in `ui_kit_radio_row` with a `16×16` circular ring (`radius = 8`) + pixel-centered `6×6` circular white inner dot (`radius = 3`, offset `5,5`).
+- **Verification**: `tests/compiler/ui_metal_text_fit_test.ultra` (`lib5_geometric_compact_switch_and_radio_dot_centered`) verifies zero `"O"`/`"*"` text commands and centered white dot geometry across SW and Metal 1×/2×; visually confirmed in re-captured `ui_gallery` and `ui_studio` screenshots.
