@@ -14104,6 +14104,134 @@ fn __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) // @effects(read,write,alloc,trap)
             pc_offs[idx] = bytes_len code
           end
           did_loop_idiom = 1
+        elif lk == (TP_IDIOM_BYTE_ARR_MAX)
+          // Idiom 3D: branchless `cmov` DP max loop (`q42 lis`, etc.) guarded by `0 <= j && e <= dp_max_el`
+          cmp_op = tp_li_op[idx]
+          ptr_s = tp_li_arr[idx]
+          val_s = tp_li_aux[idx]
+          vv_s = tp_li_aux2[idx]
+          dp_s = tp_li_aux3[idx]
+          dp_max_el = 0
+          if n_stack_arr > 0 && def_cnt[dp_s] == 1
+            for sai in 0..idx
+              if stack_arr_sz[sai] > 0
+                raw_s = cv[start_pc + (sai << 2) + 1]
+                if raw_s == dp_s || (sai + 1 < idx && cv[start_pc + ((sai + 1) << 2)] == 2 && cv[start_pc + ((sai + 1) << 2) + 2] == raw_s && cv[start_pc + ((sai + 1) << 2) + 1] == dp_s)
+                  dp_max_el = stack_arr_sz[sai] >> 3
+                  break
+                end
+              end
+            end
+          end
+          if dp_max_el > 0
+            cc_s = if cmp_op == 8 then (X64_CC_E) elif cmp_op == 9 then (X64_CC_NE) elif cmp_op == 10 then (X64_CC_L) elif cmp_op == 11 then (X64_CC_LE) elif cmp_op == 12 then (X64_CC_G) else (X64_CC_GE) end
+            inv_cc = cc_s ^ 1
+            __nx_load_into nx (X64_RCX) j_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            __nx_load_into nx (X64_RDX) e_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_sub_rr code (X64_RDX) (X64_RCX)
+            x64_cmp_ri32 code (X64_RDX) 0
+            j_dm_done = x64_jcc_rel32 code (X64_CC_LE) 0
+
+            // Load val_s -> XMM0, vv_s -> XMM1, push (ptr + j), compute RAX = dp + j*8
+            if skip_const[val_s] != 0 && const_def_idx[val_s] >= 0 && cv[start_pc + (const_def_idx[val_s] << 2)] == 1
+              __nx_mov_ri code (X64_RAX) cv[start_pc + (const_def_idx[val_s] << 2) + 2]
+            else
+              __nx_load_into nx (X64_RAX) val_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            end
+            x64_movq_xmm_r64 code 0 (X64_RAX)
+            __nx_load_into nx (X64_RAX) vv_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_movq_xmm_r64 code 1 (X64_RAX)
+            __nx_load_into nx (X64_RAX) ptr_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_add_rr code (X64_RAX) (X64_RCX)
+            x64_push_r code (X64_RAX)
+            __nx_load_into nx (X64_RAX) dp_s (-1) const_seen const_val const_gen reg_of_slot slot_off
+            x64_push_r code (X64_R8)
+            x64_push_r code (X64_R9)
+            x64_push_r code (X64_R10)
+            x64_push_r code (X64_R11)
+            x64_mov_rr code (X64_R8) (X64_RCX)
+            x64_shl_imm code (X64_R8) 3
+            x64_add_rr code (X64_R8) (X64_RAX)
+            x64_load_i64 code (X64_R9) (X64_RSP) 32
+            x64_movq_r64_xmm code (X64_R10) 0
+            x64_movq_r64_xmm code (X64_R11) 1
+
+            // Guard `0 <= j && (j + cnt) <= dp_max_el` before speculating dp[j]
+            x64_cmp_ri32 code (X64_RCX) 0
+            j_dm_negj = x64_jcc_rel32 code (X64_CC_L) 0
+            x64_mov_rr code (X64_RAX) (X64_RCX)
+            x64_add_rr code (X64_RAX) (X64_RDX)
+            x64_cmp_ri32 code (X64_RAX) dp_max_el
+            j_dm_oob = x64_jcc_rel32 code (X64_CC_G) 0
+
+            // Fast path: 100% branchless `cmov` inner loop (zero mispredictions on unpredictable data!)
+            dm_flp = bytes_len code
+            x64_load_u8 code (X64_RAX) (X64_R9) 0
+            x64_load_i64 code (X64_RCX) (X64_R8) 0
+            x64_add_ri32 code (X64_RCX) 1
+            x64_cmp_rr code (X64_RCX) (X64_R11)
+            x64_cmovcc code (X64_CC_LE) (X64_RCX) (X64_R11)
+            x64_cmp_rr code (X64_RAX) (X64_R10)
+            x64_cmovcc code cc_s (X64_R11) (X64_RCX)
+            x64_add_ri32 code (X64_R9) 1
+            x64_add_ri32 code (X64_R8) 8
+            x64_sub_ri32 code (X64_RDX) 1
+            j_dm_fb = x64_jcc_rel32 code (X64_CC_NE) 0
+            x64_patch_rel32 code j_dm_fb dm_flp
+            j_dm_fdone = x64_jmp_rel32 code 0
+
+            // Slow path (j < 0 || e > dp_max_el): non-speculating scalar fallback
+            dm_slow = bytes_len code
+            x64_patch_rel32 code j_dm_negj dm_slow
+            x64_patch_rel32 code j_dm_oob dm_slow
+            dm_slp = bytes_len code
+            x64_load_u8 code (X64_RAX) (X64_R9) 0
+            x64_cmp_rr code (X64_RAX) (X64_R10)
+            j_dm_skip = x64_jcc_rel32 code inv_cc 0
+            x64_load_i64 code (X64_RCX) (X64_R8) 0
+            x64_add_ri32 code (X64_RCX) 1
+            x64_cmp_rr code (X64_RCX) (X64_R11)
+            x64_cmovcc code (X64_CC_G) (X64_R11) (X64_RCX)
+            x64_patch_rel32 code j_dm_skip (bytes_len code)
+            x64_add_ri32 code (X64_R9) 1
+            x64_add_ri32 code (X64_R8) 8
+            x64_sub_ri32 code (X64_RDX) 1
+            j_dm_sb = x64_jcc_rel32 code (X64_CC_NE) 0
+            x64_patch_rel32 code j_dm_sb dm_slp
+
+            dm_epil = bytes_len code
+            x64_patch_rel32 code j_dm_fdone dm_epil
+            x64_mov_rr code (X64_RAX) (X64_R11)
+            x64_pop_r code (X64_R11)
+            x64_pop_r code (X64_R10)
+            x64_pop_r code (X64_R9)
+            x64_pop_r code (X64_R8)
+            x64_add_ri32 code (X64_RSP) 8
+            if reg_of_slot[vv_s] >= 0
+              __nx_mov_rr code reg_of_slot[vv_s] (X64_RAX)
+            else
+              x64_store_i64 code (X64_RBP) slot_off[vv_s] (X64_RAX)
+            end
+            re_dm = __nx_load_op_ro nx e_s (X64_RAX) (-1) const_seen const_val const_gen reg_of_slot slot_off
+            if reg_of_slot[j_s] >= 0
+              __nx_mov_rr code reg_of_slot[j_s] re_dm
+            else
+              x64_store_i64 code (X64_RBP) slot_off[j_s] re_dm
+            end
+            x64_patch_rel32 code j_dm_done (bytes_len code)
+            cache_slot = -1
+            __nx_st_clear nx
+            const_gen += 1
+            const_seen[j_s] = 0
+            const_seen[vv_s] = 0
+            nn_gen[j_s] = 0
+            nn_gen[vv_s] = 0
+            while idx < (li_exit - 1)
+              pc += 4; idx += 1
+              pc_offs[idx] = bytes_len code
+            end
+            did_loop_idiom = 1
+          end
         end
       end
     end
