@@ -1,0 +1,520 @@
+// UltraLang UI Toolkit — Multi-Window UiRunner, UiPlatformDriver & UiFakeRunner (RFD0033 M4)
+// Pure headless UltraLang (zero OS FFI):
+// - `UiPlatformDriver`: platform host vtable implemented by `platform/macos.ultra`,
+//   `platform/linux.ultra`, and headless `UiFakeRunner` (zero coupling to OS FFI!)
+// - `UiRunner`: multi-window event loop & session coordinator:
+//   * Per-window `UiScene` + `UiLayerPlan` (independent modal HitFloor per window!)
+//   * Active window / focus activation tracking
+//   * Recurring (`every`) and one-shot (`at`) timers on virtual monotonic clock
+//   * File-descriptor (`fd`) watcher registration & readiness dispatch
+//   * Redraw scheduling (`dirty` flags per window) + `on_close`/`on_quit` lifecycle
+//   * Cross-window drag/overlay & `UiMorphSnapshot` binary handoff channel!
+// - `UiFakeRunner`: headless multi-window driver backed by N `UiFakeShell`s
+
+use ui/core
+use ui/event
+use ui/framebuffer
+use ui/routing
+use ui/motion/spring
+use ui/motion/morph
+use ui/app/scene
+use ui/inspect/fake_shell
+
+const UI_FD_READ  = 1
+const UI_FD_WRITE = 2
+
+const UI_RUNNER_EVT_CLOSE   = 1
+const UI_RUNNER_EVT_FOCUS   = 2
+const UI_RUNNER_EVT_TIMER   = 3
+const UI_RUNNER_EVT_FD      = 4
+const UI_RUNNER_EVT_QUIT    = 5
+const UI_RUNNER_EVT_HANDOFF = 6
+
+// ---- Platform Host Seam (`UiPlatformDriver`) ----
+// Implemented by `platform/macos.ultra`, `platform/linux.ultra`, and `UiFakeRunner`.
+struct UiPlatformDriver
+  ctx:             i64   // opaque driver state
+  open_window_fn:  i64   // fn(ctx:i64, slot:UiWindowSlot) -> i64 (host_h)
+  close_window_fn: i64   // fn(ctx:i64, host_h:i64) -> i64
+  poll_events_fn:  i64   // fn(ctx:i64, host_h:i64, out_q:UiEventQueue) -> i64
+  present_fb_fn:   i64   // fn(ctx:i64, host_h:i64, fb:UiFramebuffer) -> i64
+  set_title_fn:    i64   // fn(ctx:i64, host_h:i64, title:bytes) -> i64
+  wake_fn:         i64   // fn(ctx:i64) -> i64
+end
+
+struct UiWindowSlot
+  win_id:         i64
+  host_h:         i64    // platform handle returned by open_window_fn
+  title:          bytes
+  width:          i64
+  height:         i64
+  alive:          i64
+  dirty:          i64
+  active:         i64
+  scene:          UiScene
+  pending_events: UiEventQueue
+  frames_drawn:   i64
+end
+
+struct UiRunnerTimer
+  id:          i64
+  tag:         i64
+  due_ms:      i64
+  interval_ms: i64       // 0 = one-shot (`at`), >0 = repeating (`every`)
+  active:      i64
+end
+
+struct UiRunnerFdWatch
+  fd:     i64
+  events: i64            // UI_FD_READ | UI_FD_WRITE
+  tag:    i64
+  active: i64
+end
+
+struct UiDragHandoff
+  active:       i64
+  src_win_id:   i64
+  dst_win_id:   i64
+  payload_tag:  i64
+  payload_arg:  i64
+  morph_blob:   bytes    // serialized UiMorphSnapshot for shared-element handoff!
+end
+
+struct UiRunner
+  driver:          UiPlatformDriver
+  windows:         vec   // vec<UiWindowSlot>
+  next_win_id:     i64
+  active_win_id:   i64
+  timers:          vec   // vec<UiRunnerTimer>
+  next_timer_id:   i64
+  fd_watches:      vec   // vec<UiRunnerFdWatch>
+  now_ms:          i64
+  quit_requested:  i64
+  handoff:         UiDragHandoff
+  // Lifecycle event log for declarative `on_close`/`on_change`/`on_quit` handling
+  log_kind:        vec   // UI_RUNNER_EVT_*
+  log_win:         vec
+  log_tag:         vec
+  log_arg:         vec
+end
+
+fn ui_runner_new (drv: UiPlatformDriver) -> UiRunner effects(read,write,alloc)
+  r = alloc UiRunner
+  r.driver        = drv
+  r.windows       = vec_new 8
+  r.next_win_id   = 1
+  r.active_win_id = 0
+  r.timers        = vec_new 8
+  r.next_timer_id = 1
+  r.fd_watches    = vec_new 8
+  r.now_ms        = 0
+  r.quit_requested = 0
+  ho = alloc UiDragHandoff
+  ho.active = 0; ho.src_win_id = 0; ho.dst_win_id = 0
+  ho.payload_tag = 0; ho.payload_arg = 0; ho.morph_blob = bytes_new 0
+  r.handoff  = ho
+  r.log_kind = vec_new 16; r.log_win = vec_new 16
+  r.log_tag  = vec_new 16; r.log_arg = vec_new 16
+  return r
+end
+
+fn __ui_runner_log (r: UiRunner, kind: i64, win_id: i64, tag: i64, arg: i64) -> i64 effects(read,write,alloc)
+  vec_push r.log_kind kind; vec_push r.log_win win_id
+  vec_push r.log_tag tag; vec_push r.log_arg arg
+  return vec_len r.log_kind
+end
+
+fn ui_runner_clear_log (r: UiRunner) -> i64 effects(read,write)
+  vec_clear r.log_kind; vec_clear r.log_win
+  vec_clear r.log_tag; vec_clear r.log_arg
+  return 0
+end
+
+// Open a new window in `UiRunner`; returns `win_id` (>= 1).
+fn ui_runner_open_window (r: UiRunner, title_p: i64, title_l: i64, w: i64, h: i64) -> i64 effects(read,write,alloc)
+  wid = r.next_win_id
+  r.next_win_id = wid + 1
+  slot = alloc UiWindowSlot
+  slot.win_id = wid
+  slot.width  = if w > 0 then w else 320 end
+  slot.height = if h > 0 then h else 240 end
+  slot.title  = bytes_new title_l
+  for i in 0..title_l; bytes_push_u8 slot.title (ptr_read_u8 title_p i); end
+  slot.alive  = 1
+  slot.dirty  = 1
+  slot.active = 0
+  slot.scene  = ui_scene_new slot.width slot.height
+  slot.pending_events = ui_event_queue_new
+  slot.frames_drawn   = 0
+
+  drv:UiPlatformDriver = r.driver
+  if drv != 0 && drv.open_window_fn != 0
+    slot.host_h = call_ind drv.open_window_fn drv.ctx slot
+  else
+    slot.host_h = wid
+  end
+  vec_push r.windows slot
+  ui_runner_focus_window r wid
+  return wid
+end
+
+fn ui_runner_find_window (r: UiRunner, win_id: i64) -> UiWindowSlot effects(read)
+  ws:vec = r.windows
+  for i in 0..(vec_len ws)
+    w:UiWindowSlot = ws[i]
+    if w.win_id == win_id && w.alive != 0; return w; end
+  end
+  return 0
+end
+
+fn ui_runner_alive_count (r: UiRunner) -> i64 effects(read)
+  ws:vec = r.windows
+  cnt = 0
+  for i in 0..(vec_len ws)
+    w:UiWindowSlot = ws[i]
+    if w.alive != 0; cnt += 1; end
+  end
+  return cnt
+end
+
+fn ui_runner_focus_window (r: UiRunner, win_id: i64) -> i64 effects(read,write,alloc)
+  ws:vec = r.windows
+  found = 0
+  for i in 0..(vec_len ws)
+    w:UiWindowSlot = ws[i]
+    if w.alive != 0 && w.win_id == win_id
+      w.active = 1
+      found = 1
+    else
+      w.active = 0
+    end
+  end
+  if found != 0
+    r.active_win_id = win_id
+    __ui_runner_log r UI_RUNNER_EVT_FOCUS win_id 0 0
+  end
+  return found
+end
+
+fn ui_runner_close_window (r: UiRunner, win_id: i64) -> i64 effects(read,write,alloc)
+  w = ui_runner_find_window r win_id
+  if w == 0; return 0; end
+  w.alive = 0; w.active = 0
+  drv:UiPlatformDriver = r.driver
+  if drv != 0 && drv.close_window_fn != 0
+    call_ind drv.close_window_fn drv.ctx w.host_h
+  end
+  __ui_runner_log r UI_RUNNER_EVT_CLOSE win_id 0 0
+  if r.active_win_id == win_id
+    r.active_win_id = 0
+    ws:vec = r.windows
+    for i in 0..(vec_len ws)
+      ow:UiWindowSlot = ws[i]
+      if ow.alive != 0
+        ui_runner_focus_window r ow.win_id
+        break
+      end
+    end
+  end
+  if (ui_runner_alive_count r) == 0
+    r.quit_requested = 1
+    __ui_runner_log r UI_RUNNER_EVT_QUIT 0 0 0
+  end
+  return 1
+end
+
+fn ui_runner_mark_dirty (r: UiRunner, win_id: i64) -> i64 effects(read,write)
+  w = ui_runner_find_window r win_id
+  if w == 0; return 0; end
+  w.dirty = 1
+  return 1
+end
+
+fn ui_runner_set_title (r: UiRunner, win_id: i64, title_p: i64, title_l: i64) -> i64 effects(read,write,alloc)
+  w = ui_runner_find_window r win_id
+  if w == 0; return 0; end
+  bytes_clear w.title
+  for i in 0..title_l; bytes_push_u8 w.title (ptr_read_u8 title_p i); end
+  drv:UiPlatformDriver = r.driver
+  if drv != 0 && drv.set_title_fn != 0
+    call_ind drv.set_title_fn drv.ctx w.host_h w.title
+  end
+  return 1
+end
+
+// ---- Timers (`every` / `at`) & File-Descriptor Watchers (`fd`) ----
+
+fn ui_runner_every (r: UiRunner, interval_ms: i64, tag: i64) -> i64 effects(read,write,alloc)
+  tid = r.next_timer_id
+  r.next_timer_id = tid + 1
+  t = alloc UiRunnerTimer
+  t.id = tid; t.tag = tag
+  t.interval_ms = if interval_ms > 0 then interval_ms else 1 end
+  t.due_ms = r.now_ms + t.interval_ms
+  t.active = 1
+  vec_push r.timers t
+  return tid
+end
+
+fn ui_runner_at (r: UiRunner, due_ms: i64, tag: i64) -> i64 effects(read,write,alloc)
+  tid = r.next_timer_id
+  r.next_timer_id = tid + 1
+  t = alloc UiRunnerTimer
+  t.id = tid; t.tag = tag
+  t.interval_ms = 0
+  t.due_ms = due_ms
+  t.active = 1
+  vec_push r.timers t
+  return tid
+end
+
+fn ui_runner_cancel_timer (r: UiRunner, tid: i64) -> i64 effects(read,write)
+  ts:vec = r.timers
+  for i in 0..(vec_len ts)
+    t:UiRunnerTimer = ts[i]
+    if t.id == tid && t.active != 0
+      t.active = 0
+      return 1
+    end
+  end
+  return 0
+end
+
+fn ui_runner_watch_fd (r: UiRunner, fd: i64, events: i64, tag: i64) -> i64 effects(read,write,alloc)
+  w = alloc UiRunnerFdWatch
+  w.fd = fd; w.events = events; w.tag = tag; w.active = 1
+  vec_push r.fd_watches w
+  return vec_len r.fd_watches
+end
+
+fn ui_runner_notify_fd_ready (r: UiRunner, fd: i64, revents: i64) -> i64 effects(read,write,alloc)
+  fws:vec = r.fd_watches
+  fired = 0
+  for i in 0..(vec_len fws)
+    fw:UiRunnerFdWatch = fws[i]
+    if fw.active != 0 && fw.fd == fd && (fw.events & revents) != 0
+      __ui_runner_log r UI_RUNNER_EVT_FD 0 fw.tag revents
+      fired += 1
+    end
+  end
+  return fired
+end
+
+// ---- Cross-Window Drag / Overlay & MorphSnapshot Binary Handoff ----
+
+fn ui_runner_begin_handoff (r: UiRunner, src_win_id: i64, payload_tag: i64, payload_arg: i64, bufs: UiFrameBuffers) -> i64 effects(read,write,alloc)
+  src = ui_runner_find_window r src_win_id
+  if src == 0; return 0; end
+  snap = ui_morph_capture src_win_id src.scene.ui bufs r.now_ms
+  blob = ui_morph_encode snap
+  ho:UiDragHandoff = r.handoff
+  ho.active = 1; ho.src_win_id = src_win_id; ho.dst_win_id = 0
+  ho.payload_tag = payload_tag; ho.payload_arg = payload_arg
+  ho.morph_blob = blob
+  return bytes_len blob
+end
+
+// Complete cross-window handoff into `dst_win_id`; returns decoded `UiMorphSnapshot`!
+fn ui_runner_complete_handoff (r: UiRunner, dst_win_id: i64) -> UiMorphSnapshot effects(read,write,alloc)
+  ho:UiDragHandoff = r.handoff
+  if ho.active == 0; return 0; end
+  dst = ui_runner_find_window r dst_win_id
+  if dst == 0; return 0; end
+  ho.dst_win_id = dst_win_id
+  ho.active = 0
+  dst.dirty = 1
+  __ui_runner_log r UI_RUNNER_EVT_HANDOFF dst_win_id ho.payload_tag ho.payload_arg
+  return ui_morph_decode ho.morph_blob
+end
+
+// ---- Multi-Window Pump Step (`ui_runner_step`) ----
+// 1. Advances monotonic clock by `dt_ms` and fires due `every`/`at` timers + per-window scene ticks.
+// 2. Polls platform events per alive window via `driver.poll_events_fn`, dispatches into
+//    each window's independent `UiScene`, handles `UI_EVT_CLOSE`/`UI_EVT_QUIT`.
+// 3. Presents dirty windows via `driver.present_fb_fn`.
+fn ui_runner_step (r: UiRunner, dt_ms: i64) -> i64 effects(read,write,alloc)
+  if dt_ms > 0
+    r.now_ms = r.now_ms + dt_ms
+  end
+  // 1. Fire due timers
+  ts:vec = r.timers
+  for i in 0..(vec_len ts)
+    t:UiRunnerTimer = ts[i]
+    if t.active != 0 && t.due_ms <= r.now_ms
+      __ui_runner_log r UI_RUNNER_EVT_TIMER 0 t.tag r.now_ms
+      if t.interval_ms > 0
+        t.due_ms = r.now_ms + t.interval_ms
+      else
+        t.active = 0
+      end
+    end
+  end
+
+  // 2. Poll and ingest per-window events
+  drv:UiPlatformDriver = r.driver
+  ws:vec = r.windows
+  ev_total = 0
+  for i in 0..(vec_len ws)
+    w:UiWindowSlot = ws[i]
+    if w.alive == 0; continue; end
+    if dt_ms > 0
+      ui_scene_tick_ms w.scene dt_ms
+    end
+    if drv != 0 && drv.poll_events_fn != 0
+      call_ind drv.poll_events_fn drv.ctx w.host_h w.pending_events
+    end
+    while (ui_event_queue_len w.pending_events) > 0
+      ev = ui_event_queue_pop w.pending_events
+      ev_total += 1
+      if ev.kind == UI_EVT_CLOSE
+        ui_runner_close_window r w.win_id
+        break
+      elif ev.kind == UI_EVT_QUIT
+        r.quit_requested = 1
+        __ui_runner_log r UI_RUNNER_EVT_QUIT w.win_id 0 0
+        break
+      else
+        if ev.kind == UI_EVT_MOUSE_DOWN
+          ui_runner_focus_window r w.win_id
+        end
+        ui_scene_ingest_event w.scene ev
+        w.dirty = 1
+      end
+    end
+    // Check if window's scene requested quit
+    if w.alive != 0 && w.scene.quit_requested != 0
+      r.quit_requested = 1
+      __ui_runner_log r UI_RUNNER_EVT_QUIT w.win_id 0 0
+    end
+  end
+  return ev_total
+end
+
+// Present all dirty alive windows via `driver.present_fb_fn` (after caller renders scenes).
+fn ui_runner_present_all (r: UiRunner) -> i64 effects(read,write,alloc)
+  drv:UiPlatformDriver = r.driver
+  ws:vec = r.windows
+  presented = 0
+  for i in 0..(vec_len ws)
+    w:UiWindowSlot = ws[i]
+    if w.alive != 0 && w.dirty != 0
+      ui_scene_render_sw w.scene
+      if drv != 0 && drv.present_fb_fn != 0
+        call_ind drv.present_fb_fn drv.ctx w.host_h w.scene.fb
+      end
+      w.dirty = 0
+      w.frames_drawn = w.frames_drawn + 1
+      presented += 1
+    end
+  end
+  return presented
+end
+
+// =============================================================================
+// Headless Multi-Window `UiFakeRunner` (drives N `UiFakeShell`s via `UiPlatformDriver`)
+// =============================================================================
+
+struct UiFakeRunner
+  shells: vec           // vec<UiFakeShell> indexed by (host_h - 1)
+  driver: UiPlatformDriver
+  runner: UiRunner
+  wakes:  i64
+end
+
+fn __fake_drv_open (ctx: i64, slot: UiWindowSlot) -> i64 effects(read,write,alloc)
+  fr:UiFakeRunner = ctx
+  sh = ui_fake_shell_new slot.width slot.height
+  vec_push fr.shells sh
+  return vec_len fr.shells
+end
+
+fn __fake_drv_close (ctx: i64, host_h: i64) -> i64 effects(read,write)
+  fr:UiFakeRunner = ctx
+  ss:vec = fr.shells
+  idx = host_h - 1
+  if idx >= 0 && idx < (vec_len ss)
+    sh:UiFakeShell = ss[idx]
+    sh.closed = 1
+    return 1
+  end
+  return 0
+end
+
+fn __fake_drv_poll (ctx: i64, host_h: i64, out_q: UiEventQueue) -> i64 effects(read,write,alloc)
+  fr:UiFakeRunner = ctx
+  ss:vec = fr.shells
+  idx = host_h - 1
+  if idx < 0 || idx >= (vec_len ss); return 0; end
+  sh:UiFakeShell = ss[idx]
+  moved = 0
+  while (ui_event_queue_len sh.queue) > 0
+    ev = ui_event_queue_pop sh.queue
+    ui_event_queue_push out_q ev
+    sh.events_processed = sh.events_processed + 1
+    moved += 1
+  end
+  return moved
+end
+
+fn __fake_drv_present (ctx: i64, host_h: i64, fb: UiFramebuffer) -> i64 effects(read,write,alloc)
+  fr:UiFakeRunner = ctx
+  ss:vec = fr.shells
+  idx = host_h - 1
+  if idx < 0 || idx >= (vec_len ss); return 0; end
+  sh:UiFakeShell = ss[idx]
+  // Sync framebuffer dimensions and copy pixels into UiFakeShell + capture BLAKE3!
+  if fb != 0 && (sh.fb.width != fb.width || sh.fb.height != fb.height)
+    ui_fb_resize sh.fb fb.width fb.height
+  end
+  if fb != 0
+    n = bytes_len fb.pixels
+    if (bytes_len sh.fb.pixels) == n
+      mem_copy (bytes_ptr sh.fb.pixels) (bytes_ptr fb.pixels) n
+    end
+  end
+  ui_fake_capture_frame sh
+  return 1
+end
+
+fn __fake_drv_set_title (ctx: i64, host_h: i64, title: bytes) -> i64 effects(pure)
+  return 1
+end
+
+fn __fake_drv_wake (ctx: i64) -> i64 effects(read,write)
+  fr:UiFakeRunner = ctx
+  fr.wakes = fr.wakes + 1
+  return fr.wakes
+end
+
+fn ui_fake_runner_new () -> UiFakeRunner effects(read,write,alloc)
+  fr = alloc UiFakeRunner
+  fr.shells = vec_new 8
+  fr.wakes  = 0
+  drv = alloc UiPlatformDriver
+  drv.ctx             = fr
+  drv.open_window_fn  = fn_ref(__fake_drv_open)
+  drv.close_window_fn = fn_ref(__fake_drv_close)
+  drv.poll_events_fn  = fn_ref(__fake_drv_poll)
+  drv.present_fb_fn   = fn_ref(__fake_drv_present)
+  drv.set_title_fn    = fn_ref(__fake_drv_set_title)
+  drv.wake_fn         = fn_ref(__fake_drv_wake)
+  fr.driver = drv
+  fr.runner = ui_runner_new drv
+  return fr
+end
+
+fn ui_fake_runner_shell (fr: UiFakeRunner, win_id: i64) -> UiFakeShell effects(read)
+  w = ui_runner_find_window fr.runner win_id
+  if w == 0; return 0; end
+  ss:vec = fr.shells
+  idx = w.host_h - 1
+  if idx < 0 || idx >= (vec_len ss); return 0; end
+  return ss[idx]
+end
+
+// Inject a synthetic `UiEvent` into window `win_id`'s underlying `UiFakeShell`.
+fn ui_fake_runner_push_event (fr: UiFakeRunner, win_id: i64, ev: UiEvent) -> i64 effects(read,write,alloc)
+  sh = ui_fake_runner_shell fr win_id
+  if sh == 0; return 0; end
+  return ui_event_queue_push sh.queue ev
+end

@@ -1,0 +1,262 @@
+// UltraLang UI Toolkit — Cross-Frame & Cross-Window MorphSnapshot Binary Handoff (RFD0033 M4)
+// Pure headless UltraLang (zero OS FFI):
+// - Captures shared-element geometry/style from a source window's `Ui` + `UiFrameBuffers`
+// - Serializes to / deserializes from a deterministic little-endian binary blob ("UMRP" v1)
+// - Restores in a destination window and smoothly interpolates shared elements across windows
+//   using closed-form springs in `UiMotionBook`.
+
+use ui/core
+use ui/gpu_abi
+use ui/motion/spring
+
+const UI_MORPH_MAGIC   = 0x50524D55  // "UMRP" LE
+const UI_MORPH_VERSION = 1
+
+struct UiMorphSnapshot
+  src_win_id:   i64
+  timestamp_ms: i64
+  entry_count:  i64
+  key_id:       vec     // i64[entry_count]
+  x_fp:         vec     // 1/64 pt
+  y_fp:         vec
+  w_fp:         vec
+  h_fp:         vec
+  radius_fp:    vec
+  bg_rgba:      vec
+  opacity_u8:   vec
+  // Optional packed GPU quad buffer from `UiFrameBuffers.quads` (raw bytes)
+  quad_count:   i64
+  quad_bytes:   bytes
+end
+
+struct UiMorphPose
+  found:      i64       // 1 if key_id matched snapshot
+  x_fp:       i64
+  y_fp:       i64
+  w_fp:       i64
+  h_fp:       i64
+  bg_rgba:    i64
+  settled:    i64
+end
+
+fn ui_morph_snapshot_new (src_win_id: i64, timestamp_ms: i64) -> UiMorphSnapshot effects(read,write,alloc)
+  s = alloc UiMorphSnapshot
+  s.src_win_id   = src_win_id
+  s.timestamp_ms = timestamp_ms
+  s.entry_count  = 0
+  s.key_id     = vec_new 16
+  s.x_fp       = vec_new 16; s.y_fp = vec_new 16
+  s.w_fp       = vec_new 16; s.h_fp = vec_new 16
+  s.radius_fp  = vec_new 16; s.bg_rgba = vec_new 16; s.opacity_u8 = vec_new 16
+  s.quad_count = 0
+  s.quad_bytes = bytes_new 0
+  return s
+end
+
+fn ui_morph_push_entry (s: UiMorphSnapshot, key_id: i64, x_fp: i64, y_fp: i64, w_fp: i64, h_fp: i64, radius_fp: i64, bg_rgba: i64, opacity_u8: i64) -> i64 effects(read,write,alloc)
+  vec_push s.key_id key_id
+  vec_push s.x_fp x_fp; vec_push s.y_fp y_fp
+  vec_push s.w_fp w_fp; vec_push s.h_fp h_fp
+  vec_push s.radius_fp radius_fp; vec_push s.bg_rgba bg_rgba; vec_push s.opacity_u8 opacity_u8
+  s.entry_count = s.entry_count + 1
+  return s.entry_count - 1
+end
+
+// Capture all visible nodes from `u.shown` (and optionally packed quads from `bufs`)
+// into a `UiMorphSnapshot` for cross-frame or cross-window handoff.
+fn ui_morph_capture (src_win_id: i64, u: Ui, bufs: UiFrameBuffers, timestamp_ms: i64) -> UiMorphSnapshot effects(read,write,alloc)
+  s = ui_morph_snapshot_new src_win_id timestamp_ms
+  if u != 0
+    sh:UiShown = u.shown
+    st:UiStyleTable = u.styles
+    sids:vec = sh.id; sx:vec = sh.x; sy:vec = sh.y; sw:vec = sh.w; shv:vec = sh.h
+    svis:vec = sh.visible; ssty:vec = sh.style_id
+    st_rad:vec = st.radius; st_bg:vec = st.bg; st_op:vec = st.opacity_u8
+    for i in 0..(sh.count)
+      if svis[i] == 0; continue; end
+      si = ssty[i]
+      ui_morph_push_entry s sids[i] sx[i] sy[i] sw[i] shv[i] st_rad[si] st_bg[si] st_op[si]
+    end
+  end
+  if bufs != 0 && bufs.quad_count > 0
+    qb:bytes = bufs.quads
+    n = bytes_len qb
+    s.quad_count = bufs.quad_count
+    s.quad_bytes = bytes_new n
+    for i in 0..n
+      bytes_push_u8 s.quad_bytes (bytes_get qb i)
+    end
+  end
+  return s
+end
+
+// ---- Deterministic Binary Writer / Reader ("UMRP" v1) ----
+
+fn __morph_put_u32 (out: bytes, v: i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 out (v & 255)
+  bytes_push_u8 out ((v >> 8) & 255)
+  bytes_push_u8 out ((v >> 16) & 255)
+  bytes_push_u8 out ((v >> 24) & 255)
+  return 4
+end
+
+fn __morph_put_i64 (out: bytes, v: i64) -> i64 effects(read,write,alloc)
+  for k in 0..8
+    bytes_push_u8 out ((v >> (k * 8)) & 255)
+  end
+  return 8
+end
+
+fn __morph_get_u32 (b: bytes, off: i64) -> i64 effects(read)
+  b0 = bytes_get b off
+  b1 = bytes_get b (off + 1)
+  b2 = bytes_get b (off + 2)
+  b3 = bytes_get b (off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+fn __morph_get_i64 (b: bytes, off: i64) -> i64 effects(read)
+  v = 0
+  for k in 0..8
+    v = v | ((bytes_get b (off + k)) << (k * 8))
+  end
+  return v
+end
+
+fn ui_morph_encode (s: UiMorphSnapshot) -> bytes effects(read,write,alloc)
+  qlen = bytes_len s.quad_bytes
+  out = bytes_new (32 + s.entry_count * 64 + qlen)
+  __morph_put_u32 out UI_MORPH_MAGIC
+  __morph_put_u32 out UI_MORPH_VERSION
+  __morph_put_i64 out s.src_win_id
+  __morph_put_i64 out s.timestamp_ms
+  __morph_put_u32 out s.entry_count
+  __morph_put_u32 out s.quad_count
+  __morph_put_u32 out qlen
+
+  ki:vec = s.key_id; vx:vec = s.x_fp; vy:vec = s.y_fp; vw:vec = s.w_fp; vh:vec = s.h_fp
+  vr:vec = s.radius_fp; vb:vec = s.bg_rgba; vo:vec = s.opacity_u8
+  for i in 0..(s.entry_count)
+    __morph_put_i64 out ki[i]
+    __morph_put_i64 out vx[i]
+    __morph_put_i64 out vy[i]
+    __morph_put_i64 out vw[i]
+    __morph_put_i64 out vh[i]
+    __morph_put_i64 out vr[i]
+    __morph_put_i64 out vb[i]
+    __morph_put_i64 out vo[i]
+  end
+  for i in 0..qlen
+    bytes_push_u8 out (bytes_get s.quad_bytes i)
+  end
+  return out
+end
+
+// Decode binary `UiMorphSnapshot` blob. Returns 0 on invalid magic/version/truncation.
+fn ui_morph_decode (blob: bytes) -> UiMorphSnapshot effects(read,write,alloc)
+  blen = bytes_len blob
+  if blen < 36; return 0; end
+  magic = __morph_get_u32 blob 0
+  ver   = __morph_get_u32 blob 4
+  if magic != UI_MORPH_MAGIC || ver != UI_MORPH_VERSION; return 0; end
+  src_win = __morph_get_i64 blob 8
+  ts_ms   = __morph_get_i64 blob 16
+  ecnt    = __morph_get_u32 blob 24
+  qcnt    = __morph_get_u32 blob 28
+  qlen    = __morph_get_u32 blob 32
+  need = 36 + ecnt * 64 + qlen
+  if ecnt < 0 || qcnt < 0 || qlen < 0 || blen < need; return 0; end
+
+  s = ui_morph_snapshot_new src_win ts_ms
+  off = 36
+  for i in 0..ecnt
+    k  = __morph_get_i64 blob off
+    x  = __morph_get_i64 blob (off + 8)
+    y  = __morph_get_i64 blob (off + 16)
+    w  = __morph_get_i64 blob (off + 24)
+    h  = __morph_get_i64 blob (off + 32)
+    rd = __morph_get_i64 blob (off + 40)
+    bg = __morph_get_i64 blob (off + 48)
+    op = __morph_get_i64 blob (off + 56)
+    ui_morph_push_entry s k x y w h rd bg op
+    off += 64
+  end
+  if qlen > 0
+    s.quad_count = qcnt
+    s.quad_bytes = bytes_new qlen
+    for i in 0..qlen
+      bytes_push_u8 s.quad_bytes (bytes_get blob (off + i))
+    end
+  end
+  return s
+end
+
+fn ui_morph_find (s: UiMorphSnapshot, key_id: i64) -> i64 effects(read)
+  if s == 0; return -1; end
+  ki:vec = s.key_id
+  for i in 0..(s.entry_count)
+    if ki[i] == key_id; return i; end
+  end
+  return -1
+end
+
+// Restore packed GPU quads from a `UiMorphSnapshot` into a target `UiFrameBuffers`.
+fn ui_morph_restore_quads (s: UiMorphSnapshot, dst: UiFrameBuffers) -> i64 effects(read,write,alloc)
+  if s == 0 || dst == 0 || s.quad_count <= 0; return 0; end
+  qb:bytes = s.quad_bytes
+  n = bytes_len qb
+  for i in 0..n
+    bytes_push_u8 dst.quads (bytes_get qb i)
+  end
+  dst.quad_count = dst.quad_count + s.quad_count
+  return s.quad_count
+end
+
+fn __morph_has_track (book: UiMotionBook, node_id: i64, track_kind: i64) -> i64 effects(read)
+  key = ui_id_index node_id track_kind
+  ks:vec = book.keys
+  for i in 0..(book.count)
+    if ks[i] == key; return 1; end
+  end
+  return 0
+end
+
+// Shared-element spring handoff: seeds FLIP tracks from `snap[key_id]` on first call
+// (at `clk.now_sec`) and smoothly interpolates `(x, y, w, h, bg)` toward the destination
+// geometry in `dst_book`. Writes interpolated pose into `out`.
+fn ui_morph_step (snap: UiMorphSnapshot, key_id: i64, dst_x_fp: i64, dst_y_fp: i64, dst_w_fp: i64, dst_h_fp: i64, dst_bg: i64, dst_book: UiMotionBook, clk: UiClock, tok: i64, out: UiMorphPose) -> i64 effects(read,write,alloc)
+  ix = ui_morph_find snap key_id
+  if ix < 0
+    out.found = 0
+    out.x_fp = dst_x_fp; out.y_fp = dst_y_fp; out.w_fp = dst_w_fp; out.h_fp = dst_h_fp
+    out.bg_rgba = dst_bg; out.settled = 1
+    return 0
+  end
+  vx:vec = snap.x_fp; vy:vec = snap.y_fp; vw:vec = snap.w_fp; vh:vec = snap.h_fp; vb:vec = snap.bg_rgba
+  // Seed tracks from source snapshot coordinates if not yet tracked in destination book!
+  if (__morph_has_track dst_book key_id UI_TRACK_X) == 0
+    ui_motion_track_step dst_book clk key_id UI_TRACK_X (f64_from_i64 vx[ix]) tok
+    ui_motion_track_step dst_book clk key_id UI_TRACK_Y (f64_from_i64 vy[ix]) tok
+    ui_motion_track_step dst_book clk key_id UI_TRACK_W (f64_from_i64 vw[ix]) tok
+    ui_motion_track_step dst_book clk key_id UI_TRACK_H (f64_from_i64 vh[ix]) tok
+    ui_motion_track_step dst_book clk key_id UI_TRACK_CUSTOM 0.0 tok
+  end
+  cx = ui_motion_track_step dst_book clk key_id UI_TRACK_X (f64_from_i64 dst_x_fp) tok
+  cy = ui_motion_track_step dst_book clk key_id UI_TRACK_Y (f64_from_i64 dst_y_fp) tok
+  cw = ui_motion_track_step dst_book clk key_id UI_TRACK_W (f64_from_i64 dst_w_fp) tok
+  ch = ui_motion_track_step dst_book clk key_id UI_TRACK_H (f64_from_i64 dst_h_fp) tok
+  ct = ui_motion_track_step dst_book clk key_id UI_TRACK_CUSTOM 1.0 tok
+  t_u8 = ui_clamp_i64 (i64_from_f64 (ct * 255.0 + 0.5)) 0 255
+
+  out.found   = 1
+  out.x_fp    = i64_from_f64 cx
+  out.y_fp    = i64_from_f64 cy
+  out.w_fp    = i64_from_f64 cw
+  out.h_fp    = i64_from_f64 ch
+  out.bg_rgba = ui_color_mix_srgb vb[ix] dst_bg t_u8
+  dx = out.x_fp - dst_x_fp; dy = out.y_fp - dst_y_fp
+  if dx < 0; dx = 0 - dx; end
+  if dy < 0; dy = 0 - dy; end
+  out.settled = if dx <= 2 && dy <= 2 then 1 else 0 end
+  return 1
+end

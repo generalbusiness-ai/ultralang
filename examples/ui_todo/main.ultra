@@ -1,0 +1,306 @@
+// UltraLang UI Showcase — Full Todo App (`examples/ui_todo/main.ultra`, RFD0033 + Issue #15)
+// Pure headless UltraLang (zero OS FFI, zero C deps):
+// Demonstrates building a real stateful desktop UI app in UltraLang:
+//   - Single-line text input (`UiTextField` + `ui_kit_field`)
+//   - Interactive checkboxes (`ui_kit_checkbox`)
+//   - Scrolling todo list (`ui_scroll_begin`/`end`) + `UiRegionMemo` / `UiRev` header memoization
+//   - Live spring-driven counter (`UiOdometer`) + progress bar + badges + toast stack
+//   - Filter tabs (All / Active / Done) + Dark/Light `UiThemeSpec` toggle
+//   - Disk persistence (`save_todos` / `load_todos`) via `file_write` / `file_read` with
+//     structured `ResultI64` / `StdErr` payload-enum error handling (`std/result`)
+//   - Self-audit (`ui_audit_frame_panes`) + `--headless-render <out.png>` + `--db <path>`
+
+use std/result
+use ui/core
+use ui/ui
+use ui/tokens/theme
+use ui/motion/spring
+use ui/slab/memo
+use ui/text/field
+use ui/kit/kit
+use ui/kit/controls
+use ui/kit/display
+use ui/kit/overlays
+use ui/app/scene
+use ui/inspect/png
+use ui/inspect/audit
+
+const MSG_ADD    = 100
+const MSG_TOGGLE = 200
+const MSG_FILTER = 300
+const MSG_THEME  = 400
+const MSG_CLEAR  = 500
+const MSG_TOAST  = 600
+
+struct TodoStore
+  titles: vec        // vec<bytes>
+  done:   vec        // vec<i64> (0/1)
+  rev:    UiRev      // bumped on any mutation
+end
+
+fn todo_store_new () -> TodoStore effects(read,write,alloc)
+  st = alloc TodoStore
+  st.titles = vec_new 16
+  st.done   = vec_new 16
+  st.rev    = ui_rev_new 0
+  return st
+end
+
+fn todo_store_add (st: TodoStore, s_p: i64, s_l: i64, is_done: i64) -> i64 effects(read,write,alloc)
+  if s_l <= 0; return 0; end
+  b = bytes_new s_l
+  for i in 0..s_l; bytes_push_u8 b (ptr_read_u8 s_p i); end
+  vec_push st.titles b
+  vec_push st.done (if is_done != 0 then 1 else 0 end)
+  ui_rev_bump st.rev
+  return vec_len st.titles
+end
+
+fn todo_store_toggle (st: TodoStore, idx: i64) -> i64 effects(read,write)
+  ds:vec = st.done
+  if idx < 0 || idx >= (vec_len ds); return 0; end
+  ds[idx] = if ds[idx] != 0 then 0 else 1 end
+  ui_rev_bump st.rev
+  return ds[idx]
+end
+
+fn todo_store_counts (st: TodoStore, out2: i64[]) -> i64 effects(read,write)
+  ds:vec = st.done
+  tot = vec_len ds
+  dn = 0
+  for i in 0..tot
+    if ds[i] != 0; dn += 1; end
+  end
+  out2[0] = tot
+  out2[1] = dn
+  return tot - dn
+end
+
+// ---- Persistence via `file_write` / `file_read` with structured `ResultI64` ----
+// Line format: "1|<title>\n" or "0|<title>\n"
+
+fn save_todos (st: TodoStore, path_p: i64, path_l: i64) -> ResultI64 effects(read,write,alloc,io)
+  buf = bytes_new 256
+  ts:vec = st.titles; ds:vec = st.done
+  n = vec_len ts
+  for i in 0..n
+    bytes_push_u8 buf (if ds[i] != 0 then 49 else 48 end)
+    bytes_push_u8 buf 124 // '|'
+    tb:bytes = ts[i]
+    for j in 0..(bytes_len tb)
+      c = bytes_get tb j
+      if c != 10 && c != 13; bytes_push_u8 buf c; end
+    end
+    bytes_push_u8 buf 10 // '\n'
+  end
+  rc = file_write path_p path_l (bytes_ptr buf) (bytes_len buf)
+  if rc < 0
+    return ResultI64::Err(StdErr::Io(0, 0 - rc))
+  end
+  return ResultI64::Ok(bytes_len buf)
+end
+
+fn load_todos (st: TodoStore, path_p: i64, path_l: i64) -> ResultI64 effects(read,write,alloc,io)
+  raw = file_read path_p path_l
+  n = bytes_len raw
+  if n == 0
+    msg = bytes_new 10
+    bytes_push msg "empty file" 10
+    return ResultI64::Err(StdErr::NotFound(msg))
+  end
+  vec_clear st.titles; vec_clear st.done
+  pos = 0
+  loaded = 0
+  while pos < n
+    line_end = pos
+    while line_end < n && (bytes_get raw line_end) != 10
+      line_end += 1
+    end
+    if (line_end - pos) >= 3 && (bytes_get raw (pos + 1)) == 124
+      done_flag = if (bytes_get raw pos) == 49 then 1 else 0 end
+      todo_store_add st ((bytes_ptr raw) + pos + 2) (line_end - pos - 2) done_flag
+      loaded += 1
+    end
+    pos = line_end + 1
+  end
+  return ResultI64::Ok(loaded)
+end
+
+// ---- Declarative View ----
+
+fn __mk_tab (s: ptr, n: i64) -> bytes effects(read,write,alloc)
+  b = bytes_new n
+  for i in 0..n; bytes_push_u8 b (ptr_read_u8 s i); end
+  return b
+end
+
+fn __render_todo (sc: UiScene, st: TodoStore, rm: UiRegionMemo, fld: UiTextField, od_rem: UiOdometer, filter_ix: i64, tabs: vec, tq: UiToastQueue, dark_on: i64) -> i64 effects(read,write,alloc,trap)
+  th = ui_scene_theme sc
+  c2 = array i64 2
+  remaining = todo_store_counts st c2
+  total = c2[0]; done_cnt = c2[1]
+  frac = if total > 0 then ((f64_from_i64 done_cnt) / (f64_from_i64 total)) else 0.0 end
+
+  u = ui_scene_begin_frame sc
+  s_root = ui_style_tmp u; ui_style_set_pad s_root 14; s_root.gap = ui_pt 10
+  sid_r = ui_style u s_root
+  ui_stack_begin u "vp" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_col_begin u "root" 4 sid_r UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      // Memoized header row (replays with 0 allocs when theme & title rev unchanged!)
+      s_hdr = ui_style_tmp u; s_hdr.gap = ui_pt 10; s_hdr.align = UI_ALIGN_CENTER
+      sid_hdr = ui_style u s_hdr
+      if (ui_row_rev_begin u rm "hdr" 3 (ui_rev_combine st.rev.rev (dark_on + 1)) sid_hdr UI_SIZE_HUG 0 UI_SIZE_HUG 0) == 0
+        ui_kit_text u "tt" 2 "UltraLang Todo" 14 th.fg
+        ui_kit_badge u th "bd" 2 (if remaining == 0 then "ALL DONE" else "ACTIVE" end) (if remaining == 0 then 8 else 6 end) (if remaining == 0 then UI_TONE_SUCCESS else UI_TONE_ACCENT end)
+        ui_kit_switch u sc.motion sc.clock sc.cmds "thm" 3 dark_on MSG_THEME
+        ui_row_rev_end u rm
+      end
+
+      // Counter + progress bar row
+      ui_row_begin u "cnt" 3 sid_hdr UI_SIZE_HUG 0 UI_SIZE_HUG 0
+        ui_kit_text u "rl" 2 "Remaining:" 10 th.fg_muted
+        ui_kit_rolling_number u th sc.clock "od" 2 od_rem
+        ui_kit_progress_bar u th "pb" 2 frac 220 8
+      ui_row_end u
+
+      // Input row: text field + Add button
+      ui_row_begin u "inp" 3 sid_hdr UI_SIZE_HUG 0 UI_SIZE_HUG 0
+        ui_kit_field u th sc.cmds "tf" 2 fld "What needs to be done?" 22 280 1
+        ui_kit_button u sc.cmds "add" 3 "Add" 3 UI_BTN_PRIMARY UI_KIT_MD MSG_ADD 1
+      ui_row_end u
+
+      // Filter tabs
+      ui_kit_tabs u sc.cmds "tb" 2 tabs filter_ix MSG_FILTER
+
+      // Scrolling todo list container!
+      s_scr = ui_style_tmp u
+      s_scr.bg = th.surface; s_scr.border_w = ui_pt 1; s_scr.border_color = th.border
+      s_scr.radius = ui_pt th.radius_md; ui_style_set_pad s_scr 10; s_scr.gap = ui_pt 6
+      s_scr.clip_children = 1
+      sid_scr = ui_style u s_scr
+      ui_scroll_begin u "list" 4 sid_scr UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 140) 0
+        ts:vec = st.titles; ds:vec = st.done
+        vis_cnt = 0
+        for i in 0..total
+          is_d = ds[i]
+          show = if filter_ix == 0 then 1 elif filter_ix == 1 then (if is_d == 0 then 1 else 0 end) else (if is_d != 0 then 1 else 0 end) end
+          if show != 0
+            tb:bytes = ts[i]
+            ui_id_push_index u i
+            ui_kit_checkbox u sc.cmds "ck" 2 (bytes_ptr tb) (bytes_len tb) (if is_d != 0 then UI_CHECK_CHECKED else UI_CHECK_UNCHECKED end) (MSG_TOGGLE + i)
+            ui_id_pop u
+            vis_cnt += 1
+          end
+        end
+        if vis_cnt == 0
+          ui_kit_empty_state u th sc.cmds "em" 2 "Nothing here" 12 "Add a task above" 16 "" 0 0
+        end
+      ui_scroll_end u
+    ui_col_end u
+    ui_kit_toast_stack u th sc.layers sc.cmds tq "ts" 2 MSG_TOAST
+  ui_stack_end u
+  ui_scene_end_frame sc
+  ui_scene_render_sw sc
+  return remaining
+end
+
+fn main () -> i64 effects(read,write,alloc,io,trap)
+  sc = ui_scene_new 460 380
+  st = todo_store_new
+  rm = ui_region_memo_new
+  fld = ui_field_new
+  tq = ui_toast_queue_new
+  dark_on = 1
+  filter_ix = 0
+
+  tabs = vec_new 3
+  vec_push tabs (__mk_tab "All" 3)
+  vec_push tabs (__mk_tab "Active" 6)
+  vec_push tabs (__mk_tab "Done" 4)
+
+  // Seed initial tasks
+  todo_store_add st "Build pure-UltraLang UI toolkit" 31 1
+  todo_store_add st "Implement multi-window UiRunner" 31 1
+  todo_store_add st "Write ui_todo with Result I/O" 29 0
+  todo_store_add st "Publish docs/ui-guide.md" 24 0
+  od_rem = ui_odometer_new 2
+
+  // Type a 5th task into UiTextField and click "Add"
+  ui_field_insert fld "Verify S2 == S3 bootstrap" 25
+  __render_todo sc st rm fld od_rem filter_ix tabs tq dark_on
+
+  // Locate and click "Add" button
+  sh:UiShown = sc.ui.shown
+  sk:vec = sh.kind; smt:vec = sh.msg_tag
+  sx:vec = sh.x; sy:vec = sh.y; sw:vec = sh.w; shv:vec = sh.h
+  for i in 0..(sh.count)
+    if sk[i] == UI_NODE_BUTTON && smt[i] == MSG_ADD
+      ui_scene_click sc (ui_pt_to_px (sx[i] + (sw[i] >> 1))) (ui_pt_to_px (sy[i] + (shv[i] >> 1)))
+      break
+    end
+  end
+  __render_todo sc st rm fld od_rem filter_ix tabs tq dark_on
+  ui_scene_drain_cmds sc
+  ms:vec = sc.pending_msgs
+  for m in 0..(vec_len ms)
+    if ms[m] == MSG_ADD && (bytes_len fld.text) > 0
+      todo_store_add st (bytes_ptr fld.text) (bytes_len fld.text) 0
+      ui_field_select_all fld
+      ui_field_backspace fld UI_CARET_GRAPHEME
+      ui_toast_push tq "Task saved" 10 UI_TONE_SUCCESS 3000 0
+    end
+  end
+  ui_scene_clear_msgs sc
+
+  // Toggle task #2 done ("Write ui_todo with Result I/O") and update odometer!
+  todo_store_toggle st 2
+  ui_odometer_set od_rem sc.clock 2
+  ui_clock_step sc.clock 1.5
+
+  // Persist to disk & reload into a fresh TodoStore using ResultI64 pattern matching!
+  db_p = "/private/tmp/ui_todo_state.txt"
+  db_l = 30
+  ac = arg_count
+  for i in 0..ac
+    if (i + 1) < ac && (arg_len i) == 4 && (mem_eq (arg_ptr i) "--db" 4) != 0
+      db_p = arg_ptr (i + 1); db_l = arg_len (i + 1)
+    end
+  end
+  saved_bytes = 0
+  match (save_todos st db_p db_l)
+    ResultI64::Ok(nb) => saved_bytes = nb
+    ResultI64::Err(e) =>
+      println "save_todos failed!"
+      return 1
+  end
+
+  reloaded = todo_store_new
+  loaded_cnt = 0
+  match (load_todos reloaded db_p db_l)
+    ResultI64::Ok(cnt) => loaded_cnt = cnt
+    ResultI64::Err(e)  =>
+      println "load_todos failed!"
+      return 1
+  end
+
+  // Render final frame + warm memo hit frame
+  rem = __render_todo sc st rm fld od_rem filter_ix tabs tq dark_on
+  rem2 = __render_todo sc st rm fld od_rem filter_ix tabs tq dark_on
+
+  aud = ui_audit_frame_panes sc.ui sc.dl
+  hx = ui_scene_checksum_hex sc
+  println (fmt "ui_todo: total={vec_len st.titles} remaining={rem2} saved_bytes={saved_bytes} reloaded={loaded_cnt} memo_hits={rm.stats.hits} audit={aud.issue_count}")
+  println (fmt "BLAKE3: {hx}")
+
+  for i in 0..ac
+    if (i + 1) < ac && (arg_len i) == 17 && (mem_eq (arg_ptr i) "--headless-render" 17) != 0
+      ui_png_save_fb sc.fb (arg_ptr (i + 1)) (arg_len (i + 1))
+      println "Wrote PNG!"
+    end
+  end
+
+  if (vec_len st.titles) != 5 || loaded_cnt != 5 || rem2 != 2 || rm.stats.hits < 1 || aud.issue_count != 0
+    return 1
+  end
+  return 0
+end

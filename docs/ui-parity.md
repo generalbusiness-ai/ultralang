@@ -20,7 +20,7 @@
 | **M1** | Window, Events, Framebuffer, Headless Core, PNG | 12 | 12 | 0 | 0 |
 | **M2** | 2D Drawing, GPU ABI, Dual Renderers (SW + Metal), Text/Fonts, Theming | 12 | 11 | 1 | 0 |
 | **M3** | Retained Slab, Layout, Springs, Routing, Single-Line Field, Core Kit (29 rows) | 29 | 29 | 0 | 0 |
-| **M4** | Full Parity (VList, Memo, Bidi/Rich/Editor, Kit M4, Lint/Audit/Metrics, Platform/Linux) | 25 | 16 | 3 | 6 |
+| **M4** | Full Parity (VList, Memo, Bidi/Rich/Editor, Morph, Multi-Win, Kit M4, Lint/Audit/Metrics, Platform/Linux) | 25 | 19 | 2 | 4 |
 | **Deferred** | Windows Tier 3, Web, iOS, Android, Embeddable Terminal | 5 | 0 | 0 | 5 |
 
 ---
@@ -93,8 +93,8 @@
 | 12 motion tokens (`INSTANT`..`CAMERA`), virtual `Clock` (pause/scale/step), `MotionPref` (`Full`/`Reduced`/`Instant`), rubber-banding | `motion/{tokens,track,style}.blood` | `motion/spring.ultra` (`UI_MOTION_*`, `UiClock`, `ui_rubber_band`) | M3 | Done |
 | Slab FLIP/style/size spring tracks (`animate`, `spring_size`, `v.spring`, `fade_enter`, `fade_exit`, `scale`/`anchor`) | `slab/motion.blood`, `motion/{size,book}.blood` | `motion/spring.ultra` (`UiMotionBook`, `ui_motion_track_step`) | M3 | Done |
 | Fenwick-tree virtualized list (`VList`, `1/64 pt` units, O(log N) seek/push/prepend/resize, sticky headers) | `slab/fenwick.blood` | `layout.ultra` (`UiVList`, `ui_vlist_*` O(log N) seek/prefix/resize/push + prepend) | M4 | Done |
-| Subtree memoization (`begin_memo`/`end_memo`, `col_rev`/`row_rev`, `Rev<T>`, region-level relayout) | `slab/{memo,memo_layout,rev}.blood` | `core.ultra` (`UiMemoCache`, `ui_begin_memo`/`ui_end_memo`, 0-alloc warm replay) | M4 | Partial |
-| Cross-frame / cross-window morph handoff (`MorphSnapshot`, binary writer/reader) | `motion/morph.blood`, `handoff/handoff.blood` | `slab/motion.ultra` | M4 | Not Started |
+| Subtree memoization (`begin_memo`/`end_memo`, `col_rev`/`row_rev`, `Rev<T>`, region-level relayout) | `slab/{memo,memo_layout,rev}.blood` | `core.ultra` + `slab/memo.ultra` (`UiRev`, `UiRegionMemo`, `UiMemoStats`, `ui_{col,row}_rev_*`, 0-alloc warm replay) | M4 | Done |
+| Cross-frame / cross-window morph handoff (`MorphSnapshot`, binary writer/reader) | `motion/morph.blood`, `handoff/handoff.blood` | `motion/morph.ultra` (`UiMorphSnapshot`, `"UMRP"` v1 binary encode/decode, `ui_morph_step` spring FLIP) | M4 | Done |
 | Theming (`Theme.{Dark,Light}`, `ThemeSpec`, WCAG AA/AAA helpers, `ThemeTable`, DTCG JSON tokens, `theme_scope`) | `tokens/{theme,spec,theme_table,dtcg}.blood`, `theme_scope.blood` | `tokens/theme.ultra` (`UiThemeSpec`, `ui_theme_{dark,light}`, WCAG 2.1 `ui_contrast_ratio`/`aa`/`aaa`, `UiThemeTable`, `ui_theme_to_dtcg_json`) | M2 | Done |
 
 ## 6. Interaction, Routing, App Lifecycle, A11y, Menus & Desktop
@@ -107,7 +107,7 @@
 | `on_click`, `on_input` (capture/pass/take), `on_drag`, `on_key`, `key` shortcut precedence (`KeyRouter`) | `interaction.blood`, `view.blood`, `step.blood` | `routing.ultra` (`UiKeyRouter`, `UI_INPUT_{PASS,TAKE,CAPTURE}`) | M3 | Done |
 | `UiCmds` / `UiEffect` (`send`, `after`, `focus`, `animate`, `quit`, `fullscreen`, `set_enabled`/`revoke`/`retire`) | `app.blood` | `kit/kit.ultra` (`UiCmds`, `UI_EFF_*`), `routing.ultra` | M3 | Done |
 | 4-phase `UiScene` step loop & single-window `ui_run` | `step.blood`, `window/run.blood` | `app/scene.ultra` (`UiScene`, 4-phase ingest/build/render/drain loop) | M3 | Done |
-| Multi-window declarative `UiRunner` + `UiShell` (`window`, `on_close`, `on_change`, `on_quit`, `every`, `at`, `fd`, `frame`) | `app/{runner,sinks,spec}.blood`, `session/{session,wakeup}.blood` | `app/runner.ultra` | M4 | Not Started |
+| Multi-window declarative `UiRunner` + `UiShell` (`window`, `on_close`, `on_change`, `on_quit`, `every`, `at`, `fd`, `frame`) | `app/{runner,sinks,spec}.blood`, `session/{session,wakeup}.blood` | `app/runner.ultra` (`UiRunner`, `UiPlatformDriver`, `UiFakeRunner`, timers/fd/modal-per-window/handoff) | M4 | Done |
 | Accessibility tree (`Role`, `SemTree`, incremental `TreeUpdate`, `A11yNode` packing, macOS `NSAccessibility`) | `a11y.blood`, `mac/a11y_mac.m` | `a11y.ultra` (`UiSemTree`, 48B `UiA11yNode`, `ui_sem_tree_diff`, `NSAccessibility` bridge) | M4 | Done |
 | Declarative native menu bar & context menus (`Menu`, wire encoder, macOS `NSMenu`) | `menu.blood`, `mac/shell_mac.m` | `menu.ultra` (`UiNativeMenu`, wire encode/decode, live `NSMenu` + `ffi_callback_ref` action dispatch) | M4 | Done |
 | Optional desktop services (open/save file dialogs, dock badge, `open_url`, `reveal_file`, notifications, clipboard files/PNG, Keychain) | `desktop/{desktop,cred,system,memory}.blood`, `desktop/mac/` | `platform/desktop.ultra` (`NSOpenPanel`/`NSSavePanel`, dock badge, `open_url`, `reveal_file`, clipboard PNG, `UiCredStore` + Keychain probe; notifications pending) | M4 | Partial |
@@ -141,7 +141,7 @@
 | Post-encode pane & text-overflow auditor (`audit_frame_panes`) | `inspect/audit.blood` | `inspect/audit.ultra` (`UiAuditReport`, `ui_audit_frame_panes`) | M4 | Done |
 | Structural & contrast layout linter (`lint_layout`, `lint_contrast_pixels`, `lint_layout_invariance`) | `inspect/layout_lint.blood` | `inspect/lint.ultra` (`UiLintReport`, `ui_lint_layout`, `ui_lint_contrast_pixels`, `ui_lint_layout_invariance`) | M4 | Done |
 | Frame latency histograms & warm-frame alloc metrics (`Histo`, `Metrics`) | `inspect/metrics.blood` | `inspect/metrics.ultra` (`UiHisto`, `ui_histo_*`, `UiFrameMetrics`, `ui_metrics_record_frame`) | M4 | Done |
-| Showcase apps: Counter, Release Checklist, Settings Profile, Smoke (`--headless-render`), Motion Lab | `examples/{checklist,settings_profile,smoke,motion_lab}.blood` | `examples/ui_{counter,checklist,motion_lab,smoke,hello,metal_hello}/` (`--headless-render` + self-lint verified) | M4 | Done |
+| Showcase apps: Todo, Counter, Release Checklist, Smoke (`--headless-render`), Motion Lab + User Guide | `examples/{checklist,settings_profile,smoke,motion_lab}.blood` | `examples/ui_{todo,counter,checklist,motion_lab,smoke,hello,metal_hello,linux_hello}/` + `docs/ui-guide.md` | M4 | Done |
 
 ## 9. Explicitly Deferred Targets (Post-M4)
 

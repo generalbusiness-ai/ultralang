@@ -1,0 +1,220 @@
+// UltraLang UI Toolkit — Region-Level Memoized Relayout & Rev<T> Cells (RFD0033 M4)
+// Pure headless UltraLang (zero OS FFI):
+// - `UiRev`: dependency-tracked revision counter (`ui_rev_new`, `ui_rev_set`,
+//   `ui_rev_bump`, `ui_rev_combine`, `ui_rev_combine3`)
+// - `UiMemoStats`: hit/miss/replayed-node/layout-hit/warm-alloc counters
+// - `UiRegionMemo` + `ui_col_rev_begin`/`end`, `ui_row_rev_begin`/`end`:
+//   replays unchanged subtrees & caches their measured/arranged region bounds
+//   with zero warm-frame heap allocations!
+
+use ui/core
+use ui/ui
+
+// ---- Dependency-Tracked Revision Cell (`Rev<T>` in Blood) ----
+
+struct UiRev
+  value: i64
+  rev:   i64
+end
+
+fn ui_rev_new (initial: i64) -> UiRev effects(write,alloc)
+  r = alloc UiRev
+  r.value = initial
+  r.rev   = 1
+  return r
+end
+
+// Set value; bumps `r.rev` ONLY when `new_val != r.value`! Returns 1 if changed.
+fn ui_rev_set (r: UiRev, new_val: i64) -> i64 effects(read,write)
+  if new_val != r.value
+    r.value = new_val
+    r.rev   = r.rev + 1
+    return 1
+  end
+  return 0
+end
+
+fn ui_rev_bump (r: UiRev) -> i64 effects(read,write)
+  r.rev = r.rev + 1
+  return r.rev
+end
+
+fn ui_rev_get (r: UiRev) -> i64 effects(read)
+  return r.value
+end
+
+fn ui_rev_combine (a: i64, b: i64) -> i64 effects(pure)
+  h = (a * 1099511628211) ^ (b + 0x9E3779B97F4A7C15)
+  if h == 0; return 1; end
+  return h
+end
+
+fn ui_rev_combine3 (a: i64, b: i64, c: i64) -> i64 effects(pure)
+  return ui_rev_combine (ui_rev_combine a b) c
+end
+
+// ---- Memoization Telemetry (`UiMemoStats`) ----
+
+struct UiMemoStats
+  hits:            i64
+  misses:          i64
+  nodes_replayed:  i64
+  layout_hits:     i64
+  layout_misses:   i64
+  last_frame_allocs: i64
+end
+
+fn ui_memo_stats_new () -> UiMemoStats effects(write,alloc)
+  st = alloc UiMemoStats
+  st.hits = 0; st.misses = 0; st.nodes_replayed = 0
+  st.layout_hits = 0; st.layout_misses = 0; st.last_frame_allocs = 0
+  return st
+end
+
+// ---- Region-Level Memoized Relayout Tracker (`UiRegionMemo`) ----
+
+struct UiRegionMemo
+  count:       i64
+  keys:        vec     // 64-bit region id
+  revs:        vec     // last committed revision (including viewport/style sig)
+  node_counts: vec     // number of nodes in region
+  cached_w:    vec     // last laid-out region width (1/64 pt)
+  cached_h:    vec     // last laid-out region height (1/64 pt)
+  active_slot: vec     // stack of open region slots during frame build
+  active_start: vec    // start decl count when region opened
+  stats:       UiMemoStats
+end
+
+fn ui_region_memo_new () -> UiRegionMemo effects(read,write,alloc)
+  rm = alloc UiRegionMemo
+  rm.count = 0
+  rm.keys = vec_new 32; rm.revs = vec_new 32; rm.node_counts = vec_new 32
+  rm.cached_w = vec_new 32; rm.cached_h = vec_new 32
+  rm.active_slot = vec_new 8; rm.active_start = vec_new 8
+  rm.stats = ui_memo_stats_new
+  return rm
+end
+
+fn __ui_rm_find (rm: UiRegionMemo, key_id: i64) -> i64 effects(read)
+  ks:vec = rm.keys
+  for i in 0..(rm.count)
+    if ks[i] == key_id; return i; end
+  end
+  return -1
+end
+
+fn __ui_rm_upsert (rm: UiRegionMemo, key_id: i64) -> i64 effects(read,write,alloc)
+  slot = __ui_rm_find rm key_id
+  if slot >= 0; return slot; end
+  vec_push rm.keys key_id
+  vec_push rm.revs 0
+  vec_push rm.node_counts 0
+  vec_push rm.cached_w 0
+  vec_push rm.cached_h 0
+  rm.count = rm.count + 1
+  return rm.count - 1
+end
+
+// Begin a dependency-tracked memoized region.
+// Returns `1` on cache HIT (subtree already replayed into `u.decl` with 0 allocs; caller SKIPS body!),
+// or `0` on cache MISS (caller builds body and then calls `ui_region_end`).
+fn ui_region_begin (u: Ui, rm: UiRegionMemo, key_p: i64, key_l: i64, dep_rev: i64) -> i64 effects(read,write,alloc)
+  // Include viewport dimensions in effective revision so window resize invalidates region layout!
+  eff_rev = ui_rev_combine3 dep_rev u.viewport_w u.viewport_h
+  key_id = ui_id_child (ui_id_cur u) key_p key_l
+  slot = __ui_rm_upsert rm key_id
+  revs:vec = rm.revs; ncs:vec = rm.node_counts
+  st:UiMemoStats = rm.stats
+
+  need_build = ui_begin_memo u key_p key_l eff_rev
+  if need_build == 0
+    st.hits = st.hits + 1
+    st.nodes_replayed = st.nodes_replayed + ncs[slot]
+    if revs[slot] == eff_rev && ncs[slot] > 0
+      st.layout_hits = st.layout_hits + 1
+    end
+    st.last_frame_allocs = u.frame_allocs
+    return 1
+  end
+
+  // Cache miss: record start node index and push onto open region stack
+  st.misses = st.misses + 1
+  st.layout_misses = st.layout_misses + 1
+  revs[slot] = eff_rev
+  d:UiDecl = u.decl
+  vec_push rm.active_slot slot
+  vec_push rm.active_start d.count
+  return 0
+end
+
+fn ui_region_end (u: Ui, rm: UiRegionMemo) -> i64 effects(read,write,alloc)
+  ui_end_memo u
+  aslk:vec = rm.active_slot
+  ast:vec  = rm.active_start
+  if (vec_len aslk) > 0
+    slot = vec_pop aslk
+    s0   = vec_pop ast
+    d:UiDecl = u.decl
+    ncs:vec = rm.node_counts
+    ncs[slot] = d.count - s0
+  end
+  st:UiMemoStats = rm.stats
+  st.last_frame_allocs = u.frame_allocs
+  return 0
+end
+
+// Snapshot laid-out region dimensions into `UiRegionMemo` after `ui_end u`
+// so callers can inspect cached region geometry without re-measuring.
+fn ui_region_memo_sync_layout (u: Ui, rm: UiRegionMemo) -> i64 effects(read,write)
+  sh:UiShown = u.shown
+  sids:vec = sh.id; sw:vec = sh.w; shv:vec = sh.h
+  ks:vec = rm.keys; cw:vec = rm.cached_w; ch:vec = rm.cached_h
+  synced = 0
+  for i in 0..(sh.count)
+    sid = sids[i]
+    for r in 0..(rm.count)
+      if ks[r] == sid
+        cw[r] = sw[i]; ch[r] = shv[i]
+        synced += 1
+        break
+      end
+    end
+  end
+  rm.stats.last_frame_allocs = u.frame_allocs
+  return synced
+end
+
+// Convenience `col_rev` / `row_rev` matching Blood's `slab/memo.blood` API:
+// Returns 1 if cache HIT (caller skips body & end!), 0 if MISS (caller builds children then calls `ui_col_rev_end` / `ui_row_rev_end`).
+fn ui_col_rev_begin (u: Ui, rm: UiRegionMemo, key_p: i64, key_l: i64, dep_rev: i64, style_id: i64, w_mode: i64, w_val: i64, h_mode: i64, h_val: i64) -> i64 effects(read,write,alloc)
+  eff = ui_rev_combine dep_rev style_id
+  if (ui_region_begin u rm key_p key_l eff) != 0
+    return 1
+  end
+  ui_col_begin u key_p key_l style_id w_mode w_val h_mode h_val
+  return 0
+end
+
+fn ui_col_rev_end (u: Ui, rm: UiRegionMemo) -> i64 effects(read,write,alloc)
+  ui_col_end u
+  return ui_region_end u rm
+end
+
+fn ui_row_rev_begin (u: Ui, rm: UiRegionMemo, key_p: i64, key_l: i64, dep_rev: i64, style_id: i64, w_mode: i64, w_val: i64, h_mode: i64, h_val: i64) -> i64 effects(read,write,alloc)
+  eff = ui_rev_combine dep_rev style_id
+  if (ui_region_begin u rm key_p key_l eff) != 0
+    return 1
+  end
+  ui_row_begin u key_p key_l style_id w_mode w_val h_mode h_val
+  return 0
+end
+
+fn ui_row_rev_end (u: Ui, rm: UiRegionMemo) -> i64 effects(read,write,alloc)
+  ui_row_end u
+  return ui_region_end u rm
+end
+
+fn ui_memo_stats_snapshot (u: Ui, rm: UiRegionMemo) -> UiMemoStats effects(read,write)
+  rm.stats.last_frame_allocs = u.frame_allocs
+  return rm.stats
+end

@@ -1,0 +1,200 @@
+// M4 Pure-Core Polish Test Suite (RFD0033):
+// 1. Multi-window UiRunner + UiFakeRunner (2 UiFakeShells, focus, timers, fd watch, modal isolation, close)
+// 2. Cross-window MorphSnapshot binary handoff ("UMRP" v1 encode/decode + spring FLIP across windows)
+// 3. Region-level memoized relayout (UiRev, UiRegionMemo, UiMemoStats, col_rev/row_rev, 0 warm allocs)
+
+use ui/core
+use ui/event
+use ui/gpu_abi
+use ui/ui
+use ui/routing
+use ui/motion/spring
+use ui/motion/morph
+use ui/slab/memo
+use ui/tokens/theme
+use ui/kit/kit
+use ui/kit/display
+use ui/app/scene
+use ui/app/runner
+
+test ui_runner_multi_window_timers_fd_and_morph_handoff
+  fr = ui_fake_runner_new
+  r = fr.runner
+
+  // Open two independent windows backed by two UiFakeShells!
+  w1 = ui_runner_open_window r "Main" 4 240 160
+  w2 = ui_runner_open_window r "Inspector" 9 200 140
+  assert w1 == 1 && w2 == 2
+  assert (ui_runner_alive_count r) == 2
+  assert r.active_win_id == w2
+
+  // Register repeating timer (50ms -> tag 10), one-shot timer (80ms -> tag 20), and fd watcher (fd 7 -> tag 30)
+  t_every = ui_runner_every r 50 10
+  t_at    = ui_runner_at    r 80 20
+  assert t_every > 0 && t_at > t_every
+  ui_runner_watch_fd r 7 UI_FD_READ 30
+
+  // Build Window 1 with a modal dialog (raises w1's HitFloor ONLY!) and a shared-element card
+  slot1 = ui_runner_find_window r w1
+  slot2 = ui_runner_find_window r w2
+  th1 = ui_scene_theme slot1.scene
+  th2 = ui_scene_theme slot2.scene
+
+  u1 = ui_scene_begin_frame slot1.scene
+  ui_stack_begin u1 "vp" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    s_c = ui_style_tmp u1; s_c.bg = ui_rgb 37 99 235; s_c.radius = ui_pt 8
+    sid_c = ui_style u1 s_c
+    ui_rect u1 "hero_card" 9 sid_c UI_SIZE_FIXED (ui_pt 80) UI_SIZE_FIXED (ui_pt 40)
+    ui_kit_dialog u1 slot1.scene.layers slot1.scene.cmds "dlg" 3 1 "Modal" 5 "W1 only" 7 1 2
+  ui_stack_end u1
+  ui_scene_end_frame slot1.scene
+
+  // Build Window 2 without modal -> w1 has UI_TIER_MODAL while w2 stays UI_TIER_BASE!
+  u2 = ui_scene_begin_frame slot2.scene
+  ui_kit_text u2 "w2t" 3 "Inspector" 9 th2.fg
+  ui_scene_end_frame slot2.scene
+
+  assert slot1.scene.layers.hit_floor == UI_TIER_MODAL
+  assert slot2.scene.layers.hit_floor == UI_TIER_BASE
+
+  // Present both dirty windows through UiFakeRunner -> both UiFakeShells capture deterministic BLAKE3!
+  presented = ui_runner_present_all r
+  assert presented == 2
+  sh1 = ui_fake_runner_shell fr w1
+  sh2 = ui_fake_runner_shell fr w2
+  assert sh1.frames_presented == 1 && sh2.frames_presented == 1
+  assert (bytes_len sh1.last_frame_hash) == 64 && (bytes_len sh2.last_frame_hash) == 64
+
+  // Cross-window MorphSnapshot binary handoff: capture from W1 (including a UiQuadInst),
+  // encode binary blob, transmit through runner, decode in W2, and spring-interpolate!
+  bufs1 = ui_frame_buffers_new 240 160
+  ui_frame_push_quad bufs1 (f32_from_i64 10) (f32_from_i64 10) (f32_from_i64 80) (f32_from_i64 40) (f32_from_i64 8) (f32_from_i64 0) (f32_from_i64 0) (f32_from_i64 1) (f32_from_i64 1) 0 0 -1
+
+  blob_len = ui_runner_begin_handoff r w1 555 42 bufs1
+  assert blob_len >= (36 + 64 + 80)
+  restored = ui_runner_complete_handoff r w2
+  assert restored != 0 && restored.src_win_id == w1 && restored.entry_count >= 2 && restored.quad_count == 1
+
+  // Restore GPU quads into W2's frame buffers
+  bufs2 = ui_frame_buffers_new 200 140
+  assert (ui_morph_restore_quads restored bufs2) == 1 && bufs2.quad_count == 1
+
+  // Reject corrupt morph blob cleanly!
+  bad_blob = bytes_new 40
+  for i in 0..40; bytes_push_u8 bad_blob 0; end
+  assert (ui_morph_decode bad_blob) == 0
+
+  // Spring-interpolate "hero_card" from W1's (0,0,80,40) -> W2's (100,60,120,60)!
+  hero_id = ui_id_child (ui_id_child (ui_id_root) "vp" 2) "hero_card" 9
+  pose = alloc UiMorphPose
+  ok_m = ui_morph_step restored hero_id (ui_pt 100) (ui_pt 60) (ui_pt 120) (ui_pt 60) (ui_rgb 18 126 64) slot2.scene.motion slot2.scene.clock UI_MOTION_SNAPPY pose
+  assert ok_m == 1 && pose.found == 1
+  // Advance W2's clock by 50ms -> mid-flight between source (0,0) and dest (100,60)!
+  ui_clock_step slot2.scene.clock 0.05
+  ui_morph_step restored hero_id (ui_pt 100) (ui_pt 60) (ui_pt 120) (ui_pt 60) (ui_rgb 18 126 64) slot2.scene.motion slot2.scene.clock UI_MOTION_SNAPPY pose
+  assert pose.x_fp > (ui_pt 5) && pose.x_fp < (ui_pt 98)
+  // Advance 2.0s -> settled at exact destination!
+  ui_clock_step slot2.scene.clock 2.0
+  ui_morph_step restored hero_id (ui_pt 100) (ui_pt 60) (ui_pt 120) (ui_pt 60) (ui_rgb 18 126 64) slot2.scene.motion slot2.scene.clock UI_MOTION_SNAPPY pose
+  assert pose.x_fp >= (ui_pt 99) && pose.x_fp <= (ui_pt 101) && pose.w_fp >= (ui_pt 119)
+
+  // Pump runner clock + synthetic events + fd readiness!
+  ui_runner_clear_log r
+  ui_fake_runner_push_event fr w1 (ui_event_mouse UI_EVT_MOUSE_DOWN 20.0 20.0 0 0)
+  ui_runner_step r 55
+  // Clicking W1 switched active_win_id from W2 -> W1, and 50ms timer fired!
+  assert r.active_win_id == w1
+  ui_runner_step r 30 // now 85ms -> 80ms one-shot timer fires!
+  assert (ui_runner_notify_fd_ready r 7 UI_FD_READ) == 1
+
+  lk:vec = r.log_kind; lt:vec = r.log_tag
+  got_t10 = 0; got_t20 = 0; got_fd30 = 0
+  for i in 0..(vec_len lk)
+    if lk[i] == UI_RUNNER_EVT_TIMER && lt[i] == 10; got_t10 += 1; end
+    if lk[i] == UI_RUNNER_EVT_TIMER && lt[i] == 20; got_t20 += 1; end
+    if lk[i] == UI_RUNNER_EVT_FD    && lt[i] == 30; got_fd30 += 1; end
+  end
+  assert got_t10 == 1 && got_t20 == 1 && got_fd30 == 1
+
+  // Closing both windows triggers quit_requested == 1!
+  ui_fake_runner_push_event fr w2 (ui_event_new UI_EVT_CLOSE)
+  ui_runner_step r 0
+  assert (ui_runner_alive_count r) == 1 && r.quit_requested == 0
+  ui_runner_close_window r w1
+  assert (ui_runner_alive_count r) == 0 && r.quit_requested == 1
+end
+
+test ui_region_memo_rev_zero_alloc_and_selective_invalidation
+  u = ui_new 320 200
+  rm = ui_region_memo_new
+  rev_a = ui_rev_new 10
+  rev_b = ui_rev_new 20
+
+  // Setting same value must NOT bump revision!
+  assert (ui_rev_set rev_a 10) == 0 && rev_a.rev == 1
+  assert (ui_rev_set rev_a 11) == 1 && rev_a.rev == 2
+
+  rebuilds_a = 0; rebuilds_b = 0
+
+  // Frame 1: both regions miss & build
+  ui_begin u 320 200
+  s = ui_style_tmp u; ui_style_set_pad s 8; s.gap = ui_pt 6; sid = ui_style u s
+  ui_col_begin u "root" 4 sid UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    if (ui_col_rev_begin u rm "reg_a" 5 rev_a.rev sid UI_SIZE_HUG 0 UI_SIZE_HUG 0) == 0
+      rebuilds_a += 1
+      ui_text u "ta" 2 sid "Region A" 8
+      ui_col_rev_end u rm
+    end
+    if (ui_row_rev_begin u rm "reg_b" 5 rev_b.rev sid UI_SIZE_HUG 0 UI_SIZE_HUG 0) == 0
+      rebuilds_b += 1
+      ui_text u "tb" 2 sid "Region B" 8
+      ui_row_rev_end u rm
+    end
+  ui_col_end u
+  ui_end u
+  ui_region_memo_sync_layout u rm
+  assert rebuilds_a == 1 && rebuilds_b == 1
+  assert rm.stats.misses == 2 && rm.stats.hits == 0
+
+  // Frame 2: NO revision changed -> BOTH regions HIT with 0 warm-frame allocs!
+  ui_begin u 320 200
+  s2 = ui_style_tmp u; ui_style_set_pad s2 8; s2.gap = ui_pt 6; sid2 = ui_style u s2
+  ui_col_begin u "root" 4 sid2 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    if (ui_col_rev_begin u rm "reg_a" 5 rev_a.rev sid2 UI_SIZE_HUG 0 UI_SIZE_HUG 0) == 0
+      rebuilds_a += 1
+      ui_text u "ta" 2 sid2 "Region A" 8
+      ui_col_rev_end u rm
+    end
+    if (ui_row_rev_begin u rm "reg_b" 5 rev_b.rev sid2 UI_SIZE_HUG 0 UI_SIZE_HUG 0) == 0
+      rebuilds_b += 1
+      ui_text u "tb" 2 sid2 "Region B" 8
+      ui_row_rev_end u rm
+    end
+  ui_col_end u
+  ui_end u
+  st2 = ui_memo_stats_snapshot u rm
+  assert rebuilds_a == 1 && rebuilds_b == 1
+  assert st2.hits == 2 && st2.layout_hits == 2 && st2.nodes_replayed >= 4
+  assert st2.last_frame_allocs == 0
+
+  // Frame 3: bump ONLY rev_a -> reg_a rebuilds, reg_b STILL HITS!
+  ui_rev_set rev_a 99
+  ui_begin u 320 200
+  s3 = ui_style_tmp u; ui_style_set_pad s3 8; s3.gap = ui_pt 6; sid3 = ui_style u s3
+  ui_col_begin u "root" 4 sid3 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    if (ui_col_rev_begin u rm "reg_a" 5 rev_a.rev sid3 UI_SIZE_HUG 0 UI_SIZE_HUG 0) == 0
+      rebuilds_a += 1
+      ui_text u "ta" 2 sid3 "Region A v2" 11
+      ui_col_rev_end u rm
+    end
+    if (ui_row_rev_begin u rm "reg_b" 5 rev_b.rev sid3 UI_SIZE_HUG 0 UI_SIZE_HUG 0) == 0
+      rebuilds_b += 1
+      ui_text u "tb" 2 sid3 "Region B" 8
+      ui_row_rev_end u rm
+    end
+  ui_col_end u
+  ui_end u
+  assert rebuilds_a == 2 && rebuilds_b == 1
+  assert rm.stats.hits == 3 && rm.stats.misses == 3
+  assert u.frame_allocs == 0
+end
