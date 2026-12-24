@@ -196,13 +196,7 @@ case "$HOST" in
           fi
         done
       fi
-      /usr/bin/env -i PATH='' LC_ALL=C /usr/bin/bwrap \
-        --unshare-user --unshare-pid --unshare-ipc --unshare-uts \
-        --die-with-parent --new-session --cap-drop ALL --ro-bind / / \
-        --dev-bind /dev/null /dev/null --dev-bind /dev/zero /dev/zero \
-        --bind "$SUPPLEMENT" "$SUPPLEMENT" --bind "$OUT/private-tmp" /tmp \
-        --proc /proc --chdir "$SUPPLEMENT" --clearenv --setenv PATH '' --setenv LC_ALL C -- \
-        /usr/bin/setpriv --no-new-privs --inh-caps=-all --ambient-caps=-all \
+      set -- /usr/bin/setpriv --no-new-privs --inh-caps=-all --ambient-caps=-all \
         --seccomp-filter "$NATIVE_CONTROL/network.bpf" --landlock-access fs \
         --landlock-rule "path-beneath:execute,read-file:$COMPILER" \
         --landlock-rule "path-beneath:execute,read-file:$COMPILER_S2" \
@@ -218,6 +212,40 @@ case "$HOST" in
         --landlock-rule "path-beneath:read-file,read-dir:$ROOT" \
         --landlock-rule "path-beneath:execute,write-file,read-file,read-dir,remove-dir,remove-file,make-dir,make-reg,make-sym,refer,truncate:$SUPPLEMENT" \
         --landlock-rule 'path-beneath:execute,write-file,read-file,read-dir,remove-dir,remove-file,make-dir,make-reg,make-sym,refer,truncate:/tmp' \
+        "$@"
+      set -- --proc /proc --chdir "$SUPPLEMENT" --clearenv --setenv PATH '' --setenv LC_ALL C -- "$@"
+      # Pin every single-file Landlock target on the container rootfs via self
+      # --ro-bind so OverlayFS dentry/inode reclaim under memory pressure cannot
+      # recreate an un-ruled ovl_inode and trigger spurious EACCES (exit 126).
+      pin_paths="/usr/bin/dash /usr/bin/mkdir $LOADER $LIB/libc.so.6 $LIB/libselinux.so.1 $LIB/libpcre2-8.so.0 /etc/ld.so.cache"
+      if [ "$mode" = test ]; then
+        for name in awk diff find wc sed grep sort tar gzip shasum perl rm chmod ln cat head file stat touch date ls echo dd; do
+          pin_paths="$pin_paths /usr/bin/$name"
+        done
+        if [ -f /etc/magic ]; then
+          pin_paths="$pin_paths /etc/magic"
+        fi
+      fi
+      seen_pins=:
+      for p in $pin_paths; do
+        real=$(/usr/bin/readlink -f "$p")
+        if [ -z "$real" ] || [ ! -e "$real" ]; then
+          printf 'candidate: missing pinned Landlock target: %s\n' "$p" >&2
+          return 2
+        fi
+        case "$seen_pins" in
+          *":$real:"*) ;;
+          *)
+            seen_pins="$seen_pins$real:"
+            set -- --ro-bind "$real" "$real" "$@"
+            ;;
+        esac
+      done
+      /usr/bin/env -i PATH='' LC_ALL=C /usr/bin/bwrap \
+        --unshare-user --unshare-pid --unshare-ipc --unshare-uts \
+        --die-with-parent --new-session --cap-drop ALL --ro-bind / / \
+        --dev-bind /dev/null /dev/null --dev-bind /dev/zero /dev/zero \
+        --bind "$SUPPLEMENT" "$SUPPLEMENT" --bind "$OUT/private-tmp" /tmp \
         "$@" < /dev/null
     }
     confined() { linux_confined core "$@"; }
@@ -241,6 +269,7 @@ phase supplemental-test-io test_confined /bin/sh -c '
   printf calibration >/dev/null || exit 125
   /bin/dd if=/dev/zero of=/dev/null bs=1 count=1 2>/dev/null || exit 125
   if read -r unused </dev/null; then exit 125; else [ "$?" -eq 1 ] || exit 125; fi
+  printf "" | LC_ALL=C /usr/bin/shasum >/dev/null || exit 125
 ' || TEST_IO_STATUS=$?
 phase pure-tests test_confined "$DRIVER" pure-tests --compiler "$COMPILER" \
   --source-root "$ROOT" --out "$SUPPLEMENT/pure-tests" || TEST_STATUS=$?
