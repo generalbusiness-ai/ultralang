@@ -1,0 +1,260 @@
+// Live dynamic FFI callback trampoline tests for `ffi_callback_ref(fn_ref)` (bid 255).
+// Exercises static W^X trampoline pools + PC-relative RW slot tables + callee-saved / slab-base
+// (ARM64 x28, x86-64 r15) preservation across macOS ARM64, macOS x86-64, Linux x86-64,
+// Linux ARM64, and C99.
+
+use "../../lib/compiler/ir.ultra"
+
+reg cb_counter = 0
+reg cb_nested_cb = 0
+reg cb_objc_saw_self = 0
+reg cb_objc_saw_sel = 0
+
+fn _cb_open_libc () -> i64 effects(read,write,alloc,io)
+  h = dl_open("/usr/lib/libSystem.B.dylib")
+  if h != 0; return h; end
+  h = dl_open("libc.so.6")
+  if h != 0; return h; end
+  return dl_open("/lib/x86_64-linux-gnu/libc.so.6")
+end
+
+// 6-arg integer callback verifying all SysV / AAPCS64 GPR arg slots + slab allocation inside callback
+fn _cb_sum6_alloc (a0, a1, a2, a3, a4, a5) -> i64 effects(read,write,alloc)
+  // Exercise UltraLang bump-slab allocator (x28 on ARM64, r15 on x86-64)
+  b = bytes_new 32
+  bytes_push b "ultra-cb" 8
+  v = vec_new 8
+  vec_push v a0
+  vec_push v a1
+  vec_push v a2
+  vec_push v a3
+  vec_push v a4
+  vec_push v a5
+  s = 0
+  for i in 0..(vec_len v)
+    s += v[i] * (i + 1)
+  end
+  return s + (bytes_len b)
+end
+
+// libc `qsort` / `bsearch` ascending i64 comparator that also exercises slab allocation + global reg!
+fn _cb_cmp_asc_alloc (pa, pb) -> i64 effects(read,write,alloc,state)
+  reg_set cb_counter ((reg_get cb_counter) + 1)
+  // Allocate a tiny bytes object on every comparison to prove slab base survives foreign libc frames
+  tmp = bytes_new 16
+  bytes_push_u8 tmp 65
+  va = ptr_read_i64 pa 0
+  vb = ptr_read_i64 pb 0
+  if va < vb; return (-1); end
+  if va > vb; return 1; end
+  return (bytes_len tmp) - 1
+end
+
+// Descending i64 comparator (tests simultaneous second callback in the pool)
+fn _cb_cmp_desc (pa, pb) -> i64 effects(read)
+  va = ptr_read_i64 pa 0
+  vb = ptr_read_i64 pb 0
+  if va > vb; return (-1); end
+  if va < vb; return 1; end
+  return 0
+end
+
+// Inner callback for reentrancy test
+fn _cb_inner_mul (x, y) -> i64 effects(read,write,alloc)
+  b = bytes_new 16
+  bytes_push b "in" 2
+  return (x * y) + (bytes_len b)
+end
+
+// Outer reentrant callback: calls back out via `ffi_call` into another trampoline AND recurses!
+fn _cb_outer_reentrant (n, acc) -> i64 effects(read,write,alloc,io,state)
+  inner = reg_get cb_nested_cb
+  if n <= 0
+    return ffi_call(inner, acc, 3)
+  end
+  // Register a fresh callback dynamically while already inside a callback!
+  dyn_cb = ffi_callback_ref(fn_ref(_cb_inner_mul))
+  step = if dyn_cb != 0 then (ffi_call(dyn_cb, n, 10)) else 0 end
+  return _cb_outer_reentrant (n - 1) (acc + step)
+end
+
+// Objective-C IMP callback: `int64_t computeWithA:b:(id self, SEL _cmd, int64_t a, int64_t b)`
+fn _cb_objc_imp (self_id, sel_id, a, b) -> i64 effects(read,write,alloc,state)
+  reg_set cb_objc_saw_self self_id
+  reg_set cb_objc_saw_sel sel_id
+  // Allocate a bytes buffer on the UltraLang bump slab inside a live ObjC method call!
+  buf = bytes_new 32
+  bytes_push buf "objc-imp" 8
+  return (a * 100) + b + (bytes_len buf)
+end
+
+fn _cb_const_tag (x) -> i64 effects(pure)
+  return x + 77
+end
+
+test ffi_callback_null_args_alloc_and_reentrancy
+  // 1. Fail-closed null fn_ref
+  assert_eq (ffi_callback_ref(0)) 0
+
+  // 2. 6-arg invocation + slab allocation inside callback
+  cb6 = ffi_callback_ref(fn_ref(_cb_sum6_alloc))
+  assert (cb6 != 0)
+  // 1*1 + 2*2 + 3*3 + 4*4 + 5*5 + 6*6 + 8 = 1+4+9+16+25+36+8 = 99
+  r6 = ffi_call(cb6, 1, 2, 3, 4, 5, 6)
+  assert_eq r6 99
+  // Call a second time with negative values to verify callee-saved / stack hygiene
+  // (-2)*1 + 3*2 + (-4)*3 + 5*4 + (-6)*5 + 7*6 + 8 = -2+6-12+20-30+42+8 = 32
+  assert_eq (ffi_call(cb6, (-2), 3, (-4), 5, (-6), 7)) 32
+
+  // 3. Reentrant callback invoking another trampoline + dynamically registering new callbacks
+  //    (tests both `ffi_callback_ref(fn_ref(f))` and direct `ffi_callback_ref(f)` for io/state fns!)
+  cb_in = ffi_callback_ref(fn_ref(_cb_inner_mul))
+  cb_out = ffi_callback_ref(_cb_outer_reentrant)
+  assert (cb_in != 0)
+  assert (cb_out != 0)
+  assert (cb_in != cb_out)
+  reg_set cb_nested_cb cb_in
+  // n=3: step=(3*10+2)=32, n=2: (2*10+2)=22, n=1: (1*10+2)=12 -> acc=66 -> inner(66, 3) = 198 + 2 = 200
+  assert_eq (ffi_call(cb_out, 3, 0)) 200
+end
+
+test ffi_callback_libc_qsort_and_bsearch
+  libc = _cb_open_libc
+  if libc == 0
+    return 0
+  end
+  fn_qsort = dl_sym(libc, "qsort")
+  fn_bsearch = dl_sym(libc, "bsearch")
+  assert (fn_qsort != 0)
+  assert (fn_bsearch != 0)
+
+  cb_asc = ffi_callback_ref(_cb_cmp_asc_alloc)
+  cb_desc = ffi_callback_ref(fn_ref(_cb_cmp_desc))
+  assert (cb_asc != 0)
+  assert (cb_desc != 0)
+  assert (cb_asc != cb_desc)
+
+  arr = array i64 10
+  arr[0] = 42; arr[1] = (-7); arr[2] = 99; arr[3] = 0; arr[4] = 15
+  arr[5] = (-100); arr[6] = 8; arr[7] = 42; arr[8] = 3; arr[9] = 19
+
+  reg_set cb_counter 0
+  ffi_call(fn_qsort, arr, 10, 8, cb_asc)
+  assert ((reg_get cb_counter) >= 9)
+  assert_eq arr[0] (-100)
+  assert_eq arr[1] (-7)
+  assert_eq arr[2] 0
+  assert_eq arr[3] 3
+  assert_eq arr[4] 8
+  assert_eq arr[5] 15
+  assert_eq arr[6] 19
+  assert_eq arr[7] 42
+  assert_eq arr[8] 42
+  assert_eq arr[9] 99
+
+  // Live `bsearch` on sorted array with same callback!
+  key = array i64 1
+  key[0] = 19
+  found = ffi_call(fn_bsearch, key, arr, 10, 8, cb_asc)
+  assert (found != 0)
+  assert_eq (ptr_read_i64 found 0) 19
+
+  key[0] = 777
+  assert_eq (ffi_call(fn_bsearch, key, arr, 10, 8, cb_asc)) 0
+
+  // Sort descending using the second simultaneous callback!
+  ffi_call(fn_qsort, arr, 10, 8, cb_desc)
+  assert_eq arr[0] 99
+  assert_eq arr[1] 42
+  assert_eq arr[2] 42
+  assert_eq arr[8] (-7)
+  assert_eq arr[9] (-100)
+end
+
+test ffi_callback_macos_objc_dynamic_class_imp
+  // Live macOS ARM64 test: create a real ObjC class via objc_allocateClassPair + class_addMethod
+  // backed by an UltraLang `ffi_callback_ref` IMP and invoke it through `objc_msgSend`!
+  objc = dl_open("/usr/lib/libobjc.A.dylib")
+  if objc == 0
+    return 0
+  end
+  fn_get_cls = dl_sym(objc, "objc_getClass")
+  fn_alloc_pair = dl_sym(objc, "objc_allocateClassPair")
+  fn_add_method = dl_sym(objc, "class_addMethod")
+  fn_reg_pair = dl_sym(objc, "objc_registerClassPair")
+  fn_sel = dl_sym(objc, "sel_registerName")
+  fn_send = dl_sym(objc, "objc_msgSend")
+  assert (fn_get_cls != 0 && fn_alloc_pair != 0 && fn_add_method != 0 && fn_reg_pair != 0 && fn_sel != 0 && fn_send != 0)
+
+  ns_obj = ffi_call(fn_get_cls, "NSObject")
+  assert (ns_obj != 0)
+  sel_comp = ffi_call(fn_sel, "ultraComputeWithA:b:")
+  assert (sel_comp != 0)
+
+  cls = ffi_call(fn_get_cls, "UltraFfiCbTestObj")
+  if cls == 0
+    cls = ffi_call(fn_alloc_pair, ns_obj, "UltraFfiCbTestObj", 0)
+    assert (cls != 0)
+    imp = ffi_callback_ref(_cb_objc_imp)
+    assert (imp != 0)
+    ok = ffi_call(fn_add_method, cls, sel_comp, imp, "q@:qq")
+    assert ((ok & 1) == 1)
+    ffi_call(fn_reg_pair, cls)
+  end
+
+  sel_alloc = ffi_call(fn_sel, "alloc")
+  sel_init = ffi_call(fn_sel, "init")
+  inst = ffi_call(fn_send, cls, sel_alloc)
+  inst = ffi_call(fn_send, inst, sel_init)
+  assert (inst != 0)
+
+  reg_set cb_objc_saw_self 0
+  reg_set cb_objc_saw_sel 0
+  res = ffi_call(fn_send, inst, sel_comp, 17, 25)
+  // 17*100 + 25 + len("objc-imp") = 1733
+  assert_eq res 1733
+  assert_eq (reg_get cb_objc_saw_self) inst
+  assert_eq (reg_get cb_objc_saw_sel) sel_comp
+end
+
+test ffi_callback_pool_exhaustion_fails_closed
+  // Drain the remaining slots in the 64-slot static W^X trampoline pool, verify every returned
+  // slot works, and confirm registration past slot 64 fails closed returning 0.
+  last_ok = 0
+  got_zero = 0
+  for i in 0..80
+    p = ffi_callback_ref(fn_ref(_cb_const_tag))
+    if p != 0
+      last_ok = p
+    else
+      got_zero = 1
+      break
+    end
+  end
+  assert (last_ok != 0)
+  assert_eq got_zero 1
+  // Further registrations after exhaustion continue to fail closed
+  assert_eq (ffi_callback_ref(fn_ref(_cb_const_tag))) 0
+  // Previously registered trampoline remains fully callable
+  assert_eq (ffi_call(last_ok, 23)) 100
+end
+
+test ffi_callback_negative_arity_and_effects
+  // Wrong arity (0 and 2 args) must fail compilation
+  s1 = "fn main () effects(read,write,alloc,io)\n  return ffi_callback_ref()\nend\n"
+  u1 = ultra_new
+  assert_eq (ultra_compile u1 s1 (str_len s1)) 0
+
+  s2 = "fn main () effects(read,write,alloc,io)\n  return ffi_callback_ref(0, 0)\nend\n"
+  u2 = ultra_new
+  assert_eq (ultra_compile u2 s2 (str_len s2)) 0
+
+  // Missing `io` effect must fail compilation
+  s3 = "fn main () effects(read,write,alloc)\n  return ffi_callback_ref(0)\nend\n"
+  u3 = ultra_new
+  assert_eq (ultra_compile u3 s3 (str_len s3)) 0
+
+  s4 = "fn main () effects(pure)\n  return ffi_callback_ref(0)\nend\n"
+  u4 = ultra_new
+  assert_eq (ultra_compile u4 s4 (str_len s4)) 0
+end

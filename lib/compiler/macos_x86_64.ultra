@@ -163,7 +163,7 @@ fn _mx64_append_codesig (out_buf:bytes, text_size) // @effects(read,write,alloc)
 // `CPU_TYPE_X86_64 = 0x01000007`, `CPU_SUBTYPE_X86_64_ALL = 3`, 16KB aligned for
 // Intel macOS, Apple Silicon Rosetta 2, and Universal Fat Mach-O inclusion).
 // Returns total size in bytes (0 on invalid input).
-fn macho_build_x86_64_exe (code_buf:bytes, data_buf:bytes, out_buf:bytes) // @effects(read,write,alloc)
+fn macho_build_x86_64_exe_ex (code_buf:bytes, data_buf:bytes, with_cb_data, out_buf:bytes) // @effects(read,write,alloc)
   if code_buf == 0 || out_buf == 0
     return 0
   end
@@ -175,6 +175,7 @@ fn macho_build_x86_64_exe (code_buf:bytes, data_buf:bytes, out_buf:bytes) // @ef
   code_len = bytes_len code_buf
   data_len = if data_buf != 0 then (bytes_len data_buf) else 0 end
   nsects = if data_len > 0 then 2 else 1 end
+  cb_vmsz = if with_cb_data != 0 then page_size else 0 end
 
   text_end = text_off + code_len + data_len
   text_size = ((text_end + 16383) >> 14) << 14
@@ -190,14 +191,14 @@ fn macho_build_x86_64_exe (code_buf:bytes, data_buf:bytes, out_buf:bytes) // @ef
   end
 
   text_cmdsize = 72 + (80 * nsects)
-  sizeofcmds = 72 + text_cmdsize + 72 + 32 + 56 + 24 + 24 + 16
+  sizeofcmds = 72 + text_cmdsize + (if with_cb_data != 0 then 152 else 0 end) + 72 + 32 + 56 + 24 + 24 + 16
 
   // --- mach_header_64 (32 bytes) ---
   _mx64_u32_le out_buf 0xfeedfacf       // MH_MAGIC_64
   _mx64_u32_le out_buf 0x01000007       // CPU_TYPE_X86_64
   _mx64_u32_le out_buf 3                // CPU_SUBTYPE_X86_64_ALL
   _mx64_u32_le out_buf 2                // MH_EXECUTE
-  _mx64_u32_le out_buf 8                // ncmds
+  _mx64_u32_le out_buf (if with_cb_data != 0 then 9 else 8 end)
   _mx64_u32_le out_buf sizeofcmds       // sizeofcmds
   _mx64_u32_le out_buf 0x00200085       // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
   _mx64_u32_le out_buf 0                // reserved
@@ -258,11 +259,38 @@ fn macho_build_x86_64_exe (code_buf:bytes, data_buf:bytes, out_buf:bytes) // @ef
     _mx64_u32_le out_buf 0
   end
 
+  // --- Optional Load Command: LC_SEGMENT_64 __DATA (16 KiB zero-fill RW, 1 section __bss) ---
+  if with_cb_data != 0
+    _mx64_u32_le out_buf 0x19
+    _mx64_u32_le out_buf 152
+    _mx64_fixed16 out_buf "__DATA" 6
+    _mx64_u64_le out_buf (vm_base + text_size)
+    _mx64_u64_le out_buf cb_vmsz
+    _mx64_u64_le out_buf text_size
+    _mx64_u64_le out_buf 0
+    _mx64_u32_le out_buf 3
+    _mx64_u32_le out_buf 3
+    _mx64_u32_le out_buf 1
+    _mx64_u32_le out_buf 0
+    _mx64_fixed16 out_buf "__bss" 5
+    _mx64_fixed16 out_buf "__DATA" 6
+    _mx64_u64_le out_buf (vm_base + text_size)
+    _mx64_u64_le out_buf cb_vmsz
+    _mx64_u32_le out_buf 0
+    _mx64_u32_le out_buf 4
+    _mx64_u32_le out_buf 0
+    _mx64_u32_le out_buf 0
+    _mx64_u32_le out_buf 1
+    _mx64_u32_le out_buf 0
+    _mx64_u32_le out_buf 0
+    _mx64_u32_le out_buf 0
+  end
+
   // --- Load Command 2: LC_SEGMENT_64 __LINKEDIT (72 bytes) ---
   _mx64_u32_le out_buf 0x19
   _mx64_u32_le out_buf 72
   _mx64_fixed16 out_buf "__LINKEDIT" 10
-  _mx64_u64_le out_buf (vm_base + text_size)
+  _mx64_u64_le out_buf (vm_base + text_size + cb_vmsz)
   _mx64_u64_le out_buf linkedit_vmsize
   _mx64_u64_le out_buf text_size
   _mx64_u64_le out_buf sig_size
@@ -321,6 +349,9 @@ fn macho_build_x86_64_exe (code_buf:bytes, data_buf:bytes, out_buf:bytes) // @ef
   // Append inline ad-hoc SHA-256 LC_CODE_SIGNATURE
   _mx64_append_codesig out_buf text_size
   return bytes_len out_buf
+
+fn macho_build_x86_64_exe (code_buf:bytes, data_buf:bytes, out_buf:bytes) // @effects(read,write,alloc)
+  return macho_build_x86_64_exe_ex code_buf data_buf 0 out_buf
 
 // Emits a static `LC_UNIXTHREAD` (`x86_THREAD_STATE64`, flavor=4, count=42, rip=0x100000400)
 // macOS x86-64 Mach-O 64-bit executable with inline ad-hoc SHA-256 `LC_CODE_SIGNATURE`.
@@ -1424,6 +1455,7 @@ fn _mx64_emit_native_profile_ex (u:UltraEnv, is_test, profile_id) -> bytes // @e
   nx.iat_slot = vec_new 16
   nx.fn_addr_disp = vec_new 16
   nx.fn_addr_fid = vec_new 16
+  nx.uses_cb = 0
 
   rto:vec = nx.rt_offs
   for i in 0..120
@@ -1616,6 +1648,23 @@ fn _mx64_emit_native_profile_ex (u:UltraEnv, is_test, profile_id) -> bytes // @e
   // 3. Emit reachable user functions (`exit_via_rt_call = 1` routes `exit()` to `rto[75]`).
   live_fn:vec = ultra_opt_dce u is_test
   ultra_opt_range_env_live u live_fn
+  cb_cv:vec = u.code
+  cb_fpc:vec = u.fn_pc
+  cb_fepc:vec = u.fn_end_pc
+  for cbf in 0..u.fn_count
+    if live_fn[cbf] != 0
+      cbp = cb_fpc[cbf]
+      cbep = cb_fepc[cbf]
+      while cbp < cbep
+        if cb_cv[cbp] == 45 && cb_cv[cbp + 2] == 255
+          nx.uses_cb = 1
+          break
+        end
+        cbp += 4
+      end
+    end
+    if nx.uses_cb != 0; break; end
+  end
   _lim_f = u.fn_count
   while (vec_len foffs) < _lim_f
     vec_push foffs 0
@@ -1709,9 +1758,22 @@ fn _mx64_emit_native_profile_ex (u:UltraEnv, is_test, profile_id) -> bytes // @e
     x64_patch_rel32 code dd[di] (code_len + do_v[di])
   end
 
+  // 8b. Patch RIP-relative __DATA callback table fixups when `ffi_callback_ref` is used
+  if nx.uses_cb != 0
+    final_text_end = 1024 + code_len + (bytes_len data)
+    final_text_sz = ((final_text_end + 16383) >> 14) << 14
+    if final_text_sz < 16384; final_text_sz = 16384; end
+    cb_tgt = final_text_sz - 1024
+    idisp_m:vec = nx.iat_disp
+    nid_m = vec_len idisp_m
+    for mii in 0..nid_m
+      x64_patch_rel32 code idisp_m[mii] cb_tgt
+    end
+  end
+
   // 9. Emit complete ad-hoc signed macOS x86-64 Mach-O 64-bit executable!
   exe = bytes_new (code_len + (bytes_len data) + 32768)
-  macho_build_x86_64_exe code data exe
+  macho_build_x86_64_exe_ex code data nx.uses_cb exe
   return exe
 
 fn _mx64_emit_native_ex (u:UltraEnv, is_test) -> bytes // @effects(read,write,alloc,trap)
