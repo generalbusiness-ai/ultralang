@@ -1,0 +1,402 @@
+// UltraLang UI Kit 2.0 — Command Palette (`lib/ui/kit/command.ultra`)
+// Modal command launcher (LIB-3 compliant: band 200 plain dim scrim + band 205 Liquid Glass
+// eligible panel + band 208..210 search & listbox) with fuzzy-scored search, Recent Commands
+// section, right-aligned `ui_kit_kbd` shortcuts, Cmd/Ctrl+K trigger helper, Up/Down/Enter/Esc
+// + Tab focus trap, zero warm-frame allocs, and full UiSemLog a11y (dialog/modal/listbox/option).
+// Pure headless UltraLang (zero OS FFI).
+
+use ui/core
+use ui/sem
+use ui/event
+use ui/ui
+use ui/routing
+use ui/tokens/theme
+use ui/text/field
+use ui/kit/kit
+use ui/kit/display
+
+const UI_CMD_KEY_K = 40
+
+struct UiCommandPaletteState
+  is_open:      i64
+  fld:          UiTextField
+  active_ix:    i64 // index into filtered match_idx (0..match_cnt-1)
+  cmd_count:    i64
+  cmd_ids:      vec // i64
+  cmd_titles:   vec // bytes
+  cmd_groups:   vec // bytes
+  cmd_keys:     vec // shortcut hint bytes (e.g. "Cmd+S")
+  // Recent commands ring (up to 4 most recent cmd_ids, shown when query is empty)
+  recent_ids:   i64[]
+  recent_cnt:   i64
+  // Pre-allocated fuzzy-match buffers (0 warm-frame allocs!)
+  match_idx:    i64[]
+  match_score:  i64[]
+  match_cnt:    i64
+  max_visible:  i64
+  dirty_filter: i64
+  row_keys:     vec // 16 pre-allocated keys ("p00".."p15")
+end
+
+fn __cp_mk_b (p: i64, l: i64) -> bytes effects(read,write,alloc)
+  b = bytes_new (if l > 0 then l else 1 end)
+  if p != 0 && l > 0; bytes_push b p l; end
+  return b
+end
+
+fn __cp_lower (c: i64) -> i64 effects(pure)
+  return if c >= 65 && c <= 90 then (c + 32) else c end
+end
+
+// Fuzzy subsequence + substring score: returns > 0 on match, 0 on mismatch.
+fn __cp_fuzzy_score (hay: bytes, grp: bytes, q: bytes) -> i64 effects(read)
+  ql = bytes_len q
+  if ql <= 0; return 10; end
+  hl = bytes_len hay
+  // 1. Exact prefix match -> 120
+  if ql <= hl
+    pre = 1
+    for i in 0..ql
+      if (__cp_lower (bytes_get hay i)) != (__cp_lower (bytes_get q i)); pre = 0; break; end
+    end
+    if pre != 0; return 120; end
+  end
+  // 2. Contiguous substring match -> 80
+  if ql <= hl
+    for s in 0..(hl - ql + 1)
+      ok = 1
+      for j in 0..ql
+        if (__cp_lower (bytes_get hay (s + j))) != (__cp_lower (bytes_get q j)); ok = 0; break; end
+      end
+      if ok != 0; return 80 - (if s < 20 then s else 20 end); end
+    end
+  end
+  // 3. Ordered fuzzy subsequence on title -> 40 - gaps
+  qi = 0; gaps = 0; last_pos = -1
+  for hi in 0..hl
+    if qi < ql && (__cp_lower (bytes_get hay hi)) == (__cp_lower (bytes_get q qi))
+      if last_pos >= 0; gaps += (hi - last_pos - 1); end
+      last_pos = hi; qi += 1
+    end
+  end
+  if qi == ql
+    sc = 40 - gaps
+    return if sc > 5 then sc else 5 end
+  end
+  // 4. Fallback substring match on group name -> 25
+  gl = bytes_len grp
+  if ql <= gl
+    for s in 0..(gl - ql + 1)
+      ok = 1
+      for j in 0..ql
+        if (__cp_lower (bytes_get grp (s + j))) != (__cp_lower (bytes_get q j)); ok = 0; break; end
+      end
+      if ok != 0; return 25; end
+    end
+  end
+  return 0
+end
+
+fn ui_command_palette_new (max_visible: i64) -> UiCommandPaletteState effects(read,write,alloc)
+  st = alloc UiCommandPaletteState
+  st.is_open = 0
+  st.fld = ui_field_new
+  st.active_ix = 0
+  st.cmd_count = 0
+  st.cmd_ids = vec_new 16; st.cmd_titles = vec_new 16
+  st.cmd_groups = vec_new 16; st.cmd_keys = vec_new 16
+  rc = array i64 4
+  for i in 0..4; rc[i] = -1; end
+  st.recent_ids = rc; st.recent_cnt = 0
+  mi = array i64 64; ms = array i64 64
+  for i in 0..64; mi[i] = 0; ms[i] = 0; end
+  st.match_idx = mi; st.match_score = ms; st.match_cnt = 0
+  st.max_visible = if max_visible > 0 && max_visible <= 12 then max_visible else 7 end
+  st.dirty_filter = 1
+  st.row_keys = vec_new 16
+  for i in 0..16
+    k = bytes_new 3; bytes_push_u8 k 112; bytes_push_u8 k (48 + (i / 10)); bytes_push_u8 k (48 + (i % 10))
+    vec_push st.row_keys k
+  end
+  return st
+end
+
+fn ui_command_palette_add (st: UiCommandPaletteState, cmd_id: i64, title_p: i64, title_l: i64, group_p: i64, group_l: i64, key_p: i64, key_l: i64) -> i64 effects(read,write,alloc)
+  if st == 0 || st.cmd_count >= 64; return -1; end
+  vec_push st.cmd_ids cmd_id
+  vec_push st.cmd_titles (__cp_mk_b title_p title_l)
+  vec_push st.cmd_groups (__cp_mk_b group_p group_l)
+  vec_push st.cmd_keys (__cp_mk_b key_p key_l)
+  st.cmd_count = st.cmd_count + 1
+  st.dirty_filter = 1
+  return st.cmd_count - 1
+end
+
+fn ui_command_palette_record_recent (st: UiCommandPaletteState, cmd_id: i64) -> i64 effects(read,write)
+  if st == 0; return 0; end
+  // Move existing to front or shift right (up to 4)
+  pos = -1
+  for i in 0..(st.recent_cnt)
+    if st.recent_ids[i] == cmd_id; pos = i; break; end
+  end
+  lim = if pos >= 0 then pos elif st.recent_cnt < 4 then st.recent_cnt else 3 end
+  j = lim
+  while j > 0
+    st.recent_ids[j] = st.recent_ids[j - 1]
+    j -= 1
+  end
+  st.recent_ids[0] = cmd_id
+  if pos < 0 && st.recent_cnt < 4; st.recent_cnt += 1; end
+  st.dirty_filter = 1
+  return st.recent_cnt
+end
+
+fn ui_command_palette_open (st: UiCommandPaletteState) -> i64 effects(read,write,alloc)
+  if st == 0; return 0; end
+  st.is_open = 1
+  bytes_clear st.fld.text
+  st.fld.caret = 0; st.fld.anchor = 0
+  st.active_ix = 0
+  st.dirty_filter = 1
+  return 1
+end
+
+fn ui_command_palette_close (st: UiCommandPaletteState) -> i64 effects(write)
+  if st == 0; return 0; end
+  st.is_open = 0
+  return 0
+end
+
+// Helper: returns 1 if `ev` is a Cmd+K or Ctrl+K Command Palette trigger shortcut.
+fn ui_command_palette_is_trigger (ev: UiEvent) -> i64 effects(read)
+  if ev == 0 || ev.kind != UI_EVT_KEY_DOWN; return 0; end
+  if (ev.modifiers & (UI_MOD_META | UI_MOD_CTRL)) == 0; return 0; end
+  if ev.key == UI_CMD_KEY_K; return 1; end
+  if ev.text != 0 && (bytes_len ev.text) == 1
+    ch = ptr_read_u8 (bytes_ptr ev.text) 0
+    if ch == 107 || ch == 75; return 1; end // 'k' or 'K'
+  end
+  return 0
+end
+
+fn ui_command_palette_refilter (st: UiCommandPaletteState) -> i64 effects(read,write)
+  if st == 0; return 0; end
+  ids:vec = st.cmd_ids; tits:vec = st.cmd_titles; grps:vec = st.cmd_groups
+  ql = bytes_len st.fld.text
+  cnt = 0
+  for i in 0..(st.cmd_count)
+    sc = __cp_fuzzy_score tits[i] grps[i] st.fld.text
+    if sc > 0
+      // Boost recent commands to top when query is empty
+      if ql == 0
+        for ri in 0..(st.recent_cnt)
+          if ids[i] == st.recent_ids[ri]; sc = 200 - ri * 10; break; end
+        end
+      end
+      st.match_idx[cnt] = i
+      st.match_score[cnt] = sc
+      cnt += 1
+    end
+  end
+  // Stable insertion sort descending by score (N <= 64, 0 allocs)
+  for i in 1..cnt
+    ki = st.match_idx[i]; ks = st.match_score[i]
+    j = i - 1
+    while j >= 0 && st.match_score[j] < ks
+      st.match_idx[j + 1] = st.match_idx[j]
+      st.match_score[j + 1] = st.match_score[j]
+      j -= 1
+    end
+    st.match_idx[j + 1] = ki
+    st.match_score[j + 1] = ks
+  end
+  st.match_cnt = cnt
+  if st.active_ix >= cnt; st.active_ix = if cnt > 0 then (cnt - 1) else 0 end; end
+  if st.active_ix < 0; st.active_ix = 0; end
+  st.dirty_filter = 0
+  return cnt
+end
+
+// Keyboard handler with modal focus trap!
+// Returns: > 0 (executed cmd_id) on Enter, -2 if consumed (incl. Tab trapped or Cmd+K toggled),
+//          -1 if palette is closed and event is not Cmd/Ctrl+K.
+fn ui_command_palette_handle_key (st: UiCommandPaletteState, ev: UiEvent) -> i64 effects(read,write,alloc,trap)
+  if st == 0 || ev == 0 || ev.kind != UI_EVT_KEY_DOWN; return -1; end
+  if (ui_command_palette_is_trigger ev) != 0
+    if st.is_open != 0
+      ui_command_palette_close st
+    else
+      ui_command_palette_open st
+      ui_command_palette_refilter st
+    end
+    return -2
+  end
+  if st.is_open == 0; return -1; end
+  if st.dirty_filter != 0; ui_command_palette_refilter st; end
+
+  k = ev.key
+  if k == UI_KEY_ESCAPE
+    ui_command_palette_close st
+    return -2
+  elif k == UI_KEY_TAB
+    // Focus trap: keep focus inside modal palette and advance selection!
+    if st.match_cnt > 0; st.active_ix = (st.active_ix + 1) % st.match_cnt; end
+    return -2
+  elif k == UI_KEY_DOWN
+    if st.match_cnt > 0; st.active_ix = (st.active_ix + 1) % st.match_cnt; end
+    return -2
+  elif k == UI_KEY_UP
+    if st.match_cnt > 0
+      st.active_ix = if st.active_ix <= 0 then (st.match_cnt - 1) else (st.active_ix - 1) end
+    end
+    return -2
+  elif k == UI_KEY_RETURN
+    if st.match_cnt > 0 && st.active_ix >= 0 && st.active_ix < st.match_cnt
+      ids:vec = st.cmd_ids
+      cid = ids[st.match_idx[st.active_ix]]
+      ui_command_palette_record_recent st cid
+      ui_command_palette_close st
+      return cid
+    end
+    return -2
+  elif k == UI_KEY_DELETE
+    ui_field_backspace st.fld 0
+    st.active_ix = 0
+    ui_command_palette_refilter st
+    return -2
+  end
+  if ev.text != 0 && (bytes_len ev.text) > 0
+    ch = ptr_read_u8 (bytes_ptr ev.text) 0
+    if ch >= 32 && ch <= 126
+      ui_field_insert st.fld (bytes_ptr ev.text) (bytes_len ev.text)
+      st.active_ix = 0
+      ui_command_palette_refilter st
+      return -2
+    end
+  end
+  // Modal focus trap: consume any remaining unhandled keys while open!
+  return -2
+end
+
+// Render Modal Command Palette (LIB-3 compliant: band 200 plain dim scrim + band 205 glass card!).
+// Returns executed `cmd_id` (> 0) if a row was clicked, 0 otherwise.
+fn ui_kit_command_palette (u: Ui, th: UiThemeSpec, lp: UiLayerPlan, cmds: UiCmds, st: UiCommandPaletteState, key_p: i64, key_l: i64, msg_exec: i64) -> i64 effects(read,write,alloc)
+  if st == 0 || st.is_open == 0; return 0; end
+  if st.dirty_filter != 0; ui_command_palette_refilter st; end
+
+  dlg_cid = ui_id_child (ui_id_cur u) key_p key_l
+  if lp != 0; ui_layer_open lp UI_TIER_MODAL 1 dlg_cid; end
+
+  // LIB-3 band 200: fullscreen translucent dim scrim (plain dim, NEVER viewport glass!)
+  s_scrim = ui_style_tmp u
+  s_scrim.bg = ui_rgba 0 0 0 150
+  s_scrim.overlay = 1; s_scrim.draw_band = 200
+  s_scrim.align = UI_ALIGN_CENTER; s_scrim.justify = UI_JUSTIFY_START
+  s_scrim.pad_t = ui_pt 64
+  sid_scrim = ui_style u s_scrim
+
+  // LIB-3 band 205: centered modal panel (440pt wide -> eligible for Metal Liquid Glass!)
+  s_card = ui_style_tmp u
+  s_card.bg = th.surface; s_card.border_w = ui_pt 1; s_card.border_color = th.border
+  s_card.radius = ui_pt 12; ui_style_set_pad s_card 12; s_card.gap = ui_pt 8
+  s_card.overlay = 1; s_card.draw_band = 205
+  sid_card = ui_style u s_card
+
+  s_inp = ui_style_tmp u
+  s_inp.bg = th.surface_subtle; s_inp.border_w = ui_pt 1; s_inp.border_color = th.border_focus
+  s_inp.radius = ui_pt 6; ui_style_set_pad_xy s_inp 10 6; s_inp.min_w = ui_pt 416
+  has_q = if (bytes_len st.fld.text) > 0 then 1 else 0 end
+  s_inp.text_color = if has_q != 0 then th.fg else th.fg_muted end
+  s_inp.overlay = 1; s_inp.draw_band = 208
+  sid_inp = ui_style u s_inp
+
+  s_list = ui_style_tmp u; s_list.gap = ui_pt 3; s_list.overlay = 1; s_list.draw_band = 208
+  sid_list = ui_style u s_list
+
+  s_grp = ui_style_tmp u; s_grp.text_color = th.fg_muted; s_grp.overlay = 1; s_grp.draw_band = 208
+  sid_grp = ui_style u s_grp
+
+  s_div = ui_style_tmp u; s_div.bg = th.border; s_div.overlay = 1; s_div.draw_band = 208
+  sid_div = ui_style u s_div
+
+  s_kbd = ui_style_tmp u
+  s_kbd.bg = th.surface_subtle; s_kbd.border_w = ui_pt 1; s_kbd.border_color = th.border
+  s_kbd.text_color = th.fg_muted; s_kbd.radius = ui_pt 4; ui_style_set_pad_xy s_kbd 6 2
+  s_kbd.overlay = 1; s_kbd.draw_band = 210
+  sid_kbd = ui_style u s_kbd
+
+  exec_id = 0
+  ids:vec = st.cmd_ids; tits:vec = st.cmd_titles; grps:vec = st.cmd_groups; shks:vec = st.cmd_keys
+  rkeys:vec = st.row_keys
+  vis_n = if st.match_cnt < st.max_visible then st.match_cnt else st.max_visible end
+
+  ui_col_begin u key_p key_l sid_scrim UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_sem_emit u dlg_cid UI_SEM_ROLE_DIALOG UI_SEM_FLAG_MODAL "Command Palette" 15 "dialog;modal=true;focus_trap=true" 33
+
+    ui_col_begin u "card" 4 sid_card UI_SIZE_FIXED (ui_pt 440) UI_SIZE_HUG 0
+      // Search field
+      srch_cid = ui_id_child (ui_id_cur u) "srch" 4
+      ui_sem_emit u srch_cid UI_SEM_ROLE_TEXT_FIELD (UI_SEM_FLAG_FOCUSABLE | UI_SEM_FLAG_FOCUSED) "Type a command..." 17 (bytes_ptr st.fld.text) (bytes_len st.fld.text)
+      qp = if has_q != 0 then (bytes_ptr st.fld.text) else "Type a command... (Esc closes)" end
+      ql = if has_q != 0 then (bytes_len st.fld.text) else 30 end
+      ui_button u "srch" 4 sid_inp qp ql 0 0
+
+      ui_rect u "dv" 2 sid_div UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 1)
+
+      // Listbox of grouped / fuzzy-filtered commands
+      lb_cid = ui_id_child (ui_id_cur u) "list" 4
+      ui_sem_emit u lb_cid UI_SEM_ROLE_LIST 0 "Commands" 8 "listbox" 7
+      ui_col_begin u "list" 4 sid_list UI_SIZE_FILL 0 UI_SIZE_HUG 0
+        if vis_n <= 0
+          ui_text u "nr" 2 sid_grp "No matching commands" 20
+        else
+          shown_rec_hdr = 0; shown_all_hdr = 0
+          for i in 0..vis_n
+            ci = st.match_idx[i]
+            rk:bytes = rkeys[i]
+            tb:bytes = tits[ci]; kb:bytes = shks[ci]
+            is_rec = if has_q == 0 && st.match_score[i] >= 150 then 1 else 0 end
+            if is_rec != 0 && shown_rec_hdr == 0
+              ui_text u "rh" 2 sid_grp "RECENT" 6
+              shown_rec_hdr = 1
+            elif is_rec == 0 && shown_all_hdr == 0
+              ui_text u "ah" 2 sid_grp (if has_q != 0 then "MATCHES" else "COMMANDS" end) (if has_q != 0 then 7 else 8 end)
+              shown_all_hdr = 1
+            end
+
+            is_act = if i == st.active_ix then 1 else 0 end
+            s_row = ui_style_tmp u
+            s_row.gap = ui_pt 8; s_row.align = UI_ALIGN_CENTER
+            s_row.radius = ui_pt 6; ui_style_set_pad_xy s_row 8 5
+            s_row.bg = if is_act != 0 then th.accent else ui_rgba 0 0 0 0 end
+            s_row.overlay = 1; s_row.draw_band = 209
+            sid_row = ui_style u s_row
+
+            row_cid = ui_id_child (ui_id_cur u) (bytes_ptr rk) (bytes_len rk)
+            row_fl = UI_SEM_FLAG_FOCUSABLE | (if is_act != 0 then UI_SEM_FLAG_SELECTED else 0 end)
+            ui_sem_emit u row_cid UI_SEM_ROLE_MENU_ITEM row_fl (bytes_ptr tb) (bytes_len tb) (if is_act != 0 then "option;selected=1" else "option;selected=0" end) 17
+
+            ui_row_begin u (bytes_ptr rk) (bytes_len rk) sid_row UI_SIZE_FILL 0 UI_SIZE_HUG 0
+              s_bt = ui_style_tmp u
+              s_bt.bg = ui_rgba 0 0 0 0
+              s_bt.text_color = if is_act != 0 then th.fg_on_accent else th.fg end
+              s_bt.overlay = 1; s_bt.draw_band = 210
+              sid_bt = ui_style u s_bt
+              if (ui_button u "bt" 2 sid_bt (bytes_ptr tb) (bytes_len tb) msg_exec ids[ci]) != 0
+                exec_id = ids[ci]
+                ui_command_palette_record_recent st exec_id
+                ui_command_palette_close st
+                if cmds != 0 && msg_exec != 0; ui_cmds_send cmds msg_exec exec_id; end
+              end
+              ui_rect u "sp" 2 0 UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 1)
+              if (bytes_len kb) > 0
+                ui_text u "kb" 2 sid_kbd (bytes_ptr kb) (bytes_len kb)
+              end
+            ui_row_end u
+          end
+        end
+      ui_col_end u
+    ui_col_end u
+  ui_col_end u
+  return exec_id
+end

@@ -1,0 +1,492 @@
+// UltraLang UI Kit 2.0 — Data Table (`lib/ui/kit/table.ultra`)
+// Zero-alloc steady-state virtualized data table with sortable column headers,
+// single/multi row selection + checkboxes, zebra/selected styling, keyboard nav
+// (Up/Down/Space/Home/End), wheel scrolling + proportional scrollbar, ellipsis
+// cell truncation, empty state, loading skeletons, and full UiSemLog a11y.
+// Pure headless UltraLang (zero OS FFI).
+
+use ui/core
+use ui/sem
+use ui/event
+use ui/ui
+use ui/tokens/theme
+use ui/motion/spring
+use ui/kit/kit
+use ui/kit/display
+use ui/kit/overlays
+
+const UI_TBL_ALIGN_LEFT   = 0
+const UI_TBL_ALIGN_CENTER = 1
+const UI_TBL_ALIGN_RIGHT  = 2
+
+const UI_SORT_NONE = 0
+const UI_SORT_ASC  = 1
+const UI_SORT_DESC = 2
+
+const UI_TBL_KEY_HOME = 115
+const UI_TBL_KEY_END  = 119
+
+struct UiTableCol
+  title:    bytes
+  width_px: i64 // > 0 fixed pt width, <= 0 flex
+  align:    i64 // UI_TBL_ALIGN_*
+  sortable: i64 // 0/1
+end
+
+// Zero-alloc table cell storage (`row * col_count + col`) with optional pure callback hook.
+struct UiTableModel
+  row_count: i64
+  col_count: i64
+  cells:     vec // row_count * col_count bytes entries
+  cell_fn:   i64 // optional fn_ref(ctx, row, col, out_ptr_len:i64[]) -> i64
+  cell_ctx:  i64
+end
+
+struct UiDataTableState
+  cols:         vec // vec<UiTableCol>
+  col_count:    i64
+  row_count:    i64
+  visible_rows: i64
+  scroll_row:   i64
+  scroll_y:     f64
+  sort_col:     i64 // -1 = none
+  sort_dir:     i64 // UI_SORT_*
+  multi_select: i64 // 0 = single, 1 = multi + checkbox column
+  focused_row:  i64
+  selected_row: i64
+  sel_bits:     i64[] // 16 x 64-bit bitset (up to 1024 rows)
+  loading:      i64
+  empty_title:  bytes
+  empty_hint:   bytes
+  // Pre-allocated zero-alloc scratch buffers for warm frames
+  trunc_buf:    i64
+  hdr_buf:      i64
+  out_pl:       i64[]
+  row_keys:     vec // 32 pre-allocated 3-byte keys ("r00".."r31")
+  col_keys:     vec // 16 pre-allocated 3-byte keys ("c00".."c15")
+end
+
+fn __tbl_mk_b (p: i64, l: i64) -> bytes effects(read,write,alloc)
+  b = bytes_new (if l > 0 then l else 1 end)
+  if p != 0 && l > 0; bytes_push b p l; end
+  return b
+end
+
+fn ui_table_model_new (rows: i64, cols: i64) -> UiTableModel effects(read,write,alloc)
+  m = alloc UiTableModel
+  m.row_count = if rows > 0 then rows else 0 end
+  m.col_count = if cols > 0 then cols else 0 end
+  n = m.row_count * m.col_count
+  m.cells = vec_new (if n > 0 then n else 4 end)
+  emp = __tbl_mk_b "" 0
+  for i in 0..n; vec_push m.cells emp; end
+  m.cell_fn = 0
+  m.cell_ctx = 0
+  return m
+end
+
+fn ui_table_model_set (m: UiTableModel, row: i64, col: i64, txt_p: i64, txt_l: i64) -> i64 effects(read,write,alloc)
+  if m == 0 || row < 0 || row >= m.row_count || col < 0 || col >= m.col_count; return 0; end
+  cs:vec = m.cells
+  cs[row * m.col_count + col] = __tbl_mk_b txt_p txt_l
+  return 1
+end
+
+fn ui_table_model_set_callback (m: UiTableModel, rows: i64, cols: i64, cell_fn: i64, ctx: i64) -> i64 effects(write)
+  if m == 0; return 0; end
+  m.row_count = rows; m.col_count = cols
+  m.cell_fn = cell_fn; m.cell_ctx = ctx
+  return 1
+end
+
+fn ui_data_table_new (visible_rows: i64, multi_select: i64) -> UiDataTableState effects(read,write,alloc)
+  st = alloc UiDataTableState
+  st.cols = vec_new 8
+  st.col_count = 0
+  st.row_count = 0
+  st.visible_rows = if visible_rows > 0 && visible_rows <= 32 then visible_rows else 8 end
+  st.scroll_row = 0
+  st.scroll_y = 0.0
+  st.sort_col = -1
+  st.sort_dir = UI_SORT_NONE
+  st.multi_select = if multi_select != 0 then 1 else 0 end
+  st.focused_row = 0
+  st.selected_row = 0
+  sb = array i64 16
+  for i in 0..16; sb[i] = 0; end
+  sb[0] = 1 // row 0 selected by default
+  st.sel_bits = sb
+  st.loading = 0
+  st.empty_title = __tbl_mk_b "No rows to display" 18
+  st.empty_hint  = __tbl_mk_b "Adjust filters or add data" 26
+  st.trunc_buf = buf_alloc 128
+  st.hdr_buf   = buf_alloc 128
+  st.out_pl    = array i64 2
+  st.row_keys  = vec_new 32
+  for i in 0..32
+    k = bytes_new 3; bytes_push_u8 k 114; bytes_push_u8 k (48 + (i / 10)); bytes_push_u8 k (48 + (i % 10))
+    vec_push st.row_keys k
+  end
+  st.col_keys = vec_new 16
+  for i in 0..16
+    k = bytes_new 3; bytes_push_u8 k 99; bytes_push_u8 k (48 + (i / 10)); bytes_push_u8 k (48 + (i % 10))
+    vec_push st.col_keys k
+  end
+  return st
+end
+
+fn ui_data_table_add_col (st: UiDataTableState, title_p: i64, title_l: i64, width_px: i64, align: i64, sortable: i64) -> i64 effects(read,write,alloc)
+  if st == 0 || st.col_count >= 16; return -1; end
+  c = alloc UiTableCol
+  c.title = __tbl_mk_b title_p title_l
+  c.width_px = width_px
+  c.align = align
+  c.sortable = if sortable != 0 then 1 else 0 end
+  vec_push st.cols c
+  st.col_count = st.col_count + 1
+  return st.col_count - 1
+end
+
+fn ui_data_table_is_selected (st: UiDataTableState, row: i64) -> i64 effects(read)
+  if st == 0 || row < 0 || row >= 1024; return 0; end
+  if st.multi_select == 0
+    return if st.selected_row == row then 1 else 0 end
+  end
+  w = row >> 6; b = row & 63
+  return if ((st.sel_bits[w] >> b) & 1) != 0 then 1 else 0 end
+end
+
+fn ui_data_table_select_row (st: UiDataTableState, row: i64, toggle_multi: i64) -> i64 effects(read,write)
+  if st == 0 || row < 0 || row >= st.row_count || row >= 1024; return 0; end
+  st.focused_row = row
+  st.selected_row = row
+  if st.multi_select != 0 && toggle_multi != 0
+    w = row >> 6; b = row & 63
+    st.sel_bits[w] = st.sel_bits[w] ^ (1 << b)
+  elif st.multi_select != 0
+    for i in 0..16; st.sel_bits[i] = 0; end
+    st.sel_bits[row >> 6] = 1 << (row & 63)
+  end
+  return 1
+end
+
+fn ui_data_table_selected_count (st: UiDataTableState) -> i64 effects(read)
+  if st == 0 || st.row_count <= 0; return 0; end
+  if st.multi_select == 0
+    return if st.selected_row >= 0 && st.selected_row < st.row_count then 1 else 0 end
+  end
+  cnt = 0
+  lim = if st.row_count < 1024 then st.row_count else 1024 end
+  for r in 0..lim
+    if (ui_data_table_is_selected st r) != 0; cnt += 1; end
+  end
+  return cnt
+end
+
+// Cycle column sort state: NONE -> ASC -> DESC -> NONE. Returns packed `(col << 8) | dir`.
+fn ui_data_table_cycle_sort (st: UiDataTableState, col: i64) -> i64 effects(read,write)
+  if st == 0 || col < 0 || col >= st.col_count; return -1; end
+  cols:vec = st.cols
+  c:UiTableCol = cols[col]
+  if c.sortable == 0; return -1; end
+  if st.sort_col != col
+    st.sort_col = col
+    st.sort_dir = UI_SORT_ASC
+  elif st.sort_dir == UI_SORT_ASC
+    st.sort_dir = UI_SORT_DESC
+  elif st.sort_dir == UI_SORT_DESC
+    st.sort_col = -1
+    st.sort_dir = UI_SORT_NONE
+  else
+    st.sort_dir = UI_SORT_ASC
+  end
+  return (col << 8) | st.sort_dir
+end
+
+fn __tbl_clamp_scroll (st: UiDataTableState) -> i64 effects(read,write)
+  max_top = st.row_count - st.visible_rows
+  if max_top < 0; max_top = 0; end
+  if st.scroll_row < 0; st.scroll_row = 0; end
+  if st.scroll_row > max_top; st.scroll_row = max_top; end
+  st.scroll_y = f64_from_i64 (st.scroll_row * 28)
+  return st.scroll_row
+end
+
+fn __tbl_ensure_visible (st: UiDataTableState, row: i64) -> i64 effects(read,write)
+  if row < st.scroll_row
+    st.scroll_row = row
+  elif row >= (st.scroll_row + st.visible_rows)
+    st.scroll_row = row - st.visible_rows + 1
+  end
+  return __tbl_clamp_scroll st
+end
+
+fn ui_data_table_handle_scroll (st: UiDataTableState, dy: f64) -> i64 effects(read,write)
+  if st == 0 || st.row_count <= st.visible_rows; return 0; end
+  st.scroll_y = st.scroll_y - dy
+  if st.scroll_y < 0.0; st.scroll_y = 0.0; end
+  max_y = f64_from_i64 ((st.row_count - st.visible_rows) * 28)
+  if st.scroll_y > max_y; st.scroll_y = max_y; end
+  st.scroll_row = i64_from_f64 ((st.scroll_y + 14.0) / 28.0)
+  return __tbl_clamp_scroll st
+end
+
+// Keyboard navigation: Up/Down move focus, Space toggles selection, Home/End jump ends.
+// Returns 1 if event consumed, 0 otherwise.
+fn ui_data_table_handle_key (st: UiDataTableState, ev: UiEvent) -> i64 effects(read,write)
+  if st == 0 || ev == 0 || ev.kind != UI_EVT_KEY_DOWN || st.row_count <= 0; return 0; end
+  k = ev.key
+  if k == UI_KEY_DOWN
+    if st.focused_row + 1 < st.row_count; st.focused_row += 1; end
+    if st.multi_select == 0; st.selected_row = st.focused_row; end
+    __tbl_ensure_visible st st.focused_row
+    return 1
+  elif k == UI_KEY_UP
+    if st.focused_row > 0; st.focused_row -= 1; end
+    if st.multi_select == 0; st.selected_row = st.focused_row; end
+    __tbl_ensure_visible st st.focused_row
+    return 1
+  elif k == UI_TBL_KEY_HOME
+    st.focused_row = 0
+    if st.multi_select == 0; st.selected_row = 0; end
+    __tbl_ensure_visible st 0
+    return 1
+  elif k == UI_TBL_KEY_END
+    st.focused_row = st.row_count - 1
+    if st.multi_select == 0; st.selected_row = st.focused_row; end
+    __tbl_ensure_visible st st.focused_row
+    return 1
+  elif k == UI_KEY_SPACE
+    ui_data_table_select_row st st.focused_row 1
+    return 1
+  end
+  return 0
+end
+
+// Truncate text with "..." into `dst` (zero alloc) to fit `max_px` under 8px/char layout metric.
+fn __tbl_trunc_ellipsis (src_p: i64, src_l: i64, max_px: i64, dst: i64) -> i64 effects(read,write)
+  if src_p == 0 || src_l <= 0; return 0; end
+  max_ch = (max_px - 8) / 8
+  if max_ch < 3; max_ch = 3; end
+  if max_ch > 120; max_ch = 120; end
+  if src_l <= max_ch
+    for i in 0..src_l; ptr_write_u8 dst i (ptr_read_u8 src_p i); end
+    return src_l
+  end
+  keep = max_ch - 3
+  for i in 0..keep; ptr_write_u8 dst i (ptr_read_u8 src_p i); end
+  ptr_write_u8 dst keep 46; ptr_write_u8 dst (keep + 1) 46; ptr_write_u8 dst (keep + 2) 46
+  return max_ch
+end
+
+fn __tbl_cell_resolve (m: UiTableModel, row: i64, col: i64, out_pl: i64[]) -> i64 effects(read,write,alloc)
+  if m == 0; out_pl[0] = 0; out_pl[1] = 0; return 0; end
+  if m.cell_fn != 0
+    return call_ind m.cell_fn m.cell_ctx row col out_pl
+  end
+  if row < 0 || row >= m.row_count || col < 0 || col >= m.col_count
+    out_pl[0] = 0; out_pl[1] = 0; return 0
+  end
+  cs:vec = m.cells
+  b:bytes = cs[row * m.col_count + col]
+  out_pl[0] = bytes_ptr b; out_pl[1] = bytes_len b
+  return 1
+end
+
+// Render virtualized Data Table (0 warm-frame heap allocations!).
+// Returns 1 if sort or selection changed on this frame, 0 otherwise.
+fn ui_kit_data_table (u: Ui, th: UiThemeSpec, clk: UiClock, cmds: UiCmds, st: UiDataTableState, model: UiTableModel, key_p: i64, key_l: i64, total_w_px: i64, msg_sel: i64, msg_sort: i64) -> i64 effects(read,write,alloc,trap)
+  if st == 0; return 0; end
+  if model != 0; st.row_count = model.row_count; end
+  __tbl_clamp_scroll st
+
+  changed = 0
+  tbl_cid = ui_id_child (ui_id_cur u) key_p key_l
+  ui_sem_emit u tbl_cid UI_SEM_ROLE_LIST 0 key_p key_l "role=table" 10
+
+  // Resolve flex columns cleanly
+  chk_w = if st.multi_select != 0 then 28 else 0 end
+  sb_w = 10
+  inner_w = total_w_px - 20 - chk_w - sb_w
+  fixed_sum = 0; flex_cnt = 0
+  cols:vec = st.cols
+  for ci in 0..(st.col_count)
+    c:UiTableCol = cols[ci]
+    if c.width_px > 0; fixed_sum += c.width_px; else flex_cnt += 1; end
+  end
+  rem_w = inner_w - fixed_sum - (if st.col_count > 1 then (st.col_count - 1) * 6 else 0 end)
+  flex_w = if flex_cnt > 0 && rem_w > 60 then (rem_w / flex_cnt) else 96 end
+
+  s_box = ui_style_tmp u
+  s_box.bg = th.surface_raised; s_box.border_w = ui_pt 1; s_box.border_color = th.border
+  s_box.radius = ui_pt th.radius_md; ui_style_set_pad s_box 8; s_box.gap = ui_pt 4
+  sid_box = ui_style u s_box
+
+  s_hdr = ui_style_tmp u; s_hdr.gap = ui_pt 6; s_hdr.align = UI_ALIGN_CENTER
+  s_hdr.bg = th.surface_subtle; s_hdr.radius = ui_pt 4; ui_style_set_pad_xy s_hdr 4 4
+  sid_hdr = ui_style u s_hdr
+
+  s_row_a = ui_style_tmp u; s_row_a.gap = ui_pt 6; s_row_a.align = UI_ALIGN_CENTER
+  s_row_a.bg = th.surface_raised; s_row_a.radius = ui_pt 4; ui_style_set_pad_xy s_row_a 4 3
+  sid_row_a = ui_style u s_row_a
+
+  s_row_b = ui_style_tmp u; s_row_b.gap = ui_pt 6; s_row_b.align = UI_ALIGN_CENTER
+  s_row_b.bg = th.surface_subtle; s_row_b.radius = ui_pt 4; ui_style_set_pad_xy s_row_b 4 3
+  sid_row_b = ui_style u s_row_b
+
+  s_row_sel = ui_style_tmp u; s_row_sel.gap = ui_pt 6; s_row_sel.align = UI_ALIGN_CENTER
+  s_row_sel.bg = th.accent; s_row_sel.radius = ui_pt 4; ui_style_set_pad_xy s_row_sel 4 3
+  sid_row_sel = ui_style u s_row_sel
+
+  ckeys:vec = st.col_keys; rkeys:vec = st.row_keys
+  body_h = st.visible_rows * 28
+
+  ui_col_begin u key_p key_l sid_box UI_SIZE_FIXED (ui_pt total_w_px) UI_SIZE_HUG 0
+    // 1. Sticky Header Row with Sort Indicators
+    ui_row_begin u "hdr" 3 sid_hdr UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 26)
+      if st.multi_select != 0
+        ui_rect u "hck" 3 0 UI_SIZE_FIXED (ui_pt 22) UI_SIZE_FIXED (ui_pt 1)
+      end
+      for ci in 0..(st.col_count)
+        c:UiTableCol = cols[ci]
+        ck:bytes = ckeys[ci]
+        cw = if c.width_px > 0 then c.width_px else flex_w end
+        tp = bytes_ptr c.title; tl = bytes_len c.title
+        // Format header label with sort arrow (" ^" or " v") in zero-alloc scratch buffer
+        hl = __tbl_trunc_ellipsis tp tl (cw - (if c.sortable != 0 then 16 else 0 end)) st.hdr_buf
+        sort_val_p = "columnheader;sort=none"
+        sort_val_l = 22
+        if st.sort_col == ci && st.sort_dir == UI_SORT_ASC
+          ptr_write_u8 st.hdr_buf hl 32; ptr_write_u8 st.hdr_buf (hl + 1) 94; hl += 2
+          sort_val_p = "columnheader;sort=ascending"; sort_val_l = 27
+        elif st.sort_col == ci && st.sort_dir == UI_SORT_DESC
+          ptr_write_u8 st.hdr_buf hl 32; ptr_write_u8 st.hdr_buf (hl + 1) 118; hl += 2
+          sort_val_p = "columnheader;sort=descending"; sort_val_l = 28
+        end
+        s_hb = ui_style_tmp u
+        s_hb.bg = ui_rgba 0 0 0 0
+        s_hb.text_color = if st.sort_col == ci then th.fg else th.fg_muted end
+        s_hb.min_w = ui_pt cw
+        if c.align == UI_TBL_ALIGN_CENTER
+          s_hb.align = UI_ALIGN_CENTER
+        elif c.align == UI_TBL_ALIGN_RIGHT
+          s_hb.align = UI_ALIGN_END
+        end
+        sid_hb = ui_style u s_hb
+        h_cid = ui_id_child (ui_id_cur u) (bytes_ptr ck) (bytes_len ck)
+        h_fl = if c.sortable != 0 then UI_SEM_FLAG_FOCUSABLE else 0 end
+        ui_sem_emit u h_cid UI_SEM_ROLE_BUTTON h_fl tp tl sort_val_p sort_val_l
+        if c.sortable != 0
+          if (ui_button u (bytes_ptr ck) (bytes_len ck) sid_hb st.hdr_buf hl msg_sort ci) != 0
+            res = ui_data_table_cycle_sort st ci
+            if cmds != 0 && msg_sort != 0; ui_cmds_send cmds msg_sort res; end
+            changed = 1
+          end
+        else
+          ui_col_begin u (bytes_ptr ck) (bytes_len ck) 0 UI_SIZE_FIXED (ui_pt cw) UI_SIZE_HUG 0
+            ui_kit_text u "ht" 2 st.hdr_buf hl th.fg_muted
+          ui_col_end u
+        end
+      end
+    ui_row_end u
+
+    ui_kit_divider_h u th "hdv" 3 (total_w_px - 20)
+
+    // 2. Loading Skeletons / Empty State / Virtualized Rows + Scrollbar
+    if st.loading != 0
+      ui_col_begin u "ldg" 3 0 UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt body_h)
+        ui_kit_skeleton_lines u th clk "skl" 3 (if st.visible_rows > 5 then 5 else st.visible_rows end) (total_w_px - 36)
+      ui_col_end u
+    elif st.row_count <= 0
+      ui_col_begin u "emp" 3 0 UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt body_h)
+        ui_kit_empty_state u th cmds "es" 2 (bytes_ptr st.empty_title) (bytes_len st.empty_title) (bytes_ptr st.empty_hint) (bytes_len st.empty_hint) "" 0 0
+      ui_col_end u
+    else
+      // Scrollbar thumb geometry
+      track_h = body_h - 4
+      if track_h < 24; track_h = 24; end
+      thumb_h = if st.row_count > st.visible_rows then ((track_h * st.visible_rows) / st.row_count) else track_h end
+      if thumb_h < 20; thumb_h = 20; end
+      max_top = st.row_count - st.visible_rows
+      thumb_y = if max_top > 0 then (((track_h - thumb_h) * st.scroll_row) / max_top) else 0 end
+      s_trk = ui_style_tmp u; s_trk.bg = th.border; s_trk.radius = ui_pt 3; s_trk.pad_t = ui_pt thumb_y
+      sid_trk = ui_style u s_trk
+      s_thb = ui_style_tmp u; s_thb.bg = th.accent; s_thb.radius = ui_pt 3
+      sid_thb = ui_style u s_thb
+      s_bw = ui_style_tmp u; s_bw.gap = ui_pt 4
+      sid_bw = ui_style u s_bw
+      s_rc = ui_style_tmp u; s_rc.gap = ui_pt 2
+      sid_rc = ui_style u s_rc
+
+      ui_row_begin u "bw" 2 sid_bw UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt body_h)
+        ui_col_begin u "rows" 4 sid_rc UI_SIZE_FIXED (ui_pt (total_w_px - 30)) UI_SIZE_FILL 0
+          end_r = st.scroll_row + st.visible_rows
+          if end_r > st.row_count; end_r = st.row_count; end
+          for vi in 0..(end_r - st.scroll_row)
+            ri = st.scroll_row + vi
+            rk:bytes = rkeys[vi]
+            is_sel = ui_data_table_is_selected st ri
+            rsid = if is_sel != 0 then sid_row_sel elif (ri & 1) != 0 then sid_row_b else sid_row_a end
+            txt_col = if is_sel != 0 then th.fg_on_accent else th.fg end
+
+            row_cid = ui_id_child (ui_id_cur u) (bytes_ptr rk) (bytes_len rk)
+            row_fl = UI_SEM_FLAG_FOCUSABLE | (if is_sel != 0 then UI_SEM_FLAG_SELECTED else 0 end)
+            __tbl_cell_resolve model ri 0 st.out_pl
+            rl_p = if st.out_pl[1] > 0 then st.out_pl[0] else (bytes_ptr rk) end
+            rl_l = if st.out_pl[1] > 0 then st.out_pl[1] else (bytes_len rk) end
+            ui_sem_emit u row_cid UI_SEM_ROLE_LIST_ITEM row_fl rl_p rl_l (if is_sel != 0 then "row;selected=1" else "row;selected=0" end) 14
+
+            ui_row_begin u (bytes_ptr rk) (bytes_len rk) rsid UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 26)
+              if st.multi_select != 0
+                cb_st = if is_sel != 0 then UI_CHECK_CHECKED else UI_CHECK_UNCHECKED end
+                s_cb = ui_style_tmp u
+                s_cb.bg = if is_sel != 0 then th.fg_on_accent else th.surface end
+                s_cb.border_w = ui_pt 1; s_cb.border_color = if is_sel != 0 then th.fg_on_accent else th.border end
+                s_cb.text_color = if is_sel != 0 then th.accent else th.fg end
+                s_cb.radius = ui_pt 3; s_cb.min_w = ui_pt 18; s_cb.min_h = ui_pt 18
+                ui_style_set_pad_xy s_cb 4 1
+                sid_cb = ui_style u s_cb
+                cb_cid = ui_id_child (ui_id_cur u) "ck" 2
+                cb_fl = UI_SEM_FLAG_FOCUSABLE | (if is_sel != 0 then UI_SEM_FLAG_CHECKED else 0 end)
+                ui_sem_emit u cb_cid UI_SEM_ROLE_CHECKBOX cb_fl rl_p rl_l (if is_sel != 0 then "1" else "0" end) 1
+                if (ui_button u "ck" 2 sid_cb (if is_sel != 0 then "x" else " " end) 1 msg_sel ri) != 0
+                  ui_data_table_select_row st ri 1
+                  if cmds != 0 && msg_sel != 0; ui_cmds_send cmds msg_sel ri; end
+                  changed = 1
+                end
+              end
+              for ci in 0..(st.col_count)
+                c:UiTableCol = cols[ci]
+                ck:bytes = ckeys[ci]
+                cw = if c.width_px > 0 then c.width_px else flex_w end
+                __tbl_cell_resolve model ri ci st.out_pl
+                tl = __tbl_trunc_ellipsis st.out_pl[0] st.out_pl[1] cw st.trunc_buf
+                if ci == 0
+                  s_rb = ui_style_tmp u
+                  s_rb.bg = ui_rgba 0 0 0 0; s_rb.text_color = txt_col
+                  s_rb.min_w = ui_pt cw
+                  sid_rb = ui_style u s_rb
+                  if (ui_button u (bytes_ptr ck) (bytes_len ck) sid_rb st.trunc_buf tl msg_sel ri) != 0
+                    ui_data_table_select_row st ri st.multi_select
+                    if cmds != 0 && msg_sel != 0; ui_cmds_send cmds msg_sel ri; end
+                    changed = 1
+                  end
+                else
+                  c_cid = ui_id_child (ui_id_cur u) (bytes_ptr ck) (bytes_len ck)
+                  ui_sem_emit u c_cid UI_SEM_ROLE_STATIC_TEXT 0 st.trunc_buf tl "cell" 4
+                  ui_col_begin u (bytes_ptr ck) (bytes_len ck) 0 UI_SIZE_FIXED (ui_pt cw) UI_SIZE_HUG 0
+                    ui_kit_text u "tx" 2 st.trunc_buf tl (if is_sel != 0 then th.fg_on_accent else th.fg_muted end)
+                  ui_col_end u
+                end
+              end
+            ui_row_end u
+          end
+        ui_col_end u
+        ui_col_begin u "sb" 2 sid_trk UI_SIZE_FIXED (ui_pt 6) UI_SIZE_FIXED (ui_pt track_h)
+          ui_rect u "th" 2 sid_thb UI_SIZE_FIXED (ui_pt 6) UI_SIZE_FIXED (ui_pt thumb_h)
+        ui_col_end u
+      ui_row_end u
+    end
+  ui_col_end u
+  return changed
+end

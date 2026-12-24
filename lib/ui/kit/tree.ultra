@@ -1,0 +1,335 @@
+// UltraLang UI Kit 2.0 — Hierarchical Tree View (`lib/ui/kit/tree.ultra`)
+// Zero-alloc steady-state tree with per-depth indentation, guide lines, spring-animated
+// expand/collapse chevrons, keyboard nav (Up/Down/Left/Right + typeahead), lazy child
+// loading hook, and full UiSemLog a11y (role=tree/treeitem, level, expanded, selected).
+// Pure headless UltraLang (zero OS FFI).
+
+use ui/core
+use ui/sem
+use ui/event
+use ui/ui
+use ui/tokens/theme
+use ui/motion/spring
+use ui/kit/kit
+use ui/kit/display
+
+struct UiTreeState
+  count:            i64
+  ids:              vec // node_id: i64
+  parents:          vec // parent index (-1 for root)
+  depths:           vec // 0-based depth
+  labels:           vec // bytes
+  has_children:     vec // 0/1
+  expanded:         vec // 0/1
+  loaded:           vec // 1 = loaded, 0 = lazy child load pending on first expand
+  // Flat visible-node projection (rebuilt only on mutation -> 0 warm-frame allocs!)
+  vis_idx:          vec
+  vis_dirty:        i64
+  visible_rows:     i64
+  scroll_row:       i64
+  selected_idx:     i64 // index into nodes (-1 if none)
+  pending_load_idx: i64 // set to node index when a lazy node expands; caller clears after loading
+  // Typeahead search state
+  typeahead:        bytes
+  last_key_sec:     f64
+  // Pre-allocated zero-alloc scratch for a11y values & unique row keys
+  sem_buf:          i64
+  row_keys:         vec // 32 pre-allocated keys ("t00".."t31")
+end
+
+fn __tr_mk_b (p: i64, l: i64) -> bytes effects(read,write,alloc)
+  b = bytes_new (if l > 0 then l else 1 end)
+  if p != 0 && l > 0; bytes_push b p l; end
+  return b
+end
+
+fn ui_tree_new (visible_rows: i64) -> UiTreeState effects(read,write,alloc)
+  st = alloc UiTreeState
+  st.count = 0
+  st.ids = vec_new 32; st.parents = vec_new 32; st.depths = vec_new 32
+  st.labels = vec_new 32; st.has_children = vec_new 32
+  st.expanded = vec_new 32; st.loaded = vec_new 32
+  st.vis_idx = vec_new 32; st.vis_dirty = 1
+  st.visible_rows = if visible_rows > 0 && visible_rows <= 32 then visible_rows else 8 end
+  st.scroll_row = 0
+  st.selected_idx = 0
+  st.pending_load_idx = -1
+  st.typeahead = bytes_new 32
+  st.last_key_sec = -10.0
+  st.sem_buf = buf_alloc 64
+  st.row_keys = vec_new 32
+  for i in 0..32
+    k = bytes_new 3; bytes_push_u8 k 116; bytes_push_u8 k (48 + (i / 10)); bytes_push_u8 k (48 + (i % 10))
+    vec_push st.row_keys k
+  end
+  return st
+end
+
+// Add a node (`parent_idx = -1` for top-level root). Returns node index.
+fn ui_tree_add_node (st: UiTreeState, parent_idx: i64, node_id: i64, lbl_p: i64, lbl_l: i64, has_children: i64, expanded: i64, loaded: i64) -> i64 effects(read,write,alloc)
+  if st == 0; return -1; end
+  idx = st.count
+  dep = 0
+  if parent_idx >= 0 && parent_idx < st.count
+    deps:vec = st.depths
+    hcs:vec = st.has_children
+    dep = deps[parent_idx] + 1
+    hcs[parent_idx] = 1
+  end
+  vec_push st.ids node_id
+  vec_push st.parents parent_idx
+  vec_push st.depths dep
+  vec_push st.labels (__tr_mk_b lbl_p lbl_l)
+  vec_push st.has_children (if has_children != 0 then 1 else 0 end)
+  vec_push st.expanded (if expanded != 0 then 1 else 0 end)
+  vec_push st.loaded (if loaded != 0 then 1 else 0 end)
+  st.count = idx + 1
+  st.vis_dirty = 1
+  return idx
+end
+
+fn __tr_rebuild_visible (st: UiTreeState) -> i64 effects(read,write,alloc)
+  if st.vis_dirty == 0; return vec_len st.vis_idx; end
+  vec_clear st.vis_idx
+  pars:vec = st.parents; exps:vec = st.expanded
+  for i in 0..(st.count)
+    // Walk ancestors; visible iff every ancestor is expanded
+    vis = 1
+    p = pars[i]
+    hops = 0
+    while p >= 0 && hops < 32
+      if exps[p] == 0; vis = 0; break; end
+      p = pars[p]; hops += 1
+    end
+    if vis != 0; vec_push st.vis_idx i; end
+  end
+  st.vis_dirty = 0
+  return vec_len st.vis_idx
+end
+
+fn ui_tree_visible_count (st: UiTreeState) -> i64 effects(read,write,alloc)
+  if st == 0; return 0; end
+  return __tr_rebuild_visible st
+end
+
+fn ui_tree_set_expanded (st: UiTreeState, idx: i64, exp: i64) -> i64 effects(read,write)
+  if st == 0 || idx < 0 || idx >= st.count; return 0; end
+  hcs:vec = st.has_children; exps:vec = st.expanded; lds:vec = st.loaded
+  if hcs[idx] == 0; return 0; end
+  nv = if exp != 0 then 1 else 0 end
+  exps[idx] = nv
+  if nv != 0 && lds[idx] == 0
+    st.pending_load_idx = idx
+  end
+  st.vis_dirty = 1
+  return 1
+end
+
+fn ui_tree_toggle_expand (st: UiTreeState, idx: i64) -> i64 effects(read,write)
+  if st == 0 || idx < 0 || idx >= st.count; return 0; end
+  exps:vec = st.expanded
+  return ui_tree_set_expanded st idx (if exps[idx] != 0 then 0 else 1 end)
+end
+
+fn __tr_find_vis_pos (st: UiTreeState, node_idx: i64) -> i64 effects(read)
+  v:vec = st.vis_idx; n = vec_len v
+  for i in 0..n
+    if v[i] == node_idx; return i; end
+  end
+  return 0
+end
+
+fn __tr_lower (c: i64) -> i64 effects(pure)
+  return if c >= 65 && c <= 90 then (c + 32) else c end
+end
+
+fn __tr_prefix_ci (lbl: bytes, pref: bytes) -> i64 effects(read)
+  pl = bytes_len pref
+  if pl <= 0 || pl > (bytes_len lbl); return 0; end
+  for i in 0..pl
+    if (__tr_lower (bytes_get lbl i)) != (__tr_lower (bytes_get pref i)); return 0; end
+  end
+  return 1
+end
+
+// Keyboard navigation: Up/Down move across visible nodes, Right expands (or enters first child),
+// Left collapses (or moves to parent), printable chars perform 0.8s typeahead prefix jump.
+fn ui_tree_handle_key (st: UiTreeState, clk: UiClock, ev: UiEvent) -> i64 effects(read,write,alloc,trap)
+  if st == 0 || ev == 0 || ev.kind != UI_EVT_KEY_DOWN || st.count <= 0; return 0; end
+  vn = __tr_rebuild_visible st
+  if vn <= 0; return 0; end
+  v:vec = st.vis_idx; hcs:vec = st.has_children; exps:vec = st.expanded; pars:vec = st.parents
+  vpos = __tr_find_vis_pos st st.selected_idx
+  cur = v[vpos]
+  k = ev.key
+
+  if k == UI_KEY_DOWN
+    if vpos + 1 < vn; vpos += 1; end
+    st.selected_idx = v[vpos]
+    if vpos >= (st.scroll_row + st.visible_rows); st.scroll_row = vpos - st.visible_rows + 1; end
+    return 1
+  elif k == UI_KEY_UP
+    if vpos > 0; vpos -= 1; end
+    st.selected_idx = v[vpos]
+    if vpos < st.scroll_row; st.scroll_row = vpos; end
+    return 1
+  elif k == UI_KEY_RIGHT
+    if hcs[cur] != 0 && exps[cur] == 0
+      ui_tree_set_expanded st cur 1
+      return 1
+    elif hcs[cur] != 0 && exps[cur] != 0 && (vpos + 1) < vn
+      nxt = v[vpos + 1]
+      if pars[nxt] == cur
+        st.selected_idx = nxt
+        if (vpos + 1) >= (st.scroll_row + st.visible_rows); st.scroll_row = (vpos + 1) - st.visible_rows + 1; end
+        return 1
+      end
+    end
+    return 0
+  elif k == UI_KEY_LEFT
+    if hcs[cur] != 0 && exps[cur] != 0
+      ui_tree_set_expanded st cur 0
+      return 1
+    elif pars[cur] >= 0
+      st.selected_idx = pars[cur]
+      ppos = __tr_find_vis_pos st st.selected_idx
+      if ppos < st.scroll_row; st.scroll_row = ppos; end
+      return 1
+    end
+    return 0
+  end
+
+  // Typeahead search on single ASCII char
+  if ev.text != 0 && (bytes_len ev.text) == 1
+    ch = ptr_read_u8 (bytes_ptr ev.text) 0
+    if ch >= 32 && ch <= 126
+      now = if clk != 0 then clk.now_sec else 0.0 end
+      if (now - st.last_key_sec) > 0.8; bytes_clear st.typeahead; end
+      st.last_key_sec = now
+      bytes_push_u8 st.typeahead ch
+      lbls:vec = st.labels
+      for off in 0..vn
+        pos = (vpos + off) % vn
+        nidx = v[pos]
+        if (__tr_prefix_ci lbls[nidx] st.typeahead) != 0
+          st.selected_idx = nidx
+          if pos < st.scroll_row
+            st.scroll_row = pos
+          elif pos >= (st.scroll_row + st.visible_rows)
+            st.scroll_row = pos - st.visible_rows + 1
+          end
+          return 1
+        end
+      end
+    end
+  end
+  return 0
+end
+
+// Format zero-alloc ARIA value: "treeitem;level=N;expanded=E" (N in 1..9)
+fn __tr_fmt_sem (buf: i64, level: i64, exp: i64) -> i64 effects(read,write)
+  src = "treeitem;level=1;expanded=0"
+  for i in 0..27; ptr_write_u8 buf i (ptr_read_u8 src i); end
+  lv = if level < 1 then 1 elif level > 9 then 9 else level end
+  ptr_write_u8 buf 15 (48 + lv)
+  ptr_write_u8 buf 26 (if exp != 0 then 49 else 48 end)
+  return 27
+end
+
+// Render Tree View (0 warm-frame heap allocations!).
+// Returns 1 if selection or expand/collapse changed on this frame.
+fn ui_kit_tree (u: Ui, th: UiThemeSpec, book: UiMotionBook, clk: UiClock, cmds: UiCmds, st: UiTreeState, key_p: i64, key_l: i64, w_px: i64, msg_sel: i64, msg_load: i64) -> i64 effects(read,write,alloc)
+  if st == 0; return 0; end
+  vn = __tr_rebuild_visible st
+  max_top = vn - st.visible_rows
+  if max_top < 0; max_top = 0; end
+  if st.scroll_row < 0; st.scroll_row = 0; end
+  if st.scroll_row > max_top; st.scroll_row = max_top; end
+
+  tr_cid = ui_id_child (ui_id_cur u) key_p key_l
+  ui_sem_emit u tr_cid UI_SEM_ROLE_LIST 0 key_p key_l "role=tree" 9
+
+  s_box = ui_style_tmp u
+  s_box.bg = th.surface_raised; s_box.border_w = ui_pt 1; s_box.border_color = th.border
+  s_box.radius = ui_pt th.radius_md; ui_style_set_pad s_box 8; s_box.gap = ui_pt 3
+  sid_box = ui_style u s_box
+
+  s_gd = ui_style_tmp u; s_gd.bg = th.border
+  sid_gd = ui_style u s_gd
+
+  v:vec = st.vis_idx; ids:vec = st.ids; deps:vec = st.depths
+  lbls:vec = st.labels; hcs:vec = st.has_children; exps:vec = st.expanded
+  rkeys:vec = st.row_keys
+
+  changed = 0
+  end_v = st.scroll_row + st.visible_rows
+  if end_v > vn; end_v = vn; end
+
+  ui_col_begin u key_p key_l sid_box UI_SIZE_FIXED (ui_pt w_px) UI_SIZE_HUG 0
+    for vi in 0..(end_v - st.scroll_row)
+      nidx = v[st.scroll_row + vi]
+      rk:bytes = rkeys[vi]
+      dep = deps[nidx]
+      hc = hcs[nidx]
+      exp = exps[nidx]
+      is_sel = if st.selected_idx == nidx then 1 else 0 end
+      lb:bytes = lbls[nidx]
+
+      s_r = ui_style_tmp u; s_r.gap = ui_pt 5; s_r.align = UI_ALIGN_CENTER
+      s_r.radius = ui_pt 4; ui_style_set_pad_xy s_r 4 2
+      s_r.bg = if is_sel != 0 then th.accent else ui_rgba 0 0 0 0 end
+      sid_r = ui_style u s_r
+
+      item_cid = ui_id_child (ui_id_cur u) (bytes_ptr rk) (bytes_len rk)
+      item_fl = UI_SEM_FLAG_FOCUSABLE | (if is_sel != 0 then UI_SEM_FLAG_SELECTED else 0 end) | (if hc != 0 && exp != 0 then UI_SEM_FLAG_EXPANDED else 0 end)
+      sv_l = __tr_fmt_sem st.sem_buf (dep + 1) (if hc != 0 then exp else 0 end)
+      ui_sem_emit u item_cid UI_SEM_ROLE_LIST_ITEM item_fl (bytes_ptr lb) (bytes_len lb) st.sem_buf sv_l
+
+      ui_row_begin u (bytes_ptr rk) (bytes_len rk) sid_r UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 24)
+        // Per-depth guide lines (1pt vertical bar inside compact 12pt indent slot!)
+        s_gw = ui_style_tmp u; s_gw.pad_l = ui_pt 5
+        sid_gw = ui_style u s_gw
+        for d in 0..dep
+          ui_id_push_index u d
+          ui_col_begin u "gw" 2 sid_gw UI_SIZE_FIXED (ui_pt 12) UI_SIZE_FIXED (ui_pt 18)
+            ui_rect u "gl" 2 sid_gd UI_SIZE_FIXED (ui_pt 1) UI_SIZE_FIXED (ui_pt 18)
+          ui_col_end u
+          ui_id_pop u
+        end
+
+        // Spring-animated expand/collapse chevron button (or compact 6pt leaf spacer)
+        if hc != 0
+          rot_t = if book != 0 && clk != 0 then (ui_motion_track_step book clk (item_cid ^ 0x55AA) UI_TRACK_CUSTOM (if exp != 0 then 1.0 else 0.0 end) UI_MOTION_SNAPPY) else (if exp != 0 then 1.0 else 0.0 end) end
+          chv_p = if rot_t >= 0.5 then "v" else ">" end
+          s_ch = ui_style_tmp u
+          s_ch.bg = if is_sel != 0 then th.accent else th.surface_subtle end
+          s_ch.text_color = if is_sel != 0 then th.fg_on_accent else th.fg_muted end
+          s_ch.radius = ui_pt 3; s_ch.min_w = ui_pt 16; s_ch.min_h = ui_pt 16
+          ui_style_set_pad_xy s_ch 4 0
+          sid_ch = ui_style u s_ch
+          if (ui_button u "tg" 2 sid_ch chv_p 1 msg_load ids[nidx]) != 0
+            ui_tree_toggle_expand st nidx
+            if st.pending_load_idx == nidx && cmds != 0 && msg_load != 0
+              ui_cmds_send cmds msg_load ids[nidx]
+            end
+            changed = 1
+          end
+        else
+          ui_rect u "sp" 2 0 UI_SIZE_FIXED (ui_pt 6) UI_SIZE_FIXED (ui_pt 1)
+        end
+
+        // Node label button (selects node)
+        s_lb = ui_style_tmp u
+        s_lb.bg = ui_rgba 0 0 0 0
+        s_lb.text_color = if is_sel != 0 then th.fg_on_accent else th.fg end
+        sid_lb = ui_style u s_lb
+        if (ui_button u "lb" 2 sid_lb (bytes_ptr lb) (bytes_len lb) msg_sel ids[nidx]) != 0
+          st.selected_idx = nidx
+          if cmds != 0 && msg_sel != 0; ui_cmds_send cmds msg_sel ids[nidx]; end
+          changed = 1
+        end
+      ui_row_end u
+    end
+  ui_col_end u
+  return changed
+end

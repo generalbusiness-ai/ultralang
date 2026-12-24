@@ -1,0 +1,321 @@
+// UltraLang UI Kit 2.0 — Combobox (`lib/ui/kit/combobox.ultra`)
+// Zero-alloc steady-state text input + live-filtered dropdown listbox with keyboard nav
+// (typing, Backspace, Up/Down/Enter/Escape), clear button, "No results" empty state,
+// viewport-bottom flip-above positioning, LIB-3 transient overlay band (186..190,
+// automatically dimmed/hidden under modals), and full UiSemLog a11y
+// (combobox, aria-expanded, aria-controls, aria-activedescendant, listbox/option).
+// Pure headless UltraLang (zero OS FFI).
+
+use ui/core
+use ui/sem
+use ui/event
+use ui/ui
+use ui/routing
+use ui/tokens/theme
+use ui/text/field
+use ui/kit/kit
+use ui/kit/display
+
+struct UiComboboxState
+  fld:          UiTextField
+  is_open:      i64
+  active_ix:    i64 // index into filtered match_idx (0..match_cnt-1)
+  selected_ix:  i64 // index into options (-1 if none)
+  options:      vec // vec<bytes>
+  match_idx:    i64[] // up to 128 filtered option indices (0 warm allocs!)
+  match_cnt:    i64
+  max_visible:  i64
+  flip_above:   i64 // 1 when anchor near viewport bottom -> render popup above input
+  dirty_filter: i64
+  // Pre-allocated zero-alloc scratch for ARIA value & option keys
+  sem_buf:      i64
+  opt_keys:     vec // 16 pre-allocated keys ("o00".."o15")
+end
+
+fn __cb_mk_b (p: i64, l: i64) -> bytes effects(read,write,alloc)
+  b = bytes_new (if l > 0 then l else 1 end)
+  if p != 0 && l > 0; bytes_push b p l; end
+  return b
+end
+
+fn __cb_lower (c: i64) -> i64 effects(pure)
+  return if c >= 65 && c <= 90 then (c + 32) else c end
+end
+
+fn __cb_contains_ci (hay: bytes, q: bytes) -> i64 effects(read)
+  ql = bytes_len q
+  if ql <= 0; return 1; end
+  hl = bytes_len hay
+  if ql > hl; return 0; end
+  for s in 0..(hl - ql + 1)
+    ok = 1
+    for j in 0..ql
+      if (__cb_lower (bytes_get hay (s + j))) != (__cb_lower (bytes_get q j))
+        ok = 0; break
+      end
+    end
+    if ok != 0; return 1; end
+  end
+  return 0
+end
+
+fn ui_combobox_new (max_visible: i64) -> UiComboboxState effects(read,write,alloc)
+  st = alloc UiComboboxState
+  st.fld = ui_field_new
+  st.is_open = 0
+  st.active_ix = 0
+  st.selected_ix = -1
+  st.options = vec_new 16
+  mi = array i64 128
+  for i in 0..128; mi[i] = 0; end
+  st.match_idx = mi
+  st.match_cnt = 0
+  st.max_visible = if max_visible > 0 && max_visible <= 16 then max_visible else 6 end
+  st.flip_above = 0
+  st.dirty_filter = 1
+  st.sem_buf = buf_alloc 64
+  st.opt_keys = vec_new 16
+  for i in 0..16
+    k = bytes_new 3; bytes_push_u8 k 111; bytes_push_u8 k (48 + (i / 10)); bytes_push_u8 k (48 + (i % 10))
+    vec_push st.opt_keys k
+  end
+  return st
+end
+
+fn ui_combobox_add_option (st: UiComboboxState, lbl_p: i64, lbl_l: i64) -> i64 effects(read,write,alloc)
+  if st == 0; return -1; end
+  vec_push st.options (__cb_mk_b lbl_p lbl_l)
+  st.dirty_filter = 1
+  return (vec_len st.options) - 1
+end
+
+fn ui_combobox_refilter (st: UiComboboxState) -> i64 effects(read,write)
+  if st == 0; return 0; end
+  opts:vec = st.options
+  n = vec_len opts
+  if n > 128; n = 128; end
+  cnt = 0
+  for i in 0..n
+    if (__cb_contains_ci opts[i] st.fld.text) != 0
+      st.match_idx[cnt] = i
+      cnt += 1
+    end
+  end
+  st.match_cnt = cnt
+  if st.active_ix >= cnt; st.active_ix = if cnt > 0 then (cnt - 1) else 0 end; end
+  if st.active_ix < 0; st.active_ix = 0; end
+  st.dirty_filter = 0
+  return cnt
+end
+
+fn ui_combobox_clear (st: UiComboboxState) -> i64 effects(read,write,alloc)
+  if st == 0; return 0; end
+  bytes_clear st.fld.text
+  st.fld.caret = 0; st.fld.anchor = 0
+  st.selected_ix = -1
+  st.active_ix = 0
+  st.dirty_filter = 1
+  ui_combobox_refilter st
+  return 1
+end
+
+fn ui_combobox_pick (st: UiComboboxState, opt_idx: i64) -> i64 effects(read,write,alloc)
+  if st == 0; return -1; end
+  opts:vec = st.options
+  if opt_idx < 0 || opt_idx >= (vec_len opts); return -1; end
+  b:bytes = opts[opt_idx]
+  bytes_clear st.fld.text
+  bytes_push st.fld.text (bytes_ptr b) (bytes_len b)
+  st.fld.caret = bytes_len b; st.fld.anchor = st.fld.caret
+  st.selected_ix = opt_idx
+  st.is_open = 0
+  st.dirty_filter = 1
+  return opt_idx
+end
+
+// Keyboard handling: Up/Down navigate filtered options, Enter picks, Escape closes,
+// Backspace / printable text edits query & refilters live.
+// Returns >= 0 (picked option index) on Enter pick, -2 on handled nav/edit, -1 if ignored.
+fn ui_combobox_handle_key (st: UiComboboxState, ev: UiEvent) -> i64 effects(read,write,alloc,trap)
+  if st == 0 || ev == 0 || ev.kind != UI_EVT_KEY_DOWN; return -1; end
+  if st.dirty_filter != 0; ui_combobox_refilter st; end
+  k = ev.key
+  if k == UI_KEY_ESCAPE
+    if st.is_open != 0; st.is_open = 0; return -2; end
+    return -1
+  elif k == UI_KEY_DOWN
+    st.is_open = 1
+    if st.match_cnt > 0; st.active_ix = (st.active_ix + 1) % st.match_cnt; end
+    return -2
+  elif k == UI_KEY_UP
+    st.is_open = 1
+    if st.match_cnt > 0
+      st.active_ix = if st.active_ix <= 0 then (st.match_cnt - 1) else (st.active_ix - 1) end
+    end
+    return -2
+  elif k == UI_KEY_RETURN
+    if st.is_open != 0 && st.match_cnt > 0 && st.active_ix >= 0 && st.active_ix < st.match_cnt
+      return ui_combobox_pick st st.match_idx[st.active_ix]
+    end
+    return -2
+  elif k == UI_KEY_DELETE
+    ui_field_backspace st.fld 0
+    st.is_open = 1; st.active_ix = 0
+    ui_combobox_refilter st
+    return -2
+  end
+  if ev.text != 0 && (bytes_len ev.text) > 0
+    ch = ptr_read_u8 (bytes_ptr ev.text) 0
+    if ch >= 32 && ch <= 126
+      ui_field_insert st.fld (bytes_ptr ev.text) (bytes_len ev.text)
+      st.is_open = 1; st.active_ix = 0
+      ui_combobox_refilter st
+      return -2
+    end
+  end
+  return -1
+end
+
+// Format zero-alloc ARIA value: "combobox;controls=dd;activedescendant=oNN"
+fn __cb_fmt_sem (buf: i64, act_ix: i64) -> i64 effects(read,write)
+  src = "combobox;controls=dd;activedescendant=o00"
+  for i in 0..41; ptr_write_u8 buf i (ptr_read_u8 src i); end
+  v = if act_ix < 0 then 0 elif act_ix > 99 then 99 else act_ix end
+  ptr_write_u8 buf 39 (48 + (v / 10))
+  ptr_write_u8 buf 40 (48 + (v % 10))
+  return 41
+end
+
+fn __cb_render_popup (u: Ui, th: UiThemeSpec, lp: UiLayerPlan, cmds: UiCmds, st: UiComboboxState, w_px: i64, msg_pick: i64) -> i64 effects(read,write,alloc)
+  dd_cid = ui_id_child (ui_id_cur u) "dd" 2
+  if lp != 0; ui_layer_open lp UI_TIER_POPOVER 0 dd_cid; end
+  ui_sem_emit u dd_cid UI_SEM_ROLE_MENU 0 "Options" 7 "listbox" 7
+
+  // LIB-3: transient overlay band 186..190 (strictly below modal scrim 200!)
+  s_dd = ui_style_tmp u
+  s_dd.bg = th.surface; s_dd.border_w = ui_pt 1; s_dd.border_color = th.border
+  s_dd.radius = ui_pt th.radius_sm; ui_style_set_pad s_dd 4; s_dd.gap = ui_pt 2
+  s_dd.overlay = 1; s_dd.draw_band = 186
+  sid_dd = ui_style u s_dd
+
+  picked = -1
+  opts:vec = st.options
+  okeys:vec = st.opt_keys
+  vis_n = if st.match_cnt < st.max_visible then st.match_cnt else st.max_visible end
+
+  ui_col_begin u "dd" 2 sid_dd UI_SIZE_FIXED (ui_pt w_px) UI_SIZE_HUG 0
+    if vis_n <= 0
+      s_nr = ui_style_tmp u; s_nr.text_color = th.fg_muted; s_nr.overlay = 1; s_nr.draw_band = 190
+      ui_style_set_pad_xy s_nr 6 4
+      ui_text u "nr" 2 (ui_style u s_nr) "No results" 10
+    else
+      for i in 0..vis_n
+        oi = st.match_idx[i]
+        ob:bytes = opts[oi]
+        ok:bytes = okeys[i]
+        is_act = if i == st.active_ix then 1 else 0 end
+        so = ui_style_tmp u
+        so.radius = ui_pt 4; ui_style_set_pad_xy so 6 3
+        so.overlay = 1; so.draw_band = 190
+        so.min_w = ui_pt (w_px - 10)
+        if is_act != 0
+          so.bg = th.accent; so.text_color = th.fg_on_accent
+        else
+          so.bg = th.surface; so.text_color = th.fg
+        end
+        sid_o = ui_style u so
+        op_cid = ui_id_child (ui_id_cur u) (bytes_ptr ok) (bytes_len ok)
+        op_fl = UI_SEM_FLAG_FOCUSABLE | (if is_act != 0 then UI_SEM_FLAG_SELECTED else 0 end)
+        ui_sem_emit u op_cid UI_SEM_ROLE_MENU_ITEM op_fl (bytes_ptr ob) (bytes_len ob) (if is_act != 0 then "option;selected=1" else "option;selected=0" end) 17
+        if (ui_button u (bytes_ptr ok) (bytes_len ok) sid_o (bytes_ptr ob) (bytes_len ob) msg_pick oi) != 0
+          picked = ui_combobox_pick st oi
+          if cmds != 0 && msg_pick != 0; ui_cmds_send cmds msg_pick oi; end
+        end
+      end
+    end
+  ui_col_end u
+  return picked
+end
+
+// Render Combobox (`anchor_y_px` + `viewport_h_px` trigger automatic flip-above near bottom!).
+// Returns picked option index (>= 0) on click pick, or -1 otherwise.
+fn ui_kit_combobox (u: Ui, th: UiThemeSpec, lp: UiLayerPlan, cmds: UiCmds, st: UiComboboxState, key_p: i64, key_l: i64, placeholder_p: i64, placeholder_l: i64, w_px: i64, anchor_y_px: i64, viewport_h_px: i64, msg_pick: i64) -> i64 effects(read,write,alloc)
+  if st == 0; return -1; end
+  if st.dirty_filter != 0; ui_combobox_refilter st; end
+
+  vis_n = if st.match_cnt < st.max_visible then st.match_cnt else st.max_visible end
+  popup_h = (if vis_n > 0 then vis_n else 1 end) * 24 + 14
+  st.flip_above = if viewport_h_px > 0 && (anchor_y_px + 30 + popup_h) > viewport_h_px then 1 else 0 end
+
+  picked = -1
+  s_col = ui_style_tmp u; s_col.gap = ui_pt 3
+  sid_col = ui_style u s_col
+
+  ui_col_begin u key_p key_l sid_col UI_SIZE_HUG 0 UI_SIZE_HUG 0
+    // Flip popup ABOVE input when anchored near viewport bottom!
+    if st.is_open != 0 && st.flip_above != 0
+      p_top = __cb_render_popup u th lp cmds st w_px msg_pick
+      if p_top >= 0; picked = p_top; end
+    end
+
+    // Input row: live query field + clear button (when non-empty) + chevron toggle
+    s_ir = ui_style_tmp u; s_ir.gap = ui_pt 4; s_ir.align = UI_ALIGN_CENTER
+    sid_ir = ui_style u s_ir
+    has_txt = if (bytes_len st.fld.text) > 0 then 1 else 0 end
+    inp_w = w_px - (if has_txt != 0 then 52 else 26 end)
+    if inp_w < 60; inp_w = 60; end
+
+    ui_row_begin u "ir" 2 sid_ir UI_SIZE_HUG 0 UI_SIZE_HUG 0
+      in_cid = ui_id_child (ui_id_cur u) "in" 2
+      is_foc = if u.focus_id == in_cid then 1 else 0 end
+      s_in = ui_style_tmp u
+      s_in.bg = th.surface_subtle
+      s_in.border_w = ui_pt (if is_foc != 0 || st.is_open != 0 then 2 else 1 end)
+      s_in.border_color = if is_foc != 0 || st.is_open != 0 then th.border_focus else th.border end
+      s_in.radius = ui_pt th.radius_sm; s_in.min_w = ui_pt inp_w
+      ui_style_set_pad_xy s_in 8 5
+      s_in.text_color = if has_txt != 0 then th.fg else th.fg_muted end
+      sid_in = ui_style u s_in
+      dp = if has_txt != 0 then (bytes_ptr st.fld.text) else placeholder_p end
+      dl = if has_txt != 0 then (bytes_len st.fld.text) else placeholder_l end
+      lp_n = if placeholder_p != 0 && placeholder_l > 0 then placeholder_p else key_p end
+      ll_n = if placeholder_p != 0 && placeholder_l > 0 then placeholder_l else key_l end
+      cb_fl = UI_SEM_FLAG_FOCUSABLE | (if st.is_open != 0 then UI_SEM_FLAG_EXPANDED else 0 end)
+      sv_l = __cb_fmt_sem st.sem_buf st.active_ix
+      ui_sem_emit u in_cid UI_SEM_ROLE_TEXT_FIELD cb_fl lp_n ll_n st.sem_buf sv_l
+      if (ui_button u "in" 2 sid_in dp dl 0 0) != 0
+        st.is_open = if st.is_open != 0 then 0 else 1 end
+        if cmds != 0; ui_cmds_focus cmds in_cid; end
+      end
+
+      if has_txt != 0
+        s_cl = ui_style_tmp u
+        s_cl.bg = th.surface_raised; s_cl.border_w = ui_pt 1; s_cl.border_color = th.border
+        s_cl.text_color = th.fg_muted; s_cl.radius = ui_pt 4; ui_style_set_pad_xy s_cl 6 4
+        sid_cl = ui_style u s_cl
+        cl_cid = ui_id_child (ui_id_cur u) "cl" 2
+        ui_sem_emit u cl_cid UI_SEM_ROLE_BUTTON UI_SEM_FLAG_FOCUSABLE "Clear" 5 0 0
+        if (ui_button u "cl" 2 sid_cl "x" 1 0 0) != 0
+          ui_combobox_clear st
+        end
+      end
+
+      s_tg = ui_style_tmp u
+      s_tg.bg = th.surface_raised; s_tg.border_w = ui_pt 1; s_tg.border_color = th.border
+      s_tg.text_color = th.fg; s_tg.radius = ui_pt 4; ui_style_set_pad_xy s_tg 6 4
+      sid_tg = ui_style u s_tg
+      tg_cid = ui_id_child (ui_id_cur u) "tg" 2
+      ui_sem_emit u tg_cid UI_SEM_ROLE_BUTTON UI_SEM_FLAG_FOCUSABLE "Toggle list" 11 0 0
+      if (ui_button u "tg" 2 sid_tg (if st.is_open != 0 then "^" else "v" end) 1 0 0) != 0
+        st.is_open = if st.is_open != 0 then 0 else 1 end
+      end
+    ui_row_end u
+
+    // Default popup BELOW input
+    if st.is_open != 0 && st.flip_above == 0
+      p_bot = __cb_render_popup u th lp cmds st w_px msg_pick
+      if p_bot >= 0; picked = p_bot; end
+    end
+  ui_col_end u
+  return picked
+end

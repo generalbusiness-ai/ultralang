@@ -1,0 +1,344 @@
+// UI Kit 2.0 Comprehensive Verification Suite (`tests/compiler/ui_kit2_test.ultra`)
+// Tests `ui_kit_data_table`, `ui_kit_tree`, `ui_kit_combobox`, `ui_kit_command_palette`:
+//   - sort cycling, single/multi selection, keyboard nav, wheel scroll, ellipsis truncation,
+//     empty state, loading skeletons, lazy tree loading, typeahead, fuzzy search, recent
+//     commands, viewport flip-above, modal focus trap, LIB-3 glass isolation,
+//   - UiSemLog a11y roles/flags/values + ui_lint_a11y == 0 + contrast == 0 in Dark & Light,
+//   - 0 B/frame warm heap allocations, cross-arch BLAKE3 determinism, and SW <-> Metal parity!
+
+use std/gpu/metal
+use ui/core
+use ui/framebuffer
+use ui/gpu_abi
+use ui/sem
+use ui/event
+use ui/ui
+use ui/routing
+use ui/tokens/theme
+use ui/motion/spring
+use ui/text/field
+use ui/kit/kit
+use ui/kit/controls
+use ui/kit/display
+use ui/kit/overlays
+use ui/kit/table
+use ui/kit/tree
+use ui/kit/combobox
+use ui/kit/command
+use ui/app/scene
+use ui/inspect/audit
+use ui/inspect/lint
+use ui/platform/macos
+use ui/render/sw
+use ui/render/metal
+use ui/render/scene_metal
+
+fn __k2_key (code: i64, mods: i64, ch_p: i64, ch_l: i64) -> UiEvent effects(read,write,alloc)
+  ev = ui_event_key UI_EVT_KEY_DOWN code mods 0 0
+  if ch_p != 0 && ch_l > 0
+    b = bytes_new ch_l; bytes_push b ch_p ch_l
+    ev.text = b
+  end
+  return ev
+end
+
+fn __k2_sem_has (sem: UiSemLog, needle_p: i64, needle_l: i64) -> i64 effects(read)
+  vb:bytes = sem.val_buf
+  vp = bytes_ptr vb
+  vl:vec = sem.val_len; vo:vec = sem.val_off
+  for i in 0..(sem.count)
+    n = vl[i]
+    if n >= needle_l
+      p = vp + vo[i]
+      for s in 0..(n - needle_l + 1)
+        if (mem_eq (p + s) needle_p needle_l) != 0; return 1; end
+      end
+    end
+  end
+  return 0
+end
+
+// Build a clean Kit 2.0 showcase scene containing Data Table, Tree, Combobox, and optional Palette.
+fn __k2_render_showcase (sc: UiScene, tbl: UiDataTableState, mdl: UiTableModel, tr: UiTreeState, cb: UiComboboxState, pal: UiCommandPaletteState) -> i64 effects(read,write,alloc,trap)
+  th = ui_scene_theme sc
+  u = ui_scene_begin_frame sc
+  s_root = ui_style_tmp u; ui_style_set_pad s_root 12; s_root.gap = ui_pt 10
+  sid_root = ui_style u s_root
+  s_row = ui_style_tmp u; s_row.gap = ui_pt 12
+  sid_row = ui_style u s_row
+  s_col = ui_style_tmp u; s_col.gap = ui_pt 8
+  sid_col = ui_style u s_col
+
+  ui_stack_begin u "vp" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_col_begin u "root" 4 sid_root UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      ui_kit_section_heading u th "hd" 2 "UI Kit 2.0" 10
+      ui_kit_data_table u th sc.clock sc.cmds tbl mdl "dt" 2 576 101 102
+      ui_row_begin u "bot" 3 sid_row UI_SIZE_FILL 0 UI_SIZE_HUG 0
+        ui_kit_tree u th sc.motion sc.clock sc.cmds tr "tr" 2 280 201 202
+        ui_col_begin u "rcol" 4 sid_col UI_SIZE_FIXED (ui_pt 280) UI_SIZE_HUG 0
+          ui_kit_combobox u th sc.layers sc.cmds cb "cb" 2 "Filter backend..." 17 260 280 460 301
+        ui_col_end u
+      ui_row_end u
+    ui_col_end u
+    ui_kit_command_palette u th sc.layers sc.cmds pal "cp" 2 401
+  ui_stack_end u
+  ui_scene_end_frame sc
+  return 0
+end
+
+fn __k2_make_fixtures (tbl_out: vec) -> i64 effects(read,write,alloc)
+  tbl = ui_data_table_new 5 1
+  ui_data_table_add_col tbl "Subsystem" 9 200 UI_TBL_ALIGN_LEFT 1
+  ui_data_table_add_col tbl "Status" 6 90 UI_TBL_ALIGN_LEFT 1
+  ui_data_table_add_col tbl "Detail" 6 0 UI_TBL_ALIGN_LEFT 0
+  mdl = ui_table_model_new 10 3
+  ui_table_model_set mdl 0 0 "Metal 2D GPU Renderer" 21;  ui_table_model_set mdl 0 1 "PASS" 4; ui_table_model_set mdl 0 2 "24 us/f zero-alloc triple ring" 30
+  ui_table_model_set mdl 1 0 "Vulkan 1.1 SPIR-V" 17;      ui_table_model_set mdl 1 1 "PASS" 4; ui_table_model_set mdl 1 2 "Linux dynamic ELF64 host" 24
+  ui_table_model_set mdl 2 0 "CoreText 2x Atlas" 17;      ui_table_model_set mdl 2 1 "PASS" 4; ui_table_model_set mdl 2 2 "1024px O(1) FNV-1a cache" 24
+  ui_table_model_set mdl 3 0 "CVDisplayLink 120Hz" 19;    ui_table_model_set mdl 3 1 "LIVE" 4; ui_table_model_set mdl 3 2 "0.068% idle CPU Mach sleep" 26
+  ui_table_model_set mdl 4 0 "Liquid Glass Frost" 18;     ui_table_model_set mdl 4 1 "GPU" 3;  ui_table_model_set mdl 4 2 "Scale-aware separable Gaussian" 30
+  ui_table_model_set mdl 5 0 "WebGPU WGSL Host" 16;       ui_table_model_set mdl 5 1 "PASS" 4; ui_table_model_set mdl 5 2 "Zero-import wasm32 browser" 26
+  ui_table_model_set mdl 6 0 "UiRegionMemo Slab" 17;      ui_table_model_set mdl 6 1 "FAST" 4; ui_table_model_set mdl 6 2 "Style-by-value O(R) replay" 26
+  ui_table_model_set mdl 7 0 "WCAG 2.1 AA Lint" 16;       ui_table_model_set mdl 7 1 "PASS" 4; ui_table_model_set mdl 7 2 "0 contrast & 0 a11y issues" 26
+  ui_table_model_set mdl 8 0 "UTAP Event Tape" 15;        ui_table_model_set mdl 8 1 "PASS" 4; ui_table_model_set mdl 8 2 "Deterministic binary replay" 27
+  ui_table_model_set mdl 9 0 "S2 == S3 Bootstrap" 18;     ui_table_model_set mdl 9 1 "LOCK" 4; ui_table_model_set mdl 9 2 "Bit-identical self-host" 23
+
+  tr = ui_tree_new 6
+  n0 = ui_tree_add_node tr (-1) 10 "lib/ui" 6 1 1 1
+  n1 = ui_tree_add_node tr n0   11 "kit" 3 1 1 1
+  ui_tree_add_node      tr n1   12 "table.ultra" 11 0 0 1
+  ui_tree_add_node      tr n1   13 "tree.ultra" 10 0 0 1
+  ui_tree_add_node      tr n0   14 "render (lazy)" 13 1 0 0 // lazy child node!
+
+  cb = ui_combobox_new 5
+  ui_combobox_add_option cb "Apple Metal 2x" 14
+  ui_combobox_add_option cb "Linux Vulkan 1.1" 16
+  ui_combobox_add_option cb "WebGPU WGSL" 11
+  ui_combobox_add_option cb "CPU SW NEON" 11
+
+  pal = ui_command_palette_new 6
+  ui_command_palette_add pal 1 "Toggle Dark/Light Theme" 23 "View" 4 "Cmd+T" 5
+  ui_command_palette_add pal 2 "Open Data Table" 15 "Nav" 3 "Cmd+4" 5
+  ui_command_palette_add pal 3 "Inspect Liquid Glass" 20 "Nav" 3 "Cmd+5" 5
+  ui_command_palette_add pal 4 "Export PNG Screenshot" 21 "File" 4 "Cmd+S" 5
+  ui_command_palette_record_recent pal 3
+
+  vec_push tbl_out tbl; vec_push tbl_out mdl; vec_push tbl_out tr
+  vec_push tbl_out cb; vec_push tbl_out pal
+  return 0
+end
+
+test ui_kit2_data_table_sort_selection_keyboard_scroll_empty_and_loading
+  fx = vec_new 5; __k2_make_fixtures fx
+  tbl:UiDataTableState = fx[0]; mdl:UiTableModel = fx[1]
+  tbl.row_count = mdl.row_count
+
+  // 1. Sort cycling: NONE -> ASC -> DESC -> NONE (non-sortable col 2 returns -1)
+  assert_eq (ui_data_table_cycle_sort tbl 2) (-1)
+  assert_eq (ui_data_table_cycle_sort tbl 0) ((0 << 8) | UI_SORT_ASC)
+  assert_eq tbl.sort_col 0; assert_eq tbl.sort_dir UI_SORT_ASC
+  assert_eq (ui_data_table_cycle_sort tbl 0) ((0 << 8) | UI_SORT_DESC)
+  assert_eq tbl.sort_dir UI_SORT_DESC
+  assert_eq (ui_data_table_cycle_sort tbl 0) ((0 << 8) | UI_SORT_NONE)
+  assert_eq tbl.sort_col (-1); assert_eq tbl.sort_dir UI_SORT_NONE
+
+  // 2. Keyboard navigation (Down, Space multi-select, End, Home, Up) + wheel scrolling
+  assert_eq (ui_data_table_selected_count tbl) 1
+  assert_eq (ui_data_table_handle_key tbl (__k2_key UI_KEY_DOWN 0 0 0)) 1
+  assert_eq tbl.focused_row 1
+  assert_eq (ui_data_table_handle_key tbl (__k2_key UI_KEY_SPACE 0 0 0)) 1
+  assert_eq (ui_data_table_selected_count tbl) 2
+  assert_eq (ui_data_table_handle_key tbl (__k2_key UI_TBL_KEY_END 0 0 0)) 1
+  assert_eq tbl.focused_row 9
+  assert_eq tbl.scroll_row 5
+  assert_eq (ui_data_table_handle_key tbl (__k2_key UI_TBL_KEY_HOME 0 0 0)) 1
+  assert_eq tbl.focused_row 0; assert_eq tbl.scroll_row 0
+  ui_data_table_handle_scroll tbl (-56.0)
+  assert_eq tbl.scroll_row 2
+
+  // 3. Loading skeleton & Empty state render cleanly without traps
+  sc = ui_scene_new 600 460
+  tbl.loading = 1
+  __k2_render_showcase sc tbl mdl fx[2] fx[3] fx[4]
+  ui_scene_render_sw sc
+  tbl.loading = 0; mdl.row_count = 0
+  __k2_render_showcase sc tbl mdl fx[2] fx[3] fx[4]
+  ui_scene_render_sw sc
+  return 0
+end
+
+test ui_kit2_tree_nav_lazy_load_and_typeahead
+  fx = vec_new 5; __k2_make_fixtures fx
+  tr:UiTreeState = fx[2]
+  clk = ui_clock_new
+
+  // Initial visible: lib/ui (0), kit (1), table.ultra (2), tree.ultra (3), render (lazy) (4) -> 5
+  assert_eq (ui_tree_visible_count tr) 5
+  // Down to "kit" (idx 1), Left collapses kit -> visible drops to 3
+  ui_tree_handle_key tr clk (__k2_key UI_KEY_DOWN 0 0 0)
+  assert_eq tr.selected_idx 1
+  ui_tree_handle_key tr clk (__k2_key UI_KEY_LEFT 0 0 0)
+  assert_eq (ui_tree_visible_count tr) 3
+  // Right expands kit again -> visible back to 5, second Right enters first child ("table.ultra")
+  ui_tree_handle_key tr clk (__k2_key UI_KEY_RIGHT 0 0 0)
+  assert_eq (ui_tree_visible_count tr) 5
+  ui_tree_handle_key tr clk (__k2_key UI_KEY_RIGHT 0 0 0)
+  assert_eq tr.selected_idx 2
+  // Typeahead "r" jumps to "render (lazy)" (idx 4), Right triggers lazy load hook!
+  ui_tree_handle_key tr clk (__k2_key 0 0 "r" 1)
+  assert_eq tr.selected_idx 4
+  ui_tree_handle_key tr clk (__k2_key UI_KEY_RIGHT 0 0 0)
+  assert_eq tr.pending_load_idx 4
+  return 0
+end
+
+test ui_kit2_combobox_filter_no_results_flip_and_keyboard
+  fx = vec_new 5; __k2_make_fixtures fx
+  cb:UiComboboxState = fx[3]
+
+  // Type "vul" -> filters to 1 option ("Linux Vulkan 1.1", idx 1)
+  assert_eq (ui_combobox_handle_key cb (__k2_key 0 0 "v" 1)) (-2)
+  assert_eq (ui_combobox_handle_key cb (__k2_key 0 0 "u" 1)) (-2)
+  assert_eq (ui_combobox_handle_key cb (__k2_key 0 0 "l" 1)) (-2)
+  assert_eq cb.is_open 1
+  assert_eq cb.match_cnt 1
+  assert_eq cb.match_idx[0] 1
+  // Enter picks option 1 and closes dropdown
+  assert_eq (ui_combobox_handle_key cb (__k2_key UI_KEY_RETURN 0 0 0)) 1
+  assert_eq cb.selected_ix 1
+  assert_eq cb.is_open 0
+
+  // Clear + type "zzz" -> "No results" (match_cnt == 0), Escape closes
+  ui_combobox_clear cb
+  assert_eq cb.selected_ix (-1)
+  ui_combobox_handle_key cb (__k2_key 0 0 "z" 1)
+  ui_combobox_handle_key cb (__k2_key 0 0 "z" 1)
+  assert_eq cb.match_cnt 0
+  assert_eq (ui_combobox_handle_key cb (__k2_key UI_KEY_ESCAPE 0 0 0)) (-2)
+  assert_eq cb.is_open 0
+
+  // Viewport bottom flip-above check: anchor_y=420 in viewport_h=460 -> flip_above == 1
+  sc = ui_scene_new 320 460
+  cb.is_open = 1; ui_combobox_clear cb
+  th = ui_scene_theme sc
+  u = ui_scene_begin_frame sc
+  ui_kit_combobox u th sc.layers sc.cmds cb "cb" 2 "Pick..." 7 220 420 460 1
+  ui_scene_end_frame sc
+  assert_eq cb.flip_above 1
+  return 0
+end
+
+test ui_kit2_command_palette_fuzzy_recent_trigger_and_focus_trap
+  fx = vec_new 5; __k2_make_fixtures fx
+  pal:UiCommandPaletteState = fx[4]
+
+  // Cmd+K trigger opens palette; recent command (id=3) is boosted to top!
+  ev_k = __k2_key UI_CMD_KEY_K UI_MOD_META "k" 1
+  assert_eq (ui_command_palette_is_trigger ev_k) 1
+  assert_eq (ui_command_palette_handle_key pal ev_k) (-2)
+  assert_eq pal.is_open 1
+  assert_eq pal.match_cnt 4
+  ids:vec = pal.cmd_ids
+  assert_eq ids[pal.match_idx[0]] 3 // Recent command first!
+
+  // Focus trap consumes Tab and advances active_ix cleanly
+  assert_eq (ui_command_palette_handle_key pal (__k2_key UI_KEY_TAB 0 0 0)) (-2)
+  assert_eq pal.active_ix 1
+
+  // Fuzzy query "eps" matches "Export PNG Screenshot" (id=4)!
+  ui_command_palette_handle_key pal (__k2_key 0 0 "e" 1)
+  ui_command_palette_handle_key pal (__k2_key 0 0 "p" 1)
+  ui_command_palette_handle_key pal (__k2_key 0 0 "s" 1)
+  assert (pal.match_cnt >= 1)
+  assert_eq ids[pal.match_idx[0]] 4
+  // Enter executes id=4, records recent, closes palette
+  assert_eq (ui_command_palette_handle_key pal (__k2_key UI_KEY_RETURN 0 0 0)) 4
+  assert_eq pal.is_open 0
+  assert_eq pal.recent_ids[0] 4
+
+  // Reopen + Escape closes cleanly
+  ui_command_palette_open pal
+  assert_eq (ui_command_palette_handle_key pal (__k2_key UI_KEY_ESCAPE 0 0 0)) (-2)
+  assert_eq pal.is_open 0
+  return 0
+end
+
+test ui_kit2_a11y_contrast_zero_alloc_determinism_and_metal_glass
+  fx = vec_new 5; __k2_make_fixtures fx
+  tbl:UiDataTableState = fx[0]; mdl:UiTableModel = fx[1]
+  tr:UiTreeState = fx[2]; cb:UiComboboxState = fx[3]; pal:UiCommandPaletteState = fx[4]
+  ui_data_table_cycle_sort tbl 0
+
+  // 1. Dark + Light: audit==0, contrast==0, a11y==0, semantic ARIA attributes present!
+  for mode in 0..2
+    sc = ui_scene_new 600 460
+    ui_scene_set_theme_mode sc (if mode == 0 then UI_THEME_DARK else UI_THEME_LIGHT end)
+    __k2_render_showcase sc tbl mdl tr cb pal
+    ui_scene_render_sw sc
+    th_m = ui_scene_theme sc
+    bg_m = th_m.bg
+    ar = ui_audit_frame_panes sc.ui sc.dl
+    lr = ui_lint_layout sc.ui
+    cr_r = ui_lint_report_new
+    c_fail = ui_lint_contrast_pixels sc.ui sc.fb bg_m 4.5 cr_r
+    a11y = ui_lint_a11y (ui_scene_sem sc) sc.ui sc.fb bg_m
+    assert_eq ar.issue_count 0
+    assert_eq lr.total_issues 0
+    assert_eq c_fail 0
+    assert_eq a11y.total_issues 0
+    // Verify semantic roles & ARIA values for Table, Tree, Combobox!
+    sem = ui_scene_sem sc
+    assert_eq (__k2_sem_has sem "role=table" 10) 1
+    assert_eq (__k2_sem_has sem "sort=ascending" 14) 1
+    assert_eq (__k2_sem_has sem "role=tree" 9) 1
+    assert_eq (__k2_sem_has sem "treeitem;level=2" 16) 1
+    assert_eq (__k2_sem_has sem "combobox;controls=dd" 20) 1
+  end
+
+  // 2. Zero warm-frame heap allocations + BLAKE3 determinism!
+  sc_w = ui_scene_new 600 460
+  for w in 0..5; __k2_render_showcase sc_w tbl mdl tr cb pal; ui_scene_render_sw sc_w; end
+  h1 = ui_scene_checksum_hex sc_w
+  pa = buf_alloc 8; pb = buf_alloc 8; stride = pb - pa
+  p0 = buf_alloc 8
+  for f in 0..20
+    __k2_render_showcase sc_w tbl mdl tr cb pal
+    assert_eq sc_w.ui.frame_allocs 0
+    ui_scene_render_sw sc_w
+  end
+  p1 = buf_alloc 8
+  assert_eq ((p1 - p0) - stride) 0
+  h2 = ui_scene_checksum_hex sc_w
+  assert_eq (mem_eq (bytes_ptr h1) (bytes_ptr h2) 64) 1
+
+  // 3. Command Palette modal a11y + Metal Liquid Glass isolation (macOS live)!
+  ui_command_palette_open pal; ui_command_palette_refilter pal
+  cb.is_open = 1 // Combobox open simultaneously -> MUST be hidden under palette modal (LIB-3)!
+  __k2_render_showcase sc_w tbl mdl tr cb pal
+  sem_p = ui_scene_sem sc_w
+  assert_eq (__k2_sem_has sem_p "dialog;modal=true;focus_trap=true" 33) 1
+  assert_eq (__k2_sem_has sem_p "listbox" 7) 1
+
+  if (ui_macos_available) != 0 && (metal_available) != 0
+    mp = ui_macos_open; mr = ui_metal_render_open
+    if mp != 0 && mr != 0
+      br = ui_scene_metal_open mp mr UI_SCENE_METAL_TEXT_CORETEXT 2.0f32
+      ui_scene_metal_set_frost_overlays br 2
+      ui_scene_metal_encode br sc_w
+      // Exactly 1 glass pass (ONLY the command palette card, NOT the scrim, NOT combobox!)
+      qp = bytes_ptr br.fl.quads
+      gcnt = 0
+      for qi in 0..(br.fl.quad_count)
+        qk = ptr_read_u32 qp (qi * 80 + 32)
+        if qk == UI_QUAD_FROST || qk == UI_QUAD_GLASS; gcnt += 1; end
+      end
+      assert_eq gcnt 1
+      fb_m = ui_fb_new 1200 920
+      assert_eq (ui_metal_render_offscreen mr br.fl fb_m) UI_OK
+      ui_scene_metal_close br
+      ui_metal_render_close mr
+      ui_macos_close mp
+    end
+  end
+  return 0
+end

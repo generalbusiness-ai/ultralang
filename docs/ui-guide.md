@@ -150,4 +150,27 @@ Every widget in `lib/ui/kit/*` automatically emits semantic metadata (role, labe
 | `examples/ui_bundle/` | Native macOS `.app` (`.icns` + `Info.plist` + codesign) & Linux `.desktop` packager |
 | `examples/ui_counter/`, `examples/ui_checklist/`, `examples/ui_motion_lab/` | Focused single-purpose demos (state/theme, tabs/progress, 12-token spring plots) |
 | `examples/ui_smoke/`, `examples/ui_metal_hello/`, `examples/ui_hello/`, `examples/ui_linux_hello/` | Minimal platform & dual-renderer parity hosts |
-| `examples/ui_web/` | WebAssembly browser host (Canvas 2D + WebGL2) |
+| `examples/ui_web/` | WebAssembly browser host (Canvas 2D + WebGL2 + WebGPU) |
+
+---
+
+## 9. UI Kit 2.0 (`table`, `tree`, `combobox`, `command`)
+
+Four zero-alloc (`0 B/frame` steady-state), pure-UltraLang complex widgets extend `lib/ui/kit/` with full keyboard navigation, `UiSemLog` ARIA metadata, and LIB-3 overlay isolation (`tests/compiler/ui_kit2_test.ultra`):
+
+| Widget & Module | Key Capabilities | Keyboard Map | A11y (`UiSemLog`) |
+|---|---|---|---|
+| **`ui_kit_data_table`** (`lib/ui/kit/table.ultra`) | Sticky sortable headers (`NONE→ASC→DESC→NONE`), single/multi checkbox selection, zebra/hover/selected rows, virtualized wheel scroll + thumb, ellipsis truncation, empty/loading skeletons, callback or matrix `UiTableModel` | `↑`/`↓` focus, `Space` toggle select, `Home`/`End` jump | `role=table`, `columnheader;sort=*`, `row`, `checkbox`, `cell` |
+| **`ui_kit_tree`** (`lib/ui/kit/tree.ultra`) | Hierarchical nodes, per-depth vertical guide lines, spring-driven chevron, lazy child hook (`pending_load_idx` + `msg_load`), prefix typeahead | `↑`/`↓` row, `→` expand/child, `←` collapse/parent, letters typeahead | `role=tree`, `treeitem;level=N;expanded=0\|1`, `SELECTED`/`EXPANDED` |
+| **`ui_kit_combobox`** (`lib/ui/kit/combobox.ultra`) | Live `UiTextField` filter, highlighted option, clear button, `"No results"` state, viewport-bottom flip-above, LIB-3 transient overlay band `186..190` | Typing/Backspace filter, `↑`/`↓` active, `Enter` pick, `Esc` close | `combobox;controls=dd;activedescendant=*`, `listbox`, `option` |
+| **`ui_kit_command_palette`** (`lib/ui/kit/command.ultra`) | Modal overlay (band `200` dim scrim + band `205` Liquid Glass card), fuzzy-scored search, Recent commands boost, right-aligned `ui_kit_kbd` hints, focus trap | `⌘K`/`Ctrl+K` (`ui_command_palette_is_trigger`), `↑`/`↓`/`Tab`, `Enter`, `Esc` | `dialog;modal=true;focus_trap=true`, `listbox`, `option` |
+
+```ultra
+// Kit 2.0 minimal usage (0 B/frame steady-state):
+ui_kit_data_table u th sc.clock sc.cmds tbl mdl "dt" 2 576 MSG_SEL MSG_SORT
+ui_kit_tree       u th sc.motion sc.clock sc.cmds tr "tr" 2 280 MSG_NODE MSG_LAZY
+ui_kit_combobox   u th sc.layers sc.cmds cb "cb" 2 "Filter..." 9 260 280 480 MSG_PICK
+ui_kit_command_palette u th sc.layers sc.cmds pal "cp" 2 MSG_EXEC
+```
+
+Try live in `examples/ui_gallery --kit2 [--palette]` and `examples/ui_studio --section 3 [--palette]`.
