@@ -71,7 +71,7 @@ Defects in example files were fixed and re-captured; defects inside `lib/ui/**` 
 - **After (`ui_metal_hello-dark-metal-1x.png` BLAKE3 `82f858addb77...`, `ui_metal_hello-dark-metal-2x.png`, `ui_gallery-modal-glass-metal-2x.png`)**:
   - Synthetic sharp-edge blur gradient (10–90% / 2–98%): **12 phys px (12.00 logical pt) / 18.00 pt** at 1× (`flat_steps = 0`, `max_step = 23`) vs **23 phys px (11.50 logical pt) / 17.50 pt** at 2× (`flat_steps = 0`, `max_step = 12`).
   - Live `ui_metal_hello` frosted green right-edge 90→10% width: **12 phys px (12.00 logical pt)** at 1× vs **22 phys px (11.00 logical pt)** at 2×.
-  - Cross-backend comparison: neither `lib/ui/render/sw.ultra` nor `lib/ui/render/vulkan.ultra` / `shaders_spirv.ultra` implements a backdrop Gaussian blur shader (`UI_QUAD_FROST` / `UI_QUAD_GLASS` are Metal-only today), so there is no SW/Vulkan radius discrepancy.
+  - Cross-backend comparison: Metal (`shaders_msl.ultra`), Linux Vulkan (`shaders_spirv.ultra`), WebGPU (`webgpu.ultra`), and Software/Canvas 2D (`render/sw_glass.ultra`) all implement scale-aware 2-pass separable Gaussian blur (`sigma = 4.5 * max(scale, 1)`).
 
 ### LIB-5 (Medium) — **FIXED**: `ui_kit_switch_compact` renders `"O"` instead of a circular thumb indicator, and `ui_kit_radio_group` renders `"*"`
 - **Location**: `lib/ui/kit/controls.ultra` (`ui_kit_switch_compact`, `ui_kit_radio_row`)
@@ -81,11 +81,13 @@ Defects in example files were fixed and re-captured; defects inside `lib/ui/**` 
 
 ---
 
-## Part 3 — Cross-Backend Feature Gaps & Linux Vulkan Parity (v0.88.0)
+## Part 3 — Cross-Backend Feature Gaps & Visual Parity (v0.88.0)
 
-### AUDIT-1 (Vulkan **FIXED**; SW remains solid): Backdrop Gaussian blur (`UI_QUAD_FROST` / `UI_QUAD_GLASS`)
+### AUDIT-1 (**FIXED across ALL 4 backends: Metal, Vulkan, WebGPU, Software/Canvas 2D**): Backdrop Gaussian blur (`UI_QUAD_FROST` / `UI_QUAD_GLASS`)
 - **Linux Vulkan (`shaders_spirv.ultra`, `vulkan.ultra`, `scene_vulkan.ultra`)**: Implemented 2-pass separable Gaussian blur (`step_uv = 2.25f * scale / viewport`, matching Metal's HiDPI LIB-4 radius at 1× and 2×) + Liquid Glass (`QUAD_FROST`/`QUAD_GLASS`) + proportional FreeType/HarfBuzz dynamic glyph atlas (`12.5pt * fscale * scale`, open-addressed cache + eviction, automatic bitmap fallback, `Alloc B/f = 0`, `warm_uploads = 0`).
-- **LIB-3 & LIB-4 verified live** on Linux x86-64 (`debian:bookworm-slim` + Mesa Lavapipe + `VK_LAYER_KHRONOS_validation`, 0 validation errors) in `docs/screenshots/linux_gallery_vulkan_{dark,light,modal-glass}_{1x,2x}.png`: pre-modal overlays stay dimmed behind the fullscreen scrim; glass applies only to dialog/sheet panels.
+- **LIB-3 & LIB-4 verified live on Vulkan** on Linux x86-64 (`debian:bookworm-slim` + Mesa Lavapipe + `VK_LAYER_KHRONOS_validation`, 0 validation errors) in `docs/screenshots/linux_gallery_vulkan_{dark,light,modal-glass}_{1x,2x}.png`: pre-modal overlays stay dimmed behind the fullscreen scrim; glass applies only to dialog/sheet panels.
+- **Software Rasterizer & Browser Canvas 2D Fallback (`render/sw_glass.ultra`, `render/sw.ultra`)**: Implemented zero-allocation row-rolling 2-pass separable fixed-point Gaussian blur (`sigma = 4.5 * clamp(scale, 1, 2)`, max radius 18 px, power-of-2 integer weights summing to 1024/2048 for bit-exact cross-host determinism) + rounded SDF clip, translucent tint, crisp Frost border, subtle top sheen, and seamless Liquid Glass Fresnel specular rim for both `UiSwDrawList` (`ui_sw_dl_emit_glass` + LIB-3 modal panel promotion) and `UiFrameBuffers` (`ui_sw_render_frame_buffers`).
+- **LIB-3 & Perf #7 verified for SW & Canvas 2D**: Fullscreen modal scrims are never blurred, pre-modal overlays remain dimmed behind the scrim, non-glass scenes keep 0 bytes allocated & identical BLAKE3, and warm modal-glass frames allocate `0 B/f` (`tests/compiler/ui_sw_glass_test.ultra`, `ui_bench --backend sw --check`, live native SW 1×/2× captures, and live headless Chrome `--disable-gpu` Wasm32 `?app=gallery&renderer=2d` modal capture).
 
 ### STUDIO-1 (Low) — **FIXED (`f901eb7`)**: Minor layout & version-label polish in `ui_studio` SW renders
 - **Location**: `examples/ui_studio/main.ultra`

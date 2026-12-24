@@ -1,0 +1,301 @@
+// Software Rasterizer 2-Pass Separable Gaussian Blur & Liquid Glass Suite
+// (`tests/compiler/ui_sw_glass_test.ultra`, RFD0033 M4 / AUDIT-1 closure)
+//
+// Verifies:
+//   1. Discrete Gaussian blur kernel: exact symmetry, monotonic decay, unit sum
+//      (1024 at 1x, 2048 at 2x), ~2x HiDPI transition-width scaling, zero staircases,
+//      and graceful fallback when scratch buffer is undersized.
+//   2. UI_QUAD_FROST & UI_QUAD_GLASS over a high-contrast backdrop: smoothed interior,
+//      untouched sharp exterior, rounded SDF clip corners, crisp Frost border, and
+//      smooth Liquid Glass specular rim.
+//   3. LIB-3 modal scrim & z-order rules: fullscreen scrim is never blurred, pre-modal
+//      overlays remain dimmed behind the scrim, only non-scrim modal panels promote to
+//      glass, and `ui_sw_dl_set_frost_overlays dl 0 1` cleanly disables promotion.
+//   4. Perf #7 zero warm allocations (`0 B/f` bump-allocator proof + `frame_allocs == 0`)
+//      across repeated modal-glass & explicit-glass SW renders.
+//   5. Bit-exact cross-host determinism + pinned synthetic Frost/Glass golden BLAKE3
+//      via both `UiSwDrawList` (`ui_sw_dl_emit_glass`) and `UiFrameBuffers`
+//      (`ui_sw_render_frame_buffers`).
+
+use ui/core
+use ui/gpu_abi
+use ui/framebuffer
+use ui/ui
+use ui/tokens/theme
+use ui/motion/spring
+use ui/kit/kit
+use ui/kit/controls
+use ui/kit/display
+use ui/kit/overlays
+use ui/app/scene
+use ui/render/sw
+use ui/render/sw_glass
+use crypto/blake3
+
+fn __px_r (fb: UiFramebuffer, x: i64, y: i64) -> i64 effects(read)
+  return ptr_read_u8 (bytes_ptr fb.pixels) (y * fb.stride + (x << 2))
+end
+
+fn __px_g (fb: UiFramebuffer, x: i64, y: i64) -> i64 effects(read)
+  return ptr_read_u8 (bytes_ptr fb.pixels) (y * fb.stride + (x << 2) + 1)
+end
+
+fn __px_b (fb: UiFramebuffer, x: i64, y: i64) -> i64 effects(read)
+  return ptr_read_u8 (bytes_ptr fb.pixels) (y * fb.stride + (x << 2) + 2)
+end
+
+fn __measure_step_edge (scale: i64, out_stats: vec) -> i64 effects(read,write,alloc,io,trap)
+  // Step edge at x = 80 (left black, right white) under zero-tint blur panel
+  fb = ui_fb_new 160 80
+  ui_fb_clear fb (ui_rgb 0 0 0)
+  ui_sw_draw_rounded_rect fb 80 0 80 80 0 (ui_rgb 255 255 255) 0 0 0 0 160 80 0
+  cap = (UI_SW_BLUR_MAX_RAD * 2 + 1) * 160 * 4
+  scr = buf_alloc cap
+  rc = ui_sw_draw_glass_rect fb scr cap 10 10 140 60 0 UI_QUAD_FROST scale (ui_rgba 0 0 0 0) 0 0 0 0 160 80 0
+  assert_eq rc 1
+
+  // Sample middle row y = 40 across x = 50..110: check monotonicity, max step, and 10%->90% width
+  x10 = -1; x90 = -1; max_step = 0; prev = __px_r fb 50 40
+  for x in 51..111
+    v = __px_r fb x 40
+    assert (v >= prev)
+    d = v - prev
+    if d > max_step; max_step = d; end
+    if x10 < 0 && v >= 26; x10 = x; end
+    if x90 < 0 && v >= 229; x90 = x; end
+    prev = v
+  end
+  assert (x10 > 50 && x90 > x10 && x90 < 110)
+  vec_push out_stats (x90 - x10)
+  vec_push out_stats max_step
+  return 0
+end
+
+test ui_sw_glass_kernel_symmetry_unit_sum_and_scale
+  // 1x kernel: exact symmetry, monotonic decay, unit sum == 1024
+  s1 = 0
+  for k in -9..10
+    w = ui_sw_blur_weight k 1
+    assert (w > 0)
+    assert_eq w (ui_sw_blur_weight (0 - k) 1)
+    s1 += w
+  end
+  assert_eq s1 1024
+  assert_eq (ui_sw_blur_weight 10 1) 0
+  for k in 0..9
+    assert ((ui_sw_blur_weight k 1) >= (ui_sw_blur_weight (k + 1) 1))
+  end
+
+  // 2x kernel: exact symmetry, monotonic decay, unit sum == 2048
+  s2 = 0
+  for k in -18..19
+    w = ui_sw_blur_weight k 2
+    assert (w > 0)
+    assert_eq w (ui_sw_blur_weight (0 - k) 2)
+    s2 += w
+  end
+  assert_eq s2 2048
+  assert_eq (ui_sw_blur_weight 19 2) 0
+  for k in 0..18
+    assert ((ui_sw_blur_weight k 2) >= (ui_sw_blur_weight (k + 1) 2))
+  end
+
+  // Radius scaling: 2x step-edge 10%->90% transition width ~ 2x of 1x, smooth (no staircases)
+  st1 = vec_new 4; st2 = vec_new 4
+  __measure_step_edge 1 st1
+  __measure_step_edge 2 st2
+  w1 = st1[0]; ms1 = st1[1]
+  w2 = st2[0]; ms2 = st2[1]
+  assert (w1 >= 8 && w1 <= 14)
+  assert (w2 >= 18 && w2 <= 26)
+  assert (w2 >= w1 + 8)
+  assert (ms1 <= 30 && ms2 <= 18)
+
+  // Graceful degradation when scratch buffer is null or too small (returns 0 without crash/OOB)
+  fb = ui_fb_new 64 64
+  ui_fb_clear fb (ui_rgb 10 20 30)
+  assert_eq (ui_sw_draw_glass_rect fb 0 0 8 8 48 48 6 UI_QUAD_GLASS 2 (ui_rgba 20 30 40 90) 1 0 0 0 64 64 0) 0
+  tiny = buf_alloc 16
+  assert_eq (ui_sw_draw_glass_rect fb tiny 16 8 8 48 48 6 UI_QUAD_GLASS 2 (ui_rgba 20 30 40 90) 1 0 0 0 64 64 0) 0
+end
+
+test ui_sw_glass_panel_blur_rim_and_sharp_border
+  // High-contrast vertical red/blue split + bright yellow horizontal stripe
+  fb = ui_fb_new 240 160
+  dl = ui_sw_dl_new 240 160
+  ui_sw_dl_reset dl 240 160 (ui_rgb 0 0 0)
+  ui_sw_dl_emit_quad dl 0 1 -1 0   0 120 160 0 (ui_rgb 240 30 30) 0 0
+  ui_sw_dl_emit_quad dl 0 1 -1 120 0 120 160 0 (ui_rgb 30 90 240) 0 0
+  ui_sw_dl_emit_quad dl 0 2 -1 0  76 240   8 0 (ui_rgb 250 230 40) 0 0
+  // Frost panel straddling the red/blue/yellow junction (left) & Glass panel (right)
+  ui_sw_dl_emit_glass dl 1 200 -1 40 30 160 100 18 UI_QUAD_FROST (ui_rgba 20 28 42 80) 2 (ui_rgb 220 240 255)
+  ui_sw_rasterize_ex fb dl 0 0 (ui_rgb 0 0 0)
+
+  // 1. Exterior remains razor-sharp at x = 119 vs x = 120 (y = 10, outside panel)
+  assert_eq (__px_r fb 119 10) 240
+  assert_eq (__px_b fb 119 10) 30
+  assert_eq (__px_r fb 120 10) 30
+  assert_eq (__px_b fb 120 10) 240
+
+  // 2. Rounded corner outside SDF radius (top-left corner of panel bbox at (41, 31)) is untouched red
+  assert_eq (__px_r fb 41 31) 240
+  assert_eq (__px_b fb 41 31) 30
+
+  // 3. Interior across x = 119..120 (y = 60) is smoothly blurred (both red & blue blended, small jump)
+  r_l = __px_r fb 119 60; r_r = __px_r fb 120 60
+  b_l = __px_b fb 119 60; b_r = __px_b fb 120 60
+  assert (r_l > 60 && b_l > 50)
+  assert (r_r > 60 && b_r > 50)
+  dr = if r_l > r_r then (r_l - r_r) else (r_r - r_l) end
+  assert (dr < 25)
+
+  // 4. Sharp Frost border on top edge (x = 120, y = 30) matches border color (bright > 180)
+  assert ((__px_r fb 120 30) > 180 && (__px_b fb 120 30) > 200)
+
+  // 5. Liquid Glass variant adds luminous top specular rim and smooth blurred interior
+  ui_sw_dl_reset dl 240 160 (ui_rgb 0 0 0)
+  ui_sw_dl_emit_quad dl 0 1 -1 0   0 120 160 0 (ui_rgb 240 30 30) 0 0
+  ui_sw_dl_emit_quad dl 0 1 -1 120 0 120 160 0 (ui_rgb 30 90 240) 0 0
+  ui_sw_dl_emit_glass dl 1 200 -1 40 30 160 100 18 UI_QUAD_GLASS (ui_rgba 20 28 42 80) 0 (ui_rgba 220 238 255 255)
+  ui_sw_rasterize_ex fb dl 0 0 (ui_rgb 0 0 0)
+  // Rim pixel at top contour (120, 31) is significantly brighter than interior (120, 80)
+  rim_l = (__px_r fb 120 31) + (__px_g fb 120 31) + (__px_b fb 120 31)
+  mid_l = (__px_r fb 120 80) + (__px_g fb 120 80) + (__px_b fb 120 80)
+  assert (rim_l > mid_l + 80)
+end
+
+test ui_sw_glass_lib3_scrim_never_blurred_and_premodal_dimmed
+  // Build scene with high-contrast vertical stripe, a bright pre-modal Popover, and an open Modal Dialog
+  sc = ui_scene_new 400 280
+  ui_scene_set_theme_mode sc UI_THEME_DARK
+  pop = ui_popover_new UI_SIDE_BOTTOM; pop.is_open = 1
+
+  th = ui_scene_theme sc
+  u = ui_scene_begin_frame sc
+  ui_stack_begin u "vp" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_row_begin u "bg" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      s1 = ui_style_tmp u; s1.bg = ui_rgb 240 40 40
+      ui_col_begin u "L" 1 (ui_style u s1) UI_SIZE_FILL 0 UI_SIZE_FILL 0; ui_col_end u
+      s2 = ui_style_tmp u; s2.bg = ui_rgb 40 120 240
+      ui_col_begin u "R" 1 (ui_style u s2) UI_SIZE_FILL 0 UI_SIZE_FILL 0; ui_col_end u
+    ui_row_end u
+    // Pre-modal Popover placed near top-left (outside centered modal panel)
+    if (ui_kit_popover_begin u th sc.layers pop "pp" 2) != 0
+      ui_kit_text u "pt" 2 "Pre-modal" 9 th.fg
+      ui_kit_popover_end u
+    end
+    // Centered modal dialog (scrim band 180 + glass panel band 200)
+    ui_kit_dialog u sc.layers sc.cmds "dlg" 3 1 "Confirm" 7 "Proceed?" 8 10 11
+  ui_stack_end u
+  ui_scene_end_frame sc
+  ui_scene_render_sw sc
+
+  // 1. LIB-3 scrim never blurred: sharp red->blue discontinuity at x = 199 vs 200, y = 10 (under scrim, outside modal)
+  r199 = __px_r sc.fb 199 10; b199 = __px_b sc.fb 199 10
+  r200 = __px_r sc.fb 200 10; b200 = __px_b sc.fb 200 10
+  assert (r199 > b199 + 40)
+  assert (b200 > r200 + 40)
+  // And dimmed by scrim (not raw un-dimmed 240)
+  assert (r199 < 180 && b200 < 180)
+
+  // 2. Modal dialog center straddles x = 199..200 and IS smoothly blurred (small R jump at y = 110)
+  mr_l = __px_r sc.fb 199 110; mr_r = __px_r sc.fb 200 110
+  mdr = if mr_l > mr_r then (mr_l - mr_r) else (mr_r - mr_l) end
+  assert (mdr < 18)
+
+  // 3. Opt-out (`frost_overlays = 0`) renders solid modal panel and produces a different BLAKE3
+  h_glass = blake3_bytes_hex sc.fb.pixels
+  ui_sw_dl_set_frost_overlays sc.dl 0 1
+  ui_scene_render_sw sc
+  h_solid = blake3_bytes_hex sc.fb.pixels
+  assert_eq (mem_eq (bytes_ptr h_glass) (bytes_ptr h_solid) 64) 0
+end
+
+test ui_sw_glass_zero_warm_allocs
+  // 1. Measure bump-allocator bytes across 10 warm frames of an open modal glass scene
+  sc = ui_scene_new 320 220
+  ui_scene_set_theme_mode sc UI_THEME_DARK
+  for f in 0..12
+    th = ui_scene_theme sc
+    u = ui_scene_begin_frame sc
+    ui_stack_begin u "vp" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      ui_col_begin u "rt" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+        ui_kit_text u "t" 1 "Warm Backdrop" 13 th.fg
+      ui_col_end u
+      ui_kit_dialog u sc.layers sc.cmds "dlg" 3 1 "Glass Warm" 10 "Zero alloc?" 11 1 2
+    ui_stack_end u
+    ui_scene_end_frame sc
+    ui_scene_render_sw sc
+    if f == 1
+      // Prime probe stride after warmup
+      p_a = buf_alloc 8; p_b = buf_alloc 8
+      stride = p_b - p_a
+      p0 = buf_alloc 8
+      for wf in 0..8
+        ui_scene_render_sw sc
+        assert_eq sc.ui.frame_allocs 0
+      end
+      p1 = buf_alloc 8
+      warm_b = (p1 - p0) - stride
+      assert_eq warm_b 0
+    end
+  end
+
+  // 2. Also verify 0 bytes allocated across repeated explicit glass rasterizations
+  fb = ui_fb_new 200 120
+  dl = ui_sw_dl_new 200 120
+  ui_sw_dl_reset dl 200 120 (ui_rgb 12 16 24)
+  ui_sw_dl_emit_quad dl 0 1 -1 0 0 100 120 0 (ui_rgb 220 50 70) 0 0
+  ui_sw_dl_emit_quad dl 0 1 -1 100 0 100 120 0 (ui_rgb 40 160 220) 0 0
+  ui_sw_dl_emit_glass dl 1 200 -1 30 20 140 80 14 UI_QUAD_GLASS (ui_rgba 18 24 36 80) 0 (ui_rgba 220 238 255 255)
+  ui_sw_rasterize_ex fb dl 0 0 (ui_rgb 12 16 24)
+  pa = buf_alloc 8; pb = buf_alloc 8; st = pb - pa
+  q0 = buf_alloc 8
+  for r in 0..10
+    ui_sw_rasterize_ex fb dl 0 0 (ui_rgb 12 16 24)
+  end
+  q1 = buf_alloc 8
+  assert_eq ((q1 - q0) - st) 0
+end
+
+fn __render_synthetic_glass_dl () -> bytes effects(read,write,alloc)
+  fb = ui_fb_new 320 200
+  dl = ui_sw_dl_new 320 200
+  ui_sw_dl_reset dl 320 200 (ui_rgb 14 18 30)
+  ui_sw_dl_emit_quad dl 0 0 -1 0   0 320 200 0  (ui_rgb 14 18 30) 0 0
+  ui_sw_dl_emit_quad dl 0 1 -1 24  70 96  96 18 (ui_rgb 38 140 245) 0 0
+  ui_sw_dl_emit_quad dl 0 1 -1 112 56 96  96 48 (ui_rgb 240 72 115) 0 0
+  ui_sw_dl_emit_quad dl 0 1 -1 204 72 92  92 18 (ui_rgb 46 210 132) 0 0
+  c_clip = ui_sw_dl_intern_clip dl 12 12 296 176 16
+  ui_sw_dl_emit_glass dl 1 10 c_clip 20 104 134 74 14 UI_QUAD_FROST (ui_rgba 30 40 60 92) 2 (ui_rgb 200 225 255)
+  ui_sw_dl_emit_glass dl 1 20 c_clip 166 94 134 84 16 UI_QUAD_GLASS (ui_rgba 36 46 70 64) 0 (ui_rgba 220 240 255 255)
+  ui_sw_rasterize_ex fb dl 0 0 (ui_rgb 14 18 30)
+  return blake3_bytes_hex fb.pixels
+end
+
+fn __render_synthetic_glass_fb () -> bytes effects(read,write,alloc)
+  fl = ui_frame_buffers_new 320 200
+  ui_frame_push_quad fl 0.0f32 0.0f32 320.0f32 200.0f32 0.0f32 0.055f32 0.07f32 0.118f32 1.0f32 UI_LAYER_BASE 0 (-1)
+  ui_frame_push_quad fl 24.0f32 70.0f32 96.0f32 96.0f32 18.0f32 0.15f32 0.55f32 0.96f32 1.0f32 UI_LAYER_BASE 1 (-1)
+  ui_frame_push_quad fl 112.0f32 56.0f32 96.0f32 96.0f32 48.0f32 0.94f32 0.28f32 0.45f32 1.0f32 UI_LAYER_BASE 1 (-1)
+  ui_frame_push_quad fl 204.0f32 72.0f32 92.0f32 92.0f32 18.0f32 0.18f32 0.82f32 0.52f32 1.0f32 UI_LAYER_BASE 1 (-1)
+  ui_frame_push_frost fl 20.0f32 104.0f32 134.0f32 74.0f32 14.0f32 10.0f32 0.12f32 0.16f32 0.24f32 0.36f32 1.5f32 0.78f32 0.88f32 1.0f32 2 (-1)
+  ui_frame_push_glass fl 166.0f32 94.0f32 134.0f32 84.0f32 16.0f32 8.0f32 0.14f32 0.18f32 0.28f32 0.25f32 0.86f32 0.94f32 1.0f32 0.95f32 3 (-1)
+  fb = ui_fb_new 320 200
+  ui_sw_render_frame_buffers fb fl (ui_rgb 14 18 30)
+  return blake3_bytes_hex fb.pixels
+end
+
+test ui_sw_glass_deterministic_golden_blake3
+  h1 = __render_synthetic_glass_dl
+  h2 = __render_synthetic_glass_dl
+  assert_eq (bytes_len h1) 64
+  assert_eq (mem_eq (bytes_ptr h1) (bytes_ptr h2) 64) 1
+  assert_eq (mem_eq (bytes_ptr h1) "69e5a8b83a11f5285e3cc0ab1ce8b884efb80a2c0f7db532fe016275c2552ce1" 64) 1
+
+  g1 = __render_synthetic_glass_fb
+  g2 = __render_synthetic_glass_fb
+  assert_eq (bytes_len g1) 64
+  assert_eq (mem_eq (bytes_ptr g1) (bytes_ptr g2) 64) 1
+  assert_eq (mem_eq (bytes_ptr g1) "40320b38a938e31617acd5240806a20a1e7890639d9c0872650e72e688932200" 64) 1
+end

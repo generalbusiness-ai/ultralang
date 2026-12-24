@@ -1,0 +1,277 @@
+// UltraLang UI Toolkit: Software 2-Pass Separable Gaussian Blur & Liquid Glass
+// (`ui/render/sw_glass`, RFD0033 M4 / AUDIT-1 closure)
+//
+// Zero-allocation row-rolling 2-pass separable Gaussian blur (`sigma = 4.5 * scale`,
+// max supported radius 18 px at `scale <= 2`, clamping gracefully beyond 2x) + SDF-clipped
+// Frosted Glass (`UI_QUAD_FROST`) & Liquid Glass (`UI_QUAD_GLASS`) compositing.
+// Pure fixed-point integer arithmetic (`effects(read,write)`, zero `trap`, zero `alloc`):
+// 100% deterministic and bit-exact across macOS arm64, Linux x86-64, and Wasm32 Canvas 2D.
+
+use ui/core
+use ui/framebuffer
+use ui/gpu_abi
+
+const UI_SW_BLUR_MAX_RAD = 18
+
+fn __swg_gw1 (ak: i64) -> i64 effects(pure)
+  if ak == 0; return 94; elif ak == 1; return 92; elif ak == 2; return 85
+  elif ak == 3; return 75; elif ak == 4; return 63; elif ak == 5; return 51
+  elif ak == 6; return 39; elif ak == 7; return 28; elif ak == 8; return 19
+  elif ak == 9; return 13; end
+  return 0
+end
+
+// Symmetric discrete Gaussian kernel (`sigma = 4.5 * sc`, `rad = 9 * sc`, max 18 px).
+// Exact power-of-2 normalization: sums to 1024 at `sc=1` (`>> 10`) and 2048 at `sc=2` (`>> 11`).
+fn ui_sw_blur_weight (k: i64, scale: i64) -> i64 effects(pure)
+  ak = if k < 0 then (0 - k) else k end
+  if scale <= 1; return __swg_gw1 ak; end
+  if ak > 18; return 0; end
+  if ak == 0; return 96; end
+  b = if (ak & 1) == 0 then (__swg_gw1 (ak >> 1)) else (((__swg_gw1 (ak >> 1)) + (__swg_gw1 ((ak >> 1) + 1))) >> 1) end
+  return if ak <= 7 then (b + 1) else b end
+end
+
+fn __swg_isqrt (n: i64) -> i64 effects(pure)
+  if n <= 0; return 0; end
+  res = 0
+  bit = 1 << 30
+  while bit > n; bit = bit >> 2; end
+  while bit != 0
+    if n >= res + bit
+      n -= res + bit
+      res = (res >> 1) + bit
+    else
+      res = res >> 1
+    end
+    bit = bit >> 2
+  end
+  return res
+end
+
+fn __swg_rrect_sdf16 (px: i64, py: i64, rx: i64, ry: i64, rw: i64, rh: i64, rad: i64) -> i64 effects(pure)
+  r = ui_min_i64 rad (ui_min_i64 (rw >> 1) (rh >> 1))
+  if r < 0; r = 0; end
+  cx16 = (rx << 4) + (rw << 3)
+  cy16 = (ry << 4) + (rh << 3)
+  hx16 = (rw << 3) - (r << 4)
+  hy16 = (rh << 3) - (r << 4)
+  dx = ((px << 4) + 8) - cx16
+  dy = ((py << 4) + 8) - cy16
+  if dx < 0; dx = 0 - dx; end
+  if dy < 0; dy = 0 - dy; end
+  qx = dx - hx16
+  qy = dy - hy16
+  r16 = r << 4
+  if qx > 0 && qy > 0
+    return (__swg_isqrt (qx * qx + qy * qy)) - r16
+  end
+  return (ui_max_i64 qx qy) - r16
+end
+
+fn __swg_in_clip (px: i64, py: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(pure)
+  if px < cx || py < cy || px >= cx + cw || py >= cy + ch; return 0; end
+  if crad <= 0; return 1; end
+  return if (__swg_rrect_sdf16 px py cx cy cw ch crad) <= 0 then 1 else 0 end
+end
+
+fn __swg_blend (bp: i64, off: i64, cr: i64, cg: i64, cb: i64, ca: i64) -> i64 effects(read,write)
+  inv = 255 - ca
+  dr = ptr_read_u8 bp off
+  dg = ptr_read_u8 bp (off + 1)
+  db = ptr_read_u8 bp (off + 2)
+  ptr_write_u8 bp off       ((cr * ca + dr * inv + 127) / 255)
+  ptr_write_u8 bp (off + 1) ((cg * ca + dg * inv + 127) / 255)
+  ptr_write_u8 bp (off + 2) ((cb * ca + db * inv + 127) / 255)
+  ptr_write_u8 bp (off + 3) 255
+  return 0
+end
+
+fn __swg_blur_row_h (bp: i64, st: i64, fb_w: i64, sy: i64, x0: i64, x1: i64, dst: i64, br: i64, sc: i64, sh: i64) -> i64 effects(read,write)
+  row_off = sy * st
+  half = 1 << (sh - 1)
+  w_max = fb_w - 1
+  for px in x0..x1
+    ar = half; ag = half; ab = half
+    for k in (0 - br)..(br + 1)
+      wt = ui_sw_blur_weight k sc
+      sx = px + k
+      if sx < 0; sx = 0; elif sx > w_max; sx = w_max; end
+      o = row_off + (sx << 2)
+      ar += (ptr_read_u8 bp o) * wt
+      ag += (ptr_read_u8 bp (o + 1)) * wt
+      ab += (ptr_read_u8 bp (o + 2)) * wt
+    end
+    do = (px - x0) << 2
+    ptr_write_u8 dst do       (ar >> sh)
+    ptr_write_u8 dst (do + 1) (ag >> sh)
+    ptr_write_u8 dst (do + 2) (ab >> sh)
+    ptr_write_u8 dst (do + 3) 255
+  end
+  return 0
+end
+
+// Zero-alloc row-rolling 2-pass separable Gaussian blur + SDF-clipped Frost / Liquid Glass composite.
+// Returns `1` on success, `0` if `scratch_p`/`scratch_cap` is too small (caller falls back to solid rect).
+fn ui_sw_draw_glass_rect (fb: UiFramebuffer, scratch_p: i64, scratch_cap: i64, x: i64, y: i64, w: i64, h: i64, rad: i64, kind: i64, scale: i64, tint_rgba: i64, border_w: i64, aux_rgba: i64, cx: i64, cy: i64, cw: i64, ch: i64, crad: i64) -> i64 effects(read,write)
+  if w <= 0 || h <= 0 || fb == 0 || fb.pixels == 0; return 1; end
+  fb_w = fb.width; fb_h = fb.height; fb_st = fb.stride
+  x0 = ui_max_i64 0 (ui_max_i64 cx x)
+  y0 = ui_max_i64 0 (ui_max_i64 cy y)
+  x1 = ui_min_i64 fb_w (ui_min_i64 (cx + cw) (x + w))
+  y1 = ui_min_i64 fb_h (ui_min_i64 (cy + ch) (y + h))
+  if x0 >= x1 || y0 >= y1; return 1; end
+
+  rw = x1 - x0
+  sc = if scale >= 2 then 2 else 1 end
+  br = if sc == 2 then 18 else 9 end
+  sh = if sc == 2 then 11 else 10 end
+  ring_n = br * 2 + 1
+  row_b = rw * 4
+  if scratch_p == 0 || scratch_cap < ring_n * row_b
+    sc = 1; br = 9; sh = 10; ring_n = 19
+    if scratch_p == 0 || scratch_cap < ring_n * row_b
+      return 0
+    end
+  end
+
+  bp = bytes_ptr fb.pixels
+  for ri in 0..ring_n
+    sy = y0 - br + ri
+    if sy < 0; sy = 0; elif sy >= fb_h; sy = fb_h - 1; end
+    __swg_blur_row_h bp fb_st fb_w sy x0 x1 (scratch_p + ri * row_b) br sc sh
+  end
+
+  tr = ui_color_r tint_rgba; tg = ui_color_g tint_rgba; tb = ui_color_b tint_rgba
+  ta = ui_color_a tint_rgba
+  is_glass = if kind == UI_QUAD_GLASS then 1 else 0 end
+  if is_glass != 0
+    if ta > 140; ta = 90; end
+  else
+    if ta > 200; ta = 158; end
+  end
+  inv_ta = 255 - ta
+  rr = if aux_rgba != 0 then (ui_color_r aux_rgba) else 218 end
+  rg = if aux_rgba != 0 then (ui_color_g aux_rgba) else 234 end
+  rb = if aux_rgba != 0 then (ui_color_b aux_rgba) else 255 end
+  half = 1 << (sh - 1)
+  mid_x = x + (w >> 1)
+  cur_slot = br
+  bw16 = border_w * 16
+  sheen_h = 36 * sc
+
+  for py in y0..y1
+    dy_top = py - y
+    sheen = if dy_top < sheen_h then ((sheen_h - dy_top) >> sc) else 0 end
+    rim_hi = if dy_top < 128 * sc then ((128 * sc - dy_top) >> (sc + 1)) else 0 end
+    for px in x0..x1
+      if crad > 0 && (__swg_in_clip px py cx cy cw ch crad) == 0; continue; end
+      d16 = __swg_rrect_sdf16 px py x y w h rad
+      if d16 >= 8; continue; end
+
+      slx = px - x0
+      if is_glass != 0 && d16 > -192
+        refr = ((d16 + 192) * sc) >> 6
+        slx = if px < mid_x then (slx + refr) else (slx - refr) end
+        if slx < 0; slx = 0; elif slx >= rw; slx = rw - 1; end
+      end
+
+      ar = half; ag = half; ab = half
+      lx_off = slx << 2
+      for k in (0 - br)..(br + 1)
+        wt = ui_sw_blur_weight k sc
+        s = cur_slot + k
+        if s < 0; s += ring_n; elif s >= ring_n; s -= ring_n; end
+        ro = s * row_b + lx_off
+        ar += (ptr_read_u8 scratch_p ro) * wt
+        ag += (ptr_read_u8 scratch_p (ro + 1)) * wt
+        ab += (ptr_read_u8 scratch_p (ro + 2)) * wt
+      end
+      cr = ((ar >> sh) * inv_ta + tr * ta + 127) / 255 + sheen
+      cg = ((ag >> sh) * inv_ta + tg * ta + 127) / 255 + sheen
+      cb = ((ab >> sh) * inv_ta + tb * ta + 127) / 255 + sheen
+      if cr > 255; cr = 255; end; if cg > 255; cg = 255; end; if cb > 255; cb = 255; end
+
+      if is_glass != 0 && d16 > -48
+        ra = (d16 + 48) * 3 + rim_hi
+        if ra > 210; ra = 210; end
+        ira = 255 - ra
+        cr = (cr * ira + rr * ra + 127) / 255
+        cg = (cg * ira + rg * ra + 127) / 255
+        cb = (cb * ira + rb * ra + 127) / 255
+      elif is_glass == 0 && bw16 > 0 && d16 > (0 - bw16)
+        cr = rr; cg = rg; cb = rb
+      end
+
+      cov = if d16 <= -8 then 255 else (((8 - d16) * 255) >> 4) end
+      off = py * fb_st + (px << 2)
+      if cov >= 255
+        ptr_write_u8 bp off cr; ptr_write_u8 bp (off + 1) cg
+        ptr_write_u8 bp (off + 2) cb; ptr_write_u8 bp (off + 3) 255
+      elif cov > 0
+        __swg_blend bp off cr cg cb cov
+      end
+    end
+
+    if py + 1 < y1
+      oldest = cur_slot - br
+      if oldest < 0; oldest += ring_n; end
+      ny = py + br + 1
+      if ny >= fb_h; ny = fb_h - 1; end
+      __swg_blur_row_h bp fb_st fb_w ny x0 x1 (scratch_p + oldest * row_b) br sc sh
+      cur_slot += 1
+      if cur_slot >= ring_n; cur_slot = 0; end
+    end
+  end
+  return 1
+end
+
+// LIB-3 overlay glass promotion predicate: fullscreen scrims never blur; only non-scrim modal panels promote.
+fn ui_sw_glass_promote_kind (frost_mode: i64, bk: i64, x: i64, y: i64, w: i64, h: i64, fb_w: i64, fb_h: i64, pass: i64, scrim_idx: i64, scrim_band: i64) -> i64 effects(pure)
+  if frost_mode <= 0 || bk < 256; return 0; end
+  if x <= 0 && y <= 0 && w >= fb_w && h >= fb_h; return 0; end
+  if w < 140 || h < 64; return 0; end
+  bnd = bk - 256
+  if scrim_idx >= 0
+    if pass == 2 && bnd > scrim_band; return if frost_mode == 1 then UI_QUAD_FROST else UI_QUAD_GLASS end; end
+    return 0
+  end
+  if bnd == 200; return if frost_mode == 1 then UI_QUAD_FROST else UI_QUAD_GLASS end; end
+  return 0
+end
+
+fn ui_sw_push_gpu_glass (fl: UiFrameBuffers, qk: i64, x: i64, y: i64, w: i64, h: i64, radius: i64, tint_rgba: i64, border_w: i64, aux_rgba: i64, band: i64, clip_ix: i64) -> i64 effects(read,write,alloc)
+  fx = f32_from_i64 x; fy = f32_from_i64 y; fw = f32_from_i64 w; fh = f32_from_i64 h; fr = f32_from_i64 radius
+  inv255 = 1.0f32 / 255.0f32
+  tr = (f32_from_i64 (ui_color_r tint_rgba)) * inv255
+  tg = (f32_from_i64 (ui_color_g tint_rgba)) * inv255
+  tb = (f32_from_i64 (ui_color_b tint_rgba)) * inv255
+  ta = (f32_from_i64 (ui_color_a tint_rgba)) * inv255
+  ar = (f32_from_i64 (ui_color_r aux_rgba)) * inv255
+  ag = (f32_from_i64 (ui_color_g aux_rgba)) * inv255
+  ab = (f32_from_i64 (ui_color_b aux_rgba)) * inv255
+  aa = (f32_from_i64 (ui_color_a aux_rgba)) * inv255
+  if qk == UI_QUAD_FROST
+    return ui_frame_push_frost fl fx fy fw fh fr 8.0f32 tr tg tb ta (f32_from_i64 border_w) ar ag ab band clip_ix
+  end
+  return ui_frame_push_glass fl fx fy fw fh fr 6.0f32 tr tg tb ta ar ag ab aa band clip_ix
+end
+
+// Scan overlay buckets (`bk >= 256`) for a fullscreen modal scrim (`x<=0, y<=0, w>=fb_w, h>=fb_h`).
+// Packs `(scrim_idx, scrim_band)` as `scrim_idx * 256 + scrim_band` (or `-1` if none).
+fn ui_sw_find_scrim_packed (bh: vec, cn: vec, ub: vec, nu_b: i64, ck: vec, cx0: vec, cy0: vec, cx1: vec, cy1: vec, fb_w: i64, fb_h: i64) -> i64 effects(read)
+  res = -1
+  for ubi in 0..nu_b
+    bk = ub[ubi]
+    if bk < 256; continue; end
+    si = bh[bk]
+    while si >= 0
+      if ck[si] == 1 && cx0[si] <= 0 && cy0[si] <= 0 && cx1[si] >= fb_w && cy1[si] >= fb_h
+        res = (si << 8) | (bk - 256)
+      end
+      si = cn[si]
+    end
+  end
+  return res
+end
+

@@ -16,6 +16,7 @@
 use ui/core
 use ui/gpu_abi
 use ui/text/bitmap
+use ui/render/sw_glass
 use crypto/blake3
 
 // =============================================================================
@@ -140,6 +141,29 @@ struct UiSwDrawList
   tile_prev:       i64   // vec<i64> (1024)
   tile_cur:        i64   // vec<i64> (1024)
   tile_dirty:      i64   // vec<i64> (1024)
+  frost_overlays:  i64
+  blur_scale:      i64
+  blur_ptr:        i64
+  blur_cap:        i64
+end
+
+fn __sw_ensure_blur_buf (dl: UiSwDrawList, w: i64) -> i64 effects(read,write,alloc)
+  if dl == 0; return 0; end
+  mw = if w > 512 then w else 512 end
+  need = (UI_SW_BLUR_MAX_RAD * 2 + 1) * mw * 4
+  if dl.blur_ptr == 0 || dl.blur_cap < need
+    dl.blur_ptr = buf_alloc need; dl.blur_cap = need
+  end
+  return dl.blur_ptr
+end
+
+fn ui_sw_dl_set_frost_overlays (dl: UiSwDrawList, mode: i64, scale: i64) -> i64 effects(read,write,alloc)
+  if dl == 0; return -1; end
+  dl.frost_overlays = mode
+  dl.blur_scale = if scale >= 2 then 2 else 1 end
+  if mode > 0; __sw_ensure_blur_buf dl dl.gpu.width; end
+  dl.cache_valid = 0
+  return 0
 end
 
 fn ui_sw_dl_new (w: i64, h: i64) -> UiSwDrawList effects(read,write,alloc)
@@ -188,6 +212,10 @@ fn ui_sw_dl_new (w: i64, h: i64) -> UiSwDrawList effects(read,write,alloc)
   dl.tile_prev = tp_v
   dl.tile_cur = tc_v
   dl.tile_dirty = td_v
+  dl.frost_overlays = 2
+  dl.blur_scale = 1
+  dl.blur_ptr = 0
+  dl.blur_cap = 0
   return dl
 end
 
@@ -303,7 +331,17 @@ fn ui_sw_dl_emit_quad (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x:
   ptr_write_i64 gp 72 0
   bytes_push q gp 80
   fl.quad_count = fl.quad_count + 1
+  if layer == 1 && band == 200 && dl.frost_overlays > 0 && w >= 140 && h >= 64
+    __sw_ensure_blur_buf dl fl.width
+  end
   return __ui_sw_dl_push_cmd dl layer band UI_CMD_QUAD clip_ix x y w h radius border_w fill_rgba border_rgba 0 0 0
+end
+
+fn ui_sw_dl_emit_glass (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x: i64, y: i64, w: i64, h: i64, radius: i64, kind: i64, tint_rgba: i64, border_w: i64, aux_rgba: i64) -> i64 effects(read,write,alloc)
+  qk = if kind == UI_QUAD_FROST then UI_QUAD_FROST else UI_QUAD_GLASS end
+  __sw_ensure_blur_buf dl dl.gpu.width
+  ui_sw_push_gpu_glass dl.gpu qk x y w h radius tint_rgba border_w aux_rgba band clip_ix
+  return __ui_sw_dl_push_cmd dl layer band UI_CMD_QUAD clip_ix x y w h radius border_w tint_rgba aux_rgba qk 0 0
 end
 
 // Emit a line segment into both `dl.gpu` (`UiStrokeInst`, 64 B) and SW command list.
@@ -1595,7 +1633,7 @@ fn __sw_mix64 (h: i64, v: i64) -> i64 effects(pure)
   return (h ^ v) * 1099511628211
 end
 
-fn __sw_exec_cmd (fb_out: UiFramebuffer, dl: UiSwDrawList, tp: i64, tex_store: UiSwTextureStore, idx: i64, clip_x: i64, clip_y: i64, clip_w: i64, clip_h: i64, clip_r: i64) -> i64 effects(read,write)
+fn __sw_exec_cmd_ex (fb_out: UiFramebuffer, dl: UiSwDrawList, tp: i64, tex_store: UiSwTextureStore, idx: i64, clip_x: i64, clip_y: i64, clip_w: i64, clip_h: i64, clip_r: i64, force_glass: i64) -> i64 effects(read,write)
   ck:vec = dl.cmd_kind
   cx0:vec = dl.cmd_x0; cy0:vec = dl.cmd_y0; cx1:vec = dl.cmd_x1; cy1:vec = dl.cmd_y1
   cx2:vec = dl.cmd_x2; cy2:vec = dl.cmd_y2
@@ -1603,7 +1641,15 @@ fn __sw_exec_cmd (fb_out: UiFramebuffer, dl: UiSwDrawList, tp: i64, tex_store: U
   ca0:vec = dl.cmd_aux0; ca1:vec = dl.cmd_aux1; ca2:vec = dl.cmd_aux2
   k = ck[idx]
   if k == UI_CMD_QUAD
-    ui_sw_draw_rounded_rect fb_out cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] ccol[idx] cy2[idx] ccol2[idx] clip_x clip_y clip_w clip_h clip_r
+    gk = if ca0[idx] == UI_QUAD_FROST || ca0[idx] == UI_QUAD_GLASS then ca0[idx] else force_glass end
+    if gk == UI_QUAD_FROST || gk == UI_QUAD_GLASS
+      sc = if dl.blur_scale >= 2 || (dl.gpu != 0 && dl.gpu.scale >= 1.5f32) then 2 else 1 end
+      if (ui_sw_draw_glass_rect fb_out dl.blur_ptr dl.blur_cap cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] gk sc ccol[idx] cy2[idx] ccol2[idx] clip_x clip_y clip_w clip_h clip_r) == 0
+        ui_sw_draw_rounded_rect fb_out cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] ccol[idx] cy2[idx] ccol2[idx] clip_x clip_y clip_w clip_h clip_r
+      end
+    else
+      ui_sw_draw_rounded_rect fb_out cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] ccol[idx] cy2[idx] ccol2[idx] clip_x clip_y clip_w clip_h clip_r
+    end
   elif k == UI_CMD_TEXT
     ui_sw_draw_text fb_out (tp + ca0[idx]) ca1[idx] cx0[idx] cy0[idx] ca2[idx] ccol[idx] clip_x clip_y clip_w clip_h clip_r
   elif k == UI_CMD_STROKE
@@ -1627,6 +1673,39 @@ fn __sw_exec_cmd (fb_out: UiFramebuffer, dl: UiSwDrawList, tp: i64, tex_store: U
     end
   end
   return 0
+end
+
+// Full-repaint with LIB-3 modal scrim z-order partitioning and panel-only glass promotion.
+fn __sw_full_repaint (fb_out: UiFramebuffer, dl: UiSwDrawList, tp: i64, tex_store: UiSwTextureStore, clear_rgba: i64, nu_b: i64, has_glass: i64) -> i64 effects(read,write)
+  bh:vec = dl.band_head; cn:vec = dl.cmd_next; ub:vec = dl.used_buckets
+  ck:vec = dl.cmd_kind; cci:vec = dl.cmd_clip_ix
+  cx0:vec = dl.cmd_x0; cy0:vec = dl.cmd_y0; cx1:vec = dl.cmd_x1; cy1:vec = dl.cmd_y1
+  clx:vec = dl.clip_x; cly:vec = dl.clip_y; clw:vec = dl.clip_w; clh:vec = dl.clip_h; clr:vec = dl.clip_r
+  fb_w = fb_out.width; fb_h = fb_out.height
+  ui_fb_clear fb_out clear_rgba
+  sp = if has_glass != 0 && dl.frost_overlays > 0 then (ui_sw_find_scrim_packed bh cn ub nu_b ck cx0 cy0 cx1 cy1 fb_w fb_h) else -1 end
+  scrim_idx = if sp >= 0 then (sp >> 8) else -1 end
+  scrim_band = if sp >= 0 then (sp & 255) else -1 end
+  executed = 0
+  for pass in 0..(if scrim_idx >= 0 then 3 else 2 end)
+    for ubi in 0..nu_b
+      bk = ub[ubi]
+      if (pass == 0 && bk >= 256) || (pass > 0 && bk < 256); continue; end
+      idx = bh[bk]
+      while idx >= 0
+        if scrim_idx >= 0 && ((pass == 1 && idx >= scrim_idx) || (pass == 2 && idx < scrim_idx))
+          idx = cn[idx]; continue
+        end
+        cix = cci[idx]
+        okc = if cix >= 0 && cix < dl.clip_cnt then 1 else 0 end
+        fg = if has_glass != 0 && ck[idx] == UI_CMD_QUAD then (ui_sw_glass_promote_kind dl.frost_overlays bk cx0[idx] cy0[idx] cx1[idx] cy1[idx] fb_w fb_h pass scrim_idx scrim_band) else 0 end
+        __sw_exec_cmd_ex fb_out dl tp tex_store idx (if okc != 0 then clx[cix] else 0 end) (if okc != 0 then cly[cix] else 0 end) (if okc != 0 then clw[cix] else fb_w end) (if okc != 0 then clh[cix] else fb_h end) (if okc != 0 then clr[cix] else 0 end) fg
+        executed += 1
+        idx = cn[idx]
+      end
+    end
+  end
+  return executed
 end
 
 // Execute `UiSwDrawList` into `UiFramebuffer` with optional `UiSwTextureStore` and persistent
@@ -1679,6 +1758,7 @@ fn ui_sw_rasterize_ex (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes,
     end
     has_rclip = 0
     has_img = 0
+    has_glass = if dl.frost_overlays > 0 && dl.blur_ptr != 0 && bh[456] >= 0 then 1 else 0 end
     for ubi in 0..nu_b
       bucket = ub[ubi]
       idx = bh[bucket]
@@ -1695,6 +1775,7 @@ fn ui_sw_rasterize_ex (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes,
         va0 = ca0[idx]; va1 = ca1[idx]; va2 = ca2[idx]
         bx0 = 0; by0 = 0; bx1 = 0; by1 = 0
         if k == UI_CMD_QUAD
+          if va0 == UI_QUAD_FROST || va0 == UI_QUAD_GLASS; has_glass = 1; end
           bx0 = vx0; by0 = vy0; bx1 = vx0 + vx1; by1 = vy0 + vy1
         elif k == UI_CMD_TEXT
           sc = if va2 > 0 then va2 else 1 end
@@ -1765,6 +1846,7 @@ fn ui_sw_rasterize_ex (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes,
     end
 
     // Record per-command dirty-tile check; only fall back to full repaint if a *dirty* tile overlaps a rounded clip!
+    if has_glass != 0; has_img = 1; end
     rclip_dirty = 0
     if have_prev != 0 && has_img == 0
       dirty_cnt = 0
@@ -1899,7 +1981,7 @@ fn ui_sw_rasterize_ex (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes,
                     rx0 = ui_max_i64 clip_x (tx << 6)
                     rx1 = ui_min_i64 (clip_x + clip_w) (ui_min_i64 fb_w (tx_end << 6))
                     if rx0 < rx1
-                      __sw_exec_cmd fb_out dl tp tex_store idx rx0 ry0 (rx1 - rx0) (ry1 - ry0) 0
+                      __sw_exec_cmd_ex fb_out dl tp tex_store idx rx0 ry0 (rx1 - rx0) (ry1 - ry0) 0 0
                     end
                     tx = tx_end
                   else
@@ -1919,25 +2001,9 @@ fn ui_sw_rasterize_ex (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes,
       end
     end
 
-    // Full repaint path (first frame, resize, all tiles dirty, rounded clip change, or image cmd)
+    // Full repaint path (first frame, resize, all tiles dirty, rounded clip change, glass, or image cmd)
     dl.last_dirty_tiles = n_tiles
-    ui_fb_clear fb_out clear_rgba
-    executed = 0
-    for ubi in 0..nu_b
-      bucket = ub[ubi]
-      idx = bh[bucket]
-      while idx >= 0
-        cix = cci[idx]
-        clip_x = if cix >= 0 && cix < dl.clip_cnt then clx[cix] else 0 end
-        clip_y = if cix >= 0 && cix < dl.clip_cnt then cly[cix] else 0 end
-        clip_w = if cix >= 0 && cix < dl.clip_cnt then clw[cix] else fb_w end
-        clip_h = if cix >= 0 && cix < dl.clip_cnt then clh[cix] else fb_h end
-        clip_r = if cix >= 0 && cix < dl.clip_cnt then clr[cix] else 0 end
-        __sw_exec_cmd fb_out dl tp tex_store idx clip_x clip_y clip_w clip_h clip_r
-        executed += 1
-        idx = cn[idx]
-      end
-    end
+    executed = __sw_full_repaint fb_out dl tp tex_store clear_rgba nu_b has_glass
     if has_img == 0
       for ti in 0..n_tiles
         tprev[ti] = tcur[ti]
@@ -1954,24 +2020,7 @@ fn ui_sw_rasterize_ex (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes,
   // Fallback for oversized (>2048x2048) or empty framebuffers
   dl.cache_valid = 0
   dl.last_dirty_tiles = n_tiles
-  ui_fb_clear fb_out clear_rgba
-  executed = 0
-  for ubi in 0..nu_b
-    bucket = ub[ubi]
-    idx = bh[bucket]
-    while idx >= 0
-      cix = cci[idx]
-      clip_x = if cix >= 0 && cix < dl.clip_cnt then clx[cix] else 0 end
-      clip_y = if cix >= 0 && cix < dl.clip_cnt then cly[cix] else 0 end
-      clip_w = if cix >= 0 && cix < dl.clip_cnt then clw[cix] else fb_w end
-      clip_h = if cix >= 0 && cix < dl.clip_cnt then clh[cix] else fb_h end
-      clip_r = if cix >= 0 && cix < dl.clip_cnt then clr[cix] else 0 end
-      __sw_exec_cmd fb_out dl tp tex_store idx clip_x clip_y clip_w clip_h clip_r
-      executed += 1
-      idx = cn[idx]
-    end
-  end
-  return executed
+  return __sw_full_repaint fb_out dl tp tex_store clear_rgba nu_b (if dl.frost_overlays > 0 && dl.blur_ptr != 0 then 1 else 0 end)
 end
 
 fn ui_sw_rasterize (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes, clear_rgba: i64) -> i64 effects(read,write)
@@ -2056,6 +2105,8 @@ fn ui_sw_render_frame_buffers (fb_out: UiFramebuffer, fl: UiFrameBuffers, tex_st
   sp = bytes_ptr fl.strokes
   ip = bytes_ptr fl.images
   cbox = array i64 5
+  fb_bptr = 0; fb_bcap = 0
+  fl_sc = if fl.scale >= 1.5f32 then 2 else 1 end
 
   // Mark active (layer, band) buckets in O(N) to skip empty buckets out of 512!
   active = array i64 512
@@ -2087,7 +2138,15 @@ fn ui_sw_render_frame_buffers (fb_out: UiFramebuffer, fl: UiFrameBuffers, tex_st
       bb  = __sw_f32_to_u8 (ui_f16_to_f32 (__sw_rd_u16 qp (off + 54)))
       fill = __sw_rd_f16_rgba qp (off + 56)
       bcol = ui_rgba br bg bb (ui_color_a fill)
-      ui_sw_draw_rounded_rect fb_out rx ry rw rh rad fill bw bcol cbox[0] cbox[1] cbox[2] cbox[3] cbox[4]
+      qkind = __sw_rd_u32 qp (off + 32)
+      drew_g = 0
+      if qkind == UI_QUAD_FROST || qkind == UI_QUAD_GLASS
+        if fb_bptr == 0; fb_bcap = (UI_SW_BLUR_MAX_RAD * 2 + 1) * (ui_max_i64 fb_out.width 512) * 4; fb_bptr = buf_alloc fb_bcap; end
+        drew_g = ui_sw_draw_glass_rect fb_out fb_bptr fb_bcap rx ry rw rh rad qkind fl_sc fill bw (if qkind == UI_QUAD_GLASS then (__sw_rd_f16_rgba qp (off + 64)) else bcol end) cbox[0] cbox[1] cbox[2] cbox[3] cbox[4]
+      end
+      if drew_g == 0
+        ui_sw_draw_rounded_rect fb_out rx ry rw rh rad fill bw bcol cbox[0] cbox[1] cbox[2] cbox[3] cbox[4]
+      end
     end
 
     // 2. Triangles in (lay, bnd)
