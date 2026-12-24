@@ -1,0 +1,426 @@
+// Adversarial Correctness Sweep — Round 12 Regression & Fuzz Suite
+// Covers:
+//  1. C99 pthread thread_spawn / thread_join parity (4 threads x 10k atomic_fetch_add_i64)
+//  2. Counting / failing custom allocator OOM at every allocation point + map_del/map_clear + shrink-overwrite + SlabAlloc/PoolAlloc double-free rejection
+//  3. IR VM custom allocator OOM + map_del + map_clear parity
+//  4. Wasm codegen validation for custom allocator OOM + map_del + map_clear
+//  5. ZLIB/GZIP/DEFLATE malformed Huffman/stored/fixed/dynamic/distance/EOF/truncation + 400 seeded fuzz cases
+//  6. PNG malformed chunks/filters/interlace/split-IDAT/non-first-IHDR/4MiB zip-bomb + 150 seeded fuzz cases
+
+use std/alloc
+use encoding/zlib
+use ui/framebuffer
+use ui/inspect/png
+use compiler/ir
+use compiler/c99
+use compiler/wasm
+use binfmt/wasm
+
+// ---- Shared Counting / Failing Allocator ----
+
+struct _R12FailCtx
+  inner: i64
+  fail_after: i64
+  alloc_ok: i64
+  free_calls: i64
+  live_allocs: i64
+  live_bytes: i64
+  oom_count: i64
+end
+
+fn _r12_fc_alloc (ctx, size, align) effects(read,write,alloc)
+  c:_R12FailCtx = ctx
+  if c.fail_after >= 0 && c.alloc_ok >= c.fail_after
+    c.oom_count += 1
+    return 0
+  end
+  p = alloc_raw c.inner size align
+  if p == 0
+    c.oom_count += 1
+    return 0
+  end
+  c.alloc_ok += 1
+  c.live_allocs += 1
+  c.live_bytes += size
+  return p
+end
+
+fn _r12_fc_free (ctx, ptr, size) effects(read,write,alloc)
+  c:_R12FailCtx = ctx
+  c.free_calls += 1
+  c.live_allocs -= 1
+  c.live_bytes -= size
+  return alloc_free c.inner ptr size
+end
+
+fn _r12_make_fail (sa:SlabAlloc, fail_after) effects(read,write,alloc)
+  c = alloc _R12FailCtx
+  c.inner = slab_alloc sa
+  c.fail_after = fail_after
+  c.alloc_ok = 0; c.free_calls = 0; c.live_allocs = 0; c.live_bytes = 0; c.oom_count = 0
+  a = alloc Alloc
+  a.alloc_fn = fn_ref _r12_fc_alloc
+  a.free_fn = fn_ref _r12_fc_free
+  a.mark_fn = 0; a.reset_fn = 0; a.ctx = c
+  return a
+end
+
+fn _r12_thr_worker (arg:i64) -> i64 effects(read,write,io)
+  for i in 0..10000
+    atomic_fetch_add_i64 arg 0 1
+  end
+  return 777
+end
+
+fn _r12_push_be32 (b:bytes, v:i64) effects(read,write,alloc)
+  bytes_push_u8 b ((v >> 24) & 255)
+  bytes_push_u8 b ((v >> 16) & 255)
+  bytes_push_u8 b ((v >> 8) & 255)
+  bytes_push_u8 b (v & 255)
+  return 0
+end
+
+fn _r12_png_chunk (out:bytes, t0, t1, t2, t3, dp, dl) effects(read,write,alloc)
+  _r12_push_be32 out dl
+  cstart = bytes_len out
+  bytes_push_u8 out t0; bytes_push_u8 out t1; bytes_push_u8 out t2; bytes_push_u8 out t3
+  if dl > 0 && dp != 0; bytes_push out dp dl; end
+  crc = crc32_ieee ((bytes_ptr out) + cstart) (4 + dl)
+  _r12_push_be32 out crc
+  return 0
+end
+
+fn _r12_png_sig (out:bytes) effects(read,write,alloc)
+  bytes_push_u8 out 0x89; bytes_push_u8 out 0x50; bytes_push_u8 out 0x4E; bytes_push_u8 out 0x47
+  bytes_push_u8 out 0x0D; bytes_push_u8 out 0x0A; bytes_push_u8 out 0x1A; bytes_push_u8 out 0x0A
+  return 0
+end
+
+// ---- Test 1: Native + C99 pthread thread_spawn / thread_join parity ----
+
+test r12_thread_native_and_c99_parity
+  assert_eq (thread_join 0) (-1)
+  assert_eq (thread_join (-9)) (-1)
+  sh = buf_alloc 16
+  atomic_store_i64 sh 0 0
+  tids = array i64 4
+  for i in 0..4
+    t = thread_spawn _r12_thr_worker sh
+    assert (t > 0)
+    tids[i] = t
+  end
+  rsum = 0
+  for i in 0..4; rsum += thread_join tids[i]; end
+  assert_eq (atomic_load_i64 sh 0) 40000
+  assert_eq rsum 3108
+
+  // Compile and execute a 4-thread x 10k atomic_fetch_add_i64 program through C99 backend (`pthread_create`/`pthread_join`)
+  src = "fn w (p:i64) -> i64 effects(read,write,io)\n  for i in 0..10000\n    atomic_fetch_add_i64 p 0 1\n  end\n  return 11\nend\nfn main () -> i64 effects(read,write,alloc,io,state,trap)\n  if (thread_join 0) != -1; return 2; end\n  p = buf_alloc 16\n  atomic_store_i64 p 0 0\n  t = array i64 4\n  for i in 0..4\n    tv = thread_spawn w p\n    if tv <= 0; return 3; end\n    t[i] = tv\n  end\n  s = 0\n  for i in 0..4\n    s += thread_join t[i]\n  end\n  if (atomic_load_i64 p 0) != 40000 || s != 44; return 4; end\n  return 0\nend\n"
+  u = ultra_new
+  assert_eq (ultra_compile u src (str_len src)) 1
+  csrc = ultra_emit_c u
+  // Verify emitted C includes pthread.h and calls pthread_create/pthread_join (not no-op stubs)
+  assert ((mem_find (bytes_ptr csrc) (bytes_len csrc) "pthread_create" 14) >= 0)
+  assert ((mem_find (bytes_ptr csrc) (bytes_len csrc) "pthread_join" 12) >= 0)
+  out_bin = "/tmp/ul_r12_c99_thr_test"
+  if (ultra_build_exe u out_bin (str_len out_bin)) == 1
+    cmd = bytes_new 64
+    bytes_push cmd out_bin (str_len out_bin)
+    rc = proc_exec cmd
+    path_remove out_bin (str_len out_bin)
+    assert_eq rc 0
+  end
+
+// ---- Test 2: Counting / failing custom allocator OOM at every alloc point + SlabAlloc/PoolAlloc ----
+
+test r12_counting_alloc_oom_all_points
+  sa = alloc_slab_new
+
+  // OOM at every point k=0..4 for bytes_new/push/free (including non-multiple-of-16 cap 24!)
+  for k in 0..4
+    fa:Alloc = _r12_make_fail sa k
+    fc:_R12FailCtx = fa.ctx
+    b = bytes_new fa 24
+    if b != 0
+      bytes_push b "hello world 0123456789abcdefghijklmnopqrstuvwxyz" 48
+      bytes_free b
+    end
+    assert_eq fc.live_allocs 0
+    assert_eq (slab_live_count sa) 0
+    assert_eq (slab_live_bytes sa) 0
+  end
+
+  // OOM at every point k=0..4 for vec_new/push/free
+  for k in 0..4
+    fa:Alloc = _r12_make_fail sa k
+    fc:_R12FailCtx = fa.ctx
+    v = vec_new fa 8
+    if v != 0
+      for i in 0..24; vec_push v i; end
+      vec_free v
+    end
+    assert_eq fc.live_allocs 0
+    assert_eq (slab_live_count sa) 0
+    assert_eq (slab_live_bytes sa) 0
+  end
+
+  // OOM at every point k=0..5 for compact Vec<u16> and Vec<u32>
+  for k in 0..5
+    fa:Alloc = _r12_make_fail sa k
+    fc:_R12FailCtx = fa.ctx
+    prev = alloc_set fa
+    v16:Vec<u16> = vec_new 8
+    alloc_set prev
+    if v16 != 0
+      for i in 0..24; vec_push v16 i; end
+      vec_free v16
+    end
+    assert_eq fc.live_allocs 0
+
+    fa2:Alloc = _r12_make_fail sa k
+    fc2:_R12FailCtx = fa2.ctx
+    prev2 = alloc_set fa2
+    v32:Vec<u32> = vec_new 8
+    alloc_set prev2
+    if v32 != 0
+      for i in 0..24; vec_push v32 i; end
+      vec_free v32
+    end
+    assert_eq fc2.live_allocs 0
+    assert_eq (slab_live_count sa) 0
+    assert_eq (slab_live_bytes sa) 0
+  end
+
+  // OOM at every point k=0..10 for map_new / set / shrink-overwrite / set_i64 / del / clear / free
+  for k in 0..10
+    fa:Alloc = _r12_make_fail sa k
+    fc:_R12FailCtx = fa.ctx
+    m = map_new fa
+    if m != 0
+      map_set_i64 m "k1" 2 101
+      map_set m "k2" 2 "val2_very_long_string_payload_32b" 33
+      map_set m "k2" 2 "hi" 2
+      map_set_i64 m "k3" 2 303
+      map_del m "k2" 2
+      map_del m "k1" 2
+      map_clear m
+      map_set m "k4" 2 "after_clear" 11
+      map_free m
+    end
+    assert_eq fc.live_allocs 0
+    assert_eq (slab_live_count sa) 0
+    assert_eq (slab_live_bytes sa) 0
+  end
+
+  // Double-free & foreign pointer rejection on SlabAlloc & PoolAlloc
+  sal = slab_alloc sa
+  p1 = alloc_raw sal 40 16
+  assert (p1 != 0)
+  assert_eq (slab_live_count sa) 1
+  alloc_free sal p1 40
+  assert_eq (slab_live_count sa) 0
+  alloc_free sal p1 40
+  alloc_free sal (buf_alloc 32) 32
+  assert_eq (slab_rejected_frees sa) 2
+  assert_eq (slab_live_count sa) 0
+  assert_eq (slab_live_bytes sa) 0
+
+  pa = alloc_pool_new 64 16
+  pal = pool_alloc pa
+  pp1 = alloc_raw pal 32 16
+  assert (pp1 != 0)
+  assert_eq (alloc_raw pal 128 16) 0
+  alloc_free pal pp1 32
+  alloc_free pal pp1 32
+  assert_eq (pool_live_count pa) 0
+  assert_eq (pool_rejected_frees pa) 1
+
+// ---- Test 3: IR VM + Wasm custom allocator OOM & map_del/map_clear parity ----
+
+test r12_ir_vm_and_wasm_alloc_oom_parity
+  src = "struct Ctx\n  lim: i64\n  ok: i64\n  live: i64\nend\nstruct Al\n  af: i64\n  ff: i64\n  mf: i64\n  rf: i64\n  ctx: i64\nend\nfn my_a (ctx, sz, al) effects(read,write,alloc)\n  c:Ctx = ctx\n  if c.ok >= c.lim; return 0; end\n  p = buf_alloc sz\n  if p == 0; return 0; end\n  c.ok += 1; c.live += 1; return p\nend\nfn my_f (ctx, p, sz) effects(read,write)\n  c:Ctx = ctx; c.live -= 1; return 0\nend\nfn run_k (k) effects(read,write,alloc)\n  c = alloc Ctx; c.lim = k; c.ok = 0; c.live = 0\n  a = alloc Al; a.af = fn_ref my_a; a.ff = fn_ref my_f; a.mf = 0; a.rf = 0; a.ctx = c\n  prev = alloc_set a\n  b = bytes_new 24\n  if b != 0; bytes_push b \"0123456789abcdefghij0123456789\" 30; bytes_free b; end\n  v = vec_new 8\n  if v != 0; for i in 0..12; vec_push v i; end; vec_free v; end\n  m = map_new\n  if m != 0\n    map_set m \"a\" 1 \"hello\" 5; map_set_i64 m \"b\" 1 9; map_del m \"a\" 1; map_clear m; map_free m\n  end\n  alloc_set prev\n  return c.live\nend\nfn main () -> i64 effects(read,write,alloc)\n  for k in 0..12\n    r = run_k k\n    if r != 0; return 100 + k; end\n  end\n  return 42\nend\n"
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u src (str_len src)) 1
+  // IR VM execution
+  fid = map_get_i64 u.fn_map "main" 4 (-1)
+  assert (fid >= 0)
+  assert_eq (__u_vm_call u fid 0 0 0 0) 42
+  // Wasm emission + structural validation
+  wb = ultra_emit_native_wasm u
+  assert ((bytes_len wb) > 8)
+  assert_eq (wasm_validate_basic (bytes_ptr wb) (bytes_len wb)) 1
+
+// ---- Test 4: ZLIB / GZIP / DEFLATE malformed & 400-case seeded fuzzer ----
+
+test r12_zlib_malformed_and_seeded_fuzz
+  sample = "The quick brown fox jumps over the lazy dog! 0123456789 AAAAAAAAAAAAAAAAAAAAAAAAAA"
+  gdef = bytes_new 256; assert_eq (deflate_compress sample (str_len sample) gdef) 1
+  gzlb = bytes_new 256; assert_eq (zlib_compress sample (str_len sample) gzlb) 1
+  ggzp = bytes_new 256; assert_eq (gzip_compress sample (str_len sample) ggzp) 1
+  out = bytes_new 4096
+
+  // 1. Targeted malformed streams
+  assert_eq (deflate_decompress "" 0 out) 0
+  // Stored block with bad ~nlen
+  bs = bytes_new 8; bytes_push_u8 bs 1; bytes_push_u8 bs 10; bytes_push_u8 bs 0; bytes_push_u8 bs 0; bytes_push_u8 bs 0
+  assert_eq (deflate_decompress (bytes_ptr bs) (bytes_len bs) out) 0
+  // Reserved BTYPE=11
+  bt = bytes_new 4; bytes_push_u8 bt 0x07
+  assert_eq (deflate_decompress (bytes_ptr bt) 1 out) 0
+  // Dynamic Huffman all-0xFF and all-0x00
+  bd = bytes_new 64; bytes_push_u8 bd 0x05
+  for i in 0..40; bytes_push_u8 bd 0xFF; end
+  assert_eq (deflate_decompress (bytes_ptr bd) (bytes_len bd) out) 0
+  bytes_clear bd; bytes_push_u8 bd 0x05
+  for i in 0..40; bytes_push_u8 bd 0x00; end
+  assert_eq (deflate_decompress (bytes_ptr bd) (bytes_len bd) out) 0
+  // Fixed block with back-reference distance > 0 when output is empty
+  bdist = bytes_new 8; bytes_push_u8 bdist 0x03; bytes_push_u8 bdist 0x02; bytes_push_u8 bdist 0x00; bytes_push_u8 bdist 0x00
+  assert_eq (deflate_decompress (bytes_ptr bdist) 4 out) 0
+  // Invalid ZLIB header (FDICT=1, bad FCHECK) & invalid GZIP header (reserved flags)
+  bz = bytes_new 16; bytes_push_u8 bz 0x78; bytes_push_u8 bz 0xBB; bytes_push_u8 bz 0; bytes_push_u8 bz 0; bytes_push_u8 bz 0; bytes_push_u8 bz 1
+  assert_eq (zlib_decompress (bytes_ptr bz) 6 out) 0
+  bg = bytes_new 24; bytes_push bg (bytes_ptr ggzp) (bytes_len ggzp)
+  bytes_set bg 3 0xE0
+  assert_eq (gzip_decompress (bytes_ptr bg) (bytes_len bg) out) 0
+
+  // 2. Truncated at EVERY prefix length (must all fail cleanly)
+  for k in 0..(bytes_len gdef); assert_eq (deflate_decompress (bytes_ptr gdef) k out) 0; end
+  for k in 0..(bytes_len gzlb); assert_eq (zlib_decompress (bytes_ptr gzlb) k out) 0; end
+  for k in 0..(bytes_len ggzp); assert_eq (gzip_decompress (bytes_ptr ggzp) k out) 0; end
+
+  // 3. zlib_decompress_max enforces strict output cap
+  assert_eq (zlib_decompress_max (bytes_ptr gzlb) (bytes_len gzlb) ((str_len sample) - 1) out) 0
+  assert_eq (zlib_decompress_max (bytes_ptr gzlb) (bytes_len gzlb) (str_len sample) out) 1
+  assert_eq (bytes_len out) (str_len sample)
+
+  // 4. 300 deterministic seeded mutations + 100 pure random blobs (no crash/hang/trap)
+  seed = 0x123456789ABCDEF0
+  mb = bytes_new 512
+  for it in 0..300
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    kind = (seed >> 16) & 3
+    src_b = if kind == 0 then gdef elif kind == 1 then gzlb else ggzp end
+    sl = bytes_len src_b
+    bytes_clear mb; bytes_push mb (bytes_ptr src_b) sl
+    nm = 1 + ((seed >> 20) & 3)
+    for m in 0..nm
+      seed = seed * 6364136223846793005 + 1442695040888963407
+      bytes_set mb (((seed >> 16) & 0x7FFFFFFF) % sl) ((seed >> 24) & 255)
+    end
+    if kind == 0; deflate_decompress (bytes_ptr mb) sl out
+    elif kind == 1; zlib_decompress_max (bytes_ptr mb) sl 8192 out
+    else; gzip_decompress (bytes_ptr mb) sl out
+    end
+  end
+  for it in 0..100
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    rl = 1 + (((seed >> 16) & 0x7FFFFFFF) % 80)
+    bytes_clear mb
+    for j in 0..rl
+      seed = seed * 6364136223846793005 + 1442695040888963407
+      bytes_push_u8 mb ((seed >> 24) & 255)
+    end
+    deflate_decompress (bytes_ptr mb) rl out
+    zlib_decompress_max (bytes_ptr mb) rl 8192 out
+    gzip_decompress (bytes_ptr mb) rl out
+  end
+
+// ---- Test 5: PNG malformed chunks, split IDAT, zip-bomb & 150-case seeded fuzzer ----
+
+test r12_png_malformed_zipbomb_and_fuzz
+  fb = ui_fb_new 4 4
+  for y in 0..4
+    for x in 0..4
+      ui_fb_set_pixel fb x y (ui_rgba (x * 60) (y * 55) 128 255)
+    end
+  end
+  gpng = bytes_new 512
+  assert_eq (ui_png_encode_fb fb gpng) 1
+  meta = array i64 2
+  out = bytes_new 4096
+
+  // 1. Every prefix truncation and every single-byte flip must fail cleanly
+  pn = bytes_len gpng
+  for k in 0..pn
+    tp = bytes_new (k + 1)
+    if k > 0; bytes_push tp (bytes_ptr gpng) k; end
+    assert_eq (ui_png_decode_rgba tp meta out) 0
+    mut = bytes_new pn; bytes_push mut (bytes_ptr gpng) pn
+    bytes_set mut k ((bytes_get mut k) ^ 0x55)
+    assert_eq (ui_png_decode_rgba mut meta out) 0
+  end
+
+  // 2. Huge chunk length (0xFFFFFFFF & 0x7FFFFFFF)
+  bad = bytes_new pn; bytes_push bad (bytes_ptr gpng) pn
+  bytes_set bad 8 0xFF; bytes_set bad 9 0xFF; bytes_set bad 10 0xFF; bytes_set bad 11 0xFF
+  assert_eq (ui_png_decode_rgba bad meta out) 0
+  bytes_set bad 8 0x7F; assert_eq (ui_png_decode_rgba bad meta out) 0
+
+  // 3. Valid-CRC craft: non-first IHDR (tEXt before IHDR) MUST be rejected
+  ihdr = bytes_new 16
+  _r12_push_be32 ihdr 1; _r12_push_be32 ihdr 1
+  bytes_push_u8 ihdr 8; bytes_push_u8 ihdr 6; bytes_push_u8 ihdr 0; bytes_push_u8 ihdr 0; bytes_push_u8 ihdr 0
+  raw1x1 = bytes_new 8
+  bytes_push_u8 raw1x1 0; bytes_push_u8 raw1x1 10; bytes_push_u8 raw1x1 20; bytes_push_u8 raw1x1 30; bytes_push_u8 raw1x1 255
+  z1 = bytes_new 64; assert_eq (zlib_compress (bytes_ptr raw1x1) 5 z1) 1
+
+  p_nonfirst = bytes_new 256; _r12_png_sig p_nonfirst
+  _r12_png_chunk p_nonfirst 116 69 88 116 "hi" 2
+  _r12_png_chunk p_nonfirst 73 72 68 82 (bytes_ptr ihdr) 13
+  _r12_png_chunk p_nonfirst 73 68 65 84 (bytes_ptr z1) (bytes_len z1)
+  _r12_png_chunk p_nonfirst 73 69 78 68 0 0
+  assert_eq (ui_png_decode_rgba p_nonfirst meta out) 0
+
+  // 4. Valid-CRC split IDAT chunks MUST decode identically!
+  zl = bytes_len z1; mid = zl >> 1
+  p_split = bytes_new 256; _r12_png_sig p_split
+  _r12_png_chunk p_split 73 72 68 82 (bytes_ptr ihdr) 13
+  _r12_png_chunk p_split 73 68 65 84 (bytes_ptr z1) mid
+  _r12_png_chunk p_split 73 68 65 84 ((bytes_ptr z1) + mid) (zl - mid)
+  _r12_png_chunk p_split 73 69 78 68 0 0
+  assert_eq (ui_png_decode_rgba p_split meta out) 1
+  assert_eq meta[0] 1; assert_eq meta[1] 1
+  assert_eq (bytes_len out) 4
+  assert_eq (bytes_get out 0) 10; assert_eq (bytes_get out 2) 30
+
+  // 5. Valid-CRC invalid filter type (1..5) and interlace=1 MUST be rejected
+  bytes_set raw1x1 0 2
+  z_flt = bytes_new 64; assert_eq (zlib_compress (bytes_ptr raw1x1) 5 z_flt) 1
+  p_flt = bytes_new 256; _r12_png_sig p_flt
+  _r12_png_chunk p_flt 73 72 68 82 (bytes_ptr ihdr) 13
+  _r12_png_chunk p_flt 73 68 65 84 (bytes_ptr z_flt) (bytes_len z_flt)
+  _r12_png_chunk p_flt 73 69 78 68 0 0
+  assert_eq (ui_png_decode_rgba p_flt meta out) 0
+
+  bytes_set ihdr 12 1
+  p_int = bytes_new 256; _r12_png_sig p_int
+  _r12_png_chunk p_int 73 72 68 82 (bytes_ptr ihdr) 13
+  _r12_png_chunk p_int 73 68 65 84 (bytes_ptr z1) (bytes_len z1)
+  _r12_png_chunk p_int 73 69 78 68 0 0
+  assert_eq (ui_png_decode_rgba p_int meta out) 0
+  bytes_set ihdr 12 0
+
+  // 6. Valid-CRC 4 MiB DEFLATE zip-bomb inside a 1x1 PNG MUST abort early (via zlib_decompress_max) and return 0!
+  bomb_in = buf_alloc 4194304
+  zbomb = bytes_new 8192
+  assert_eq (zlib_compress bomb_in 4194304 zbomb) 1
+  p_bomb = bytes_new ((bytes_len zbomb) + 128); _r12_png_sig p_bomb
+  _r12_png_chunk p_bomb 73 72 68 82 (bytes_ptr ihdr) 13
+  _r12_png_chunk p_bomb 73 68 65 84 (bytes_ptr zbomb) (bytes_len zbomb)
+  _r12_png_chunk p_bomb 73 69 78 68 0 0
+  assert_eq (ui_png_decode_rgba p_bomb meta out) 0
+
+  // 7. 150 deterministic seeded PNG mutations (no crash/hang/trap)
+  seed = 0xCAFEBABE00120012
+  mp = bytes_new 512
+  for it in 0..150
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    bytes_clear mp; bytes_push mp (bytes_ptr gpng) pn
+    nm = 1 + ((seed >> 16) & 3)
+    for m in 0..nm
+      seed = seed * 6364136223846793005 + 1442695040888963407
+      bytes_set mp (((seed >> 16) & 0x7FFFFFFF) % pn) ((seed >> 24) & 255)
+    end
+    ui_png_decode_rgba mp meta out
+  end
