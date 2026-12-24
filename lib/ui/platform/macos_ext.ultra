@@ -12,6 +12,7 @@
 
 use ui/event
 use ui/platform/macos
+use ui/text/field
 
 // ---- Cursor shape constants ----
 const UI_CURSOR_ARROW       = 0
@@ -466,6 +467,187 @@ fn ui_macos_hotkey_unregister (hk:UiMacHotkey) -> i64 effects(read,write,alloc,i
   if hk.h_carbon != 0
     dl_close hk.h_carbon
     hk.h_carbon = 0
+  end
+  return 0
+end
+
+// =============================================================================
+// 5. macOS `NSTextInputClient` IME Bridge (`ffi_callback_ref` -> `UiTextField`) (M4)
+// =============================================================================
+
+reg _uime_ime_active = 0
+
+struct UiMacImeBridge
+  plat:           UiMacPlatform
+  field:          UiTextField
+  objc_client:    i64
+  cursor_x:       f64
+  cursor_y:       f64
+  cursor_w:       f64
+  cursor_h:       f64
+  preedit_events: i64
+  commit_events:  i64
+  cancel_events:  i64
+  rect_queries:   i64
+end
+
+fn __uime_extract_utf8 (p:UiMacPlatform, ns_obj:i64, out:bytes) -> i64 effects(read,write,alloc,io)
+  bytes_clear out
+  if p == 0 || ns_obj == 0; return 0; end
+  str_obj = ns_obj
+  sel_resp = ffi_call(p.fn_reg_sel, "respondsToSelector:")
+  sel_str  = ffi_call(p.fn_reg_sel, "string")
+  if (ffi_call(p.fn_msg_send, ns_obj, sel_resp, sel_str) & 1) != 0
+    str_obj = ffi_call(p.fn_msg_send, ns_obj, sel_str)
+  end
+  if str_obj == 0; return 0; end
+  cs = ffi_call(p.fn_msg_send, str_obj, p.sel_utf8)
+  if cs == 0; return 0; end
+  n = str_len cs
+  if n > 0; bytes_push out cs n; end
+  return n
+end
+
+// ObjC IMP: `-(void)setMarkedText:(id)string selectedRange:(NSRange)sel replacementRange:(NSRange)rep`
+fn __uime_imp_set_marked (self_id:i64, sel_id:i64, ns_str:i64, sel_loc:i64, sel_len:i64, rep_loc:i64) -> i64 effects(read,write,alloc,io,state)
+  raw = reg_get _uime_ime_active
+  if raw == 0; return 0; end
+  ime:UiMacImeBridge = raw
+  if ime.field == 0 || ime.plat == 0; return 0; end
+  buf = bytes_new 64
+  n = __uime_extract_utf8 ime.plat ns_str buf
+  // Convert UTF-16 selected cursor offset safely to UTF-8 byte offset within preedit
+  byte_cur = if n > 0 then (ui_utf16_to_utf8_off (bytes_ptr buf) n sel_loc) else 0 end
+  ui_field_ime_set_preedit ime.field (bytes_ptr buf) n byte_cur
+  ime.preedit_events = ime.preedit_events + 1
+  return 0
+end
+
+// ObjC IMP: `-(void)insertText:(id)string replacementRange:(NSRange)rep`
+fn __uime_imp_insert_text (self_id:i64, sel_id:i64, ns_str:i64, rep_loc:i64, rep_len:i64) -> i64 effects(read,write,alloc,io,state)
+  raw = reg_get _uime_ime_active
+  if raw == 0; return 0; end
+  ime:UiMacImeBridge = raw
+  if ime.field == 0 || ime.plat == 0; return 0; end
+  buf = bytes_new 64
+  n = __uime_extract_utf8 ime.plat ns_str buf
+  ui_field_ime_commit ime.field (bytes_ptr buf) n
+  ime.commit_events = ime.commit_events + 1
+  return 0
+end
+
+// ObjC IMP: `-(void)unmarkText`
+fn __uime_imp_unmark (self_id:i64, sel_id:i64) -> i64 effects(read,write,state)
+  raw = reg_get _uime_ime_active
+  if raw == 0; return 0; end
+  ime:UiMacImeBridge = raw
+  if ime.field != 0
+    ui_field_ime_cancel ime.field
+    ime.cancel_events = ime.cancel_events + 1
+  end
+  return 0
+end
+
+// ObjC IMP: `-(BOOL)hasMarkedText`
+fn __uime_imp_has_marked (self_id:i64, sel_id:i64) -> i64 effects(read,state)
+  raw = reg_get _uime_ime_active
+  if raw == 0; return 0; end
+  ime:UiMacImeBridge = raw
+  if ime.field == 0; return 0; end
+  return if ime.field.ime_active != 0 then 1 else 0 end
+end
+
+// ObjC IMP: `-(NSAttributedString*)attributedSubstringForProposedRange:(NSRange)r actualRange:(NSRange*)actual`
+fn __uime_imp_attr_sub (self_id:i64, sel_id:i64, loc:i64, len:i64, actual_ptr:i64) -> i64 effects(read,write,alloc,io,state)
+  raw = reg_get _uime_ime_active
+  if raw == 0; return 0; end
+  ime:UiMacImeBridge = raw
+  if ime.field == 0 || ime.plat == 0; return 0; end
+  p:UiMacPlatform = ime.plat
+  tp = bytes_ptr ime.field.text
+  tl = bytes_len ime.field.text
+  b0 = ui_utf16_to_utf8_off tp tl loc
+  b1 = ui_utf16_to_utf8_off tp tl (loc + len)
+  if b1 < b0; b1 = b0; end
+  if actual_ptr != 0
+    ptr_write_i64 actual_ptr 0 loc
+    ptr_write_i64 actual_ptr 8 (ui_utf8_to_utf16_off (tp + b0) (b1 - b0) (b1 - b0))
+  end
+  cls_as = ffi_call(p.fn_get_class, "NSAttributedString")
+  if cls_as == 0; return 0; end
+  ns_s = __uime_nsstr p (tp + b0) (b1 - b0)
+  sel_is = ffi_call(p.fn_reg_sel, "initWithString:")
+  return ffi_call(p.fn_msg_send, ffi_call(p.fn_msg_send, cls_as, p.sel_alloc), sel_is, ns_s)
+end
+
+// Create a live macOS `NSTextInputClient` bridge bound to `field`.
+// Returns 0 cleanly on non-macOS or if the static W^X callback pool is exhausted.
+fn ui_macos_ime_create (p:UiMacPlatform, field:UiTextField) -> UiMacImeBridge effects(read,write,alloc,io,state)
+  if p == 0 || field == 0 || p.h_objc == 0; return 0; end
+  fn_ap = dl_sym(p.h_objc, "objc_allocateClassPair")
+  fn_am = dl_sym(p.h_objc, "class_addMethod")
+  fn_rp = dl_sym(p.h_objc, "objc_registerClassPair")
+  if fn_ap == 0 || fn_am == 0 || fn_rp == 0; return 0; end
+
+  cls = ffi_call(p.fn_get_class, "UltraUiImeClient")
+  if cls == 0
+    ns_obj = ffi_call(p.fn_get_class, "NSObject")
+    if ns_obj == 0; return 0; end
+    cls = ffi_call(fn_ap, ns_obj, "UltraUiImeClient", 0)
+    if cls == 0; return 0; end
+    i_sm = ffi_callback_ref(__uime_imp_set_marked)
+    i_it = ffi_callback_ref(__uime_imp_insert_text)
+    i_um = ffi_callback_ref(__uime_imp_unmark)
+    i_hm = ffi_callback_ref(__uime_imp_has_marked)
+    i_as = ffi_callback_ref(__uime_imp_attr_sub)
+    if i_sm == 0 || i_it == 0 || i_um == 0 || i_hm == 0 || i_as == 0; return 0; end
+
+    ffi_call(fn_am, cls, (ffi_call(p.fn_reg_sel, "setMarkedText:selectedRange:replacementRange:")), i_sm, "v@:@{_NSRange=QQ}{_NSRange=QQ}")
+    ffi_call(fn_am, cls, (ffi_call(p.fn_reg_sel, "insertText:replacementRange:")),                 i_it, "v@:@{_NSRange=QQ}")
+    ffi_call(fn_am, cls, (ffi_call(p.fn_reg_sel, "unmarkText")),                                    i_um, "v@:")
+    ffi_call(fn_am, cls, (ffi_call(p.fn_reg_sel, "hasMarkedText")),                                 i_hm, "B@:")
+    ffi_call(fn_am, cls, (ffi_call(p.fn_reg_sel, "attributedSubstringForProposedRange:actualRange:")), i_as, "@@:{_NSRange=QQ}^{_NSRange=QQ}")
+    ffi_call(fn_rp, cls)
+  end
+
+  inst = ffi_call(p.fn_msg_send, ffi_call(p.fn_msg_send, cls, p.sel_alloc), p.sel_init)
+  if inst == 0; return 0; end
+
+  ime = alloc UiMacImeBridge
+  ime.plat           = p
+  ime.field          = field
+  ime.objc_client    = inst
+  ime.cursor_x       = 0.0; ime.cursor_y = 0.0; ime.cursor_w = 2.0; ime.cursor_h = 18.0
+  ime.preedit_events = 0; ime.commit_events = 0; ime.cancel_events = 0; ime.rect_queries = 0
+  reg_set _uime_ime_active ime
+  return ime
+end
+
+fn ui_macos_ime_set_cursor_rect (ime:UiMacImeBridge, x:f64, y:f64, w:f64, h:f64) -> i64 effects(read,write)
+  if ime == 0; return UI_ERR_INVALID_ARG; end
+  ime.cursor_x = x; ime.cursor_y = y; ime.cursor_w = w; ime.cursor_h = h
+  return UI_OK
+end
+
+fn ui_macos_ime_first_rect (ime:UiMacImeBridge, out_rect4:i64[]) -> i64 effects(read,write)
+  if ime == 0 || out_rect4 == 0; return UI_ERR_INVALID_ARG; end
+  ime.rect_queries = ime.rect_queries + 1
+  out_rect4[0] = f64_bits ime.cursor_x
+  out_rect4[1] = f64_bits ime.cursor_y
+  out_rect4[2] = f64_bits ime.cursor_w
+  out_rect4[3] = f64_bits ime.cursor_h
+  return UI_OK
+end
+
+fn ui_macos_ime_destroy (ime:UiMacImeBridge) -> i64 effects(read,write,alloc,io,state)
+  if ime == 0; return 0; end
+  if (reg_get _uime_ime_active) == ime
+    reg_set _uime_ime_active 0
+  end
+  if ime.objc_client != 0 && ime.plat != 0
+    p:UiMacPlatform = ime.plat
+    ffi_call(p.fn_msg_send, ime.objc_client, p.sel_release)
+    ime.objc_client = 0
   end
   return 0
 end

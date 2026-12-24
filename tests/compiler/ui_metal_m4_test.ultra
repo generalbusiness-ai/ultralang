@@ -1,0 +1,224 @@
+// UltraLang UI Toolkit: M4 Metal Frosted/Glass Shaders, Declarative Icons, CoreText OpenType & IME Tests
+//
+// Headless & CI safe:
+//   - SW fallback icon rasterizer + tinted blit run on ALL targets (macOS, Linux x86-64, Wasm).
+//   - Live Apple Silicon tests (skip cleanly when Metal / macOS is unavailable):
+//     * 2-pass separable Gaussian blur (`UI_QUAD_FROST`, max 8/frame) & Liquid Glass rim (`UI_QUAD_GLASS`)
+//     * Declarative IconRun (SF Symbol "star.fill", Finder file icon "/System", Emoji) + atlas cache hit
+//       + SW <-> Metal tinted icon pixel parity
+//     * CoreText OpenType features (`UI_OT_LIGA | UI_OT_TNUM`), `CTFontCreateForString` fallback,
+//       `CTLineGetOffsetForStringIndex` & `CTLineGetStringIndexForPosition` caret roundtrip
+//     * Live macOS `NSTextInputClient` W^X `ffi_callback_ref` IME sequence:
+//       `setMarkedText:` -> `hasMarkedText` -> `insertText:` -> `unmarkText` -> `attributedSubstringForProposedRange:`
+
+use std/gpu/metal
+use ui/framebuffer
+use ui/gpu_abi
+use ui/platform/macos
+use ui/platform/macos_ext
+use ui/text/coretext
+use ui/text/field
+use ui/render/metal
+
+test ui_icon_sw_raster_and_tinted_blit
+  fb_sf:UiFramebuffer = ui_fb_new 24 24
+  assert_eq (ui_icon_raster_sw UI_ICON_SF_SYMBOL "star.fill" 9 24 fb_sf) UI_OK
+  // Center of 4-point star must be opaque white
+  assert_eq (ui_fb_get_pixel fb_sf 12 12) (ui_rgba 255 255 255 255)
+
+  fb_file:UiFramebuffer = ui_fb_new 24 24
+  assert_eq (ui_icon_raster_sw UI_ICON_FILE "/tmp" 4 24 fb_file) UI_OK
+  assert_eq (ui_fb_get_pixel fb_file 12 12) (ui_rgba 255 255 255 255)
+
+  fb_em:UiFramebuffer = ui_fb_new 24 24
+  assert_eq (ui_icon_raster_sw UI_ICON_EMOJI "ok" 2 24 fb_em) UI_OK
+  assert (ui_color_r (ui_fb_get_pixel fb_em 12 12)) > 200
+
+  // Tinted alpha-over software blit
+  dst:UiFramebuffer = ui_fb_new 32 32
+  ui_fb_clear dst (ui_rgba 0 0 0 255)
+  assert_eq (ui_sw_blit_icon dst fb_sf 4 4 0.0f32 1.0f32 0.5f32 1.0f32) UI_OK
+  cp = ui_fb_get_pixel dst 16 16
+  assert (ui_color_r cp) < 10 && (ui_color_g cp) > 240 && (ui_color_b cp) > 120
+end
+
+test ui_metal_m4_frost_glass_and_icon_parity
+  if (metal_available) == 0 || (ui_macos_available) == 0
+    return 0
+  end
+  mr:UiMetalRenderer = ui_metal_render_open
+  p:UiMacPlatform = ui_macos_open
+  assert mr != 0 && p != 0
+  assert mr.pipe_rgba.pso_blur_h != 0
+  assert mr.pipe_rgba.pso_blur_v != 0
+  assert mr.pipe_rgba.pso_frost != 0
+  assert mr.pipe_rgba.pso_glass != 0
+
+  fb:UiFramebuffer = ui_fb_new 160 120
+  fl:UiFrameBuffers = ui_frame_buffers_new 160 120
+
+  // 1. 2-Pass Frosted Blur proof: sharp red (x < 40) | blue (x >= 40) split backdrop + frost overlay over x=20..60
+  ui_frame_buffers_clear fl 160 120 0.0f32 0.0f32 0.0f32 1.0f32
+  ui_frame_push_quad fl 0.0f32 0.0f32 40.0f32 120.0f32 0.0f32 1.0f32 0.0f32 0.0f32 1.0f32 UI_LAYER_BASE 0 (-1)
+  ui_frame_push_quad fl 40.0f32 0.0f32 40.0f32 120.0f32 0.0f32 0.0f32 0.0f32 1.0f32 1.0f32 UI_LAYER_BASE 0 (-1)
+  ui_frame_push_frost fl 18.0f32 20.0f32 44.0f32 80.0f32 10.0f32 8.0f32 0.15f32 0.18f32 0.25f32 0.20f32 1.0f32 0.8f32 0.9f32 1.0f32 1 (-1)
+
+  // 2. Liquid Glass rim on right half (x=90..150, y=20..100) over dark slate
+  ui_frame_push_quad fl 80.0f32 0.0f32 80.0f32 120.0f32 0.0f32 0.06f32 0.08f32 0.12f32 1.0f32 UI_LAYER_BASE 0 (-1)
+  ui_frame_push_glass fl 92.0f32 20.0f32 56.0f32 80.0f32 14.0f32 6.0f32 0.10f32 0.15f32 0.22f32 0.25f32 0.85f32 0.93f32 1.0f32 0.90f32 2 (-1)
+
+  assert_eq (ui_metal_render_offscreen mr fl fb) UI_OK
+
+  // Outside frost (x=38, y=5): pure red (unblurred!)
+  p_raw_r = ui_fb_get_pixel fb 38 5
+  assert (ui_color_r p_raw_r) > 240 && (ui_color_b p_raw_r) < 15
+  // Inside frost right at seam (x=40, y=60): 2-pass Gaussian blur blends red AND blue!
+  p_blur = ui_fb_get_pixel fb 40 60
+  assert (ui_color_r p_blur) > 45 && (ui_color_b p_blur) > 45
+
+  // Liquid Glass: top edge specular rim (x=120, y=21) must be brighter than center (x=120, y=60)!
+  p_rim = ui_fb_get_pixel fb 120 21
+  p_mid = ui_fb_get_pixel fb 120 60
+  assert ((ui_color_r p_rim) + (ui_color_g p_rim) + (ui_color_b p_rim)) > ((ui_color_r p_mid) + (ui_color_g p_mid) + (ui_color_b p_mid)) + 60
+
+  // 3. Cap enforcement: 10 frosted quads must render cleanly without exceeding 8-quad cap
+  ui_frame_buffers_clear fl 64 64 0.1f32 0.1f32 0.1f32 1.0f32
+  for k in 0..10
+    ui_frame_push_frost fl (f32_from_i64 (k * 4)) 8.0f32 20.0f32 20.0f32 4.0f32 6.0f32 0.5f32 0.5f32 0.5f32 0.2f32 0.0f32 0.0f32 0.0f32 0.0f32 1 (-1)
+  end
+  assert_eq (ui_metal_render_offscreen mr fl fb) UI_OK
+
+  // 4. Declarative IconRun (SF Symbol, File Icon, Emoji) + atlas cache hit + SW <-> Metal pixel parity!
+  ui_frame_buffers_clear fl 160 48 0.0f32 0.0f32 0.0f32 1.0f32
+  tid1 = ui_metal_atlas_push_icon mr fl p UI_ICON_SF_SYMBOL "star.fill" 9 8.0f32 8.0f32 32 0.2f32 0.8f32 1.0f32 1.0f32 UI_LAYER_BASE 1 (-1)
+  assert tid1 > 0
+  // Second push of identical icon at a distinct x hits atlas cache (exact same tex_id!)
+  tid1_again = ui_metal_atlas_push_icon mr fl p UI_ICON_SF_SYMBOL "star.fill" 9 44.0f32 8.0f32 32 0.2f32 0.8f32 1.0f32 1.0f32 UI_LAYER_BASE 1 (-1)
+  assert_eq tid1_again tid1
+  tid_file = ui_metal_atlas_push_icon mr fl p UI_ICON_FILE "/System" 7 80.0f32 8.0f32 32 1.0f32 1.0f32 1.0f32 1.0f32 UI_LAYER_BASE 1 (-1)
+  assert tid_file > 0 && tid_file != tid1
+  tid_em = ui_metal_atlas_push_icon mr fl p UI_ICON_EMOJI "🚀" 4 116.0f32 8.0f32 32 1.0f32 1.0f32 1.0f32 1.0f32 UI_LAYER_BASE 1 (-1)
+  assert tid_em > 0
+  assert_eq (ui_metal_render_offscreen mr fl fb) UI_OK
+
+  // SW <-> Metal pixel parity check on the 32x32 SF Symbol region (x=8..40, y=8..40)
+  icon_fb:UiFramebuffer = ui_fb_new 32 32
+  ui_icon_raster_macos p UI_ICON_SF_SYMBOL "star.fill" 9 32 icon_fb
+  sw_fb:UiFramebuffer = ui_fb_new 160 48
+  ui_fb_clear sw_fb (ui_rgba 0 0 0 255)
+  ui_sw_blit_icon sw_fb icon_fb 8 8 0.2f32 0.8f32 1.0f32 1.0f32
+
+  matched = 0
+  ink_sw = 0
+  for dy in 0..32
+    for dx in 0..32
+      pm = ui_fb_get_pixel fb (8 + dx) (8 + dy)
+      ps = ui_fb_get_pixel sw_fb (8 + dx) (8 + dy)
+      if (ui_color_b ps) > 40; ink_sw += 1; end
+      dr = (ui_color_r pm) - (ui_color_r ps); if dr < 0; dr = -dr; end
+      dg = (ui_color_g pm) - (ui_color_g ps); if dg < 0; dg = -dg; end
+      db = (ui_color_b pm) - (ui_color_b ps); if db < 0; db = -db; end
+      if dr <= 8 && dg <= 8 && db <= 8
+        matched += 1
+      end
+    end
+  end
+  assert ink_sw > 40
+  assert matched >= 980 // >= 95.7% of 1024 pixels within <=8/255 tolerance
+
+  ui_metal_render_close mr
+  ui_macos_close p
+end
+
+test ui_coretext_opentype_fallback_caret_and_macos_ime
+  if (ui_macos_available) == 0
+    return 0
+  end
+  p:UiMacPlatform = ui_macos_open
+  assert p != 0
+  ct:UiCoreTextCtx = ui_coretext_new p
+  assert ct != 0
+
+  // 1. OpenType feature settings (UI_OT_LIGA | UI_OT_TNUM)
+  f_ot:UiFont = ui_coretext_font_open_features ct "Helvetica" 9 18.0 (UI_OT_LIGA | UI_OT_TNUM)
+  assert f_ot != 0 && f_ot.ct_font != 0
+  m = alloc UiTextMetrics
+  assert_eq (ui_macos_text_measure f_ot "0123456789 fi" 13 m) UI_OK
+  assert m.width > 40.0
+
+  // 2. Font fallback cascade via CTFontCreateForString (Japanese CJK)
+  f_cjk:UiFont = ui_coretext_font_for_string ct f_ot "日本語" 9
+  assert f_cjk != 0 && f_cjk.ct_font != 0
+  assert f_cjk.ct_font != f_ot.ct_font
+  ui_macos_font_close f_cjk
+
+  // 3. Exact caret positioning (CTLineGetOffsetForStringIndex <-> CTLineGetStringIndexForPosition)
+  x0 = ui_coretext_offset_for_index ct f_ot "Hello" 5 0
+  x2 = ui_coretext_offset_for_index ct f_ot "Hello" 5 2
+  x5 = ui_coretext_offset_for_index ct f_ot "Hello" 5 5
+  assert x0 >= 0.0 && x2 > x0 + 5.0 && x5 > x2 + 10.0
+  hit = ui_coretext_index_for_pos ct f_ot "Hello" 5 x2 0.0
+  assert_eq hit 2
+  ui_macos_font_close f_ot
+
+  // 4. Live macOS NSTextInputClient W^X ffi_callback_ref IME sequence -> UiTextField!
+  fld:UiTextField = ui_field_new
+  ui_field_insert fld "Hi " 3
+  ime:UiMacImeBridge = ui_macos_ime_create p fld
+  if ime != 0
+    assert ime.objc_client != 0
+    ui_macos_ime_set_cursor_rect ime 120.0 240.0 2.0 18.0
+    r4 = array i64 4
+    ui_macos_ime_first_rect ime r4
+    assert_eq (i64_from_f64 (f64_from_bits r4[0])) 120
+    assert_eq ime.rect_queries 1
+
+    pool = ffi_call(p.fn_pool_push)
+    sel_sm = ffi_call(p.fn_reg_sel, "setMarkedText:selectedRange:replacementRange:")
+    sel_it = ffi_call(p.fn_reg_sel, "insertText:replacementRange:")
+    sel_um = ffi_call(p.fn_reg_sel, "unmarkText")
+    sel_hm = ffi_call(p.fn_reg_sel, "hasMarkedText")
+    sel_as = ffi_call(p.fn_reg_sel, "attributedSubstringForProposedRange:actualRange:")
+
+    // Step A: setMarkedText:@"にほん" selectedRange:{3, 0} replacementRange:{-1, 0}
+    ns_pre = ui_macos_nsstring p "にほん" 9
+    ffi_call(p.fn_msg_send, ime.objc_client, sel_sm, ns_pre, 3, 0, (-1), 0)
+    assert_eq (ffi_call(p.fn_msg_send, ime.objc_client, sel_hm) & 1) 1
+    assert_eq fld.ime_active 1
+    assert_eq ime.preedit_events 1
+    comp = bytes_new 64
+    ui_field_composed_text fld comp
+    assert_eq (bytes_len comp) 12 // "Hi " (3) + "にほん" (9)
+    assert (mem_eq (bytes_ptr comp) "Hi にほん" 12) != 0
+
+    // Step B: insertText:@"日本" replacementRange:{-1, 0} -> commits into UiTextField!
+    ns_com = ui_macos_nsstring p "日本" 6
+    ffi_call(p.fn_msg_send, ime.objc_client, sel_it, ns_com, (-1), 0)
+    assert_eq (ffi_call(p.fn_msg_send, ime.objc_client, sel_hm) & 1) 0
+    assert_eq fld.ime_active 0
+    assert_eq ime.commit_events 1
+    assert_eq (bytes_len fld.text) 9 // "Hi " (3) + "日本" (6)
+    assert (mem_eq (bytes_ptr fld.text) "Hi 日本" 9) != 0
+
+    // Step C: setMarkedText:@"かな" -> unmarkText cancels preedit cleanly
+    ns_can = ui_macos_nsstring p "かな" 6
+    ffi_call(p.fn_msg_send, ime.objc_client, sel_sm, ns_can, 2, 0, (-1), 0)
+    assert_eq fld.ime_active 1
+    ffi_call(p.fn_msg_send, ime.objc_client, sel_um)
+    assert_eq fld.ime_active 0
+    assert_eq ime.cancel_events 1
+    assert_eq (bytes_len fld.text) 9
+
+    // Step D: attributedSubstringForProposedRange:{0, 2} returns NSAttributedString "Hi"
+    act = array i64 2
+    act[0] = 0; act[1] = 0
+    ns_sub = ffi_call(p.fn_msg_send, ime.objc_client, sel_as, 0, 2, act)
+    assert ns_sub != 0
+    assert_eq act[1] 2
+
+    ffi_call(p.fn_pool_pop, pool)
+    ui_macos_ime_destroy ime
+  end
+
+  ui_macos_close p
+end

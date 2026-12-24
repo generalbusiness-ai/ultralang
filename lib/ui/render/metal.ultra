@@ -25,6 +25,7 @@ const _MTL_PX_RGBA8_UNORM = 70
 const _MTL_PX_BGRA8_UNORM = 80
 const _MTL_TEX_USAGE_READ_RT = 5  // ShaderRead (1) | RenderTarget (4)
 const _MTL_PRIM_TRIANGLE = 3
+const _MTL_LOAD_LOAD  = 1
 const _MTL_LOAD_CLEAR = 2
 const _MTL_STORE_STORE = 1
 const _MTL_BLEND_ONE = 1
@@ -50,6 +51,10 @@ struct UiMetalPipelines
   pso_stroke: i64
   pso_glyph:  i64
   pso_image:  i64
+  pso_blur_h: i64
+  pso_blur_v: i64
+  pso_frost:  i64
+  pso_glass:  i64
 end
 
 struct UiMetalRenderer
@@ -109,13 +114,20 @@ struct UiMetalRenderer
   off_tex:          i64
   off_w:            i64
   off_h:            i64
+  // 2-pass separable Gaussian blur scratch textures (RGBA8Unorm)
+  blur_tex_a:       i64
+  blur_tex_b:       i64
+  blur_w:           i64
+  blur_h:           i64
   // 512x512 RGBA8 glyph atlas texture + shelf packer
   atlas_tex:        i64
   atlas_x:          i64
   atlas_y:          i64
   atlas_row_h:      i64
-  // Uploaded external image textures (1-based IDs)
+  // Uploaded external image textures (1-based IDs) + declarative icon atlas cache
   img_textures:     vec
+  icon_keys:        vec // vec<bytes>
+  icon_tex_ids:     vec // vec<i64> (1-based img_textures IDs)
   // Attached CAMetalLayer (optional live window presentation)
   metal_layer:      i64
   // Reusable FFI scratch buffers
@@ -194,6 +206,10 @@ fn __uimtl_build_pipelines (mr:UiMetalRenderer, px_fmt:i64) -> UiMetalPipelines 
   ps.pso_stroke = __uimtl_make_pso mr "stroke_vs" 9 "stroke_fs" 9 px_fmt
   ps.pso_glyph  = __uimtl_make_pso mr "glyph_vs" 8 "glyph_fs" 8 px_fmt
   ps.pso_image  = __uimtl_make_pso mr "image_vs" 8 "image_fs" 8 px_fmt
+  ps.pso_blur_h = __uimtl_make_pso mr "blur_vs" 7 "blur_h_fs" 9 _MTL_PX_RGBA8_UNORM
+  ps.pso_blur_v = __uimtl_make_pso mr "blur_vs" 7 "blur_v_fs" 9 _MTL_PX_RGBA8_UNORM
+  ps.pso_frost  = __uimtl_make_pso mr "quad_vs" 7 "frost_fs" 8 px_fmt
+  ps.pso_glass  = __uimtl_make_pso mr "quad_vs" 7 "glass_fs" 8 px_fmt
   return ps
 end
 
@@ -234,7 +250,10 @@ fn ui_metal_render_open () -> UiMetalRenderer effects(read,write,alloc,io)
   mr.iargs = array i64 8
   mr.fargs = array i64 4
   mr.img_textures = vec_new 8
+  mr.icon_keys    = vec_new 16
+  mr.icon_tex_ids = vec_new 16
   mr.off_tex = 0; mr.off_w = 0; mr.off_h = 0
+  mr.blur_tex_a = 0; mr.blur_tex_b = 0; mr.blur_w = 0; mr.blur_h = 0
   mr.metal_layer = 0
 
   gc = mc.fn_get_class
@@ -319,6 +338,10 @@ fn __uimtl_release_pipes (mc:MetalCtx, ps:UiMetalPipelines) -> i64 effects(read,
   if ps.pso_stroke != 0; metal_release mc ps.pso_stroke; ps.pso_stroke = 0; end
   if ps.pso_glyph  != 0; metal_release mc ps.pso_glyph;  ps.pso_glyph  = 0; end
   if ps.pso_image  != 0; metal_release mc ps.pso_image;  ps.pso_image  = 0; end
+  if ps.pso_blur_h != 0; metal_release mc ps.pso_blur_h; ps.pso_blur_h = 0; end
+  if ps.pso_blur_v != 0; metal_release mc ps.pso_blur_v; ps.pso_blur_v = 0; end
+  if ps.pso_frost  != 0; metal_release mc ps.pso_frost;  ps.pso_frost  = 0; end
+  if ps.pso_glass  != 0; metal_release mc ps.pso_glass;  ps.pso_glass  = 0; end
   return 0
 end
 
@@ -328,8 +351,10 @@ fn ui_metal_render_close (mr:UiMetalRenderer) -> i64 effects(read,write,alloc,io
   if mc != 0
     __uimtl_release_pipes mc mr.pipe_rgba
     __uimtl_release_pipes mc mr.pipe_bgra
-    if mr.off_tex   != 0; metal_release mc mr.off_tex;   mr.off_tex   = 0; end
-    if mr.atlas_tex != 0; metal_release mc mr.atlas_tex; mr.atlas_tex = 0; end
+    if mr.off_tex    != 0; metal_release mc mr.off_tex;    mr.off_tex    = 0; end
+    if mr.blur_tex_a != 0; metal_release mc mr.blur_tex_a; mr.blur_tex_a = 0; end
+    if mr.blur_tex_b != 0; metal_release mc mr.blur_tex_b; mr.blur_tex_b = 0; end
+    if mr.atlas_tex  != 0; metal_release mc mr.atlas_tex;  mr.atlas_tex  = 0; end
     it:vec = mr.img_textures
     ni = vec_len it
     for ii in 0..ni
@@ -485,7 +510,75 @@ fn __uimtl_upload_buf (mc:MetalCtx, b:bytes) -> i64 effects(read,write,alloc,io)
   return __uimtl_upload_raw mc (bytes_ptr b) n
 end
 
+fn __uimtl_ensure_blur_texs (mr:UiMetalRenderer, w:i64, h:i64) -> i64 effects(read,write,alloc,io)
+  if mr == 0 || w <= 0 || h <= 0; return 0; end
+  if mr.blur_tex_a != 0 && mr.blur_tex_b != 0 && mr.blur_w == w && mr.blur_h == h
+    return 1
+  end
+  mc:MetalCtx = mr.mctx
+  if mr.blur_tex_a != 0; metal_release mc mr.blur_tex_a; mr.blur_tex_a = 0; end
+  if mr.blur_tex_b != 0; metal_release mc mr.blur_tex_b; mr.blur_tex_b = 0; end
+  mr.blur_tex_a = __uimtl_create_tex_rgba mr w h
+  mr.blur_tex_b = __uimtl_create_tex_rgba mr w h
+  if mr.blur_tex_a == 0 || mr.blur_tex_b == 0; return 0; end
+  mr.blur_w = w; mr.blur_h = h
+  return 1
+end
+
+fn __uimtl_emit_range (mr:UiMetalRenderer, enc:i64, pipes:UiMetalPipelines, cmd_kind:vec, cmd_off:vec, cmd_cnt:vec, cmd_tex:vec, cmd_ly:vec, want_ly:i64, q_buf:i64, t_buf:i64, i_buf:i64, s_buf:i64, g_buf:i64) -> i64 effects(read,write,alloc,io)
+  mc:MetalCtx = mr.mctx
+  ms = mc.fn_msg_send
+  ncmd = vec_len cmd_kind
+  itexs:vec = mr.img_textures
+  ntex = vec_len itexs
+  for ci in 0..ncmd
+    if want_ly >= 0 && cmd_ly[ci] != want_ly; continue; end
+    ck = cmd_kind[ci]
+    co = cmd_off[ci]
+    cn = cmd_cnt[ci]
+    if ck == 0 && q_buf != 0
+      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_quad)
+      ffi_call(ms, enc, mr.sel_set_vbuf, q_buf, co, 1)
+      ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
+    elif ck == 1 && t_buf != 0
+      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_tri)
+      ffi_call(ms, enc, mr.sel_set_vbuf, t_buf, co, 1)
+      ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 3, cn)
+    elif ck == 2 && i_buf != 0
+      tid = cmd_tex[ci]
+      if tid >= 1 && tid <= ntex && itexs[tid - 1] != 0
+        ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_image)
+        ffi_call(ms, enc, mr.sel_set_vbuf, i_buf, co, 1)
+        ffi_call(ms, enc, mr.sel_set_ftex, itexs[tid - 1], 0)
+        ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
+      end
+    elif ck == 3 && s_buf != 0
+      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_stroke)
+      ffi_call(ms, enc, mr.sel_set_vbuf, s_buf, co, 1)
+      ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
+    elif ck == 4 && g_buf != 0 && mr.atlas_tex != 0
+      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_glyph)
+      ffi_call(ms, enc, mr.sel_set_vbuf, g_buf, co, 1)
+      ffi_call(ms, enc, mr.sel_set_ftex, mr.atlas_tex, 0)
+      ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
+    elif ck == 5 && q_buf != 0 && mr.blur_tex_b != 0 && pipes.pso_frost != 0
+      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_frost)
+      ffi_call(ms, enc, mr.sel_set_vbuf, q_buf, co, 1)
+      ffi_call(ms, enc, mr.sel_set_ftex, mr.blur_tex_b, 0)
+      ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
+    elif ck == 6 && q_buf != 0 && mr.blur_tex_b != 0 && pipes.pso_glass != 0
+      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_glass)
+      ffi_call(ms, enc, mr.sel_set_vbuf, q_buf, co, 1)
+      ffi_call(ms, enc, mr.sel_set_ftex, mr.blur_tex_b, 0)
+      ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
+    end
+  end
+  return 0
+end
+
 // Encode a complete instanced render pass for `fl` targeting `target_tex` (`pipes` must match target pixel format).
+// Automatically runs 2-pass separable Gaussian blur + `MTLLoadActionLoad` composite when any
+// `UI_QUAD_FROST` (max 8/frame) or `UI_QUAD_GLASS` overlay quads are present; zero overhead otherwise.
 // If `present_drawable != 0`, calls `[cb presentDrawable:present_drawable]` before commit.
 fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, pipes:UiMetalPipelines, present_drawable:i64) -> i64 effects(read,write,alloc,io)
   if mr == 0 || fl == 0 || target_tex == 0 || pipes == 0; return UI_ERR_INVALID_ARG; end
@@ -529,36 +622,69 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
   s_raw = __uimtl_radix_pack fl.strokes fl.stroke_count 64 56 active s_cnt s_off
   g_raw = __uimtl_radix_pack fl.glyphs  fl.glyph_count  32 28 active g_cnt g_off
 
-  // Draw command list: (kind: 0=quad,1=tri,2=img,3=stroke,4=glyph, byte_off, count, extra_tex_id)
+  // Draw command list: kind 0=quad,1=tri,2=img,3=stroke,4=glyph,5=frost,6=glass
   cmd_kind = vec_new 32
   cmd_off  = vec_new 32
   cmd_cnt  = vec_new 32
   cmd_tex  = vec_new 32
+  cmd_ly   = vec_new 32
+  has_frost_or_glass = 0
+  frost_emitted = 0
 
   for bk in 0..512
     if active[bk] == 0; continue; end
-    // Exact RFD0033 painter order per band: quad -> tri -> image -> stroke -> glyph
-    if q_cnt[bk] > 0
-      vec_push cmd_kind 0; vec_push cmd_off q_off[bk]; vec_push cmd_cnt q_cnt[bk]; vec_push cmd_tex 0
+    ly = (bk >> 8) & 1
+    // Exact RFD0033 painter order per band: quad(solid/frost/glass) -> tri -> image -> stroke -> glyph
+    if q_cnt[bk] > 0 && q_raw != 0
+      qc = q_cnt[bk]
+      base_qo = q_off[bk]
+      // Check if this band contains any FROST/GLASS quads; fast-batch regular quads when absent
+      any_fg = 0
+      for qi in 0..qc
+        qk = ptr_read_u32 q_raw (base_qo + qi * 80 + 32)
+        if qk == UI_QUAD_FROST || qk == UI_QUAD_GLASS; any_fg = 1; break; end
+      end
+      if any_fg == 0
+        vec_push cmd_kind 0; vec_push cmd_off base_qo; vec_push cmd_cnt qc; vec_push cmd_tex 0; vec_push cmd_ly ly
+      else
+        for qi in 0..qc
+          qoff = base_qo + qi * 80
+          qk = ptr_read_u32 q_raw (qoff + 32)
+          if qk == UI_QUAD_FROST
+            if frost_emitted < UI_MAX_FROST_PER_FRAME
+              vec_push cmd_kind 5; vec_push cmd_off qoff; vec_push cmd_cnt 1; vec_push cmd_tex 0; vec_push cmd_ly 1
+              has_frost_or_glass = 1
+              frost_emitted += 1
+            end
+          elif qk == UI_QUAD_GLASS
+            if frost_emitted < UI_MAX_FROST_PER_FRAME
+              vec_push cmd_kind 6; vec_push cmd_off qoff; vec_push cmd_cnt 1; vec_push cmd_tex 0; vec_push cmd_ly 1
+              has_frost_or_glass = 1
+              frost_emitted += 1
+            end
+          else
+            vec_push cmd_kind 0; vec_push cmd_off qoff; vec_push cmd_cnt 1; vec_push cmd_tex 0; vec_push cmd_ly ly
+          end
+        end
+      end
     end
     if t_cnt[bk] > 0
-      vec_push cmd_kind 1; vec_push cmd_off t_off[bk]; vec_push cmd_cnt t_cnt[bk]; vec_push cmd_tex 0
+      vec_push cmd_kind 1; vec_push cmd_off t_off[bk]; vec_push cmd_cnt t_cnt[bk]; vec_push cmd_tex 0; vec_push cmd_ly ly
     end
     if i_cnt[bk] > 0 && i_raw != 0
-      // Emit packed image instances individually per tex_id within band
       ic = i_cnt[bk]
       base_io = i_off[bk]
       for ii in 0..ic
         ioff = base_io + ii * 64
         tid = ptr_read_u32 i_raw (ioff + 56)
-        vec_push cmd_kind 2; vec_push cmd_off ioff; vec_push cmd_cnt 1; vec_push cmd_tex tid
+        vec_push cmd_kind 2; vec_push cmd_off ioff; vec_push cmd_cnt 1; vec_push cmd_tex tid; vec_push cmd_ly ly
       end
     end
     if s_cnt[bk] > 0
-      vec_push cmd_kind 3; vec_push cmd_off s_off[bk]; vec_push cmd_cnt s_cnt[bk]; vec_push cmd_tex 0
+      vec_push cmd_kind 3; vec_push cmd_off s_off[bk]; vec_push cmd_cnt s_cnt[bk]; vec_push cmd_tex 0; vec_push cmd_ly ly
     end
     if g_cnt[bk] > 0
-      vec_push cmd_kind 4; vec_push cmd_off g_off[bk]; vec_push cmd_cnt g_cnt[bk]; vec_push cmd_tex 0
+      vec_push cmd_kind 4; vec_push cmd_off g_off[bk]; vec_push cmd_cnt g_cnt[bk]; vec_push cmd_tex 0; vec_push cmd_ly ly
     end
   end
 
@@ -568,7 +694,7 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
   s_buf = __uimtl_upload_raw mc s_raw (fl.stroke_count * 64)
   g_buf = __uimtl_upload_raw mc g_raw (fl.glyph_count * 32)
 
-  // 3. Configure MTLRenderPassDescriptor (clear target_tex to fl.clear_rgba)
+  // 3. Configure Pass 1 MTLRenderPassDescriptor (clear target_tex to fl.clear_rgba)
   rpd = ffi_call(ms, mr.cls_pass_desc, mr.sel_pass_desc)
   atts = ffi_call(ms, rpd, mr.sel_color_atts)
   att0 = ffi_call(ms, atts, mr.sel_obj_at_idx, 0)
@@ -585,7 +711,6 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
   fa[3] = f64_bits (f64_from_f32 fl.clear_a)
   ffi_call_fp(ms, ia, 2, fa, 4, 0)
 
-  // 4. Encode all instanced draws into one MTLRenderCommandEncoder
   cb  = ffi_call(ms, mc.queue, mc.sel_cmd_buf)
   enc = ffi_call(ms, cb, mr.sel_render_enc, rpd)
   if cb == 0 || enc == 0
@@ -604,42 +729,61 @@ fn __uimtl_render_pass (mr:UiMetalRenderer, fl:UiFrameBuffers, target_tex:i64, p
   ffi_call(ms, enc, mr.sel_set_fbuf, u_buf, 0, 0)
   ffi_call(ms, enc, mr.sel_set_fbuf, c_buf, 0, 2)
 
-  ncmd = vec_len cmd_kind
-  itexs:vec = mr.img_textures
-  ntex = vec_len itexs
-  for ci in 0..ncmd
-    ck = cmd_kind[ci]
-    co = cmd_off[ci]
-    cn = cmd_cnt[ci]
-    if ck == 0 && q_buf != 0
-      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_quad)
-      ffi_call(ms, enc, mr.sel_set_vbuf, q_buf, co, 1)
-      ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
-    elif ck == 1 && t_buf != 0
-      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_tri)
-      ffi_call(ms, enc, mr.sel_set_vbuf, t_buf, co, 1)
-      ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 3, cn)
-    elif ck == 2 && i_buf != 0
-      tid = cmd_tex[ci]
-      if tid >= 1 && tid <= ntex && itexs[tid - 1] != 0
-        ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_image)
-        ffi_call(ms, enc, mr.sel_set_vbuf, i_buf, co, 1)
-        ffi_call(ms, enc, mr.sel_set_ftex, itexs[tid - 1], 0)
-        ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
-      end
-    elif ck == 3 && s_buf != 0
-      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_stroke)
-      ffi_call(ms, enc, mr.sel_set_vbuf, s_buf, co, 1)
-      ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
-    elif ck == 4 && g_buf != 0 && mr.atlas_tex != 0
-      ffi_call(ms, enc, mr.sel_set_rps, pipes.pso_glyph)
-      ffi_call(ms, enc, mr.sel_set_vbuf, g_buf, co, 1)
-      ffi_call(ms, enc, mr.sel_set_ftex, mr.atlas_tex, 0)
-      ffi_call(ms, enc, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 6, cn)
+  if has_frost_or_glass == 0 || (__uimtl_ensure_blur_texs mr fl.width fl.height) == 0
+    // Fast single-pass path (zero overhead when no frosted/glass overlay quads are present)
+    __uimtl_emit_range mr enc pipes cmd_kind cmd_off cmd_cnt cmd_tex cmd_ly (-1) q_buf t_buf i_buf s_buf g_buf
+    ffi_call(ms, enc, mc.sel_end_enc)
+  else
+    // Pass 1: Render base layer (layer == 0) into target_tex
+    __uimtl_emit_range mr enc pipes cmd_kind cmd_off cmd_cnt cmd_tex cmd_ly 0 q_buf t_buf i_buf s_buf g_buf
+    ffi_call(ms, enc, mc.sel_end_enc)
+
+    // Pass 2: Horizontal 9-tap Gaussian blur (target_tex -> blur_tex_a)
+    rpd_h = ffi_call(ms, mr.cls_pass_desc, mr.sel_pass_desc)
+    ah0 = ffi_call(ms, (ffi_call(ms, rpd_h, mr.sel_color_atts)), mr.sel_obj_at_idx, 0)
+    ffi_call(ms, ah0, mr.sel_set_tex, mr.blur_tex_a)
+    ffi_call(ms, ah0, mr.sel_set_load, _MTL_LOAD_CLEAR)
+    ffi_call(ms, ah0, mr.sel_set_store, _MTL_STORE_STORE)
+    enc_h = ffi_call(ms, cb, mr.sel_render_enc, rpd_h)
+    if enc_h != 0
+      ffi_call(ms, enc_h, mr.sel_set_rps, pipes.pso_blur_h)
+      ffi_call(ms, enc_h, mr.sel_set_fbuf, u_buf, 0, 0)
+      ffi_call(ms, enc_h, mr.sel_set_ftex, target_tex, 0)
+      ffi_call(ms, enc_h, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 3, 1)
+      ffi_call(ms, enc_h, mc.sel_end_enc)
+    end
+
+    // Pass 3: Vertical 9-tap Gaussian blur (blur_tex_a -> blur_tex_b)
+    rpd_v = ffi_call(ms, mr.cls_pass_desc, mr.sel_pass_desc)
+    av0 = ffi_call(ms, (ffi_call(ms, rpd_v, mr.sel_color_atts)), mr.sel_obj_at_idx, 0)
+    ffi_call(ms, av0, mr.sel_set_tex, mr.blur_tex_b)
+    ffi_call(ms, av0, mr.sel_set_load, _MTL_LOAD_CLEAR)
+    ffi_call(ms, av0, mr.sel_set_store, _MTL_STORE_STORE)
+    enc_v = ffi_call(ms, cb, mr.sel_render_enc, rpd_v)
+    if enc_v != 0
+      ffi_call(ms, enc_v, mr.sel_set_rps, pipes.pso_blur_v)
+      ffi_call(ms, enc_v, mr.sel_set_fbuf, u_buf, 0, 0)
+      ffi_call(ms, enc_v, mr.sel_set_ftex, mr.blur_tex_a, 0)
+      ffi_call(ms, enc_v, mr.sel_draw_prim, _MTL_PRIM_TRIANGLE, 0, 3, 1)
+      ffi_call(ms, enc_v, mc.sel_end_enc)
+    end
+
+    // Pass 4: Composite frost/glass quads + overlay layer onto target_tex (MTLLoadActionLoad preserves backdrop!)
+    rpd_o = ffi_call(ms, mr.cls_pass_desc, mr.sel_pass_desc)
+    ao0 = ffi_call(ms, (ffi_call(ms, rpd_o, mr.sel_color_atts)), mr.sel_obj_at_idx, 0)
+    ffi_call(ms, ao0, mr.sel_set_tex, target_tex)
+    ffi_call(ms, ao0, mr.sel_set_load, _MTL_LOAD_LOAD)
+    ffi_call(ms, ao0, mr.sel_set_store, _MTL_STORE_STORE)
+    enc_o = ffi_call(ms, cb, mr.sel_render_enc, rpd_o)
+    if enc_o != 0
+      ffi_call(ms, enc_o, mr.sel_set_vbuf, u_buf, 0, 0)
+      ffi_call(ms, enc_o, mr.sel_set_fbuf, u_buf, 0, 0)
+      ffi_call(ms, enc_o, mr.sel_set_fbuf, c_buf, 0, 2)
+      __uimtl_emit_range mr enc_o pipes cmd_kind cmd_off cmd_cnt cmd_tex cmd_ly 1 q_buf t_buf i_buf s_buf g_buf
+      ffi_call(ms, enc_o, mc.sel_end_enc)
     end
   end
 
-  ffi_call(ms, enc, mc.sel_end_enc)
   if present_drawable != 0
     ffi_call(ms, cb, mr.sel_present_draw, present_drawable)
   end
@@ -792,4 +936,228 @@ fn ui_render_dispatch_offscreen (rb:UiRenderBackend, fl:UiFrameBuffers, out_fb:U
   end
   if rb.fn_render_offscreen == 0; return UI_ERR_UNSUPPORTED; end
   return call_ind rb.fn_render_offscreen rb.ctx fl out_fb
+end
+
+// =============================================================================
+// 4. Declarative `IconRun` Rasterizers (SF Symbols, File Icons, Emoji) & Atlas Cache
+// =============================================================================
+
+// Pure-UltraLang headless deterministic fallback icon rasterizer (`size_px x size_px` RGBA8).
+// Draws crisp anti-aliased white-mask shapes (diamond/star for SF Symbol, page for File, circle for Emoji).
+fn ui_icon_raster_sw (kind:i64, name_p:i64, name_l:i64, size_px:i64, out_fb:UiFramebuffer) -> i64 effects(read,write,alloc)
+  if out_fb == 0 || size_px <= 0; return UI_ERR_INVALID_ARG; end
+  sz = if size_px < 8 then 8 else (if size_px > 128 then 128 else size_px end) end
+  ui_fb_resize out_fb sz sz
+  ui_fb_clear out_fb (ui_rgba 0 0 0 0)
+  cx = sz >> 1
+  cy = sz >> 1
+  r  = (sz * 38) / 100
+  if r < 2; r = 2; end
+  for y in 0..sz
+    for x in 0..sz
+      dx = x - cx
+      dy = y - cy
+      adx = if dx < 0 then (-dx) else dx end
+      ady = if dy < 0 then (-dy) else dy end
+      inside = 0
+      if kind == UI_ICON_FILE
+        // Page silhouette with folded top-right corner
+        if adx <= (r * 8) / 10 && ady <= r
+          if !(dx > (r / 4) && dy < (-(r / 3)) && (dx - dy) > r)
+            inside = 1
+          end
+        end
+      elif kind == UI_ICON_EMOJI
+        // Warm golden circle badge
+        if (dx * dx + dy * dy) <= r * r
+          ui_fb_set_pixel out_fb x y (ui_rgba 250 204 21 255)
+        end
+        continue
+      else
+        // Crisp 4-point star / diamond template mask (tintable white RGBA)
+        if (adx + ady) <= r || (adx <= (r / 3) && ady <= r) || (ady <= (r / 3) && adx <= r)
+          inside = 1
+        end
+      end
+      if inside != 0
+        ui_fb_set_pixel out_fb x y (ui_rgba 255 255 255 255)
+      end
+    end
+  end
+  return UI_OK
+end
+
+// Tinted alpha-over software blit of an icon `UiFramebuffer` into `dst_fb` (matches Metal `image_fs`).
+fn ui_sw_blit_icon (dst_fb:UiFramebuffer, icon_fb:UiFramebuffer, dst_x:i64, dst_y:i64, r:f32, g:f32, b_c:f32, a:f32) -> i64 effects(read,write)
+  if dst_fb == 0 || icon_fb == 0; return UI_ERR_INVALID_ARG; end
+  iw = icon_fb.width; ih = icon_fb.height
+  dw = dst_fb.width;  dh = dst_fb.height
+  tr = f64_from_f32 r; tg = f64_from_f32 g; tb = f64_from_f32 b_c; ta = f64_from_f32 a
+  for iy in 0..ih
+    yy = dst_y + iy
+    if yy < 0 || yy >= dh; continue; end
+    for ix in 0..iw
+      xx = dst_x + ix
+      if xx < 0 || xx >= dw; continue; end
+      sp = ui_fb_get_pixel icon_fb ix iy
+      sa_i = ui_color_a sp
+      if sa_i == 0; continue; end
+      sr = (f64_from_i64 (ui_color_r sp)) * tr
+      sg = (f64_from_i64 (ui_color_g sp)) * tg
+      sb = (f64_from_i64 (ui_color_b sp)) * tb
+      sa = ((f64_from_i64 sa_i) / 255.0) * ta
+      if sa <= 0.0; continue; end
+      if sa > 1.0; sa = 1.0; end
+      dp = ui_fb_get_pixel dst_fb xx yy
+      inv = 1.0 - sa
+      or_i = i64_from_f64 (sr * sa + (f64_from_i64 (ui_color_r dp)) * inv + 0.5)
+      og_i = i64_from_f64 (sg * sa + (f64_from_i64 (ui_color_g dp)) * inv + 0.5)
+      ob_i = i64_from_f64 (sb * sa + (f64_from_i64 (ui_color_b dp)) * inv + 0.5)
+      if or_i > 255; or_i = 255; end; if or_i < 0; or_i = 0; end
+      if og_i > 255; og_i = 255; end; if og_i < 0; og_i = 0; end
+      if ob_i > 255; ob_i = 255; end; if ob_i < 0; ob_i = 0; end
+      ui_fb_set_pixel dst_fb xx yy (ui_rgba or_i og_i ob_i 255)
+    end
+  end
+  return UI_OK
+end
+
+// Live macOS icon rasterizer:
+//   - `UI_ICON_SF_SYMBOL`: `[NSImage imageWithSystemSymbolName:accessibilityDescription:]` (or `imageNamed:`)
+//   - `UI_ICON_FILE`:      `[[NSWorkspace sharedWorkspace] iconForFile:]`
+//   - `UI_ICON_EMOJI`:     CoreText `"AppleColorEmoji"` font draw
+// Falls back cleanly to `ui_icon_raster_sw` when macOS/AppKit is unavailable or symbol lookup fails.
+fn ui_icon_raster_macos (p:UiMacPlatform, kind:i64, name_p:i64, name_l:i64, size_px:i64, out_fb:UiFramebuffer) -> i64 effects(read,write,alloc,io)
+  if out_fb == 0 || size_px <= 0; return UI_ERR_INVALID_ARG; end
+  if p == 0 || p.has_cg == 0 || name_p == 0 || name_l <= 0
+    return ui_icon_raster_sw kind name_p name_l size_px out_fb
+  end
+  sz = if size_px < 8 then 8 else (if size_px > 128 then 128 else size_px end) end
+  ui_fb_resize out_fb sz sz
+  ui_fb_clear out_fb (ui_rgba 0 0 0 0)
+
+  if kind == UI_ICON_EMOJI && p.has_ct != 0
+    f:UiFont = ui_macos_font_open p "AppleColorEmoji" 15 ((f64_from_i64 sz) * 0.78)
+    if f != 0
+      ui_macos_text_draw f out_fb name_p name_l 2.0 ((f64_from_i64 sz) * 0.82) 1.0 1.0 1.0 1.0
+      ui_macos_font_close f
+      // Verify at least 1 pixel rendered; otherwise fall back
+      ink = 0
+      for y in 0..sz
+        for x in 0..sz
+          if (ui_color_a (ui_fb_get_pixel out_fb x y)) > 16; ink += 1; break; end
+        end
+        if ink > 0; break; end
+      end
+      if ink > 0; return UI_OK; end
+    end
+    return ui_icon_raster_sw kind name_p name_l sz out_fb
+  end
+
+  // AppKit NSImage -> CGImageRef -> CGBitmapContext
+  cls_img = ffi_call(p.fn_get_class, "NSImage")
+  if cls_img == 0; return ui_icon_raster_sw kind name_p name_l sz out_fb; end
+
+  pool = ffi_call(p.fn_pool_push)
+  nt = bytes_new (name_l + 1)
+  bytes_push nt name_p name_l
+  bytes_push_u8 nt 0
+  ns_name = ffi_call(p.fn_msg_send, p.cls_nsstring, p.sel_str_utf8, (bytes_ptr nt))
+
+  ns_img = 0
+  if kind == UI_ICON_FILE
+    cls_ws = ffi_call(p.fn_get_class, "NSWorkspace")
+    if cls_ws != 0
+      ws = ffi_call(p.fn_msg_send, cls_ws, (ffi_call(p.fn_reg_sel, "sharedWorkspace")))
+      if ws != 0
+        ns_img = ffi_call(p.fn_msg_send, ws, (ffi_call(p.fn_reg_sel, "iconForFile:")), ns_name)
+      end
+    end
+  else
+    sel_sf = ffi_call(p.fn_reg_sel, "imageWithSystemSymbolName:accessibilityDescription:")
+    ns_img = ffi_call(p.fn_msg_send, cls_img, sel_sf, ns_name, 0)
+    if ns_img == 0
+      sel_nm = ffi_call(p.fn_reg_sel, "imageNamed:")
+      ns_img = ffi_call(p.fn_msg_send, cls_img, sel_nm, ns_name)
+    end
+  end
+
+  drawn = 0
+  if ns_img != 0
+    sel_cgi = ffi_call(p.fn_reg_sel, "CGImageForProposedRect:context:hints:")
+    cg_img = ffi_call(p.fn_msg_send, ns_img, sel_cgi, 0, 0, 0)
+    if cg_img != 0 && p.fn_cg_bmp_create != 0 && p.fn_cg_ctx_draw_img != 0
+      ctx = ffi_call(p.fn_cg_bmp_create, (bytes_ptr out_fb.pixels), sz, sz, 8, out_fb.stride, p.cg_colorspace, 0x4001)
+      if ctx != 0
+        ia = p.iargs; fa = p.fargs
+        ia[0] = ctx
+        ia[1] = cg_img
+        fa[0] = f64_bits 0.0
+        fa[1] = f64_bits 0.0
+        fa[2] = f64_bits (f64_from_i64 sz)
+        fa[3] = f64_bits (f64_from_i64 sz)
+        ffi_call_fp(p.fn_cg_ctx_draw_img, ia, 2, fa, 4, 0)
+        ffi_call(p.fn_cg_ctx_release, ctx)
+        drawn = 1
+      end
+    end
+  end
+  ffi_call(p.fn_pool_pop, pool)
+
+  if drawn == 0
+    return ui_icon_raster_sw kind name_p name_l sz out_fb
+  end
+
+  // Normalize SF Symbol template alpha mask to white-with-alpha so Metal & SW tint identically
+  if kind == UI_ICON_SF_SYMBOL
+    px:bytes = out_fb.pixels
+    tot = out_fb.stride * sz
+    i = 0
+    while i + 4 <= tot
+      al = px[i + 3] & 255
+      if al > 0
+        px[i]     = 255
+        px[i + 1] = 255
+        px[i + 2] = 255
+      end
+      i += 4
+    end
+  end
+  return UI_OK
+end
+
+// Look up or rasterize + cache an icon `MTLTexture` by `(kind, name, size_px)`, then push a tinted `UiImageInst`.
+// Returns the 1-based cached `tex_id` (> 0 on success, 0 on failure).
+fn ui_metal_atlas_push_icon (mr:UiMetalRenderer, fl:UiFrameBuffers, p:UiMacPlatform, kind:i64, name_p:i64, name_l:i64, dst_x:f32, dst_y:f32, size_px:i64, r:f32, g:f32, b_c:f32, a:f32, layer:i64, band:i64, clip_ix:i64) -> i64 effects(read,write,alloc,io)
+  if mr == 0 || fl == 0 || name_p == 0 || name_l <= 0 || size_px <= 0; return 0; end
+  // Build deterministic cache key: [kind:u8][size_px:u16][name bytes]
+  k = bytes_new (name_l + 3)
+  bytes_push_u8 k (kind & 255)
+  bytes_push_u8 k (size_px & 255)
+  bytes_push_u8 k ((size_px >> 8) & 255)
+  bytes_push k name_p name_l
+  kp = bytes_ptr k; kl = bytes_len k
+
+  tid = 0
+  n = vec_len mr.icon_keys
+  for i in 0..n
+    ek:bytes = mr.icon_keys[i]
+    if (bytes_len ek) == kl && (mem_eq (bytes_ptr ek) kp kl) != 0
+      tid = mr.icon_tex_ids[i]
+      break
+    end
+  end
+
+  if tid == 0
+    tmp:UiFramebuffer = ui_fb_new size_px size_px
+    ui_icon_raster_macos p kind name_p name_l size_px tmp
+    tid = ui_metal_image_upload mr tmp
+    if tid <= 0; return 0; end
+    vec_push mr.icon_keys k
+    vec_push mr.icon_tex_ids tid
+  end
+
+  sf = f32_from_i64 size_px
+  ui_frame_push_image_tinted fl dst_x dst_y sf sf 0.0f32 0.0f32 1.0f32 1.0f32 r g b_c a tid layer band clip_ix
+  return tid
 end

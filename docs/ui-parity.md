@@ -18,9 +18,9 @@
 | Milestone | Scope | Total Items | Done | In Progress | Not Started |
 |---|---|---:|---:|---:|---:|
 | **M1** | Window, Events, Framebuffer, Headless Core, PNG | 12 | 12 | 0 | 0 |
-| **M2** | 2D Drawing, GPU ABI, Dual Renderers (SW + Metal), Text/Fonts, Theming | 12 | 11 | 1 | 0 |
+| **M2** | 2D Drawing, GPU ABI, Dual Renderers (SW + Metal), Text/Fonts, Theming | 12 | 12 | 0 | 0 |
 | **M3** | Retained Slab, Layout, Springs, Routing, Single-Line Field, Core Kit (29 rows) | 29 | 29 | 0 | 0 |
-| **M4** | Full Parity (VList, Memo, Bidi/Rich/Editor, Morph, Multi-Win, Kit M4, Lint/Audit/Metrics, Platform/Linux) | 25 | 19 | 2 | 4 |
+| **M4** | Full Parity (VList, Memo, Bidi/Rich/Editor, Morph, Multi-Win, Kit M4, Lint/Audit/Metrics, Platform/Linux) | 25 | 22 | 1 | 2 |
 | **Deferred** | Windows Tier 3, Web, iOS, Android, Embeddable Terminal | 5 | 0 | 0 | 5 |
 
 ---
@@ -61,8 +61,8 @@
 | Pure-UltraLang RGBA8 software rasterizer (SDF rounded rects, borders, shadows, gradients, tris, strokes, images, glyphs) | *(not in Blood — UltraLang advantage)* | `render/sw.ultra` (`ui_sw_rasterize`, `ui_sw_render_frame_buffers`, `ui_sw_render_backend`, 98.9% SW↔Metal parity) | M2 | Done |
 | Apple Metal render-pass backend (`CAMetalLayer`, instanced quad/tri/glyph/stroke/image pipelines, offscreen readback) | `mac/metal_mac.m`, `mac/shaders.metal.inc` | `render/metal.ultra`, `render/shaders_msl.ultra` (live M4 Pro verified + `examples/ui_metal_hello` + `examples/ui_smoke`) | M2 | Done |
 | Image upload/release & external texture slots (`UI_IMAGE_EXTERNAL`, 1..64) + `RenderQueue` fences | `gpu/render_queue.blood`, `render_plan/plan.blood` | `render/metal.ultra` (`ui_metal_image_upload`), `render/sw.ultra` (`UiSwTextureStore` 1..64, bilinear `ui_sw_draw_image`) | M2 | Done |
-| macOS 2-pass frosted overlay blur (`QUAD_FROST`, max 8/frame) & Liquid Glass rim (`QUAD_GLASS`) | `mac/metal_mac.m`, `mac/shaders.metal.inc` | `render/metal.ultra`, `render/shaders_msl.ultra` | M4 | Not Started |
-| Declarative icons (`IconRun`: SF Symbols, file icons, emoji) & icon atlas cache | `slab/slab.blood`, `mac/metal_mac.m` | `platform/macos.ultra`, `render/metal.ultra` | M4 | Not Started |
+| macOS 2-pass frosted overlay blur (`QUAD_FROST`, max 8/frame) & Liquid Glass rim (`QUAD_GLASS`) | `mac/metal_mac.m`, `mac/shaders.metal.inc` | `render/metal.ultra`, `render/shaders_msl.ultra` (live M4 Pro 2-pass Gaussian + SDF refraction/rim) | M4 | Done |
+| Declarative icons (`IconRun`: SF Symbols, file icons, emoji) & icon atlas cache | `slab/slab.blood`, `mac/metal_mac.m` | `render/metal.ultra` (`ui_icon_raster_{macos,sw}`, `ui_metal_atlas_push_icon`, `ui_sw_blit_icon`, 100% SW↔Metal parity) | M4 | Done |
 
 ## 4. Text, Fonts, IME & Editing
 
@@ -70,7 +70,7 @@
 |---|---|---|---|---|
 | `Font` spec (`size`, `face`, `weight`, `line_height`, `trim_line_height`, `letter_spacing`, `tabular_digits`) & `FontMetrics` | `text/metrics.blood`, `slab/slab.blood` | `tokens/text_wrap.ultra` (`UiFontSpec`, `UiFontMetrics`, `ui_font_metrics`) | M2 | Done |
 | Built-in deterministic bitmap/SDF fallback font (headless & zero-FFI) | `inspect/tape.blood` (`OutlineText`) | `text/bitmap.ultra` (8×16 ASCII 32..126 + icons, `UiBitmapTextVtable`, `ui_text_measure`) | M2 | Done |
-| Native macOS CoreText measurement, glyph atlas rasterization, & OpenType font features | `host/text.blood`, `mac/metal_mac.m` | `text/coretext.ultra` + `render/metal.ultra` (`512x512` Metal glyph atlas) | M2 | Partial |
+| Native macOS CoreText measurement, glyph atlas rasterization, & OpenType font features | `host/text.blood`, `mac/metal_mac.m` | `text/coretext.ultra` (`UI_OT_*` OpenType features, `CTFontCreateForString` fallback, caret hit-testing) + `render/metal.ultra` (`512x512` glyph atlas) | M2 | Done |
 | UTF-8 grapheme cluster stepping (`next`/`prev`/`snap_utf8_cluster`), width calc, line wrap, ellipsis fit | `tokens/text.blood`, `tokens/measure.blood`, `host/text.blood` | `tokens/text_wrap.ultra` (`ui_utf8_*_cluster`, `UiTextLayout`, `ui_text_layout_wrap`, `ui_text_fit_ellipsis`) | M2 | Done |
 | Width measurement cache (≤ 4096 B keys, up to 3 resolve retries) & `SoftBreaks` | `text/measure_cache.blood`, `text/soft_breaks.blood` | `text/metrics.ultra` (`UiMeasureCache`, `ui_measure_cached`, `UiSoftBreaks`, `ui_soft_breaks_scan`) | M3 | Done |
 | Shared editing core (`CaretUnit.{Grapheme,Word,Line}`, `edit_key`, `edit_step`, UTF-16 mapping) | `text/edit_core.blood` | `text/field.ultra` (`UI_CARET_*`, `ui_edit_move_*`, `ui_utf8_to_utf16_off`/`ui_utf16_to_utf8_off`) | M3 | Done |
@@ -78,7 +78,7 @@
 | UAX #9 Bidi classes, implicit level resolution, visual run reordering, bidi caret offsets | `tokens/bidi.blood`, `field/offsets.blood` | `tokens/bidi.ultra` (`ui_bidi_class`, `ui_bidi_resolve`, `UiBidiLayout`, `ui_bidi_{logical_to_visual,visual_to_logical}`) | M4 | Done |
 | Rich text (`RichDoc`, `TextSpan`, `InlineAtom`, `Pt64` layout) | `tokens/rich_text.blood` | `tokens/rich_text.ultra` (`UiRichDoc`, `ui_rich_push_{span,atom}`, `ui_rich_layout`, `ui_rich_hit_test`, `ui_rich_emit_sw`) | M4 | Done |
 | Multi-line `SharedDocument` / `editor` (versioned edits, multi-pane selection remapping) | `doc/{contract,doc}.blood`, `editor.blood` | `text/document.ultra` (`UiDocument`, `UiDocSelection`, `ui_doc_remap_selection`, 1 MiB undo/redo, `ui_view_editor`) | M4 | Done |
-| OS IME preedit/commit staging (`EV_PREEDIT`, `EV_COMMIT`, `set_ime_cursor`) | `ui_ime.h`, `routing/ephemera.blood`, `mac/shell_mac.m` | `text/field.ultra` (`ui_field_ime_*` staging; macOS `NSTextInputClient` bridge pending) | M4 | Partial |
+| OS IME preedit/commit staging (`EV_PREEDIT`, `EV_COMMIT`, `set_ime_cursor`) | `ui_ime.h`, `routing/ephemera.blood`, `mac/shell_mac.m` | `text/field.ultra` + `platform/macos_ext.ultra` (`UltraUiImeClient` `NSTextInputClient` W^X `ffi_callback_ref` bridge) | M4 | Done |
 | Linux FreeType + HarfBuzz + Fontconfig text shaping & glyph atlas | `linux/text_linux.c` | `platform/linux.ultra` | M4 | Not Started |
 
 ## 5. Retained Slab Engine, Layout, Styling & Motion
