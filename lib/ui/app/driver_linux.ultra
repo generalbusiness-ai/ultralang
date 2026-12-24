@@ -1,11 +1,16 @@
-// UltraLang UI Toolkit — Multi-Window Linux X11 Platform Driver Adapter (`lib/ui/app/driver_linux.ultra`, RFD0033 M4)
+// UltraLang UI Toolkit — Multi-Window Linux Platform Driver Adapter (`lib/ui/app/driver_linux.ultra`, RFD0033 M4)
 // Bridges `UiRunner` (`lib/ui/app/runner.ultra`) onto Linux X11 (`lib/ui/platform/linux.ultra`)
-// without modifying `platform/linux.ultra`.
+// and Wayland (`lib/ui/platform/linux_wayland.ultra`) with Vulkan 1.0/1.1 GPU presentation as the
+// default path when available (`lib/ui/render/scene_vulkan.ultra`), falling back seamlessly to
+// software rasterization (`ui_scene_render_sw` + X11 MIT-SHM/XPutImage or Wayland `wl_shm`).
 //
-// Supports BOTH:
-//   - Live X11 (`ui_linux_runner_new`, fails closed returning 0 when libX11 / DISPLAY unavailable)
-//   - Injectable `UiX11MockOps` (`ui_linux_runner_new_with_ops`) for deterministic headless
-//     multi-window testing on macOS, Linux, and CI without an X server!
+// Mirrors `lib/ui/app/driver_macos.ultra`:
+//   - Default: Vulkan GPU (`VK_KHR_xlib_surface` on X11, `VK_KHR_wayland_surface` on Wayland)
+//     when `ui_scene_vk_available() != 0`, with automatic fail-safe fallback to SW.
+//   - CLI flag: `--renderer sw|vulkan` parsed via `ui_linux_runner_parse_renderer_flag()`.
+//   - Counters: `presented_cnt`, `gpu_presents_cnt`, `sw_presents_cnt`.
+//   - Mockable: `ui_linux_runner_new_with_ops` (pure X11 SW mock) and
+//     `ui_linux_runner_new_with_vk_ops` (pure X11 + Vulkan mock) for deterministic headless tests.
 
 use ui/core
 use ui/event
@@ -13,36 +18,138 @@ use ui/framebuffer
 use ui/app/scene
 use ui/app/runner
 use ui/platform/linux
+use ui/platform/linux_wayland
+use ui/render/vulkan
+use ui/render/scene_vulkan
+
+const UI_LINUX_RENDERER_AUTO   = 0 // prefer Vulkan GPU when available, else SW fallback
+const UI_LINUX_RENDERER_SW     = 1 // force pure software rasterizer (`sw.ultra`)
+const UI_LINUX_RENDERER_VULKAN = 2 // request Vulkan GPU (falls back to SW if unavailable)
 
 struct UiLinuxRunner
-  plat:          UiLinuxPlatform
-  runner:        UiRunner
-  win_ids:       vec      // parallel i64 win_id
-  lin_wins:      vec      // parallel UiLinuxWindow
-  presented_cnt: i64
+  plat:             UiLinuxPlatform
+  wl_plat:          UiWaylandPlatform
+  runner:           UiRunner
+  win_ids:          vec      // parallel i64 win_id
+  lin_wins:         vec      // parallel UiLinuxWindow (0 for Wayland windows)
+  wl_wins:          vec      // parallel UiWaylandWindow (0 for X11 windows)
+  vk_swps:          vec      // parallel UiVulkanSwapchain (0 if SW fallback)
+  vk_ctx:           UiVulkanCtx
+  vk_bridge:        UiSceneVulkanBridge
+  renderer_mode:    i64      // UI_LINUX_RENDERER_*
+  use_vulkan:       i64      // 1 = Vulkan GPU active, 0 = SW fallback
+  presented_cnt:    i64
+  gpu_presents_cnt: i64
+  sw_presents_cnt:  i64
 end
 
-fn ui_linux_runner_new_with_ops (ops: UiX11MockOps) -> UiLinuxRunner effects(read,write,alloc)
-  p = ui_linux_open_with_ops ops
-  if p == 0; return 0; end
+// Parse `--renderer sw|vulkan` from CLI arguments; returns `UI_LINUX_RENDERER_AUTO` if absent.
+fn ui_linux_runner_parse_renderer_flag () -> i64 effects(read,io)
+  ac = arg_count
+  ai = 0
+  while ai < ac
+    ap = arg_ptr ai
+    al = arg_len ai
+    if al == 10 && (mem_eq ap "--renderer" 10) != 0 && (ai + 1) < ac
+      ai += 1
+      vp = arg_ptr ai
+      vl = arg_len ai
+      if vl == 2 && (mem_eq vp "sw" 2) != 0
+        return UI_LINUX_RENDERER_SW
+      elif vl == 6 && (mem_eq vp "vulkan" 6) != 0
+        return UI_LINUX_RENDERER_VULKAN
+      end
+    end
+    ai += 1
+  end
+  return UI_LINUX_RENDERER_AUTO
+end
+
+fn __lr_init_base (p:UiLinuxPlatform, wp:UiWaylandPlatform, mode:i64) -> UiLinuxRunner effects(read,write,alloc)
   lr = alloc UiLinuxRunner
-  lr.plat          = p
-  lr.runner        = ui_runner_new 0
-  lr.win_ids       = vec_new 8
-  lr.lin_wins      = vec_new 8
-  lr.presented_cnt = 0
+  lr.plat             = p
+  lr.wl_plat          = wp
+  lr.runner           = ui_runner_new 0
+  lr.win_ids          = vec_new 8
+  lr.lin_wins         = vec_new 8
+  lr.wl_wins          = vec_new 8
+  lr.vk_swps          = vec_new 8
+  lr.vk_ctx           = 0
+  lr.vk_bridge        = 0
+  lr.renderer_mode    = mode
+  lr.use_vulkan       = 0
+  lr.presented_cnt    = 0
+  lr.gpu_presents_cnt = 0
+  lr.sw_presents_cnt  = 0
   return lr
 end
 
-fn ui_linux_runner_new () -> UiLinuxRunner effects(read,write,alloc,io)
+fn __lr_attach_live_vulkan (lr:UiLinuxRunner, need_wayland:i64) -> i64 effects(read,write,alloc,io)
+  if lr == 0 || lr.renderer_mode == UI_LINUX_RENDERER_SW; return 0; end
+  if (ui_scene_vk_available) == 0; return 0; end
+  vk:UiVulkanCtx = ui_vk_open
+  if vk == 0; return 0; end
+  surf_ok = if need_wayland != 0 then vk.has_wayland_ext else vk.has_xlib_ext end
+  if surf_ok != 0 && vk.has_swapchain_ext != 0
+    br:UiSceneVulkanBridge = ui_scene_vk_open vk UI_SCENE_VK_TEXT_BITMAP 1.0f32
+    if br != 0
+      lr.vk_ctx     = vk
+      lr.vk_bridge  = br
+      lr.use_vulkan = 1
+      return 1
+    end
+  end
+  ui_vk_close vk
+  return 0
+end
+
+// Pure mock X11 runner (SW mode, `effects(read,write,alloc)`, preserves headless unit tests).
+fn ui_linux_runner_new_with_ops (ops: UiX11MockOps) -> UiLinuxRunner effects(read,write,alloc)
+  p = ui_linux_open_with_ops ops
+  if p == 0; return 0; end
+  return __lr_init_base p 0 UI_LINUX_RENDERER_SW
+end
+
+// Pure mock X11 + Vulkan runner for deterministic headless GPU default / SW fallback tests.
+fn ui_linux_runner_new_with_vk_ops (x_ops: UiX11MockOps, vk_ops: UiVulkanMockOps, mode: i64) -> UiLinuxRunner effects(read,write,alloc)
+  p = ui_linux_open_with_ops x_ops
+  if p == 0; return 0; end
+  lr = __lr_init_base p 0 mode
+  if mode != UI_LINUX_RENDERER_SW && vk_ops != 0
+    vk = ui_vk_open_with_ops vk_ops
+    if vk != 0
+      br = ui_scene_vk_open vk UI_SCENE_VK_TEXT_BITMAP 1.0f32
+      if br != 0
+        lr.vk_ctx     = vk
+        lr.vk_bridge  = br
+        lr.use_vulkan = 1
+      end
+    end
+  end
+  return lr
+end
+
+// Open a live Linux X11 runner with explicit renderer mode (`UI_LINUX_RENDERER_*`).
+fn ui_linux_runner_new_with_renderer (mode: i64) -> UiLinuxRunner effects(read,write,alloc,io)
   p = ui_linux_open
   if p == 0; return 0; end
-  lr = alloc UiLinuxRunner
-  lr.plat          = p
-  lr.runner        = ui_runner_new 0
-  lr.win_ids       = vec_new 8
-  lr.lin_wins      = vec_new 8
-  lr.presented_cnt = 0
+  lr = __lr_init_base p 0 mode
+  __lr_attach_live_vulkan lr 0
+  return lr
+end
+
+// Open a live Linux X11 runner (defaults to Vulkan GPU when available, respects `--renderer sw|vulkan`).
+fn ui_linux_runner_new () -> UiLinuxRunner effects(read,write,alloc,io)
+  mode = ui_linux_runner_parse_renderer_flag
+  return ui_linux_runner_new_with_renderer mode
+end
+
+// Open a live Linux Wayland runner (defaults to Vulkan `VK_KHR_wayland_surface` when available, else `wl_shm` SW).
+fn ui_linux_runner_new_wayland (mode: i64) -> UiLinuxRunner effects(read,write,alloc,io,state)
+  wp = ui_wayland_open
+  if wp == 0; return 0; end
+  lr = __lr_init_base 0 wp mode
+  __lr_attach_live_vulkan lr 1
   return lr
 end
 
@@ -63,13 +170,41 @@ fn ui_linux_runner_window (lr: UiLinuxRunner, win_id: i64) -> UiLinuxWindow effe
 end
 
 fn ui_linux_runner_open_window (lr: UiLinuxRunner, title_p: i64, title_l: i64, w: i64, h: i64, resizable: i64) -> i64 effects(read,write,alloc,io)
-  if lr == 0 || lr.plat == 0; return 0; end
-  lw = ui_linux_window_create lr.plat title_p title_l w h resizable
-  if lw == 0; return 0; end
-  wid = ui_runner_open_window lr.runner title_p title_l w h
-  vec_push lr.win_ids wid
-  vec_push lr.lin_wins lw
-  return wid
+  if lr == 0; return 0; end
+  if lr.plat != 0
+    lw = ui_linux_window_create lr.plat title_p title_l w h resizable
+    if lw == 0; return 0; end
+    wid = ui_runner_open_window lr.runner title_p title_l w h
+    swp:UiVulkanSwapchain = 0
+    if lr.use_vulkan != 0 && lr.vk_ctx != 0
+      surf = ui_vk_surface_create_xlib lr.vk_ctx lr.plat.display lw.xwin
+      if surf != 0
+        swp = ui_vk_swapchain_create lr.vk_ctx surf w h
+      end
+    end
+    vec_push lr.win_ids wid
+    vec_push lr.lin_wins lw
+    vec_push lr.wl_wins 0
+    vec_push lr.vk_swps swp
+    return wid
+  elif lr.wl_plat != 0
+    ww = ui_wayland_window_create lr.wl_plat title_p title_l w h resizable
+    if ww == 0; return 0; end
+    wid = ui_runner_open_window lr.runner title_p title_l w h
+    swp:UiVulkanSwapchain = 0
+    if lr.use_vulkan != 0 && lr.vk_ctx != 0
+      surf = ui_vk_surface_create_wayland lr.vk_ctx lr.wl_plat.display ww.wl_surface
+      if surf != 0
+        swp = ui_vk_swapchain_create lr.vk_ctx surf w h
+      end
+    end
+    vec_push lr.win_ids wid
+    vec_push lr.lin_wins 0
+    vec_push lr.wl_wins ww
+    vec_push lr.vk_swps swp
+    return wid
+  end
+  return 0
 end
 
 fn ui_linux_runner_set_title (lr: UiLinuxRunner, win_id: i64, title_p: i64, title_l: i64) -> i64 effects(read,write,alloc)
@@ -77,60 +212,110 @@ fn ui_linux_runner_set_title (lr: UiLinuxRunner, win_id: i64, title_p: i64, titl
   return ui_runner_set_title lr.runner win_id title_p title_l
 end
 
+fn __lr_destroy_slot_resources (lr: UiLinuxRunner, idx: i64) -> i64 effects(read,write,alloc,io)
+  swps:vec = lr.vk_swps
+  swp:UiVulkanSwapchain = swps[idx]
+  if swp != 0 && lr.vk_ctx != 0
+    ui_vk_swapchain_destroy lr.vk_ctx swp
+    swps[idx] = 0
+  end
+  lws:vec = lr.lin_wins
+  lw:UiLinuxWindow = lws[idx]
+  if lw != 0
+    ui_linux_window_destroy lw
+    lws[idx] = 0
+  end
+  wws:vec = lr.wl_wins
+  ww:UiWaylandWindow = wws[idx]
+  if ww != 0
+    ui_wayland_window_destroy ww
+    wws[idx] = 0
+  end
+  return 0
+end
+
 fn ui_linux_runner_close_window (lr: UiLinuxRunner, win_id: i64) -> i64 effects(read,write,alloc,io)
   if lr == 0; return 0; end
   idx = __lr_find_idx lr win_id
   if idx >= 0
-    lws:vec = lr.lin_wins
-    lw:UiLinuxWindow = lws[idx]
-    if lw != 0
-      ui_linux_window_destroy lw
-      lws[idx] = 0
-    end
+    __lr_destroy_slot_resources lr idx
   end
   return ui_runner_close_window lr.runner win_id
 end
 
-// Pump X11 events for all alive windows into `UiRunner`, then run `ui_runner_step`.
+// Pump X11 or Wayland events for all alive windows into `UiRunner`, then run `ui_runner_step`.
 fn ui_linux_runner_step (lr: UiLinuxRunner, dt_ms: i64) -> i64 effects(read,write,alloc,io)
   if lr == 0; return 0; end
   ids:vec = lr.win_ids
   lws:vec = lr.lin_wins
+  wws:vec = lr.wl_wins
   n = vec_len ids
   for i in 0..n
-    lw:UiLinuxWindow = lws[i]
-    if lw == 0; continue; end
     slot = ui_runner_find_window lr.runner ids[i]
     if slot == 0; continue; end
-    ui_linux_poll_events lw slot.pending_events
-    if lw.closed != 0
-      ui_event_queue_push slot.pending_events (ui_event_new UI_EVT_CLOSE)
+    lw:UiLinuxWindow = lws[i]
+    if lw != 0
+      ui_linux_poll_events lw slot.pending_events
+      if lw.closed != 0
+        ui_event_queue_push slot.pending_events (ui_event_new UI_EVT_CLOSE)
+      end
+    end
+    ww:UiWaylandWindow = wws[i]
+    if ww != 0
+      ui_wayland_poll_events ww slot.pending_events
+      if ww.closed != 0
+        ui_event_queue_push slot.pending_events (ui_event_new UI_EVT_CLOSE)
+      end
     end
   end
   ev_n = ui_runner_step lr.runner dt_ms
   for i in 0..n
-    lw:UiLinuxWindow = lws[i]
-    if lw != 0 && (ui_runner_find_window lr.runner ids[i]) == 0
-      ui_linux_window_destroy lw
-      lws[i] = 0
+    if (lws[i] != 0 || wws[i] != 0) && (ui_runner_find_window lr.runner ids[i]) == 0
+      __lr_destroy_slot_resources lr i
     end
   end
   return ev_n
 end
 
-// Render every dirty window's `UiScene` and present via `ui_linux_present` (RGBA->BGRA XPutImage).
+// Render every dirty window's `UiScene` via Vulkan GPU by default (`ui_scene_present_vk`),
+// with automatic fail-safe SW fallback (`ui_linux_present` / `ui_wayland_present`).
 fn ui_linux_runner_present_all (lr: UiLinuxRunner) -> i64 effects(read,write,alloc,io)
   if lr == 0; return 0; end
-  ids:vec = lr.win_ids
-  lws:vec = lr.lin_wins
+  ids:vec  = lr.win_ids
+  lws:vec  = lr.lin_wins
+  wws:vec  = lr.wl_wins
+  swps:vec = lr.vk_swps
   presented = 0
   for i in 0..(vec_len ids)
-    lw:UiLinuxWindow = lws[i]
-    if lw == 0; continue; end
+    lw:UiLinuxWindow   = lws[i]
+    ww:UiWaylandWindow = wws[i]
+    if lw == 0 && ww == 0; continue; end
     slot = ui_runner_find_window lr.runner ids[i]
     if slot == 0 || slot.dirty == 0; continue; end
-    ui_scene_render_sw slot.scene
-    ui_linux_present lw slot.scene.fb
+
+    swp:UiVulkanSwapchain = if lr.use_vulkan != 0 then swps[i] else 0 end
+    mode = 0
+    if lw != 0
+      mode = ui_scene_present_vk lr.vk_ctx lr.vk_bridge swp lw slot.scene
+    elif ww != 0
+      if (ui_render_backend_select 0 lr.vk_ctx) == UI_RENDER_BACKEND_VULKAN && lr.vk_bridge != 0 && swp != 0
+        if (ui_scene_vk_present_swapchain lr.vk_bridge swp slot.scene) == UI_VK_OK
+          mode = 1
+        end
+      end
+      if mode == 0
+        ui_scene_render_sw slot.scene
+        if (ui_wayland_present ww slot.scene.fb) == 0
+          mode = 2
+        end
+      end
+    end
+
+    if mode == 1
+      lr.gpu_presents_cnt = lr.gpu_presents_cnt + 1
+    elif mode == 2
+      lr.sw_presents_cnt = lr.sw_presents_cnt + 1
+    end
     slot.dirty = 0
     slot.frames_drawn = slot.frames_drawn + 1
     lr.presented_cnt = lr.presented_cnt + 1
@@ -156,17 +341,24 @@ end
 fn ui_linux_runner_free (lr: UiLinuxRunner) -> i64 effects(read,write,alloc,io)
   if lr == 0; return 0; end
   ids:vec = lr.win_ids
-  lws:vec = lr.lin_wins
   for i in 0..(vec_len ids)
-    lw:UiLinuxWindow = lws[i]
-    if lw != 0
-      ui_linux_window_destroy lw
-      lws[i] = 0
-    end
+    __lr_destroy_slot_resources lr i
+  end
+  if lr.vk_bridge != 0
+    ui_scene_vk_close lr.vk_bridge
+    lr.vk_bridge = 0
+  end
+  if lr.vk_ctx != 0
+    ui_vk_close lr.vk_ctx
+    lr.vk_ctx = 0
   end
   if lr.plat != 0
     ui_linux_close lr.plat
     lr.plat = 0
+  end
+  if lr.wl_plat != 0
+    ui_wayland_close lr.wl_plat
+    lr.wl_plat = 0
   end
   return 1
 end

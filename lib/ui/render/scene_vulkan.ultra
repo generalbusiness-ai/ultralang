@@ -1,0 +1,322 @@
+// UltraLang UI Toolkit: `UiScene` -> Linux Vulkan 2D GPU Renderer Bridge (`ui/render/scene_vulkan`, RFD0033 M4)
+//
+// 100% pure UltraLang (zero C shims, `ext:0`). Translates ANY retained `UiScene` (`sc.dl`: quads,
+// rounded borders, clips, strokes, Beziers, triangles, circles, textures, text, and local
+// `UiPaintMarks`) directly into `UiFrameBuffers` and renders on Linux Vulkan 1.0/1.1 GPU at 1x or
+// 2x HiDPI — with ZERO SW intermediate rasterization, ZERO full-frame upload, and ZERO steady-state
+// warm-frame heap allocations!
+//
+// Mirrors `lib/ui/render/scene_metal.ultra`:
+//   - `UI_SCENE_VK_TEXT_BITMAP (0)`: uploads the exact 95-char 8x16 bitmap font (`160x108` with
+//     1px gutter) once into `vk.atlas_tex` for >= 98% pixel-exact SW <-> Vulkan parity and zero
+//     warm-frame allocations.
+//   - Overlay layers (`UI_LAYER_OVERLAY`): emitted in exact ascending painter order after all
+//     `UI_LAYER_BASE` draws in the single color-attachment Vulkan render pass (matching `sw.ultra`
+//     1:1). Multi-pass 2-pass Gaussian backdrop frost/Liquid Glass blur requires a separate
+//     offscreen ping-pong blur pass + backdrop copy and is documented for future Vulkan M5 work.
+
+use ui/core
+use ui/caps
+use ui/framebuffer
+use ui/gpu_abi
+use ui/text/bitmap
+use ui/render/sw
+use ui/app/scene
+use ui/platform/linux
+use ui/render/vulkan
+
+const UI_SCENE_VK_TEXT_BITMAP = 0
+
+// 16 cols x 6 rows of 8x16 glyphs with 1px gutter -> cell = 10x18 -> 160x108 px
+const _SVB_CELL_W = 10
+const _SVB_CELL_H = 18
+const _SVB_BMP_W  = 160
+const _SVB_BMP_H  = 108
+
+struct UiSceneVulkanBridge
+  vk:              UiVulkanCtx
+  fl:              UiFrameBuffers // reused across frames (zero steady-state allocations)
+  text_mode:       i64
+  scale:           f32
+  bmp_atlas_ready: i64
+  // Cache of uploaded SW texture IDs (1..64) -> Vulkan `tex_id` (1..64)
+  tex_map:         i64[]
+  // Telemetry counters
+  frames_rendered: i64
+  last_quads:      i64
+  last_glyphs:     i64
+  last_strokes:    i64
+  last_tris:       i64
+  last_images:     i64
+end
+
+fn __svb_u8_f32 (v:i64) -> f32 effects(pure)
+  return (f32_from_i64 (v & 255)) / 255.0f32
+end
+
+// Probe whether Vulkan is available for `UiScene` GPU presentation on this host.
+fn ui_scene_vk_available () -> i64 effects(read,write,alloc,io)
+  return ui_vk_available
+end
+
+// Open a `UiSceneVulkanBridge` wrapping a live or mock `UiVulkanCtx`.
+fn ui_scene_vk_open (vk:UiVulkanCtx, text_mode:i64, scale:f32) -> UiSceneVulkanBridge effects(read,write,alloc)
+  if vk == 0 || vk.device == 0; return 0; end
+  sc = if scale >= 1.0f32 then scale else 1.0f32 end
+  br = alloc UiSceneVulkanBridge
+  br.vk              = vk
+  br.fl              = ui_frame_buffers_new 640 420
+  br.text_mode       = text_mode
+  br.scale           = sc
+  br.bmp_atlas_ready = 0
+  tm = array i64 65
+  for i in 0..65; tm[i] = 0; end
+  br.tex_map         = tm
+  br.frames_rendered = 0
+  br.last_quads      = 0
+  br.last_glyphs     = 0
+  br.last_strokes    = 0
+  br.last_tris       = 0
+  br.last_images     = 0
+  return br
+end
+
+fn ui_scene_vk_close (br:UiSceneVulkanBridge) -> i64 effects(read,write)
+  if br == 0; return 0; end
+  br.vk = 0
+  br.bmp_atlas_ready = 0
+  return 0
+end
+
+// Upload the exact 95-char 8x16 bitmap font (`32..126`) once into `vk.atlas_tex` (1px gutters).
+fn __svb_ensure_bitmap_atlas (br:UiSceneVulkanBridge) -> i64 effects(read,write,alloc,io)
+  if br == 0 || br.vk == 0; return 0; end
+  if br.bmp_atlas_ready != 0; return 1; end
+  fb:UiFramebuffer = ui_fb_new _SVB_BMP_W _SVB_BMP_H
+  ui_fb_clear fb (ui_rgba 0 0 0 0)
+  white = ui_rgba 255 255 255 255
+  for gi in 0..95
+    ch  = 32 + gi
+    col = gi & 15
+    row = gi >> 4
+    bx  = col * _SVB_CELL_W + 1
+    by  = row * _SVB_CELL_H + 1
+    for py in 0..16
+      for px in 0..8
+        if (ui_bitmap_glyph_pixel ch px py) != 0
+          ui_fb_set_pixel fb (bx + px) (by + py) white
+        end
+      end
+    end
+  end
+  if (ui_vk_atlas_upload br.vk (bytes_ptr fb.pixels) _SVB_BMP_W _SVB_BMP_H) != UI_VK_OK
+    return 0
+  end
+  br.bmp_atlas_ready = 1
+  return 1
+end
+
+fn __svb_emit_bitmap_text (br:UiSceneVulkanBridge, fl:UiFrameBuffers, tp:i64, tlen:i64, x:i64, y:i64, fscale:i64, rgba:i64, layer:i64, band:i64, clip_ix:i64) -> i64 effects(read,write,alloc,io)
+  if (__svb_ensure_bitmap_atlas br) == 0 || tp == 0 || tlen <= 0; return 0; end
+  sc = if fscale > 0 then fscale else 1 end
+  rf = __svb_u8_f32 (ui_color_r rgba)
+  gf = __svb_u8_f32 (ui_color_g rgba)
+  bf = __svb_u8_f32 (ui_color_b rgba)
+  af = __svb_u8_f32 (ui_color_a rgba)
+  inv_w = 1.0f32 / (f32_from_i64 _SVB_BMP_W)
+  inv_h = 1.0f32 / (f32_from_i64 _SVB_BMP_H)
+  gwf = f32_from_i64 (8 * sc)
+  ghf = f32_from_i64 (16 * sc)
+  uw  = 8.0f32 * inv_w
+  vh  = 16.0f32 * inv_h
+  for i in 0..tlen
+    ch = ptr_read_u8 tp i
+    if ch > 32 && ch <= 126
+      gi  = ch - 32
+      col = gi & 15
+      row = gi >> 4
+      u0  = (f32_from_i64 (col * _SVB_CELL_W + 1)) * inv_w
+      v0  = (f32_from_i64 (row * _SVB_CELL_H + 1)) * inv_h
+      ui_frame_push_glyph fl (f32_from_i64 (x + i * 8 * sc)) (f32_from_i64 y) gwf ghf u0 v0 uw vh rf gf bf af layer band clip_ix
+    end
+  end
+  return tlen
+end
+
+// Translate a laid-out `UiScene` (`sc.dl` + `sc.marks`) directly into `br.fl` (`UiFrameBuffers`)
+// with zero SW intermediate rasterization and zero steady-state warm-frame heap allocations.
+fn ui_scene_vk_encode (br:UiSceneVulkanBridge, sc:UiScene) -> i64 effects(read,write,alloc,io)
+  if br == 0 || sc == 0; return UI_VK_ERR_INVALID_ARG; end
+  th = ui_scene_theme sc
+  ui_build_draw_list sc.ui sc.dl th.bg
+
+  dl:UiSwDrawList = sc.dl
+  fl:UiFrameBuffers = br.fl
+  ui_frame_buffers_clear fl sc.width sc.height (__svb_u8_f32 (ui_color_r th.bg)) (__svb_u8_f32 (ui_color_g th.bg)) (__svb_u8_f32 (ui_color_b th.bg)) (__svb_u8_f32 (ui_color_a th.bg))
+  fl.scale = br.scale
+
+  // 1. Copy deduplicated rounded-rect clips 1:1
+  cx_v:vec = dl.clip_x; cy_v:vec = dl.clip_y; cw_v:vec = dl.clip_w; ch_v:vec = dl.clip_h; cr_v:vec = dl.clip_r
+  for ci in 0..(dl.clip_cnt)
+    rf = f32_from_i64 cr_v[ci]
+    ui_frame_push_clip fl (f32_from_i64 cx_v[ci]) (f32_from_i64 cy_v[ci]) (f32_from_i64 cw_v[ci]) (f32_from_i64 ch_v[ci]) rf rf rf rf
+  end
+
+  // 2. Translate every UI_CMD_* in `sc.dl` in exact SW bucket/emission order!
+  //    Within each layer (0=base, 1=overlay), bump `cur_bd` whenever a quad/shape follows
+  //    foreground text/strokes so overlays (toasts, popovers, menus) always paint strictly above.
+  kd_v:vec = dl.cmd_kind; cl_v:vec = dl.cmd_clip_ix
+  x0_v:vec = dl.cmd_x0; y0_v:vec = dl.cmd_y0; x1_v:vec = dl.cmd_x1; y1_v:vec = dl.cmd_y1
+  x2_v:vec = dl.cmd_x2; y2_v:vec = dl.cmd_y2
+  c1_v:vec = dl.cmd_color; c2_v:vec = dl.cmd_color2
+  a0_v:vec = dl.cmd_aux0; a1_v:vec = dl.cmd_aux1; a2_v:vec = dl.cmd_aux2
+  bh_v:vec = dl.band_head; cn_v:vec = dl.cmd_next
+  decl:UiDecl = sc.ui.decl
+  tbuf:bytes = decl.text_buf
+  tbuf_p = bytes_ptr tbuf
+  tbuf_n = bytes_len tbuf
+
+  for ly_it in 0..2
+    cur_bd = 0
+    saw_fg = 0
+    for sw_bd in 0..256
+      idx = bh_v[(ly_it * 256) + sw_bd]
+      while idx >= 0
+        k = kd_v[idx]
+        ly = ly_it
+        cix = cl_v[idx]
+        col = c1_v[idx]; col2 = c2_v[idx]
+        if (k == UI_CMD_QUAD || k == UI_CMD_CIRCLE || k == UI_CMD_IMAGE || k == UI_CMD_TRI) && saw_fg != 0
+          if cur_bd < 248; cur_bd += 1; end
+          saw_fg = 0
+        end
+        bd = cur_bd
+        if k == UI_CMD_QUAD
+          x = x0_v[idx]; y = y0_v[idx]; w = x1_v[idx]; h = y1_v[idx]
+          rad = x2_v[idx]; bw = y2_v[idx]
+          ui_frame_push_quad_styled fl (f32_from_i64 x) (f32_from_i64 y) (f32_from_i64 w) (f32_from_i64 h) (f32_from_i64 rad) UI_QUAD_SOLID (f32_from_i64 bw) (__svb_u8_f32 (ui_color_r col2)) (__svb_u8_f32 (ui_color_g col2)) (__svb_u8_f32 (ui_color_b col2)) (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) (__svb_u8_f32 (ui_color_a col)) 0.0f32 0.0f32 0.0f32 0.0f32 ly bd cix
+        elif k == UI_CMD_TEXT
+          toff = a0_v[idx]; tlen = a1_v[idx]; fsc = a2_v[idx]
+          if tlen > 0 && toff >= 0 && (toff + tlen) <= tbuf_n
+            __svb_emit_bitmap_text br fl (tbuf_p + toff) tlen x0_v[idx] y0_v[idx] fsc col ly bd cix
+            saw_fg = 1
+          end
+        elif k == UI_CMD_STROKE
+          x0 = x0_v[idx]; y0 = y0_v[idx]; x1 = x1_v[idx]; y1 = y1_v[idx]
+          sw = if a0_v[idx] > 0 then a0_v[idx] else 1 end
+          mx = ((f32_from_i64 x0) + (f32_from_i64 x1)) * 0.5f32
+          my = ((f32_from_i64 y0) + (f32_from_i64 y1)) * 0.5f32
+          ui_frame_push_stroke fl (f32_from_i64 x0) (f32_from_i64 y0) mx my (f32_from_i64 x1) (f32_from_i64 y1) (f32_from_i64 sw) 1.0f32 (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) (__svb_u8_f32 (ui_color_a col)) ly bd cix
+          saw_fg = 1
+        elif k == UI_CMD_BEZIER
+          sw = if a0_v[idx] > 0 then a0_v[idx] else 1 end
+          ft = if a2_v[idx] > 0 then a2_v[idx] else 1 end
+          ui_frame_push_stroke fl (f32_from_i64 x0_v[idx]) (f32_from_i64 y0_v[idx]) (f32_from_i64 x1_v[idx]) (f32_from_i64 y1_v[idx]) (f32_from_i64 x2_v[idx]) (f32_from_i64 y2_v[idx]) (f32_from_i64 sw) (f32_from_i64 ft) (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) (__svb_u8_f32 (ui_color_a col)) ly bd cix
+          saw_fg = 1
+        elif k == UI_CMD_TRI
+          ui_frame_push_tri fl (f32_from_i64 x0_v[idx]) (f32_from_i64 y0_v[idx]) (f32_from_i64 x1_v[idx]) (f32_from_i64 y1_v[idx]) (f32_from_i64 x2_v[idx]) (f32_from_i64 y2_v[idx]) (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) (__svb_u8_f32 (ui_color_a col)) ly bd cix
+        elif k == UI_CMD_CIRCLE
+          cx = x0_v[idx]; cy = y0_v[idx]; r = x1_v[idx]; bw = y1_v[idx]
+          if r > 0
+            fa = if bw > 0 then 0.0f32 else (__svb_u8_f32 (ui_color_a col)) end
+            ui_frame_push_quad_styled fl (f32_from_i64 (cx - r)) (f32_from_i64 (cy - r)) (f32_from_i64 (r * 2)) (f32_from_i64 (r * 2)) (f32_from_i64 r) UI_QUAD_SOLID (f32_from_i64 bw) (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) fa 0.0f32 0.0f32 0.0f32 0.0f32 ly bd cix
+          end
+        elif k == UI_CMD_IMAGE
+          sw_tid = a0_v[idx]
+          if sw_tid > 0 && sw_tid <= 64 && sc.tex_store != 0
+            vtid = br.tex_map[sw_tid]
+            if vtid == 0
+              img_fb:UiFramebuffer = ui_sw_tex_get sc.tex_store sw_tid
+              if img_fb != 0 && (ui_vk_texture_upload br.vk sw_tid (bytes_ptr img_fb.pixels) img_fb.width img_fb.height) == UI_VK_OK
+                br.tex_map[sw_tid] = sw_tid
+                vtid = sw_tid
+              end
+            end
+            if vtid > 0
+              u0 = (f32_from_i64 ((x2_v[idx] >> 16) & 65535)) / 1024.0f32
+              v0 = (f32_from_i64 (x2_v[idx] & 65535)) / 1024.0f32
+              u1 = (f32_from_i64 ((y2_v[idx] >> 16) & 65535)) / 1024.0f32
+              v1 = (f32_from_i64 (y2_v[idx] & 65535)) / 1024.0f32
+              ui_frame_push_image_tinted fl (f32_from_i64 x0_v[idx]) (f32_from_i64 y0_v[idx]) (f32_from_i64 x1_v[idx]) (f32_from_i64 y1_v[idx]) u0 v0 u1 v1 (__svb_u8_f32 (ui_color_r col)) (__svb_u8_f32 (ui_color_g col)) (__svb_u8_f32 (ui_color_b col)) (__svb_u8_f32 (ui_color_a col)) vtid ly bd cix
+            end
+          end
+        end
+        idx = cn_v[idx]
+      end
+    end
+  end
+
+  // 3. Apply local UiPaintMarks (band 250..251)
+  pm = sc.marks
+  if pm != 0 && pm.count > 0
+    pk:vec = pm.kind; px:vec = pm.x; py:vec = pm.y; pw:vec = pm.w; ph:vec = pm.h
+    pr:vec = pm.radius; pc:vec = pm.rgba; pto:vec = pm.txt_off; ptl:vec = pm.txt_len
+    ptp = bytes_ptr pm.txt_buf
+    for i in 0..(pm.count)
+      c = pc[i]
+      if pk[i] == UI_PAINT_RECT
+        ui_frame_push_quad fl (f32_from_i64 px[i]) (f32_from_i64 py[i]) (f32_from_i64 pw[i]) (f32_from_i64 ph[i]) (f32_from_i64 pr[i]) (__svb_u8_f32 (ui_color_r c)) (__svb_u8_f32 (ui_color_g c)) (__svb_u8_f32 (ui_color_b c)) (__svb_u8_f32 (ui_color_a c)) 0 250 (-1)
+      elif pk[i] == UI_PAINT_TEXT && ptl[i] > 0
+        __svb_emit_bitmap_text br fl (ptp + pto[i]) ptl[i] px[i] py[i] 1 c 0 251 (-1)
+      end
+    end
+  end
+
+  br.last_quads   = fl.quad_count
+  br.last_glyphs  = fl.glyph_count
+  br.last_strokes = fl.stroke_count
+  br.last_tris    = fl.tri_count
+  br.last_images  = fl.image_count
+  return UI_VK_OK
+end
+
+// Render `sc` through Linux Vulkan offscreen and read back physical RGBA8 pixels into `out_fb`.
+fn ui_scene_vk_render_offscreen (br:UiSceneVulkanBridge, sc:UiScene, out_fb:UiFramebuffer) -> i64 effects(read,write,alloc,io)
+  if br == 0 || sc == 0 || out_fb == 0; return UI_VK_ERR_INVALID_ARG; end
+  rc = ui_scene_vk_encode br sc
+  if rc != UI_VK_OK; return rc; end
+  rc = ui_vk_render_offscreen br.vk br.fl out_fb
+  if rc == UI_VK_OK; br.frames_rendered = br.frames_rendered + 1; end
+  return rc
+end
+
+// Render `sc` on Linux Vulkan GPU without CPU readback (zero steady-state warm allocations).
+fn ui_scene_vk_render_gpu_only (br:UiSceneVulkanBridge, sc:UiScene) -> i64 effects(read,write,alloc,io)
+  if br == 0 || sc == 0; return UI_VK_ERR_INVALID_ARG; end
+  rc = ui_scene_vk_encode br sc
+  if rc != UI_VK_OK; return rc; end
+  rc = ui_vk_render_gpu_only br.vk br.fl
+  if rc == UI_VK_OK; br.frames_rendered = br.frames_rendered + 1; end
+  return rc
+end
+
+// Render `sc` directly into a live X11 or Wayland `UiVulkanSwapchain` (no SW rasterization!).
+fn ui_scene_vk_present_swapchain (br:UiSceneVulkanBridge, swp:UiVulkanSwapchain, sc:UiScene) -> i64 effects(read,write,alloc,io)
+  if br == 0 || swp == 0 || sc == 0; return UI_VK_ERR_INVALID_ARG; end
+  rc = ui_scene_vk_encode br sc
+  if rc != UI_VK_OK; return rc; end
+  rc = ui_vk_present_frame br.vk swp br.fl
+  if rc == UI_VK_OK; br.frames_rendered = br.frames_rendered + 1; end
+  return rc
+end
+
+// Default Linux GPU presentation helper for `UiScene` (mirrors macOS `ui_scene_present_gpu`):
+// Uses Vulkan GPU swapchain when `ui_render_backend_select` picks Vulkan and swapchain is live;
+// automatically falls back to SW (`ui_scene_render_sw` + `ui_linux_present`) when unavailable.
+// Returns `1` if presented via Vulkan GPU, `2` if presented via SW fallback, `<= 0` on error.
+fn ui_scene_present_vk (vk:UiVulkanCtx, br:UiSceneVulkanBridge, swp:UiVulkanSwapchain, win:UiLinuxWindow, sc:UiScene) -> i64 effects(read,write,alloc,io)
+  if sc == 0; return UI_VK_ERR_INVALID_ARG; end
+  if (ui_render_backend_select 0 vk) == UI_RENDER_BACKEND_VULKAN && br != 0 && swp != 0
+    if (ui_scene_vk_present_swapchain br swp sc) == UI_VK_OK
+      return 1
+    end
+  end
+  // Automatic fail-safe SW fallback
+  if win != 0
+    ui_scene_render_sw sc
+    if (ui_linux_present win sc.fb) == 0
+      return 2
+    end
+  end
+  return UI_VK_ERR_RENDER
+end

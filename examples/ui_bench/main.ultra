@@ -35,6 +35,8 @@ use ui/app/runner
 use ui/platform/macos
 use ui/render/metal
 use ui/render/scene_metal
+use ui/render/vulkan
+use ui/render/scene_vulkan
 
 const _BK_SW     = 0
 const _BK_METAL  = 1
@@ -358,7 +360,7 @@ end
 
 // Probe bump-allocator byte delta around a warm loop:
 // Measures `stride = probe_b - probe_a` for an empty interval, then `delta = (after - before) - stride`.
-fn __bench_single (scene_id:i64, backend_id:i64, scale:i64, n_runs:i64, n_frames:i64, mac_p:UiMacPlatform, mr:UiMetalRenderer) -> BenchRow effects(read,write,alloc,io,trap)
+fn __bench_single (scene_id:i64, backend_id:i64, scale:i64, n_runs:i64, n_frames:i64, mac_p:UiMacPlatform, mr:UiMetalRenderer, vk:UiVulkanCtx) -> BenchRow effects(read,write,alloc,io,trap)
   row = alloc BenchRow
   if scene_id == 0;     row.scene = __ub_str "kit8" 4
   elif scene_id == 1;   row.scene = __ub_str "gallery_dark" 12
@@ -366,7 +368,7 @@ fn __bench_single (scene_id:i64, backend_id:i64, scale:i64, n_runs:i64, n_frames
   elif scene_id == 3;   row.scene = __ub_str "todo" 4
   else                  row.scene = __ub_str "runner_2win" 11
   end
-  row.backend = if backend_id == _BK_METAL then (__ub_str "metal" 5) else (__ub_str "sw" 2) end
+  row.backend = if backend_id == _BK_METAL then (__ub_str "metal" 5) elif backend_id == _BK_VULKAN then (__ub_str "vulkan" 6) else (__ub_str "sw" 2) end
   row.scale   = scale
 
   // Setup persistent scene state once
@@ -389,15 +391,19 @@ fn __bench_single (scene_id:i64, backend_id:i64, scale:i64, n_runs:i64, n_frames
   end
 
   br:UiSceneMetalBridge = 0
+  vbr:UiSceneVulkanBridge = 0
   mtl_fb:UiFramebuffer = 0
   if backend_id == _BK_METAL
     // Give each independent benchmark row a clean glyph atlas slice (no cross-scene atlas leakage)
     mr.atlas_x = 1; mr.atlas_y = 1; mr.atlas_row_h = 0
     br = ui_scene_metal_open mac_p mr UI_SCENE_METAL_TEXT_CORETEXT (f32_from_i64 scale)
     mtl_fb = ui_fb_new 1 1
+  elif backend_id == _BK_VULKAN
+    vbr = ui_scene_vk_open vk UI_SCENE_VK_TEXT_BITMAP (f32_from_i64 scale)
+    mtl_fb = ui_fb_new 1 1
   end
 
-  // Build scene once + warm up (10 frames SW; 20 frames Metal to settle GPU P-state, CoreText atlas & MTLBuffer ring)
+  // Build scene once + warm up (10 frames SW/Vulkan; 20 frames Metal to settle GPU P-state, atlas & buffer ring)
   n_warm = if backend_id == _BK_METAL then 20 else 10 end
   for w in 0..n_warm
     if scene_id == 0;             __build_kit8 sc1 st_k
@@ -412,6 +418,11 @@ fn __bench_single (scene_id:i64, backend_id:i64, scale:i64, n_runs:i64, n_frames
       if sc2 != 0
         ui_scene_metal_encode br sc2
         ui_metal_render_gpu_only mr br.fl
+      end
+    elif backend_id == _BK_VULKAN
+      ui_scene_vk_render_gpu_only vbr sc1
+      if sc2 != 0
+        ui_scene_vk_render_gpu_only vbr sc2
       end
     else
       ui_scene_render_sw sc1
@@ -449,6 +460,11 @@ fn __bench_single (scene_id:i64, backend_id:i64, scale:i64, n_runs:i64, n_frames
           ui_scene_metal_encode br sc2
           ui_metal_render_gpu_only mr br.fl
         end
+      elif backend_id == _BK_VULKAN
+        ui_scene_vk_render_gpu_only vbr sc1
+        if sc2 != 0
+          ui_scene_vk_render_gpu_only vbr sc2
+        end
       else
         ui_scene_render_sw sc1
         if sc2 != 0; ui_scene_render_sw sc2; end
@@ -482,6 +498,10 @@ fn __bench_single (scene_id:i64, backend_id:i64, scale:i64, n_runs:i64, n_frames
     ui_scene_metal_render_offscreen br sc1 mtl_fb
     row.blake3 = blake3_bytes_hex mtl_fb.pixels
     ui_scene_metal_close br
+  elif backend_id == _BK_VULKAN
+    ui_scene_vk_render_offscreen vbr sc1 mtl_fb
+    row.blake3 = blake3_bytes_hex mtl_fb.pixels
+    ui_scene_vk_close vbr
   else
     row.blake3 = blake3_bytes_hex sc1.fb.pixels
   end
@@ -702,11 +722,6 @@ fn main () -> i64 effects(read,write,alloc,io,trap)
     ai += 1
   end
 
-  if want_vk != 0
-    println "ui_bench: vulkan backend hook ready (awaiting Vulkan renderer)"
-    return 0
-  end
-
   has_mtl = if want_mtl != 0 && (ui_macos_available) != 0 && (metal_available) != 0 then 1 else 0 end
   mac_p:UiMacPlatform = 0
   mr:UiMetalRenderer = 0
@@ -716,33 +731,59 @@ fn main () -> i64 effects(read,write,alloc,io,trap)
     if mac_p == 0 || mr == 0; has_mtl = 0; end
   end
 
+  has_vk = if want_vk != 0 && (ui_scene_vk_available) != 0 then 1 else 0 end
+  vk_ctx:UiVulkanCtx = 0
+  if has_vk != 0
+    vk_ctx = ui_vk_open
+    if vk_ctx == 0; has_vk = 0; end
+  end
+  if want_vk != 0 && has_vk == 0
+    println "ui_bench: vulkan backend unavailable on this host (libvulkan.so.1 / ICD missing)"
+    return 0
+  end
+
   rows = vec_new 16
   println "| Scene | Backend | Scale | Median (us) | p95 (us) | Min (us) | Max (us) | FPS | Alloc B/f | FrameAllocs | BLAKE3 (12) |"
   println "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"
 
   for sid in 0..5
     if want_sw != 0 && want_s1 != 0
-      r:BenchRow = __bench_single sid _BK_SW 1 n_runs n_frames 0 0
+      r:BenchRow = __bench_single sid _BK_SW 1 n_runs n_frames 0 0 0
       vec_push rows r
       h12 = bytes_new 12; bytes_push h12 (bytes_ptr r.blake3) 12
       println "| {r.scene} | {r.backend} | {r.scale}x | {r.median_us} | {r.p95_us} | {r.min_us} | {r.max_us} | {r.fps} | {r.alloc_bytes} | {r.frame_allocs} | {h12} |"
     end
     if has_mtl != 0
       if want_s1 != 0
-        r1:BenchRow = __bench_single sid _BK_METAL 1 n_runs n_frames mac_p mr
+        r1:BenchRow = __bench_single sid _BK_METAL 1 n_runs n_frames mac_p mr 0
         vec_push rows r1
         h12 = bytes_new 12; bytes_push h12 (bytes_ptr r1.blake3) 12
         println "| {r1.scene} | {r1.backend} | {r1.scale}x | {r1.median_us} | {r1.p95_us} | {r1.min_us} | {r1.max_us} | {r1.fps} | {r1.alloc_bytes} | {r1.frame_allocs} | {h12} |"
       end
       if want_s2 != 0
-        r2:BenchRow = __bench_single sid _BK_METAL 2 n_runs n_frames mac_p mr
+        r2:BenchRow = __bench_single sid _BK_METAL 2 n_runs n_frames mac_p mr 0
         vec_push rows r2
         h12 = bytes_new 12; bytes_push h12 (bytes_ptr r2.blake3) 12
         println "| {r2.scene} | {r2.backend} | {r2.scale}x | {r2.median_us} | {r2.p95_us} | {r2.min_us} | {r2.max_us} | {r2.fps} | {r2.alloc_bytes} | {r2.frame_allocs} | {h12} |"
       end
     end
+    if has_vk != 0
+      if want_s1 != 0
+        rv1:BenchRow = __bench_single sid _BK_VULKAN 1 n_runs n_frames 0 0 vk_ctx
+        vec_push rows rv1
+        h12 = bytes_new 12; bytes_push h12 (bytes_ptr rv1.blake3) 12
+        println "| {rv1.scene} | {rv1.backend} | {rv1.scale}x | {rv1.median_us} | {rv1.p95_us} | {rv1.min_us} | {rv1.max_us} | {rv1.fps} | {rv1.alloc_bytes} | {rv1.frame_allocs} | {h12} |"
+      end
+      if want_s2 != 0
+        rv2:BenchRow = __bench_single sid _BK_VULKAN 2 n_runs n_frames 0 0 vk_ctx
+        vec_push rows rv2
+        h12 = bytes_new 12; bytes_push h12 (bytes_ptr rv2.blake3) 12
+        println "| {rv2.scene} | {rv2.backend} | {rv2.scale}x | {rv2.median_us} | {rv2.p95_us} | {rv2.min_us} | {rv2.max_us} | {rv2.fps} | {rv2.alloc_bytes} | {rv2.frame_allocs} | {h12} |"
+      end
+    end
   end
 
+  if vk_ctx != 0; ui_vk_close vk_ctx; end
   if mr != 0; ui_metal_render_close mr; end
   if mac_p != 0; ui_macos_close mac_p; end
 

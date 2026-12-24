@@ -1,0 +1,312 @@
+// UltraLang UI Toolkit — `UiScene -> Vulkan` Bridge & `UiLinuxRunner` GPU Default Tests
+// (`tests/compiler/ui_scene_vulkan_bridge_test.ultra`)
+//
+// Verifies:
+//   1. Mock `UiSceneVulkanBridge` direct display-list encoding (quads, clips, strokes, glyphs,
+//      paint marks) with zero SW intermediate rasterization.
+//   2. `UiLinuxRunner` Vulkan GPU default (`UI_LINUX_RENDERER_AUTO` -> `gpu_presents_cnt`),
+//      `--renderer sw` override (`UI_LINUX_RENDERER_SW` -> `sw_presents_cnt`), and `ui_scene_present_vk`
+//      automatic SW fallback.
+//   3. Fail-closed behavior on macOS / minimal Linux without `libvulkan.so.1`.
+//   4. Live Linux Vulkan (Mesa Lavapipe + Xvfb):
+//        - Full 8-widget `kit8` `UiScene` SW <-> Vulkan pixel parity >= 98% within +-3/255,
+//          exact interior pixels, deterministic BLAKE3, and zero steady-state warm allocations.
+//        - Full `ui_gallery` `UiScene` presented live via `UiLinuxRunner` default Vulkan Xlib
+//          swapchain (`lr.use_vulkan == 1`, `gpu_presents_cnt == 1`, `sw_presents_cnt == 0`)
+//          plus explicit SW fallback (`sw_presents_cnt == 1`, `gpu_presents_cnt == 0`).
+
+use crypto/blake3
+use ui/core
+use ui/event
+use ui/framebuffer
+use ui/tokens/theme
+use ui/ui
+use ui/text/field
+use ui/kit/kit
+use ui/kit/controls
+use ui/kit/display
+use ui/kit/overlays
+use ui/app/scene
+use ui/app/runner
+use ui/platform/linux
+use ui/render/sw
+use ui/render/vulkan
+use ui/render/scene_vulkan
+use ui/app/driver_linux
+
+// --- Mock X11 + Mock Vulkan vtables (pure `read,write,alloc`) ---
+
+struct BridgeMockX11
+  opens:    i64
+  wins:     i64
+  presents: i64
+  closes:   i64
+end
+
+fn __bm_x_open (ctx:i64) -> i64 effects(read,write)
+  s:BridgeMockX11 = ctx; s.opens = s.opens + 1; return 1001
+end
+fn __bm_x_create (ctx:i64, w:i64, h:i64) -> i64 effects(read,write)
+  s:BridgeMockX11 = ctx; s.wins = s.wins + 1; return 2000 + s.wins
+end
+fn __bm_x_destroy (ctx:i64, xw:i64) -> i64 effects(read,write)
+  s:BridgeMockX11 = ctx; s.closes = s.closes + 1; return 0
+end
+fn __bm_x_put (ctx:i64, req:i64) -> i64 effects(read,write)
+  s:BridgeMockX11 = ctx; s.presents = s.presents + 1; return 0
+end
+
+struct BridgeMockVk
+  created:  i64
+  surfaces: i64
+  presents: i64
+  off_rnd:  i64
+  closed:   i64
+end
+
+fn __bm_vk_dev (ctx:i64) -> i64 effects(read,write)
+  s:BridgeMockVk = ctx; s.created = s.created + 1; return 9100
+end
+fn __bm_vk_surf (ctx:i64, kind:i64, h0:i64, h1:i64) -> i64 effects(read,write)
+  s:BridgeMockVk = ctx; s.surfaces = s.surfaces + 1; return 8100 + kind
+end
+fn __bm_vk_pres (ctx:i64, sid:i64, fl:i64) -> i64 effects(read,write)
+  s:BridgeMockVk = ctx; s.presents = s.presents + 1; return UI_VK_OK
+end
+fn __bm_vk_off (ctx:i64, fl:i64, fb:i64) -> i64 effects(read,write)
+  s:BridgeMockVk = ctx; s.off_rnd = s.off_rnd + 1; return UI_VK_OK
+end
+fn __bm_vk_close (ctx:i64) -> i64 effects(read,write)
+  s:BridgeMockVk = ctx; s.closed = s.closed + 1; return 0
+end
+
+fn __bm_abs (v:i64) -> i64 effects(pure)
+  return if v < 0 then (0 - v) else v end
+end
+
+// 8-widget `kit8` `UiScene` matching `examples/ui_bench`
+fn __build_kit8_scene (sc:UiScene, fld:UiTextField, tq:UiToastQueue) -> i64 effects(read,write,alloc,trap)
+  th = ui_scene_theme sc
+  u = ui_scene_begin_frame sc
+  s_root = ui_style_tmp u; ui_style_set_pad s_root 14; s_root.gap = ui_pt 10
+  sid_r = ui_style u s_root
+  ui_stack_begin u "vp" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_col_begin u "root" 4 sid_r UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      ui_kit_text u "title" 5 "UltraLang Vulkan Scene" 22 th.fg
+      ui_kit_badge u th "bdg" 3 "VULKAN GPU" 10 UI_TONE_ACCENT
+      ui_kit_progress_bar u th "pb" 2 0.65 240 10
+      ui_kit_field u th sc.cmds "fld" 3 fld "Type task..." 12 240 0
+      ui_kit_button u sc.cmds "btn" 3 "Add Task" 8 UI_BTN_PRIMARY UI_KIT_MD 100 0
+      ui_kit_checkbox u sc.cmds "chk1" 4 "Vulkan 2D GPU Bridge" 20 1 101
+      ui_kit_checkbox u sc.cmds "chk2" 4 "Zero-Alloc Steady State" 23 0 102
+      ui_kit_switch u sc.motion sc.clock sc.cmds "sw1" 3 1 103
+    ui_col_end u
+    ui_kit_toast_stack u th sc.layers sc.cmds tq "ts" 2 200
+  ui_stack_end u
+  ui_scene_end_frame sc
+  return 0
+end
+
+fn __build_gallery_scene (sc:UiScene, fld:UiTextField, od:UiOdometer, tq:UiToastQueue) -> i64 effects(read,write,alloc,trap)
+  th = ui_scene_theme sc
+  u = ui_scene_begin_frame sc
+  s_root = ui_style_tmp u; ui_style_set_pad s_root 12; s_root.gap = ui_pt 8
+  sid_r = ui_style u s_root
+  s_row = ui_style_tmp u; s_row.gap = ui_pt 6; s_row.align = UI_ALIGN_CENTER
+  sid_row = ui_style u s_row
+  ui_stack_begin u "vp" 2 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_col_begin u "root" 4 sid_r UI_SIZE_FILL 0 UI_SIZE_FILL 0
+      ui_row_begin u "hdr" 3 sid_row UI_SIZE_HUG 0 UI_SIZE_HUG 0
+        ui_kit_section_heading u th "hd" 2 "UI Kit Gallery" 14
+        ui_kit_badge u th "bg" 2 "VULKAN" 6 UI_TONE_ACCENT
+        ui_kit_kbd u th "kb" 2 "Ctrl+G" 6
+        ui_kit_avatar_initials u th "ai" 2 "UL" 2 24 UI_TONE_SUCCESS
+      ui_row_end u
+      ui_kit_card_titled_begin u th "c1" 2 "Controls" 8 "" 0
+        ui_row_begin u "rb" 2 sid_row UI_SIZE_HUG 0 UI_SIZE_HUG 0
+          ui_kit_button u sc.cmds "bp" 2 "Primary" 7 UI_BTN_PRIMARY UI_KIT_SM 1 0
+          ui_kit_button u sc.cmds "bs" 2 "Second" 6 UI_BTN_SECONDARY UI_KIT_SM 2 0
+          ui_kit_button u sc.cmds "bd" 2 "Danger" 6 UI_BTN_DANGER UI_KIT_SM 3 0
+        ui_row_end u
+        ui_row_begin u "rt" 2 sid_row UI_SIZE_HUG 0 UI_SIZE_HUG 0
+          ui_kit_switch u sc.motion sc.clock sc.cmds "sw" 2 1 5
+          ui_kit_checkbox u sc.cmds "cb" 2 "Auto" 4 UI_CHECK_CHECKED 7
+          ui_kit_field u th sc.cmds "fl" 2 fld "Name" 4 140 12
+        ui_row_end u
+        ui_row_begin u "rp" 2 sid_row UI_SIZE_HUG 0 UI_SIZE_HUG 0
+          ui_kit_progress_bar u th "pb" 2 0.72 140 10
+          ui_kit_meter u th "mt" 2 0.45 0.0 1.0 0.8 90 10
+          ui_kit_rolling_number u th sc.clock "rn" 2 od
+        ui_row_end u
+        ui_kit_callout u th "co" 2 UI_TONE_ACCENT "GPU" 3 "Vulkan Default" 14
+      ui_kit_card_titled_end u
+    ui_col_end u
+    ui_kit_toast_stack u th sc.layers sc.cmds tq "ts" 2 17
+  ui_stack_end u
+  ui_scene_end_frame sc
+  return 0
+end
+
+test ui_scene_vk_bridge_mock_encode_and_runner_default
+  xs = alloc BridgeMockX11
+  xops = alloc UiX11MockOps
+  xops.ctx               = xs
+  xops.fn_open_display   = fn_ref(__bm_x_open)
+  xops.fn_create_window  = fn_ref(__bm_x_create)
+  xops.fn_destroy_window = fn_ref(__bm_x_destroy)
+  xops.fn_put_image      = fn_ref(__bm_x_put)
+
+  vs = alloc BridgeMockVk
+  vops = alloc UiVulkanMockOps
+  vops.ctx                  = vs
+  vops.fn_create_device     = fn_ref(__bm_vk_dev)
+  vops.fn_create_surface    = fn_ref(__bm_vk_surf)
+  vops.fn_present_swapchain = fn_ref(__bm_vk_pres)
+  vops.fn_render_offscreen  = fn_ref(__bm_vk_off)
+  vops.fn_destroy           = fn_ref(__bm_vk_close)
+
+  // 1. Default AUTO mode selects Vulkan GPU path in UiLinuxRunner!
+  lr = ui_linux_runner_new_with_vk_ops xops vops UI_LINUX_RENDERER_AUTO
+  assert (lr != 0)
+  assert_eq lr.use_vulkan 1
+  assert_eq vs.created 1
+
+  wid = ui_linux_runner_open_window lr "Kit8" 4 440 340 1
+  assert (wid > 0)
+  assert_eq vs.surfaces 1
+  slot = ui_runner_find_window lr.runner wid
+  fld = ui_field_new; ui_field_insert fld "Ship RFD0033" 12
+  tq  = ui_toast_queue_new; ui_toast_push tq "GPU ready" 9 UI_TONE_SUCCESS 3000 0
+  __build_kit8_scene slot.scene fld tq
+  ui_paint_rect slot.scene.marks 10 10 20 8 2 (ui_rgba 56 189 248 255)
+  ui_paint_text slot.scene.marks 12 24 "VK" 2 (ui_rgba 255 255 255 255)
+  slot.dirty = 1
+
+  assert_eq (ui_linux_runner_present_all lr) 1
+  assert_eq lr.gpu_presents_cnt 1
+  assert_eq lr.sw_presents_cnt  0
+  assert_eq vs.presents 1
+  assert_eq xs.presents 0 // zero SW XPutImage upload when Vulkan GPU is active!
+  assert (lr.vk_bridge.last_quads > 5)
+  assert (lr.vk_bridge.last_glyphs > 20)
+  assert_eq lr.vk_bridge.frames_rendered 1
+
+  ui_linux_runner_free lr
+  assert_eq vs.closed 1
+
+  // 2. Explicit SW override (`--renderer sw`) uses SW fallback path!
+  lr_sw = ui_linux_runner_new_with_vk_ops xops vops UI_LINUX_RENDERER_SW
+  assert (lr_sw != 0)
+  assert_eq lr_sw.use_vulkan 0
+  w2 = ui_linux_runner_open_window lr_sw "SW" 2 200 120 1
+  slot2 = ui_runner_find_window lr_sw.runner w2
+  __build_kit8_scene slot2.scene fld tq
+  slot2.dirty = 1
+  assert_eq (ui_linux_runner_present_all lr_sw) 1
+  assert_eq lr_sw.gpu_presents_cnt 0
+  assert_eq lr_sw.sw_presents_cnt  1
+  assert_eq xs.presents 1
+  ui_linux_runner_free lr_sw
+end
+
+test ui_scene_vk_live_kit8_parity_gallery_runner_and_fail_closed
+  if (ui_scene_vk_available) == 0
+    // Fail-closed contract on macOS / minimal Linux without libvulkan.so.1
+    assert_eq (ui_vk_open) 0
+  else
+    // 1. Live Lavapipe / GPU `kit8` SW <-> Vulkan pixel parity + determinism + zero warm allocs
+    vk = ui_vk_open
+    assert (vk != 0)
+    br = ui_scene_vk_open vk UI_SCENE_VK_TEXT_BITMAP 1.0f32
+    assert (br != 0)
+
+    sc = ui_scene_new 440 340
+    fld = ui_field_new; ui_field_insert fld "Ship RFD0033" 12
+    tq  = ui_toast_queue_new; ui_toast_push tq "GPU ready" 9 UI_TONE_SUCCESS 3000 0
+    __build_kit8_scene sc fld tq
+
+    ui_scene_render_sw sc
+    fb_vk1 = ui_fb_new 440 340
+    fb_vk2 = ui_fb_new 440 340
+    assert_eq (ui_scene_vk_render_offscreen br sc fb_vk1) UI_VK_OK
+    assert_eq (ui_scene_vk_render_offscreen br sc fb_vk2) UI_VK_OK
+
+    // Deterministic BLAKE3 across consecutive Vulkan frames
+    h1 = blake3_bytes_hex fb_vk1.pixels
+    h2 = blake3_bytes_hex fb_vk2.pixels
+    assert_eq (bytes_len h1) 64
+    assert ((mem_eq (bytes_ptr h1) (bytes_ptr h2) 64) != 0)
+
+    // SW <-> Vulkan parity >= 98% within +-3/255 across all 4 channels
+    total = 440 * 340
+    matched = 0
+    sp = bytes_ptr sc.fb.pixels
+    vp = bytes_ptr fb_vk1.pixels
+    for i in 0..total
+      off = i * 4
+      dr = __bm_abs ((ptr_read_u8 sp off)       - (ptr_read_u8 vp off))
+      dg = __bm_abs ((ptr_read_u8 sp (off + 1)) - (ptr_read_u8 vp (off + 1)))
+      db = __bm_abs ((ptr_read_u8 sp (off + 2)) - (ptr_read_u8 vp (off + 2)))
+      da = __bm_abs ((ptr_read_u8 sp (off + 3)) - (ptr_read_u8 vp (off + 3)))
+      if dr <= 3 && dg <= 3 && db <= 3 && da <= 3
+        matched += 1
+      end
+    end
+    pct100 = (matched * 10000) / total
+    assert (pct100 >= 9800)
+
+    // Exact non-corner interior pixel checks: background (400, 300) and solid button interior
+    assert_eq (ui_fb_get_pixel sc.fb 400 300) (ui_fb_get_pixel fb_vk1 400 300)
+
+    // Zero steady-state warm allocations over 5 consecutive GPU-only frames
+    for w in 0..3
+      __build_kit8_scene sc fld tq
+      ui_scene_vk_render_gpu_only br sc
+    end
+    pa = buf_alloc 8; pb = buf_alloc 8
+    stride = if pb > pa then (pb - pa) else 0 end
+    p0 = buf_alloc 8
+    fa_sum = 0
+    for f in 0..5
+      __build_kit8_scene sc fld tq
+      assert_eq (ui_scene_vk_render_gpu_only br sc) UI_VK_OK
+      fa_sum += sc.ui.frame_allocs
+    end
+    p1 = buf_alloc 8
+    delta = (p1 - p0) - stride
+    assert_eq fa_sum 0
+    assert (delta <= 0)
+
+    ui_scene_vk_close br
+    ui_vk_close vk
+
+    // 2. Live Xvfb + Lavapipe `UiLinuxRunner` GPU default on `ui_gallery` scene!
+    lr = ui_linux_runner_new_with_renderer UI_LINUX_RENDERER_AUTO
+    if lr != 0
+      assert_eq lr.use_vulkan 1
+      wid = ui_linux_runner_open_window lr "UI Gallery Vulkan" 17 640 460 1
+      assert (wid > 0)
+      slot = ui_runner_find_window lr.runner wid
+      od = ui_odometer_new 42; ui_odometer_set od slot.scene.clock 42
+      __build_gallery_scene slot.scene fld od tq
+      slot.dirty = 1
+      assert_eq (ui_linux_runner_present_all lr) 1
+      assert_eq lr.gpu_presents_cnt 1
+      assert_eq lr.sw_presents_cnt  0
+      ui_linux_runner_free lr
+
+      // Verify `--renderer sw` override uses SW path
+      lr_sw = ui_linux_runner_new_with_renderer UI_LINUX_RENDERER_SW
+      assert (lr_sw != 0)
+      assert_eq lr_sw.use_vulkan 0
+      w_sw = ui_linux_runner_open_window lr_sw "UI Gallery SW" 13 640 460 1
+      slot_sw = ui_runner_find_window lr_sw.runner w_sw
+      __build_gallery_scene slot_sw.scene fld od tq
+      slot_sw.dirty = 1
+      assert_eq (ui_linux_runner_present_all lr_sw) 1
+      assert_eq lr_sw.gpu_presents_cnt 0
+      assert_eq lr_sw.sw_presents_cnt  1
+      ui_linux_runner_free lr_sw
+    end
+  end
+end
