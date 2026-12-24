@@ -449,3 +449,90 @@ test struct_layout_bitfields_fail_closed_and_print_layout
   assert ((mem_find (bytes_ptr out) (bytes_len out) "0..1 ver: u8 : 4 (bits 0..4, size=1, align=1)" 45) >= 0)
   assert ((mem_find (bytes_ptr out) (bytes_len out) "0..1 ihl: u8 : 4 (bits 4..8, size=1, align=1)" 45) >= 0)
 end
+
+struct(size(32)) MmioDev
+  status: u32 volatile @ 0
+  ctrl: u32 volatile @ 4
+  signed_temp: i16 volatile @ 8
+  irq_en: u8 : 1 volatile
+  mode: u8 : 3 volatile
+  counter: u64 volatile @ 16 align(8)
+  signed_val: i32 volatile @ 24
+end
+
+comptime assert size_of(MmioDev) == 32 && align_of(MmioDev) == 8
+comptime assert offset_of(MmioDev, status) == 0 && offset_of(MmioDev, ctrl) == 4
+comptime assert offset_of(MmioDev, signed_temp) == 8 && offset_of(MmioDev, irq_en) == 10
+comptime assert offset_of(MmioDev, counter) == 16 && offset_of(MmioDev, signed_val) == 24
+
+test struct_layout_volatile_mmio_semantics_and_non_elision
+  dev = alloc MmioDev
+  dev.status = 0xCAFE0001
+  dev.ctrl = 0x12345678
+  dev.signed_temp = -250
+  dev.irq_en = 1
+  dev.mode = 5
+  dev.counter = 0x0102030405060708
+  dev.signed_val = -999999
+  assert_eq dev.status 0xCAFE0001
+  assert_eq dev.ctrl 0x12345678
+  assert_eq dev.signed_temp (-250)
+  assert_eq dev.irq_en 1
+  assert_eq dev.mode 5
+  assert_eq dev.counter 0x0102030405060708
+  assert_eq dev.signed_val (-999999)
+  // Compound assignment on volatile scalar and volatile bitfield.
+  dev.ctrl += 2
+  dev.mode += 1
+  assert_eq dev.ctrl 0x1234567A
+  assert_eq dev.mode 6
+  assert_eq dev.irq_en 1
+
+  // Verify non-elision: two consecutive volatile reads (first discarded) and two
+  // consecutive volatile writes MUST all survive IR optimization and emit C99 volatile ops.
+  src = bytes_new 512
+  bytes_push src "struct Dev (reg: u32 volatile @ 0)\nfn poll_twice (d:Dev) -> i64 effects(read,write)\n  a = d.reg\n  b = d.reg\n  d.reg = 1\n  d.reg = 2\n  return b\n"
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  // Count volatile_read_u32 (bid=222) and volatile_write_u32 (bid=226) in poll_twice IR.
+  cv:vec = u.code
+  fspc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  n_vread = 0
+  n_vwrite = 0
+  pc = fspc[0]
+  clen = fepc[0]
+  while pc < clen
+    if cv[pc] == 45
+      if cv[pc + 2] == 222; n_vread += 1; end
+      if cv[pc + 2] == 226; n_vwrite += 1; end
+    end
+    pc += 4
+  end
+  assert_eq n_vread 2
+  assert_eq n_vwrite 2
+
+  // Verify C99 emission uses true `volatile` pointer helpers.
+  c_out:bytes = ultra_emit_c u
+  assert ((mem_find (bytes_ptr c_out) (bytes_len c_out) "volatile uint32_t *" 19) >= 0)
+  assert ((mem_find (bytes_ptr c_out) (bytes_len c_out) "__urt_vread_u32" 15) >= 0)
+  assert ((mem_find (bytes_ptr c_out) (bytes_len c_out) "__urt_vwrite_u32" 16) >= 0)
+
+  // Verify --print-layout annotates volatile fields.
+  lout = bytes_new 256
+  assert_eq (ultra_print_layout u "Dev" 3 lout) 1
+  assert ((mem_find (bytes_ptr lout) (bytes_len lout) "0..4 reg: u32 (size=4, align=4, @0, volatile)" 45) >= 0)
+
+  // Fail-closed volatile validation: duplicate volatile & volatile on inline array/struct C.
+  s = bytes_new 256
+  n = bytes_new 64
+  bytes_clear s; bytes_push s "struct Bad (r: u32 volatile volatile)\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "duplicate volatile"
+  _assert_compile_err s n
+  bytes_clear s; bytes_push s "struct Bad (buf: [u8; 4] volatile)\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "volatile is only supported on scalar"
+  _assert_compile_err s n
+  bytes_clear s; bytes_push s "struct C Inner (x: u32)\nstruct C Bad (inn: Inner volatile)\nfn main () effects(pure)\n  return 0\n"
+  bytes_clear n; bytes_push n "volatile is only supported on scalar"
+  _assert_compile_err s n
+end

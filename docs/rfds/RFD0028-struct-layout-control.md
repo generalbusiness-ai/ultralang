@@ -1,6 +1,6 @@
 # RFD 0028: Explicit Struct Memory Layout Control & Compile-Time Introspection
 
-- **Status:** Accepted (Slice 1 implemented; `volatile` & bitfields deferred to Slice 2)
+- **Status:** Accepted & Implemented (Slice 1 + Slice 2 complete)
 - **Authors:** UltraLang Team
 - **Date:** 2026-12-24
 
@@ -49,11 +49,13 @@ All struct modifiers compose inside a single comma-separated, order-independent 
 In both multiline and single-line field lists:
 
 ```
-field: Type [align(N)] [@ offset]
+field: Type [: bit_width] [volatile] [align(N)] [@ offset]
 ```
 
-(`align(N)` and `@ offset` may appear in either order after `Type`.)
+(Modifiers may appear in any order after `Type`.)
 
+- **`: bit_width`**: LSB-first bitfield on an integer scalar type (`u8..i64`, `1 <= W <= width_bits(T)`). Consecutive bitfields of matching storage-unit byte size pack LSB-first into the same unit until overflowing; non-byte-aligned bitfields reject `offset_of`; bitfields reject `align(N)`, `@ offset`, and `struct(transparent)`; statically knowable out-of-range constants fail at compile time. Lowered to shift/mask RMW in IR across all 10 targets and the VM.
+- **`volatile`**: MMIO field access lowered via dedicated opaque volatile builtins (`220..227`) that are never elided, cached, hoisted, or reordered by IR optimizers (`range.ultra`), backend peepholes (ARM64/x86-64/Wasm stack-forwarding), or C99 (`*(volatile T*)`). Composes with `@ offset`, `align(N)`, and bitfields; rejected on inline `[T; N]` / embedded `struct C` fields.
 - **`align(N)`**: raises this field's alignment to `max(natural_field_align, N)` (`N` must be a power of two `>= 1`) and raises the struct's alignment accordingly.
 - **`@ offset`**: places this field at exact byte offset `offset` (integer literal or scalar `const` expression, `offset >= 0`).
   - **Fail-closed checks:**
@@ -104,16 +106,16 @@ For a struct `S` with modifiers `(repr_m, req_align, req_size, is_union, is_tran
   - `ultrac check --print-layout <file.ultra>` dumps all struct layouts (size, align, modifiers, field byte spans `[start..end)`, sizes, alignments, and padding gaps).
   - `ultrac check --print-layout <StructName> <file.ultra>` or `--print-layout=<StructName>` filters to a single struct (failing closed if unknown).
 
-## 5. Deferred to Slice 2
+## 5. Slice 2 Implementation Notes (`volatile` & Bitfields)
 
-### 5.1 `volatile` (MMIO Field Access)
-- **Proposed syntax:** per-field `volatile` keyword (`reg: u32 volatile @ 0x04`).
-- **Why deferred:** Truly sound MMIO semantics require a dedicated non-elidable, non-reorderable `OP_VOLATILE_LOAD`/`OP_VOLATILE_STORE` pair across all 5 backends (ARM64, x86-64, Wasm, RISC-V, C99), plus opt-out hooks in `range.ultra`, `arm64.ultra`/`x86_64.ultra` peephole caches (`cache_slot`/`st_slot`/load-reuse), and CSE. Threading volatile barriers cleanly across all backends is best done in its own focused backend slice rather than faked as a no-op hint.
+### 5.1 `volatile` (MMIO Field Access — Implemented)
+- **Syntax:** per-field `volatile` keyword (`reg: u32 volatile @ 0x04`, `irq: u8 : 1 volatile`).
+- **Lowering:** Dedicated opaque volatile memory builtins (`220..223` reads, `224..227` writes) across all 5 backends (ARM64, x86-64, RISC-V, Wasm, C99) and the VM. Excluded from CSE/LICM/DCE/Wasm stack-forwarding (`elide_fwd`), flushing ARM64/x86-64 store/load caches on every access, and emitting true `*(volatile T*)` casts in C99.
 
-### 5.2 Bitfields (`name: u8 : 3`)
-- **Proposed syntax:** `field: <unsigned_or_signed_int> : <bit_width>` (e.g. `version: u8 : 4`, `ihl: u8 : 4`, `flags: u16 : 3`).
-- **Proposed semantics (Slice 2):**
-  - Pack consecutive bitfields LSB-first into storage units of their declared integer width (crossing a unit boundary starts a new unit unless `C packed`).
-  - Zero-extend unsigned bitfields (`(unit >> bit_off) & ((1 << W) - 1)`); sign-extend signed bitfields (`(unit << (64 - bit_off - W)) >> (64 - W)`).
-  - Reject `W == 0`, `W > width_bits(T)`, `@ offset` on a bitfield, and `offset_of` on a non-byte-aligned bitfield.
-  - Lower directly in `ir.ultra` to shift/mask RMW operations over the underlying storage unit without adding backend opcodes.
+### 5.2 Bitfields (`name: u8 : 3` — Implemented)
+- **Syntax:** `field: <int_type> : <bit_width>` (e.g. `version: u8 : 4`, `ihl: u8 : 4`, `delta: i8 : 5`, `flags: u16 : 3`).
+- **Semantics:**
+  - Pack consecutive bitfields of equal storage-unit byte size LSB-first into storage units of their declared integer width (crossing a unit boundary starts a new unit; `C packed` lowers unit alignment to `1`).
+  - Zero-extend unsigned bitfields (`(unit >>> bit_off) & mask`); sign-extend signed bitfields (`(unit << (64 - bit_off - W)) >> (64 - W)`).
+  - Fail closed on `W == 0`, `W > width_bits(T)`, non-integer types, `@ offset` / `align(N)` on a bitfield, bitfields inside `struct(transparent)`, `offset_of` on non-byte-aligned bitfields, and out-of-range static constants.
+  - Lowered purely in `ir.ultra` to shift/mask RMW operations (routing through volatile builtins when combined with `volatile`).
