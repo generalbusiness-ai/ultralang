@@ -95,15 +95,15 @@ test target_desc_all_ten_targets_and_profiles
   assert_eq t4.heap_unmap_nr 11
   assert_eq t4.enable_loop_reg_promo 1
 
-  // 5: linux-riscv64
+  // 5: linux-riscv64 (RV64IM + TargetDesc TD_DIV_FULL_MULHI64)
   t5:TargetDesc = target_desc_default 5
   assert_eq t5.arch (TD_ARCH_RISCV64)
   assert_eq t5.os_abi (TD_OS_LINUX)
   assert_eq t5.obj_fmt (TD_FMT_ELF64)
   assert_eq t5.num_callee_regs 11
   assert_eq t5.vec_bytes 0
-  assert_eq t5.div_strategy (TD_DIV_NONE)
-  assert_eq t5.bounded_mod_max_k 0
+  assert_eq t5.div_strategy (TD_DIV_FULL_MULHI64)
+  assert_eq t5.bounded_mod_max_k 4
   assert_eq t5.enable_loop_idiom_vec 0
 
   // 6: windows-x86_64
@@ -199,7 +199,7 @@ test target_pipeline_format_and_stack_verify_arch_gate
   b5 = bytes_new 1024
   assert_eq (target_desc_format_pipeline 5 (TD_PROF_DEFAULT) b5) 1
   assert_eq (_tp_contains b5 "target=linux-riscv64 (id=5)" 27) 1
-  assert_eq (_tp_contains b5 "[off] divmagic_ub_analyze" 25) 1
+  assert_eq (_tp_contains b5 "[on ] divmagic_ub_analyze (strategy=full-mulhi64, bounded_mod_k=4)" 66) 1
 
   ball = bytes_new 8192
   assert_eq (target_desc_format_pipeline 10 (TD_PROF_DEFAULT) ball) 1
@@ -268,4 +268,102 @@ test target_standalone_vs_all_byte_identity
     assert_ne img_one 0
     assert_eq (_tp_bytes_equal img_all img_one) 1
   end
+end
+
+// Scan a Wasm binary's Code section (section id 10) for opcode prefix byte `0xFD` (SIMD128).
+fn _tp_wasm_code_has_0xfd (wasm:bytes) -> i64 effects(read)
+  n = bytes_len wasm
+  p = bytes_ptr wasm
+  off = 8
+  while off < n
+    sid = ptr_read_u8 p off
+    off += 1
+    sz = 0
+    sh = 0
+    while off < n
+      b = ptr_read_u8 p off
+      off += 1
+      sz = sz | ((b & 0x7F) << sh)
+      if (b & 0x80) == 0; break; end
+      sh += 7
+    end
+    if sid == 10
+      end_off = off + sz
+      if end_off > n; end_off = n; end
+      k = off
+      while k < end_off
+        if (ptr_read_u8 p k) == 0xFD
+          return 1
+        end
+        k += 1
+      end
+      return 0
+    end
+    off += sz
+  end
+  return 0
+end
+
+test target_profile_matrix_and_wasm_mvp_no_simd
+  // Profile name parsing and target compatibility checks
+  assert_eq (target_profile_parse "default" 7) (TD_PROF_DEFAULT)
+  assert_eq (target_profile_parse "apple-arm64" 11) (TD_PROF_APPLE_ARM64)
+  assert_eq (target_profile_parse "generic-arm64" 13) (TD_PROF_GENERIC_ARM64)
+  assert_eq (target_profile_parse "generic-x86_64" 14) (TD_PROF_GENERIC_X86_64)
+  assert_eq (target_profile_parse "wasm-simd128" 12) (TD_PROF_WASM_SIMD128)
+  assert_eq (target_profile_parse "wasm-mvp" 8) (TD_PROF_WASM_MVP)
+  assert_eq (target_profile_parse "bogus" 5) (-1)
+
+  assert_eq (target_profile_valid_for 0 (TD_PROF_APPLE_ARM64)) 1
+  assert_eq (target_profile_valid_for 0 (TD_PROF_GENERIC_ARM64)) 1
+  assert_eq (target_profile_valid_for 0 (TD_PROF_WASM_MVP)) 0
+  assert_eq (target_profile_valid_for 4 (TD_PROF_GENERIC_X86_64)) 1
+  assert_eq (target_profile_valid_for 4 (TD_PROF_WASM_MVP)) 0
+  assert_eq (target_profile_valid_for 8 (TD_PROF_WASM_MVP)) 1
+  assert_eq (target_profile_valid_for 8 (TD_PROF_WASM_SIMD128)) 1
+  assert_eq (target_profile_valid_for 8 (TD_PROF_APPLE_ARM64)) 0
+  assert_eq (target_profile_valid_for 10 (TD_PROF_WASM_MVP)) 1
+
+  // --print-pipeline differs between apple-arm64 and generic-arm64
+  pa = bytes_new 1024
+  pg = bytes_new 1024
+  assert_eq (target_desc_format_pipeline 0 (TD_PROF_APPLE_ARM64) pa) 1
+  assert_eq (target_desc_format_pipeline 0 (TD_PROF_GENERIC_ARM64) pg) 1
+  assert_eq (_tp_bytes_equal pa pg) 0
+  assert_eq (_tp_contains pa "profile=apple-arm64" 19) 1
+  assert_eq (_tp_contains pa "cache_line=128B" 15) 1
+  assert_eq (_tp_contains pg "profile=generic-arm64" 21) 1
+  assert_eq (_tp_contains pg "cache_line=64B" 14) 1
+
+  // --print-pipeline differs between wasm-simd128 and wasm-mvp
+  ps = bytes_new 1024
+  pm = bytes_new 1024
+  assert_eq (target_desc_format_pipeline 8 (TD_PROF_WASM_SIMD128) ps) 1
+  assert_eq (target_desc_format_pipeline 8 (TD_PROF_WASM_MVP) pm) 1
+  assert_eq (_tp_bytes_equal ps pm) 0
+  assert_eq (_tp_contains ps "[on ] wasm_simd128" 18) 1
+  assert_eq (_tp_contains pm "[off] wasm_simd128" 18) 1
+
+  // Wasm SIMD128 emits 0xFD v128 opcodes in mem_find_u8/mem_count_u8; wasm-mvp emits ZERO 0xFD
+  wsrc = bytes_new 512
+  bytes_push wsrc "fn scan_work (n:i64) -> i64 effects(read,write,alloc,trap)\n"
+  bytes_push wsrc "  b = bytes_new (n + 16)\n"
+  bytes_push wsrc "  for i in 0..n\n"
+  bytes_push wsrc "    bytes_push_u8 b (if i == 70 then 88 else 65 end)\n"
+  bytes_push wsrc "  end\n"
+  bytes_push wsrc "  a = mem_find_u8 (bytes_ptr b) n 88\n"
+  bytes_push wsrc "  c = mem_count_u8 (bytes_ptr b) n 65\n"
+  bytes_push wsrc "  return a + c\n"
+  bytes_push wsrc "fn main () -> i64 effects(pure)\n"
+  bytes_push wsrc "  return 0\n"
+  uw:UltraEnv = ultra_new
+  assert_eq (ultra_compile uw (bytes_ptr wsrc) (bytes_len wsrc)) 1
+  w_simd:bytes = native_target_emit_profile uw 8 (TD_PROF_WASM_SIMD128)
+  w_mvp:bytes = native_target_emit_profile uw 8 (TD_PROF_WASM_MVP)
+  assert_ne w_simd 0
+  assert_ne w_mvp 0
+  assert_eq (wasm_validate_basic (bytes_ptr w_simd) (bytes_len w_simd)) 1
+  assert_eq (wasm_validate_basic (bytes_ptr w_mvp) (bytes_len w_mvp)) 1
+  assert_eq (_tp_wasm_code_has_0xfd w_simd) 1
+  assert_eq (_tp_wasm_code_has_0xfd w_mvp) 0
 end

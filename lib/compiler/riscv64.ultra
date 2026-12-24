@@ -5,6 +5,9 @@
 // allocation (`s0..s10`, `s11` = global bump-slab pointer), BLAKE3 `UPUL` source capsules,
 // and standalone native test runners.
 
+use ./target_desc
+use ./target_passes
+use ./divmagic
 use ./ir
 use ./range
 use ./lifetime
@@ -17,6 +20,9 @@ const _RV_SHA256_IV = [1779033703, 3144134277, 1013904242, 2773480762, 135989311
 const _RV_SHA256_K = [1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298]
 
 struct _URv
+  td: TargetDesc
+  div_strategy: i64
+  bounded_mod_max_k: i64
   code: i64
   data: i64
   const_doff: i64
@@ -59,6 +65,12 @@ fn _rv_store_s11 (code:bytes, rs, off) // @effects(read,write,alloc)
 // =============================================================================
 // 1. Low-Level RISC-V 64-bit Stack, Data, Call & Syscall Helpers
 // =============================================================================
+
+fn _rv_apply_target_desc (rv:_URv, td:TargetDesc) // @effects(read,write)
+  rv.td = td
+  rv.div_strategy = td.div_strategy
+  rv.bounded_mod_max_k = td.bounded_mod_max_k
+  return 0
 
 fn _rv_u32_le (out:bytes, v) // @effects(read,write,alloc)
   bytes_push_u8 out (v & 0xFF)
@@ -4564,7 +4576,8 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) // @effects(read,write,alloc)
   slot_wt = array i64 (nl + 1)
   for i in 0..(nl + 1); slot_wt[i] = 0; end
 
-  // Identify backward-branch loop ranges for weighting
+  // Identify basic-block leaders and backward-branch loop ranges for weighting
+  is_target = array i64 (n_insns + 1)
   loop_wt = array i64 (n_insns + 1)
   for i in 0..(n_insns + 1); loop_wt[i] = 1; end
   scan = start_pc
@@ -4581,6 +4594,9 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) // @effects(read,write,alloc)
       has_call = 1
     elif sop == 26 || sop == 27
       ti = (sa - start_pc) >> 2
+      if ti >= 0 && ti <= n_insns
+        is_target[ti] = 1
+      end
       if ti >= 0 && ti < si
         for li in ti..(si + 1)
           if loop_wt[li] < 1000
@@ -4701,6 +4717,43 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) // @effects(read,write,alloc)
     end
   end
 
+  // --- Tier 2 TargetDesc-gated DivMagic UB + constant tracking ---
+  has_mod = target_pass_scan_mod_or_buf cv start_pc end_pc
+  slot_ub = if has_mod != 0 && rv.div_strategy != (TD_DIV_NONE) then (divmagic_compute_ub cv start_pc n_insns ar nl) else (array i64 1) end
+  nl_sz = if nl > 0 then nl else 1 end
+  const_seen = array i64 nl_sz
+  const_val = array i64 nl_sz
+  if has_mod != 0 && rv.div_strategy != (TD_DIV_NONE)
+    rv_def_cnt = array i64 nl_sz
+    rv_def_idx = array i64 nl_sz
+    rv_def_bb = array i64 nl_sz
+    for si2 in 0..nl_sz; rv_def_idx[si2] = (-1); end
+    c_bb = 0
+    for ii in 0..n_insns
+      if is_target[ii] != 0; c_bb += 1; end
+      ipc = start_pc + (ii << 2)
+      iop = cv[ipc]
+      idst = cv[ipc + 1]
+      if idst >= 0 && idst < nl && iop != 26 && iop != 27 && iop != 28 && iop != 30 && iop != 32 && iop != 33 && iop != 38 && iop != 40 && iop != 42 && iop != 44 && iop != 47 && iop != 54 && iop != 58
+        if rv_def_cnt[idst] == 0
+          rv_def_idx[idst] = ii
+          rv_def_bb[idst] = c_bb
+        end
+        rv_def_cnt[idst] = rv_def_cnt[idst] + 1
+      end
+    end
+    for si2 in ar..nl
+      if rv_def_cnt[si2] == 1 && rv_def_bb[si2] == 0 && rv_def_idx[si2] >= 0
+        dpc = start_pc + (rv_def_idx[si2] << 2)
+        if cv[dpc] == 1
+          const_seen[si2] = (-1)
+          const_val[si2] = cv[dpc + 2]
+        end
+      end
+    end
+  end
+  const_gen = 1
+
   // --- Instruction Emission ---
   pc_offs = array i64 (n_insns + 1)
   fix_off = vec_new 32
@@ -4712,6 +4765,9 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) // @effects(read,write,alloc)
   pc = start_pc
   idx = 0
   while pc < end_pc
+    if is_target[idx] != 0
+      const_gen += 1
+    end
     pc_offs[idx] = bytes_len code
     op = cv[pc]
     dst = cv[pc + 1]
@@ -4723,36 +4779,111 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) // @effects(read,write,alloc)
       // CONST dst, imm64=a
       rv64_mov_imm64 code dest_reg a
       _rv_store_slot code dst dest_reg reg_of_slot slot_off
+      if dst >= 0 && dst < nl && const_seen[dst] != (-1)
+        const_seen[dst] = const_gen
+        const_val[dst] = a
+      end
     elif op == 2
       // MOV dst, src=a
       ra = _rv_load_slot code a (RV_T0) reg_of_slot slot_off 1
       _rv_store_slot code dst ra reg_of_slot slot_off
+      if dst >= 0 && dst < nl && const_seen[dst] != (-1); const_seen[dst] = 0; end
     elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 62 || (op >= 65 && op <= 74)
       ra = _rv_load_slot code a (RV_T0) reg_of_slot slot_off 1
+      if op == 6 || op == 7
+        b_is_c = if b >= 0 && b < nl && (const_seen[b] == const_gen || const_seen[b] == (-1)) then 1 else 0 end
+        vb = if b_is_c != 0 then const_val[b] else 0 end
+        a_ub = if has_mod != 0 && a >= 0 && a < nl then slot_ub[a] else (-1) end
+        dm_mode = if b_is_c != 0 then (divmagic_select_mode rv.div_strategy rv.bounded_mod_max_k op vb a_ub) else (DM_MODE_RAW_DIV) end
+        if dm_mode != (DM_MODE_RAW_DIV)
+          if ra == dest_reg; rv64_mv code (RV_T0) ra; ra = RV_T0; end
+          dm = divmagic_plan vb 0
+          if dm_mode == (DM_MODE_POW2)
+            sh = dm.shift
+            if sh == 0
+              if op == 6
+                if ra != dest_reg; rv64_mv code dest_reg ra; end
+              else
+                rv64_addi code dest_reg (RV_ZERO) 0
+              end
+            elif a_ub >= 0
+              if op == 6
+                rv64_srli code dest_reg ra sh
+              else
+                if (vb - 1) <= 2047
+                  rv64_andi code dest_reg ra (vb - 1)
+                else
+                  rv64_mov_imm64 code (RV_T3) (vb - 1)
+                  rv64_and code dest_reg ra (RV_T3)
+                end
+              end
+            else
+              rv64_srai code (RV_T3) ra 63
+              rv64_srli code (RV_T3) (RV_T3) (64 - sh)
+              rv64_add code (RV_T4) ra (RV_T3)
+              if op == 6
+                rv64_srai code dest_reg (RV_T4) sh
+              else
+                rv64_srai code (RV_T4) (RV_T4) sh
+                rv64_slli code (RV_T4) (RV_T4) sh
+                rv64_sub code dest_reg ra (RV_T4)
+              end
+            end
+          elif dm_mode == (DM_MODE_BOUNDED_MOD)
+            if a_ub < vb
+              if ra != dest_reg; rv64_mv code dest_reg ra; end
+            else
+              steps = if a_ub < (vb << 1) then 1 elif a_ub < (vb + (vb << 1)) then 2 else 3 end
+              rv64_mv code dest_reg ra
+              rv64_mov_imm64 code (RV_T3) vb
+              for si_b in 0..steps
+                j_sk = bytes_len code
+                rv64_bltu code dest_reg (RV_T3) 0
+                rv64_sub code dest_reg dest_reg (RV_T3)
+                rv64_patch_branch code j_sk (bytes_len code)
+              end
+            end
+          else
+            // DM_MODE_MULHI64: RV64M mulhu (nonneg) / mulh (signed) Granlund-Montgomery reciprocal
+            qreg = if op == 7 then (RV_T3) else dest_reg end
+            rv64_mov_imm64 code (RV_T3) dm.multiplier
+            if a_ub >= 0
+              rv64_mulhu code (RV_T3) ra (RV_T3)
+              if dm.shift != 0
+                rv64_srli code qreg (RV_T3) dm.shift
+              elif qreg != (RV_T3)
+                rv64_mv code qreg (RV_T3)
+              end
+            else
+              rv64_mulh code (RV_T3) ra (RV_T3)
+              rv64_add code (RV_T3) (RV_T3) ra
+              if dm.shift != 0
+                rv64_srai code (RV_T3) (RV_T3) dm.shift
+              end
+              rv64_srli code (RV_T4) ra 63
+              rv64_add code qreg (RV_T3) (RV_T4)
+            end
+            if op == 7
+              rv64_mov_imm64 code (RV_T4) vb
+              rv64_mul code (RV_T4) (RV_T3) (RV_T4)
+              rv64_sub code dest_reg ra (RV_T4)
+            end
+          end
+        else
+          rb = _rv_load_slot code b (RV_T1) reg_of_slot slot_off 1
+          if ra == dest_reg; rv64_mv code (RV_T0) ra; ra = RV_T0; end
+          if rb == dest_reg; rv64_mv code (RV_T1) rb; rb = RV_T1; end
+          rv64_addi code dest_reg (RV_ZERO) 0
+          j_dz = bytes_len code
+          rv64_beq code rb (RV_ZERO) 0
+          if op == 6; rv64_div code dest_reg ra rb; else; rv64_rem code dest_reg ra rb; end
+          rv64_patch_branch code j_dz (bytes_len code)
+        end
+      else
       rb = _rv_load_slot code b (RV_T1) reg_of_slot slot_off 1
       if op == 3; rv64_add code dest_reg ra rb; end
       if op == 4; rv64_sub code dest_reg ra rb; end
       if op == 5; rv64_mul code dest_reg ra rb; end
-      if op == 6
-        // Safe signed DIV: div by 0 -> 0 (UltraLang semantics; RV64 div by 0 returns -1!)
-        if ra == dest_reg; rv64_mv code (RV_T0) ra; ra = RV_T0; end
-        if rb == dest_reg; rv64_mv code (RV_T1) rb; rb = RV_T1; end
-        rv64_addi code dest_reg (RV_ZERO) 0
-        j_dz = bytes_len code
-        rv64_beq code rb (RV_ZERO) 0
-        rv64_div code dest_reg ra rb
-        rv64_patch_branch code j_dz (bytes_len code)
-      end
-      if op == 7
-        // Safe signed MOD: rem by 0 -> 0
-        if ra == dest_reg; rv64_mv code (RV_T0) ra; ra = RV_T0; end
-        if rb == dest_reg; rv64_mv code (RV_T1) rb; rb = RV_T1; end
-        rv64_addi code dest_reg (RV_ZERO) 0
-        j_mz = bytes_len code
-        rv64_beq code rb (RV_ZERO) 0
-        rv64_rem code dest_reg ra rb
-        rv64_patch_branch code j_mz (bytes_len code)
-      end
       if op == 8
         rv64_xor code (RV_T3) ra rb
         rv64_seqz code dest_reg (RV_T3)
@@ -4843,6 +4974,7 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) // @effects(read,write,alloc)
         rv64_bge code ra rb 0
         rv64_mv code dest_reg rb
         rv64_patch_branch code j_mx (bytes_len code)
+      end
       end
       _rv_store_slot code dst dest_reg reg_of_slot slot_off
     elif op == 23
@@ -5159,6 +5291,10 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) // @effects(read,write,alloc)
       _rv_store_slot code dst (RV_A0) reg_of_slot slot_off
     end
 
+    if op != 1 && dst >= 0 && dst < nl && const_seen[dst] != (-1) && op != 26 && op != 27 && op != 28 && op != 30 && op != 32 && op != 33 && op != 38 && op != 40 && op != 42 && op != 44 && op != 47 && op != 54 && op != 58
+      const_seen[dst] = 0
+    end
+
     pc += 4
     idx += 1
   end
@@ -5199,6 +5335,7 @@ fn ultra_emit_riscv64 (u:UltraEnv, fid) // @effects(read,write,alloc)
     return bytes_new 16
   end
   rv = alloc _URv
+  _rv_apply_target_desc rv (target_desc_default 5)
   rv.code = bytes_new 256
   rv.data = bytes_new 64
   rv.const_doff = vec_new 8
@@ -5229,6 +5366,7 @@ fn ultra_emit_riscv64 (u:UltraEnv, fid) // @effects(read,write,alloc)
 
 fn _rv_emit_native_ex (u:UltraEnv, is_test) // @effects(read,write,alloc,trap)
   rv = alloc _URv
+  _rv_apply_target_desc rv (target_desc_default 5)
   rv.code = bytes_new 65536
   rv.data = bytes_new 4096
   rv.const_doff = vec_new 16
