@@ -46,23 +46,41 @@ widgets of the gallery into `#ultra-a11y` with exact ARIA roles (`button`, `chec
 `heading`, `status`, `dialog`), updates DOM only when `ui_web_a11y_gen()` increments, and
 syncs focus/activation/value edits bidirectionally.
 
-## Measured Frame Cost & WebGPU vs Canvas 2D Parity (25-Widget Gallery)
+## Measured Frame Cost, Frosted Glass & Live Chrome WebGPU Verification (25-Widget Gallery)
 
-WebGPU path (`lib/ui/render/webgpu.ultra` + `lib/ui/render/shaders_wgsl.ultra`) emits flat
+The WebGPU path (`lib/ui/render/webgpu.ultra` + `lib/ui/render/shaders_wgsl.ultra`) emits flat
 16-byte-aligned GPU instance buffers (43 quads, 259 glyphs, 4 clips, 128×128 R8Unorm atlas)
-without running CPU software pixel rasterization:
+without running CPU software pixel rasterization. When a modal dialog is open (`layer=1, band=200`),
+it applies Metal's LIB-3 z-order rule (all non-modal overlays below the modal scrim, glass ONLY on
+the modal panel, modal children & focus ring crisp above) and LIB-4 logical blur radius
+(`sigma = 4.5 * max(scale, 1.0)` across 2-pass separable H+V Gaussian blur + frosted tint/rim
+composite). Persistent `UiSemUpdate` diff scratch (`ui_sem_diff_into`) eliminates per-frame a11y
+allocations, and `ui_web_gpu_dirty_mask` skips redundant GPU instance buffer uploads when unchanged.
 
-| Renderer / Environment | `ui_web*_frame` (Wasm median / mean) | Wasm + Submit / Present (median / mean) | Idle presents (2 s) |
+| Scenario / Renderer | `ui_web_gpu_frame` (Wasm med) | Wasm + Submit (med) | Dirty-tile skips / Idle |
 |---|---:|---:|---:|
-| **WebGPU 1× `640×460`** (Deno 2.9.7, Apple M4 Pro Metal) | **`0.189 ms`** / `0.197 ms` | **`0.578 ms`** / `0.618 ms` | **`0`** (`damage == 0`, `dirty_mask == 0`) |
-| **WebGPU 2× `1280×920`** (Deno 2.9.7, Apple M4 Pro Metal) | **`0.180 ms`** / `0.189 ms` | **`0.554 ms`** / `0.608 ms` | **`0`** (`damage == 0`, `dirty_mask == 0`) |
-| Canvas 2D `640×460` (Chrome headless `--disable-gpu`, DPR 2 CSS) | `1.70 ms` / `2.29 ms` | `1.80 ms` / `2.34 ms` | **`0`** (`damage == 0`) |
-| Canvas 2D `1280×920` (Chrome headless `--disable-gpu`, 2× backing) | `2.30 ms` / `2.70 ms` | `2.40 ms` / `2.80 ms` | **`0`** (`damage == 0`) |
+| **Chrome WebGPU 2× `1280×920`** (Metal + `--disable-gpu-sandbox`) | **`0.300 ms`** | **`0.400 ms`** | **`0` idle presents / `< 1 µs` idle rAF** |
+| **Deno/Metal 1× Dark (`640×460`, base)** | **`0.217 ms`** | **`0.356 ms`** | `40/40` skips |
+| **Deno/Metal 2× Dark (`1280×920`, base)** | **`0.171 ms`** | **`0.356 ms`** | `40/40` skips |
+| **Deno/Metal 1× Light (`640×460`, base)** | **`0.143 ms`** | **`0.259 ms`** | `40/40` skips |
+| **Deno/Metal 2× Light (`1280×920`, base)** | **`0.162 ms`** | **`0.414 ms`** | `40/40` skips |
+| **Deno/Metal 1× Dark Modal Glass** (`glass=1`) | **`0.184 ms`** | **`0.701 ms`** | `40/40` skips |
+| **Deno/Metal 2× Dark Modal Glass** (`glass=1`) | **`0.146 ms`** | **`0.478 ms`** | `40/40` skips |
+| **Deno/Metal 1× Light Modal Glass** (`glass=1`) | **`0.175 ms`** | **`0.442 ms`** | `40/40` skips |
+| **Deno/Metal 2× Light Modal Glass** (`glass=1`) | **`0.194 ms`** | **`0.553 ms`** | `40/40` skips |
+| Canvas 2D `640×460` (Chrome headless `--disable-gpu`) | `1.700 ms` | `1.800 ms` | `0` idle presents |
+| Canvas 2D `1280×920` (Chrome headless `--disable-gpu`, 2×) | `2.300 ms` | `2.400 ms` | `0` idle presents |
 
-Pixel parity vs CPU SW `640×460` RGBA8888 (Apple M4 Pro Metal WebGPU):
-- Dark theme: **99.28% exact**, **99.66% within ±3/255**, mean abs diff `0.038 / 255`
-- Light theme: **98.02% exact**, **99.63% within ±3/255**, mean abs diff `0.090 / 255`
-- Remaining ~0.34% pixels are analytic SDF rounded-corner AA edges (WebGPU smooth `0.5 - d*scale` vs SW integer SDF), with true native 2× Retina rounded-corner AA at DPR=2 (`docs/screenshots/ui_web_gallery_webgpu_*_dpr2.png`).
+Headless Chrome WebGPU launch flags on macOS Apple Silicon:
+```sh
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+  --headless=new --enable-unsafe-webgpu --use-angle=metal --disable-gpu-sandbox \
+  "http://127.0.0.1:8080/?app=gallery&renderer=webgpu&script=click:128,92"
+```
+With `--disable-gpu`, `?renderer=auto` falls back cleanly to Canvas 2D in ~`159 ms` (0 console errors).
+Pixel parity: Deno/Metal vs CPU SW is **99.28% exact / 99.66% within ±3/255** (Dark) and **98.02% / 99.63%** (Light);
+Chrome WebGPU vs Deno/Metal is **93.86% exact / 95.31% within ±3/255** (remaining difference from 1 px CSS canvas border scaling & live spinner phase).
+Committed DPR=2 captures include `docs/screenshots/ui_web_gallery_webgpu_{chrome_dark,modal_glass_dark,modal_glass_light,dark,light,interactive}_dpr2.png`.
 
 ## Native Headless Parity & Screenshots
 

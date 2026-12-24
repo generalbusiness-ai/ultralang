@@ -110,6 +110,7 @@ fn _wg_wasm_check_gpu_exports (wb: bytes, out_has_import: i64[], out_mask: i64[]
         if kind == 0 && nl == 21 && (mem_eq np "ui_web_gpu_dirty_mask" 21) != 0; out_mask[0] = out_mask[0] | 8192; end
         if kind == 0 && nl == 21 && (mem_eq np "ui_web_gpu_shader_ptr" 21) != 0; out_mask[0] = out_mask[0] | 16384; end
         if kind == 0 && nl == 21 && (mem_eq np "ui_web_gpu_shader_len" 21) != 0; out_mask[0] = out_mask[0] | 32768; end
+        if kind == 0 && nl == 22 && (mem_eq np "ui_web_gpu_glass_count" 22) != 0; out_mask[0] = out_mask[0] | 65536; end
       end
     end
     pb[0] = sec_end
@@ -122,9 +123,10 @@ test ui_webgpu_wgsl_shader_structural_validation
   sh1 = ui_webgpu_shader_glyph_wgsl
   sh2 = ui_webgpu_shader_image_wgsl
   sh3 = ui_webgpu_shader_glass_wgsl
-  shs = vec_new 4
-  vec_push shs sh0; vec_push shs sh1; vec_push shs sh2; vec_push shs sh3
-  for i in 0..4
+  sh4 = ui_webgpu_shader_glass_comp_wgsl
+  shs = vec_new 5
+  vec_push shs sh0; vec_push shs sh1; vec_push shs sh2; vec_push shs sh3; vec_push shs sh4
+  for i in 0..5
     s:bytes = shs[i]
     sp = bytes_ptr s
     sn = bytes_len s
@@ -135,8 +137,139 @@ test ui_webgpu_wgsl_shader_structural_validation
     assert_eq (_wg_has_sub sp sn "@group(" 7) 1
     assert_eq (_wg_has_sub sp sn "@binding(" 9) 1
     assert_eq (_wg_has_sub sp sn "f64" 3) 0
+    assert_eq (_wg_has_sub sp sn "f16" 3) 0
     assert_eq (_wg_has_sub sp sn "meta:" 5) 0
   end
+  // Verify LIB-4 logical blur scaling & glass composite entrypoints
+  assert_eq (_wg_has_sub (bytes_ptr sh3) (bytes_len sh3) "fn copy_fs(" 11) 1
+  assert_eq (_wg_has_sub (bytes_ptr sh3) (bytes_len sh3) "fn blur_h_fs(" 13) 1
+  assert_eq (_wg_has_sub (bytes_ptr sh3) (bytes_len sh3) "fn blur_v_fs(" 13) 1
+  assert_eq (_wg_has_sub (bytes_ptr sh3) (bytes_len sh3) "max(u_frame.scale, 1.0)" 23) 1
+  assert_eq (_wg_has_sub (bytes_ptr sh4) (bytes_len sh4) "fn glass_vs(" 12) 1
+  assert_eq (_wg_has_sub (bytes_ptr sh4) (bytes_len sh4) "fn glass_fs(" 12) 1
+
+test ui_webgpu_modal_glass_classification_and_lib3_z_order
+  // Build a synthetic draw list with:
+  //   - base card (layer=0, band=10)
+  //   - non-modal tooltip overlay (layer=1, band=230) -> MUST be ordered BEFORE modal glass (LIB-3)
+  //   - fullscreen modal backdrop scrim (layer=1, band=180) -> MUST NOT be classified as glass
+  //   - modal dialog card (layer=1, band=200, non-fullscreen) -> MUST be classified as UI_WGPU_RUN_GLASS
+  //   - modal title text (layer=1, band=205) & OK button (layer=1, band=210) -> MUST be AFTER glass
+  dl = ui_sw_dl_new 640 460
+  tb = bytes_new 64
+  bytes_push tb "ModalOK" 7
+  ui_sw_dl_emit_quad dl 0 10  -1 16 16 300 200 8 (ui_rgba 26 32 44 255) 1 (ui_rgba 48 56 72 255)
+  ui_sw_dl_emit_quad dl 1 230 -1 340 200 120 28 6 (ui_rgba 34 40 54 255) 1 (ui_rgba 68 76 94 255)
+  ui_sw_dl_emit_quad dl 1 180 -1 0 0 640 460 0 (ui_rgba 0 0 0 153) 0 0
+  ui_sw_dl_emit_quad dl 1 200 -1 200 150 240 140 12 (ui_rgba 30 38 52 255) 1 (ui_rgba 74 85 104 255)
+  ui_sw_dl_emit_text dl 1 205 -1 216 166 120 16 0 5 1 (ui_rgba 255 255 255 255)
+  ui_sw_dl_emit_quad dl 1 210 -1 216 240 60 28 6 (ui_rgba 37 99 235 255) 0 0
+
+  st = ui_webgpu_new
+  n = ui_webgpu_emit_dl st dl tb 640 460 128 0x0F1117FF
+  assert (n >= 5)
+  // Exactly ONE glass quad (the non-fullscreen modal panel, never the fullscreen scrim!)
+  assert_eq (ui_webgpu_glass_count st) 1
+
+  // Walk emitted runs (16 B each: [kind, first, count, band_key]) and verify LIB-3 z-order:
+  //   1. Coalesced pre-glass RUN_QUAD (base card + non-modal tooltip + fullscreen scrim = 3 quads)
+  //   2. Exactly 1 UI_WGPU_RUN_GLASS (modal dialog panel, first=3, count=1, band=456)
+  //   3. Modal title RUN_GLYPH (band=461) & OK button RUN_QUAD (band=466) strictly AFTER glass!
+  rp = ui_webgpu_runs_ptr st
+  rc = (ui_webgpu_runs_len st) >> 4
+  assert_eq rc 4
+  assert_eq (_wg_read_u32_le rp 0)  UI_WGPU_RUN_QUAD
+  assert_eq (_wg_read_u32_le rp 4)  0
+  assert_eq (_wg_read_u32_le rp 8)  3
+  assert_eq (_wg_read_u32_le rp 16) UI_WGPU_RUN_GLASS
+  assert_eq (_wg_read_u32_le rp 20) 3
+  assert_eq (_wg_read_u32_le rp 24) 1
+  assert_eq (_wg_read_u32_le rp 28) 456
+  assert_eq (_wg_read_u32_le rp 32) UI_WGPU_RUN_GLYPH
+  assert_eq (_wg_read_u32_le rp 44) 461
+  assert_eq (_wg_read_u32_le rp 48) UI_WGPU_RUN_QUAD
+  assert_eq (_wg_read_u32_le rp 52) 4
+  assert_eq (_wg_read_u32_le rp 56) 1
+  assert_eq (_wg_read_u32_le rp 60) 466
+
+test ui_webgpu_zero_alloc_500_frame_wasm_memory_stability
+  // Compile a minimal zero-import Wasm host calling `ui_web_host_gpu_present` + `ui_web_host_sync_a11y`
+  // 500 times in steady state and prove Wasm `memory.buffer.byteLength` grows by EXACTLY 0 bytes!
+  node_chk = bytes_new 64
+  if (proc_exec "command -v node >/dev/null 2>&1" 31 node_chk) != 0
+    return 0
+  end
+  ts = clock_ns
+  src_p = bytes_new 96
+  bytes_push src_p "/tmp/ultra_ui_za_" 17
+  bytes_push_i64 src_p ts
+  bytes_push src_p ".ultra" 6
+  code = bytes_new 2048
+  bytes_push code "use ui/core\nuse ui/sem\nuse ui/event\nuse ui/ui\nuse ui/routing\nuse ui/tokens/theme\nuse ui/platform/web\n"
+  bytes_push code "reg g_h: i64 = 0\n"
+  bytes_push code "fn init_za () -> i64 effects(read,write,alloc,state,trap)\n"
+  bytes_push code "  h = ui_web_host_new 640 460\n  reg_set g_h h\n  sc = h.scene\n"
+  bytes_push code "  for i in 0..5\n"
+  bytes_push code "    u = ui_scene_begin_frame sc\n    ui_sem_emit u 100 1 0 \"OK\" 2 \"\" 0\n"
+  bytes_push code "    ui_scene_end_frame sc\n    ui_web_host_gpu_present h 128\n  end\n  return 0\nend\n"
+  bytes_push code "fn step_500 () -> i64 effects(read,write,alloc,state,trap)\n"
+  bytes_push code "  h:UiWebHost = g_h\n  sc = h.scene\n  ch = 0\n"
+  bytes_push code "  for i in 0..500\n"
+  bytes_push code "    u = ui_scene_begin_frame sc\n    ui_sem_emit u 100 1 0 \"OK\" 2 \"\" 0\n"
+  bytes_push code "    ui_scene_end_frame sc\n    ui_web_host_gpu_present h 128\n"
+  bytes_push code "    if (ui_web_host_a11y_changed h) != 0; ch += 1; end\n  end\n  return ch\nend\n"
+  bytes_push code "fn step_mutate () -> i64 effects(read,write,alloc,state,trap)\n"
+  bytes_push code "  h:UiWebHost = g_h\n  sc = h.scene\n"
+  bytes_push code "  u = ui_scene_begin_frame sc\n  ui_sem_emit u 100 1 0 \"Saved\" 5 \"\" 0\n"
+  bytes_push code "  ui_scene_end_frame sc\n  ui_web_host_gpu_present h 128\n"
+  bytes_push code "  return ui_web_host_a11y_changed h\nend\n"
+  assert ((file_write (bytes_ptr src_p) (bytes_len src_p) (bytes_ptr code) (bytes_len code)) >= 0)
+
+  proj = bytes_new 4096
+  ld:UltracLoader = uc_loader_new "lib" 3
+  ld.skip_raw_digest = 1
+  assert_eq (uc_load_target ld (bytes_ptr src_p) (bytes_len src_p) proj) 1
+  src_m:bytes = ld.merged
+  u = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src_m) (bytes_len src_m)) 1
+  wb = ultra_emit_native_wasm u
+  assert ((bytes_len wb) > 4096)
+
+  wasm_p = bytes_new 96
+  bytes_push wasm_p "/tmp/ultra_ui_za_" 17
+  bytes_push_i64 wasm_p ts
+  bytes_push wasm_p ".wasm" 5
+  assert ((file_write (bytes_ptr wasm_p) (bytes_len wasm_p) (bytes_ptr wb) (bytes_len wb)) >= 0)
+
+  js_p = bytes_new 96
+  bytes_push js_p "/tmp/ultra_ui_za_" 17
+  bytes_push_i64 js_p ts
+  bytes_push js_p ".mjs" 4
+  js = bytes_new 1024
+  bytes_push js "import fs from 'node:fs';\n"
+  bytes_push js "const b = fs.readFileSync(process.argv[2]);\n"
+  bytes_push js "const ex = new WebAssembly.Instance(new WebAssembly.Module(b), {}).exports;\n"
+  bytes_push js "ex.init_za();\n"
+  bytes_push js "const m0 = ex.memory.buffer.byteLength;\n"
+  bytes_push js "const ch = Number(ex.step_500());\n"
+  bytes_push js "const m1 = ex.memory.buffer.byteLength;\n"
+  bytes_push js "const mut = Number(ex.step_mutate());\n"
+  bytes_push js "if (m0 !== m1 || ch !== 0 || mut !== 1) { console.error({m0,m1,ch,mut}); process.exit(2); }\n"
+  bytes_push js "console.log('ZERO_ALLOC_500_OK');\n"
+  assert ((file_write (bytes_ptr js_p) (bytes_len js_p) (bytes_ptr js) (bytes_len js)) >= 0)
+
+  cmd_j = bytes_new 320
+  bytes_push cmd_j "node " 5
+  bytes_push cmd_j (bytes_ptr js_p) (bytes_len js_p)
+  bytes_push cmd_j " " 1
+  bytes_push cmd_j (bytes_ptr wasm_p) (bytes_len wasm_p)
+  jout = bytes_new 256
+  rc_j = proc_exec (bytes_ptr cmd_j) (bytes_len cmd_j) jout
+  path_remove (bytes_ptr src_p) (bytes_len src_p)
+  path_remove (bytes_ptr wasm_p) (bytes_len wasm_p)
+  path_remove (bytes_ptr js_p) (bytes_len js_p)
+  assert_eq rc_j 0
+  assert_eq (_wg_has_sub (bytes_ptr jout) (bytes_len jout) "ZERO_ALLOC_500_OK" 17) 1
 
 test ui_webgpu_gallery_instances_alignment_determinism_and_wasm_exports
   lp = "examples/ui_web/gallery.ultra"
@@ -161,7 +294,7 @@ test ui_webgpu_gallery_instances_alignment_determinism_and_wasm_exports
   mask = array i64 1
   assert_eq (_wg_wasm_check_gpu_exports wb has_imp mask) 1
   assert_eq has_imp[0] 0
-  assert_eq mask[0] 65535
+  assert_eq mask[0] 131071
 
   // 2. Run native gallery `--dump-gpu-instances` to verify native instance counts against draw list
   ts = clock_ns

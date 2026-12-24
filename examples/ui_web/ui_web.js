@@ -49,6 +49,7 @@ const SEM_FLAG_FOCUSABLE   = 256;
 const RUN_QUAD  = 1;
 const RUN_GLYPH = 2;
 const RUN_IMAGE = 3;
+const RUN_GLASS = 4;
 
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
@@ -92,11 +93,12 @@ function keyToCode(e) {
 // ---- 1. Reusable WebGPU Instanced Renderer (works in Browser Canvas & Deno Offscreen!) ----
 
 export async function createWebGPURenderer({ device, format, ex }) {
-  const readShader = (kind) => readSlice(
-    ex.memory,
-    Number(ex.ui_web_gpu_shader_ptr(BigInt(kind))),
-    Number(ex.ui_web_gpu_shader_len(BigInt(kind)))
-  );
+  const readShader = (kind) => {
+    const ptr = Number(ex.ui_web_gpu_shader_ptr(BigInt(kind)));
+    const len = Number(ex.ui_web_gpu_shader_len(BigInt(kind)));
+    if (!ptr || len <= 0) throw new Error(`WGSL shader ${kind} unavailable (host uninitialized?)`);
+    return readSlice(ex.memory, ptr, len);
+  };
 
   const blend = {
     color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
@@ -121,6 +123,12 @@ export async function createWebGPURenderer({ device, format, ex }) {
       { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
     ],
   });
+  const bglBlur = device.createBindGroupLayout({
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+    ],
+  });
 
   const makeModule = async (label, code) => {
     const mod = device.createShaderModule({ label, code });
@@ -134,11 +142,12 @@ export async function createWebGPURenderer({ device, format, ex }) {
     return mod;
   };
 
-  const [mQuad, mGlyph, mImage, mGlass] = await Promise.all([
-    makeModule('quad',  readShader(0)),
-    makeModule('glyph', readShader(1)),
-    makeModule('image', readShader(2)),
-    makeModule('glass', readShader(3)),
+  const [mQuad, mGlyph, mImage, mGlass, mGlassComp] = await Promise.all([
+    makeModule('quad',       readShader(0)),
+    makeModule('glyph',      readShader(1)),
+    makeModule('image',      readShader(2)),
+    makeModule('glass',      readShader(3)),
+    makeModule('glass_comp', readShader(4)),
   ]);
 
   const pipeQuad = device.createRenderPipeline({
@@ -162,6 +171,38 @@ export async function createWebGPURenderer({ device, format, ex }) {
     layout: device.createPipelineLayout({ bindGroupLayouts: [bglFrame, bglTexInst] }),
     vertex:   { module: mImage, entryPoint: 'image_vs' },
     fragment: { module: mImage, entryPoint: 'image_fs', targets: [{ format, blend }] },
+    primitive: { topology: 'triangle-list' },
+  });
+
+  const pipeCopy = device.createRenderPipeline({
+    label: 'ui_webgpu_copy',
+    layout: device.createPipelineLayout({ bindGroupLayouts: [bglFrame, bglBlur] }),
+    vertex:   { module: mGlass, entryPoint: 'blur_vs' },
+    fragment: { module: mGlass, entryPoint: 'copy_fs', targets: [{ format }] },
+    primitive: { topology: 'triangle-list' },
+  });
+
+  const pipeBlurH = device.createRenderPipeline({
+    label: 'ui_webgpu_blur_h',
+    layout: device.createPipelineLayout({ bindGroupLayouts: [bglFrame, bglBlur] }),
+    vertex:   { module: mGlass, entryPoint: 'blur_vs' },
+    fragment: { module: mGlass, entryPoint: 'blur_h_fs', targets: [{ format }] },
+    primitive: { topology: 'triangle-list' },
+  });
+
+  const pipeBlurV = device.createRenderPipeline({
+    label: 'ui_webgpu_blur_v',
+    layout: device.createPipelineLayout({ bindGroupLayouts: [bglFrame, bglBlur] }),
+    vertex:   { module: mGlass, entryPoint: 'blur_vs' },
+    fragment: { module: mGlass, entryPoint: 'blur_v_fs', targets: [{ format }] },
+    primitive: { topology: 'triangle-list' },
+  });
+
+  const pipeGlass = device.createRenderPipeline({
+    label: 'ui_webgpu_glass',
+    layout: device.createPipelineLayout({ bindGroupLayouts: [bglFrame, bglTexInst] }),
+    vertex:   { module: mGlassComp, entryPoint: 'glass_vs' },
+    fragment: { module: mGlassComp, entryPoint: 'glass_fs', targets: [{ format, blend }] },
     primitive: { topology: 'triangle-list' },
   });
 
@@ -245,6 +286,60 @@ export async function createWebGPURenderer({ device, format, ex }) {
   let bgGlyph = null;
   let bgImage = null;
 
+  // Lazy offscreen textures for 2-pass separable Gaussian blur + frosted glass
+  let glassW = 0;
+  let glassH = 0;
+  let backdropTex = null;
+  let blurTmpTex  = null;
+  let blurOutTex  = null;
+  let bgBlurFromBackdrop = null;
+  let bgBlurFromTmp      = null;
+  let bgGlassComp        = null;
+
+  const ensureGlassTextures = (pw, ph) => {
+    if (glassW === pw && glassH === ph && backdropTex && !quadsSlot.dirtyBg) return;
+    if (glassW !== pw || glassH !== ph || !backdropTex) {
+      backdropTex?.destroy();
+      blurTmpTex?.destroy();
+      blurOutTex?.destroy();
+      const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
+      backdropTex = device.createTexture({ label: 'ui_backdrop', size: [pw, ph, 1], format, usage });
+      blurTmpTex  = device.createTexture({ label: 'ui_blur_tmp', size: [pw, ph, 1], format, usage });
+      blurOutTex  = device.createTexture({ label: 'ui_blur_out', size: [pw, ph, 1], format, usage });
+      glassW = pw;
+      glassH = ph;
+      bgBlurFromBackdrop = device.createBindGroup({
+        layout: bglBlur,
+        entries: [
+          { binding: 0, resource: backdropTex.createView() },
+          { binding: 1, resource: samplerLinear },
+        ],
+      });
+      bgBlurFromTmp = device.createBindGroup({
+        layout: bglBlur,
+        entries: [
+          { binding: 0, resource: blurTmpTex.createView() },
+          { binding: 1, resource: samplerLinear },
+        ],
+      });
+    }
+    bgGlassComp = device.createBindGroup({
+      layout: bglTexInst,
+      entries: [
+        { binding: 0, resource: { buffer: quadsSlot.buf } },
+        { binding: 1, resource: blurOutTex.createView() },
+        { binding: 2, resource: samplerLinear },
+      ],
+    });
+  };
+
+  let uploadedOnce = false;
+  let lastClipsLen = -1;
+  let lastQuadsLen = -1;
+  let lastGlyphsLen = -1;
+  let lastImagesLen = -1;
+  let skippedUploads = 0;
+
   const refreshBindGroups = () => {
     if (!bgFrame || clipsSlot.dirtyBg) {
       bgFrame = device.createBindGroup({
@@ -261,6 +356,16 @@ export async function createWebGPURenderer({ device, format, ex }) {
         layout: bglQuad,
         entries: [{ binding: 0, resource: { buffer: quadsSlot.buf } }],
       });
+      if (blurOutTex) {
+        bgGlassComp = device.createBindGroup({
+          layout: bglTexInst,
+          entries: [
+            { binding: 0, resource: { buffer: quadsSlot.buf } },
+            { binding: 1, resource: blurOutTex.createView() },
+            { binding: 2, resource: samplerLinear },
+          ],
+        });
+      }
       quadsSlot.dirtyBg = false;
     }
     if (!bgGlyph || glyphsSlot.dirtyBg) {
@@ -287,12 +392,17 @@ export async function createWebGPURenderer({ device, format, ex }) {
     }
   };
 
-  function encodeAndSubmit(targetView) {
+  function encodeAndSubmit(targetView, physW = 0, physH = 0) {
     // Re-create typed-array views from `ex.memory.buffer` on every call (safe across memory.grow)
     const buf = ex.memory.buffer;
     const hdrPtr = Number(ex.ui_web_gpu_header_ptr());
     const hdrF32 = new Float32Array(buf, hdrPtr, 8);
     const clearColor = { r: hdrF32[4], g: hdrF32[5], b: hdrF32[6], a: hdrF32[7] };
+    const vpW = Math.max(1, Math.round(hdrF32[0]));
+    const vpH = Math.max(1, Math.round(hdrF32[1]));
+    const sc  = Math.max(1, hdrF32[2]);
+    const effW = physW > 0 ? physW : Math.round(vpW * sc);
+    const effH = physH > 0 ? physH : Math.round(vpH * sc);
 
     const clipsPtr  = Number(ex.ui_web_gpu_clips_ptr());
     const clipsLen  = Number(ex.ui_web_gpu_clips_len());
@@ -304,6 +414,7 @@ export async function createWebGPURenderer({ device, format, ex }) {
     const imagesLen = Number(ex.ui_web_gpu_images_len());
     const runsPtr   = Number(ex.ui_web_gpu_runs_ptr());
     const runsLen   = Number(ex.ui_web_gpu_runs_len());
+    const dirtyMask = typeof ex.ui_web_gpu_dirty_mask === 'function' ? Number(ex.ui_web_gpu_dirty_mask()) : -1;
 
     ensureSlot(clipsSlot, clipsLen);
     ensureSlot(quadsSlot, quadsLen);
@@ -312,61 +423,127 @@ export async function createWebGPURenderer({ device, format, ex }) {
     refreshBindGroups();
 
     device.queue.writeBuffer(uniformBuf, 0, new Uint8Array(buf, hdrPtr, 32));
-    if (clipsLen  > 0) device.queue.writeBuffer(clipsSlot.buf,  0, new Uint8Array(buf, clipsPtr,  clipsLen));
-    if (quadsLen  > 0) device.queue.writeBuffer(quadsSlot.buf,  0, new Uint8Array(buf, quadsPtr,  quadsLen));
-    if (glyphsLen > 0) device.queue.writeBuffer(glyphsSlot.buf, 0, new Uint8Array(buf, glyphsPtr, glyphsLen));
-    if (imagesLen > 0) device.queue.writeBuffer(imagesSlot.buf, 0, new Uint8Array(buf, imagesPtr, imagesLen));
-
-    const encoder = device.createCommandEncoder();
-    const pass = encoder.beginRenderPass({
-      colorAttachments: [{
-        view: targetView,
-        clearValue: clearColor,
-        loadOp: 'clear',
-        storeOp: 'store',
-      }],
-    });
-    pass.setBindGroup(0, bgFrame);
-
-    let activeKind = 0;
-    const drawKind = (kind, first, count) => {
-      if (count <= 0) return;
-      if (kind !== activeKind) {
-        activeKind = kind;
-        if (kind === RUN_QUAD) {
-          pass.setPipeline(pipeQuad);
-          pass.setBindGroup(1, bgQuad);
-        } else if (kind === RUN_GLYPH) {
-          pass.setPipeline(pipeGlyph);
-          pass.setBindGroup(1, bgGlyph);
-        } else if (kind === RUN_IMAGE) {
-          pass.setPipeline(pipeImage);
-          pass.setBindGroup(1, bgImage);
-        }
-      }
-      pass.draw(6, count, 0, first);
-    };
-
-    if (runsLen >= 16) {
-      const runsU32 = new Uint32Array(buf, runsPtr, runsLen >> 2);
-      const runCnt = runsLen >> 4;
-      for (let i = 0; i < runCnt; i++) {
-        const base = i * 4;
-        drawKind(runsU32[base], runsU32[base + 1], runsU32[base + 2]);
-      }
+    const canSkipUpload = uploadedOnce && dirtyMask === 0 &&
+      clipsLen === lastClipsLen && quadsLen === lastQuadsLen &&
+      glyphsLen === lastGlyphsLen && imagesLen === lastImagesLen;
+    if (canSkipUpload) {
+      skippedUploads++;
     } else {
-      drawKind(RUN_QUAD,  0, Math.floor(quadsLen  / 64));
-      drawKind(RUN_GLYPH, 0, Math.floor(glyphsLen / 64));
-      drawKind(RUN_IMAGE, 0, Math.floor(imagesLen / 64));
+      if (clipsLen  > 0) device.queue.writeBuffer(clipsSlot.buf,  0, new Uint8Array(buf, clipsPtr,  clipsLen));
+      if (quadsLen  > 0) device.queue.writeBuffer(quadsSlot.buf,  0, new Uint8Array(buf, quadsPtr,  quadsLen));
+      if (glyphsLen > 0) device.queue.writeBuffer(glyphsSlot.buf, 0, new Uint8Array(buf, glyphsPtr, glyphsLen));
+      if (imagesLen > 0) device.queue.writeBuffer(imagesSlot.buf, 0, new Uint8Array(buf, imagesPtr, imagesLen));
+      uploadedOnce = true;
+      lastClipsLen = clipsLen; lastQuadsLen = quadsLen;
+      lastGlyphsLen = glyphsLen; lastImagesLen = imagesLen;
     }
 
-    pass.end();
+    const runsU32 = runsLen >= 16 ? new Uint32Array(buf, runsPtr, runsLen >> 2) : null;
+    const runCnt  = runsU32 ? (runsLen >> 4) : 0;
+
+    // Detect if any frosted glass run exists in this frame
+    let firstGlassRun = -1;
+    if (runsU32) {
+      for (let i = 0; i < runCnt; i++) {
+        if (runsU32[i * 4] === RUN_GLASS) { firstGlassRun = i; break; }
+      }
+    }
+
+    const encoder = device.createCommandEncoder();
+
+    const replayRange = (pass, startRun, endRun) => {
+      let activeKind = 0;
+      const drawKind = (kind, first, count) => {
+        if (count <= 0) return;
+        if (kind !== activeKind) {
+          activeKind = kind;
+          if (kind === RUN_QUAD) {
+            pass.setPipeline(pipeQuad);
+            pass.setBindGroup(1, bgQuad);
+          } else if (kind === RUN_GLYPH) {
+            pass.setPipeline(pipeGlyph);
+            pass.setBindGroup(1, bgGlyph);
+          } else if (kind === RUN_IMAGE) {
+            pass.setPipeline(pipeImage);
+            pass.setBindGroup(1, bgImage);
+          } else if (kind === RUN_GLASS) {
+            pass.setPipeline(pipeGlass);
+            pass.setBindGroup(1, bgGlassComp);
+          }
+        }
+        pass.draw(6, count, 0, first);
+      };
+      if (runsU32) {
+        for (let i = startRun; i < endRun; i++) {
+          const base = i * 4;
+          drawKind(runsU32[base], runsU32[base + 1], runsU32[base + 2]);
+        }
+      } else {
+        drawKind(RUN_QUAD,  0, Math.floor(quadsLen  / 64));
+        drawKind(RUN_GLYPH, 0, Math.floor(glyphsLen / 64));
+        drawKind(RUN_IMAGE, 0, Math.floor(imagesLen / 64));
+      }
+    };
+
+    if (firstGlassRun < 0) {
+      // Fast single-pass direct render (zero offscreen copy overhead)
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [{ view: targetView, clearValue: clearColor, loadOp: 'clear', storeOp: 'store' }],
+      });
+      pass.setBindGroup(0, bgFrame);
+      replayRange(pass, 0, runCnt);
+      pass.end();
+    } else {
+      // 2-pass separable Gaussian blur + frosted glass panel composite (LIB-3/LIB-4)
+      ensureGlassTextures(effW, effH);
+
+      // Pass 1: Render everything below the glass panel into offscreen `backdropTex`
+      const pBg = encoder.beginRenderPass({
+        colorAttachments: [{ view: backdropTex.createView(), clearValue: clearColor, loadOp: 'clear', storeOp: 'store' }],
+      });
+      pBg.setBindGroup(0, bgFrame);
+      replayRange(pBg, 0, firstGlassRun);
+      pBg.end();
+
+      // Pass 2: Horizontal Gaussian blur (`backdropTex` -> `blurTmpTex`)
+      const pBh = encoder.beginRenderPass({
+        colorAttachments: [{ view: blurTmpTex.createView(), loadOp: 'clear', storeOp: 'store' }],
+      });
+      pBh.setBindGroup(0, bgFrame);
+      pBh.setPipeline(pipeBlurH);
+      pBh.setBindGroup(1, bgBlurFromBackdrop);
+      pBh.draw(3, 1, 0, 0);
+      pBh.end();
+
+      // Pass 3: Vertical Gaussian blur (`blurTmpTex` -> `blurOutTex`)
+      const pBv = encoder.beginRenderPass({
+        colorAttachments: [{ view: blurOutTex.createView(), loadOp: 'clear', storeOp: 'store' }],
+      });
+      pBv.setBindGroup(0, bgFrame);
+      pBv.setPipeline(pipeBlurV);
+      pBv.setBindGroup(1, bgBlurFromTmp);
+      pBv.draw(3, 1, 0, 0);
+      pBv.end();
+
+      // Pass 4: Copy unblurred backdrop to target, composite frosted glass panel, then draw children on top!
+      const pFin = encoder.beginRenderPass({
+        colorAttachments: [{ view: targetView, loadOp: 'clear', storeOp: 'store' }],
+      });
+      pFin.setBindGroup(0, bgFrame);
+      pFin.setPipeline(pipeCopy);
+      pFin.setBindGroup(1, bgBlurFromBackdrop);
+      pFin.draw(3, 1, 0, 0);
+      replayRange(pFin, firstGlassRun, runCnt);
+      pFin.end();
+    }
+
     device.queue.submit([encoder.finish()]);
   }
 
   return {
-    shaderModules: { quad: mQuad, glyph: mGlyph, image: mImage, glass: mGlass },
+    shaderModules: { quad: mQuad, glyph: mGlyph, image: mImage, glass: mGlass, glassComp: mGlassComp },
     encodeAndSubmit,
+    getStats() { return { skippedUploads }; },
     destroy() {
       uniformBuf.destroy();
       clipsSlot.buf.destroy();
@@ -375,11 +552,14 @@ export async function createWebGPURenderer({ device, format, ex }) {
       imagesSlot.buf.destroy();
       atlasTex.destroy();
       whiteTex.destroy();
+      backdropTex?.destroy();
+      blurTmpTex?.destroy();
+      blurOutTex?.destroy();
     },
   };
 }
 
-async function createWebGPUPresenter(canvas, ex) {
+async function createWebGPUPresenter(canvas, ex, initW, initH, dpr, scaleFp) {
   if (typeof navigator === 'undefined' || !navigator.gpu || typeof ex.ui_web_gpu_frame !== 'function') {
     return null;
   }
@@ -388,7 +568,17 @@ async function createWebGPUPresenter(canvas, ex) {
     new Promise((resolve) => setTimeout(() => resolve(null), 1500)),
   ]);
   if (!adapter) return null;
-  const device = await adapter.requestDevice();
+  const device = await Promise.race([
+    adapter.requestDevice(),
+    new Promise((resolve) => setTimeout(() => resolve(null), 1500)),
+  ]);
+  if (!device) return null;
+  // Ensure Wasm host + WebGPU state (shaders & glyph atlas) are initialized BEFORE shader compilation
+  ex.ui_web_gpu_frame(BigInt(initW), BigInt(initH), scaleFp);
+  const bw0 = Math.max(1, Math.round(initW * dpr));
+  const bh0 = Math.max(1, Math.round(initH * dpr));
+  canvas.width = bw0;
+  canvas.height = bh0;
   const ctx = canvas.getContext('webgpu');
   if (!ctx) { device.destroy(); return null; }
   const format = navigator.gpu.getPreferredCanvasFormat();
@@ -398,15 +588,17 @@ async function createWebGPUPresenter(canvas, ex) {
     name: 'WebGPU',
     isGpu: true,
     adapterInfo: adapter.info || {},
-    present(logicalW, logicalH, dpr) {
-      const bw = Math.max(1, Math.round(logicalW * dpr));
-      const bh = Math.max(1, Math.round(logicalH * dpr));
+    present(logicalW, logicalH, curDpr) {
+      const bw = Math.max(1, Math.round(logicalW * curDpr));
+      const bh = Math.max(1, Math.round(logicalH * curDpr));
       if (canvas.width !== bw || canvas.height !== bh) {
         canvas.width = bw;
         canvas.height = bh;
+        ctx.configure({ device, format, alphaMode: 'opaque' });
       }
-      renderer.encodeAndSubmit(ctx.getCurrentTexture().createView());
+      renderer.encodeAndSubmit(ctx.getCurrentTexture().createView(), bw, bh);
     },
+    getStats() { return renderer.getStats(); },
   };
 }
 
@@ -683,13 +875,15 @@ export async function mountUltraUi({
   canvas.tabIndex = 0;
 
   let presenter = null;
+  const tGpuProbe0 = performance.now();
   if (reqRenderer === 'webgpu' || reqRenderer === 'auto') {
     try {
-      presenter = await createWebGPUPresenter(canvas, ex);
+      presenter = await createWebGPUPresenter(canvas, ex, initW, initH, dpr, scaleFp);
     } catch (err) {
       console.warn('WebGPU init failed, falling back:', err);
     }
   }
+  const gpuProbeMs = +(performance.now() - tGpuProbe0).toFixed(2);
   if (!presenter && reqRenderer === 'webgl2') {
     presenter = createWebGL2Presenter(canvas);
   }
@@ -732,6 +926,7 @@ export async function mountUltraUi({
     window.__ultraUiState = {
       renderer: presenter.name,
       isGpu: presenter.isGpu,
+      gpuProbeMs,
       width: w,
       height: h,
       dpr,
@@ -740,6 +935,7 @@ export async function mountUltraUi({
       a11y: aStats,
       lastWasmMs,
       lastTotalMs,
+      gpuStats: typeof presenter.getStats === 'function' ? presenter.getStats() : null,
     };
   };
 
@@ -929,6 +1125,10 @@ export async function mountUltraUi({
     updateStatus();
     const idleStartPresents = presents;
     const idleStartDamage = Number(ex.ui_web_damage());
+    // Measure direct CPU cost of 120 idle rAF damage-check ticks (damage == 0 path)
+    const tIdle0 = performance.now();
+    for (let k = 0; k < 120; k++) stepFrame(tSim += 16, false);
+    const idleRafCpuUs = Number((((performance.now() - tIdle0) * 1000) / 120).toFixed(3));
     await new Promise((resolve) => setTimeout(resolve, idleMs));
     const idlePresentsDelta = presents - idleStartPresents;
     const median = (arr) => {
@@ -938,6 +1138,7 @@ export async function mountUltraUi({
     const mean = (arr) => arr.reduce((a, b) => a + b, 0) / Math.max(1, arr.length);
     return {
       renderer: presenter.name,
+      gpuProbeMs,
       width: w,
       height: h,
       dpr,
@@ -949,6 +1150,8 @@ export async function mountUltraUi({
       idleMs,
       idleStartDamage,
       idlePresentsDelta,
+      idleRafCpuUs,
+      gpuStats: typeof presenter.getStats === 'function' ? presenter.getStats() : null,
       a11y: a11y.getStats(),
     };
   };

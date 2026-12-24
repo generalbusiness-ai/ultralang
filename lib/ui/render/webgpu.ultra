@@ -33,10 +33,11 @@ const UI_WGPU_RUN_GLYPH     = 2
 const UI_WGPU_RUN_IMAGE     = 3
 const UI_WGPU_RUN_GLASS     = 4
 
-const UI_WGPU_SHADER_QUAD   = 0
-const UI_WGPU_SHADER_GLYPH  = 1
-const UI_WGPU_SHADER_IMAGE  = 2
-const UI_WGPU_SHADER_GLASS  = 3
+const UI_WGPU_SHADER_QUAD       = 0
+const UI_WGPU_SHADER_GLYPH      = 1
+const UI_WGPU_SHADER_IMAGE      = 2
+const UI_WGPU_SHADER_GLASS      = 3
+const UI_WGPU_SHADER_GLASS_COMP = 4
 
 struct UiWebGpuState
   header:      bytes   // 48 B (FrameUniforms + counts)
@@ -47,10 +48,11 @@ struct UiWebGpuState
   runs:        bytes   // 16 B * run_count
   atlas:       bytes   // 128x128 R8Unorm A8 glyph atlas (16,384 B, built once)
   // Cached WGSL shader strings (single source of truth shared with JS via linear memory)
-  sh_quad:     bytes
-  sh_glyph:    bytes
-  sh_image:    bytes
-  sh_glass:    bytes
+  sh_quad:       bytes
+  sh_glyph:      bytes
+  sh_image:      bytes
+  sh_glass:      bytes
+  sh_glass_comp: bytes
   // Per-frame metadata
   width:       i64
   height:      i64
@@ -59,6 +61,7 @@ struct UiWebGpuState
   quad_count:  i64
   glyph_count: i64
   image_count: i64
+  glass_count: i64
   run_count:   i64
   // Coalescing state for painter's-order draw runs
   cur_run_kind:  i64
@@ -123,10 +126,11 @@ fn ui_webgpu_new () -> UiWebGpuState effects(read,write,alloc)
   st.images  = bytes_new (UI_WGPU_IMAGE_STRIDE * 64)
   st.runs    = bytes_new (UI_WGPU_RUN_STRIDE * 128)
   st.atlas   = __wg_build_atlas
-  st.sh_quad  = ui_webgpu_shader_quad_wgsl
-  st.sh_glyph = ui_webgpu_shader_glyph_wgsl
-  st.sh_image = ui_webgpu_shader_image_wgsl
-  st.sh_glass = ui_webgpu_shader_glass_wgsl
+  st.sh_quad       = ui_webgpu_shader_quad_wgsl
+  st.sh_glyph      = ui_webgpu_shader_glyph_wgsl
+  st.sh_image      = ui_webgpu_shader_image_wgsl
+  st.sh_glass      = ui_webgpu_shader_glass_wgsl
+  st.sh_glass_comp = ui_webgpu_shader_glass_comp_wgsl
   st.width       = 0
   st.height      = 0
   st.scale_fp    = 64
@@ -134,6 +138,7 @@ fn ui_webgpu_new () -> UiWebGpuState effects(read,write,alloc)
   st.quad_count  = 0
   st.glyph_count = 0
   st.image_count = 0
+  st.glass_count = 0
   st.run_count   = 0
   st.cur_run_kind  = 0
   st.cur_run_first = 0
@@ -214,6 +219,7 @@ fn ui_webgpu_begin (st: UiWebGpuState, w: i64, h: i64, scale_fp: i64) -> i64 eff
   st.quad_count  = 0
   st.glyph_count = 0
   st.image_count = 0
+  st.glass_count = 0
   st.run_count   = 0
   st.cur_run_kind  = 0
   st.cur_run_first = 0
@@ -254,8 +260,13 @@ fn __wg_push_quad (st: UiWebGpuState, x: i64, y: i64, w: i64, h: i64, rad: i64, 
   __wg_push_f32 q (__wg_u8_f32 ba)
 
   st.quad_count = idx + 1
-  __wg_note_run st UI_WGPU_RUN_QUAD idx band_key
-  __wg_hash_rect_tiles st x y w h ((x * 31) ^ (y * 131) ^ (w * 7) ^ (h * 13) ^ fill_rgba ^ border_rgba ^ (rad << 4) ^ (clip_ix << 8))
+  if kind == 1
+    st.glass_count = st.glass_count + 1
+    __wg_note_run st UI_WGPU_RUN_GLASS idx band_key
+  else
+    __wg_note_run st UI_WGPU_RUN_QUAD idx band_key
+  end
+  __wg_hash_rect_tiles st x y w h ((x * 31) ^ (y * 131) ^ (w * 7) ^ (h * 13) ^ fill_rgba ^ border_rgba ^ (rad << 4) ^ (clip_ix << 8) ^ (kind << 16))
   return idx
 end
 
@@ -332,7 +343,74 @@ fn __wg_push_image (st: UiWebGpuState, x: i64, y: i64, w: i64, h: i64, uv0_pk: i
   return idx
 end
 
+fn __wg_emit_bucket (st: UiWebGpuState, dl: UiSwDrawList, tb_p: i64, tb_n: i64, bucket: i64, promote_glass: i64) -> i64 effects(read,write,alloc)
+  bh:vec = dl.band_head; cn:vec = dl.cmd_next
+  ck:vec = dl.cmd_kind; cci:vec = dl.cmd_clip_ix
+  cx0:vec = dl.cmd_x0; cy0:vec = dl.cmd_y0
+  cx1:vec = dl.cmd_x1; cy1:vec = dl.cmd_y1
+  cx2:vec = dl.cmd_x2; cy2:vec = dl.cmd_y2
+  cc0:vec = dl.cmd_color; cc2:vec = dl.cmd_color2
+  ca0:vec = dl.cmd_aux0; ca1:vec = dl.cmd_aux1; ca2:vec = dl.cmd_aux2
+
+  idx = bh[bucket]
+  while idx >= 0
+    k = ck[idx]
+    cix = cci[idx]
+    if k == UI_CMD_QUAD
+      qw = cx1[idx]; qh = cy1[idx]
+      is_full = if qw >= st.width && qh >= st.height then 1 else 0 end
+      // LIB-3 rule: promote ONLY the dialog/sheet panel (never fullscreen backdrop scrim!)
+      qkind = if promote_glass != 0 && is_full == 0 && (ui_color_a cc0[idx]) > 0 then 1 else 0 end
+      __wg_push_quad st cx0[idx] cy0[idx] qw qh cx2[idx] cc0[idx] cy2[idx] cc2[idx] cix qkind bucket
+    elif k == UI_CMD_TEXT
+      toff = ca0[idx]
+      tlen = ca1[idx]
+      sc = if ca2[idx] > 0 then ca2[idx] else 1 end
+      if tb_p != 0 && toff >= 0 && tlen > 0 && (toff + tlen) <= tb_n
+        adv_x = UI_FONT_GLYPH_W * sc
+        adv_y = UI_FONT_GLYPH_H * sc
+        gx = cx0[idx]
+        gy = cy0[idx]
+        rgba = cc0[idx]
+        for ti in 0..tlen
+          ch = ptr_read_u8 tb_p (toff + ti)
+          if ch == 10
+            gx = cx0[idx]
+            gy += adv_y
+          elif ch != 13
+            if ch != 32
+              __wg_push_glyph st ch gx gy sc rgba cix bucket
+            end
+            gx += adv_x
+          end
+        end
+      end
+    elif k == UI_CMD_ICON
+      __wg_push_glyph st ca0[idx] cx0[idx] cy0[idx] ca1[idx] cc0[idx] cix bucket
+    elif k == UI_CMD_CIRCLE
+      r = cx1[idx]
+      sw = cy1[idx]
+      if r > 0
+        if sw > 0
+          __wg_push_quad st (cx0[idx] - r) (cy0[idx] - r) (r * 2) (r * 2) r 0 sw cc0[idx] cix 0 bucket
+        else
+          __wg_push_quad st (cx0[idx] - r) (cy0[idx] - r) (r * 2) (r * 2) r cc0[idx] 0 0 cix 0 bucket
+        end
+      end
+    elif k == UI_CMD_IMAGE
+      __wg_push_image st cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] cy2[idx] cc0[idx] ca0[idx] cix bucket
+    end
+    idx = cn[idx]
+  end
+  return 0
+end
+
 // Translate a complete `UiSwDrawList` into WebGPU instance buffers in exact 2-layer × 256-DrawBand order.
+// When a modal dialog panel exists (layer=1, band=200), applies LIB-3 z-order & glass classification:
+//   1. Base UI (layer 0) + non-modal overlays (layer 1, band != 180, band < 200)
+//   2. Translucent modal backdrop scrim (layer 1, band 180) — dimmed, NOT blurred outside dialog
+//   3. Modal dialog panel (layer 1, band 200, non-fullscreen) -> `UI_WGPU_RUN_GLASS` (2-pass blur + frost)
+//   4. Modal dialog children & focus ring (layer 1, band > 200) -> crisp above glass
 fn ui_webgpu_emit_dl (st: UiWebGpuState, dl: UiSwDrawList, text_buf: bytes, w: i64, h: i64, scale_fp: i64, clear_rgba: i64) -> i64 effects(read,write,alloc)
   if st == 0 || dl == 0; return 0; end
   ui_webgpu_begin st w h scale_fp
@@ -354,65 +432,52 @@ fn ui_webgpu_emit_dl (st: UiWebGpuState, dl: UiSwDrawList, text_buf: bytes, w: i
   end
   st.clip_count = dl.clip_cnt
 
-  // 2. Walk all 512 painter's-order buckets (layer 0..1 x band 0..255)
-  bh:vec = dl.band_head; cn:vec = dl.cmd_next
-  ck:vec = dl.cmd_kind; cci:vec = dl.cmd_clip_ix
-  cx0:vec = dl.cmd_x0; cy0:vec = dl.cmd_y0
-  cx1:vec = dl.cmd_x1; cy1:vec = dl.cmd_y1
-  cx2:vec = dl.cmd_x2; cy2:vec = dl.cmd_y2
-  cc0:vec = dl.cmd_color; cc2:vec = dl.cmd_color2
-  ca0:vec = dl.cmd_aux0; ca1:vec = dl.cmd_aux1; ca2:vec = dl.cmd_aux2
-
   tb_p = if text_buf != 0 then (bytes_ptr text_buf) else 0 end
   tb_n = if text_buf != 0 then (bytes_len text_buf) else 0 end
 
-  for bucket in 0..512
-    idx = bh[bucket]
-    while idx >= 0
-      k = ck[idx]
-      cix = cci[idx]
-      if k == UI_CMD_QUAD
-        __wg_push_quad st cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] cc0[idx] cy2[idx] cc2[idx] cix 0 bucket
-      elif k == UI_CMD_TEXT
-        toff = ca0[idx]
-        tlen = ca1[idx]
-        sc = if ca2[idx] > 0 then ca2[idx] else 1 end
-        if tb_p != 0 && toff >= 0 && tlen > 0 && (toff + tlen) <= tb_n
-          adv_x = UI_FONT_GLYPH_W * sc
-          adv_y = UI_FONT_GLYPH_H * sc
-          gx = cx0[idx]
-          gy = cy0[idx]
-          rgba = cc0[idx]
-          for ti in 0..tlen
-            ch = ptr_read_u8 tb_p (toff + ti)
-            if ch == 10
-              gx = cx0[idx]
-              gy += adv_y
-            elif ch != 13
-              if ch != 32
-                __wg_push_glyph st ch gx gy sc rgba cix bucket
-              end
-              gx += adv_x
-            end
-          end
-        end
-      elif k == UI_CMD_ICON
-        __wg_push_glyph st ca0[idx] cx0[idx] cy0[idx] ca1[idx] cc0[idx] cix bucket
-      elif k == UI_CMD_CIRCLE
-        // Full circle via SDF rounded-rect with radius = r
-        r = cx1[idx]
-        sw = cy1[idx]
-        if r > 0
-          if sw > 0
-            __wg_push_quad st (cx0[idx] - r) (cy0[idx] - r) (r * 2) (r * 2) r 0 sw cc0[idx] cix 0 bucket
-          else
-            __wg_push_quad st (cx0[idx] - r) (cy0[idx] - r) (r * 2) (r * 2) r cc0[idx] 0 0 cix 0 bucket
-          end
-        end
-      elif k == UI_CMD_IMAGE
-        __wg_push_image st cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] cy2[idx] cc0[idx] ca0[idx] cix bucket
+  // Detect modal dialog panel in layer=1, band=200 (bucket = 256 + 200 = 456)
+  bh:vec = dl.band_head; cn:vec = dl.cmd_next
+  ck:vec = dl.cmd_kind; cx1:vec = dl.cmd_x1; cy1:vec = dl.cmd_y1
+  has_modal = 0
+  mi = bh[456]
+  while mi >= 0
+    if ck[mi] == UI_CMD_QUAD && (cx1[mi] < st.width || cy1[mi] < st.height)
+      has_modal = 1
+      break
+    end
+    mi = cn[mi]
+  end
+
+  // 2. Emit painter's-order buckets
+  if has_modal == 0
+    for bucket in 0..512
+      if bh[bucket] >= 0
+        __wg_emit_bucket st dl tb_p tb_n bucket 0
       end
-      idx = cn[idx]
+    end
+  else
+    // 2a. Base layer (0..255)
+    for bucket in 0..256
+      if bh[bucket] >= 0; __wg_emit_bucket st dl tb_p tb_n bucket 0; end
+    end
+    // 2b. LIB-3: ALL non-modal overlays (select 185/190, menu 190/195, tooltip 230/235, toast 240)
+    //     go BELOW the modal scrim (band 180) so nothing ever floats above the modal glass!
+    for band in 0..250
+      if band != 180 && band != 200 && band != 205 && band != 210
+        b = 256 + band
+        if bh[b] >= 0; __wg_emit_bucket st dl tb_p tb_n b 0; end
+      end
+    end
+    // 2c. Fullscreen modal scrim (layer=1, band=180 -> bucket 436)
+    if bh[436] >= 0; __wg_emit_bucket st dl tb_p tb_n 436 0; end
+    // 2d. Modal dialog panel (layer=1, band=200 -> bucket 456) promoted to frosted GLASS
+    if bh[456] >= 0; __wg_emit_bucket st dl tb_p tb_n 456 1; end
+    // 2e. Modal dialog children (band 205 title/body -> 461, band 210 OK/Cancel buttons -> 466)
+    //     & focus ring (band 250..255 -> 506..511)
+    if bh[461] >= 0; __wg_emit_bucket st dl tb_p tb_n 461 0; end
+    if bh[466] >= 0; __wg_emit_bucket st dl tb_p tb_n 466 0; end
+    for bucket in 506..512
+      if bh[bucket] >= 0; __wg_emit_bucket st dl tb_p tb_n bucket 0; end
     end
   end
 
@@ -539,21 +604,28 @@ fn ui_webgpu_dirty_mask (st: UiWebGpuState) -> i64 effects(read)
   return st.dirty_mask
 end
 
+fn ui_webgpu_glass_count (st: UiWebGpuState) -> i64 effects(read)
+  if st == 0; return 0; end
+  return st.glass_count
+end
+
 fn ui_webgpu_shader_ptr (st: UiWebGpuState, kind: i64) -> i64 effects(read)
   if st == 0; return 0; end
-  if kind == UI_WGPU_SHADER_QUAD;  return bytes_ptr st.sh_quad; end
-  if kind == UI_WGPU_SHADER_GLYPH; return bytes_ptr st.sh_glyph; end
-  if kind == UI_WGPU_SHADER_IMAGE; return bytes_ptr st.sh_image; end
-  if kind == UI_WGPU_SHADER_GLASS; return bytes_ptr st.sh_glass; end
+  if kind == UI_WGPU_SHADER_QUAD;       return bytes_ptr st.sh_quad; end
+  if kind == UI_WGPU_SHADER_GLYPH;      return bytes_ptr st.sh_glyph; end
+  if kind == UI_WGPU_SHADER_IMAGE;      return bytes_ptr st.sh_image; end
+  if kind == UI_WGPU_SHADER_GLASS;      return bytes_ptr st.sh_glass; end
+  if kind == UI_WGPU_SHADER_GLASS_COMP; return bytes_ptr st.sh_glass_comp; end
   return 0
 end
 
 fn ui_webgpu_shader_len (st: UiWebGpuState, kind: i64) -> i64 effects(read)
   if st == 0; return 0; end
-  if kind == UI_WGPU_SHADER_QUAD;  return bytes_len st.sh_quad; end
-  if kind == UI_WGPU_SHADER_GLYPH; return bytes_len st.sh_glyph; end
-  if kind == UI_WGPU_SHADER_IMAGE; return bytes_len st.sh_image; end
-  if kind == UI_WGPU_SHADER_GLASS; return bytes_len st.sh_glass; end
+  if kind == UI_WGPU_SHADER_QUAD;       return bytes_len st.sh_quad; end
+  if kind == UI_WGPU_SHADER_GLYPH;      return bytes_len st.sh_glyph; end
+  if kind == UI_WGPU_SHADER_IMAGE;      return bytes_len st.sh_image; end
+  if kind == UI_WGPU_SHADER_GLASS;      return bytes_len st.sh_glass; end
+  if kind == UI_WGPU_SHADER_GLASS_COMP; return bytes_len st.sh_glass_comp; end
   return 0
 end
 
