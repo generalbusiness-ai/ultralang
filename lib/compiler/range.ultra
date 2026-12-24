@@ -147,6 +147,21 @@ fn __ur_inval_sym_handle (nl, h, sym_h:i64[], sym_k:i64[], sym_off:i64[]) effect
 
 // Apply one instruction `(op, dst, a, b)` to current abstract state.
 // Also tracks staged `arg_slots` (for builtins) and intra-BB `cmp_*` facts (for branch refinement).
+// Fast zero-alloc check: returns 1 iff `fid` contains at least one `array_alloc` (`bid == 44`).
+fn __ur_has_arr_alloc (u:UltraEnv, fid) effects(read)
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  p = fpc[fid]
+  e = fepc[fid]
+  while p < e
+    if cv[p] == 45 && cv[p + 2] == 44
+      return 1
+    end
+    p += 4
+  end
+  return 0
+
 // Identify freshly allocated local `array` slots (defined solely by `bid == 44` `array_alloc`,
 // non-parameter, never escaping to calls/builtins/stores/MOVs). Stores to such a slot (`op 38/40/42`)
 // cannot alias or resize any `bytes`/`vec` handle or any distinct fresh array.
@@ -163,7 +178,7 @@ fn __ur_find_fresh_arrays (u:UltraEnv, fid, out_fresh:i64[]) effects(read,write,
   arity = far[fid]
   if nl <= 0; return 0; end
   for s in 0..nl; out_fresh[s] = 0; end
-  if n_insns <= 0; return 0; end
+  if n_insns <= 0 || (__ur_has_arr_alloc u fid) == 0; return 0; end
 
   def_cnt = array i64 nl
   def_arr = array i64 nl
@@ -232,7 +247,20 @@ fn __ur_cse_local_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,tra
   e_pc = fepc[fid]
   n_insns = (e_pc - s_pc) >> 2
   nl = floc[fid]
-  if n_insns < 4 || nl <= 0; return 0; end
+  if n_insns < 8 || nl <= 0; return 0; end
+
+  // Fast zero-alloc pre-check: skip tiny functions with < 2 CSE-eligible ops.
+  cand_cnt = 0
+  p_c = s_pc
+  while p_c < e_pc
+    cop_c = cv[p_c]
+    if cop_c == 3 || cop_c == 4 || cop_c == 5 || cop_c == 14 || cop_c == 15 || cop_c == 16 || cop_c == 17 || cop_c == 18 || cop_c == 48 || cop_c == 37 || cop_c == 39 || cop_c == 41
+      cand_cnt += 1
+      if cand_cnt >= 2; break; end
+    end
+    p_c += 4
+  end
+  if cand_cnt < 2; return 0; end
 
   is_ldr = array i64 n_insns
   is_ldr[0] = 1
@@ -307,17 +335,17 @@ fn __ur_cse_local_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,tra
   alias = array i64 nl
   alias_v = array i64 nl
 
-  cap = 64
-  e_op = array i64 cap
-  e_ac = array i64 cap
-  e_av = array i64 cap
-  e_aver = array i64 cap
-  e_bc = array i64 cap
-  e_bv = array i64 cap
-  e_bver = array i64 cap
-  e_mv = array i64 cap
-  e_dst = array i64 cap
-  e_dver = array i64 cap
+  cap = 32
+  e_op = array i64 32
+  e_ac = array i64 32
+  e_av = array i64 32
+  e_aver = array i64 32
+  e_bc = array i64 32
+  e_bv = array i64 32
+  e_bver = array i64 32
+  e_mv = array i64 32
+  e_dst = array i64 32
+  e_dver = array i64 32
 
   n_ent = 0
   cur_ver = 1
@@ -1264,8 +1292,11 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
   dirty = array i64 n_bb
   visits = array i64 n_bb
   dirty[0] = 1
-  fresh_arr = array i64 nl
-  __ur_find_fresh_arrays u fid fresh_arr
+  fresh_arr:i64[] = 0
+  if (__ur_has_arr_alloc u fid) != 0
+    fresh_arr = array i64 nl
+    __ur_find_fresh_arrays u fid fresh_arr
+  end
 
   // 3. Reverse-postorder-like sweep fixed-point iteration with bounded widening.
   max_sweeps = 16
@@ -1444,8 +1475,11 @@ fn ultra_range_verify_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) ef
   cmp_b = array i64 nl
   cmp_va = array i64 nl
   cmp_vb = array i64 nl
-  fresh_arr = array i64 nl
-  __ur_find_fresh_arrays u fid fresh_arr
+  fresh_arr:i64[] = 0
+  if (__ur_has_arr_alloc u fid) != 0
+    fresh_arr = array i64 nl
+    __ur_find_fresh_arrays u fid fresh_arr
+  end
 
   for bb in 0..n_bb
     if in_reach[bb] == 0; continue; end
@@ -1567,8 +1601,11 @@ fn ultra_range_query_slot (u:UltraEnv, fid, effects:vec, res:UltraRangeResult, t
   cv:vec = u.code
   fpc:vec = u.fn_pc
   s_pc = fpc[fid]
-  fresh_arr = array i64 nl
-  __ur_find_fresh_arrays u fid fresh_arr
+  fresh_arr:i64[] = 0
+  if (__ur_has_arr_alloc u fid) != 0
+    fresh_arr = array i64 nl
+    __ur_find_fresh_arrays u fid fresh_arr
+  end
   end_i = if after != 0 then (target_idx + 1) else target_idx end
   for i in bb_start[bb]..end_i
     ip = s_pc + (i << 2)
@@ -1643,8 +1680,11 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
     return 0
   end
   fn_non_resizing = __ur_fn_is_non_resizing u fid effects
-  fresh_arr_lp = array i64 nl
-  __ur_find_fresh_arrays u fid fresh_arr_lp
+  fresh_arr_lp:i64[] = 0
+  if (__ur_has_arr_alloc u fid) != 0
+    fresh_arr_lp = array i64 nl
+    __ur_find_fresh_arrays u fid fresh_arr_lp
+  end
 
   bb_of_insn:i64[] = res.bb_of_insn
   in_reach:i64[] = res.in_reach
@@ -1818,7 +1858,7 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
         end
       end
       if jop == 38 || jop == 40 || jop == 42
-        if jdst < 0 || jdst >= nl || fresh_arr_lp[jdst] == 0
+        if fresh_arr_lp == 0 || jdst < 0 || jdst >= nl || fresh_arr_lp[jdst] == 0
           body_ok = 0; break
         end
       elif jop == 44 || (jop >= 54 && jop <= 61) || jop == 64
@@ -2500,14 +2540,21 @@ fn __ur_fn_is_non_resizing (u:UltraEnv, fid, effects:vec) effects(read,write,all
   n_insns = (e_pc - s_pc) >> 2
   nl = floc[fid]
   if n_insns <= 0 || nl <= 0; return 0; end
-  fresh_arr = array i64 nl
-  __ur_find_fresh_arrays u fid fresh_arr
+  fresh_arr:i64[] = 0
+  has_fa = 0
   for i in 0..n_insns
     ip = s_pc + (i << 2)
     op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]
     // Allow stores to provably fresh local arrays (disjoint from all bytes/vec handles).
     if op == 38 || op == 40 || op == 42
-      if dst < 0 || dst >= nl || fresh_arr[dst] == 0
+      if has_fa == 0
+        has_fa = 1
+        if (__ur_has_arr_alloc u fid) != 0
+          fresh_arr = array i64 nl
+          __ur_find_fresh_arrays u fid fresh_arr
+        end
+      end
+      if fresh_arr == 0 || dst < 0 || dst >= nl || fresh_arr[dst] == 0
         return 0
       end
     // Reject raw memory/struct/atomic stores, threads, fibers, indirect fn-addr.
@@ -3154,8 +3201,11 @@ fn ultra_range_verify_unchecked_fn (u:UltraEnv, fid, effects:vec, res:UltraRange
   cmp_b = array i64 nl
   cmp_va = array i64 nl
   cmp_vb = array i64 nl
-  fresh_arr = array i64 nl
-  __ur_find_fresh_arrays u fid fresh_arr
+  fresh_arr:i64[] = 0
+  if (__ur_has_arr_alloc u fid) != 0
+    fresh_arr = array i64 nl
+    __ur_find_fresh_arrays u fid fresh_arr
+  end
 
   for bb in 0..n_bb
     if in_reach[bb] == 0; continue; end
@@ -3230,8 +3280,11 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
   in_sym_k:i64[] = res.in_sym_k
   in_sym_off:i64[] = res.in_sym_off
 
-  fresh_arr = array i64 nl
-  __ur_find_fresh_arrays u fid fresh_arr
+  fresh_arr:i64[] = 0
+  if (__ur_has_arr_alloc u fid) != 0
+    fresh_arr = array i64 nl
+    __ur_find_fresh_arrays u fid fresh_arr
+  end
 
   // Precompute function-wide def counts and single-def `bytes_ptr`/`vec_ptr` ownership.
   total_defs = array i64 nl
@@ -3277,11 +3330,11 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
   end
 
   max_loops = 16
-  lp_hdr = array i64 max_loops
-  lp_back = array i64 max_loops
-  lp_body_start = array i64 max_loops
-  lp_need_guard = array i64 max_loops
-  lp_count = array i64 max_loops
+  lp_hdr = array i64 16
+  lp_back = array i64 16
+  lp_body_start = array i64 16
+  lp_need_guard = array i64 16
+  lp_count = array i64 16
 
   // Per-instruction hoisting metadata across all selected non-overlapping loops:
   //   hoist_tag[j]: 0=stay, 1=hoist_insn, 2=skip_arg_of_hoisted_builtin
@@ -3394,7 +3447,7 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
         def_in_lp[jdst] = def_in_lp[jdst] + 1
       end
       if jop == 38 || jop == 40 || jop == 42
-        if jdst >= 0 && jdst < nl && fresh_arr[jdst] != 0
+        if fresh_arr != 0 && jdst >= 0 && jdst < nl && fresh_arr[jdst] != 0
           arr_written[jdst] = 1
         else
           lp_clob_bytes = 1; lp_clob_vec = 1; lp_clob_mem = 1
@@ -3614,7 +3667,7 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
             end
           // Kind B3: Unclobbered fresh-array reads (`OP_ARR_GET` 37/39/41) in first body BB behind guard.
           elif (jop == 37 || jop == 39 || jop == 41) && ja >= 0 && ja < nl && jb >= 0 && jb < nl
-            if fresh_arr[ja] != 0 && def_in_lp[ja] == 0 && arr_written[ja] == 0 && lp_clob_mem == 0 && cur_bb == body_bb0 && hdr_can_guard != 0
+            if fresh_arr != 0 && fresh_arr[ja] != 0 && def_in_lp[ja] == 0 && arr_written[ja] == 0 && lp_clob_mem == 0 && cur_bb == body_bb0 && hdr_can_guard != 0
               b_c = if bb_is_c[jb] != 0 && def_in_lp[jb] == 1 then 1 else 0 end
               if b_c != 0 || slot_inv[jb] != 0
                 hoist_tag[j] = 1
@@ -3688,8 +3741,8 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
   patch_pc = vec_new 64
   patch_kind = vec_new 64
   patch_val = vec_new 64
-  lp_hdr_pc = array i64 max_loops
-  lp_exit_pc = array i64 max_loops
+  lp_hdr_pc = array i64 16
+  lp_exit_pc = array i64 16
   next_slot = nl
   subst_slot = array i64 nl
   pre_subst = array i64 nl
@@ -3867,24 +3920,34 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
 // Every rewrite is gated on an independent post-fixed-point verification (`ultra_range_verify_fn`).
 // `stats` (optional, may be 0): [0]=bce_elided, [1]=divmod_pow2, [2]=mod_id, [3]=loops_ver, [4]=hoisted, [5]=rec_split, [6]=verify_err.
 fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_fn:vec, done:vec) effects(read,write,alloc,trap)
-  // Step 0(a): Hoist frozen `(len, ptr)` before range analysis on non-recursive functions so
-  // `while i < bytes_len s` becomes a canonical loop header visible to range analysis & versioning.
+  // Step 0(a): Hoist frozen `(len, ptr)` before range analysis on non-recursive functions that
+  // have a loop + `bytes_len/ptr` or `vec_len/ptr` so `while i < bytes_len s` becomes canonical.
   n_hoist_pre = 0
   cv0:vec = u.code
   fpc0:vec = u.fn_pc
   fepc0:vec = u.fn_end_pc
   if fid >= 0 && fid < u.fn_count
     has_self_call = 0
+    has_back_jmp0 = 0
+    has_len_ptr0 = 0
     p0 = fpc0[fid]
     e0 = fepc0[fid]
     while p0 < e0
-      if cv0[p0] == 29 && cv0[p0 + 2] == fid
+      op0 = cv0[p0]
+      if op0 == 29 && cv0[p0 + 2] == fid
         has_self_call = 1
         break
+      elif op0 == 26 && cv0[p0 + 2] < p0
+        has_back_jmp0 = 1
+      elif op0 == 45
+        b0 = cv0[p0 + 2]
+        if b0 == 2 || b0 == 3 || b0 == 11 || b0 == 12
+          has_len_ptr0 = 1
+        end
       end
       p0 += 4
     end
-    if has_self_call == 0
+    if has_self_call == 0 && has_back_jmp0 != 0 && has_len_ptr0 != 0
       n_hoist_pre = __ur_hoist_frozen_fn u fid effects
       if stats != 0; stats[4] = stats[4] + n_hoist_pre; end
     end
@@ -3937,8 +4000,11 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
 
   rew_kind = array i64 n_insns
   rew_imm = array i64 n_insns
-  fresh_arr = array i64 nl
-  __ur_find_fresh_arrays u fid fresh_arr
+  fresh_arr:i64[] = 0
+  if (__ur_has_arr_alloc u fid) != 0
+    fresh_arr = array i64 nl
+    __ur_find_fresh_arrays u fid fresh_arr
+  end
   n_expand = 0
   n_bce = 0
   n_pow2 = 0
@@ -4125,22 +4191,49 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
   end
 
   // Step 5: Sound inner-loop LICM for invariant loads & pure expressions.
+  // Zero-alloc pre-check: only run when `fid` has a loop AND at least one LICM-eligible load.
   n_licm = 0
   if n_rec == 0
-    res5:UltraRangeResult = res4
-    if res5 == 0
-      res5 = ultra_range_analyze_fn u fid effects
-    end
-    if res5.valid != 0 && (ultra_range_verify_fn u fid effects res5) != 0
-      n_licm = __ur_licm_loops_fn u fid effects res5
-      if stats != 0
-        stats[7] = stats[7] + n_licm
+    has_back5 = 0
+    has_load5 = 0
+    p5 = fpc[fid]
+    e5 = fepc[fid]
+    while p5 < e5
+      op5 = cv[p5]
+      if op5 == 26 && cv[p5 + 2] < p5
+        has_back5 = 1
+      elif op5 == 37 || op5 == 39 || op5 == 41
+        has_load5 = 1
+      elif op5 == 45
+        b5 = cv[p5 + 2]
+        if b5 == 2 || b5 == 3 || b5 == 11 || b5 == 12 || b5 == 204 || b5 == 205 || b5 == 208 || b5 == 209
+          has_load5 = 1
+        end
       end
-      if verify_mode != 0 && n_licm > 0
-        res6:UltraRangeResult = ultra_range_analyze_fn u fid effects
-        if res6.valid == 0 || (ultra_range_verify_fn u fid effects res6) == 0
-          if stats != 0; stats[6] = stats[6] + 1; end
-          return -1
+      p5 += 4
+    end
+    if has_back5 != 0 && has_load5 != 0
+      res5:UltraRangeResult = res4
+      need_v5 = 0
+      if res5 == 0
+        if n_ver == 0 && n_hoist == 0 && n_expand == 0
+          res5 = res
+        else
+          res5 = ultra_range_analyze_fn u fid effects
+          need_v5 = 1
+        end
+      end
+      if res5.valid != 0 && (need_v5 == 0 || (ultra_range_verify_fn u fid effects res5) != 0)
+        n_licm = __ur_licm_loops_fn u fid effects res5
+        if stats != 0
+          stats[7] = stats[7] + n_licm
+        end
+        if verify_mode != 0 && n_licm > 0
+          res6:UltraRangeResult = ultra_range_analyze_fn u fid effects
+          if res6.valid == 0 || (ultra_range_verify_fn u fid effects res6) == 0
+            if stats != 0; stats[6] = stats[6] + 1; end
+            return -1
+          end
         end
       end
     end
