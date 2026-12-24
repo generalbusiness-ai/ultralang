@@ -1083,3 +1083,74 @@ test range_outer_loop_versioning_and_cse_dead_mov_cleanup
   assert_eq (_ra_outer_components (bytes_new 4)) 10
   assert_eq (_ra_outer_components 0) 10
 end
+
+io _ra_stencil3 (vs:bytes) -> i64 effects(read)
+  vi = 1
+  acc = 0
+  while vi + 1 < bytes_len vs
+    d = (bytes_get vs (vi - 1)) + (bytes_get vs (vi + 1)) - ((bytes_get vs vi) << 1)
+    acc += d * d
+    vi += 1
+  end
+  return acc
+
+io _ra_decode_mod (vs:bytes) -> i64 effects(read)
+  n = bytes_len vs
+  va = 0
+  vb = 1
+  vi = 0
+  while vi < n
+    vv = 0
+    if (bytes_get vs vi) != 48
+      vv = vb
+    end
+    if vi > 0 && ((bytes_get vs (vi - 1)) == 49 || ((bytes_get vs (vi - 1)) == 50 && (bytes_get vs vi) <= 54))
+      vv += va
+    end
+    va = vb
+    vb = vv % 1000003
+    vi += 1
+  end
+  return vb
+
+test range_affine_backprop_hoist_mov_and_narrowed_mod
+  stats = array i64 8
+
+  // 1. Affine symbolic back-prop: `while vi + 1 < bytes_len vs` proves `vs[vi - 1]`, `vs[vi]`, `vs[vi + 1]` all in-bounds (bce >= 3).
+  src_st = bytes_new 512
+  bytes_push src_st "io st3 (vs:bytes) -> i64 effects(read)\n"
+  bytes_push src_st "  vi = 1\n  acc = 0\n  while vi + 1 < bytes_len vs\n"
+  bytes_push src_st "    d = (bytes_get vs (vi - 1)) + (bytes_get vs (vi + 1)) - ((bytes_get vs vi) << 1)\n"
+  bytes_push src_st "    acc += d * d\n    vi += 1\n  end\n  return acc\n"
+  assert_eq (ultra_opt_range_stats (bytes_ptr src_st) (bytes_len src_st) stats 1) 1
+  assert (stats[0] >= 3)
+  assert_eq stats[6] 0
+
+  // 2. Narrowed bounded-mod lowering: multi-def `vv = 0; if ... vv = vb; if ... vv += va; vb = vv % 1000003`
+  //    proves `0 <= vv < 2*1000003` via Gauss-Seidel narrowing and triggers Consumer 2(e) (`mod_id >= 1`).
+  src_dm = bytes_new 512
+  bytes_push src_dm "io dec (vs:bytes) -> i64 effects(read)\n"
+  bytes_push src_dm "  n = bytes_len vs\n  va = 0\n  vb = 1\n  vi = 0\n  while vi < n\n"
+  bytes_push src_dm "    vv = 0\n    if (bytes_get vs vi) != 48; vv = vb; end\n"
+  bytes_push src_dm "    if vi > 0 && ((bytes_get vs (vi - 1)) == 49 || ((bytes_get vs (vi - 1)) == 50 && (bytes_get vs vi) <= 54)); vv += va; end\n"
+  bytes_push src_dm "    va = vb\n    vb = vv % 1000003\n    vi += 1\n  end\n  return vb\n"
+  assert_eq (ultra_opt_range_stats (bytes_ptr src_dm) (bytes_len src_dm) stats 1) 1
+  assert (stats[2] >= 1)
+  assert_eq stats[6] 0
+
+  // 3. Runtime checks for both kernels (including empty, short, and long inputs).
+  b0 = bytes_new 8
+  b1 = bytes_new 8; bytes_push b1 "12"
+  b2 = bytes_new 16; bytes_push b2 "12345"
+  b3 = bytes_new 64; bytes_push b3 "1111111111111111111111111111111111111111"
+  assert_eq (_ra_stencil3 b0) 0
+  assert_eq (_ra_stencil3 b1) 0
+  assert_eq (_ra_stencil3 b2) 0
+  b4 = bytes_new 8; bytes_push b4 "191"
+  // (1 + 1 - 18)^2 = (-16)^2 = 256
+  assert_eq (_ra_stencil3 b4) 256
+  assert_eq (_ra_decode_mod b0) 1
+  assert_eq (_ra_decode_mod b1) 2
+  // 40 ones => Fib(41) % 1000003 = 165580141 % 1000003 = 579646
+  assert_eq (_ra_decode_mod b3) 579646
+end

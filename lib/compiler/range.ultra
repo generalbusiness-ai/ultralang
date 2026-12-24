@@ -1342,6 +1342,25 @@ fn __ur_refine_branch (cond_s, take_true, nl, lo:i64[], hi:i64[], zmask:i64[], s
             if lo[xa] > hi[xa] || lo[xb] > hi[xb]; return 0; end
             __ur_tighten xa lo hi zmask
             __ur_tighten xb lo hi zmask
+            // Symbolic affine back-propagation: `xa + xb <= len(h) + off` with `lo[xb] >= 0`
+            // implies `xa <= len(h) + off - lo[xb]` (and symmetrically for `xb`).
+            if sym_h[a] >= 0
+              sh_a = sym_h[a]; sk_a = sym_k[a]; so_a = sym_off[a]
+              if lo[xb] >= 0 && sh_a != xa && (__ur_i64_sub_ok so_a lo[xb]) != 0
+                c_xa = so_a - lo[xb]
+                if sym_h[xa] < 0 || (sym_h[xa] == sh_a && sym_k[xa] == sk_a && c_xa < sym_off[xa])
+                  if sym_h[xa] < 0; sc = cur_ver_box[2]; sym_list[sc] = xa; cur_ver_box[2] = sc + 1; end
+                  sym_h[xa] = sh_a; sym_k[xa] = sk_a; sym_off[xa] = c_xa
+                end
+              end
+              if lo[xa] >= 0 && sh_a != xb && (__ur_i64_sub_ok so_a lo[xa]) != 0
+                c_xb = so_a - lo[xa]
+                if sym_h[xb] < 0 || (sym_h[xb] == sh_a && sym_k[xb] == sk_a && c_xb < sym_off[xb])
+                  if sym_h[xb] < 0; sc = cur_ver_box[2]; sym_list[sc] = xb; cur_ver_box[2] = sc + 1; end
+                  sym_h[xb] = sh_a; sym_k[xb] = sk_a; sym_off[xb] = c_xb
+                end
+              end
+            end
           end
         end
       end
@@ -1378,6 +1397,23 @@ fn __ur_refine_branch (cond_s, take_true, nl, lo:i64[], hi:i64[], zmask:i64[], s
             if lo[xa] > hi[xa] || lo[xb] > hi[xb]; return 0; end
             __ur_tighten xa lo hi zmask
             __ur_tighten xb lo hi zmask
+            if sym_h[a] >= 0
+              sh_a = sym_h[a]; sk_a = sym_k[a]; so_a = sym_off[a]
+              if lo[xb] >= 0 && sh_a != xa && (__ur_i64_sub_ok so_a lo[xb]) != 0
+                c_xa = so_a - lo[xb]
+                if sym_h[xa] < 0 || (sym_h[xa] == sh_a && sym_k[xa] == sk_a && c_xa < sym_off[xa])
+                  if sym_h[xa] < 0; sc = cur_ver_box[2]; sym_list[sc] = xa; cur_ver_box[2] = sc + 1; end
+                  sym_h[xa] = sh_a; sym_k[xa] = sk_a; sym_off[xa] = c_xa
+                end
+              end
+              if lo[xa] >= 0 && sh_a != xb && (__ur_i64_sub_ok so_a lo[xa]) != 0
+                c_xb = so_a - lo[xa]
+                if sym_h[xb] < 0 || (sym_h[xb] == sh_a && sym_k[xb] == sk_a && c_xb < sym_off[xb])
+                  if sym_h[xb] < 0; sc = cur_ver_box[2]; sym_list[sc] = xb; cur_ver_box[2] = sc + 1; end
+                  sym_h[xb] = sh_a; sym_k[xb] = sk_a; sym_off[xb] = c_xb
+                end
+              end
+            end
           end
         end
       end
@@ -1633,6 +1669,7 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
   def_bb = array i64 nl
   def_idx = array i64 nl
   cross_bb = array i64 nl
+  has_mod_op = 0
   for s in 0..nl
     def_bb[s] = -1
     if s < ar; cross_bb[s] = 1; end
@@ -1640,6 +1677,7 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
   for i in 0..n_insns
     ip = s_pc + (i << 2)
     op = cv[ip]; dst = cv[ip + 1]
+    if op == 7; has_mod_op = 1; end
     if (__ur_op_defines_dst op) != 0 && dst >= 0 && dst < nl
       dc = def_cnt[dst] + 1
       def_cnt[dst] = dc
@@ -1764,6 +1802,7 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
   // 3. Reverse-postorder-like sweep fixed-point iteration with bounded widening.
   max_sweeps = 16
   converged = 0
+  did_widen = 0
   for sweep in 0..max_sweeps
     any_dirty = 0
     for bb in 0..n_bb
@@ -1771,6 +1810,7 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
       dirty[bb] = 0
       any_dirty = 1
       visits[bb] = visits[bb] + 1
+      if visits[bb] >= 2; did_widen = 1; end
 
       // Clear any leftover active symbolic bounds from prior BB in O(sym_cnt).
       if cur_ver_box[2] > 0
@@ -1877,6 +1917,144 @@ fn ultra_range_analyze_fn (u:UltraEnv, fid, effects:vec) -> UltraRangeResult eff
   // Fail closed if fixed point did not converge within bounded sweeps!
   if converged == 0
     return res
+  end
+
+  // 3b. Bounded Gauss-Seidel Cousot narrowing (3 passes, only when `OP_MOD` appears in a widened loop):
+  // propagates tight modular bounds (e.g. `[0, M-1]` after `% M`) through multi-BB loop bodies in 1 sweep
+  // per loop-carried recurrence depth so `0 <= a < 2*M` lowers to branchless `cmp; sub; csel`.
+  if has_mod_op != 0 && did_widen != 0
+    is_back_tgt = array i64 n_bb
+    for b_i in 0..n_bb
+      li_b = bb_end[b_i] - 1
+      lip_b = s_pc + (li_b << 2)
+      lop_b = cv[lip_b]
+      if lop_b == 26 || lop_b == 27
+        ti_b = (cv[lip_b + 2] - s_pc) >> 2
+        if ti_b >= 0 && ti_b < n_insns
+          su_b = bb_of_insn[ti_b]
+          if su_b <= b_i; is_back_tgt[su_b] = 1; end
+        end
+      end
+    end
+    for np in 0..3
+      n_reach = array i64 n_bb
+      n_has_sym = array i64 n_bb
+      n_lo = array i64 tot
+      n_hi = array i64 tot
+      n_zmask = array i64 tot
+      n_sym_h = array i64 tot
+      n_sym_k = array i64 tot
+      n_sym_off = array i64 tot
+      n_reach[0] = 1
+      n_has_sym[0] = 0
+      for li in 0..n_live
+        s = live_slots[li]
+        if s < ar
+          n_lo[li] = minv; n_hi[li] = maxv; n_zmask[li] = 0
+        else
+          n_lo[li] = 0; n_hi[li] = 0; n_zmask[li] = -1
+        end
+        n_sym_h[li] = -1; n_sym_k[li] = 0; n_sym_off[li] = 0
+      end
+      for bb in 0..n_bb
+        if in_reach[bb] == 0; continue; end
+        use_new = if is_back_tgt[bb] == 0 && n_reach[bb] != 0 then 1 else 0 end
+        if cur_ver_box[2] > 0
+          __ur_inval_sym_all sym_list cur_ver_box sym_h sym_k sym_off
+        end
+        base = bb * n_live
+        if use_new != 0
+          if n_has_sym[bb] == 0
+            for li in 0..n_live
+              s = live_slots[li]
+              idx = base + li
+              lo[s] = n_lo[idx]; hi[s] = n_hi[idx]; zmask[s] = n_zmask[idx]
+            end
+          else
+            sc = 0
+            for li in 0..n_live
+              s = live_slots[li]
+              idx = base + li
+              lo[s] = n_lo[idx]; hi[s] = n_hi[idx]; zmask[s] = n_zmask[idx]
+              sh = n_sym_h[idx]
+              if sh >= 0
+                sym_h[s] = sh; sym_k[s] = n_sym_k[idx]; sym_off[s] = n_sym_off[idx]
+                sym_list[sc] = s; sc += 1
+              end
+            end
+            cur_ver_box[2] = sc
+          end
+        elif in_has_sym[bb] == 0
+          for li in 0..n_live
+            s = live_slots[li]
+            idx = base + li
+            lo[s] = in_lo[idx]; hi[s] = in_hi[idx]; zmask[s] = in_zmask[idx]
+          end
+        else
+          sc = 0
+          for li in 0..n_live
+            s = live_slots[li]
+            idx = base + li
+            lo[s] = in_lo[idx]; hi[s] = in_hi[idx]; zmask[s] = in_zmask[idx]
+            sh = in_sym_h[idx]
+            if sh >= 0
+              sym_h[s] = sh; sym_k[s] = in_sym_k[idx]; sym_off[s] = in_sym_off[idx]
+              sym_list[sc] = s; sc += 1
+            end
+          end
+          cur_ver_box[2] = sc
+        end
+        for ai in 0..16; arg_slots[ai] = -1; end
+        cur_ver_box[0] = cur_ver_box[0] + 1
+        cur_ver_box[1] = cur_ver_box[0]
+        bs = bb_start[bb]; be = bb_end[bb]
+        last_op = 0; last_dst = 0; last_a = 0
+        for i in bs..be
+          ip = s_pc + (i << 2)
+          op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
+          last_op = op; last_dst = dst; last_a = a
+          __ur_step_insn u effects op dst a b nl fresh_arr lo hi zmask sym_h sym_k sym_off sym_list arg_slots sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb
+        end
+        if last_op == 30
+          continue
+        elif last_op == 26
+          ti = (last_a - s_pc) >> 2
+          if ti >= 0 && ti < n_insns
+            succ = bb_of_insn[ti]
+            __ur_join_into bb succ 0 n_live live_slots n_reach n_has_sym n_lo n_hi n_zmask n_sym_h n_sym_k n_sym_off lo hi zmask sym_h sym_k sym_off cur_ver_box[2]
+          end
+        elif last_op == 27
+          saved_sc = cur_ver_box[2]
+          sv_k = __ur_save_branch_slots last_dst nl sver cur_ver_box cmp_op cmp_a cmp_b lo hi zmask sym_h sym_k sym_off sv_s sv_lo sv_hi sv_zm sv_sh sv_sk sv_so
+          if bb + 1 < n_bb
+            if (__ur_refine_branch last_dst 1 nl lo hi zmask sym_h sym_k sym_off sym_list sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb) != 0
+              __ur_join_into bb (bb + 1) 0 n_live live_slots n_reach n_has_sym n_lo n_hi n_zmask n_sym_h n_sym_k n_sym_off lo hi zmask sym_h sym_k sym_off cur_ver_box[2]
+            end
+          end
+          __ur_restore_branch_slots sv_k sv_s sv_lo sv_hi sv_zm sv_sh sv_sk sv_so lo hi zmask sym_h sym_k sym_off saved_sc cur_ver_box
+          ti = (last_a - s_pc) >> 2
+          if ti >= 0 && ti < n_insns
+            succ = bb_of_insn[ti]
+            if (__ur_refine_branch last_dst 0 nl lo hi zmask sym_h sym_k sym_off sym_list sver cur_ver_box cmp_op cmp_a cmp_b cmp_va cmp_vb) != 0
+              __ur_join_into bb succ 0 n_live live_slots n_reach n_has_sym n_lo n_hi n_zmask n_sym_h n_sym_k n_sym_off lo hi zmask sym_h sym_k sym_off cur_ver_box[2]
+            end
+          end
+          __ur_restore_branch_slots sv_k sv_s sv_lo sv_hi sv_zm sv_sh sv_sk sv_so lo hi zmask sym_h sym_k sym_off saved_sc cur_ver_box
+        else
+          if bb + 1 < n_bb
+            __ur_join_into bb (bb + 1) 0 n_live live_slots n_reach n_has_sym n_lo n_hi n_zmask n_sym_h n_sym_k n_sym_off lo hi zmask sym_h sym_k sym_off cur_ver_box[2]
+          end
+        end
+      end
+      in_reach = n_reach
+      in_has_sym = n_has_sym
+      in_lo = n_lo
+      in_hi = n_hi
+      in_zmask = n_zmask
+      in_sym_h = n_sym_h
+      in_sym_k = n_sym_k
+      in_sym_off = n_sym_off
+    end
   end
 
   res.valid = 1
@@ -3335,6 +3513,73 @@ fn __ur_hoist_frozen_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,
     end
   end
 
+  // Identify hoisted `bytes_len`/`bytes_ptr`/`vec_len`/`vec_ptr` defs whose single-def temp `dst`
+  // can be replaced directly with the immutable entry-latched `len_slot`/`ptr_slot`, eliminating
+  // dead `OP_MOV`s (especially in `while i < bytes_len s` loop headers so backends can bottom-test rotate).
+  bb_of_h = array i64 n_insns
+  cur_bh = -1
+  for i in 0..n_insns
+    if is_ldr[i] != 0; cur_bh += 1; end
+    bb_of_h[i] = cur_bh
+  end
+  def_cnt_h = array i64 nl
+  use_bb_h = array i64 nl
+  first_u_h = array i64 nl
+  for s in 0..nl
+    use_bb_h[s] = -2
+    first_u_h[s] = n_insns
+  end
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
+    if (__ur_op_defines_dst op) != 0 && dst >= 0 && dst < nl
+      def_cnt_h[dst] = def_cnt_h[dst] + 1
+    end
+    bk = bb_of_h[i]
+    unsafe_k = if op == 47 || (op >= 53 && op <= 64) then 1 else 0 end
+    if (op == 27 || op == 30 || op == 33 || op == 38 || op == 40 || op == 42 || op == 44 || op == 54 || op == 58) && dst >= 0 && dst < nl
+      if unsafe_k != 0; use_bb_h[dst] = -1
+      elif use_bb_h[dst] == -2; use_bb_h[dst] = bk; first_u_h[dst] = i
+      elif use_bb_h[dst] != bk; use_bb_h[dst] = -1
+      elif i < first_u_h[dst]; first_u_h[dst] = i
+      end
+    end
+    if ((op >= 2 && op <= 25) || op == 28 || op == 32 || (op >= 37 && op <= 43) || (op >= 48 && op <= 54) || (op >= 56 && op <= 59) || (op >= 62 && op <= 94)) && a >= 0 && a < nl
+      if unsafe_k != 0; use_bb_h[a] = -1
+      elif use_bb_h[a] == -2; use_bb_h[a] = bk; first_u_h[a] = i
+      elif use_bb_h[a] != bk; use_bb_h[a] = -1
+      elif i < first_u_h[a]; first_u_h[a] = i
+      end
+    end
+    if ((op >= 3 && op <= 22) || op == 35 || (op >= 37 && op <= 42) || op == 44 || (op >= 48 && op <= 54) || (op >= 56 && op <= 58) || op == 62 || (op >= 65 && op <= 74) || (op >= 79 && op <= 88)) && b >= 0 && b < nl
+      if unsafe_k != 0; use_bb_h[b] = -1
+      elif use_bb_h[b] == -2; use_bb_h[b] = bk; first_u_h[b] = i
+      elif use_bb_h[b] != bk; use_bb_h[b] = -1
+      elif i < first_u_h[b]; first_u_h[b] = i
+      end
+    end
+    if op == 47
+      if dst >= 0 && dst < nl; use_bb_h[dst] = -1; end
+      if a >= 0 && a < nl; use_bb_h[a] = -1; end
+      if b >= 0 && b < nl; use_bb_h[b] = -1; end
+    end
+  end
+  sub_slot_h = array i64 nl
+  for s in 0..nl; sub_slot_h[s] = -1; end
+  for i in 0..n_insns
+    tk = tag_kind[i]; tp = tag_p[i]
+    if (tk == 2 && latch_len[tp] != 0) || (tk == 3 && latch_ptr[tp] != 0)
+      ip = s_pc + (i << 2)
+      dst = cv[ip + 1]
+      if dst >= arity && dst < nl && def_cnt_h[dst] == 1
+        ub = use_bb_h[dst]
+        if ub == -2 || (ub == bb_of_h[i] && first_u_h[dst] > i)
+          sub_slot_h[dst] = if tk == 2 then len_slot[tp] else ptr_slot[tp] end
+        end
+      end
+    end
+  end
+
   old_to_new = array i64 (n_insns + 1)
   n_hoisted = 0
   for i in 0..n_insns
@@ -3345,9 +3590,17 @@ fn __ur_hoist_frozen_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,
     if tk == 1 && ((i + 1 < n_insns && tag_kind[i + 1] == 2 && latch_len[tp] != 0) || (i + 1 < n_insns && tag_kind[i + 1] == 3 && latch_ptr[tp] != 0))
       continue
     elif tk == 2 && latch_len[tp] != 0
+      if dst >= 0 && dst < nl && sub_slot_h[dst] >= 0
+        n_hoisted += 1
+        continue
+      end
       __ur_emit4 cv 2 dst len_slot[tp] 0
       n_hoisted += 1
     elif tk == 3 && latch_ptr[tp] != 0
+      if dst >= 0 && dst < nl && sub_slot_h[dst] >= 0
+        n_hoisted += 1
+        continue
+      end
       __ur_emit4 cv 2 dst ptr_slot[tp] 0
       n_hoisted += 1
     elif tk == 4 && latch_ptr[tp] != 0
@@ -3365,7 +3618,17 @@ fn __ur_hoist_frozen_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,
         __ur_emit4 cv op dst a b
       end
     else
-      __ur_emit4 cv op dst a b
+      ndst = dst; na = a; nb = b
+      if (op == 27 || op == 30 || op == 33 || op == 38 || op == 40 || op == 42 || op == 44) && ndst >= 0 && ndst < nl && sub_slot_h[ndst] >= 0
+        ndst = sub_slot_h[ndst]
+      end
+      if ((op >= 2 && op <= 25) || op == 28 || op == 32 || (op >= 37 && op <= 43) || (op >= 48 && op <= 52) || (op >= 65 && op <= 94)) && na >= 0 && na < nl && sub_slot_h[na] >= 0
+        na = sub_slot_h[na]
+      end
+      if ((op >= 3 && op <= 22) || op == 35 || (op >= 37 && op <= 42) || op == 44 || (op >= 48 && op <= 52) || (op >= 65 && op <= 74) || (op >= 79 && op <= 88)) && nb >= 0 && nb < nl && sub_slot_h[nb] >= 0
+        nb = sub_slot_h[nb]
+      end
+      __ur_emit4 cv op ndst na nb
     end
   end
   new_e_pc = vec_len cv
@@ -4674,6 +4937,7 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
 
     rew_kind = array i64 n_insns
     rew_imm = array i64 n_insns
+    def_cnt_c2:i64[] = 0
     fresh_arr:i64[] = 0
     if (__ur_has_arr_alloc u fid) != 0
       fresh_arr = array i64 nl
@@ -4792,6 +5056,7 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
               end
               n_mod_id += 1
             // Consumer 2(b): `a >= 0` and constant `b == 2^k` (`k >= 1`) => logical shift / mask.
+            // Consumer 2(e): `0 <= a < 2*c` and constant `b == c > 1` (non-pow2) => `if a >= c then a - c else a`.
             elif lo[a] >= 0 && lo[b] == hi[b]
               c = lo[b]
               if c > 1 && (c & (c - 1)) == 0
@@ -4810,6 +5075,29 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
                 end
                 n_expand += 1
                 n_pow2 += 1
+              elif op == 7 && c > 1 && c <= 4611686018427387903 && hi[a] <= (c + c - 1)
+                if def_cnt_c2 == 0
+                  def_cnt_c2 = array i64 nl
+                  for ic2 in 0..n_insns
+                    ipc2 = s_pc + (ic2 << 2)
+                    opc2 = cv[ipc2]; dc2 = cv[ipc2 + 1]
+                    if (__ur_op_defines_dst opc2) != 0 && dc2 >= 0 && dc2 < nl
+                      def_cnt_c2[dc2] = def_cnt_c2[dc2] + 1
+                    end
+                  end
+                end
+                if def_cnt_c2[a] > 1 || c > 0x1FFFFFFF
+                  if res.verified == 0
+                    if (ultra_range_verify_fn u fid effects res) == 0
+                      if stats != 0; stats[6] = stats[6] + 1; end
+                      return n_hoist_pre
+                    end
+                  end
+                  rew_kind[i] = 3
+                  rew_imm[i] = c
+                  n_expand += 1
+                  n_mod_id += 1
+                end
               end
             end
           end
@@ -4835,7 +5123,7 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
         old_to_new[i] = vec_len cv
         ip = s_pc + (i << 2)
         rk = rew_kind[i]
-        if rk != 0
+        if rk == 1 || rk == 2
           cs = next_slot
           next_slot += 1
           vec_push cv 1
@@ -4847,6 +5135,21 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
           vec_push cv cv[ip + 1]
           vec_push cv cv[ip + 2]
           vec_push cv cs
+        elif rk == 3
+          // Bounded mod `0 <= a < 2*c`: `dst = a; if dst >= c; dst -= c; end`
+          // Backends if-convert `OP_GE + OP_JZ + OP_SUB` into branchless `cmp; sub; csel`/`cmovge`.
+          cs = next_slot
+          cond_s = next_slot + 1
+          next_slot += 2
+          mdst = cv[ip + 1]
+          ma = cv[ip + 2]
+          vec_push cv 1; vec_push cv cs; vec_push cv rew_imm[i]; vec_push cv 0
+          if mdst != ma
+            vec_push cv 2; vec_push cv mdst; vec_push cv ma; vec_push cv 0
+          end
+          vec_push cv 13; vec_push cv cond_s; vec_push cv mdst; vec_push cv cs
+          vec_push cv 27; vec_push cv cond_s; vec_push cv (s_pc + ((i + 1) << 2)); vec_push cv 0
+          vec_push cv 4; vec_push cv mdst; vec_push cv mdst; vec_push cv cs
         else
           vec_push cv cv[ip]
           vec_push cv cv[ip + 1]
