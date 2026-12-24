@@ -1,0 +1,988 @@
+// UltraLang UI Toolkit: macOS Cocoa / CoreGraphics / CoreText Platform Backend (`ui/platform/macos`)
+//
+// Zero external toolchain (`ext:0`): loads Apple system frameworks dynamically via
+// `dl_open`, `dl_sym`, `ffi_call`, and `ffi_call_fp` (RFD0032 + AAPCS64 FP/HFA FFI).
+//
+// Presenter architecture (M1):
+//   - Software RGBA8888 framebuffer (`UiSurface`, byte order [R, G, B, A])
+//   - Wrapped zero-copy in `CGBitmapContextCreate` (bitmapInfo = 0x4001:
+//     `kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big`)
+//   - Presented to `NSWindow.contentView` via `wantsLayer = YES` + `CALayer.contents = CGImageRef`
+//   - Headless/offscreen path uses the exact same `CGBitmapContext` + `CGImage` + CoreText pipeline
+//     without requiring an Aqua WindowServer connection.
+//   - Non-macOS targets (Linux/Windows/Wasm) compile cleanly and fail closed (`ui_macos_available() == 0`).
+
+use ui/event
+use ui/framebuffer
+
+const UI_OK                    = 0
+const UI_ERR_UNSUPPORTED       = -1
+const UI_ERR_NO_WINDOW_SERVER  = -2
+const UI_ERR_WINDOW_CREATE     = -3
+const UI_ERR_INVALID_ARG       = -4
+
+// NSWindowStyleMask flags
+const _NS_WIN_TITLED          = 1
+const _NS_WIN_CLOSABLE        = 2
+const _NS_WIN_MINIATURIZABLE  = 4
+const _NS_WIN_RESIZABLE       = 8
+const _NS_BACKING_BUFFERED    = 2
+const _NS_ACT_POLICY_REGULAR  = 0
+
+// NSEventType constants (AppKit NSEvent.h)
+const UI_NS_EVT_LEFT_MOUSE_DOWN  = 1
+const _NS_EVT_LEFT_MOUSE_DOWN    = 1
+const _NS_EVT_LEFT_MOUSE_UP      = 2
+const _NS_EVT_RIGHT_MOUSE_DOWN   = 3
+const _NS_EVT_RIGHT_MOUSE_UP     = 4
+const _NS_EVT_MOUSE_MOVED        = 5
+const _NS_EVT_LEFT_MOUSE_DRAG    = 6
+const _NS_EVT_RIGHT_MOUSE_DRAG   = 7
+const _NS_EVT_KEY_DOWN           = 10
+const _NS_EVT_KEY_UP             = 11
+const _NS_EVT_FLAGS_CHANGED      = 12
+const _NS_EVT_APP_DEFINED        = 15
+const _NS_EVT_SCROLL_WHEEL       = 22
+const _NS_EVT_OTHER_MOUSE_DOWN   = 25
+const _NS_EVT_OTHER_MOUSE_UP     = 26
+const _NS_EVT_OTHER_MOUSE_DRAG   = 27
+
+// NSEventModifierFlags bits
+const UI_NS_MOD_SHIFT = 131072
+const UI_NS_MOD_CMD   = 1048576
+const _NS_MOD_CAPS    = 65536     // 1 << 16
+const _NS_MOD_SHIFT = 131072    // 1 << 17
+const _NS_MOD_CTRL  = 262144    // 1 << 18
+const _NS_MOD_ALT   = 524288    // 1 << 19
+const _NS_MOD_CMD   = 1048576   // 1 << 20
+
+// CoreGraphics bitmapInfo: kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (4 << 12)
+const _CG_BITMAP_RGBA8888 = 16385 // 0x4001
+
+// CFStringEncoding UTF-8
+const _K_CF_STRING_UTF8 = 134217984 // 0x08000100
+
+struct UiMacPlatform
+  // Dynamic library handles
+  h_objc:       i64
+  h_found:      i64
+  h_cf:         i64
+  h_cg:         i64
+  h_ct:         i64
+  h_appkit:     i64
+  // ObjC runtime
+  fn_get_class: i64
+  fn_reg_sel:   i64
+  fn_msg_send:  i64
+  fn_pool_push: i64
+  fn_pool_pop:  i64
+  // CoreFoundation
+  fn_cf_release:        i64
+  fn_cf_str_cstr:       i64
+  fn_cf_dict_create:    i64
+  fn_cf_attr_create:    i64
+  fn_cf_rl_main:        i64
+  fn_cf_rl_wake:        i64
+  sym_cf_key_cbs:       i64
+  sym_cf_val_cbs:       i64
+  cf_bool_true:         i64
+  // CoreGraphics
+  fn_cg_cs_rgb:         i64
+  fn_cg_cs_release:     i64
+  fn_cg_bmp_create:     i64
+  fn_cg_bmp_image:      i64
+  fn_cg_ctx_release:    i64
+  fn_cg_ctx_fill_rgb:   i64
+  fn_cg_ctx_fill_rect:  i64
+  fn_cg_ctx_draw_img:   i64
+  fn_cg_ctx_text_pos:   i64
+  fn_cg_ctx_save:       i64
+  fn_cg_ctx_restore:    i64
+  fn_cg_img_release:    i64
+  fn_cg_img_w:          i64
+  fn_cg_img_h:          i64
+  fn_cg_session_dict:   i64
+  fn_cg_main_display:   i64
+  cg_colorspace:        i64
+  // CoreText
+  fn_ct_font_create:    i64
+  fn_ct_font_ascent:    i64
+  fn_ct_font_descent:   i64
+  fn_ct_font_leading:   i64
+  fn_ct_line_create:    i64
+  fn_ct_line_bounds:    i64
+  fn_ct_line_draw:      i64
+  key_ct_font:          i64
+  key_ct_fg_from_ctx:   i64
+  // Foundation / AppKit classes & selectors
+  cls_nsstring:         i64
+  cls_nsdate:           i64
+  cls_nsapp:            i64
+  cls_nswindow:         i64
+  cls_nsevent:          i64
+  sym_default_mode:     i64
+  sel_alloc:            i64
+  sel_init:             i64
+  sel_release:          i64
+  sel_str_utf8:         i64
+  sel_utf8:             i64
+  sel_distant_past:     i64
+  sel_date_since_now:   i64
+  sel_shared_app:       i64
+  sel_set_act_policy:   i64
+  sel_finish_launch:    i64
+  sel_activate_ign:     i64
+  sel_next_event:       i64
+  sel_send_event:       i64
+  sel_post_event:       i64
+  sel_update_windows:   i64
+  sel_init_window:      i64
+  sel_set_title:        i64
+  sel_set_rel_closed:   i64
+  sel_set_accept_move:  i64
+  sel_center:           i64
+  sel_make_key_front:   i64
+  sel_order_out:        i64
+  sel_close:            i64
+  sel_is_visible:       i64
+  sel_content_view:     i64
+  sel_set_wants_layer:  i64
+  sel_layer:            i64
+  sel_set_contents:     i64
+  sel_bounds:           i64
+  sel_backing_scale:    i64
+  sel_evt_type:         i64
+  sel_evt_loc:          i64
+  sel_evt_mods:         i64
+  sel_evt_keycode:      i64
+  sel_evt_chars:        i64
+  sel_evt_scroll_dx:    i64
+  sel_evt_scroll_dy:    i64
+  sel_evt_delta_x:      i64
+  sel_evt_delta_y:      i64
+  sel_evt_mouse_make:   i64
+  // App state
+  ns_app:               i64
+  app_ready:            i64
+  has_cg:               i64
+  has_ct:               i64
+  has_appkit:           i64
+  last_status:          i64
+  last_err:             bytes
+  // Reusable FFI scratch buffers (avoids per-call allocations)
+  iargs:                i64[]
+  fargs:                i64[]
+  fout:                 i64[]
+end
+
+struct UiMacWindow
+  plat:             UiMacPlatform
+  ns_window:        i64
+  content_view:     i64
+  layer:            i64
+  width:            i64
+  height:           i64
+  scale:            f64
+  closed:           i64
+  redraw_requested: i64
+  timer_interval_ns: i64
+  timer_next_ns:    i64
+end
+
+struct UiFont
+  plat:    UiMacPlatform
+  ct_font: i64
+  size:    f64
+  ascent:  f64
+  descent: f64
+  leading: f64
+end
+
+struct UiTextMetrics
+  width:   f64
+  ascent:  f64
+  descent: f64
+  leading: f64
+end
+
+fn __uim_set_err (p:UiMacPlatform, status:i64, msg_p:i64, msg_len:i64) -> i64 effects(read,write,alloc)
+  p.last_status = status
+  eb:bytes = p.last_err
+  bytes_clear eb
+  if msg_p != 0 && msg_len > 0
+    bytes_push eb msg_p msg_len
+  end
+  return status
+end
+
+fn __uim_nsstring (p:UiMacPlatform, s_p:i64, s_len:i64) -> i64 effects(read,write,alloc,io)
+  nt = bytes_new (s_len + 1)
+  if s_p != 0 && s_len > 0
+    bytes_push nt s_p s_len
+  end
+  bytes_push_u8 nt 0
+  return ffi_call(p.fn_msg_send, p.cls_nsstring, p.sel_str_utf8, (bytes_ptr nt))
+end
+
+fn __uim_cfstring (p:UiMacPlatform, s_p:i64, s_len:i64) -> i64 effects(read,write,alloc,io)
+  nt = bytes_new (s_len + 1)
+  if s_p != 0 && s_len > 0
+    bytes_push nt s_p s_len
+  end
+  bytes_push_u8 nt 0
+  return ffi_call(p.fn_cf_str_cstr, 0, (bytes_ptr nt), _K_CF_STRING_UTF8)
+end
+
+fn __uim_translate_mods (ns_mods:i64) -> i64 effects(pure)
+  m = 0
+  if (ns_mods & _NS_MOD_SHIFT) != 0; m = m | UI_MOD_SHIFT; end
+  if (ns_mods & _NS_MOD_CTRL)  != 0; m = m | UI_MOD_CTRL;  end
+  if (ns_mods & _NS_MOD_ALT)   != 0; m = m | UI_MOD_ALT;   end
+  if (ns_mods & _NS_MOD_CMD)   != 0; m = m | UI_MOD_META;  end
+  if (ns_mods & _NS_MOD_CAPS)  != 0; m = m | UI_MOD_CAPS;  end
+  return m
+end
+
+// Returns 1 if macOS ObjC + CoreGraphics frameworks can be loaded dynamically, 0 on non-macOS.
+fn ui_macos_available () -> i64 effects(read,write,alloc,io)
+  h_objc = dl_open "/usr/lib/libobjc.A.dylib"
+  if h_objc == 0; return 0; end
+  h_cg = dl_open "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+  if h_cg == 0
+    dl_close h_objc
+    return 0
+  end
+  fn_cs = dl_sym h_cg "CGColorSpaceCreateDeviceRGB"
+  dl_close h_cg
+  dl_close h_objc
+  return if fn_cs != 0 then 1 else 0 end
+end
+
+// Initialize the macOS UI platform backend (headless-safe: does NOT require WindowServer).
+// Returns 0 on non-macOS hosts.
+fn ui_macos_open () -> UiMacPlatform effects(read,write,alloc,io)
+  h_objc = dl_open "/usr/lib/libobjc.A.dylib"
+  if h_objc == 0; return 0; end
+  h_found = dl_open "/System/Library/Frameworks/Foundation.framework/Foundation"
+  h_cf    = dl_open "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+  h_cg    = dl_open "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
+  h_ct    = dl_open "/System/Library/Frameworks/CoreText.framework/CoreText"
+  h_ak    = dl_open "/System/Library/Frameworks/AppKit.framework/AppKit"
+  if h_found == 0 || h_cf == 0 || h_cg == 0
+    if h_ak != 0; dl_close h_ak; end
+    if h_ct != 0; dl_close h_ct; end
+    if h_cg != 0; dl_close h_cg; end
+    if h_cf != 0; dl_close h_cf; end
+    if h_found != 0; dl_close h_found; end
+    dl_close h_objc
+    return 0
+  end
+
+  p = alloc UiMacPlatform
+  p.h_objc   = h_objc
+  p.h_found  = h_found
+  p.h_cf     = h_cf
+  p.h_cg     = h_cg
+  p.h_ct     = h_ct
+  p.h_appkit = h_ak
+
+  p.fn_get_class = dl_sym h_objc "objc_getClass"
+  p.fn_reg_sel   = dl_sym h_objc "sel_registerName"
+  p.fn_msg_send  = dl_sym h_objc "objc_msgSend"
+  p.fn_pool_push = dl_sym h_objc "objc_autoreleasePoolPush"
+  p.fn_pool_pop  = dl_sym h_objc "objc_autoreleasePoolPop"
+
+  p.fn_cf_release     = dl_sym h_cf "CFRelease"
+  p.fn_cf_str_cstr    = dl_sym h_cf "CFStringCreateWithCString"
+  p.fn_cf_dict_create = dl_sym h_cf "CFDictionaryCreate"
+  p.fn_cf_attr_create = dl_sym h_cf "CFAttributedStringCreate"
+  p.fn_cf_rl_main     = dl_sym h_cf "CFRunLoopGetMain"
+  p.fn_cf_rl_wake     = dl_sym h_cf "CFRunLoopWakeUp"
+  p.sym_cf_key_cbs    = dl_sym h_cf "kCFTypeDictionaryKeyCallBacks"
+  p.sym_cf_val_cbs    = dl_sym h_cf "kCFTypeDictionaryValueCallBacks"
+  sym_bt              = dl_sym h_cf "kCFBooleanTrue"
+  p.cf_bool_true      = if sym_bt != 0 then (ptr_read_i64 sym_bt 0) else 0 end
+
+  p.fn_cg_cs_rgb       = dl_sym h_cg "CGColorSpaceCreateDeviceRGB"
+  p.fn_cg_cs_release   = dl_sym h_cg "CGColorSpaceRelease"
+  p.fn_cg_bmp_create   = dl_sym h_cg "CGBitmapContextCreate"
+  p.fn_cg_bmp_image    = dl_sym h_cg "CGBitmapContextCreateImage"
+  p.fn_cg_ctx_release  = dl_sym h_cg "CGContextRelease"
+  p.fn_cg_ctx_fill_rgb = dl_sym h_cg "CGContextSetRGBFillColor"
+  p.fn_cg_ctx_fill_rect = dl_sym h_cg "CGContextFillRect"
+  p.fn_cg_ctx_draw_img = dl_sym h_cg "CGContextDrawImage"
+  p.fn_cg_ctx_text_pos = dl_sym h_cg "CGContextSetTextPosition"
+  p.fn_cg_ctx_save     = dl_sym h_cg "CGContextSaveGState"
+  p.fn_cg_ctx_restore  = dl_sym h_cg "CGContextRestoreGState"
+  p.fn_cg_img_release  = dl_sym h_cg "CGImageRelease"
+  p.fn_cg_img_w        = dl_sym h_cg "CGImageGetWidth"
+  p.fn_cg_img_h        = dl_sym h_cg "CGImageGetHeight"
+  p.fn_cg_session_dict = dl_sym h_cg "CGSessionCopyCurrentDictionary"
+  p.fn_cg_main_display = dl_sym h_cg "CGMainDisplayID"
+  p.cg_colorspace      = if p.fn_cg_cs_rgb != 0 then ffi_call(p.fn_cg_cs_rgb) else 0 end
+  p.has_cg             = if p.cg_colorspace != 0 && p.fn_cg_bmp_create != 0 then 1 else 0 end
+
+  p.has_ct = 0
+  if h_ct != 0
+    p.fn_ct_font_create = dl_sym h_ct "CTFontCreateWithName"
+    p.fn_ct_font_ascent = dl_sym h_ct "CTFontGetAscent"
+    p.fn_ct_font_descent = dl_sym h_ct "CTFontGetDescent"
+    p.fn_ct_font_leading = dl_sym h_ct "CTFontGetLeading"
+    p.fn_ct_line_create = dl_sym h_ct "CTLineCreateWithAttributedString"
+    p.fn_ct_line_bounds = dl_sym h_ct "CTLineGetTypographicBounds"
+    p.fn_ct_line_draw   = dl_sym h_ct "CTLineDraw"
+    sym_kf = dl_sym h_ct "kCTFontAttributeName"
+    sym_kc = dl_sym h_ct "kCTForegroundColorFromContextAttributeName"
+    p.key_ct_font        = if sym_kf != 0 then (ptr_read_i64 sym_kf 0) else 0 end
+    p.key_ct_fg_from_ctx = if sym_kc != 0 then (ptr_read_i64 sym_kc 0) else 0 end
+    if p.fn_ct_font_create != 0 && p.fn_ct_line_create != 0 && p.fn_ct_line_draw != 0
+      p.has_ct = 1
+    end
+  end
+
+  p.cls_nsstring = ffi_call(p.fn_get_class, "NSString")
+  p.cls_nsdate   = ffi_call(p.fn_get_class, "NSDate")
+  p.cls_nsapp    = if h_ak != 0 then ffi_call(p.fn_get_class, "NSApplication") else 0 end
+  p.cls_nswindow = if h_ak != 0 then ffi_call(p.fn_get_class, "NSWindow") else 0 end
+  p.cls_nsevent  = if h_ak != 0 then ffi_call(p.fn_get_class, "NSEvent") else 0 end
+  sym_dm         = dl_sym h_found "NSDefaultRunLoopMode"
+  p.sym_default_mode = if sym_dm != 0 then (ptr_read_i64 sym_dm 0) else 0 end
+
+  rs = p.fn_reg_sel
+  p.sel_alloc           = ffi_call(rs, "alloc")
+  p.sel_init            = ffi_call(rs, "init")
+  p.sel_release         = ffi_call(rs, "release")
+  p.sel_str_utf8        = ffi_call(rs, "stringWithUTF8String:")
+  p.sel_utf8            = ffi_call(rs, "UTF8String")
+  p.sel_distant_past    = ffi_call(rs, "distantPast")
+  p.sel_date_since_now  = ffi_call(rs, "dateWithTimeIntervalSinceNow:")
+  p.sel_shared_app      = ffi_call(rs, "sharedApplication")
+  p.sel_set_act_policy  = ffi_call(rs, "setActivationPolicy:")
+  p.sel_finish_launch   = ffi_call(rs, "finishLaunching")
+  p.sel_activate_ign    = ffi_call(rs, "activateIgnoringOtherApps:")
+  p.sel_next_event      = ffi_call(rs, "nextEventMatchingMask:untilDate:inMode:dequeue:")
+  p.sel_send_event      = ffi_call(rs, "sendEvent:")
+  p.sel_post_event      = ffi_call(rs, "postEvent:atStart:")
+  p.sel_update_windows  = ffi_call(rs, "updateWindows")
+  p.sel_init_window     = ffi_call(rs, "initWithContentRect:styleMask:backing:defer:")
+  p.sel_set_title       = ffi_call(rs, "setTitle:")
+  p.sel_set_rel_closed  = ffi_call(rs, "setReleasedWhenClosed:")
+  p.sel_set_accept_move = ffi_call(rs, "setAcceptsMouseMovedEvents:")
+  p.sel_center          = ffi_call(rs, "center")
+  p.sel_make_key_front  = ffi_call(rs, "makeKeyAndOrderFront:")
+  p.sel_order_out       = ffi_call(rs, "orderOut:")
+  p.sel_close           = ffi_call(rs, "close")
+  p.sel_is_visible      = ffi_call(rs, "isVisible")
+  p.sel_content_view    = ffi_call(rs, "contentView")
+  p.sel_set_wants_layer = ffi_call(rs, "setWantsLayer:")
+  p.sel_layer           = ffi_call(rs, "layer")
+  p.sel_set_contents    = ffi_call(rs, "setContents:")
+  p.sel_bounds          = ffi_call(rs, "bounds")
+  p.sel_backing_scale   = ffi_call(rs, "backingScaleFactor")
+  p.sel_evt_type        = ffi_call(rs, "type")
+  p.sel_evt_loc         = ffi_call(rs, "locationInWindow")
+  p.sel_evt_mods        = ffi_call(rs, "modifierFlags")
+  p.sel_evt_keycode     = ffi_call(rs, "keyCode")
+  p.sel_evt_chars       = ffi_call(rs, "characters")
+  p.sel_evt_scroll_dx   = ffi_call(rs, "scrollingDeltaX")
+  p.sel_evt_scroll_dy   = ffi_call(rs, "scrollingDeltaY")
+  p.sel_evt_delta_x     = ffi_call(rs, "deltaX")
+  p.sel_evt_delta_y     = ffi_call(rs, "deltaY")
+  p.sel_evt_mouse_make  = ffi_call(rs, "mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
+
+  p.ns_app      = 0
+  p.app_ready   = 0
+  p.has_appkit  = if p.cls_nsapp != 0 && p.cls_nswindow != 0 then 1 else 0 end
+  p.last_status = UI_OK
+  p.last_err    = bytes_new 128
+  p.iargs       = array i64 12
+  p.fargs       = array i64 8
+  p.fout        = array i64 4
+  return p
+end
+
+fn ui_macos_close (p:UiMacPlatform) -> i64 effects(read,write,alloc,io)
+  if p == 0; return 0; end
+  if p.cg_colorspace != 0 && p.fn_cg_cs_release != 0
+    ffi_call(p.fn_cg_cs_release, p.cg_colorspace)
+    p.cg_colorspace = 0
+  end
+  if p.h_appkit != 0; dl_close p.h_appkit; p.h_appkit = 0; end
+  if p.h_ct     != 0; dl_close p.h_ct;     p.h_ct     = 0; end
+  if p.h_cg     != 0; dl_close p.h_cg;     p.h_cg     = 0; end
+  if p.h_cf     != 0; dl_close p.h_cf;     p.h_cf     = 0; end
+  if p.h_found  != 0; dl_close p.h_found;  p.h_found  = 0; end
+  if p.h_objc   != 0; dl_close p.h_objc;   p.h_objc   = 0; end
+  return 0
+end
+
+// Returns 1 if an active Aqua WindowServer session is attached to this process, 0 in headless/CI/SSH.
+fn ui_macos_has_window_server (p:UiMacPlatform) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.has_appkit == 0 || p.fn_cg_session_dict == 0; return 0; end
+  dict = ffi_call(p.fn_cg_session_dict)
+  if dict == 0; return 0; end
+  if p.fn_cf_release != 0
+    ffi_call(p.fn_cf_release, dict)
+  end
+  if p.fn_cg_main_display != 0
+    did = ffi_call(p.fn_cg_main_display)
+    if did == 0; return 0; end
+  end
+  return 1
+end
+
+fn ui_macos_last_status (p:UiMacPlatform) -> i64 effects(read)
+  if p == 0; return UI_ERR_UNSUPPORTED; end
+  return p.last_status
+end
+
+fn ui_macos_last_error (p:UiMacPlatform) -> bytes effects(read)
+  return p.last_err
+end
+
+// =============================================================================
+// 1. Headless-Safe CoreGraphics Offscreen Surface & Drawing
+// =============================================================================
+
+// Wrap `fb.pixels` zero-copy in a `CGBitmapContext`. Caller must release via `CGContextRelease`.
+fn __uim_wrap_cgctx (p:UiMacPlatform, fb:UiFramebuffer) -> i64 effects(read,write,alloc,io)
+  if p == 0 || fb == 0 || p.has_cg == 0; return 0; end
+  return ffi_call(p.fn_cg_bmp_create, (bytes_ptr fb.pixels), fb.width, fb.height, 8, fb.stride, p.cg_colorspace, _CG_BITMAP_RGBA8888)
+end
+
+// Draw a solid filled rectangle into `fb` using CoreGraphics (top-left origin, RGBA 0.0..1.0).
+fn ui_macos_cg_fill_rect (p:UiMacPlatform, fb:UiFramebuffer, x:f64, y:f64, w:f64, h:f64, r:f64, g:f64, b:f64, a:f64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || fb == 0 || p.has_cg == 0; return UI_ERR_UNSUPPORTED; end
+  ctx = __uim_wrap_cgctx p fb
+  if ctx == 0; return UI_ERR_INVALID_ARG; end
+
+  ia = p.iargs; fa = p.fargs
+  ia[0] = ctx
+  fa[0] = f64_bits r
+  fa[1] = f64_bits g
+  fa[2] = f64_bits b
+  fa[3] = f64_bits a
+  ffi_call_fp(p.fn_cg_ctx_fill_rgb, ia, 1, fa, 4, 0)
+
+  // Convert top-left (x, y, w, h) to CoreGraphics bottom-left origin
+  cg_y = (f64_from_i64 fb.height) - y - h
+  fa[0] = f64_bits x
+  fa[1] = f64_bits cg_y
+  fa[2] = f64_bits w
+  fa[3] = f64_bits h
+  ffi_call_fp(p.fn_cg_ctx_fill_rect, ia, 1, fa, 4, 0)
+
+  ffi_call(p.fn_cg_ctx_release, ctx)
+  return UI_OK
+end
+
+// Create a `CGImage` from `fb` (the exact object presented to `CALayer.contents`),
+// verify its dimensions match `fb`, and release it. Returns 1 on success, 0 on failure.
+fn ui_macos_cg_verify_image (p:UiMacPlatform, fb:UiFramebuffer) -> i64 effects(read,write,alloc,io)
+  if p == 0 || fb == 0 || p.has_cg == 0; return 0; end
+  ctx = __uim_wrap_cgctx p fb
+  if ctx == 0; return 0; end
+  img = ffi_call(p.fn_cg_bmp_image, ctx)
+  ok = 0
+  if img != 0
+    iw = ffi_call(p.fn_cg_img_w, img)
+    ih = ffi_call(p.fn_cg_img_h, img)
+    if iw == fb.width && ih == fb.height
+      ok = 1
+    end
+    ffi_call(p.fn_cg_img_release, img)
+  end
+  ffi_call(p.fn_cg_ctx_release, ctx)
+  return ok
+end
+
+// =============================================================================
+// 2. CoreText System Font, String Measurement, and Anti-Aliased Bitmap Rendering
+// =============================================================================
+
+// Load a macOS system/named font via `CTFontCreateWithName` (headless-safe).
+// Pass `family_p = 0` or `"Helvetica"` for default sans-serif.
+fn ui_macos_font_open (p:UiMacPlatform, family_p:i64, family_len:i64, size_pt:f64) -> UiFont effects(read,write,alloc,io)
+  if p == 0 || p.has_ct == 0; return 0; end
+  sz = if size_pt > 1.0 then size_pt else 14.0 end
+  cf_name = if family_p != 0 && family_len > 0 then (__uim_cfstring p family_p family_len) else (__uim_cfstring p "Helvetica" 9) end
+  if cf_name == 0; return 0; end
+
+  ia = p.iargs; fa = p.fargs; fo = p.fout
+  ia[0] = cf_name
+  ia[1] = 0 // matrix = NULL (identity)
+  fa[0] = f64_bits sz
+  ct_font = ffi_call_fp(p.fn_ct_font_create, ia, 2, fa, 1, 0)
+  ffi_call(p.fn_cf_release, cf_name)
+  if ct_font == 0; return 0; end
+
+  ia[0] = ct_font
+  ffi_call_fp(p.fn_ct_font_ascent, ia, 1, 0, 0, fo)
+  asc = f64_from_bits fo[0]
+  ffi_call_fp(p.fn_ct_font_descent, ia, 1, 0, 0, fo)
+  desc = f64_from_bits fo[0]
+  ffi_call_fp(p.fn_ct_font_leading, ia, 1, 0, 0, fo)
+  lead = f64_from_bits fo[0]
+
+  f = alloc UiFont
+  f.plat    = p
+  f.ct_font = ct_font
+  f.size    = sz
+  f.ascent  = asc
+  f.descent = desc
+  f.leading = lead
+  return f
+end
+
+fn ui_macos_font_close (f:UiFont) -> i64 effects(read,write,alloc,io)
+  if f == 0; return 0; end
+  p:UiMacPlatform = f.plat
+  if f.ct_font != 0 && p != 0 && p.fn_cf_release != 0
+    ffi_call(p.fn_cf_release, f.ct_font)
+    f.ct_font = 0
+  end
+  return 0
+end
+
+fn __uim_make_ct_line (p:UiMacPlatform, f:UiFont, text_p:i64, text_len:i64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || f == 0 || f.ct_font == 0 || p.has_ct == 0; return 0; end
+  cf_str = __uim_cfstring p text_p text_len
+  if cf_str == 0; return 0; end
+  keys = array i64 2
+  vals = array i64 2
+  keys[0] = p.key_ct_font
+  vals[0] = f.ct_font
+  n_attrs = 1
+  if p.key_ct_fg_from_ctx != 0 && p.cf_bool_true != 0
+    keys[1] = p.key_ct_fg_from_ctx
+    vals[1] = p.cf_bool_true
+    n_attrs = 2
+  end
+  dict = ffi_call(p.fn_cf_dict_create, 0, keys, vals, n_attrs, p.sym_cf_key_cbs, p.sym_cf_val_cbs)
+  if dict == 0
+    ffi_call(p.fn_cf_release, cf_str)
+    return 0
+  end
+  attr_str = ffi_call(p.fn_cf_attr_create, 0, cf_str, dict)
+  ffi_call(p.fn_cf_release, dict)
+  ffi_call(p.fn_cf_release, cf_str)
+  if attr_str == 0; return 0; end
+  line = ffi_call(p.fn_ct_line_create, attr_str)
+  ffi_call(p.fn_cf_release, attr_str)
+  return line
+end
+
+// Measure UTF-8 string width, ascent, descent, and leading in logical points via CoreText.
+fn ui_macos_text_measure (f:UiFont, text_p:i64, text_len:i64, out:UiTextMetrics) -> i64 effects(read,write,alloc,io)
+  if f == 0 || out == 0; return UI_ERR_INVALID_ARG; end
+  p:UiMacPlatform = f.plat
+  line = __uim_make_ct_line p f text_p text_len
+  if line == 0; return UI_ERR_UNSUPPORTED; end
+
+  asc_b  = array i64 1
+  desc_b = array i64 1
+  lead_b = array i64 1
+  asc_b[0] = 0; desc_b[0] = 0; lead_b[0] = 0
+  ia = p.iargs; fo = p.fout
+  ia[0] = line
+  ia[1] = asc_b
+  ia[2] = desc_b
+  ia[3] = lead_b
+  ffi_call_fp(p.fn_ct_line_bounds, ia, 4, 0, 0, fo)
+  out.width   = f64_from_bits fo[0]
+  out.ascent  = f64_from_bits asc_b[0]
+  out.descent = f64_from_bits desc_b[0]
+  out.leading = f64_from_bits lead_b[0]
+  ffi_call(p.fn_cf_release, line)
+  return UI_OK
+end
+
+// Draw UTF-8 string into `fb` at top-left baseline `(x, baseline_y)` with RGBA (0.0..1.0).
+fn ui_macos_text_draw (f:UiFont, fb:UiFramebuffer, text_p:i64, text_len:i64, x:f64, baseline_y:f64, r:f64, g:f64, b:f64, a:f64) -> i64 effects(read,write,alloc,io)
+  if f == 0 || fb == 0; return UI_ERR_INVALID_ARG; end
+  p:UiMacPlatform = f.plat
+  ctx = __uim_wrap_cgctx p fb
+  if ctx == 0; return UI_ERR_UNSUPPORTED; end
+  line = __uim_make_ct_line p f text_p text_len
+  if line == 0
+    ffi_call(p.fn_cg_ctx_release, ctx)
+    return UI_ERR_UNSUPPORTED
+  end
+
+  ia = p.iargs; fa = p.fargs
+  ia[0] = ctx
+  fa[0] = f64_bits r
+  fa[1] = f64_bits g
+  fa[2] = f64_bits b
+  fa[3] = f64_bits a
+  ffi_call_fp(p.fn_cg_ctx_fill_rgb, ia, 1, fa, 4, 0)
+
+  cg_y = (f64_from_i64 fb.height) - baseline_y
+  fa[0] = f64_bits x
+  fa[1] = f64_bits cg_y
+  ffi_call_fp(p.fn_cg_ctx_text_pos, ia, 1, fa, 2, 0)
+
+  ffi_call(p.fn_ct_line_draw, line, ctx)
+  ffi_call(p.fn_cf_release, line)
+  ffi_call(p.fn_cg_ctx_release, ctx)
+  return UI_OK
+end
+
+// =============================================================================
+// 3. Cocoa Application Lifecycle, NSWindow, CALayer Present, and Event Loop
+// =============================================================================
+
+fn __uim_ensure_app (p:UiMacPlatform) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.has_appkit == 0
+    return __uim_set_err p UI_ERR_UNSUPPORTED "ui/macos: AppKit not available" 30
+  end
+  if (ui_macos_has_window_server p) == 0
+    return __uim_set_err p UI_ERR_NO_WINDOW_SERVER "ui/macos: no WindowServer session available (headless)" 54
+  end
+  if p.app_ready != 0; return UI_OK; end
+
+  pool = ffi_call(p.fn_pool_push)
+  app = ffi_call(p.fn_msg_send, p.cls_nsapp, p.sel_shared_app)
+  if app == 0
+    ffi_call(p.fn_pool_pop, pool)
+    return __uim_set_err p UI_ERR_NO_WINDOW_SERVER "ui/macos: NSApplication sharedApplication returned null" 55
+  end
+  ffi_call(p.fn_msg_send, app, p.sel_set_act_policy, _NS_ACT_POLICY_REGULAR)
+  ffi_call(p.fn_msg_send, app, p.sel_finish_launch)
+  ffi_call(p.fn_msg_send, app, p.sel_activate_ign, 1)
+  p.ns_app    = app
+  p.app_ready = 1
+  ffi_call(p.fn_pool_pop, pool)
+  return UI_OK
+end
+
+// Create a live macOS Cocoa window backed by a CoreAnimation `CALayer`.
+// Fails cleanly with `0` (and `ui_macos_last_status(p) == UI_ERR_NO_WINDOW_SERVER`) in headless sessions.
+fn ui_macos_window_create (p:UiMacPlatform, title_p:i64, title_len:i64, width:i64, height:i64, resizable:i64) -> UiMacWindow effects(read,write,alloc,io)
+  if p == 0; return 0; end
+  st = __uim_ensure_app p
+  if st != UI_OK; return 0; end
+  w = if width > 0 then width else 640 end
+  h = if height > 0 then height else 480 end
+
+  pool = ffi_call(p.fn_pool_push)
+  raw = ffi_call(p.fn_msg_send, p.cls_nswindow, p.sel_alloc)
+  if raw == 0
+    ffi_call(p.fn_pool_pop, pool)
+    __uim_set_err p UI_ERR_WINDOW_CREATE "ui/macos: NSWindow alloc failed" 31
+    return 0
+  end
+
+  mask = _NS_WIN_TITLED | _NS_WIN_CLOSABLE | _NS_WIN_MINIATURIZABLE
+  if resizable != 0; mask = mask | _NS_WIN_RESIZABLE; end
+
+  ia = p.iargs; fa = p.fargs; fo = p.fout
+  ia[0] = raw
+  ia[1] = p.sel_init_window
+  ia[2] = mask
+  ia[3] = _NS_BACKING_BUFFERED
+  ia[4] = 0 // defer = NO
+  fa[0] = f64_bits 0.0
+  fa[1] = f64_bits 0.0
+  fa[2] = f64_bits (f64_from_i64 w)
+  fa[3] = f64_bits (f64_from_i64 h)
+  ns_win = ffi_call_fp(p.fn_msg_send, ia, 5, fa, 4, 0)
+  if ns_win == 0
+    ffi_call(p.fn_pool_pop, pool)
+    __uim_set_err p UI_ERR_WINDOW_CREATE "ui/macos: NSWindow initWithContentRect failed" 45
+    return 0
+  end
+
+  ns_title = __uim_nsstring p title_p title_len
+  if ns_title != 0
+    ffi_call(p.fn_msg_send, ns_win, p.sel_set_title, ns_title)
+  end
+  ffi_call(p.fn_msg_send, ns_win, p.sel_set_rel_closed, 0)
+  ffi_call(p.fn_msg_send, ns_win, p.sel_set_accept_move, 1)
+  ffi_call(p.fn_msg_send, ns_win, p.sel_center)
+
+  cv = ffi_call(p.fn_msg_send, ns_win, p.sel_content_view)
+  layer = 0
+  if cv != 0
+    ffi_call(p.fn_msg_send, cv, p.sel_set_wants_layer, 1)
+    layer = ffi_call(p.fn_msg_send, cv, p.sel_layer)
+  end
+
+  ffi_call(p.fn_msg_send, ns_win, p.sel_make_key_front, 0)
+
+  ia[0] = ns_win
+  ia[1] = p.sel_backing_scale
+  ffi_call_fp(p.fn_msg_send, ia, 2, 0, 0, fo)
+  scale = f64_from_bits fo[0]
+  if scale < 1.0; scale = 1.0; end
+
+  ffi_call(p.fn_pool_pop, pool)
+
+  win = alloc UiMacWindow
+  win.plat             = p
+  win.ns_window        = ns_win
+  win.content_view     = cv
+  win.layer            = layer
+  win.width            = w
+  win.height           = h
+  win.scale            = scale
+  win.closed            = 0
+  win.redraw_requested  = 1
+  win.timer_interval_ns = 0
+  win.timer_next_ns     = 0
+  p.last_status = UI_OK
+  return win
+end
+
+fn ui_macos_window_destroy (win:UiMacWindow) -> i64 effects(read,write,alloc,io)
+  if win == 0 || win.ns_window == 0; return 0; end
+  p:UiMacPlatform = win.plat
+  pool = ffi_call(p.fn_pool_push)
+  ffi_call(p.fn_msg_send, win.ns_window, p.sel_order_out, 0)
+  ffi_call(p.fn_msg_send, win.ns_window, p.sel_close)
+  ffi_call(p.fn_msg_send, win.ns_window, p.sel_release)
+  ffi_call(p.fn_pool_pop, pool)
+  win.ns_window    = 0
+  win.content_view = 0
+  win.layer        = 0
+  win.closed       = 1
+  return 0
+end
+
+// Present software RGBA8888 `fb` onto the window's `CALayer.contents` via `CGImage`.
+fn ui_macos_present (win:UiMacWindow, fb:UiFramebuffer) -> i64 effects(read,write,alloc,io)
+  if win == 0 || fb == 0 || win.ns_window == 0; return UI_ERR_INVALID_ARG; end
+  p:UiMacPlatform = win.plat
+  if win.layer == 0 && win.content_view != 0
+    ffi_call(p.fn_msg_send, win.content_view, p.sel_set_wants_layer, 1)
+    win.layer = ffi_call(p.fn_msg_send, win.content_view, p.sel_layer)
+  end
+  if win.layer == 0; return UI_ERR_WINDOW_CREATE; end
+
+  ctx = __uim_wrap_cgctx p fb
+  if ctx == 0; return UI_ERR_INVALID_ARG; end
+  img = ffi_call(p.fn_cg_bmp_image, ctx)
+  if img == 0
+    ffi_call(p.fn_cg_ctx_release, ctx)
+    return UI_ERR_WINDOW_CREATE
+  end
+
+  pool = ffi_call(p.fn_pool_push)
+  ffi_call(p.fn_msg_send, win.layer, p.sel_set_contents, img)
+  ffi_call(p.fn_pool_pop, pool)
+
+  ffi_call(p.fn_cg_img_release, img)
+  ffi_call(p.fn_cg_ctx_release, ctx)
+  return UI_OK
+end
+
+// Configure a periodic timer in milliseconds (pass <= 0 to disable).
+// Emits `UI_EVT_TIMER` from `ui_macos_poll_events` and clamps run-loop wait timeout accordingly.
+fn ui_macos_set_timer (win:UiMacWindow, interval_ms:i64) -> i64 effects(read,write,io)
+  if win == 0; return UI_ERR_INVALID_ARG; end
+  if interval_ms <= 0
+    win.timer_interval_ns = 0
+    win.timer_next_ns     = 0
+    return UI_OK
+  end
+  iv = interval_ms * 1000000
+  win.timer_interval_ns = iv
+  win.timer_next_ns     = (clock_ns) + iv
+  return UI_OK
+end
+
+// Wake the main run loop and enqueue a redraw on the next poll.
+fn ui_macos_post_redraw (win:UiMacWindow) -> i64 effects(read,write,alloc,io)
+  if win == 0; return UI_ERR_INVALID_ARG; end
+  win.redraw_requested = 1
+  p:UiMacPlatform = win.plat
+  if p != 0 && p.fn_cf_rl_main != 0 && p.fn_cf_rl_wake != 0
+    rl = ffi_call(p.fn_cf_rl_main)
+    if rl != 0
+      ffi_call(p.fn_cf_rl_wake, rl)
+    end
+  end
+  return UI_OK
+end
+
+// Construct a real Cocoa synthetic mouse `NSEvent*` (works headlessly for event-translation tests!).
+// Uses exact AAPCS64 register mapping: x0..x7 (8 int args), d0..d2 (NSPoint + NSTimeInterval), s3 (0.0f).
+fn ui_macos_make_synthetic_mouse_event (p:UiMacPlatform, ns_evt_type:i64, x:f64, y_cocoa:f64, ns_mods:i64) -> i64 effects(read,write,alloc,io)
+  if p == 0 || p.cls_nsevent == 0 || p.sel_evt_mouse_make == 0; return 0; end
+  ia = p.iargs; fa = p.fargs
+  ia[0] = p.cls_nsevent
+  ia[1] = p.sel_evt_mouse_make
+  ia[2] = ns_evt_type
+  ia[3] = ns_mods
+  ia[4] = 0 // windowNumber
+  ia[5] = 0 // context
+  ia[6] = 1 // eventNumber
+  ia[7] = 1 // clickCount
+  fa[0] = f64_bits x
+  fa[1] = f64_bits y_cocoa
+  fa[2] = f64_bits 0.0 // timestamp
+  fa[3] = 0            // pressure = 0.0f
+  return ffi_call_fp(p.fn_msg_send, ia, 8, fa, 4, 0)
+end
+
+// Translate a Cocoa `NSEvent*` into a `UiEvent` (returns 0 for ignored event types).
+// Works both for live AppKit events and synthetic `NSEvent` objects in headless tests!
+fn ui_macos_translate_nsevent (p:UiMacPlatform, ns_evt:i64, win_height:i64) -> UiEvent effects(read,write,alloc,io)
+  if p == 0 || ns_evt == 0; return 0; end
+  etype = ffi_call(p.fn_msg_send, ns_evt, p.sel_evt_type)
+  raw_mods = ffi_call(p.fn_msg_send, ns_evt, p.sel_evt_mods)
+  mods = __uim_translate_mods raw_mods
+
+  ia = p.iargs; fo = p.fout
+  ia[0] = ns_evt
+  ia[1] = p.sel_evt_loc
+  ffi_call_fp(p.fn_msg_send, ia, 2, 0, 0, fo)
+  lx = f64_from_bits fo[0]
+  ly_cocoa = f64_from_bits fo[1]
+  ly = if win_height > 0 then ((f64_from_i64 win_height) - ly_cocoa) else ly_cocoa end
+
+  if etype == _NS_EVT_LEFT_MOUSE_DOWN
+    return ui_event_mouse UI_EVT_MOUSE_DOWN lx ly UI_BTN_LEFT mods
+  elif etype == _NS_EVT_LEFT_MOUSE_UP
+    return ui_event_mouse UI_EVT_MOUSE_UP lx ly UI_BTN_LEFT mods
+  elif etype == _NS_EVT_RIGHT_MOUSE_DOWN
+    return ui_event_mouse UI_EVT_MOUSE_DOWN lx ly UI_BTN_RIGHT mods
+  elif etype == _NS_EVT_RIGHT_MOUSE_UP
+    return ui_event_mouse UI_EVT_MOUSE_UP lx ly UI_BTN_RIGHT mods
+  elif etype == _NS_EVT_OTHER_MOUSE_DOWN
+    return ui_event_mouse UI_EVT_MOUSE_DOWN lx ly UI_BTN_MIDDLE mods
+  elif etype == _NS_EVT_OTHER_MOUSE_UP
+    return ui_event_mouse UI_EVT_MOUSE_UP lx ly UI_BTN_MIDDLE mods
+  elif etype == _NS_EVT_MOUSE_MOVED
+    return ui_event_mouse UI_EVT_MOUSE_MOVE lx ly 0 mods
+  elif etype == _NS_EVT_LEFT_MOUSE_DRAG
+    return ui_event_mouse UI_EVT_MOUSE_DRAG lx ly UI_BTN_LEFT mods
+  elif etype == _NS_EVT_RIGHT_MOUSE_DRAG
+    return ui_event_mouse UI_EVT_MOUSE_DRAG lx ly UI_BTN_RIGHT mods
+  elif etype == _NS_EVT_OTHER_MOUSE_DRAG
+    return ui_event_mouse UI_EVT_MOUSE_DRAG lx ly UI_BTN_MIDDLE mods
+  elif etype == _NS_EVT_SCROLL_WHEEL
+    ia[1] = p.sel_evt_scroll_dx
+    ffi_call_fp(p.fn_msg_send, ia, 2, 0, 0, fo)
+    sdx = f64_from_bits fo[0]
+    ia[1] = p.sel_evt_scroll_dy
+    ffi_call_fp(p.fn_msg_send, ia, 2, 0, 0, fo)
+    sdy = f64_from_bits fo[0]
+    return ui_event_scroll lx ly sdx sdy mods
+  elif etype == _NS_EVT_KEY_DOWN || etype == _NS_EVT_KEY_UP
+    kc = ffi_call(p.fn_msg_send, ns_evt, p.sel_evt_keycode)
+    ns_chars = ffi_call(p.fn_msg_send, ns_evt, p.sel_evt_chars)
+    cs = if ns_chars != 0 then ffi_call(p.fn_msg_send, ns_chars, p.sel_utf8) else 0 end
+    clen = if cs != 0 then (str_len cs) else 0 end
+    knd = if etype == _NS_EVT_KEY_DOWN then UI_EVT_KEY_DOWN else UI_EVT_KEY_UP end
+    return ui_event_key knd kc mods cs clen
+  elif etype == _NS_EVT_FLAGS_CHANGED
+    ev = ui_event_new UI_EVT_MODIFIERS
+    ev.modifiers = mods
+    return ev
+  end
+  return 0
+end
+
+// Pump Cocoa events into `queue` (waits up to `timeout_sec` for first event, then drains all pending).
+// Also checks window resize (`[contentView bounds]`), window close (`![window isVisible]`),
+// Cmd+Q quit, and `redraw_requested`. Returns number of events pushed.
+fn ui_macos_poll_events (win:UiMacWindow, queue:UiEventQueue, timeout_sec:f64) -> i64 effects(read,write,alloc,io)
+  if win == 0 || queue == 0; return 0; end
+  p:UiMacPlatform = win.plat
+  if p == 0 || p.ns_app == 0; return 0; end
+
+  pushed = 0
+  pool = ffi_call(p.fn_pool_push)
+  distant_past = ffi_call(p.fn_msg_send, p.cls_nsdate, p.sel_distant_past)
+  eff_timeout = timeout_sec
+  if win.timer_interval_ns > 0 && win.timer_next_ns > 0
+    now_ns = clock_ns
+    rem_ns = win.timer_next_ns - now_ns
+    if rem_ns <= 0
+      eff_timeout = 0.0
+    else
+      rem_sec = (f64_from_i64 rem_ns) * 1.0e-9
+      if eff_timeout <= 0.0 || rem_sec < eff_timeout
+        eff_timeout = rem_sec
+      end
+    end
+  end
+  first_date = distant_past
+  if eff_timeout > 0.0 && win.redraw_requested == 0
+    ia = p.iargs; fa = p.fargs
+    ia[0] = p.cls_nsdate
+    ia[1] = p.sel_date_since_now
+    fa[0] = f64_bits eff_timeout
+    d = ffi_call_fp(p.fn_msg_send, ia, 2, fa, 1, 0)
+    if d != 0; first_date = d; end
+  end
+
+  until_date = first_date
+  iter = 0
+  while iter < 128
+    ns_evt = ffi_call(p.fn_msg_send, p.ns_app, p.sel_next_event, (-1), until_date, p.sym_default_mode, 1)
+    if ns_evt == 0; break; end
+    until_date = distant_past
+
+    ev:UiEvent = ui_macos_translate_nsevent p ns_evt win.height
+    if ev != 0
+      ui_event_queue_push queue ev
+      pushed += 1
+      if ev.kind == UI_EVT_KEY_DOWN && (ev.modifiers & UI_MOD_META) != 0 && ev.key == UI_KEY_Q
+        ui_event_queue_push queue (ui_event_new UI_EVT_QUIT)
+        pushed += 1
+      end
+    end
+
+    ffi_call(p.fn_msg_send, p.ns_app, p.sel_send_event, ns_evt)
+    iter += 1
+  end
+
+  ffi_call(p.fn_msg_send, p.ns_app, p.sel_update_windows)
+
+  // Check window close (red button clicked -> window ordered out while releasedWhenClosed == NO)
+  if win.ns_window != 0 && win.closed == 0
+    vis = ffi_call(p.fn_msg_send, win.ns_window, p.sel_is_visible)
+    if vis == 0
+      win.closed = 1
+      ui_event_queue_push queue (ui_event_new UI_EVT_CLOSE)
+      pushed += 1
+    end
+  end
+
+  // Check content view resize via [contentView bounds]
+  if win.content_view != 0 && win.closed == 0
+    ia = p.iargs; fo = p.fout
+    ia[0] = win.content_view
+    ia[1] = p.sel_bounds
+    ffi_call_fp(p.fn_msg_send, ia, 2, 0, 0, fo)
+    bw = i64_from_f64 (f64_from_bits fo[2])
+    bh = i64_from_f64 (f64_from_bits fo[3])
+    if bw > 0 && bh > 0 && (bw != win.width || bh != win.height)
+      win.width  = bw
+      win.height = bh
+      win.redraw_requested = 1
+      ui_event_queue_push queue (ui_event_resize bw bh)
+      pushed += 1
+    end
+  end
+
+  if win.timer_interval_ns > 0 && win.closed == 0
+    now_t = clock_ns
+    if now_t >= win.timer_next_ns
+      win.timer_next_ns = now_t + win.timer_interval_ns
+      ui_event_queue_push queue (ui_event_new UI_EVT_TIMER)
+      pushed += 1
+    end
+  end
+
+  if win.redraw_requested != 0 && win.closed == 0
+    win.redraw_requested = 0
+    ui_event_queue_push queue (ui_event_new UI_EVT_REDRAW)
+    pushed += 1
+  end
+
+  ffi_call(p.fn_pool_pop, pool)
+  return pushed
+end

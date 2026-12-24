@@ -1,0 +1,228 @@
+// UltraLang UI Toolkit Platform Foundation Tests (M1, headless & CI safe)
+// Tests:
+//   1. Pure `UiSurface` RGBA8888 pixel buffer layout, fill_rect, get/set, resize (all targets).
+//   2. Pure `UiEvent` & `UiEventQueue` FIFO round-trip and auto-compaction (all targets).
+//   3. macOS CoreGraphics offscreen `CGBitmapContext` fill + pixel readback + `CGImage` verify.
+//   4. macOS CoreText system font (`CTFontCreateWithName`), measurement, and glyph rasterization.
+//   5. macOS AppKit synthetic `NSEvent` translation + live window/CALayer present or graceful headless status.
+
+use ui/event
+use ui/framebuffer
+use ui/platform/macos
+
+test ui_framebuffer_software_rgba8888
+  s:UiFramebuffer = ui_fb_new 64 48
+  assert_eq s.width 64
+  assert_eq s.height 48
+  assert_eq s.stride 256
+  assert_eq (bytes_len s.pixels) (64 * 48 * 4)
+
+  bg = ui_rgba 10 20 30 255
+  fg = ui_rgba 200 100 50 255
+  assert_eq (ui_fb_clear s bg) 0
+  assert_eq (ui_fb_get_pixel s 0 0) bg
+  assert_eq (ui_fb_get_pixel s 63 47) bg
+
+  ui_fb_fill_rect s 8 6 20 12 fg
+  assert_eq (ui_fb_get_pixel s 8 6) fg
+  assert_eq (ui_fb_get_pixel s 27 17) fg
+  assert_eq (ui_fb_get_pixel s 7 6) bg
+  assert_eq (ui_fb_get_pixel s 28 17) bg
+
+  // Verify documented RGBA8888 byte order [R, G, B, A] in memory
+  p:bytes = s.pixels
+  off = 6 * s.stride + 8 * 4
+  assert_eq p[off] 200
+  assert_eq p[off + 1] 100
+  assert_eq p[off + 2] 50
+  assert_eq p[off + 3] 255
+
+  // Resize clears and updates stride
+  assert_eq (ui_fb_resize s 32 24) 0
+  assert_eq s.width 32
+  assert_eq s.height 24
+  assert_eq s.stride 128
+  assert_eq (ui_fb_get_pixel s 0 0) 0
+end
+
+test ui_event_queue_roundtrip
+  q:UiEventQueue = ui_event_queue_new
+  assert_eq (ui_event_queue_len q) 0
+
+  ui_event_queue_push q (ui_event_mouse UI_EVT_MOUSE_DOWN 12.5 34.25 UI_BTN_LEFT (UI_MOD_SHIFT | UI_MOD_META))
+  ui_event_queue_push q (ui_event_scroll 12.5 34.25 (-2.0) 5.5 UI_MOD_ALT)
+  ui_event_queue_push q (ui_event_key UI_EVT_KEY_DOWN UI_KEY_A UI_MOD_CTRL "a" 1)
+  ui_event_queue_push q (ui_event_resize 800 600)
+  ui_event_queue_push q (ui_event_new UI_EVT_CLOSE)
+  assert_eq (ui_event_queue_len q) 5
+
+  e0:UiEvent = ui_event_queue_pop q
+  assert_eq e0.kind UI_EVT_MOUSE_DOWN
+  assert_eq e0.button UI_BTN_LEFT
+  assert_eq e0.modifiers (UI_MOD_SHIFT | UI_MOD_META)
+  assert_eq (i64_from_f64 (e0.x * 2.0)) 25
+  assert_eq (i64_from_f64 (e0.y * 4.0)) 137
+
+  e1:UiEvent = ui_event_queue_pop q
+  assert_eq e1.kind UI_EVT_SCROLL
+  assert_eq (i64_from_f64 e1.dx) (-2)
+  assert_eq (i64_from_f64 (e1.dy * 2.0)) 11
+  assert_eq e1.modifiers UI_MOD_ALT
+
+  e2:UiEvent = ui_event_queue_pop q
+  assert_eq e2.kind UI_EVT_KEY_DOWN
+  assert_eq e2.key UI_KEY_A
+  assert_eq e2.modifiers UI_MOD_CTRL
+  assert_eq (bytes_len e2.text) 1
+  t2:bytes = e2.text
+  assert_eq t2[0] 97
+
+  e3:UiEvent = ui_event_queue_pop q
+  assert_eq e3.kind UI_EVT_RESIZE
+  assert_eq e3.width 800
+  assert_eq e3.height 600
+
+  e4:UiEvent = ui_event_queue_pop q
+  assert_eq e4.kind UI_EVT_CLOSE
+  assert_eq (ui_event_queue_len q) 0
+  assert_eq (ui_event_queue_pop q) 0
+end
+
+test ui_macos_offscreen_cg_and_coretext
+  if (ui_macos_available) == 0
+    // Non-macOS host (e.g. Linux x86-64 / Wasm): platform module must fail closed cleanly.
+    assert_eq (ui_macos_open) 0
+    return 0
+  end
+
+  p:UiMacPlatform = ui_macos_open
+  assert p != 0
+  assert_eq p.has_cg 1
+
+  // 1. CoreGraphics offscreen fill_rect + exact pixel readback + CGImage snapshot check
+  surf:UiFramebuffer = ui_fb_new 64 48
+  ui_fb_clear surf (ui_rgba 0 0 0 255)
+  assert_eq (ui_macos_cg_fill_rect p surf 10.0 8.0 24.0 16.0 1.0 0.5 0.25 1.0) UI_OK
+
+  // Verify top-left coordinates and RGBA8888 channel mapping
+  px_in = ui_fb_get_pixel surf 15 12
+  assert_eq (ui_color_r px_in) 255
+  assert (ui_color_g px_in) >= 127 && (ui_color_g px_in) <= 128
+  assert (ui_color_b px_in) >= 63 && (ui_color_b px_in) <= 64
+  assert_eq (ui_color_a px_in) 255
+
+  px_out = ui_fb_get_pixel surf 2 2
+  assert_eq (ui_color_r px_out) 0
+  assert_eq (ui_color_g px_out) 0
+  assert_eq (ui_color_b px_out) 0
+  assert_eq (ui_color_a px_out) 255
+
+  // Verify bottom-left wasn't erroneously painted (proves top-left Y-flip!)
+  px_bot = ui_fb_get_pixel surf 15 40
+  assert_eq (ui_color_r px_bot) 0
+
+  // Verify real CGImage creation matches dimensions
+  assert_eq (ui_macos_cg_verify_image p surf) 1
+
+  // 2. CoreText system font, string measurement, and anti-aliased glyph rendering
+  assert_eq p.has_ct 1
+  font:UiFont = ui_macos_font_open p "Helvetica" 9 20.0
+  assert font != 0
+  assert font.ascent > 10.0
+  assert font.descent > 1.0
+
+  m_short = alloc UiTextMetrics
+  m_long  = alloc UiTextMetrics
+  assert_eq (ui_macos_text_measure font "Hi" 2 m_short) UI_OK
+  assert_eq (ui_macos_text_measure font "Hello UltraLang" 15 m_long) UI_OK
+  assert m_short.width > 5.0
+  assert m_long.width > m_short.width
+  assert m_long.ascent > 10.0
+
+  tsurf:UiFramebuffer = ui_fb_new 160 48
+  ui_fb_clear tsurf (ui_rgba 0 0 0 255)
+  assert_eq (ui_macos_text_draw font tsurf "Hello" 5 8.0 34.0 1.0 1.0 1.0 1.0) UI_OK
+  lit = 0
+  for yy in 0..48
+    for xx in 0..160
+      c = ui_fb_get_pixel tsurf xx yy
+      if (ui_color_r c) > 32
+        lit += 1
+      end
+    end
+  end
+  assert lit > 40
+
+  ui_macos_font_close font
+  ui_macos_close p
+end
+
+test ui_macos_nsevent_and_window_lifecycle
+  if (ui_macos_available) == 0
+    return 0
+  end
+
+  p:UiMacPlatform = ui_macos_open
+  assert p != 0
+
+  // 1. Construct a real Cocoa synthetic NSEvent and verify translation + Y-flip
+  pool = ffi_call(p.fn_pool_push)
+  ns_ev = ui_macos_make_synthetic_mouse_event p UI_NS_EVT_LEFT_MOUSE_DOWN 123.5 100.0 (UI_NS_MOD_SHIFT | UI_NS_MOD_CMD)
+  assert ns_ev != 0
+  ev:UiEvent = ui_macos_translate_nsevent p ns_ev 400
+  assert ev != 0
+  assert_eq ev.kind UI_EVT_MOUSE_DOWN
+  assert_eq ev.button UI_BTN_LEFT
+  assert_eq ev.modifiers (UI_MOD_SHIFT | UI_MOD_META)
+  assert_eq (i64_from_f64 (ev.x * 2.0)) 247
+  assert_eq (i64_from_f64 ev.y) 300
+  ffi_call(p.fn_pool_pop, pool)
+
+  // 2. Window creation: succeeds cleanly when WindowServer is present, or returns UI_ERR_NO_WINDOW_SERVER headlessly
+  has_ws = ui_macos_has_window_server p
+  win:UiMacWindow = ui_macos_window_create p "UltraLang M1 Test" 17 320 240 1
+  if has_ws != 0
+    assert win != 0
+    assert win.ns_window != 0
+    assert win.layer != 0
+    assert_eq win.width 320
+    assert_eq win.height 240
+
+    surf:UiFramebuffer = ui_fb_new 320 240
+    ui_fb_clear surf (ui_rgba 24 28 36 255)
+    ui_fb_fill_rect surf 24 24 120 80 (ui_rgba 80 180 255 255)
+    assert_eq (ui_macos_present win surf) UI_OK
+
+    q:UiEventQueue = ui_event_queue_new
+    assert_eq (ui_macos_post_redraw win) UI_OK
+    assert_eq (ui_macos_set_timer win 1) UI_OK
+    pushed = ui_macos_poll_events win q 0.01
+    assert pushed >= 1
+    saw_redraw = 0
+    saw_timer = 0
+    while (ui_event_queue_len q) > 0
+      pe:UiEvent = ui_event_queue_pop q
+      if pe.kind == UI_EVT_REDRAW; saw_redraw = 1; end
+      if pe.kind == UI_EVT_TIMER;  saw_timer = 1;  end
+    end
+    assert_eq saw_redraw 1
+    // Poll once more with 5ms timeout so the 1ms periodic timer fires cleanly
+    if saw_timer == 0
+      ui_macos_poll_events win q 0.005
+      while (ui_event_queue_len q) > 0
+        pe2:UiEvent = ui_event_queue_pop q
+        if pe2.kind == UI_EVT_TIMER; saw_timer = 1; end
+      end
+    end
+    assert_eq saw_timer 1
+    assert_eq (ui_macos_set_timer win 0) UI_OK
+
+    ui_macos_window_destroy win
+    assert_eq win.closed 1
+  else
+    assert_eq win 0
+    assert_eq (ui_macos_last_status p) UI_ERR_NO_WINDOW_SERVER
+  end
+
+  ui_macos_close p
+end
