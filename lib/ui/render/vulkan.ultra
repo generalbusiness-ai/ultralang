@@ -206,6 +206,7 @@ struct UiVulkanCtx
   desc_pool:         i64
   desc_sets:         vec   // pre-allocated VkDescriptorSet pool per draw batch
   sampler:           i64
+  sampler_nearest:   i64
   white_tex:         UiVulkanTexture
   atlas_tex:         UiVulkanTexture
   ext_texs:          vec   // up to 64 UiVulkanTexture slots
@@ -1249,6 +1250,16 @@ fn ui_vk_open () -> UiVulkanCtx effects(read,write,alloc,io)
   end
   c.sampler = s_out[0]
 
+  // Nearest clamp sampler for crisp pixel-aligned glyph atlas rendering (avoids 2x bilinear blur)
+  __uvk_w32 (bytes_ptr sci) 20 0 // NEAREST
+  __uvk_w32 (bytes_ptr sci) 24 0 // NEAREST
+  s_out[0] = 0
+  if (ffi_call(c.fn_create_sampler, c.device, (bytes_ptr sci), 0, s_out)) != 0
+    ui_vk_close c
+    return 0
+  end
+  c.sampler_nearest = s_out[0]
+
   wpx = bytes_new 4
   bytes_push_u8 wpx 255; bytes_push_u8 wpx 255; bytes_push_u8 wpx 255; bytes_push_u8 wpx 255
   c.white_tex = __uvk_upload_texture_rgba c (bytes_ptr wpx) 1 1
@@ -1365,6 +1376,7 @@ fn ui_vk_close (c:UiVulkanCtx) -> i64 effects(read,write,alloc,io)
     if c.sm_glyph_vs != 0;  ffi_call(c.fn_destroy_sm, c.device, c.sm_glyph_vs, 0); end
     if c.sm_glyph_fs != 0;  ffi_call(c.fn_destroy_sm, c.device, c.sm_glyph_fs, 0); end
     if c.sm_image_vs != 0;  ffi_call(c.fn_destroy_sm, c.device, c.sm_image_vs, 0); end
+    if c.sampler_nearest != 0; ffi_call(c.fn_destroy_sampler, c.device, c.sampler_nearest, 0); end
     if c.sampler != 0;      ffi_call(c.fn_destroy_sampler, c.device, c.sampler, 0); end
     if c.desc_pool != 0;    ffi_call(c.fn_destroy_dp, c.device, c.desc_pool, 0); end
     if c.pipe_layout != 0;  ffi_call(c.fn_destroy_pl, c.device, c.pipe_layout, 0); end
@@ -1422,7 +1434,7 @@ end
 
 // --- Core Draw-List Recording (shared by Offscreen & Swapchain Render Passes) ---
 
-fn __uvk_update_ds_slot (c:UiVulkanCtx, slot:i64, ds:i64, inst_off:i64, inst_sz:i64, tex_view:i64) -> i64 effects(read,write,alloc,io)
+fn __uvk_update_ds_slot (c:UiVulkanCtx, slot:i64, ds:i64, inst_off:i64, inst_sz:i64, tex_view:i64, samp:i64) -> i64 effects(read,write,alloc,io)
   base = bytes_ptr c.scr
   bi0 = base + 0
   bi1 = base + 32
@@ -1441,7 +1453,7 @@ fn __uvk_update_ds_slot (c:UiVulkanCtx, slot:i64, ds:i64, inst_off:i64, inst_sz:
   ptr_write_i64 bi1 8  0
   ptr_write_i64 bi1 16 _VK_SZ_CLIPS
 
-  ptr_write_i64 ii2 0  c.sampler
+  ptr_write_i64 ii2 0  samp
   ptr_write_i64 ii2 8  tex_view
   __uvk_w32     ii2 16 _VK_LAYOUT_SHADER_RO
 
@@ -1511,15 +1523,15 @@ fn __uvk_record_frame (c:UiVulkanCtx, slot:i64, cmd:i64, rp:i64, fb_h:i64, width
   ds_g  = c.desc_sets[ds_base + 3]
   ds_im = c.desc_sets[ds_base + 4]
   if c.ring_ds_ok[slot] == 0
-    __uvk_update_ds_slot c slot ds_q  _VK_OFF_QUAD   _VK_SZ_QUAD   wview
-    __uvk_update_ds_slot c slot ds_t  _VK_OFF_TRI    _VK_SZ_TRI    wview
-    __uvk_update_ds_slot c slot ds_s  _VK_OFF_STROKE _VK_SZ_STROKE wview
-    __uvk_update_ds_slot c slot ds_g  _VK_OFF_GLYPH  _VK_SZ_GLYPH  aview
-    __uvk_update_ds_slot c slot ds_im _VK_OFF_IMAGE  _VK_SZ_IMAGE  wview
+    __uvk_update_ds_slot c slot ds_q  _VK_OFF_QUAD   _VK_SZ_QUAD   wview c.sampler
+    __uvk_update_ds_slot c slot ds_t  _VK_OFF_TRI    _VK_SZ_TRI    wview c.sampler
+    __uvk_update_ds_slot c slot ds_s  _VK_OFF_STROKE _VK_SZ_STROKE wview c.sampler
+    __uvk_update_ds_slot c slot ds_g  _VK_OFF_GLYPH  _VK_SZ_GLYPH  aview c.sampler_nearest
+    __uvk_update_ds_slot c slot ds_im _VK_OFF_IMAGE  _VK_SZ_IMAGE  wview c.sampler
     c.ring_ds_ok[slot]   = 1
     c.ring_atlas_v[slot] = aview
   elif c.ring_atlas_v[slot] != aview
-    __uvk_update_ds_slot c slot ds_g  _VK_OFF_GLYPH  _VK_SZ_GLYPH  aview
+    __uvk_update_ds_slot c slot ds_g  _VK_OFF_GLYPH  _VK_SZ_GLYPH  aview c.sampler_nearest
     c.ring_atlas_v[slot] = aview
   end
 
@@ -1719,7 +1731,7 @@ fn __uvk_record_frame (c:UiVulkanCtx, slot:i64, cmd:i64, rp:i64, fb_h:i64, width
         use_ds = ds_im
         if tview != wview && next_ds < ds_lim
           use_ds = c.desc_sets[next_ds]
-          __uvk_update_ds_slot c slot use_ds _VK_OFF_IMAGE _VK_SZ_IMAGE tview
+          __uvk_update_ds_slot c slot use_ds _VK_OFF_IMAGE _VK_SZ_IMAGE tview c.sampler
           next_ds += 1
         end
         if last_ds != use_ds

@@ -21,35 +21,101 @@ use ui/text/coretext
 use ui/text/linux
 use ui/inspect/png
 
-fn fill_rounded_rect (fb:UiFramebuffer, x0:i64, y0:i64, w:i64, h:i64, rad:i64, px:i64) -> i64 effects(read,write)
+fn __blend_px (fb:UiFramebuffer, x:i64, y:i64, sr:i64, sg:i64, sb:i64, cov:f64) -> i64 effects(read,write)
+  if cov <= 0.001; return 0; end
+  if cov >= 0.999
+    ui_fb_set_pixel fb x y (ui_rgba sr sg sb 255)
+    return 0
+  end
+  dst = ui_fb_get_pixel fb x y
+  dr = dst & 255
+  dg = (dst >> 8) & 255
+  db = (dst >> 16) & 255
+  inv = 1.0 - cov
+  nr = i64_from_f64 ((f64_from_i64 sr) * cov + (f64_from_i64 dr) * inv + 0.5)
+  ng = i64_from_f64 ((f64_from_i64 sg) * cov + (f64_from_i64 dg) * inv + 0.5)
+  nb = i64_from_f64 ((f64_from_i64 sb) * cov + (f64_from_i64 db) * inv + 0.5)
+  ui_fb_set_pixel fb x y (ui_rgba nr ng nb 255)
+  return 0
+end
+
+// Signed distance to rounded box centered at (0,0) with half-extents (hx, hy) and corner radius r
+fn __rrect_sdf (px:f64, py:f64, hx:f64, hy:f64, r:f64) -> f64 effects(pure)
+  ax = if px < 0.0 then (0.0 - px) else px end
+  ay = if py < 0.0 then (0.0 - py) else py end
+  qx = ax - (hx - r)
+  qy = ay - (hy - r)
+  mx = if qx > 0.0 then qx else 0.0 end
+  my = if qy > 0.0 then qy else 0.0 end
+  outside = f64_sqrt (mx * mx + my * my)
+  inside = if qx > qy then qx else qy end
+  if inside > 0.0; inside = 0.0; end
+  return outside + inside - r
+end
+
+// Smooth SDF anti-aliased rounded rectangle fill (matches Vulkan SPIR-V SDF AA quality)
+fn fill_rounded_rect (fb:UiFramebuffer, x0:i64, y0:i64, w:i64, h:i64, rad:i64, sr:i64, sg:i64, sb:i64) -> i64 effects(read,write)
   if fb == 0 || w <= 0 || h <= 0; return 0; end
   rr = rad
   if rr * 2 > w; rr = w >> 1; end
   if rr * 2 > h; rr = h >> 1; end
-  rr2 = rr * rr
+  hx = (f64_from_i64 w) * 0.5
+  hy = (f64_from_i64 h) * 0.5
+  rf = f64_from_i64 rr
   for dy in 0..h
     yy = y0 + dy
     if yy < 0 || yy >= fb.height; continue; end
+    py = (f64_from_i64 dy) + 0.5 - hy
     for dx in 0..w
       xx = x0 + dx
       if xx < 0 || xx >= fb.width; continue; end
-      inside = 1
-      cx = 0; cy = 0; in_corner = 0
-      if dx < rr && dy < rr
-        cx = rr - dx; cy = rr - dy; in_corner = 1
-      elif dx >= w - rr && dy < rr
-        cx = dx - (w - rr - 1); cy = rr - dy; in_corner = 1
-      elif dx < rr && dy >= h - rr
-        cx = rr - dx; cy = dy - (h - rr - 1); in_corner = 1
-      elif dx >= w - rr && dy >= h - rr
-        cx = dx - (w - rr - 1); cy = dy - (h - rr - 1); in_corner = 1
+      px = (f64_from_i64 dx) + 0.5 - hx
+      d = __rrect_sdf px py hx hy rf
+      if d < 0.75
+        cov = 0.5 - d
+        if cov < 0.0; cov = 0.0; end
+        if cov > 1.0; cov = 1.0; end
+        __blend_px fb xx yy sr sg sb cov
       end
-      if in_corner != 0 && (cx * cx + cy * cy) > rr2
-        inside = 0
-      end
-      if inside != 0
-        ui_fb_set_pixel fb xx yy px
-      end
+    end
+  end
+  return 0
+end
+
+// Smooth SDF anti-aliased vertical-gradient rounded card with crisp border (mirrors Vulkan card)
+fn draw_rounded_card (fb:UiFramebuffer, x0:i64, y0:i64, w:i64, h:i64, rad:i64, bw:f64) -> i64 effects(read,write)
+  if fb == 0 || w <= 0 || h <= 0; return 0; end
+  hx = (f64_from_i64 w) * 0.5
+  hy = (f64_from_i64 h) * 0.5
+  rf = f64_from_i64 rad
+  inv_h = 1.0 / (f64_from_i64 h)
+  for dy in 0..h
+    yy = y0 + dy
+    if yy < 0 || yy >= fb.height; continue; end
+    py = (f64_from_i64 dy) + 0.5 - hy
+    t = (f64_from_i64 dy) * inv_h
+    // Vertical gradient matching build_vulkan_hello_scene: (28,37,56) -> (19,25,40)
+    fr = i64_from_f64 (28.0 * (1.0 - t) + 19.0 * t + 0.5)
+    fg = i64_from_f64 (37.0 * (1.0 - t) + 25.0 * t + 0.5)
+    fb_c = i64_from_f64 (56.0 * (1.0 - t) + 40.0 * t + 0.5)
+    for dx in 0..w
+      xx = x0 + dx
+      if xx < 0 || xx >= fb.width; continue; end
+      px = (f64_from_i64 dx) + 0.5 - hx
+      d = __rrect_sdf px py hx hy rf
+      if d >= 0.75; continue; end
+      outer_cov = 0.5 - d
+      if outer_cov < 0.0; outer_cov = 0.0; end
+      if outer_cov > 1.0; outer_cov = 1.0; end
+      // Border blend along [-bw, 0]
+      inner_d = d + bw
+      b_mix = inner_d + 0.5
+      if b_mix < 0.0; b_mix = 0.0; end
+      if b_mix > 1.0; b_mix = 1.0; end
+      cr = i64_from_f64 ((f64_from_i64 fr) * (1.0 - b_mix) + 56.0 * b_mix + 0.5)
+      cg = i64_from_f64 ((f64_from_i64 fg) * (1.0 - b_mix) + 189.0 * b_mix + 0.5)
+      cb = i64_from_f64 ((f64_from_i64 fb_c) * (1.0 - b_mix) + 248.0 * b_mix + 0.5)
+      __blend_px fb xx yy cr cg cb outer_cov
     end
   end
   return 0
@@ -71,27 +137,44 @@ fn draw_label (vt:UiTextVtable, fh:i64, fb:UiFramebuffer, s_p:i64, s_len:i64, x:
   return ui_linux_vt_draw vt req
 end
 
+// Measure text via HarfBuzz/FreeType (or bitmap fallback) and center horizontally inside `[box_x, box_x + box_w]`.
+fn draw_label_centered (vt:UiTextVtable, fh:i64, fb:UiFramebuffer, s_p:i64, s_len:i64, box_x:f64, box_w:f64, by:f64, r:f64, g:f64, b:f64) -> i64 effects(read,write,alloc,io)
+  if vt == 0 || fh == 0; return 0; end
+  m = alloc UiTextMetrics
+  ui_linux_vt_measure vt fh s_p s_len m
+  tw = m.width
+  cx = box_x + (box_w - tw) * 0.5
+  if cx < box_x + 4.0; cx = box_x + 4.0; end
+  return draw_label vt fh fb s_p s_len cx by r g b
+end
+
 fn draw_linux_hello_frame (vt:UiTextVtable, f_lg:i64, f_sm:i64, fb:UiFramebuffer, live_mode:i64, has_hb:i64, has_shm:i64) -> i64 effects(read,write,alloc,io)
   ui_fb_clear fb (ui_rgba 16 20 28 255)
   ui_fb_fill_rect fb 0 0 fb.width 58 (ui_rgba 26 32 46 255)
   ui_fb_fill_rect fb 0 58 fb.width 2 (ui_rgba 56 189 248 255)
 
-  // Card
-  fill_rounded_rect fb 44 90 552 266 16 (ui_rgba 56 189 248 255)
-  fill_rounded_rect fb 47 93 546 260 13 (ui_rgba 24 31 45 255)
+  // Smooth SDF anti-aliased gradient card + accent divider matching Vulkan GPU card
+  draw_rounded_card fb 44 90 552 266 16 3.0
+  fill_rounded_rect fb 72 245 488 2 1 46 144 196
 
-  // Status badges
-  badge_col = if live_mode != 0 then (ui_rgba 34 197 94 255) else (ui_rgba 234 179 8 255) end
-  fill_rounded_rect fb 72 288 188 34 12 badge_col
-  hb_col = if has_hb != 0 then (ui_rgba 99 102 241 255) else (ui_rgba 100 116 139 255) end
-  fill_rounded_rect fb 274 288 196 34 12 hb_col
+  // Smooth SDF anti-aliased status pills
+  if live_mode != 0
+    fill_rounded_rect fb 72 288 192 34 12 34 197 94
+  else
+    fill_rounded_rect fb 72 288 192 34 12 234 179 8
+  end
+  if has_hb != 0
+    fill_rounded_rect fb 278 288 200 34 12 99 102 241
+  else
+    fill_rounded_rect fb 278 288 200 34 12 100 116 139
+  end
 
   if live_mode == 2
     draw_label vt f_lg fb "UltraLang UI Linux Wayland" 26 24.0 38.0 0.95 0.97 1.0
     draw_label vt f_lg fb "Dynamic ELF64 + Wayland + HarfBuzz" 34 72.0 140.0 0.90 0.94 1.0
     draw_label vt f_sm fb "Zero C glue | xdg-shell + wl_shm + W^X callbacks" 48 72.0 184.0 0.65 0.76 0.88
     draw_label vt f_sm fb "libwayland-client + libxkbcommon | RGBA -> XRGB8888" 51 72.0 218.0 0.58 0.67 0.78
-    draw_label vt f_sm fb "LIVE WAYLAND" 12 108.0 310.0 0.04 0.12 0.06
+    draw_label_centered vt f_sm fb "LIVE WAYLAND" 12 72.0 192.0 310.0 0.04 0.12 0.06
   else
     draw_label vt f_lg fb "UltraLang UI Linux X11" 22 24.0 38.0 0.95 0.97 1.0
     draw_label vt f_lg fb "Dynamic ELF64 + libX11 + HarfBuzz" 33 72.0 140.0 0.90 0.94 1.0
@@ -100,17 +183,17 @@ fn draw_linux_hello_frame (vt:UiTextVtable, f_lg:i64, f_sm:i64, fb:UiFramebuffer
     else
       draw_label vt f_sm fb "Zero C glue | XPutImage + X11 Clipboard + FreeType" 50 72.0 184.0 0.65 0.76 0.88
     end
-    draw_label vt f_sm fb "Polling XPending/XNextEvent | RGBA8888 -> BGRA32" 48 72.0 218.0 0.58 0.67 0.78
+    draw_label vt f_sm fb "Event-driven poll() + eventfd | RGBA8888 -> BGRA32" 50 72.0 218.0 0.58 0.67 0.78
     if live_mode == 1
-      draw_label vt f_sm fb "LIVE X11 WINDOW" 15 96.0 310.0 0.04 0.12 0.06
+      draw_label_centered vt f_sm fb "LIVE X11 WINDOW" 15 72.0 192.0 310.0 0.04 0.12 0.06
     else
-      draw_label vt f_sm fb "HEADLESS MODE" 13 102.0 310.0 0.12 0.09 0.03
+      draw_label_centered vt f_sm fb "HEADLESS MODE" 13 72.0 192.0 310.0 0.12 0.09 0.03
     end
   end
   if has_hb != 0
-    draw_label vt f_sm fb "HARFBUZZ + FT2" 14 304.0 310.0 0.96 0.97 1.0
+    draw_label_centered vt f_sm fb "HARFBUZZ + FT2" 14 278.0 200.0 310.0 0.96 0.97 1.0
   else
-    draw_label vt f_sm fb "BITMAP FALLBACK" 15 298.0 310.0 0.95 0.97 1.0
+    draw_label_centered vt f_sm fb "BITMAP FALLBACK" 15 278.0 200.0 310.0 0.95 0.97 1.0
   end
   return 0
 end
@@ -172,8 +255,8 @@ fn main () -> i64 effects(read,write,alloc,io,state,trap)
       draw_label vt f_lg fb "Dynamic ELF64 + libvulkan + SPIR-V" 34 72.0 140.0 0.90 0.94 1.0
       draw_label vt f_sm fb "Zero C glue | 5 instanced GPU pipelines | SDF AA + Clips" 56 72.0 184.0 0.65 0.76 0.88
       draw_label vt f_sm fb "vkCmdDraw + vkCmdCopyImageToBuffer + Xlib/Wayland WSI" 53 72.0 218.0 0.58 0.67 0.78
-      draw_label vt f_sm fb "LIVE VULKAN GPU" 15 96.0 310.0 0.04 0.12 0.06
-      draw_label vt f_sm fb "EMBEDDED SPIR-V" 15 304.0 310.0 0.96 0.97 1.0
+      draw_label_centered vt f_sm fb "LIVE VULKAN GPU" 15 72.0 192.0 310.0 0.04 0.12 0.06
+      draw_label_centered vt f_sm fb "EMBEDDED SPIR-V" 15 278.0 200.0 310.0 0.96 0.97 1.0
       // Also exercise live Xlib WSI swapchain present if DISPLAY is active
       if vk.has_xlib_ext != 0 && vk.has_swapchain_ext != 0
         xp = ui_linux_open
