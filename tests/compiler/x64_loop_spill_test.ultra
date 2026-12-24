@@ -1,0 +1,341 @@
+# x86-64 hot-loop register allocation, loop-scoped promotion, and scaled SIB regression suite (Issue #11)
+# Verifies:
+# 1. Scaled SIB encoder edge cases (R12 base/index, RBP/R13 disp8=0, REX.RXB bits).
+# 2. Runtime correctness of leaf & spilled call-crossing loops, including writeback of promoted
+#    induction variables across normal exit, 0-trip exit, and `break`.
+# 3. Bounded x86-64 machine code: zero `[rbp - disp8]` spills/reloads and zero `shl r, 3` inside
+#    hot inner loops (both leaf and spilled call-crossing functions).
+
+use binfmt/x86_64
+use compiler/ir
+use compiler/x86_64
+
+io _ls_mix (x:i64) -> i64 # @effects(pure)
+  s = x
+  s = (s ^ 0x9E3779B9) * 3
+  s = (s ^ (s >> 7)) + 11
+  s = (s ^ (s >> 13)) + 17
+  s = (s ^ (s >> 5)) + 23
+  s = (s ^ (s >> 9)) + 29
+  s = (s ^ (s >> 3)) + 31
+  s = (s ^ (s >> 11)) + 37
+  return s
+
+io _ls_hot_leaf (offsets:i64[], values:i64[], counts:u8[], m:i64) -> i64 # @effects(read,write)
+  k = 0
+  while k < m
+    p = offsets[k]
+    e = offsets[k + 1]
+    while p < e
+      v = values[p]
+      counts[v] = counts[v] + 1
+      p += 1
+    end
+    k += 1
+  end
+  return counts[1] + counts[2] * 10 + counts[3] * 100
+
+io _ls_find_u32_le (b:bytes, needle:i64, start:i64) -> i64 # @effects(read)
+  bl = bytes_len b
+  b0 = needle & 0xFF
+  b1 = (needle >> 8) & 0xFF
+  b2 = (needle >> 16) & 0xFF
+  b3 = (needle >> 24) & 0xFF
+  i = start
+  while i + 4 <= bl
+    if b[i] == b0 && b[i + 1] == b1 && b[i + 2] == b2 && b[i + 3] == b3
+      return i
+    end
+    i += 1
+  end
+  return -1
+
+# Count `[rbp + disp8]` memory accesses (REX + opcode in {8B,89,39,3B,83} + ModRM with mod=01, rm=5).
+io _ls_count_rbp_refs (b:bytes, lo:i64, hi:i64) -> i64 # @effects(read)
+  cnt = 0
+  i = lo
+  while i + 3 < hi
+    rex = b[i]
+    op = b[i + 1]
+    modrm = b[i + 2]
+    if rex >= 0x40 && rex <= 0x4F && (rex & 1) == 0
+      if (op == 0x8B || op == 0x89 || op == 0x39 || op == 0x3B) && (modrm & 0xC7) == 0x45
+        cnt += 1
+      elif op == 0x83 && (modrm == 0x45 || modrm == 0x7D)
+        cnt += 1
+      end
+    end
+    i += 1
+  end
+  return cnt
+
+# Count `shl r64, 3` (`48/49 C1 E0..E7 03`) instructions in [lo, hi).
+io _ls_count_shl3 (b:bytes, lo:i64, hi:i64) -> i64 # @effects(read)
+  cnt = 0
+  i = lo
+  while i + 3 < hi
+    if (b[i] == 0x48 || b[i] == 0x49) && b[i + 1] == 0xC1 && b[i + 2] >= 0xE0 && b[i + 2] <= 0xE7 && b[i + 3] == 0x03
+      cnt += 1
+    end
+    i += 1
+  end
+  return cnt
+
+test x64_sib_encoding_edge_cases
+  # 1. mov rax, [rbx + rcx*8] => 48 8B 04 CB
+  c = bytes_new 32
+  x64_load_i64_sib c (X64_RAX) (X64_RBX) (X64_RCX) 3
+  assert_eq (bytes_len c) 4
+  assert_eq c[0] 0x48
+  assert_eq c[1] 0x8B
+  assert_eq c[2] 0x04
+  assert_eq c[3] 0xCB
+
+  # 2. mov rax, [r12 + rdx*8] (R12 base needs REX.B=1) => 49 8B 04 D4
+  c2 = bytes_new 32
+  x64_load_i64_sib c2 (X64_RAX) (X64_R12) (X64_RDX) 3
+  assert_eq (bytes_len c2) 4
+  assert_eq c2[0] 0x49
+  assert_eq c2[1] 0x8B
+  assert_eq c2[2] 0x04
+  assert_eq c2[3] 0xD4
+
+  # 3. mov rax, [rbx + r12*8] (R12 index needs REX.X=1) => 4A 8B 04 E3
+  c3 = bytes_new 32
+  x64_load_i64_sib c3 (X64_RAX) (X64_RBX) (X64_R12) 3
+  assert_eq (bytes_len c3) 4
+  assert_eq c3[0] 0x4A
+  assert_eq c3[1] 0x8B
+  assert_eq c3[2] 0x04
+  assert_eq c3[3] 0xE3
+
+  # 4. mov rax, [r13 + rsi*8] (R13 base needs mod=01 + disp8=0) => 49 8B 44 F5 00
+  c4 = bytes_new 32
+  x64_load_i64_sib c4 (X64_RAX) (X64_R13) (X64_RSI) 3
+  assert_eq (bytes_len c4) 5
+  assert_eq c4[0] 0x49
+  assert_eq c4[1] 0x8B
+  assert_eq c4[2] 0x44
+  assert_eq c4[3] 0xF5
+  assert_eq c4[4] 0x00
+
+  # 5. mov [r13 + r10*8], r11 => 4F 89 5C D5 00
+  c5 = bytes_new 32
+  x64_store_i64_sib c5 (X64_R13) (X64_R10) 3 (X64_R11)
+  assert_eq (bytes_len c5) 5
+  assert_eq c5[0] 0x4F
+  assert_eq c5[1] 0x89
+  assert_eq c5[2] 0x5C
+  assert_eq c5[3] 0xD5
+  assert_eq c5[4] 0x00
+
+  # 6. movsxd r8, dword ptr [r13 + r11*4] => 4F 63 44 9D 00
+  c6 = bytes_new 32
+  x64_load_i32_sib c6 (X64_R8) (X64_R13) (X64_R11) 2
+  assert_eq (bytes_len c6) 5
+  assert_eq c6[0] 0x4F
+  assert_eq c6[1] 0x63
+  assert_eq c6[2] 0x44
+  assert_eq c6[3] 0x9D
+  assert_eq c6[4] 0x00
+
+  # 7. mov dword ptr [r13 + r11*4], r8d => 47 89 44 9D 00
+  c7 = bytes_new 32
+  x64_store_i32_sib c7 (X64_R13) (X64_R11) 2 (X64_R8)
+  assert_eq (bytes_len c7) 5
+  assert_eq c7[0] 0x47
+  assert_eq c7[1] 0x89
+  assert_eq c7[2] 0x44
+  assert_eq c7[3] 0x9D
+  assert_eq c7[4] 0x00
+end
+
+test x64_hot_loop_semantics_and_writeback
+  # 1. Leaf CSR counting loop (Issue #11 repro shape)
+  offsets = array i64 4
+  values = array i64 6
+  counts = array u8 8
+  offsets[0] = 0; offsets[1] = 2; offsets[2] = 5; offsets[3] = 6
+  values[0] = 1; values[1] = 2; values[2] = 2; values[3] = 3; values[4] = 1; values[5] = 3
+  assert_eq (_ls_hot_leaf offsets values counts 3) 222
+
+  # 2. Spilled call-crossing outer loop with reused induction vars, 0-trip exit, and early break
+  n = (_ls_mix 10) & 31
+  if n < 16; n = 16; end
+  pt_off = array i64 (n + 1)
+  pt_val = array i64 (n * 2)
+  tp_off = array i64 9
+  tp_val = array i64 32
+  cnt_u8 = array u8 n
+  cnt_i32 = array i32 n
+  out_i64 = array i64 n
+
+  t = 0
+  while t < 8
+    tp_off[t] = t * 4
+    t += 1
+  end
+  tp_off[8] = 32
+  assert_eq t 8
+
+  # Verify 0-trip writeback preserves initial value
+  t = 42
+  while t < 42
+    t += 1
+  end
+  assert_eq t 42
+
+  # Verify break writeback preserves value at break
+  t = 0
+  while t < 10
+    if t == 6; break; end
+    t += 1
+  end
+  assert_eq t 6
+
+  i = 0
+  while i < n
+    pt_off[i] = i * 2
+    pt_val[i * 2] = i & 7
+    pt_val[i * 2 + 1] = (i + 3) & 7
+    cnt_i32[i] = 0
+    i += 1
+  end
+  pt_off[n] = n * 2
+  assert_eq i n
+
+  for x in 0..32
+    tp_val[x] = (x * 5) % n
+  end
+
+  acc = 0
+  i = 0
+  while i < n
+    t = pt_off[i]
+    te = pt_off[i + 1]
+    while t < te
+      tag = pt_val[t]
+      p = tp_off[tag]
+      pe = tp_off[tag + 1]
+      while p < pe
+        v = tp_val[p]
+        cnt_u8[v] = cnt_u8[v] + 1
+        cnt_i32[v] = cnt_i32[v] + 1
+        p += 1
+      end
+      t += 1
+    end
+    assert_eq t te
+    s = 0
+    j = 0
+    while j < n
+      assert_eq cnt_u8[j] cnt_i32[j]
+      s += cnt_u8[j]
+      cnt_u8[j] = 0
+      cnt_i32[j] = 0
+      j += 1
+    end
+    out_i64[i] = s
+    acc += _ls_mix s
+    i += 1
+  end
+  assert_eq out_i64[0] 8
+  assert_eq out_i64[n - 1] 8
+  assert acc != 0
+end
+
+test x64_hot_loop_zero_spills_and_sib_codegen
+  src = bytes_new 2048
+  # Part A: Exact Issue #11 leaf hot nested loop between markers 0x11223344 .. 0x55667788
+  bytes_push src "io hot_leaf (offsets:i64[], values:i64[], counts:u8[], m:i64) -> i64 # @effects(read,write)\n"
+  bytes_push src "  mark = 0x11223344\n"
+  bytes_push src "  mark ^= m\n"
+  bytes_push src "  k = 0\n"
+  bytes_push src "  while k < m\n"
+  bytes_push src "    p = offsets[k]\n"
+  bytes_push src "    e = offsets[k + 1]\n"
+  bytes_push src "    while p < e\n"
+  bytes_push src "      v = values[p]\n"
+  bytes_push src "      counts[v] = counts[v] + 1\n"
+  bytes_push src "      p += 1\n"
+  bytes_push src "    end\n"
+  bytes_push src "    k += 1\n"
+  bytes_push src "  end\n"
+  bytes_push src "  mark ^= 0x55667788\n"
+  bytes_push src "  return mark ^ counts[0]\n"
+  bytes_push src "end\n"
+
+  # Part B: Spilled call-crossing outer loop with inner call-free hot loop + reused induction var
+  bytes_push src "io outer_step (x:i64) -> i64 # @effects(pure)\n"
+  bytes_push src "  s = x\n"
+  bytes_push src "  s = (s ^ 0x9E3779B9) * 3\n"
+  bytes_push src "  s = (s ^ (s >> 7)) + 11\n"
+  bytes_push src "  s = (s ^ (s >> 13)) + 17\n"
+  bytes_push src "  s = (s ^ (s >> 5)) + 23\n"
+  bytes_push src "  s = (s ^ (s >> 9)) + 29\n"
+  bytes_push src "  return s\n"
+  bytes_push src "end\n"
+
+  bytes_push src "io spilled_hot (n:i64) -> i64 # @effects(read,write,alloc,trap)\n"
+  bytes_push src "  a0 = array i64 n\n"
+  bytes_push src "  a1 = array i64 n\n"
+  bytes_push src "  a2 = array i64 n\n"
+  bytes_push src "  a3 = array i64 n\n"
+  bytes_push src "  a4 = array i64 n\n"
+  bytes_push src "  counts = array u8 n\n"
+  bytes_push src "  t = 0\n"
+  bytes_push src "  while t < n\n"
+  bytes_push src "    a0[t] = t\n"
+  bytes_push src "    a1[t] = t\n"
+  bytes_push src "    a2[t] = t\n"
+  bytes_push src "    a3[t] = t\n"
+  bytes_push src "    a4[t] = t\n"
+  bytes_push src "    t += 1\n"
+  bytes_push src "  end\n"
+  bytes_push src "  acc = 0\n"
+  bytes_push src "  i = 0\n"
+  bytes_push src "  while i < n\n"
+  bytes_push src "    acc += a0[i] + a1[i] + a2[i] + a3[i] + a4[i]\n"
+  bytes_push src "    acc ^= 0x22334455\n"
+  bytes_push src "    p = 0\n"
+  bytes_push src "    while p < n\n"
+  bytes_push src "      v = a4[p]\n"
+  bytes_push src "      counts[v] = counts[v] + 1\n"
+  bytes_push src "      p += 1\n"
+  bytes_push src "    end\n"
+  bytes_push src "    acc ^= 0x66778899\n"
+  bytes_push src "    acc += outer_step i\n"
+  bytes_push src "    i += 1\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return acc\n"
+  bytes_push src "end\n"
+
+  bytes_push src "io main () -> i64 # @effects(read,write,alloc,trap)\n"
+  bytes_push src "  o = array i64 2\n"
+  bytes_push src "  v = array i64 2\n"
+  bytes_push src "  c = array u8 4\n"
+  bytes_push src "  return (hot_leaf o v c 1) + (spilled_hot 8)\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  elf:bytes = ultra_emit_native_x86_64 u
+
+  # Part A check: zero [rbp - disp8] accesses and zero `shl r, 3` inside hot_leaf!
+  h_lo = _ls_find_u32_le elf 0x11223344 0
+  assert h_lo >= 0
+  h_hi = _ls_find_u32_le elf 0x55667788 h_lo
+  assert h_hi > h_lo
+  assert_eq (_ls_count_rbp_refs elf h_lo h_hi) 0
+  assert_eq (_ls_count_shl3 elf h_lo h_hi) 0
+
+  # Part B check: inside the spilled call-crossing outer loop's inner `while p < n`,
+  # at most 2 preheader [rbp - disp8] loads (for spilled `a4`/`n`/`counts`) and ZERO `shl r, 3`!
+  # (Unpromoted baseline reloads `a4`, `counts`, `n` on every single inner-loop operation!)
+  s_lo = _ls_find_u32_le elf 0x22334455 0
+  assert s_lo >= 0
+  s_hi = _ls_find_u32_le elf 0x66778899 s_lo
+  assert s_hi > s_lo
+  assert (_ls_count_rbp_refs elf s_lo s_hi) <= 3
+  assert_eq (_ls_count_shl3 elf s_lo s_hi) 0
+end
