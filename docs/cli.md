@@ -22,7 +22,8 @@ UltraLang ships two 100% pure-UltraLang, zero-extern (`ext:0`) command-line bina
 - `ultra check <path> [--lib-dir <dir>] [-q|--summary] [--verify-opt] [--max-stack-bytes <N>] [--stack-report] [--ct-audit] [--print-layout [Struct]]` — compile, scalar-check, model-check (`std/checker`), verify stack budgets / constant-time crypto / struct layouts.
 - `ultra test <path...> [--filter <pat> | -f <pat>] [--aot] [--lib-dir <dir>] [--verify-opt]` — compile and execute isolated inline `test` blocks natively.
 - `ultra run <path> [--lib-dir <dir>] [--verify-opt] [--bench [N]] [-- args...]` — build and launch native `main` (optional whole-process benchmark samples).
-- `ultra build <path> [-o <out>] [--target <t|all>] [--target-profile <prof>] [--print-pipeline] [--strip|--no-capsule] [--verify-opt] [--max-stack-bytes <N>] [--stack-report] [--ct-audit] [--lib-dir <dir>]` — emit standalone binary (all 10 targets supported; `--target all` emits all 10 in one shot; exclusive create-new output).
+- `ultra build <path> [-o <out>] [--target <t|all|metal|ptx>] [--target-profile <prof>] [--print-pipeline] [--print-targets] [--strip|--no-capsule] [--verify-opt] [--max-stack-bytes <N>] [--stack-report] [--ct-audit] [--lib-dir <dir>]` — emit standalone binary (all 10 CPU/Wasm targets supported; `--target all` emits all 10 in one shot; `--target metal` emits verified `.metal` MSL; `--target ptx` emits verified `.ptx` CUDA PTX; exclusive create-new output).
+- `ultra --print-targets` / `ultrac --print-targets` — list all 10 CPU/Wasm targets (in `--target all`) plus standalone GPU targets (`metal`, `ptx`) and their shipping profiles.
 - `ultra pull <binary> [-o <new-source.ultra>]` — BLAKE3-verify and extract embedded `UPUL` source capsule.
 - `ultra reconstruct <binary> [-o <out.ultra>] [--fn <sym|0xaddr>] [--audit]` — lift an ARM64 Mach-O binary to `.ultra` (RFD0016; ARM64 Mach-O only).
 - `ultra live <init|inspect|swap|rollback> <state.uliv> [schema.ultra] [--lib-dir <dir>]` — persistent scalar-register `ULIV` checkpoint lifecycle.
@@ -35,7 +36,7 @@ In addition to `help`, `version`, `spec`, `effects`, `check`, `test` (with `--ds
 
 ## Target & Host Matrix
 
-- **Cross-compilation (`build --target ...`)**: works identically for all 10 targets (`macos-arm64`, `macos-x86_64`, `macos-universal`, `linux-arm64`, `linux-x86_64`, `linux-riscv64`, `windows-x86_64`, `windows-arm64`, `wasm`, `wasi`) plus `--target all` in both `ultra` and `ultrac`.
+- **Cross-compilation (`build --target ...`)**: works identically for all 10 CPU/Wasm targets (`macos-arm64`, `macos-x86_64`, `macos-universal`, `linux-arm64`, `linux-x86_64`, `linux-riscv64`, `windows-x86_64`, `windows-arm64`, `wasm`, `wasi`) plus `--target all` (always the 10 CPU/Wasm targets), and standalone GPU compute targets **`metal`** (`.metal`, Apple MSL, zero-goto structured CFG + `ultra_verify_msl`) and **`ptx`** (`.ptx`, NVIDIA CUDA PTX, `--target-profile ptx-sm75|ptx-sm80|ptx-sm90` + `ultra_verify_ptx`) in both `ultra` and `ultrac`.
 - **Host execution (`run`, `test`)**:
   - `ultra`: natively supported on `macos-arm64`, `linux-arm64`, and `linux-x86_64` (requires builtins `112..116`: `file_write_new`, `proc_execv`, `temp_artifact_new`).
   - `ultrac --native`: supported on `macos-arm64`, `macos-x86_64`, `linux-arm64`, `linux-x86_64`, and `linux-riscv64`.

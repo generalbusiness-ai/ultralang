@@ -1,0 +1,292 @@
+// RFD0031 GPU CLI Targets (`--target metal`, `--target ptx`, `--print-targets`),
+// `kernel fn` syntax, `gpu_*_x` intrinsics, fail-closed diagnostics, and live
+// Apple Metal GPU execution of compiler-emitted `.metal` output.
+
+use compiler/ir
+use compiler/target_desc
+use compiler/targets
+use compiler/metal
+use compiler/ptx
+use compiler/ptx_verify
+use std/gpu/metal
+
+fn _gct_has (buf:bytes, needle_p, needle_l) -> i64 effects(read)
+  if (mem_find (bytes_ptr buf) (bytes_len buf) needle_p needle_l) >= 0; return 1; end
+  return 0
+end
+
+fn _gct_must_fail_compile (src_p, src_l) -> i64 effects(read,write,alloc,trap)
+  u:UltraEnv = ultra_new
+  ok = ultra_compile u src_p src_l
+  return if ok == 0 then 1 else 0 end
+end
+
+test gpu_target_desc_ids_profiles_and_all_exclusion
+  // IDs 11 = metal, 12 = ptx; ID 10 (`all`) remains strictly 0..9 CPU/Wasm targets
+  assert_eq (native_target_parse "metal" 5) 11
+  assert_eq (native_target_parse "ptx" 3) 12
+  assert_eq (native_target_parse "all" 3) 10
+
+  mn:bytes = native_target_name 11
+  pn:bytes = native_target_name 12
+  assert_eq (str_eq (bytes_ptr mn) (bytes_len mn) "metal") 1
+  assert_eq (str_eq (bytes_ptr pn) (bytes_len pn) "ptx") 1
+
+  ms:bytes = native_target_suffix 11
+  ps:bytes = native_target_suffix 12
+  assert_eq (str_eq (bytes_ptr ms) (bytes_len ms) ".metal") 1
+  assert_eq (str_eq (bytes_ptr ps) (bytes_len ps) ".ptx") 1
+
+  // TargetDesc metadata
+  td_m:TargetDesc = target_desc_default 11
+  assert (td_m != 0)
+  assert_eq td_m.arch (TD_ARCH_METAL_MSL)
+  assert_eq td_m.os_abi (TD_OS_METAL)
+  assert_eq td_m.obj_fmt (TD_FMT_MSL)
+  assert_eq td_m.is_gpu 1
+  assert_eq td_m.has_hw_f64 0
+  assert_eq td_m.requires_structured_cfg 1
+
+  td_p:TargetDesc = target_desc_default 12
+  assert (td_p != 0)
+  assert_eq td_p.arch (TD_ARCH_CUDA_PTX)
+  assert_eq td_p.os_abi (TD_OS_CUDA)
+  assert_eq td_p.obj_fmt (TD_FMT_PTX)
+  assert_eq td_p.is_gpu 1
+  assert_eq td_p.has_hw_f64 1
+  assert_eq td_p.requires_structured_cfg 0
+  assert_eq td_p.ptx_ver 75
+  assert_eq td_p.sm_arch 75
+
+  // PTX shipping profiles
+  assert_eq (target_profile_parse "ptx-sm75" 8) (TD_PROF_PTX_SM75)
+  assert_eq (target_profile_parse "ptx-sm80" 8) (TD_PROF_PTX_SM80)
+  assert_eq (target_profile_parse "ptx-sm90" 8) (TD_PROF_PTX_SM90)
+  assert_eq (target_profile_valid_for 12 (TD_PROF_PTX_SM80)) 1
+  assert_eq (target_profile_valid_for 12 (TD_PROF_PTX_SM90)) 1
+  assert_eq (target_profile_valid_for 11 (TD_PROF_PTX_SM80)) 0
+  assert_eq (target_profile_valid_for 10 (TD_PROF_PTX_SM80)) 0
+
+  td_p80:TargetDesc = target_desc_for 12 (TD_PROF_PTX_SM80)
+  assert_eq td_p80.ptx_ver 80
+  assert_eq td_p80.sm_arch 80
+  td_p90:TargetDesc = target_desc_for 12 (TD_PROF_PTX_SM90)
+  assert_eq td_p90.ptx_ver 84
+  assert_eq td_p90.sm_arch 90
+
+  // --print-pipeline for metal, ptx, and all (all must NOT include metal/ptx)
+  p_m = bytes_new 512
+  assert_eq (target_desc_format_pipeline 11 (TD_PROF_DEFAULT) p_m) 1
+  assert_eq (_gct_has p_m "target=metal (id=11)" 20) 1
+  assert_eq (_gct_has p_m "f64=rejected" 12) 1
+  assert_eq (_gct_has p_m "ultra_verify_msl" 16) 1
+
+  p_p = bytes_new 512
+  assert_eq (target_desc_format_pipeline 12 (TD_PROF_PTX_SM80) p_p) 1
+  assert_eq (_gct_has p_p "target=ptx (id=12)" 18) 1
+  assert_eq (_gct_has p_p "f64=allowed" 11) 1
+  assert_eq (_gct_has p_p "sm_80" 5) 1
+  assert_eq (_gct_has p_p "ultra_verify_ptx" 16) 1
+
+  p_all = bytes_new 4096
+  assert_eq (target_desc_format_pipeline 10 (TD_PROF_DEFAULT) p_all) 1
+  assert_eq (_gct_has p_all "expands to targets 0..9" 23) 1
+  assert_eq (_gct_has p_all "target=metal" 12) 0
+  assert_eq (_gct_has p_all "target=ptx" 10) 0
+
+  // --print-targets lists both groups cleanly
+  tlist = bytes_new 1024
+  assert_eq (target_desc_format_targets tlist) 1
+  assert_eq (_gct_has tlist "11 metal" 8) 1
+  assert_eq (_gct_has tlist "12 ptx" 6) 1
+
+test gpu_kernel_fn_intrinsics_emit_metal_and_ptx
+  src = bytes_new 1024
+  bytes_push src "fn scale2_plus (x: i64, y: i64) -> i64 effects(pure)\n"
+  bytes_push src "  return (x * 2) + y\n"
+  bytes_push src "end\n"
+  bytes_push src "kernel fn vec_fma_i64 (out: i64[], a: i64[], b: i64[], n: i64) effects(read, write)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    out[i] = scale2_plus a[i] b[i]\n"
+  bytes_push src "  end\n"
+  bytes_push src "end\n"
+  bytes_push src "kernel fn coords_k (out: i64[], n: i64) effects(read, write)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    out[i] = gpu_tid_x + gpu_gid_x + gpu_gsize_x + gpu_grid_x\n"
+  bytes_push src "  end\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  // Emit verified Metal MSL via native_target_emit_profile_ex (id=11)
+  msl:bytes = native_target_emit_profile_ex u 11 (TD_PROF_DEFAULT) 0
+  assert (msl != 0)
+  err = bytes_new 256
+  assert_eq (ultra_verify_msl msl err) 1
+  assert_eq (_gct_has msl "kernel void vec_fma_i64(" 24) 1
+  assert_eq (_gct_has msl "kernel void coords_k(" 21) 1
+  assert_eq (_gct_has msl "[[thread_position_in_grid]]" 27) 1
+  assert_eq (_gct_has msl "[[thread_position_in_threadgroup]]" 34) 1
+  assert_eq (_gct_has msl "[[threadgroup_position_in_grid]]" 32) 1
+  assert_eq (_gct_has msl "[[threads_per_threadgroup]]" 27) 1
+  assert_eq (_gct_has msl "[[threadgroups_per_grid]]" 25) 1
+
+  // Emit verified CUDA PTX (sm_75 default and sm_80 profile) via id=12
+  ptx75:bytes = native_target_emit_profile_ex u 12 (TD_PROF_DEFAULT) 0
+  assert (ptx75 != 0)
+  assert_eq (ultra_verify_ptx ptx75 err) 1
+  assert_eq (_gct_has ptx75 ".version 7.5" 12) 1
+  assert_eq (_gct_has ptx75 ".target sm_75" 13) 1
+  assert_eq (_gct_has ptx75 ".visible .entry vec_fma_i64(" 28) 1
+  assert_eq (_gct_has ptx75 ".visible .entry coords_k(" 25) 1
+
+  ptx80:bytes = native_target_emit_profile_ex u 12 (TD_PROF_PTX_SM80) 0
+  assert (ptx80 != 0)
+  assert_eq (ultra_verify_ptx ptx80 err) 1
+  assert_eq (_gct_has ptx80 ".version 8.0" 12) 1
+  assert_eq (_gct_has ptx80 ".target sm_80" 13) 1
+
+test gpu_kernel_fn_fail_closed_diagnostics
+  // 1. gpu_*_x outside kernel fn -> compile error
+  s1 = "fn host () -> i64 effects(pure)\n  return gpu_global_id_x\n"
+  assert_eq (_gct_must_fail_compile s1 57) 1
+
+  // 2. kernel fn with return type -> compile error
+  s2 = "kernel fn bad (x: i64[]) -> i64 effects(read, write)\n  x[0] = 1\n"
+  assert_eq (_gct_must_fail_compile s2 64) 1
+
+  // 3. kernel fn returning a value -> compile error
+  s3 = "kernel fn bad (x: i64[]) effects(read, write)\n  return 1\n"
+  assert_eq (_gct_must_fail_compile s3 57) 1
+
+  // 4. kernel fn with alloc / io / state -> compile error
+  s4 = "kernel fn bad (x: i64[]) effects(read, write, alloc)\n  b = bytes_new 8\n"
+  assert_eq (_gct_must_fail_compile s4 71) 1
+  s5 = "kernel fn bad (x: i64[]) effects(read, write, io)\n  io_write 1 \"hi\"\n"
+  assert_eq (_gct_must_fail_compile s5 68) 1
+  s6 = "state S\nreg r 0..10 0\nkernel fn bad () effects(state)\n  r = 1\n"
+  assert_eq (_gct_must_fail_compile s6 62) 1
+
+  // 5. kernel fn recursion -> compile error
+  s7 = "kernel fn rec (x: i64[]) effects(read, write)\n  rec x\n"
+  assert_eq (_gct_must_fail_compile s7 54) 1
+
+  // 6. kernel fn calling non-pure helper -> compile error
+  s8 = "fn imp (x: i64[]) -> i64 effects(read)\n  return x[0]\nkernel fn bad (x: i64[]) effects(read, write)\n  v = imp x\n"
+  assert_eq (_gct_must_fail_compile s8 110) 1
+
+  // 7. host calling kernel fn -> compile error
+  s9 = "kernel fn k (x: i64[]) effects(read, write)\n  x[0] = 1\nfn main () -> i64 effects(read, write)\n  return 0\n"
+  u9:UltraEnv = ultra_new
+  assert_eq (ultra_compile u9 s9 105) 1
+  s10 = "kernel fn k (x: i64[]) effects(read, write)\n  x[0] = 1\nfn main (x: i64[]) -> i64 effects(read, write)\n  k x\n  return 0\n"
+  assert_eq (_gct_must_fail_compile s10 119) 1
+
+  // 8. f64 inside kernel fn: rejected on metal, accepted on ptx!
+  sf = bytes_new 256
+  bytes_push sf "kernel fn f64_k (out: f64[], a: f64[], n: i64) effects(read, write)\n"
+  bytes_push sf "  i = gpu_global_id_x\n"
+  bytes_push sf "  if i < n\n"
+  bytes_push sf "    out[i] = a[i] * 2.0\n"
+  bytes_push sf "  end\n"
+  bytes_push sf "end\n"
+  uf:UltraEnv = ultra_new
+  assert_eq (ultra_compile uf (bytes_ptr sf) (bytes_len sf)) 1
+  assert_eq (native_target_emit_profile_ex uf 11 (TD_PROF_DEFAULT) 0) 0
+  assert_eq (_gct_has uf.err_buf "f64" 3) 1
+  ptx_f64:bytes = native_target_emit_profile_ex uf 12 (TD_PROF_DEFAULT) 0
+  assert (ptx_f64 != 0)
+  ef = bytes_new 256
+  assert_eq (ultra_verify_ptx ptx_f64 ef) 1
+
+  // 9. File with no kernel fn fails closed on --target metal and --target ptx
+  sn = "fn main () -> i64 effects(pure)\n  return 0\n"
+  un:UltraEnv = ultra_new
+  assert_eq (ultra_compile un sn 43) 1
+  assert_eq (native_target_emit_profile_ex un 11 (TD_PROF_DEFAULT) 0) 0
+  assert_eq (_gct_has un.err_buf "no kernel fn" 12) 1
+  assert_eq (native_target_emit_profile_ex un 12 (TD_PROF_DEFAULT) 0) 0
+  assert_eq (_gct_has un.err_buf "no kernel fn" 12) 1
+
+test gpu_cli_end_to_end_and_live_metal_execution
+  // Exercise real `ultrac` CLI on `examples/gpu_kernels/vec_fma.ultra` -> `.metal` and `.ptx`
+  out_msl = "/private/tmp/ultra_gpu_cli_e2e.metal"
+  out_ptx = "/private/tmp/ultra_gpu_cli_e2e.ptx"
+  path_remove out_msl 36
+  path_remove out_ptx 34
+
+  log_m = bytes_new 256
+  rc_m = proc_exec "ultrac build --target metal examples/gpu_kernels/vec_fma.ultra -o /private/tmp/ultra_gpu_cli_e2e.metal" log_m
+  assert_eq rc_m 0
+
+  log_p = bytes_new 256
+  rc_p = proc_exec "ultrac build --target ptx --target-profile ptx-sm80 examples/gpu_kernels/vec_fma.ultra -o /private/tmp/ultra_gpu_cli_e2e.ptx" log_p
+  assert_eq rc_p 0
+
+  msl_file:bytes = file_read out_msl 36
+  ptx_file:bytes = file_read out_ptx 34
+  assert (msl_file != 0 && (bytes_len msl_file) > 0)
+  assert (ptx_file != 0 && (bytes_len ptx_file) > 0)
+
+  verr = bytes_new 256
+  assert_eq (ultra_verify_msl msl_file verr) 1
+  assert_eq (ultra_verify_ptx ptx_file verr) 1
+  assert_eq (_gct_has ptx_file ".target sm_80" 13) 1
+
+  // Live execution of the compiler-emitted `.metal` file through `std/gpu/metal` (on Apple Metal GPUs)
+  ctx:MetalCtx = metal_open
+  if ctx == 0
+    path_remove out_msl 36
+    path_remove out_ptx 34
+    return 0
+  end
+
+  lib = metal_compile_library ctx msl_file
+  assert (lib != 0)
+  pso = metal_pipeline ctx lib "vec_fma_i64" 11
+  assert (pso != 0)
+
+  // Buffer layout emitted by metal.ultra for `vec_fma_i64(out, a, b, n)`:
+  //   buffer(0) = out (device long*), buffer(1) = a, buffer(2) = b, buffer(3) = scalars[0] = n
+  n = 4096
+  nbytes = n * 8
+  buf_out = metal_buffer_new ctx nbytes
+  buf_a   = metal_buffer_new ctx nbytes
+  buf_b   = metal_buffer_new ctx nbytes
+  assert (buf_out != 0 && buf_a != 0 && buf_b != 0)
+
+  out_arr: i64[] = metal_buffer_ptr ctx buf_out
+  a_arr:   i64[] = metal_buffer_ptr ctx buf_a
+  b_arr:   i64[] = metal_buffer_ptr ctx buf_b
+  for i in 0..n
+    a_arr[i] = (i * 7) - 500
+    b_arr[i] = (i * 3) + 19
+    out_arr[i] = 0
+  end
+
+  bufs = vec_new 4
+  vec_push bufs buf_out
+  vec_push bufs buf_a
+  vec_push bufs buf_b
+  scalars = vec_new 2
+  vec_push scalars n
+  assert_eq (metal_launch ctx pso 16 256 bufs scalars) 0
+
+  // Verify every single element computed on Apple M4 Pro from compiler-emitted `.metal`!
+  for i in 0..n
+    exp = (((i * 7) - 500) * 2) + ((i * 3) + 19)
+    assert_eq out_arr[i] exp
+  end
+
+  metal_release ctx buf_b
+  metal_release ctx buf_a
+  metal_release ctx buf_out
+  metal_release ctx pso
+  metal_release ctx lib
+  metal_close ctx
+
+  path_remove out_msl 36
+  path_remove out_ptx 34

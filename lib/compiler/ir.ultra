@@ -101,6 +101,8 @@ struct UltraEnv
   prev_fn_effects: i64
   fn_ret_kind: i64
   prev_fn_ret_kind: i64
+  fn_is_kernel: i64
+  prev_fn_is_kernel: i64
   struct_layout_buf: i64
   prev_struct_layout_buf: i64
   range_done_fns: i64
@@ -202,8 +204,10 @@ struct __UComp
   fn_ret_kind: i64
   cur_fn_ret_kind: i64
   cur_fn_is_pure: i64
+  cur_fn_is_kernel: i64
   cur_fn_bound: i64
   cur_fn_id: i64
+  fn_is_kernel: i64
   // Active during tx lowering, then recorded for activation.
   tx_status: i64
   tx_fid: i64
@@ -442,6 +446,8 @@ fn ultra_new () effects(write,alloc)
   u.prev_fn_effects = 0
   u.fn_ret_kind = 0
   u.prev_fn_ret_kind = 0
+  u.fn_is_kernel = 0
+  u.prev_fn_is_kernel = 0
   u.struct_layout_buf = 0
   u.prev_struct_layout_buf = 0
   u.range_done_fns = 0
@@ -3895,6 +3901,26 @@ fn __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
   np = __u_tok_ptr c callee_pos
   nl = __u_tok_len c callee_pos
   fip:vec = c.fn_is_pure
+  fik_ce:vec = c.fn_is_kernel
+  callee_is_kernel = if fid < (vec_len fik_ce) && fik_ce[fid] != 0 then 1 else 0 end
+  if callee_is_kernel != 0
+    if c.cur_fn_is_kernel != 0
+      __u_err c "kernel fn cannot call another kernel fn or recurse" 50
+    else
+      __u_err c "cannot call kernel fn directly from host code" 45
+    end
+    return 0
+  end
+  if c.cur_fn_is_kernel != 0
+    if fid == c.cur_fn_id
+      __u_err c "kernel fn cannot be recursive" 29
+      return 0
+    end
+    if fid >= (vec_len fip) || fip[fid] == 0
+      __u_err c "kernel fn can only call effects(pure) helpers" 45
+      return 0
+    end
+  end
   if c.cur_fn_is_pure != 0 && (fid >= (vec_len fip) || fip[fid] == 0)
     bounds_ce:vec = c.effect_bounds
     req_ce = if bounds_ce != 0 && fid < (vec_len bounds_ce) && bounds_ce[fid] > 0 then (bounds_ce[fid] - 1) else -1 end
@@ -6181,6 +6207,36 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
       __u_emit c 45 dst 253 ff_n
       c.last_expr_kind = 0; c.last_str_id = -1
       return dst
+    end
+    // GPU 1D grid/thread intrinsics (RFD0031 §3.2): valid only inside `kernel fn` unless shadowed by local/fn.
+    if (map_has c.loc_map np nl) == 0 && (__u_sym_has c c.fn_map np nl) == 0
+      gpu_bid = 0
+      if nl == 15 && (mem_eq np "gpu_global_id_x" 15) != 0; gpu_bid = 260
+      elif nl == 9 && (mem_eq np "gpu_tid_x" 9) != 0; gpu_bid = 261
+      elif nl == 9 && (mem_eq np "gpu_gid_x" 9) != 0; gpu_bid = 262
+      elif nl == 11 && (mem_eq np "gpu_gsize_x" 11) != 0; gpu_bid = 263
+      elif nl == 10 && (mem_eq np "gpu_grid_x" 10) != 0; gpu_bid = 264
+      end
+      if gpu_bid != 0
+        if c.cur_fn_is_kernel == 0
+          __u_err c "gpu_*_x intrinsic is only valid inside a kernel fn" 50
+          return 0
+        end
+        if (__u_is_call_paren c (pos + 1) end_pos) != 0
+          close_g = __u_find_matching c (pos + 1) end_pos 3 4
+          if close_g < 0 || close_g != pos + 2
+            __u_err c "gpu_*_x intrinsic takes 0 arguments" 35
+            return 0
+          end
+          c.tpos = close_g + 1
+        else
+          c.tpos = pos + 1
+        end
+        dst = __u_alloc_tmp c
+        __u_emit c 45 dst gpu_bid 0
+        c.last_expr_kind = 0; c.last_str_id = -1
+        return dst
+      end
     end
     // First-class named function reference builtin: `fn_ref(name)` / `fn_ref name` -> opaque i64 handle (0 = null)
     if (__u_tok_eq c pos "fn_ref" 6) != 0
@@ -10194,6 +10250,10 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       c.cf_term = 1
       return 0
     end
+    if c.cur_fn_is_kernel != 0
+      __u_err c "kernel fn cannot return a value" 31
+      return 0
+    end
     if (__u_tok_kind c 1) == 1 && (__u_tok_eq c 1 "match" 5) != 0
       __u_open_match c 2 -2
       return 0
@@ -12468,6 +12528,7 @@ fn __u_is_top_decl (c:__UComp) effects(read,write,alloc,trap)
   if (__u_tok_eq c 0 "lut" 3) != 0 && c.tcnt >= 5 && (__u_tok_kind c 1) == 1 && (__u_tok_eq c 2 "=" 1) != 0; return 1; end
   if (__u_tok_eq c 0 "test" 4) != 0 && c.tcnt == 2 && (__u_tok_kind c 1) == 1; return 1; end
   if ((__u_tok_eq c 0 "fn" 2) != 0 || (__u_tok_eq c 0 "io" 2) != 0) && c.tcnt >= 4 && (__u_tok_kind c 1) == 1 && (__u_tok_kind c 2) == 3; return 1; end
+  if (__u_tok_eq c 0 "kernel" 6) != 0 && c.tcnt >= 5 && (__u_tok_eq c 1 "fn" 2) != 0 && (__u_tok_kind c 2) == 1 && (__u_tok_kind c 3) == 3; return 1; end
   return 0
 
 
@@ -12998,15 +13059,15 @@ fn __uf_is_reserved_kw (p, l) effects(read)
   if l == 3 && ((mem_eq p "end" 3) != 0 || (mem_eq p "for" 3) != 0 || (mem_eq p "set" 3) != 0 || (mem_eq p "and" 3) != 0 || (mem_eq p "not" 3) != 0); return 1; end
   if l == 4 && ((mem_eq p "elif" 4) != 0 || (mem_eq p "else" 4) != 0 || (mem_eq p "then" 4) != 0); return 1; end
   if l == 5 && ((mem_eq p "while" 5) != 0 || (mem_eq p "break" 5) != 0 || (mem_eq p "yield" 5) != 0 || (mem_eq p "guard" 5) != 0 || (mem_eq p "alloc" 5) != 0 || (mem_eq p "array" 5) != 0 || (mem_eq p "match" 5) != 0 || (mem_eq p "psend" 5) != 0 || (mem_eq p "pcall" 5) != 0 || (mem_eq p "probe" 5) != 0); return 1; end
-  if l == 6 && ((mem_eq p "return" 6) != 0 || (mem_eq p "assert" 6) != 0 || (mem_eq p "pmatch" 6) != 0 || (mem_eq p "fn_ref" 6) != 0 || (mem_eq p "dl_sym" 6) != 0); return 1; end
+  if l == 6 && ((mem_eq p "return" 6) != 0 || (mem_eq p "assert" 6) != 0 || (mem_eq p "pmatch" 6) != 0 || (mem_eq p "fn_ref" 6) != 0 || (mem_eq p "dl_sym" 6) != 0 || (mem_eq p "kernel" 6) != 0); return 1; end
   if l == 7 && ((mem_eq p "io_call" 7) != 0 || (mem_eq p "reg_get" 7) != 0 || (mem_eq p "reg_set" 7) != 0 || (mem_eq p "dl_open" 7) != 0); return 1; end
   if l == 8 && ((mem_eq p "continue" 8) != 0 || (mem_eq p "for_runs" 8) != 0 || (mem_eq p "actor_id" 8) != 0 || (mem_eq p "call_ind" 8) != 0 || (mem_eq p "dl_close" 8) != 0 || (mem_eq p "ffi_call" 8) != 0); return 1; end
-  if l == 9 && ((mem_eq p "for_lines" 9) != 0 || (mem_eq p "for_split" 9) != 0 || (mem_eq p "assert_eq" 9) != 0 || (mem_eq p "const_get" 9) != 0 || (mem_eq p "const_len" 9) != 0 || (mem_eq p "fiber_new" 9) != 0 || (mem_eq p "actor_ref" 9) != 0 || (mem_eq p "cpu_count" 9) != 0); return 1; end
-  if l == 10 && ((mem_eq p "fiber_step" 10) != 0 || (mem_eq p "pmatch_env" 10) != 0); return 1; end
-  if l == 11 && ((mem_eq p "yield_sleep" 11) != 0 || (mem_eq p "thread_join" 11) != 0); return 1; end
+  if l == 9 && ((mem_eq p "for_lines" 9) != 0 || (mem_eq p "for_split" 9) != 0 || (mem_eq p "assert_eq" 9) != 0 || (mem_eq p "const_get" 9) != 0 || (mem_eq p "const_len" 9) != 0 || (mem_eq p "fiber_new" 9) != 0 || (mem_eq p "actor_ref" 9) != 0 || (mem_eq p "cpu_count" 9) != 0 || (mem_eq p "gpu_tid_x" 9) != 0 || (mem_eq p "gpu_gid_x" 9) != 0); return 1; end
+  if l == 10 && ((mem_eq p "fiber_step" 10) != 0 || (mem_eq p "pmatch_env" 10) != 0 || (mem_eq p "gpu_grid_x" 10) != 0); return 1; end
+  if l == 11 && ((mem_eq p "yield_sleep" 11) != 0 || (mem_eq p "thread_join" 11) != 0 || (mem_eq p "gpu_gsize_x" 11) != 0); return 1; end
   if l == 12 && ((mem_eq p "fiber_result" 12) != 0 || (mem_eq p "atomic_fence" 12) != 0 || (mem_eq p "thread_spawn" 12) != 0); return 1; end
   if l == 14 && (mem_eq p "atomic_cas_i64" 14) != 0; return 1; end
-  if l == 15 && ((mem_eq p "yield_wait_read" 15) != 0 || (mem_eq p "atomic_load_i64" 15) != 0 || (mem_eq p "atomic_load_u32" 15) != 0); return 1; end
+  if l == 15 && ((mem_eq p "yield_wait_read" 15) != 0 || (mem_eq p "atomic_load_i64" 15) != 0 || (mem_eq p "atomic_load_u32" 15) != 0 || (mem_eq p "gpu_global_id_x" 15) != 0); return 1; end
   if l == 16 && ((mem_eq p "yield_wait_write" 16) != 0 || (mem_eq p "atomic_store_i64" 16) != 0 || (mem_eq p "atomic_store_u32" 16) != 0); return 1; end
   if l == 20 && (mem_eq p "atomic_fetch_add_i64" 20) != 0; return 1; end
   return 0
@@ -15216,6 +15277,8 @@ fn __u_builtin_effects (bid) effects(pure)
   if bid == 118; return 11; end
   // Dynamic FFI (`dl_open`, `dl_sym`, `dl_close`, `ffi_call`): read|write|alloc|io
   if bid >= 250 && bid <= 253; return 15; end
+  // GPU 1D grid/thread intrinsics (`gpu_*_x`, RFD0031): pure per thread
+  if bid >= 260 && bid <= 264; return 0; end
   return 63
 
 fn __u_op_effects (op, a) effects(pure)
@@ -15664,8 +15727,10 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
   c.fn_ret_kind = vec_new 32
   c.cur_fn_ret_kind = 0
   c.cur_fn_is_pure = 0
+  c.cur_fn_is_kernel = 0
   c.cur_fn_bound = 0
   c.cur_fn_id = -1
+  c.fn_is_kernel = vec_new 32
   c.field_kind = map_new
   c.proto_map = map_new
   c.proto_names = bytes_new 64
@@ -15966,8 +16031,8 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
       map_set_i64 c.tx_map fnp fnl tx_ar
       fid = c.fn_count
       __u_sym_set c c.fn_map fnp fnl fid
-      fm_tx:vec = c.fn_mod; fip_tx:vec = c.fn_is_pure
-      vec_push fm_tx c.cur_mod; vec_push fip_tx 0
+      fm_tx:vec = c.fn_mod; fip_tx:vec = c.fn_is_pure; fik_tx:vec = c.fn_is_kernel
+      vec_push fm_tx c.cur_mod; vec_push fip_tx 0; vec_push fik_tx 0
       fb:bytes = c.fn_names
       fo:vec = c.fn_name_off
       fl:vec = c.fn_name_len
@@ -16100,8 +16165,8 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
       vec_push fhln ln
       vec_push fpo 0
       vec_push frk 0
-      fm_ts:vec = c.fn_mod; fip_ts:vec = c.fn_is_pure
-      vec_push fm_ts c.cur_mod; vec_push fip_ts 0
+      fm_ts:vec = c.fn_mod; fip_ts:vec = c.fn_is_pure; fik_ts:vec = c.fn_is_kernel
+      vec_push fm_ts c.cur_mod; vec_push fip_ts 0; vec_push fik_ts 0
       c.fn_count = fid + 1
       tfids:vec = c.test_fids
       tnb:bytes = c.test_names
@@ -16450,6 +16515,24 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
       end
       continue
     end
+    is_kfn_p1 = 0
+    hdr_off_p1 = lp - src_p
+    hdr_len_p1 = hdr_l_p1
+    if (__u_tok_eq c 0 "kernel" 6) != 0
+      if c.tcnt < 5 || (__u_tok_eq c 1 "fn" 2) == 0 || (__u_tok_kind c 2) != 1 || (__u_tok_kind c 3) != 3
+        __u_err c "expected: kernel fn name (params) effects(...)" 46
+        return c
+      end
+      k_off1 = 0
+      while k_off1 < ll && ((ptr_read_u8 lp k_off1) == 32 || (ptr_read_u8 lp k_off1) == 9); k_off1 += 1; end
+      k_off1 += 6
+      while k_off1 < ll && ((ptr_read_u8 lp k_off1) == 32 || (ptr_read_u8 lp k_off1) == 9); k_off1 += 1; end
+      __u_tokenize c (lp + k_off1) (ll - k_off1)
+      if c.had_err != 0; return c; end
+      is_kfn_p1 = 1
+      hdr_off_p1 = (lp - src_p) + k_off1
+      hdr_len_p1 = hdr_l_p1 - k_off1
+    end
     if ((__u_tok_eq c 0 "fn" 2) != 0 || (__u_tok_eq c 0 "io" 2) != 0) && c.tcnt >= 4 && (__u_tok_kind c 2) == 3
       arity = __u_parse_fn_hdr c 0
       if c.had_err != 0 || arity < 0; return c; end
@@ -16463,7 +16546,7 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
       if fnl == 4 && (mem_eq fnp "main" 4) != 0; need_fn_mangle = 0; end
       fid = c.fn_count
       __u_sym_set c c.fn_map fnp fnl fid
-      fm_f:vec = c.fn_mod; fip_f:vec = c.fn_is_pure
+      fm_f:vec = c.fn_mod; fip_f:vec = c.fn_is_pure; fik_f:vec = c.fn_is_kernel
       body_mod = c.cur_mod
       if next_header < (vec_len fiber_headers)
         fh:__UFiberHeader = fiber_headers[next_header]
@@ -16472,7 +16555,7 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
           next_header += 1
         end
       end
-      vec_push fm_f body_mod; vec_push fip_f 0
+      vec_push fm_f body_mod; vec_push fip_f 0; vec_push fik_f is_kfn_p1
       fb:bytes = c.fn_names
       fo:vec = c.fn_name_off
       fl:vec = c.fn_name_len
@@ -16498,8 +16581,8 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
       vec_push fepc 0
       vec_push fa arity
       vec_push floc arity
-      vec_push fho (lp - src_p)
-      vec_push fhl hdr_l_p1
+      vec_push fho hdr_off_p1
+      vec_push fhl hdr_len_p1
       vec_push fhln ln
       vec_push fpo 0
       vec_push frk 0
@@ -16589,7 +16672,19 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
         __u_effect_error c f1b bound 16 -1
         return c
       end
-      if bound == 0 && (__u_tok_eq c 0 "tx" 2) == 0
+      fik_1b:vec = c.fn_is_kernel
+      if f1b < (vec_len fik_1b) && fik_1b[f1b] != 0
+        rp_k1b = __u_find_matching c 2 c.tcnt 3 4
+        if rp_k1b > 0 && rp_k1b + 1 < c.tcnt && (__u_tok_eq c (rp_k1b + 1) "->" 2) != 0
+          __u_err c "kernel fn cannot declare a return type" 38
+          return c
+        end
+        if (bound & 4) != 0 || (bound & 8) != 0 || (bound & 16) != 0 || bound >= 64
+          __u_err c "kernel fn forbids alloc, io, state, and custom effects" 54
+          return c
+        end
+      end
+      if bound == 0 && (__u_tok_eq c 0 "tx" 2) == 0 && (f1b >= (vec_len fik_1b) || fik_1b[f1b] == 0)
         fip_1b[f1b] = 1
         __u_sym_set c c.pure_fn_map (__u_tok_ptr c 1) (__u_tok_len c 1) f1b
       end
@@ -16880,6 +16975,7 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
       cur_fn = tfids[cur_test_idx]
       c.cur_mod = fm_1b[cur_fn]
       cur_is_test = 1
+      c.cur_fn_is_kernel = 0
       cur_test_idx += 1
       map_clear c.loc_map
       map_clear c.loc_kind
@@ -16922,7 +17018,15 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
       __u_emit c 1 c.last_slot 0 0
       if semi_p2 == ll; continue; end
       inline_seg_start = semi_p2 + 1
-    elif ((__u_tok_eq c 0 "fn" 2) != 0 || (__u_tok_eq c 0 "io" 2) != 0 || (__u_tok_eq c 0 "tx" 2) != 0) && c.tcnt >= 4 && (__u_tok_kind c 2) == 3
+    elif ((__u_tok_eq c 0 "kernel" 6) != 0 && c.tcnt >= 5 && (__u_tok_eq c 1 "fn" 2) != 0 && (__u_tok_kind c 2) == 1 && (__u_tok_kind c 3) == 3) || (((__u_tok_eq c 0 "fn" 2) != 0 || (__u_tok_eq c 0 "io" 2) != 0 || (__u_tok_eq c 0 "tx" 2) != 0) && c.tcnt >= 4 && (__u_tok_kind c 2) == 3)
+      if (__u_tok_eq c 0 "kernel" 6) != 0
+        k_off2 = 0
+        while k_off2 < ll && ((ptr_read_u8 lp k_off2) == 32 || (ptr_read_u8 lp k_off2) == 9); k_off2 += 1; end
+        k_off2 += 6
+        while k_off2 < ll && ((ptr_read_u8 lp k_off2) == 32 || (ptr_read_u8 lp k_off2) == 9); k_off2 += 1; end
+        __u_tokenize c (lp + k_off2) (ll - k_off2)
+        if c.had_err != 0; return c; end
+      end
       if cur_fn >= 0
         if (vec_len cfk) != 0
           __u_err c "unclosed control-flow block (missing end)" 41
@@ -16979,6 +17083,8 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
       b_p2 = if declared[cur_fn] > 0 then (declared[cur_fn] - 1) else 0 end
       c.cur_fn_bound = b_p2
       c.cur_fn_is_pure = if b_p2 == 0 then 1 else 0 end
+      fik_p2:vec = c.fn_is_kernel
+      c.cur_fn_is_kernel = if cur_fn < (vec_len fik_p2) && fik_p2[cur_fn] != 0 then 1 else 0 end
       c.cur_fn_id = cur_fn
       ar = __u_parse_fn_hdr c 1
       if c.had_err != 0; return c; end
@@ -17243,6 +17349,10 @@ fn __u_opt_inline (u:UltraEnv) effects(read,write,alloc,trap)
       if fn_kind[f] != 0 || far[f] != 0
         continue
       end
+      fik_i1:vec = u.fn_is_kernel
+      if fik_i1 != 0 && f < (vec_len fik_i1) && fik_i1[f] != 0
+        continue
+      end
       nl = floc[f]
       if nl <= 0 || nl > 32
         continue
@@ -17360,6 +17470,10 @@ fn __u_opt_inline (u:UltraEnv) effects(read,write,alloc,trap)
   n_leaf_cand = 0
   for f in 0..nf
     if fn_kind[f] != 0
+      continue
+    end
+    fik_i2:vec = u.fn_is_kernel
+    if fik_i2 != 0 && f < (vec_len fik_i2) && fik_i2[f] != 0
       continue
     end
     ar = far[f]
@@ -19670,6 +19784,7 @@ fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap
     u.prev_reg_count = u.reg_count
     u.prev_fn_effects = u.fn_effects
     u.prev_fn_ret_kind = u.fn_ret_kind
+    u.prev_fn_is_kernel = u.fn_is_kernel
     u.prev_struct_layout_buf = u.struct_layout_buf
     u.prev_range_done_fns = u.range_done_fns
     u.prev_observed_reg = u.observed_reg
@@ -19732,6 +19847,7 @@ fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap
   u.reg_count = c.reg_count
   u.fn_effects = c.effect_bounds
   u.fn_ret_kind = c.fn_ret_kind
+  u.fn_is_kernel = c.fn_is_kernel
   u.struct_layout_buf = __u_build_struct_layout_buf c
   u.range_done_fns = 0
   u.canon_src = __u_build_canon c
@@ -19863,6 +19979,7 @@ fn ultra_rollback (u:UltraEnv) effects(read,write)
   u.reg_count = u.prev_reg_count
   u.fn_effects = u.prev_fn_effects
   u.fn_ret_kind = u.prev_fn_ret_kind
+  u.fn_is_kernel = u.prev_fn_is_kernel
   u.struct_layout_buf = u.prev_struct_layout_buf
   u.range_done_fns = u.prev_range_done_fns
   u.observed_reg = u.prev_observed_reg

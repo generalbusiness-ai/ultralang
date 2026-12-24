@@ -12,6 +12,8 @@
 //   diagnostic in `err`.
 
 use compiler/ir
+use compiler/target_desc
+use compiler/ptx_verify
 
 fn __ptx_push_hex64 (out:bytes, v) -> i64 effects(read,write,alloc)
   bytes_push out "0x"
@@ -140,6 +142,9 @@ fn ultra_emit_ptx_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:bytes)
         __ptx_set_err err "ptx: unsupported function call inside GPU kernel" 48
         return 0
       end
+    elif op == 45 && a >= 260 && a <= 264 && b == 0
+      // Built-in 1D GPU grid/thread intrinsic (`gpu_*_x`, RFD0031).
+      op = op
     elif op == 1 || op == 2 || (op >= 3 && op <= 18) || op == 21 || op == 22 || op == 23 || op == 24 || op == 25 || op == 28 || op == 30 || (op >= 37 && op <= 44) || (op >= 48 && op <= 52) || (op >= 65 && op <= 78)
       // Supported pure scalar / global memory / f64 / control-flow opcode.
       op = op
@@ -309,6 +314,26 @@ fn ultra_emit_ptx_fn (u:UltraEnv, fid, entry_p, entry_len, out:bytes, err:bytes)
         bytes_push out "    mov.u32 %r0, %nctaid.x;\n"
         bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
       end
+    elif op == 45 && a >= 260 && a <= 264 && b == 0
+      if a == 260
+        bytes_push out "    mov.u32 %r0, %ctaid.x;\n"
+        bytes_push out "    mov.u32 %r1, %ntid.x;\n"
+        bytes_push out "    mov.u32 %r2, %tid.x;\n"
+        bytes_push out "    mad.lo.u32 %r3, %r0, %r1, %r2;\n"
+        bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r3;\n"
+      elif a == 261
+        bytes_push out "    mov.u32 %r0, %tid.x;\n"
+        bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+      elif a == 262
+        bytes_push out "    mov.u32 %r0, %ctaid.x;\n"
+        bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+      elif a == 263
+        bytes_push out "    mov.u32 %r0, %ntid.x;\n"
+        bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+      else
+        bytes_push out "    mov.u32 %r0, %nctaid.x;\n"
+        bytes_push out "    cvt.u64.u32 "; __ptx_push_rd out dst; bytes_push out ", %r0;\n"
+      end
     elif op == 30
       bytes_push out "    ret;\n"
     elif op == 37
@@ -429,3 +454,46 @@ fn ultra_emit_ptx_kernel_target (u:UltraEnv, fn_p, fn_len, ptx_ver, sm_arch, out
   bytes_clear out
   ultra_ptx_emit_header out ptx_ver sm_arch
   return ultra_emit_ptx_fn u fid fn_p fn_len out err
+
+// Emit and structurally verify a complete PTX module containing every `kernel fn` in `u`.
+// Honors `profile_id` (`TD_PROF_DEFAULT` / `ptx-sm75`, `ptx-sm80`, `ptx-sm90`).
+// Returns 1 on success (verified PTX text in `out`), 0 on fail-closed error (message in `err`).
+fn ultra_emit_ptx_module_profile (u:UltraEnv, profile_id, out:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  fik:vec = u.fn_is_kernel
+  if fik == 0
+    __ptx_set_err err "ptx: no kernel fn declarations found in input" 45
+    return 0
+  end
+  fnb:bytes = u.fn_names
+  fno:vec = u.fn_name_off
+  fnl:vec = u.fn_name_len
+  fnp_base = bytes_ptr fnb
+  n_k = 0
+  for fid in 0..(u.fn_count)
+    if fid < (vec_len fik) && fik[fid] != 0
+      n_k += 1
+    end
+  end
+  if n_k == 0
+    __ptx_set_err err "ptx: no kernel fn declarations found in input" 45
+    return 0
+  end
+  td:TargetDesc = target_desc_for 12 profile_id
+  pver = if td != 0 && td.ptx_ver >= 65 then td.ptx_ver else 75 end
+  sm = if td != 0 && td.sm_arch >= 50 then td.sm_arch else 75 end
+  bytes_clear out
+  ultra_ptx_emit_header out pver sm
+  for fid in 0..(u.fn_count)
+    if fid < (vec_len fik) && fik[fid] != 0
+      if (ultra_emit_ptx_fn u fid (fnp_base + fno[fid]) fnl[fid] out err) == 0
+        return 0
+      end
+    end
+  end
+  if (ultra_verify_ptx out err) == 0
+    return 0
+  end
+  return 1
+
+fn ultra_emit_ptx_module (u:UltraEnv, out:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  return ultra_emit_ptx_module_profile u (TD_PROF_DEFAULT) out err
