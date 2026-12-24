@@ -1,0 +1,172 @@
+// Exhaustive runtime tests for overlap-safe vectorized `mem_copy` (forward & backward),
+// `bytes_grow`/`vec_grow` arena copies, and page-safe vectorized `str_len`.
+
+fn _mc_fill_pattern (p, n, seed) effects(read,write)
+  for i in 0..n
+    v = ((i * 73 + seed * 31 + 17) % 251) + 1
+    ptr_write_u8 p i v
+  end
+  return 0
+
+fn _mc_check_case (buf_p, cap, dst_off, src_off, n, seed) -> i64 effects(read,write,alloc)
+  // Fill entire buffer with deterministic non-zero bytes
+  _mc_fill_pattern buf_p cap seed
+  // Save reference snapshot into a separate buffer via scalar byte copy
+  ref_b = bytes_new (cap + 16)
+  ref_p = bytes_ptr ref_b
+  for i in 0..cap
+    ptr_write_u8 ref_p i (ptr_read_u8 buf_p i)
+  end
+  // Compute expected result in ref_b using textbook overlap-safe scalar copy
+  if n > 0 && dst_off != src_off
+    if dst_off > src_off && (dst_off - src_off) < n
+      j = n
+      while j > 0
+        j -= 1
+        ptr_write_u8 ref_p (dst_off + j) (ptr_read_u8 ref_p (src_off + j))
+      end
+    else
+      for j in 0..n
+        ptr_write_u8 ref_p (dst_off + j) (ptr_read_u8 ref_p (src_off + j))
+      end
+    end
+  end
+  // Invoke runtime mem_copy
+  mem_copy (buf_p + dst_off) (buf_p + src_off) n
+  // Verify EVERY byte of the entire buffer (including canaries before/after dst and src)
+  for i in 0..cap
+    got = ptr_read_u8 buf_p i
+    exp = ptr_read_u8 ref_p i
+    if got != exp
+      return 0
+    end
+  end
+  return 1
+
+test mem_copy_lengths_overlaps_and_alignments
+  lens = array i64 23
+  lens[0] = 0; lens[1] = 1; lens[2] = 2; lens[3] = 3; lens[4] = 4
+  lens[5] = 7; lens[6] = 8; lens[7] = 9; lens[8] = 15; lens[9] = 16
+  lens[10] = 17; lens[11] = 31; lens[12] = 32; lens[13] = 33; lens[14] = 63
+  lens[15] = 64; lens[16] = 65; lens[17] = 127; lens[18] = 128; lens[19] = 129
+  lens[20] = 255; lens[21] = 256; lens[22] = 1000
+
+  shifts = array i64 13
+  shifts[0] = 1; shifts[1] = 2; shifts[2] = 3; shifts[3] = 7; shifts[4] = 8
+  shifts[5] = 15; shifts[6] = 16; shifts[7] = 17; shifts[8] = 31; shifts[9] = 32
+  shifts[10] = 63; shifts[11] = 64; shifts[12] = 65
+
+  cap = 2200
+  buf = bytes_new cap
+  bp = bytes_ptr buf
+
+  // Null / zero / negative safety
+  mem_copy 0 bp 16
+  mem_copy bp 0 16
+  mem_copy bp bp 0
+  mem_copy bp bp (-5)
+
+  for li in 0..23
+    n = lens[li]
+    // 1. Disjoint dst > src (arena growth pattern) + adjacent (src + n == dst)
+    assert_eq (_mc_check_case bp cap (32 + n) 32 n (li + 1)) 1
+    assert_eq (_mc_check_case bp cap (32 + n + 19) 32 n (li + 2)) 1
+    // 2. Disjoint dst < src + adjacent (dst + n == src)
+    assert_eq (_mc_check_case bp cap 32 (32 + n) n (li + 3)) 1
+    assert_eq (_mc_check_case bp cap 33 (32 + n + 17) n (li + 4)) 1
+    // 3. Same address (dst == src)
+    assert_eq (_mc_check_case bp cap 37 37 n (li + 5)) 1
+    // 4. Overlapping dst > src (backward path) & dst < src (forward path) for all shifts
+    for si in 0..13
+      sh = shifts[si]
+      if sh < n
+        // dst > src overlapping (misaligned base 32 + (si & 15))
+        base = 32 + (si & 15)
+        assert_eq (_mc_check_case bp cap (base + sh) base n (li * 13 + si + 10)) 1
+        // dst < src overlapping
+        assert_eq (_mc_check_case bp cap base (base + sh) n (li * 13 + si + 200)) 1
+      end
+    end
+    // 5. Overlap by 1 byte at end (shift = n - 1)
+    if n >= 2
+      assert_eq (_mc_check_case bp cap (35 + n - 1) 35 n (li + 700)) 1
+      assert_eq (_mc_check_case bp cap 35 (35 + n - 1) n (li + 800)) 1
+    end
+  end
+end
+
+test mem_copy_bytes_and_vec_growth_integrity
+  // Repeatedly grow bytes across 16 -> 32 -> 64 -> ... -> 65536 (exercises dst > src non-overlapping mem_copy)
+  b = bytes_new 16
+  chunk = bytes_new 97
+  cp = bytes_ptr chunk
+  for i in 0..97
+    ptr_write_u8 cp i (((i * 19 + 5) % 251) + 1)
+  end
+  total = 0
+  for rep in 0..400
+    bytes_push b cp 97
+    total += 97
+  end
+  assert_eq (bytes_len b) total
+  bp = bytes_ptr b
+  for i in 0..total
+    exp = (((i % 97) * 19 + 5) % 251) + 1
+    assert_eq (ptr_read_u8 bp i) exp
+  end
+
+  // Repeatedly grow vec across 8 -> 16 -> ... -> 16384
+  v = vec_new 8
+  for i in 0..10000
+    vec_push v (i * 1000003 - 777)
+  end
+  assert_eq (vec_len v) 10000
+  for i in 0..10000
+    assert_eq (vec_get v i) (i * 1000003 - 777)
+  end
+end
+
+test str_len_alignments_lengths_and_leading_nuls
+  assert_eq (str_len 0) 0
+
+  lens = array i64 25
+  lens[0] = 0; lens[1] = 1; lens[2] = 2; lens[3] = 3; lens[4] = 4
+  lens[5] = 7; lens[6] = 8; lens[7] = 9; lens[8] = 15; lens[9] = 16
+  lens[10] = 17; lens[11] = 31; lens[12] = 32; lens[13] = 33; lens[14] = 47
+  lens[15] = 48; lens[16] = 49; lens[17] = 63; lens[18] = 64; lens[19] = 65
+  lens[20] = 127; lens[21] = 128; lens[22] = 129; lens[23] = 511; lens[24] = 1000
+
+  // Buffer with leading NULs before start pointer to catch misalignment mask bugs
+  cap = 2048
+  buf = bytes_new cap
+  bp = bytes_ptr buf
+  for off in 0..33
+    for li in 0..25
+      n = lens[li]
+      start = 64 + off
+      // Place NUL bytes immediately before start (within the same 16B/32B aligned word!)
+      for k in 0..start
+        ptr_write_u8 bp k 0
+      end
+      // Fill n non-NUL bytes starting at start
+      for i in 0..n
+        ptr_write_u8 bp (start + i) (((i * 37 + 11) % 250) + 1)
+      end
+      // NUL terminator at start + n, followed by non-zero junk after terminator
+      ptr_write_u8 bp (start + n) 0
+      for t in 1..65
+        ptr_write_u8 bp (start + n + t) 65
+      end
+      assert_eq (str_len (bp + start)) n
+    end
+  end
+
+  // End-of-page boundary check: place string right at the end of a 16 KiB buffer
+  pg = bytes_new 16384
+  pp = bytes_ptr pg
+  mem_set pp 65 16383
+  ptr_write_u8 pp 16383 0
+  for tail in 0..66
+    assert_eq (str_len (pp + 16383 - tail)) tail
+  end
+end
