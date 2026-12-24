@@ -1,6 +1,7 @@
 # UltraLang Pure Standard Library: std/compiler/wasm
 # Zero-`cc` optimized WebAssembly 1.0 & WASI Preview 1 backend.
 
+use ./target_desc
 use ./ir
 use ./range
 use ./divmagic
@@ -23,6 +24,10 @@ struct __UWasm
   fn_pmask: i64
   fn_rk: i64
   fn_tbl_slot: i64
+  div_strategy: i64
+  bounded_mod_max_k: i64
+  enable_wasm_fast_byte: i64
+  enable_dce: i64
 end
 
 struct __UWFn
@@ -78,6 +83,9 @@ struct __UWFn
   inl_budget_ref: i64
   loc_types_ref: i64
   loc_base_ar: i64
+  div_strategy: i64
+  bounded_mod_max_k: i64
+  enable_wasm_fast_byte: i64
 end
 
 # =============================================================================
@@ -5949,9 +5957,10 @@ fn __nw_emit_tree_val (c:bytes, st:__UWFn, tidx) # @effects(read,write,alloc)
       end
     end
     if b_safe_k != 0 && bkv > 0 && bkv <= 0x7FFFFFFF && (bkv == 1 || st.div_tmp_loc >= 0)
-      dm = divmagic_plan bkv 0
       a_ub = if st.slot_ub != 0 && a >= 0 && a < st.nl then (ptr_read_i64 st.slot_ub (a << 3)) else (-1) end
-      if dm.multiplier == 0
+      dm_mode = divmagic_select_mode st.div_strategy st.bounded_mod_max_k op bkv a_ub
+      if dm_mode == (DM_MODE_POW2)
+        dm = divmagic_plan bkv 0
         sh = dm.shift
         __nw_push_slot c st a
         if sh == 0
@@ -5988,8 +5997,8 @@ fn __nw_emit_tree_val (c:bytes, st:__UWFn, tidx) # @effects(read,write,alloc)
             wasm_i64_sub c
           end
         end
-      elif op == 7 && a_ub >= 0 && bkv <= 0x1FFFFFFF && a_ub < (bkv << 2)
-        # Bounded-modulo conditional subtract: 0 <= a <= a_ub < k * bkv (k <= 4).
+      elif dm_mode == (DM_MODE_BOUNDED_MOD)
+        # Bounded-modulo conditional subtract: 0 <= a <= a_ub < k * bkv (k <= bounded_mod_max_k).
         __nw_push_slot c st a
         if a_ub >= bkv
           loc_x = st.div_tmp_loc
@@ -6007,7 +6016,7 @@ fn __nw_emit_tree_val (c:bytes, st:__UWFn, tidx) # @effects(read,write,alloc)
             si += 1
           end
         end
-      elif a_ub >= 0
+      elif dm_mode == (DM_MODE_NARROW32)
         # Range-bounded 32-bit narrow reciprocal: 0 <= a <= 0x3FFFFFFF -> single i64.mul + i64.shr_u!
         dm32 = divmagic_plan32 bkv
         __nw_push_slot c st a
@@ -6029,9 +6038,9 @@ fn __nw_emit_tree_val (c:bytes, st:__UWFn, tidx) # @effects(read,write,alloc)
           wasm_i64_add c
         end
       else
-        # Unbounded full 64-bit non-power-of-two constant: emit literal i64.const
-        # without zero/INT64_MIN guards so Wasm JITs (V8 TurboFan / Wasmtime) lower
-        # directly to hardware 1-instruction smulh/imul instead of 4-mul software widening.
+        # DM_MODE_RAW_DIV (TD_DIV_NARROW32_JIT unbounded 64-bit const or TD_DIV_NONE):
+        # Emit literal i64.const without zero/INT64_MIN guards so Wasm JITs (V8 TurboFan / Wasmtime)
+        # lower directly to hardware 1-instruction smulh/imul instead of 4-mul software widening.
         __nw_push_slot c st a
         wasm_i64_const c bkv
         if op == 6; wasm_i64_div_s c; else; wasm_i64_rem_s c; end
@@ -9534,6 +9543,9 @@ fn __nw_emit_fn_core (u:UltraEnv, nw:__UWasm, fid, is_inline, out_body:bytes, ca
   st.ar = ar
   st.nl = nl
   st.is_wasi = nw.is_wasi
+  st.div_strategy = nw.div_strategy
+  st.bounded_mod_max_k = nw.bounded_mod_max_k
+  st.enable_wasm_fast_byte = nw.enable_wasm_fast_byte
   st.u_ref = u
   st.nw_ref = nw
   st.cv_ref = cv
@@ -10099,7 +10111,7 @@ fn __nw_emit_fn_core (u:UltraEnv, nw:__UWasm, fid, is_inline, out_body:bytes, ca
       end
     end
   end
-  if has_const_div != 0
+  if has_const_div != 0 && st.div_strategy != (TD_DIV_NONE)
     st.slot_ub = divmagic_compute_ub cv start_pc n_insns ar nl
   end
   if need_div_tmps > 0
@@ -10519,7 +10531,7 @@ fn __nw_emit_fn_core (u:UltraEnv, nw:__UWasm, fid, is_inline, out_body:bytes, ca
           end
         end
 
-        did_fast_byte = __nw_try_emit_fast_byte_loop cv start_pc n_insns n_live h lend live_orig bb_start bb_eff_end bb_of_idx resolve_bb new_bb def_in_loop ic_kind ic_sub ic_t_idx ic_skip cfold_br body st
+        did_fast_byte = if st.enable_wasm_fast_byte != 0 then (__nw_try_emit_fast_byte_loop cv start_pc n_insns n_live h lend live_orig bb_start bb_eff_end bb_of_idx resolve_bb new_bb def_in_loop ic_kind ic_sub ic_t_idx ic_skip cfold_br body st) else 0 end
         if did_fast_byte != 0
           wasm_else body
           st.nonnull_arr = 0
@@ -10988,6 +11000,11 @@ fn ultra_emit_native_wasm_opts (u:UltraEnv, is_wasi, strip_capsule) # @effects(r
   wm = wasm_mod_new
   nw.wm = wm
   nw.is_wasi = if is_wasi != 0 then 1 else 0 end
+  td:TargetDesc = target_desc_default (if is_wasi != 0 then 9 else 8 end)
+  nw.div_strategy = td.div_strategy
+  nw.bounded_mod_max_k = td.bounded_mod_max_k
+  nw.enable_wasm_fast_byte = td.enable_wasm_fast_byte
+  nw.enable_dce = td.enable_dce
   nw.rt_base_fid = 0
   nw.type_for_arity = vec_new 32
   tfa:vec = nw.type_for_arity
@@ -11003,8 +11020,8 @@ fn ultra_emit_native_wasm_opts (u:UltraEnv, is_wasi, strip_capsule) # @effects(r
   if nw.is_wasi != 0
     nw.rt_base_fid = __nw_emit_wasi_imports wm
   end
-  live_fn:vec = if nw.is_wasi != 0 then (ultra_opt_dce u 0) else (vec_new 1) end
-  ultra_opt_range_env_live u (if nw.is_wasi != 0 then live_fn else 0 end)
+  live_fn:vec = if nw.enable_dce != 0 then (ultra_opt_dce u 0) else (vec_new 1) end
+  ultra_opt_range_env_live u (if nw.enable_dce != 0 then live_fn else 0 end)
   rt_n = __nw_rt_scan_and_assign u nw live_fn
 
   needs_mem = if nw.is_wasi != 0 then 1 else 0 end
