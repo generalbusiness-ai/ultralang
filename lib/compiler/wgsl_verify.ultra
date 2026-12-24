@@ -1,0 +1,397 @@
+// Deterministic Structural WGSL 1.0 Verifier (RFD0031, zero external toolchain required)
+// Validates WGSL compute shader modules emitted by `lib/compiler/wgsl.ultra` (or hand-written WGSL):
+//   - Non-empty module containing `@compute` and `@workgroup_size(`
+//   - Balanced `{}` braces, `()` parens, and `[]` brackets (skipping `//` and `/* ... */` comments)
+//   - Zero forbidden keywords/types: `goto`, `i64`, `u64`, `f64`, `double`, or `__*` reserved identifiers
+//   - Zero labeled statements inside function bodies (structured control flow only)
+//   - Unique `(@group(G), @binding(B))` resource bindings across the module
+//   - `var<storage, ...>` and `var<uniform>` variables declared before use
+
+fn __wv_err (err:bytes, msg_p, msg_len) -> i64 effects(read,write,alloc)
+  if err != 0
+    bytes_clear err
+    bytes_push err msg_p msg_len
+  end
+  return 0
+end
+
+fn __wv_is_ident_start (c) -> i64 effects(pure)
+  if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95
+    return 1
+  end
+  return 0
+end
+
+fn __wv_is_ident (c) -> i64 effects(pure)
+  if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+    return 1
+  end
+  return 0
+end
+
+fn __wv_is_ws (c) -> i64 effects(pure)
+  if c == 32 || c == 9 || c == 13 || c == 10
+    return 1
+  end
+  return 0
+end
+
+fn __wv_skip_ws_comments (p, n, pos) -> i64 effects(read)
+  i = pos
+  while i < n
+    c = ptr_read_u8 p i
+    if (__wv_is_ws c) != 0
+      i += 1
+    elif c == 47 && i + 1 < n && (ptr_read_u8 p (i + 1)) == 47
+      i += 2
+      while i < n && (ptr_read_u8 p i) != 10
+        i += 1
+      end
+    elif c == 47 && i + 1 < n && (ptr_read_u8 p (i + 1)) == 42
+      i += 2
+      while i + 1 < n && !((ptr_read_u8 p i) == 42 && (ptr_read_u8 p (i + 1)) == 47)
+        i += 1
+      end
+      if i + 1 < n; i += 2; else; i = n; end
+    else
+      break
+    end
+  end
+  return i
+end
+
+// Parse `( <uint> )` starting at `pos` (after skipping ws). Writes parsed value to `out[0]`
+// and next position after `)` to `out[1]`. Returns 1 on success, 0 on failure.
+fn __wv_parse_attr_uint (p, n, pos, out:i64[]) -> i64 effects(read,write)
+  i = __wv_skip_ws_comments p n pos
+  if i >= n || (ptr_read_u8 p i) != 40; return 0; end
+  i = __wv_skip_ws_comments p n (i + 1)
+  if i >= n; return 0; end
+  c0 = ptr_read_u8 p i
+  if c0 < 48 || c0 > 57; return 0; end
+  v = 0
+  while i < n
+    c = ptr_read_u8 p i
+    if c < 48 || c > 57; break; end
+    v = (v * 10) + (c - 48)
+    i += 1
+  end
+  // Optional WGSL integer suffix `u` or `i`
+  if i < n && ((ptr_read_u8 p i) == 117 || (ptr_read_u8 p i) == 105)
+    i += 1
+  end
+  i = __wv_skip_ws_comments p n i
+  if i >= n || (ptr_read_u8 p i) != 41; return 0; end
+  out[0] = v
+  out[1] = i + 1
+  return 1
+end
+
+// Verify structural WGSL 1.0 invariants fail-closed.
+// Returns 1 if structurally valid, 0 on failure (diagnostic written to `err`).
+fn ultra_verify_wgsl (wgsl:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  p = bytes_ptr wgsl
+  n = bytes_len wgsl
+  if n <= 0
+    return __wv_err err "wgsl_verify: empty WGSL source" 30
+  end
+
+  has_compute = 0
+  has_wg_size = 0
+  braces = 0
+  parens = 0
+  brackets = 0
+  in_struct = 0
+
+  // Resource binding uniqueness & declared-before-use tables
+  seen_bindings = vec_new 16
+  decl_storage = map_new 16
+  decl_uniform = map_new 16
+  local_vars = map_new 32
+  attr_out = array i64 2
+
+  has_pend_group = 0
+  pend_group = 0
+  has_pend_binding = 0
+  pend_binding = 0
+
+  i = 0
+  while i < n
+    c = ptr_read_u8 p i
+
+    // Skip `//` line comments
+    if c == 47 && i + 1 < n && (ptr_read_u8 p (i + 1)) == 47
+      i += 2
+      while i < n && (ptr_read_u8 p i) != 10
+        i += 1
+      end
+      continue
+    end
+    // Skip `/* ... */` block comments
+    if c == 47 && i + 1 < n && (ptr_read_u8 p (i + 1)) == 42
+      i += 2
+      closed = 0
+      while i + 1 < n
+        if (ptr_read_u8 p i) == 42 && (ptr_read_u8 p (i + 1)) == 47
+          i += 2
+          closed = 1
+          break
+        end
+        i += 1
+      end
+      if closed == 0
+        return __wv_err err "wgsl_verify: unterminated block comment" 39
+      end
+      continue
+    end
+
+    // Delimiter balance
+    if c == 123
+      braces += 1
+      i += 1
+      continue
+    elif c == 125
+      braces -= 1
+      if braces < 0
+        return __wv_err err "wgsl_verify: unmatched '}'" 26
+      end
+      if braces == 0
+        in_struct = 0
+        local_vars = map_new 32
+      end
+      i += 1
+      continue
+    elif c == 40
+      parens += 1
+      i += 1
+      continue
+    elif c == 41
+      parens -= 1
+      if parens < 0
+        return __wv_err err "wgsl_verify: unmatched ')'" 26
+      end
+      i += 1
+      continue
+    elif c == 91
+      brackets += 1
+      i += 1
+      continue
+    elif c == 93
+      brackets -= 1
+      if brackets < 0
+        return __wv_err err "wgsl_verify: unmatched ']'" 26
+      end
+      i += 1
+      continue
+    end
+
+    // Attributes: `@compute`, `@workgroup_size(...)`, `@group(G)`, `@binding(B)`
+    if c == 64
+      as = i + 1
+      ae = as
+      while ae < n && (__wv_is_ident (ptr_read_u8 p ae)) != 0
+        ae += 1
+      end
+      al = ae - as
+      if al == 7 && (mem_eq (p + as) "compute" 7) != 0
+        has_compute = 1
+        i = ae
+        continue
+      elif al == 14 && (mem_eq (p + as) "workgroup_size" 14) != 0
+        k = __wv_skip_ws_comments p n ae
+        if k >= n || (ptr_read_u8 p k) != 40
+          return __wv_err err "wgsl_verify: @workgroup_size missing '('" 40
+        end
+        has_wg_size = 1
+        i = ae
+        continue
+      elif al == 5 && (mem_eq (p + as) "group" 5) != 0
+        if (__wv_parse_attr_uint p n ae attr_out) == 0
+          return __wv_err err "wgsl_verify: malformed @group attribute" 39
+        end
+        has_pend_group = 1
+        pend_group = attr_out[0]
+        i = attr_out[1]
+        continue
+      elif al == 7 && (mem_eq (p + as) "binding" 7) != 0
+        if (__wv_parse_attr_uint p n ae attr_out) == 0
+          return __wv_err err "wgsl_verify: malformed @binding attribute" 41
+        end
+        has_pend_binding = 1
+        pend_binding = attr_out[0]
+        i = attr_out[1]
+        continue
+      end
+      i = ae
+      continue
+    end
+
+    // Identifiers and keywords
+    if (__wv_is_ident_start c) != 0
+      s = i
+      while i < n && (__wv_is_ident (ptr_read_u8 p i)) != 0
+        i += 1
+      end
+      tl = i - s
+
+      // Forbidden keywords and 64-bit types
+      if tl == 4 && (mem_eq (p + s) "goto" 4) != 0
+        return __wv_err err "wgsl_verify: forbidden 'goto' statement in WGSL" 47
+      end
+      if tl == 3 && (mem_eq (p + s) "i64" 3) != 0
+        return __wv_err err "wgsl_verify: forbidden 'i64' type in WGSL" 41
+      end
+      if tl == 3 && (mem_eq (p + s) "u64" 3) != 0
+        return __wv_err err "wgsl_verify: forbidden 'u64' type in WGSL" 41
+      end
+      if tl == 3 && (mem_eq (p + s) "f64" 3) != 0
+        return __wv_err err "wgsl_verify: forbidden 'f64' type in WGSL" 41
+      end
+      if tl == 6 && (mem_eq (p + s) "double" 6) != 0
+        return __wv_err err "wgsl_verify: forbidden 'double' type in WGSL" 44
+      end
+      // WGSL 1.0 §3.3 forbids identifiers starting with `__`
+      if tl >= 2 && (ptr_read_u8 p s) == 95 && (ptr_read_u8 p (s + 1)) == 95
+        return __wv_err err "wgsl_verify: forbidden '__' reserved identifier prefix in WGSL" 62
+      end
+
+      // Top-level `struct` opens a struct body (where `field: type` is valid)
+      if braces == 0 && tl == 6 && (mem_eq (p + s) "struct" 6) != 0
+        in_struct = 1
+        continue
+      end
+
+      // Top-level `var<storage, ...>` or `var<uniform>` resource declaration
+      if braces == 0 && tl == 3 && (mem_eq (p + s) "var" 3) != 0
+        k = __wv_skip_ws_comments p n i
+        if k < n && (ptr_read_u8 p k) == 60
+          // Parse address space inside `< ... >`
+          k = __wv_skip_ws_comments p n (k + 1)
+          sp_s = k
+          while k < n && (__wv_is_ident (ptr_read_u8 p k)) != 0
+            k += 1
+          end
+          sp_l = k - sp_s
+          is_stor = if sp_l == 7 && (mem_eq (p + sp_s) "storage" 7) != 0 then 1 else 0 end
+          is_unif = if sp_l == 7 && (mem_eq (p + sp_s) "uniform" 7) != 0 then 1 else 0 end
+          // Advance past closing `>`
+          while k < n && (ptr_read_u8 p k) != 62
+            k += 1
+          end
+          if k >= n
+            return __wv_err err "wgsl_verify: unterminated var<...> address space" 48
+          end
+          k = __wv_skip_ws_comments p n (k + 1)
+          vn_s = k
+          while k < n && (__wv_is_ident (ptr_read_u8 p k)) != 0
+            k += 1
+          end
+          vn_l = k - vn_s
+          if vn_l <= 0
+            return __wv_err err "wgsl_verify: missing variable name after var<...>" 49
+          end
+          if is_stor != 0 || is_unif != 0
+            if has_pend_binding != 0
+              bkey = (pend_group << 16) | pend_binding
+              nb = vec_len seen_bindings
+              for bi in 0..nb
+                if seen_bindings[bi] == bkey
+                  return __wv_err err "wgsl_verify: duplicate @group/@binding in WGSL" 46
+                end
+              end
+              vec_push seen_bindings bkey
+              has_pend_group = 0
+              pend_group = 0
+              has_pend_binding = 0
+              pend_binding = 0
+            end
+            if is_stor != 0
+              map_set_i64 decl_storage (p + vn_s) vn_l 1
+            else
+              map_set_i64 decl_uniform (p + vn_s) vn_l 1
+            end
+          end
+          i = k
+          continue
+        end
+      end
+
+      // Inside function body: track local `var`/`let`/`const` declarations
+      if braces > 0 && in_struct == 0 && ((tl == 3 && (mem_eq (p + s) "var" 3) != 0) || (tl == 3 && (mem_eq (p + s) "let" 3) != 0) || (tl == 5 && (mem_eq (p + s) "const" 5) != 0))
+        k = __wv_skip_ws_comments p n i
+        if k < n && (__wv_is_ident_start (ptr_read_u8 p k)) != 0
+          ls = k
+          while k < n && (__wv_is_ident (ptr_read_u8 p k)) != 0
+            k += 1
+          end
+          map_set_i64 local_vars (p + ls) (k - ls) 1
+        end
+        continue
+      end
+
+      // Inside function body: check forbidden labeled statements `<ident>:` at start of line
+      if braces > 0 && in_struct == 0
+        k = i
+        while k < n && ((ptr_read_u8 p k) == 32 || (ptr_read_u8 p k) == 9)
+          k += 1
+        end
+        if k < n && (ptr_read_u8 p k) == 58
+          bol = s
+          while bol > 0 && (ptr_read_u8 p (bol - 1)) != 10
+            bol -= 1
+          end
+          only_ws = 1
+          for j in bol..s
+            ch_j = ptr_read_u8 p j
+            if ch_j != 32 && ch_j != 9
+              only_ws = 0
+              break
+            end
+          end
+          if only_ws != 0 && !(tl == 7 && (mem_eq (p + s) "default" 7) != 0)
+            return __wv_err err "wgsl_verify: forbidden labeled statement in WGSL" 48
+          end
+        end
+
+        // Check declared-before-use for storage indexing (`ident[...]`) and uniform field access (`ident.s<N>`)
+        kn = __wv_skip_ws_comments p n i
+        if kn < n && (ptr_read_u8 p kn) == 91
+          if (map_has decl_storage (p + s) tl) == 0 && (map_has local_vars (p + s) tl) == 0
+            return __wv_err err "wgsl_verify: storage buffer used before var<storage> declaration" 64
+          end
+        elif kn + 2 < n && (ptr_read_u8 p kn) == 46 && (ptr_read_u8 p (kn + 1)) == 115
+          c_dig = ptr_read_u8 p (kn + 2)
+          if c_dig >= 48 && c_dig <= 57
+            if (map_has decl_uniform (p + s) tl) == 0 && (map_has local_vars (p + s) tl) == 0
+              return __wv_err err "wgsl_verify: uniform args used before var<uniform> declaration" 62
+            end
+          end
+        end
+      end
+
+      continue
+    end
+
+    i += 1
+  end
+
+  if has_pend_binding != 0
+    return __wv_err err "wgsl_verify: @binding without var<storage>/var<uniform> declaration" 65
+  end
+  if braces != 0
+    return __wv_err err "wgsl_verify: unbalanced '{}'" 27
+  end
+  if parens != 0
+    return __wv_err err "wgsl_verify: unbalanced '()'" 27
+  end
+  if brackets != 0
+    return __wv_err err "wgsl_verify: unbalanced '[]'" 27
+  end
+  if has_compute == 0
+    return __wv_err err "wgsl_verify: missing @compute attribute" 39
+  end
+  if has_wg_size == 0
+    return __wv_err err "wgsl_verify: missing @workgroup_size attribute" 46
+  end
+  return 1
+end

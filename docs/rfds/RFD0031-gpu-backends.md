@@ -278,12 +278,19 @@ Because standard developer Macs and GitHub Actions Linux runners have no NVIDIA 
 
 ### 6.1 `TargetDesc` & `--print-pipeline` (RFD0026)
 Extend `lib/compiler/target_desc.ultra` cleanly without disturbing existing target IDs `0..9` or `-1` (`c99`):
-- New architecture IDs: `TD_ARCH_METAL_MSL = 6`, `TD_ARCH_CUDA_PTX = 7`.
-- New OS/ABI IDs: `TD_OS_METAL = 6`, `TD_OS_CUDA = 7`.
-- New format IDs: `TD_FMT_MSL = 6`, `TD_FMT_PTX = 7`.
-- New target IDs in `lib/compiler/targets.ultra`: `11 = metal` (`.metal`), `12 = ptx` (`.ptx`).
-- New `TargetDesc` capability fields: `is_gpu` (`0`/`1`), `has_f64` (`0` for Metal, `1` for PTX & CPUs), `requires_structured_cfg` (`1` for Wasm & Metal, `0` for PTX/CPUs), `ptx_ver` (`75`/`80`/`84`), `sm_arch` (`75`/`80`/`90`).
-- `--print-pipeline --target metal` and `--print-pipeline --target ptx` print the exact ordered Tier 1 + GPU Tier 2 passes (kernel legality check → structured CFG [Metal only] → MSL/PTX emit → PTX/MSL verifier), covered by `tests/compiler/target_pipeline_test.ultra`.
+- New architecture IDs: `TD_ARCH_METAL_MSL = 6`, `TD_ARCH_CUDA_PTX = 7`, `TD_ARCH_WEBGPU_WGSL = 8`.
+- New OS/ABI IDs: `TD_OS_METAL = 6`, `TD_OS_CUDA = 7`, `TD_OS_WEBGPU = 8`.
+- New format IDs: `TD_FMT_MSL = 6`, `TD_FMT_PTX = 7`, `TD_FMT_WGSL = 8`.
+- New target IDs in `lib/compiler/targets.ultra`: `11 = metal` (`.metal`), `12 = ptx` (`.ptx`), `13 = wgsl` (`.wgsl`).
+- New `TargetDesc` capability fields: `is_gpu` (`0`/`1`), `has_f64` (`0` for Metal & WGSL, `1` for PTX & CPUs), `requires_structured_cfg` (`1` for Wasm, Metal & WGSL, `0` for PTX/CPUs), `ptx_ver` (`75`/`80`/`84`), `sm_arch` (`75`/`80`/`90`).
+- `--print-pipeline --target metal`, `--print-pipeline --target ptx`, and `--print-pipeline --target wgsl` print the exact ordered Tier 1 + GPU Tier 2 passes (kernel legality check → structured CFG [Metal/WGSL] → MSL/PTX/WGSL emit → MSL/PTX/WGSL verifier), covered by `tests/compiler/target_pipeline_test.ultra`.
+
+### 6.1.1 WebGPU WGSL Compute Backend (`--target wgsl`, ID `13`)
+`lib/compiler/wgsl.ultra` + `lib/compiler/wgsl_verify.ultra` mirror `metal.ultra` using the same 4-mode zero-goto structured CFG (Mode 0 linear, Mode 1 DAG `if`/`else`, Mode 1.5 single natural loop `loop { ... }`, Mode 2 `switch (_pc)` inside `loop`) and emit deterministic WGSL 1.0 compute shaders:
+- **Entry point & workgroup size:** `@compute @workgroup_size(64) fn <name>(...)` with `const _uk_wg_size_x: i32 = 64i;`. `gpu_global_id_x` → `_gid.x` (`@builtin(global_invocation_id)`), `gpu_tid_x` → `_lid.x` (`@builtin(local_invocation_id)`), `gpu_gid_x` → `_wid.x` (`@builtin(workgroup_id)`), `gpu_grid_x` → `_nwg.x` (`@builtin(num_workgroups)`), and `gpu_gsize_x` → `_uk_wg_size_x` (`64i`).
+- **Bindings & alignment:** Storage buffers as `@group(0) @binding(k) var<storage, read_write> p<k>: array<T>` (`T` ∈ `i32`, `u32`, `f32`); scalar parameters packed into a 16-byte-aligned `@group(0) @binding(N) var<uniform> _a: _uk_args_<name>` struct (explicit `_pad*: u32` words pad to multiples of 16 bytes; identifiers use single leading `_` per WGSL 1.0 §3.3).
+- **Strict 32-bit fail-closed types:** Core WebGPU WGSL has no 64-bit `i64`/`f64`; `wgsl.ultra` rejects `f64`, `i64[]`, `i64` scalar parameters, out-of-range 64-bit integer constants, and sub-32-bit storage buffers (`u8[]`/`u16[]`) fail-closed with clear diagnostics.
+- **Verification & example:** `ultra_verify_wgsl` checks `@compute`/`@workgroup_size`, balanced delimiters, zero `goto`/`i64`/`u64`/`f64`/`double`/`__*`, unique `@group`/`@binding`, and declared-before-use `var<storage`/`var<uniform`. `examples/wgsl_compute/` provides a single-source `vec_fma_f32` kernel, checked-in golden `vec_fma.wgsl`, and zero-dependency browser/Deno WebGPU runner (`web/index.html`, `web/run.js`).
 
 ### 6.2 CLI Targets vs. Library Emitters vs. `--target all`
 - **Both CLI and library surfaces:**

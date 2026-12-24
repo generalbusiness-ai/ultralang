@@ -1,0 +1,413 @@
+// WebGPU Shading Language (WGSL) Backend & Structural Verifier Tests (RFD0031)
+// Compiles UltraLang kernels -> structured WGSL text -> validates via `ultra_verify_wgsl`
+// (zero `goto`, zero labels, zero `i64`/`f64`/`double`/`__*`, balanced delimiters,
+// unique `@group`/`@binding`, declared-before-use `var<storage`/`var<uniform`, deterministic).
+
+use compiler/ir
+use compiler/wgsl
+use compiler/wgsl_verify
+
+fn _wt_has (buf:bytes, lit_p, lit_len) -> i64 effects(read)
+  if (mem_find (bytes_ptr buf) (bytes_len buf) lit_p lit_len) >= 0; return 1; end
+  return 0
+end
+
+test wgsl_vec_fma_f32_structured_dag_and_determinism
+  src = bytes_new 1024
+  bytes_push src "kernel fn vec_fma_f32 (out: f32[], a: f32[], b: f32[], n: i32) effects(read, write)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    out[i] = (a[i] * 2.0f32) + b[i]\n"
+  bytes_push src "  end\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  wgsl = bytes_new 2048
+  err = bytes_new 256
+  assert_eq (ultra_emit_wgsl_module u wgsl err) 1
+  assert_eq (ultra_verify_wgsl wgsl err) 1
+
+  // Required WGSL header, 16-byte uniform struct, typed storage buffers, compute entry point
+  assert_eq (_wt_has wgsl "const _uk_wg_size_x: i32 = 64i;" 31) 1
+  assert_eq (_wt_has wgsl "struct _uk_args_vec_fma_f32 {" 29) 1
+  assert_eq (_wt_has wgsl "_pad3: u32," 11) 1
+  assert_eq (_wt_has wgsl "@group(0) @binding(0) var<storage, read_write> p0: array<f32>;" 62) 1
+  assert_eq (_wt_has wgsl "@group(0) @binding(1) var<storage, read_write> p1: array<f32>;" 62) 1
+  assert_eq (_wt_has wgsl "@group(0) @binding(2) var<storage, read_write> p2: array<f32>;" 62) 1
+  assert_eq (_wt_has wgsl "@group(0) @binding(3) var<uniform> _a: _uk_args_vec_fma_f32;" 60) 1
+  assert_eq (_wt_has wgsl "@compute @workgroup_size(64)" 28) 1
+  assert_eq (_wt_has wgsl "fn vec_fma_f32(" 15) 1
+  assert_eq (_wt_has wgsl "@builtin(global_invocation_id) _gid: vec3<u32>" 46) 1
+
+  // Mode 1 structured DAG: native `if`, zero `switch`, zero `_pc`, zero `goto`
+  assert_eq (_wt_has wgsl "if (" 4) 1
+  assert_eq (_wt_has wgsl "switch (" 8) 0
+  assert_eq (_wt_has wgsl "_pc" 3) 0
+  assert_eq (_wt_has wgsl "goto" 4) 0
+
+  // Determinism: repeated emission is byte-identical
+  wgsl2 = bytes_new 2048
+  assert_eq (ultra_emit_wgsl_module u wgsl2 err) 1
+  assert_eq (bytes_len wgsl) (bytes_len wgsl2)
+  assert_eq (mem_eq (bytes_ptr wgsl) (bytes_ptr wgsl2) (bytes_len wgsl)) 1
+end
+
+test wgsl_vec_fma_i32_structured_dag_and_determinism
+  src = bytes_new 1024
+  bytes_push src "kernel fn vec_fma_i32 (out: i32[], a: i32[], b: i32[], n: i32) effects(read, write)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    out[i] = (a[i] * 2) + b[i]\n"
+  bytes_push src "  end\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  wgsl = bytes_new 2048
+  err = bytes_new 256
+  assert_eq (ultra_emit_wgsl_module u wgsl err) 1
+  assert_eq (ultra_verify_wgsl wgsl err) 1
+
+  assert_eq (_wt_has wgsl "@group(0) @binding(0) var<storage, read_write> p0: array<i32>;" 62) 1
+  assert_eq (_wt_has wgsl "@group(0) @binding(1) var<storage, read_write> p1: array<i32>;" 62) 1
+  assert_eq (_wt_has wgsl "@group(0) @binding(2) var<storage, read_write> p2: array<i32>;" 62) 1
+  assert_eq (_wt_has wgsl "@group(0) @binding(3) var<uniform> _a: _uk_args_vec_fma_i32;" 60) 1
+  assert_eq (_wt_has wgsl "if (" 4) 1
+  assert_eq (_wt_has wgsl "switch (" 8) 0
+
+  wgsl2 = bytes_new 2048
+  assert_eq (ultra_emit_wgsl_module u wgsl2 err) 1
+  assert_eq (bytes_len wgsl) (bytes_len wgsl2)
+  assert_eq (mem_eq (bytes_ptr wgsl) (bytes_ptr wgsl2) (bytes_len wgsl)) 1
+end
+
+test wgsl_collatz_steps_i32_and_u32_mode15_single_loop
+  src = bytes_new 2048
+  bytes_push src "kernel fn collatz_i32 (out: i32[], inp: i32[], n: i32) effects(read, write, trap)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    v = inp[i]\n"
+  bytes_push src "    steps = 0\n"
+  bytes_push src "    while v > 1\n"
+  bytes_push src "      if (v % 2) == 0\n"
+  bytes_push src "        v = v / 2\n"
+  bytes_push src "      else\n"
+  bytes_push src "        v = (v * 3) + 1\n"
+  bytes_push src "      end\n"
+  bytes_push src "      steps += 1\n"
+  bytes_push src "    end\n"
+  bytes_push src "    out[i] = steps\n"
+  bytes_push src "  end\n"
+  bytes_push src "end\n"
+  bytes_push src "kernel fn collatz_u32 (out: u32[], inp: u32[], n: u32) effects(read, write, trap)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    v = inp[i]\n"
+  bytes_push src "    steps = 0\n"
+  bytes_push src "    while v > 1\n"
+  bytes_push src "      if (v % 2) == 0\n"
+  bytes_push src "        v = v / 2\n"
+  bytes_push src "      else\n"
+  bytes_push src "        v = (v * 3) + 1\n"
+  bytes_push src "      end\n"
+  bytes_push src "      steps += 1\n"
+  bytes_push src "    end\n"
+  bytes_push src "    out[i] = steps\n"
+  bytes_push src "  end\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  wgsl = bytes_new 8192
+  err = bytes_new 256
+  assert_eq (ultra_emit_wgsl_module u wgsl err) 1
+  assert_eq (ultra_verify_wgsl wgsl err) 1
+
+  // Both kernels emit Mode 1.5 native `loop { ... }`, `} else {`, `break;`, zero `switch`/`_pc`
+  assert_eq (_wt_has wgsl "loop {" 6) 1
+  assert_eq (_wt_has wgsl "} else {" 8) 1
+  assert_eq (_wt_has wgsl "break;" 6) 1
+  assert_eq (_wt_has wgsl "switch (" 8) 0
+  assert_eq (_wt_has wgsl "_pc" 3) 0
+  // Unique bindings across both kernels in the module: 0..2 for collatz_i32, 3..5 for collatz_u32
+  assert_eq (_wt_has wgsl "@group(0) @binding(0) var<storage, read_write> p0: array<i32>;" 62) 1
+  assert_eq (_wt_has wgsl "@group(0) @binding(3) var<storage, read_write> p3: array<u32>;" 62) 1
+  assert_eq (_wt_has wgsl "@group(0) @binding(5) var<uniform> _a1: _uk_args_collatz_u32;" 61) 1
+  assert_eq (_wt_has wgsl "s0: u32," 8) 1
+end
+
+test wgsl_nested_loops_mode2_switch_fallback
+  src = bytes_new 1024
+  bytes_push src "kernel fn nested_sum (out: i32[], rows: i32, cols: i32, bias: u32) effects(read, write)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  acc = bias\n"
+  bytes_push src "  r = 0\n"
+  bytes_push src "  while r < rows\n"
+  bytes_push src "    c = 0\n"
+  bytes_push src "    while c < cols\n"
+  bytes_push src "      acc = acc + (r * cols) + c\n"
+  bytes_push src "      c += 1\n"
+  bytes_push src "    end\n"
+  bytes_push src "    r += 1\n"
+  bytes_push src "  end\n"
+  bytes_push src "  out[i] = acc\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  wgsl = bytes_new 4096
+  err = bytes_new 256
+  assert_eq (ultra_emit_wgsl_module u wgsl err) 1
+  assert_eq (ultra_verify_wgsl wgsl err) 1
+
+  // Mode 2 nested loops emit compact structured `switch (_pc)` inside `loop` with zero `goto`/labels
+  assert_eq (_wt_has wgsl "var _pc: i32 = 0i;" 18) 1
+  assert_eq (_wt_has wgsl "switch (_pc) {" 14) 1
+  assert_eq (_wt_has wgsl "case 0i: {" 10) 1
+  assert_eq (_wt_has wgsl "default: {" 10) 1
+  assert_eq (_wt_has wgsl "goto" 4) 0
+end
+
+test wgsl_linear_mode0_and_all_five_gpu_intrinsics
+  src = bytes_new 2048
+  bytes_push src "kernel fn linear_mix (out_i: i32[], out_u: u32[], inp_i: i32[]) effects(read, write)\n"
+  bytes_push src "  gid = gpu_global_id_x\n"
+  bytes_push src "  acc = ((gpu_tid_x ^ gpu_gid_x) + (gpu_gsize_x | gpu_grid_x))\n"
+  bytes_push src "  v = inp_i[gid]\n"
+  bytes_push src "  r = (min (max (abs v) acc) 1000) + (ult v acc)\n"
+  bytes_push src "  out_i[gid] = r\n"
+  bytes_push src "  out_u[gid] = r & 255\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  wgsl = bytes_new 4096
+  err = bytes_new 256
+  assert_eq (ultra_emit_wgsl_module u wgsl err) 1
+  assert_eq (ultra_verify_wgsl wgsl err) 1
+
+  // Typed storage buffers (`array<i32>`, `array<u32>`), zero uniform struct (all params are buffers)
+  assert_eq (_wt_has wgsl "@group(0) @binding(0) var<storage, read_write> p0: array<i32>;" 62) 1
+  assert_eq (_wt_has wgsl "@group(0) @binding(1) var<storage, read_write> p1: array<u32>;" 62) 1
+  assert_eq (_wt_has wgsl "@group(0) @binding(2) var<storage, read_write> p2: array<i32>;" 62) 1
+  assert_eq (_wt_has wgsl "_uk_args_" 9) 0
+
+  // All 5 GPU thread/grid intrinsics lowered cleanly
+  assert_eq (_wt_has wgsl "@builtin(global_invocation_id) _gid: vec3<u32>" 46) 1
+  assert_eq (_wt_has wgsl "@builtin(local_invocation_id) _lid: vec3<u32>" 45) 1
+  assert_eq (_wt_has wgsl "@builtin(workgroup_id) _wid: vec3<u32>" 38) 1
+  assert_eq (_wt_has wgsl "@builtin(num_workgroups) _nwg: vec3<u32>" 40) 1
+  assert_eq (_wt_has wgsl "_uk_wg_size_x;" 14) 1
+
+  // Mode 0 linear: zero `if`, zero `loop`, zero `switch`
+  assert_eq (_wt_has wgsl "if (" 4) 0
+  assert_eq (_wt_has wgsl "loop {" 6) 0
+  assert_eq (_wt_has wgsl "switch (" 8) 0
+end
+
+test wgsl_f32_math_and_scalar_f32_uniform
+  src = bytes_new 1024
+  bytes_push src "kernel fn f32_math (out: f32[], out_i: i32[], a: f32[], scale: f32, n: i32) effects(read, write)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    x = a[i]\n"
+  bytes_push src "    y = (f32_sqrt (x * scale)) - (f32_from_i64 i)\n"
+  bytes_push src "    if y < 0.0f32\n"
+  bytes_push src "      y = -y\n"
+  bytes_push src "    end\n"
+  bytes_push src "    out[i] = y\n"
+  bytes_push src "    out_i[i] = i64_from_f32 y\n"
+  bytes_push src "  end\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  wgsl = bytes_new 4096
+  err = bytes_new 256
+  assert_eq (ultra_emit_wgsl_module u wgsl err) 1
+  assert_eq (ultra_verify_wgsl wgsl err) 1
+
+  assert_eq (_wt_has wgsl "s0: f32," 8) 1
+  assert_eq (_wt_has wgsl "s1: i32," 8) 1
+  assert_eq (_wt_has wgsl "sqrt(bitcast<f32>(" 17) 1
+  assert_eq (_wt_has wgsl "^ 0x80000000u" 13) 1
+end
+
+test wgsl_fail_closed_emitter_and_verifier
+  wgsl = bytes_new 1024
+  err = bytes_new 256
+
+  // 1. Rejects `f64` fail-closed (WebGPU WGSL has no f64)
+  bad_f64 = bytes_new 512
+  bytes_push bad_f64 "kernel fn bad_f64 (out: f64[], a: f64[], n: i32) effects(read, write)\n"
+  bytes_push bad_f64 "  i = gpu_global_id_x\n"
+  bytes_push bad_f64 "  if i < n; out[i] = a[i] * 2.0; end\n"
+  bytes_push bad_f64 "end\n"
+  u_f64:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_f64 (bytes_ptr bad_f64) (bytes_len bad_f64)) 1
+  assert_eq (ultra_emit_wgsl_module u_f64 wgsl err) 0
+  assert ((_wt_has err "f64" 3) != 0 || (_wt_has err "i64" 3) != 0)
+
+  // 2. Rejects `i64[]` arrays fail-closed
+  bad_i64_arr = bytes_new 512
+  bytes_push bad_i64_arr "kernel fn bad_i64 (out: i64[], a: i64[], n: i32) effects(read, write)\n"
+  bytes_push bad_i64_arr "  i = gpu_global_id_x\n"
+  bytes_push bad_i64_arr "  if i < n; out[i] = a[i] + 1; end\n"
+  bytes_push bad_i64_arr "end\n"
+  u_i64a:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_i64a (bytes_ptr bad_i64_arr) (bytes_len bad_i64_arr)) 1
+  assert_eq (ultra_emit_wgsl_module u_i64a wgsl err) 0
+  assert_eq (_wt_has err "i64" 3) 1
+
+  // 3. Rejects `i64` scalar parameter fail-closed
+  bad_i64_sc = bytes_new 512
+  bytes_push bad_i64_sc "kernel fn bad_sc (out: i32[], n: i64) effects(read, write)\n"
+  bytes_push bad_i64_sc "  i = gpu_global_id_x\n"
+  bytes_push bad_i64_sc "  if i < n; out[i] = i; end\n"
+  bytes_push bad_i64_sc "end\n"
+  u_i64s:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_i64s (bytes_ptr bad_i64_sc) (bytes_len bad_i64_sc)) 1
+  assert_eq (ultra_emit_wgsl_module u_i64s wgsl err) 0
+  assert_eq (_wt_has err "i64" 3) 1
+
+  // 4. Rejects 64-bit integer constant out of 32-bit range fail-closed
+  bad_i64_c = bytes_new 512
+  bytes_push bad_i64_c "kernel fn bad_c (out: i32[], n: i32) effects(read, write)\n"
+  bytes_push bad_i64_c "  i = gpu_global_id_x\n"
+  bytes_push bad_i64_c "  if i < n; out[i] = i + 5000000000; end\n"
+  bytes_push bad_i64_c "end\n"
+  u_i64c:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_i64c (bytes_ptr bad_i64_c) (bytes_len bad_i64_c)) 1
+  assert_eq (ultra_emit_wgsl_module u_i64c wgsl err) 0
+  assert_eq (_wt_has err "i64" 3) 1
+
+  // 5. Rejects sub-32-bit storage buffer `u8[]` fail-closed
+  bad_u8 = bytes_new 512
+  bytes_push bad_u8 "kernel fn bad_u8 (out: u8[], n: i32) effects(read, write)\n"
+  bytes_push bad_u8 "  i = gpu_global_id_x\n"
+  bytes_push bad_u8 "  if i < n; out[i] = 1; end\n"
+  bytes_push bad_u8 "end\n"
+  u_u8:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_u8 (bytes_ptr bad_u8) (bytes_len bad_u8)) 1
+  assert_eq (ultra_emit_wgsl_module u_u8 wgsl err) 0
+  assert_eq (_wt_has err "sub-32-bit" 10) 1
+
+  // 6. Rejects heap allocation (`alloc`) and host IO (`io`)
+  bad_al = bytes_new 256
+  bytes_push bad_al "fn bad_al (n: i32) -> i64 effects(read, write, alloc)\n  b = bytes_new n\n  return bytes_len b\n"
+  u_al:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_al (bytes_ptr bad_al) (bytes_len bad_al)) 1
+  assert_eq (ultra_emit_wgsl_kernel u_al "bad_al" 6 wgsl err) 0
+  assert_eq (_wt_has err "alloc" 5) 1
+
+  bad_io = bytes_new 256
+  bytes_push bad_io "fn bad_io () -> i64 effects(read, io)\n  io_write 1 \"hi\"\n  return 0\n"
+  u_io:UltraEnv = ultra_new
+  assert_eq (ultra_compile u_io (bytes_ptr bad_io) (bytes_len bad_io)) 1
+  assert_eq (ultra_emit_wgsl_kernel u_io "bad_io" 6 wgsl err) 0
+  assert_eq (_wt_has err "io" 2) 1
+
+  // --- Negative tests for `ultra_verify_wgsl` ---
+  // Empty input
+  v_empty = bytes_new 16
+  assert_eq (ultra_verify_wgsl v_empty err) 0
+
+  // Missing `@compute`
+  v_noc = bytes_new 256
+  bytes_push v_noc "@workgroup_size(64) fn k() {}\n"
+  assert_eq (ultra_verify_wgsl v_noc err) 0
+  assert_eq (_wt_has err "@compute" 8) 1
+
+  // Missing `@workgroup_size`
+  v_nowg = bytes_new 256
+  bytes_push v_nowg "@compute fn k() {}\n"
+  assert_eq (ultra_verify_wgsl v_nowg err) 0
+  assert_eq (_wt_has err "@workgroup_size" 15) 1
+
+  // Forbidden `goto`
+  v_goto = bytes_new 256
+  bytes_push v_goto "@compute @workgroup_size(64) fn k() { goto end_l; }\n"
+  assert_eq (ultra_verify_wgsl v_goto err) 0
+  assert_eq (_wt_has err "goto" 4) 1
+
+  // Forbidden `i64` / `f64` tokens
+  v_i64 = bytes_new 256
+  bytes_push v_i64 "@compute @workgroup_size(64) fn k() { var x: i64 = 0; }\n"
+  assert_eq (ultra_verify_wgsl v_i64 err) 0
+  assert_eq (_wt_has err "i64" 3) 1
+
+  v_f64 = bytes_new 256
+  bytes_push v_f64 "@compute @workgroup_size(64) fn k() { var x: f64 = 0.0; }\n"
+  assert_eq (ultra_verify_wgsl v_f64 err) 0
+  assert_eq (_wt_has err "f64" 3) 1
+
+  // Forbidden reserved `__` identifier prefix (WGSL 1.0 §3.3)
+  v_dunder = bytes_new 256
+  bytes_push v_dunder "@compute @workgroup_size(64) fn k() { var __pc: i32 = 0i; }\n"
+  assert_eq (ultra_verify_wgsl v_dunder err) 0
+  assert_eq (_wt_has err "__" 2) 1
+
+  // Duplicate `@group(0) @binding(0)`
+  v_dup = bytes_new 256
+  bytes_push v_dup "@group(0) @binding(0) var<storage, read_write> p0: array<f32>;\n"
+  bytes_push v_dup "@group(0) @binding(0) var<storage, read_write> p1: array<f32>;\n"
+  bytes_push v_dup "@compute @workgroup_size(64) fn k() {}\n"
+  assert_eq (ultra_verify_wgsl v_dup err) 0
+  assert_eq (_wt_has err "duplicate" 9) 1
+
+  // Unbalanced braces / parens
+  v_unb = bytes_new 256
+  bytes_push v_unb "@compute @workgroup_size(64) fn k() { var x: i32 = 0i;\n"
+  assert_eq (ultra_verify_wgsl v_unb err) 0
+  assert_eq (_wt_has err "unbalanced" 10) 1
+
+  v_unp = bytes_new 256
+  bytes_push v_unp "@compute @workgroup_size(64 fn k() {}\n"
+  assert_eq (ultra_verify_wgsl v_unp err) 0
+  assert_eq (_wt_has err "unbalanced" 10) 1
+
+  // Storage buffer used before `var<storage>` declaration
+  v_ubd = bytes_new 256
+  bytes_push v_ubd "@compute @workgroup_size(64) fn k() { p0[0u] = 1.0f; }\n"
+  bytes_push v_ubd "@group(0) @binding(0) var<storage, read_write> p0: array<f32>;\n"
+  assert_eq (ultra_verify_wgsl v_ubd err) 0
+  assert_eq (_wt_has err "before var<storage>" 19) 1
+
+  // Uniform args used before `var<uniform>` declaration
+  v_ubu = bytes_new 256
+  bytes_push v_ubu "@compute @workgroup_size(64) fn k() { var x: i32 = _a.s0; }\n"
+  bytes_push v_ubu "struct _args { s0: i32, _pad1: u32, _pad2: u32, _pad3: u32, };\n"
+  bytes_push v_ubu "@group(0) @binding(0) var<uniform> _a: _args;\n"
+  assert_eq (ultra_verify_wgsl v_ubu err) 0
+  assert_eq (_wt_has err "before var<uniform>" 19) 1
+end
+
+test wgsl_example_golden_byte_identity
+  // Verify checked-in `examples/wgsl_compute/vec_fma.wgsl` matches compiler output byte-for-byte.
+  golden:bytes = file_read "examples/wgsl_compute/vec_fma.wgsl" 34
+  assert (golden != 0 && (bytes_len golden) > 0)
+
+  src = bytes_new 512
+  bytes_push src "kernel fn vec_fma_f32 (out: f32[], a: f32[], b: f32[], n: i32) effects(read, write)\n"
+  bytes_push src "  i = gpu_global_id_x\n"
+  bytes_push src "  if i < n\n"
+  bytes_push src "    out[i] = (a[i] * 2.0f32) + b[i]\n"
+  bytes_push src "  end\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  emitted = bytes_new 4096
+  err = bytes_new 256
+  assert_eq (ultra_emit_wgsl_module u emitted err) 1
+  assert_eq (ultra_verify_wgsl emitted err) 1
+  assert_eq (bytes_len emitted) (bytes_len golden)
+  assert_eq (mem_eq (bytes_ptr emitted) (bytes_ptr golden) (bytes_len golden)) 1
+end
