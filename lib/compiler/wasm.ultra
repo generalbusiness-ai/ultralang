@@ -75,6 +75,8 @@ struct __UWFn
   cur_fid: i64
   extra_i64_ref: i64
   inl_budget_ref: i64
+  loc_types_ref: i64
+  loc_base_ar: i64
 end
 
 # =============================================================================
@@ -7118,7 +7120,7 @@ io __nw_emit_insn (u:UltraEnv, nw:__UWasm, cv:vec, start_pc, idx, be, c:bytes, o
             end
           end
           if ck_mask != 0
-            inlined = __nw_emit_fn_core u nw a 1 c st.ar st.extra_i64_ref ck_mask ck_vals alias_locs as_p b st
+            inlined = __nw_emit_fn_core u nw a 1 c st.loc_base_ar st.loc_types_ref ck_mask ck_vals alias_locs as_p b st
             if inlined != 0
               ptr_write_i64 st.inl_budget_ref 0 (ib_rem - 1)
             end
@@ -8582,11 +8584,602 @@ io __nw_finish_fn (wm:WasmMod, ti, extra_i64, extra_i32, body:bytes, st:__UWFn) 
   __nw_restore_heap body st
   return wasm_mod_add_func wm ti (__nw_locals extra_i64 extra_i32) body
 
+io __nw_finish_fn_locs (wm:WasmMod, ti, loc_types:bytes, body:bytes, st:__UWFn) # @effects(read,write,alloc)
+  __nw_restore_heap body st
+  return wasm_mod_add_func wm ti loc_types body
+
+io __nw_alloc_loc (st:__UWFn, vtype) # @effects(read,write,alloc)
+  lt:bytes = st.loc_types_ref
+  idx = st.loc_base_ar + (bytes_len lt)
+  bytes_push_u8 lt vtype
+  return idx
+
+# Pattern 4A (4x-unrolled pure-i32 byte-count loop) & Pattern 4B (pure-i32 filter-index loop).
+# Recognizes Mode 1.5 simple byte loops over `[h, lend)` and emits an i32 fast path guarded by
+# pointer non-null + 32-bit no-overflow bounds, returning 1 if emitted (else 0).
+io __nw_try_emit_fast_byte_loop (cv:vec, start_pc, n_insns, n_live, h, lend, live_orig:i64[], bb_start:vec, bb_eff_end:i64[], bb_of_idx:i64[], resolve_bb:i64[], new_bb:i64[], def_in_loop:i64[], ic_kind:i64[], ic_sub:i64[], ic_t_idx:i64[], ic_skip:i64[], cfold_br:i64[], body:bytes, st:__UWFn) # @effects(read,write,alloc)
+  if st.loc_types_ref == 0 || lend <= h + 1 || lend > h + 5
+    return 0
+  end
+  nl = st.nl
+  skip_p = st.insn_skip
+  tdi_p = st.tree_def_idx
+  ec_p = st.elide_const
+  kv_p = st.const_val
+  rm_p = st.remap
+  uc_p = st.use_cnt
+
+  # 1. Header block `h`: must be single active `JZ (i < len) -> lend`, falling through to `h + 1`.
+  ob_h = live_orig[h]
+  bsh = bb_start[ob_h]
+  beh = bb_eff_end[ob_h]
+  if new_bb[resolve_bb[ob_h + 1]] != h + 1
+    return 0
+  end
+  hdr_jz = -1
+  for idx in bsh..beh
+    if (ptr_read_i64 skip_p (idx << 3)) != 0; continue; end
+    if hdr_jz >= 0; return 0; end
+    hdr_jz = idx
+  end
+  if hdr_jz < 0 || cv[start_pc + (hdr_jz << 2)] != 27 || cfold_br[hdr_jz] != 0 || ic_kind[h] != 0
+    return 0
+  end
+  htgt = (cv[start_pc + (hdr_jz << 2) + 2] - start_pc) >> 2
+  htlb = if htgt >= 0 && htgt <= n_insns then new_bb[resolve_bb[bb_of_idx[htgt]]] else n_live end
+  if htlb != lend
+    return 0
+  end
+  hc = cv[start_pc + (hdr_jz << 2) + 1]
+  if hc < 0 || hc >= nl
+    return 0
+  end
+  htidx = ptr_read_i64 tdi_p (hc << 3)
+  if htidx < 0 || cv[start_pc + (htidx << 2)] != 10
+    return 0
+  end
+  iv = cv[start_pc + (htidx << 2) + 2]
+  len_sl = cv[start_pc + (htidx << 2) + 3]
+  if iv < 0 || iv >= nl || len_sl < 0 || len_sl >= nl || iv == len_sl
+    return 0
+  end
+  if (ptr_read_i64 rm_p (iv << 3)) < 0 || def_in_loop[len_sl] != 0
+    return 0
+  end
+  if (ptr_read_i64 rm_p (len_sl << 3)) < 0 && (ptr_read_i64 ec_p (len_sl << 3)) == 0
+    return 0
+  end
+
+  # Helper check for step block `b_step`: ONLY `iv = iv + 1` and `JMP h`.
+  # Collect active blocks after `h`:
+  #   Case A1 (ifconv byte-count): `h+1` (load + ifconv `n += 1`), `h+2` skipped, `h+3` (`iv += 1; JMP h`), `lend == h+4`
+  #   Case A2 (branchless byte-count): `h+1` (load + `n += (c == K)` + `iv += 1; JMP h`), `lend == h+2`
+  #   Case B  (filter-index): `h+1` (load + `JZ (c == K) -> h+3`), `h+2` (`off = k*4; store32 out off iv; k += 1`), `h+3` (`iv += 1; JMP h`), `lend == h+4`
+  if lend == h + 4 && ic_skip[h + 1] == 0 && ic_skip[h + 2] != 0 && ic_skip[h + 3] == 0 && ic_kind[h + 1] == 1 && ic_sub[h + 1] == 1
+    # Verify `h + 3` is strictly `iv = iv + 1; JMP h`.
+    ob3 = live_orig[h + 3]
+    bs3 = bb_start[ob3]
+    be3 = bb_eff_end[ob3]
+    saw_inc = 0
+    saw_jmp = 0
+    for idx in bs3..be3
+      if (ptr_read_i64 skip_p (idx << 3)) != 0; continue; end
+      pc = start_pc + (idx << 2)
+      op = cv[pc]
+      if op == 3 && saw_inc == 0 && cv[pc + 1] == iv && ((cv[pc + 2] == iv && (__nw_is_const_val st cv[pc + 3] 1) != 0) || (cv[pc + 3] == iv && (__nw_is_const_val st cv[pc + 2] 1) != 0))
+        saw_inc = 1
+      elif op == 26 && saw_inc != 0 && saw_jmp == 0
+        jtgt = (cv[pc + 2] - start_pc) >> 2
+        jtlb = if jtgt >= 0 && jtgt <= n_insns then new_bb[resolve_bb[bb_of_idx[jtgt]]] else n_live end
+        if jtlb != h; return 0; end
+        saw_jmp = 1
+      else
+        return 0
+      end
+    end
+    if saw_inc == 0 || saw_jmp == 0
+      return 0
+    end
+
+    # Verify `h + 1` is strictly: `c = ptr_read_u8/buf_get_u8(p, iv)` + `JZ (c == K)` (ifconv `n += 1`).
+    ob1 = live_orig[h + 1]
+    bs1 = bb_start[ob1]
+    be1 = bb_eff_end[ob1]
+    sargs = array i64 4
+    c_sl = -1
+    p_sl = -1
+    jz1 = -1
+    for idx in bs1..be1
+      if (ptr_read_i64 skip_p (idx << 3)) != 0; continue; end
+      pc = start_pc + (idx << 2)
+      op = cv[pc]
+      if op == 28
+        if cv[pc + 1] >= 0 && cv[pc + 1] < 4
+          sargs[cv[pc + 1]] = cv[pc + 2]
+        end
+      elif op == 45 && c_sl < 0 && (cv[pc + 2] == 31 || cv[pc + 2] == 38) && cv[pc + 3] == 2
+        p_sl = sargs[0]
+        if sargs[1] != iv; return 0; end
+        c_sl = cv[pc + 1]
+      elif op == 27 && c_sl >= 0 && jz1 < 0
+        jz1 = idx
+      else
+        return 0
+      end
+    end
+    if c_sl < 0 || p_sl < 0 || p_sl >= nl || jz1 < 0
+      return 0
+    end
+    if def_in_loop[p_sl] != 0 || (ptr_read_i64 rm_p (p_sl << 3)) < 0 || p_sl == iv || p_sl == len_sl
+      return 0
+    end
+    if (ptr_read_i64 uc_p (c_sl << 3)) != 1
+      return 0
+    end
+    cond_sl = cv[start_pc + (jz1 << 2) + 1]
+    if cond_sl < 0 || cond_sl >= nl
+      return 0
+    end
+    ctidx = ptr_read_i64 tdi_p (cond_sl << 3)
+    if ctidx < 0
+      return 0
+    end
+    cop = cv[start_pc + (ctidx << 2)]
+    if cop != 8 && cop != 9
+      return 0
+    end
+    ca = cv[start_pc + (ctidx << 2) + 2]
+    cb = cv[start_pc + (ctidx << 2) + 3]
+    k_sl = if ca == c_sl then cb elif cb == c_sl then ca else -1 end
+    if k_sl < 0 || k_sl >= nl || (ptr_read_i64 ec_p (k_sl << 3)) == 0
+      return 0
+    end
+    kval = ptr_read_i64 kv_p (k_sl << 3)
+    if kval < 0 || kval > 255
+      return 0
+    end
+    n_sl = cv[start_pc + (ic_t_idx[h + 1] << 2) + 1]
+    if n_sl < 0 || n_sl >= nl || (ptr_read_i64 rm_p (n_sl << 3)) < 0 || n_sl == iv || n_sl == p_sl || n_sl == len_sl
+      return 0
+    end
+
+    # Emit guarded 4x-unrolled pure-i32 byte-count fast path!
+    # Guard: p != 0 && (u64)p <= 0x3FFFFFFF && len > 0 && len <= 0x3FFFFFFF && iv >= 0 && iv < len
+    loc_pcur = __nw_alloc_loc st (WASM_I32)
+    loc_pend4 = __nw_alloc_loc st (WASM_I32)
+    loc_pend = __nw_alloc_loc st (WASM_I32)
+    loc_cnt = __nw_alloc_loc st (WASM_I32)
+
+    __nw_push_slot body st p_sl
+    wasm_i64_const body 1
+    wasm_i64_sub body
+    wasm_i64_const body 0x3FFFFFFE
+    wasm_i64_le_u body
+    __nw_push_slot body st len_sl
+    wasm_i64_const body 1
+    wasm_i64_sub body
+    wasm_i64_const body 0x3FFFFFFE
+    wasm_i64_le_u body
+    wasm_i32_and body
+    __nw_push_slot body st iv
+    wasm_i64_const body 0
+    wasm_i64_ge_s body
+    wasm_i32_and body
+    __nw_push_slot body st iv
+    __nw_push_slot body st len_sl
+    wasm_i64_lt_s body
+    wasm_i32_and body
+
+    wasm_if body (WASM_VOID)
+    # pcur = i32(p) + i32(iv); rem = i32(len) - i32(iv); pend = pcur + rem; pend4 = pcur + (rem & -4); cnt = 0
+    __nw_push_slot body st p_sl
+    wasm_i32_wrap_i64 body
+    __nw_push_slot body st iv
+    wasm_i32_wrap_i64 body
+    wasm_i32_add body
+    wasm_local_tee body loc_pcur
+    __nw_push_slot body st len_sl
+    wasm_i32_wrap_i64 body
+    __nw_push_slot body st iv
+    wasm_i32_wrap_i64 body
+    wasm_i32_sub body
+    wasm_local_tee body loc_cnt
+    wasm_i32_add body
+    wasm_local_set body loc_pend
+
+    wasm_local_get body loc_pcur
+    wasm_local_get body loc_cnt
+    wasm_i32_const body (-4)
+    wasm_i32_and body
+    wasm_i32_add body
+    wasm_local_set body loc_pend4
+
+    wasm_i32_const body 0
+    wasm_local_set body loc_cnt
+
+    # 4x unrolled loop using immediate offsets 0, 1, 2, 3
+    wasm_block body (WASM_VOID)
+    wasm_loop body (WASM_VOID)
+    wasm_local_get body loc_pcur
+    wasm_local_get body loc_pend4
+    wasm_i32_ge_u body
+    wasm_br_if body 1
+    wasm_local_get body loc_cnt
+    for uo in 0..4
+      wasm_local_get body loc_pcur
+      wasm_i32_load8_u body 0 uo
+      wasm_i32_const body kval
+      if cop == 8; wasm_i32_eq body; else; wasm_i32_ne body; end
+      if uo > 0
+        wasm_i32_add body
+      end
+    end
+    wasm_i32_add body
+    wasm_local_set body loc_cnt
+    wasm_local_get body loc_pcur
+    wasm_i32_const body 4
+    wasm_i32_add body
+    wasm_local_set body loc_pcur
+    wasm_br body 0
+    wasm_end body
+    wasm_end body
+
+    # Scalar tail (0..3 bytes)
+    wasm_block body (WASM_VOID)
+    wasm_loop body (WASM_VOID)
+    wasm_local_get body loc_pcur
+    wasm_local_get body loc_pend
+    wasm_i32_ge_u body
+    wasm_br_if body 1
+    wasm_local_get body loc_cnt
+    wasm_local_get body loc_pcur
+    wasm_i32_load8_u body 0 0
+    wasm_i32_const body kval
+    if cop == 8; wasm_i32_eq body; else; wasm_i32_ne body; end
+    wasm_i32_add body
+    wasm_local_set body loc_cnt
+    wasm_local_get body loc_pcur
+    wasm_i32_const body 1
+    wasm_i32_add body
+    wasm_local_set body loc_pcur
+    wasm_br body 0
+    wasm_end body
+    wasm_end body
+
+    # Write back n += cnt32 and iv = len
+    rm_n = ptr_read_i64 rm_p (n_sl << 3)
+    wasm_local_get body rm_n
+    wasm_local_get body loc_cnt
+    wasm_i64_extend_i32_u body
+    wasm_i64_add body
+    wasm_local_set body rm_n
+    __nw_push_slot body st len_sl
+    wasm_local_set body (ptr_read_i64 rm_p (iv << 3))
+    return 1
+  end
+
+  # Case B: Filter-index loop (`while iv < len { c = ptr_read_u8 p iv; if c == K { ptr_write_i32 out (k * 4) iv; k += 1 }; iv += 1 }`)
+  # Supports both 4-block (`h+1` has load+cmp) and 5-block (`h+1` has load+folded JMP -> `h+2` has cmp).
+  if (lend == h + 4 || lend == h + 5) && ic_skip[h + 1] == 0 && ic_skip[h + 2] == 0 && ic_skip[h + 3] == 0 && ic_kind[h + 1] == 0 && ic_kind[h + 2] == 0
+    is_split_cmp = if lend == h + 5 then 1 else 0 end
+    if is_split_cmp != 0 && (ic_skip[h + 4] != 0 || ic_kind[h + 3] != 0)
+      return 0
+    end
+    b_load = h + 1
+    b_cmp = if is_split_cmp != 0 then (h + 2) else (h + 1) end
+    b_body = if is_split_cmp != 0 then (h + 3) else (h + 2) end
+    b_step = if is_split_cmp != 0 then (h + 4) else (h + 3) end
+    ob_cmp = live_orig[b_cmp]
+    ob_body = live_orig[b_body]
+    ob_step = live_orig[b_step]
+    if new_bb[resolve_bb[ob_cmp + 1]] != b_body || new_bb[resolve_bb[ob_body + 1]] != b_step
+      return 0
+    end
+    # Verify `b_step` is strictly `iv = iv + 1; JMP h`.
+    bs3 = bb_start[ob_step]
+    be3 = bb_eff_end[ob_step]
+    saw_inc = 0
+    saw_jmp = 0
+    for idx in bs3..be3
+      if (ptr_read_i64 skip_p (idx << 3)) != 0; continue; end
+      pc = start_pc + (idx << 2)
+      op = cv[pc]
+      if op == 3 && saw_inc == 0 && cv[pc + 1] == iv && ((cv[pc + 2] == iv && (__nw_is_const_val st cv[pc + 3] 1) != 0) || (cv[pc + 3] == iv && (__nw_is_const_val st cv[pc + 2] 1) != 0))
+        saw_inc = 1
+      elif op == 26 && saw_inc != 0 && saw_jmp == 0
+        jtgt = (cv[pc + 2] - start_pc) >> 2
+        jtlb = if jtgt >= 0 && jtgt <= n_insns then new_bb[resolve_bb[bb_of_idx[jtgt]]] else n_live end
+        if jtlb != h; return 0; end
+        saw_jmp = 1
+      else
+        return 0
+      end
+    end
+    if saw_inc == 0 || saw_jmp == 0
+      return 0
+    end
+
+    # Verify load + `JZ (c == K) -> b_step` across `b_load` (and `b_cmp` if split by a folded branch).
+    ob_load = live_orig[b_load]
+    bs1 = bb_start[ob_load]
+    be1 = bb_eff_end[ob_load]
+    sargs = array i64 4
+    c_sl = -1
+    p_sl = -1
+    jz1 = -1
+    if is_split_cmp != 0
+      saw_fbr = 0
+      for idx in bs1..be1
+        if (ptr_read_i64 skip_p (idx << 3)) != 0; continue; end
+        pc = start_pc + (idx << 2)
+        op = cv[pc]
+        if op == 28
+          if cv[pc + 1] >= 0 && cv[pc + 1] < 4
+            sargs[cv[pc + 1]] = cv[pc + 2]
+          end
+        elif op == 45 && c_sl < 0 && (cv[pc + 2] == 31 || cv[pc + 2] == 38) && cv[pc + 3] == 2
+          p_sl = sargs[0]
+          if sargs[1] != iv; return 0; end
+          c_sl = cv[pc + 1]
+        elif op == 27 && c_sl >= 0 && cfold_br[idx] == 1 && saw_fbr == 0
+          ftgt = (cv[pc + 2] - start_pc) >> 2
+          ftlb = if ftgt >= 0 && ftgt <= n_insns then new_bb[resolve_bb[bb_of_idx[ftgt]]] else n_live end
+          if ftlb != b_cmp; return 0; end
+          saw_fbr = 1
+        else
+          return 0
+        end
+      end
+      if c_sl < 0 || saw_fbr == 0
+        return 0
+      end
+      bsc = bb_start[ob_cmp]
+      bec = bb_eff_end[ob_cmp]
+      for idx in bsc..bec
+        if (ptr_read_i64 skip_p (idx << 3)) != 0; continue; end
+        pc = start_pc + (idx << 2)
+        op = cv[pc]
+        if op == 27 && jz1 < 0 && cfold_br[idx] == 0
+          jtgt1 = (cv[pc + 2] - start_pc) >> 2
+          jtlb1 = if jtgt1 >= 0 && jtgt1 <= n_insns then new_bb[resolve_bb[bb_of_idx[jtgt1]]] else n_live end
+          if jtlb1 != b_step; return 0; end
+          jz1 = idx
+        else
+          return 0
+        end
+      end
+    else
+      for idx in bs1..be1
+        if (ptr_read_i64 skip_p (idx << 3)) != 0; continue; end
+        pc = start_pc + (idx << 2)
+        op = cv[pc]
+        if op == 28
+          if cv[pc + 1] >= 0 && cv[pc + 1] < 4
+            sargs[cv[pc + 1]] = cv[pc + 2]
+          end
+        elif op == 45 && c_sl < 0 && (cv[pc + 2] == 31 || cv[pc + 2] == 38) && cv[pc + 3] == 2
+          p_sl = sargs[0]
+          if sargs[1] != iv; return 0; end
+          c_sl = cv[pc + 1]
+        elif op == 27 && c_sl >= 0 && jz1 < 0 && cfold_br[idx] == 0
+          jtgt1 = (cv[pc + 2] - start_pc) >> 2
+          jtlb1 = if jtgt1 >= 0 && jtgt1 <= n_insns then new_bb[resolve_bb[bb_of_idx[jtgt1]]] else n_live end
+          if jtlb1 != b_step; return 0; end
+          jz1 = idx
+        else
+          return 0
+        end
+      end
+    end
+    if c_sl < 0 || p_sl < 0 || p_sl >= nl || jz1 < 0 || def_in_loop[p_sl] != 0 || (ptr_read_i64 rm_p (p_sl << 3)) < 0 || (ptr_read_i64 uc_p (c_sl << 3)) != 1
+      return 0
+    end
+    cond_sl = cv[start_pc + (jz1 << 2) + 1]
+    if cond_sl < 0 || cond_sl >= nl; return 0; end
+    ctidx = ptr_read_i64 tdi_p (cond_sl << 3)
+    if ctidx < 0; return 0; end
+    cop = cv[start_pc + (ctidx << 2)]
+    if cop != 8 && cop != 9; return 0; end
+    ca = cv[start_pc + (ctidx << 2) + 2]
+    cb = cv[start_pc + (ctidx << 2) + 3]
+    k_sl = if ca == c_sl then cb elif cb == c_sl then ca else -1 end
+    if k_sl < 0 || k_sl >= nl || (ptr_read_i64 ec_p (k_sl << 3)) == 0
+      return 0
+    end
+    kval = ptr_read_i64 kv_p (k_sl << 3)
+    if kval < 0 || kval > 255
+      return 0
+    end
+
+    # Verify `b_body` is: `off = k << 2` (or `k * 4`, possibly tree-inlined), `ptr_write_i32(out, off, iv)`, `k = k + 1`.
+    bs2 = bb_start[ob_body]
+    be2 = bb_eff_end[ob_body]
+    sargs2 = array i64 4
+    off_sl = -1
+    k_idx_sl = -1
+    out_sl = -1
+    saw_st = 0
+    saw_kinc = 0
+    for idx in bs2..be2
+      if (ptr_read_i64 skip_p (idx << 3)) != 0; continue; end
+      pc = start_pc + (idx << 2)
+      op = cv[pc]
+      if op == 28
+        if cv[pc + 1] >= 0 && cv[pc + 1] < 4
+          sargs2[cv[pc + 1]] = cv[pc + 2]
+        end
+      elif (op == 17 || op == 5) && off_sl < 0 && saw_st == 0
+        # `off = k << 2` or `off = k * 4`
+        if op == 17 && (__nw_is_const_val st cv[pc + 3] 2) != 0
+          off_sl = cv[pc + 1]
+          k_idx_sl = cv[pc + 2]
+        elif op == 5 && (__nw_is_const_val st cv[pc + 3] 4) != 0
+          off_sl = cv[pc + 1]
+          k_idx_sl = cv[pc + 2]
+        elif op == 5 && (__nw_is_const_val st cv[pc + 2] 4) != 0
+          off_sl = cv[pc + 1]
+          k_idx_sl = cv[pc + 3]
+        else
+          return 0
+        end
+      elif op == 45 && saw_st == 0 && (cv[pc + 2] == 35 || cv[pc + 2] == 42 || cv[pc + 2] == 203) && cv[pc + 3] == 3
+        out_sl = sargs2[0]
+        ost_sl = sargs2[1]
+        if sargs2[2] != iv; return 0; end
+        if off_sl >= 0
+          if ost_sl != off_sl || (ptr_read_i64 uc_p (off_sl << 3)) != 1; return 0; end
+        else
+          # Check if `ost_sl` is tree-inlined `k << 2` or `k * 4`
+          if ost_sl < 0 || ost_sl >= nl; return 0; end
+          otidx = ptr_read_i64 tdi_p (ost_sl << 3)
+          if otidx < 0; return 0; end
+          otpc = start_pc + (otidx << 2)
+          otop = cv[otpc]
+          if otop == 17 && (__nw_is_const_val st cv[otpc + 3] 2) != 0
+            k_idx_sl = cv[otpc + 2]
+          elif otop == 5 && (__nw_is_const_val st cv[otpc + 3] 4) != 0
+            k_idx_sl = cv[otpc + 2]
+          elif otop == 5 && (__nw_is_const_val st cv[otpc + 2] 4) != 0
+            k_idx_sl = cv[otpc + 3]
+          else
+            return 0
+          end
+        end
+        saw_st = 1
+      elif op == 3 && saw_st != 0 && saw_kinc == 0 && cv[pc + 1] == k_idx_sl && ((cv[pc + 2] == k_idx_sl && (__nw_is_const_val st cv[pc + 3] 1) != 0) || (cv[pc + 3] == k_idx_sl && (__nw_is_const_val st cv[pc + 2] 1) != 0))
+        saw_kinc = 1
+      else
+        return 0
+      end
+    end
+    if saw_st == 0 || saw_kinc == 0 || out_sl < 0 || out_sl >= nl || k_idx_sl < 0 || k_idx_sl >= nl
+      return 0
+    end
+    if def_in_loop[out_sl] != 0 || (ptr_read_i64 rm_p (out_sl << 3)) < 0 || (ptr_read_i64 rm_p (k_idx_sl << 3)) < 0
+      return 0
+    end
+    if k_idx_sl == iv || k_idx_sl == p_sl || k_idx_sl == out_sl || k_idx_sl == len_sl
+      return 0
+    end
+
+    # Emit guarded pure-i32 filter-index fast path!
+    loc_i32 = __nw_alloc_loc st (WASM_I32)
+    loc_pcur = __nw_alloc_loc st (WASM_I32)
+    loc_pend = __nw_alloc_loc st (WASM_I32)
+    loc_ocur = __nw_alloc_loc st (WASM_I32)
+    loc_obeg = __nw_alloc_loc st (WASM_I32)
+
+    # Guard: p in 1..0x3FFFFFFF && out in 1..0x3FFFFFFF && len in 1..0x0FFFFFFF && iv >= 0 && iv < len && k >= 0 && k <= 0x0FFFFFFF
+    __nw_push_slot body st p_sl
+    wasm_i64_const body 1
+    wasm_i64_sub body
+    wasm_i64_const body 0x3FFFFFFE
+    wasm_i64_le_u body
+    __nw_push_slot body st out_sl
+    wasm_i64_const body 1
+    wasm_i64_sub body
+    wasm_i64_const body 0x3FFFFFFE
+    wasm_i64_le_u body
+    wasm_i32_and body
+    __nw_push_slot body st len_sl
+    wasm_i64_const body 1
+    wasm_i64_sub body
+    wasm_i64_const body 0x0FFFFFFE
+    wasm_i64_le_u body
+    wasm_i32_and body
+    __nw_push_slot body st iv
+    wasm_i64_const body 0
+    wasm_i64_ge_s body
+    wasm_i32_and body
+    __nw_push_slot body st iv
+    __nw_push_slot body st len_sl
+    wasm_i64_lt_s body
+    wasm_i32_and body
+    __nw_push_slot body st k_idx_sl
+    wasm_i64_const body 0x0FFFFFFF
+    wasm_i64_le_u body
+    wasm_i32_and body
+
+    wasm_if body (WASM_VOID)
+    # Setup: i32 = i32(iv); pcur = i32(p) + i32; pend = i32(p) + i32(len); ocur = obeg = i32(out) + (i32(k) << 2)
+    __nw_push_slot body st iv
+    wasm_i32_wrap_i64 body
+    wasm_local_tee body loc_i32
+    __nw_push_slot body st p_sl
+    wasm_i32_wrap_i64 body
+    wasm_i32_add body
+    wasm_local_set body loc_pcur
+    __nw_push_slot body st p_sl
+    wasm_i32_wrap_i64 body
+    __nw_push_slot body st len_sl
+    wasm_i32_wrap_i64 body
+    wasm_i32_add body
+    wasm_local_set body loc_pend
+    __nw_push_slot body st out_sl
+    wasm_i32_wrap_i64 body
+    __nw_push_slot body st k_idx_sl
+    wasm_i32_wrap_i64 body
+    wasm_i32_const body 2
+    wasm_i32_shl body
+    wasm_i32_add body
+    wasm_local_tee body loc_obeg
+    wasm_local_set body loc_ocur
+
+    # Pure-i32 pointer-walking loop (0 i64 ops, 0 i32.wrap, 0 k<<2, 0 null checks!)
+    wasm_block body (WASM_VOID)
+    wasm_loop body (WASM_VOID)
+    wasm_local_get body loc_pcur
+    wasm_local_get body loc_pend
+    wasm_i32_ge_u body
+    wasm_br_if body 1
+    wasm_local_get body loc_pcur
+    wasm_i32_load8_u body 0 0
+    wasm_i32_const body kval
+    if cop == 8; wasm_i32_eq body; else; wasm_i32_ne body; end
+    wasm_if body (WASM_VOID)
+    wasm_local_get body loc_ocur
+    wasm_local_get body loc_i32
+    wasm_i32_store body 0 0
+    wasm_local_get body loc_ocur
+    wasm_i32_const body 4
+    wasm_i32_add body
+    wasm_local_set body loc_ocur
+    wasm_end body
+    wasm_local_get body loc_pcur
+    wasm_i32_const body 1
+    wasm_i32_add body
+    wasm_local_set body loc_pcur
+    wasm_local_get body loc_i32
+    wasm_i32_const body 1
+    wasm_i32_add body
+    wasm_local_set body loc_i32
+    wasm_br body 0
+    wasm_end body
+    wasm_end body
+
+    # Write back k += (ocur - obeg) >> 2 and iv = len
+    rm_k = ptr_read_i64 rm_p (k_idx_sl << 3)
+    wasm_local_get body rm_k
+    wasm_local_get body loc_ocur
+    wasm_local_get body loc_obeg
+    wasm_i32_sub body
+    wasm_i32_const body 2
+    wasm_i32_shr_u body
+    wasm_i64_extend_i32_u body
+    wasm_i64_add body
+    wasm_local_set body rm_k
+    __nw_push_slot body st len_sl
+    wasm_local_set body (ptr_read_i64 rm_p (iv << 3))
+    return 1
+  end
+
+  return 0
+
 io __nw_emit_fn (u:UltraEnv, nw:__UWasm, fid) # @effects(read,write,alloc,trap)
   dummy = array i64 1
-  return __nw_emit_fn_core u nw fid 0 0 0 dummy 0 dummy dummy 0 0 0
+  return __nw_emit_fn_core u nw fid 0 0 0 0 0 dummy dummy 0 0 0
 
-io __nw_emit_fn_core (u:UltraEnv, nw:__UWasm, fid, is_inline, out_body:bytes, caller_ar, caller_extra_ref:i64[], ck_mask, ck_vals:i64[], alias_locs:i64[], caller_as_p, caller_argc, caller_st:__UWFn) # @effects(read,write,alloc,trap)
+io __nw_emit_fn_core (u:UltraEnv, nw:__UWasm, fid, is_inline, out_body:bytes, caller_ar, caller_loc_types:bytes, ck_mask, ck_vals:i64[], alias_locs:i64[], caller_as_p, caller_argc, caller_st:__UWFn) # @effects(read,write,alloc,trap)
   wm:WasmMod = nw.wm
   cv:vec = u.code
   fpc:vec = u.fn_pc
@@ -8910,6 +9503,8 @@ io __nw_emit_fn_core (u:UltraEnv, nw:__UWasm, fid, is_inline, out_body:bytes, ca
   st.cur_fid = fid
   st.extra_i64_ref = 0
   st.inl_budget_ref = 0
+  st.loc_types_ref = 0
+  st.loc_base_ar = if is_inline != 0 then caller_ar else ar end
   st.ar = ar
   st.nl = nl
   st.is_wasi = nw.is_wasi
@@ -9338,6 +9933,66 @@ io __nw_emit_fn_core (u:UltraEnv, nw:__UWasm, fid, is_inline, out_body:bytes, ca
   end
 
   # ---- Pass 4.5: Dead-local compaction + Local-Slot Reuse + Hotness Sorting ----
+  # For inline calls, verify Mode 0 / Mode 1 / Mode 1.5 eligibility BEFORE mutating caller's `loc_types`.
+  if is_inline != 0 && n_live > 256
+    return 0
+  end
+  if is_inline != 0 && !(n_live == 1 && has_any_br == 0) && is_dag == 0
+    n_be_pre = vec_len be_src
+    if n_be_pre <= 0
+      return 0
+    end
+    h_pre = be_tgt[0]
+    mbe_pre = be_src[0]
+    sok_pre = 1
+    for bi in 1..n_be_pre
+      if be_tgt[bi] != h_pre
+        sok_pre = 0
+        break
+      end
+      if be_src[bi] > mbe_pre
+        mbe_pre = be_src[bi]
+      end
+    end
+    if sok_pre == 0
+      return 0
+    end
+    lend_pre = mbe_pre + 1
+    if h_pre > 0
+      for lb in 0..h_pre
+        ob = live_orig[lb]
+        bs = bb_start[ob]
+        be = bb_eff_end[ob]
+        term = 0
+        for idx in bs..be
+          pc = start_pc + (idx << 2)
+          op = cv[pc]
+          if op == 26 || op == 27
+            if op == 27 && cfold_br[idx] == 2; continue; end
+            tgt = (cv[pc + 2] - start_pc) >> 2
+            tlb = if tgt >= 0 && tgt <= n_insns then new_bb[resolve_bb[bb_of_idx[tgt]]] else n_live end
+            if tlb > h_pre && tlb < lend_pre
+              return 0
+            end
+            if op == 26 || (op == 27 && cfold_br[idx] == 1)
+              term = 1
+              break
+            end
+          elif op == 30 || (op == 45 && cv[pc + 2] == 63)
+            term = 1
+            break
+          end
+        end
+        if term == 0
+          nlb = new_bb[resolve_bb[ob + 1]]
+          if nlb > h_pre && nlb < lend_pre
+            return 0
+          end
+        end
+      end
+    end
+  end
+
   extra_i64 = 0
   if nl > ar
     extra_i64 = __nw_pass_reuse_locals cv start_pc n_live live_orig bb_start bb_eff_end st be_src be_tgt min_pred prefix_max_be is_leader same_bb_ok def_bb bb_use_idx tree_depth tree_rmem tree_mslot used_before_def
@@ -9348,27 +10003,31 @@ io __nw_emit_fn_core (u:UltraEnv, nw:__UWasm, fid, is_inline, out_body:bytes, ca
   end
   saved_caller_extra = 0
   need_init = array i64 (if ar > 0 then ar else 1 end)
+  loc_types = if is_inline != 0 then caller_loc_types else (bytes_new (extra_i64 + 16)) end
   if is_inline != 0
-    saved_caller_extra = caller_extra_ref[0]
+    saved_caller_extra = bytes_len loc_types
     base_loc = caller_ar + saved_caller_extra
     for s in ar..nl
       if remap[s] >= ar
         remap[s] = base_loc + (remap[s] - ar)
       end
     end
-    caller_extra_ref[0] = saved_caller_extra + extra_i64
+    for il in 0..extra_i64
+      bytes_push_u8 loc_types (WASM_I64)
+    end
     for s in 0..ar
       if ck_known[s] != 0 || (use_cnt[s] == 0 && def_cnt[s] == 0)
         remap[s] = -1
       elif def_cnt[s] == 0 && alias_locs[s] >= 0
         remap[s] = alias_locs[s]
       else
-        ploc = caller_ar + caller_extra_ref[0]
-        caller_extra_ref[0] = caller_extra_ref[0] + 1
+        ploc = caller_ar + (bytes_len loc_types)
+        bytes_push_u8 loc_types (WASM_I64)
         remap[s] = ploc
         need_init[s] = 1
       end
     end
+    st.loc_types_ref = loc_types
   else
     if pmask != 0
       for s in 0..ar
@@ -9382,6 +10041,9 @@ io __nw_emit_fn_core (u:UltraEnv, nw:__UWasm, fid, is_inline, out_body:bytes, ca
     if (ultra_fn_reclaims_heap u fid) != 0
       st.heap_mark_loc = ar + extra_i64
       extra_i64 += 1
+    end
+    for il in 0..extra_i64
+      bytes_push_u8 loc_types (WASM_I64)
     end
   end
   need_div_tmps = 0
@@ -9426,6 +10088,7 @@ io __nw_emit_fn_core (u:UltraEnv, nw:__UWasm, fid, is_inline, out_body:bytes, ca
   if is_inline == 0
     st.extra_i64_ref = extra_box
     st.inl_budget_ref = inl_budget
+    st.loc_types_ref = loc_types
   end
 
   # ---- Pass 5: Structured CFG emission (linear / pruned DAG / single-loop / compact or 2-level br_table) ----
@@ -9492,7 +10155,7 @@ io __nw_emit_fn_core (u:UltraEnv, nw:__UWasm, fid, is_inline, out_body:bytes, ca
       bytes_push out_body (bytes_ptr body) (bytes_len body)
       return 1
     end
-    return __nw_finish_fn wm ti extra_box[0] 0 body st
+    return __nw_finish_fn_locs wm ti loc_types body st
   end
 
   # Pre-scan exact forward branch targets for Mode 1, Mode 1.5, and Mode 2 (`n_live <= 256`).
@@ -9592,7 +10255,7 @@ io __nw_emit_fn_core (u:UltraEnv, nw:__UWasm, fid, is_inline, out_body:bytes, ca
         bytes_push out_body (bytes_ptr body) (bytes_len body)
         return 1
       end
-      return __nw_finish_fn wm ti extra_box[0] 0 body st
+      return __nw_finish_fn_locs wm ti loc_types body st
     end
 
     # Mode 1.5: Single-loop-header direct `loop` lowering — zero `$pc`, zero `br_table`!
@@ -9820,7 +10483,33 @@ io __nw_emit_fn_core (u:UltraEnv, nw:__UWasm, fid, is_inline, out_body:bytes, ca
           end
         end
 
-        if n_inv > 0 && loop_insns <= 80
+        did_fast_byte = __nw_try_emit_fast_byte_loop cv start_pc n_insns n_live h lend live_orig bb_start bb_eff_end bb_of_idx resolve_bb new_bb def_in_loop ic_kind ic_sub ic_t_idx ic_skip cfold_br body st
+        if did_fast_byte != 0
+          wasm_else body
+          st.nonnull_arr = 0
+          st.nonneg_arr = if has_ng != 0 then ng_arr else 0 end
+          st.loop_if_depth = 1
+          wasm_loop body (WASM_VOID)
+          for b in 0..iacc
+            wasm_block body (WASM_VOID)
+          end
+          for lb in h..lend
+            if ic_skip[lb] != 0
+              continue
+            end
+            if lb > h && is_tgt[lb] != 0
+              wasm_end body
+            end
+            ob = live_orig[lb]
+            nlb = new_bb[resolve_bb[ob + 1]]
+            __nw_emit_block u nw cv start_pc n_insns body lb bb_start[ob] bb_eff_end[ob] nlb bb_of_idx resolve_bb new_bb n_live n_live 0 0 0 st
+          end
+          wasm_end body
+          wasm_end body
+          st.nonnull_arr = 0
+          st.nonneg_arr = 0
+          st.loop_if_depth = 0
+        elif n_inv > 0 && loop_insns <= 80
           nn_arr = array i64 nl_sz
           for qi in 0..n_inv
             nn_arr[inv_ptrs[qi]] = 1
@@ -9921,15 +10610,15 @@ io __nw_emit_fn_core (u:UltraEnv, nw:__UWasm, fid, is_inline, out_body:bytes, ca
           bytes_push out_body (bytes_ptr body) (bytes_len body)
           return 1
         end
-        return __nw_finish_fn wm ti extra_box[0] 0 body st
+        return __nw_finish_fn_locs wm ti loc_types body st
       end
     end
 
     if is_inline != 0
-      caller_extra_ref[0] = saved_caller_extra
       return 0
     end
     st.extra_i64_ref = 0
+    st.loc_types_ref = 0
     # Mode 2: Compact minimal-dispatch `br_table` loop (`<= 256` blocks) —
     # only `{0} U {backedge targets}` in `br_table`, and only targeted blocks get `block void`!
     pc_loc = next_loc
@@ -10015,10 +10704,10 @@ io __nw_emit_fn_core (u:UltraEnv, nw:__UWasm, fid, is_inline, out_body:bytes, ca
   end
 
   if is_inline != 0
-    caller_extra_ref[0] = saved_caller_extra
     return 0
   end
   st.extra_i64_ref = 0
+  st.loc_types_ref = 0
   pc_loc = next_loc
 
   # Mode 3: O(1) 2-level `br_table` loop (> 256 blocks, 64-block groups, max nesting depth <= n_groups + 66)!
