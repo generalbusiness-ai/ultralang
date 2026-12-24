@@ -8,7 +8,7 @@
   Optional environment variables:
     ULTRA_INSTALL_DIR     Destination bin directory (default: $HOME\.local\bin)
     ULTRA_SHARE_DIR       Destination share directory (default: <prefix>\share\ultralang)
-    ULTRA_VERSION         Release tag, e.g. v0.87.0 (default: latest)
+    ULTRA_VERSION         Release tag, e.g. v0.88.0 (default: latest)
     ULTRA_REPO            GitHub repository (default: leostera/ultralang)
     ULTRA_ARCHIVE         Install from a local .tar.gz or .zip archive
     ULTRA_NO_MODIFY_PATH  Set to "1" to skip adding ULTRA_INSTALL_DIR to User PATH
