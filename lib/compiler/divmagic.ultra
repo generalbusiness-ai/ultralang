@@ -1,0 +1,164 @@
+# UltraLang Self-Hosting Compiler: Granlund-Montgomery Constant Divisor Planner
+# Computes exact 64-bit reciprocal multiply-shift parameters for positive
+# constants `1 <= d <= 2^31 - 1` (signed i64 and full-width unsigned u64,
+# handling 65-bit unsigned reciprocals via even-divisor halving or high-product
+# averaging, plus power-of-two shift/mask parameters).
+
+struct DivMagic
+  valid: i64
+  divisor: i64
+  multiplier: i64
+  shift: i64
+  is_unsigned: i64
+  halve_input: i64
+  average: i64
+end
+
+# Computes trailing-zero count for a positive power-of-two `d >= 1`.
+io _dm_ctz_pow2 (d:i64) -> i64 effects(pure)
+  s = 0
+  v = d
+  while (v & 1) == 0
+    v = v >> 1
+    s += 1
+  end
+  return s
+
+# Computes Granlund-Montgomery parameters for constant divisor `d`.
+# Supported range: `1 <= d <= 0x7FFFFFFF` (2^31 - 1).
+# `is_unsigned`: 0 for signed 64-bit truncating division, 1 for full-width u64.
+# Returns `DivMagic`:
+#   - `valid == 0`: out-of-range divisor (`d <= 0` or `d > 0x7FFFFFFF`).
+#   - `valid == 1 && multiplier == 0`: power-of-two `d == (1 << shift)` (including `d == 1`).
+#   - `valid == 1 && multiplier != 0`: reciprocal multiply-high + shift parameters.
+# Uses trap-free binary long division (zero `/` or `%` instructions) so every
+# compiler backend can call it without requiring `@effects(trap)`.
+io divmagic_plan (d:i64, is_unsigned:i64) -> DivMagic effects(write,alloc)
+  dm = alloc DivMagic
+  dm.valid = 0
+  dm.divisor = d
+  dm.multiplier = 0
+  dm.shift = 0
+  dm.is_unsigned = if is_unsigned != 0 then 1 else 0 end
+  dm.halve_input = 0
+  dm.average = 0
+  if d <= 0 || d > 0x7FFFFFFF
+    return dm
+  end
+  dm.valid = 1
+  if (d & (d - 1)) == 0
+    dm.shift = _dm_ctz_pow2 d
+    return dm
+  end
+  # Compute s = floor(log2 d) so 2^s < d < 2^(s+1) (1 <= s <= 30).
+  bits = d
+  shifts = 0
+  while bits != 0
+    bits = bits >> 1
+    shifts += 1
+  end
+  sh = shifts - 1
+  # Compute q = floor(2^(64+s) / d), r = 2^(64+s) mod d by binary long division.
+  # Invariant: 2^k = q * d + r with 0 <= r < d <= 2^31 - 1 (so r + r never overflows i64).
+  q = 0
+  r = 1
+  steps = 64 + sh
+  i = 0
+  while i < steps
+    q = q << 1
+    r = r + r
+    if r >= d
+      q += 1
+      r -= d
+    end
+    i += 1
+  end
+  halve = 0
+  avg = 0
+  # Rounding the reciprocal up adds (d - r) / (d * 2^(64+s)).
+  # For signed inputs (|x| <= 2^63), the product error is always < 1/d.
+  # Full-width unsigned inputs (x < 2^64) need 1 extra bit when (d - r) > 2^s.
+  if is_unsigned != 0 && (d - r) > (1 << sh)
+    if (d & 1) == 0
+      # floor(x / d) = floor((x >> 1) / (d >> 1)) for even d.
+      halve = 1
+      sh -= 1
+    else
+      # Retain the low 64 bits of the 65-bit multiplier and fold the implicit
+      # top bit by averaging x and the high product before shifting.
+      avg = 1
+      q = q << 1
+      if (r + r) >= d
+        q += 1
+      end
+    end
+  end
+  dm.multiplier = q + 1
+  dm.shift = sh
+  dm.halve_input = halve
+  dm.average = avg
+  return dm
+
+test divmagic_plan_boundaries_and_known_constants
+  # Out-of-range divisors rejected cleanly
+  z0 = divmagic_plan 0 0
+  assert_eq z0.valid 0
+  zn = divmagic_plan (-7) 0
+  assert_eq zn.valid 0
+  zbig = divmagic_plan 0x80000000 0
+  assert_eq zbig.valid 0
+
+  # Powers of two: multiplier == 0, shift == ctz(d)
+  p1 = divmagic_plan 1 0
+  assert_eq p1.valid 1
+  assert_eq p1.multiplier 0
+  assert_eq p1.shift 0
+  p2 = divmagic_plan 2 0
+  assert_eq p2.valid 1
+  assert_eq p2.multiplier 0
+  assert_eq p2.shift 1
+  p1024 = divmagic_plan 1024 0
+  assert_eq p1024.valid 1
+  assert_eq p1024.multiplier 0
+  assert_eq p1024.shift 10
+
+  # Classic signed divisors: 3, 5, 7, 10
+  # d=3: ceil(2^65 / 3) = 0xAAAAAAAAAAAAAAAB, shift = 1
+  m3 = divmagic_plan 3 0
+  assert_eq m3.valid 1
+  assert_eq m3.multiplier (0xAAAAAAAAAAAAAAAB)
+  assert_eq m3.shift 1
+  assert_eq m3.halve_input 0
+  assert_eq m3.average 0
+
+  # d=10: ceil(2^67 / 10) = 0xCCCCCCCCCCCCCCCD, shift = 3
+  m10 = divmagic_plan 10 0
+  assert_eq m10.valid 1
+  assert_eq m10.multiplier (0xCCCCCCCCCCCCCCCD)
+  assert_eq m10.shift 3
+  assert_eq m10.halve_input 0
+  assert_eq m10.average 0
+
+  # Full-width unsigned 65-bit odd case: d=7 needs average=1
+  # ceil(2^67 / 7) = 0x12492492492492493 -> low 64 bits = 0x2492492492492493, shift = 2, avg = 1
+  u7 = divmagic_plan 7 1
+  assert_eq u7.valid 1
+  assert_eq u7.average 1
+  assert_eq u7.halve_input 0
+  assert_eq u7.shift 2
+  assert_eq u7.multiplier (0x2492492492492493)
+
+  # Full-width unsigned 65-bit even case: d=14 needs halve_input=1 (2^67 % 14 = 2, 14 - 2 = 12 > 8)
+  u14 = divmagic_plan 14 1
+  assert_eq u14.valid 1
+  assert_eq u14.halve_input 1
+  assert_eq u14.average 0
+  assert_eq u14.shift 2
+  assert_eq u14.multiplier (0x924924924924924A)
+
+  # Max supported divisor: 2^31 - 1 = 0x7FFFFFFF
+  mmax = divmagic_plan 0x7FFFFFFF 0
+  assert_eq mmax.valid 1
+  assert_eq mmax.shift 30
+  assert_ne mmax.multiplier 0
+end
