@@ -4876,28 +4876,29 @@ io __u_parse_expr_context (c:__UComp, end_pos, min_prec, inline_stop) # @effects
       break
     end
     if op == 19
-      # Short-circuiting `&&`
+      # Short-circuiting `&&` (value context): keep JZ adjacent to lhs/rhs so CMP+JZ fuses.
       c.tpos = c.tpos + 1
       dst = __u_alloc_tmp c
-      __u_emit c 1 dst 0 0
       jz1 = __u_emit c 27 lhs 0 0
       rhs = __u_parse_expr_context c end_pos (prec + 1) inline_stop
       if c.had_err != 0; return 0; end
       jz2 = __u_emit c 27 rhs 0 0
       __u_emit c 1 dst 1 0
-      end_sc = vec_len cv
-      __u_patch_jmp c jz1 end_sc
-      __u_patch_jmp c jz2 end_sc
+      j_end = __u_emit c 26 0 0 0
+      f_pc = vec_len cv
+      __u_patch_jmp c jz1 f_pc
+      __u_patch_jmp c jz2 f_pc
+      __u_emit c 1 dst 0 0
+      __u_patch_jmp c j_end (vec_len cv)
       lhs = dst
       c.last_expr_kind = 0
       c.last_str_id = -1
       continue
     end
     if op == 20
-      # Short-circuiting `||`
+      # Short-circuiting `||` (value context): keep JZ adjacent to lhs/rhs so CMP+JZ+JMP fuses.
       c.tpos = c.tpos + 1
       dst = __u_alloc_tmp c
-      __u_emit c 1 dst 1 0
       jz1 = __u_emit c 27 lhs 0 0
       j_ok1 = __u_emit c 26 0 0 0
       __u_patch_jmp c jz1 (vec_len cv)
@@ -4907,9 +4908,12 @@ io __u_parse_expr_context (c:__UComp, end_pos, min_prec, inline_stop) # @effects
       j_ok2 = __u_emit c 26 0 0 0
       __u_patch_jmp c jz2 (vec_len cv)
       __u_emit c 1 dst 0 0
-      end_sc = vec_len cv
-      __u_patch_jmp c j_ok1 end_sc
-      __u_patch_jmp c j_ok2 end_sc
+      j_end = __u_emit c 26 0 0 0
+      t_pc = vec_len cv
+      __u_patch_jmp c j_ok1 t_pc
+      __u_patch_jmp c j_ok2 t_pc
+      __u_emit c 1 dst 1 0
+      __u_patch_jmp c j_end (vec_len cv)
       lhs = dst
       c.last_expr_kind = 0
       c.last_str_id = -1
@@ -4988,7 +4992,35 @@ io __u_patch_cf_fj (c:__UComp, depth, target_pc) # @effects(read,write)
   end
   return 0
 
-io __u_compile_cond_jump (c:__UComp, start_i, end_i, false_jumps:vec) # @effects(read,write,alloc,trap)
+io __u_invert_cmp_op (op) -> i64 # @effects(pure)
+  if op == 8; return 9; end
+  if op == 9; return 8; end
+  if op == 10; return 13; end
+  if op == 13; return 10; end
+  if op == 11; return 12; end
+  if op == 12; return 11; end
+  if op == 49; return 52; end
+  if op == 52; return 49; end
+  if op == 50; return 51; end
+  if op == 51; return 50; end
+  return 0
+
+io __u_not_covers_all (c:__UComp, s, e) -> i64 # @effects(read)
+  if s + 1 >= e || (__u_tok_kind c s) != 5 || (__u_tok_eq c s "!" 1) == 0
+    return 0
+  end
+  k = s + 1
+  while k < e && (__u_tok_kind c k) == 5 && (__u_tok_eq c k "!" 1) != 0
+    k += 1
+  end
+  if k >= e; return 0; end
+  if k + 1 == e; return 1; end
+  if (__u_tok_kind c k) == 3 && (__u_find_matching c k e 3 4) == e - 1
+    return 1
+  end
+  return 0
+
+io __u_compile_cond_jump_pol (c:__UComp, start_i, end_i, out_jumps:vec, jump_on_true) # @effects(read,write,alloc,trap)
   cv:vec = c.code
   s = start_i
   e = end_i
@@ -5017,36 +5049,61 @@ io __u_compile_cond_jump (c:__UComp, start_i, end_i, false_jumps:vec) # @effects
   end
   nor = vec_len or_pos
   if nor > 0
-    true_jmps = vec_new (nor + 1)
     seg_s = s
-    for oi in 0..nor
-      op_i = or_pos[oi]
-      next_fjs = vec_new 4
-      __u_compile_cond_jump c seg_s op_i next_fjs
+    if jump_on_true == 0
+      true_jmps = vec_new (nor + 1)
+      for oi in 0..nor
+        op_i = or_pos[oi]
+        __u_compile_cond_jump_pol c seg_s op_i true_jmps 1
+        if c.had_err != 0; return 0; end
+        seg_s = op_i + 1
+      end
+      __u_compile_cond_jump_pol c seg_s e out_jumps 0
       if c.had_err != 0; return 0; end
-      vec_push true_jmps (__u_emit c 26 0 0 0)
-      nfj = vec_len next_fjs
-      for fj_i in 0..nfj; __u_patch_jmp c next_fjs[fj_i] (vec_len cv); end
-      seg_s = op_i + 1
+      ntj = vec_len true_jmps
+      for tj_i in 0..ntj; __u_patch_jmp c true_jmps[tj_i] (vec_len cv); end
+    else
+      for oi in 0..nor
+        op_i = or_pos[oi]
+        __u_compile_cond_jump_pol c seg_s op_i out_jumps 1
+        if c.had_err != 0; return 0; end
+        seg_s = op_i + 1
+      end
+      __u_compile_cond_jump_pol c seg_s e out_jumps 1
     end
-    __u_compile_cond_jump c seg_s e false_jumps
-    if c.had_err != 0; return 0; end
-    ntj = vec_len true_jmps
-    for tj_i in 0..ntj; __u_patch_jmp c true_jmps[tj_i] (vec_len cv); end
     return 0
   end
   nand = vec_len and_pos
   if nand > 0
     seg_s = s
-    for ai in 0..nand
-      ap_i = and_pos[ai]
-      __u_compile_cond_jump c seg_s ap_i false_jumps
+    if jump_on_true == 0
+      for ai in 0..nand
+        ap_i = and_pos[ai]
+        __u_compile_cond_jump_pol c seg_s ap_i out_jumps 0
+        if c.had_err != 0; return 0; end
+        seg_s = ap_i + 1
+      end
+      __u_compile_cond_jump_pol c seg_s e out_jumps 0
+    else
+      false_jmps = vec_new (nand + 1)
+      for ai in 0..nand
+        ap_i = and_pos[ai]
+        __u_compile_cond_jump_pol c seg_s ap_i false_jmps 0
+        if c.had_err != 0; return 0; end
+        seg_s = ap_i + 1
+      end
+      __u_compile_cond_jump_pol c seg_s e out_jumps 1
       if c.had_err != 0; return 0; end
-      seg_s = ap_i + 1
+      nfj = vec_len false_jmps
+      for fj_i in 0..nfj; __u_patch_jmp c false_jmps[fj_i] (vec_len cv); end
     end
-    __u_compile_cond_jump c seg_s e false_jumps
     return 0
   end
+  if (__u_not_covers_all c s e) != 0
+    __u_compile_cond_jump_pol c (s + 1) e out_jumps (1 - jump_on_true)
+    return 0
+  end
+  prev_len = vec_len cv
   c.tpos = s
   cs = __u_parse_expr c e 1
   if c.had_err != 0; return 0; end
@@ -5054,7 +5111,27 @@ io __u_compile_cond_jump (c:__UComp, start_i, end_i, false_jumps:vec) # @effects
     __u_err c "unexpected trailing tokens in condition" 39
     return 0
   end
-  vec_push false_jumps (__u_emit c 27 cs 0 0)
+  if jump_on_true == 0
+    vec_push out_jumps (__u_emit c 27 cs 0 0)
+  else
+    cur_len = vec_len cv
+    if cur_len > prev_len
+      last_pc = cur_len - 4
+      inv_op = __u_invert_cmp_op cv[last_pc]
+      if inv_op != 0 && cv[last_pc + 1] == cs
+        cv[last_pc] = inv_op
+        vec_push out_jumps (__u_emit c 27 cs 0 0)
+        return 0
+      end
+    end
+    ns = __u_alloc_tmp c
+    __u_emit c 24 ns cs 0
+    vec_push out_jumps (__u_emit c 27 ns 0 0)
+  end
+  return 0
+
+io __u_compile_cond_jump (c:__UComp, start_i, end_i, false_jumps:vec) # @effects(read,write,alloc,trap)
+  __u_compile_cond_jump_pol c start_i end_i false_jumps 0
   return 0
 
 # ==============================================================================
@@ -7333,16 +7410,14 @@ io __u_compile_stmt (c:__UComp) # @effects(read,write,alloc,trap)
   end
 
   if (__u_tok_eq c 0 "guard" 5) != 0
-    c.tpos = 1
-    gs = __u_parse_expr c c.tcnt 1
+    pjs_g = vec_new 4
+    __u_compile_cond_jump_pol c 1 c.tcnt pjs_g 1
     if c.had_err != 0; return 0; end
-    j_ok = __u_emit c 27 gs 0 0
-    j_pass = __u_emit c 26 0 0 0
-    __u_patch_jmp c j_ok (vec_len cv)
     z0 = __u_alloc_tmp c
     __u_emit c 1 z0 0 0
     __u_emit c 30 z0 0 0
-    __u_patch_jmp c j_pass (vec_len cv)
+    npj_g = vec_len pjs_g
+    for pj_i in 0..npj_g; __u_patch_jmp c pjs_g[pj_i] (vec_len cv); end
     return 0
   end
 
@@ -7422,21 +7497,19 @@ io __u_compile_stmt (c:__UComp) # @effects(read,write,alloc,trap)
   end
 
   if (__u_tok_eq c 0 "assert" 6) != 0
-    c.tpos = 1
-    cs = __u_parse_expr c c.tcnt 1
+    pjs_a = vec_new 4
+    __u_compile_cond_jump_pol c 1 c.tcnt pjs_a 1
     if c.had_err != 0; return 0; end
-    jz = __u_emit c 27 cs 0 0
-    jok = __u_emit c 26 0 0 0
-    __u_patch_jmp c jz (vec_len cv)
     ck = __u_alloc_tmp c; __u_emit c 1 ck 1 0
     cz = __u_alloc_tmp c; __u_emit c 1 cz 0 0
     cl = __u_alloc_tmp c; __u_emit c 1 cl c.cur_line 0
     __u_emit c 28 0 ck 0
-    __u_emit c 28 1 cs 0
+    __u_emit c 28 1 cz 0
     __u_emit c 28 2 cz 0
     __u_emit c 28 3 cl 0
     t0 = __u_alloc_tmp c; __u_emit c 45 t0 63 4
-    __u_patch_jmp c jok (vec_len cv)
+    npj_a = vec_len pjs_a
+    for pj_i in 0..npj_a; __u_patch_jmp c pjs_a[pj_i] (vec_len cv); end
     return 0
   end
 
