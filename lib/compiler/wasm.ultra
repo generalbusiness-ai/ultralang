@@ -31,6 +31,7 @@ struct __UWasm
   enable_dce: i64
   active_alloc_g: i64
   has_fn_addr: i64
+  has_simd: i64
 end
 
 fn __nw_alloc_with_pre (c:bytes, nw:__UWasm, h_loc, ap_off, prev_loc, ap_loc) // @effects(read,write,alloc)
@@ -979,14 +980,15 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
     wasm_i32_const c 255
     wasm_i32_and c
     wasm_local_set c 5
-    // SIMD fast paths when n >= 16
-    wasm_local_get c 4
-    wasm_i32_const c 16
-    wasm_i32_ge_u c
-    wasm_if c (WASM_VOID)
-    wasm_local_get c 5
-    wasm_i8x16_splat c
-    wasm_local_set c 10
+    // SIMD fast paths when n >= 16 (gated on TargetDesc `has_simd`)
+    if nw.has_simd != 0
+      wasm_local_get c 4
+      wasm_i32_const c 16
+      wasm_i32_ge_u c
+      wasm_if c (WASM_VOID)
+      wasm_local_get c 5
+      wasm_i8x16_splat c
+      wasm_local_set c 10
     // 64-byte 4x-unrolled v128 loop when n >= 64
     wasm_local_get c 4
     wasm_i32_const c 64
@@ -1117,7 +1119,8 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
     wasm_end c
     wasm_end c
     wasm_end c
-    // Scalar tail (< 16 bytes)
+    end
+    // Scalar tail (< 16 bytes, or full scalar loop under wasm-mvp)
     wasm_local_get c 6
     wasm_local_get c 4
     wasm_i32_lt_u c
@@ -1144,7 +1147,7 @@ fn __nw_emit_runtime (nw:__UWasm) // @effects(read,write,alloc)
     wasm_end c
     wasm_end c
     wasm_i64_const c (-1)
-    wasm_mod_add_func wm (__nw_type_for_arity nw 3) (__nw_locals_v128 0 7 5) c
+    wasm_mod_add_func wm (__nw_type_for_arity nw 3) (if nw.has_simd != 0 then (__nw_locals_v128 0 7 5) else (__nw_locals 0 7) end) c
   end
 
   // 7: mem_find(hp, hl, np, nl) -> idx or -1
@@ -4192,16 +4195,17 @@ fn __nw_emit_runtime_map (nw:__UWasm) // @effects(read,write,alloc)
     wasm_i32_const c 255
     wasm_i32_and c
     wasm_local_set c 5
-    // 64-byte 4x-unrolled v128 loop:
+    // 64-byte 4x-unrolled v128 loop (gated on TargetDesc `has_simd`):
     // 4 x (v128.load + i8x16.eq) -> 3 x i8x16.add (each i8 lane in [-4..0])
     // -> i16x8.extadd_pairwise_i8x16_s -> i32x4.extadd_pairwise_i16x8_s -> i32x4.sub into acc
-    wasm_local_get c 4
-    wasm_i32_const c 64
-    wasm_i32_ge_u c
-    wasm_if c (WASM_VOID)
-    wasm_local_get c 5
-    wasm_i8x16_splat c
-    wasm_local_set c 10
+    if nw.has_simd != 0
+      wasm_local_get c 4
+      wasm_i32_const c 64
+      wasm_i32_ge_u c
+      wasm_if c (WASM_VOID)
+      wasm_local_get c 5
+      wasm_i8x16_splat c
+      wasm_local_set c 10
     wasm_local_get c 4
     wasm_i32_const c 64
     wasm_i32_sub c
@@ -4255,7 +4259,8 @@ fn __nw_emit_runtime_map (nw:__UWasm) // @effects(read,write,alloc)
     wasm_i32_add c
     wasm_local_set c 7
     wasm_end c
-    // Branchless scalar tail for remaining 0..63 bytes
+    end
+    // Branchless scalar tail for remaining 0..63 bytes (or full scalar loop under wasm-mvp)
     wasm_local_get c 6
     wasm_local_get c 4
     wasm_i32_lt_u c
@@ -4281,7 +4286,7 @@ fn __nw_emit_runtime_map (nw:__UWasm) // @effects(read,write,alloc)
     wasm_end c
     wasm_local_get c 7
     wasm_i64_extend_i32_u c
-    wasm_mod_add_func wm (__nw_type_for_arity nw 3) (__nw_locals_v128 0 7 2) c
+    wasm_mod_add_func wm (__nw_type_for_arity nw 3) (if nw.has_simd != 0 then (__nw_locals_v128 0 7 2) else (__nw_locals 0 7) end) c
   end
 
   return 70
@@ -11320,16 +11325,17 @@ fn __nw_export_rt_if_free (wm:WasmMod, exported, rtf:vec, name_ptr, name_len, ri
 //   `is_wasi == 0`: bare WebAssembly 1.0 library module (all user + runtime exports)
 //   `is_wasi != 0`: WASI Preview 1 CLI executable (`wasi_snapshot_preview1` imports + `_start` export)
 //   `strip_capsule != 0`: omit trailing `"ultralang"` `UPUL` source capsule custom section
-fn ultra_emit_native_wasm_opts (u:UltraEnv, is_wasi, strip_capsule) // @effects(read,write,alloc,trap)
+fn ultra_emit_native_wasm_profile (u:UltraEnv, is_wasi, strip_capsule, profile_id) // @effects(read,write,alloc,trap)
   nw = alloc __UWasm
   wm = wasm_mod_new
   nw.wm = wm
   nw.is_wasi = if is_wasi != 0 then 1 else 0 end
-  td:TargetDesc = target_desc_default (if is_wasi != 0 then 9 else 8 end)
+  td:TargetDesc = target_desc_for (if is_wasi != 0 then 9 else 8 end) profile_id
   nw.div_strategy = td.div_strategy
   nw.bounded_mod_max_k = td.bounded_mod_max_k
   nw.enable_wasm_fast_byte = td.enable_wasm_fast_byte
   nw.enable_dce = td.enable_dce
+  nw.has_simd = td.has_simd
   nw.rt_base_fid = 0
   nw.type_for_arity = vec_new 32
   tfa:vec = nw.type_for_arity
@@ -11663,6 +11669,9 @@ fn ultra_emit_native_wasm_opts (u:UltraEnv, is_wasi, strip_capsule) // @effects(
   wasm_mod_finish wm out
   return out
 
+fn ultra_emit_native_wasm_opts (u:UltraEnv, is_wasi, strip_capsule) // @effects(read,write,alloc,trap)
+  return ultra_emit_native_wasm_profile u is_wasi strip_capsule (TD_PROF_DEFAULT)
+
 fn ultra_emit_native_wasm_mode (u:UltraEnv, is_wasi) // @effects(read,write,alloc,trap)
   return ultra_emit_native_wasm_opts u is_wasi 0
 
@@ -11672,13 +11681,11 @@ fn ultra_emit_native_wasm (u:UltraEnv) // @effects(read,write,alloc,trap)
 fn ultra_emit_native_wasi (u:UltraEnv) // @effects(read,write,alloc,trap)
   return ultra_emit_native_wasm_opts u 1 0
 
-// Compiles `u` directly into a standalone WebAssembly 1.0 `.wasm` binary on disk.
-// Zero `cc`, zero external toolchain! Returns 1 on success, 0 on failure.
-fn ultra_build_native_wasm_opts (u:UltraEnv, out_p, out_l, strip_capsule) // @effects(read,write,alloc,io,trap)
+fn ultra_build_native_wasm_profile (u:UltraEnv, is_wasi, strip_capsule, profile_id, out_p, out_l) // @effects(read,write,alloc,io,trap)
   if out_p == 0 || out_l <= 0
     return 0
   end
-  wasm = ultra_emit_native_wasm_opts u 0 strip_capsule
+  wasm = ultra_emit_native_wasm_profile u is_wasi strip_capsule profile_id
   sz = bytes_len wasm
   if sz <= 0
     return 0
@@ -11691,6 +11698,11 @@ fn ultra_build_native_wasm_opts (u:UltraEnv, out_p, out_l, strip_capsule) // @ef
     return 0
   end
   return 1
+
+// Compiles `u` directly into a standalone WebAssembly 1.0 `.wasm` binary on disk.
+// Zero `cc`, zero external toolchain! Returns 1 on success, 0 on failure.
+fn ultra_build_native_wasm_opts (u:UltraEnv, out_p, out_l, strip_capsule) // @effects(read,write,alloc,io,trap)
+  return ultra_build_native_wasm_profile u 0 strip_capsule (TD_PROF_DEFAULT) out_p out_l
 
 fn ultra_build_native_wasm (u:UltraEnv, out_p, out_l) // @effects(read,write,alloc,io,trap)
   return ultra_build_native_wasm_opts u out_p out_l 0
@@ -11698,22 +11710,7 @@ fn ultra_build_native_wasm (u:UltraEnv, out_p, out_l) // @effects(read,write,all
 // Compiles `u` directly into a standalone WASI Preview 1 `.wasm` CLI executable on disk.
 // Zero `cc`, zero external toolchain! Returns 1 on success, 0 on failure.
 fn ultra_build_native_wasi_opts (u:UltraEnv, out_p, out_l, strip_capsule) // @effects(read,write,alloc,io,trap)
-  if out_p == 0 || out_l <= 0
-    return 0
-  end
-  wasm = ultra_emit_native_wasm_opts u 1 strip_capsule
-  sz = bytes_len wasm
-  if sz <= 0
-    return 0
-  end
-  if (wasm_validate_basic (bytes_ptr wasm) sz) != 1
-    return 0
-  end
-  path_remove out_p out_l
-  if (file_write out_p out_l (bytes_ptr wasm) sz) < 0
-    return 0
-  end
-  return 1
+  return ultra_build_native_wasm_profile u 1 strip_capsule (TD_PROF_DEFAULT) out_p out_l
 
 fn ultra_build_native_wasi (u:UltraEnv, out_p, out_l) // @effects(read,write,alloc,io,trap)
   return ultra_build_native_wasi_opts u out_p out_l 0
