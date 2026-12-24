@@ -3,6 +3,7 @@
 
 use ./ir
 use ./range
+use ./divmagic
 use ./lifetime
 use binfmt/macho
 use binfmt/x86_64
@@ -10531,27 +10532,91 @@ io __nx_emit_fn (u:UltraEnv, nx:__UX64, fid) # @effects(read,write,alloc,trap)
           end
         end
       elif op == 6 || op == 7
-        # Safe signed DIV/MOD: skip zero-divisor guard when `b` is proven nonzero (`is_nonzero` or nonzero const)!
-        __nx_load_into nx (X64_RCX) b cache_slot const_seen const_val const_gen reg_of_slot slot_off
-        __nx_load_into nx (X64_RAX) a cache_slot const_seen const_val const_gen reg_of_slot slot_off
-        if (b_is_c != 0 && const_val[b] != 0) || (has_mod_or_buf != 0 && b >= 0 && b < nl && is_nonzero[b] != 0)
-          x64_cqo code
-          x64_idiv_r code (X64_RCX)
-          if op == 7
-            x64_mov_rr code (X64_RAX) (X64_RDX)
+        # Constant DIV/MOD strength reduction (`1 <= d <= 2^31 - 1`), else safe signed `idiv`.
+        if b_is_c != 0 && const_val[b] > 0 && const_val[b] <= 0x7FFFFFFF
+          dv = const_val[b]
+          dm = divmagic_plan dv 0
+          a_nn = if has_mod_or_buf != 0 && a >= 0 && a < nl && is_nonneg[a] != 0 then 1 else 0 end
+          __nx_load_into nx (X64_RAX) a cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          if dm.multiplier == 0
+            sh = dm.shift
+            if sh == 0
+              if op == 7
+                __nx_zero_reg code (X64_RAX)
+              end
+            elif a_nn != 0
+              if op == 6
+                x64_shr_imm code (X64_RAX) sh
+              else
+                x64_and_ri32 code (X64_RAX) (dv - 1)
+              end
+            else
+              x64_cqo code
+              if sh <= 7
+                x64_and_ri32 code (X64_RDX) (dv - 1)
+              else
+                x64_shr_imm code (X64_RDX) (64 - sh)
+              end
+              x64_add_rr code (X64_RAX) (X64_RDX)
+              if op == 6
+                x64_sar_imm code (X64_RAX) sh
+              else
+                x64_and_ri32 code (X64_RAX) (dv - 1)
+                x64_sub_rr code (X64_RAX) (X64_RDX)
+              end
+            end
+          else
+            if a_nn != 0
+              if op == 7
+                x64_mov_rr code (X64_RCX) (X64_RAX)
+              end
+              x64_mov_ri64 code (X64_RDX) dm.multiplier
+              x64_mul_r code (X64_RDX)
+              x64_shr_imm code (X64_RDX) dm.shift
+              if op == 6
+                x64_mov_rr code (X64_RAX) (X64_RDX)
+              else
+                x64_imul_rri32 code (X64_RAX) (X64_RDX) (0 - dv)
+                x64_add_rr code (X64_RAX) (X64_RCX)
+              end
+            else
+              x64_mov_rr code (X64_RCX) (X64_RAX)
+              x64_mov_ri64 code (X64_RDX) dm.multiplier
+              x64_imul_r code (X64_RDX)
+              x64_add_rr code (X64_RDX) (X64_RCX)
+              x64_sar_imm code (X64_RDX) dm.shift
+              x64_mov_rr code (X64_RAX) (X64_RCX)
+              x64_shr_imm code (X64_RAX) 63
+              x64_add_rr code (X64_RAX) (X64_RDX)
+              if op == 7
+                x64_imul_rri32 code (X64_RAX) (X64_RAX) (0 - dv)
+                x64_add_rr code (X64_RAX) (X64_RCX)
+              end
+            end
           end
         else
-          x64_test_rr code (X64_RCX) (X64_RCX)
-          j_dz = __nx_jcc_rel8 code (X64_CC_E)
-          x64_cqo code
-          x64_idiv_r code (X64_RCX)
-          if op == 7
-            x64_mov_rr code (X64_RAX) (X64_RDX)
+          # Safe signed DIV/MOD: skip zero-divisor guard when `b` is proven nonzero (`is_nonzero` or nonzero const)!
+          __nx_load_into nx (X64_RCX) b cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          __nx_load_into nx (X64_RAX) a cache_slot const_seen const_val const_gen reg_of_slot slot_off
+          if (b_is_c != 0 && const_val[b] != 0) || (has_mod_or_buf != 0 && b >= 0 && b < nl && is_nonzero[b] != 0)
+            x64_cqo code
+            x64_idiv_r code (X64_RCX)
+            if op == 7
+              x64_mov_rr code (X64_RAX) (X64_RDX)
+            end
+          else
+            x64_test_rr code (X64_RCX) (X64_RCX)
+            j_dz = __nx_jcc_rel8 code (X64_CC_E)
+            x64_cqo code
+            x64_idiv_r code (X64_RCX)
+            if op == 7
+              x64_mov_rr code (X64_RAX) (X64_RDX)
+            end
+            j_ddone = __nx_jmp_rel8 code
+            __nx_patch_rel8 code j_dz (bytes_len code)
+            __nx_zero_reg code (X64_RAX)
+            __nx_patch_rel8 code j_ddone (bytes_len code)
           end
-          j_ddone = __nx_jmp_rel8 code
-          __nx_patch_rel8 code j_dz (bytes_len code)
-          __nx_zero_reg code (X64_RAX)
-          __nx_patch_rel8 code j_ddone (bytes_len code)
         end
         if fuse_ret != 0
           __nx_emit_ret_ex code ret_fix frameless_zero is_last_ret
