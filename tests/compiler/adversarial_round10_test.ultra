@@ -1,0 +1,192 @@
+// Adversarial Round 10 regression & stress tests:
+//   1. x86-64 MIN_I64 / -1 and MIN_I64 % -1 SIGFPE guard (runtime, const -1, is_nonzero odd, div/mod 0)
+//   2. Runtime shift counts (>=64, <0), integer overflow wraparound, and IEEE-754 f32/f64 edges
+//   3. UI Kit `__ui_format_i64` on MIN_I64 ("-9223372036854775808") and boundary ints
+//   4. UI TextField `__ui_utf8_step` / UTF-16 offset mapping on malformed & valid UTF-8
+//   5. UI ThemeTable null/negative-length guards & 70-row Grid layout stress
+//   6. Compiler `ultra_compile` fail-closed lexer/parser/checker fuzzing (malformed UTF-8, escapes, nesting, token soup)
+
+use compiler/ir
+use ui/core
+use ui/ui
+use ui/layout
+use ui/kit/display
+use ui/text/field
+use ui/tokens/theme
+
+fn __r10_div_rt (arr: i64[], n: i64) -> i64 effects(read,trap)
+  acc = 0
+  for i in 0..n
+    a = arr[i * 2]
+    b = arr[i * 2 + 1]
+    acc = acc + (a / b) + (a % b)
+  end
+  m = arr[0]
+  q_c = m / (-1)
+  r_c = m % (-1)
+  d_odd = arr[1] | 1
+  q_o = m / d_odd
+  r_o = m % d_odd
+  z = arr[4]
+  q_z = m / z
+  r_z = m % z
+  return (acc ^ q_c ^ (r_c * 3) ^ q_o ^ (r_o * 5) ^ (q_z * 7) ^ (r_z * 11))
+end
+
+fn __r10_shifts_rt (arr: i64[], n: i64) -> i64 effects(read)
+  h = 0
+  for i in 0..n
+    x = arr[i * 2]
+    s = arr[i * 2 + 1]
+    h = h * 31 + (x << s) + (x >> s)
+  end
+  return h
+end
+
+test r10_min_i64_div_mod_minus_one_and_zero_all_paths
+  arr = array i64 6
+  min64 = (-9223372036854775807) - 1
+  arr[0] = min64
+  arr[1] = -1
+  arr[2] = 42
+  arr[3] = 5
+  arr[4] = 0
+  n = (clock_ns & 0) + 2
+  // acc = (min64 + 0) + (8 + 2) = min64 + 10; q_c = min64, q_o = min64 -> q_c ^ q_o = 0; r_c=r_o=q_z=r_z=0
+  assert_eq (__r10_div_rt arr n) (min64 + 10)
+end
+
+test r10_shifts_overflow_and_ieee_float_edges
+  arr = array i64 8
+  arr[0] = 0x123456789ABCDEF0; arr[1] = 64
+  arr[2] = -987654321012345;   arr[3] = 65
+  arr[4] = 0x55AA33CC11223344; arr[5] = -1
+  arr[6] = -1;                 arr[7] = 129
+  n = (clock_ns & 0) + 4
+  assert_eq (__r10_shifts_rt arr n) (-3438651386047510098)
+
+  // IEEE-754 f64 & f32 edge invariants
+  min64 = (-9223372036854775807) - 1
+  p0 = 0.0
+  n0 = f64_from_bits min64
+  nan = f64_from_bits 0x7FF8000000000000
+  sub = f64_from_bits 1
+  assert (p0 == n0)
+  assert ((f64_bits p0) != (f64_bits n0))
+  assert (!(nan == nan))
+  assert (nan != nan)
+  assert (!(nan < 0.0) && !(nan <= 0.0) && !(nan > 0.0) && !(nan >= 0.0))
+  assert (sub > 0.0 && (sub * 2.0) > sub)
+  assert_eq (i64_from_f64 (-3.9)) (-3)
+  assert_eq (i64_from_f64 3.9) 3
+end
+
+test r10_ui_format_i64_min_i64_and_boundaries
+  b = bytes_new 32
+  min64 = (-9223372036854775807) - 1
+  assert_eq (__ui_format_i64 b min64) 20
+  assert_eq (mem_eq (bytes_ptr b) "-9223372036854775808" 20) 1
+
+  assert_eq (__ui_format_i64 b 9223372036854775807) 19
+  assert_eq (mem_eq (bytes_ptr b) "9223372036854775807" 19) 1
+
+  assert_eq (__ui_format_i64 b 0) 1
+  assert_eq (bytes_get b 0) 48
+
+  assert_eq (__ui_format_i64 b (-1)) 2
+  assert_eq (mem_eq (bytes_ptr b) "-1" 2) 1
+
+  assert_eq (__ui_format_i64 b (-1024)) 5
+  assert_eq (mem_eq (bytes_ptr b) "-1024" 5) 1
+end
+
+test r10_ui_field_utf8_utf16_malformed_and_valid
+  // Valid mixed 1/2/3/4-byte UTF-8: "A" (1) + "é" (2) + "中" (3) + "🚀" (4) + "Z" (1) = 11 bytes, 6 UTF-16 units
+  good = bytes_new 16
+  bytes_push good "A" 1
+  bytes_push_u8 good 0xC3; bytes_push_u8 good 0xA9
+  bytes_push_u8 good 0xE4; bytes_push_u8 good 0xB8; bytes_push_u8 good 0xAD
+  bytes_push_u8 good 0xF0; bytes_push_u8 good 0x9F; bytes_push_u8 good 0x9A; bytes_push_u8 good 0x80
+  bytes_push good "Z" 1
+  gp = bytes_ptr good
+  assert_eq (ui_utf8_to_utf16_off gp 11 11) 6
+  assert_eq (ui_utf16_to_utf8_off gp 11 6) 11
+  assert_eq (ui_utf16_to_utf8_off gp 11 3) 6
+
+  // Malformed 4-byte lead followed by ASCII: 0xF0 'a' 'b' 'c' -> 4 UTF-16 units (NOT 2!)
+  bad1 = bytes_new 8
+  bytes_push_u8 bad1 0xF0; bytes_push bad1 "abc" 3
+  assert_eq (ui_utf8_to_utf16_off (bytes_ptr bad1) 4 4) 4
+
+  // Overlong 0xC0 0xAF and out-of-range 0xF5 0x80 0x80 0x80 -> byte-by-byte U+FFFD
+  bad2 = bytes_new 8
+  bytes_push_u8 bad2 0xC0; bytes_push_u8 bad2 0xAF
+  assert_eq (ui_utf8_to_utf16_off (bytes_ptr bad2) 2 2) 2
+  bad3 = bytes_new 8
+  bytes_push_u8 bad3 0xF5; bytes_push_u8 bad3 0x80; bytes_push_u8 bad3 0x80; bytes_push_u8 bad3 0x80
+  assert_eq (ui_utf8_to_utf16_off (bytes_ptr bad3) 4 4) 4
+end
+
+test r10_ui_theme_table_null_guards_and_grid_70rows
+  assert_eq (ui_theme_table_get 0 "dark" 4) 0
+  tb = ui_theme_table_new
+  assert_eq (ui_theme_table_get tb 0 4) 0
+  assert_eq (ui_theme_table_get tb "dark" (-1)) 0
+
+  // 70-row Grid layout exceeds the 64-row col_w_tmp[64..127] fast array cleanly
+  u = ui_new 400 600
+  ui_begin u 400 600
+  ui_grid_begin u "g" 1 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0 2
+    for i in 0..140
+      ui_id_push_index u i
+      ui_rect u "c" 1 0 UI_SIZE_FIXED (ui_pt 40) UI_SIZE_FIXED (ui_pt 12)
+      ui_id_pop u
+    end
+  ui_grid_end u
+  ui_end u
+  decl:UiDecl = u.decl
+  assert (decl.count > 140)
+end
+
+test r10_ir_compiler_malformed_and_deep_nesting_fail_closed
+  // Malformed snippets must fail closed (return 0) with zero crashes/traps
+  bad_cases = vec_new 16
+  vec_push bad_cases "fn f() -> i64\n  s = \"unclosed"
+  vec_push bad_cases "fn f() -> i64\n  s = \"\\"
+  vec_push bad_cases "fn f() -> i64\n  s = \"{unclosed\"\n  return 0\nend"
+  vec_push bad_cases "fn f() -> i64\n  x = 0x\n  return x\nend"
+  vec_push bad_cases "fn f() -> i64 effects(bogus_eff)\n  return 0\nend"
+  vec_push bad_cases "fn f() -> i64\n  return ((((1 + 2)\nend"
+  vec_push bad_cases "fn f() -> i64\n  return 1 + + * / )\nend"
+  vec_push bad_cases "fn f() -> i64\n  return unknown_ident_xyz\nend"
+  nc = vec_len bad_cases
+  for i in 0..nc
+    s = bad_cases[i]
+    u:UltraEnv = ultra_new
+    assert_eq (ultra_compile u s (str_len s)) 0
+  end
+
+  // Deep nesting (150 nested parens) & 30 deterministic random token soups must not crash
+  bp = bytes_new 512
+  bytes_push bp "fn dp() -> i64\n  return " 24
+  for i in 0..150; bytes_push_u8 bp 40; end
+  bytes_push_u8 bp 49
+  for i in 0..150; bytes_push_u8 bp 41; end
+  bytes_push bp "\nend\n" 5
+  ud:UltraEnv = ultra_new
+  r_dp = ultra_compile ud (bytes_ptr bp) (bytes_len bp)
+  assert (r_dp == 0 || r_dp == 1)
+
+  seed = 0x123456789ABCDEF
+  toks = "fn ()->i64 end if else while for return struct + - * / % == \"a\" 123 { } [ ] : ; \n"
+  tl = str_len toks
+  for t in 0..30
+    bs = bytes_new 128
+    for j in 0..48
+      seed = seed * 6364136223846793005 + 1442695040888963407
+      bytes_push_u8 bs (ptr_read_u8 toks (((seed >> 16) & 0x7FFFFFFF) % tl))
+    end
+    us:UltraEnv = ultra_new
+    assert_eq (ultra_compile us (bytes_ptr bs) (bytes_len bs)) 0
+  end
+end
