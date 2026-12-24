@@ -223,15 +223,84 @@ export async function mountUltraUi({
     ro.observe(canvas.parentElement || canvas);
   }
 
-  function tick(now) {
+  function stepFrame(ts) {
     if (Number(ex.ui_web_damage()) !== 0) {
-      fbPtr = Number(ex.ui_web_frame(BigInt(Math.floor(now))));
+      fbPtr = Number(ex.ui_web_frame(BigInt(Math.floor(ts))));
       w = Number(ex.ui_web_width());
       h = Number(ex.ui_web_height());
       presenter.present(ex.memory, fbPtr, w, h);
       presents++;
       updateStatus();
     }
+  }
+
+  // Optional synthetic interaction script via `?script=...` (semicolon-separated):
+  //   move:x,y | down:x,y | up:x,y | click:x,y | type:text | key:Enter | wheel:dx,dy
+  const scriptParam = params.get('script');
+  if (scriptParam) {
+    let simMs = 16;
+    const flush = (dt = 16) => { simMs += dt; stepFrame(simMs); };
+    for (const raw of scriptParam.split(';')) {
+      const cmd = raw.trim();
+      if (!cmd) continue;
+      const idx = cmd.indexOf(':');
+      const op = idx >= 0 ? cmd.slice(0, idx) : cmd;
+      const arg = idx >= 0 ? cmd.slice(idx + 1) : '';
+      if (op === 'move' || op === 'down' || op === 'up' || op === 'click') {
+        const [xs, ys] = arg.split(',');
+        const x = BigInt(Math.round(Number(xs) || 0));
+        const y = BigInt(Math.round(Number(ys) || 0));
+        if (op === 'move') {
+          ex.ui_web_pointer(0n, x, y, 0n, 0n);
+          flush();
+        } else if (op === 'down') {
+          ex.ui_web_pointer(1n, x, y, 1n, 0n);
+          flush();
+        } else if (op === 'up') {
+          ex.ui_web_pointer(2n, x, y, 0n, 0n);
+          flush();
+        } else {
+          ex.ui_web_pointer(0n, x, y, 0n, 0n); flush();
+          ex.ui_web_pointer(1n, x, y, 1n, 0n); flush();
+          ex.ui_web_pointer(2n, x, y, 0n, 0n); flush();
+        }
+      } else if (op === 'type') {
+        for (let i = 0; i < arg.length; i++) {
+          const cp = BigInt(arg.charCodeAt(i));
+          ex.ui_web_key(cp, 1n, 0n);
+          ex.ui_web_key(cp, 0n, 0n);
+        }
+        flush();
+      } else if (op === 'key') {
+        const map = { Backspace: 8, Tab: 9, Enter: 13, Escape: 27, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40 };
+        const cp = map[arg] || (arg.length === 1 ? arg.charCodeAt(0) : 0);
+        if (cp) {
+          ex.ui_web_key(BigInt(cp), 1n, 0n);
+          ex.ui_web_key(BigInt(cp), 0n, 0n);
+          flush();
+        }
+      } else if (op === 'wheel') {
+        const [dxs, dys] = arg.split(',');
+        ex.ui_web_wheel(BigInt(Math.round(Number(dxs) || 0)), BigInt(Math.round(Number(dys) || 0)));
+        flush();
+      } else if (op === 'settle') {
+        // Advance clock so spring animations (e.g. rolling odometer, switch) settle cleanly
+        for (let k = 0; k < 20; k++) {
+          ex.ui_web_frame(BigInt(simMs += 32));
+        }
+        fbPtr = Number(ex.ui_web_frame(BigInt(simMs += 32)));
+        w = Number(ex.ui_web_width());
+        h = Number(ex.ui_web_height());
+        presenter.present(ex.memory, fbPtr, w, h);
+        presents++;
+        updateStatus();
+      }
+    }
+    window.__ultraUiScriptDone = true;
+  }
+
+  function tick(now) {
+    stepFrame(now);
     requestAnimationFrame(tick);
   }
   requestAnimationFrame(tick);

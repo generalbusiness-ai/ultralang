@@ -26,6 +26,9 @@ python3 -m http.server 8080 --directory examples/ui_web
 Open:
 - `http://127.0.0.1:8080/` — Canvas 2D `ImageData` blit (default)
 - `http://127.0.0.1:8080/?renderer=webgl2` — WebGL2 `texImage2D`/`texSubImage2D` fullscreen triangle blit
+- `http://127.0.0.1:8080/?script=click:142,98;type:Ship%20Wasm%20UI;key:Enter;settle;move:142,98` — optional synthetic input script (`move`, `down`, `up`, `click`, `type`, `key`, `wheel`, `settle`) for deterministic visual testing
+
+Visual captures (DPR=2 Canvas 2D dark, post-interaction dark, WebGL2 light, and native `--headless-render` parity) live under `docs/screenshots/ui_web_*.png`.
 
 ## Native Headless Parity
 
