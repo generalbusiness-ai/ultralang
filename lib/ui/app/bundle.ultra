@@ -1,12 +1,15 @@
-// UltraLang UI Toolkit: Pure-UltraLang macOS `.app` Bundle & Linux `.desktop` Packager (`ui/app/bundle`, RFD0033 M4)
+// UltraLang UI Toolkit: Pure-UltraLang macOS `.app`, Linux `.desktop` & Windows `.ico`/App Bundle Packager (`ui/app/bundle`, RFD0033 M4 / G16a)
 //
-// Zero external Python/Ruby/iconutil/Xcode dependencies:
+// Zero external Python/Ruby/iconutil/Xcode/rc.exe dependencies:
 //   - Deterministic XML-escaped `Contents/Info.plist` + `Contents/PkgInfo` (`APPL????`)
 //   - Pure-UltraLang Apple `.icns` container encoder (`icns` + `ic07`/`ic08`/`ic09`/`ic10` PNG chunk)
-//     built directly on `ui/inspect/png` + procedural `128x128` UltraLang emblem fallback icon
+//     built directly on `ui/inspect/png` + procedural `16..512` UltraLang emblem fallback icon
 //   - End-to-end macOS `.app` bundle writer (`ui_app_bundle_write`) + ad-hoc `codesign --force --sign -`
 //     + verification (`ui_app_bundle_verify_codesign`: `codesign --verify --verbose=4`)
 //   - Pure-UltraLang Linux Freedesktop `.desktop` entry + `hicolor` PNG icon writer (`ui_app_bundle_write_linux`)
+//   - Pure-UltraLang Windows `.ico` multi-resolution encoder/validator (`ui_ico_encode_*` / `ui_ico_validate`),
+//     Win10/11 side-by-side `.exe.manifest` XML (`PerMonitorV2` DPI, UTF-8, `asInvoker`), and Windows
+//     portable app bundle writer (`ui_app_bundle_write_windows`)
 
 use ui/framebuffer
 use ui/inspect/png
@@ -201,14 +204,14 @@ fn ui_icns_encode_fb (fb:UiFramebuffer, out_icns:bytes) -> i64 effects(read,writ
   return ui_icns_encode_png png tag out_icns
 end
 
-// Generate a crisp procedural `size_px x size_px` rounded-squircle UltraLang app icon (`128x128` recommended).
+// Generate a crisp procedural `size_px x size_px` rounded-squircle UltraLang app icon (`16..512`, `128` default).
 fn ui_app_bundle_default_icon (size_px:i64) -> UiFramebuffer effects(read,write,alloc,trap)
-  sz = if size_px >= 32 && size_px <= 512 then size_px else 128 end
+  sz = if size_px >= 16 && size_px <= 512 then size_px else 128 end
   fb:UiFramebuffer = ui_fb_new sz sz
   ui_fb_clear fb (ui_rgba 0 0 0 0)
   pad = sz / 12
   w = sz - pad * 2
-  rad = sz / 5
+  rad = if sz / 5 > 0 then sz / 5 else 1 end
   r2 = rad * rad
   cx = sz >> 1
   cy = sz >> 1
@@ -416,5 +419,459 @@ fn ui_app_bundle_write_linux (prefix_p:i64, prefix_l:i64, spec:UiAppBundleSpec, 
   if (ui_png_save_fb fb (bytes_ptr ip) (bytes_len ip)) != 0
     return -3
   end
+  return 0
+end
+
+// =============================================================================
+// 4. Pure-UltraLang Windows `.ico` Container Encoder & Validator (G16a)
+// =============================================================================
+
+fn __ubnd_push_le16 (out:bytes, v:i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 out (v & 255)
+  bytes_push_u8 out ((v >> 8) & 255)
+  return 0
+end
+
+fn __ubnd_push_le32 (out:bytes, v:i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 out (v & 255)
+  bytes_push_u8 out ((v >> 8) & 255)
+  bytes_push_u8 out ((v >> 16) & 255)
+  bytes_push_u8 out ((v >> 24) & 255)
+  return 0
+end
+
+fn __ubnd_read_le16 (b:bytes, off:i64) -> i64 effects(read)
+  return (b[off] & 255) | ((b[off + 1] & 255) << 8)
+end
+
+fn __ubnd_read_le32 (b:bytes, off:i64) -> i64 effects(read)
+  return (b[off] & 255) | ((b[off + 1] & 255) << 8) | ((b[off + 2] & 255) << 16) | ((b[off + 3] & 255) << 24)
+end
+
+fn __ubnd_read_be32 (b:bytes, off:i64) -> i64 effects(read)
+  return ((b[off] & 255) << 24) | ((b[off + 1] & 255) << 16) | ((b[off + 2] & 255) << 8) | (b[off + 3] & 255)
+end
+
+// Wrap a single PNG byte stream (`1..256 px` wide/tall) into a Windows `.ico` container.
+// Per Microsoft ICO specification, `256` is encoded as byte `0` in ICONDIRENTRY.
+// Returns total `.ico` byte length, or -1 on invalid arguments.
+fn ui_ico_encode_png (png_bytes:bytes, width:i64, height:i64, out_ico:bytes) -> i64 effects(read,write,alloc)
+  if png_bytes == 0 || out_ico == 0 || (bytes_len png_bytes) < 24; return -1; end
+  if width <= 0 || width > 256 || height <= 0 || height > 256; return -1; end
+  // Verify PNG signature (\x89PNG\r\n\x1a\n)
+  if (png_bytes[0] & 255) != 137 || (png_bytes[1] & 255) != 80 || (png_bytes[2] & 255) != 78 || (png_bytes[3] & 255) != 71
+    return -1
+  end
+  bytes_clear out_ico
+  plen = bytes_len png_bytes
+  bw = if width == 256 then 0 else width end
+  bh = if height == 256 then 0 else height end
+  // ICONDIR (6 bytes): Reserved=0, Type=1 (ICO), Count=1
+  __ubnd_push_le16 out_ico 0
+  __ubnd_push_le16 out_ico 1
+  __ubnd_push_le16 out_ico 1
+  // ICONDIRENTRY (16 bytes): W, H, ColorCount=0, Reserved=0, Planes=1, BitCount=32, Size, Offset=22
+  bytes_push_u8 out_ico bw
+  bytes_push_u8 out_ico bh
+  bytes_push_u8 out_ico 0
+  bytes_push_u8 out_ico 0
+  __ubnd_push_le16 out_ico 1
+  __ubnd_push_le16 out_ico 32
+  __ubnd_push_le32 out_ico plen
+  __ubnd_push_le32 out_ico 22
+  bytes_push out_ico (bytes_ptr png_bytes) plen
+  return bytes_len out_ico
+end
+
+// Encode a `UiFramebuffer` (`1..255 px`) as a classic Windows 32-bit BGRA DIB + 1-bpp AND mask payload.
+// Per Microsoft ICO specification, `biHeight = 2 * height`, pixels are bottom-up BGRA, and each AND-mask
+// row is 4-byte aligned (`((w + 31) / 32) * 4` bytes), MSB-first (`1` where alpha == 0).
+fn ui_ico_encode_dib_entry (fb:UiFramebuffer, out_dib:bytes) -> i64 effects(read,write,alloc)
+  if fb == 0 || out_dib == 0 || fb.width <= 0 || fb.width > 256 || fb.height <= 0 || fb.height > 256
+    return -1
+  end
+  bytes_clear out_dib
+  w = fb.width
+  h = fb.height
+  and_stride = ((w + 31) / 32) * 4
+  img_sz = (w * h * 4) + (and_stride * h)
+  // BITMAPINFOHEADER (40 bytes)
+  __ubnd_push_le32 out_dib 40        // biSize
+  __ubnd_push_le32 out_dib w         // biWidth
+  __ubnd_push_le32 out_dib (h * 2)   // biHeight (XOR + AND)
+  __ubnd_push_le16 out_dib 1         // biPlanes
+  __ubnd_push_le16 out_dib 32        // biBitCount
+  __ubnd_push_le32 out_dib 0         // biCompression = BI_RGB
+  __ubnd_push_le32 out_dib img_sz    // biSizeImage
+  __ubnd_push_le32 out_dib 0         // biXPelsPerMeter
+  __ubnd_push_le32 out_dib 0         // biYPelsPerMeter
+  __ubnd_push_le32 out_dib 0         // biClrUsed
+  __ubnd_push_le32 out_dib 0         // biClrImportant
+  // XOR mask: bottom-up 32-bit BGRA
+  for ry in 0..h
+    y = h - 1 - ry
+    for x in 0..w
+      px = ui_fb_get_pixel fb x y
+      bytes_push_u8 out_dib (ui_color_b px)
+      bytes_push_u8 out_dib (ui_color_g px)
+      bytes_push_u8 out_dib (ui_color_r px)
+      bytes_push_u8 out_dib (ui_color_a px)
+    end
+  end
+  // AND mask: bottom-up 1-bpp, MSB-first, 1 = transparent (alpha == 0)
+  for ry in 0..h
+    y = h - 1 - ry
+    for bx in 0..and_stride
+      mask_b = 0
+      for bit in 0..8
+        x = (bx * 8) + bit
+        if x < w
+          px = ui_fb_get_pixel fb x y
+          if (ui_color_a px) == 0
+            mask_b = mask_b | (1 << (7 - bit))
+          end
+        end
+      end
+      bytes_push_u8 out_dib mask_b
+    end
+  end
+  return bytes_len out_dib
+end
+
+// Encode a single `UiFramebuffer` (`1..256 px`) directly into a Windows `.ico` container:
+// uses classic 32-bit BGRA DIB + AND mask for `< 256 px` (100% compatible with GDI/Win32/.NET)
+// and Vista+ PNG-in-ICO for `256x256`.
+fn ui_ico_encode_fb (fb:UiFramebuffer, out_ico:bytes) -> i64 effects(read,write,alloc,trap)
+  if fb == 0 || out_ico == 0 || fb.width <= 0 || fb.width > 256 || fb.height <= 0 || fb.height > 256
+    return -1
+  end
+  fbs = vec_new 1
+  vec_push fbs fb
+  return ui_ico_encode_multi_fb fbs out_ico
+end
+
+// Encode a multi-resolution `vec<UiFramebuffer>` (`1..16` entries, each `1..256 px`)
+// into a single standard Windows multi-size `.ico` container:
+//   - `< 256 px`: uncompressed 32-bit BGRA DIB + 1-bpp AND mask (universal Win32/GDI+/.NET compat)
+//   - `256x256`:  Vista+ PNG-in-ICO (standard Explorer/Shell32/Win10/Win11 format)
+fn ui_ico_encode_multi_fb (fbs:vec, out_ico:bytes) -> i64 effects(read,write,alloc,trap)
+  if fbs == 0 || out_ico == 0; return -1; end
+  cnt = vec_len fbs
+  if cnt <= 0 || cnt > 16; return -1; end
+  payloads = vec_new cnt
+  ws = array i64 16
+  hs = array i64 16
+  for i in 0..cnt
+    fb:UiFramebuffer = fbs[i]
+    if fb == 0 || fb.width <= 0 || fb.width > 256 || fb.height <= 0 || fb.height > 256
+      return -1
+    end
+    p = bytes_new 2048
+    if fb.width == 256 && fb.height == 256
+      ui_png_encode_fb fb p
+    else
+      if (ui_ico_encode_dib_entry fb p) <= 0; return -1; end
+    end
+    if (bytes_len p) < 24; return -1; end
+    vec_push payloads p
+    ws[i] = fb.width
+    hs[i] = fb.height
+  end
+
+  bytes_clear out_ico
+  // ICONDIR (6 bytes)
+  __ubnd_push_le16 out_ico 0
+  __ubnd_push_le16 out_ico 1
+  __ubnd_push_le16 out_ico cnt
+  // ICONDIRENTRY[0..cnt] (16 bytes each)
+  cur_off = 6 + (cnt * 16)
+  for i in 0..cnt
+    p:bytes = payloads[i]
+    plen = bytes_len p
+    bw = if ws[i] == 256 then 0 else ws[i] end
+    bh = if hs[i] == 256 then 0 else hs[i] end
+    bytes_push_u8 out_ico bw
+    bytes_push_u8 out_ico bh
+    bytes_push_u8 out_ico 0
+    bytes_push_u8 out_ico 0
+    __ubnd_push_le16 out_ico 1
+    __ubnd_push_le16 out_ico 32
+    __ubnd_push_le32 out_ico plen
+    __ubnd_push_le32 out_ico cur_off
+    cur_off += plen
+  end
+  // Contiguous entry payloads
+  for i in 0..cnt
+    p:bytes = payloads[i]
+    bytes_push out_ico (bytes_ptr p) (bytes_len p)
+  end
+  return bytes_len out_ico
+end
+
+// Generate the default 4-resolution (`16x16`, `32x32`, `48x48`, `256x256`) UltraLang Windows `.ico`.
+fn ui_ico_encode_default (out_ico:bytes) -> i64 effects(read,write,alloc,trap)
+  if out_ico == 0; return -1; end
+  fbs = vec_new 4
+  vec_push fbs (ui_app_bundle_default_icon 16)
+  vec_push fbs (ui_app_bundle_default_icon 32)
+  vec_push fbs (ui_app_bundle_default_icon 48)
+  vec_push fbs (ui_app_bundle_default_icon 256)
+  return ui_ico_encode_multi_fb fbs out_ico
+end
+
+// Strict pure-UltraLang structural validator for Windows `.ico` containers.
+// Returns entry count (`>= 1`) if valid, `0` if malformed.
+fn ui_ico_validate (ico:bytes) -> i64 effects(read)
+  if ico == 0; return 0; end
+  n = bytes_len ico
+  if n < 22; return 0; end
+  resv = __ubnd_read_le16 ico 0
+  typ = __ubnd_read_le16 ico 2
+  cnt = __ubnd_read_le16 ico 4
+  if resv != 0 || typ != 1 || cnt <= 0 || cnt > 64; return 0; end
+  hdr_end = 6 + (cnt * 16)
+  if hdr_end > n; return 0; end
+  for i in 0..cnt
+    e = 6 + (i * 16)
+    planes = __ubnd_read_le16 ico (e + 4)
+    bpp = __ubnd_read_le16 ico (e + 6)
+    sz = __ubnd_read_le32 ico (e + 8)
+    off = __ubnd_read_le32 ico (e + 12)
+    if planes > 1 || bpp == 0 || sz < 24 || off < hdr_end || off + sz > n
+      return 0
+    end
+    // Reject overlapping payload ranges
+    for j in 0..i
+      ej = 6 + (j * 16)
+      szj = __ubnd_read_le32 ico (ej + 8)
+      offj = __ubnd_read_le32 ico (ej + 12)
+      if off < (offj + szj) && offj < (off + sz); return 0; end
+    end
+    // Accept PNG-in-ICO (\x89PNG\r\n\x1a\n) or classic 40-byte BITMAPINFOHEADER DIB
+    is_png = if (ico[off] & 255) == 137 && (ico[off + 1] & 255) == 80 && (ico[off + 2] & 255) == 78 && (ico[off + 3] & 255) == 71 then 1 else 0 end
+    ew_px = if (ico[e] & 255) == 0 then 256 else (ico[e] & 255) end
+    eh_px = if (ico[e + 1] & 255) == 0 then 256 else (ico[e + 1] & 255) end
+    is_dib = 0
+    if sz >= 40 && (__ubnd_read_le32 ico off) == 40
+      dw = __ubnd_read_le32 ico (off + 4)
+      dh = __ubnd_read_le32 ico (off + 8)
+      dp = __ubnd_read_le16 ico (off + 12)
+      db = __ubnd_read_le16 ico (off + 14)
+      if dw == ew_px && dh == (eh_px * 2) && dp == 1 && db > 0
+        is_dib = 1
+      end
+    end
+    if is_png == 0 && is_dib == 0; return 0; end
+  end
+  return cnt
+end
+
+fn __ubnd_push_ps_sq (out:bytes, src:bytes, sanitize_fn:i64) -> i64 effects(read,write,alloc)
+  if src == 0; return 0; end
+  n = bytes_len src
+  for i in 0..n
+    ch = src[i] & 255
+    if ch == 10 || ch == 13; continue; end
+    if sanitize_fn != 0 && (ch == 92 || ch == 47 || ch == 58 || ch == 42 || ch == 63 || ch == 34 || ch == 60 || ch == 62 || ch == 124)
+      bytes_push_u8 out 95 // '_'
+    elif ch == 39
+      bytes_push out "''" 2
+    else
+      bytes_push_u8 out ch
+    end
+  end
+  return 0
+end
+
+// =============================================================================
+// 5. Pure-UltraLang Windows Side-by-Side Manifest & App Bundle Writer (G16a)
+// =============================================================================
+
+fn __ubnd_push_win_ver4 (out:bytes, ver:bytes) -> i64 effects(read,write,alloc)
+  // Normalize "1.0" / "1.0.0" / "0.89" into 4-part Windows assembly version "A.B.C.D"
+  parts = array i64 4
+  pidx = 0
+  cur = 0
+  has_d = 0
+  if ver != 0
+    vn = bytes_len ver
+    for i in 0..vn
+      ch = ver[i] & 255
+      if ch >= 48 && ch <= 57
+        cur = cur * 10 + (ch - 48)
+        has_d = 1
+      elif ch == 46
+        if pidx < 4; parts[pidx] = if cur > 65535 then 65535 else cur end; pidx += 1; end
+        cur = 0; has_d = 0
+      end
+    end
+  end
+  if has_d != 0 && pidx < 4; parts[pidx] = if cur > 65535 then 65535 else cur end; pidx += 1; end
+  if pidx == 0; parts[0] = 1; end
+  for k in 0..4
+    if k > 0; bytes_push_u8 out 46; end
+    bytes_push_i64 out parts[k]
+  end
+  return 0
+end
+
+// Render a Windows 10/11 side-by-side application manifest (`<exec>.exe.manifest`):
+// declares `asInvoker` trustInfo, Win10/11 compatibility, Per-Monitor-V2 DPI, UTF-8 code page,
+// and longPathAware (100% pure XML, deterministic, XML-escaped).
+fn ui_app_bundle_win_manifest_xml (s:UiAppBundleSpec) -> bytes effects(read,write,alloc)
+  out = bytes_new 1536
+  if s == 0; return out; end
+  bytes_push out "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n"
+  bytes_push out "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\r\n"
+  bytes_push out "  <assemblyIdentity version=\""
+  __ubnd_push_win_ver4 out s.short_version
+  bytes_push out "\" processorArchitecture=\"*\" name=\""
+  __ubnd_push_xml_esc out s.bundle_id
+  bytes_push out "\" type=\"win32\"/>\r\n"
+  bytes_push out "  <description>"
+  __ubnd_push_xml_esc out s.name
+  bytes_push out "</description>\r\n"
+  bytes_push out "  <trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\">\r\n"
+  bytes_push out "    <security>\r\n      <requestedPrivileges>\r\n"
+  bytes_push out "        <requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\"/>\r\n"
+  bytes_push out "      </requestedPrivileges>\r\n    </security>\r\n  </trustInfo>\r\n"
+  bytes_push out "  <compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\">\r\n"
+  bytes_push out "    <application>\r\n"
+  bytes_push out "      <supportedOS Id=\"{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}\"/>\r\n"
+  bytes_push out "    </application>\r\n  </compatibility>\r\n"
+  bytes_push out "  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">\r\n"
+  bytes_push out "    <windowsSettings>\r\n"
+  if s.high_dpi != 0
+    bytes_push out "      <dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true/pm</dpiAware>\r\n"
+    bytes_push out "      <dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2</dpiAwareness>\r\n"
+  end
+  bytes_push out "      <longPathAware xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">true</longPathAware>\r\n"
+  bytes_push out "      <activeCodePage xmlns=\"http://schemas.microsoft.com/SMI/2019/WindowsSettings\">UTF-8</activeCodePage>\r\n"
+  bytes_push out "    </windowsSettings>\r\n  </application>\r\n</assembly>\r\n"
+  return out
+end
+
+fn __ubnd_exe_filename (exec_name:bytes) -> bytes effects(read,write,alloc)
+  n = bytes_len exec_name
+  out = bytes_new (n + 5)
+  bytes_push out (bytes_ptr exec_name) n
+  has_ext = 0
+  if n >= 4
+    c0 = exec_name[n - 4] & 255
+    c1 = exec_name[n - 3] & 255
+    c2 = exec_name[n - 2] & 255
+    c3 = exec_name[n - 1] & 255
+    if c0 == 46 && (c1 == 101 || c1 == 69) && (c2 == 120 || c2 == 88) && (c3 == 101 || c3 == 69)
+      has_ext = 1
+    end
+  end
+  if has_ext == 0; bytes_push out ".exe" 4; end
+  return out
+end
+
+// Write a complete Windows portable app bundle directory at `out_dir`:
+//   - `<exec_name>.exe` (copied from `spec.binary_path` if non-empty)
+//   - `<exec_name>.exe.manifest` (Win10/11 Per-Monitor-V2 DPI, UTF-8, `asInvoker`)
+//   - `<icon_name>.ico` (multi-res `.ico` from `spec.icon_fb`, `spec.icon_src_path`, or 4-size default)
+//   - `desktop.ini` (Windows Explorer folder icon & tooltip metadata)
+//   - `install-shortcut.ps1` (zero-dep PowerShell Start Menu / Desktop `.lnk` creator)
+// Returns 0 on success, negative error code on failure.
+fn ui_app_bundle_write_windows (out_dir_p:i64, out_dir_l:i64, spec:UiAppBundleSpec) -> i64 effects(read,write,alloc,io,trap)
+  if out_dir_p == 0 || out_dir_l <= 0 || spec == 0 || (bytes_len spec.exec_name) <= 0
+    return -1
+  end
+  root_dir = __ubnd_bytes out_dir_p out_dir_l
+  __ubnd_mkdir_p root_dir
+
+  exe_fn:bytes = __ubnd_exe_filename spec.exec_name
+
+  // 1. Copy Windows PE32+ executable if provided
+  if spec.binary_path != 0 && (bytes_len spec.binary_path) > 0
+    bin_b:bytes = file_read (bytes_ptr spec.binary_path) (bytes_len spec.binary_path)
+    if bin_b == 0 || (bytes_len bin_b) <= 0; return -2; end
+    dst_exe = __ubnd_join2 out_dir_p out_dir_l (bytes_ptr exe_fn) (bytes_len exe_fn)
+    if (file_write (bytes_ptr dst_exe) (bytes_len dst_exe) (bytes_ptr bin_b) (bytes_len bin_b)) != 0
+      return -3
+    end
+  end
+
+  // 2. Write `<exec_name>.exe.manifest`
+  mf_fn = bytes_new ((bytes_len exe_fn) + 10)
+  bytes_push mf_fn (bytes_ptr exe_fn) (bytes_len exe_fn)
+  bytes_push mf_fn ".manifest" 9
+  mf_p = __ubnd_join2 out_dir_p out_dir_l (bytes_ptr mf_fn) (bytes_len mf_fn)
+  mf_b:bytes = ui_app_bundle_win_manifest_xml spec
+  if (file_write (bytes_ptr mf_p) (bytes_len mf_p) (bytes_ptr mf_b) (bytes_len mf_b)) != 0
+    return -4
+  end
+
+  // 3. Write `<icon_name>.ico`
+  ico_fn = bytes_new (if spec.icon_name != 0 then ((bytes_len spec.icon_name) + 6) else 12 end)
+  if spec.icon_name != 0 && (bytes_len spec.icon_name) > 0
+    bytes_push ico_fn (bytes_ptr spec.icon_name) (bytes_len spec.icon_name)
+  else
+    bytes_push ico_fn "AppIcon" 7
+  end
+  bytes_push ico_fn ".ico" 4
+  ico_p = __ubnd_join2 out_dir_p out_dir_l (bytes_ptr ico_fn) (bytes_len ico_fn)
+  ico_b = bytes_new 8192
+  wrote_ico = 0
+  if spec.icon_fb != 0
+    if (ui_ico_encode_fb spec.icon_fb ico_b) > 0; wrote_ico = 1; end
+  elif spec.icon_src_path != 0 && (bytes_len spec.icon_src_path) > 0
+    src_b:bytes = file_read (bytes_ptr spec.icon_src_path) (bytes_len spec.icon_src_path)
+    if src_b != 0 && (bytes_len src_b) >= 24
+      if (ui_ico_validate src_b) > 0
+        bytes_push ico_b (bytes_ptr src_b) (bytes_len src_b)
+        wrote_ico = 1
+      elif (src_b[0] & 255) == 137 && (src_b[1] & 255) == 80 && (src_b[2] & 255) == 78 && (src_b[3] & 255) == 71
+        // Read PNG IHDR width & height (big-endian u32 at offsets 16 and 20)
+        pw = __ubnd_read_be32 src_b 16
+        ph = __ubnd_read_be32 src_b 20
+        if (ui_ico_encode_png src_b pw ph ico_b) > 0; wrote_ico = 1; end
+      end
+    end
+  end
+  if wrote_ico == 0
+    if (ui_ico_encode_default ico_b) <= 0; return -5; end
+  end
+  if (file_write (bytes_ptr ico_p) (bytes_len ico_p) (bytes_ptr ico_b) (bytes_len ico_b)) != 0
+    return -6
+  end
+
+  // 4. Write `desktop.ini` (Explorer folder icon + tooltip)
+  ini_b = bytes_new 256
+  bytes_push ini_b "[.ShellClassInfo]\r\nIconResource="
+  bytes_push ini_b (bytes_ptr ico_fn) (bytes_len ico_fn)
+  bytes_push ini_b ",0\r\n"
+  if spec.comment != 0 && (bytes_len spec.comment) > 0
+    bytes_push ini_b "InfoTip="
+    bytes_push ini_b (bytes_ptr spec.comment) (bytes_len spec.comment)
+    bytes_push ini_b "\r\n"
+  end
+  ini_p = __ubnd_join2 out_dir_p out_dir_l "desktop.ini" 11
+  if (file_write (bytes_ptr ini_p) (bytes_len ini_p) (bytes_ptr ini_b) (bytes_len ini_b)) != 0
+    return -7
+  end
+
+  // 5. Write `install-shortcut.ps1` (creates Start Menu / Desktop `.lnk` pointing to `.exe` + `.ico`)
+  ps_b = bytes_new 512
+  bytes_push ps_b "$ErrorActionPreference = 'Stop'\r\n"
+  bytes_push ps_b "$dir = Split-Path -Parent $MyInvocation.MyCommand.Path\r\n"
+  bytes_push ps_b "$ws = New-Object -ComObject WScript.Shell\r\n"
+  bytes_push ps_b "$lnk = Join-Path ([Environment]::GetFolderPath('Programs')) '"
+  __ubnd_push_ps_sq ps_b spec.name 1
+  bytes_push ps_b ".lnk'\r\n"
+  bytes_push ps_b "$sc = $ws.CreateShortcut($lnk)\r\n"
+  bytes_push ps_b "$sc.TargetPath = Join-Path $dir '"
+  __ubnd_push_ps_sq ps_b exe_fn 0
+  bytes_push ps_b "'\r\n$sc.WorkingDirectory = $dir\r\n$sc.IconLocation = (Join-Path $dir '"
+  __ubnd_push_ps_sq ps_b ico_fn 0
+  bytes_push ps_b "') + ',0'\r\n$sc.Save()\r\n"
+  ps_p = __ubnd_join2 out_dir_p out_dir_l "install-shortcut.ps1" 20
+  if (file_write (bytes_ptr ps_p) (bytes_len ps_p) (bytes_ptr ps_b) (bytes_len ps_b)) != 0
+    return -8
+  end
+
   return 0
 end

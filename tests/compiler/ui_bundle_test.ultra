@@ -1,8 +1,10 @@
-// UltraLang UI Toolkit: Pure-UltraLang macOS `.app` Bundle & Linux `.desktop` Tests (`tests/compiler/ui_bundle_test.ultra`)
+// UltraLang UI Toolkit: Pure-UltraLang macOS `.app`, Linux `.desktop` & Windows `.ico`/App Bundle Tests (`tests/compiler/ui_bundle_test.ultra`)
 //
 // Headless & CI safe:
 //   - Info.plist XML generation & XML entity escaping (all targets)
 //   - Pure-UltraLang Apple `.icns` container encoding (`icns` + `ic07` PNG chunk round-trip decode) (all targets)
+//   - Pure-UltraLang Windows `.ico` single & 4-res (`16/32/48/256`) encoding, PNG round-trip decode & negative validator tests (all targets)
+//   - Pure-UltraLang Windows `.exe.manifest` XML (PerMonitorV2, UTF-8, asInvoker, 4-part version) & portable app bundle layout (all targets)
 //   - Linux Freedesktop `.desktop` entry + `hicolor` PNG icon writer (all targets)
 //   - Complete `.app` bundle layout (`Info.plist`, `PkgInfo == "APPL????"`, `MacOS/<exec>`, `Resources/AppIcon.icns`)
 //   - Live macOS ad-hoc `codesign --force --sign -` + `codesign --verify --verbose=4` (on macOS only)
@@ -133,6 +135,200 @@ test ui_bundle_write_layout_linux_and_macos_codesign
     vlog = bytes_new 256
     assert_eq (ui_app_bundle_verify_codesign (bytes_ptr app_dir) (bytes_len app_dir) vlog) 0
   end
+
+  // Clean up temp test directory
+  rm_cmd = bytes_new 128
+  bytes_push rm_cmd "rm -rf " 7
+  __ubnd_push_sh_quoted rm_cmd (bytes_ptr root) (bytes_len root)
+  rm_out = bytes_new 16
+  _ = proc_exec (bytes_ptr rm_cmd) (bytes_len rm_cmd) rm_out
+end
+
+test ui_bundle_windows_ico_manifest_and_layout
+  // 1. Single-image .ico encoding: 256x256 encodes width/height as byte 0 per ICO spec
+  fb256:UiFramebuffer = ui_app_bundle_default_icon 256
+  ico1 = bytes_new 8192
+  n1 = ui_ico_encode_fb fb256 ico1
+  assert n1 > 100
+  assert_eq (ui_ico_validate ico1) 1
+  assert_eq (__ubnd_read_le16 ico1 0) 0   // idReserved
+  assert_eq (__ubnd_read_le16 ico1 2) 1   // idType = IMAGE_ICON
+  assert_eq (__ubnd_read_le16 ico1 4) 1   // idCount = 1
+  assert_eq (ico1[6] & 255) 0             // 256 -> 0
+  assert_eq (ico1[7] & 255) 0             // 256 -> 0
+  assert_eq (__ubnd_read_le16 ico1 10) 1  // wPlanes = 1
+  assert_eq (__ubnd_read_le16 ico1 12) 32 // wBitCount = 32
+  assert_eq (__ubnd_read_le32 ico1 18) 22 // dwImageOffset = 6 + 16
+
+  // Out-of-range size (>256) rejected cleanly
+  fb512:UiFramebuffer = ui_app_bundle_default_icon 512
+  bad_ico = bytes_new 64
+  assert_eq (ui_ico_encode_fb fb512 bad_ico) -1
+
+  // 2. Default 4-resolution multi-size .ico (16/32/48 32-bit BGRA DIB + AND mask, 256 PNG-in-ICO)
+  ico4 = bytes_new 32768
+  n4 = ui_ico_encode_default ico4
+  assert n4 > 15000
+  assert_eq (ui_ico_validate ico4) 4
+  exp_dims = array i64 4
+  exp_dims[0] = 16; exp_dims[1] = 32; exp_dims[2] = 48; exp_dims[3] = 256
+  for i in 0..4
+    e = 6 + (i * 16)
+    ew = ico4[e] & 255
+    eh = ico4[e + 1] & 255
+    d = exp_dims[i]
+    want_b = if d == 256 then 0 else d end
+    assert_eq ew want_b
+    assert_eq eh want_b
+    psz = __ubnd_read_le32 ico4 (e + 8)
+    poff = __ubnd_read_le32 ico4 (e + 12)
+    assert poff >= 70
+    assert (poff + psz) <= n4
+    if d == 256
+      // Vista+ PNG-in-ICO: decode embedded PNG payload & verify center/corner pixels
+      png_sub = bytes_new psz
+      bytes_push png_sub ((bytes_ptr ico4) + poff) psz
+      dec_px = bytes_new (d * d * 4)
+      dims = array i64 2
+      assert_eq (ui_png_decode_rgba png_sub dims dec_px) 1
+      assert_eq dims[0] 256
+      assert_eq dims[1] 256
+      co = (128 * 256 + 128) * 4
+      assert_eq (dec_px[co] & 255) 240
+      assert_eq (dec_px[co + 1] & 255) 248
+      assert_eq (dec_px[co + 2] & 255) 255
+      assert_eq (dec_px[co + 3] & 255) 255
+      assert_eq (dec_px[3] & 255) 0
+    else
+      // Classic 32-bit BGRA DIB + 1-bpp AND mask (universal Win32/GDI+/.NET compat)
+      assert_eq (__ubnd_read_le32 ico4 poff) 40
+      assert_eq (__ubnd_read_le32 ico4 (poff + 4)) d
+      assert_eq (__ubnd_read_le32 ico4 (poff + 8)) (d * 2)
+      assert_eq (__ubnd_read_le16 ico4 (poff + 12)) 1
+      assert_eq (__ubnd_read_le16 ico4 (poff + 14)) 32
+      // Center pixel in bottom-up BGRA XOR bitmap: row = d - 1 - (d >> 1), col = d >> 1
+      c = d >> 1
+      ry = d - 1 - c
+      co = poff + 40 + ((ry * d + c) * 4)
+      assert_eq (ico4[co] & 255) 255     // B
+      assert_eq (ico4[co + 1] & 255) 248 // G
+      assert_eq (ico4[co + 2] & 255) 240 // R
+      assert_eq (ico4[co + 3] & 255) 255 // A
+      // Top-left corner (0, 0) sits at last row (ry = d - 1) in bottom-up DIB: alpha=0, AND bit7=1
+      tl_xor = poff + 40 + (((d - 1) * d) * 4)
+      assert_eq (ico4[tl_xor + 3] & 255) 0
+      and_stride = ((d + 31) / 32) * 4
+      tl_and = poff + 40 + (d * d * 4) + ((d - 1) * and_stride)
+      assert_eq (((ico4[tl_and] & 255) >> 7) & 1) 1
+    end
+  end
+
+  // 3. Negative validator tests (fail closed on malformed ICO containers)
+  tiny = bytes_new 8; bytes_push tiny "12345678" 8
+  assert_eq (ui_ico_validate tiny) 0
+  // Bad idType (2 = CUR instead of 1 = ICO)
+  corrupt = bytes_new n4; bytes_push corrupt (bytes_ptr ico4) n4
+  corrupt[2] = 2
+  assert_eq (ui_ico_validate corrupt) 0
+  // Overlapping entry payloads rejected
+  ovl = bytes_new n4; bytes_push ovl (bytes_ptr ico4) n4
+  // Point entry 1 offset to entry 0 offset (70)
+  ovl[6 + 16 + 12] = 70; ovl[6 + 16 + 13] = 0; ovl[6 + 16 + 14] = 0; ovl[6 + 16 + 15] = 0
+  assert_eq (ui_ico_validate ovl) 0
+  // Corrupt PNG magic at entry 0 payload rejected
+  badm = bytes_new n4; bytes_push badm (bytes_ptr ico4) n4
+  badm[70] = 0
+  assert_eq (ui_ico_validate badm) 0
+
+  // 4. Windows side-by-side manifest XML generation & escaping
+  sp:UiAppBundleSpec = ui_app_bundle_spec_new "dev.ultralang.WinApp" 20 "Leo's & <Win> App" 17 "UltraWin.exe" 12
+  sp.short_version = bytes_new 8; bytes_push sp.short_version "0.89" 4
+  mf:bytes = ui_app_bundle_win_manifest_xml sp
+  mp = bytes_ptr mf; ml = bytes_len mf
+  assert ml > 700
+  // Verify zero embedded NUL bytes in XML manifest
+  for i in 0..ml; assert_ne (mf[i] & 255) 0; end
+  f_ver = 0; f_esc = 0; f_pmv2 = 0; f_utf8 = 0; f_inv = 0; f_guid = 0
+  for i in 0..ml
+    if i + 18 <= ml && (mem_eq (mp + i) "version=\"0.89.0.0\"" 18) != 0; f_ver = 1; end
+    if i + 29 <= ml && (mem_eq (mp + i) "Leo&apos;s &amp; &lt;Win&gt; " 29) != 0; f_esc = 1; end
+    if i + 12 <= ml && (mem_eq (mp + i) "PerMonitorV2" 12) != 0; f_pmv2 = 1; end
+    if i + 21 <= ml && (mem_eq (mp + i) ">UTF-8</activeCodePage" 21) != 0; f_utf8 = 1; end
+    if i + 17 <= ml && (mem_eq (mp + i) "level=\"asInvoker\"" 17) != 0; f_inv = 1; end
+    if i + 38 <= ml && (mem_eq (mp + i) "{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" 38) != 0; f_guid = 1; end
+  end
+  assert_eq f_ver 1
+  assert_eq f_esc 1
+  assert_eq f_pmv2 1
+  assert_eq f_utf8 1
+  assert_eq f_inv 1
+  assert_eq f_guid 1
+
+  // high_dpi = 0 omits PerMonitorV2
+  sp.high_dpi = 0
+  mf_lo:bytes = ui_app_bundle_win_manifest_xml sp
+  mlo_p = bytes_ptr mf_lo; mlo_l = bytes_len mf_lo
+  has_pmv2_lo = 0
+  for i in 0..mlo_l
+    if i + 12 <= mlo_l && (mem_eq (mlo_p + i) "PerMonitorV2" 12) != 0; has_pmv2_lo = 1; end
+  end
+  assert_eq has_pmv2_lo 0
+  sp.high_dpi = 1
+
+  // 5. End-to-end Windows portable app bundle writer layout + no double `.exe.exe` + PS quote escaping
+  ts = clock_ns
+  root = bytes_new 96
+  bytes_push root "/tmp/ul_win_bnd_" 16
+  for k in 0..8
+    nib = (ts >> (k * 4)) & 15
+    bytes_push_u8 root (if nib < 10 then (48 + nib) else (87 + nib) end)
+  end
+  _ = dir_create (bytes_ptr root) (bytes_len root)
+
+  // Write dummy PE bytes as source binary
+  fake_bin = bytes_new 128
+  bytes_push fake_bin (bytes_ptr root) (bytes_len root)
+  bytes_push fake_bin "/src.exe" 8
+  stub_b = bytes_new 16
+  bytes_push stub_b "MZ" 2; bytes_push_u8 stub_b 144; bytes_push_u8 stub_b 0; bytes_push stub_b "PE_STUB" 7
+  assert_eq (file_write (bytes_ptr fake_bin) (bytes_len fake_bin) (bytes_ptr stub_b) (bytes_len stub_b)) 0
+  bytes_push sp.binary_path (bytes_ptr fake_bin) (bytes_len fake_bin)
+
+  win_out = bytes_new 128
+  bytes_push win_out (bytes_ptr root) (bytes_len root)
+  bytes_push win_out "/UltraWin" 9
+  assert_eq (ui_app_bundle_write_windows (bytes_ptr win_out) (bytes_len win_out) sp) 0
+
+  // Verify UltraWin.exe (not UltraWin.exe.exe), UltraWin.exe.manifest, AppIcon.ico, desktop.ini, install-shortcut.ps1
+  exe_p = bytes_new 160; bytes_push exe_p (bytes_ptr win_out) (bytes_len win_out); bytes_push exe_p "/UltraWin.exe" 13
+  exe_b:bytes = file_read (bytes_ptr exe_p) (bytes_len exe_p)
+  assert_eq (bytes_len exe_b) 11
+  assert (mem_eq (bytes_ptr exe_b) "MZ" 2) != 0
+
+  mf_p = bytes_new 160; bytes_push mf_p (bytes_ptr win_out) (bytes_len win_out); bytes_push mf_p "/UltraWin.exe.manifest" 22
+  assert (path_stat (bytes_ptr mf_p) (bytes_len mf_p)) > 700
+
+  ico_p = bytes_new 160; bytes_push ico_p (bytes_ptr win_out) (bytes_len win_out); bytes_push ico_p "/AppIcon.ico" 12
+  ico_disk:bytes = file_read (bytes_ptr ico_p) (bytes_len ico_p)
+  assert_eq (ui_ico_validate ico_disk) 4
+
+  ini_p = bytes_new 160; bytes_push ini_p (bytes_ptr win_out) (bytes_len win_out); bytes_push ini_p "/desktop.ini" 12
+  ini_b:bytes = file_read (bytes_ptr ini_p) (bytes_len ini_p)
+  assert (bytes_len ini_b) > 40
+  assert (mem_eq (bytes_ptr ini_b) "[.ShellClassInfo]\r\n" 19) != 0
+  for i in 0..(bytes_len ini_b); assert_ne (ini_b[i] & 255) 0; end
+
+  ps_p = bytes_new 160; bytes_push ps_p (bytes_ptr win_out) (bytes_len win_out); bytes_push ps_p "/install-shortcut.ps1" 21
+  ps_b:bytes = file_read (bytes_ptr ps_p) (bytes_len ps_p)
+  assert (bytes_len ps_b) > 150
+  for i in 0..(bytes_len ps_b); assert_ne (ps_b[i] & 255) 0; end
+  // Verify single-quote escaped as '' and `<`/`>` sanitized to `_` in `.lnk` filename
+  psp = bytes_ptr ps_b; psl = bytes_len ps_b
+  f_ps_esc = 0
+  for i in 0..psl
+    if i + 20 <= psl && (mem_eq (psp + i) "Leo''s & _Win_ App.l" 20) != 0; f_ps_esc = 1; end
+  end
+  assert_eq f_ps_esc 1
 
   // Clean up temp test directory
   rm_cmd = bytes_new 128
