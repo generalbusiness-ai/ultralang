@@ -1,0 +1,230 @@
+// Phase 1 regression tests for RFD0036: First-Class Safety-Carrying Typed Pointers (`ptr T` / `ptr? T`).
+use compiler/ir
+use compiler/range
+
+struct C TpNode
+  val: i32
+  pad: i32
+  next: ptr? TpNode
+  handle: ptr? void
+end
+
+fn _tp_sum_i64 (p: ptr i64, n) -> i64 effects(read)
+  s = 0
+  for i in 0..n
+    s += p[i]
+  end
+  return s
+
+fn _tp_fill_u8 (dst: ptr u8, n, seed) -> i64 effects(read,write)
+  for i in 0..n
+    dst[i] = (i * 7 + seed) & 255
+  end
+  return n
+
+fn _tp_sum_u16 (p: ptr u16, n) -> i64 effects(read)
+  s = 0
+  for i in 0..n
+    s += p[i]
+  end
+  return s
+
+fn _tp_sum_f32 (p: ptr f32, n) -> f64 effects(read)
+  acc: f64 = 0.0
+  for i in 0..n
+    acc = acc + (f64_from_f32 p[i])
+  end
+  return acc
+
+fn _tp_maybe_first (p: ptr? i64) -> i64 effects(read)
+  if p == 0
+    return -1
+  end
+  // Early-return narrowed `p` from `ptr? i64` to `ptr i64`!
+  return p[0]
+
+fn _tp_maybe_else (p: ptr? i64) -> i64 effects(read)
+  if p == 0
+    return -2
+  else
+    return p[0] + 1
+  end
+
+fn _tp_walk_nodes (head: ptr? TpNode) -> i64 effects(read)
+  s = 0
+  cur: ptr? TpNode = head
+  while cur != 0
+    s += cur.val
+    cur = cur.next
+  end
+  return s
+
+fn _tp_accept_void (h: ptr? void) -> i64 effects(pure)
+  return if h != 0 then 1 else 0 end
+
+fn _tp_tbaa_mix (dst: ptr u8, src: ptr i64, n) -> i64 effects(read,write)
+  acc = 0
+  for i in 0..n
+    dst[i] = i & 255
+    acc += src[0]
+  end
+  return acc
+
+fn _tp_must_reject (src: bytes) effects(read,write,alloc,io,trap)
+  u: UltraEnv = ultra_new
+  ok = ultra_compile u (bytes_ptr src) (bytes_len src)
+  assert_eq ok 0
+
+test typed_ptr_primitives_and_ptr_add
+  v = vec_new 16
+  for i in 0..16; vec_push v (i * 10 + 1); end
+  pi: ptr i64 = vec_ptr v
+  assert_eq (_tp_sum_i64 pi 16) 1216
+  p4 = ptr_add pi 4
+  assert_eq p4[0] 41
+  assert_eq p4[2] 61
+  p4[1] = 999
+  assert_eq pi[5] 999
+
+  b = bytes_new 32
+  for i in 0..32; bytes_push_u8 b 0; end
+  pu: ptr u8 = bytes_ptr b
+  _ = _tp_fill_u8 pu 32 5
+  assert_eq pu[0] 5
+  assert_eq pu[1] 12
+  assert_eq (bytes_get b 31) ((31 * 7 + 5) & 255)
+
+  // Typed u16 and f32 arrays flowing into `ptr u16` / `ptr f32`
+  a16 = array u16 4
+  p16: ptr u16 = a16
+  p16[0] = 100; p16[1] = 200; p16[2] = 300; p16[3] = 400
+  assert_eq (_tp_sum_u16 p16 4) 1000
+
+  af = array f32 4
+  pf: ptr f32 = af
+  pf[0] = 1.5f32; pf[1] = 2.5f32; pf[2] = 3.0f32; pf[3] = 4.0f32
+  assert_eq (i64_from_f64 (_tp_sum_f32 pf 4)) 11
+
+test typed_ptr_struct_c_linked_list_and_void_interop
+  // `struct C` pointer fields (`next: ptr? TpNode`, `handle: ptr? void`) with ZERO casts!
+  n2 = alloc TpNode
+  n2.val = 30
+  n2.next = 0
+  n2.handle = 0
+
+  n1 = alloc TpNode
+  n1.val = 12
+  n1.next = n2
+  n1.handle = n2
+
+  assert_eq (_tp_walk_nodes n1) 42
+  assert_eq (_tp_walk_nodes 0) 0
+  assert_eq (_tp_accept_void n1) 1
+  assert_eq (_tp_accept_void 0) 0
+
+  // Struct pointer array indexing: `arr[i].field`
+  buf = bytes_new 64
+  for i in 0..64; bytes_push_u8 buf 0; end
+  arr: ptr TpNode = buf
+  arr[0].val = 7
+  arr[1].val = 19
+  assert_eq arr[0].val 7
+  assert_eq arr[1].val 19
+
+test typed_ptr_null_narrowing_and_mem_interop
+  v = vec_new 4
+  vec_push v 77
+  pv: ptr i64 = vec_as_ptr v
+  assert_eq (_tp_maybe_first pv) 77
+  assert_eq (_tp_maybe_first 0) (-1)
+  assert_eq (_tp_maybe_else pv) 78
+  assert_eq (_tp_maybe_else 0) (-2)
+
+  // `assert (p != 0)` narrowing + native `mem_copy` / `mem_set` / `mem_eq` on `ptr u8`
+  b1 = bytes_new 16
+  b2 = bytes_new 16
+  for i in 0..16; bytes_push_u8 b1 (i + 1); bytes_push_u8 b2 0; end
+  p1: ptr u8 = bytes_as_ptr b1
+  p2: ptr? u8 = bytes_as_ptr b2
+  assert (p2 != 0)
+  mem_copy p2 p1 16
+  assert_eq (mem_eq p2 p1 16) 1
+  mem_set p2 0x33 16
+  assert_eq p2[0] 0x33
+  assert_eq p2[15] 0x33
+
+test typed_ptr_tbaa_licm_and_ptr_cast_taint
+  // Clean `ptr u8` + `ptr i64` stays TBAA-safe (`fn_tbaa_unsafe == 0`)
+  s_ok = bytes_new 256
+  bytes_push s_ok "fn mix (d: ptr u8, s: ptr i64, n) -> i64 effects(read,write)\n"
+  bytes_push s_ok "  a = 0\n  for i in 0..n; d[i] = i & 255; a += s[0]; end\n  return a\n"
+  u1: UltraEnv = ultra_new
+  assert_eq (ultra_compile u1 (bytes_ptr s_ok) (bytes_len s_ok)) 1
+  tu1: vec = u1.fn_tbaa_unsafe
+  assert_eq tu1[0] 0
+
+  // Runtime correctness of TBAA-hoisted mix
+  d = array u8 16
+  s = array i64 4
+  s[0] = 11
+  assert_eq (_tp_tbaa_mix d s 16) 176
+
+  // Explicit `ptr_cast` taints `fn_tbaa_unsafe` fail-closed!
+  s_cast = bytes_new 256
+  bytes_push s_cast "fn pun (d: ptr u8, s: ptr i64) -> i64 effects(read)\n"
+  bytes_push s_cast "  q: ptr i64 = ptr_cast(i64, d)\n  return q[0] + s[0]\n"
+  u2: UltraEnv = ultra_new
+  assert_eq (ultra_compile u2 (bytes_ptr s_cast) (bytes_len s_cast)) 1
+  tu2: vec = u2.fn_tbaa_unsafe
+  assert_eq tu2[0] 1
+
+test typed_ptr_compile_time_safety_rejections
+  // 1. Dereferencing un-narrowed `ptr? u8`
+  r1 = bytes_new 128
+  bytes_push r1 "fn bad (p: ptr? u8) -> i64 effects(read)\n  return p[0]\n"
+  _tp_must_reject r1
+
+  // 2. Writing un-narrowed `ptr? u8`
+  r2 = bytes_new 128
+  bytes_push r2 "fn bad (p: ptr? u8) effects(write)\n  p[0] = 1\n"
+  _tp_must_reject r2
+
+  // 3. Dereferencing `ptr void`
+  r3 = bytes_new 128
+  bytes_push r3 "fn bad (p: ptr void) -> i64 effects(read)\n  return p[0]\n"
+  _tp_must_reject r3
+
+  // 4. Passing literal 0 to non-null `ptr u8`
+  r4 = bytes_new 128
+  bytes_push r4 "fn f (p: ptr u8) -> i64 effects(read); return p[0]; end\nfn bad () -> i64 effects(read); return f 0; end\n"
+  _tp_must_reject r4
+
+  // 5. Assigning non-zero integer to `ptr? u8`
+  r5 = bytes_new 128
+  bytes_push r5 "fn bad () effects(pure)\n  p: ptr? u8 = 42\n"
+  _tp_must_reject r5
+
+  // 6. Passing un-narrowed `ptr? u8` to non-null `ptr u8`
+  r6 = bytes_new 128
+  bytes_push r6 "fn f (p: ptr u8) -> i64 effects(read); return p[0]; end\nfn bad (q: ptr? u8) -> i64 effects(read); return f q; end\n"
+  _tp_must_reject r6
+
+  // 7. Mismatched pointee type `ptr u8` -> `ptr i64` without `ptr_cast`
+  r7 = bytes_new 128
+  bytes_push r7 "fn f (p: ptr i64) -> i64 effects(read); return p[0]; end\nfn bad (q: ptr u8) -> i64 effects(read); return f q; end\n"
+  _tp_must_reject r7
+
+  // 8. Passing un-narrowed `ptr? u8` to `mem_set`
+  r8 = bytes_new 128
+  bytes_push r8 "fn bad (p: ptr? u8) effects(write)\n  mem_set p 0 16\n"
+  _tp_must_reject r8
+
+  // 9. Reassigning narrowed `ptr? u8` to 0 revokes narrowing!
+  r9 = bytes_new 160
+  bytes_push r9 "fn bad (p: ptr? u8) -> i64 effects(read)\n  if p != 0\n    p = 0\n    return p[0]\n  end\n  return 0\n"
+  _tp_must_reject r9
+
+  // 10. Field access on un-narrowed `ptr? Struct`
+  r10 = bytes_new 160
+  bytes_push r10 "struct S\n  x: i64\nend\nfn bad (p: ptr? S) -> i64 effects(read)\n  return p.x\n"
+  _tp_must_reject r10
