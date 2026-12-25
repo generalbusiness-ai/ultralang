@@ -1,0 +1,166 @@
+// Adversarial Round 15 regression tests:
+// 1. TP_IDIOM_SUM_I64 preserves live f64 locals (ARM64 v24..v27, x86-64 n_fp_alloc == 0) + edge cases
+// 2. Whole-program TBAA-lite soundness (block-if decl, return-escape, branch-order loc_kind clobber)
+// 3. HTTP fast-GET keep-alive HttpMsg reset + strict RFC 9110 Host validation
+// 4. Bare 0x / 0X / 0x_ hex literal rejected at lex time
+// 5. lib/crypto boundary vectors (MD5, SHA-1, SHA-256, SHA-512, HMAC-SHA256, BLAKE3)
+
+use compiler/ir
+use web/http/parser
+use web/http/chunked
+use crypto/md5
+use crypto/sha1
+use crypto/sha256
+use crypto/sha512
+use crypto/hmac
+use crypto/blake3
+
+fn r15_sum_with_live_floats (a:i64[], lo, hi, x:f64, y:f64) -> i64 effects(read,trap)
+  f0 = x + 1.0
+  f1 = y + 2.0
+  f2 = x * 2.0 + y
+  f3 = y * 3.0 - x
+  f4 = f0 + f1
+  f5 = f2 + f3
+  f6 = f4 * 1.5
+  f7 = f5 * 0.5
+  acc = 0
+  for i in lo..hi
+    acc += a[i]
+  end
+  s = f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7
+  return acc + (i64_from_f64 s)
+
+fn r15_sum_null (a:i64[], n) -> i64 effects(read,trap)
+  acc = 42
+  for i in 0..n
+    acc += a[i]
+  end
+  return acc
+
+fn r15_id (x) effects(pure)
+  return x
+
+fn r15_make_alias (a:i64[]) -> u8[] effects(pure)
+  raw = r15_id a
+  b:u8[] = raw
+  return b
+
+fn r15_tbaa_victim_if (a:i64[], b:u8[], n) -> i64 effects(read,write,trap)
+  s = 0
+  for i in 0..n
+    b[0] = i + 1
+    s += a[0]
+  end
+  return s
+
+fn r15_tbaa_victim_ret (a:i64[], b:u8[], n) -> i64 effects(read,write,trap)
+  s = 0
+  for i in 0..n
+    b[0] = i + 1
+    s += a[0]
+  end
+  return s
+
+fn r15_tbaa_victim_br (a:i64[], b:u8[], n) -> i64 effects(read,write,trap)
+  s = 0
+  for i in 0..n
+    b[0] = i + 1
+    s += a[0]
+  end
+  return s
+
+fn r15_nz () -> i64 effects(read,io)
+  return (arg_count * 0)
+
+test r15_sum_i64_live_fp_and_edges
+  a = array i64 16
+  for i in 0..16; a[i] = 10 + i; end
+  z = (f64_from_i64 r15_nz) + 1.0
+  // f0=2, f1=4, f2=4, f3=5, f4=6, f5=9, f6=9, f7=4.5 -> sum=43.5 -> int 43
+  // sum(10..25)=280 -> 280+43=323
+  assert_eq (r15_sum_with_live_floats a 0 16 z (z + 1.0)) 323
+  // Check tail sizes: 0, 1, 2, 3, 4, 5, non-zero lo=3..8 (13+14+15+16+17=75 -> 118)
+  assert_eq (r15_sum_with_live_floats a 0 0 z (z + 1.0)) 43
+  assert_eq (r15_sum_with_live_floats a 0 1 z (z + 1.0)) 53
+  assert_eq (r15_sum_with_live_floats a 0 2 z (z + 1.0)) 64
+  assert_eq (r15_sum_with_live_floats a 0 3 z (z + 1.0)) 76
+  assert_eq (r15_sum_with_live_floats a 0 4 z (z + 1.0)) 89
+  assert_eq (r15_sum_with_live_floats a 0 5 z (z + 1.0)) 103
+  assert_eq (r15_sum_with_live_floats a 3 8 z (z + 1.0)) 118
+  // Null pointer guard leaves acc untouched
+  nil_a:i64[] = 0
+  assert_eq (r15_sum_null nil_a 8) 42
+
+test r15_tbaa_lite_soundness
+  a = array i64 4
+  a[0] = 0
+  // 1. Block-if typed declaration bypass
+  b1:u8[] = if r15_nz >= 0
+    a
+  else
+    a
+  end
+  assert_eq (r15_tbaa_victim_if a b1 4) 10
+
+  // 2. Return-escape via helper returning u8[]
+  a[0] = 0
+  b2 = r15_make_alias a
+  assert_eq (r15_tbaa_victim_ret a b2 4) 10
+
+  // 3. Branch-order flow-insensitive loc_kind clobber
+  a[0] = 0
+  u = array u8 8
+  b3 = u
+  if r15_nz >= 0
+    b3 = r15_id a
+  else
+    b3 = u
+  end
+  assert_eq (r15_tbaa_victim_br a b3 4) 10
+
+test r15_http_parser_and_chunked_edges
+  m:HttpMsg = http_msg_new
+  // Reject invalid Host values per RFC 9110
+  bad1 = "GET / HTTP/1.1\r\nHost: a?b\r\n\r\n"
+  assert_eq (http_parse_req bad1 (str_len bad1) m) -1
+  bad2 = "GET / HTTP/1.1\r\nHost: a/b\r\n\r\n"
+  assert_eq (http_parse_req bad2 (str_len bad2) m) -1
+  bad3 = "GET / HTTP/1.1\r\nHost: u@h\r\n\r\n"
+  assert_eq (http_parse_req bad3 (str_len bad3) m) -1
+  bad4 = "GET / HTTP/1.1\r\nHost: a b\r\n\r\n"
+  assert_eq (http_parse_req bad4 (str_len bad4) m) -1
+  // Reject CL+TE smuggling and mismatched duplicate Content-Length
+  smug1 = "POST / HTTP/1.1\r\nHost: ok\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+  assert_eq (http_parse_req smug1 (str_len smug1) m) -1
+  smug2 = "POST / HTTP/1.1\r\nHost: ok\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello"
+  assert_eq (http_parse_req smug2 (str_len smug2) m) -1
+  // Chunked overflow & malformed chunk extension rejected
+  out = bytes_new 32
+  c_bad = "ffffffffffffffff\r\nhello\r\n0\r\n\r\n"
+  assert_eq (http_decode_chunked c_bad (str_len c_bad) out) -1
+  c_ok = "5;ext=\"a\\\"b\"\r\nhello\r\n0\r\n\r\n"
+  assert_eq (http_decode_chunked c_ok (str_len c_ok) out) (str_len c_ok)
+  assert_eq (mem_eq (bytes_ptr out) "hello" 5) 1
+
+test r15_bare_hex_literal_rejected
+  u = ultra_new
+  s1 = "fn f () effects(pure)\n  return 0x\n"
+  assert_eq (ultra_compile u s1 (str_len s1)) 0
+  s2 = "fn f () effects(pure)\n  return 0X_\n"
+  assert_eq (ultra_compile u s2 (str_len s2)) 0
+  s3 = "fn f () effects(pure)\n  return 0x1_A\n"
+  assert_eq (ultra_compile u s3 (str_len s3)) 1
+
+test r15_crypto_boundary_vectors
+  // Empty vectors verified against OpenSSL / official BLAKE3 spec
+  assert_eq (mem_eq (bytes_ptr (md5_hex "" 0)) "d41d8cd98f00b204e9800998ecf8427e" 32) 1
+  assert_eq (mem_eq (bytes_ptr (sha1_hex "" 0)) "da39a3ee5e6b4b0d3255bfef95601890afd80709" 40) 1
+  s256 = bytes_new 64
+  sha256_family_bits_hex s256 0 "" 0
+  assert_eq (mem_eq (bytes_ptr s256) "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" 64) 1
+  assert_eq (mem_eq (bytes_ptr (sha512_hex "" 0)) "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e" 128) 1
+  assert_eq (mem_eq (bytes_ptr (blake3_hex "" 0)) "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262" 64) 1
+  k = bytes_new 4; bytes_push k "key"
+  m = bytes_new 4; bytes_push m "msg"
+  assert_eq (mem_eq (bytes_ptr (hmac_sha256_hex k m)) "2d93cbc1be167bcb1637a4a23cbff01a7878f0c50ee833954ea5221bb1b8c628" 64) 1

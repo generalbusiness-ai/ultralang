@@ -204,6 +204,7 @@ struct __UComp
   cur_fn_id: i64
   fn_is_kernel: i64
   fn_tbaa_unsafe: i64
+  fn_tbaa_fstore: i64
   tbaa_global_unsafe: i64
   tx_status: i64
   tx_fid: i64
@@ -1166,22 +1167,30 @@ fn __u_tokenize (c:__UComp, p, n) effects(read,write,alloc)
       if ch == '0' && i + 1 < n && ((ptr_read_u8 p (i + 1)) == 'x' || (ptr_read_u8 p (i + 1)) == 'X')
         i += 2
         hv = 0
+        hdig = 0
         while i < n
           d = ptr_read_u8 p i
           if d == '_'
             i += 1
           elif d >= '0' && d <= '9'
             hv = (hv << 4) | (d - '0')
+            hdig += 1
             i += 1
           elif d >= 'a' && d <= 'f'
             hv = (hv << 4) | (d - 'a' + 10)
+            hdig += 1
             i += 1
           elif d >= 'A' && d <= 'F'
             hv = (hv << 4) | (d - 'A' + 10)
+            hdig += 1
             i += 1
           else
             break
           end
+        end
+        if hdig == 0
+          __u_err c "invalid hex literal" 19
+          return 0
         end
         if tcnt >= tcap
           tcap = __u_tok_grow c tcnt
@@ -6354,6 +6363,7 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
       end
       fns = __u_alloc_tmp c
       __u_emit c 60 fns tfid 0
+      __u_mark_tbaa_unsafe c tfid
       __u_emit c 28 0 fns 0
       __u_emit c 28 1 targ 0
       dst = __u_alloc_tmp c
@@ -6552,6 +6562,7 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
             if c.had_err == 0 && si_cb[0] >= 0 && si_cb[1] == fcb_close
               fcb_fn_slot = __u_alloc_tmp c
               __u_emit c 60 fcb_fn_slot si_cb[0] 2
+              __u_mark_tbaa_unsafe c si_cb[0]
               c.tpos = fcb_close + 1
             end
           end
@@ -9318,6 +9329,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           lslot = __u_alloc_tmp c
           map_set_i64 c.loc_map lp ll lslot
         end
+        if (__u_tbaa_arr_bit lkind) != 0; __u_mark_tbaa_unsafe c c.cur_fn_id; end
         map_set_i64 c.loc_kind lp ll lkind
         __u_set_slot_narrow c lslot lkind
         __u_open_match c (eq_pos + 2) lslot
@@ -9329,6 +9341,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           lslot = __u_alloc_tmp c
           map_set_i64 c.loc_map lp ll lslot
         end
+        if (__u_tbaa_arr_bit lkind) != 0; __u_mark_tbaa_unsafe c c.cur_fn_id; end
         map_set_i64 c.loc_kind lp ll lkind
         __u_set_slot_narrow c lslot lkind
         __u_open_if c (eq_pos + 2) lslot 0
@@ -9459,8 +9472,14 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           __u_err_bytes c em
           return 0
         end
-        if asgn_cop == 0 && (__u_tbaa_arr_bit fk) != 0 && rhs_k != fk
-          c.tbaa_global_unsafe = 1
+        if asgn_cop == 0 && (__u_tbaa_arr_bit fk) != 0
+          if rhs_k != fk
+            c.tbaa_global_unsafe = 1
+          elif c.cur_fn_id >= 0
+            tfs_w:vec = c.fn_tbaa_fstore
+            while (vec_len tfs_w) <= c.cur_fn_id; vec_push tfs_w 0; end
+            tfs_w[c.cur_fn_id] = 1
+          end
         end
         if asgn_cop == 0 && (__u_is_struct_kind fk) != 0 && rhs_k == 1
           src_rc_fw:vec = c.struct_is_repr_c
@@ -9823,6 +9842,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       __u_lin_register c lp ll
       if c.had_err != 0; return 0; end
     end
+    was_def_lk = if lslot < 0 then 0 else 1 end
     if lslot < 0
       lslot = __u_alloc_tmp c
       map_set_i64 c.loc_map lp ll lslot
@@ -9834,6 +9854,9 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       return 0
     end
     old_lk = map_get_i64 c.loc_kind lp ll 0
+    if was_def_lk != 0 && inferred_k != old_lk && ((__u_tbaa_arr_bit old_lk) != 0 || (__u_tbaa_arr_bit inferred_k) != 0)
+      __u_mark_tbaa_unsafe c c.cur_fn_id
+    end
     if (__u_is_narrow_int_kind old_lk) != 0
       if (__u_kinds_compat c old_lk inferred_k) == 0
         em = bytes_new 128
@@ -16097,6 +16120,7 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
   c.cur_fn_id = -1
   c.fn_is_kernel = vec_new 32
   c.fn_tbaa_unsafe = vec_new 32
+  c.fn_tbaa_fstore = vec_new 32
   c.tbaa_global_unsafe = 0
   c.field_kind = map_new
   c.proto_map = map_new
@@ -20138,23 +20162,38 @@ fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap
     cv_tu:vec = u.code
     fpc_tu:vec = u.fn_pc
     fepc_tu:vec = u.fn_end_pc
+    frk_tu:vec = u.fn_ret_kind
+    tfs_tu:vec = c.fn_tbaa_fstore
+    tu_glob = 0
     tu_changed = 1
     while tu_changed != 0
       tu_changed = 0
       for f_tu in 0..nf_tu
-        if tu_fin[f_tu] == 0; continue; end
+        if tu_fin[f_tu] != 0 && f_tu < (vec_len tfs_tu) && tfs_tu[f_tu] != 0
+          tu_glob = 1
+          break
+        end
         pc_tu = fpc_tu[f_tu]
         epc_tu = fepc_tu[f_tu]
         while pc_tu < epc_tu
           if cv_tu[pc_tu] == 29
             cf_tu = cv_tu[pc_tu + 2]
-            if cf_tu >= 0 && cf_tu < nf_tu && tu_fin[cf_tu] == 0
-              tu_fin[cf_tu] = 1
-              tu_changed = 1
+            if cf_tu >= 0 && cf_tu < nf_tu
+              if tu_fin[f_tu] != 0 && tu_fin[cf_tu] == 0
+                tu_fin[cf_tu] = 1
+                tu_changed = 1
+              elif tu_fin[cf_tu] != 0 && tu_fin[f_tu] == 0 && (__u_tbaa_arr_bit frk_tu[cf_tu]) != 0
+                tu_fin[f_tu] = 1
+                tu_changed = 1
+              end
             end
           end
           pc_tu += 4
         end
+      end
+      if tu_glob != 0
+        for f_tu in 0..nf_tu; tu_fin[f_tu] = 1; end
+        break
       end
     end
   end
