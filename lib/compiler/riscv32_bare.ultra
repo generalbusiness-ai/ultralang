@@ -1,0 +1,1454 @@
+// UltraLang Self-Hosting Compiler Backend: compiler/riscv32_bare
+// Zero-`cc`, zero-`ld`, zero-`libc`, zero-heap bare-metal RISC-V 32-bit (`RV32IM`, ILP32)
+// standalone ELF32 firmware emitter targeting QEMU `riscv32 -machine virt -bios none` (`ext:0`).
+//
+// Memory map (fixed linker layout baked directly into ELF32 PT_LOAD + _start):
+//   0x80000000 : _start reset entry, .text, .rodata (single PT_LOAD PF_R|PF_X)
+//   0x80010000 : initial SP (64 KiB stack growing down) + static .bss / module `reg` SRAM (growing up)
+//   0x10000000 : NS16550A UART0 MMIO (THR @ +0, LSR @ +5 bit 5 THRE)
+//   0x00100000 : SiFive Test Finisher MMIO (0x5555 = pass exit 0; (rc<<16)|0x3333 = fail exit rc)
+//
+// Fail-closed bare-metal subset:
+//   - Supported: 32-bit integer arithmetic/bitwise/shifts/comparisons (`i32`/`u32`), control flow,
+//     direct & indirect calls, static `const` tables, static string literals, module `reg` state,
+//     direct & `volatile` 8/16/32-bit MMIO loads/stores (`ptr_read_*`/`ptr_write_*`/`vread_*`/`vwrite_*`),
+//     UART console (`io_write`, `io_write_err`, `println`/`print`), `clock_ns` (`csrr mcycle`),
+//     `exit`, `assert_fail`, and zero-alloc memory/string helpers (`mem_eq`/`mem_copy`/`mem_set`/`str_eq`/`str_len`).
+//   - Rejected (fail-closed): heap allocation (`alloc`, `array`, `bytes_new`, `vec_new`, `map_new`, `buf_alloc`),
+//     heap containers (`bytes_*`/`vec_*`/`map_*`), floating point (`f32`/`f64`, no FPU on RV32IM),
+//     64-bit word loads/stores & out-of-range 64-bit literals, 64-bit atomics, OS/FS/TCP/threads/FFI/GPU builtins.
+
+use ./ir
+use binfmt/riscv64
+
+fn RV32_LOAD_ADDR () -> i64 effects(pure)
+  return 0x80000000
+end
+
+fn RV32_STACK_TOP () -> i64 effects(pure)
+  return 0x80010000
+end
+
+fn RV32_UART0_BASE () -> i64 effects(pure)
+  return 0x10000000
+end
+
+fn RV32_TEST_FINISHER () -> i64 effects(pure)
+  return 0x00100000
+end
+
+struct _URv32
+  code: i64
+  data: i64
+  const_doff: i64
+  str_doff: i64
+  fn_offs: i64
+  call_off: i64
+  call_fid: i64
+  data_fix_off: i64
+  data_fix_doff: i64
+  fn_addr_fix_off: i64
+  fn_addr_fix_fid: i64
+  rt_exit_off: i64
+  rt_uart_off: i64
+  rt_print_off: i64
+  rt_assert_off: i64
+  rt_memeq_off: i64
+  rt_memcpy_off: i64
+  rt_memset_off: i64
+  rt_streq_off: i64
+  rt_strlen_off: i64
+  need_uart: i64
+  need_print: i64
+  need_assert: i64
+  need_memeq: i64
+  need_memcpy: i64
+  need_memset: i64
+  need_streq: i64
+  need_strlen: i64
+end
+
+// =============================================================================
+// 1. Low-Level RV32IM & Little-Endian Helpers
+// =============================================================================
+
+fn _rv32_set_err (err:bytes, p, l) -> i64 effects(read,write,alloc)
+  if err != 0
+    bytes_clear err
+    bytes_push err p l
+  end
+  return 0
+end
+
+fn _rv32_set_err_i64 (err:bytes, p, l, v) -> i64 effects(read,write,alloc)
+  if err != 0
+    bytes_clear err
+    bytes_push err p l
+    bytes_push_i64 err v
+  end
+  return 0
+end
+
+fn _rv32_u16_le (out:bytes, v) effects(read,write,alloc)
+  bytes_push_u8 out (v & 0xFF)
+  bytes_push_u8 out ((v >> 8) & 0xFF)
+  return 0
+end
+
+fn _rv32_u32_le (out:bytes, v) effects(read,write,alloc)
+  bytes_push_u8 out (v & 0xFF)
+  bytes_push_u8 out ((v >> 8) & 0xFF)
+  bytes_push_u8 out ((v >> 16) & 0xFF)
+  bytes_push_u8 out ((v >> 24) & 0xFF)
+  return 0
+end
+
+fn _rv32_read_u16_le (b:bytes, off) -> i64 effects(read)
+  return b[off] | (b[off + 1] << 8)
+end
+
+fn _rv32_read_u32_le (b:bytes, off) -> i64 effects(read)
+  return b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)
+end
+
+// Materialize any 32-bit signed or unsigned value into `rd` using 1 or 2 RV32I instructions.
+fn _rv32_mov_imm32 (code:bytes, rd, val) effects(read,write,alloc)
+  v = val & 0xFFFFFFFF
+  sv = if (v & 0x80000000) != 0 then (v - 0x100000000) else v end
+  if sv >= (-2048) && sv <= 2047
+    rv64_addi code rd (RV_ZERO) sv
+    return 0
+  end
+  lo = sv & 0xFFF
+  s_lo = if lo >= 2048 then (lo - 4096) else lo end
+  hi20 = ((sv - s_lo) >> 12) & 0xFFFFF
+  rv64_lui code rd hi20
+  if s_lo != 0
+    rv64_addi code rd rd s_lo
+  end
+  return 0
+end
+
+// CSRRS rd, csr, x0 (`csrr rd, csr`) — e.g., csr=0xB00 (`mcycle`).
+fn _rv32_csrr (code:bytes, rd, csr) effects(read,write,alloc)
+  insn = ((csr & 0xFFF) << 20) | (2 << 12) | ((rd & 31) << 7) | 0x73
+  rv64_emit code insn
+  return 0
+end
+
+fn _rv32_sub_sp (code:bytes, amt) effects(read,write,alloc)
+  if amt <= 0; return 0; end
+  if amt <= 2048
+    rv64_addi code (RV_SP) (RV_SP) (0 - amt)
+    return 0
+  end
+  _rv32_mov_imm32 code (RV_T5) amt
+  rv64_sub code (RV_SP) (RV_SP) (RV_T5)
+  return 0
+end
+
+fn _rv32_add_sp (code:bytes, amt) effects(read,write,alloc)
+  if amt <= 0; return 0; end
+  if amt <= 2047
+    rv64_addi code (RV_SP) (RV_SP) amt
+    return 0
+  end
+  _rv32_mov_imm32 code (RV_T5) amt
+  rv64_add code (RV_SP) (RV_SP) (RV_T5)
+  return 0
+end
+
+fn _rv32_lw_sp (code:bytes, rd, off) effects(read,write,alloc)
+  if off >= (-2048) && off <= 2047
+    rv64_lw code rd (RV_SP) off
+    return 0
+  end
+  _rv32_mov_imm32 code (RV_T5) off
+  rv64_add code (RV_T5) (RV_SP) (RV_T5)
+  rv64_lw code rd (RV_T5) 0
+  return 0
+end
+
+fn _rv32_sw_sp (code:bytes, rs, off) effects(read,write,alloc)
+  if off >= (-2048) && off <= 2047
+    rv64_sw code rs (RV_SP) off
+    return 0
+  end
+  _rv32_mov_imm32 code (RV_T5) off
+  rv64_add code (RV_T5) (RV_SP) (RV_T5)
+  rv64_sw code rs (RV_T5) 0
+  return 0
+end
+
+// Callee-saved register mapping: slots 0..9 live in s1..s10 (x9, x18..x26).
+fn _rv32_slot_reg (slot) -> i64 effects(pure)
+  if slot == 0; return RV_S1; end
+  if slot >= 1 && slot <= 9; return (RV_S2) + (slot - 1); end
+  return -1
+end
+
+fn _rv32_load_slot (code:bytes, slot, dst_reg, spill_base, allow_alias) -> i64 effects(read,write,alloc)
+  r = _rv32_slot_reg slot
+  if r >= 0
+    if allow_alias != 0
+      return r
+    end
+    if r != dst_reg
+      rv64_mv code dst_reg r
+    end
+    return dst_reg
+  end
+  _rv32_lw_sp code dst_reg (spill_base + ((slot - 10) << 2))
+  return dst_reg
+end
+
+fn _rv32_store_slot (code:bytes, slot, src_reg, spill_base) effects(read,write,alloc)
+  r = _rv32_slot_reg slot
+  if r >= 0
+    if r != src_reg
+      rv64_mv code r src_reg
+    end
+    return 0
+  end
+  _rv32_sw_sp code src_reg (spill_base + ((slot - 10) << 2))
+  return 0
+end
+
+fn _rv32_emit_call (rv:_URv32, target_id) effects(read,write,alloc)
+  code:bytes = rv.code
+  off = rv64_emit_call_far code
+  co:vec = rv.call_off
+  cf:vec = rv.call_fid
+  vec_push co off
+  vec_push cf target_id
+  return 0
+end
+
+fn _rv32_emit_data_addr (rv:_URv32, rd, doff) effects(read,write,alloc)
+  code:bytes = rv.code
+  off = rv64_emit_auipc_addi code rd
+  dfo:vec = rv.data_fix_off
+  dfd:vec = rv.data_fix_doff
+  vec_push dfo off
+  vec_push dfd doff
+  return 0
+end
+
+// =============================================================================
+// 2. Standalone Bare-Metal ELF32 Builder & Structural Verifier (`EM_RISCV = 243`)
+// =============================================================================
+
+fn elf32_riscv32_code_offset () -> i64 effects(pure)
+  return 0x80
+end
+
+fn elf32_build_riscv32_bare (code_buf:bytes, data_buf:bytes, load_addr, out_buf:bytes) -> i64 effects(read,write,alloc)
+  if code_buf == 0 || out_buf == 0
+    return 0
+  end
+  code_len = bytes_len code_buf
+  data_len = if data_buf != 0 then (bytes_len data_buf) else 0 end
+  if code_len <= 0 || (code_len & 3) != 0
+    return 0
+  end
+  code_pad = ((code_len + 15) & (-16)) - code_len
+  seg_sz = code_len + code_pad + data_len
+  code_off = elf32_riscv32_code_offset
+
+  bytes_clear out_buf
+  // --- ELF32 Header (52 bytes) ---
+  bytes_push_u8 out_buf 0x7F
+  bytes_push_u8 out_buf 69 // 'E'
+  bytes_push_u8 out_buf 76 // 'L'
+  bytes_push_u8 out_buf 70 // 'F'
+  bytes_push_u8 out_buf 1  // EI_CLASS = ELFCLASS32
+  bytes_push_u8 out_buf 1  // EI_DATA = ELFDATA2LSB
+  bytes_push_u8 out_buf 1  // EI_VERSION = EV_CURRENT
+  bytes_push_u8 out_buf 0  // EI_OSABI = ELFOSABI_NONE (bare-metal)
+  for zi in 0..8
+    bytes_push_u8 out_buf 0
+  end
+  _rv32_u16_le out_buf 2          // e_type = ET_EXEC
+  _rv32_u16_le out_buf 243        // e_machine = EM_RISCV
+  _rv32_u32_le out_buf 1          // e_version = EV_CURRENT
+  _rv32_u32_le out_buf load_addr  // e_entry = load_addr (_start)
+  _rv32_u32_le out_buf 52         // e_phoff = 52
+  _rv32_u32_le out_buf 0          // e_shoff = 0
+  _rv32_u32_le out_buf 0          // e_flags = 0 (RV32IM soft-float)
+  _rv32_u16_le out_buf 52         // e_ehsize = 52
+  _rv32_u16_le out_buf 32         // e_phentsize = 32
+  _rv32_u16_le out_buf 1          // e_phnum = 1
+  _rv32_u16_le out_buf 0          // e_shentsize = 0
+  _rv32_u16_le out_buf 0          // e_shnum = 0
+  _rv32_u16_le out_buf 0          // e_shstrndx = 0
+
+  // --- Program Header 0: PT_LOAD (32 bytes, offset 52..84) ---
+  _rv32_u32_le out_buf 1          // p_type = PT_LOAD
+  _rv32_u32_le out_buf code_off   // p_offset = 0x80
+  _rv32_u32_le out_buf load_addr  // p_vaddr = 0x80000000
+  _rv32_u32_le out_buf load_addr  // p_paddr = 0x80000000
+  _rv32_u32_le out_buf seg_sz     // p_filesz
+  _rv32_u32_le out_buf seg_sz     // p_memsz
+  _rv32_u32_le out_buf 5          // p_flags = PF_R | PF_X
+  _rv32_u32_le out_buf 0x1000     // p_align = 4096
+
+  // Pad header to 0x80
+  while (bytes_len out_buf) < code_off
+    bytes_push_u8 out_buf 0
+  end
+
+  // Emit .text + 16-byte alignment padding + .rodata
+  bytes_push out_buf (bytes_ptr code_buf) code_len
+  for pi in 0..code_pad
+    bytes_push_u8 out_buf 0
+  end
+  if data_len > 0
+    bytes_push out_buf (bytes_ptr data_buf) data_len
+  end
+  return bytes_len out_buf
+end
+
+fn elf32_validate_riscv32_bare (elf_buf:bytes, expected_load_addr) -> i64 effects(read)
+  if elf_buf == 0; return 0; end
+  n = bytes_len elf_buf
+  if n < 0x84; return 0; end
+  if elf_buf[0] != 0x7F || elf_buf[1] != 69 || elf_buf[2] != 76 || elf_buf[3] != 70; return 0; end
+  if elf_buf[4] != 1 || elf_buf[5] != 1 || elf_buf[6] != 1; return 0; end
+  if (_rv32_read_u16_le elf_buf 16) != 2; return 0; end
+  if (_rv32_read_u16_le elf_buf 18) != 243; return 0; end
+  entry = _rv32_read_u32_le elf_buf 24
+  if expected_load_addr != 0 && entry != (expected_load_addr & 0xFFFFFFFF); return 0; end
+  if (_rv32_read_u32_le elf_buf 28) != 52; return 0; end
+  if (_rv32_read_u16_le elf_buf 40) != 52; return 0; end
+  if (_rv32_read_u16_le elf_buf 42) != 32; return 0; end
+  if (_rv32_read_u16_le elf_buf 44) != 1; return 0; end
+  // Validate PT_LOAD header at offset 52
+  if (_rv32_read_u32_le elf_buf 52) != 1; return 0; end
+  poff = _rv32_read_u32_le elf_buf 56
+  pvaddr = _rv32_read_u32_le elf_buf 60
+  pfilesz = _rv32_read_u32_le elf_buf 68
+  pmemsz = _rv32_read_u32_le elf_buf 72
+  if poff < 84 || pfilesz <= 0 || pmemsz < pfilesz; return 0; end
+  if poff + pfilesz > n; return 0; end
+  if pvaddr != entry; return 0; end
+  return 1
+end
+
+// =============================================================================
+// 3. Fail-Closed Bare-Metal Feature Verifier & Dependency Scanner
+// =============================================================================
+
+fn _rv32_is_heap_alloc_bid (bid) -> i64 effects(pure)
+  if bid == 1 || bid == 6 || bid == 7 || bid == 8 || bid == 10 || bid == 15 || bid == 20 || bid == 21 || bid == 22 || bid == 37 || bid == 44 || bid == 230 || bid == 231
+    return 1
+  end
+  return 0
+end
+
+fn _rv32_is_heap_container_bid (bid) -> i64 effects(pure)
+  if (bid >= 2 && bid <= 5) || bid == 9 || (bid >= 11 && bid <= 14) || (bid >= 16 && bid <= 19) || (bid >= 23 && bid <= 30) || bid == 70 || (bid >= 79 && bid <= 82) || bid == 87 || bid == 88
+    return 1
+  end
+  if (bid >= 204 && bid <= 207) || (bid >= 212 && bid <= 216) || (bid >= 232 && bid <= 241) || bid == 246
+    return 1
+  end
+  return 0
+end
+
+fn _rv32_is_supported_bid (bid) -> i64 effects(pure)
+  // Direct & volatile 8/16/32-bit MMIO memory ops
+  if bid == 31 || bid == 32 || bid == 34 || bid == 35 || bid == 200 || bid == 201 || bid == 202 || bid == 203 || bid == 208 || bid == 210
+    return 1
+  end
+  if bid == 220 || bid == 221 || bid == 222 || bid == 224 || bid == 225 || bid == 226
+    return 1
+  end
+  if bid == 242 || bid == 243 || bid == 244 || bid == 245
+    return 1
+  end
+  // Bare-metal UART I/O, exit, assert, mcycle counter, zero-alloc mem/str helpers
+  if bid == 45 || bid == 68 || bid == 62 || bid == 63 || bid == 72
+    return 1
+  end
+  if bid == 55 || bid == 58 || bid == 59 || bid == 61 || bid == 71
+    return 1
+  end
+  return 0
+end
+
+fn _rv32_verify_and_scan (u:UltraEnv, live_fn:vec, rv:_URv32, err:bytes) -> i64 effects(read,write,alloc)
+  main_fid = map_get_i64 u.fn_map "main" 4 (-1)
+  if main_fid < 0
+    return _rv32_set_err err "riscv32-virt: missing required entry function `main`" 52
+  end
+  far:vec = u.fn_arity
+  if far[main_fid] != 0
+    return _rv32_set_err err "riscv32-virt: `main` must take zero arguments" 45
+  end
+  // Validate const array elements fit in 32-bit signed/unsigned range
+  cvals:vec = u.const_vals
+  cn = vec_len cvals
+  for ci in 0..cn
+    cv_v = cvals[ci]
+    if cv_v < (-2147483648) || cv_v > 4294967295
+      return _rv32_set_err err "riscv32-virt: 64-bit const element exceeds 32-bit RV32IM range" 62
+    end
+  end
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  fc = u.fn_count
+  for f in 0..fc
+    if live_fn[f] == 0; continue; end
+    pc = fpc[f]
+    epc = fepc[f]
+    while pc < epc
+      op = cv[pc]
+      a = cv[pc + 2]
+      pc += 4
+      if op >= 65 && op <= 94
+        return _rv32_set_err err "riscv32-virt: floating-point (f32/f64) unsupported on RV32IM (no FPU)" 69
+      end
+      if op >= 53 && op <= 59
+        return _rv32_set_err err "riscv32-virt: 64-bit atomics unsupported on RV32IM" 50
+      end
+      if op == 37 || op == 38
+        return _rv32_set_err err "riscv32-virt: 64-bit i64[] memory op unsupported on 32-bit RV32IM" 65
+      end
+      if op == 61
+        return _rv32_set_err err "riscv32-virt: native_image_target unsupported on bare-metal" 57
+      end
+      if op == 1
+        if a < (-2147483648) || a > 4294967295
+          return _rv32_set_err err "riscv32-virt: 64-bit integer literal out of 32-bit range" 56
+        end
+      end
+      if op == 33
+        rv.need_uart = 1
+        rv.need_print = 1
+      elif op == 45
+        if (_rv32_is_heap_alloc_bid a) != 0
+          return _rv32_set_err_i64 err "riscv32-virt: heap allocation unsupported (no heap), builtin id=" 64 a
+        end
+        if (_rv32_is_heap_container_bid a) != 0
+          return _rv32_set_err_i64 err "riscv32-virt: heap container builtin unsupported (no heap), id=" 63 a
+        end
+        if a >= 250 && a <= 255
+          return _rv32_set_err_i64 err "riscv32-virt: dynamic FFI unsupported on bare-metal, id=" 56 a
+        end
+        if a >= 260 && a <= 295
+          return _rv32_set_err_i64 err "riscv32-virt: GPU builtin unsupported on bare-metal, id=" 56 a
+        end
+        if a == 33 || a == 36 || a == 209 || a == 211 || a == 223 || a == 227
+          return _rv32_set_err_i64 err "riscv32-virt: 64-bit pointer load/store unsupported on RV32IM, id=" 66 a
+        end
+        if (_rv32_is_supported_bid a) == 0
+          return _rv32_set_err_i64 err "riscv32-virt: OS/host builtin unsupported on bare-metal, id=" 60 a
+        end
+        if a == 45 || a == 68; rv.need_uart = 1; end
+        if a == 63; rv.need_uart = 1; rv.need_assert = 1; end
+        if a == 55; rv.need_memeq = 1; end
+        if a == 58; rv.need_memcpy = 1; end
+        if a == 59; rv.need_memset = 1; end
+        if a == 61; rv.need_streq = 1; end
+        if a == 71; rv.need_strlen = 1; end
+      end
+    end
+  end
+  return 1
+end
+
+// =============================================================================
+// 4. Freestanding Bare-Metal Runtime Stubs (_start, UART0, Decimal Print, Exit)
+//    Runtime call IDs (negative, distinct from function IDs >= 0):
+//      -1 = __rt_exit(a0=code)
+//      -2 = __rt_uart_write(a0=ptr, a1=len) -> a0=len
+//      -3 = __rt_print_i32(a0=val, a1=no_nl)
+//      -4 = __rt_assert_fail()
+//      -5 = __rt_mem_eq(a0=p1, a1=p2, a2=len)
+//      -6 = __rt_mem_copy(a0=dst, a1=src, a2=len)
+//      -7 = __rt_mem_set(a0=dst, a1=byte, a2=len)
+//      -8 = __rt_str_eq(a0=p1, a1=l1, a2=p2, a3=l2)
+//      -9 = __rt_str_len(a0=ptr)
+// =============================================================================
+
+fn _rv32_emit_start_and_rt (u:UltraEnv, rv:_URv32, main_fid) effects(read,write,alloc)
+  code:bytes = rv.code
+  data:bytes = rv.data
+
+  // --- _start at 0x80000000 ---
+  _rv32_mov_imm32 code (RV_SP) (RV32_STACK_TOP)
+  rv64_mv code (RV_S11) (RV_SP)
+  // Initialize static `reg` bank in SRAM [s11 + r*4]
+  rn:bytes = u.reg_names
+  rno:vec = u.reg_name_off
+  rnl:vec = u.reg_name_len
+  rc = u.reg_count
+  for r in 0..rc
+    rp = (bytes_ptr rn) + rno[r]
+    rl = rnl[r]
+    iv = map_get_i64 u.reg_map rp rl 0
+    _rv32_mov_imm32 code (RV_T0) iv
+    if (r << 2) <= 2044
+      rv64_sw code (RV_T0) (RV_S11) (r << 2)
+    else
+      _rv32_mov_imm32 code (RV_T1) (r << 2)
+      rv64_add code (RV_T1) (RV_S11) (RV_T1)
+      rv64_sw code (RV_T0) (RV_T1) 0
+    end
+  end
+  // Call main() -> exit(a0)
+  _rv32_emit_call rv main_fid
+
+  // --- -1: __rt_exit(a0=code) via SiFive Test Finisher at 0x00100000 ---
+  rv.rt_exit_off = bytes_len code
+  _rv32_mov_imm32 code (RV_T0) (RV32_TEST_FINISHER)
+  j_nz = bytes_len code
+  rv64_bne code (RV_A0) (RV_ZERO) 0
+  _rv32_mov_imm32 code (RV_T1) 0x5555
+  j_do_fin = bytes_len code
+  rv64_j code 0
+  rv64_patch_branch code j_nz (bytes_len code)
+  rv64_slli code (RV_T1) (RV_A0) 16
+  _rv32_mov_imm32 code (RV_T2) 0x3333
+  rv64_or code (RV_T1) (RV_T1) (RV_T2)
+  rv64_patch_jal code j_do_fin (bytes_len code)
+  rv64_sw code (RV_T1) (RV_T0) 0
+  // Spin forever if hardware doesn't power off immediately
+  halt_off = bytes_len code
+  rv64_j code 0
+  rv64_patch_jal code halt_off halt_off
+
+  // --- -2: __rt_uart_write(a0=ptr, a1=len) -> a0=len ---
+  if rv.need_uart != 0
+    rv.rt_uart_off = bytes_len code
+    rv64_mv code (RV_T3) (RV_A1)
+    j_uw_done = bytes_len code
+    rv64_beq code (RV_A0) (RV_ZERO) 0
+    j_uw_done2 = bytes_len code
+    rv64_bge code (RV_ZERO) (RV_A1) 0
+    _rv32_mov_imm32 code (RV_T0) (RV32_UART0_BASE)
+    lp_uw = bytes_len code
+    // Poll NS16550A LSR[5] (THRE)
+    lp_wait = bytes_len code
+    rv64_lbu code (RV_T1) (RV_T0) 5
+    rv64_andi code (RV_T1) (RV_T1) 0x20
+    rv64_beq code (RV_T1) (RV_ZERO) (lp_wait - (bytes_len code))
+    rv64_lbu code (RV_T2) (RV_A0) 0
+    rv64_sb code (RV_T2) (RV_T0) 0
+    rv64_addi code (RV_A0) (RV_A0) 1
+    rv64_addi code (RV_A1) (RV_A1) (-1)
+    rv64_bne code (RV_A1) (RV_ZERO) (lp_uw - (bytes_len code))
+    rv64_patch_branch code j_uw_done (bytes_len code)
+    rv64_patch_branch code j_uw_done2 (bytes_len code)
+    rv64_mv code (RV_A0) (RV_T3)
+    rv64_ret code
+  end
+
+  // --- -3: __rt_print_i32(a0=val, a1=no_nl) (zero-heap, 32B stack frame) ---
+  if rv.need_print != 0
+    rv.rt_print_off = bytes_len code
+    rv64_addi code (RV_SP) (RV_SP) (-32)
+    rv64_sw code (RV_RA) (RV_SP) 28
+    // Digit buffer at [sp + 0 .. sp + 15]; t0 = write cursor starting at sp + 16
+    rv64_addi code (RV_T0) (RV_SP) 16
+    // If no_nl == 0, push '\n' at the end
+    j_nonl = bytes_len code
+    rv64_bne code (RV_A1) (RV_ZERO) 0
+    rv64_addi code (RV_T0) (RV_T0) (-1)
+    rv64_addi code (RV_T1) (RV_ZERO) 10
+    rv64_sb code (RV_T1) (RV_T0) 0
+    rv64_patch_branch code j_nonl (bytes_len code)
+    // Track sign in t3; convert magnitude to unsigned in a0 (handles INT32_MIN cleanly!)
+    rv64_addi code (RV_T3) (RV_ZERO) 0
+    j_pos = bytes_len code
+    rv64_bge code (RV_A0) (RV_ZERO) 0
+    rv64_addi code (RV_T3) (RV_ZERO) 1
+    rv64_sub code (RV_A0) (RV_ZERO) (RV_A0)
+    rv64_patch_branch code j_pos (bytes_len code)
+    // Extract decimal digits via unsigned divu/remu by 10 (at least 1 digit for 0)
+    rv64_addi code (RV_T4) (RV_ZERO) 10
+    lp_dig = bytes_len code
+    rv64_remu code (RV_T1) (RV_A0) (RV_T4)
+    rv64_divu code (RV_A0) (RV_A0) (RV_T4)
+    rv64_addi code (RV_T1) (RV_T1) 48
+    rv64_addi code (RV_T0) (RV_T0) (-1)
+    rv64_sb code (RV_T1) (RV_T0) 0
+    rv64_bne code (RV_A0) (RV_ZERO) (lp_dig - (bytes_len code))
+    // Prepend '-' if negative
+    j_nosign = bytes_len code
+    rv64_beq code (RV_T3) (RV_ZERO) 0
+    rv64_addi code (RV_T0) (RV_T0) (-1)
+    rv64_addi code (RV_T1) (RV_ZERO) 45
+    rv64_sb code (RV_T1) (RV_T0) 0
+    rv64_patch_branch code j_nosign (bytes_len code)
+    // Call __rt_uart_write(ptr=t0, len=(sp+16)-t0)
+    rv64_mv code (RV_A0) (RV_T0)
+    rv64_addi code (RV_A1) (RV_SP) 16
+    rv64_sub code (RV_A1) (RV_A1) (RV_T0)
+    _rv32_emit_call rv (-2)
+    rv64_lw code (RV_RA) (RV_SP) 28
+    rv64_addi code (RV_SP) (RV_SP) 32
+    rv64_ret code
+  end
+
+  // --- -4: __rt_assert_fail() -> UART "FAIL\n" + exit(1) ---
+  if rv.need_assert != 0
+    fail_doff = bytes_len data
+    bytes_push data "FAIL\n"
+    bytes_push_u8 data 0
+    rv.rt_assert_off = bytes_len code
+    _rv32_emit_data_addr rv (RV_A0) fail_doff
+    rv64_addi code (RV_A1) (RV_ZERO) 5
+    _rv32_emit_call rv (-2)
+    rv64_addi code (RV_A0) (RV_ZERO) 1
+    _rv32_emit_call rv (-1)
+  end
+
+  // --- -5: __rt_mem_eq(a0=p1, a1=p2, a2=len) -> 1/0 ---
+  if rv.need_memeq != 0
+    rv.rt_memeq_off = bytes_len code
+    j_me_yes = bytes_len code
+    rv64_bge code (RV_ZERO) (RV_A2) 0
+    j_me_no1 = bytes_len code
+    rv64_beq code (RV_A0) (RV_ZERO) 0
+    j_me_no2 = bytes_len code
+    rv64_beq code (RV_A1) (RV_ZERO) 0
+    lp_me = bytes_len code
+    rv64_lbu code (RV_T0) (RV_A0) 0
+    rv64_lbu code (RV_T1) (RV_A1) 0
+    j_me_no3 = bytes_len code
+    rv64_bne code (RV_T0) (RV_T1) 0
+    rv64_addi code (RV_A0) (RV_A0) 1
+    rv64_addi code (RV_A1) (RV_A1) 1
+    rv64_addi code (RV_A2) (RV_A2) (-1)
+    rv64_bne code (RV_A2) (RV_ZERO) (lp_me - (bytes_len code))
+    rv64_patch_branch code j_me_yes (bytes_len code)
+    rv64_addi code (RV_A0) (RV_ZERO) 1
+    rv64_ret code
+    rv64_patch_branch code j_me_no1 (bytes_len code)
+    rv64_patch_branch code j_me_no2 (bytes_len code)
+    rv64_patch_branch code j_me_no3 (bytes_len code)
+    rv64_addi code (RV_A0) (RV_ZERO) 0
+    rv64_ret code
+  end
+
+  // --- -6: __rt_mem_copy(a0=dst, a1=src, a2=len) ---
+  if rv.need_memcpy != 0
+    rv.rt_memcpy_off = bytes_len code
+    j_mc_d1 = bytes_len code
+    rv64_beq code (RV_A0) (RV_ZERO) 0
+    j_mc_d2 = bytes_len code
+    rv64_beq code (RV_A1) (RV_ZERO) 0
+    j_mc_d3 = bytes_len code
+    rv64_bge code (RV_ZERO) (RV_A2) 0
+    lp_mc = bytes_len code
+    rv64_lbu code (RV_T0) (RV_A1) 0
+    rv64_sb code (RV_T0) (RV_A0) 0
+    rv64_addi code (RV_A0) (RV_A0) 1
+    rv64_addi code (RV_A1) (RV_A1) 1
+    rv64_addi code (RV_A2) (RV_A2) (-1)
+    rv64_bne code (RV_A2) (RV_ZERO) (lp_mc - (bytes_len code))
+    rv64_patch_branch code j_mc_d1 (bytes_len code)
+    rv64_patch_branch code j_mc_d2 (bytes_len code)
+    rv64_patch_branch code j_mc_d3 (bytes_len code)
+    rv64_addi code (RV_A0) (RV_ZERO) 0
+    rv64_ret code
+  end
+
+  // --- -7: __rt_mem_set(a0=dst, a1=byte, a2=len) ---
+  if rv.need_memset != 0
+    rv.rt_memset_off = bytes_len code
+    j_ms_d1 = bytes_len code
+    rv64_beq code (RV_A0) (RV_ZERO) 0
+    j_ms_d2 = bytes_len code
+    rv64_bge code (RV_ZERO) (RV_A2) 0
+    lp_ms = bytes_len code
+    rv64_sb code (RV_A1) (RV_A0) 0
+    rv64_addi code (RV_A0) (RV_A0) 1
+    rv64_addi code (RV_A2) (RV_A2) (-1)
+    rv64_bne code (RV_A2) (RV_ZERO) (lp_ms - (bytes_len code))
+    rv64_patch_branch code j_ms_d1 (bytes_len code)
+    rv64_patch_branch code j_ms_d2 (bytes_len code)
+    rv64_addi code (RV_A0) (RV_ZERO) 0
+    rv64_ret code
+  end
+
+  // --- -8: __rt_str_eq(a0=p1, a1=l1, a2=p2, a3=l2) -> 1/0 ---
+  if rv.need_streq != 0
+    rv.rt_streq_off = bytes_len code
+    j_se_no = bytes_len code
+    rv64_bne code (RV_A1) (RV_A3) 0
+    j_se_yes = bytes_len code
+    rv64_bge code (RV_ZERO) (RV_A1) 0
+    j_se_no2 = bytes_len code
+    rv64_beq code (RV_A0) (RV_ZERO) 0
+    j_se_no3 = bytes_len code
+    rv64_beq code (RV_A2) (RV_ZERO) 0
+    lp_se = bytes_len code
+    rv64_lbu code (RV_T0) (RV_A0) 0
+    rv64_lbu code (RV_T1) (RV_A2) 0
+    j_se_no4 = bytes_len code
+    rv64_bne code (RV_T0) (RV_T1) 0
+    rv64_addi code (RV_A0) (RV_A0) 1
+    rv64_addi code (RV_A2) (RV_A2) 1
+    rv64_addi code (RV_A1) (RV_A1) (-1)
+    rv64_bne code (RV_A1) (RV_ZERO) (lp_se - (bytes_len code))
+    rv64_patch_branch code j_se_yes (bytes_len code)
+    rv64_addi code (RV_A0) (RV_ZERO) 1
+    rv64_ret code
+    rv64_patch_branch code j_se_no (bytes_len code)
+    rv64_patch_branch code j_se_no2 (bytes_len code)
+    rv64_patch_branch code j_se_no3 (bytes_len code)
+    rv64_patch_branch code j_se_no4 (bytes_len code)
+    rv64_addi code (RV_A0) (RV_ZERO) 0
+    rv64_ret code
+  end
+
+  // --- -9: __rt_str_len(a0=ptr) -> len ---
+  if rv.need_strlen != 0
+    rv.rt_strlen_off = bytes_len code
+    rv64_addi code (RV_T0) (RV_ZERO) 0
+    j_sl_done = bytes_len code
+    rv64_beq code (RV_A0) (RV_ZERO) 0
+    lp_sl = bytes_len code
+    rv64_lbu code (RV_T1) (RV_A0) 0
+    j_sl_end = bytes_len code
+    rv64_beq code (RV_T1) (RV_ZERO) 0
+    rv64_addi code (RV_A0) (RV_A0) 1
+    rv64_addi code (RV_T0) (RV_T0) 1
+    rv64_j code (lp_sl - (bytes_len code))
+    rv64_patch_branch code j_sl_done (bytes_len code)
+    rv64_patch_branch code j_sl_end (bytes_len code)
+    rv64_mv code (RV_A0) (RV_T0)
+    rv64_ret code
+  end
+  return 0
+end
+
+// =============================================================================
+// 5. Function Codegen (RV32IM)
+// =============================================================================
+
+fn _rv32_emit_fn (u:UltraEnv, rv:_URv32, fid) effects(read,write,alloc)
+  code:bytes = rv.code
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  far:vec = u.fn_arity
+  floc:vec = u.fn_locals
+  clen_v:vec = u.const_len
+  cdoff:vec = rv.const_doff
+  sdoff:vec = rv.str_doff
+
+  start_pc = fpc[fid]
+  epc = fepc[fid]
+  n_insns = (epc - start_pc) >> 2
+  ar = far[fid]
+  nl = floc[fid]
+  if nl < ar; nl = ar; end
+
+  // Scan max call args and whether this function makes any call (leaf vs non-leaf)
+  max_cargs = 8
+  has_call = 0
+  spc = start_pc
+  while spc < epc
+    sop = cv[spc]
+    if sop == 28 && (cv[spc + 1] + 1) > max_cargs
+      max_cargs = cv[spc + 1] + 1
+    end
+    if sop == 29 || sop == 33 || sop == 64
+      has_call = 1
+    elif sop == 45
+      sbid = cv[spc + 2]
+      if sbid == 45 || sbid == 68 || sbid == 62 || sbid == 63 || sbid == 55 || sbid == 58 || sbid == 59 || sbid == 61 || sbid == 71
+        has_call = 1
+      end
+    end
+    spc += 4
+  end
+
+  n_saved = if nl > 10 then 10 else nl end
+  n_spill = if nl > 10 then (nl - 10) else 0 end
+  out_arg_slots = if max_cargs > 8 then (max_cargs - 8) else 0 end
+  // Stack layout:
+  //   [0 .. out_arg_slots*4)                : outgoing stack args (for calls with >8 args)
+  //   [spill_base .. spill_base + n_spill*4): spilled locals (slots 10..nl-1)
+  //   [save_base  .. save_base + (n_saved + has_call)*4): saved s1..s{n_saved}, ra
+  spill_base = out_arg_slots << 2
+  save_base = spill_base + (n_spill << 2)
+  raw_frame = save_base + ((n_saved + has_call) << 2)
+  frame_sz = (raw_frame + 15) & (-16)
+
+  // Prologue
+  _rv32_sub_sp code frame_sz
+  if has_call != 0
+    _rv32_sw_sp code (RV_RA) (save_base + (n_saved << 2))
+  end
+  for si in 0..n_saved
+    _rv32_sw_sp code (_rv32_slot_reg si) (save_base + (si << 2))
+  end
+
+  // Copy incoming arguments a0..a7 (and stack args 8+) into local slots 0..ar-1
+  n_reg_in = if ar < 8 then ar else 8 end
+  for ai in 0..n_reg_in
+    _rv32_store_slot code ai (10 + ai) spill_base
+  end
+  for ai in 8..ar
+    _rv32_lw_sp code (RV_T0) (frame_sz + ((ai - 8) << 2))
+    _rv32_store_slot code ai (RV_T0) spill_base
+  end
+
+  // Track IR-instruction byte offsets + deferred intra-function jumps & returns
+  insn_off = array i64 (n_insns + 1)
+  jmp_code_off = vec_new 32
+  jmp_tgt_idx = vec_new 32
+  ret_jmps = vec_new 8
+  arg_slots = array i64 max_cargs
+
+  idx = 0
+  pc = start_pc
+  while pc < epc
+    insn_off[idx] = bytes_len code
+    op = cv[pc]
+    dst = cv[pc + 1]
+    a = cv[pc + 2]
+    b = cv[pc + 3]
+    pc += 4
+
+    if op == 1
+      // CONST dst, imm32
+      dr = _rv32_slot_reg dst
+      if dr >= 0
+        _rv32_mov_imm32 code dr a
+      else
+        _rv32_mov_imm32 code (RV_T0) a
+        _rv32_store_slot code dst (RV_T0) spill_base
+      end
+    elif op == 2
+      // MOV dst, src
+      dr = _rv32_slot_reg dst
+      if dr >= 0
+        _rv32_load_slot code a dr spill_base 0
+      else
+        sr = _rv32_load_slot code a (RV_T0) spill_base 1
+        _rv32_store_slot code dst sr spill_base
+      end
+    elif op >= 3 && op <= 22
+      ra = _rv32_load_slot code a (RV_T0) spill_base 1
+      rb = _rv32_load_slot code b (RV_T1) spill_base 1
+      dr = _rv32_slot_reg dst
+      rd = if dr >= 0 then dr else (RV_T2) end
+      if op == 3
+        rv64_add code rd ra rb
+      elif op == 4
+        rv64_sub code rd ra rb
+      elif op == 5
+        rv64_mul code rd ra rb
+      elif op == 6
+        // Signed div with div-by-0 -> 0 (RV32M div returns -1 on /0, and INT32_MIN/-1 -> INT32_MIN)
+        j_d0 = bytes_len code
+        rv64_bne code rb (RV_ZERO) 0
+        rv64_addi code rd (RV_ZERO) 0
+        j_dd = bytes_len code
+        rv64_j code 0
+        rv64_patch_branch code j_d0 (bytes_len code)
+        rv64_div code rd ra rb
+        rv64_patch_jal code j_dd (bytes_len code)
+      elif op == 7
+        // Signed rem with rem-by-0 -> 0
+        j_r0 = bytes_len code
+        rv64_bne code rb (RV_ZERO) 0
+        rv64_addi code rd (RV_ZERO) 0
+        j_rd = bytes_len code
+        rv64_j code 0
+        rv64_patch_branch code j_r0 (bytes_len code)
+        rv64_rem code rd ra rb
+        rv64_patch_jal code j_rd (bytes_len code)
+      elif op == 8
+        rv64_sub code rd ra rb
+        rv64_seqz code rd rd
+      elif op == 9
+        rv64_sub code rd ra rb
+        rv64_snez code rd rd
+      elif op == 10
+        rv64_slt code rd ra rb
+      elif op == 11
+        rv64_slt code rd rb ra
+        rv64_xori code rd rd 1
+      elif op == 12
+        rv64_slt code rd rb ra
+      elif op == 13
+        rv64_slt code rd ra rb
+        rv64_xori code rd rd 1
+      elif op == 14
+        rv64_and code rd ra rb
+      elif op == 15
+        rv64_or code rd ra rb
+      elif op == 16
+        rv64_xor code rd ra rb
+      elif op == 17
+        rv64_sll code rd ra rb
+      elif op == 18
+        rv64_sra code rd ra rb
+      elif op == 19
+        rv64_snez code (RV_T3) ra
+        rv64_snez code (RV_T4) rb
+        rv64_and code rd (RV_T3) (RV_T4)
+      elif op == 20
+        rv64_or code rd ra rb
+        rv64_snez code rd rd
+      elif op == 21
+        // min(ra, rb)
+        rv64_mv code (RV_T3) ra
+        j_mn = bytes_len code
+        rv64_blt code ra rb 0
+        rv64_mv code (RV_T3) rb
+        rv64_patch_branch code j_mn (bytes_len code)
+        rv64_mv code rd (RV_T3)
+      elif op == 22
+        // max(ra, rb)
+        rv64_mv code (RV_T3) ra
+        j_mx = bytes_len code
+        rv64_bge code ra rb 0
+        rv64_mv code (RV_T3) rb
+        rv64_patch_branch code j_mx (bytes_len code)
+        rv64_mv code rd (RV_T3)
+      end
+      if dr < 0; _rv32_store_slot code dst rd spill_base; end
+    elif op == 23 || op == 24 || op == 25 || op == 63
+      ra = _rv32_load_slot code a (RV_T0) spill_base 1
+      dr = _rv32_slot_reg dst
+      rd = if dr >= 0 then dr else (RV_T2) end
+      if op == 23
+        rv64_neg code rd ra
+      elif op == 24
+        rv64_seqz code rd ra
+      elif op == 25
+        rv64_mv code (RV_T3) ra
+        j_ab = bytes_len code
+        rv64_bge code (RV_T3) (RV_ZERO) 0
+        rv64_neg code (RV_T3) (RV_T3)
+        rv64_patch_branch code j_ab (bytes_len code)
+        rv64_mv code rd (RV_T3)
+      else
+        // op == 63: bswap32
+        rv64_andi code (RV_T3) ra 0xFF
+        rv64_slli code (RV_T3) (RV_T3) 24
+        rv64_srli code (RV_T4) ra 8
+        rv64_andi code (RV_T4) (RV_T4) 0xFF
+        rv64_slli code (RV_T4) (RV_T4) 16
+        rv64_or code (RV_T3) (RV_T3) (RV_T4)
+        rv64_srli code (RV_T4) ra 16
+        rv64_andi code (RV_T4) (RV_T4) 0xFF
+        rv64_slli code (RV_T4) (RV_T4) 8
+        rv64_or code (RV_T3) (RV_T3) (RV_T4)
+        rv64_srli code (RV_T4) ra 24
+        rv64_andi code (RV_T4) (RV_T4) 0xFF
+        rv64_or code rd (RV_T3) (RV_T4)
+      end
+      if dr < 0; _rv32_store_slot code dst rd spill_base; end
+    elif op == 48 || (op >= 49 && op <= 52) || op == 62
+      ra = _rv32_load_slot code a (RV_T0) spill_base 1
+      rb = _rv32_load_slot code b (RV_T1) spill_base 1
+      dr = _rv32_slot_reg dst
+      rd = if dr >= 0 then dr else (RV_T2) end
+      if op == 48
+        rv64_srl code rd ra rb
+      elif op == 49
+        rv64_sltu code rd ra rb
+      elif op == 50
+        rv64_sltu code rd rb ra
+        rv64_xori code rd rd 1
+      elif op == 51
+        rv64_sltu code rd rb ra
+      elif op == 52
+        rv64_sltu code rd ra rb
+        rv64_xori code rd rd 1
+      else
+        // op == 62: rotr32(ra, rb)
+        rv64_srl code (RV_T3) ra rb
+        rv64_sub code (RV_T4) (RV_ZERO) rb
+        rv64_sll code (RV_T4) ra (RV_T4)
+        rv64_or code rd (RV_T3) (RV_T4)
+      end
+      if dr < 0; _rv32_store_slot code dst rd spill_base; end
+    elif op == 26
+      // JMP a (byte pc -> insn index)
+      tidx = (a - start_pc) >> 2
+      vec_push jmp_code_off (bytes_len code)
+      vec_push jmp_tgt_idx tidx
+      rv64_j code 0
+    elif op == 27
+      // JZ dst, a: bne reg, x0, +8; jal x0, target (+-1 MiB safe)
+      rc = _rv32_load_slot code dst (RV_T0) spill_base 1
+      rv64_bne code rc (RV_ZERO) 8
+      tidx = (a - start_pc) >> 2
+      vec_push jmp_code_off (bytes_len code)
+      vec_push jmp_tgt_idx tidx
+      rv64_j code 0
+    elif op == 28
+      if dst >= 0 && dst < max_cargs
+        arg_slots[dst] = a
+      end
+    elif op == 29
+      // CALL dst, fid=a, argc=b
+      for ai in 8..b
+        rv_a = _rv32_load_slot code arg_slots[ai] (RV_T0) spill_base 1
+        _rv32_sw_sp code rv_a ((ai - 8) << 2)
+      end
+      nr = if b < 8 then b else 8 end
+      for ai in 0..nr
+        _rv32_load_slot code arg_slots[ai] (10 + ai) spill_base 0
+      end
+      _rv32_emit_call rv a
+      _rv32_store_slot code dst (RV_A0) spill_base
+    elif op == 30
+      // RET dst
+      _rv32_load_slot code dst (RV_A0) spill_base 0
+      vec_push ret_jmps (bytes_len code)
+      rv64_j code 0
+    elif op == 31
+      // REG_GET dst, rid=a -> [s11 + a*4]
+      dr = _rv32_slot_reg dst
+      rd = if dr >= 0 then dr else (RV_T0) end
+      roff = a << 2
+      if roff <= 2044
+        rv64_lw code rd (RV_S11) roff
+      else
+        _rv32_mov_imm32 code (RV_T1) roff
+        rv64_add code (RV_T1) (RV_S11) (RV_T1)
+        rv64_lw code rd (RV_T1) 0
+      end
+      if dr < 0; _rv32_store_slot code dst rd spill_base; end
+    elif op == 32
+      // REG_SET rid=dst, src=a -> [s11 + dst*4]
+      rv_s = _rv32_load_slot code a (RV_T0) spill_base 1
+      roff = dst << 2
+      if roff <= 2044
+        rv64_sw code rv_s (RV_S11) roff
+      else
+        _rv32_mov_imm32 code (RV_T1) roff
+        rv64_add code (RV_T1) (RV_S11) (RV_T1)
+        rv64_sw code rv_s (RV_T1) 0
+      end
+    elif op == 33
+      // PRINTLN/PRINT dst (a=0 newline, a=1 no newline)
+      _rv32_load_slot code dst (RV_A0) spill_base 0
+      rv64_addi code (RV_A1) (RV_ZERO) a
+      _rv32_emit_call rv (-3)
+    elif op == 34
+      // STR_PTR dst, sid=a
+      dr = _rv32_slot_reg dst
+      rd = if dr >= 0 then dr else (RV_T0) end
+      _rv32_emit_data_addr rv rd sdoff[a]
+      if dr < 0; _rv32_store_slot code dst rd spill_base; end
+    elif op == 35
+      // CONST_AT dst, cid=a, idx_slot=b
+      ri = _rv32_load_slot code b (RV_T0) spill_base 1
+      dr = _rv32_slot_reg dst
+      rd = if dr >= 0 then dr else (RV_T2) end
+      j_oob1 = bytes_len code
+      rv64_blt code ri (RV_ZERO) 0
+      _rv32_mov_imm32 code (RV_T1) clen_v[a]
+      j_oob2 = bytes_len code
+      rv64_bge code ri (RV_T1) 0
+      _rv32_emit_data_addr rv (RV_T3) cdoff[a]
+      rv64_slli code (RV_T4) ri 2
+      rv64_add code (RV_T3) (RV_T3) (RV_T4)
+      rv64_lw code rd (RV_T3) 0
+      j_cdone = bytes_len code
+      rv64_j code 0
+      rv64_patch_branch code j_oob1 (bytes_len code)
+      rv64_patch_branch code j_oob2 (bytes_len code)
+      rv64_addi code rd (RV_ZERO) 0
+      rv64_patch_jal code j_cdone (bytes_len code)
+      if dr < 0; _rv32_store_slot code dst rd spill_base; end
+    elif op == 36
+      // CONST_LEN dst, cid=a
+      dr = _rv32_slot_reg dst
+      rd = if dr >= 0 then dr else (RV_T0) end
+      _rv32_mov_imm32 code rd clen_v[a]
+      if dr < 0; _rv32_store_slot code dst rd spill_base; end
+    elif op == 46
+      // CONST_PTR dst, cid=a
+      dr = _rv32_slot_reg dst
+      rd = if dr >= 0 then dr else (RV_T0) end
+      _rv32_emit_data_addr rv rd cdoff[a]
+      if dr < 0; _rv32_store_slot code dst rd spill_base; end
+    elif op == 39 || op == 41
+      // U8/I32 indexed load: dst = ptr[a][b]
+      rp = _rv32_load_slot code a (RV_T0) spill_base 1
+      ri = _rv32_load_slot code b (RV_T1) spill_base 1
+      dr = _rv32_slot_reg dst
+      rd = if dr >= 0 then dr else (RV_T2) end
+      j_np = bytes_len code
+      rv64_beq code rp (RV_ZERO) 0
+      if op == 41
+        rv64_slli code (RV_T3) ri 2
+        rv64_add code (RV_T3) rp (RV_T3)
+        rv64_lw code rd (RV_T3) 0
+      else
+        rv64_add code (RV_T3) rp ri
+        rv64_lbu code rd (RV_T3) 0
+      end
+      j_ld = bytes_len code
+      rv64_j code 0
+      rv64_patch_branch code j_np (bytes_len code)
+      rv64_addi code rd (RV_ZERO) 0
+      rv64_patch_jal code j_ld (bytes_len code)
+      if dr < 0; _rv32_store_slot code dst rd spill_base; end
+    elif op == 40 || op == 42
+      // U8/I32 indexed store: ptr[dst][a] = b
+      rp = _rv32_load_slot code dst (RV_T0) spill_base 1
+      ri = _rv32_load_slot code a (RV_T1) spill_base 1
+      rv_val = _rv32_load_slot code b (RV_T2) spill_base 1
+      j_ns = bytes_len code
+      rv64_beq code rp (RV_ZERO) 0
+      if op == 42
+        rv64_slli code (RV_T3) ri 2
+        rv64_add code (RV_T3) rp (RV_T3)
+        rv64_sw code rv_val (RV_T3) 0
+      else
+        rv64_add code (RV_T3) rp ri
+        rv64_sb code rv_val (RV_T3) 0
+      end
+      rv64_patch_branch code j_ns (bytes_len code)
+    elif op == 43
+      // Struct field load (32-bit word at offset b)
+      rp = _rv32_load_slot code a (RV_T0) spill_base 1
+      dr = _rv32_slot_reg dst
+      rd = if dr >= 0 then dr else (RV_T2) end
+      j_n43 = bytes_len code
+      rv64_beq code rp (RV_ZERO) 0
+      if b >= (-2048) && b <= 2047
+        rv64_lw code rd rp b
+      else
+        _rv32_mov_imm32 code (RV_T3) b
+        rv64_add code (RV_T3) rp (RV_T3)
+        rv64_lw code rd (RV_T3) 0
+      end
+      j_d43 = bytes_len code
+      rv64_j code 0
+      rv64_patch_branch code j_n43 (bytes_len code)
+      rv64_addi code rd (RV_ZERO) 0
+      rv64_patch_jal code j_d43 (bytes_len code)
+      if dr < 0; _rv32_store_slot code dst rd spill_base; end
+    elif op == 44
+      // Struct field store (32-bit word at offset a)
+      rp = _rv32_load_slot code dst (RV_T0) spill_base 1
+      rv_val = _rv32_load_slot code b (RV_T1) spill_base 1
+      j_n44 = bytes_len code
+      rv64_beq code rp (RV_ZERO) 0
+      if a >= (-2048) && a <= 2047
+        rv64_sw code rv_val rp a
+      else
+        _rv32_mov_imm32 code (RV_T3) a
+        rv64_add code (RV_T3) rp (RV_T3)
+        rv64_sw code rv_val (RV_T3) 0
+      end
+      rv64_patch_branch code j_n44 (bytes_len code)
+    elif op == 45
+      // Builtin call (verified bare-metal subset)
+      bid = a
+      dr = _rv32_slot_reg dst
+      rd = if dr >= 0 then dr else (RV_T2) end
+      if bid == 31 || bid == 208 || bid == 220 || bid == 200 || bid == 221 || bid == 32 || bid == 201 || bid == 222 || bid == 242 || bid == 244
+        // Direct / volatile 8/16/32-bit memory / MMIO read
+        rp = _rv32_load_slot code arg_slots[0] (RV_T0) spill_base 1
+        ro = _rv32_load_slot code arg_slots[1] (RV_T1) spill_base 1
+        j_bn = bytes_len code
+        rv64_beq code rp (RV_ZERO) 0
+        if bid == 242
+          rv64_slli code (RV_T3) ro 1
+          rv64_add code (RV_T3) rp (RV_T3)
+        elif bid == 244
+          rv64_slli code (RV_T3) ro 2
+          rv64_add code (RV_T3) rp (RV_T3)
+        else
+          rv64_add code (RV_T3) rp ro
+        end
+        if bid == 31 || bid == 208 || bid == 220
+          rv64_lbu code rd (RV_T3) 0
+        elif bid == 200 || bid == 221 || bid == 242
+          rv64_lhu code rd (RV_T3) 0
+        else
+          rv64_lw code rd (RV_T3) 0
+        end
+        j_bd = bytes_len code
+        rv64_j code 0
+        rv64_patch_branch code j_bn (bytes_len code)
+        rv64_addi code rd (RV_ZERO) 0
+        rv64_patch_jal code j_bd (bytes_len code)
+        if dr < 0; _rv32_store_slot code dst rd spill_base; end
+      elif bid == 34 || bid == 210 || bid == 224 || bid == 202 || bid == 225 || bid == 35 || bid == 203 || bid == 226 || bid == 243 || bid == 245
+        // Direct / volatile 8/16/32-bit memory / MMIO write
+        rp = _rv32_load_slot code arg_slots[0] (RV_T0) spill_base 1
+        ro = _rv32_load_slot code arg_slots[1] (RV_T1) spill_base 1
+        rv_val = _rv32_load_slot code arg_slots[2] (RV_T4) spill_base 1
+        j_wn = bytes_len code
+        rv64_beq code rp (RV_ZERO) 0
+        if bid == 243
+          rv64_slli code (RV_T3) ro 1
+          rv64_add code (RV_T3) rp (RV_T3)
+        elif bid == 245
+          rv64_slli code (RV_T3) ro 2
+          rv64_add code (RV_T3) rp (RV_T3)
+        else
+          rv64_add code (RV_T3) rp ro
+        end
+        if bid == 34 || bid == 210 || bid == 224
+          rv64_sb code rv_val (RV_T3) 0
+        elif bid == 202 || bid == 225 || bid == 243
+          rv64_sh code rv_val (RV_T3) 0
+        else
+          rv64_sw code rv_val (RV_T3) 0
+        end
+        rv64_patch_branch code j_wn (bytes_len code)
+        rv64_addi code rd (RV_ZERO) 0
+        if dr < 0; _rv32_store_slot code dst rd spill_base; end
+      elif bid == 72
+        // clock_ns() -> hardware `mcycle` CSR (0xB00) cycle count on RV32 bare-metal
+        _rv32_csrr code rd 0xB00
+        if dr < 0; _rv32_store_slot code dst rd spill_base; end
+      elif bid == 45
+        // io_write(fd, ptr, len) -> UART0 TX
+        _rv32_load_slot code arg_slots[1] (RV_A0) spill_base 0
+        _rv32_load_slot code arg_slots[2] (RV_A1) spill_base 0
+        _rv32_emit_call rv (-2)
+        _rv32_store_slot code dst (RV_A0) spill_base
+      elif bid == 68
+        // io_write_err(ptr, len) -> UART0 TX
+        _rv32_load_slot code arg_slots[0] (RV_A0) spill_base 0
+        _rv32_load_slot code arg_slots[1] (RV_A1) spill_base 0
+        _rv32_emit_call rv (-2)
+        _rv32_store_slot code dst (RV_A0) spill_base
+      elif bid == 62
+        // exit(code) -> SiFive Test Finisher
+        _rv32_load_slot code arg_slots[0] (RV_A0) spill_base 0
+        _rv32_emit_call rv (-1)
+      elif bid == 63
+        _rv32_emit_call rv (-4)
+      elif bid == 55
+        _rv32_load_slot code arg_slots[0] (RV_A0) spill_base 0
+        _rv32_load_slot code arg_slots[1] (RV_A1) spill_base 0
+        _rv32_load_slot code arg_slots[2] (RV_A2) spill_base 0
+        _rv32_emit_call rv (-5)
+        _rv32_store_slot code dst (RV_A0) spill_base
+      elif bid == 58
+        _rv32_load_slot code arg_slots[0] (RV_A0) spill_base 0
+        _rv32_load_slot code arg_slots[1] (RV_A1) spill_base 0
+        _rv32_load_slot code arg_slots[2] (RV_A2) spill_base 0
+        _rv32_emit_call rv (-6)
+        _rv32_store_slot code dst (RV_A0) spill_base
+      elif bid == 59
+        _rv32_load_slot code arg_slots[0] (RV_A0) spill_base 0
+        _rv32_load_slot code arg_slots[1] (RV_A1) spill_base 0
+        _rv32_load_slot code arg_slots[2] (RV_A2) spill_base 0
+        _rv32_emit_call rv (-7)
+        _rv32_store_slot code dst (RV_A0) spill_base
+      elif bid == 61
+        _rv32_load_slot code arg_slots[0] (RV_A0) spill_base 0
+        _rv32_load_slot code arg_slots[1] (RV_A1) spill_base 0
+        _rv32_load_slot code arg_slots[2] (RV_A2) spill_base 0
+        _rv32_load_slot code arg_slots[3] (RV_A3) spill_base 0
+        _rv32_emit_call rv (-8)
+        _rv32_store_slot code dst (RV_A0) spill_base
+      elif bid == 71
+        _rv32_load_slot code arg_slots[0] (RV_A0) spill_base 0
+        _rv32_emit_call rv (-9)
+        _rv32_store_slot code dst (RV_A0) spill_base
+      end
+    elif op == 60
+      // FN_REF dst, fid=a
+      dr = _rv32_slot_reg dst
+      rd = if dr >= 0 then dr else (RV_T0) end
+      foff = rv64_emit_auipc_addi code rd
+      fafo:vec = rv.fn_addr_fix_off
+      faff:vec = rv.fn_addr_fix_fid
+      vec_push fafo foff
+      vec_push faff a
+      if dr < 0; _rv32_store_slot code dst rd spill_base; end
+    elif op == 64
+      // CALL_INDIRECT dst, fn_slot=a, argc=b
+      for ai in 8..b
+        rv_a = _rv32_load_slot code arg_slots[ai] (RV_T0) spill_base 1
+        _rv32_sw_sp code rv_a ((ai - 8) << 2)
+      end
+      nr = if b < 8 then b else 8 end
+      for ai in 0..nr
+        _rv32_load_slot code arg_slots[ai] (10 + ai) spill_base 0
+      end
+      _rv32_load_slot code a (RV_T6) spill_base 0
+      j_ci_null = bytes_len code
+      rv64_beq code (RV_T6) (RV_ZERO) 0
+      rv64_jalr code (RV_RA) (RV_T6) 0
+      j_ci_done = bytes_len code
+      rv64_j code 0
+      rv64_patch_branch code j_ci_null (bytes_len code)
+      rv64_addi code (RV_A0) (RV_ZERO) 0
+      rv64_patch_jal code j_ci_done (bytes_len code)
+      _rv32_store_slot code dst (RV_A0) spill_base
+    end
+    idx += 1
+  end
+
+  insn_off[n_insns] = bytes_len code
+  // Fallthrough default return 0
+  rv64_addi code (RV_A0) (RV_ZERO) 0
+
+  // Epilogue
+  epil_off = bytes_len code
+  for si in 0..n_saved
+    _rv32_lw_sp code (_rv32_slot_reg si) (save_base + (si << 2))
+  end
+  if has_call != 0
+    _rv32_lw_sp code (RV_RA) (save_base + (n_saved << 2))
+  end
+  _rv32_add_sp code frame_sz
+  rv64_ret code
+
+  // Patch intra-function jumps and return jumps
+  nj = vec_len jmp_code_off
+  for ji in 0..nj
+    tidx = jmp_tgt_idx[ji]
+    if tidx < 0; tidx = 0; end
+    if tidx > n_insns; tidx = n_insns; end
+    rv64_patch_jal code jmp_code_off[ji] insn_off[tidx]
+  end
+  nrj = vec_len ret_jmps
+  for ri in 0..nrj
+    rv64_patch_jal code ret_jmps[ri] epil_off
+  end
+  return 0
+end
+
+// =============================================================================
+// 6. Top-Level Bare-Metal RISC-V 32-bit ELF32 Emitter Entrypoints
+// =============================================================================
+
+fn ultra_emit_riscv32_virt (u:UltraEnv, out:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  live_fn:vec = ultra_opt_dce u 0
+  rv = alloc _URv32
+  rv.code = bytes_new 2048
+  rv.data = bytes_new 512
+  rv.const_doff = vec_new 16
+  rv.str_doff = vec_new 32
+  rv.fn_offs = vec_new 32
+  rv.call_off = vec_new 64
+  rv.call_fid = vec_new 64
+  rv.data_fix_off = vec_new 64
+  rv.data_fix_doff = vec_new 64
+  rv.fn_addr_fix_off = vec_new 16
+  rv.fn_addr_fix_fid = vec_new 16
+
+  if (_rv32_verify_and_scan u live_fn rv err) == 0
+    return 0
+  end
+
+  main_fid = map_get_i64 u.fn_map "main" 4 (-1)
+  data:bytes = rv.data
+  cdoff:vec = rv.const_doff
+  sdoff:vec = rv.str_doff
+
+  // Lay out const arrays (4-byte aligned, 32-bit elements) in .rodata
+  cvals:vec = u.const_vals
+  coff:vec = u.const_off
+  clen:vec = u.const_len
+  cc = u.const_count
+  for ci in 0..cc
+    while ((bytes_len data) & 3) != 0; bytes_push_u8 data 0; end
+    vec_push cdoff (bytes_len data)
+    co = coff[ci]
+    cl = clen[ci]
+    for j in 0..cl
+      _rv32_u32_le data cvals[co + j]
+    end
+    if cl == 0; _rv32_u32_le data 0; end
+  end
+
+  // Lay out NUL-terminated static string literals in .rodata
+  sd:bytes = u.str_data
+  sdp = bytes_ptr sd
+  soff:vec = u.str_off
+  slen:vec = u.str_len
+  sc = u.str_count
+  for si in 0..sc
+    vec_push sdoff (bytes_len data)
+    if slen[si] > 0
+      bytes_push data (sdp + soff[si]) slen[si]
+    end
+    bytes_push_u8 data 0
+  end
+
+  // Emit _start + minimal used freestanding runtime stubs
+  _rv32_emit_start_and_rt u rv main_fid
+
+  // Emit all reachable functions
+  code:bytes = rv.code
+  foffs:vec = rv.fn_offs
+  fc = u.fn_count
+  for f in 0..fc
+    vec_push foffs (bytes_len code)
+    if live_fn[f] != 0
+      _rv32_emit_fn u rv f
+    end
+  end
+
+  // Patch calls (user fns >= 0, runtime stubs < 0)
+  co_v:vec = rv.call_off
+  cf_v:vec = rv.call_fid
+  nc = vec_len co_v
+  for ci in 0..nc
+    tid = cf_v[ci]
+    tgt = 0
+    if tid >= 0
+      tgt = foffs[tid]
+    elif tid == (-1); tgt = rv.rt_exit_off
+    elif tid == (-2); tgt = rv.rt_uart_off
+    elif tid == (-3); tgt = rv.rt_print_off
+    elif tid == (-4); tgt = rv.rt_assert_off
+    elif tid == (-5); tgt = rv.rt_memeq_off
+    elif tid == (-6); tgt = rv.rt_memcpy_off
+    elif tid == (-7); tgt = rv.rt_memset_off
+    elif tid == (-8); tgt = rv.rt_streq_off
+    elif tid == (-9); tgt = rv.rt_strlen_off
+    end
+    rv64_patch_auipc_jalr code co_v[ci] tgt
+  end
+
+  // Patch fn_ref address fixups
+  fafo:vec = rv.fn_addr_fix_off
+  faff:vec = rv.fn_addr_fix_fid
+  nfa = vec_len fafo
+  for fi in 0..nfa
+    rv64_patch_auipc_addi code fafo[fi] foffs[faff[fi]]
+  end
+
+  // Patch .rodata address fixups (rodata starts at align16(code_len))
+  data_base = ((bytes_len code) + 15) & (-16)
+  dfo:vec = rv.data_fix_off
+  dfd:vec = rv.data_fix_doff
+  ndf = vec_len dfo
+  for di in 0..ndf
+    rv64_patch_auipc_addi code dfo[di] (data_base + dfd[di])
+  end
+
+  // Wrap in standalone bare-metal ELF32 and self-validate
+  sz = elf32_build_riscv32_bare code data (RV32_LOAD_ADDR) out
+  if sz <= 0 || (elf32_validate_riscv32_bare out (RV32_LOAD_ADDR)) == 0
+    return _rv32_set_err err "riscv32-virt: ELF32 validation failed" 37
+  end
+  return 1
+end
+
+fn ultra_emit_riscv32_virt_bytes (u:UltraEnv) effects(read,write,alloc)
+  out = bytes_new 4096
+  err = bytes_new 256
+  if (ultra_emit_riscv32_virt u out err) == 0
+    bytes_clear u.err_buf
+    bytes_push u.err_buf err
+    return 0
+  end
+  return out
+end

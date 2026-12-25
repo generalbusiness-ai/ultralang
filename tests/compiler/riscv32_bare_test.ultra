@@ -1,0 +1,139 @@
+// Bare-metal RISC-V 32-bit (`riscv32-virt`, RV32IM ELF32) backend tests (RFD0037):
+// TargetDesc/CLI registration, ELF32 structural validation, determinism,
+// MMIO/UART/const/reg/mcycle emission, and fail-closed feature rejection.
+
+use compiler/ir
+use compiler/target_desc
+use compiler/targets
+use compiler/riscv32_bare
+
+fn _rv32t_has (buf:bytes, p, l) -> i64 effects(read)
+  if (mem_find (bytes_ptr buf) (bytes_len buf) p l) >= 0; return 1; end
+  return 0
+end
+
+fn _rv32t_emit (src_p, src_l, out:bytes, err:bytes) -> i64 effects(read,write,alloc,trap)
+  u:UltraEnv = ultra_new
+  if (ultra_compile u src_p src_l) != 1
+    bytes_clear err
+    bytes_push err (ultra_err_ptr u) (ultra_err_len u)
+    return 0
+  end
+  return ultra_emit_riscv32_virt u out err
+end
+
+test riscv32_virt_target_registration_and_all_exclusion
+  assert_eq (native_target_parse "riscv32-virt" 12) 14
+  nm:bytes = native_target_name 14
+  assert_eq (str_eq (bytes_ptr nm) (bytes_len nm) "riscv32-virt") 1
+  sf:bytes = native_target_suffix 14
+  assert_eq (str_eq (bytes_ptr sf) (bytes_len sf) ".elf") 1
+
+  td:TargetDesc = target_desc_default 14
+  assert (td != 0)
+  assert_eq td.arch (TD_ARCH_RISCV32)
+  assert_eq td.os_abi (TD_OS_BARE)
+  assert_eq td.obj_fmt (TD_FMT_ELF32)
+  assert_eq td.ptr_bits 32
+  assert_eq td.has_hw_f64 0
+  assert_eq td.is_gpu 0
+  assert_eq td.exit_via_rt_call 1
+  assert_eq (target_profile_valid_for 14 (TD_PROF_DEFAULT)) 1
+  assert_eq (target_profile_valid_for 14 (TD_PROF_GENERIC_ARM64)) 0
+
+  // `--target all` stays strictly 0..9 CPU/Wasm targets
+  p_all = bytes_new 8192
+  assert_eq (target_desc_format_pipeline 10 (TD_PROF_DEFAULT) p_all) 1
+  assert_eq (_rv32t_has p_all "riscv32-virt" 12) 0
+
+  tlist = bytes_new 2048
+  assert_eq (target_desc_format_targets tlist) 1
+  assert_eq (_rv32t_has tlist "14 riscv32-virt" 15) 1
+end
+
+test riscv32_virt_emit_hello_and_firmware_elf32_deterministic
+  // 1. Minimal hello-world firmware must be <= 512 bytes and pass ELF32 validation
+  hello = "fn main () -> i64 effects(read, io)\n  io_write 1 \"hi\\n\"\n  return 0\nend\n"
+  e1 = bytes_new 1024
+  e2 = bytes_new 1024
+  err = bytes_new 256
+  assert_eq (_rv32t_emit hello (str_len hello) e1 err) 1
+  assert_eq (_rv32t_emit hello (str_len hello) e2 err) 1
+  assert_eq (elf32_validate_riscv32_bare e1 (RV32_LOAD_ADDR)) 1
+  assert ((bytes_len e1) <= 512)
+  assert_eq (bytes_len e1) (bytes_len e2)
+  assert_eq (mem_eq (bytes_ptr e1) (bytes_ptr e2) (bytes_len e1)) 1
+
+  // 2. Full bare-metal workload: const LUT, reg SRAM, MMIO UART, fib, mcycle, println, fn_ref
+  src = bytes_new 2048
+  bytes_push src "state S\n  reg ticks 0..1000 0\nend\n"
+  bytes_push src "const LUT = [10, 20, 30, 40]\n"
+  bytes_push src "fn add1 (x) -> i64 effects(pure)\n  return x + 1\nend\n"
+  bytes_push src "fn fib (n) -> i64 effects(pure)\n  if n < 2; return n; end\n  return (fib (n - 1)) + (fib (n - 2))\nend\n"
+  bytes_push src "fn main () -> i64 effects(read, write, alloc, io, state)\n"
+  bytes_push src "  t0 = clock_ns\n"
+  bytes_push src "  f = fib 10\n"
+  bytes_push src "  ptr_write_u8 0x10000000 0 65\n"
+  bytes_push src "  fn_p = fn_ref add1\n"
+  bytes_push src "  v = call_ind fn_p f\n"
+  bytes_push src "  ticks = ticks + LUT[2]\n"
+  bytes_push src "  t1 = clock_ns\n"
+  bytes_push src "  println (v + ticks + (t1 - t0))\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "end\n"
+
+  fw = bytes_new 4096
+  assert_eq (_rv32t_emit (bytes_ptr src) (bytes_len src) fw err) 1
+  assert_eq (elf32_validate_riscv32_bare fw (RV32_LOAD_ADDR)) 1
+  assert ((bytes_len fw) < 4096)
+
+  // Verify native_target_emit dispatches ID 14 identically
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  fw2:bytes = native_target_emit u 14
+  assert (fw2 != 0)
+  assert_eq (bytes_len fw) (bytes_len fw2)
+  assert_eq (mem_eq (bytes_ptr fw) (bytes_ptr fw2) (bytes_len fw)) 1
+end
+
+test riscv32_virt_fail_closed_unsupported_features
+  out = bytes_new 1024
+  err = bytes_new 256
+
+  // 1. Heap allocation (bytes_new / array / alloc) rejected
+  s_alloc = "fn main () -> i64 effects(write, alloc)\n  b = bytes_new 16\n  return 0\nend\n"
+  assert_eq (_rv32t_emit s_alloc (str_len s_alloc) out err) 0
+  assert_eq (_rv32t_has err "heap allocation unsupported" 27) 1
+
+  s_arr = "fn main () -> i64 effects(write, alloc)\n  a = array u8 16\n  return 0\nend\n"
+  assert_eq (_rv32t_emit s_arr (str_len s_arr) out err) 0
+  assert_eq (_rv32t_has err "heap allocation unsupported" 27) 1
+
+  // 2. Live floating-point (f64 and f32) rejected on RV32IM
+  s_f64 = "fn main () -> i64 effects(read, io)\n  t = clock_ns\n  x = (f64_from_i64 t) + 1.5\n  return i64_from_f64 x\nend\n"
+  assert_eq (_rv32t_emit s_f64 (str_len s_f64) out err) 0
+  assert_eq (_rv32t_has err "floating-point" 14) 1
+
+  s_f32 = "fn main () -> i64 effects(read, io)\n  t = clock_ns\n  x = (f32_from_i64 t) + (f32_from_i64 2)\n  return i64_from_f32 x\nend\n"
+  assert_eq (_rv32t_emit s_f32 (str_len s_f32) out err) 0
+  assert_eq (_rv32t_has err "floating-point" 14) 1
+
+  // 3. Host OS / filesystem / dynamic FFI builtins rejected
+  s_os = "fn main () -> i64 effects(read, write, alloc, io)\n  b = file_read \"x\" 1\n  return 0\nend\n"
+  assert_eq (_rv32t_emit s_os (str_len s_os) out err) 0
+  assert_eq (_rv32t_has err "OS/host builtin unsupported" 27) 1
+
+  s_ffi = "fn main () -> i64 effects(read, write, alloc, io)\n  h = dl_open(\"libfoo.so\")\n  return h\nend\n"
+  assert_eq (_rv32t_emit s_ffi (str_len s_ffi) out err) 0
+  assert_eq (_rv32t_has err "dynamic FFI unsupported" 23) 1
+
+  // 4. Out-of-range 64-bit integer literal rejected
+  s_big = "fn main () -> i64 effects(pure)\n  x = 5000000000\n  return x\nend\n"
+  assert_eq (_rv32t_emit s_big (str_len s_big) out err) 0
+  assert_eq (_rv32t_has err "out of 32-bit range" 19) 1
+
+  // 5. Missing `main` rejected
+  s_nomain = "fn helper (x) -> i64 effects(pure)\n  return x + 1\nend\n"
+  assert_eq (_rv32t_emit s_nomain (str_len s_nomain) out err) 0
+  assert_eq (_rv32t_has err "missing required entry function" 31) 1
+end
