@@ -1,5 +1,6 @@
 // Regression tests for RFD0036 Option (c) Item 4:
 // Bottom-up interprocedural escape summaries in `ultra_fn_reclaims_heap`.
+use std/alloc
 use compiler/ir
 use compiler/lifetime
 
@@ -98,9 +99,43 @@ test interproc_reclaim_adversarial_fail_closed
   bytes_push s6 "fn evil () -> bytes effects(read,write,alloc)\n  b = bytes_new 64\n  return id_b b\n"
   assert_eq (_ir_classify_fn s6 "evil" 4) 0
 
+struct _IrBumpArenaCtx
+  last_slab: i64
+  last_sz: i64
+  calls: i64
+end
+
+fn _ir_custom_bump_alloc (ctx, size, align) effects(read,write,alloc)
+  c:_IrBumpArenaCtx = ctx
+  c.calls += 1
+  // Allocate a 2 MiB persistent slab from the default bump heap (forcing an overflow mmap slab)
+  // so any unguarded reclaim_heap epilogue would munmap it out from under the custom allocator!
+  sz = if size > 2097152 then size else 2097152 end
+  p = array u8 sz
+  c.last_slab = p
+  c.last_sz = sz
+  return p
+
 test interproc_reclaim_runtime_correctness
   // Run _ir_work_via_helpers 200 times (allocating ~4KB/call) and verify exact sum every call!
   want = _ir_work_via_helpers 512 3
   for r in 0..200
     assert_eq (_ir_work_via_helpers 512 3) want
   end
+
+test interproc_reclaim_custom_allocator_overflow_slab_safe
+  ctx:_IrBumpArenaCtx = alloc _IrBumpArenaCtx
+  ctx.last_slab = 0; ctx.last_sz = 0; ctx.calls = 0
+  ca:Alloc = alloc Alloc
+  ca.alloc_fn = fn_ref _ir_custom_bump_alloc
+  ca.free_fn = 0; ca.mark_fn = 0; ca.reset_fn = 0; ca.ctx = ctx
+  prev = alloc_set ca
+  got = _ir_work_via_helpers 512 3
+  _ = alloc_set prev
+  assert (ctx.calls > 0)
+  assert (ctx.last_slab != 0)
+  // Touch the persistent slab returned by the custom allocator; would SIGSEGV if munmapped!
+  mem_set ctx.last_slab 0x5A ctx.last_sz
+  assert_eq (ptr_read_u8 ctx.last_slab 0) 0x5A
+  assert_eq (ptr_read_u8 ctx.last_slab (ctx.last_sz - 1)) 0x5A
+  assert_eq got (_ir_work_via_helpers 512 3)
