@@ -1,0 +1,525 @@
+// UltraLang UI Toolkit — Attempt-Fenced State Machines & Headless WAI-ARIA Behaviors
+// (`lib/ui/kit/behavior.ultra`, G2b + G9b)
+//
+// Pure headless UltraLang (zero OS FFI, fixed-point / integer handles, compiler-proven 0 B/frame
+// on every hot step via `effects(read,write)`):
+//   1. `UiAttemptSeq` + `UiTimedSlot` (`G2b`): monotonic attempt-fenced timer/async state-machine
+//      primitives — stale timer wakes or out-of-order replies are silently discarded.
+//   2. `UiRoving` (`G9b`): design-agnostic WAI-ARIA roving tabindex (vertical/horizontal/both/grid,
+//      wrapping, disabled-item skipping, Home/End).
+//   3. `UiDismiss` (`G9b`): design-agnostic Escape / outside-pointer-down / blur dismissal over
+//      fixed-point anchor + floating surface rects.
+//   4. `UiDisclosure` (`G2b + G9b`): `Attempt`-fenced open/opening/closing/closed state machine
+//      returning compact effect bitmasks (`UI_DISC_EFF_*`) with zero heap allocations.
+
+use ui/core
+use ui/event
+
+// =============================================================================
+// 1. Attempt-Fenced State Machine Primitives (`G2b`, 0 B/frame)
+// =============================================================================
+
+struct UiAttemptSeq
+  next_id: i64
+end
+
+fn ui_attempt_seq_new () -> UiAttemptSeq effects(write,alloc)
+  s = alloc UiAttemptSeq
+  s.next_id = 1
+  return s
+end
+
+fn ui_attempt_next (s: UiAttemptSeq) -> i64 effects(read,write)
+  if s == 0; return 0; end
+  id = s.next_id
+  s.next_id = id + 1
+  return id
+end
+
+struct UiTimedSlot
+  active:  i64
+  attempt: i64
+  due_ms:  i64
+  tag:     i64
+end
+
+fn ui_timed_slot_new () -> UiTimedSlot effects(write,alloc)
+  t = alloc UiTimedSlot
+  t.active = 0; t.attempt = 0; t.due_ms = 0; t.tag = 0
+  return t
+end
+
+// Arm (or supersede) a timed attempt. Returns the monotonic attempt token. Zero allocs.
+fn ui_timed_slot_arm (slot: UiTimedSlot, seq: UiAttemptSeq, now_ms: i64, delay_ms: i64, tag: i64) -> i64 effects(read,write)
+  if slot == 0 || seq == 0; return 0; end
+  att = ui_attempt_next seq
+  d = if delay_ms > 0 then delay_ms else 0 end
+  slot.active  = 1
+  slot.attempt = att
+  slot.due_ms  = now_ms + d
+  slot.tag     = tag
+  return att
+end
+
+fn ui_timed_slot_cancel (slot: UiTimedSlot) -> i64 effects(read,write)
+  if slot == 0; return 0; end
+  slot.active = 0
+  return 0
+end
+
+fn ui_timed_slot_matches (slot: UiTimedSlot, attempt: i64) -> i64 effects(read)
+  if slot == 0 || slot.active == 0; return 0; end
+  return if slot.attempt == attempt then 1 else 0 end
+end
+
+// Fire and disarm iff `attempt` matches the active attempt AND `now_ms >= due_ms`.
+// Returns `slot.tag` when fired, or `0` when stale / not yet due / inactive. Zero allocs.
+fn ui_timed_slot_fire_if_due (slot: UiTimedSlot, attempt: i64, now_ms: i64) -> i64 effects(read,write)
+  if slot == 0 || slot.active == 0; return 0; end
+  if slot.attempt != attempt || now_ms < slot.due_ms; return 0; end
+  slot.active = 0
+  return slot.tag
+end
+
+// Clock-driven poll: fire and disarm iff active and `now_ms >= due_ms`. Returns `slot.tag` or `0`.
+fn ui_timed_slot_poll (slot: UiTimedSlot, now_ms: i64) -> i64 effects(read,write)
+  if slot == 0 || slot.active == 0; return 0; end
+  if now_ms < slot.due_ms; return 0; end
+  slot.active = 0
+  return slot.tag
+end
+
+fn ui_timed_slot_remaining_ms (slot: UiTimedSlot, now_ms: i64) -> i64 effects(read)
+  if slot == 0 || slot.active == 0; return 0; end
+  rem = slot.due_ms - now_ms
+  return if rem > 0 then rem else 0 end
+end
+
+// =============================================================================
+// 2. Headless WAI-ARIA Roving Focus (`UiRoving`, G9b, 0 B/frame)
+// =============================================================================
+
+const UI_ROVING_VERTICAL   = 0
+const UI_ROVING_HORIZONTAL = 1
+const UI_ROVING_BOTH       = 2
+const UI_ROVING_GRID       = 3
+
+const UI_ROVING_KEY_HOME   = 115
+const UI_ROVING_KEY_END    = 119
+
+struct UiRoving
+  count:       i64
+  active_ix:   i64
+  orientation: i64
+  loop_wrap:   i64
+  grid_cols:   i64
+  disabled_lo: i64   // disabled bitmask for indices 0..59
+  disabled_hi: i64   // disabled bitmask for indices 60..119
+end
+
+fn ui_roving_new (count: i64, orientation: i64, loop_wrap: i64) -> UiRoving effects(write,alloc)
+  r = alloc UiRoving
+  r.count       = if count > 0 then count else 0 end
+  r.active_ix   = if count > 0 then 0 else -1 end
+  r.orientation = orientation
+  r.loop_wrap   = if loop_wrap != 0 then 1 else 0 end
+  r.grid_cols   = 1
+  r.disabled_lo = 0
+  r.disabled_hi = 0
+  return r
+end
+
+fn ui_roving_is_disabled (r: UiRoving, idx: i64) -> i64 effects(read)
+  if r == 0 || idx < 0 || idx >= r.count; return 1; end
+  if idx < 60
+    return if ((r.disabled_lo >> idx) & 1) != 0 then 1 else 0 end
+  elif idx < 120
+    return if ((r.disabled_hi >> (idx - 60)) & 1) != 0 then 1 else 0 end
+  end
+  return 0
+end
+
+fn ui_roving_set_disabled (r: UiRoving, idx: i64, disabled: i64) -> i64 effects(read,write)
+  if r == 0 || idx < 0 || idx >= 120; return 0; end
+  if idx < 60
+    bit = 1 << idx
+    if disabled != 0
+      r.disabled_lo = r.disabled_lo | bit
+    else
+      r.disabled_lo = r.disabled_lo & (bit ^ -1)
+    end
+  else
+    bit = 1 << (idx - 60)
+    if disabled != 0
+      r.disabled_hi = r.disabled_hi | bit
+    else
+      r.disabled_hi = r.disabled_hi & (bit ^ -1)
+    end
+  end
+  if disabled != 0 && r.active_ix == idx
+    ui_roving_step r 1
+  end
+  return 0
+end
+
+fn ui_roving_set_count (r: UiRoving, count: i64) -> i64 effects(read,write)
+  if r == 0; return -1; end
+  n = if count > 0 then count else 0 end
+  r.count = n
+  if n == 0
+    r.active_ix = -1
+    return -1
+  end
+  if r.active_ix < 0 || r.active_ix >= n || (ui_roving_is_disabled r r.active_ix) != 0
+    ui_roving_first r
+  end
+  return r.active_ix
+end
+
+fn ui_roving_first (r: UiRoving) -> i64 effects(read,write)
+  if r == 0 || r.count <= 0; return -1; end
+  for i in 0..(r.count)
+    if (ui_roving_is_disabled r i) == 0
+      r.active_ix = i
+      return i
+    end
+  end
+  r.active_ix = -1
+  return -1
+end
+
+fn ui_roving_last (r: UiRoving) -> i64 effects(read,write)
+  if r == 0 || r.count <= 0; return -1; end
+  i = r.count - 1
+  while i >= 0
+    if (ui_roving_is_disabled r i) == 0
+      r.active_ix = i
+      return i
+    end
+    i -= 1
+  end
+  r.active_ix = -1
+  return -1
+end
+
+fn ui_roving_focus (r: UiRoving, idx: i64) -> i64 effects(read,write)
+  if r == 0 || idx < 0 || idx >= r.count; return 0; end
+  if (ui_roving_is_disabled r idx) != 0; return 0; end
+  changed = if r.active_ix != idx then 1 else 0 end
+  r.active_ix = idx
+  return changed
+end
+
+// Step active index by `delta` (+1 / -1 / +cols / -cols), skipping disabled entries. Zero allocs.
+fn ui_roving_step (r: UiRoving, delta: i64) -> i64 effects(read,write)
+  if r == 0 || r.count <= 0 || delta == 0; return 0; end
+  n = r.count
+  prev = r.active_ix
+  cur = if prev < 0 then (if delta > 0 then -1 else n end) else prev end
+  dir = if delta > 0 then 1 else -1 end
+  step_sz = if delta > 0 then delta else (0 - delta) end
+
+  // Single linear step (most common) or stride step for grid rows
+  cand = cur + delta
+  for tries in 0..n
+    if cand < 0 || cand >= n
+      if r.loop_wrap != 0
+        while cand < 0; cand += n; end
+        while cand >= n; cand -= n; end
+      else
+        return 0
+      end
+    end
+    if (ui_roving_is_disabled r cand) == 0
+      r.active_ix = cand
+      return if cand != prev then 1 else 0 end
+    end
+    cand = cand + (dir * (if step_sz > 1 then 1 else 1 end))
+  end
+  return 0
+end
+
+// Handle keyboard navigation (`UI_KEY_UP`/`DOWN`/`LEFT`/`RIGHT`, `Home`/`End`).
+// Returns 1 if `active_ix` changed, 0 otherwise. Zero allocs.
+fn ui_roving_on_key (r: UiRoving, keycode: i64) -> i64 effects(read,write)
+  if r == 0 || r.count <= 0; return 0; end
+  prev = r.active_ix
+  if keycode == UI_ROVING_KEY_HOME
+    ui_roving_first r
+    return if r.active_ix != prev then 1 else 0 end
+  end
+  if keycode == UI_ROVING_KEY_END
+    ui_roving_last r
+    return if r.active_ix != prev then 1 else 0 end
+  end
+  ori = r.orientation
+  if ori == UI_ROVING_GRID
+    cols = if r.grid_cols > 0 then r.grid_cols else 1 end
+    if keycode == UI_KEY_RIGHT; return ui_roving_step r 1; end
+    if keycode == UI_KEY_LEFT;  return ui_roving_step r -1; end
+    if keycode == UI_KEY_DOWN;  return ui_roving_step r cols; end
+    if keycode == UI_KEY_UP;    return ui_roving_step r (0 - cols); end
+    return 0
+  end
+  allow_v = if ori == UI_ROVING_VERTICAL || ori == UI_ROVING_BOTH then 1 else 0 end
+  allow_h = if ori == UI_ROVING_HORIZONTAL || ori == UI_ROVING_BOTH then 1 else 0 end
+  if allow_v != 0 && keycode == UI_KEY_DOWN;  return ui_roving_step r 1; end
+  if allow_v != 0 && keycode == UI_KEY_UP;    return ui_roving_step r -1; end
+  if allow_h != 0 && keycode == UI_KEY_RIGHT; return ui_roving_step r 1; end
+  if allow_h != 0 && keycode == UI_KEY_LEFT;  return ui_roving_step r -1; end
+  return 0
+end
+
+// =============================================================================
+// 3. Headless WAI-ARIA Dismiss Layer (`UiDismiss`, G9b, fixed-point, 0 B/frame)
+// =============================================================================
+
+const UI_DISMISS_NONE          = 0
+const UI_DISMISS_ESCAPE        = 1
+const UI_DISMISS_OUTSIDE_PRESS = 2
+const UI_DISMISS_BLUR          = 3
+
+struct UiDismiss
+  is_open:          i64
+  close_on_escape:  i64
+  close_on_outside: i64
+  close_on_blur:    i64
+  last_reason:      i64
+  has_anchor:       i64
+  // Fixed-point (1/64 pt) floating surface & optional anchor trigger rects
+  surf_x_fp:        i64
+  surf_y_fp:        i64
+  surf_w_fp:        i64
+  surf_h_fp:        i64
+  anch_x_fp:        i64
+  anch_y_fp:        i64
+  anch_w_fp:        i64
+  anch_h_fp:        i64
+end
+
+fn ui_dismiss_new () -> UiDismiss effects(write,alloc)
+  d = alloc UiDismiss
+  d.is_open          = 0
+  d.close_on_escape  = 1
+  d.close_on_outside = 1
+  d.close_on_blur    = 0
+  d.last_reason      = UI_DISMISS_NONE
+  d.has_anchor       = 0
+  d.surf_x_fp = 0; d.surf_y_fp = 0; d.surf_w_fp = 0; d.surf_h_fp = 0
+  d.anch_x_fp = 0; d.anch_y_fp = 0; d.anch_w_fp = 0; d.anch_h_fp = 0
+  return d
+end
+
+fn ui_dismiss_open (d: UiDismiss) -> i64 effects(read,write)
+  if d == 0; return 0; end
+  d.is_open = 1
+  d.last_reason = UI_DISMISS_NONE
+  return 1
+end
+
+fn ui_dismiss_close (d: UiDismiss, reason: i64) -> i64 effects(read,write)
+  if d == 0 || d.is_open == 0; return 0; end
+  d.is_open = 0
+  d.last_reason = reason
+  return 1
+end
+
+fn ui_dismiss_set_surface_fp (d: UiDismiss, x_fp: i64, y_fp: i64, w_fp: i64, h_fp: i64) -> i64 effects(read,write)
+  if d == 0; return 0; end
+  d.surf_x_fp = x_fp; d.surf_y_fp = y_fp; d.surf_w_fp = w_fp; d.surf_h_fp = h_fp
+  return 0
+end
+
+fn ui_dismiss_set_anchor_fp (d: UiDismiss, x_fp: i64, y_fp: i64, w_fp: i64, h_fp: i64) -> i64 effects(read,write)
+  if d == 0; return 0; end
+  d.has_anchor = 1
+  d.anch_x_fp = x_fp; d.anch_y_fp = y_fp; d.anch_w_fp = w_fp; d.anch_h_fp = h_fp
+  return 0
+end
+
+fn __ui_dis_pt_in_rect (px: i64, py: i64, rx: i64, ry: i64, rw: i64, rh: i64) -> i64 effects(pure)
+  if rw <= 0 || rh <= 0; return 0; end
+  return if px >= rx && px <= (rx + rw) && py >= ry && py <= (ry + rh) then 1 else 0 end
+end
+
+fn ui_dismiss_on_key (d: UiDismiss, keycode: i64) -> i64 effects(read,write)
+  if d == 0 || d.is_open == 0 || d.close_on_escape == 0; return 0; end
+  if keycode == UI_KEY_ESCAPE
+    return ui_dismiss_close d UI_DISMISS_ESCAPE
+  end
+  return 0
+end
+
+// Returns 1 if pointer down at `(px_fp, py_fp)` landed outside both surface & anchor and dismissed.
+fn ui_dismiss_on_pointer_down (d: UiDismiss, px_fp: i64, py_fp: i64) -> i64 effects(read,write)
+  if d == 0 || d.is_open == 0 || d.close_on_outside == 0; return 0; end
+  if (__ui_dis_pt_in_rect px_fp py_fp d.surf_x_fp d.surf_y_fp d.surf_w_fp d.surf_h_fp) != 0
+    return 0
+  end
+  if d.has_anchor != 0 && (__ui_dis_pt_in_rect px_fp py_fp d.anch_x_fp d.anch_y_fp d.anch_w_fp d.anch_h_fp) != 0
+    return 0
+  end
+  return ui_dismiss_close d UI_DISMISS_OUTSIDE_PRESS
+end
+
+fn ui_dismiss_on_blur (d: UiDismiss) -> i64 effects(read,write)
+  if d == 0 || d.is_open == 0 || d.close_on_blur == 0; return 0; end
+  return ui_dismiss_close d UI_DISMISS_BLUR
+end
+
+// =============================================================================
+// 4. Attempt-Fenced Disclosure State Machine (`UiDisclosure`, G2b + G9b, 0 B/frame)
+// =============================================================================
+
+const UI_DISC_CLOSED  = 0
+const UI_DISC_OPENING = 1
+const UI_DISC_OPEN    = 2
+const UI_DISC_CLOSING = 3
+
+// Pure effect bitmask returned by every transition (no heap-allocated Effect vec!)
+const UI_DISC_EFF_NONE    = 0
+const UI_DISC_EFF_CHANGED = 1
+const UI_DISC_EFF_WAKE    = 2
+const UI_DISC_EFF_OPENED  = 4
+const UI_DISC_EFF_CLOSED  = 8
+
+const __UI_DISC_TAG_OPEN  = 1
+const __UI_DISC_TAG_CLOSE = 2
+
+struct UiDisclosure
+  state:          i64
+  open_delay_ms:  i64
+  close_delay_ms: i64
+  seq:            UiAttemptSeq
+  timer:          UiTimedSlot
+  wake_at_ms:     i64
+  last_attempt:   i64
+end
+
+fn ui_disclosure_new (open_delay_ms: i64, close_delay_ms: i64) -> UiDisclosure effects(read,write,alloc)
+  d = alloc UiDisclosure
+  d.state          = UI_DISC_CLOSED
+  d.open_delay_ms  = if open_delay_ms > 0 then open_delay_ms else 0 end
+  d.close_delay_ms = if close_delay_ms > 0 then close_delay_ms else 0 end
+  d.seq            = ui_attempt_seq_new
+  d.timer          = ui_timed_slot_new
+  d.wake_at_ms     = -1
+  d.last_attempt   = 0
+  return d
+end
+
+fn ui_disclosure_is_open (d: UiDisclosure) -> i64 effects(read)
+  if d == 0; return 0; end
+  return if d.state == UI_DISC_OPEN || d.state == UI_DISC_CLOSING then 1 else 0 end
+end
+
+// Trigger hover/focus enter: starts delayed open (fenced by Attempt) or opens immediately if delay==0.
+fn ui_disclosure_enter (d: UiDisclosure, now_ms: i64) -> i64 effects(read,write)
+  if d == 0; return UI_DISC_EFF_NONE; end
+  if d.state == UI_DISC_OPEN
+    return UI_DISC_EFF_NONE
+  end
+  if d.state == UI_DISC_CLOSING
+    // Cancel pending close and stay open cleanly!
+    ui_timed_slot_cancel d.timer
+    d.state = UI_DISC_OPEN
+    d.wake_at_ms = -1
+    return UI_DISC_EFF_CHANGED
+  end
+  if d.open_delay_ms <= 0
+    ui_timed_slot_cancel d.timer
+    d.state = UI_DISC_OPEN
+    d.wake_at_ms = -1
+    return UI_DISC_EFF_CHANGED | UI_DISC_EFF_OPENED
+  end
+  att = ui_timed_slot_arm d.timer d.seq now_ms d.open_delay_ms __UI_DISC_TAG_OPEN
+  d.last_attempt = att
+  d.wake_at_ms = d.timer.due_ms
+  d.state = UI_DISC_OPENING
+  return UI_DISC_EFF_CHANGED | UI_DISC_EFF_WAKE
+end
+
+// Trigger hover/focus leave: cancels pending open or starts delayed close (fenced by Attempt).
+fn ui_disclosure_leave (d: UiDisclosure, now_ms: i64) -> i64 effects(read,write)
+  if d == 0; return UI_DISC_EFF_NONE; end
+  if d.state == UI_DISC_CLOSED
+    return UI_DISC_EFF_NONE
+  end
+  if d.state == UI_DISC_OPENING
+    ui_timed_slot_cancel d.timer
+    d.state = UI_DISC_CLOSED
+    d.wake_at_ms = -1
+    return UI_DISC_EFF_CHANGED
+  end
+  if d.close_delay_ms <= 0
+    ui_timed_slot_cancel d.timer
+    d.state = UI_DISC_CLOSED
+    d.wake_at_ms = -1
+    return UI_DISC_EFF_CHANGED | UI_DISC_EFF_CLOSED
+  end
+  att = ui_timed_slot_arm d.timer d.seq now_ms d.close_delay_ms __UI_DISC_TAG_CLOSE
+  d.last_attempt = att
+  d.wake_at_ms = d.timer.due_ms
+  d.state = UI_DISC_CLOSING
+  return UI_DISC_EFF_CHANGED | UI_DISC_EFF_WAKE
+end
+
+// Immediate open/close toggle (click, Enter, Space). Cancels any pending timed attempt.
+fn ui_disclosure_toggle (d: UiDisclosure) -> i64 effects(read,write)
+  if d == 0; return UI_DISC_EFF_NONE; end
+  ui_timed_slot_cancel d.timer
+  d.wake_at_ms = -1
+  if d.state == UI_DISC_OPEN || d.state == UI_DISC_CLOSING
+    d.state = UI_DISC_CLOSED
+    return UI_DISC_EFF_CHANGED | UI_DISC_EFF_CLOSED
+  end
+  d.state = UI_DISC_OPEN
+  return UI_DISC_EFF_CHANGED | UI_DISC_EFF_OPENED
+end
+
+// Close immediately (e.g. Escape key) and invalidate any in-flight open timer.
+fn ui_disclosure_close_now (d: UiDisclosure) -> i64 effects(read,write)
+  if d == 0; return UI_DISC_EFF_NONE; end
+  was_open = ui_disclosure_is_open d
+  was_opening = if d.state == UI_DISC_OPENING then 1 else 0 end
+  ui_timed_slot_cancel d.timer
+  d.wake_at_ms = -1
+  d.state = UI_DISC_CLOSED
+  if was_open != 0; return UI_DISC_EFF_CHANGED | UI_DISC_EFF_CLOSED; end
+  if was_opening != 0; return UI_DISC_EFF_CHANGED; end
+  return UI_DISC_EFF_NONE
+end
+
+fn ui_disclosure_on_key (d: UiDisclosure, keycode: i64) -> i64 effects(read,write)
+  if d == 0; return UI_DISC_EFF_NONE; end
+  if keycode == UI_KEY_RETURN || keycode == UI_KEY_SPACE
+    return ui_disclosure_toggle d
+  end
+  if keycode == UI_KEY_ESCAPE
+    return ui_disclosure_close_now d
+  end
+  return UI_DISC_EFF_NONE
+end
+
+// Feed a specific timed attempt wake back into the disclosure machine (stale attempts are no-ops!).
+fn ui_disclosure_due (d: UiDisclosure, attempt: i64, now_ms: i64) -> i64 effects(read,write)
+  if d == 0; return UI_DISC_EFF_NONE; end
+  tag = ui_timed_slot_fire_if_due d.timer attempt now_ms
+  if tag == 0; return UI_DISC_EFF_NONE; end
+  d.wake_at_ms = -1
+  if tag == __UI_DISC_TAG_OPEN && d.state == UI_DISC_OPENING
+    d.state = UI_DISC_OPEN
+    return UI_DISC_EFF_CHANGED | UI_DISC_EFF_OPENED
+  end
+  if tag == __UI_DISC_TAG_CLOSE && d.state == UI_DISC_CLOSING
+    d.state = UI_DISC_CLOSED
+    return UI_DISC_EFF_CHANGED | UI_DISC_EFF_CLOSED
+  end
+  return UI_DISC_EFF_NONE
+end
+
+// Clock-driven poll (fires active timed transition if `now_ms >= wake_at_ms`). Zero allocs.
+fn ui_disclosure_poll (d: UiDisclosure, now_ms: i64) -> i64 effects(read,write)
+  if d == 0 || d.timer.active == 0; return UI_DISC_EFF_NONE; end
+  return ui_disclosure_due d d.timer.attempt now_ms
+end
