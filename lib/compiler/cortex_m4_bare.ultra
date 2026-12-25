@@ -335,7 +335,7 @@ fn _cm4_emit_helpers (cm:_Cm4Ctx) effects(read,write,alloc)
     t2_cmp_imm8 code (T2_R2) 0
     j_done = bytes_len code
     t2_bcc_w code (T2_CC_LE) 0
-    t2_push_w code 0x0010
+    t2_push_w code 0x0030
     t2_mov_imm32 code (T2_R3) bp.uart_base
     t2_add_reg code (T2_R12) (T2_R1) (T2_R2)
     if bp.uart_kind == (UART_KIND_STM32F4)
@@ -378,7 +378,7 @@ fn _cm4_emit_helpers (cm:_Cm4Ctx) effects(read,write,alloc)
       t2_cmp_reg code (T2_R1) (T2_R12)
       t2_bcc_w code (T2_CC_CC) (poll - ((bytes_len code) + 4))
     end
-    t2_pop_w code 0x0010
+    t2_pop_w code 0x0030
     t2_mov_reg code (T2_R0) (T2_R2)
     t2_bx code (T2_LR)
     t2_patch_bcc_w code j_done (T2_CC_LE) (bytes_len code)
@@ -441,7 +441,7 @@ fn _cm4_emit_helpers (cm:_Cm4Ctx) effects(read,write,alloc)
   // -3: _cm4_mem_eq(r0=a, r1=b, r2=len) -> r0=0/1
   if cm.need_mem_eq != 0
     cm.h_mem_eq = bytes_len code
-    t2_push_w code 0x0010
+    t2_push_w code 0x0030
     lp = bytes_len code
     t2_cmp_imm8 code (T2_R2) 0
     j_ok = bytes_len code
@@ -457,11 +457,11 @@ fn _cm4_emit_helpers (cm:_Cm4Ctx) effects(read,write,alloc)
     t2_b_w code (lp - ((bytes_len code) + 4))
     t2_patch_bcc_w code j_ok (T2_CC_LE) (bytes_len code)
     t2_movw code (T2_R0) 1
-    t2_pop_w code 0x0010
+    t2_pop_w code 0x0030
     t2_bx code (T2_LR)
     t2_patch_bcc_w code j_no (T2_CC_NE) (bytes_len code)
     t2_movw code (T2_R0) 0
-    t2_pop_w code 0x0010
+    t2_pop_w code 0x0030
     t2_bx code (T2_LR)
   end
 
@@ -626,6 +626,12 @@ fn _cm4_emit_fn (cm:_Cm4Ctx, u:UltraEnv, fid) effects(read,write,alloc)
     push_mask = push_mask | (1 << 14)
     push_cnt += 1
   end
+  // ARMv7-M PUSH.W/POP.W (T2) requires BitCount(reglist) >= 2 (1-reg is UNPREDICTABLE).
+  if push_cnt == 1
+    extra_r = if (push_mask & (1 << 4)) == 0 then 4 else 5 end
+    push_mask = push_mask | (1 << extra_r)
+    push_cnt += 1
+  end
 
   // Frame layout (8-byte SP aligned):
   //   [0 .. out_arg_slots*4)                : outgoing stack args (>4 args)
@@ -659,12 +665,12 @@ fn _cm4_emit_fn (cm:_Cm4Ctx, u:UltraEnv, fid) effects(read,write,alloc)
     else
       in_off = total_frame + ((ai - 4) << 2)
       if in_off <= 4095
-        t2_ldr_imm12 code (T2_R12) (T2_SP) in_off
+        t2_ldr_imm12 code (T2_R0) (T2_SP) in_off
       else
         t2_mov_imm32 code (T2_R12) in_off
-        t2_ldr_reg code (T2_R12) (T2_SP) (T2_R12) 0
+        t2_ldr_reg code (T2_R0) (T2_SP) (T2_R12) 0
       end
-      _cm4_store_slot code ai (T2_R12) spill_base
+      _cm4_store_slot code ai (T2_R0) spill_base
     end
   end
 
@@ -675,8 +681,9 @@ fn _cm4_emit_fn (cm:_Cm4Ctx, u:UltraEnv, fid) effects(read,write,alloc)
   br_conds = vec_new 16
   epil_sites = vec_new 4
 
-  arg_slots = array i64 16
-  for ai in 0..16; arg_slots[ai] = 0; end
+  as_cap = if max_cargs > 16 then max_cargs else 16 end
+  arg_slots = array i64 as_cap
+  for ai in 0..as_cap; arg_slots[ai] = 0; end
 
   idx = 0
   pc = start_pc
@@ -814,7 +821,7 @@ fn _cm4_emit_fn (cm:_Cm4Ctx, u:UltraEnv, fid) effects(read,write,alloc)
       vec_push br_conds (T2_CC_EQ)
       t2_bcc_w code (T2_CC_EQ) 0
     elif op == 28
-      if dst >= 0 && dst < 16; arg_slots[dst] = a; end
+      if dst >= 0 && dst < as_cap; arg_slots[dst] = a; end
     elif op == 29
       argc = b
       for ai in 4..argc
@@ -867,41 +874,64 @@ fn _cm4_emit_fn (cm:_Cm4Ctx, u:UltraEnv, fid) effects(read,write,alloc)
       vec_push cm.str_ids a
       _cm4_store_slot code dst dr spill_base
     elif op == 35
-      // OP_CONST_GET: load 32-bit element from Flash const table
-      cp_pos = _cm4_emit_addr32_placeholder code (T2_R0)
-      vec_push cm.const_sites ((cp_pos << 4) | (T2_R0))
-      vec_push cm.const_ids a
+      // OP_CONST_GET: bounds-checked load of 32-bit element from Flash const table
+      clv_g:vec = u.const_len
       ri = _cm4_load_slot code b (T2_R1) spill_base 1
       dr = _cm4_dst_reg dst (T2_R0)
-      t2_ldr_reg code dr (T2_R0) ri 2
+      t2_cmp_imm8 code ri 0
+      j_oob1 = bytes_len code
+      t2_bcc_w code (T2_CC_LT) 0
+      t2_mov_imm32 code (T2_R2) clv_g[a]
+      t2_cmp_reg code ri (T2_R2)
+      j_oob2 = bytes_len code
+      t2_bcc_w code (T2_CC_GE) 0
+      cp_pos = _cm4_emit_addr32_placeholder code (T2_R2)
+      vec_push cm.const_sites ((cp_pos << 4) | (T2_R2))
+      vec_push cm.const_ids a
+      t2_ldr_reg code dr (T2_R2) ri 2
+      j_cg_done = bytes_len code
+      t2_b_w code 0
+      t2_patch_bcc_w code j_oob1 (T2_CC_LT) (bytes_len code)
+      t2_patch_bcc_w code j_oob2 (T2_CC_GE) (bytes_len code)
+      t2_movw code dr 0
+      t2_patch_b_w code j_cg_done (bytes_len code)
       _cm4_store_slot code dst dr spill_base
     elif op == 36
       clv:vec = u.const_len
       dr = _cm4_dst_reg dst (T2_R0)
       t2_mov_imm32 code dr clv[a]
       _cm4_store_slot code dst dr spill_base
-    elif op == 39
+    elif op == 39 || op == 41
       ra = _cm4_load_slot code a (T2_R0) spill_base 1
       rb = _cm4_load_slot code b (T2_R1) spill_base 1
       dr = _cm4_dst_reg dst (T2_R0)
-      t2_ldrb_reg code dr ra rb
+      t2_cmp_imm8 code ra 0
+      j_ln = bytes_len code
+      t2_bcc_w code (T2_CC_EQ) 0
+      if op == 39
+        t2_ldrb_reg code dr ra rb
+      else
+        t2_ldr_reg code dr ra rb 2
+      end
+      j_ld = bytes_len code
+      t2_b_w code 0
+      t2_patch_bcc_w code j_ln (T2_CC_EQ) (bytes_len code)
+      t2_movw code dr 0
+      t2_patch_b_w code j_ld (bytes_len code)
       _cm4_store_slot code dst dr spill_base
-    elif op == 40
+    elif op == 40 || op == 42
       rd = _cm4_load_slot code dst (T2_R0) spill_base 1
       ra = _cm4_load_slot code a (T2_R1) spill_base 1
       rb = _cm4_load_slot code b (T2_R2) spill_base 1
-      t2_strb_reg code rb rd ra
-    elif op == 41
-      ra = _cm4_load_slot code a (T2_R0) spill_base 1
-      rb = _cm4_load_slot code b (T2_R1) spill_base 1
-      dr = _cm4_dst_reg dst (T2_R0)
-      t2_ldr_reg code dr ra rb 2
-      _cm4_store_slot code dst dr spill_base
-    elif op == 42
-      rd = _cm4_load_slot code dst (T2_R0) spill_base 1
-      ra = _cm4_load_slot code a (T2_R1) spill_base 1
-      rb = _cm4_load_slot code b (T2_R2) spill_base 1
-      t2_str_reg code rb rd ra 2
+      t2_cmp_imm8 code rd 0
+      j_sn = bytes_len code
+      t2_bcc_w code (T2_CC_EQ) 0
+      if op == 40
+        t2_strb_reg code rb rd ra
+      else
+        t2_str_reg code rb rd ra 2
+      end
+      t2_patch_bcc_w code j_sn (T2_CC_EQ) (bytes_len code)
     elif op == 63
       ra = _cm4_load_slot code a (T2_R0) spill_base 1
       dr = _cm4_dst_reg dst (T2_R0)
@@ -919,6 +949,9 @@ fn _cm4_emit_fn (cm:_Cm4Ctx, u:UltraEnv, fid) effects(read,write,alloc)
         ra = _cm4_load_slot code arg_slots[0] (T2_R0) spill_base 1
         rb = _cm4_load_slot code arg_slots[1] (T2_R1) spill_base 1
         dr = _cm4_dst_reg dst (T2_R0)
+        t2_cmp_imm8 code ra 0
+        j_bln = bytes_len code
+        t2_bcc_w code (T2_CC_EQ) 0
         if bid >= 220 && bid <= 222; t2_dmb_sy code; end
         if bid == 31 || bid == 208 || bid == 220
           t2_ldrb_reg code dr ra rb
@@ -931,11 +964,19 @@ fn _cm4_emit_fn (cm:_Cm4Ctx, u:UltraEnv, fid) effects(read,write,alloc)
           t2_ldr_reg code dr ra rb 0
         end
         if bid >= 220 && bid <= 222; t2_dmb_sy code; end
+        j_bld = bytes_len code
+        t2_b_w code 0
+        t2_patch_bcc_w code j_bln (T2_CC_EQ) (bytes_len code)
+        t2_movw code dr 0
+        t2_patch_b_w code j_bld (bytes_len code)
         _cm4_store_slot code dst dr spill_base
       elif bid == 34 || bid == 210 || bid == 224 || bid == 202 || bid == 225 || bid == 35 || bid == 203 || bid == 226 || bid == 243 || bid == 245
         ra = _cm4_load_slot code arg_slots[0] (T2_R0) spill_base 1
         rb = _cm4_load_slot code arg_slots[1] (T2_R1) spill_base 1
         rc = _cm4_load_slot code arg_slots[2] (T2_R2) spill_base 1
+        t2_cmp_imm8 code ra 0
+        j_bsn = bytes_len code
+        t2_bcc_w code (T2_CC_EQ) 0
         if bid >= 224 && bid <= 226; t2_dmb_sy code; end
         if bid == 34 || bid == 210 || bid == 224
           t2_strb_reg code rc ra rb
@@ -948,6 +989,7 @@ fn _cm4_emit_fn (cm:_Cm4Ctx, u:UltraEnv, fid) effects(read,write,alloc)
           t2_str_reg code rc ra rb 0
         end
         if bid >= 224 && bid <= 226; t2_dmb_sy code; end
+        t2_patch_bcc_w code j_bsn (T2_CC_EQ) (bytes_len code)
         dr = _cm4_dst_reg dst (T2_R0)
         t2_movw code dr 0
         _cm4_store_slot code dst dr spill_base

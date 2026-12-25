@@ -1,0 +1,92 @@
+// Adversarial Round 17 regression tests:
+// 1. a07cb4c cortex_m4_bare.ultra: NULL guards (op 39..42 & ptr builtins), OP_CONST_GET OOB, 17+ arg calls, PUSH.W/POP.W BitCount >= 2
+// 2. f37fee1 ir.ultra: mmio_ptr rejects trailing tokens inside parens
+// 3. 9631ed9 linux_atspi2.ultra: ui_atspi_encode_dbus_message clears reused output buffer
+// 4. 9631ed9 a11y_golden.ultra: negative f32 rounding & MIN_I64 formatting
+
+use compiler/ir
+use compiler/cortex_m4_bare
+use binfmt/thumb2
+use ui/platform/linux_atspi2
+use ui/inspect/a11y_golden
+use ui/sem
+
+test r17_cortex_m4_null_oob_arg17_and_push_w
+  src = "const TBL = [10, 20, 30]\nfn sum17 (a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16) -> i64 effects(pure)\n  return a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+a10+a11+a12+a13+a14+a15+a16\nfn chk (p: u32[], i: i64) -> i64 effects(read,write)\n  p[0] = 5\n  return p[0] + TBL[i] + (ptr_read_u32 0 0)\nfn main () -> i64 effects(read,write,io)\n  z: u32[] = 0\n  println (chk z (-1))\n  println (sum17 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)\n  return 0\n"
+  u = ultra_new
+  assert_eq (ultra_compile u src (str_len src)) 1
+  elf = bytes_new 4096
+  err = bytes_new 128
+  assert_eq (ultra_emit_cortex_m4_mps2 u elf err) 1
+  assert_eq (elf32_validate_arm_bare elf (CM4_FLASH_BASE)) 1
+  // Scan emitted Thumb-2 code bytes (starting at ELF offset 84+8) for any PUSH.W (0xE92D) or POP.W (0xE8BD) with BitCount(reglist) < 2
+  ep = bytes_ptr elf
+  n = bytes_len elf
+  pos = 92
+  bad_pushpop = 0
+  while pos + 4 <= n
+    hw1 = (ptr_read_u8 ep pos) | ((ptr_read_u8 ep (pos + 1)) << 8)
+    if hw1 == 0xE92D || hw1 == 0xE8BD
+      hw2 = (ptr_read_u8 ep (pos + 2)) | ((ptr_read_u8 ep (pos + 3)) << 8)
+      bc = 0
+      for bi in 0..16
+        if ((hw2 >> bi) & 1) != 0; bc += 1; end
+      end
+      if bc < 2; bad_pushpop += 1; end
+      pos += 4
+    else
+      pos += 2
+    end
+  end
+  assert_eq bad_pushpop 0
+
+test r17_mmio_ptr_trailing_tokens_rejected
+  u = ultra_new
+  s_bad = "struct U\n  dr: u32\nend\nfn f () -> i64 effects(read)\n  p = mmio_ptr(U, 0x40000000, 99)\n  return p.dr\n"
+  assert_eq (ultra_compile u s_bad (str_len s_bad)) 0
+  s_ok = "struct U\n  dr: u32\nend\nfn f () -> i64 effects(read)\n  p = mmio_ptr(U, 0x40000000)\n  return p.dr\n"
+  assert_eq (ultra_compile u s_ok (str_len s_ok)) 1
+
+test r17_atspi2_dbus_reuse_buffer_alignment
+  b1 = bytes_new 128
+  n1 = ui_atspi_build_state_changed_signal 1 42 "focused" 7 1 b1
+  assert n1 > 32
+  // Reusing a dirty non-8-byte-aligned buffer must clear it and emit the exact same frame
+  b2 = bytes_new 128
+  bytes_push b2 "XYZ" 3
+  n2 = ui_atspi_build_state_changed_signal 1 42 "focused" 7 1 b2
+  assert_eq n2 n1
+  assert_eq (mem_eq (bytes_ptr b1) (bytes_ptr b2) n1) 1
+
+test r17_a11y_golden_neg_round_and_min_i64
+  // Negative f32 bounds: -10.0 -> -10, -10.6 -> -11
+  t = ui_sem_tree_new 1
+  ui_sem_tree_push t 1 0 UI_ROLE_BUTTON 0 (-10.0f32) (-10.6f32) 20.0f32 12.0f32 "ok" 2
+  j = bytes_new 256
+  ui_a11y_golden_dump_json t j
+  jp = bytes_ptr j
+  jl = bytes_len j
+  // Must contain `"x":-10,"y":-11,"w":20,"h":12`
+  found_b = 0
+  for i in 0..(jl - 28)
+    if (mem_eq (jp + i) "\"x\":-10,\"y\":-11,\"w\":20,\"h\":12" 29) != 0; found_b = 1; break; end
+  end
+  assert_eq found_b 1
+
+  // MIN_I64 in diff formatting must contain digits "9223" (not bare "-")
+  d = alloc UiA11yDiff
+  d.count = 1
+  d.kind = vec_new 4; vec_push d.kind UI_A11Y_DIFF_ROLE
+  d.node_id = vec_new 4; vec_push d.node_id 1
+  d.expected_val = vec_new 4; vec_push d.expected_val (-9223372036854775807 - 1)
+  d.actual_val = vec_new 4; vec_push d.actual_val 0
+  d.detail_buf = bytes_new 16; d.detail_off = vec_new 4; vec_push d.detail_off 0; d.detail_len = vec_new 4; vec_push d.detail_len 0
+  txt = bytes_new 128
+  ui_a11y_diff_format_text d txt
+  tp = bytes_ptr txt
+  tl = bytes_len txt
+  found_m = 0
+  for i in 0..(tl - 3)
+    if (mem_eq (tp + i) "9223" 4) != 0; found_m = 1; break; end
+  end
+  assert_eq found_m 1
