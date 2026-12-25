@@ -1,0 +1,843 @@
+// UltraLang Binary Format Library: PE32+ `.rsrc` Resource Section Emitter & Validator (`use binfmt/pe_rsrc`)
+// Pure-UltraLang Microsoft PE/COFF §5.9 `.rsrc` encoder, appender, extractor, and validator for both
+// `windows-x86_64` (`0x8664`) and `windows-arm64` (`0xAA64`) executables (`ext:0`, zero external tools).
+//
+// Embeds standard Win32 resources:
+//   - `RT_ICON` (type 3, IDs `1..N`): individual DIB or PNG-in-ICO frames from a multi-res `.ico`
+//   - `RT_GROUP_ICON` (type 14, ID 1): `GRPICONDIR` + `N * GRPICONDIRENTRY` (default Explorer exe icon)
+//   - `RT_MANIFEST` (type 24, ID 1 = `CREATEPROCESS_MANIFEST_RESOURCE_ID`): Win10/11 DPI/UTF-8/asInvoker XML
+
+use ./pe
+
+// =============================================================================
+// 1. Constants & `comptime`-Verified On-Disk Win32 PE Resource Structures
+// =============================================================================
+
+fn PE_RSRC_MACHINE_ARM64 () -> i64 effects(pure)
+  return 0xAA64
+end
+
+fn PE_RT_ICON () -> i64 effects(pure)
+  return 3
+end
+
+fn PE_RT_GROUP_ICON () -> i64 effects(pure)
+  return 14
+end
+
+fn PE_RT_MANIFEST () -> i64 effects(pure)
+  return 24
+end
+
+fn PE_RSRC_LANG_EN_US () -> i64 effects(pure)
+  return 0x0409
+end
+
+fn PE_RSRC_SUBDIR_BIT () -> i64 effects(pure)
+  return 0x80000000
+end
+
+fn PE_RSRC_SCN_CHARS () -> i64 effects(pure)
+  // IMAGE_SCN_CNT_INITIALIZED_DATA (0x40) | IMAGE_SCN_MEM_READ (0x40000000)
+  return 0x40000040
+end
+
+// IMAGE_RESOURCE_DIRECTORY (16 bytes)
+struct C PeRsrcDir
+  characteristics: u32
+  time_date_stamp: u32
+  major_version: u16
+  minor_version: u16
+  num_named_entries: u16
+  num_id_entries: u16
+end
+comptime assert size_of(PeRsrcDir) == 16 && align_of(PeRsrcDir) == 4
+comptime assert offset_of(PeRsrcDir, time_date_stamp) == 4
+comptime assert offset_of(PeRsrcDir, major_version) == 8
+comptime assert offset_of(PeRsrcDir, minor_version) == 10
+comptime assert offset_of(PeRsrcDir, num_named_entries) == 12
+comptime assert offset_of(PeRsrcDir, num_id_entries) == 14
+
+// IMAGE_RESOURCE_DIRECTORY_ENTRY (8 bytes)
+struct C PeRsrcDirEntry
+  name_or_id: u32
+  offset_to_data: u32
+end
+comptime assert size_of(PeRsrcDirEntry) == 8 && align_of(PeRsrcDirEntry) == 4
+comptime assert offset_of(PeRsrcDirEntry, offset_to_data) == 4
+
+// IMAGE_RESOURCE_DATA_ENTRY (16 bytes)
+struct C PeRsrcDataEntry
+  offset_to_data: u32   // RVA of resource payload (rsrc_rva + section-relative offset)
+  size: u32
+  code_page: u32
+  reserved: u32
+end
+comptime assert size_of(PeRsrcDataEntry) == 16 && align_of(PeRsrcDataEntry) == 4
+comptime assert offset_of(PeRsrcDataEntry, size) == 4
+comptime assert offset_of(PeRsrcDataEntry, code_page) == 8
+comptime assert offset_of(PeRsrcDataEntry, reserved) == 12
+
+// GRPICONDIR (6 bytes, packed) — RT_GROUP_ICON header
+struct C packed PeGrpIconDir
+  reserved: u16
+  res_type: u16
+  count: u16
+end
+comptime assert size_of(PeGrpIconDir) == 6 && align_of(PeGrpIconDir) == 1
+comptime assert offset_of(PeGrpIconDir, res_type) == 2
+comptime assert offset_of(PeGrpIconDir, count) == 4
+
+// GRPICONDIRENTRY (14 bytes, packed) — RT_GROUP_ICON per-frame entry
+struct C packed PeGrpIconDirEntry
+  width: u8
+  height: u8
+  color_count: u8
+  reserved: u8
+  planes: u16
+  bit_count: u16
+  bytes_in_res: u32
+  icon_id: u16
+end
+comptime assert size_of(PeGrpIconDirEntry) == 14 && align_of(PeGrpIconDirEntry) == 1
+comptime assert offset_of(PeGrpIconDirEntry, planes) == 4
+comptime assert offset_of(PeGrpIconDirEntry, bit_count) == 6
+comptime assert offset_of(PeGrpIconDirEntry, bytes_in_res) == 8
+comptime assert offset_of(PeGrpIconDirEntry, icon_id) == 12
+
+// ICONDIRENTRY (16 bytes, packed) — `.ico` file directory entry
+struct C packed PeIcoDirEntry
+  width: u8
+  height: u8
+  color_count: u8
+  reserved: u8
+  planes: u16
+  bit_count: u16
+  bytes_in_res: u32
+  image_offset: u32
+end
+comptime assert size_of(PeIcoDirEntry) == 16 && align_of(PeIcoDirEntry) == 1
+comptime assert offset_of(PeIcoDirEntry, bytes_in_res) == 8
+comptime assert offset_of(PeIcoDirEntry, image_offset) == 12
+
+// =============================================================================
+// 2. Low-Level Little-Endian Read/Write Helpers
+// =============================================================================
+
+fn __pr_u16_le (out:bytes, v:i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 out (v & 255)
+  bytes_push_u8 out ((v >> 8) & 255)
+  return 0
+end
+
+fn __pr_u32_le (out:bytes, v:i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 out (v & 255)
+  bytes_push_u8 out ((v >> 8) & 255)
+  bytes_push_u8 out ((v >> 16) & 255)
+  bytes_push_u8 out ((v >> 24) & 255)
+  return 0
+end
+
+fn __pr_zeros (out:bytes, n:i64) -> i64 effects(read,write,alloc)
+  for _ in 0..n
+    bytes_push_u8 out 0
+  end
+  return 0
+end
+
+fn __pr_rd_u16 (p:i64, off:i64) -> i64 effects(read)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  return b0 | (b1 << 8)
+end
+
+fn __pr_rd_u32 (p:i64, off:i64) -> i64 effects(read)
+  b0 = ptr_read_u8 p off
+  b1 = ptr_read_u8 p (off + 1)
+  b2 = ptr_read_u8 p (off + 2)
+  b3 = ptr_read_u8 p (off + 3)
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+end
+
+fn __pr_wr_u16 (b:bytes, off:i64, v:i64) -> i64 effects(read,write)
+  b[off] = v & 255
+  b[off + 1] = (v >> 8) & 255
+  return 0
+end
+
+fn __pr_wr_u32 (b:bytes, off:i64, v:i64) -> i64 effects(read,write)
+  b[off] = v & 255
+  b[off + 1] = (v >> 8) & 255
+  b[off + 2] = (v >> 16) & 255
+  b[off + 3] = (v >> 24) & 255
+  return 0
+end
+
+fn __pr_emit_dir (out:bytes, num_id:i64) -> i64 effects(read,write,alloc)
+  __pr_u32_le out 0            // Characteristics
+  __pr_u32_le out 0            // TimeDateStamp (deterministic 0)
+  __pr_u16_le out 0            // MajorVersion
+  __pr_u16_le out 0            // MinorVersion
+  __pr_u16_le out 0            // NumberOfNamedEntries
+  __pr_u16_le out num_id       // NumberOfIdEntries
+  return 0
+end
+
+fn __pr_emit_dir_entry (out:bytes, id:i64, off:i64, is_subdir:i64) -> i64 effects(read,write,alloc)
+  __pr_u32_le out id
+  v = if is_subdir != 0 then (off | (PE_RSRC_SUBDIR_BIT)) else off end
+  __pr_u32_le out v
+  return 0
+end
+
+fn __pr_emit_data_entry (out:bytes, data_rva:i64, sz:i64) -> i64 effects(read,write,alloc)
+  __pr_u32_le out data_rva
+  __pr_u32_le out sz
+  __pr_u32_le out 0            // CodePage = 0 (standard Win32 default)
+  __pr_u32_le out 0            // Reserved = 0
+  return 0
+end
+
+// Check if an 8-byte section header name equals `.rsrc\0\0\0`.
+fn __pr_is_rsrc_sect_name (p:i64, off:i64) -> i64 effects(read)
+  if (ptr_read_u8 p off) != '.' || (ptr_read_u8 p (off + 1)) != 'r'
+    return 0
+  end
+  if (ptr_read_u8 p (off + 2)) != 's' || (ptr_read_u8 p (off + 3)) != 'r'
+    return 0
+  end
+  if (ptr_read_u8 p (off + 4)) != 'c' || (ptr_read_u8 p (off + 5)) != 0
+    return 0
+  end
+  if (ptr_read_u8 p (off + 6)) != 0 || (ptr_read_u8 p (off + 7)) != 0
+    return 0
+  end
+  return 1
+end
+
+// Map RVA+span to file offset across PE section headers (returns -1 on invalid/out-of-bounds).
+fn __pr_rva_to_raw (exe_ptr:i64, exe_len:i64, sect_base:i64, num_sects:i64, rva:i64, span:i64) -> i64 effects(read)
+  if span < 0 || rva <= 0; return -1; end
+  for i in 0..num_sects
+    sh = sect_base + (i * 40)
+    vsize = __pr_rd_u32 exe_ptr (sh + 8)
+    vaddr = __pr_rd_u32 exe_ptr (sh + 12)
+    raw_sz = __pr_rd_u32 exe_ptr (sh + 16)
+    raw_off = __pr_rd_u32 exe_ptr (sh + 20)
+    if rva >= vaddr && rva < vaddr + vsize
+      rel = rva - vaddr
+      if span > vsize - rel || span > raw_sz - rel
+        return -1
+      end
+      if raw_off < 0 || raw_off > exe_len || rel > exe_len - raw_off || span > exe_len - raw_off - rel
+        return -1
+      end
+      return raw_off + rel
+    end
+  end
+  return -1
+end
+
+// Validate a `.ico` buffer for PE resource splitting; returns icon image count (1..64) or 0 on error.
+fn __pr_validate_ico (ico_ptr:i64, ico_len:i64) -> i64 effects(read)
+  if ico_ptr == 0 || ico_len < 22; return 0; end
+  if (__pr_rd_u16 ico_ptr 0) != 0; return 0; end
+  if (__pr_rd_u16 ico_ptr 2) != 1; return 0; end
+  cnt = __pr_rd_u16 ico_ptr 4
+  if cnt < 1 || cnt > 64; return 0; end
+  dir_end = 6 + (cnt * 16)
+  if ico_len < dir_end; return 0; end
+  for i in 0..cnt
+    eo = 6 + (i * 16)
+    if (ptr_read_u8 ico_ptr (eo + 3)) != 0; return 0; end
+    sz = __pr_rd_u32 ico_ptr (eo + 8)
+    off = __pr_rd_u32 ico_ptr (eo + 12)
+    if sz < 24 || off < dir_end || off > ico_len || sz > ico_len - off
+      return 0
+    end
+    is_png = 0
+    if (ptr_read_u8 ico_ptr off) == 0x89 && (ptr_read_u8 ico_ptr (off + 1)) == 0x50
+      if (ptr_read_u8 ico_ptr (off + 2)) == 0x4E && (ptr_read_u8 ico_ptr (off + 3)) == 0x47
+        is_png = 1
+      end
+    end
+    if is_png == 0
+      // Classic BITMAPINFOHEADER (biSize == 40)
+      if sz < 40 || (__pr_rd_u32 ico_ptr off) != 40
+        return 0
+      end
+    end
+  end
+  return cnt
+end
+
+// Validate manifest XML bytes (non-empty, zero embedded NULs, starts with `<?xml` or `<assembly`).
+fn __pr_validate_manifest (mf_ptr:i64, mf_len:i64) -> i64 effects(read)
+  if mf_ptr == 0 || mf_len < 10; return 0; end
+  ok_hdr = 0
+  if (mem_eq mf_ptr "<?xml" 5) != 0 || (mem_eq mf_ptr "<assembly" 9) != 0
+    ok_hdr = 1
+  end
+  if ok_hdr == 0; return 0; end
+  for i in 0..mf_len
+    if (ptr_read_u8 mf_ptr i) == 0; return 0; end
+  end
+  return 1
+end
+
+// =============================================================================
+// 3. Pure-UltraLang PE `.rsrc` Section Builder
+// =============================================================================
+
+// Build raw `.rsrc` section bytes for placement at `rsrc_rva`.
+// Supports icon-only (`manifest_len == 0`), manifest-only (`ico_len == 0`), or both.
+// Returns `.rsrc` section byte length (> 0) or 0 on invalid arguments.
+fn pe_rsrc_build (rsrc_rva:i64, ico_ptr:i64, ico_len:i64, manifest_ptr:i64, manifest_len:i64, out_rsrc:bytes) -> i64 effects(read,write,alloc)
+  if out_rsrc == 0 || rsrc_rva <= 0 || (rsrc_rva & 0xFFF) != 0
+    return 0
+  end
+  if ico_len < 0 || manifest_len < 0
+    return 0
+  end
+  if ico_len == 0 && manifest_len == 0
+    return 0
+  end
+
+  icon_cnt = 0
+  if ico_len > 0
+    icon_cnt = __pr_validate_ico ico_ptr ico_len
+    if icon_cnt <= 0; return 0; end
+  end
+
+  has_mf = 0
+  if manifest_len > 0
+    if (__pr_validate_manifest manifest_ptr manifest_len) != 1; return 0; end
+    has_mf = 1
+  end
+
+  bytes_clear out_rsrc
+
+  // Build RT_GROUP_ICON payload: PeGrpIconDir (6 B) + icon_cnt * PeGrpIconDirEntry (14 B)
+  grp_buf = bytes_new (if icon_cnt > 0 then (6 + (icon_cnt * 14)) else 16 end)
+  if icon_cnt > 0
+    __pr_u16_le grp_buf 0              // reserved
+    __pr_u16_le grp_buf 1              // res_type = 1 (icon)
+    __pr_u16_le grp_buf icon_cnt       // count
+    for i in 0..icon_cnt
+      eo = 6 + (i * 16)
+      bytes_push_u8 grp_buf (ptr_read_u8 ico_ptr eo)           // width
+      bytes_push_u8 grp_buf (ptr_read_u8 ico_ptr (eo + 1))     // height
+      bytes_push_u8 grp_buf (ptr_read_u8 ico_ptr (eo + 2))     // color_count
+      bytes_push_u8 grp_buf 0                                  // reserved
+      planes = __pr_rd_u16 ico_ptr (eo + 4)
+      bpp = __pr_rd_u16 ico_ptr (eo + 6)
+      sz = __pr_rd_u32 ico_ptr (eo + 8)
+      __pr_u16_le grp_buf (if planes > 0 then planes else 1 end)
+      __pr_u16_le grp_buf (if bpp > 0 then bpp else 32 end)
+      __pr_u32_le grp_buf sz
+      __pr_u16_le grp_buf (i + 1)                              // 1-based RT_ICON ID
+    end
+  end
+  grp_len = bytes_len grp_buf
+
+  // --- Analytical 3-level tree layout (IDs strictly ascending at every level: 3 < 14 < 24) ---
+  num_types = (if icon_cnt > 0 then 2 else 0 end) + has_mf
+  l1_size = 16 + (num_types * 8)
+
+  cur = l1_size
+  l2_icon_off = 0
+  l2_grp_off = 0
+  l2_mf_off = 0
+  if icon_cnt > 0
+    l2_icon_off = cur
+    cur += 16 + (icon_cnt * 8)
+    l2_grp_off = cur
+    cur += 24
+  end
+  if has_mf != 0
+    l2_mf_off = cur
+    cur += 24
+  end
+
+  // Leaves order: [RT_ICON 1..icon_cnt], [RT_GROUP_ICON 1], [RT_MANIFEST 1]
+  num_leaves = (if icon_cnt > 0 then (icon_cnt + 1) else 0 end) + has_mf
+  l3_base = cur
+  cur += num_leaves * 24
+
+  de_base = cur
+  cur += num_leaves * 16
+
+  // Compute 4-byte aligned payload offsets & lengths
+  pay_offs = array i64 num_leaves
+  pay_lens = array i64 num_leaves
+  leaf_i = 0
+  if icon_cnt > 0
+    for i in 0..icon_cnt
+      eo = 6 + (i * 16)
+      sz = __pr_rd_u32 ico_ptr (eo + 8)
+      cur = pe_align_up cur 4
+      pay_offs[leaf_i] = cur
+      pay_lens[leaf_i] = sz
+      cur += sz
+      leaf_i += 1
+    end
+    cur = pe_align_up cur 4
+    pay_offs[leaf_i] = cur
+    pay_lens[leaf_i] = grp_len
+    cur += grp_len
+    leaf_i += 1
+  end
+  if has_mf != 0
+    cur = pe_align_up cur 4
+    pay_offs[leaf_i] = cur
+    pay_lens[leaf_i] = manifest_len
+    cur += manifest_len
+    leaf_i += 1
+  end
+  total_rsrc_sz = pe_align_up cur 4
+
+  // --- Emit Level 1: Root Resource Type Directory ---
+  __pr_emit_dir out_rsrc num_types
+  if icon_cnt > 0
+    __pr_emit_dir_entry out_rsrc (PE_RT_ICON) l2_icon_off 1
+    __pr_emit_dir_entry out_rsrc (PE_RT_GROUP_ICON) l2_grp_off 1
+  end
+  if has_mf != 0
+    __pr_emit_dir_entry out_rsrc (PE_RT_MANIFEST) l2_mf_off 1
+  end
+
+  // --- Emit Level 2: Resource Name/ID Directories ---
+  leaf_cursor = 0
+  if icon_cnt > 0
+    __pr_emit_dir out_rsrc icon_cnt
+    for i in 0..icon_cnt
+      __pr_emit_dir_entry out_rsrc (i + 1) (l3_base + ((leaf_cursor + i) * 24)) 1
+    end
+    leaf_cursor += icon_cnt
+
+    __pr_emit_dir out_rsrc 1
+    __pr_emit_dir_entry out_rsrc 1 (l3_base + (leaf_cursor * 24)) 1
+    leaf_cursor += 1
+  end
+  if has_mf != 0
+    __pr_emit_dir out_rsrc 1
+    __pr_emit_dir_entry out_rsrc 1 (l3_base + (leaf_cursor * 24)) 1
+    leaf_cursor += 1
+  end
+
+  // --- Emit Level 3: Language Directories (en-US 0x0409) ---
+  for k in 0..num_leaves
+    __pr_emit_dir out_rsrc 1
+    __pr_emit_dir_entry out_rsrc (PE_RSRC_LANG_EN_US) (de_base + (k * 16)) 0
+  end
+
+  // --- Emit IMAGE_RESOURCE_DATA_ENTRY table (RVAs = rsrc_rva + pay_offs[k]) ---
+  for k in 0..num_leaves
+    __pr_emit_data_entry out_rsrc (rsrc_rva + pay_offs[k]) pay_lens[k]
+  end
+
+  // --- Emit 4-byte aligned raw payloads ---
+  leaf_i = 0
+  if icon_cnt > 0
+    for i in 0..icon_cnt
+      eo = 6 + (i * 16)
+      sz = __pr_rd_u32 ico_ptr (eo + 8)
+      off = __pr_rd_u32 ico_ptr (eo + 12)
+      pad = pay_offs[leaf_i] - (bytes_len out_rsrc)
+      if pad > 0; __pr_zeros out_rsrc pad; end
+      bytes_push out_rsrc (ico_ptr + off) sz
+      leaf_i += 1
+    end
+    pad = pay_offs[leaf_i] - (bytes_len out_rsrc)
+    if pad > 0; __pr_zeros out_rsrc pad; end
+    bytes_push out_rsrc (bytes_ptr grp_buf) grp_len
+    leaf_i += 1
+  end
+  if has_mf != 0
+    pad = pay_offs[leaf_i] - (bytes_len out_rsrc)
+    if pad > 0; __pr_zeros out_rsrc pad; end
+    bytes_push out_rsrc manifest_ptr manifest_len
+    leaf_i += 1
+  end
+  tail_pad = total_rsrc_sz - (bytes_len out_rsrc)
+  if tail_pad > 0; __pr_zeros out_rsrc tail_pad; end
+
+  return bytes_len out_rsrc
+end
+
+// =============================================================================
+// 4. PE32+ `.rsrc` Appender (Supports Both `windows-x86_64` & `windows-arm64`)
+// =============================================================================
+
+// Quick check whether `[exe_ptr..exe_ptr+exe_len)` has a valid PE32+ AMD64 or ARM64 header.
+fn pe_rsrc_is_pe32plus (exe_ptr:i64, exe_len:i64) -> i64 effects(read)
+  if exe_ptr == 0 || exe_len < 0x200; return 0; end
+  if (__pr_rd_u16 exe_ptr 0) != 0x5A4D; return 0; end
+  e_lfanew = __pr_rd_u32 exe_ptr 0x3C
+  if e_lfanew < 0x40 || (e_lfanew & 3) != 0 || e_lfanew > exe_len - 264; return 0; end
+  if (__pr_rd_u32 exe_ptr e_lfanew) != 0x00004550; return 0; end
+  coff = e_lfanew + 4
+  machine = __pr_rd_u16 exe_ptr coff
+  if machine != (PE_MACHINE_AMD64) && machine != (PE_RSRC_MACHINE_ARM64); return 0; end
+  opt_sz = __pr_rd_u16 exe_ptr (coff + 16)
+  if opt_sz < 0xF0 || coff + 20 + opt_sz > exe_len; return 0; end
+  if (__pr_rd_u16 exe_ptr (coff + 20)) != (PE_MAGIC_PE32PLUS); return 0; end
+  return 1
+end
+
+// Embed `.ico` (RT_ICON + RT_GROUP_ICON) and/or XML manifest (RT_MANIFEST) into a PE32+
+// (`windows-x86_64` or `windows-arm64`) executable by appending (or replacing a trailing) `.rsrc` section.
+// All existing section RVAs, `.text` machine code, `.rdata`/`.idata` imports, and `.data` BSS remain
+// byte-identical; if adding `.rsrc` grows `SizeOfHeaders`, existing non-zero `PointerToRawData` values
+// shift cleanly by `hdr_delta` (`0x200`) with zero RVA impact (`align_up(0x400, 0x1000) == 0x1000`).
+// Returns output `.exe` byte length (> 0) or 0 on invalid input.
+fn pe_embed_rsrc (exe_ptr:i64, exe_len:i64, ico_ptr:i64, ico_len:i64, manifest_ptr:i64, manifest_len:i64, out_exe:bytes) -> i64 effects(read,write,alloc)
+  if out_exe == 0 || (pe_rsrc_is_pe32plus exe_ptr exe_len) != 1
+    return 0
+  end
+  if ico_len < 0 || manifest_len < 0 || (ico_len == 0 && manifest_len == 0)
+    return 0
+  end
+
+  e_lfanew = __pr_rd_u32 exe_ptr 0x3C
+  coff = e_lfanew + 4
+  old_nsects = __pr_rd_u16 exe_ptr (coff + 2)
+  opt_sz = __pr_rd_u16 exe_ptr (coff + 16)
+  opt = coff + 20
+  if old_nsects < 1 || old_nsects >= 96; return 0; end
+
+  sect_align = __pr_rd_u32 exe_ptr (opt + 32)
+  file_align = __pr_rd_u32 exe_ptr (opt + 36)
+  old_hdr_sz = __pr_rd_u32 exe_ptr (opt + 60)
+  num_dd = __pr_rd_u32 exe_ptr (opt + 108)
+  if sect_align < 0x1000 || (sect_align & (sect_align - 1)) != 0; return 0; end
+  if file_align < 0x200 || (file_align & (file_align - 1)) != 0 || file_align > sect_align; return 0; end
+  if num_dd < 16 || 112 + (num_dd * 8) > opt_sz; return 0; end
+
+  sect_base = opt + opt_sz
+  if sect_base + (old_nsects * 40) > old_hdr_sz || old_hdr_sz > exe_len
+    return 0
+  end
+
+  // Reject non-trailing `.rsrc`; allow idempotent replacement of a trailing `.rsrc`.
+  kept_sects = old_nsects
+  for i in 0..old_nsects
+    sh = sect_base + (i * 40)
+    if (__pr_is_rsrc_sect_name exe_ptr sh) != 0
+      if i == old_nsects - 1
+        kept_sects = old_nsects - 1
+      else
+        return 0
+      end
+    end
+  end
+  if kept_sects < 1; return 0; end
+
+  // Compute virtual & raw extents of kept sections
+  new_nsects = kept_sects + 1
+  new_hdr_sz = pe_align_up (sect_base + (new_nsects * 40)) file_align
+  if new_hdr_sz < old_hdr_sz
+    new_hdr_sz = old_hdr_sz
+  end
+  if (pe_align_up new_hdr_sz sect_align) != (pe_align_up old_hdr_sz sect_align)
+    // Growing headers past the first section's RVA would invalidate RVAs; fail closed.
+    return 0
+  end
+  hdr_delta = new_hdr_sz - old_hdr_sz
+
+  prev_rva_end = pe_align_up new_hdr_sz sect_align
+  max_raw_end = old_hdr_sz
+  old_rsrc_raw_sz = 0
+  if kept_sects < old_nsects
+    old_rsrc_raw_sz = __pr_rd_u32 exe_ptr (sect_base + (kept_sects * 40) + 16)
+  end
+
+  for i in 0..kept_sects
+    sh = sect_base + (i * 40)
+    vsize = __pr_rd_u32 exe_ptr (sh + 8)
+    vaddr = __pr_rd_u32 exe_ptr (sh + 12)
+    raw_sz = __pr_rd_u32 exe_ptr (sh + 16)
+    raw_off = __pr_rd_u32 exe_ptr (sh + 20)
+    if vaddr < prev_rva_end; return 0; end
+    span = if vsize > raw_sz then vsize else raw_sz end
+    prev_rva_end = vaddr + (pe_align_up span sect_align)
+    if raw_sz > 0
+      if raw_off < old_hdr_sz || raw_off > exe_len || raw_sz > exe_len - raw_off
+        return 0
+      end
+      if raw_off + raw_sz > max_raw_end
+        max_raw_end = raw_off + raw_sz
+      end
+    end
+  end
+
+  rsrc_rva = prev_rva_end
+  rsrc_buf = bytes_new 4096
+  rsrc_vsize = pe_rsrc_build rsrc_rva ico_ptr ico_len manifest_ptr manifest_len rsrc_buf
+  if rsrc_vsize <= 0; return 0; end
+
+  rsrc_raw_sz = pe_align_up rsrc_vsize file_align
+  rsrc_aligned_vsize = pe_align_up rsrc_vsize sect_align
+  new_size_of_image = rsrc_rva + rsrc_aligned_vsize
+  if new_size_of_image <= 0 || new_size_of_image >= 0x100000000
+    return 0
+  end
+
+  kept_raw_end_shifted = pe_align_up (max_raw_end + hdr_delta) file_align
+  rsrc_raw_off = kept_raw_end_shifted
+
+  // Copy original header prefix up to end of kept section headers
+  bytes_clear out_exe
+  hdr_prefix_len = sect_base + (kept_sects * 40)
+  bytes_push out_exe exe_ptr hdr_prefix_len
+
+  // Append new `.rsrc` 40-byte section header
+  bytes_push out_exe ".rsrc" 5
+  __pr_zeros out_exe 3
+  __pr_u32_le out_exe rsrc_vsize            // VirtualSize
+  __pr_u32_le out_exe rsrc_rva              // VirtualAddress
+  __pr_u32_le out_exe rsrc_raw_sz           // SizeOfRawData
+  __pr_u32_le out_exe rsrc_raw_off          // PointerToRawData
+  __pr_u32_le out_exe 0                     // PointerToRelocations
+  __pr_u32_le out_exe 0                     // PointerToLinenumbers
+  __pr_u16_le out_exe 0                     // NumberOfRelocations
+  __pr_u16_le out_exe 0                     // NumberOfLinenumbers
+  __pr_u32_le out_exe (PE_RSRC_SCN_CHARS)   // Characteristics
+
+  // Zero-pad header area to `new_hdr_sz`
+  __pr_zeros out_exe (new_hdr_sz - (bytes_len out_exe))
+
+  // Patch COFF + Optional Header + shifted section raw offsets in `out_exe`
+  __pr_wr_u16 out_exe (coff + 2) new_nsects
+  old_init_data = __pr_rd_u32 exe_ptr (opt + 8)
+  new_init_data = old_init_data - old_rsrc_raw_sz + rsrc_raw_sz
+  if new_init_data < 0; new_init_data = rsrc_raw_sz; end
+  __pr_wr_u32 out_exe (opt + 8) new_init_data
+  __pr_wr_u32 out_exe (opt + 56) new_size_of_image
+  __pr_wr_u32 out_exe (opt + 60) new_hdr_sz
+  __pr_wr_u32 out_exe (opt + 64) 0          // CheckSum = 0 (unsigned)
+
+  // Patch DataDirectory[2] (Resource Table: opt + 112 + 16)
+  dd_rsrc = opt + 112 + 16
+  __pr_wr_u32 out_exe dd_rsrc rsrc_rva
+  __pr_wr_u32 out_exe (dd_rsrc + 4) rsrc_vsize
+
+  if hdr_delta > 0
+    for i in 0..kept_sects
+      sh = sect_base + (i * 40)
+      raw_sz = __pr_rd_u32 exe_ptr (sh + 16)
+      raw_off = __pr_rd_u32 exe_ptr (sh + 20)
+      if raw_sz > 0 && raw_off > 0
+        __pr_wr_u32 out_exe (sh + 20) (raw_off + hdr_delta)
+      end
+    end
+  end
+
+  // Copy raw payload bytes of kept sections (`[old_hdr_sz .. max_raw_end)`)
+  raw_body_len = max_raw_end - old_hdr_sz
+  if raw_body_len > 0
+    bytes_push out_exe (exe_ptr + old_hdr_sz) raw_body_len
+  end
+  if (bytes_len out_exe) < rsrc_raw_off
+    __pr_zeros out_exe (rsrc_raw_off - (bytes_len out_exe))
+  end
+
+  // Append `.rsrc` raw bytes + file alignment padding
+  bytes_push out_exe (bytes_ptr rsrc_buf) rsrc_vsize
+  __pr_zeros out_exe (rsrc_raw_sz - rsrc_vsize)
+
+  return bytes_len out_exe
+end
+
+// =============================================================================
+// 5. Strict Pure-UltraLang PE `.rsrc` Validator & Resource Extractor
+// =============================================================================
+
+// Extract raw payload bytes for `(type_id, res_id)` from a PE32+ binary's `.rsrc` tree.
+// Copies payload into `out_payload` (if non-zero) and returns payload byte length (>= 0), or -1 if not found/invalid.
+fn pe_rsrc_find (exe_ptr:i64, exe_len:i64, type_id:i64, res_id:i64, out_payload:bytes) -> i64 effects(read,write,alloc)
+  if (pe_rsrc_is_pe32plus exe_ptr exe_len) != 1; return -1; end
+  e_lfanew = __pr_rd_u32 exe_ptr 0x3C
+  coff = e_lfanew + 4
+  nsects = __pr_rd_u16 exe_ptr (coff + 2)
+  opt_sz = __pr_rd_u16 exe_ptr (coff + 16)
+  opt = coff + 20
+  num_dd = __pr_rd_u32 exe_ptr (opt + 108)
+  if num_dd < 3 || 112 + 24 > opt_sz; return -1; end
+  sect_base = opt + opt_sz
+  if sect_base + (nsects * 40) > exe_len; return -1; end
+
+  rsrc_rva = __pr_rd_u32 exe_ptr (opt + 112 + 16)
+  rsrc_sz = __pr_rd_u32 exe_ptr (opt + 112 + 20)
+  if rsrc_rva == 0 || rsrc_sz < 16; return -1; end
+  rsrc_raw = __pr_rva_to_raw exe_ptr exe_len sect_base nsects rsrc_rva rsrc_sz
+  if rsrc_raw < 0; return -1; end
+
+  // Level 1: find `type_id`
+  n_named1 = __pr_rd_u16 exe_ptr (rsrc_raw + 12)
+  n_id1 = __pr_rd_u16 exe_ptr (rsrc_raw + 14)
+  if 16 + ((n_named1 + n_id1) * 8) > rsrc_sz; return -1; end
+  l2_off = -1
+  for i in 0..n_id1
+    e = rsrc_raw + 16 + ((n_named1 + i) * 8)
+    id = __pr_rd_u32 exe_ptr e
+    val = __pr_rd_u32 exe_ptr (e + 4)
+    if id == type_id && (val & (PE_RSRC_SUBDIR_BIT)) != 0
+      l2_off = val & 0x7FFFFFFF
+      break
+    end
+  end
+  if l2_off < 0 || l2_off > rsrc_sz - 16; return -1; end
+
+  // Level 2: find `res_id`
+  n_named2 = __pr_rd_u16 exe_ptr (rsrc_raw + l2_off + 12)
+  n_id2 = __pr_rd_u16 exe_ptr (rsrc_raw + l2_off + 14)
+  if l2_off + 16 + ((n_named2 + n_id2) * 8) > rsrc_sz; return -1; end
+  l3_off = -1
+  for i in 0..n_id2
+    e = rsrc_raw + l2_off + 16 + ((n_named2 + i) * 8)
+    id = __pr_rd_u32 exe_ptr e
+    val = __pr_rd_u32 exe_ptr (e + 4)
+    if id == res_id && (val & (PE_RSRC_SUBDIR_BIT)) != 0
+      l3_off = val & 0x7FFFFFFF
+      break
+    end
+  end
+  if l3_off < 0 || l3_off > rsrc_sz - 16; return -1; end
+
+  // Level 3: take first language entry -> IMAGE_RESOURCE_DATA_ENTRY
+  n_named3 = __pr_rd_u16 exe_ptr (rsrc_raw + l3_off + 12)
+  n_id3 = __pr_rd_u16 exe_ptr (rsrc_raw + l3_off + 14)
+  if n_id3 < 1 || l3_off + 16 + ((n_named3 + n_id3) * 8) > rsrc_sz; return -1; end
+  e3 = rsrc_raw + l3_off + 16 + (n_named3 * 8)
+  de_off = __pr_rd_u32 exe_ptr (e3 + 4)
+  if (de_off & (PE_RSRC_SUBDIR_BIT)) != 0 || de_off > rsrc_sz - 16; return -1; end
+
+  data_rva = __pr_rd_u32 exe_ptr (rsrc_raw + de_off)
+  data_sz = __pr_rd_u32 exe_ptr (rsrc_raw + de_off + 4)
+  if data_sz <= 0; return -1; end
+  data_raw = __pr_rva_to_raw exe_ptr exe_len sect_base nsects data_rva data_sz
+  if data_raw < 0; return -1; end
+
+  if out_payload != 0
+    bytes_clear out_payload
+    bytes_push out_payload (exe_ptr + data_raw) data_sz
+  end
+  return data_sz
+end
+
+// Strictly validate the `.rsrc` directory tree, ID sort order, RVAs, `RT_GROUP_ICON` -> `RT_ICON`
+// referential integrity, and `RT_MANIFEST` XML integrity inside a PE32+ executable.
+// Returns 1 if valid, 0 otherwise.
+fn pe_rsrc_validate (exe_ptr:i64, exe_len:i64) -> i64 effects(read,write,alloc)
+  if (pe_rsrc_is_pe32plus exe_ptr exe_len) != 1; return 0; end
+  e_lfanew = __pr_rd_u32 exe_ptr 0x3C
+  coff = e_lfanew + 4
+  nsects = __pr_rd_u16 exe_ptr (coff + 2)
+  opt_sz = __pr_rd_u16 exe_ptr (coff + 16)
+  opt = coff + 20
+  num_dd = __pr_rd_u32 exe_ptr (opt + 108)
+  if num_dd < 3 || 112 + 24 > opt_sz; return 0; end
+  sect_base = opt + opt_sz
+  if sect_base + (nsects * 40) > exe_len; return 0; end
+  for si in 0..nsects
+    sh = sect_base + (si * 40)
+    s_rsz = __pr_rd_u32 exe_ptr (sh + 16)
+    s_roff = __pr_rd_u32 exe_ptr (sh + 20)
+    if s_rsz > 0 && (s_roff > exe_len || s_rsz > exe_len - s_roff)
+      return 0
+    end
+  end
+
+  rsrc_rva = __pr_rd_u32 exe_ptr (opt + 112 + 16)
+  rsrc_sz = __pr_rd_u32 exe_ptr (opt + 112 + 20)
+  if rsrc_rva == 0 || rsrc_sz < 16; return 0; end
+  rsrc_raw = __pr_rva_to_raw exe_ptr exe_len sect_base nsects rsrc_rva rsrc_sz
+  if rsrc_raw < 0; return 0; end
+
+  // Walk Level 1 -> Level 2 -> Level 3 -> IMAGE_RESOURCE_DATA_ENTRY
+  n_named1 = __pr_rd_u16 exe_ptr (rsrc_raw + 12)
+  n_id1 = __pr_rd_u16 exe_ptr (rsrc_raw + 14)
+  if n_named1 != 0 || n_id1 < 1 || 16 + (n_id1 * 8) > rsrc_sz; return 0; end
+
+  prev_type_id = -1
+  has_grp = 0
+  has_mf = 0
+  for i1 in 0..n_id1
+    e1 = rsrc_raw + 16 + (i1 * 8)
+    tid = __pr_rd_u32 exe_ptr e1
+    v1 = __pr_rd_u32 exe_ptr (e1 + 4)
+    if tid <= prev_type_id || (v1 & (PE_RSRC_SUBDIR_BIT)) == 0; return 0; end
+    prev_type_id = tid
+    if tid == (PE_RT_GROUP_ICON); has_grp = 1; end
+    if tid == (PE_RT_MANIFEST); has_mf = 1; end
+
+    l2_off = v1 & 0x7FFFFFFF
+    if l2_off < 16 || l2_off > rsrc_sz - 16; return 0; end
+    n_named2 = __pr_rd_u16 exe_ptr (rsrc_raw + l2_off + 12)
+    n_id2 = __pr_rd_u16 exe_ptr (rsrc_raw + l2_off + 14)
+    if n_named2 != 0 || n_id2 < 1 || l2_off + 16 + (n_id2 * 8) > rsrc_sz; return 0; end
+
+    prev_res_id = -1
+    for i2 in 0..n_id2
+      e2 = rsrc_raw + l2_off + 16 + (i2 * 8)
+      rid = __pr_rd_u32 exe_ptr e2
+      v2 = __pr_rd_u32 exe_ptr (e2 + 4)
+      if rid <= prev_res_id || (v2 & (PE_RSRC_SUBDIR_BIT)) == 0; return 0; end
+      prev_res_id = rid
+
+      l3_off = v2 & 0x7FFFFFFF
+      if l3_off < 16 || l3_off > rsrc_sz - 16; return 0; end
+      n_named3 = __pr_rd_u16 exe_ptr (rsrc_raw + l3_off + 12)
+      n_id3 = __pr_rd_u16 exe_ptr (rsrc_raw + l3_off + 14)
+      if n_named3 != 0 || n_id3 < 1 || l3_off + 16 + (n_id3 * 8) > rsrc_sz; return 0; end
+
+      for i3 in 0..n_id3
+        e3 = rsrc_raw + l3_off + 16 + (i3 * 8)
+        de_off = __pr_rd_u32 exe_ptr (e3 + 4)
+        if (de_off & (PE_RSRC_SUBDIR_BIT)) != 0 || de_off < 16 || de_off > rsrc_sz - 16
+          return 0
+        end
+        data_rva = __pr_rd_u32 exe_ptr (rsrc_raw + de_off)
+        data_sz = __pr_rd_u32 exe_ptr (rsrc_raw + de_off + 4)
+        if data_sz <= 0; return 0; end
+        if data_rva < rsrc_rva || data_rva - rsrc_rva > rsrc_sz || data_sz > rsrc_sz - (data_rva - rsrc_rva)
+          return 0
+        end
+        if (__pr_rva_to_raw exe_ptr exe_len sect_base nsects data_rva data_sz) < 0
+          return 0
+        end
+      end
+    end
+  end
+
+  // Cross-check RT_GROUP_ICON (#14/#1) -> every referenced RT_ICON (#3/<icon_id>)
+  if has_grp != 0
+    grp = bytes_new 256
+    gl = pe_rsrc_find exe_ptr exe_len (PE_RT_GROUP_ICON) 1 grp
+    if gl < 20; return 0; end
+    gp = bytes_ptr grp
+    if (__pr_rd_u16 gp 0) != 0 || (__pr_rd_u16 gp 2) != 1; return 0; end
+    cnt = __pr_rd_u16 gp 4
+    if cnt < 1 || cnt > 64 || gl != 6 + (cnt * 14); return 0; end
+    for i in 0..cnt
+      eo = 6 + (i * 14)
+      want_sz = __pr_rd_u32 gp (eo + 8)
+      icon_id = __pr_rd_u16 gp (eo + 12)
+      if icon_id < 1 || want_sz < 24; return 0; end
+      got_sz = pe_rsrc_find exe_ptr exe_len (PE_RT_ICON) icon_id 0
+      if got_sz != want_sz; return 0; end
+    end
+  end
+
+  // Cross-check RT_MANIFEST (#24/#1) XML integrity
+  if has_mf != 0
+    mf = bytes_new 1024
+    ml = pe_rsrc_find exe_ptr exe_len (PE_RT_MANIFEST) 1 mf
+    if ml < 10 || (__pr_validate_manifest (bytes_ptr mf) ml) != 1
+      return 0
+    end
+  end
+
+  return 1
+end
