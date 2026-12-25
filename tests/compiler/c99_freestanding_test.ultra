@@ -1,0 +1,88 @@
+// Freestanding C99 (`ultrac emit-c --freestanding`) tests (RFD0037):
+// Zero POSIX headers, zero heap/libc, Cortex-M/RV32/console-ready C99 emission,
+// weak platform hooks, and fail-closed rejection of heap/OS/FFI/GPU ops.
+
+use compiler/ir
+use compiler/c99
+
+fn _c99fs_has (buf:bytes, p, l) -> i64 effects(read)
+  if (mem_find (bytes_ptr buf) (bytes_len buf) p l) >= 0; return 1; end
+  return 0
+end
+
+fn _c99fs_emit (src_p, src_l, out:bytes, err:bytes) -> i64 effects(read,write,alloc,trap)
+  u:UltraEnv = ultra_new
+  if (ultra_compile u src_p src_l) != 1
+    bytes_clear err
+    bytes_push err (ultra_err_ptr u) (ultra_err_len u)
+    return 0
+  end
+  return ultra_emit_c_freestanding u out err
+end
+
+test c99_freestanding_emits_zero_posix_headers_and_zero_heap
+  src = bytes_new 1024
+  bytes_push src "state Mcu\n  reg ticks 0..1000 0\nend\n"
+  bytes_push src "const LUT = [10, 20, 30]\n"
+  bytes_push src "fn fib (n) -> i64 effects(pure)\n  if n < 2; return n; end\n  return (fib (n - 1)) + (fib (n - 2))\nend\n"
+  bytes_push src "fn main () -> i64 effects(read, write, io, state)\n"
+  bytes_push src "  io_write 1 \"hi\\n\"\n"
+  bytes_push src "  ptr_write_u8 0x10000000 0 65\n"
+  bytes_push src "  ticks = ticks + LUT[1]\n"
+  bytes_push src "  println ((fib 10) + ticks)\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "end\n"
+
+  out = bytes_new 8192
+  err = bytes_new 256
+  assert_eq (_c99fs_emit (bytes_ptr src) (bytes_len src) out err) 1
+
+  // Must include ONLY freestanding <stdint.h> and <stddef.h>
+  assert_eq (_c99fs_has out "#include <stdint.h>" 19) 1
+  assert_eq (_c99fs_has out "#include <stddef.h>" 19) 1
+  assert_eq (_c99fs_has out "int64_t ultra_main(void)" 24) 1
+  assert_eq (_c99fs_has out "ultra_fs_write" 14) 1
+  assert_eq (_c99fs_has out "__urt_fs_print_i64" 18) 1
+
+  // Must NOT include any POSIX/libc headers or heap calls
+  assert_eq (_c99fs_has out "<stdio.h>" 9) 0
+  assert_eq (_c99fs_has out "<stdlib.h>" 10) 0
+  assert_eq (_c99fs_has out "<string.h>" 10) 0
+  assert_eq (_c99fs_has out "<unistd.h>" 10) 0
+  assert_eq (_c99fs_has out "<pthread.h>" 11) 0
+  assert_eq (_c99fs_has out "<dlfcn.h>" 9) 0
+  assert_eq (_c99fs_has out "calloc(" 7) 0
+  assert_eq (_c99fs_has out "malloc(" 7) 0
+  assert_eq (_c99fs_has out "printf(" 7) 0
+end
+
+test c99_freestanding_allows_f32_f64_without_math_header
+  src = "fn addf (a: f64, b: f64) -> f64 effects(pure)\n  return a + b\nend\nfn main () -> i64 effects(read, io)\n  t = clock_ns\n  x = addf (f64_from_i64 t) 1.5\n  return i64_from_f64 x\nend\n"
+  out = bytes_new 8192
+  err = bytes_new 256
+  assert_eq (_c99fs_emit src (str_len src) out err) 1
+  assert_eq (_c99fs_has out "__u_i2d" 7) 1
+  assert_eq (_c99fs_has out "<math.h>" 8) 0
+  assert_eq (_c99fs_has out "memcpy(" 7) 0
+end
+
+test c99_freestanding_fail_closed_on_heap_os_ffi
+  out = bytes_new 1024
+  err = bytes_new 256
+
+  s_alloc = "fn main () -> i64 effects(write, alloc)\n  b = bytes_new 16\n  return 0\nend\n"
+  assert_eq (_c99fs_emit s_alloc (str_len s_alloc) out err) 0
+  assert_eq (_c99fs_has err "heap allocation unsupported" 27) 1
+
+  s_arr = "fn main () -> i64 effects(write, alloc)\n  a = array u8 16\n  return 0\nend\n"
+  assert_eq (_c99fs_emit s_arr (str_len s_arr) out err) 0
+  assert_eq (_c99fs_has err "heap allocation unsupported" 27) 1
+
+  s_os = "fn main () -> i64 effects(read, write, alloc, io)\n  b = file_read \"x\" 1\n  return 0\nend\n"
+  assert_eq (_c99fs_emit s_os (str_len s_os) out err) 0
+  assert_eq (_c99fs_has err "OS/host builtin unsupported" 27) 1
+
+  s_ffi = "fn main () -> i64 effects(read, write, alloc, io)\n  h = dl_open(\"libfoo.so\")\n  return h\nend\n"
+  assert_eq (_c99fs_emit s_ffi (str_len s_ffi) out err) 0
+  assert_eq (_c99fs_has err "dynamic FFI unsupported" 23) 1
+end
