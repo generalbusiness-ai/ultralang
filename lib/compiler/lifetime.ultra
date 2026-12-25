@@ -799,7 +799,11 @@ fn ultra_fn_stack_arr_nozero (u:UltraEnv, fid, stack_arr_sz:i64[], out_nozero:i6
   return n_elided
 end
 
-fn ultra_fn_reclaims_heap (u:UltraEnv, fid) effects(read,write,alloc)
+fn __ul_analyze_fn_summary (u:UltraEnv, fid, s_kind:i64[], s_ret_orig:i64[], s_bad_pmask:i64[], out_res:i64[]) effects(read,write,alloc)
+  // Computes bottom-up escape summary for `fid` assuming all `op 29` callees have `s_kind[c] != 0`.
+  // Writes out_res[0]=kind (0=dead, 1=RO-scalar, 2=reclaim-scalar, 3=fresh-builder, 4=p0-mutator),
+  //        out_res[1]=ret_orig (1/2/4), out_res[2]=bad_pmask, out_res[3]=reclaims (0/1).
+  out_res[0] = 0; out_res[1] = 2; out_res[2] = 0; out_res[3] = 0
   cv:vec = u.code
   fp:vec = u.fn_pc
   fe:vec = u.fn_end_pc
@@ -808,75 +812,91 @@ fn ultra_fn_reclaims_heap (u:UltraEnv, fid) effects(read,write,alloc)
   lo = fp[fid]
   hi = fe[fid]
   nl = fl[fid]
-  has_alloc = 0
-  // First reject unsupported effects without allocating analysis storage.
-  pc = lo
-  while pc < hi
-    op = cv[pc]
-    if op == 45
-      bid = cv[pc + 2]
-      if bid == 1 || bid == 10 || bid == 44 || bid == 230
-        has_alloc = 1
-      elif !(bid == 2 || bid == 4 || (bid >= 5 && bid <= 9) || bid == 11 || (bid >= 13 && bid <= 19) || (bid >= 31 && bid <= 36) || bid == 70 || (bid >= 200 && bid <= 211) || (bid >= 231 && bid <= 241))
-        return 0
-      end
-    elif !((op >= 1 && op <= 28) || op == 30 || (op >= 34 && op <= 42) || op == 46 || (op >= 48 && op <= 52) || op == 62 || op == 63 || (op >= 65 && op <= 94))
-      return 0
-    end
-    pc += 4
-  end
-  if has_alloc == 0; return 0; end
+  ar = fa[fid]
+  if nl < 0 || ar < 0; return 0; end
 
-  // Flow-insensitive 3-bit origin union:
-  //   bit 0 (1) = this call's bytes/vec allocation
-  //   bit 1 (2) = external / scalar / param
-  //   bit 2 (4) = this call's raw array allocation (bid == 44)
-  // A bytes/vec receiver must be ONLY bit 0 (1); raw array/ptr ops forbid
-  // storing any local allocation (bits 0|2) so reads from arrays yield bit 1.
+  // Flow-insensitive 3-bit origin union + per-param taint mask (up to 8 params):
+  //   origin bits: 1=local bytes/vec, 2=external/scalar, 4=local raw array (bid 44)
+  //   ptaint bits: bit p = slot depends on param p (for p < 8)
   origin = array i64 (nl + 1)
-  for ai in 0..fa[fid]; origin[ai] = 2; end
-  args = array i64 4
-  for ai in 0..4; args[ai] = -1; end
+  ptaint = array i64 (nl + 1)
+  for ai in 0..ar
+    origin[ai] = 2
+    if ai < 8; ptaint[ai] = 1 << ai; end
+  end
+  args = array i64 8
+  for ai in 0..8; args[ai] = -1; end
+
+  has_alloc = 0
   for pass in 0..(nl + 1)
     changed = 0
     pc = lo
     while pc < hi
-      op = cv[pc]
-      dst = cv[pc + 1]
-      a = cv[pc + 2]
-      b = cv[pc + 3]
+      op = cv[pc]; dst = cv[pc + 1]; a = cv[pc + 2]; b = cv[pc + 3]
       bits = 2
+      pt = 0
       defines = 1
       if op == 28
-        if dst < 0 || dst >= 4 || a < 0 || a >= nl; return 0; end
+        if dst < 0 || dst >= 8 || a < 0 || a >= nl; return 0; end
         args[dst] = a
         defines = 0
       elif op == 26 || op == 27 || op == 30 || op == 38 || op == 40 || op == 42
         defines = 0
       elif op == 2 || (op >= 23 && op <= 25) || op == 63 || (op >= 75 && op <= 78) || (op >= 89 && op <= 94)
-        bits = origin[a]
+        bits = origin[a]; pt = ptaint[a]
       elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 62 || (op >= 65 && op <= 74) || (op >= 79 && op <= 88)
-        bits = origin[a] | origin[b]
+        bits = origin[a] | origin[b]; pt = ptaint[a] | ptaint[b]
       elif op == 37 || op == 39 || op == 41
-        // Reading from an array produces a scalar/non-local value because
-        // storing any local allocation into an array is rejected below.
         bits = 2
+        if op == 37; pt = ptaint[a]; end
+      elif op == 29
+        ck = s_kind[a]
+        if ck == 3
+          bits = s_ret_orig[a]
+          has_alloc = 1
+        else
+          bits = 2
+        end
+        for ai in 0..8; args[ai] = -1; end
       elif op == 45
         if a == 1 || a == 10 || a == 230
-          bits = 1
+          bits = 1; has_alloc = 1
         elif a == 44
-          bits = 4
-        elif a == 4 || a == 13 || a == 16 || a == 204 || a == 205 || a == 232 || a == 234 || a == 236 || a == 238 || a == 240
-          // Collection contents may encode a handle or local array stored
-          // through another alias. Do not mistake them for scalar returns.
-          bits = 7
+          bits = 4; has_alloc = 1
+        elif a == 3 || a == 12
+          if args[0] >= 0
+            if (origin[args[0]] & 5) != 0
+              bits = 4
+            else
+              bits = 2
+            end
+            pt = ptaint[args[0]]
+          else
+            bits = 4
+          end
+        elif a == 13 || a == 16 || a == 205 || a == 209 || a == 232 || a == 234 || a == 236 || a == 238 || a == 240
+          if args[0] >= 0 && origin[args[0]] == 2
+            bits = 2
+            pt = ptaint[args[0]]
+          else
+            bits = 7
+          end
+        elif a == 4 || a == 204 || a == 208
+          // Single byte (0..255) cannot encode a 64-bit heap pointer.
+          bits = 2
+        elif a == 33
+          bits = 2
+          if args[0] >= 0; pt = ptaint[args[0]]; end
         end
+        for ai in 0..8; args[ai] = -1; end
       end
       if defines != 0
         if dst < 0 || dst >= nl; return 0; end
-        joined = origin[dst] | bits
-        if joined != origin[dst]
-          origin[dst] = joined
+        jo = origin[dst] | bits
+        jp = ptaint[dst] | pt
+        if jo != origin[dst] || jp != ptaint[dst]
+          origin[dst] = jo
+          ptaint[dst] = jp
           changed = 1
         end
       end
@@ -885,69 +905,238 @@ fn ultra_fn_reclaims_heap (u:UltraEnv, fid) effects(read,write,alloc)
     if changed == 0; break; end
   end
 
-  for ai in 0..4; args[ai] = -1; end
+  bad_pm = 0
+  ret_orig = 0
+  has_ext_wr = 0
+  has_p0_mut = 0
+  can_reclaim = 1
+  for ai in 0..8; args[ai] = -1; end
   pc = lo
   while pc < hi
-    op = cv[pc]
-    dst = cv[pc + 1]
-    a = cv[pc + 2]
-    b = cv[pc + 3]
+    op = cv[pc]; dst = cv[pc + 1]; a = cv[pc + 2]; b = cv[pc + 3]
     if op == 28
       args[dst] = a
     elif op == 27
-      // Branches must not turn address provenance into untainted constants or
-      // collection lengths. This proof deliberately excludes implicit flows.
       if (origin[dst] & 5) != 0; return 0; end
+      bad_pm = bad_pm | ptaint[dst]
     elif (op >= 2 && op <= 25) || (op >= 48 && op <= 52) || op == 62 || op == 63 || (op >= 65 && op <= 94)
       if op != 2
-        // An address-derived integer is not necessarily an owned handle.
-        // Keep exact allocation/MOV aliases distinct by rejecting computation.
         if (origin[a] & 5) != 0; return 0; end
-        if ((op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 62 || (op >= 65 && op <= 74) || (op >= 79 && op <= 88)) && (origin[b] & 5) != 0; return 0; end
+        bad_pm = bad_pm | ptaint[a]
+        if (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 62 || (op >= 65 && op <= 74) || (op >= 79 && op <= 88)
+          if (origin[b] & 5) != 0; return 0; end
+          bad_pm = bad_pm | ptaint[b]
+        end
       end
     elif op == 30
-      if dst >= 0 && dst < nl && (origin[dst] & 5) != 0; return 0; end
+      if dst >= 0 && dst < nl
+        ret_orig = ret_orig | origin[dst]
+        bad_pm = bad_pm | ptaint[dst]
+      end
     elif op == 37 || op == 39 || op == 41
       if a < 0 || a >= nl || (origin[a] & 1) != 0; return 0; end
       if b < 0 || b >= nl || (origin[b] & 5) != 0; return 0; end
+      bad_pm = bad_pm | ptaint[b]
     elif op == 38 || op == 40 || op == 42
       if dst < 0 || dst >= nl || (origin[dst] & 1) != 0; return 0; end
       if a < 0 || a >= nl || (origin[a] & 5) != 0; return 0; end
       if b < 0 || b >= nl || (origin[b] & 5) != 0; return 0; end
+      bad_pm = bad_pm | ptaint[a] | ptaint[b]
+      if origin[dst] != 4; has_ext_wr = 1; end
+    elif op == 29
+      ck = s_kind[a]
+      bpm = s_bad_pmask[a]
+      if b != fa[a] || b > 8; return 0; end
+      for ai in 0..b
+        as_i = args[ai]
+        if as_i < 0 || as_i >= nl; return 0; end
+        if ck == 4 && ai == 0
+          if origin[as_i] == 1
+            // Calling p0-mutator on our own call-local bytes/vec!
+          elif origin[as_i] == 2 && ptaint[as_i] == 1 && (bad_pm & 1) == 0 && ar >= 1
+            has_p0_mut = 1
+            can_reclaim = 0
+          else
+            return 0
+          end
+        else
+          if (bpm & (1 << ai)) != 0
+            if (origin[as_i] & 5) != 0; return 0; end
+            bad_pm = bad_pm | ptaint[as_i]
+          end
+        end
+      end
+      for ai in 0..8; args[ai] = -1; end
     elif op == 45
       if a == 1 || a == 10 || a == 230
-        if b >= 1 && (args[0] < 0 || (origin[args[0]] & 5) != 0); return 0; end
+        if b >= 1
+          if args[0] < 0 || (origin[args[0]] & 5) != 0; return 0; end
+          bad_pm = bad_pm | ptaint[args[0]]
+        end
       elif a == 44
         if args[0] < 0 || args[1] < 0 || (origin[args[0]] & 5) != 0 || (origin[args[1]] & 5) != 0
           return 0
         end
+        bad_pm = bad_pm | ptaint[args[0]] | ptaint[args[1]]
       elif a == 31 || a == 32 || a == 33 || a == 200 || a == 201 || a == 208 || a == 209
         if args[0] < 0 || args[1] < 0 || (origin[args[0]] & 1) != 0 || (origin[args[1]] & 5) != 0
           return 0
         end
+        bad_pm = bad_pm | ptaint[args[1]]
       elif a == 34 || a == 35 || a == 36 || a == 202 || a == 203 || a == 210 || a == 211
         if args[0] < 0 || args[1] < 0 || args[2] < 0 || (origin[args[0]] & 1) != 0 || (origin[args[1]] & 5) != 0 || (origin[args[2]] & 5) != 0
           return 0
         end
+        bad_pm = bad_pm | ptaint[args[1]] | ptaint[args[2]]
+        if origin[args[0]] != 4; has_ext_wr = 1; end
       else
-        // Even a scalar-only mutation can grow a borrowed collection and leave
-        // its backing allocation in the caller. Require a local receiver for
-        // reads as well, so integer/raw aliases cannot be used as handles here.
         receiver = args[0]
-        if receiver < 0 || origin[receiver] != 1; return 0; end
-        // Copy/truncation lengths and decimal formatting control descriptor
-        // lengths, which bytes_len/vec_len otherwise classify as scalars.
+        if receiver < 0; return 0; end
+        is_ro_b = if a == 2 || a == 3 || a == 4 || a == 11 || a == 12 || a == 13 || a == 204 || a == 205 || a == 234 || a == 236 || a == 238 || a == 240 then 1 else 0 end
+        if origin[receiver] == 1
+          // Mutating or reading our own call-local container: always allowed!
+        elif is_ro_b != 0 && origin[receiver] == 2
+          // Reading a caller-passed container: allowed for read-only helpers!
+          if b >= 2 && args[1] >= 0
+            if (origin[args[1]] & 5) != 0; return 0; end
+            bad_pm = bad_pm | ptaint[args[1]]
+          end
+        elif is_ro_b == 0 && origin[receiver] == 2 && ptaint[receiver] == 1 && ar >= 1
+          // Mutating param 0 container (candidate for Category 4 p0-mutator summary)
+          has_p0_mut = 1
+          can_reclaim = 0
+          if b >= 2 && args[1] >= 0
+            if (origin[args[1]] & 5) != 0; return 0; end
+            bad_pm = bad_pm | ptaint[args[1]]
+          end
+          if b >= 3 && args[2] >= 0
+            if (origin[args[2]] & 5) != 0; return 0; end
+            bad_pm = bad_pm | ptaint[args[2]]
+          end
+        else
+          return 0
+        end
         metadata_arg = -1
-        if a == 6; metadata_arg = 2;
-        elif a == 8 || a == 18; metadata_arg = 1; end
+        if a == 6; metadata_arg = 2
+        elif a == 8 || a == 18; metadata_arg = 1
+        end
         if metadata_arg >= 0
-          metadata_slot = args[metadata_arg]
-          if metadata_slot < 0 || (origin[metadata_slot] & 5) != 0; return 0; end
+          ms = args[metadata_arg]
+          if ms < 0 || (origin[ms] & 5) != 0; return 0; end
+          bad_pm = bad_pm | ptaint[ms]
         end
       end
-      for ai in 0..4; args[ai] = -1; end
+      for ai in 0..8; args[ai] = -1; end
     end
     pc += 4
   end
+
+  if ar > 8; bad_pm = 255; end
+  // Classify into Categories 1..4 and reclaim eligibility:
+  if (ret_orig & 5) == 0
+    // Pure scalar return!
+    if can_reclaim != 0 && has_alloc != 0
+      out_res[3] = 1
+    end
+    if has_ext_wr == 0
+      if has_p0_mut != 0
+        if (bad_pm & 1) == 0 && ar >= 1 && ar <= 8
+          out_res[0] = 4; out_res[1] = 2; out_res[2] = bad_pm
+        end
+      elif has_alloc != 0
+        out_res[0] = 2; out_res[1] = 2; out_res[2] = bad_pm
+      else
+        out_res[0] = 1; out_res[1] = 2; out_res[2] = bad_pm
+      end
+    end
+  elif (ret_orig == 1 || ret_orig == 4) && has_alloc != 0 && has_ext_wr == 0 && has_p0_mut == 0 && ar <= 8
+    // Category 3: fresh-allocating builder/constructor returning a pure fresh local alloc!
+    out_res[0] = 3; out_res[1] = ret_orig; out_res[2] = bad_pm; out_res[3] = 0
+  end
   return 1
+end
+
+fn __ul_compute_reclaim_summaries (u:UltraEnv) -> i64[] effects(read,write,alloc)
+  nf = u.fn_count
+  rc = array i64 (if nf > 0 then nf else 1 end)
+  if nf <= 0; return rc; end
+  cv:vec = u.code
+  fp:vec = u.fn_pc
+  fe:vec = u.fn_end_pc
+  fa:vec = u.fn_arity
+
+  s_kind = array i64 nf
+  s_ret_orig = array i64 nf
+  s_bad_pmask = array i64 nf
+  s_dead = array i64 nf
+  out_r = array i64 4
+
+  // Pre-filter functions containing disallowed ops/builtins so they are never scanned again.
+  for f in 0..nf
+    lo = fp[f]; hi = fe[f]
+    ok = 1
+    pc = lo
+    while pc < hi
+      op = cv[pc]
+      if op == 45
+        bid = cv[pc + 2]
+        if !(bid == 1 || (bid >= 2 && bid <= 19) || (bid >= 31 && bid <= 36) || bid == 44 || bid == 70 || (bid >= 200 && bid <= 211) || (bid >= 230 && bid <= 241))
+          ok = 0; break
+        end
+      elif op == 29
+        cal = cv[pc + 2]
+        if cal < 0 || cal >= nf || cal == f || fa[cal] > 8
+          ok = 0; break
+        end
+      elif !((op >= 1 && op <= 28) || op == 30 || (op >= 34 && op <= 42) || op == 46 || (op >= 48 && op <= 52) || op == 62 || op == 63 || (op >= 65 && op <= 94))
+        ok = 0; break
+      end
+      pc += 4
+    end
+    if ok == 0; s_dead[f] = 1; end
+  end
+
+  // Bottom-up acyclic propagation (up to 8 call-graph levels; cycles stay s_kind == 0!).
+  for iter in 0..8
+    changed = 0
+    for f in 0..nf
+      if s_kind[f] != 0 || s_dead[f] != 0; continue; end
+      lo = fp[f]; hi = fe[f]
+      ready = 1
+      pc = lo
+      while pc < hi
+        if cv[pc] == 29
+          cal = cv[pc + 2]
+          if s_dead[cal] != 0
+            s_dead[f] = 1; ready = 0; break
+          elif s_kind[cal] == 0
+            ready = 0; break
+          end
+        end
+        pc += 4
+      end
+      if ready == 0; continue; end
+      __ul_analyze_fn_summary u f s_kind s_ret_orig s_bad_pmask out_r
+      if out_r[3] != 0; rc[f] = 1; end
+      if out_r[0] != 0
+        s_kind[f] = out_r[0]
+        s_ret_orig[f] = out_r[1]
+        s_bad_pmask[f] = out_r[2]
+        changed = 1
+      else
+        s_dead[f] = 1
+      end
+    end
+    if changed == 0; break; end
+  end
+  return rc
+end
+
+fn ultra_fn_reclaims_heap (u:UltraEnv, fid) effects(read,write,alloc)
+  if fid < 0 || fid >= u.fn_count; return 0; end
+  if u.reclaim_cache == 0
+    u.reclaim_cache = __ul_compute_reclaim_summaries u
+  end
+  rc:i64[] = u.reclaim_cache
+  return rc[fid]
 end

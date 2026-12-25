@@ -1,0 +1,106 @@
+// Regression tests for RFD0036 Option (c) Item 4:
+// Bottom-up interprocedural escape summaries in `ultra_fn_reclaims_heap`.
+use compiler/ir
+use compiler/lifetime
+
+fn _ir_sum_bytes (b:bytes, n) -> i64 effects(read)
+  s = 0
+  for i in 0..n
+    s += bytes_get b i
+  end
+  return s
+
+fn _ir_make_buf (n, seed) -> bytes effects(read,write,alloc)
+  b = bytes_new n
+  for i in 0..n
+    bytes_push_u8 b ((i * 7 + seed) & 255)
+  end
+  return b
+
+fn _ir_append_pattern (out:bytes, k, seed) -> i64 effects(read,write,alloc)
+  for i in 0..k
+    bytes_push_u8 out ((i * 13 + seed) & 255)
+  end
+  return bytes_len out
+
+fn _ir_work_via_helpers (n, seed) -> i64 effects(read,write,alloc)
+  // Calls Cat 3 constructor (_ir_make_buf), Cat 4 p0-mutator (_ir_append_pattern),
+  // and Cat 1 read-only scanner (_ir_sum_bytes), then returns pure scalar!
+  b = _ir_make_buf n seed
+  tot_l = _ir_append_pattern b 128 seed
+  return (_ir_sum_bytes b tot_l) + tot_l
+
+fn _ir_classify_fn (src:bytes, name_p, name_l) -> i64 effects(read,write,alloc,io,trap)
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  fid = map_get_i64 u.fn_map name_p name_l -1
+  assert (fid >= 0)
+  return ultra_fn_reclaims_heap u fid
+
+test interproc_reclaim_positive_categories
+  // 1. Category 1 (RO scalar helper): caller allocates bytes, passes to sum_bytes -> RECLAIMS (1)!
+  s1 = bytes_new 512
+  bytes_push s1 "fn sum_b (b:bytes, n) -> i64 effects(read)\n  s = 0\n  for i in 0..n; s += bytes_get b i; end\n  return s\n"
+  bytes_push s1 "fn work (n) -> i64 effects(read,write,alloc)\n  b = bytes_new n\n  for i in 0..n; bytes_push_u8 b (i & 255); end\n  return sum_b b n\n"
+  assert_eq (_ir_classify_fn s1 "work" 4) 1
+
+  // 2. Category 3 (fresh builder) + Category 4 (p0 mutator) + Category 1 (RO helper) -> RECLAIMS (1)!
+  s2 = bytes_new 1024
+  bytes_push s2 "fn make_b (n) -> bytes effects(read,write,alloc)\n  b = bytes_new n\n  for i in 0..n; bytes_push_u8 b (i & 255); end\n  return b\n"
+  bytes_push s2 "fn push_k (out:bytes, k) -> i64 effects(read,write,alloc)\n  for i in 0..k; bytes_push_u8 out (i & 255); end\n  return bytes_len out\n"
+  bytes_push s2 "fn sum_b (b:bytes, n) -> i64 effects(read)\n  s = 0\n  for i in 0..n; s += bytes_get b i; end\n  return s\n"
+  bytes_push s2 "fn work (n) -> i64 effects(read,write,alloc)\n  b = make_b n\n  l = push_k b 16\n  return sum_b b l\n"
+  assert_eq (_ir_classify_fn s2 "make_b" 6) 0
+  assert_eq (_ir_classify_fn s2 "push_k" 6) 0
+  assert_eq (_ir_classify_fn s2 "work" 4) 1
+
+  // 3. Category 2 (self-contained allocating helper) called inside allocating caller -> BOTH reclaim!
+  s3 = bytes_new 512
+  bytes_push s3 "fn inner (n) -> i64 effects(read,write,alloc)\n  t = bytes_new n\n  bytes_push_u8 t 7\n  return bytes_len t\n"
+  bytes_push s3 "fn outer (n) -> i64 effects(read,write,alloc)\n  a = bytes_new n\n  bytes_push_u8 a 9\n  return (inner n) + (bytes_len a)\n"
+  assert_eq (_ir_classify_fn s3 "inner" 5) 1
+  assert_eq (_ir_classify_fn s3 "outer" 5) 1
+
+test interproc_reclaim_adversarial_fail_closed
+  // 1. Mutual recursion cycle MUST fail closed (0)!
+  s1 = bytes_new 512
+  bytes_push s1 "fn ping (n) -> i64 effects(read,write,alloc)\n  b = bytes_new 64\n  if n <= 0; return bytes_len b; end\n  return pong (n - 1)\n"
+  bytes_push s1 "fn pong (n) -> i64 effects(read,write,alloc)\n  if n <= 0; return 0; end\n  return ping (n - 1)\n"
+  assert_eq (_ir_classify_fn s1 "ping" 4) 0
+
+  // 2. Escaping vec_get helper MUST fail closed (0)!
+  s2 = bytes_new 512
+  bytes_push s2 "fn read_v (v:vec) -> i64 effects(read)\n  return vec_get v 0\n"
+  bytes_push s2 "fn evil () -> i64 effects(read,write,alloc)\n  b = bytes_new 64\n  v = vec_new 16\n  vec_push v b\n  return read_v v\n"
+  assert_eq (_ir_classify_fn s2 "evil" 4) 0
+
+  // 3. Calling Cat 4 p0-mutator on EXTERNAL caller parameter MUST fail closed (0)!
+  s3 = bytes_new 512
+  bytes_push s3 "fn push_k (out:bytes, k) -> i64 effects(read,write,alloc)\n  bytes_push_u8 out k\n  return bytes_len out\n"
+  bytes_push s3 "fn evil (ext:bytes) -> i64 effects(read,write,alloc)\n  tmp = bytes_new 64\n  _ = push_k ext 42\n  return bytes_len tmp\n"
+  assert_eq (_ir_classify_fn s3 "evil" 4) 0
+
+  // 4. Returning Cat 3 constructor result MUST fail closed (0)!
+  s4 = bytes_new 512
+  bytes_push s4 "fn make_b (n) -> bytes effects(read,write,alloc)\n  b = bytes_new n\n  bytes_push_u8 b 1\n  return b\n"
+  bytes_push s4 "fn pass_through (n) -> bytes effects(read,write,alloc)\n  b = make_b n\n  return b\n"
+  assert_eq (_ir_classify_fn s4 "pass_through" 12) 0
+
+  // 5. Passing local alloc into Cat 4's non-receiver arg 1 MUST fail closed (0)!
+  s5 = bytes_new 512
+  bytes_push s5 "fn push_i64_h (out:bytes, val) -> i64 effects(read,write,alloc)\n  bytes_push_i64 out val\n  return bytes_len out\n"
+  bytes_push s5 "fn evil () -> i64 effects(read,write,alloc)\n  a = bytes_new 64\n  b = bytes_new 64\n  return push_i64_h a b\n"
+  assert_eq (_ir_classify_fn s5 "evil" 4) 0
+
+  // 6. Helper returning param identity MUST fail closed (0)!
+  s6 = bytes_new 512
+  bytes_push s6 "fn id_b (b:bytes) -> bytes effects(pure)\n  return b\n"
+  bytes_push s6 "fn evil () -> bytes effects(read,write,alloc)\n  b = bytes_new 64\n  return id_b b\n"
+  assert_eq (_ir_classify_fn s6 "evil" 4) 0
+
+test interproc_reclaim_runtime_correctness
+  // Run _ir_work_via_helpers 200 times (allocating ~4KB/call) and verify exact sum every call!
+  want = _ir_work_via_helpers 512 3
+  for r in 0..200
+    assert_eq (_ir_work_via_helpers 512 3) want
+  end
