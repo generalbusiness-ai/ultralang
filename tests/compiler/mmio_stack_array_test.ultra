@@ -1,0 +1,115 @@
+// `mmio_ptr(Struct, addr)` & zero-heap `stack_array T N` tests (RFD0037):
+// Zero `effects(alloc)` typed volatile MMIO binding + stack-local fixed buffers
+// across native execution, IR VM, freestanding C99, and bare-metal riscv32-virt.
+
+use compiler/ir
+use compiler/c99
+use compiler/riscv32_bare
+
+struct _TestUart
+  thr: u8 volatile @ 0
+  ier: u8 volatile @ 1
+  lsr: u8 volatile @ 5
+  ctrl: u32 volatile @ 8
+end
+
+fn _mmio_has (buf:bytes, p, l) -> i64 effects(read)
+  if (mem_find (bytes_ptr buf) (bytes_len buf) p l) >= 0; return 1; end
+  return 0
+end
+
+// Zero `effects(alloc)` function using BOTH `stack_array` and `mmio_ptr`!
+fn _zero_alloc_mmio_and_stack (seed: i64) -> i64 effects(read, write)
+  // Simulated 32-byte peripheral register block on the stack (zero heap!)
+  regs = stack_array u8 32
+  for i in 0..32
+    if regs[i] != 0; return -1; end
+  end
+
+  // Bind typed volatile struct directly to raw address without `alloc`
+  u = mmio_ptr(_TestUart, regs)
+  u.lsr = 0x60
+  u.thr = seed & 0xFF
+  u.ctrl = 0x12340000 | (seed & 0xFFFF)
+
+  // Verify volatile struct reads & underlying stack bytes agree
+  if u.lsr != 0x60 || regs[5] != 0x60; return -2; end
+  if u.thr != (seed & 0xFF) || regs[0] != (seed & 0xFF); return -3; end
+  if u.ctrl != (0x12340000 | (seed & 0xFFFF)); return -4; end
+
+  // Also test u32 stack_array zero-init and indexing (zero `effects(alloc)`)
+  w = stack_array u32 8
+  for k in 0..8
+    if w[k] != 0; return -5; end
+    w[k] = seed + k * 7
+  end
+  return w[0] + w[7] + u.thr
+end
+
+test mmio_ptr_and_stack_array_zero_alloc_live
+  r1 = _zero_alloc_mmio_and_stack 42
+  assert_eq r1 (42 + (42 + 49) + 42)
+  r2 = _zero_alloc_mmio_and_stack 99
+  assert_eq r2 (99 + (99 + 49) + 99)
+end
+
+test mmio_ptr_and_stack_array_riscv32_and_c99_freestanding
+  src = bytes_new 1024
+  bytes_push src "struct Ns16550\n  thr: u8 volatile @ 0\n  lsr: u8 volatile @ 5\nend\n"
+  bytes_push src "fn uart_putc (ch: i64) -> i64 effects(read, write)\n"
+  bytes_push src "  u = mmio_ptr(Ns16550, 0x10000000)\n"
+  bytes_push src "  while (u.lsr & 0x20) == 0\n  end\n"
+  bytes_push src "  u.thr = ch\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "end\n"
+  bytes_push src "fn main () -> i64 effects(read, write, io)\n"
+  bytes_push src "  buf = stack_array u8 16\n"
+  bytes_push src "  buf[0] = 79; buf[1] = 75; buf[2] = 10\n"
+  bytes_push src "  for i in 0..3; uart_putc buf[i]; end\n"
+  bytes_push src "  io_write 1 buf 3\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  // 1. Bare-metal RV32IM ELF32 accepts both mmio_ptr + stack_array with zero heap
+  elf = bytes_new 4096
+  err = bytes_new 256
+  assert_eq (ultra_emit_riscv32_virt u elf err) 1
+  assert_eq (elf32_validate_riscv32_bare elf (RV32_LOAD_ADDR)) 1
+
+  // 2. Freestanding C99 accepts both mmio_ptr + stack_array and emits stack uint64_t __sa_
+  c_out = bytes_new 8192
+  assert_eq (ultra_emit_c_freestanding u c_out err) 1
+  assert_eq (_mmio_has c_out "__sa_" 5) 1
+  assert_eq (_mmio_has c_out "__urt_vwrite_u8" 15) 1
+  assert_eq (_mmio_has c_out "__urt_vread_u8" 14) 1
+  assert_eq (_mmio_has c_out "calloc(" 7) 0
+end
+
+test stack_array_and_mmio_ptr_fail_closed
+  // 1. Escaping stack_array rejected on bare-metal riscv32-virt & freestanding C99
+  esc = "fn bad () -> i64 effects(read, write)\n  a = stack_array u8 16\n  return a\nend\nfn main () -> i64 effects(read, write)\n  return bad\nend\n"
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u esc (str_len esc)) 1
+  out = bytes_new 2048
+  err = bytes_new 256
+  assert_eq (ultra_emit_riscv32_virt u out err) 0
+  assert_eq (_mmio_has err "stack_array" 11) 1
+  assert_eq (ultra_emit_c_freestanding u out err) 0
+  assert_eq (_mmio_has err "stack_array" 11) 1
+
+  // 2. Non-constant count, zero count, oversized (>16384B), and unknown struct rejected at parse time
+  u2:UltraEnv = ultra_new
+  s_dyn = "fn f (n: i64) -> i64 effects(read, write)\n  a = stack_array u8 n\n  return a[0]\nend\n"
+  assert_eq (ultra_compile u2 s_dyn (str_len s_dyn)) 0
+
+  u3:UltraEnv = ultra_new
+  s_big = "fn f () -> i64 effects(read, write)\n  a = stack_array i64 4096\n  return a[0]\nend\n"
+  assert_eq (ultra_compile u3 s_big (str_len s_big)) 0
+
+  u4:UltraEnv = ultra_new
+  s_unk = "fn f () -> i64 effects(pure)\n  p = mmio_ptr(NoSuchDev, 0x1000)\n  return 0\nend\n"
+  assert_eq (ultra_compile u4 s_unk (str_len s_unk)) 0
+end

@@ -19,6 +19,7 @@
 //     64-bit word loads/stores & out-of-range 64-bit literals, 64-bit atomics, OS/FS/TCP/threads/FFI/GPU builtins.
 
 use ./ir
+use ./lifetime
 use binfmt/riscv64
 
 fn RV32_LOAD_ADDR () -> i64 effects(pure)
@@ -370,7 +371,7 @@ fn _rv32_is_supported_bid (bid) -> i64 effects(pure)
   if bid == 45 || bid == 68 || bid == 62 || bid == 63 || bid == 72
     return 1
   end
-  if bid == 55 || bid == 58 || bid == 59 || bid == 61 || bid == 71
+  if bid == 55 || bid == 58 || bid == 59 || bid == 61 || bid == 71 || bid == 247
     return 1
   end
   return 0
@@ -452,6 +453,26 @@ fn _rv32_verify_and_scan (u:UltraEnv, live_fn:vec, rv:_URv32, err:bytes) -> i64 
         if a == 59; rv.need_memset = 1; end
         if a == 61; rv.need_streq = 1; end
         if a == 71; rv.need_strlen = 1; end
+      end
+    end
+    // Verify any stack_array (bid == 247) in this function is non-escaping and <= 4096 B
+    fn_n = (epc - fpc[f]) >> 2
+    if fn_n > 0
+      has_sa = 0
+      p_sa = fpc[f]
+      while p_sa < epc
+        if cv[p_sa] == 45 && cv[p_sa + 2] == 247; has_sa = 1; break; end
+        p_sa += 4
+      end
+      if has_sa != 0
+        sa_sz = array i64 fn_n
+        ultra_fn_stack_arrays u f 4096 sa_sz
+        for si in 0..fn_n
+          sp = fpc[f] + (si << 2)
+          if cv[sp] == 45 && cv[sp + 2] == 247 && sa_sz[si] <= 0
+            return _rv32_set_err err "riscv32-virt: stack_array escapes or exceeds 4096 B" 51
+          end
+        end
       end
     end
   end
@@ -771,11 +792,31 @@ fn _rv32_emit_fn (u:UltraEnv, rv:_URv32, fid) effects(read,write,alloc)
   n_saved = if nl > 10 then 10 else nl end
   n_spill = if nl > 10 then (nl - 10) else 0 end
   out_arg_slots = if max_cargs > 8 then (max_cargs - 8) else 0 end
+  // Compute stack-local fixed arrays (`stack_array`, bid == 247)
+  sa_sz = array i64 (if n_insns > 0 then n_insns else 1 end)
+  sa_off = array i64 (if n_insns > 0 then n_insns else 1 end)
+  sa_total = 0
+  if n_insns > 0
+    has_sa_f = 0
+    for si_f in 0..n_insns
+      if cv[start_pc + (si_f << 2)] == 45 && cv[start_pc + (si_f << 2) + 2] == 247; has_sa_f = 1; break; end
+    end
+    if has_sa_f != 0
+      ultra_fn_stack_arrays u fid 4096 sa_sz
+      for si_f in 0..n_insns
+        if sa_sz[si_f] > 0 && cv[start_pc + (si_f << 2)] == 45 && cv[start_pc + (si_f << 2) + 2] == 247
+          sa_off[si_f] = (out_arg_slots << 2) + sa_total
+          sa_total += (sa_sz[si_f] + 7) & (-8)
+        end
+      end
+    end
+  end
   // Stack layout:
   //   [0 .. out_arg_slots*4)                : outgoing stack args (for calls with >8 args)
+  //   [out_arg_slots*4 .. +sa_total)        : stack_array local buffers (8B aligned)
   //   [spill_base .. spill_base + n_spill*4): spilled locals (slots 10..nl-1)
   //   [save_base  .. save_base + (n_saved + has_call)*4): saved s1..s{n_saved}, ra
-  spill_base = out_arg_slots << 2
+  spill_base = (out_arg_slots << 2) + sa_total
   save_base = spill_base + (n_spill << 2)
   raw_frame = save_base + ((n_saved + has_call) << 2)
   frame_sz = (raw_frame + 15) & (-16)
@@ -1258,6 +1299,24 @@ fn _rv32_emit_fn (u:UltraEnv, rv:_URv32, fid) effects(read,write,alloc)
         _rv32_load_slot code arg_slots[0] (RV_A0) spill_base 0
         _rv32_emit_call rv (-9)
         _rv32_store_slot code dst (RV_A0) spill_base
+      elif bid == 247
+        // stack_array: zero-init [sp + sa_off[idx] .. +sz) and return base pointer
+        s_off = sa_off[idx]
+        s_len = (sa_sz[idx] + 7) & (-8)
+        if s_off <= 2047
+          rv64_addi code (RV_T0) (RV_SP) s_off
+        else
+          _rv32_mov_imm32 code (RV_T0) s_off
+          rv64_add code (RV_T0) (RV_SP) (RV_T0)
+        end
+        rv64_mv code (RV_T1) (RV_T0)
+        _rv32_mov_imm32 code (RV_T2) s_len
+        rv64_add code (RV_T2) (RV_T0) (RV_T2)
+        lp_zsa = bytes_len code
+        rv64_sw code (RV_ZERO) (RV_T1) 0
+        rv64_addi code (RV_T1) (RV_T1) 4
+        rv64_bltu code (RV_T1) (RV_T2) (lp_zsa - (bytes_len code))
+        _rv32_store_slot code dst (RV_T0) spill_base
       end
     elif op == 60
       // FN_REF dst, fid=a
