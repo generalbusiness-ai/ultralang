@@ -1,0 +1,355 @@
+// G15a `ultra ui watch` tests: CLI option parsing, content-addressed `.ultra`
+// watcher fingerprinting, non-exiting rebuild + `.uliv` schema migration &
+// fail-closed rejection, and live multi-cycle fast-restart dev loop with
+// state restore across reloads.
+
+use cli/ui_watch
+use std/live
+use fmt
+
+fn _uw_tok (s: i64, n: i64) -> bytes effects(read,write,alloc)
+  b = bytes_new (n + 1)
+  bytes_push b s n
+  return b
+end
+
+fn _uw_mk_tmp_dir (tag_p: i64, tag_l: i64) -> bytes effects(read,write,alloc,io)
+  d = bytes_new 128
+  bytes_push d "/tmp/ultra_ui_watch_"
+  bytes_push d tag_p tag_l
+  bytes_push_u8 d '_'
+  bytes_push_i64 d (clock_ns)
+  _ = dir_create (bytes_ptr d) (bytes_len d)
+  return d
+end
+
+fn _uw_rm_rf (dir: bytes) -> i64 effects(read,write,alloc,io)
+  cmd = bytes_new 256
+  bytes_push cmd "rm -rf '"
+  bytes_push cmd dir
+  bytes_push_u8 cmd '\''
+  _ = proc_exec (bytes_ptr cmd) (bytes_len cmd) 0
+  return 0
+end
+
+struct _UwEditorCtx
+  main_path:   i64 // bytes
+  marker_path: i64 // bytes
+  v2_src:      i64 // bytes
+  done:        i64 // array i64 1
+end
+
+fn _uw_sleep_ms (ms: i64) -> i64 effects(read,write,alloc,io)
+  pfd = net_poll_new
+  if pfd >= 0
+    fds = vec_new 1; evs = vec_new 1
+    _ = net_poll_wait pfd fds evs ms
+    _ = net_poll_close pfd
+  end
+  return 0
+end
+
+fn _uw_editor_thread (arg: i64) -> i64 effects(read,write,alloc,io)
+  ctx:_UwEditorCtx = arg
+  mp:bytes = ctx.marker_path
+  // Poll up to 8s for cycle #1 to write its marker file, then apply v2 edit.
+  waited = 0
+  while waited < 400
+    if (path_stat (bytes_ptr mp) (bytes_len mp)) >= 0
+      break
+    end
+    _ = _uw_sleep_ms 20
+    waited += 1
+  end
+  _ = _uw_sleep_ms 60
+  ep:bytes = ctx.main_path
+  src:bytes = ctx.v2_src
+  _ = file_write (bytes_ptr ep) (bytes_len ep) (bytes_ptr src) (bytes_len src)
+  atomic_store_i64 ctx.done 0 1
+  return 0
+end
+
+test ui_watch_cli_arg_parsing_and_validation
+  toks = vec_new 16
+  vec_push toks (_uw_tok "ui" 2)
+  vec_push toks (_uw_tok "watch" 5)
+  vec_push toks (_uw_tok "app/main.ultra" 14)
+  vec_push toks (_uw_tok "--state" 7)
+  vec_push toks (_uw_tok "/tmp/my.uliv" 12)
+  vec_push toks (_uw_tok "--watch" 7)
+  vec_push toks (_uw_tok "app/views" 9)
+  vec_push toks (_uw_tok "--watch=app/theme.ultra" 23)
+  vec_push toks (_uw_tok "--lib-dir" 9)
+  vec_push toks (_uw_tok "lib" 3)
+  vec_push toks (_uw_tok "--interval-ms" 13)
+  vec_push toks (_uw_tok "5" 1)
+  vec_push toks (_uw_tok "--max-reloads=3" 15)
+  vec_push toks (_uw_tok "--verify-opt" 12)
+  vec_push toks (_uw_tok "--" 2)
+  vec_push toks (_uw_tok "--dark" 6)
+  vec_push toks (_uw_tok "42" 2)
+
+  opt = ui_watch_parse_tokens toks 2
+  assert_eq opt.status 0
+  assert_eq opt.help 0
+  assert_eq opt.interval_ms 10
+  assert_eq opt.max_reloads 3
+  assert_eq opt.verify_opt 1
+  assert_eq opt.no_run 0
+  ep:bytes = opt.entry_path
+  sp:bytes = opt.state_path
+  lb:bytes = opt.lib_dir
+  assert_eq (str_eq (bytes_ptr ep) (bytes_len ep) "app/main.ultra") 1
+  assert_eq (str_eq (bytes_ptr sp) (bytes_len sp) "/tmp/my.uliv") 1
+  assert_eq (str_eq (bytes_ptr lb) (bytes_len lb) "lib") 1
+  assert_eq (vec_len opt.watch_paths) 2
+  assert_eq (vec_len opt.app_args) 2
+  a0:bytes = vec_get opt.app_args 0
+  assert_eq (str_eq (bytes_ptr a0) (bytes_len a0) "--dark") 1
+
+  // Default state path derivation (<entry>.uliv) & --once / --no-run
+  t2 = vec_new 8
+  vec_push t2 (_uw_tok "ui" 2)
+  vec_push t2 (_uw_tok "watch" 5)
+  vec_push t2 (_uw_tok "demo/app.ultra" 14)
+  vec_push t2 (_uw_tok "--once" 6)
+  vec_push t2 (_uw_tok "--no-run" 8)
+  o2 = ui_watch_parse_tokens t2 2
+  assert_eq o2.status 0
+  assert_eq o2.max_reloads 1
+  assert_eq o2.no_run 1
+  sp2:bytes = o2.state_path
+  assert_eq (str_eq (bytes_ptr sp2) (bytes_len sp2) "demo/app.uliv") 1
+
+  // Fail-closed on unknown option & missing entry
+  t_bad = vec_new 4
+  vec_push t_bad (_uw_tok "ui" 2)
+  vec_push t_bad (_uw_tok "watch" 5)
+  vec_push t_bad (_uw_tok "--bogus" 7)
+  o_bad = ui_watch_parse_tokens t_bad 2
+  assert_eq o_bad.status 2
+
+  t_help = vec_new 3
+  vec_push t_help (_uw_tok "ui" 2)
+  vec_push t_help (_uw_tok "watch" 5)
+  vec_push t_help (_uw_tok "--help" 6)
+  o_help = ui_watch_parse_tokens t_help 2
+  assert_eq o_help.status 0
+  assert_eq o_help.help 1
+end
+
+test ui_watch_fingerprint_detects_edits_and_ignores_uliv
+  dir = _uw_mk_tmp_dir "fp" 2
+  p_main = bytes_new 160; bytes_push p_main dir; bytes_push p_main "/main.ultra"
+  p_help = bytes_new 160; bytes_push p_help dir; bytes_push p_help "/helper.ultra"
+  p_uliv = bytes_new 160; bytes_push p_uliv dir; bytes_push p_uliv "/state.uliv"
+
+  _ = file_write (bytes_ptr p_main) (bytes_len p_main) "fn main () effects(pure)\n  return 0\nend\n"
+  _ = file_write (bytes_ptr p_help) (bytes_len p_help) "fn h () effects(pure)\n  return 1\nend\n"
+
+  opt = ui_watch_options_new
+  opt.status = 0
+  ep:bytes = opt.entry_path; bytes_push ep p_main
+  sp:bytes = opt.state_path; bytes_push sp p_uliv
+
+  fp0 = ui_watch_scan_fingerprint opt
+  fp1 = ui_watch_scan_fingerprint opt
+  assert_eq fp0 fp1
+
+  // Writing .uliv checkpoint inside watched dir must NOT trigger a spurious reload!
+  _ = file_write (bytes_ptr p_uliv) (bytes_len p_uliv) "ULIV_BINARY_BYTES_12345"
+  fp_uliv = ui_watch_scan_fingerprint opt
+  assert_eq fp0 fp_uliv
+
+  // Editing helper.ultra MUST change fingerprint!
+  _ = file_write (bytes_ptr p_help) (bytes_len p_help) "fn h () effects(pure)\n  return 2\nend\n"
+  fp_edit = ui_watch_scan_fingerprint opt
+  assert_ne fp0 fp_edit
+
+  // Restoring exact helper.ultra bytes restores exact fingerprint!
+  _ = file_write (bytes_ptr p_help) (bytes_len p_help) "fn h () effects(pure)\n  return 1\nend\n"
+  fp_back = ui_watch_scan_fingerprint opt
+  assert_eq fp0 fp_back
+
+  _ = _uw_rm_rf dir
+end
+
+fn _uw_write_str (path: bytes, s: i64) -> i64 effects(read,write,alloc,io)
+  return file_write (bytes_ptr path) (bytes_len path) s (str_len s)
+end
+
+test ui_watch_build_and_uliv_migration_lifecycle
+  dir = _uw_mk_tmp_dir "mig" 3
+  p_main = bytes_new 160; bytes_push p_main dir; bytes_push p_main "/main.ultra"
+  p_uliv = bytes_new 160; bytes_push p_uliv dir; bytes_push p_uliv "/app.uliv"
+
+  // v1: valid scalar-register state schema + main
+  v1 = "state Counter\nreg count 0..100 0\nreg tab 0..3 0\ninv ok expr count >= 0\nfn main () -> i64 effects(pure)\n  return 0\nend\n"
+  _ = _uw_write_str p_main v1
+
+  opt = ui_watch_options_new
+  opt.status = 0
+  ep:bytes = opt.entry_path; bytes_push ep p_main
+  sp:bytes = opt.state_path; bytes_push sp p_uliv
+  lb:bytes = opt.lib_dir; bytes_push lb "lib"
+
+  br1 = ui_watch_build_once opt
+  assert_eq br1.code UI_WATCH_OK
+  assert_eq br1.has_schema 1
+  assert_eq br1.uliv_regs 2
+  assert br1.image != 0
+  e1 = bytes_new 64
+  ep1 = ui_watch_apply_uliv sp br1.checker br1.merged 0 e1
+  assert_eq ep1 0
+
+  // Simulate running app updating live state: count=42, tab=2
+  raw1 = file_read (bytes_ptr sp) (bytes_len sp)
+  assert raw1 != 0
+  h1 = live_checkpoint_decode (bytes_ptr raw1) (bytes_len raw1)
+  assert h1 != 0
+  assert_eq (live_set_by_name h1 "count" 5 42) 1
+  assert_eq (live_set_by_name h1 "tab" 3 2) 1
+  enc1 = bytes_new 512
+  assert (live_checkpoint_encode h1 enc1) > 0
+  _ = file_write (bytes_ptr sp) (bytes_len sp) (bytes_ptr enc1) (bytes_len enc1)
+
+  // v2: widen count 0..500, add new reg zoom 50..200 100 -> migrates cleanly to epoch 1!
+  v2 = "state Counter\nreg count 0..500 0\nreg tab 0..3 0\nreg zoom 50..200 100\ninv ok expr count >= 0\nfn main () -> i64 effects(pure)\n  return 0\nend\n"
+  _ = _uw_write_str p_main v2
+  br2 = ui_watch_build_once opt
+  assert_eq br2.code UI_WATCH_OK
+  assert_eq br2.uliv_regs 3
+  e2 = bytes_new 64
+  ep2 = ui_watch_apply_uliv sp br2.checker br2.merged 0 e2
+  assert_eq ep2 1
+
+  raw2 = file_read (bytes_ptr sp) (bytes_len sp)
+  h2:LiveHost = live_checkpoint_decode (bytes_ptr raw2) (bytes_len raw2)
+  assert_eq h2.epoch 1
+  assert_eq (live_get_by_name h2 "count" 5) 42
+  assert_eq (live_get_by_name h2 "tab" 3) 2
+  assert_eq (live_get_by_name h2 "zoom" 4) 100
+
+  // v3: syntax/compile error -> fails closed with UI_WATCH_ERR_COMPILE, .uliv untouched!
+  _ = _uw_write_str p_main "fn main () effects(pure)\n  return undefined_symbol_xyz\nend\n"
+  br3 = ui_watch_build_once opt
+  assert_eq br3.code UI_WATCH_ERR_COMPILE
+
+  // v4: incompatible schema narrowing count 0..20 while live count=42 -> UI_WATCH_ERR_MIGRATE!
+  v4 = "state Counter\nreg count 0..20 0\nreg tab 0..3 0\nreg zoom 50..200 100\ninv ok expr count >= 0\nfn main () -> i64 effects(pure)\n  return 0\nend\n"
+  _ = _uw_write_str p_main v4
+  br4 = ui_watch_build_once opt
+  assert_eq br4.code UI_WATCH_ERR_MIGRATE
+
+  // Verify .uliv is still intact at epoch 1 with count=42, tab=2, zoom=100, and rollback works!
+  raw_after = file_read (bytes_ptr sp) (bytes_len sp)
+  h_after:LiveHost = live_checkpoint_decode (bytes_ptr raw_after) (bytes_len raw_after)
+  assert_eq h_after.epoch 1
+  assert_eq (live_get_by_name h_after "count" 5) 42
+  assert_eq (live_rollback h_after) 1
+  assert_eq h_after.epoch 0
+  assert_eq (live_get_by_name h_after "count" 5) 42
+
+  _ = _uw_rm_rf dir
+end
+
+test ui_watch_live_fast_restart_loop_with_uliv_restore
+  dir = _uw_mk_tmp_dir "live" 4
+  p_main   = bytes_new 160; bytes_push p_main dir;   bytes_push p_main "/main.ultra"
+  p_uliv   = bytes_new 160; bytes_push p_uliv dir;   bytes_push p_uliv "/state.uliv"
+  p_marker = bytes_new 160; bytes_push p_marker dir; bytes_push p_marker "/c1.done"
+  p_log    = bytes_new 160; bytes_push p_log dir;    bytes_push p_log "/trace.txt"
+
+  // v1 app: reads ULTRA_ULIV_STATE, logs v1:<count>:<tab>, sets count=7 & tab=2,
+  // writes updated .uliv, writes marker, then exits cleanly.
+  s1 = bytes_new 1024
+  bytes_push s1 "use std/live\nstate Demo\nreg count 0..100 0\nreg tab 0..3 0\ninv nonneg expr count >= 0\n"
+  bytes_push s1 "fn main () -> i64 effects(read,write,alloc,io)\n"
+  bytes_push s1 "  sp = env_get \"ULTRA_ULIV_STATE\"\n"
+  bytes_push s1 "  if sp == 0; return 11; end\n"
+  bytes_push s1 "  raw = file_read (bytes_ptr sp) (bytes_len sp)\n"
+  bytes_push s1 "  if raw == 0; return 12; end\n"
+  bytes_push s1 "  h = live_checkpoint_decode (bytes_ptr raw) (bytes_len raw)\n"
+  bytes_push s1 "  if h == 0; return 13; end\n"
+  bytes_push s1 "  c0 = live_get_by_name h \"count\" 5\n"
+  bytes_push s1 "  t0 = live_get_by_name h \"tab\" 3\n"
+  bytes_push s1 "  ln = bytes_new 64\n"
+  bytes_push s1 "  bytes_push ln \"v1:\"; bytes_push_i64 ln c0; bytes_push_u8 ln ':'; bytes_push_i64 ln t0; bytes_push_u8 ln '\\n'\n"
+  bytes_push s1 "  _ = file_append \""
+  bytes_push s1 p_log
+  bytes_push s1 "\" ln\n"
+  bytes_push s1 "  _ = live_set_by_name h \"count\" 5 7\n"
+  bytes_push s1 "  _ = live_set_by_name h \"tab\" 3 2\n"
+  bytes_push s1 "  enc = bytes_new 512\n"
+  bytes_push s1 "  _ = live_checkpoint_encode h enc\n"
+  bytes_push s1 "  _ = file_write (bytes_ptr sp) (bytes_len sp) (bytes_ptr enc) (bytes_len enc)\n"
+  bytes_push s1 "  _ = file_write \""
+  bytes_push s1 p_marker
+  bytes_push s1 "\" \"ok\"\n"
+  bytes_push s1 "  return 0\nend\n"
+  _ = file_write (bytes_ptr p_main) (bytes_len p_main) (bytes_ptr s1) (bytes_len s1)
+
+  // v2 app: widens count 0..500, adds reg zoom 50..200 100, reads migrated state,
+  // logs v2:<count>:<tab>:<zoom>, updates count=15, writes .uliv.
+  s2 = bytes_new 1024
+  bytes_push s2 "use std/live\nstate Demo\nreg count 0..500 0\nreg tab 0..3 0\nreg zoom 50..200 100\ninv nonneg expr count >= 0\n"
+  bytes_push s2 "fn main () -> i64 effects(read,write,alloc,io)\n"
+  bytes_push s2 "  sp = env_get \"ULTRA_ULIV_STATE\"\n"
+  bytes_push s2 "  if sp == 0; return 21; end\n"
+  bytes_push s2 "  raw = file_read (bytes_ptr sp) (bytes_len sp)\n"
+  bytes_push s2 "  if raw == 0; return 22; end\n"
+  bytes_push s2 "  h = live_checkpoint_decode (bytes_ptr raw) (bytes_len raw)\n"
+  bytes_push s2 "  if h == 0; return 23; end\n"
+  bytes_push s2 "  c0 = live_get_by_name h \"count\" 5\n"
+  bytes_push s2 "  t0 = live_get_by_name h \"tab\" 3\n"
+  bytes_push s2 "  z0 = live_get_by_name h \"zoom\" 4\n"
+  bytes_push s2 "  ln = bytes_new 64\n"
+  bytes_push s2 "  bytes_push ln \"v2:\"; bytes_push_i64 ln c0; bytes_push_u8 ln ':'; bytes_push_i64 ln t0; bytes_push_u8 ln ':'; bytes_push_i64 ln z0; bytes_push_u8 ln '\\n'\n"
+  bytes_push s2 "  _ = file_append \""
+  bytes_push s2 p_log
+  bytes_push s2 "\" ln\n"
+  bytes_push s2 "  _ = live_set_by_name h \"count\" 5 15\n"
+  bytes_push s2 "  enc = bytes_new 512\n"
+  bytes_push s2 "  _ = live_checkpoint_encode h enc\n"
+  bytes_push s2 "  _ = file_write (bytes_ptr sp) (bytes_len sp) (bytes_ptr enc) (bytes_len enc)\n"
+  bytes_push s2 "  return 0\nend\n"
+
+  ectx = alloc _UwEditorCtx
+  ectx.main_path   = p_main
+  ectx.marker_path = p_marker
+  ectx.v2_src      = s2
+  ectx.done        = array i64 1
+  atomic_store_i64 ectx.done 0 0
+  etid = thread_spawn _uw_editor_thread ectx
+  assert etid > 0
+
+  opt = ui_watch_options_new
+  opt.status = 0
+  opt.interval_ms = 25
+  opt.max_reloads = 2
+  ep:bytes = opt.entry_path; bytes_push ep p_main
+  sp:bytes = opt.state_path; bytes_push sp p_uliv
+  lb:bytes = opt.lib_dir; bytes_push lb "lib"
+
+  rc = ui_watch_run opt
+  _ = thread_join etid
+  assert_eq rc 0
+  assert_eq (atomic_load_i64 ectx.done 0) 1
+
+  // Verify exact 2-cycle trace (v1 initialized -> v2 restored count=7,tab=2,zoom=100!)
+  tr = file_read (bytes_ptr p_log) (bytes_len p_log)
+  assert tr != 0
+  assert_eq (str_eq (bytes_ptr tr) (bytes_len tr) "v1:0:0\nv2:7:2:100\n") 1
+
+  // Verify final .uliv checkpoint has epoch=1 and v2's updated count=15!
+  raw_f = file_read (bytes_ptr p_uliv) (bytes_len p_uliv)
+  assert raw_f != 0
+  hf:LiveHost = live_checkpoint_decode (bytes_ptr raw_f) (bytes_len raw_f)
+  assert hf != 0
+  assert_eq hf.epoch 1
+  assert_eq (live_get_by_name hf "count" 5) 15
+  assert_eq (live_get_by_name hf "tab" 3) 2
+  assert_eq (live_get_by_name hf "zoom" 4) 100
+
+  _ = _uw_rm_rf dir
+end

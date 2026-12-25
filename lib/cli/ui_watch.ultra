@@ -1,0 +1,877 @@
+// `ultra ui watch` (G15a): fast-restart dev loop hooked to `.uliv` state restore.
+// Watches `.ultra` source files by deterministic content fingerprint, rebuilds
+// natively before terminating the running app (zero-flicker on compile/schema
+// error), migrates scalar-register state via `std/live` + `cli/live` `.uliv`
+// checkpoints (preserving live values + epoch rollback history), and relaunches
+// with `ULTRA_ULIV_STATE=<state.uliv>`. Pure UltraLang (`ext:0`, zero C).
+
+use compiler/loader
+use compiler/ir
+use compiler/targets
+use compiler/target_desc
+use compiler/verify
+use std/checker
+use std/live
+use cli/argv
+use cli/host
+use cli/live
+use cli/process
+use fmt
+
+const UI_WATCH_OK          = 0
+const UI_WATCH_ERR_LOAD    = 1
+const UI_WATCH_ERR_COMPILE = 2
+const UI_WATCH_ERR_MAIN    = 3
+const UI_WATCH_ERR_MODEL   = 4
+const UI_WATCH_ERR_MIGRATE = 5
+const UI_WATCH_ERR_EMIT    = 6
+const UI_WATCH_ERR_LAUNCH  = 7
+
+struct UiWatchOptions
+  status:      i64 // 0=ok, 2=usage error
+  help:        i64 // 1 if --help/-h requested
+  entry_path:  i64 // bytes
+  state_path:  i64 // bytes (.uliv path)
+  lib_dir:     i64 // bytes
+  watch_paths: i64 // vec<bytes>
+  app_args:    i64 // vec<bytes> (args after `--`)
+  interval_ms: i64 // poll interval ms (default 150)
+  max_reloads: i64 // 0 = forever, >0 = stop after N successful launches
+  no_run:      i64 // 1 = compile + migrate .uliv only (no child launch)
+  verify_opt:  i64 // 1 = enable IR/opt verifier
+  diagnostic:  i64 // bytes
+end
+
+struct UiWatchBuildResult
+  code:       i64 // UI_WATCH_OK or UI_WATCH_ERR_*
+  compile_ns: i64
+  uliv_epoch: i64 // -1 if app has no scalar-register `state` schema
+  uliv_regs:  i64
+  has_schema: i64
+  image:      i64 // bytes (native executable)
+  checker:    i64 // UltraChecker (when has_schema != 0)
+  merged:     i64 // bytes (merged source for live_swap)
+  err_msg:    i64 // bytes
+end
+
+struct UiWatchChild
+  pid:      i64 // child OS PID (>1 when running)
+  pid_path: i64 // bytes
+  rc_path:  i64 // bytes
+end
+
+fn ui_watch_usage_text () -> bytes effects(read,write,alloc)
+  b = bytes_new 512
+  bytes_push b "usage: ultra ui watch <entry.ultra|dir> [options] [-- <app-args...>]\n\noptions:\n  --state <file.uliv>   ULIV state checkpoint path (default: <entry>.uliv)\n  --watch <path>        Additional file or directory to watch (repeatable)\n  --lib-dir <dir>       Library search directory (alias: --std-dir)\n  --interval-ms <N>     Poll interval in milliseconds (default: 150, 10..5000)\n  --max-reloads <N>     Stop after N build/launch cycles (0 = watch forever)\n  --once                Run one build/migrate/launch cycle (--max-reloads 1)\n  --no-run              Compile and migrate .uliv only without launching\n  --verify-opt          Enable compiler optimization verification\n  --help, -h            Show this help\n"
+  return b
+end
+
+fn ui_watch_options_new () -> UiWatchOptions effects(read,write,alloc)
+  opt = alloc UiWatchOptions
+  opt.status      = 2
+  opt.help        = 0
+  opt.entry_path  = bytes_new 128
+  opt.state_path  = bytes_new 128
+  opt.lib_dir     = bytes_new 64
+  opt.watch_paths = vec_new 4
+  opt.app_args    = vec_new 4
+  opt.interval_ms = 150
+  opt.max_reloads = 0
+  opt.no_run      = 0
+  opt.verify_opt  = 0
+  opt.diagnostic  = bytes_new 256
+  return opt
+end
+
+fn _ui_watch_parse_uint (p: i64, n: i64) -> i64 effects(read)
+  if n <= 0 || n > 12; return -1; end
+  v = 0
+  for i in 0..n
+    c = ptr_read_u8 p i
+    if c < '0' || c > '9'; return -1; end
+    v = v * 10 + (c - '0')
+  end
+  return v
+end
+
+fn _ui_watch_parent_dir (path: bytes, out: bytes) -> i64 effects(read,write,alloc)
+  p = bytes_ptr path
+  n = bytes_len path
+  last = -1
+  for i in 0..n
+    if (ptr_read_u8 p i) == '/'; last = i; end
+  end
+  if last < 0
+    bytes_push out "."
+  elif last == 0
+    bytes_push out "/"
+  else
+    bytes_push out p last
+  end
+  return 0
+end
+
+fn _ui_watch_default_state_path (entry: bytes, out: bytes) -> i64 effects(read,write,alloc,io)
+  p = bytes_ptr entry
+  n = bytes_len entry
+  st = path_stat p n
+  if st == -2
+    bytes_push out p n
+    if n > 0 && (ptr_read_u8 p (n - 1)) != '/'
+      bytes_push_u8 out '/'
+    end
+    bytes_push out "state.uliv"
+    return 0
+  end
+  if n > 6 && (mem_eq (p + n - 6) ".ultra" 6) != 0
+    bytes_push out p (n - 6)
+  else
+    bytes_push out p n
+  end
+  bytes_push out ".uliv"
+  return 0
+end
+
+// Parse `ultra ui watch ...` arguments from an explicit vec of `bytes` tokens
+// (`start_idx` points to the first argument after `watch`).
+fn ui_watch_parse_tokens (toks: vec, start_idx: i64) -> UiWatchOptions effects(read,write,alloc,io)
+  opt = ui_watch_options_new
+  diag:bytes = opt.diagnostic
+  nt = vec_len toks
+  if start_idx >= nt
+    bytes_push diag (ui_watch_usage_text)
+    return opt
+  end
+  i = start_idx
+  while i < nt
+    tk:bytes = vec_get toks i
+    p = bytes_ptr tk
+    n = bytes_len tk
+    if (str_eq p n "--") != 0
+      i += 1
+      while i < nt
+        ak:bytes = vec_get toks i
+        cp = bytes_new ((bytes_len ak) + 1)
+        bytes_push cp ak
+        vec_push opt.app_args cp
+        i += 1
+      end
+      break
+    end
+    if (str_eq p n "--help") != 0 || (str_eq p n "-h") != 0
+      opt.help = 1
+      opt.status = 0
+      bytes_push diag (ui_watch_usage_text)
+      return opt
+    end
+    if (str_eq p n "--once") != 0
+      opt.max_reloads = 1
+      i += 1
+      continue
+    end
+    if (str_eq p n "--no-run") != 0
+      opt.no_run = 1
+      i += 1
+      continue
+    end
+    if (str_eq p n "--verify-opt") != 0
+      opt.verify_opt = 1
+      i += 1
+      continue
+    end
+    if (str_eq p n "--state") != 0
+      if i + 1 >= nt; bytes_push diag "ultra ui watch: --state requires a path\n"; return opt; end
+      nxt:bytes = vec_get toks (i + 1)
+      if (bytes_len nxt) == 0; bytes_push diag "ultra ui watch: empty --state path\n"; return opt; end
+      sp:bytes = opt.state_path
+      bytes_clear sp
+      bytes_push sp nxt
+      i += 2
+      continue
+    end
+    if n > 8 && (mem_eq p "--state=" 8) != 0
+      sp:bytes = opt.state_path
+      bytes_clear sp
+      bytes_push sp (p + 8) (n - 8)
+      i += 1
+      continue
+    end
+    if (str_eq p n "--watch") != 0
+      if i + 1 >= nt; bytes_push diag "ultra ui watch: --watch requires a path\n"; return opt; end
+      nxt:bytes = vec_get toks (i + 1)
+      if (bytes_len nxt) == 0; bytes_push diag "ultra ui watch: empty --watch path\n"; return opt; end
+      wp = bytes_new ((bytes_len nxt) + 1)
+      bytes_push wp nxt
+      vec_push opt.watch_paths wp
+      i += 2
+      continue
+    end
+    if n > 8 && (mem_eq p "--watch=" 8) != 0
+      wp = bytes_new (n - 7)
+      bytes_push wp (p + 8) (n - 8)
+      vec_push opt.watch_paths wp
+      i += 1
+      continue
+    end
+    if (str_eq p n "--lib-dir") != 0 || (str_eq p n "--std-dir") != 0
+      if i + 1 >= nt; bytes_push diag "ultra ui watch: --lib-dir requires a path\n"; return opt; end
+      nxt:bytes = vec_get toks (i + 1)
+      if (bytes_len nxt) == 0; bytes_push diag "ultra ui watch: empty --lib-dir path\n"; return opt; end
+      lb:bytes = opt.lib_dir
+      bytes_clear lb
+      bytes_push lb nxt
+      i += 2
+      continue
+    end
+    if n > 10 && ((mem_eq p "--lib-dir=" 10) != 0 || (mem_eq p "--std-dir=" 10) != 0)
+      lb:bytes = opt.lib_dir
+      bytes_clear lb
+      bytes_push lb (p + 10) (n - 10)
+      i += 1
+      continue
+    end
+    if (str_eq p n "--interval-ms") != 0
+      if i + 1 >= nt; bytes_push diag "ultra ui watch: --interval-ms requires an integer\n"; return opt; end
+      nxt:bytes = vec_get toks (i + 1)
+      v = _ui_watch_parse_uint (bytes_ptr nxt) (bytes_len nxt)
+      if v < 0; bytes_push diag "ultra ui watch: invalid --interval-ms value\n"; return opt; end
+      opt.interval_ms = if v < 10 then 10 elif v > 5000 then 5000 else v end
+      i += 2
+      continue
+    end
+    if n > 14 && (mem_eq p "--interval-ms=" 14) != 0
+      v = _ui_watch_parse_uint (p + 14) (n - 14)
+      if v < 0; bytes_push diag "ultra ui watch: invalid --interval-ms value\n"; return opt; end
+      opt.interval_ms = if v < 10 then 10 elif v > 5000 then 5000 else v end
+      i += 1
+      continue
+    end
+    if (str_eq p n "--max-reloads") != 0
+      if i + 1 >= nt; bytes_push diag "ultra ui watch: --max-reloads requires an integer\n"; return opt; end
+      nxt:bytes = vec_get toks (i + 1)
+      v = _ui_watch_parse_uint (bytes_ptr nxt) (bytes_len nxt)
+      if v < 0; bytes_push diag "ultra ui watch: invalid --max-reloads value\n"; return opt; end
+      opt.max_reloads = v
+      i += 2
+      continue
+    end
+    if n > 14 && (mem_eq p "--max-reloads=" 14) != 0
+      v = _ui_watch_parse_uint (p + 14) (n - 14)
+      if v < 0; bytes_push diag "ultra ui watch: invalid --max-reloads value\n"; return opt; end
+      opt.max_reloads = v
+      i += 1
+      continue
+    end
+    if n > 0 && (ptr_read_u8 p 0) == '-'
+      bytes_push diag "ultra ui watch: unknown option `"
+      bytes_push diag p n
+      bytes_push diag "`\n"
+      return opt
+    end
+    ep:bytes = opt.entry_path
+    if (bytes_len ep) != 0
+      bytes_push diag "ultra ui watch: unexpected extra positional argument\n"
+      return opt
+    end
+    bytes_push ep p n
+    i += 1
+  end
+
+  ep:bytes = opt.entry_path
+  if (bytes_len ep) == 0
+    bytes_push diag (ui_watch_usage_text)
+    return opt
+  end
+  sp:bytes = opt.state_path
+  if (bytes_len sp) == 0
+    _ui_watch_default_state_path ep sp
+  end
+  opt.status = 0
+  return opt
+end
+
+fn ui_watch_parse_argv () -> UiWatchOptions effects(read,write,alloc,io)
+  toks = vec_new 16
+  ac = arg_count
+  for i in 0..ac
+    b = bytes_new ((arg_len i) + 1)
+    bytes_push b (arg_ptr i) (arg_len i)
+    vec_push toks b
+  end
+  return ui_watch_parse_tokens toks 2
+end
+
+// =============================================================================
+// Deterministic content-addressed `.ultra` file watcher fingerprint
+// =============================================================================
+
+fn _ui_watch_mix64 (h: i64, x: i64) -> i64 effects(pure)
+  z = (h ^ x) * 1099511628211
+  return z ^ (ushr z 31)
+end
+
+fn _ui_watch_is_ultra_name (p: i64, n: i64) -> i64 effects(read)
+  if n < 7; return 0; end
+  return mem_eq (p + n - 6) ".ultra" 6
+end
+
+fn _ui_watch_skip_dir_name (p: i64, n: i64) -> i64 effects(read)
+  if n <= 0; return 1; end
+  if (ptr_read_u8 p 0) == '.'; return 1; end
+  if (str_eq p n "target") != 0 || (str_eq p n "node_modules") != 0 || (str_eq p n "dist") != 0
+    return 1
+  end
+  return 0
+end
+
+fn _ui_watch_hash_file (path: bytes, acc: i64) -> i64 effects(read,write,alloc,io)
+  p = bytes_ptr path
+  n = bytes_len path
+  h = _ui_watch_mix64 acc (mem_hash p n)
+  raw = file_read p n
+  if raw == 0; return _ui_watch_mix64 h (-1); end
+  rn = bytes_len raw
+  h = _ui_watch_mix64 h rn
+  if rn > 0
+    h = _ui_watch_mix64 h (mem_hash (bytes_ptr raw) rn)
+  end
+  return h
+end
+
+fn _ui_watch_walk_dir (dir_path: bytes, depth: i64, acc: i64) -> i64 effects(read,write,alloc,io)
+  if depth > 6; return acc; end
+  dp = bytes_ptr dir_path
+  dn = bytes_len dir_path
+  listing = dir_list_typed dp dn
+  if listing == 0; return acc; end
+  // Collect entries and sort by name via map_sort so traversal order is 100% deterministic.
+  m = map_new
+  for_lines lp ll in listing
+    if ll >= 3 && (ptr_read_u8 lp 1) == '\t'
+      kind = ptr_read_u8 lp 0
+      np = lp + 2
+      nl = ll - 2
+      if kind == 'f' && (_ui_watch_is_ultra_name np nl) != 0
+        map_set_i64 m np nl 1
+      elif kind == 'd' && (_ui_watch_skip_dir_name np nl) == 0
+        map_set_i64 m np nl 2
+      end
+    end
+  end
+  map_sort m 0
+  h = acc
+  ml = map_len m
+  child = bytes_new 256
+  for i in 0..ml
+    kp = map_key_ptr m i
+    kl = map_key_len m i
+    kv = map_val_i64 m i
+    bytes_clear child
+    bytes_push child dp dn
+    if dn > 0 && (ptr_read_u8 dp (dn - 1)) != '/'; bytes_push_u8 child '/'; end
+    bytes_push child kp kl
+    if kv == 1
+      h = _ui_watch_hash_file child h
+    elif kv == 2
+      h = _ui_watch_walk_dir child (depth + 1) h
+    end
+  end
+  return h
+end
+
+// Computes a deterministic 64-bit content fingerprint over the entry file/dir
+// (plus parent dir when entry is a `.ultra` file) and all `--watch` paths.
+fn ui_watch_scan_fingerprint (opt: UiWatchOptions) -> i64 effects(read,write,alloc,io)
+  h = 1469598103934665603
+  ep:bytes = opt.entry_path
+  est = path_stat (bytes_ptr ep) (bytes_len ep)
+  if est == -2
+    h = _ui_watch_walk_dir ep 0 h
+  else
+    h = _ui_watch_hash_file ep h
+    pdir = bytes_new 128
+    _ui_watch_parent_dir ep pdir
+    h = _ui_watch_walk_dir pdir 0 h
+  end
+  wps:vec = opt.watch_paths
+  for i in 0..(vec_len wps)
+    wp:bytes = vec_get wps i
+    wst = path_stat (bytes_ptr wp) (bytes_len wp)
+    if wst == -2
+      h = _ui_watch_walk_dir wp 0 h
+    elif wst >= 0
+      h = _ui_watch_hash_file wp h
+    end
+  end
+  return h
+end
+
+// =============================================================================
+// Non-exiting compile + `.uliv` schema check / migration
+// =============================================================================
+
+// Validate or commit `.uliv` state migration for `checker` + `merged_source`.
+// When `dry_run != 0`, validates compatibility & current-value invariants without
+// modifying `state_path`. Returns `>= 0` (active epoch) on success, `-1` on error.
+fn ui_watch_apply_uliv (state_path: bytes, checker: UltraChecker, source: bytes, dry_run: i64, err_out: bytes) -> i64 effects(read,write,alloc,io,trap)
+  sp_p = bytes_ptr state_path
+  sp_l = bytes_len state_path
+  exists = if (path_stat sp_p sp_l) >= 0 then 1 else 0 end
+  host:LiveHost = 0
+  if exists == 0
+    if dry_run != 0; return 0; end
+    host = live_new (bytes_ptr source) (bytes_len source)
+    for r in 0..checker.reg_count
+      rp = (bytes_ptr checker.reg_name_buf) + (vec_get checker.reg_name_off r)
+      rl = vec_get checker.reg_name_len r
+      if (live_add_reg host rp rl (vec_get checker.reg_lo r) (vec_get checker.reg_hi r) (vec_get checker.reg_init r)) < 0
+        bytes_push err_out "cannot initialize ULIV register"
+        return -1
+      end
+    end
+  else
+    raw = file_read sp_p sp_l
+    if raw == 0
+      bytes_push err_out "cannot read ULIV checkpoint"
+      return -1
+    end
+    host = live_checkpoint_decode (bytes_ptr raw) (bytes_len raw)
+    if host == 0
+      bytes_push err_out "invalid ULIV checkpoint"
+      return -1
+    end
+    schema:LiveSchema = native_live_schema checker
+    if schema == 0
+      bytes_push err_out "invalid register schema"
+      return -1
+    end
+    if (native_live_migration_holds host schema checker) == 0
+      bytes_push err_out "incompatible ULIV migration or current-value invariant failure"
+      return -1
+    end
+    if dry_run != 0; return host.epoch + 1; end
+    if (live_swap host schema (bytes_ptr source) (bytes_len source) 1) == 0
+      bytes_push err_out "ULIV schema swap rejected"
+      return -1
+    end
+  end
+
+  encoded = bytes_new 512
+  if (live_checkpoint_encode host encoded) <= 0
+    bytes_push err_out "cannot encode ULIV checkpoint"
+    return -1
+  end
+  wr = file_write sp_p sp_l (bytes_ptr encoded) (bytes_len encoded)
+  if wr != 0
+    bytes_push err_out "cannot write ULIV checkpoint"
+    return -1
+  end
+  return host.epoch
+end
+
+// Compile `opt.entry_path` without calling `exit`, verify model/schema (if any),
+// dry-run `.uliv` migration compatibility, and emit native host image.
+fn ui_watch_build_once (opt: UiWatchOptions) -> UiWatchBuildResult effects(read,write,alloc,io,trap)
+  res = alloc UiWatchBuildResult
+  res.code       = UI_WATCH_OK
+  res.compile_ns = 0
+  res.uliv_epoch = -1
+  res.uliv_regs  = 0
+  res.has_schema = 0
+  res.image      = 0
+  res.checker    = 0
+  res.merged     = 0
+  res.err_msg    = bytes_new 256
+  err:bytes = res.err_msg
+
+  t0 = clock_ns
+  ep:bytes = opt.entry_path
+  lb:bytes = opt.lib_dir
+  loader:UltracLoader = uc_loader_new (bytes_ptr lb) (bytes_len lb)
+  project = bytes_new 4096
+  if (uc_load_target loader (bytes_ptr ep) (bytes_len ep) project) == 0
+    le:bytes = loader.err_buf
+    bytes_push err le
+    res.code = UI_WATCH_ERR_LOAD
+    return res
+  end
+
+  merged:bytes = loader.merged
+  u:UltraEnv = ultra_new
+  ultra_set_verify_opt u opt.verify_opt
+  if (ultra_compile u (bytes_ptr merged) (bytes_len merged)) != 1
+    bytes_push err (ultra_err_ptr u) (ultra_err_len u)
+    res.code = UI_WATCH_ERR_COMPILE
+    return res
+  end
+
+  fid = map_get_i64 u.fn_map "main" 4 (-1)
+  if fid < 0
+    bytes_push err "entry program requires zero-argument `main`"
+    res.code = UI_WATCH_ERR_MAIN
+    return res
+  end
+  arities:vec = u.fn_arity
+  if arities[fid] != 0
+    bytes_push err "entry `main` must take zero arguments"
+    res.code = UI_WATCH_ERR_MAIN
+    return res
+  end
+
+  // Detect optional scalar-register `state` schema for `.uliv` migration.
+  chk:UltraChecker = checker_parse (bytes_ptr merged) (bytes_len merged)
+  if chk != 0 && chk.status >= 0 && chk.reg_count > 0 && chk.tbl_count == 0 && chk.rel_count == 0 && chk.q_count == 0
+    _ = checker_run chk 4096
+    if (checker_ok chk) != 1
+      bytes_push err "model checker rejected state invariants"
+      res.code = UI_WATCH_ERR_MODEL
+      return res
+    end
+    sp:bytes = opt.state_path
+    ep_chk = ui_watch_apply_uliv sp chk merged 1 err
+    if ep_chk < 0
+      res.code = UI_WATCH_ERR_MIGRATE
+      return res
+    end
+    res.has_schema = 1
+    res.uliv_regs  = chk.reg_count
+    res.uliv_epoch = ep_chk
+    res.checker    = chk
+    res.merged     = merged
+  end
+
+  target = native_host_target
+  if target < 0
+    bytes_push err "unsupported execution host ABI"
+    res.code = UI_WATCH_ERR_EMIT
+    return res
+  end
+  img = native_host_emit u target
+  if img == 0
+    bytes_push err (ultra_err_ptr u) (ultra_err_len u)
+    res.code = UI_WATCH_ERR_EMIT
+    return res
+  end
+  res.image = img
+  res.compile_ns = (clock_ns) - t0
+  return res
+end
+
+// =============================================================================
+// Child process fast-restart lifecycle (PID + RC file, SIGTERM -> SIGKILL)
+// =============================================================================
+
+fn _ui_watch_sh_quote (out: bytes, p: i64, n: i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 out '\''
+  for i in 0..n
+    c = ptr_read_u8 p i
+    if c == '\''
+      bytes_push out "'\\''"
+    else
+      bytes_push_u8 out c
+    end
+  end
+  bytes_push_u8 out '\''
+  return 0
+end
+
+fn _ui_watch_read_int_file (path: bytes, def: i64) -> i64 effects(read,write,alloc,io)
+  raw = file_read (bytes_ptr path) (bytes_len path)
+  if raw == 0; return def; end
+  p = bytes_ptr raw
+  n = bytes_len raw
+  v = 0; any = 0; neg = 0
+  for i in 0..n
+    c = ptr_read_u8 p i
+    if any == 0 && c == '-'
+      neg = 1
+    elif c >= '0' && c <= '9'
+      v = v * 10 + (c - '0')
+      any = 1
+    elif any != 0
+      break
+    end
+  end
+  if any == 0; return def; end
+  return if neg != 0 then (0 - v) else v end
+end
+
+fn _ui_watch_sleep_ms (ms: i64) -> i64 effects(read,write,alloc,io)
+  if ms <= 0; return 0; end
+  pfd = net_poll_new
+  if pfd >= 0
+    fds = vec_new 1
+    evs = vec_new 1
+    _ = net_poll_wait pfd fds evs ms
+    _ = net_poll_close pfd
+    return 0
+  end
+  // Fallback when kqueue/epoll is unavailable (e.g., restricted sandbox)
+  deadline = (clock_ns) + ms * 1000000
+  while (clock_ns) < deadline
+  end
+  return 0
+end
+
+fn _ui_watch_child_exited (ch: UiWatchChild) -> i64 effects(read,alloc,io)
+  if ch == 0; return 1; end
+  rp:bytes = ch.rc_path
+  if (path_stat (bytes_ptr rp) (bytes_len rp)) >= 0; return 1; end
+  return 0
+end
+
+fn _ui_watch_stop_child (ch: UiWatchChild) -> i64 effects(read,write,alloc,io)
+  if ch == 0; return 0; end
+  pp:bytes = ch.pid_path
+  rp:bytes = ch.rc_path
+  if (_ui_watch_child_exited ch) == 0
+    pid = if ch.pid > 1 then ch.pid else (_ui_watch_read_int_file pp (-1)) end
+    if pid > 1
+      kcmd = bytes_new 64
+      bytes_push kcmd "kill -TERM "
+      bytes_push_i64 kcmd pid
+      bytes_push kcmd " 2>/dev/null || true"
+      _ = proc_exec (bytes_ptr kcmd) (bytes_len kcmd) 0
+      // Wait up to 1.5s for graceful ULIV flush on exit.
+      waited = 0
+      while waited < 150 && (_ui_watch_child_exited ch) == 0
+        _ = _ui_watch_sleep_ms 10
+        waited += 1
+      end
+      if (_ui_watch_child_exited ch) == 0
+        bytes_clear kcmd
+        bytes_push kcmd "kill -KILL "
+        bytes_push_i64 kcmd pid
+        bytes_push kcmd " 2>/dev/null || true"
+        _ = proc_exec (bytes_ptr kcmd) (bytes_len kcmd) 0
+        waited = 0
+        while waited < 30 && (_ui_watch_child_exited ch) == 0
+          _ = _ui_watch_sleep_ms 10
+          waited += 1
+        end
+      end
+    end
+  end
+  rc = _ui_watch_read_int_file rp 0
+  _ = path_remove (bytes_ptr pp) (bytes_len pp)
+  _ = path_remove (bytes_ptr rp) (bytes_len rp)
+  return rc
+end
+
+fn _ui_watch_spawn_child (bin_path: bytes, state_path: bytes, parent: bytes, seq: i64, app_args: vec) -> UiWatchChild effects(read,write,alloc,io)
+  ch = alloc UiWatchChild
+  ch.pid = -1
+  ts = clock_ns
+  pp = bytes_new 256
+  bytes_push pp parent; bytes_push pp "/ultra-ui-watch-"; bytes_push_i64 pp ts; bytes_push_u8 pp '-'; bytes_push_i64 pp seq; bytes_push pp ".pid"
+  rp = bytes_new 256
+  bytes_push rp parent; bytes_push rp "/ultra-ui-watch-"; bytes_push_i64 rp ts; bytes_push_u8 rp '-'; bytes_push_i64 rp seq; bytes_push rp ".rc"
+  ch.pid_path = pp
+  ch.rc_path  = rp
+  _ = path_remove (bytes_ptr pp) (bytes_len pp)
+  _ = path_remove (bytes_ptr rp) (bytes_len rp)
+
+  cmd = bytes_new 512
+  bytes_push cmd "ULTRA_ULIV_STATE="
+  _ui_watch_sh_quote cmd (bytes_ptr state_path) (bytes_len state_path)
+  bytes_push cmd " /bin/sh -c 'pidf=$1; rcf=$2; shift 2; ( \"$@\" & cp=$!; printf \"%s\\n\" \"$cp\" > \"$pidf\"; wait \"$cp\"; printf \"%s\\n\" \"$?\" > \"$rcf\" ) </dev/null &' _ "
+  _ui_watch_sh_quote cmd (bytes_ptr pp) (bytes_len pp)
+  bytes_push_u8 cmd ' '
+  _ui_watch_sh_quote cmd (bytes_ptr rp) (bytes_len rp)
+  bytes_push_u8 cmd ' '
+  _ui_watch_sh_quote cmd (bytes_ptr bin_path) (bytes_len bin_path)
+  for i in 0..(vec_len app_args)
+    ak:bytes = vec_get app_args i
+    bytes_push_u8 cmd ' '
+    _ui_watch_sh_quote cmd (bytes_ptr ak) (bytes_len ak)
+  end
+  rc_spawn = proc_exec (bytes_ptr cmd) (bytes_len cmd) 0
+  if rc_spawn != 0
+    return 0
+  end
+  // Wait briefly for child PID or immediate exit RC file.
+  waited = 0
+  while waited < 50
+    pid = _ui_watch_read_int_file pp (-1)
+    if pid > 1
+      ch.pid = pid
+      break
+    end
+    if (_ui_watch_child_exited ch) != 0; break; end
+    _ = _ui_watch_sleep_ms 5
+    waited += 1
+  end
+  return ch
+end
+
+fn _ui_watch_log (msg: bytes) -> i64 effects(read,io)
+  io_write 2 "[ui watch] "
+  io_write 2 (bytes_ptr msg) (bytes_len msg)
+  io_write 2 "\n"
+  return 0
+end
+
+// Execute the `ultra ui watch` fast-restart dev loop.
+fn ui_watch_run (opt: UiWatchOptions) -> i64 effects(read,write,alloc,io,trap)
+  if opt.status != 0 || opt.help != 0
+    diag:bytes = opt.diagnostic
+    if opt.status == 0
+      io_write 1 (bytes_ptr diag) (bytes_len diag)
+    else
+      io_write 2 (bytes_ptr diag) (bytes_len diag)
+    end
+    return opt.status
+  end
+
+  parent = native_process_parent
+  sp:bytes = opt.state_path
+  active_art:NativeSealedArtifact = 0
+  active_ch:UiWatchChild = 0
+  reloads = 0
+  last_fp = ui_watch_scan_fingerprint opt
+  force_build = 1
+
+  while 1 == 1
+    if force_build != 0
+      force_build = 0
+      br:UiWatchBuildResult = ui_watch_build_once opt
+      if br.code != UI_WATCH_OK
+        msg = bytes_new 256
+        if br.code == UI_WATCH_ERR_MIGRATE
+          bytes_push msg "uliv migration rejected (state preserved): "
+        else
+          bytes_push msg "rebuild failed (keeping current session): "
+        end
+        em:bytes = br.err_msg
+        bytes_push msg em
+        _ui_watch_log msg
+        if opt.max_reloads > 0 && (opt.no_run != 0 || (opt.max_reloads == 1 && reloads == 0))
+          return 1
+        end
+      else
+        // Stop running child first so it can flush its latest `.uliv` checkpoint.
+        if active_ch != 0
+          _ = _ui_watch_stop_child active_ch
+          active_ch = 0
+        end
+        if active_art != 0
+          _ = native_artifact_dispose active_art
+          active_art = 0
+        end
+
+        // Commit `.uliv` initialization / migration after child exit.
+        uliv_ok = 1
+        final_epoch = -1
+        if br.has_schema != 0
+          uerr = bytes_new 128
+          final_epoch = ui_watch_apply_uliv sp br.checker br.merged 0 uerr
+          if final_epoch < 0
+            uliv_ok = 0
+            msg = bytes_new 256
+            bytes_push msg "uliv commit rejected (state preserved): "
+            bytes_push msg uerr
+            _ui_watch_log msg
+          end
+        end
+
+        if uliv_ok != 0
+          reloads += 1
+          ms = br.compile_ns / 1000000
+          log = bytes_new 256
+          bytes_push log "reload #"
+          bytes_push_i64 log reloads
+          bytes_push log " compiled in "
+          bytes_push_i64 log ms
+          bytes_push log "ms"
+          if br.has_schema != 0
+            bytes_push log " (uliv epoch="
+            bytes_push_i64 log final_epoch
+            bytes_push log " regs="
+            bytes_push_i64 log br.uliv_regs
+            bytes_push log ")"
+          end
+          _ui_watch_log log
+
+          if opt.no_run == 0
+            art:NativeSealedArtifact = native_artifact_seal br.image parent
+            if art.cap <= 0
+              out:NativePathLaunchOutcome = art.outcome
+              native_process_report_error out
+              return 1
+            end
+            active_art = art
+            out:NativePathLaunchOutcome = art.outcome
+            bin_p:bytes = out.path
+            active_ch = _ui_watch_spawn_child bin_p sp parent reloads opt.app_args
+            if active_ch == 0
+              _ = native_artifact_dispose active_art
+              active_art = 0
+              io_write 2 "[ui watch] failed to launch app process\n"
+              return 1
+            end
+          end
+
+          if opt.max_reloads > 0 && reloads >= opt.max_reloads
+            if active_ch != 0
+              // Wait for final launched cycle to finish cleanly.
+              while (_ui_watch_child_exited active_ch) == 0
+                _ = _ui_watch_sleep_ms 10
+              end
+              _ = _ui_watch_stop_child active_ch
+              active_ch = 0
+            end
+            if active_art != 0
+              _ = native_artifact_dispose active_art
+              active_art = 0
+            end
+            return 0
+          end
+        end
+      end
+    end
+
+    // Reap naturally-exited child while continuing to watch for edits.
+    if active_ch != 0 && (_ui_watch_child_exited active_ch) != 0
+      rc = _ui_watch_stop_child active_ch
+      active_ch = 0
+      if active_art != 0
+        _ = native_artifact_dispose active_art
+        active_art = 0
+      end
+      msg = bytes_new 96
+      bytes_push msg "app exited (code="
+      bytes_push_i64 msg rc
+      bytes_push msg "); watching for edits..."
+      _ui_watch_log msg
+    end
+
+    _ = _ui_watch_sleep_ms opt.interval_ms
+    cur_fp = ui_watch_scan_fingerprint opt
+    if cur_fp != last_fp
+      last_fp = cur_fp
+      force_build = 1
+    end
+  end
+  return 0
+end
+
+// CLI entry point for `ultra ui <subcommand> ...`.
+fn native_cli_ui () -> i64 effects(read,write,alloc,io,trap)
+  if (arg_count) < 2 || (str_eq (arg_ptr 1) (arg_len 1) "--help") != 0 || (str_eq (arg_ptr 1) (arg_len 1) "-h") != 0
+    u = ui_watch_usage_text
+    if (arg_count) < 2
+      io_write 2 (bytes_ptr u) (bytes_len u)
+      return 2
+    end
+    io_write 1 (bytes_ptr u) (bytes_len u)
+    return 0
+  end
+  if (str_eq (arg_ptr 1) (arg_len 1) "watch") != 0
+    opt = ui_watch_parse_argv
+    return ui_watch_run opt
+  end
+  io_write 2 "ultra ui: unknown subcommand `"
+  io_write 2 (arg_ptr 1) (arg_len 1)
+  io_write 2 "` (expected `watch`)\n"
+  return 2
+end
