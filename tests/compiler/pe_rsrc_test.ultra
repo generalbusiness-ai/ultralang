@@ -49,6 +49,15 @@ test pe_rsrc_comptime_struct_layouts
   assert_eq offset_of(PeGrpIconDirEntry, icon_id) 12
   assert_eq size_of(PeIcoDirEntry) 16
   assert_eq offset_of(PeIcoDirEntry, image_offset) 12
+  assert_eq size_of(PeVsBlockHdr) 6
+  assert_eq align_of(PeVsBlockHdr) 2
+  assert_eq offset_of(PeVsBlockHdr, w_type) 4
+  assert_eq size_of(PeVsFixedFileInfo) 52
+  assert_eq align_of(PeVsFixedFileInfo) 4
+  assert_eq offset_of(PeVsFixedFileInfo, file_version_ms) 8
+  assert_eq offset_of(PeVsFixedFileInfo, product_version_ms) 16
+  assert_eq offset_of(PeVsFixedFileInfo, file_os) 32
+  assert_eq offset_of(PeVsFixedFileInfo, file_type) 36
 end
 
 test pe_rsrc_embed_x86_64_2sect_and_extract_roundtrip
@@ -366,4 +375,93 @@ test pe_rsrc_adversarial_fail_closed
   // Verify truncated binary rejected cleanly by both pe_validate_x86_64 and pe_rsrc_validate
   assert_eq (pe_validate_x86_64 (bytes_ptr out) (osz - 1)) 0
   assert_eq (pe_rsrc_validate (bytes_ptr out) (osz - 1)) 0
+end
+
+test pe_rsrc_version_info_two_part_v089_and_full_x64_arm64_embed
+  // 1. Two-part version parser (`v0.89`, `0.89`, `1.2.3.4`, invalid)
+  p89 = pe_version_parse_parts "v0.89" 5
+  assert_eq ((p89 >> 48) & 0xFFFF) 0
+  assert_eq ((p89 >> 32) & 0xFFFF) 89
+  assert_eq ((p89 >> 16) & 0xFFFF) 0
+  assert_eq (p89 & 0xFFFF) 0
+  assert_eq (pe_version_parse_parts "0.89" 4) p89
+  p4 = pe_version_parse_parts "1.2.3.4" 7
+  assert_eq ((p4 >> 48) & 0xFFFF) 1
+  assert_eq ((p4 >> 32) & 0xFFFF) 2
+  assert_eq ((p4 >> 16) & 0xFFFF) 3
+  assert_eq (p4 & 0xFFFF) 4
+  assert_eq (pe_version_parse_parts "" 0) -1
+  assert_eq (pe_version_parse_parts "abc" 3) -1
+
+  // 2. Build VS_VERSIONINFO for company="UltraLang", product="UltraLang Studio", ver="v0.89"
+  ver = bytes_new 1024
+  vsz = pe_version_info_build "UltraLang" 9 "UltraLang Studio" 16 "Pure UltraLang GUI" 18 "v0.89" 5 "UltraStudio.exe" 15 ver
+  assert vsz > 200
+  assert_eq (pe_version_info_validate (bytes_ptr ver) vsz) 1
+
+  // Verify VS_FIXEDFILEINFO at offset 40: signature 0xFEEF04BD, file_ver_ms = 0.89 (0x00000059), ls = 0
+  assert_eq (_pr_u32 ver 40) 0xFEEF04BD
+  assert_eq (_pr_u32 ver 44) 0x00010000
+  assert_eq (_pr_u32 ver 48) 89
+  assert_eq (_pr_u32 ver 52) 0
+  assert_eq (_pr_u32 ver 56) 89
+  assert_eq (_pr_u32 ver 60) 0
+  assert_eq (_pr_u32 ver 72) 0x00040004
+  assert_eq (_pr_u32 ver 76) 1
+
+  // 3. Embed all 4 resource types (RT_ICON #3, RT_GROUP_ICON #14, RT_VERSION #16, RT_MANIFEST #24)
+  // into both windows-x86_64 and windows-arm64 executables!
+  sp = _pr_make_spec
+  mf:bytes = ui_app_bundle_win_manifest_xml sp
+  ico = bytes_new 16384
+  assert (ui_ico_encode_default ico) > 0
+
+  x64_in = bytes_new 4096
+  x64_sz = pe_build_hello_exe x64_in
+  x64_out = bytes_new 32768
+  x64_osz = pe_embed_rsrc_ex (bytes_ptr x64_in) x64_sz (bytes_ptr ico) (bytes_len ico) (bytes_ptr ver) vsz (bytes_ptr mf) (bytes_len mf) x64_out
+  assert x64_osz > x64_sz
+  assert_eq (pe_validate_x86_64 (bytes_ptr x64_out) x64_osz) 1
+  assert_eq (pe_rsrc_validate (bytes_ptr x64_out) x64_osz) 1
+  got_v = bytes_new 1024
+  got_vl = pe_rsrc_find (bytes_ptr x64_out) x64_osz (PE_RT_VERSION) 1 got_v
+  assert_eq got_vl vsz
+  assert_ne (mem_eq (bytes_ptr got_v) (bytes_ptr ver) vsz) 0
+  assert_eq (pe_rsrc_find (bytes_ptr x64_out) x64_osz (PE_RT_GROUP_ICON) 1 0) 62
+  assert_eq (pe_rsrc_find (bytes_ptr x64_out) x64_osz (PE_RT_MANIFEST) 1 0) (bytes_len mf)
+
+  a64_in = bytes_new 4096
+  a64_sz = _pr_build_arm64_min 1 a64_in
+  a64_out = bytes_new 32768
+  a64_osz = pe_embed_rsrc_ex (bytes_ptr a64_in) a64_sz (bytes_ptr ico) (bytes_len ico) (bytes_ptr ver) vsz (bytes_ptr mf) (bytes_len mf) a64_out
+  assert a64_osz > a64_sz
+  assert_eq (pe_validate_arm64 (bytes_ptr a64_out) a64_osz) 1
+  assert_eq (pe_rsrc_validate (bytes_ptr a64_out) a64_osz) 1
+  got_va = bytes_new 1024
+  assert_eq (pe_rsrc_find (bytes_ptr a64_out) a64_osz (PE_RT_VERSION) 1 got_va) vsz
+  assert_ne (mem_eq (bytes_ptr got_va) (bytes_ptr ver) vsz) 0
+
+  // 4. Version-only embedding works cleanly
+  vo_out = bytes_new 8192
+  vo_sz = pe_embed_rsrc_ex (bytes_ptr x64_in) x64_sz 0 0 (bytes_ptr ver) vsz 0 0 vo_out
+  assert vo_sz > x64_sz
+  assert_eq (pe_validate_x86_64 (bytes_ptr vo_out) vo_sz) 1
+  assert_eq (pe_rsrc_validate (bytes_ptr vo_out) vo_sz) 1
+  assert_eq (pe_rsrc_find (bytes_ptr vo_out) vo_sz (PE_RT_VERSION) 1 0) vsz
+  assert_eq (pe_rsrc_find (bytes_ptr vo_out) vo_sz (PE_RT_GROUP_ICON) 1 0) -1
+  assert_eq (pe_rsrc_find (bytes_ptr vo_out) vo_sz (PE_RT_MANIFEST) 1 0) -1
+
+  // 5. Adversarial fail-closed on corrupted VS_VERSIONINFO
+  assert_eq (pe_version_info_build "UltraLang" 9 "" 0 "d" 1 "0.89" 4 "a.exe" 5 ver) 0
+  assert_eq (pe_version_info_build "UltraLang" 9 "Prod" 4 "d" 1 "bad" 3 "a.exe" 5 ver) 0
+  ver2 = bytes_new 1024
+  vsz2 = pe_version_info_build "UltraLang" 9 "Prod" 4 "Desc" 4 "0.89" 4 "App.exe" 7 ver2
+  assert_eq (pe_version_info_validate (bytes_ptr ver2) vsz2) 1
+  // Corrupt VS_FIXEDFILEINFO magic 0xFEEF04BD
+  ver2[40] = 0x00
+  assert_eq (pe_version_info_validate (bytes_ptr ver2) vsz2) 0
+  ver2[40] = 0xBD
+  assert_eq (pe_version_info_validate (bytes_ptr ver2) vsz2) 1
+  // Truncated buffer rejected
+  assert_eq (pe_version_info_validate (bytes_ptr ver2) (vsz2 - 4)) 0
 end

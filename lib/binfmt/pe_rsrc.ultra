@@ -5,6 +5,7 @@
 // Embeds standard Win32 resources:
 //   - `RT_ICON` (type 3, IDs `1..N`): individual DIB or PNG-in-ICO frames from a multi-res `.ico`
 //   - `RT_GROUP_ICON` (type 14, ID 1): `GRPICONDIR` + `N * GRPICONDIRENTRY` (default Explorer exe icon)
+//   - `RT_VERSION` (type 16, ID 1): `VS_VERSIONINFO` (`VS_FIXEDFILEINFO` + `040904B0` en-US `StringFileInfo` + `VarFileInfo`)
 //   - `RT_MANIFEST` (type 24, ID 1 = `CREATEPROCESS_MANIFEST_RESOURCE_ID`): Win10/11 DPI/UTF-8/asInvoker XML
 
 use ./pe
@@ -25,12 +26,36 @@ fn PE_RT_GROUP_ICON () -> i64 effects(pure)
   return 14
 end
 
+fn PE_RT_VERSION () -> i64 effects(pure)
+  return 16
+end
+
 fn PE_RT_MANIFEST () -> i64 effects(pure)
   return 24
 end
 
 fn PE_RSRC_LANG_EN_US () -> i64 effects(pure)
   return 0x0409
+end
+
+fn PE_RSRC_CHARSET_UNICODE () -> i64 effects(pure)
+  return 0x04B0
+end
+
+fn PE_VS_FFI_SIGNATURE () -> i64 effects(pure)
+  return 0xFEEF04BD
+end
+
+fn PE_VS_FFI_STRUCVERSION () -> i64 effects(pure)
+  return 0x00010000
+end
+
+fn PE_VOS_NT_WINDOWS32 () -> i64 effects(pure)
+  return 0x00040004
+end
+
+fn PE_VFT_APP () -> i64 effects(pure)
+  return 1
 end
 
 fn PE_RSRC_SUBDIR_BIT () -> i64 effects(pure)
@@ -119,6 +144,43 @@ end
 comptime assert size_of(PeIcoDirEntry) == 16 && align_of(PeIcoDirEntry) == 1
 comptime assert offset_of(PeIcoDirEntry, bytes_in_res) == 8
 comptime assert offset_of(PeIcoDirEntry, image_offset) == 12
+
+// VS_VERSIONINFO / StringFileInfo / StringTable / String / Var block header (6 bytes)
+struct C PeVsBlockHdr
+  w_length: u16
+  w_value_length: u16
+  w_type: u16
+end
+comptime assert size_of(PeVsBlockHdr) == 6 && align_of(PeVsBlockHdr) == 2
+comptime assert offset_of(PeVsBlockHdr, w_value_length) == 2
+comptime assert offset_of(PeVsBlockHdr, w_type) == 4
+
+// VS_FIXEDFILEINFO (52 bytes) — Win32 fixed version structure inside `RT_VERSION` (#16/#1)
+struct C PeVsFixedFileInfo
+  signature: u32
+  struc_version: u32
+  file_version_ms: u32
+  file_version_ls: u32
+  product_version_ms: u32
+  product_version_ls: u32
+  file_flags_mask: u32
+  file_flags: u32
+  file_os: u32
+  file_type: u32
+  file_subtype: u32
+  file_date_ms: u32
+  file_date_ls: u32
+end
+comptime assert size_of(PeVsFixedFileInfo) == 52 && align_of(PeVsFixedFileInfo) == 4
+comptime assert offset_of(PeVsFixedFileInfo, struc_version) == 4
+comptime assert offset_of(PeVsFixedFileInfo, file_version_ms) == 8
+comptime assert offset_of(PeVsFixedFileInfo, file_version_ls) == 12
+comptime assert offset_of(PeVsFixedFileInfo, product_version_ms) == 16
+comptime assert offset_of(PeVsFixedFileInfo, product_version_ls) == 20
+comptime assert offset_of(PeVsFixedFileInfo, file_flags_mask) == 24
+comptime assert offset_of(PeVsFixedFileInfo, file_os) == 32
+comptime assert offset_of(PeVsFixedFileInfo, file_type) == 36
+comptime assert offset_of(PeVsFixedFileInfo, file_date_ls) == 48
 
 // =============================================================================
 // 2. Low-Level Little-Endian Read/Write Helpers
@@ -286,20 +348,340 @@ fn __pr_validate_manifest (mf_ptr:i64, mf_len:i64) -> i64 effects(read)
 end
 
 // =============================================================================
+// 2b. `RT_VERSION` (`VS_VERSIONINFO`) Builder & Validator
+// =============================================================================
+
+fn __pr_pad4 (out:bytes) -> i64 effects(read,write,alloc)
+  rem = (bytes_len out) & 3
+  if rem != 0
+    __pr_zeros out (4 - rem)
+  end
+  return 0
+end
+
+// Encode UTF-8 `[p..p+n)` as NUL-terminated UTF-16LE into `out`; returns WCHAR count (including NUL).
+fn __pr_push_utf16le_nul (out:bytes, p:i64, n:i64) -> i64 effects(read,write,alloc)
+  wcnt = 0
+  i = 0
+  while i < n
+    b0 = ptr_read_u8 p i
+    if b0 == 0; break; end
+    if b0 < 0x80
+      __pr_u16_le out b0
+      wcnt += 1
+      i += 1
+    elif (b0 & 0xE0) == 0xC0 && i + 1 < n
+      cp = ((b0 & 0x1F) << 6) | ((ptr_read_u8 p (i + 1)) & 0x3F)
+      __pr_u16_le out cp
+      wcnt += 1
+      i += 2
+    elif (b0 & 0xF0) == 0xE0 && i + 2 < n
+      cp = ((b0 & 0x0F) << 12) | (((ptr_read_u8 p (i + 1)) & 0x3F) << 6) | ((ptr_read_u8 p (i + 2)) & 0x3F)
+      __pr_u16_le out cp
+      wcnt += 1
+      i += 3
+    elif (b0 & 0xF8) == 0xF0 && i + 3 < n
+      cp = ((b0 & 0x07) << 18) | (((ptr_read_u8 p (i + 1)) & 0x3F) << 12) | (((ptr_read_u8 p (i + 2)) & 0x3F) << 6) | ((ptr_read_u8 p (i + 3)) & 0x3F)
+      sub = cp - 0x10000
+      __pr_u16_le out (0xD800 | ((sub >> 10) & 0x3FF))
+      __pr_u16_le out (0xDC00 | (sub & 0x3FF))
+      wcnt += 2
+      i += 4
+    else
+      __pr_u16_le out 0xFFFD
+      wcnt += 1
+      i += 1
+    end
+  end
+  __pr_u16_le out 0
+  return wcnt + 1
+end
+
+fn __pr_has_nul (p:i64, n:i64) -> i64 effects(read)
+  if p == 0 || n <= 0; return 0; end
+  for i in 0..n
+    if (ptr_read_u8 p i) == 0; return 1; end
+  end
+  return 0
+end
+
+// Parse two-part (`v0.89`, `0.89`) or up to 4-part (`1.2.3.4`) version string into
+// `(maj << 48) | (min << 32) | (bld << 16) | rev` (each component clamped to 0..65535).
+// Returns -1 if no numeric major component is present.
+fn pe_version_parse_parts (ver_p:i64, ver_l:i64) -> i64 effects(read)
+  if ver_p == 0 || ver_l <= 0; return -1; end
+  pos = 0
+  c0 = ptr_read_u8 ver_p 0
+  if c0 == 'v' || c0 == 'V'
+    pos = 1
+  end
+  if pos >= ver_l; return -1; end
+  p0 = 0; p1 = 0; p2 = 0; p3 = 0
+  part = 0
+  has_digit = 0
+  cur = 0
+  cur_digits = 0
+  while pos < ver_l && part < 4
+    ch = ptr_read_u8 ver_p pos
+    if ch >= '0' && ch <= '9'
+      cur = (cur * 10) + (ch - '0')
+      if cur > 65535; cur = 65535; end
+      cur_digits += 1
+      has_digit = 1
+    elif ch == '.'
+      if cur_digits == 0; return -1; end
+      if part == 0; p0 = cur; elif part == 1; p1 = cur; elif part == 2; p2 = cur; else; p3 = cur; end
+      part += 1
+      cur = 0
+      cur_digits = 0
+    else
+      // Stop cleanly on suffix like "-rc1" or "+meta" after digits
+      break
+    end
+    pos += 1
+  end
+  if has_digit == 0; return -1; end
+  if cur_digits > 0 && part < 4
+    if part == 0; p0 = cur; elif part == 1; p1 = cur; elif part == 2; p2 = cur; else; p3 = cur; end
+  end
+  return (p0 << 48) | (p1 << 32) | (p2 << 16) | p3
+end
+
+// Emit one UTF-16LE `String` child block inside `StringTable`.
+fn __pr_emit_vs_string (out:bytes, key_p:i64, key_l:i64, val_p:i64, val_l:i64) -> i64 effects(read,write,alloc)
+  __pr_pad4 out
+  blk_start = bytes_len out
+  __pr_u16_le out 0            // wLength (patched)
+  __pr_u16_le out 0            // wValueLength = WCHAR count incl. NUL (patched)
+  __pr_u16_le out 1            // wType = 1 (text)
+  _ = __pr_push_utf16le_nul out key_p key_l
+  __pr_pad4 out
+  wchars = __pr_push_utf16le_nul out val_p val_l
+  blk_len = (bytes_len out) - blk_start
+  __pr_wr_u16 out blk_start blk_len
+  __pr_wr_u16 out (blk_start + 2) wchars
+  return 0
+end
+
+// Build a complete Win32 `VS_VERSIONINFO` binary resource (`RT_VERSION` #16/#1):
+// - `VS_FIXEDFILEINFO` (52 B, `VOS_NT_WINDOWS32`, `VFT_APP`, two-part `v0.89` -> `0.89.0.0` binary)
+// - `StringFileInfo` -> `040904B0` (en-US, UTF-16LE) with CompanyName, FileDescription, FileVersion,
+//   InternalName, OriginalFilename, ProductName, ProductVersion
+// - `VarFileInfo` -> `Translation` = `(0x0409, 0x04B0)`
+// Returns byte length (> 0) or 0 on invalid arguments.
+fn pe_version_info_build (company_p:i64, company_l:i64, product_p:i64, product_l:i64, desc_p:i64, desc_l:i64, ver_p:i64, ver_l:i64, orig_fn_p:i64, orig_fn_l:i64, out_ver:bytes) -> i64 effects(read,write,alloc)
+  if out_ver == 0 || product_p == 0 || product_l <= 0 || ver_p == 0 || ver_l <= 0
+    return 0
+  end
+  if (__pr_has_nul company_p company_l) != 0 || (__pr_has_nul product_p product_l) != 0
+    return 0
+  end
+  if (__pr_has_nul desc_p desc_l) != 0 || (__pr_has_nul ver_p ver_l) != 0 || (__pr_has_nul orig_fn_p orig_fn_l) != 0
+    return 0
+  end
+
+  packed = pe_version_parse_parts ver_p ver_l
+  if packed < 0; return 0; end
+  v_maj = (packed >> 48) & 0xFFFF
+  v_min = (packed >> 32) & 0xFFFF
+  v_bld = (packed >> 16) & 0xFFFF
+  v_rev = packed & 0xFFFF
+  ver_ms = (v_maj << 16) | v_min
+  ver_ls = (v_bld << 16) | v_rev
+
+  // Strip optional leading 'v'/'V' for display FileVersion/ProductVersion strings
+  dv_p = ver_p
+  dv_l = ver_l
+  if dv_l > 1 && ((ptr_read_u8 dv_p 0) == 'v' || (ptr_read_u8 dv_p 0) == 'V')
+    dv_p += 1
+    dv_l -= 1
+  end
+
+  co_p = if company_p != 0 && company_l > 0 then company_p else "UltraLang" end
+  co_l = if company_p != 0 && company_l > 0 then company_l else 9 end
+  ds_p = if desc_p != 0 && desc_l > 0 then desc_p else product_p end
+  ds_l = if desc_p != 0 && desc_l > 0 then desc_l else product_l end
+  of_p = if orig_fn_p != 0 && orig_fn_l > 0 then orig_fn_p else product_p end
+  of_l = if orig_fn_p != 0 && orig_fn_l > 0 then orig_fn_l else product_l end
+
+  // InternalName = OriginalFilename without trailing ".exe"
+  in_l = of_l
+  if in_l > 4 && (ptr_read_u8 of_p (in_l - 4)) == '.'
+    c1 = ptr_read_u8 of_p (in_l - 3)
+    c2 = ptr_read_u8 of_p (in_l - 2)
+    c3 = ptr_read_u8 of_p (in_l - 1)
+    if (c1 == 'e' || c1 == 'E') && (c2 == 'x' || c2 == 'X') && (c3 == 'e' || c3 == 'E')
+      in_l -= 4
+    end
+  end
+
+  bytes_clear out_ver
+
+  // === Root VS_VERSIONINFO block ===
+  root_start = bytes_len out_ver
+  __pr_u16_le out_ver 0                            // wLength (patched)
+  __pr_u16_le out_ver 52                           // wValueLength = size_of(PeVsFixedFileInfo)
+  __pr_u16_le out_ver 0                            // wType = 0 (binary)
+  _ = __pr_push_utf16le_nul out_ver "VS_VERSION_INFO" 15
+  __pr_pad4 out_ver
+
+  // VS_FIXEDFILEINFO (52 bytes)
+  __pr_u32_le out_ver (PE_VS_FFI_SIGNATURE)        // dwSignature = 0xFEEF04BD
+  __pr_u32_le out_ver (PE_VS_FFI_STRUCVERSION)     // dwStrucVersion = 0x00010000
+  __pr_u32_le out_ver ver_ms                       // dwFileVersionMS
+  __pr_u32_le out_ver ver_ls                       // dwFileVersionLS
+  __pr_u32_le out_ver ver_ms                       // dwProductVersionMS
+  __pr_u32_le out_ver ver_ls                       // dwProductVersionLS
+  __pr_u32_le out_ver 0x3F                         // dwFileFlagsMask = VS_FFI_FILEFLAGSMASK
+  __pr_u32_le out_ver 0                            // dwFileFlags = 0
+  __pr_u32_le out_ver (PE_VOS_NT_WINDOWS32)        // dwFileOS = VOS_NT_WINDOWS32
+  __pr_u32_le out_ver (PE_VFT_APP)                 // dwFileType = VFT_APP
+  __pr_u32_le out_ver 0                            // dwFileSubtype = 0
+  __pr_u32_le out_ver 0                            // dwFileDateMS = 0
+  __pr_u32_le out_ver 0                            // dwFileDateLS = 0
+
+  // === Child 1: StringFileInfo ===
+  __pr_pad4 out_ver
+  sfi_start = bytes_len out_ver
+  __pr_u16_le out_ver 0                            // wLength (patched)
+  __pr_u16_le out_ver 0                            // wValueLength = 0
+  __pr_u16_le out_ver 1                            // wType = 1
+  _ = __pr_push_utf16le_nul out_ver "StringFileInfo" 14
+  __pr_pad4 out_ver
+
+  // StringTable: "040904B0" (en-US, UTF-16LE Unicode)
+  st_start = bytes_len out_ver
+  __pr_u16_le out_ver 0                            // wLength (patched)
+  __pr_u16_le out_ver 0                            // wValueLength = 0
+  __pr_u16_le out_ver 1                            // wType = 1
+  _ = __pr_push_utf16le_nul out_ver "040904B0" 8
+
+  __pr_emit_vs_string out_ver "CompanyName" 11 co_p co_l
+  __pr_emit_vs_string out_ver "FileDescription" 15 ds_p ds_l
+  __pr_emit_vs_string out_ver "FileVersion" 11 dv_p dv_l
+  __pr_emit_vs_string out_ver "InternalName" 12 of_p in_l
+  __pr_emit_vs_string out_ver "OriginalFilename" 16 of_p of_l
+  __pr_emit_vs_string out_ver "ProductName" 11 product_p product_l
+  __pr_emit_vs_string out_ver "ProductVersion" 14 dv_p dv_l
+
+  __pr_wr_u16 out_ver st_start ((bytes_len out_ver) - st_start)
+  __pr_wr_u16 out_ver sfi_start ((bytes_len out_ver) - sfi_start)
+
+  // === Child 2: VarFileInfo -> Translation (0x0409, 0x04B0) ===
+  __pr_pad4 out_ver
+  vfi_start = bytes_len out_ver
+  __pr_u16_le out_ver 0                            // wLength (patched)
+  __pr_u16_le out_ver 0                            // wValueLength = 0
+  __pr_u16_le out_ver 1                            // wType = 1
+  _ = __pr_push_utf16le_nul out_ver "VarFileInfo" 11
+  __pr_pad4 out_ver
+
+  var_start = bytes_len out_ver
+  __pr_u16_le out_ver 0                            // wLength (patched)
+  __pr_u16_le out_ver 4                            // wValueLength = 4 bytes (u16 lang + u16 charset)
+  __pr_u16_le out_ver 0                            // wType = 0 (binary)
+  _ = __pr_push_utf16le_nul out_ver "Translation" 11
+  __pr_pad4 out_ver
+  __pr_u16_le out_ver (PE_RSRC_LANG_EN_US)         // 0x0409
+  __pr_u16_le out_ver (PE_RSRC_CHARSET_UNICODE)    // 0x04B0
+
+  __pr_wr_u16 out_ver var_start ((bytes_len out_ver) - var_start)
+  __pr_wr_u16 out_ver vfi_start ((bytes_len out_ver) - vfi_start)
+  __pr_wr_u16 out_ver root_start ((bytes_len out_ver) - root_start)
+
+  return bytes_len out_ver
+end
+
+// Compare UTF-16LE NUL-terminated string at `p + off` against ASCII literal `[lit_p..lit_p+lit_l)`.
+fn __pr_eq_utf16_ascii (p:i64, off:i64, max_len:i64, lit_p:i64, lit_l:i64) -> i64 effects(read)
+  need = (lit_l + 1) * 2
+  if off < 0 || need > max_len - off; return 0; end
+  for i in 0..lit_l
+    if (__pr_rd_u16 p (off + (i * 2))) != (ptr_read_u8 lit_p i)
+      return 0
+    end
+  end
+  if (__pr_rd_u16 p (off + (lit_l * 2))) != 0; return 0; end
+  return 1
+end
+
+// Strictly validate a `VS_VERSIONINFO` resource payload (`RT_VERSION` #16/#1).
+// Returns 1 if valid, 0 otherwise.
+fn pe_version_info_validate (ver_ptr:i64, ver_len:i64) -> i64 effects(read)
+  if ver_ptr == 0 || ver_len < 92; return 0; end
+  root_len = __pr_rd_u16 ver_ptr 0
+  val_len = __pr_rd_u16 ver_ptr 2
+  wtype = __pr_rd_u16 ver_ptr 4
+  if root_len < 92 || root_len > ver_len || val_len != 52 || wtype != 0
+    return 0
+  end
+  if (__pr_eq_utf16_ascii ver_ptr 6 root_len "VS_VERSION_INFO" 15) != 1
+    return 0
+  end
+  // VS_FIXEDFILEINFO sits at offset 40 (6 + 32 + 2 pad)
+  if (__pr_rd_u32 ver_ptr 40) != (PE_VS_FFI_SIGNATURE); return 0; end
+  if (__pr_rd_u32 ver_ptr 44) != (PE_VS_FFI_STRUCVERSION); return 0; end
+  if (__pr_rd_u32 ver_ptr 72) != (PE_VOS_NT_WINDOWS32); return 0; end
+  if (__pr_rd_u32 ver_ptr 76) != (PE_VFT_APP); return 0; end
+
+  // Walk child blocks inside [92..root_len): require valid StringFileInfo and VarFileInfo
+  pos = 92
+  has_sfi = 0
+  has_vfi = 0
+  while pos < root_len
+    pos = pe_align_up pos 4
+    if pos >= root_len; break; end
+    if pos + 6 > root_len; return 0; end
+    clen = __pr_rd_u16 ver_ptr pos
+    if clen < 6 || clen > root_len - pos; return 0; end
+    cend = pos + clen
+    if (__pr_eq_utf16_ascii ver_ptr (pos + 6) cend "StringFileInfo" 14) != 0
+      // StringTable at pos + 36 (6 + 30)
+      st_off = pe_align_up (pos + 36) 4
+      if st_off + 24 > cend; return 0; end
+      st_len = __pr_rd_u16 ver_ptr st_off
+      if st_len < 24 || st_len > cend - st_off; return 0; end
+      if (__pr_eq_utf16_ascii ver_ptr (st_off + 6) (st_off + st_len) "040904B0" 8) != 1
+        return 0
+      end
+      has_sfi = 1
+    elif (__pr_eq_utf16_ascii ver_ptr (pos + 6) cend "VarFileInfo" 11) != 0
+      v_off = pe_align_up (pos + 30) 4
+      if v_off + 36 > cend; return 0; end
+      v_len = __pr_rd_u16 ver_ptr v_off
+      v_vlen = __pr_rd_u16 ver_ptr (v_off + 2)
+      if v_len < 36 || v_len > cend - v_off || v_vlen < 4; return 0; end
+      if (__pr_eq_utf16_ascii ver_ptr (v_off + 6) (v_off + v_len) "Translation" 11) != 1
+        return 0
+      end
+      t_off = pe_align_up (v_off + 30) 4
+      if t_off + 4 > v_off + v_len; return 0; end
+      if (__pr_rd_u16 ver_ptr t_off) != (PE_RSRC_LANG_EN_US); return 0; end
+      if (__pr_rd_u16 ver_ptr (t_off + 2)) != (PE_RSRC_CHARSET_UNICODE); return 0; end
+      has_vfi = 1
+    end
+    pos = cend
+  end
+  if has_sfi != 1 || has_vfi != 1; return 0; end
+  return 1
+end
+
+// =============================================================================
 // 3. Pure-UltraLang PE `.rsrc` Section Builder
 // =============================================================================
 
 // Build raw `.rsrc` section bytes for placement at `rsrc_rva`.
-// Supports icon-only (`manifest_len == 0`), manifest-only (`ico_len == 0`), or both.
+// Supports any non-empty combination of `.ico` (`RT_ICON` #3 + `RT_GROUP_ICON` #14),
+// `VS_VERSIONINFO` (`RT_VERSION` #16), and XML manifest (`RT_MANIFEST` #24).
 // Returns `.rsrc` section byte length (> 0) or 0 on invalid arguments.
-fn pe_rsrc_build (rsrc_rva:i64, ico_ptr:i64, ico_len:i64, manifest_ptr:i64, manifest_len:i64, out_rsrc:bytes) -> i64 effects(read,write,alloc)
+fn pe_rsrc_build_ex (rsrc_rva:i64, ico_ptr:i64, ico_len:i64, ver_ptr:i64, ver_len:i64, manifest_ptr:i64, manifest_len:i64, out_rsrc:bytes) -> i64 effects(read,write,alloc)
   if out_rsrc == 0 || rsrc_rva <= 0 || (rsrc_rva & 0xFFF) != 0
     return 0
   end
-  if ico_len < 0 || manifest_len < 0
+  if ico_len < 0 || ver_len < 0 || manifest_len < 0
     return 0
   end
-  if ico_len == 0 && manifest_len == 0
+  if ico_len == 0 && ver_len == 0 && manifest_len == 0
     return 0
   end
 
@@ -307,6 +689,12 @@ fn pe_rsrc_build (rsrc_rva:i64, ico_ptr:i64, ico_len:i64, manifest_ptr:i64, mani
   if ico_len > 0
     icon_cnt = __pr_validate_ico ico_ptr ico_len
     if icon_cnt <= 0; return 0; end
+  end
+
+  has_ver = 0
+  if ver_len > 0
+    if (pe_version_info_validate ver_ptr ver_len) != 1; return 0; end
+    has_ver = 1
   end
 
   has_mf = 0
@@ -340,13 +728,14 @@ fn pe_rsrc_build (rsrc_rva:i64, ico_ptr:i64, ico_len:i64, manifest_ptr:i64, mani
   end
   grp_len = bytes_len grp_buf
 
-  // --- Analytical 3-level tree layout (IDs strictly ascending at every level: 3 < 14 < 24) ---
-  num_types = (if icon_cnt > 0 then 2 else 0 end) + has_mf
+  // --- Analytical 3-level tree layout (IDs strictly ascending at every level: 3 < 14 < 16 < 24) ---
+  num_types = (if icon_cnt > 0 then 2 else 0 end) + has_ver + has_mf
   l1_size = 16 + (num_types * 8)
 
   cur = l1_size
   l2_icon_off = 0
   l2_grp_off = 0
+  l2_ver_off = 0
   l2_mf_off = 0
   if icon_cnt > 0
     l2_icon_off = cur
@@ -354,13 +743,17 @@ fn pe_rsrc_build (rsrc_rva:i64, ico_ptr:i64, ico_len:i64, manifest_ptr:i64, mani
     l2_grp_off = cur
     cur += 24
   end
+  if has_ver != 0
+    l2_ver_off = cur
+    cur += 24
+  end
   if has_mf != 0
     l2_mf_off = cur
     cur += 24
   end
 
-  // Leaves order: [RT_ICON 1..icon_cnt], [RT_GROUP_ICON 1], [RT_MANIFEST 1]
-  num_leaves = (if icon_cnt > 0 then (icon_cnt + 1) else 0 end) + has_mf
+  // Leaves order: [RT_ICON 1..icon_cnt], [RT_GROUP_ICON 1], [RT_VERSION 1], [RT_MANIFEST 1]
+  num_leaves = (if icon_cnt > 0 then (icon_cnt + 1) else 0 end) + has_ver + has_mf
   l3_base = cur
   cur += num_leaves * 24
 
@@ -387,6 +780,13 @@ fn pe_rsrc_build (rsrc_rva:i64, ico_ptr:i64, ico_len:i64, manifest_ptr:i64, mani
     cur += grp_len
     leaf_i += 1
   end
+  if has_ver != 0
+    cur = pe_align_up cur 4
+    pay_offs[leaf_i] = cur
+    pay_lens[leaf_i] = ver_len
+    cur += ver_len
+    leaf_i += 1
+  end
   if has_mf != 0
     cur = pe_align_up cur 4
     pay_offs[leaf_i] = cur
@@ -396,11 +796,14 @@ fn pe_rsrc_build (rsrc_rva:i64, ico_ptr:i64, ico_len:i64, manifest_ptr:i64, mani
   end
   total_rsrc_sz = pe_align_up cur 4
 
-  // --- Emit Level 1: Root Resource Type Directory ---
+  // --- Emit Level 1: Root Resource Type Directory (strictly ascending: 3 < 14 < 16 < 24) ---
   __pr_emit_dir out_rsrc num_types
   if icon_cnt > 0
     __pr_emit_dir_entry out_rsrc (PE_RT_ICON) l2_icon_off 1
     __pr_emit_dir_entry out_rsrc (PE_RT_GROUP_ICON) l2_grp_off 1
+  end
+  if has_ver != 0
+    __pr_emit_dir_entry out_rsrc (PE_RT_VERSION) l2_ver_off 1
   end
   if has_mf != 0
     __pr_emit_dir_entry out_rsrc (PE_RT_MANIFEST) l2_mf_off 1
@@ -415,6 +818,11 @@ fn pe_rsrc_build (rsrc_rva:i64, ico_ptr:i64, ico_len:i64, manifest_ptr:i64, mani
     end
     leaf_cursor += icon_cnt
 
+    __pr_emit_dir out_rsrc 1
+    __pr_emit_dir_entry out_rsrc 1 (l3_base + (leaf_cursor * 24)) 1
+    leaf_cursor += 1
+  end
+  if has_ver != 0
     __pr_emit_dir out_rsrc 1
     __pr_emit_dir_entry out_rsrc 1 (l3_base + (leaf_cursor * 24)) 1
     leaf_cursor += 1
@@ -453,6 +861,12 @@ fn pe_rsrc_build (rsrc_rva:i64, ico_ptr:i64, ico_len:i64, manifest_ptr:i64, mani
     bytes_push out_rsrc (bytes_ptr grp_buf) grp_len
     leaf_i += 1
   end
+  if has_ver != 0
+    pad = pay_offs[leaf_i] - (bytes_len out_rsrc)
+    if pad > 0; __pr_zeros out_rsrc pad; end
+    bytes_push out_rsrc ver_ptr ver_len
+    leaf_i += 1
+  end
   if has_mf != 0
     pad = pay_offs[leaf_i] - (bytes_len out_rsrc)
     if pad > 0; __pr_zeros out_rsrc pad; end
@@ -463,6 +877,11 @@ fn pe_rsrc_build (rsrc_rva:i64, ico_ptr:i64, ico_len:i64, manifest_ptr:i64, mani
   if tail_pad > 0; __pr_zeros out_rsrc tail_pad; end
 
   return bytes_len out_rsrc
+end
+
+// Build raw `.rsrc` section bytes for `.ico` + XML manifest (without `RT_VERSION`).
+fn pe_rsrc_build (rsrc_rva:i64, ico_ptr:i64, ico_len:i64, manifest_ptr:i64, manifest_len:i64, out_rsrc:bytes) -> i64 effects(read,write,alloc)
+  return pe_rsrc_build_ex rsrc_rva ico_ptr ico_len 0 0 manifest_ptr manifest_len out_rsrc
 end
 
 // =============================================================================
@@ -485,17 +904,15 @@ fn pe_rsrc_is_pe32plus (exe_ptr:i64, exe_len:i64) -> i64 effects(read)
   return 1
 end
 
-// Embed `.ico` (RT_ICON + RT_GROUP_ICON) and/or XML manifest (RT_MANIFEST) into a PE32+
-// (`windows-x86_64` or `windows-arm64`) executable by appending (or replacing a trailing) `.rsrc` section.
-// All existing section RVAs, `.text` machine code, `.rdata`/`.idata` imports, and `.data` BSS remain
-// byte-identical; if adding `.rsrc` grows `SizeOfHeaders`, existing non-zero `PointerToRawData` values
-// shift cleanly by `hdr_delta` (`0x200`) with zero RVA impact (`align_up(0x400, 0x1000) == 0x1000`).
+// Embed `.ico` (RT_ICON + RT_GROUP_ICON), `VS_VERSIONINFO` (RT_VERSION), and/or XML manifest
+// (RT_MANIFEST) into a PE32+ (`windows-x86_64` or `windows-arm64`) executable by appending (or
+// replacing a trailing) `.rsrc` section.
 // Returns output `.exe` byte length (> 0) or 0 on invalid input.
-fn pe_embed_rsrc (exe_ptr:i64, exe_len:i64, ico_ptr:i64, ico_len:i64, manifest_ptr:i64, manifest_len:i64, out_exe:bytes) -> i64 effects(read,write,alloc)
+fn pe_embed_rsrc_ex (exe_ptr:i64, exe_len:i64, ico_ptr:i64, ico_len:i64, ver_ptr:i64, ver_len:i64, manifest_ptr:i64, manifest_len:i64, out_exe:bytes) -> i64 effects(read,write,alloc)
   if out_exe == 0 || (pe_rsrc_is_pe32plus exe_ptr exe_len) != 1
     return 0
   end
-  if ico_len < 0 || manifest_len < 0 || (ico_len == 0 && manifest_len == 0)
+  if ico_len < 0 || ver_len < 0 || manifest_len < 0 || (ico_len == 0 && ver_len == 0 && manifest_len == 0)
     return 0
   end
 
@@ -573,7 +990,7 @@ fn pe_embed_rsrc (exe_ptr:i64, exe_len:i64, ico_ptr:i64, ico_len:i64, manifest_p
 
   rsrc_rva = prev_rva_end
   rsrc_buf = bytes_new 4096
-  rsrc_vsize = pe_rsrc_build rsrc_rva ico_ptr ico_len manifest_ptr manifest_len rsrc_buf
+  rsrc_vsize = pe_rsrc_build_ex rsrc_rva ico_ptr ico_len ver_ptr ver_len manifest_ptr manifest_len rsrc_buf
   if rsrc_vsize <= 0; return 0; end
 
   rsrc_raw_sz = pe_align_up rsrc_vsize file_align
@@ -647,6 +1064,11 @@ fn pe_embed_rsrc (exe_ptr:i64, exe_len:i64, ico_ptr:i64, ico_len:i64, manifest_p
   __pr_zeros out_exe (rsrc_raw_sz - rsrc_vsize)
 
   return bytes_len out_exe
+end
+
+// Embed `.ico` and/or XML manifest into a PE32+ executable (without `RT_VERSION`).
+fn pe_embed_rsrc (exe_ptr:i64, exe_len:i64, ico_ptr:i64, ico_len:i64, manifest_ptr:i64, manifest_len:i64, out_exe:bytes) -> i64 effects(read,write,alloc)
+  return pe_embed_rsrc_ex exe_ptr exe_len ico_ptr ico_len 0 0 manifest_ptr manifest_len out_exe
 end
 
 // =============================================================================
@@ -762,6 +1184,7 @@ fn pe_rsrc_validate (exe_ptr:i64, exe_len:i64) -> i64 effects(read,write,alloc)
 
   prev_type_id = -1
   has_grp = 0
+  has_ver = 0
   has_mf = 0
   for i1 in 0..n_id1
     e1 = rsrc_raw + 16 + (i1 * 8)
@@ -770,6 +1193,7 @@ fn pe_rsrc_validate (exe_ptr:i64, exe_len:i64) -> i64 effects(read,write,alloc)
     if tid <= prev_type_id || (v1 & (PE_RSRC_SUBDIR_BIT)) == 0; return 0; end
     prev_type_id = tid
     if tid == (PE_RT_GROUP_ICON); has_grp = 1; end
+    if tid == (PE_RT_VERSION); has_ver = 1; end
     if tid == (PE_RT_MANIFEST); has_mf = 1; end
 
     l2_off = v1 & 0x7FFFFFFF
@@ -827,6 +1251,15 @@ fn pe_rsrc_validate (exe_ptr:i64, exe_len:i64) -> i64 effects(read,write,alloc)
       if icon_id < 1 || want_sz < 24; return 0; end
       got_sz = pe_rsrc_find exe_ptr exe_len (PE_RT_ICON) icon_id 0
       if got_sz != want_sz; return 0; end
+    end
+  end
+
+  // Cross-check RT_VERSION (#16/#1) VS_VERSIONINFO integrity
+  if has_ver != 0
+    ver = bytes_new 1024
+    vl = pe_rsrc_find exe_ptr exe_len (PE_RT_VERSION) 1 ver
+    if vl < 92 || (pe_version_info_validate (bytes_ptr ver) vl) != 1
+      return 0
     end
   end
 
