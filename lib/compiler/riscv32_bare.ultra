@@ -61,6 +61,11 @@ struct _URv32
   rt_memset_off: i64
   rt_streq_off: i64
   rt_strlen_off: i64
+  rt_trap_off: i64
+  trap_fix_off: i64
+  isr_timer_fid: i64
+  isr_ext_fid: i64
+  isr_trap_fid: i64
   need_uart: i64
   need_print: i64
   need_assert: i64
@@ -132,10 +137,30 @@ fn _rv32_mov_imm32 (code:bytes, rd, val) effects(read,write,alloc)
   return 0
 end
 
-// CSRRS rd, csr, x0 (`csrr rd, csr`) — e.g., csr=0xB00 (`mcycle`).
+// CSRRS rd, csr, x0 (`csrr rd, csr`) — e.g., csr=0xB00 (`mcycle`), 0x342 (`mcause`).
 fn _rv32_csrr (code:bytes, rd, csr) effects(read,write,alloc)
   insn = ((csr & 0xFFF) << 20) | (2 << 12) | ((rd & 31) << 7) | 0x73
   rv64_emit code insn
+  return 0
+end
+
+// CSRRW x0, csr, rs1 (`csrw csr, rs1`) — e.g., csr=0x305 (`mtvec`).
+fn _rv32_csrw (code:bytes, csr, rs1) effects(read,write,alloc)
+  insn = ((csr & 0xFFF) << 20) | ((rs1 & 31) << 15) | (1 << 12) | 0x73
+  rv64_emit code insn
+  return 0
+end
+
+// CSRRS x0, csr, rs1 (`csrs csr, rs1`) — e.g., csr=0x300 (`mstatus`), 0x304 (`mie`).
+fn _rv32_csrs (code:bytes, csr, rs1) effects(read,write,alloc)
+  insn = ((csr & 0xFFF) << 20) | ((rs1 & 31) << 15) | (2 << 12) | 0x73
+  rv64_emit code insn
+  return 0
+end
+
+// MRET (return from machine-mode trap/interrupt)
+fn _rv32_mret (code:bytes) effects(read,write,alloc)
+  rv64_emit code 0x30200073
   return 0
 end
 
@@ -527,6 +552,29 @@ fn _rv32_emit_start_and_rt (u:UltraEnv, rv:_URv32, main_fid) effects(read,write,
       rv64_sw code (RV_T0) (RV_T1) 0
     end
   end
+  // Configure machine trap vector (`mtvec`), disarm CLINT `mtimecmp`, enable MIE if @isr present
+  rv.trap_fix_off = -1
+  has_rv_isr = if rv.isr_timer_fid >= 0 || rv.isr_ext_fid >= 0 || rv.isr_trap_fid >= 0 then 1 else 0 end
+  if has_rv_isr != 0
+    if bp.timer_base != 0 && rv.isr_timer_fid >= 0
+      // Disarm CLINT mtimecmp (timer_base + 0x4000) to 0xFFFFFFFF_FFFFFFFF before enabling MTIE
+      _rv32_mov_imm32 code (RV_T0) (bp.timer_base + 0x4000)
+      rv64_addi code (RV_T1) (RV_ZERO) (-1)
+      rv64_sw code (RV_T1) (RV_T0) 4
+      rv64_sw code (RV_T1) (RV_T0) 0
+    end
+    rv.trap_fix_off = rv64_emit_auipc_addi code (RV_T0)
+    _rv32_csrw code 0x305 (RV_T0)
+    mie_bits = 0
+    if rv.isr_timer_fid >= 0; mie_bits = mie_bits | 0x80; end
+    if rv.isr_ext_fid >= 0; mie_bits = mie_bits | 0x800; end
+    if mie_bits != 0
+      _rv32_mov_imm32 code (RV_T0) mie_bits
+      _rv32_csrs code 0x304 (RV_T0)
+    end
+    rv64_addi code (RV_T0) (RV_ZERO) 8
+    _rv32_csrs code 0x300 (RV_T0)
+  end
   // Call main() -> exit(a0)
   _rv32_emit_call rv main_fid
 
@@ -550,6 +598,73 @@ fn _rv32_emit_start_and_rt (u:UltraEnv, rv:_URv32, main_fid) effects(read,write,
   halt_off = bytes_len code
   rv64_j code 0
   rv64_patch_jal code halt_off halt_off
+
+  // --- Machine-mode trap/interrupt trampoline (saved caller regs + mcause dispatch + mret) ---
+  if has_rv_isr != 0
+    rv.rt_trap_off = bytes_len code
+    rv64_addi code (RV_SP) (RV_SP) (-64)
+    rv64_sw code (RV_RA) (RV_SP) 0
+    rv64_sw code (RV_T0) (RV_SP) 4
+    rv64_sw code (RV_T1) (RV_SP) 8
+    rv64_sw code (RV_T2) (RV_SP) 12
+    rv64_sw code (RV_A0) (RV_SP) 16
+    rv64_sw code (RV_A1) (RV_SP) 20
+    rv64_sw code (RV_A2) (RV_SP) 24
+    rv64_sw code (RV_A3) (RV_SP) 28
+    rv64_sw code (RV_A4) (RV_SP) 32
+    rv64_sw code (RV_A5) (RV_SP) 36
+    rv64_sw code (RV_A6) (RV_SP) 40
+    rv64_sw code (RV_A7) (RV_SP) 44
+    rv64_sw code (RV_T3) (RV_SP) 48
+    rv64_sw code (RV_T4) (RV_SP) 52
+    rv64_sw code (RV_T5) (RV_SP) 56
+    rv64_sw code (RV_T6) (RV_SP) 60
+    _rv32_csrr code (RV_T0) 0x342
+    j_done_t = -1
+    j_done_e = -1
+    if rv.isr_timer_fid >= 0
+      _rv32_mov_imm32 code (RV_T1) 0x80000007
+      j_nt = bytes_len code
+      rv64_bne code (RV_T0) (RV_T1) 0
+      _rv32_emit_call rv rv.isr_timer_fid
+      j_done_t = bytes_len code
+      rv64_j code 0
+      rv64_patch_branch code j_nt (bytes_len code)
+    end
+    if rv.isr_ext_fid >= 0
+      _rv32_mov_imm32 code (RV_T1) 0x8000000B
+      j_ne = bytes_len code
+      rv64_bne code (RV_T0) (RV_T1) 0
+      _rv32_emit_call rv rv.isr_ext_fid
+      j_done_e = bytes_len code
+      rv64_j code 0
+      rv64_patch_branch code j_ne (bytes_len code)
+    end
+    if rv.isr_trap_fid >= 0
+      _rv32_emit_call rv rv.isr_trap_fid
+    end
+    trap_rest = bytes_len code
+    if j_done_t >= 0; rv64_patch_jal code j_done_t trap_rest; end
+    if j_done_e >= 0; rv64_patch_jal code j_done_e trap_rest; end
+    rv64_lw code (RV_RA) (RV_SP) 0
+    rv64_lw code (RV_T0) (RV_SP) 4
+    rv64_lw code (RV_T1) (RV_SP) 8
+    rv64_lw code (RV_T2) (RV_SP) 12
+    rv64_lw code (RV_A0) (RV_SP) 16
+    rv64_lw code (RV_A1) (RV_SP) 20
+    rv64_lw code (RV_A2) (RV_SP) 24
+    rv64_lw code (RV_A3) (RV_SP) 28
+    rv64_lw code (RV_A4) (RV_SP) 32
+    rv64_lw code (RV_A5) (RV_SP) 36
+    rv64_lw code (RV_A6) (RV_SP) 40
+    rv64_lw code (RV_A7) (RV_SP) 44
+    rv64_lw code (RV_T3) (RV_SP) 48
+    rv64_lw code (RV_T4) (RV_SP) 52
+    rv64_lw code (RV_T5) (RV_SP) 56
+    rv64_lw code (RV_T6) (RV_SP) 60
+    rv64_addi code (RV_SP) (RV_SP) 64
+    _rv32_mret code
+  end
 
   // --- -2: __rt_uart_write(a0=ptr, a1=len) -> a0=len ---
   if rv.need_uart != 0
@@ -1435,6 +1550,21 @@ fn ultra_emit_riscv32_board (u:UltraEnv, board_id, out:bytes, err:bytes) -> i64 
   rv.data_fix_doff = vec_new 64
   rv.fn_addr_fix_off = vec_new 16
   rv.fn_addr_fix_fid = vec_new 16
+  rv.isr_timer_fid = -1
+  rv.isr_ext_fid = -1
+  rv.isr_trap_fid = -1
+  if u.fn_isr_vec != 0
+    fisr_r:vec = u.fn_isr_vec
+    nf_r = vec_len fisr_r
+    for fi_r in 0..(u.fn_count)
+      if fi_r < nf_r
+        iv_r = fisr_r[fi_r]
+        if (iv_r == 107 || iv_r == 15) && rv.isr_timer_fid < 0; rv.isr_timer_fid = fi_r; end
+        if iv_r == 111 && rv.isr_ext_fid < 0; rv.isr_ext_fid = fi_r; end
+        if iv_r == 100 && rv.isr_trap_fid < 0; rv.isr_trap_fid = fi_r; end
+      end
+    end
+  end
 
   if (_rv32_verify_and_scan u live_fn rv err) == 0
     return 0
@@ -1517,6 +1647,11 @@ fn ultra_emit_riscv32_board (u:UltraEnv, board_id, out:bytes, err:bytes) -> i64 
   nfa = vec_len fafo
   for fi in 0..nfa
     rv64_patch_auipc_addi code fafo[fi] foffs[faff[fi]]
+  end
+
+  // Patch trap vector address fixup if @isr trampoline was emitted
+  if rv.trap_fix_off >= 0
+    rv64_patch_auipc_addi code rv.trap_fix_off rv.rt_trap_off
   end
 
   // Patch .rodata address fixups (rodata starts at align16(code_len))

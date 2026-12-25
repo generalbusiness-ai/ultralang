@@ -64,6 +64,8 @@ struct _Cm4Ctx
   h_crc32: i64
   h_strlen: i64
   h_exit: i64
+  vec_entries: i64
+  default_isr_off: i64
 end
 
 fn _cm4_set_err (err:bytes, msg, len) -> i64 effects(read,write,alloc)
@@ -262,11 +264,16 @@ end
 fn _cm4_emit_start (cm:_Cm4Ctx, u:UltraEnv) effects(read,write,alloc)
   code:bytes = cm.code
   bp:BoardProfile = cm.bp
-  // Vector table (2 words = 8 bytes)
+  ve = cm.vec_entries
+  reset_off = ve << 2
+  // Vector table: [0] = initial MSP, [1] = Reset_Handler | 1, [2..ve-1] = ISR slots
   t2_u32_le code bp.sp_init
-  t2_u32_le code (bp.flash_base + 9)
+  t2_u32_le code (bp.flash_base + reset_off + 1)
+  for vi in 2..ve
+    t2_u32_le code 0
+  end
 
-  // Reset_Handler (_start) at offset 8:
+  // Reset_Handler (_start) at offset `reset_off`:
   // 1. Board-specific UART TX init
   if bp.uart_kind == (UART_KIND_CMSDK)
     t2_mov_imm32 code (T2_R0) bp.uart_base
@@ -304,6 +311,11 @@ fn _cm4_emit_start (cm:_Cm4Ctx, u:UltraEnv) effects(read,write,alloc)
     t2_bcc_w code (T2_CC_CC) (lp - ((bytes_len code) + 4))
   end
 
+  // Enable Cortex-M interrupts (PRIMASK = 0) when vector table has ISR handlers
+  if ve > 2
+    t2_cpsie_i code
+  end
+
   // 4. Call user `main()` -> exit code in r0
   main_fid = map_get_i64 u.fn_map "main" 4 (-1)
   _cm4_emit_call cm main_fid
@@ -321,6 +333,12 @@ fn _cm4_emit_start (cm:_Cm4Ctx, u:UltraEnv) effects(read,write,alloc)
   end
   hang = bytes_len code
   t2_b_w code (hang - ((bytes_len code) + 4))
+
+  // Default empty ISR stub for unpopulated vector slots (2 bytes: bx lr)
+  if ve > 2
+    cm.default_isr_off = bytes_len code
+    t2_bx code (T2_LR)
+  end
 end
 
 // --- On-demand Thumb-2 runtime helpers ---
@@ -1155,6 +1173,28 @@ fn ultra_emit_cortex_m4_board (u:UltraEnv, board_id, out_elf:bytes, err:bytes) -
   cm = alloc _Cm4Ctx
   cm.bp = bp
   cm.code = bytes_new 2048
+  // Determine Cortex-M vector table size: 2 entries if no @isr, else >= 16 entries
+  max_vec = -1
+  if u.fn_isr_vec != 0
+    fisr_m:vec = u.fn_isr_vec
+    nf_m = vec_len fisr_m
+    for fi_m in 0..(u.fn_count)
+      if fi_m < nf_m
+        iv_m = fisr_m[fi_m]
+        if iv_m == 107; iv_m = 15; end
+        if iv_m >= 2 && iv_m < 80 && iv_m > max_vec
+          max_vec = iv_m
+        end
+      end
+    end
+  end
+  ve_cnt = 2
+  if max_vec >= 16
+    ve_cnt = max_vec + 1
+  elif max_vec >= 0
+    ve_cnt = 16
+  end
+  cm.vec_entries = ve_cnt
   cm.call_sites = vec_new 32
   cm.call_targets = vec_new 32
   cm.str_sites = vec_new 16
@@ -1206,6 +1246,27 @@ fn ultra_emit_cortex_m4_board (u:UltraEnv, board_id, out_elf:bytes, err:bytes) -
     t2_patch_bl cm.code site tgt
   end
 
+  // 4b. Patch Cortex-M vector table slots [2..vec_entries-1] when @isr handlers exist
+  if cm.vec_entries > 2
+    def_addr = bp.flash_base + cm.default_isr_off + 1
+    for vi_p in 2..(cm.vec_entries)
+      t2_patch_u32_le cm.code (vi_p << 2) def_addr
+    end
+    if u.fn_isr_vec != 0
+      fisr_p:vec = u.fn_isr_vec
+      nf_p = vec_len fisr_p
+      for fi_p in 0..(u.fn_count)
+        if fi_p < nf_p && live_fn[fi_p] != 0
+          iv_p = fisr_p[fi_p]
+          if iv_p == 107; iv_p = 15; end
+          if iv_p >= 2 && iv_p < cm.vec_entries
+            t2_patch_u32_le cm.code (iv_p << 2) (bp.flash_base + fn_offs[fi_p] + 1)
+          end
+        end
+      end
+    end
+  end
+
   // 5. Append .rodata (strings + 32-bit const tables, 4-byte aligned)
   while ((bytes_len cm.code) & 3) != 0; bytes_push_u8 cm.code 0; end
   sv:vec = u.str_off
@@ -1252,8 +1313,9 @@ fn ultra_emit_cortex_m4_board (u:UltraEnv, board_id, out_elf:bytes, err:bytes) -
     _cm4_patch_addr32 cm.code pos rd (bp.flash_base + const_offs[cid])
   end
 
-  // 7. Wrap in bare-metal ARM ELF32 (e_machine = EM_ARM = 40, e_entry = flash_base + 9)
-  elf32_build_arm_bare out_elf cm.code bp.flash_base (bp.flash_base + 9)
+  // 7. Wrap in bare-metal ARM ELF32 (e_machine = EM_ARM = 40, e_entry = flash_base + vec_bytes + 1)
+  entry_addr = bp.flash_base + (cm.vec_entries << 2) + 1
+  elf32_build_arm_bare out_elf cm.code bp.flash_base entry_addr
   return 1
 end
 

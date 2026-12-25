@@ -1,0 +1,97 @@
+// Bare-metal MCU interrupt & ISR tests (`@isr <vector>`):
+// Verifies `@isr` annotation parsing, DCE root preservation, Cortex-M full
+// vector table patching (SysTick=15 + external IRQ N=16+N), RV32 `mtvec`
+// trap trampoline + `mret` emission, and fail-closed validation on invalid
+// vector names or non-zero-arity ISR handlers.
+
+use compiler/ir
+use compiler/boards
+use compiler/cortex_m4_bare
+use compiler/riscv32_bare
+use binfmt/thumb2
+
+test isr_annotation_cortex_m4_vector_table_and_dce_preservation
+  src = bytes_new 1024
+  bytes_push src "reg ticks 0\n"
+  bytes_push src "reg ext_hits 0\n"
+  bytes_push src "@isr systick\n"
+  bytes_push src "fn on_systick () -> i64 effects(read, write, state)\n"
+  bytes_push src "  reg_set ticks ((reg_get ticks) + 1)\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "end\n"
+  bytes_push src "@isr irq 4\n"
+  bytes_push src "fn on_ext4 () -> i64 effects(read, write, state)\n"
+  bytes_push src "  reg_set ext_hits ((reg_get ext_hits) + 1)\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "end\n"
+  bytes_push src "fn main () -> i64 effects(read, state)\n"
+  bytes_push src "  return reg_get ticks\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+
+  // Verify DCE preserves BOTH @isr handlers even though main() never calls them directly
+  live:vec = ultra_opt_dce u 0
+  assert_eq live[0] 1
+  assert_eq live[1] 1
+  assert_eq live[2] 1
+
+  // Emit Cortex-M4 ELF32: max_vec = 16 + 4 = 20 -> 21 vector entries (84 B)
+  // Reset_Handler = 0x00000000 + 84 + 1 = 85; slot 15 (SysTick) and slot 20 (IRQ4) patched!
+  elf = bytes_new 4096
+  err = bytes_new 256
+  assert_eq (ultra_emit_cortex_m4_mps2 u elf err) 1
+  assert_eq (elf32_validate_arm_bare elf 0) 1
+  ep = bytes_ptr elf
+  assert_eq (ptr_read_u32 ep 84) 0x20010000
+  assert_eq (ptr_read_u32 ep 88) 85
+  systick_vec = ptr_read_u32 ep (84 + 15 * 4)
+  irq4_vec = ptr_read_u32 ep (84 + 20 * 4)
+  def_vec = ptr_read_u32 ep (84 + 2 * 4)
+  assert_eq ((systick_vec & 1) != 0) 1
+  assert_eq ((irq4_vec & 1) != 0) 1
+  assert_eq (systick_vec != def_vec) 1
+  assert_eq (irq4_vec != def_vec) 1
+  assert_eq (systick_vec != irq4_vec) 1
+end
+
+test isr_annotation_riscv32_trap_vector_and_mret
+  src = bytes_new 1024
+  bytes_push src "reg ticks 0\n"
+  bytes_push src "@isr timer\n"
+  bytes_push src "fn on_timer () -> i64 effects(read, write, state)\n"
+  bytes_push src "  reg_set ticks ((reg_get ticks) + 1)\n"
+  bytes_push src "  return 0\n"
+  bytes_push src "end\n"
+  bytes_push src "fn main () -> i64 effects(read, state)\n"
+  bytes_push src "  return reg_get ticks\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  live:vec = ultra_opt_dce u 0
+  assert_eq live[0] 1
+  assert_eq live[1] 1
+
+  elf = bytes_new 4096
+  err = bytes_new 256
+  assert_eq (ultra_emit_riscv32_virt u elf err) 1
+  assert_eq (elf32_validate_riscv32_bare elf 0x80000000) 1
+  // Verify MRET instruction (0x30200073 LE = 73 00 20 30) is emitted in the trap trampoline
+  mret_pat = bytes_new 4
+  bytes_push_u8 mret_pat 0x73; bytes_push_u8 mret_pat 0x00; bytes_push_u8 mret_pat 0x20; bytes_push_u8 mret_pat 0x30
+  assert_eq ((mem_find (bytes_ptr elf) (bytes_len elf) (bytes_ptr mret_pat) 4) >= 0) 1
+end
+
+test isr_annotation_fail_closed_validation
+  // 1. Non-zero-arity @isr handler rejected
+  u1:UltraEnv = ultra_new
+  s1 = "@isr systick\nfn bad (x: i64) -> i64 effects(pure)\n  return x\nend\nfn main () -> i64 effects(pure)\n  return 0\nend\n"
+  assert_eq (ultra_compile u1 s1 (str_len s1)) 0
+
+  // 2. Invalid vector name rejected
+  u2:UltraEnv = ultra_new
+  s2 = "@isr bogus_vec\nfn bad () -> i64 effects(pure)\n  return 0\nend\nfn main () -> i64 effects(pure)\n  return 0\nend\n"
+  assert_eq (ultra_compile u2 s2 (str_len s2)) 0
+end
