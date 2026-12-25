@@ -1,0 +1,383 @@
+// UltraLang UI Toolkit — Live In-App Hover Devtools Inspector Overlay (`lib/ui/inspect/devtools.ultra`, G14a)
+//
+// Pure headless UltraLang (zero OS FFI, wasm32-safe):
+//   - Strictly `0 B/frame` when disabled (instant early-out, zero marks, bit-exact untouched BLAKE3)
+//   - Deepest/topmost hit-picking across `UiShown` + `UiDecl` + `UiStyleTable` + `UiSemLog`
+//     (`effects(read,write)` -> 0 allocations per pick & HUD format!)
+//   - Draws content highlight, 1px outline, padding bands, and viewport-clamped 2-line HUD
+//     (node kind, semantic role, `style_id`, `UiId`, bounds, padding, focus order, frame allocs)
+//     onto `UiScene.marks` (works identically across SW, Metal, Vulkan, WebGPU, and headless tests).
+
+use ui/core
+use ui/sem
+use ui/app/scene
+
+const UI_INSP_HUD_CAP = 128
+
+struct UiDevtoolsInspector
+  enabled:          i64
+  locked:           i64
+  has_ptr:          i64
+  ptr_x_fp:         i64
+  ptr_y_fp:         i64
+  // Last picked node metadata (updated with 0 allocs)
+  hit_node:         i64   // index in UiShown (-1 if none)
+  hit_ui_id:        i64
+  hit_kind:         i64   // UI_NODE_*
+  hit_style_id:     i64
+  hit_x_fp:         i64
+  hit_y_fp:         i64
+  hit_w_fp:         i64
+  hit_h_fp:         i64
+  hit_pad_l_fp:     i64
+  hit_pad_t_fp:     i64
+  hit_pad_r_fp:     i64
+  hit_pad_b_fp:     i64
+  hit_sem_ix:       i64   // index in UiSemLog (-1 if none)
+  hit_sem_role:     i64   // UI_SEM_ROLE_*
+  hit_sem_flags:    i64   // UI_SEM_FLAG_*
+  hit_focus_order:  i64
+  last_frame_nodes: i64
+  last_frame_allocs: i64
+  // Pre-allocated scratch HUD line buffers (0 B/frame warm)
+  line1_buf:        bytes
+  line2_buf:        bytes
+  line1_len:        i64
+  line2_len:        i64
+end
+
+fn ui_inspector_new () -> UiDevtoolsInspector effects(read,write,alloc)
+  in = alloc UiDevtoolsInspector
+  in.enabled = 0; in.locked = 0; in.has_ptr = 0
+  in.ptr_x_fp = 0; in.ptr_y_fp = 0
+  in.hit_node = -1; in.hit_ui_id = 0; in.hit_kind = 0; in.hit_style_id = 0
+  in.hit_x_fp = 0; in.hit_y_fp = 0; in.hit_w_fp = 0; in.hit_h_fp = 0
+  in.hit_pad_l_fp = 0; in.hit_pad_t_fp = 0; in.hit_pad_r_fp = 0; in.hit_pad_b_fp = 0
+  in.hit_sem_ix = -1; in.hit_sem_role = UI_SEM_ROLE_NONE; in.hit_sem_flags = 0; in.hit_focus_order = 0
+  in.last_frame_nodes = 0; in.last_frame_allocs = 0
+  in.line1_buf = bytes_new UI_INSP_HUD_CAP
+  in.line2_buf = bytes_new UI_INSP_HUD_CAP
+  for i in 0..UI_INSP_HUD_CAP
+    bytes_push_u8 in.line1_buf 0
+    bytes_push_u8 in.line2_buf 0
+  end
+  in.line1_len = 0
+  in.line2_len = 0
+  return in
+end
+
+fn ui_inspector_set_enabled (in: UiDevtoolsInspector, on: i64) -> i64 effects(read,write)
+  if in == 0; return 0; end
+  in.enabled = if on != 0 then 1 else 0 end
+  if in.enabled == 0
+    in.locked = 0
+    in.hit_node = -1
+  end
+  return in.enabled
+end
+
+fn ui_inspector_toggle (in: UiDevtoolsInspector) -> i64 effects(read,write)
+  if in == 0; return 0; end
+  return ui_inspector_set_enabled in (if in.enabled != 0 then 0 else 1 end)
+end
+
+fn ui_inspector_set_locked (in: UiDevtoolsInspector, locked: i64) -> i64 effects(read,write)
+  if in == 0; return 0; end
+  in.locked = if locked != 0 then 1 else 0 end
+  return in.locked
+end
+
+fn ui_inspector_set_pointer_px (in: UiDevtoolsInspector, x_px: i64, y_px: i64) -> i64 effects(read,write)
+  if in == 0; return 0; end
+  in.has_ptr = 1
+  in.ptr_x_fp = ui_pt x_px
+  in.ptr_y_fp = ui_pt y_px
+  return 1
+end
+
+fn __insp_kind_name (kind: i64) -> ptr effects(read)
+  if kind == UI_NODE_COL;    return "col"; end
+  if kind == UI_NODE_ROW;    return "row"; end
+  if kind == UI_NODE_STACK;  return "stack"; end
+  if kind == UI_NODE_SCROLL; return "scroll"; end
+  if kind == UI_NODE_GRID;   return "grid"; end
+  if kind == UI_NODE_RECT;   return "rect"; end
+  if kind == UI_NODE_TEXT;   return "text"; end
+  if kind == UI_NODE_BUTTON; return "button"; end
+  if kind == UI_NODE_SPACER; return "spacer"; end
+  return "node"
+end
+
+fn __insp_sem_role_name (role: i64) -> ptr effects(read)
+  if role == UI_SEM_ROLE_WINDOW;      return "window"; end
+  if role == UI_SEM_ROLE_GROUP;       return "group"; end
+  if role == UI_SEM_ROLE_BUTTON;      return "button"; end
+  if role == UI_SEM_ROLE_CHECKBOX;    return "checkbox"; end
+  if role == UI_SEM_ROLE_RADIO;       return "radio"; end
+  if role == UI_SEM_ROLE_SWITCH;      return "switch"; end
+  if role == UI_SEM_ROLE_SLIDER;      return "slider"; end
+  if role == UI_SEM_ROLE_TEXT_FIELD;  return "text_field"; end
+  if role == UI_SEM_ROLE_STATIC_TEXT; return "static_text"; end
+  if role == UI_SEM_ROLE_HEADING;     return "heading"; end
+  if role == UI_SEM_ROLE_LIST;        return "list"; end
+  if role == UI_SEM_ROLE_LIST_ITEM;   return "list_item"; end
+  if role == UI_SEM_ROLE_TAB_LIST;    return "tab_list"; end
+  if role == UI_SEM_ROLE_TAB;         return "tab"; end
+  if role == UI_SEM_ROLE_DIALOG;      return "dialog"; end
+  if role == UI_SEM_ROLE_MENU;        return "menu"; end
+  if role == UI_SEM_ROLE_MENU_ITEM;   return "menu_item"; end
+  if role == UI_SEM_ROLE_PROGRESS;    return "progress"; end
+  return "none"
+end
+
+// Zero-alloc fixed-buffer writers (`effects(read,write)`) for HUD formatting
+fn __insp_put_u8 (bp: i64, pos: i64, ch: i64) -> i64 effects(write)
+  if pos >= (UI_INSP_HUD_CAP - 1); return pos; end
+  ptr_write_u8 bp pos (ch & 255)
+  return pos + 1
+end
+
+fn __insp_put_cstr (bp: i64, pos_in: i64, s: ptr) -> i64 effects(read,write)
+  if s == 0; return pos_in; end
+  pos = pos_in
+  i = 0
+  while pos < (UI_INSP_HUD_CAP - 1)
+    ch = ptr_read_u8 s i
+    if ch == 0; break; end
+    ptr_write_u8 bp pos ch
+    pos += 1
+    i += 1
+  end
+  return pos
+end
+
+fn __insp_put_i64 (bp: i64, pos_in: i64, val: i64) -> i64 effects(read,write)
+  pos = pos_in
+  v = val
+  if v < 0
+    pos = __insp_put_u8 bp pos 45
+    v = 0 - v
+  end
+  if v == 0
+    return __insp_put_u8 bp pos 48
+  end
+  // Write digits reversed directly into bp[start..pos], then reverse in-place (0 allocs!)
+  start = pos
+  while v > 0 && pos < (UI_INSP_HUD_CAP - 1)
+    q = v / 10
+    d = v - q * 10
+    ptr_write_u8 bp pos (48 + d)
+    pos += 1
+    v = q
+  end
+  lo = start
+  hi = pos - 1
+  while lo < hi
+    a = ptr_read_u8 bp lo
+    b = ptr_read_u8 bp hi
+    ptr_write_u8 bp lo b
+    ptr_write_u8 bp hi a
+    lo += 1
+    hi -= 1
+  end
+  return pos
+end
+
+fn __insp_put_hex8 (bp: i64, pos_in: i64, val: i64) -> i64 effects(read,write)
+  hex = "0123456789abcdef"
+  pos = pos_in
+  sh = 28
+  while sh >= 0
+    nib = (val >> sh) & 15
+    pos = __insp_put_u8 bp pos (ptr_read_u8 hex nib)
+    sh -= 4
+  end
+  return pos
+end
+
+// Pick deepest/topmost visible node under `(px_fp, py_fp)` across `UiShown` + `UiDecl` + `UiSemLog`.
+// Strictly `effects(read,write)` -> 0 heap allocations!
+fn ui_inspector_pick (in: UiDevtoolsInspector, u: Ui, px_fp: i64, py_fp: i64) -> i64 effects(read,write)
+  if in == 0 || u == 0; return -1; end
+  d:UiDecl = u.decl
+  sw:UiShown = u.shown
+  st:UiStyleTable = u.styles
+  n = sw.count
+  in.last_frame_nodes = n
+  in.last_frame_allocs = u.frame_allocs
+
+  best = -1
+  best_ov = -1
+  best_area = 9223372036854775807
+
+  sx:vec = sw.x; sy:vec = sw.y; swv:vec = sw.w; shv:vec = sw.h
+  svis:vec = sw.visible; ssty:vec = sw.style_id
+  st_ov:vec = st.overlay
+
+  // Walk in reverse paint order: prefer overlay layer, then smallest area (deepest leaf)
+  i = n - 1
+  while i >= 0
+    if svis[i] != 0
+      rx = sx[i]; ry = sy[i]; rw = swv[i]; rh = shv[i]
+      if rw > 0 && rh > 0 && px_fp >= rx && px_fp <= (rx + rw) && py_fp >= ry && py_fp <= (ry + rh)
+        ov = st_ov[ssty[i]]
+        area = (rw >> 6) * (rh >> 6)
+        if best < 0 || ov > best_ov || (ov == best_ov && area <= best_area)
+          best = i
+          best_ov = ov
+          best_area = area
+        end
+      end
+    end
+    i -= 1
+  end
+
+  in.hit_node = best
+  if best < 0
+    in.hit_ui_id = 0; in.hit_kind = 0; in.hit_style_id = 0
+    in.hit_sem_ix = -1; in.hit_sem_role = UI_SEM_ROLE_NONE; in.hit_sem_flags = 0; in.hit_focus_order = 0
+    return -1
+  end
+
+  d_ids:vec = d.id; d_kinds:vec = d.kind
+  st_pl:vec = st.pad_l; st_pt:vec = st.pad_t; st_pr:vec = st.pad_r; st_pb:vec = st.pad_b
+  sid = ssty[best]
+  nid = d_ids[best]
+
+  in.hit_ui_id    = nid
+  in.hit_kind     = d_kinds[best]
+  in.hit_style_id = sid
+  in.hit_x_fp     = sx[best]
+  in.hit_y_fp     = sy[best]
+  in.hit_w_fp     = swv[best]
+  in.hit_h_fp     = shv[best]
+  in.hit_pad_l_fp = st_pl[sid]
+  in.hit_pad_t_fp = st_pt[sid]
+  in.hit_pad_r_fp = st_pr[sid]
+  in.hit_pad_b_fp = st_pb[sid]
+
+  in.hit_sem_ix = -1
+  in.hit_sem_role = UI_SEM_ROLE_NONE
+  in.hit_sem_flags = 0
+  in.hit_focus_order = 0
+  if u.sem != 0
+    sem:UiSemLog = u.sem
+    six = ui_sem_find sem nid
+    if six >= 0
+      roles:vec = sem.role; flags:vec = sem.flags; ford:vec = sem.focus_order
+      in.hit_sem_ix      = six
+      in.hit_sem_role    = roles[six]
+      in.hit_sem_flags   = flags[six]
+      in.hit_focus_order = ford[six]
+    end
+  end
+  return best
+end
+
+// Format the 2-line HUD into `in.line1_buf` & `in.line2_buf` with ZERO heap allocations!
+fn ui_inspector_format_hud (in: UiDevtoolsInspector) -> i64 effects(read,write)
+  if in == 0 || in.hit_node < 0
+    if in != 0; in.line1_len = 0; in.line2_len = 0; end
+    return 0
+  end
+  p1 = bytes_ptr in.line1_buf
+  p2 = bytes_ptr in.line2_buf
+
+  // Line 1: `<kind> [<sem_role>] sty=#<sid> id=<hex8>`
+  n1 = 0
+  n1 = __insp_put_cstr p1 n1 (__insp_kind_name in.hit_kind)
+  if in.hit_sem_role != UI_SEM_ROLE_NONE
+    n1 = __insp_put_cstr p1 n1 " ["
+    n1 = __insp_put_cstr p1 n1 (__insp_sem_role_name in.hit_sem_role)
+    n1 = __insp_put_cstr p1 n1 "]"
+  end
+  n1 = __insp_put_cstr p1 n1 " sty=#"
+  n1 = __insp_put_i64  p1 n1 in.hit_style_id
+  n1 = __insp_put_cstr p1 n1 " id="
+  n1 = __insp_put_hex8 p1 n1 in.hit_ui_id
+  ptr_write_u8 p1 n1 0
+  in.line1_len = n1
+
+  // Line 2: `<x>,<y> <w>x<h> pad=<l>,<t> f=<focus> a=<allocs>`
+  n2 = 0
+  n2 = __insp_put_i64  p2 n2 (ui_pt_to_px in.hit_x_fp)
+  n2 = __insp_put_u8   p2 n2 44
+  n2 = __insp_put_i64  p2 n2 (ui_pt_to_px in.hit_y_fp)
+  n2 = __insp_put_u8   p2 n2 32
+  n2 = __insp_put_i64  p2 n2 (ui_pt_to_px in.hit_w_fp)
+  n2 = __insp_put_u8   p2 n2 120
+  n2 = __insp_put_i64  p2 n2 (ui_pt_to_px in.hit_h_fp)
+  n2 = __insp_put_cstr p2 n2 " pad="
+  n2 = __insp_put_i64  p2 n2 (ui_pt_to_px in.hit_pad_l_fp)
+  n2 = __insp_put_u8   p2 n2 44
+  n2 = __insp_put_i64  p2 n2 (ui_pt_to_px in.hit_pad_t_fp)
+  n2 = __insp_put_cstr p2 n2 " f="
+  n2 = __insp_put_i64  p2 n2 in.hit_focus_order
+  n2 = __insp_put_cstr p2 n2 " a="
+  n2 = __insp_put_i64  p2 n2 in.last_frame_allocs
+  ptr_write_u8 p2 n2 0
+  in.line2_len = n2
+  return 1
+end
+
+// Paint hover box highlight, padding guides, and 2-line HUD onto `sc.marks` (post `ui_scene_end_frame`).
+// When `in.enabled == 0`, returns 0 immediately -> strictly 0 B/frame & untouched BLAKE3!
+fn ui_inspector_paint_scene (in: UiDevtoolsInspector, sc: UiScene) -> i64 effects(read,write,alloc)
+  if in == 0 || in.enabled == 0 || sc == 0; return 0; end
+
+  if in.locked == 0
+    px = if in.has_ptr != 0 then in.ptr_x_fp else sc.ui.mouse_x end
+    py = if in.has_ptr != 0 then in.ptr_y_fp else sc.ui.mouse_y end
+    ui_inspector_pick in sc.ui px py
+  end
+  if in.hit_node < 0; return 0; end
+  ui_inspector_format_hud in
+
+  pm:UiPaintMarks = sc.marks
+  x = ui_pt_to_px in.hit_x_fp
+  y = ui_pt_to_px in.hit_y_fp
+  w = ui_pt_to_px in.hit_w_fp
+  h = ui_pt_to_px in.hit_h_fp
+  pl = ui_pt_to_px in.hit_pad_l_fp
+  pt = ui_pt_to_px in.hit_pad_t_fp
+  pr = ui_pt_to_px in.hit_pad_r_fp
+  pb = ui_pt_to_px in.hit_pad_b_fp
+
+  // 1. Translucent blue box highlight
+  ui_paint_rect pm x y w h 0 (ui_rgba 59 130 246 72)
+
+  // 2. Translucent green padding bands (when padding > 0)
+  if pt > 0 && pt < h; ui_paint_rect pm x y w pt 0 (ui_rgba 34 197 94 72); end
+  if pb > 0 && pb < h; ui_paint_rect pm x (y + h - pb) w pb 0 (ui_rgba 34 197 94 72); end
+  if pl > 0 && pl < w; ui_paint_rect pm x y pl h 0 (ui_rgba 34 197 94 72); end
+  if pr > 0 && pr < w; ui_paint_rect pm (x + w - pr) y pr h 0 (ui_rgba 34 197 94 72); end
+
+  // 3. Crisp 1px cyan outline
+  border_c = ui_rgba 56 189 248 235
+  if w > 0 && h > 0
+    ui_paint_rect pm x y w 1 0 border_c
+    ui_paint_rect pm x (y + h - 1) w 1 0 border_c
+    ui_paint_rect pm x y 1 h 0 border_c
+    ui_paint_rect pm (x + w - 1) y 1 h 0 border_c
+  end
+
+  // 4. Viewport-clamped 2-line dark HUD card (flips above/below hovered box)
+  max_ch = if in.line1_len >= in.line2_len then in.line1_len else in.line2_len end
+  hud_w = max_ch * 8 + 12
+  hud_h = 40
+  vp_w = ui_pt_to_px sc.ui.viewport_w
+  vp_h = ui_pt_to_px sc.ui.viewport_h
+  hx = x
+  hy = y + h + 4
+  if (hy + hud_h) > (vp_h - 4)
+    hy = y - hud_h - 4
+  end
+  if hy < 4; hy = 4; end
+  if (hx + hud_w) > (vp_w - 4); hx = vp_w - hud_w - 4; end
+  if hx < 4; hx = 4; end
+
+  ui_paint_rect pm hx hy hud_w hud_h 4 (ui_rgba 15 23 42 232)
+  ui_paint_text pm (hx + 6) (hy + 4) (bytes_ptr in.line1_buf) in.line1_len (ui_rgba 125 211 252 255)
+  ui_paint_text pm (hx + 6) (hy + 20) (bytes_ptr in.line2_buf) in.line2_len (ui_rgba 241 245 249 255)
+  return 1
+end

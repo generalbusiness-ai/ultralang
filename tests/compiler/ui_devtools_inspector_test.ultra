@@ -1,0 +1,121 @@
+// Compiler/UI Test: Live In-App Hover Devtools Inspector Overlay (`lib/ui/inspect/devtools.ultra`, G14a)
+// Verifies:
+//   1. Strictly 0 B/frame and bit-exact untouched BLAKE3 when disabled (`enabled == 0`)
+//   2. Compiler-proven zero-alloc `ui_inspector_pick` & `ui_inspector_format_hud` (`effects(read,write)`)
+//   3. Deepest-leaf picking, UiId / style_id / sem-role resolution, HUD rendering on `UiScene.marks`,
+//      and click-lock freezing when enabled (`enabled == 1`).
+
+use ui/facade
+use ui/inspect/devtools
+
+fn __hot_pick_and_format (insp: UiDevtoolsInspector, u: Ui, px_fp: i64, py_fp: i64) -> i64 effects(read,write)
+  hits = 0
+  for i in 0..100
+    if (ui_inspector_pick insp u px_fp py_fp) >= 0
+      ui_inspector_format_hud insp
+      hits += 1
+    end
+  end
+  return hits
+end
+
+fn __render_sample (sc: UiScene, it0: bytes) -> i64 effects(read,write,alloc,trap)
+  ui_scene_begin_frame sc
+  sc_vbox_fill sc "root" (sc_style_pad_gap sc 12 8)
+    sc_text sc "hdr" "Inspector Demo"
+    sc_checkbox_item sc 0 it0 1 10
+    sc_btn_primary sc "save" "Save" 42
+  sc_vbox_end sc
+  ui_scene_end_frame sc
+  return 0
+end
+
+test ui_inspector_disabled_is_zero_alloc_and_bit_exact
+  sc_plain = ui_scene_new 360 200
+  sc_insp  = ui_scene_new 360 200
+  insp     = ui_inspector_new
+  it0      = sc_bytes "Keep zero alloc"
+
+  assert_eq insp.enabled 0
+  warm_allocs = 0
+  for f in 0..32
+    __render_sample sc_plain it0
+    ui_scene_render_sw sc_plain
+
+    __render_sample sc_insp it0
+    assert_eq (ui_inspector_paint_scene insp sc_insp) 0
+    assert_eq sc_insp.marks.count 0
+    ui_scene_render_sw sc_insp
+
+    if f >= 2; warm_allocs += sc_insp.ui.frame_allocs; end
+  end
+  assert_eq warm_allocs 0
+
+  h1:bytes = ui_scene_checksum_hex sc_plain
+  h2:bytes = ui_scene_checksum_hex sc_insp
+  assert_eq (bytes_len h1) (bytes_len h2)
+  assert_eq (mem_eq (bytes_ptr h1) (bytes_ptr h2) (bytes_len h1)) 1
+end
+
+test ui_inspector_enabled_picks_button_renders_hud_and_locks
+  sc = ui_scene_new 360 200
+  insp = ui_inspector_new
+  it0 = sc_bytes "Check item"
+
+  // Baseline un-inspected render + locate the "Save" button center
+  __render_sample sc it0
+  ui_scene_render_sw sc
+  h_off:bytes = ui_scene_checksum_hex sc
+
+  sh:UiShown = sc.ui.shown
+  sk:vec = sh.kind; smt:vec = sh.msg_tag
+  sx:vec = sh.x; sy:vec = sh.y; sw:vec = sh.w; shv:vec = sh.h
+  bx_px = 0; by_px = 0
+  for i in 0..(sh.count)
+    if sk[i] == UI_NODE_BUTTON && smt[i] == 42
+      bx_px = ui_pt_to_px (sx[i] + (sw[i] >> 1))
+      by_px = ui_pt_to_px (sy[i] + (shv[i] >> 1))
+      break
+    end
+  end
+  assert (bx_px > 0 && by_px > 0)
+
+  // Compiler-proven 0-alloc pick + HUD format loop
+  assert_eq (__hot_pick_and_format insp sc.ui (ui_pt bx_px) (ui_pt by_px)) 100
+  assert_eq insp.hit_kind UI_NODE_BUTTON
+  assert_eq insp.hit_sem_role UI_SEM_ROLE_BUTTON
+  assert (insp.hit_ui_id != 0)
+  assert (insp.hit_style_id >= 0)
+  assert (insp.hit_focus_order >= 1)
+  assert (insp.line1_len >= 20)
+  assert (insp.line2_len >= 16)
+  // Line 1 starts with "button [button]"
+  assert_eq (mem_eq (bytes_ptr insp.line1_buf) "button [button]" 15) 1
+
+  // Enable inspector, hover button, paint overlay onto sc.marks, and render!
+  assert_eq (ui_inspector_toggle insp) 1
+  ui_inspector_set_pointer_px insp bx_px by_px
+  __render_sample sc it0
+  assert_eq (ui_inspector_paint_scene insp sc) 1
+  assert (sc.marks.count >= 8)
+  ui_scene_render_sw sc
+  h_on:bytes = ui_scene_checksum_hex sc
+  // Overlay visibly modified pixels
+  assert_eq (mem_eq (bytes_ptr h_off) (bytes_ptr h_on) (bytes_len h_off)) 0
+
+  // Lock inspector -> moving pointer to empty corner keeps inspecting the button!
+  saved_id = insp.hit_ui_id
+  ui_inspector_set_locked insp 1
+  ui_inspector_set_pointer_px insp 355 195
+  __render_sample sc it0
+  assert_eq (ui_inspector_paint_scene insp sc) 1
+  assert_eq insp.hit_ui_id saved_id
+
+  // Disable inspector -> returns to bit-exact original BLAKE3!
+  assert_eq (ui_inspector_toggle insp) 0
+  __render_sample sc it0
+  assert_eq (ui_inspector_paint_scene insp sc) 0
+  ui_scene_render_sw sc
+  h_back:bytes = ui_scene_checksum_hex sc
+  assert_eq (mem_eq (bytes_ptr h_off) (bytes_ptr h_back) (bytes_len h_off)) 1
+end
