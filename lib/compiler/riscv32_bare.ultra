@@ -20,6 +20,7 @@
 
 use ./ir
 use ./lifetime
+use ./boards
 use binfmt/riscv64
 
 fn RV32_LOAD_ADDR () -> i64 effects(pure)
@@ -39,6 +40,7 @@ fn RV32_TEST_FINISHER () -> i64 effects(pure)
 end
 
 struct _URv32
+  bp: BoardProfile
   code: i64
   data: i64
   const_doff: i64
@@ -496,10 +498,17 @@ end
 fn _rv32_emit_start_and_rt (u:UltraEnv, rv:_URv32, main_fid) effects(read,write,alloc)
   code:bytes = rv.code
   data:bytes = rv.data
+  bp:BoardProfile = rv.bp
 
-  // --- _start at 0x80000000 ---
-  _rv32_mov_imm32 code (RV_SP) (RV32_STACK_TOP)
-  rv64_mv code (RV_S11) (RV_SP)
+  // --- _start at bp.flash_base ---
+  _rv32_mov_imm32 code (RV_SP) bp.sp_init
+  _rv32_mov_imm32 code (RV_S11) bp.sram_base
+  // Board-specific UART init (SiFive FE310 TXCTRL @ 8 = 1)
+  if rv.need_uart != 0 && bp.uart_kind == (UART_KIND_SIFIVE)
+    _rv32_mov_imm32 code (RV_T0) bp.uart_base
+    rv64_addi code (RV_T1) (RV_ZERO) 1
+    rv64_sw code (RV_T1) (RV_T0) 8
+  end
   // Initialize static `reg` bank in SRAM [s11 + r*4]
   rn:bytes = u.reg_names
   rno:vec = u.reg_name_off
@@ -521,20 +530,22 @@ fn _rv32_emit_start_and_rt (u:UltraEnv, rv:_URv32, main_fid) effects(read,write,
   // Call main() -> exit(a0)
   _rv32_emit_call rv main_fid
 
-  // --- -1: __rt_exit(a0=code) via SiFive Test Finisher at 0x00100000 ---
+  // --- -1: __rt_exit(a0=code) (SiFive Test Finisher or bare-metal spin halt) ---
   rv.rt_exit_off = bytes_len code
-  _rv32_mov_imm32 code (RV_T0) (RV32_TEST_FINISHER)
-  j_nz = bytes_len code
-  rv64_bne code (RV_A0) (RV_ZERO) 0
-  _rv32_mov_imm32 code (RV_T1) 0x5555
-  j_do_fin = bytes_len code
-  rv64_j code 0
-  rv64_patch_branch code j_nz (bytes_len code)
-  rv64_slli code (RV_T1) (RV_A0) 16
-  _rv32_mov_imm32 code (RV_T2) 0x3333
-  rv64_or code (RV_T1) (RV_T1) (RV_T2)
-  rv64_patch_jal code j_do_fin (bytes_len code)
-  rv64_sw code (RV_T1) (RV_T0) 0
+  if bp.exit_kind == (EXIT_KIND_SIFIVE_TEST)
+    _rv32_mov_imm32 code (RV_T0) bp.exit_base
+    j_nz = bytes_len code
+    rv64_bne code (RV_A0) (RV_ZERO) 0
+    _rv32_mov_imm32 code (RV_T1) 0x5555
+    j_do_fin = bytes_len code
+    rv64_j code 0
+    rv64_patch_branch code j_nz (bytes_len code)
+    rv64_slli code (RV_T1) (RV_A0) 16
+    _rv32_mov_imm32 code (RV_T2) 0x3333
+    rv64_or code (RV_T1) (RV_T1) (RV_T2)
+    rv64_patch_jal code j_do_fin (bytes_len code)
+    rv64_sw code (RV_T1) (RV_T0) 0
+  end
   // Spin forever if hardware doesn't power off immediately
   halt_off = bytes_len code
   rv64_j code 0
@@ -548,15 +559,34 @@ fn _rv32_emit_start_and_rt (u:UltraEnv, rv:_URv32, main_fid) effects(read,write,
     rv64_beq code (RV_A0) (RV_ZERO) 0
     j_uw_done2 = bytes_len code
     rv64_bge code (RV_ZERO) (RV_A1) 0
-    _rv32_mov_imm32 code (RV_T0) (RV32_UART0_BASE)
+    _rv32_mov_imm32 code (RV_T0) bp.uart_base
     lp_uw = bytes_len code
-    // Poll NS16550A LSR[5] (THRE)
-    lp_wait = bytes_len code
-    rv64_lbu code (RV_T1) (RV_T0) 5
-    rv64_andi code (RV_T1) (RV_T1) 0x20
-    rv64_beq code (RV_T1) (RV_ZERO) (lp_wait - (bytes_len code))
-    rv64_lbu code (RV_T2) (RV_A0) 0
-    rv64_sb code (RV_T2) (RV_T0) 0
+    if bp.uart_kind == (UART_KIND_SIFIVE)
+      // SiFive UART0: poll TXDATA @ 0 bit 31 (< 0 means FULL), write byte to TXDATA @ 0
+      lp_wait_s = bytes_len code
+      rv64_lw code (RV_T1) (RV_T0) 0
+      rv64_blt code (RV_T1) (RV_ZERO) (lp_wait_s - (bytes_len code))
+      rv64_lbu code (RV_T2) (RV_A0) 0
+      rv64_sw code (RV_T2) (RV_T0) 0
+    elif bp.uart_kind == (UART_KIND_ESP32C3)
+      // ESP32-C3 UART0: poll STATUS @ 0x1C bits 16..23 (TXFIFO_CNT < 126), write FIFO @ 0
+      rv64_addi code (RV_T4) (RV_ZERO) 126
+      lp_wait_e = bytes_len code
+      rv64_lw code (RV_T1) (RV_T0) 28
+      rv64_srli code (RV_T1) (RV_T1) 16
+      rv64_andi code (RV_T1) (RV_T1) 0xFF
+      rv64_bge code (RV_T1) (RV_T4) (lp_wait_e - (bytes_len code))
+      rv64_lbu code (RV_T2) (RV_A0) 0
+      rv64_sw code (RV_T2) (RV_T0) 0
+    else
+      // NS16550A: poll LSR @ 5 bit 5 (THRE), write THR @ 0
+      lp_wait = bytes_len code
+      rv64_lbu code (RV_T1) (RV_T0) 5
+      rv64_andi code (RV_T1) (RV_T1) 0x20
+      rv64_beq code (RV_T1) (RV_ZERO) (lp_wait - (bytes_len code))
+      rv64_lbu code (RV_T2) (RV_A0) 0
+      rv64_sb code (RV_T2) (RV_T0) 0
+    end
     rv64_addi code (RV_A0) (RV_A0) 1
     rv64_addi code (RV_A1) (RV_A1) (-1)
     rv64_bne code (RV_A1) (RV_ZERO) (lp_uw - (bytes_len code))
@@ -1386,9 +1416,14 @@ end
 // 6. Top-Level Bare-Metal RISC-V 32-bit ELF32 Emitter Entrypoints
 // =============================================================================
 
-fn ultra_emit_riscv32_virt (u:UltraEnv, out:bytes, err:bytes) -> i64 effects(read,write,alloc)
+fn ultra_emit_riscv32_board (u:UltraEnv, board_id, out:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  bp:BoardProfile = board_profile_for board_id
+  if bp.target_id != 14
+    return _rv32_set_err err "riscv32-virt: board profile is not a RISC-V 32 board" 52
+  end
   live_fn:vec = ultra_opt_dce u 0
   rv = alloc _URv32
+  rv.bp = bp
   rv.code = bytes_new 2048
   rv.data = bytes_new 512
   rv.const_doff = vec_new 16
@@ -1494,11 +1529,15 @@ fn ultra_emit_riscv32_virt (u:UltraEnv, out:bytes, err:bytes) -> i64 effects(rea
   end
 
   // Wrap in standalone bare-metal ELF32 and self-validate
-  sz = elf32_build_riscv32_bare code data (RV32_LOAD_ADDR) out
-  if sz <= 0 || (elf32_validate_riscv32_bare out (RV32_LOAD_ADDR)) == 0
+  sz = elf32_build_riscv32_bare code data bp.flash_base out
+  if sz <= 0 || (elf32_validate_riscv32_bare out bp.flash_base) == 0
     return _rv32_set_err err "riscv32-virt: ELF32 validation failed" 37
   end
   return 1
+end
+
+fn ultra_emit_riscv32_virt (u:UltraEnv, out:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  return ultra_emit_riscv32_board u (BOARD_RV32_VIRT) out err
 end
 
 fn ultra_emit_riscv32_virt_bytes (u:UltraEnv) effects(read,write,alloc)

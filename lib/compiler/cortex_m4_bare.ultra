@@ -18,6 +18,7 @@
 
 use ./ir
 use ./lifetime
+use ./boards
 use binfmt/thumb2
 
 fn CM4_FLASH_BASE () -> i64 effects(pure)
@@ -37,6 +38,7 @@ fn CM4_SYSTICK_BASE () -> i64 effects(pure)
 end
 
 struct _Cm4Ctx
+  bp: BoardProfile
   code: bytes
   call_sites: vec
   call_targets: vec
@@ -259,20 +261,27 @@ end
 
 fn _cm4_emit_start (cm:_Cm4Ctx, u:UltraEnv) effects(read,write,alloc)
   code:bytes = cm.code
+  bp:BoardProfile = cm.bp
   // Vector table (2 words = 8 bytes)
-  t2_u32_le code (CM4_SP_INIT)
-  t2_u32_le code ((CM4_FLASH_BASE) + 9)
+  t2_u32_le code bp.sp_init
+  t2_u32_le code (bp.flash_base + 9)
 
   // Reset_Handler (_start) at offset 8:
-  // 1. Initialize CMSDK UART0 (0x40004000): BAUDDIV=16, CTRL=1 (TX enable)
-  t2_mov_imm32 code (T2_R0) (CM4_UART0_BASE)
-  t2_movw code (T2_R1) 16
-  t2_str_imm12 code (T2_R1) (T2_R0) 16
-  t2_movw code (T2_R1) 1
-  t2_str_imm12 code (T2_R1) (T2_R0) 8
+  // 1. Board-specific UART TX init
+  if bp.uart_kind == (UART_KIND_CMSDK)
+    t2_mov_imm32 code (T2_R0) bp.uart_base
+    t2_movw code (T2_R1) 16
+    t2_str_imm12 code (T2_R1) (T2_R0) 16
+    t2_movw code (T2_R1) 1
+    t2_str_imm12 code (T2_R1) (T2_R0) 8
+  elif bp.uart_kind == (UART_KIND_STM32F4)
+    t2_mov_imm32 code (T2_R0) bp.uart_base
+    t2_movw code (T2_R1) 0x2008
+    t2_str_imm12 code (T2_R1) (T2_R0) 12
+  end
 
-  // 2. Initialize Cortex-M SysTick (0xE000E010): RVR=0x00FFFFFF, CVR=0, CSR=5
-  t2_mov_imm32 code (T2_R0) (CM4_SYSTICK_BASE)
+  // 2. Initialize Cortex-M SysTick (bp.timer_base = 0xE000E010): RVR=0x00FFFFFF, CVR=0, CSR=5
+  t2_mov_imm32 code (T2_R0) bp.timer_base
   t2_mov_imm32 code (T2_R1) 0x00FFFFFF
   t2_str_imm12 code (T2_R1) (T2_R0) 4
   t2_movw code (T2_R1) 0
@@ -280,8 +289,8 @@ fn _cm4_emit_start (cm:_Cm4Ctx, u:UltraEnv) effects(read,write,alloc)
   t2_movw code (T2_R1) 5
   t2_str_imm12 code (T2_R1) (T2_R0) 0
 
-  // 3. Static `reg` SRAM base in r11 = 0x20000000; zero reg slots if any
-  t2_mov_imm32 code (T2_R11) (CM4_SRAM_BASE)
+  // 3. Static `reg` SRAM base in r11 = bp.sram_base; zero reg slots if any
+  t2_mov_imm32 code (T2_R11) bp.sram_base
   n_regs = u.reg_count
   if n_regs > 0
     t2_mov_reg code (T2_R0) (T2_R11)
@@ -299,15 +308,17 @@ fn _cm4_emit_start (cm:_Cm4Ctx, u:UltraEnv) effects(read,write,alloc)
   main_fid = map_get_i64 u.fn_map "main" 4 (-1)
   _cm4_emit_call cm main_fid
 
-  // 5. Shared `_cm4_exit(r0 = code)` via ARM semihosting SYS_EXIT_EXTENDED (0x20)
+  // 5. Shared `_cm4_exit(r0 = code)` (ARM semihosting or bare-metal spin halt)
   cm.h_exit = bytes_len code
-  t2_subw code (T2_SP) (T2_SP) 8
-  t2_mov_imm32 code (T2_R1) 0x20026
-  t2_str_imm12 code (T2_R1) (T2_SP) 0
-  t2_str_imm12 code (T2_R0) (T2_SP) 4
-  t2_movw code (T2_R0) 0x20
-  t2_mov_reg code (T2_R1) (T2_SP)
-  t2_bkpt code 0xAB
+  if bp.exit_kind == (EXIT_KIND_SEMIHOSTING)
+    t2_subw code (T2_SP) (T2_SP) 8
+    t2_mov_imm32 code (T2_R1) 0x20026
+    t2_str_imm12 code (T2_R1) (T2_SP) 0
+    t2_str_imm12 code (T2_R0) (T2_SP) 4
+    t2_movw code (T2_R0) 0x20
+    t2_mov_reg code (T2_R1) (T2_SP)
+    t2_bkpt code 0xAB
+  end
   hang = bytes_len code
   t2_b_w code (hang - ((bytes_len code) + 4))
 end
@@ -316,6 +327,7 @@ end
 
 fn _cm4_emit_helpers (cm:_Cm4Ctx) effects(read,write,alloc)
   code:bytes = cm.code
+  bp:BoardProfile = cm.bp
 
   // -1: _cm4_write(r0=fd, r1=ptr, r2=len) -> r0=len
   if cm.need_write != 0
@@ -324,19 +336,48 @@ fn _cm4_emit_helpers (cm:_Cm4Ctx) effects(read,write,alloc)
     j_done = bytes_len code
     t2_bcc_w code (T2_CC_LE) 0
     t2_push_w code 0x0010
-    t2_mov_imm32 code (T2_R3) (CM4_UART0_BASE)
+    t2_mov_imm32 code (T2_R3) bp.uart_base
     t2_add_reg code (T2_R12) (T2_R1) (T2_R2)
-    t2_movw code (T2_R4) 1
-    poll = bytes_len code
-    t2_ldr_imm12 code (T2_R0) (T2_R3) 4
-    t2_and_reg code (T2_R0) (T2_R0) (T2_R4)
-    t2_cmp_imm8 code (T2_R0) 0
-    t2_bcc_w code (T2_CC_NE) (poll - ((bytes_len code) + 4))
-    t2_ldrb_imm12 code (T2_R0) (T2_R1) 0
-    t2_str_imm12 code (T2_R0) (T2_R3) 0
-    t2_addw code (T2_R1) (T2_R1) 1
-    t2_cmp_reg code (T2_R1) (T2_R12)
-    t2_bcc_w code (T2_CC_CC) (poll - ((bytes_len code) + 4))
+    if bp.uart_kind == (UART_KIND_STM32F4)
+      // STM32F4 USART: poll SR @ 0 bit 7 (TXE == 0x80), write DR @ 4
+      t2_movw code (T2_R4) 0x80
+      poll_s = bytes_len code
+      t2_ldr_imm12 code (T2_R0) (T2_R3) 0
+      t2_and_reg code (T2_R0) (T2_R0) (T2_R4)
+      t2_cmp_imm8 code (T2_R0) 0
+      t2_bcc_w code (T2_CC_EQ) (poll_s - ((bytes_len code) + 4))
+      t2_ldrb_imm12 code (T2_R0) (T2_R1) 0
+      t2_str_imm12 code (T2_R0) (T2_R3) 4
+      t2_addw code (T2_R1) (T2_R1) 1
+      t2_cmp_reg code (T2_R1) (T2_R12)
+      t2_bcc_w code (T2_CC_CC) (poll_s - ((bytes_len code) + 4))
+    elif bp.uart_kind == (UART_KIND_PL011)
+      // PL011 / Stellaris UART: poll FR @ 0x18 bit 5 (TXFF == 0x20), write DR @ 0
+      t2_movw code (T2_R4) 0x20
+      poll_p = bytes_len code
+      t2_ldr_imm12 code (T2_R0) (T2_R3) 24
+      t2_and_reg code (T2_R0) (T2_R0) (T2_R4)
+      t2_cmp_imm8 code (T2_R0) 0
+      t2_bcc_w code (T2_CC_NE) (poll_p - ((bytes_len code) + 4))
+      t2_ldrb_imm12 code (T2_R0) (T2_R1) 0
+      t2_str_imm12 code (T2_R0) (T2_R3) 0
+      t2_addw code (T2_R1) (T2_R1) 1
+      t2_cmp_reg code (T2_R1) (T2_R12)
+      t2_bcc_w code (T2_CC_CC) (poll_p - ((bytes_len code) + 4))
+    else
+      // CMSDK APB UART: poll STATE @ 4 bit 0 (TXFULL == 1), write DATA @ 0
+      t2_movw code (T2_R4) 1
+      poll = bytes_len code
+      t2_ldr_imm12 code (T2_R0) (T2_R3) 4
+      t2_and_reg code (T2_R0) (T2_R0) (T2_R4)
+      t2_cmp_imm8 code (T2_R0) 0
+      t2_bcc_w code (T2_CC_NE) (poll - ((bytes_len code) + 4))
+      t2_ldrb_imm12 code (T2_R0) (T2_R1) 0
+      t2_str_imm12 code (T2_R0) (T2_R3) 0
+      t2_addw code (T2_R1) (T2_R1) 1
+      t2_cmp_reg code (T2_R1) (T2_R12)
+      t2_bcc_w code (T2_CC_CC) (poll - ((bytes_len code) + 4))
+    end
     t2_pop_w code 0x0010
     t2_mov_reg code (T2_R0) (T2_R2)
     t2_bx code (T2_LR)
@@ -1060,12 +1101,17 @@ end
 
 // --- Top-level entrypoints ---
 
-fn ultra_emit_cortex_m4_mps2 (u:UltraEnv, out_elf:bytes, err:bytes) -> i64 effects(read,write,alloc)
+fn ultra_emit_cortex_m4_board (u:UltraEnv, board_id, out_elf:bytes, err:bytes) -> i64 effects(read,write,alloc)
   bytes_clear out_elf
   bytes_clear err
+  bp:BoardProfile = board_profile_for board_id
+  if bp.target_id != 15
+    return _cm4_set_err err "cortex-m4-mps2: board profile is not an ARM Cortex-M board" 58
+  end
   live_fn:vec = ultra_opt_dce u 0
 
   cm = alloc _Cm4Ctx
+  cm.bp = bp
   cm.code = bytes_new 2048
   cm.call_sites = vec_new 32
   cm.call_targets = vec_new 32
@@ -1152,7 +1198,7 @@ fn ultra_emit_cortex_m4_mps2 (u:UltraEnv, out_elf:bytes, err:bytes) -> i64 effec
     pos = enc >> 4
     rd = enc & 15
     sid = sids[si]
-    _cm4_patch_addr32 cm.code pos rd ((CM4_FLASH_BASE) + str_offs[sid])
+    _cm4_patch_addr32 cm.code pos rd (bp.flash_base + str_offs[sid])
   end
   consites:vec = cm.const_sites
   conids:vec = cm.const_ids
@@ -1161,12 +1207,16 @@ fn ultra_emit_cortex_m4_mps2 (u:UltraEnv, out_elf:bytes, err:bytes) -> i64 effec
     pos = enc >> 4
     rd = enc & 15
     cid = conids[ci]
-    _cm4_patch_addr32 cm.code pos rd ((CM4_FLASH_BASE) + const_offs[cid])
+    _cm4_patch_addr32 cm.code pos rd (bp.flash_base + const_offs[cid])
   end
 
-  // 7. Wrap in bare-metal ARM ELF32 (e_machine = EM_ARM = 40, e_entry = 0x00000009)
-  elf32_build_arm_bare out_elf cm.code (CM4_FLASH_BASE) ((CM4_FLASH_BASE) + 9)
+  // 7. Wrap in bare-metal ARM ELF32 (e_machine = EM_ARM = 40, e_entry = flash_base + 9)
+  elf32_build_arm_bare out_elf cm.code bp.flash_base (bp.flash_base + 9)
   return 1
+end
+
+fn ultra_emit_cortex_m4_mps2 (u:UltraEnv, out_elf:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  return ultra_emit_cortex_m4_board u (BOARD_MPS2_AN385) out_elf err
 end
 
 fn ultra_emit_cortex_m4_mps2_bytes (u:UltraEnv, err:bytes) -> bytes effects(read,write,alloc)

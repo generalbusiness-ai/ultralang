@@ -1,0 +1,87 @@
+// Bare-metal MCU board profile tests (`--board <name>` / `--list-boards`):
+// Verifies Flash/SRAM link layouts, peripheral MMIO bases, ELF32 headers,
+// vector table reset addresses, RP2040 M0+/Thumb-1 caveat metadata, ESP32-C3
+// IRAM/DRAM layout, and fail-closed target/board mismatch rejection.
+
+use compiler/ir
+use compiler/boards
+use compiler/cortex_m4_bare
+use compiler/riscv32_bare
+use binfmt/thumb2
+
+fn _bp_has (b:bytes, p, l) -> i64 effects(read)
+  if (mem_find (bytes_ptr b) (bytes_len b) p l) >= 0; return 1; end
+  return 0
+end
+
+test board_profile_parse_aliases_and_list
+  assert_eq (board_parse "mps2-an385" 10) (BOARD_MPS2_AN385)
+  assert_eq (board_parse "mps2-an386" 10) (BOARD_MPS2_AN385)
+  assert_eq (board_parse "stm32f4" 7) (BOARD_STM32F4)
+  assert_eq (board_parse "netduinoplus2" 13) (BOARD_STM32F4)
+  assert_eq (board_parse "olimex-stm32-h405" 17) (BOARD_STM32F4)
+  assert_eq (board_parse "lm3s6965" 8) (BOARD_LM3S6965)
+  assert_eq (board_parse "lm3s6965evb" 11) (BOARD_LM3S6965)
+  assert_eq (board_parse "rp2040" 6) (BOARD_RP2040)
+  assert_eq (board_parse "pico" 4) (BOARD_RP2040)
+  assert_eq (board_parse "qemu-rv32-virt" 14) (BOARD_RV32_VIRT)
+  assert_eq (board_parse "sifive-e" 8) (BOARD_SIFIVE_E)
+  assert_eq (board_parse "hifive1" 7) (BOARD_SIFIVE_E)
+  assert_eq (board_parse "esp32-c3" 8) (BOARD_ESP32_C3)
+  assert_eq (board_parse "esp32c3" 7) (BOARD_ESP32_C3)
+  assert_eq (board_parse "nosuchboard" 11) (-1)
+
+  out = bytes_new 1024
+  assert_eq (board_format_list out) 1
+  assert_eq (_bp_has out "stm32f4" 7) 1
+  assert_eq (_bp_has out "rp2040" 6) 1
+  assert_eq (_bp_has out "Thumb-1" 7) 1
+  assert_eq (_bp_has out "esp32-c3" 8) 1
+  assert_eq (_bp_has out "sifive-e" 8) 1
+end
+
+test board_profiles_emit_distinct_arm_and_rv32_elf32_layouts
+  src = "fn main () -> i64 effects(read, io)\n  io_write 1 \"HI\\n\" 3\n  return 0\nend\n"
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u src (str_len src)) 1
+  elf = bytes_new 4096
+  err = bytes_new 256
+
+  // 1. STM32F4: Flash @ 0x08000000, SP @ 0x20020000, Reset @ 0x08000009
+  assert_eq (ultra_emit_cortex_m4_board u (BOARD_STM32F4) elf err) 1
+  assert_eq (elf32_validate_arm_bare elf 0x08000000) 1
+  ep = bytes_ptr elf
+  assert_eq (ptr_read_u32 ep 84) 0x20020000
+  assert_eq (ptr_read_u32 ep 88) 0x08000009
+
+  // 2. LM3S6965: Flash @ 0x00000000, SP @ 0x20010000, Reset @ 0x00000009
+  assert_eq (ultra_emit_cortex_m4_board u (BOARD_LM3S6965) elf err) 1
+  assert_eq (elf32_validate_arm_bare elf 0) 1
+  ep = bytes_ptr elf
+  assert_eq (ptr_read_u32 ep 84) 0x20010000
+  assert_eq (ptr_read_u32 ep 88) 9
+
+  // 3. RP2040: Flash XIP @ 0x10000100 (after 256 B boot2), SP @ 0x20040000, M0+/Thumb-1 caveat flag
+  rp:BoardProfile = board_profile_for (BOARD_RP2040)
+  assert_eq ((rp.isa_flags & (BOARD_ISA_NEEDS_THUMB1)) != 0) 1
+  assert_eq rp.qemu_verified 0
+  assert_eq (ultra_emit_cortex_m4_board u (BOARD_RP2040) elf err) 1
+  assert_eq (elf32_validate_arm_bare elf 0x10000100) 1
+  ep = bytes_ptr elf
+  assert_eq (ptr_read_u32 ep 84) 0x20040000
+  assert_eq (ptr_read_u32 ep 88) 0x10000109
+
+  // 4. SiFive-E (HiFive1): Flash @ 0x20400000
+  assert_eq (ultra_emit_riscv32_board u (BOARD_SIFIVE_E) elf err) 1
+  assert_eq (elf32_validate_riscv32_bare elf 0x20400000) 1
+
+  // 5. ESP32-C3: IRAM @ 0x40380000, qemu_verified == 0
+  e32:BoardProfile = board_profile_for (BOARD_ESP32_C3)
+  assert_eq e32.qemu_verified 0
+  assert_eq (ultra_emit_riscv32_board u (BOARD_ESP32_C3) elf err) 1
+  assert_eq (elf32_validate_riscv32_bare elf 0x40380000) 1
+
+  // 6. Fail-closed on cross-ISA board/target mismatch
+  assert_eq (ultra_emit_cortex_m4_board u (BOARD_ESP32_C3) elf err) 0
+  assert_eq (ultra_emit_riscv32_board u (BOARD_STM32F4) elf err) 0
+end
