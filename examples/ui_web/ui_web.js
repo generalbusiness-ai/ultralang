@@ -109,6 +109,7 @@ export async function createWebGPURenderer({ device, format, ex }) {
     entries: [
       { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
       { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
     ],
   });
   const bglQuad = device.createBindGroupLayout({
@@ -256,6 +257,24 @@ export async function createWebGPURenderer({ device, format, ex }) {
     size: 32,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
+  // 12 KiB SpatialNode UBO (256 x 48 B = 12,288 B <= 16 KiB WebGPU floor), initialized to identity
+  const SPATIAL_BYTES = 12288;
+  const spatialBuf = device.createBuffer({
+    label: 'ui_spatial_ubo_12k',
+    size: SPATIAL_BYTES,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  {
+    const idArr = new Float32Array(256 * 12);
+    for (let s = 0; s < 256; s++) {
+      const o = s * 12;
+      idArr[o + 2] = 1.0; // scale_x
+      idArr[o + 3] = 1.0; // scale_y
+      idArr[o + 4] = 1.0; // opacity
+    }
+    device.queue.writeBuffer(spatialBuf, 0, idArr);
+  }
+  let lastSpatialRev = -1;
   const makeSlot = (initBytes, label) => ({
     label,
     cap: initBytes,
@@ -347,6 +366,7 @@ export async function createWebGPURenderer({ device, format, ex }) {
         entries: [
           { binding: 0, resource: { buffer: uniformBuf } },
           { binding: 1, resource: { buffer: clipsSlot.buf } },
+          { binding: 2, resource: { buffer: spatialBuf } },
         ],
       });
       clipsSlot.dirtyBg = false;
@@ -423,6 +443,15 @@ export async function createWebGPURenderer({ device, format, ex }) {
     refreshBindGroups();
 
     device.queue.writeBuffer(uniformBuf, 0, new Uint8Array(buf, hdrPtr, 32));
+    if (typeof ex.ui_web_gpu_spatial_ptr === 'function' && typeof ex.ui_web_gpu_spatial_len === 'function') {
+      const spPtr = Number(ex.ui_web_gpu_spatial_ptr());
+      const spLen = Number(ex.ui_web_gpu_spatial_len());
+      const spRev = typeof ex.ui_web_gpu_spatial_rev === 'function' ? Number(ex.ui_web_gpu_spatial_rev()) : -2;
+      if (spPtr && spLen >= SPATIAL_BYTES && spRev !== lastSpatialRev) {
+        device.queue.writeBuffer(spatialBuf, 0, new Uint8Array(buf, spPtr, SPATIAL_BYTES));
+        lastSpatialRev = spRev;
+      }
+    }
     const canSkipUpload = uploadedOnce && dirtyMask === 0 &&
       clipsLen === lastClipsLen && quadsLen === lastQuadsLen &&
       glyphsLen === lastGlyphsLen && imagesLen === lastImagesLen;

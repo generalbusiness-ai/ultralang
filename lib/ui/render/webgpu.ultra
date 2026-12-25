@@ -13,6 +13,7 @@
 //   - `dirty_mask` (i64 64-bit tile mask over an 8×8 viewport tile grid)
 
 use ui/core
+use ui/gpu_abi
 use ui/text/bitmap
 use ui/render/sw
 use ui/render/shaders_wgsl
@@ -73,6 +74,7 @@ struct UiWebGpuState
   tile_cur:    vec
   dirty_mask:  i64
   has_prev:    i64
+  spatial:     UiSpatialTable
 end
 
 fn __wg_push_u32 (b: bytes, v: i64) -> i64 effects(read,write,alloc)
@@ -154,6 +156,7 @@ fn ui_webgpu_new () -> UiWebGpuState effects(read,write,alloc)
   st.tile_cur   = tc
   st.dirty_mask = -1
   st.has_prev   = 0
+  st.spatial    = ui_spatial_table_new
   return st
 end
 
@@ -230,7 +233,7 @@ fn ui_webgpu_begin (st: UiWebGpuState, w: i64, h: i64, scale_fp: i64) -> i64 eff
   return 1
 end
 
-fn __wg_push_quad (st: UiWebGpuState, x: i64, y: i64, w: i64, h: i64, rad: i64, fill_rgba: i64, bw: i64, border_rgba: i64, clip_ix: i64, kind: i64, band_key: i64) -> i64 effects(read,write,alloc)
+fn __wg_push_quad (st: UiWebGpuState, x: i64, y: i64, w: i64, h: i64, rad: i64, fill_rgba: i64, bw: i64, border_rgba: i64, clip_ix: i64, kind: i64, band_key: i64, spatial_id: i64) -> i64 effects(read,write,alloc)
   if w <= 0 || h <= 0; return -1; end
   fa = ui_color_a fill_rgba
   ba = if bw > 0 then (ui_color_a border_rgba) else 0 end
@@ -253,10 +256,10 @@ fn __wg_push_quad (st: UiWebGpuState, x: i64, y: i64, w: i64, h: i64, rad: i64, 
   __wg_push_f32 q (__wg_u8_f32 (ui_color_g border_rgba))
   __wg_push_f32 q (__wg_u8_f32 (ui_color_b border_rgba))
   __wg_push_f32 q (f32_from_i64 (if bw > 0 && ba > 0 then bw else 0 end))
-  // meta: vec4<f32>(radius, clip_ix, kind, border_a)
+  // meta: radius (f32), clip_ix (f32), spatial_id (u32), border_a (f32)
   __wg_push_f32 q (f32_from_i64 (if rad > 0 then rad else 0 end))
   __wg_push_f32 q (f32_from_i64 clip_ix)
-  __wg_push_f32 q (f32_from_i64 kind)
+  __wg_push_u32 q (spatial_id & 255)
   __wg_push_f32 q (__wg_u8_f32 ba)
 
   st.quad_count = idx + 1
@@ -266,11 +269,11 @@ fn __wg_push_quad (st: UiWebGpuState, x: i64, y: i64, w: i64, h: i64, rad: i64, 
   else
     __wg_note_run st UI_WGPU_RUN_QUAD idx band_key
   end
-  __wg_hash_rect_tiles st x y w h ((x * 31) ^ (y * 131) ^ (w * 7) ^ (h * 13) ^ fill_rgba ^ border_rgba ^ (rad << 4) ^ (clip_ix << 8) ^ (kind << 16))
+  __wg_hash_rect_tiles st x y w h ((x * 31) ^ (y * 131) ^ (w * 7) ^ (h * 13) ^ fill_rgba ^ border_rgba ^ (rad << 4) ^ (clip_ix << 8) ^ (kind << 16) ^ (spatial_id << 20))
   return idx
 end
 
-fn __wg_push_glyph (st: UiWebGpuState, ch: i64, gx: i64, gy: i64, sc: i64, rgba: i64, clip_ix: i64, band_key: i64) -> i64 effects(read,write,alloc)
+fn __wg_push_glyph (st: UiWebGpuState, ch: i64, gx: i64, gy: i64, sc: i64, rgba: i64, clip_ix: i64, band_key: i64, spatial_id: i64) -> i64 effects(read,write,alloc)
   a = ui_color_a rgba
   if a == 0; return -1; end
   scale = if sc > 0 then sc else 1 end
@@ -302,19 +305,19 @@ fn __wg_push_glyph (st: UiWebGpuState, ch: i64, gx: i64, gy: i64, sc: i64, rgba:
   __wg_push_f32 gb (__wg_u8_f32 (ui_color_g rgba))
   __wg_push_f32 gb (__wg_u8_f32 (ui_color_b rgba))
   __wg_push_f32 gb (__wg_u8_f32 a)
-  // meta: vec4<f32>(clip_ix, 0, 0, 0)
+  // meta: clip_ix (f32), spatial_id (u32), pad0 (u32), pad1 (u32)
   __wg_push_f32 gb (f32_from_i64 clip_ix)
-  __wg_push_f32 gb 0.0f32
-  __wg_push_f32 gb 0.0f32
-  __wg_push_f32 gb 0.0f32
+  __wg_push_u32 gb (spatial_id & 255)
+  __wg_push_u32 gb 0
+  __wg_push_u32 gb 0
 
   st.glyph_count = idx + 1
   __wg_note_run st UI_WGPU_RUN_GLYPH idx band_key
-  __wg_hash_rect_tiles st gx gy gw gh ((gx * 17) ^ (gy * 73) ^ (ch << 12) ^ rgba ^ (clip_ix << 8))
+  __wg_hash_rect_tiles st gx gy gw gh ((gx * 17) ^ (gy * 73) ^ (ch << 12) ^ rgba ^ (clip_ix << 8) ^ (spatial_id << 20))
   return idx
 end
 
-fn __wg_push_image (st: UiWebGpuState, x: i64, y: i64, w: i64, h: i64, uv0_pk: i64, uv1_pk: i64, tint_rgba: i64, tex_id: i64, clip_ix: i64, band_key: i64) -> i64 effects(read,write,alloc)
+fn __wg_push_image (st: UiWebGpuState, x: i64, y: i64, w: i64, h: i64, uv0_pk: i64, uv1_pk: i64, tint_rgba: i64, tex_id: i64, clip_ix: i64, band_key: i64, spatial_id: i64) -> i64 effects(read,write,alloc)
   if w <= 0 || h <= 0; return -1; end
   u0 = (f32_from_i64 ((uv0_pk >> 16) & 65535)) / 1024.0f32
   v0 = (f32_from_i64 (uv0_pk & 65535)) / 1024.0f32
@@ -334,18 +337,19 @@ fn __wg_push_image (st: UiWebGpuState, x: i64, y: i64, w: i64, h: i64, uv0_pk: i
   __wg_push_f32 ib (__wg_u8_f32 (ui_color_a tint_rgba))
   __wg_push_f32 ib (f32_from_i64 clip_ix)
   __wg_push_f32 ib (f32_from_i64 tex_id)
-  __wg_push_f32 ib 0.0f32
-  __wg_push_f32 ib 0.0f32
+  __wg_push_u32 ib (spatial_id & 255)
+  __wg_push_u32 ib 0
 
   st.image_count = idx + 1
   __wg_note_run st UI_WGPU_RUN_IMAGE idx band_key
-  __wg_hash_rect_tiles st x y w h ((x * 23) ^ (y * 59) ^ tex_id ^ tint_rgba)
+  __wg_hash_rect_tiles st x y w h ((x * 23) ^ (y * 59) ^ tex_id ^ tint_rgba ^ (spatial_id << 20))
   return idx
 end
 
 fn __wg_emit_bucket (st: UiWebGpuState, dl: UiSwDrawList, tb_p: i64, tb_n: i64, bucket: i64, promote_glass: i64) -> i64 effects(read,write,alloc)
   bh:vec = dl.band_head; cn:vec = dl.cmd_next
   ck:vec = dl.cmd_kind; cci:vec = dl.cmd_clip_ix
+  csid:vec = dl.cmd_spatial_id
   cx0:vec = dl.cmd_x0; cy0:vec = dl.cmd_y0
   cx1:vec = dl.cmd_x1; cy1:vec = dl.cmd_y1
   cx2:vec = dl.cmd_x2; cy2:vec = dl.cmd_y2
@@ -356,12 +360,13 @@ fn __wg_emit_bucket (st: UiWebGpuState, dl: UiSwDrawList, tb_p: i64, tb_n: i64, 
   while idx >= 0
     k = ck[idx]
     cix = cci[idx]
+    spid = csid[idx]
     if k == UI_CMD_QUAD
       qw = cx1[idx]; qh = cy1[idx]
       is_full = if qw >= st.width && qh >= st.height then 1 else 0 end
       // LIB-3 rule: promote ONLY the dialog/sheet panel (never fullscreen backdrop scrim!)
       qkind = if promote_glass != 0 && is_full == 0 && (ui_color_a cc0[idx]) > 0 then 1 else 0 end
-      __wg_push_quad st cx0[idx] cy0[idx] qw qh cx2[idx] cc0[idx] cy2[idx] cc2[idx] cix qkind bucket
+      __wg_push_quad st cx0[idx] cy0[idx] qw qh cx2[idx] cc0[idx] cy2[idx] cc2[idx] cix qkind bucket spid
     elif k == UI_CMD_TEXT
       toff = ca0[idx]
       tlen = ca1[idx]
@@ -379,26 +384,26 @@ fn __wg_emit_bucket (st: UiWebGpuState, dl: UiSwDrawList, tb_p: i64, tb_n: i64, 
             gy += adv_y
           elif ch != 13
             if ch != 32
-              __wg_push_glyph st ch gx gy sc rgba cix bucket
+              __wg_push_glyph st ch gx gy sc rgba cix bucket spid
             end
             gx += adv_x
           end
         end
       end
     elif k == UI_CMD_ICON
-      __wg_push_glyph st ca0[idx] cx0[idx] cy0[idx] ca1[idx] cc0[idx] cix bucket
+      __wg_push_glyph st ca0[idx] cx0[idx] cy0[idx] ca1[idx] cc0[idx] cix bucket spid
     elif k == UI_CMD_CIRCLE
       r = cx1[idx]
       sw = cy1[idx]
       if r > 0
         if sw > 0
-          __wg_push_quad st (cx0[idx] - r) (cy0[idx] - r) (r * 2) (r * 2) r 0 sw cc0[idx] cix 0 bucket
+          __wg_push_quad st (cx0[idx] - r) (cy0[idx] - r) (r * 2) (r * 2) r 0 sw cc0[idx] cix 0 bucket spid
         else
-          __wg_push_quad st (cx0[idx] - r) (cy0[idx] - r) (r * 2) (r * 2) r cc0[idx] 0 0 cix 0 bucket
+          __wg_push_quad st (cx0[idx] - r) (cy0[idx] - r) (r * 2) (r * 2) r cc0[idx] 0 0 cix 0 bucket spid
         end
       end
     elif k == UI_CMD_IMAGE
-      __wg_push_image st cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] cy2[idx] cc0[idx] ca0[idx] cix bucket
+      __wg_push_image st cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] cy2[idx] cc0[idx] ca0[idx] cix bucket spid
     end
     idx = cn[idx]
   end
@@ -413,6 +418,7 @@ end
 //   4. Modal dialog children & focus ring (layer 1, band > 200) -> crisp above glass
 fn ui_webgpu_emit_dl (st: UiWebGpuState, dl: UiSwDrawList, text_buf: bytes, w: i64, h: i64, scale_fp: i64, clear_rgba: i64) -> i64 effects(read,write,alloc)
   if st == 0 || dl == 0; return 0; end
+  if dl.spatial != 0; st.spatial = dl.spatial; end
   ui_webgpu_begin st w h scale_fp
 
   // 1. Copy deduplicated rounded clip rects (32 B each) and mix clear_rgba + clips into tile hashes
@@ -648,6 +654,21 @@ end
 fn ui_webgpu_glass_count (st: UiWebGpuState) -> i64 effects(read)
   if st == 0; return 0; end
   return st.glass_count
+end
+
+fn ui_webgpu_spatial_ptr (st: UiWebGpuState) -> i64 effects(read)
+  if st == 0 || st.spatial == 0; return 0; end
+  return ui_spatial_buf_ptr st.spatial
+end
+
+fn ui_webgpu_spatial_len (st: UiWebGpuState) -> i64 effects(read)
+  if st == 0 || st.spatial == 0; return 0; end
+  return ui_spatial_buf_len st.spatial
+end
+
+fn ui_webgpu_spatial_rev (st: UiWebGpuState) -> i64 effects(read)
+  if st == 0 || st.spatial == 0; return 0; end
+  return ui_spatial_rev st.spatial
 end
 
 fn ui_webgpu_shader_ptr (st: UiWebGpuState, kind: i64) -> i64 effects(read)

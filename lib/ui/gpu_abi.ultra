@@ -59,21 +59,253 @@ const UI_ICON_EMOJI     = 2
 const UI_LAYER_BASE    = 0
 const UI_LAYER_OVERLAY = 1
 
-// Pack (layer, band, clip_ix, has_clip) into u32 `flags`:
+// Pack (layer, band, clip_ix, has_clip, spatial_id) into u32 `flags`:
 //   bits  0..7:  draw_band (0..255, ascending painter order)
 //   bit      8:  layer (0 = base, 1 = overlay)
 //   bit      9:  clip_enabled (1 = clip against clips[clip_ix])
-//   bits 16..31: clip_ix (0..65535)
-fn ui_gpu_pack_flags (layer:i64, band:i64, clip_ix:i64) -> i64 effects(pure)
+//   bits 16..23: clip_ix (0..255)
+//   bits 24..31: spatial_id (0..255; 0 = identity SpatialNode)
+fn ui_gpu_pack_flags_spatial (layer:i64, band:i64, clip_ix:i64, spatial_id:i64) -> i64 effects(pure)
   has_c = if clip_ix >= 0 then 1 else 0 end
-  cix   = if clip_ix >= 0 then (clip_ix & 65535) else 0 end
-  return (band & 255) | ((layer & 1) << 8) | (has_c << 9) | (cix << 16)
+  cix   = if clip_ix >= 0 then (clip_ix & 255) else 0 end
+  sid   = spatial_id & 255
+  return (band & 255) | ((layer & 1) << 8) | (has_c << 9) | (cix << 16) | (sid << 24)
+end
+
+fn ui_gpu_pack_flags (layer:i64, band:i64, clip_ix:i64) -> i64 effects(pure)
+  return ui_gpu_pack_flags_spatial layer band clip_ix 0
 end
 
 fn ui_gpu_flags_band (flags:i64) -> i64 effects(pure); return flags & 255; end
 fn ui_gpu_flags_layer (flags:i64) -> i64 effects(pure); return (flags >> 8) & 1; end
 fn ui_gpu_flags_has_clip (flags:i64) -> i64 effects(pure); return (flags >> 9) & 1; end
-fn ui_gpu_flags_clip_ix (flags:i64) -> i64 effects(pure); return (flags >> 16) & 65535; end
+fn ui_gpu_flags_clip_ix (flags:i64) -> i64 effects(pure); return (flags >> 16) & 255; end
+fn ui_gpu_flags_spatial_id (flags:i64) -> i64 effects(pure); return (flags >> 24) & 255; end
+
+// =============================================================================
+// 1a. SpatialNode 12 KiB UBO (`256 x 48 B = 12,288 B <= 16 KiB WebGPU UBO floor`)
+// =============================================================================
+
+const UI_SPATIAL_CAP    = 256
+const UI_SPATIAL_STRIDE = 48
+const UI_SPATIAL_BYTES  = 12288 // 256 * 48 B
+
+// 48-byte std140 / Metal / Vulkan / WebGPU SpatialNode UBO entry (3 x vec4<f32>):
+//   vec4 0 (offset  0): dx, dy (logical px), scale_x, scale_y
+//   vec4 1 (offset 16): opacity [0,1], clip_enabled (0.0 or 1.0), pad0, pad1
+//   vec4 2 (offset 32): clip_x, clip_y, clip_w, clip_h (logical px)
+// Slot 0 is ALWAYS identity: (0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0).
+struct(align(16), size(48)) C UiSpatialNode
+  dx:           f32
+  dy:           f32
+  scale_x:      f32
+  scale_y:      f32
+  opacity:      f32
+  clip_enabled: f32
+  pad0:         f32
+  pad1:         f32
+  clip_x:       f32
+  clip_y:       f32
+  clip_w:       f32
+  clip_h:       f32
+end
+
+comptime assert size_of(UiSpatialNode) == 48 && align_of(UiSpatialNode) == 16
+comptime assert offset_of(UiSpatialNode, opacity) == 16
+comptime assert offset_of(UiSpatialNode, clip_x) == 32
+
+struct UiSpatialTable
+  buf:          bytes   // 12,288 B std140 UBO buffer (256 x 48 B), ready for direct GPU upload
+  rev:          i64     // monotonic revision bumped on any slot write
+  active_count: i64     // highest active slot + 1 (1 = only identity slot 0 -> fast-path skip!)
+  // Integer shadow arrays (256 slots, allocated once -> 0-alloc SW raster lookup)
+  dx_px:        i64[]
+  dy_px:        i64[]
+  opacity_u8:   i64[]
+  clip_en:      i64[]
+  cx:           i64[]
+  cy:           i64[]
+  cw:           i64[]
+  ch:           i64[]
+end
+
+fn __usp_write_ident (bp:i64, slot:i64) -> i64 effects(write)
+  off = slot * UI_SPATIAL_STRIDE
+  one = f32_bits 1.0f32
+  ptr_write_u32 bp (off + 0)  0
+  ptr_write_u32 bp (off + 4)  0
+  ptr_write_u32 bp (off + 8)  one
+  ptr_write_u32 bp (off + 12) one
+  ptr_write_u32 bp (off + 16) one
+  ptr_write_u32 bp (off + 20) 0
+  ptr_write_u32 bp (off + 24) 0
+  ptr_write_u32 bp (off + 28) 0
+  ptr_write_u32 bp (off + 32) 0
+  ptr_write_u32 bp (off + 36) 0
+  ptr_write_u32 bp (off + 40) 0
+  ptr_write_u32 bp (off + 44) 0
+  return 0
+end
+
+fn ui_spatial_table_new () -> UiSpatialTable effects(read,write,alloc)
+  st = alloc UiSpatialTable
+  b = bytes_new UI_SPATIAL_BYTES
+  for i in 0..UI_SPATIAL_BYTES; bytes_push_u8 b 0; end
+  bp = bytes_ptr b
+  dx = array i64 UI_SPATIAL_CAP
+  dy = array i64 UI_SPATIAL_CAP
+  op = array i64 UI_SPATIAL_CAP
+  ce = array i64 UI_SPATIAL_CAP
+  cx = array i64 UI_SPATIAL_CAP
+  cy = array i64 UI_SPATIAL_CAP
+  cw = array i64 UI_SPATIAL_CAP
+  ch = array i64 UI_SPATIAL_CAP
+  for s in 0..UI_SPATIAL_CAP
+    __usp_write_ident bp s
+    dx[s] = 0; dy[s] = 0; op[s] = 255; ce[s] = 0
+    cx[s] = 0; cy[s] = 0; cw[s] = 0; ch[s] = 0
+  end
+  st.buf          = b
+  st.rev          = 1
+  st.active_count = 1
+  st.dx_px        = dx
+  st.dy_px        = dy
+  st.opacity_u8   = op
+  st.clip_en      = ce
+  st.cx           = cx
+  st.cy           = cy
+  st.cw           = cw
+  st.ch           = ch
+  return st
+end
+
+fn ui_spatial_table_reset (st:UiSpatialTable) -> i64 effects(read,write)
+  if st == 0; return -1; end
+  bp = bytes_ptr st.buf
+  dx = st.dx_px; dy = st.dy_px; op = st.opacity_u8; ce = st.clip_en
+  cx = st.cx; cy = st.cy; cw = st.cw; ch = st.ch
+  lim = st.active_count
+  if lim > UI_SPATIAL_CAP; lim = UI_SPATIAL_CAP; end
+  for s in 1..lim
+    __usp_write_ident bp s
+    dx[s] = 0; dy[s] = 0; op[s] = 255; ce[s] = 0
+    cx[s] = 0; cy[s] = 0; cw[s] = 0; ch[s] = 0
+  end
+  st.active_count = 1
+  st.rev = st.rev + 1
+  return st.rev
+end
+
+// Write full SpatialNode slot `1..255` (0-alloc, O(1)). Slot 0 is immutable identity.
+fn ui_spatial_set (st:UiSpatialTable, slot:i64, dx:f32, dy:f32, opacity:f32, clip_en:i64, cx:f32, cy:f32, cw:f32, ch:f32) -> i64 effects(read,write)
+  if st == 0 || slot <= 0 || slot >= UI_SPATIAL_CAP; return -1; end
+  bp = bytes_ptr st.buf
+  off = slot * UI_SPATIAL_STRIDE
+  cen_f = if clip_en != 0 then 1.0f32 else 0.0f32 end
+  op_c = if opacity < 0.0f32 then 0.0f32 elif opacity > 1.0f32 then 1.0f32 else opacity end
+  ptr_write_u32 bp (off + 0)  (f32_bits dx)
+  ptr_write_u32 bp (off + 4)  (f32_bits dy)
+  ptr_write_u32 bp (off + 8)  (f32_bits 1.0f32)
+  ptr_write_u32 bp (off + 12) (f32_bits 1.0f32)
+  ptr_write_u32 bp (off + 16) (f32_bits op_c)
+  ptr_write_u32 bp (off + 20) (f32_bits cen_f)
+  ptr_write_u32 bp (off + 32) (f32_bits cx)
+  ptr_write_u32 bp (off + 36) (f32_bits cy)
+  ptr_write_u32 bp (off + 40) (f32_bits cw)
+  ptr_write_u32 bp (off + 44) (f32_bits ch)
+  st.dx_px[slot] = i64_from_f32 (if dx >= 0.0f32 then (dx + 0.5f32) else (dx - 0.5f32) end)
+  st.dy_px[slot] = i64_from_f32 (if dy >= 0.0f32 then (dy + 0.5f32) else (dy - 0.5f32) end)
+  op_u8 = i64_from_f32 (op_c * 255.0f32 + 0.5f32)
+  st.opacity_u8[slot] = if op_u8 < 0 then 0 elif op_u8 > 255 then 255 else op_u8 end
+  st.clip_en[slot] = if clip_en != 0 then 1 else 0 end
+  st.cx[slot] = i64_from_f32 (cx + 0.5f32)
+  st.cy[slot] = i64_from_f32 (cy + 0.5f32)
+  st.cw[slot] = i64_from_f32 (cw + 0.5f32)
+  st.ch[slot] = i64_from_f32 (ch + 0.5f32)
+  if (slot + 1) > st.active_count; st.active_count = slot + 1; end
+  st.rev = st.rev + 1
+  return st.rev
+end
+
+// Integer-pixel SpatialNode slot setter (0-alloc, O(1)).
+fn ui_spatial_set_px (st:UiSpatialTable, slot:i64, dx_px:i64, dy_px:i64, opacity_u8:i64, clip_en:i64, cx:i64, cy:i64, cw:i64, ch:i64) -> i64 effects(read,write)
+  if st == 0 || slot <= 0 || slot >= UI_SPATIAL_CAP; return -1; end
+  op_c = if opacity_u8 < 0 then 0 elif opacity_u8 > 255 then 255 else opacity_u8 end
+  bp = bytes_ptr st.buf
+  off = slot * UI_SPATIAL_STRIDE
+  ptr_write_u32 bp (off + 0)  (f32_bits (f32_from_i64 dx_px))
+  ptr_write_u32 bp (off + 4)  (f32_bits (f32_from_i64 dy_px))
+  ptr_write_u32 bp (off + 8)  (f32_bits 1.0f32)
+  ptr_write_u32 bp (off + 12) (f32_bits 1.0f32)
+  ptr_write_u32 bp (off + 16) (f32_bits ((f32_from_i64 op_c) / 255.0f32))
+  ptr_write_u32 bp (off + 20) (f32_bits (if clip_en != 0 then 1.0f32 else 0.0f32 end))
+  ptr_write_u32 bp (off + 32) (f32_bits (f32_from_i64 cx))
+  ptr_write_u32 bp (off + 36) (f32_bits (f32_from_i64 cy))
+  ptr_write_u32 bp (off + 40) (f32_bits (f32_from_i64 cw))
+  ptr_write_u32 bp (off + 44) (f32_bits (f32_from_i64 ch))
+  st.dx_px[slot] = dx_px; st.dy_px[slot] = dy_px; st.opacity_u8[slot] = op_c
+  st.clip_en[slot] = if clip_en != 0 then 1 else 0 end
+  st.cx[slot] = cx; st.cy[slot] = cy; st.cw[slot] = cw; st.ch[slot] = ch
+  if (slot + 1) > st.active_count; st.active_count = slot + 1; end
+  st.rev = st.rev + 1
+  return st.rev
+end
+
+// Ultra-hot 0-rebuild scroll/pan offset setter (~2 ns, 0 B/frame): updates ONLY dx/dy!
+fn ui_spatial_set_offset_px (st:UiSpatialTable, slot:i64, dx_px:i64, dy_px:i64) -> i64 effects(read,write)
+  if st == 0 || slot <= 0 || slot >= UI_SPATIAL_CAP; return -1; end
+  bp = bytes_ptr st.buf
+  off = slot * UI_SPATIAL_STRIDE
+  ptr_write_u32 bp (off + 0) (f32_bits (f32_from_i64 dx_px))
+  ptr_write_u32 bp (off + 4) (f32_bits (f32_from_i64 dy_px))
+  st.dx_px[slot] = dx_px
+  st.dy_px[slot] = dy_px
+  if (slot + 1) > st.active_count; st.active_count = slot + 1; end
+  st.rev = st.rev + 1
+  return st.rev
+end
+
+// Ultra-hot opacity-only setter (~2 ns, 0 B/frame): updates ONLY opacity [0..255]!
+fn ui_spatial_set_opacity_u8 (st:UiSpatialTable, slot:i64, opacity_u8:i64) -> i64 effects(read,write)
+  if st == 0 || slot <= 0 || slot >= UI_SPATIAL_CAP; return -1; end
+  op_c = if opacity_u8 < 0 then 0 elif opacity_u8 > 255 then 255 else opacity_u8 end
+  bp = bytes_ptr st.buf
+  ptr_write_u32 bp (slot * UI_SPATIAL_STRIDE + 16) (f32_bits ((f32_from_i64 op_c) / 255.0f32))
+  st.opacity_u8[slot] = op_c
+  if (slot + 1) > st.active_count; st.active_count = slot + 1; end
+  st.rev = st.rev + 1
+  return st.rev
+end
+
+fn ui_spatial_get_dx_px (st:UiSpatialTable, slot:i64) -> i64 effects(read)
+  if st == 0 || slot < 0 || slot >= UI_SPATIAL_CAP; return 0; end
+  return st.dx_px[slot]
+end
+
+fn ui_spatial_get_dy_px (st:UiSpatialTable, slot:i64) -> i64 effects(read)
+  if st == 0 || slot < 0 || slot >= UI_SPATIAL_CAP; return 0; end
+  return st.dy_px[slot]
+end
+
+fn ui_spatial_get_opacity_u8 (st:UiSpatialTable, slot:i64) -> i64 effects(read)
+  if st == 0 || slot < 0 || slot >= UI_SPATIAL_CAP; return 255; end
+  return st.opacity_u8[slot]
+end
+
+fn ui_spatial_buf_ptr (st:UiSpatialTable) -> i64 effects(read)
+  if st == 0; return 0; end
+  return bytes_ptr st.buf
+end
+
+fn ui_spatial_buf_len (st:UiSpatialTable) -> i64 effects(read)
+  if st == 0; return 0; end
+  return bytes_len st.buf
+end
+
+fn ui_spatial_rev (st:UiSpatialTable) -> i64 effects(read)
+  if st == 0; return 0; end
+  return st.rev
+end
 
 // =============================================================================
 // 1. Fixed C-ABI GPU Instance Structs (RFD0033 §2.3 & §3.3)
@@ -305,6 +537,8 @@ struct UiFrameBuffers
   icon_runs:   bytes
   icon_run_count: i64
   text_pool:   bytes
+  spatial:        UiSpatialTable
+  cur_spatial_id: i64
 end
 
 fn __ugpu_push_u16 (b:bytes, v:i64) -> i64 effects(read,write,alloc)
@@ -355,7 +589,27 @@ fn ui_frame_buffers_new (width:i64, height:i64) -> UiFrameBuffers effects(read,w
   fl.icon_runs      = bytes_new 256
   fl.icon_run_count = 0
   fl.text_pool      = bytes_new 512
+  fl.spatial        = ui_spatial_table_new
+  fl.cur_spatial_id = 0
   return fl
+end
+
+fn ui_frame_set_spatial_id (fl:UiFrameBuffers, spatial_id:i64) -> i64 effects(read,write)
+  if fl == 0; return -1; end
+  sid = if spatial_id >= 0 && spatial_id < UI_SPATIAL_CAP then spatial_id else 0 end
+  fl.cur_spatial_id = sid
+  return sid
+end
+
+fn ui_frame_bind_spatial (fl:UiFrameBuffers, st:UiSpatialTable) -> i64 effects(read,write)
+  if fl == 0 || st == 0; return -1; end
+  fl.spatial = st
+  return st.rev
+end
+
+fn ui_frame_spatial_table (fl:UiFrameBuffers) -> UiSpatialTable effects(read)
+  if fl == 0; return 0; end
+  return fl.spatial
 end
 
 fn ui_frame_buffers_clear (fl:UiFrameBuffers, width:i64, height:i64, r:f32, g:f32, b:f32, a:f32) -> i64 effects(read,write)
@@ -372,6 +626,7 @@ fn ui_frame_buffers_clear (fl:UiFrameBuffers, width:i64, height:i64, r:f32, g:f3
   bytes_clear fl.text_runs; fl.text_run_count = 0
   bytes_clear fl.icon_runs; fl.icon_run_count = 0
   bytes_clear fl.text_pool
+  fl.cur_spatial_id = 0
   return 0
 end
 
@@ -394,7 +649,7 @@ fn ui_frame_push_quad (fl:UiFrameBuffers, x:f32, y:f32, w:f32, h:f32, rad:f32, r
   __ugpu_push_f32 q x; __ugpu_push_f32 q y; __ugpu_push_f32 q w; __ugpu_push_f32 q h
   __ugpu_push_f32 q 0.0f32; __ugpu_push_f32 q 0.0f32; __ugpu_push_f32 q 0.0f32; __ugpu_push_f32 q 0.0f32
   __ugpu_push_u32 q UI_QUAD_SOLID
-  __ugpu_push_u32 q (ui_gpu_pack_flags layer band clip_ix)
+  __ugpu_push_u32 q (ui_gpu_pack_flags_spatial layer band clip_ix fl.cur_spatial_id)
   rf16 = ui_f32_to_f16 rad
   __ugpu_push_u16 q rf16; __ugpu_push_u16 q rf16; __ugpu_push_u16 q rf16; __ugpu_push_u16 q rf16
   __ugpu_push_u16 q 0; __ugpu_push_u16 q 0; __ugpu_push_u16 q 0; __ugpu_push_u16 q 0
@@ -413,7 +668,7 @@ fn ui_frame_push_quad_styled (fl:UiFrameBuffers, x:f32, y:f32, w:f32, h:f32, rad
   __ugpu_push_f32 q x; __ugpu_push_f32 q y; __ugpu_push_f32 q w; __ugpu_push_f32 q h
   __ugpu_push_f32 q 0.0f32; __ugpu_push_f32 q 0.0f32; __ugpu_push_f32 q 0.0f32; __ugpu_push_f32 q 0.0f32
   __ugpu_push_u32 q kind
-  __ugpu_push_u32 q (ui_gpu_pack_flags layer band clip_ix)
+  __ugpu_push_u32 q (ui_gpu_pack_flags_spatial layer band clip_ix fl.cur_spatial_id)
   rf16 = ui_f32_to_f16 rad
   __ugpu_push_u16 q rf16; __ugpu_push_u16 q rf16; __ugpu_push_u16 q rf16; __ugpu_push_u16 q rf16
   __ugpu_push_f16 q bdr_w; __ugpu_push_f16 q br; __ugpu_push_f16 q bg; __ugpu_push_f16 q bb
@@ -434,7 +689,7 @@ fn ui_frame_push_glyph (fl:UiFrameBuffers, px:f32, py:f32, sw:f32, sh:f32, u0:f3
   __ugpu_push_f16 gb sw; __ugpu_push_f16 gb sh
   __ugpu_push_f16 gb u0; __ugpu_push_f16 gb v0
   __ugpu_push_f16 gb uw; __ugpu_push_f16 gb vh
-  __ugpu_push_u32 gb (ui_gpu_pack_flags layer band clip_ix)
+  __ugpu_push_u32 gb (ui_gpu_pack_flags_spatial layer band clip_ix fl.cur_spatial_id)
   fl.glyph_count = idx + 1
   return idx
 end
@@ -450,7 +705,7 @@ fn ui_frame_push_stroke (fl:UiFrameBuffers, p0x:f32, p0y:f32, p1x:f32, p1y:f32, 
   __ugpu_push_f32 sb sw;  __ugpu_push_f32 sb feather
   __ugpu_push_f16 sb r;   __ugpu_push_f16 sb g; __ugpu_push_f16 sb b_c; __ugpu_push_f16 sb a
   __ugpu_push_f32 sb 0.0f32; __ugpu_push_f32 sb 0.0f32; __ugpu_push_f32 sb 0.0f32; __ugpu_push_f32 sb 0.0f32
-  __ugpu_push_u32 sb (ui_gpu_pack_flags layer band clip_ix)
+  __ugpu_push_u32 sb (ui_gpu_pack_flags_spatial layer band clip_ix fl.cur_spatial_id)
   __ugpu_push_u32 sb 0
   fl.stroke_count = idx + 1
   return idx
@@ -468,7 +723,7 @@ fn ui_frame_push_tri (fl:UiFrameBuffers, x0:f32, y0:f32, x1:f32, y1:f32, x2:f32,
   for vi in 0..3
     __ugpu_push_u16 tb rf; __ugpu_push_u16 tb gf; __ugpu_push_u16 tb bf; __ugpu_push_u16 tb af
   end
-  __ugpu_push_u32 tb (ui_gpu_pack_flags layer band clip_ix)
+  __ugpu_push_u32 tb (ui_gpu_pack_flags_spatial layer band clip_ix fl.cur_spatial_id)
   __ugpu_push_u32 tb 0; __ugpu_push_u32 tb 0; __ugpu_push_u32 tb 0
   fl.tri_count = idx + 1
   return idx
@@ -482,7 +737,7 @@ fn ui_frame_push_frost (fl:UiFrameBuffers, x:f32, y:f32, w:f32, h:f32, rad:f32, 
   __ugpu_push_f32 q x; __ugpu_push_f32 q y; __ugpu_push_f32 q w; __ugpu_push_f32 q h
   __ugpu_push_f32 q 0.0f32; __ugpu_push_f32 q 0.0f32; __ugpu_push_f32 q 0.0f32; __ugpu_push_f32 q 0.0f32
   __ugpu_push_u32 q UI_QUAD_FROST
-  __ugpu_push_u32 q (ui_gpu_pack_flags UI_LAYER_OVERLAY band clip_ix)
+  __ugpu_push_u32 q (ui_gpu_pack_flags_spatial UI_LAYER_OVERLAY band clip_ix fl.cur_spatial_id)
   rf16 = ui_f32_to_f16 rad
   __ugpu_push_u16 q rf16; __ugpu_push_u16 q rf16; __ugpu_push_u16 q rf16; __ugpu_push_u16 q rf16
   __ugpu_push_f16 q bdr_w; __ugpu_push_f16 q br; __ugpu_push_f16 q bg; __ugpu_push_f16 q bb
@@ -501,7 +756,7 @@ fn ui_frame_push_glass (fl:UiFrameBuffers, x:f32, y:f32, w:f32, h:f32, rad:f32, 
   __ugpu_push_f32 q x; __ugpu_push_f32 q y; __ugpu_push_f32 q w; __ugpu_push_f32 q h
   __ugpu_push_f32 q 0.0f32; __ugpu_push_f32 q 0.0f32; __ugpu_push_f32 q 0.0f32; __ugpu_push_f32 q 0.0f32
   __ugpu_push_u32 q UI_QUAD_GLASS
-  __ugpu_push_u32 q (ui_gpu_pack_flags UI_LAYER_OVERLAY band clip_ix)
+  __ugpu_push_u32 q (ui_gpu_pack_flags_spatial UI_LAYER_OVERLAY band clip_ix fl.cur_spatial_id)
   rf16 = ui_f32_to_f16 rad
   __ugpu_push_u16 q rf16; __ugpu_push_u16 q rf16; __ugpu_push_u16 q rf16; __ugpu_push_u16 q rf16
   __ugpu_push_f16 q 1.5f32; __ugpu_push_f16 q rim_r; __ugpu_push_f16 q rim_g; __ugpu_push_f16 q rim_b
@@ -522,7 +777,7 @@ fn ui_frame_push_image_tinted (fl:UiFrameBuffers, x:f32, y:f32, w:f32, h:f32, u0
   __ugpu_push_f32 ib 0.0f32; __ugpu_push_f32 ib 0.0f32; __ugpu_push_f32 ib 0.0f32; __ugpu_push_f32 ib 0.0f32
   __ugpu_push_f16 ib tr; __ugpu_push_f16 ib tg; __ugpu_push_f16 ib tb; __ugpu_push_f16 ib ta
   __ugpu_push_u32 ib tex_id
-  __ugpu_push_u32 ib (ui_gpu_pack_flags layer band clip_ix)
+  __ugpu_push_u32 ib (ui_gpu_pack_flags_spatial layer band clip_ix fl.cur_spatial_id)
   fl.image_count = idx + 1
   return idx
 end

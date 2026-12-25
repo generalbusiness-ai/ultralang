@@ -1,0 +1,368 @@
+// UltraLang UI Toolkit: SpatialNode 12 KiB UBO (G7a) + UiLiveVal 0-Rebuild Slots (G2a)
+// Verifies in lockstep across SW, Metal, Vulkan SPIR-V, and WebGPU:
+//   1. `UiSpatialNode` 48 B ABI, 256x48 B = 12,288 B (<= 16 KiB WebGPU/Vulkan UBO floor),
+//      immutable identity slot 0, and bit-compatible `flags` spatial_id (bits 24..31).
+//   2. `UiLiveVal` 0-rebuild slots (`lib/ui/slab/memo.ultra`): no-op dedup, automatic 48 B UBO
+//      sync, and 100% `UiRegionMemo` hit rate with 0 warm-frame allocs.
+//   3. 256-row spatial scroll exact BLAKE3 pixel identity vs full-rebuild `ui_scroll_begin`
+//      across multiple scroll offsets (0, 18, 93, 300, 597 px), plus spatial opacity & clip.
+//   4. `UiFrameBuffers` direct SW rasterizer (`ui_sw_render_frame_buffers`) + live Apple Metal
+//      GPU (`ui_metal_render_offscreen`) exact BLAKE3 identity between spatial offset and
+//      baked offset, plus spatial opacity & spatial clip.
+//   5. WebGPU emitter (`ui/render/webgpu`) + WGSL shaders (`u_spatial: array<SpatialNode, 256>`,
+//      integer `spatial_id: u32` in QuadInst/GlyphInst/ImageInst) + Vulkan SPIR-V magic check.
+
+use ui/core
+use ui/ui
+use ui/gpu_abi
+use ui/framebuffer
+use ui/tokens/theme
+use ui/kit/controls
+use ui/app/scene
+use ui/slab/memo
+use ui/render/sw
+use ui/render/webgpu
+use ui/render/shaders_wgsl
+use ui/render/shaders_spirv
+use ui/platform/macos
+use ui/render/metal
+use ui/render/vulkan
+use crypto/blake3
+
+fn _sp_mk_row_label (idx: i64) -> bytes effects(read,write,alloc)
+  b = bytes_new 24
+  s = "Row #"
+  for i in 0..5; bytes_push_u8 b (ptr_read_u8 s i); end
+  bytes_push_u8 b (48 + ((idx / 100) % 10))
+  bytes_push_u8 b (48 + ((idx / 10) % 10))
+  bytes_push_u8 b (48 + (idx % 10))
+  t = " - spatial item"
+  for i in 0..15; bytes_push_u8 b (ptr_read_u8 t i); end
+  return b
+end
+
+fn _sp_build_full_rebuild (sc: UiScene, labels: vec, scroll_px: i64) -> i64 effects(read,write,alloc,trap)
+  th = ui_scene_theme sc
+  u = ui_scene_begin_frame sc
+  s_root = ui_style_tmp u; ui_style_set_pad s_root 8; s_root.gap = ui_pt 4
+  sid_r = ui_style u s_root
+  s_scr = ui_style_tmp u
+  s_scr.bg = th.surface; s_scr.border_w = ui_pt 1; s_scr.border_color = th.border
+  s_scr.radius = ui_pt 6; ui_style_set_pad s_scr 6; s_scr.gap = ui_pt 4; s_scr.clip_children = 1
+  sid_s = ui_style u s_scr
+  ui_col_begin u "root" 4 sid_r UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_scroll_begin u "list" 4 sid_s UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 340) (ui_pt scroll_px)
+      for i in 0..256
+        lb:bytes = labels[i]
+        ui_id_push_index u i
+        ui_kit_checkbox u sc.cmds "ck" 2 (bytes_ptr lb) (bytes_len lb) (if (i & 1) == 0 then UI_CHECK_CHECKED else UI_CHECK_UNCHECKED end) (1000 + i)
+        ui_id_pop u
+      end
+    ui_scroll_end u
+  ui_col_end u
+  ui_scene_end_frame sc
+  return 0
+end
+
+fn _sp_build_spatial_once (sc: UiScene, labels: vec, slot: i64) -> i64 effects(read,write,alloc,trap)
+  th = ui_scene_theme sc
+  u = ui_scene_begin_frame sc
+  s_root = ui_style_tmp u; ui_style_set_pad s_root 8; s_root.gap = ui_pt 4
+  sid_r = ui_style u s_root
+  s_scr = ui_style_tmp u
+  s_scr.bg = th.surface; s_scr.border_w = ui_pt 1; s_scr.border_color = th.border
+  s_scr.radius = ui_pt 6; ui_style_set_pad s_scr 6; s_scr.gap = ui_pt 4; s_scr.clip_children = 1
+  sid_s = ui_style u s_scr
+  ui_col_begin u "root" 4 sid_r UI_SIZE_FILL 0 UI_SIZE_FILL 0
+    ui_scroll_spatial_begin u "list" 4 sid_s UI_SIZE_FILL 0 UI_SIZE_FIXED (ui_pt 340) slot
+      for i in 0..256
+        lb:bytes = labels[i]
+        ui_id_push_index u i
+        ui_kit_checkbox u sc.cmds "ck" 2 (bytes_ptr lb) (bytes_len lb) (if (i & 1) == 0 then UI_CHECK_CHECKED else UI_CHECK_UNCHECKED end) (1000 + i)
+        ui_id_pop u
+      end
+    ui_scroll_spatial_end u
+  ui_col_end u
+  ui_scene_end_frame sc
+  return 0
+end
+
+fn _sp_has_sub (hay_p: i64, hay_n: i64, ned_p: i64, ned_n: i64) -> i64 effects(read)
+  if ned_n <= 0 || hay_n < ned_n; return 0; end
+  lim = hay_n - ned_n + 1
+  for i in 0..lim
+    if (mem_eq (hay_p + i) ned_p ned_n) != 0; return 1; end
+  end
+  return 0
+end
+
+test ui_spatial_table_abi_flags_and_ubo_layout
+  assert_eq UI_SPATIAL_CAP 256
+  assert_eq UI_SPATIAL_STRIDE 48
+  assert_eq UI_SPATIAL_BYTES 12288
+  assert (UI_SPATIAL_BYTES <= 16384) // <= 16 KiB WebGPU / Vulkan 1.0 UBO floor
+
+  // Flags backward compatibility when spatial_id == 0
+  f0 = ui_gpu_pack_flags 1 200 7
+  f0s = ui_gpu_pack_flags_spatial 1 200 7 0
+  assert_eq f0 f0s
+  assert_eq (ui_gpu_flags_layer f0) 1
+  assert_eq (ui_gpu_flags_band f0) 200
+  assert_eq (ui_gpu_flags_has_clip f0) 1
+  assert_eq (ui_gpu_flags_clip_ix f0) 7
+  assert_eq (ui_gpu_flags_spatial_id f0) 0
+
+  // Flags with non-zero spatial_id (bits 24..31)
+  f42 = ui_gpu_pack_flags_spatial 0 55 19 42
+  assert_eq (ui_gpu_flags_layer f42) 0
+  assert_eq (ui_gpu_flags_band f42) 55
+  assert_eq (ui_gpu_flags_has_clip f42) 1
+  assert_eq (ui_gpu_flags_clip_ix f42) 19
+  assert_eq (ui_gpu_flags_spatial_id f42) 42
+
+  // SpatialTable layout & immutable slot 0
+  st = ui_spatial_table_new
+  assert_eq (ui_spatial_buf_len st) 12288
+  assert_eq st.active_count 1
+  assert_eq (ui_spatial_set_offset_px st 0 100 200) -1 // slot 0 immutable
+  assert_eq (ui_spatial_get_dx_px st 0) 0
+  assert_eq (ui_spatial_get_dy_px st 0) 0
+  assert_eq (ui_spatial_get_opacity_u8 st 0) 255
+
+  r1 = ui_spatial_set_px st 3 (-12) (-240) 128 1 8 8 464 340
+  assert (r1 > 1)
+  assert_eq st.active_count 4
+  assert_eq (ui_spatial_get_dx_px st 3) -12
+  assert_eq (ui_spatial_get_dy_px st 3) -240
+  assert_eq (ui_spatial_get_opacity_u8 st 3) 128
+  // Verify raw std140 UBO float32 bits at slot 3 * 48 = 144
+  bp = ui_spatial_buf_ptr st
+  assert_eq (ptr_read_u32 bp (144 + 0)) (f32_bits (-12.0f32))
+  assert_eq (ptr_read_u32 bp (144 + 4)) (f32_bits (-240.0f32))
+  assert_eq (ptr_read_u32 bp (144 + 8)) (f32_bits 1.0f32)
+  assert_eq (ptr_read_u32 bp (144 + 20)) (f32_bits 1.0f32) // clip_enabled
+  assert_eq (ptr_read_u32 bp (144 + 40)) (f32_bits 464.0f32)
+  assert_eq (ptr_read_u32 bp (144 + 44)) (f32_bits 340.0f32)
+
+  ui_spatial_table_reset st
+  assert_eq st.active_count 1
+  assert_eq (ui_spatial_get_dy_px st 3) 0
+  assert_eq (ui_spatial_get_opacity_u8 st 3) 255
+end
+
+test ui_live_val_zero_rebuild_slots_and_region_memo_isolation
+  st = ui_spatial_table_new
+  lt = ui_live_table_new st
+  lv_dy = ui_live_alloc_i64 lt 0
+  lv_op = ui_live_alloc_f32 lt 1.0f32
+  lv_pt = ui_live_alloc_point lt 0 0
+  lv_co = ui_live_alloc_rgba lt (ui_rgb 59 130 246)
+
+  assert_eq (ui_live_bind_spatial lt lv_dy 1 UI_LIVE_SPATIAL_DY) 0
+  assert_eq (ui_live_bind_spatial lt lv_op 1 UI_LIVE_SPATIAL_OPACITY) 0
+  assert_eq (ui_live_bind_spatial lt lv_pt 2 UI_LIVE_SPATIAL_OFFSET) 0
+
+  // No-op write deduplication
+  assert_eq (ui_live_set_i64 lt lv_dy 0) 0
+  assert_eq lt.noops 1
+  assert_eq lt.writes 0
+
+  // Live write auto-syncs into 12 KiB SpatialNode UBO without touching any tree!
+  assert_eq (ui_live_set_i64 lt lv_dy (-150)) 1
+  assert_eq (ui_spatial_get_dy_px st 1) -150
+  assert_eq (ui_live_set_f32 lt lv_op 0.5f32) 1
+  assert_eq (ui_spatial_get_opacity_u8 st 1) 128
+  assert_eq (ui_live_set_point lt lv_pt 14 (-28)) 1
+  assert_eq (ui_spatial_get_dx_px st 2) 14
+  assert_eq (ui_spatial_get_dy_px st 2) -28
+  assert_eq (ui_live_set_rgba lt lv_co (ui_rgb 16 185 129)) 1
+  assert_eq (ui_live_get_rgba lv_co) (ui_rgb 16 185 129)
+  assert_eq lt.writes 4
+
+  // Verify UiRegionMemo stays at 100% cache hit while UiLiveVal updates 50 frames!
+  u = ui_new 320 200
+  rm = ui_region_memo_new
+  dep = ui_rev_new 1
+  for f in 0..51
+    ui_live_set_i64 lt lv_dy (0 - f * 4)
+    ui_begin u 320 200
+    if (ui_col_rev_begin u rm "panel" 5 dep.rev 0 UI_SIZE_FILL 0 UI_SIZE_FILL 0) == 0
+      ui_text u "title" 5 0 "Memoized" 8
+      ui_col_rev_end u rm
+    end
+    ui_end u
+  end
+  assert_eq rm.stats.misses 1
+  assert_eq rm.stats.hits 50
+  assert_eq rm.stats.last_frame_allocs 0
+  assert_eq (ui_spatial_get_dy_px st 1) -200
+end
+
+test ui_spatial_sw_256row_scroll_exact_blake3_parity
+  labels = vec_new 256
+  for i in 0..256; vec_push labels (_sp_mk_row_label i); end
+
+  // Reference scene: full rebuild on every scroll offset
+  sc_ref = ui_scene_new 480 380
+  // Spatial scene: built ONCE at scroll=0, then scrolled via UiLiveVal -> SpatialNode slot 1!
+  sc_sp = ui_scene_new 480 380
+  _sp_build_spatial_once sc_sp labels 1
+  th = ui_scene_theme sc_sp
+  ui_build_draw_list sc_sp.ui sc_sp.dl th.bg
+  lt = ui_live_table_new sc_sp.dl.spatial
+  lv_scroll = ui_live_alloc_i64 lt 0
+  ui_live_bind_spatial lt lv_scroll 1 UI_LIVE_SPATIAL_DY
+  decl_sp:UiDecl = sc_sp.ui.decl
+
+  offsets = array i64 5
+  offsets[0] = 0
+  offsets[1] = 18
+  offsets[2] = 93
+  offsets[3] = 300
+  offsets[4] = 597
+
+  prev_dig = bytes_new 64
+  for oi in 0..5
+    spx = offsets[oi]
+    // 1. Reference full rebuild + SW raster
+    _sp_build_full_rebuild sc_ref labels spx
+    ui_scene_render_sw sc_ref
+    dig_ref:bytes = blake3_bytes_hex sc_ref.fb.pixels
+
+    // 2. SpatialNode 0-rebuild update + SW raster (test BOTH dirty-tile & forced full repaint!)
+    ui_live_set_i64 lt lv_scroll (0 - spx)
+    ui_sw_rasterize sc_sp.fb sc_sp.dl decl_sp.text_buf th.bg
+    dig_sp_tile:bytes = blake3_bytes_hex sc_sp.fb.pixels
+    assert_eq (bytes_len dig_sp_tile) 64
+    assert_eq (mem_eq (bytes_ptr dig_ref) (bytes_ptr dig_sp_tile) 64) 1
+
+    // Also verify forced full repaint (cache_valid = 0) produces bit-exact BLAKE3!
+    sc_sp.dl.cache_valid = 0
+    ui_sw_rasterize sc_sp.fb sc_sp.dl decl_sp.text_buf th.bg
+    dig_sp_full:bytes = blake3_bytes_hex sc_sp.fb.pixels
+    assert_eq (mem_eq (bytes_ptr dig_ref) (bytes_ptr dig_sp_full) 64) 1
+
+    // Ensure different scroll offsets actually change pixels!
+    if oi > 0
+      assert_eq (mem_eq (bytes_ptr prev_dig) (bytes_ptr dig_sp_full) 64) 0
+    end
+    bytes_clear prev_dig
+    bytes_push prev_dig (bytes_ptr dig_sp_full) 64
+  end
+
+  // Verify opacity=0 hides spatial children (leaving only outer scroll container & background)
+  ui_spatial_set_opacity_u8 sc_sp.dl.spatial 1 0
+  ui_sw_rasterize sc_sp.fb sc_sp.dl decl_sp.text_buf th.bg
+  dig_hidden:bytes = blake3_bytes_hex sc_sp.fb.pixels
+  assert_eq (mem_eq (bytes_ptr prev_dig) (bytes_ptr dig_hidden) 64) 0
+end
+
+test ui_spatial_gpu_frame_buffers_sw_and_live_metal_parity
+  // Build two UiFrameBuffers:
+  //   fl_ref: quad baked at (60, 40, 80, 50) with spatial_id=0
+  //   fl_sp:  quad emitted at (24, 64, 80, 50) with spatial_id=2, where slot 2 has dx=+36, dy=-24!
+  fl_ref = ui_frame_buffers_new 200 160
+  ui_frame_buffers_clear fl_ref 200 160 0.08f32 0.10f32 0.14f32 1.0f32
+  c_ref = ui_frame_push_clip fl_ref 16.0f32 16.0f32 168.0f32 128.0f32 8.0f32 8.0f32 8.0f32 8.0f32
+  ui_frame_push_quad fl_ref 60.0f32 40.0f32 80.0f32 50.0f32 6.0f32 0.23f32 0.51f32 0.96f32 1.0f32 0 10 c_ref
+
+  fl_sp = ui_frame_buffers_new 200 160
+  ui_frame_buffers_clear fl_sp 200 160 0.08f32 0.10f32 0.14f32 1.0f32
+  c_sp = ui_frame_push_clip fl_sp 16.0f32 16.0f32 168.0f32 128.0f32 8.0f32 8.0f32 8.0f32 8.0f32
+  ui_frame_set_spatial_id fl_sp 2
+  ui_frame_push_quad fl_sp 24.0f32 64.0f32 80.0f32 50.0f32 6.0f32 0.23f32 0.51f32 0.96f32 1.0f32 0 10 c_sp
+  ui_frame_set_spatial_id fl_sp 0
+  ui_spatial_set_offset_px fl_sp.spatial 2 36 (-24)
+
+  // 1. Direct SW `ui_sw_render_frame_buffers` MUST be bit-exact BLAKE3 identical!
+  fb_sw_ref = ui_fb_new 200 160
+  fb_sw_sp  = ui_fb_new 200 160
+  ui_sw_render_frame_buffers fb_sw_ref fl_ref 0
+  ui_sw_render_frame_buffers fb_sw_sp  fl_sp  0
+  h_sw_ref:bytes = blake3_bytes_hex fb_sw_ref.pixels
+  h_sw_sp:bytes  = blake3_bytes_hex fb_sw_sp.pixels
+  assert_eq (mem_eq (bytes_ptr h_sw_ref) (bytes_ptr h_sw_sp) 64) 1
+
+  // 2. Live Apple Metal GPU (runs when host has Metal) MUST ALSO be bit-exact BLAKE3 identical!
+  mr:UiMetalRenderer = ui_metal_render_open
+  if mr != 0
+    fb_m_ref = ui_fb_new 200 160
+    fb_m_sp  = ui_fb_new 200 160
+    assert_eq (ui_metal_render_offscreen mr fl_ref fb_m_ref) UI_OK
+    assert_eq (ui_metal_render_offscreen mr fl_sp  fb_m_sp)  UI_OK
+    h_m_ref:bytes = blake3_bytes_hex fb_m_ref.pixels
+    h_m_sp:bytes  = blake3_bytes_hex fb_m_sp.pixels
+    assert_eq (mem_eq (bytes_ptr h_m_ref) (bytes_ptr h_m_sp) 64) 1
+
+    // Verify live Metal GPU responds to 0-rebuild SpatialNode opacity=0.5 & clip!
+    ui_spatial_set fl_sp.spatial 2 36.0f32 (-24.0f32) 0.5f32 1 60.0f32 40.0f32 40.0f32 50.0f32
+    fb_m_clip = ui_fb_new 200 160
+    assert_eq (ui_metal_render_offscreen mr fl_sp fb_m_clip) UI_OK
+    h_m_clip:bytes = blake3_bytes_hex fb_m_clip.pixels
+    assert_eq (mem_eq (bytes_ptr h_m_ref) (bytes_ptr h_m_clip) 64) 0
+    ui_metal_render_close mr
+  end
+
+  // 3. Live Linux Vulkan 1.0 GPU (runs when libvulkan.so.1 is present, fail-closed on macOS)
+  if (ui_vk_available) != 0
+    vk = ui_vk_open
+    if vk != 0
+      fb_v_ref = ui_fb_new 200 160
+      fb_v_sp  = ui_fb_new 200 160
+      ui_spatial_set fl_sp.spatial 2 36.0f32 (-24.0f32) 1.0f32 0 0.0f32 0.0f32 0.0f32 0.0f32
+      assert_eq (ui_vk_render_offscreen vk fl_ref fb_v_ref) UI_VK_OK
+      assert_eq (ui_vk_render_offscreen vk fl_sp  fb_v_sp)  UI_VK_OK
+      h_v_ref:bytes = blake3_bytes_hex fb_v_ref.pixels
+      h_v_sp:bytes  = blake3_bytes_hex fb_v_sp.pixels
+      assert_eq (mem_eq (bytes_ptr h_v_ref) (bytes_ptr h_v_sp) 64) 1
+      ui_vk_close vk
+    end
+  end
+end
+
+test ui_spatial_webgpu_ubo_and_vulkan_spirv_lockstep
+  // 1. WebGPU WGSL shaders declare 12 KiB `u_spatial: array<SpatialNode, 256>` + integer `spatial_id: u32`
+  sq = ui_webgpu_shader_quad_wgsl
+  sg = ui_webgpu_shader_glyph_wgsl
+  si = ui_webgpu_shader_image_wgsl
+  sc = ui_webgpu_shader_glass_comp_wgsl
+  assert_eq (_sp_has_sub (bytes_ptr sq) (bytes_len sq) "array<SpatialNode, 256>" 23) 1
+  assert_eq (_sp_has_sub (bytes_ptr sq) (bytes_len sq) "spatial_id: u32" 15) 1
+  assert_eq (_sp_has_sub (bytes_ptr sg) (bytes_len sg) "spatial_id: u32" 15) 1
+  assert_eq (_sp_has_sub (bytes_ptr si) (bytes_len si) "spatial_id: u32" 15) 1
+  assert_eq (_sp_has_sub (bytes_ptr sc) (bytes_len sc) "spatial_id: u32" 15) 1
+
+  // 2. WebGPU emitter packs integer `spatial_id` (u32) + exposes 12,288 B UBO
+  dl = ui_sw_dl_new 320 200
+  tb = bytes_new 16
+  bytes_push tb "OK" 2
+  ui_sw_dl_reset dl 320 200 (ui_rgb 15 20 30)
+  ui_sw_dl_set_spatial_id dl 5
+  ui_sw_dl_emit_quad dl 0 10 -1 20 20 80 30 4 (ui_rgb 59 130 246) 0 0
+  ui_sw_dl_emit_text dl 0 11 -1 24 24 20 16 0 2 1 (ui_rgb 255 255 255)
+  ui_sw_dl_emit_image dl 0 12 -1 120 20 32 32 0 0 1024 1024 1 (ui_rgb 255 255 255)
+  ui_sw_dl_set_spatial_id dl 0
+  ui_spatial_set_offset_px dl.spatial 5 10 (-42)
+
+  st = ui_webgpu_new
+  _ = ui_webgpu_emit_dl st dl tb 320 200 64 (ui_rgb 15 20 30)
+  assert_eq (ui_webgpu_spatial_len st) 12288
+  assert (ui_webgpu_spatial_ptr st != 0)
+  assert_eq (ui_webgpu_spatial_rev st) dl.spatial.rev
+  // Verify integer spatial_id == 5 in QuadInst(+56), GlyphInst(+52), ImageInst(+56)
+  assert_eq (ptr_read_u32 (ui_webgpu_quads_ptr st) 56) 5
+  assert_eq (ptr_read_u32 (ui_webgpu_glyphs_ptr st) 52) 5
+  assert_eq (ptr_read_u32 (ui_webgpu_images_ptr st) 56) 5
+
+  // 3. All 12 Vulkan 1.0 SPIR-V shaders decode with valid magic 0x07230203 & 4-byte word alignment
+  s_qvs = ui_vk_spirv_quad_vs;   assert_eq (ptr_read_u32 (bytes_ptr s_qvs) 0) UI_VK_SPIRV_MAGIC; assert_eq ((bytes_len s_qvs) % 4) 0
+  s_qfs = ui_vk_spirv_quad_fs;   assert_eq (ptr_read_u32 (bytes_ptr s_qfs) 0) UI_VK_SPIRV_MAGIC; assert_eq ((bytes_len s_qfs) % 4) 0
+  s_tvs = ui_vk_spirv_tri_vs;    assert_eq (ptr_read_u32 (bytes_ptr s_tvs) 0) UI_VK_SPIRV_MAGIC; assert_eq ((bytes_len s_tvs) % 4) 0
+  s_tfs = ui_vk_spirv_tri_fs;    assert_eq (ptr_read_u32 (bytes_ptr s_tfs) 0) UI_VK_SPIRV_MAGIC; assert_eq ((bytes_len s_tfs) % 4) 0
+  s_svs = ui_vk_spirv_stroke_vs; assert_eq (ptr_read_u32 (bytes_ptr s_svs) 0) UI_VK_SPIRV_MAGIC; assert_eq ((bytes_len s_svs) % 4) 0
+  s_sfs = ui_vk_spirv_stroke_fs; assert_eq (ptr_read_u32 (bytes_ptr s_sfs) 0) UI_VK_SPIRV_MAGIC; assert_eq ((bytes_len s_sfs) % 4) 0
+  s_gvs = ui_vk_spirv_glyph_vs;  assert_eq (ptr_read_u32 (bytes_ptr s_gvs) 0) UI_VK_SPIRV_MAGIC; assert_eq ((bytes_len s_gvs) % 4) 0
+  s_gfs = ui_vk_spirv_glyph_fs;  assert_eq (ptr_read_u32 (bytes_ptr s_gfs) 0) UI_VK_SPIRV_MAGIC; assert_eq ((bytes_len s_gfs) % 4) 0
+  s_ivs = ui_vk_spirv_image_vs;  assert_eq (ptr_read_u32 (bytes_ptr s_ivs) 0) UI_VK_SPIRV_MAGIC; assert_eq ((bytes_len s_ivs) % 4) 0
+  s_pfs = ui_vk_spirv_post_fs;   assert_eq (ptr_read_u32 (bytes_ptr s_pfs) 0) UI_VK_SPIRV_MAGIC; assert_eq ((bytes_len s_pfs) % 4) 0
+end

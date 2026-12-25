@@ -122,6 +122,9 @@ struct UiSwDrawList
   cmd_aux0:    i64   // vec<i64> (text_off / icon_id / line_w)
   cmd_aux1:    i64   // vec<i64> (text_len / font_scale / stroke_kind)
   cmd_aux2:    i64   // vec<i64> (font_scale for text)
+  cmd_spatial_id: i64 // vec<i64> (0..255 SpatialNode UBO slot; 0 = identity)
+  spatial:     UiSpatialTable // shared 12 KiB SpatialNode UBO (same instance as `dl.gpu.spatial`)
+  cur_spatial_id: i64
 
   // Band bucket heads for O(N) radix traversal across 512 buckets (layer*256 + band)
   band_head:    i64   // vec<i64> (512)
@@ -183,6 +186,9 @@ fn ui_sw_dl_new (w: i64, h: i64) -> UiSwDrawList effects(read,write,alloc)
   dl.cmd_x2 = vec_new c; dl.cmd_y2 = vec_new c
   dl.cmd_color = vec_new c; dl.cmd_color2 = vec_new c
   dl.cmd_aux0 = vec_new c; dl.cmd_aux1 = vec_new c; dl.cmd_aux2 = vec_new c
+  dl.cmd_spatial_id = vec_new c
+  dl.spatial = dl.gpu.spatial
+  dl.cur_spatial_id = 0
 
   bh = vec_new 512
   bt = vec_new 512
@@ -224,6 +230,19 @@ fn ui_sw_dl_invalidate (dl: UiSwDrawList) -> i64 effects(write)
   return 0
 end
 
+fn ui_sw_dl_set_spatial_id (dl: UiSwDrawList, spatial_id: i64) -> i64 effects(read,write)
+  if dl == 0; return -1; end
+  sid = if spatial_id >= 0 && spatial_id < UI_SPATIAL_CAP then spatial_id else 0 end
+  dl.cur_spatial_id = sid
+  if dl.gpu != 0; ui_frame_set_spatial_id dl.gpu sid; end
+  return sid
+end
+
+fn ui_sw_dl_spatial_table (dl: UiSwDrawList) -> UiSpatialTable effects(read)
+  if dl == 0; return 0; end
+  return dl.spatial
+end
+
 fn ui_sw_dl_last_dirty_tiles (dl: UiSwDrawList) -> i64 effects(read)
   if dl == 0; return 0; end
   return dl.last_dirty_tiles
@@ -240,7 +259,9 @@ fn ui_sw_dl_reset (dl: UiSwDrawList, w: i64, h: i64, clear_rgba: i64) -> i64 eff
   vec_clear dl.cmd_x2; vec_clear dl.cmd_y2
   vec_clear dl.cmd_color; vec_clear dl.cmd_color2
   vec_clear dl.cmd_aux0; vec_clear dl.cmd_aux1; vec_clear dl.cmd_aux2
+  vec_clear dl.cmd_spatial_id
   vec_clear dl.cmd_next
+  dl.cur_spatial_id = 0
 
   bh:vec = dl.band_head
   bt:vec = dl.band_tail
@@ -281,6 +302,7 @@ fn __ui_sw_dl_push_cmd (dl: UiSwDrawList, layer: i64, band: i64, kind: i64, clip
   vec_push dl.cmd_x2 x2; vec_push dl.cmd_y2 y2
   vec_push dl.cmd_color col; vec_push dl.cmd_color2 col2
   vec_push dl.cmd_aux0 aux0; vec_push dl.cmd_aux1 aux1; vec_push dl.cmd_aux2 aux2
+  vec_push dl.cmd_spatial_id dl.cur_spatial_id
   vec_push dl.cmd_next -1
 
   bucket = (ly * 256) + bd
@@ -313,7 +335,7 @@ fn ui_sw_dl_emit_quad (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x:
   ptr_write_i64 gp 16 0
   ptr_write_i64 gp 24 0
   ptr_write_u32 gp 32 UI_QUAD_SOLID
-  ptr_write_u32 gp 36 (ui_gpu_pack_flags layer band clip_ix)
+  ptr_write_u32 gp 36 (ui_gpu_pack_flags_spatial layer band clip_ix dl.cur_spatial_id)
   rf16 = ui_f32_to_f16 (f32_from_i64 radius)
   rf64 = rf16 | (rf16 << 16) | (rf16 << 32) | (rf16 << 48)
   ptr_write_i64 gp 40 rf64
@@ -389,7 +411,7 @@ fn ui_sw_dl_emit_text (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x:
   tr:bytes = fl.text_runs
   gt:bytes = dl.gpu_tmp
   gp = bytes_ptr gt
-  flg = ui_gpu_pack_flags layer band clip_ix
+  flg = ui_gpu_pack_flags_spatial layer band clip_ix dl.cur_spatial_id
   r16 = ui_u8_to_f16 (rgba & 255)
   g16 = ui_u8_to_f16 ((rgba >> 8) & 255)
   b16 = ui_u8_to_f16 ((rgba >> 16) & 255)
@@ -448,7 +470,7 @@ fn ui_sw_dl_emit_icon (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x:
   __sw_push_u16 ib (ui_u8_to_f16 (ui_color_b rgba))
   __sw_push_u16 ib (ui_u8_to_f16 (ui_color_a rgba))
   __sw_push_u32 ib icon_id
-  __sw_push_u32 ib (ui_gpu_pack_flags layer band clip_ix)
+  __sw_push_u32 ib (ui_gpu_pack_flags_spatial layer band clip_ix dl.cur_spatial_id)
   __sw_push_u32 ib 0; __sw_push_u32 ib 0; __sw_push_u32 ib 0; __sw_push_u32 ib 0
   fl.icon_run_count = fl.icon_run_count + 1
   return __ui_sw_dl_push_cmd dl layer band UI_CMD_ICON clip_ix x y (UI_FONT_GLYPH_W * sc) (UI_FONT_GLYPH_H * sc) 0 0 rgba 0 icon_id sc 0
@@ -477,7 +499,7 @@ fn ui_sw_dl_emit_image (dl: UiSwDrawList, layer: i64, band: i64, clip_ix: i64, x
   __sw_push_u16 ib (ui_u8_to_f16 (ui_color_b tint_rgba))
   __sw_push_u16 ib (ui_u8_to_f16 (ui_color_a tint_rgba))
   __sw_push_u32 ib tex_id
-  __sw_push_u32 ib (ui_gpu_pack_flags layer band clip_ix)
+  __sw_push_u32 ib (ui_gpu_pack_flags_spatial layer band clip_ix dl.cur_spatial_id)
   fl.image_count = fl.image_count + 1
   uv0_pack = ((u0_fp & 65535) << 16) | (v0_fp & 65535)
   uv1_pack = ((u1_fp & 65535) << 16) | (v1_fp & 65535)
@@ -509,7 +531,7 @@ fn ui_build_draw_list (u: Ui, dl: UiSwDrawList, clear_rgba: i64) -> i64 effects(
   sx:vec = s.x; sy:vec = s.y; sw:vec = s.w; sh:vec = s.h
   scx:vec = s.clip_x; scy:vec = s.clip_y; scw:vec = s.clip_w; sch:vec = s.clip_h; scr:vec = s.clip_radius
   svis:vec = s.visible; shov:vec = s.hovered; sprs:vec = s.pressed
-  sto:vec = s.text_off; stl:vec = s.text_len
+  sto:vec = s.text_off; stl:vec = s.text_len; ssp:vec = s.spatial_id
 
   st_bg:vec = st.bg; st_bc:vec = st.border_color; st_tc:vec = st.text_color
   st_bw:vec = st.border_w; st_rd:vec = st.radius
@@ -518,6 +540,7 @@ fn ui_build_draw_list (u: Ui, dl: UiSwDrawList, clear_rgba: i64) -> i64 effects(
 
   for i in 0..n
     if svis[i] == 0; continue; end
+    ui_sw_dl_set_spatial_id dl ssp[i]
     sid = ssi[i]
     layer = st_ov[sid]
     band = st_db[sid]
@@ -561,6 +584,7 @@ fn ui_build_draw_list (u: Ui, dl: UiSwDrawList, clear_rgba: i64) -> i64 effects(
       ui_sw_dl_emit_text dl layer band cix tx ty tw th sto[i] stl[i] st_fs[sid] tc
     end
   end
+  ui_sw_dl_set_spatial_id dl 0
   return dl.cmd_cnt
 end
 
@@ -1663,36 +1687,76 @@ fn __sw_exec_cmd_ex (fb_out: UiFramebuffer, dl: UiSwDrawList, tp: i64, tex_store
   ccol:vec = dl.cmd_color; ccol2:vec = dl.cmd_color2
   ca0:vec = dl.cmd_aux0; ca1:vec = dl.cmd_aux1; ca2:vec = dl.cmd_aux2
   k = ck[idx]
+  vx0 = cx0[idx]; vy0 = cy0[idx]; vx1 = cx1[idx]; vy1 = cy1[idx]
+  vx2 = cx2[idx]; vy2 = cy2[idx]
+  col1 = ccol[idx]; col2 = ccol2[idx]
+  sp:UiSpatialTable = dl.spatial
+  if sp != 0 && sp.active_count > 1
+    csid:vec = dl.cmd_spatial_id
+    sid = csid[idx]
+    if sid > 0 && sid < UI_SPATIAL_CAP
+      op = sp.opacity_u8[sid]
+      if op <= 0; return 0; end
+      dx = sp.dx_px[sid]; dy = sp.dy_px[sid]
+      if sp.clip_en[sid] != 0
+        nx0 = ui_max_i64 clip_x sp.cx[sid]
+        ny0 = ui_max_i64 clip_y sp.cy[sid]
+        nx1 = ui_min_i64 (clip_x + clip_w) (sp.cx[sid] + sp.cw[sid])
+        ny1 = ui_min_i64 (clip_y + clip_h) (sp.cy[sid] + sp.ch[sid])
+        if nx1 <= nx0 || ny1 <= ny0; return 0; end
+        clip_x = nx0; clip_y = ny0; clip_w = nx1 - nx0; clip_h = ny1 - ny0
+      end
+      vx0 += dx; vy0 += dy
+      if k == UI_CMD_STROKE
+        vx1 += dx; vy1 += dy
+      elif k == UI_CMD_TRI || k == UI_CMD_BEZIER
+        vx1 += dx; vy1 += dy; vx2 += dx; vy2 += dy
+      elif k == UI_CMD_QUAD || k == UI_CMD_IMAGE
+        if vx0 >= (clip_x + clip_w) || (vx0 + vx1) <= clip_x || vy0 >= (clip_y + clip_h) || (vy0 + vy1) <= clip_y
+          return 0
+        end
+      elif k == UI_CMD_TEXT
+        tsc = if ca2[idx] > 0 then ca2[idx] else 1 end
+        if vy0 >= (clip_y + clip_h) || (vy0 + 16 * tsc) <= clip_y || vx0 >= (clip_x + clip_w)
+          return 0
+        end
+      end
+      if op < 255
+        col1 = __ui_apply_opacity col1 op
+        col2 = __ui_apply_opacity col2 op
+      end
+    end
+  end
   if k == UI_CMD_QUAD
     gk = if ca0[idx] == UI_QUAD_FROST || ca0[idx] == UI_QUAD_GLASS then ca0[idx] else force_glass end
     drew = 0
     if gk == UI_QUAD_FROST || gk == UI_QUAD_GLASS
       sc = if dl.blur_scale >= 2 || (dl.gpu != 0 && dl.gpu.scale >= 1.5f32) then 2 else 1 end
-      drew = ui_sw_draw_glass_rect fb_out dl.blur_ptr dl.blur_cap cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] gk sc ccol[idx] cy2[idx] ccol2[idx] clip_x clip_y clip_w clip_h clip_r
+      drew = ui_sw_draw_glass_rect fb_out dl.blur_ptr dl.blur_cap vx0 vy0 vx1 vy1 vx2 gk sc col1 vy2 col2 clip_x clip_y clip_w clip_h clip_r
     end
     if drew == 0
-      ui_sw_draw_rounded_rect fb_out cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] ccol[idx] cy2[idx] ccol2[idx] clip_x clip_y clip_w clip_h clip_r
+      ui_sw_draw_rounded_rect fb_out vx0 vy0 vx1 vy1 vx2 col1 vy2 col2 clip_x clip_y clip_w clip_h clip_r
     end
   elif k == UI_CMD_TEXT
-    ui_sw_draw_text fb_out (tp + ca0[idx]) ca1[idx] cx0[idx] cy0[idx] ca2[idx] ccol[idx] clip_x clip_y clip_w clip_h clip_r
+    ui_sw_draw_text fb_out (tp + ca0[idx]) ca1[idx] vx0 vy0 ca2[idx] col1 clip_x clip_y clip_w clip_h clip_r
   elif k == UI_CMD_STROKE
-    ui_sw_draw_line fb_out cx0[idx] cy0[idx] cx1[idx] cy1[idx] ca0[idx] ccol[idx] clip_x clip_y clip_w clip_h clip_r
+    ui_sw_draw_line fb_out vx0 vy0 vx1 vy1 ca0[idx] col1 clip_x clip_y clip_w clip_h clip_r
   elif k == UI_CMD_CIRCLE
-    ui_sw_draw_arc fb_out cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] cy2[idx] ccol[idx] clip_x clip_y clip_w clip_h clip_r
+    ui_sw_draw_arc fb_out vx0 vy0 vx1 vy1 vx2 vy2 col1 clip_x clip_y clip_w clip_h clip_r
   elif k == UI_CMD_TRI
-    ui_sw_draw_triangle fb_out cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] cy2[idx] ccol[idx] clip_x clip_y clip_w clip_h clip_r
+    ui_sw_draw_triangle fb_out vx0 vy0 vx1 vy1 vx2 vy2 col1 clip_x clip_y clip_w clip_h clip_r
   elif k == UI_CMD_ICON
-    ui_sw_draw_glyph fb_out ca0[idx] cx0[idx] cy0[idx] ca1[idx] ccol[idx] clip_x clip_y clip_w clip_h clip_r
+    ui_sw_draw_glyph fb_out ca0[idx] vx0 vy0 ca1[idx] col1 clip_x clip_y clip_w clip_h clip_r
   elif k == UI_CMD_BEZIER
-    ui_sw_draw_quad_bezier fb_out cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] cy2[idx] ca0[idx] ca1[idx] ca2[idx] ccol[idx] clip_x clip_y clip_w clip_h clip_r
+    ui_sw_draw_quad_bezier fb_out vx0 vy0 vx1 vy1 vx2 vy2 ca0[idx] ca1[idx] ca2[idx] col1 clip_x clip_y clip_w clip_h clip_r
   elif k == UI_CMD_IMAGE
     tex = ui_sw_tex_get tex_store ca0[idx]
     if tex != 0
-      u0_fp = (cx2[idx] >> 16) & 65535
-      v0_fp = cx2[idx] & 65535
-      u1_fp = (cy2[idx] >> 16) & 65535
-      v1_fp = cy2[idx] & 65535
-      ui_sw_draw_image fb_out tex cx0[idx] cy0[idx] cx1[idx] cy1[idx] u0_fp v0_fp u1_fp v1_fp ccol[idx] clip_x clip_y clip_w clip_h clip_r
+      u0_fp = (vx2 >> 16) & 65535
+      v0_fp = vx2 & 65535
+      u1_fp = (vy2 >> 16) & 65535
+      v1_fp = vy2 & 65535
+      ui_sw_draw_image fb_out tex vx0 vy0 vx1 vy1 u0_fp v0_fp u1_fp v1_fp col1 clip_x clip_y clip_w clip_h clip_r
     end
   end
   return 0
@@ -1730,6 +1794,9 @@ fn __sw_full_repaint (fb_out: UiFramebuffer, dl: UiSwDrawList, tp: i64, tex_stor
   scrim_band = if sp >= 0 then (sp & 255) else -1 end
   executed = 0
   for pass in 0..(if scrim_idx >= 0 then 3 else 2 end)
+    sp_fr:UiSpatialTable = dl.spatial
+    has_sp_fr = if sp_fr != 0 && sp_fr.active_count > 1 then 1 else 0 end
+    csid_fr:vec = dl.cmd_spatial_id
     for ubi in 0..nu_b
       bk = ub[ubi]
       if (pass == 0 && bk >= 256) || (pass > 0 && bk < 256); continue; end
@@ -1740,8 +1807,30 @@ fn __sw_full_repaint (fb_out: UiFramebuffer, dl: UiSwDrawList, tp: i64, tex_stor
         end
         cix = cci[idx]
         okc = if cix >= 0 && cix < dl.clip_cnt then 1 else 0 end
+        cx_i = if okc != 0 then clx[cix] else 0 end
+        cy_i = if okc != 0 then cly[cix] else 0 end
+        cw_i = if okc != 0 then clw[cix] else fb_w end
+        ch_i = if okc != 0 then clh[cix] else fb_h end
+        // Fast O(1) off-clip cull for spatial-transformed quads & text (avoids per-row call overhead!)
+        if has_sp_fr != 0
+          sid_f = csid_fr[idx]
+          if sid_f > 0 && sid_f < UI_SPATIAL_CAP
+            kf = ck[idx]
+            if kf == UI_CMD_QUAD
+              fy0 = cy0[idx] + sp_fr.dy_px[sid_f]
+              if fy0 >= (cy_i + ch_i) || (fy0 + cy1[idx]) <= cy_i
+                idx = cn[idx]; continue
+              end
+            elif kf == UI_CMD_TEXT
+              fy0 = cy0[idx] + sp_fr.dy_px[sid_f]
+              if fy0 >= (cy_i + ch_i) || (fy0 + cy1[idx]) <= cy_i
+                idx = cn[idx]; continue
+              end
+            end
+          end
+        end
         fg = if has_glass != 0 && ck[idx] == UI_CMD_QUAD then (ui_sw_glass_promote_kind dl.frost_overlays bk cx0[idx] cy0[idx] cx1[idx] cy1[idx] fb_w fb_h pass scrim_idx scrim_band) else 0 end
-        __sw_exec_cmd_ex fb_out dl tp tex_store idx (if okc != 0 then clx[cix] else 0 end) (if okc != 0 then cly[cix] else 0 end) (if okc != 0 then clw[cix] else fb_w end) (if okc != 0 then clh[cix] else fb_h end) (if okc != 0 then clr[cix] else 0 end) fg
+        __sw_exec_cmd_ex fb_out dl tp tex_store idx cx_i cy_i cw_i ch_i (if okc != 0 then clr[cix] else 0 end) fg
         executed += 1
         idx = cn[idx]
       end
@@ -1839,6 +1928,10 @@ fn ui_sw_rasterize_ex (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes,
     cx2_p = vec_ptr cx2; cy2_p = vec_ptr cy2
     ccol_p = vec_ptr ccol; ccol2_p = vec_ptr ccol2
     ca0_p = vec_ptr ca0; ca1_p = vec_ptr ca1; ca2_p = vec_ptr ca2
+    csid_v:vec = dl.cmd_spatial_id
+    csid_p = vec_ptr csid_v
+    sp_tbl:UiSpatialTable = dl.spatial
+    has_sp = if sp_tbl != 0 && sp_tbl.active_count > 1 then 1 else 0 end
     clx_p = vec_ptr clx; cly_p = vec_ptr cly; clw_p = vec_ptr clw; clh_p = vec_ptr clh; clr_p = vec_ptr clr
     clip_cnt = dl.clip_cnt
     fnv_p = 1099511628211
@@ -1869,6 +1962,40 @@ fn ui_sw_rasterize_ex (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes,
         vx1 = ptr_read_i64 cx1_p io; vy1 = ptr_read_i64 cy1_p io
         vx2 = ptr_read_i64 cx2_p io; vy2 = ptr_read_i64 cy2_p io
         va0 = ptr_read_i64 ca0_p io; va1 = ptr_read_i64 ca1_p io; va2 = ptr_read_i64 ca2_p io
+        sp_op = 255
+        if has_sp != 0
+          sid = ptr_read_i64 csid_p io
+          if sid > 0 && sid < UI_SPATIAL_CAP
+            sp_op = sp_tbl.opacity_u8[sid]
+            if sp_op <= 0
+              idx = ptr_read_i64 cn_p io; continue
+            end
+            dx = sp_tbl.dx_px[sid]; dy = sp_tbl.dy_px[sid]
+            vx0 += dx; vy0 += dy
+            if k == UI_CMD_QUAD
+              if vy0 >= (clip_y + clip_h) || (vy0 + vy1) <= clip_y || vx0 >= (clip_x + clip_w) || (vx0 + vx1) <= clip_x
+                idx = ptr_read_i64 cn_p io; continue
+              end
+            elif k == UI_CMD_TEXT
+              if vy0 >= (clip_y + clip_h) || (vy0 + vy1) <= clip_y || vx0 >= (clip_x + clip_w)
+                idx = ptr_read_i64 cn_p io; continue
+              end
+            elif k == UI_CMD_STROKE
+              vx1 += dx; vy1 += dy
+            elif k == UI_CMD_TRI || k == UI_CMD_BEZIER
+              vx1 += dx; vy1 += dy; vx2 += dx; vy2 += dy
+            end
+            if sp_tbl.clip_en[sid] != 0
+              nx0 = ui_max_i64 clip_x sp_tbl.cx[sid]
+              ny0 = ui_max_i64 clip_y sp_tbl.cy[sid]
+              nx1 = ui_min_i64 (clip_x + clip_w) (sp_tbl.cx[sid] + sp_tbl.cw[sid])
+              ny1 = ui_min_i64 (clip_y + clip_h) (sp_tbl.cy[sid] + sp_tbl.ch[sid])
+              clip_x = nx0; clip_y = ny0
+              clip_w = if nx1 > nx0 then (nx1 - nx0) else 0 end
+              clip_h = if ny1 > ny0 then (ny1 - ny0) else 0 end
+            end
+          end
+        end
         if k == UI_CMD_QUAD && (va0 == UI_QUAD_FROST || va0 == UI_QUAD_GLASS); has_glass = 1; end
         if k == UI_CMD_IMAGE; has_img = 1; end
         __sw_cmd_bbox k vx0 vy0 vx1 vy1 vx2 vy2 va0 va1 va2 tp clip_x clip_y clip_w clip_h fb_w fb_h bb_p
@@ -1879,6 +2006,7 @@ fn ui_sw_rasterize_ex (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes,
           h = (h ^ ((vx1 << 32) ^ (vy1 & 0xFFFFFFFF))) * fnv_p
           h = (h ^ ((vx2 << 32) ^ (vy2 & 0xFFFFFFFF))) * fnv_p
           h = (h ^ (((ptr_read_i64 ccol_p io) << 32) ^ ((ptr_read_i64 ccol2_p io) & 0xFFFFFFFF))) * fnv_p
+          if sp_op != 255; h = (h ^ sp_op) * fnv_p; end
           h = (h ^ ((clip_x << 32) ^ (clip_y & 0xFFFFFFFF))) * fnv_p
           h = (h ^ ((clip_w << 32) ^ (clip_h & 0xFFFFFFFF))) * fnv_p
           if clip_r != 0; h = (h ^ clip_r) * fnv_p; end
@@ -1985,7 +2113,31 @@ fn ui_sw_rasterize_ex (fb_out: UiFramebuffer, dl: UiSwDrawList, text_buf: bytes,
             clip_y = if cix >= 0 && cix < dl.clip_cnt then cly[cix] else 0 end
             clip_w = if cix >= 0 && cix < dl.clip_cnt then clw[cix] else fb_w end
             clip_h = if cix >= 0 && cix < dl.clip_cnt then clh[cix] else fb_h end
-            __sw_cmd_bbox ck[idx] cx0[idx] cy0[idx] cx1[idx] cy1[idx] cx2[idx] cy2[idx] ca0[idx] ca1[idx] ca2[idx] tp clip_x clip_y clip_w clip_h fb_w fb_h bb_p
+            k_d = ck[idx]
+            dx0_d = cx0[idx]; dy0_d = cy0[idx]; dx1_d = cx1[idx]; dy1_d = cy1[idx]; dx2_d = cx2[idx]; dy2_d = cy2[idx]
+            if has_sp != 0
+              sid_d = csid_v[idx]
+              if sid_d > 0 && sid_d < UI_SPATIAL_CAP
+                if sp_tbl.opacity_u8[sid_d] <= 0; idx = cn[idx]; continue; end
+                sdx = sp_tbl.dx_px[sid_d]; sdy = sp_tbl.dy_px[sid_d]
+                dx0_d += sdx; dy0_d += sdy
+                if k_d == UI_CMD_STROKE
+                  dx1_d += sdx; dy1_d += sdy
+                elif k_d == UI_CMD_TRI || k_d == UI_CMD_BEZIER
+                  dx1_d += sdx; dy1_d += sdy; dx2_d += sdx; dy2_d += sdy
+                end
+                if sp_tbl.clip_en[sid_d] != 0
+                  nx0 = ui_max_i64 clip_x sp_tbl.cx[sid_d]
+                  ny0 = ui_max_i64 clip_y sp_tbl.cy[sid_d]
+                  nx1 = ui_min_i64 (clip_x + clip_w) (sp_tbl.cx[sid_d] + sp_tbl.cw[sid_d])
+                  ny1 = ui_min_i64 (clip_y + clip_h) (sp_tbl.cy[sid_d] + sp_tbl.ch[sid_d])
+                  clip_x = nx0; clip_y = ny0
+                  clip_w = if nx1 > nx0 then (nx1 - nx0) else 0 end
+                  clip_h = if ny1 > ny0 then (ny1 - ny0) else 0 end
+                end
+              end
+            end
+            __sw_cmd_bbox k_d dx0_d dy0_d dx1_d dy1_d dx2_d dy2_d ca0[idx] ca1[idx] ca2[idx] tp clip_x clip_y clip_w clip_h fb_w fb_h bb_p
             bx0 = ptr_read_i64 bb_p 0; by0 = ptr_read_i64 bb_p 8; bx1 = ptr_read_i64 bb_p 16; by1 = ptr_read_i64 bb_p 24
             if bx0 < dx1 && bx1 > dx0 && by0 < dy1 && by1 > dy0
               cty0 = ui_max_i64 dty0 (by0 >> 6)
@@ -2131,6 +2283,8 @@ fn ui_sw_render_frame_buffers (fb_out: UiFramebuffer, fl: UiFrameBuffers, tex_st
   cbox = array i64 5
   fb_bptr = 0; fb_bcap = 0
   fl_sc = if fl.scale >= 1.5f32 then 2 else 1 end
+  sp_fl:UiSpatialTable = fl.spatial
+  has_sp_fl = if sp_fl != 0 && sp_fl.active_count > 1 then 1 else 0 end
 
   // Mark active (layer, band) buckets in O(N) to skip empty buckets out of 512!
   active = array i64 512
@@ -2162,6 +2316,25 @@ fn ui_sw_render_frame_buffers (fb_out: UiFramebuffer, fl: UiFrameBuffers, tex_st
       bb  = __sw_f32_to_u8 (ui_f16_to_f32 (__sw_rd_u16 qp (off + 54)))
       fill = __sw_rd_f16_rgba qp (off + 56)
       bcol = ui_rgba br bg bb (ui_color_a fill)
+      if has_sp_fl != 0
+        sid = ui_gpu_flags_spatial_id flags
+        if sid > 0 && sid < UI_SPATIAL_CAP
+          op = sp_fl.opacity_u8[sid]
+          if op <= 0; continue; end
+          rx += sp_fl.dx_px[sid]; ry += sp_fl.dy_px[sid]
+          if op < 255
+            fill = __ui_apply_opacity fill op
+            bcol = __ui_apply_opacity bcol op
+          end
+          if sp_fl.clip_en[sid] != 0
+            nx0 = ui_max_i64 cbox[0] sp_fl.cx[sid]; ny0 = ui_max_i64 cbox[1] sp_fl.cy[sid]
+            nx1 = ui_min_i64 (cbox[0] + cbox[2]) (sp_fl.cx[sid] + sp_fl.cw[sid])
+            ny1 = ui_min_i64 (cbox[1] + cbox[3]) (sp_fl.cy[sid] + sp_fl.ch[sid])
+            if nx1 <= nx0 || ny1 <= ny0; continue; end
+            cbox[0] = nx0; cbox[1] = ny0; cbox[2] = nx1 - nx0; cbox[3] = ny1 - ny0
+          end
+        end
+      end
       qkind = __sw_rd_u32 qp (off + 32)
       drew_g = 0
       if qkind == UI_QUAD_FROST || qkind == UI_QUAD_GLASS
@@ -2186,6 +2359,23 @@ fn ui_sw_render_frame_buffers (fb_out: UiFramebuffer, fl: UiFrameBuffers, tex_st
       x2 = i64_from_f32 ((__sw_rd_f32 tp (off + 16)) + 0.5f32)
       y2 = i64_from_f32 ((__sw_rd_f32 tp (off + 20)) + 0.5f32)
       col = __sw_rd_f16_rgba tp (off + 24)
+      if has_sp_fl != 0
+        sid = ui_gpu_flags_spatial_id flags
+        if sid > 0 && sid < UI_SPATIAL_CAP
+          op = sp_fl.opacity_u8[sid]
+          if op <= 0; continue; end
+          sdx = sp_fl.dx_px[sid]; sdy = sp_fl.dy_px[sid]
+          x0 += sdx; y0 += sdy; x1 += sdx; y1 += sdy; x2 += sdx; y2 += sdy
+          if op < 255; col = __ui_apply_opacity col op; end
+          if sp_fl.clip_en[sid] != 0
+            nx0 = ui_max_i64 cbox[0] sp_fl.cx[sid]; ny0 = ui_max_i64 cbox[1] sp_fl.cy[sid]
+            nx1 = ui_min_i64 (cbox[0] + cbox[2]) (sp_fl.cx[sid] + sp_fl.cw[sid])
+            ny1 = ui_min_i64 (cbox[1] + cbox[3]) (sp_fl.cy[sid] + sp_fl.ch[sid])
+            if nx1 <= nx0 || ny1 <= ny0; continue; end
+            cbox[0] = nx0; cbox[1] = ny0; cbox[2] = nx1 - nx0; cbox[3] = ny1 - ny0
+          end
+        end
+      end
       ui_sw_draw_triangle fb_out x0 y0 x1 y1 x2 y2 col cbox[0] cbox[1] cbox[2] cbox[3] cbox[4]
     end
 
@@ -2204,6 +2394,23 @@ fn ui_sw_render_frame_buffers (fb_out: UiFramebuffer, fl: UiFrameBuffers, tex_st
       sw_w = i64_from_f32 ((__sw_rd_f32 sp (off + 24)) + 0.5f32)
       fea  = i64_from_f32 ((__sw_rd_f32 sp (off + 28)) + 0.5f32)
       col  = __sw_rd_f16_rgba sp (off + 32)
+      if has_sp_fl != 0
+        sid = ui_gpu_flags_spatial_id flags
+        if sid > 0 && sid < UI_SPATIAL_CAP
+          op = sp_fl.opacity_u8[sid]
+          if op <= 0; continue; end
+          sdx = sp_fl.dx_px[sid]; sdy = sp_fl.dy_px[sid]
+          x0 += sdx; y0 += sdy; x1 += sdx; y1 += sdy; x2 += sdx; y2 += sdy
+          if op < 255; col = __ui_apply_opacity col op; end
+          if sp_fl.clip_en[sid] != 0
+            nx0 = ui_max_i64 cbox[0] sp_fl.cx[sid]; ny0 = ui_max_i64 cbox[1] sp_fl.cy[sid]
+            nx1 = ui_min_i64 (cbox[0] + cbox[2]) (sp_fl.cx[sid] + sp_fl.cw[sid])
+            ny1 = ui_min_i64 (cbox[1] + cbox[3]) (sp_fl.cy[sid] + sp_fl.ch[sid])
+            if nx1 <= nx0 || ny1 <= ny0; continue; end
+            cbox[0] = nx0; cbox[1] = ny0; cbox[2] = nx1 - nx0; cbox[3] = ny1 - ny0
+          end
+        end
+      end
       ui_sw_draw_quad_bezier fb_out x0 y0 x1 y1 x2 y2 sw_w UI_CAP_ROUND fea col cbox[0] cbox[1] cbox[2] cbox[3] cbox[4]
     end
 
@@ -2225,6 +2432,22 @@ fn ui_sw_render_frame_buffers (fb_out: UiFramebuffer, fl: UiFrameBuffers, tex_st
       u1 = i64_from_f32 ((__sw_rd_f32 ip (off + 24)) * 1024.0f32 + 0.5f32)
       v1 = i64_from_f32 ((__sw_rd_f32 ip (off + 28)) * 1024.0f32 + 0.5f32)
       tint = __sw_rd_f16_rgba ip (off + 48)
+      if has_sp_fl != 0
+        sid = ui_gpu_flags_spatial_id flags
+        if sid > 0 && sid < UI_SPATIAL_CAP
+          op = sp_fl.opacity_u8[sid]
+          if op <= 0; continue; end
+          rx += sp_fl.dx_px[sid]; ry += sp_fl.dy_px[sid]
+          if op < 255; tint = __ui_apply_opacity tint op; end
+          if sp_fl.clip_en[sid] != 0
+            nx0 = ui_max_i64 cbox[0] sp_fl.cx[sid]; ny0 = ui_max_i64 cbox[1] sp_fl.cy[sid]
+            nx1 = ui_min_i64 (cbox[0] + cbox[2]) (sp_fl.cx[sid] + sp_fl.cw[sid])
+            ny1 = ui_min_i64 (cbox[1] + cbox[3]) (sp_fl.cy[sid] + sp_fl.ch[sid])
+            if nx1 <= nx0 || ny1 <= ny0; continue; end
+            cbox[0] = nx0; cbox[1] = ny0; cbox[2] = nx1 - nx0; cbox[3] = ny1 - ny0
+          end
+        end
+      end
       ui_sw_draw_image fb_out tex rx ry rw rh u0 v0 u1 v1 tint cbox[0] cbox[1] cbox[2] cbox[3] cbox[4]
     end
   end

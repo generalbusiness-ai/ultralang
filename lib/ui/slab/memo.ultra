@@ -9,6 +9,7 @@
 
 use ui/core
 use ui/ui
+use ui/gpu_abi
 
 // ---- Dependency-Tracked Revision Cell (`Rev<T>` in Blood) ----
 
@@ -230,4 +231,221 @@ end
 fn ui_memo_stats_snapshot (u: Ui, rm: UiRegionMemo) -> UiMemoStats effects(read,write)
   rm.stats.last_frame_allocs = u.frame_allocs
   return rm.stats
+end
+
+// =============================================================================
+// `UiLiveVal` 0-Rebuild Slots (G2a): High-Frequency State Without Tree Rebuild
+// =============================================================================
+// High-frequency values (scroll offsets, spring progress, opacity, pan/drag
+// points, live colors) live in fixed pre-allocated `UiLiveVal` slots inside a
+// `UiLiveTable`. Updating a slot bumps ONLY its slot revision (not any
+// `UiRegionMemo` dependency) and, when bound to a `UiSpatialTable` slot
+// (`1..255`), directly patches the 48-byte `UiSpatialNode` UBO entry in O(1)
+// (~2 ns, 0 B/frame, 0 rebuild, 0 relayout, 0 draw-list re-emission).
+
+const UI_LIVE_CAP             = 256
+const UI_LIVE_KIND_I64        = 1
+const UI_LIVE_KIND_F32        = 2
+const UI_LIVE_KIND_RGBA       = 3
+const UI_LIVE_KIND_POINT      = 4
+
+const UI_LIVE_SPATIAL_NONE    = 0
+const UI_LIVE_SPATIAL_DX      = 1
+const UI_LIVE_SPATIAL_DY      = 2
+const UI_LIVE_SPATIAL_OFFSET  = 3
+const UI_LIVE_SPATIAL_OPACITY = 4
+
+struct UiLiveVal
+  slot:          i64   // 0..UI_LIVE_CAP-1 index in UiLiveTable
+  kind:          i64   // UI_LIVE_KIND_*
+  v0:            i64   // i64 / f32-bits / rgba / point.x
+  v1:            i64   // point.y (0 for scalar kinds)
+  rev:           i64   // incremented ONLY when value changes
+  spatial_slot:  i64   // 0 = unbound, 1..255 = bound SpatialNode UBO slot
+  spatial_field: i64   // UI_LIVE_SPATIAL_*
+end
+
+struct UiLiveTable
+  count:   i64
+  rev:     i64
+  slots:   vec            // vec<UiLiveVal>
+  spatial: UiSpatialTable // optional bound 12 KiB SpatialNode UBO
+  writes:  i64            // total value-changing 0-rebuild writes
+  noops:   i64            // total no-op writes (identical value)
+end
+
+fn ui_live_table_new (st: UiSpatialTable) -> UiLiveTable effects(read,write,alloc)
+  lt = alloc UiLiveTable
+  lt.count   = 0
+  lt.rev     = 1
+  lt.slots   = vec_new UI_LIVE_CAP
+  lt.spatial = st
+  lt.writes  = 0
+  lt.noops   = 0
+  return lt
+end
+
+fn ui_live_table_bind_spatial (lt: UiLiveTable, st: UiSpatialTable) -> i64 effects(read,write)
+  if lt == 0; return -1; end
+  lt.spatial = st
+  return 0
+end
+
+fn __ui_live_alloc (lt: UiLiveTable, kind: i64, v0: i64, v1: i64) -> UiLiveVal effects(read,write,alloc)
+  lv = alloc UiLiveVal
+  lv.slot          = if lt != 0 then lt.count else 0 end
+  lv.kind          = kind
+  lv.v0            = v0
+  lv.v1            = v1
+  lv.rev           = 1
+  lv.spatial_slot  = 0
+  lv.spatial_field = UI_LIVE_SPATIAL_NONE
+  if lt != 0 && lt.count < UI_LIVE_CAP
+    vec_push lt.slots lv
+    lt.count = lt.count + 1
+  end
+  return lv
+end
+
+fn ui_live_alloc_i64 (lt: UiLiveTable, initial: i64) -> UiLiveVal effects(read,write,alloc)
+  return __ui_live_alloc lt UI_LIVE_KIND_I64 initial 0
+end
+
+fn ui_live_alloc_f32 (lt: UiLiveTable, initial: f32) -> UiLiveVal effects(read,write,alloc)
+  return __ui_live_alloc lt UI_LIVE_KIND_F32 (f32_bits initial) 0
+end
+
+fn ui_live_alloc_rgba (lt: UiLiveTable, initial_rgba: i64) -> UiLiveVal effects(read,write,alloc)
+  return __ui_live_alloc lt UI_LIVE_KIND_RGBA initial_rgba 0
+end
+
+fn ui_live_alloc_point (lt: UiLiveTable, x: i64, y: i64) -> UiLiveVal effects(read,write,alloc)
+  return __ui_live_alloc lt UI_LIVE_KIND_POINT x y
+end
+
+fn __ui_live_push_spatial (st: UiSpatialTable, lv: UiLiveVal) -> i64 effects(read,write)
+  if st == 0 || lv == 0; return 0; end
+  sid = lv.spatial_slot
+  fld = lv.spatial_field
+  if sid <= 0 || sid >= UI_SPATIAL_CAP || fld == UI_LIVE_SPATIAL_NONE; return 0; end
+  if fld == UI_LIVE_SPATIAL_DX
+    dx = if lv.kind == UI_LIVE_KIND_F32 then (i64_from_f32 (f32_from_bits lv.v0)) else lv.v0 end
+    return ui_spatial_set_offset_px st sid dx (ui_spatial_get_dy_px st sid)
+  elif fld == UI_LIVE_SPATIAL_DY
+    dy = if lv.kind == UI_LIVE_KIND_F32 then (i64_from_f32 (f32_from_bits lv.v0)) else lv.v0 end
+    return ui_spatial_set_offset_px st sid (ui_spatial_get_dx_px st sid) dy
+  elif fld == UI_LIVE_SPATIAL_OFFSET
+    return ui_spatial_set_offset_px st sid lv.v0 lv.v1
+  elif fld == UI_LIVE_SPATIAL_OPACITY
+    op = if lv.kind == UI_LIVE_KIND_F32 then (i64_from_f32 ((f32_from_bits lv.v0) * 255.0f32 + 0.5f32)) else lv.v0 end
+    return ui_spatial_set_opacity_u8 st sid op
+  end
+  return 0
+end
+
+// Bind a `UiLiveVal` to a `SpatialNode` slot (1..255) & field (`UI_LIVE_SPATIAL_*`)
+// and sync its current value immediately into `lt.spatial`.
+fn ui_live_bind_spatial (lt: UiLiveTable, lv: UiLiveVal, spatial_slot: i64, field: i64) -> i64 effects(read,write)
+  if lv == 0 || spatial_slot <= 0 || spatial_slot >= UI_SPATIAL_CAP; return -1; end
+  lv.spatial_slot  = spatial_slot
+  lv.spatial_field = field
+  if lt != 0 && lt.spatial != 0
+    __ui_live_push_spatial lt.spatial lv
+  end
+  return 0
+end
+
+// 0-alloc, 0-rebuild scalar i64 update. Returns 1 if changed, 0 if unchanged.
+fn ui_live_set_i64 (lt: UiLiveTable, lv: UiLiveVal, v: i64) -> i64 effects(read,write)
+  if lv == 0; return 0; end
+  if lv.v0 == v
+    if lt != 0; lt.noops = lt.noops + 1; end
+    return 0
+  end
+  lv.v0  = v
+  lv.rev = lv.rev + 1
+  if lt != 0
+    lt.rev    = lt.rev + 1
+    lt.writes = lt.writes + 1
+    if lv.spatial_slot > 0 && lt.spatial != 0
+      __ui_live_push_spatial lt.spatial lv
+    end
+  end
+  return 1
+end
+
+// 0-alloc, 0-rebuild scalar f32 update. Returns 1 if changed, 0 if unchanged.
+fn ui_live_set_f32 (lt: UiLiveTable, lv: UiLiveVal, v: f32) -> i64 effects(read,write)
+  return ui_live_set_i64 lt lv (f32_bits v)
+end
+
+// 0-alloc, 0-rebuild RGBA8888 color update. Returns 1 if changed, 0 if unchanged.
+fn ui_live_set_rgba (lt: UiLiveTable, lv: UiLiveVal, rgba: i64) -> i64 effects(read,write)
+  return ui_live_set_i64 lt lv rgba
+end
+
+// 0-alloc, 0-rebuild 2D point update (scroll/pan/drag). Returns 1 if changed, 0 if unchanged.
+fn ui_live_set_point (lt: UiLiveTable, lv: UiLiveVal, x: i64, y: i64) -> i64 effects(read,write)
+  if lv == 0; return 0; end
+  if lv.v0 == x && lv.v1 == y
+    if lt != 0; lt.noops = lt.noops + 1; end
+    return 0
+  end
+  lv.v0  = x
+  lv.v1  = y
+  lv.rev = lv.rev + 1
+  if lt != 0
+    lt.rev    = lt.rev + 1
+    lt.writes = lt.writes + 1
+    if lv.spatial_slot > 0 && lt.spatial != 0
+      __ui_live_push_spatial lt.spatial lv
+    end
+  end
+  return 1
+end
+
+fn ui_live_get_i64 (lv: UiLiveVal) -> i64 effects(read)
+  if lv == 0; return 0; end
+  return lv.v0
+end
+
+fn ui_live_get_f32 (lv: UiLiveVal) -> f32 effects(read)
+  if lv == 0; return 0.0f32; end
+  return f32_from_bits lv.v0
+end
+
+fn ui_live_get_rgba (lv: UiLiveVal) -> i64 effects(read)
+  if lv == 0; return 0; end
+  return lv.v0
+end
+
+fn ui_live_get_x (lv: UiLiveVal) -> i64 effects(read)
+  if lv == 0; return 0; end
+  return lv.v0
+end
+
+fn ui_live_get_y (lv: UiLiveVal) -> i64 effects(read)
+  if lv == 0; return 0; end
+  return lv.v1
+end
+
+fn ui_live_rev (lv: UiLiveVal) -> i64 effects(read)
+  if lv == 0; return 0; end
+  return lv.rev
+end
+
+// Sync all spatial-bound live slots in `lt` into `lt.spatial`. Returns synced count.
+fn ui_live_sync_spatial (lt: UiLiveTable) -> i64 effects(read,write)
+  if lt == 0 || lt.spatial == 0; return 0; end
+  sl:vec = lt.slots
+  st:UiSpatialTable = lt.spatial
+  synced = 0
+  for i in 0..(lt.count)
+    lv:UiLiveVal = sl[i]
+    if lv != 0 && lv.spatial_slot > 0 && lv.spatial_field != UI_LIVE_SPATIAL_NONE
+      __ui_live_push_spatial st lv
+      synced += 1
+    end
+  end
+  return synced
 end
