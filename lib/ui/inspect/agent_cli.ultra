@@ -1,0 +1,508 @@
+// UltraLang UI Toolkit — Agent CLI `--tree` Dump & Declarative Eased `--script` Runner
+// (`lib/ui/inspect/agent_cli.ultra`, G13a)
+//
+// Pure headless UltraLang (zero OS FFI, zero external deps, wasm32-safe):
+//   - `--tree`: deterministic RFC 8259 JSON & compact text dumps of `UiSemLog` + post-layout bounds
+//   - `--script`: declarative JSON action/gesture compiler emitting into `UiEventTape` (`"UTAP"`),
+//     replaying directly into `UiFakeShell` & `UiScene`:
+//       * `click`, `move`, `key`, `text`, `wait`
+//       * smoothstep-eased multi-frame `scroll`, `drag`, and `resize` gestures
+//   - Fail-closed validation on malformed JSON, unknown step verbs, or out-of-range durations/steps.
+
+use std/json
+use ui/core
+use ui/event
+use ui/sem
+use ui/app/scene
+use ui/app/tape
+use ui/inspect/fake_shell
+
+// ---- Error codes for `--script` compiler ----
+
+const UI_SCRIPT_OK            = 0
+const UI_SCRIPT_ERR_JSON      = -1
+const UI_SCRIPT_ERR_NOT_ARRAY = -2
+const UI_SCRIPT_ERR_BAD_STEP  = -3
+const UI_SCRIPT_ERR_BAD_TYPE  = -4
+const UI_SCRIPT_ERR_BAD_RANGE = -5
+
+const UI_SCRIPT_MAX_DUR_MS    = 600000
+const UI_SCRIPT_MAX_STEPS     = 2048
+
+struct UiScriptResult
+  ok:             i64
+  err_code:       i64
+  err_step:       i64
+  steps_parsed:   i64
+  events_emitted: i64
+  total_ms:       i64
+  tape:           UiEventTape
+end
+
+// =============================================================================
+// 1. `--tree` Deterministic JSON & Compact Text Dump (reusing `UiSemLog`)
+// =============================================================================
+
+fn __ac_role_name_ptr (role: i64) -> ptr effects(read)
+  if role == UI_SEM_ROLE_WINDOW;      return "window"; end
+  if role == UI_SEM_ROLE_GROUP;       return "group"; end
+  if role == UI_SEM_ROLE_BUTTON;      return "button"; end
+  if role == UI_SEM_ROLE_CHECKBOX;    return "checkbox"; end
+  if role == UI_SEM_ROLE_RADIO;       return "radio"; end
+  if role == UI_SEM_ROLE_SWITCH;      return "switch"; end
+  if role == UI_SEM_ROLE_SLIDER;      return "slider"; end
+  if role == UI_SEM_ROLE_TEXT_FIELD;  return "text_field"; end
+  if role == UI_SEM_ROLE_STATIC_TEXT; return "static_text"; end
+  if role == UI_SEM_ROLE_HEADING;     return "heading"; end
+  if role == UI_SEM_ROLE_LIST;        return "list"; end
+  if role == UI_SEM_ROLE_LIST_ITEM;   return "list_item"; end
+  if role == UI_SEM_ROLE_TAB_LIST;    return "tab_list"; end
+  if role == UI_SEM_ROLE_TAB;         return "tab"; end
+  if role == UI_SEM_ROLE_DIALOG;      return "dialog"; end
+  if role == UI_SEM_ROLE_MENU;        return "menu"; end
+  if role == UI_SEM_ROLE_MENU_ITEM;   return "menu_item"; end
+  if role == UI_SEM_ROLE_PROGRESS;    return "progress"; end
+  return "none"
+end
+
+fn __ac_cstr_len (p: ptr) -> i64 effects(read)
+  if p == 0; return 0; end
+  n = 0
+  while (ptr_read_u8 p n) != 0; n += 1; end
+  return n
+end
+
+fn __ac_push_lit (out: bytes, s: ptr) -> i64 effects(read,write,alloc)
+  n = __ac_cstr_len s
+  if n > 0; bytes_push out s n; end
+  return n
+end
+
+// Dump a `UiSemLog` (after `ui_sem_resolve_bounds`) as strict RFC 8259 JSON.
+fn ui_tree_dump_sem_json (sem: UiSemLog, vp_w: i64, vp_h: i64, frame_num: i64, out: bytes) -> i64 effects(read,write,alloc)
+  if out == 0; return 0; end
+  cnt = if sem != 0 then sem.count else 0 end
+  __ac_push_lit out "{"
+  json_write_kv_i64 out "width" 5 vp_w 0
+  json_write_kv_i64 out "height" 6 vp_h 1
+  json_write_kv_i64 out "frame" 5 frame_num 1
+  json_write_kv_i64 out "count" 5 cnt 1
+  __ac_push_lit out ",\"nodes\":["
+
+  if sem != 0 && cnt > 0
+    nids:vec = sem.node_id; pids:vec = sem.parent_id
+    roles:vec = sem.role; flags:vec = sem.flags; ford:vec = sem.focus_order
+    xs:vec = sem.x_fp; ys:vec = sem.y_fp; ws:vec = sem.w_fp; hs:vec = sem.h_fp
+    loffs:vec = sem.lbl_off; llens:vec = sem.lbl_len
+    voffs:vec = sem.val_off; vlens:vec = sem.val_len
+    lb_p = bytes_ptr sem.lbl_buf
+    vb_p = bytes_ptr sem.val_buf
+
+    for i in 0..cnt
+      if i > 0; __ac_push_lit out ","; end
+      fl = flags[i]
+      rp = __ac_role_name_ptr roles[i]
+      __ac_push_lit out "{"
+      json_write_kv_i64 out "id" 2 nids[i] 0
+      json_write_kv_i64 out "parent_id" 9 pids[i] 1
+      json_write_kv_str out "role" 4 rp (__ac_cstr_len rp) 1
+      json_write_kv_i64 out "flags" 5 fl 1
+      json_write_kv_i64 out "focus_order" 11 ford[i] 1
+      json_write_kv_bool out "focused" 7 (if (fl & UI_SEM_FLAG_FOCUSED) != 0 then 1 else 0 end) 1
+      json_write_kv_bool out "disabled" 8 (if (fl & UI_SEM_FLAG_DISABLED) != 0 then 1 else 0 end) 1
+      json_write_kv_bool out "checked" 7 (if (fl & UI_SEM_FLAG_CHECKED) != 0 then 1 else 0 end) 1
+      json_write_kv_bool out "selected" 8 (if (fl & UI_SEM_FLAG_SELECTED) != 0 then 1 else 0 end) 1
+      json_write_kv_bool out "expanded" 8 (if (fl & UI_SEM_FLAG_EXPANDED) != 0 then 1 else 0 end) 1
+      json_write_kv_i64 out "x" 1 (ui_pt_to_px xs[i]) 1
+      json_write_kv_i64 out "y" 1 (ui_pt_to_px ys[i]) 1
+      json_write_kv_i64 out "w" 1 (ui_pt_to_px ws[i]) 1
+      json_write_kv_i64 out "h" 1 (ui_pt_to_px hs[i]) 1
+      ll = llens[i]
+      json_write_kv_str out "label" 5 (if ll > 0 then (lb_p + loffs[i]) else 0 end) ll 1
+      vl = vlens[i]
+      json_write_kv_str out "value" 5 (if vl > 0 then (vb_p + voffs[i]) else 0 end) vl 1
+      __ac_push_lit out "}"
+    end
+  end
+  __ac_push_lit out "]}"
+  return bytes_len out
+end
+
+// Dump a `UiScene`'s resolved semantic & layout tree as strict RFC 8259 JSON.
+fn ui_tree_dump_scene_json (sc: UiScene) -> bytes effects(read,write,alloc)
+  out = bytes_new 1024
+  if sc == 0; return out; end
+  ui_sem_resolve_bounds sc.ui
+  sem = ui_sem_ensure sc.ui
+  ui_tree_dump_sem_json sem (ui_pt_to_px sc.ui.viewport_w) (ui_pt_to_px sc.ui.viewport_h) sc.ui.frame_num out
+  return out
+end
+
+// Compact human/agent-readable line-per-node `--tree` text dump.
+fn ui_tree_dump_scene_text (sc: UiScene) -> bytes effects(read,write,alloc)
+  out = bytes_new 512
+  if sc == 0; return out; end
+  ui_sem_resolve_bounds sc.ui
+  sem = ui_sem_ensure sc.ui
+  cnt = sem.count
+  roles:vec = sem.role; flags:vec = sem.flags; ford:vec = sem.focus_order
+  xs:vec = sem.x_fp; ys:vec = sem.y_fp; ws:vec = sem.w_fp; hs:vec = sem.h_fp
+  loffs:vec = sem.lbl_off; llens:vec = sem.lbl_len
+  lb_p = bytes_ptr sem.lbl_buf
+  for i in 0..cnt
+    rp = __ac_role_name_ptr roles[i]
+    __ac_push_lit out "["
+    __ac_push_lit out rp
+    __ac_push_lit out "] \""
+    ll = llens[i]
+    if ll > 0; bytes_push out (lb_p + loffs[i]) ll; end
+    __ac_push_lit out "\" ("
+    json_write_i64 out (ui_pt_to_px xs[i])
+    __ac_push_lit out ","
+    json_write_i64 out (ui_pt_to_px ys[i])
+    __ac_push_lit out " "
+    json_write_i64 out (ui_pt_to_px ws[i])
+    __ac_push_lit out "x"
+    json_write_i64 out (ui_pt_to_px hs[i])
+    __ac_push_lit out ")"
+    if ford[i] > 0
+      __ac_push_lit out " focus="
+      json_write_i64 out ford[i]
+    end
+    fl = flags[i]
+    if (fl & UI_SEM_FLAG_CHECKED) != 0;  __ac_push_lit out " checked"; end
+    if (fl & UI_SEM_FLAG_SELECTED) != 0; __ac_push_lit out " selected"; end
+    if (fl & UI_SEM_FLAG_EXPANDED) != 0; __ac_push_lit out " expanded"; end
+    if (fl & UI_SEM_FLAG_DISABLED) != 0; __ac_push_lit out " disabled"; end
+    __ac_push_lit out "\n"
+  end
+  return out
+end
+
+// =============================================================================
+// 2. Declarative Eased `--script` JSON Compiler -> `UiEventTape` (`"UTAP"`)
+// =============================================================================
+
+// Smoothstep easing curve `3t^2 - 2t^3` for `t in [0.0, 1.0]`.
+fn ui_script_ease_smoothstep (t: f64) -> f64 effects(pure)
+  if t <= 0.0; return 0.0; end
+  if t >= 1.0; return 1.0; end
+  return t * t * (3.0 - 2.0 * t)
+end
+
+fn __ac_str_eq (p: i64, n: i64, lit: ptr) -> i64 effects(read)
+  ln = __ac_cstr_len lit
+  if n != ln; return 0; end
+  if n == 0; return 1; end
+  return mem_eq p lit n
+end
+
+fn __ac_key_name_to_code (p: i64, n: i64) -> i64 effects(read)
+  if (__ac_str_eq p n "escape") != 0 || (__ac_str_eq p n "esc") != 0; return UI_KEY_ESCAPE; end
+  if (__ac_str_eq p n "return") != 0 || (__ac_str_eq p n "enter") != 0; return UI_KEY_RETURN; end
+  if (__ac_str_eq p n "space") != 0;  return UI_KEY_SPACE; end
+  if (__ac_str_eq p n "tab") != 0;    return UI_KEY_TAB; end
+  if (__ac_str_eq p n "delete") != 0 || (__ac_str_eq p n "backspace") != 0; return UI_KEY_DELETE; end
+  if (__ac_str_eq p n "left") != 0;   return UI_KEY_LEFT; end
+  if (__ac_str_eq p n "right") != 0;  return UI_KEY_RIGHT; end
+  if (__ac_str_eq p n "down") != 0;   return UI_KEY_DOWN; end
+  if (__ac_str_eq p n "up") != 0;     return UI_KEY_UP; end
+  return -1
+end
+
+fn __ac_get_xy (doc: JsonDoc, obj: i64, out_xy: i64[]) -> i64 effects(read,write,alloc)
+  // Prefer `"at": [x, y]` if present, otherwise `"x"` / `"y"`
+  at_n = json_get doc obj "at" 2
+  if at_n >= 0 && (json_kind doc at_n) == (JSON_ARR) && (json_len doc at_n) >= 2
+    out_xy[0] = json_as_i64 doc (json_at doc at_n 0) 0
+    out_xy[1] = json_as_i64 doc (json_at doc at_n 1) 0
+    return 1
+  end
+  xn = json_get doc obj "x" 1
+  yn = json_get doc obj "y" 1
+  out_xy[0] = if xn >= 0 then (json_as_i64 doc xn 0) else 0 end
+  out_xy[1] = if yn >= 0 then (json_as_i64 doc yn 0) else 0 end
+  return if xn >= 0 || yn >= 0 then 1 else 0 end
+end
+
+fn __ac_get_dur_steps (doc: JsonDoc, obj: i64, def_dur: i64, out_ds: i64[]) -> i64 effects(read,write,alloc)
+  dn = json_get doc obj "dur_ms" 6
+  if dn < 0; dn = json_get doc obj "ms" 2; end
+  dur = if dn >= 0 then (json_as_i64 doc dn def_dur) else def_dur end
+  if dur < 0 || dur > UI_SCRIPT_MAX_DUR_MS; return 0; end
+  sn = json_get doc obj "steps" 5
+  steps = if sn >= 0 then (json_as_i64 doc sn 0) else 0 end
+  if steps <= 0
+    // Default ~60 Hz eased cadence, minimum 2 steps for smooth gestures
+    steps = if dur <= 16 then 2 else ((dur + 15) / 16) end
+    if steps < 2; steps = 2; end
+  end
+  if steps < 1 || steps > UI_SCRIPT_MAX_STEPS; return 0; end
+  out_ds[0] = dur
+  out_ds[1] = steps
+  return 1
+end
+
+fn __ac_err (res: UiScriptResult, code: i64, step: i64) -> UiScriptResult effects(write)
+  res.ok = 0
+  res.err_code = code
+  res.err_step = step
+  return res
+end
+
+// Compile a declarative JSON `--script` array into a deterministic `UiEventTape`.
+fn ui_script_compile_json (json_p: ptr, json_l: i64) -> UiScriptResult effects(read,write,alloc,trap)
+  res = alloc UiScriptResult
+  res.ok = 0; res.err_code = UI_SCRIPT_OK; res.err_step = -1
+  res.steps_parsed = 0; res.events_emitted = 0; res.total_ms = 0
+  tape = ui_event_tape_new
+  res.tape = tape
+
+  if json_p == 0 || json_l <= 0
+    return __ac_err res UI_SCRIPT_ERR_JSON -1
+  end
+  doc = json_parse json_p json_l
+  if (json_ok doc) == 0
+    return __ac_err res UI_SCRIPT_ERR_JSON -1
+  end
+  root = json_root doc
+  if (json_kind doc root) != (JSON_ARR)
+    return __ac_err res UI_SCRIPT_ERR_NOT_ARRAY -1
+  end
+
+  n_steps = json_len doc root
+  cur_ms = 0
+  xy = array i64 2
+  ds = array i64 2
+  sbuf = bytes_new 64
+
+  for si in 0..n_steps
+    obj = json_at doc root si
+    if (json_kind doc obj) != (JSON_OBJ)
+      return __ac_err res UI_SCRIPT_ERR_BAD_STEP si
+    end
+    tn = json_get doc obj "type" 4
+    if tn < 0 || (json_kind doc tn) != (JSON_STR)
+      return __ac_err res UI_SCRIPT_ERR_BAD_TYPE si
+    end
+    tp = json_raw_ptr doc tn
+    tl = json_raw_len doc tn
+
+    wn = json_get doc obj "win" 3
+    win_id = if wn >= 0 then (json_as_i64 doc wn 0) else 0 end
+    dl_n = json_get doc obj "delay_ms" 8
+    if dl_n >= 0
+      dl = json_as_i64 doc dl_n 0
+      if dl < 0 || dl > UI_SCRIPT_MAX_DUR_MS; return __ac_err res UI_SCRIPT_ERR_BAD_RANGE si; end
+      cur_ms += dl
+    end
+
+    if (__ac_str_eq tp tl "click") != 0
+      __ac_get_xy doc obj xy
+      ui_event_tape_record_click tape cur_ms win_id xy[0] xy[1]
+      cur_ms += 2
+
+    elif (__ac_str_eq tp tl "move") != 0
+      __ac_get_xy doc obj xy
+      ui_event_tape_record tape cur_ms win_id (ui_event_mouse UI_EVT_MOUSE_MOVE (f64_from_i64 xy[0]) (f64_from_i64 xy[1]) 0 0)
+      cur_ms += 1
+
+    elif (__ac_str_eq tp tl "key") != 0
+      kn = json_get doc obj "key" 3
+      if kn < 0; return __ac_err res UI_SCRIPT_ERR_BAD_STEP si; end
+      kcode = -1
+      if (json_kind doc kn) == (JSON_NUM)
+        kcode = json_as_i64 doc kn -1
+      elif (json_kind doc kn) == (JSON_STR)
+        kcode = __ac_key_name_to_code (json_raw_ptr doc kn) (json_raw_len doc kn)
+      end
+      if kcode < 0; return __ac_err res UI_SCRIPT_ERR_BAD_STEP si; end
+      mn = json_get doc obj "mods" 4
+      mods = if mn >= 0 then (json_as_i64 doc mn 0) else 0 end
+      ui_event_tape_record tape cur_ms win_id (ui_event_key UI_EVT_KEY_DOWN kcode mods 0 0)
+      ui_event_tape_record tape (cur_ms + 1) win_id (ui_event_key UI_EVT_KEY_UP kcode mods 0 0)
+      cur_ms += 2
+
+    elif (__ac_str_eq tp tl "text") != 0
+      tx_n = json_get doc obj "text" 4
+      if tx_n < 0 || (json_kind doc tx_n) != (JSON_STR)
+        return __ac_err res UI_SCRIPT_ERR_BAD_STEP si
+      end
+      bytes_clear sbuf
+      json_as_str doc tx_n sbuf
+      tlen = bytes_len sbuf
+      if tlen > 0
+        ui_event_tape_record_text tape cur_ms win_id (bytes_ptr sbuf) tlen
+        cur_ms += tlen
+      end
+
+    elif (__ac_str_eq tp tl "wait") != 0
+      mn = json_get doc obj "ms" 2
+      if mn < 0; mn = json_get doc obj "dur_ms" 6; end
+      wms = if mn >= 0 then (json_as_i64 doc mn 0) else 0 end
+      if wms < 0 || wms > UI_SCRIPT_MAX_DUR_MS; return __ac_err res UI_SCRIPT_ERR_BAD_RANGE si; end
+      cur_ms += wms
+
+    elif (__ac_str_eq tp tl "scroll") != 0
+      if (__ac_get_dur_steps doc obj 200 ds) == 0
+        return __ac_err res UI_SCRIPT_ERR_BAD_RANGE si
+      end
+      __ac_get_xy doc obj xy
+      dx_n = json_get doc obj "dx" 2
+      dy_n = json_get doc obj "dy" 2
+      tot_dx = if dx_n >= 0 then (json_as_i64 doc dx_n 0) else 0 end
+      tot_dy = if dy_n >= 0 then (json_as_i64 doc dy_n 0) else 0 end
+      dur = ds[0]; steps = ds[1]
+      prev_x = 0.0; prev_y = 0.0
+      fx = f64_from_i64 xy[0]; fy = f64_from_i64 xy[1]
+      for k in 1..(steps + 1)
+        u = (f64_from_i64 k) / (f64_from_i64 steps)
+        e = ui_script_ease_smoothstep u
+        cx = (f64_from_i64 tot_dx) * e
+        cy = (f64_from_i64 tot_dy) * e
+        if k == steps
+          cx = f64_from_i64 tot_dx
+          cy = f64_from_i64 tot_dy
+        end
+        ddx = cx - prev_x
+        ddy = cy - prev_y
+        prev_x = cx; prev_y = cy
+        t_step = cur_ms + ((dur * k) / steps)
+        ui_event_tape_record tape t_step win_id (ui_event_scroll fx fy ddx ddy 0)
+      end
+      cur_ms += dur
+
+    elif (__ac_str_eq tp tl "drag") != 0
+      if (__ac_get_dur_steps doc obj 200 ds) == 0
+        return __ac_err res UI_SCRIPT_ERR_BAD_RANGE si
+      end
+      __ac_get_xy doc obj xy
+      dx_n = json_get doc obj "dx" 2
+      dy_n = json_get doc obj "dy" 2
+      tot_dx = if dx_n >= 0 then (json_as_i64 doc dx_n 0) else 0 end
+      tot_dy = if dy_n >= 0 then (json_as_i64 doc dy_n 0) else 0 end
+      dur = ds[0]; steps = ds[1]
+      sx = f64_from_i64 xy[0]; sy = f64_from_i64 xy[1]
+      ui_event_tape_record tape cur_ms win_id (ui_event_mouse UI_EVT_MOUSE_MOVE sx sy 0 0)
+      ui_event_tape_record tape cur_ms win_id (ui_event_mouse UI_EVT_MOUSE_DOWN sx sy 0 0)
+      for k in 1..(steps + 1)
+        u = (f64_from_i64 k) / (f64_from_i64 steps)
+        e = ui_script_ease_smoothstep u
+        px = sx + (f64_from_i64 tot_dx) * e
+        py = sy + (f64_from_i64 tot_dy) * e
+        if k == steps
+          px = sx + (f64_from_i64 tot_dx)
+          py = sy + (f64_from_i64 tot_dy)
+        end
+        t_step = cur_ms + ((dur * k) / steps)
+        ui_event_tape_record tape t_step win_id (ui_event_mouse UI_EVT_MOUSE_DRAG px py 0 0)
+      end
+      ui_event_tape_record tape (cur_ms + dur) win_id (ui_event_mouse UI_EVT_MOUSE_UP (sx + (f64_from_i64 tot_dx)) (sy + (f64_from_i64 tot_dy)) 0 0)
+      cur_ms += dur
+
+    elif (__ac_str_eq tp tl "resize") != 0
+      if (__ac_get_dur_steps doc obj 150 ds) == 0
+        return __ac_err res UI_SCRIPT_ERR_BAD_RANGE si
+      end
+      wn2 = json_get doc obj "w" 1
+      hn2 = json_get doc obj "h" 1
+      if wn2 < 0 || hn2 < 0; return __ac_err res UI_SCRIPT_ERR_BAD_STEP si; end
+      to_w = json_as_i64 doc wn2 0
+      to_h = json_as_i64 doc hn2 0
+      if to_w <= 0 || to_h <= 0; return __ac_err res UI_SCRIPT_ERR_BAD_RANGE si; end
+      fw_n = json_get doc obj "from_w" 6
+      fh_n = json_get doc obj "from_h" 6
+      from_w = if fw_n >= 0 then (json_as_i64 doc fw_n to_w) else to_w end
+      from_h = if fh_n >= 0 then (json_as_i64 doc fh_n to_h) else to_h end
+      dur = ds[0]; steps = ds[1]
+      for k in 1..(steps + 1)
+        u = (f64_from_i64 k) / (f64_from_i64 steps)
+        e = ui_script_ease_smoothstep u
+        cw = if k == steps then to_w else (from_w + (i64_from_f64 ((f64_from_i64 (to_w - from_w)) * e + 0.5))) end
+        ch = if k == steps then to_h else (from_h + (i64_from_f64 ((f64_from_i64 (to_h - from_h)) * e + 0.5))) end
+        t_step = cur_ms + ((dur * k) / steps)
+        ui_event_tape_record tape t_step win_id (ui_event_resize cw ch)
+      end
+      cur_ms += dur
+
+    else
+      return __ac_err res UI_SCRIPT_ERR_BAD_TYPE si
+    end
+
+    res.steps_parsed = si + 1
+  end
+
+  res.ok = 1
+  res.err_code = UI_SCRIPT_OK
+  res.events_emitted = tape.count
+  res.total_ms = cur_ms
+  return res
+end
+
+// Inject all events from a compiled `UiEventTape` into a `UiFakeShell` & advance its virtual clock.
+fn ui_script_inject_fake_shell (tape: UiEventTape, sh: UiFakeShell) -> i64 effects(read,write,alloc)
+  if tape == 0 || sh == 0; return 0; end
+  tms:vec = tape.t_ms
+  last_ms = 0
+  for i in 0..(tape.count)
+    ev = ui_event_tape_event_at tape i
+    if ev != 0
+      ui_fake_inject sh ev
+    end
+    if tms[i] > last_ms; last_ms = tms[i]; end
+  end
+  if last_ms > 0
+    ui_fake_advance_ms sh last_ms
+  end
+  return tape.count
+end
+
+// Replay all events from a compiled `UiEventTape` into a `UiScene` & step its virtual clock.
+fn ui_script_replay_scene (tape: UiEventTape, sc: UiScene) -> i64 effects(read,write,alloc)
+  if tape == 0 || sc == 0 || tape.count <= 0; return 0; end
+  tms:vec = tape.t_ms
+  end_ms = tms[tape.count - 1]
+  replayed = ui_event_tape_replay_scene tape sc 0 end_ms
+  if end_ms > 0
+    ui_scene_tick_ms sc end_ms
+  end
+  return replayed
+end
+
+// =============================================================================
+// 3. CLI Argument Parser Helper (`--tree`, `--tree-text`, `--script <path>`, `--headless-render <png>`)
+// =============================================================================
+
+struct UiAgentCliFlags
+  want_tree_json: i64
+  want_tree_text: i64
+  script_path_p:  i64
+  script_path_l:  i64
+  render_png_p:   i64
+  render_png_l:   i64
+end
+
+fn ui_agent_cli_parse_args () -> UiAgentCliFlags effects(read,write,alloc,io)
+  fl = alloc UiAgentCliFlags
+  fl.want_tree_json = 0
+  fl.want_tree_text = 0
+  fl.script_path_p  = 0; fl.script_path_l = 0
+  fl.render_png_p   = 0; fl.render_png_l  = 0
+  ac = arg_count
+  for i in 0..ac
+    ap = arg_ptr i
+    al = arg_len i
+    if al == 6 && (mem_eq ap "--tree" 6) != 0
+      fl.want_tree_json = 1
+    elif al == 11 && (mem_eq ap "--tree-text" 11) != 0
+      fl.want_tree_text = 1
+    elif (i + 1) < ac && al == 8 && (mem_eq ap "--script" 8) != 0
+      fl.script_path_p = arg_ptr (i + 1)
+      fl.script_path_l = arg_len (i + 1)
+    elif (i + 1) < ac && al == 17 && (mem_eq ap "--headless-render" 17) != 0
+      fl.render_png_p = arg_ptr (i + 1)
+      fl.render_png_l = arg_len (i + 1)
+    end
+  end
+  return fl
+end

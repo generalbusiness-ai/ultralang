@@ -1,0 +1,215 @@
+// Compiler/UI Test: Agent CLI `--tree` Dump & Declarative Eased `--script` Runner (G13a)
+// Pure headless UltraLang (reuses `std/json`, `UiSemLog`, `UiFakeShell`, `UiEventTape`, `UiScene`).
+
+use std/json
+use ui/facade
+use ui/app/tape
+use ui/inspect/fake_shell
+use ui/inspect/agent_cli
+
+fn __test_slen (p: ptr) -> i64 effects(read)
+  n = 0
+  while (ptr_read_u8 p n) != 0; n += 1; end
+  return n
+end
+
+test ui_tree_dump_json_and_text_valid_rfc8259_with_bounds
+  sc = ui_scene_new 420 260
+  fld = ui_field_new
+  sc_field_insert fld "alpha"
+  it0 = sc_bytes "Enable cache"
+
+  ui_scene_begin_frame sc
+  sc_vbox_fill sc "root" (sc_style_pad_gap sc 12 8)
+    sc_text sc "hdr" "Settings"
+    sc_field sc "name" fld "Name..." 200 1
+    sc_checkbox_item sc 0 it0 1 20
+    sc_btn_primary sc "save" "Save" 42
+  sc_vbox_end sc
+  ui_scene_end_frame sc
+  ui_scene_render_sw sc
+
+  // 1. Dump JSON tree and validate strictly with std/json
+  js:bytes = ui_tree_dump_scene_json sc
+  jp = bytes_ptr js
+  jl = bytes_len js
+  assert (jl > 40)
+  assert_eq (json_is_valid jp jl) 1
+
+  doc = json_parse jp jl
+  assert_eq (json_ok doc) 1
+  root = json_root doc
+  assert_eq (json_as_i64 doc (json_get doc root "width" 5) 0) 420
+  assert_eq (json_as_i64 doc (json_get doc root "height" 6) 0) 260
+  cnt = json_as_i64 doc (json_get doc root "count" 5) 0
+  assert (cnt >= 3)
+
+  nodes = json_get doc root "nodes" 5
+  assert_eq (json_len doc nodes) cnt
+  found_btn = 0
+  found_chk = 0
+  rbuf = bytes_new 32
+  lbuf = bytes_new 64
+  for i in 0..cnt
+    nd = json_at doc nodes i
+    bytes_clear rbuf
+    json_as_str doc (json_get doc nd "role" 4) rbuf
+    bytes_clear lbuf
+    json_as_str doc (json_get doc nd "label" 5) lbuf
+    w = json_as_i64 doc (json_get doc nd "w" 1) 0
+    h = json_as_i64 doc (json_get doc nd "h" 1) 0
+    if (bytes_len rbuf) == 6 && (mem_eq (bytes_ptr rbuf) "button" 6) != 0
+      if (bytes_len lbuf) == 4 && (mem_eq (bytes_ptr lbuf) "Save" 4) != 0
+        assert (w > 0 && h > 0)
+        found_btn = 1
+      end
+    end
+    if (bytes_len rbuf) == 8 && (mem_eq (bytes_ptr rbuf) "checkbox" 8) != 0
+      assert_eq (json_as_bool doc (json_get doc nd "checked" 7)) 1
+      assert (w > 0 && h > 0)
+      found_chk = 1
+    end
+  end
+  assert_eq found_btn 1
+  assert_eq found_chk 1
+
+  // 2. Compact text dump is non-empty and includes semantic lines
+  txt:bytes = ui_tree_dump_scene_text sc
+  assert ((bytes_len txt) > 30)
+end
+
+test ui_script_eased_gestures_utap_roundtrip_and_replay
+  // Declarative JSON script exercising all 8 verbs: click, move, key, text, wait, eased scroll/drag/resize
+  js = "[{\"type\":\"move\",\"at\":[10,20]},{\"type\":\"click\",\"x\":50,\"y\":60},{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"key\",\"key\":\"escape\"},{\"type\":\"wait\",\"ms\":50},{\"type\":\"scroll\",\"at\":[100,100],\"dx\":0,\"dy\":-120,\"dur_ms\":160,\"steps\":8},{\"type\":\"drag\",\"at\":[40,40],\"dx\":100,\"dy\":50,\"dur_ms\":100,\"steps\":5},{\"type\":\"resize\",\"from_w\":400,\"from_h\":300,\"w\":640,\"h\":480,\"dur_ms\":80,\"steps\":4}]"
+  res = ui_script_compile_json js (__test_slen js)
+  assert_eq res.ok 1
+  assert_eq res.err_code UI_SCRIPT_OK
+  assert_eq res.steps_parsed 8
+  assert (res.events_emitted >= 25)
+  assert (res.total_ms >= 390)
+
+  // Verify exact smoothstep scroll sum == -120 * 64 and middle step faster than first step
+  tape:UiEventTape = res.tape
+  ks:vec = tape.kind
+  dys:vec = tape.dy_fp
+  xs:vec = tape.x_fp
+  ys:vec = tape.y_fp
+  av:vec = tape.a
+  bv:vec = tape.b
+
+  scroll_sum_fp = 0
+  scroll_cnt = 0
+  first_dy = 0
+  mid_dy = 0
+  drag_end_x = 0
+  drag_end_y = 0
+  last_rw = 0
+  last_rh = 0
+  for i in 0..(tape.count)
+    k = ks[i]
+    if k == UI_EVT_SCROLL
+      scroll_sum_fp += dys[i]
+      if scroll_cnt == 0; first_dy = dys[i]; end
+      if scroll_cnt == 3; mid_dy = dys[i]; end
+      scroll_cnt += 1
+    elif k == UI_EVT_MOUSE_UP && xs[i] == (140 * 64)
+      drag_end_x = xs[i]; drag_end_y = ys[i]
+    elif k == UI_EVT_RESIZE
+      last_rw = av[i]; last_rh = bv[i]
+    end
+  end
+  assert_eq scroll_cnt 8
+  assert_eq scroll_sum_fp (-120 * 64)
+  // Smoothstep middle velocity is strictly greater in magnitude than edge step
+  assert ((0 - mid_dy) > (0 - first_dy))
+  assert_eq drag_end_x (140 * 64)
+  assert_eq drag_end_y (90 * 64)
+  assert_eq last_rw 640
+  assert_eq last_rh 480
+
+  // Verify deterministic `"UTAP"` binary round-trip equality
+  blob:bytes = ui_event_tape_encode tape
+  dec:UiEventTape = ui_event_tape_decode blob
+  assert (dec != 0)
+  diff = ui_tape_diff tape dec
+  assert_eq diff.equal 1
+
+  // Replay into UiFakeShell: injects all events and advances virtual clock
+  sh = ui_fake_shell_new 400 300
+  inj = ui_script_inject_fake_shell tape sh
+  assert_eq inj tape.count
+  assert_eq (ui_event_queue_len sh.queue) tape.count
+  assert (sh.now_ns >= 390000000)
+
+  // Replay a click script directly onto a real UiScene and confirm button MSG_SAVE fires!
+  sc = ui_scene_new 320 160
+  ui_scene_begin_frame sc
+  sc_vbox_fill sc "root" (sc_style_pad_gap sc 12 8)
+    sc_btn_primary sc "go" "Save" 77
+  sc_vbox_end sc
+  ui_scene_end_frame sc
+  // Find button center via --tree JSON (just like an AI agent!)
+  tree_js:bytes = ui_tree_dump_scene_json sc
+  tdoc = json_parse (bytes_ptr tree_js) (bytes_len tree_js)
+  tnodes = json_get tdoc (json_root tdoc) "nodes" 5
+  n0 = json_at tdoc tnodes 0
+  bx = (json_as_i64 tdoc (json_get tdoc n0 "x" 1) 0) + ((json_as_i64 tdoc (json_get tdoc n0 "w" 1) 0) / 2)
+  by = (json_as_i64 tdoc (json_get tdoc n0 "y" 1) 0) + ((json_as_i64 tdoc (json_get tdoc n0 "h" 1) 0) / 2)
+
+  // Build click script JSON dynamically targeting (bx, by)
+  s_click = bytes_new 64
+  p1 = "[{\"type\":\"click\",\"x\":"
+  bytes_push s_click p1 (__test_slen p1)
+  json_write_i64 s_click bx
+  p2 = ",\"y\":"
+  bytes_push s_click p2 (__test_slen p2)
+  json_write_i64 s_click by
+  bytes_push s_click "}]" 2
+  rc = ui_script_compile_json (bytes_ptr s_click) (bytes_len s_click)
+  assert_eq rc.ok 1
+  ui_script_replay_scene rc.tape sc
+
+  // Re-render frame and drain cmds -> MSG 77 fired!
+  ui_scene_begin_frame sc
+  sc_vbox_fill sc "root" (sc_style_pad_gap sc 12 8)
+    sc_btn_primary sc "go" "Save" 77
+  sc_vbox_end sc
+  ui_scene_end_frame sc
+  ui_scene_drain_cmds sc
+  ms:vec = sc.pending_msgs
+  assert ((vec_len ms) >= 1)
+  assert_eq ms[0] 77
+end
+
+test ui_script_fail_closed_validation
+  // Invalid JSON
+  bad1 = "{not json"
+  r1 = ui_script_compile_json bad1 (__test_slen bad1)
+  assert_eq r1.ok 0
+  assert_eq r1.err_code UI_SCRIPT_ERR_JSON
+
+  // Non-array root
+  bad2 = "{\"type\":\"wait\",\"ms\":10}"
+  r2 = ui_script_compile_json bad2 (__test_slen bad2)
+  assert_eq r2.ok 0
+  assert_eq r2.err_code UI_SCRIPT_ERR_NOT_ARRAY
+
+  // Unknown verb
+  bad3 = "[{\"type\":\"teleport\",\"x\":1}]"
+  r3 = ui_script_compile_json bad3 (__test_slen bad3)
+  assert_eq r3.ok 0
+  assert_eq r3.err_code UI_SCRIPT_ERR_BAD_TYPE
+  assert_eq r3.err_step 0
+
+  // Negative duration
+  bad4 = "[{\"type\":\"scroll\",\"dx\":0,\"dy\":10,\"dur_ms\":-5}]"
+  r4 = ui_script_compile_json bad4 (__test_slen bad4)
+  assert_eq r4.ok 0
+  assert_eq r4.err_code UI_SCRIPT_ERR_BAD_RANGE
+
+  // Excessive steps > UI_SCRIPT_MAX_STEPS
+  bad5 = "[{\"type\":\"drag\",\"at\":[0,0],\"dx\":10,\"dy\":10,\"dur_ms\":100,\"steps\":9999}]"
+  r5 = ui_script_compile_json bad5 (__test_slen bad5)
+  assert_eq r5.ok 0
+  assert_eq r5.err_code UI_SCRIPT_ERR_BAD_RANGE
+end
