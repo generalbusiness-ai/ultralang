@@ -1,0 +1,1178 @@
+// Pure-UltraLang Bare-Metal ARM Cortex-M4 (`thumbv7em` / Thumb-2) ELF32 Backend.
+// Target: `cortex-m4-mps2` (QEMU `mps2-an385` / ARMv7E-M Flash+SRAM, zero OS, zero heap,
+// zero C compiler, zero external linker).
+//
+// Fixed memory map (`mps2-an385`):
+//   0x00000000 : Vector table (initial MSP = 0x20010000, Reset = 0x00000009),
+//                `_start`, `.text`, `.rodata` (Flash, 256 KiB)
+//   0x20000000 : Static `reg` SRAM base in `r11` (grows up)
+//   0x20010000 : Initial MSP (64 KiB SRAM top, grows down)
+//   0x40004000 : CMSDK APB UART0 (DATA @ 0, STATE @ 4, CTRL @ 8, BAUDDIV @ 16)
+//   0xE000E010 : ARM Cortex-M SysTick (CSR @ 0, RVR @ 4, CVR @ 8) for `clock_ns`
+//   bkpt #0xab : ARM semihosting SYS_EXIT_EXTENDED (0x20) clean QEMU exit
+//
+// Fail-closed MCU subset (same contract as `riscv32-virt`):
+//   Rejects heap allocations (`alloc`, `array`, `bytes_new`, `vec_new`, `map_new`,
+//   `buf_alloc`), heap containers, live `f32`/`f64`, 64-bit memory ops/atomics/
+//   out-of-range literals, escaping `stack_array`, and host OS/FFI/GPU builtins.
+
+use ./ir
+use ./lifetime
+use binfmt/thumb2
+
+fn CM4_FLASH_BASE () -> i64 effects(pure)
+  return 0
+end
+fn CM4_SRAM_BASE () -> i64 effects(pure)
+  return 0x20000000
+end
+fn CM4_SP_INIT () -> i64 effects(pure)
+  return 0x20010000
+end
+fn CM4_UART0_BASE () -> i64 effects(pure)
+  return 0x40004000
+end
+fn CM4_SYSTICK_BASE () -> i64 effects(pure)
+  return 0xE000E010
+end
+
+struct _Cm4Ctx
+  code: bytes
+  call_sites: vec
+  call_targets: vec
+  str_sites: vec
+  str_ids: vec
+  const_sites: vec
+  const_ids: vec
+  fn_offs: vec
+  str_offs: vec
+  const_offs: vec
+  need_write: i64
+  need_print_i64: i64
+  need_mem_eq: i64
+  need_mem_copy: i64
+  need_mem_set: i64
+  need_crc32: i64
+  need_strlen: i64
+  h_write: i64
+  h_print_i64: i64
+  h_mem_eq: i64
+  h_mem_copy: i64
+  h_mem_set: i64
+  h_crc32: i64
+  h_strlen: i64
+  h_exit: i64
+end
+
+fn _cm4_set_err (err:bytes, msg, len) -> i64 effects(read,write,alloc)
+  bytes_clear err
+  bytes_push err msg len
+  return 0
+end
+
+fn _cm4_set_err_id (err:bytes, prefix, plen, id) -> i64 effects(read,write,alloc)
+  bytes_clear err
+  bytes_push err prefix plen
+  bytes_push_i64 err id
+  return 0
+end
+
+fn _cm4_is_supported_op (op) -> i64 effects(pure)
+  if op >= 1 && op <= 36; return 1; end
+  if op == 39 || op == 40 || op == 41 || op == 42; return 1; end
+  if op == 45 || op == 46; return 1; end
+  if (op >= 48 && op <= 52) || op == 59 || op == 62 || op == 63; return 1; end
+  return 0
+end
+
+fn _cm4_is_supported_bid (bid) -> i64 effects(pure)
+  if bid == 31 || bid == 32 || bid == 34 || bid == 35 || bid == 200 || bid == 201 || bid == 202 || bid == 203 || bid == 208 || bid == 210
+    return 1
+  end
+  if bid == 220 || bid == 221 || bid == 222 || bid == 224 || bid == 225 || bid == 226
+    return 1
+  end
+  if bid == 242 || bid == 243 || bid == 244 || bid == 245
+    return 1
+  end
+  if bid == 45 || bid == 68 || bid == 62 || bid == 63 || bid == 72
+    return 1
+  end
+  if bid == 55 || bid == 58 || bid == 59 || bid == 61 || bid == 71 || bid == 84 || bid == 247
+    return 1
+  end
+  return 0
+end
+
+fn _cm4_verify_and_scan (u:UltraEnv, cm:_Cm4Ctx, live_fn:vec, err:bytes) -> i64 effects(read,write,alloc)
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  main_fid = map_get_i64 u.fn_map "main" 4 (-1)
+  if main_fid < 0
+    return _cm4_set_err err "cortex-m4-mps2: program must define fn main()" 45
+  end
+  for f in 0..(u.fn_count)
+    if live_fn[f] == 0; continue; end
+    pc = fpc[f]
+    epc = fepc[f]
+    while pc < epc
+      op = cv[pc]
+      a = cv[pc + 2]
+      pc += 4
+      if (_cm4_is_supported_op op) == 0
+        if (op >= 65 && op <= 94)
+          return _cm4_set_err err "cortex-m4-mps2: float32/float64 unsupported on bare-metal soft-ABI target" 73
+        end
+        if op == 37 || op == 38 || op == 43 || op == 44 || op == 53 || op == 54 || op == 55
+          return _cm4_set_err err "cortex-m4-mps2: 64-bit memory/atomic ops unsupported on 32-bit target" 69
+        end
+        return _cm4_set_err_id err "cortex-m4-mps2: unsupported IR opcode " 38 op
+      end
+      if op == 1
+        if a < (-2147483648) || a > 4294967295
+          return _cm4_set_err err "cortex-m4-mps2: 64-bit integer literal out of 32-bit range" 58
+        end
+      elif op == 33 || op == 46
+        cm.need_write = 1
+        cm.need_print_i64 = 1
+      elif op == 45
+        if a == 1 || a == 10 || a == 20 || a == 37 || a == 44 || a == 230 || (a >= 100 && a <= 119)
+          return _cm4_set_err_id err "cortex-m4-mps2: heap allocation unsupported (no heap), builtin=" 63 a
+        end
+        if (a >= 2 && a <= 19) || (a >= 21 && a <= 30) || (a >= 231 && a <= 241)
+          return _cm4_set_err_id err "cortex-m4-mps2: heap container unsupported (no heap), builtin=" 62 a
+        end
+        if a == 33 || a == 36 || a == 204 || a == 205 || a == 209 || a == 211 || a == 223 || a == 227
+          return _cm4_set_err_id err "cortex-m4-mps2: 64-bit pointer op unsupported on 32-bit target, builtin=" 72 a
+        end
+        if (_cm4_is_supported_bid a) == 0
+          return _cm4_set_err_id err "cortex-m4-mps2: OS/FFI/GPU builtin unsupported on bare-metal target, id=" 72 a
+        end
+        if a == 45 || a == 68; cm.need_write = 1; end
+        if a == 55 || a == 61; cm.need_mem_eq = 1; end
+        if a == 58; cm.need_mem_copy = 1; end
+        if a == 59; cm.need_mem_set = 1; end
+        if a == 84; cm.need_crc32 = 1; end
+        if a == 71; cm.need_strlen = 1; end
+      end
+    end
+    fn_n = (epc - fpc[f]) >> 2
+    if fn_n > 0
+      has_sa = 0
+      p_sa = fpc[f]
+      while p_sa < epc
+        if cv[p_sa] == 45 && cv[p_sa + 2] == 247; has_sa = 1; break; end
+        p_sa += 4
+      end
+      if has_sa != 0
+        sa_sz = array i64 fn_n
+        ultra_fn_stack_arrays u f 4096 sa_sz
+        for si in 0..fn_n
+          sp = fpc[f] + (si << 2)
+          if cv[sp] == 45 && cv[sp + 2] == 247 && sa_sz[si] <= 0
+            return _cm4_set_err err "cortex-m4-mps2: stack_array escapes or exceeds 4096 B" 53
+          end
+        end
+      end
+    end
+  end
+  return 1
+end
+
+// --- Slot load/store helpers ---
+// Slots 0..6 live in r4..r10 (7 callee-saved registers);
+// slots >= 7 live at [sp + spill_base + (slot - 7)*4].
+
+fn _cm4_slot_reg (slot) -> i64 effects(pure)
+  if slot >= 0 && slot < 7; return 4 + slot; end
+  return -1
+end
+
+fn _cm4_load_slot (code:bytes, slot, dst_reg, spill_base, allow_alias) -> i64 effects(read,write,alloc)
+  r = _cm4_slot_reg slot
+  if r >= 0
+    if allow_alias != 0; return r; end
+    if r != dst_reg; t2_mov_reg code dst_reg r; end
+    return dst_reg
+  end
+  off = spill_base + ((slot - 7) << 2)
+  if off <= 4095
+    t2_ldr_imm12 code dst_reg (T2_SP) off
+  else
+    t2_mov_imm32 code (T2_R12) off
+    t2_ldr_reg code dst_reg (T2_SP) (T2_R12) 0
+  end
+  return dst_reg
+end
+
+fn _cm4_store_slot (code:bytes, slot, src_reg, spill_base) effects(read,write,alloc)
+  r = _cm4_slot_reg slot
+  if r >= 0
+    if r != src_reg; t2_mov_reg code r src_reg; end
+    return 0
+  end
+  off = spill_base + ((slot - 7) << 2)
+  if off <= 4095
+    t2_str_imm12 code src_reg (T2_SP) off
+  else
+    t2_mov_imm32 code (T2_R12) off
+    t2_str_reg code src_reg (T2_SP) (T2_R12) 0
+  end
+end
+
+fn _cm4_dst_reg (slot, fallback) -> i64 effects(pure)
+  r = _cm4_slot_reg slot
+  if r >= 0; return r; end
+  return fallback
+end
+
+fn _cm4_emit_call (cm:_Cm4Ctx, target_id) effects(read,write,alloc)
+  vec_push cm.call_sites (bytes_len cm.code)
+  vec_push cm.call_targets target_id
+  t2_bl cm.code 0
+end
+
+// Fixed-width 8-byte movw+movt placeholder for patching any 32-bit Flash address
+fn _cm4_emit_addr32_placeholder (code:bytes, rd) -> i64 effects(read,write,alloc)
+  pos = bytes_len code
+  t2_movw code rd 0
+  t2_movt code rd 0
+  return pos
+end
+
+fn _cm4_patch_addr32 (code:bytes, pos, rd, addr) effects(read,write)
+  lo = addr & 0xFFFF
+  hi = (addr >> 16) & 0xFFFF
+  hw1_lo = 0xF240 | (((lo >> 11) & 1) << 10) | ((lo >> 12) & 15)
+  hw2_lo = (((lo >> 8) & 7) << 12) | ((rd & 15) << 8) | (lo & 255)
+  hw1_hi = 0xF2C0 | (((hi >> 11) & 1) << 10) | ((hi >> 12) & 15)
+  hw2_hi = (((hi >> 8) & 7) << 12) | ((rd & 15) << 8) | (hi & 255)
+  t2_patch32 code pos hw1_lo hw2_lo
+  t2_patch32 code (pos + 4) hw1_hi hw2_hi
+end
+
+// --- Vector table + `_start` + ARM semihosting exit ---
+// Vector table (8 bytes at 0x00000000):
+//   [0x00000000] = CM4_SP_INIT (0x20010000)
+//   [0x00000004] = 0x00000009  (Reset_Handler at offset 8 | Thumb bit 1)
+
+fn _cm4_emit_start (cm:_Cm4Ctx, u:UltraEnv) effects(read,write,alloc)
+  code:bytes = cm.code
+  // Vector table (2 words = 8 bytes)
+  t2_u32_le code (CM4_SP_INIT)
+  t2_u32_le code ((CM4_FLASH_BASE) + 9)
+
+  // Reset_Handler (_start) at offset 8:
+  // 1. Initialize CMSDK UART0 (0x40004000): BAUDDIV=16, CTRL=1 (TX enable)
+  t2_mov_imm32 code (T2_R0) (CM4_UART0_BASE)
+  t2_movw code (T2_R1) 16
+  t2_str_imm12 code (T2_R1) (T2_R0) 16
+  t2_movw code (T2_R1) 1
+  t2_str_imm12 code (T2_R1) (T2_R0) 8
+
+  // 2. Initialize Cortex-M SysTick (0xE000E010): RVR=0x00FFFFFF, CVR=0, CSR=5
+  t2_mov_imm32 code (T2_R0) (CM4_SYSTICK_BASE)
+  t2_mov_imm32 code (T2_R1) 0x00FFFFFF
+  t2_str_imm12 code (T2_R1) (T2_R0) 4
+  t2_movw code (T2_R1) 0
+  t2_str_imm12 code (T2_R1) (T2_R0) 8
+  t2_movw code (T2_R1) 5
+  t2_str_imm12 code (T2_R1) (T2_R0) 0
+
+  // 3. Static `reg` SRAM base in r11 = 0x20000000; zero reg slots if any
+  t2_mov_imm32 code (T2_R11) (CM4_SRAM_BASE)
+  n_regs = u.reg_count
+  if n_regs > 0
+    t2_mov_reg code (T2_R0) (T2_R11)
+    t2_mov_imm32 code (T2_R1) (n_regs << 2)
+    t2_add_reg code (T2_R1) (T2_R0) (T2_R1)
+    t2_movw code (T2_R2) 0
+    lp = bytes_len code
+    t2_str_imm12 code (T2_R2) (T2_R0) 0
+    t2_addw code (T2_R0) (T2_R0) 4
+    t2_cmp_reg code (T2_R0) (T2_R1)
+    t2_bcc_w code (T2_CC_CC) (lp - ((bytes_len code) + 4))
+  end
+
+  // 4. Call user `main()` -> exit code in r0
+  main_fid = map_get_i64 u.fn_map "main" 4 (-1)
+  _cm4_emit_call cm main_fid
+
+  // 5. Shared `_cm4_exit(r0 = code)` via ARM semihosting SYS_EXIT_EXTENDED (0x20)
+  cm.h_exit = bytes_len code
+  t2_subw code (T2_SP) (T2_SP) 8
+  t2_mov_imm32 code (T2_R1) 0x20026
+  t2_str_imm12 code (T2_R1) (T2_SP) 0
+  t2_str_imm12 code (T2_R0) (T2_SP) 4
+  t2_movw code (T2_R0) 0x20
+  t2_mov_reg code (T2_R1) (T2_SP)
+  t2_bkpt code 0xAB
+  hang = bytes_len code
+  t2_b_w code (hang - ((bytes_len code) + 4))
+end
+
+// --- On-demand Thumb-2 runtime helpers ---
+
+fn _cm4_emit_helpers (cm:_Cm4Ctx) effects(read,write,alloc)
+  code:bytes = cm.code
+
+  // -1: _cm4_write(r0=fd, r1=ptr, r2=len) -> r0=len
+  if cm.need_write != 0
+    cm.h_write = bytes_len code
+    t2_cmp_imm8 code (T2_R2) 0
+    j_done = bytes_len code
+    t2_bcc_w code (T2_CC_LE) 0
+    t2_push_w code 0x0010
+    t2_mov_imm32 code (T2_R3) (CM4_UART0_BASE)
+    t2_add_reg code (T2_R12) (T2_R1) (T2_R2)
+    t2_movw code (T2_R4) 1
+    poll = bytes_len code
+    t2_ldr_imm12 code (T2_R0) (T2_R3) 4
+    t2_and_reg code (T2_R0) (T2_R0) (T2_R4)
+    t2_cmp_imm8 code (T2_R0) 0
+    t2_bcc_w code (T2_CC_NE) (poll - ((bytes_len code) + 4))
+    t2_ldrb_imm12 code (T2_R0) (T2_R1) 0
+    t2_str_imm12 code (T2_R0) (T2_R3) 0
+    t2_addw code (T2_R1) (T2_R1) 1
+    t2_cmp_reg code (T2_R1) (T2_R12)
+    t2_bcc_w code (T2_CC_CC) (poll - ((bytes_len code) + 4))
+    t2_pop_w code 0x0010
+    t2_mov_reg code (T2_R0) (T2_R2)
+    t2_bx code (T2_LR)
+    t2_patch_bcc_w code j_done (T2_CC_LE) (bytes_len code)
+    t2_movw code (T2_R0) 0
+    t2_bx code (T2_LR)
+  end
+
+  // -2: _cm4_print_i64(r0=val, r1=no_nl) -> r0=0
+  if cm.need_print_i64 != 0
+    cm.h_print_i64 = bytes_len code
+    // Save r4..r7, lr (5 regs) + 28 B buffer -> sub sp, #28 (total 48 B, 8B aligned!)
+    t2_push_w code 0x40F0
+    t2_subw code (T2_SP) (T2_SP) 28
+    t2_mov_reg code (T2_R4) (T2_R0)      // r4 = val
+    t2_mov_reg code (T2_R5) (T2_R1)      // r5 = no_nl
+    t2_addw code (T2_R6) (T2_SP) 24      // r6 = end of digit buf
+    t2_mov_reg code (T2_R7) (T2_R6)      // r7 = cursor (grows down)
+    t2_cmp_imm8 code (T2_R5) 0
+    j_nonl = bytes_len code
+    t2_bcc_w code (T2_CC_NE) 0
+    t2_subw code (T2_R7) (T2_R7) 1
+    t2_movw code (T2_R0) 10
+    t2_strb_imm12 code (T2_R0) (T2_R7) 0
+    t2_patch_bcc_w code j_nonl (T2_CC_NE) (bytes_len code)
+    // r5 = neg flag
+    t2_movw code (T2_R5) 0
+    t2_cmp_imm8 code (T2_R4) 0
+    j_pos = bytes_len code
+    t2_bcc_w code (T2_CC_GE) 0
+    t2_movw code (T2_R5) 1
+    t2_rsb_imm0 code (T2_R4) (T2_R4)
+    t2_patch_bcc_w code j_pos (T2_CC_GE) (bytes_len code)
+    // Digit loop using hardware udiv + mls (divisor 10 in r3)
+    t2_movw code (T2_R3) 10
+    lp_d = bytes_len code
+    t2_udiv code (T2_R0) (T2_R4) (T2_R3)
+    t2_mls code (T2_R1) (T2_R0) (T2_R3) (T2_R4)
+    t2_addw code (T2_R1) (T2_R1) 48
+    t2_subw code (T2_R7) (T2_R7) 1
+    t2_strb_imm12 code (T2_R1) (T2_R7) 0
+    t2_mov_reg code (T2_R4) (T2_R0)
+    t2_cmp_imm8 code (T2_R4) 0
+    t2_bcc_w code (T2_CC_NE) (lp_d - ((bytes_len code) + 4))
+    t2_cmp_imm8 code (T2_R5) 0
+    j_nosign = bytes_len code
+    t2_bcc_w code (T2_CC_EQ) 0
+    t2_subw code (T2_R7) (T2_R7) 1
+    t2_movw code (T2_R0) 45
+    t2_strb_imm12 code (T2_R0) (T2_R7) 0
+    t2_patch_bcc_w code j_nosign (T2_CC_EQ) (bytes_len code)
+    t2_movw code (T2_R0) 1
+    t2_mov_reg code (T2_R1) (T2_R7)
+    t2_sub_reg code (T2_R2) (T2_R6) (T2_R7)
+    _cm4_emit_call cm (-1)
+    t2_movw code (T2_R0) 0
+    t2_addw code (T2_SP) (T2_SP) 28
+    t2_pop_w code 0x80F0
+  end
+
+  // -3: _cm4_mem_eq(r0=a, r1=b, r2=len) -> r0=0/1
+  if cm.need_mem_eq != 0
+    cm.h_mem_eq = bytes_len code
+    t2_push_w code 0x0010
+    lp = bytes_len code
+    t2_cmp_imm8 code (T2_R2) 0
+    j_ok = bytes_len code
+    t2_bcc_w code (T2_CC_LE) 0
+    t2_ldrb_imm12 code (T2_R3) (T2_R0) 0
+    t2_ldrb_imm12 code (T2_R4) (T2_R1) 0
+    t2_cmp_reg code (T2_R3) (T2_R4)
+    j_no = bytes_len code
+    t2_bcc_w code (T2_CC_NE) 0
+    t2_addw code (T2_R0) (T2_R0) 1
+    t2_addw code (T2_R1) (T2_R1) 1
+    t2_subw code (T2_R2) (T2_R2) 1
+    t2_b_w code (lp - ((bytes_len code) + 4))
+    t2_patch_bcc_w code j_ok (T2_CC_LE) (bytes_len code)
+    t2_movw code (T2_R0) 1
+    t2_pop_w code 0x0010
+    t2_bx code (T2_LR)
+    t2_patch_bcc_w code j_no (T2_CC_NE) (bytes_len code)
+    t2_movw code (T2_R0) 0
+    t2_pop_w code 0x0010
+    t2_bx code (T2_LR)
+  end
+
+  // -4: _cm4_mem_copy(r0=dst, r1=src, r2=len) -> r0=0
+  if cm.need_mem_copy != 0
+    cm.h_mem_copy = bytes_len code
+    lp = bytes_len code
+    t2_cmp_imm8 code (T2_R2) 0
+    j_done = bytes_len code
+    t2_bcc_w code (T2_CC_LE) 0
+    t2_ldrb_imm12 code (T2_R3) (T2_R1) 0
+    t2_strb_imm12 code (T2_R3) (T2_R0) 0
+    t2_addw code (T2_R0) (T2_R0) 1
+    t2_addw code (T2_R1) (T2_R1) 1
+    t2_subw code (T2_R2) (T2_R2) 1
+    t2_b_w code (lp - ((bytes_len code) + 4))
+    t2_patch_bcc_w code j_done (T2_CC_LE) (bytes_len code)
+    t2_movw code (T2_R0) 0
+    t2_bx code (T2_LR)
+  end
+
+  // -5: _cm4_mem_set(r0=dst, r1=byte, r2=len) -> r0=0
+  if cm.need_mem_set != 0
+    cm.h_mem_set = bytes_len code
+    lp = bytes_len code
+    t2_cmp_imm8 code (T2_R2) 0
+    j_done = bytes_len code
+    t2_bcc_w code (T2_CC_LE) 0
+    t2_strb_imm12 code (T2_R1) (T2_R0) 0
+    t2_addw code (T2_R0) (T2_R0) 1
+    t2_subw code (T2_R2) (T2_R2) 1
+    t2_b_w code (lp - ((bytes_len code) + 4))
+    t2_patch_bcc_w code j_done (T2_CC_LE) (bytes_len code)
+    t2_movw code (T2_R0) 0
+    t2_bx code (T2_LR)
+  end
+
+  // -6: _cm4_crc32(r0=ptr, r1=len, r2=seed) -> r0=crc32 (IEEE 0xEDB88320)
+  if cm.need_crc32 != 0
+    cm.h_crc32 = bytes_len code
+    t2_push_w code 0x00F0                // save r4..r7
+    t2_mvn_reg code (T2_R2) (T2_R2)      // crc = ~seed
+    t2_mov_imm32 code (T2_R4) 0xEDB88320
+    t2_movw code (T2_R5) 1
+    outer = bytes_len code
+    t2_cmp_imm8 code (T2_R1) 0
+    j_done = bytes_len code
+    t2_bcc_w code (T2_CC_LE) 0
+    t2_ldrb_imm12 code (T2_R3) (T2_R0) 0
+    t2_eor_reg code (T2_R2) (T2_R2) (T2_R3)
+    t2_movw code (T2_R6) 8
+    inner = bytes_len code
+    t2_and_reg code (T2_R7) (T2_R2) (T2_R5)
+    t2_lsr_reg code (T2_R2) (T2_R2) (T2_R5)
+    t2_cmp_imm8 code (T2_R7) 0
+    j_nx = bytes_len code
+    t2_bcc_w code (T2_CC_EQ) 0
+    t2_eor_reg code (T2_R2) (T2_R2) (T2_R4)
+    t2_patch_bcc_w code j_nx (T2_CC_EQ) (bytes_len code)
+    t2_subw code (T2_R6) (T2_R6) 1
+    t2_cmp_imm8 code (T2_R6) 0
+    t2_bcc_w code (T2_CC_NE) (inner - ((bytes_len code) + 4))
+    t2_addw code (T2_R0) (T2_R0) 1
+    t2_subw code (T2_R1) (T2_R1) 1
+    t2_b_w code (outer - ((bytes_len code) + 4))
+    t2_patch_bcc_w code j_done (T2_CC_LE) (bytes_len code)
+    t2_mvn_reg code (T2_R0) (T2_R2)
+    t2_pop_w code 0x00F0
+    t2_bx code (T2_LR)
+  end
+
+  // -7: _cm4_strlen(r0=ptr) -> r0=len
+  if cm.need_strlen != 0
+    cm.h_strlen = bytes_len code
+    t2_movw code (T2_R1) 0
+    t2_cmp_imm8 code (T2_R0) 0
+    j_null = bytes_len code
+    t2_bcc_w code (T2_CC_EQ) 0
+    lp = bytes_len code
+    t2_ldrb_reg code (T2_R2) (T2_R0) (T2_R1)
+    t2_cmp_imm8 code (T2_R2) 0
+    j_end = bytes_len code
+    t2_bcc_w code (T2_CC_EQ) 0
+    t2_addw code (T2_R1) (T2_R1) 1
+    t2_b_w code (lp - ((bytes_len code) + 4))
+    t2_patch_bcc_w code j_null (T2_CC_EQ) (bytes_len code)
+    t2_patch_bcc_w code j_end (T2_CC_EQ) (bytes_len code)
+    t2_mov_reg code (T2_R0) (T2_R1)
+    t2_bx code (T2_LR)
+  end
+end
+
+// --- Function compilation ---
+
+fn _cm4_emit_fn (cm:_Cm4Ctx, u:UltraEnv, fid) effects(read,write,alloc)
+  code:bytes = cm.code
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  floc:vec = u.fn_locals
+  far:vec = u.fn_arity
+
+  start_pc = fpc[fid]
+  end_pc = fepc[fid]
+  nl = floc[fid]
+  ar = far[fid]
+  if nl < ar; nl = ar; end
+  n_insns = (end_pc - start_pc) >> 2
+
+  // Pre-scan calls & max outgoing args
+  has_call = 0
+  max_cargs = 0
+  p = start_pc
+  while p < end_pc
+    op = cv[p]
+    b = cv[p + 3]
+    if op == 29 || op == 33 || op == 46
+      has_call = 1
+      if op == 29 && b > max_cargs; max_cargs = b; end
+    elif op == 45
+      a = cv[p + 2]
+      if a == 45 || a == 68 || a == 62 || a == 63 || a == 55 || a == 58 || a == 59 || a == 61 || a == 71 || a == 84
+        has_call = 1
+      end
+    end
+    p += 4
+  end
+
+  n_saved = if nl > 7 then 7 else nl end
+  n_spill = if nl > 7 then (nl - 7) else 0 end
+  out_arg_slots = if max_cargs > 4 then (max_cargs - 4) else 0 end
+
+  // Stack-local fixed arrays (`stack_array`, bid == 247)
+  sa_n = if n_insns > 0 then n_insns else 1 end
+  sa_sz = array i64 sa_n
+  sa_off = array i64 sa_n
+  sa_total = 0
+  if n_insns > 0
+    has_sa_f = 0
+    for si_f in 0..n_insns
+      if cv[start_pc + (si_f << 2)] == 45 && cv[start_pc + (si_f << 2) + 2] == 247; has_sa_f = 1; break; end
+    end
+    if has_sa_f != 0
+      ultra_fn_stack_arrays u fid 4096 sa_sz
+      for si_f in 0..n_insns
+        if sa_sz[si_f] > 0 && cv[start_pc + (si_f << 2)] == 45 && cv[start_pc + (si_f << 2) + 2] == 247
+          sa_off[si_f] = (out_arg_slots << 2) + sa_total
+          sa_total += (sa_sz[si_f] + 7) & (-8)
+        end
+      end
+    end
+  end
+
+  // Build push mask (r4..r{3+n_saved} + lr if has_call)
+  push_mask = 0
+  push_cnt = 0
+  for si in 0..n_saved
+    push_mask = push_mask | (1 << (4 + si))
+    push_cnt += 1
+  end
+  if has_call != 0
+    push_mask = push_mask | (1 << 14)
+    push_cnt += 1
+  end
+
+  // Frame layout (8-byte SP aligned):
+  //   [0 .. out_arg_slots*4)                : outgoing stack args (>4 args)
+  //   [out_arg_slots*4 .. +sa_total)        : stack_array local buffers
+  //   [spill_base .. spill_base + n_spill*4): spilled locals (slots 7..nl-1)
+  spill_base = (out_arg_slots << 2) + sa_total
+  sub_sp = spill_base + (n_spill << 2)
+  // Ensure (push_cnt*4 + sub_sp) is 8-byte aligned
+  if (((push_cnt << 2) + sub_sp) & 7) != 0
+    sub_sp += 4
+  end
+  total_frame = (push_cnt << 2) + sub_sp
+
+  // Prologue
+  if push_mask != 0
+    t2_push_w code push_mask
+  end
+  if sub_sp > 0
+    if sub_sp <= 4095
+      t2_subw code (T2_SP) (T2_SP) sub_sp
+    else
+      t2_mov_imm32 code (T2_R12) sub_sp
+      t2_sub_reg code (T2_SP) (T2_SP) (T2_R12)
+    end
+  end
+
+  // Copy incoming args into slots 0..ar-1
+  for ai in 0..ar
+    if ai < 4
+      _cm4_store_slot code ai ai spill_base
+    else
+      in_off = total_frame + ((ai - 4) << 2)
+      if in_off <= 4095
+        t2_ldr_imm12 code (T2_R12) (T2_SP) in_off
+      else
+        t2_mov_imm32 code (T2_R12) in_off
+        t2_ldr_reg code (T2_R12) (T2_SP) (T2_R12) 0
+      end
+      _cm4_store_slot code ai (T2_R12) spill_base
+    end
+  end
+
+  // Track IR instruction code offsets & branch fixups
+  insn_offs = array i64 (n_insns + 1)
+  br_sites = vec_new 16
+  br_tgts = vec_new 16
+  br_conds = vec_new 16
+  epil_sites = vec_new 4
+
+  arg_slots = array i64 16
+  for ai in 0..16; arg_slots[ai] = 0; end
+
+  idx = 0
+  pc = start_pc
+  while pc < end_pc
+    insn_offs[idx] = bytes_len code
+    op = cv[pc]
+    dst = cv[pc + 1]
+    a = cv[pc + 2]
+    b = cv[pc + 3]
+
+    if op == 1
+      dr = _cm4_dst_reg dst (T2_R0)
+      t2_mov_imm32 code dr a
+      _cm4_store_slot code dst dr spill_base
+    elif op == 2
+      if dst != a
+        sr = _cm4_load_slot code a (T2_R0) spill_base 1
+        _cm4_store_slot code dst sr spill_base
+      end
+    elif op == 3 || op == 4 || op == 5 || op == 14 || op == 15 || op == 16 || op == 17 || op == 18 || op == 48 || op == 62
+      ra = _cm4_load_slot code a (T2_R0) spill_base 1
+      rb = _cm4_load_slot code b (T2_R1) spill_base 1
+      dr = _cm4_dst_reg dst (T2_R0)
+      if op == 3; t2_add_reg code dr ra rb
+      elif op == 4; t2_sub_reg code dr ra rb
+      elif op == 5; t2_mul code dr ra rb
+      elif op == 14; t2_and_reg code dr ra rb
+      elif op == 15; t2_orr_reg code dr ra rb
+      elif op == 16; t2_eor_reg code dr ra rb
+      elif op == 17; t2_lsl_reg code dr ra rb
+      elif op == 18; t2_asr_reg code dr ra rb
+      elif op == 48; t2_lsr_reg code dr ra rb
+      else; t2_ror_reg code dr ra rb
+      end
+      _cm4_store_slot code dst dr spill_base
+    elif op == 6 || op == 7
+      // Signed 32-bit div/mod with div-by-0 -> 0 guard (hardware sdiv + mls!)
+      ra = _cm4_load_slot code a (T2_R0) spill_base 0
+      rb = _cm4_load_slot code b (T2_R1) spill_base 0
+      t2_cmp_imm8 code rb 0
+      j_dz = bytes_len code
+      t2_bcc_w code (T2_CC_EQ) 0
+      t2_sdiv code (T2_R2) ra rb
+      if op == 7
+        t2_mls code (T2_R0) (T2_R2) rb ra
+      else
+        t2_mov_reg code (T2_R0) (T2_R2)
+      end
+      j_end = bytes_len code
+      t2_b_w code 0
+      t2_patch_bcc_w code j_dz (T2_CC_EQ) (bytes_len code)
+      t2_movw code (T2_R0) 0
+      t2_patch_b_w code j_end (bytes_len code)
+      _cm4_store_slot code dst (T2_R0) spill_base
+    elif (op >= 8 && op <= 13) || (op >= 49 && op <= 52)
+      ra = _cm4_load_slot code a (T2_R0) spill_base 1
+      rb = _cm4_load_slot code b (T2_R1) spill_base 1
+      dr = _cm4_dst_reg dst (T2_R0)
+      t2_cmp_reg code ra rb
+      if op == 8; t2_setcc code dr (T2_CC_EQ)
+      elif op == 9; t2_setcc code dr (T2_CC_NE)
+      elif op == 10; t2_setcc code dr (T2_CC_LT)
+      elif op == 11; t2_setcc code dr (T2_CC_LE)
+      elif op == 12; t2_setcc code dr (T2_CC_GT)
+      elif op == 13; t2_setcc code dr (T2_CC_GE)
+      elif op == 49; t2_setcc code dr (T2_CC_CC)
+      elif op == 50; t2_setcc code dr (T2_CC_LS)
+      elif op == 51; t2_setcc code dr (T2_CC_HI)
+      else; t2_setcc code dr (T2_CC_CS)
+      end
+      _cm4_store_slot code dst dr spill_base
+    elif op == 19
+      // logical AND: (a != 0) && (b != 0)
+      ra = _cm4_load_slot code a (T2_R0) spill_base 1
+      rb = _cm4_load_slot code b (T2_R1) spill_base 1
+      t2_cmp_imm8 code ra 0
+      t2_setcc code (T2_R2) (T2_CC_NE)
+      t2_cmp_imm8 code rb 0
+      t2_setcc code (T2_R3) (T2_CC_NE)
+      dr = _cm4_dst_reg dst (T2_R0)
+      t2_and_reg code dr (T2_R2) (T2_R3)
+      _cm4_store_slot code dst dr spill_base
+    elif op == 20
+      // logical OR: (a != 0) || (b != 0)
+      ra = _cm4_load_slot code a (T2_R0) spill_base 1
+      rb = _cm4_load_slot code b (T2_R1) spill_base 1
+      t2_orr_reg code (T2_R2) ra rb
+      t2_cmp_imm8 code (T2_R2) 0
+      dr = _cm4_dst_reg dst (T2_R0)
+      t2_setcc code dr (T2_CC_NE)
+      _cm4_store_slot code dst dr spill_base
+    elif op == 21 || op == 22
+      // min(a, b) / max(a, b)
+      ra = _cm4_load_slot code a (T2_R0) spill_base 1
+      rb = _cm4_load_slot code b (T2_R1) spill_base 1
+      t2_cmp_reg code ra rb
+      dr = _cm4_dst_reg dst (T2_R0)
+      mm_cc = if op == 21 then (T2_CC_LT) else (T2_CC_GT) end
+      t2_ite code mm_cc
+      t2_mov_reg code dr ra
+      t2_mov_reg code dr rb
+      _cm4_store_slot code dst dr spill_base
+    elif op == 23
+      ra = _cm4_load_slot code a (T2_R0) spill_base 1
+      dr = _cm4_dst_reg dst (T2_R0)
+      t2_rsb_imm0 code dr ra
+      _cm4_store_slot code dst dr spill_base
+    elif op == 24
+      ra = _cm4_load_slot code a (T2_R0) spill_base 1
+      dr = _cm4_dst_reg dst (T2_R0)
+      t2_cmp_imm8 code ra 0
+      t2_setcc code dr (T2_CC_EQ)
+      _cm4_store_slot code dst dr spill_base
+    elif op == 25
+      // abs(a)
+      ra = _cm4_load_slot code a (T2_R0) spill_base 0
+      t2_cmp_imm8 code ra 0
+      j_ge = bytes_len code
+      t2_bcc_w code (T2_CC_GE) 0
+      t2_rsb_imm0 code ra ra
+      t2_patch_bcc_w code j_ge (T2_CC_GE) (bytes_len code)
+      _cm4_store_slot code dst ra spill_base
+    elif op == 26
+      tgt_i = (a - start_pc) >> 2
+      vec_push br_sites (bytes_len code)
+      vec_push br_tgts tgt_i
+      vec_push br_conds (-1)
+      t2_b_w code 0
+    elif op == 27
+      rc = _cm4_load_slot code dst (T2_R0) spill_base 1
+      t2_cmp_imm8 code rc 0
+      tgt_i = (a - start_pc) >> 2
+      vec_push br_sites (bytes_len code)
+      vec_push br_tgts tgt_i
+      vec_push br_conds (T2_CC_EQ)
+      t2_bcc_w code (T2_CC_EQ) 0
+    elif op == 28
+      if dst >= 0 && dst < 16; arg_slots[dst] = a; end
+    elif op == 29
+      argc = b
+      for ai in 4..argc
+        sr = _cm4_load_slot code arg_slots[ai] (T2_R0) spill_base 1
+        t2_str_imm12 code sr (T2_SP) ((ai - 4) << 2)
+      end
+      n_reg_a = if argc > 4 then 4 else argc end
+      for ai in 0..n_reg_a
+        _cm4_load_slot code arg_slots[ai] ai spill_base 0
+      end
+      _cm4_emit_call cm a
+      _cm4_store_slot code dst (T2_R0) spill_base
+    elif op == 30
+      _cm4_load_slot code dst (T2_R0) spill_base 0
+      if idx + 1 < n_insns
+        vec_push epil_sites (bytes_len code)
+        t2_b_w code 0
+      end
+    elif op == 31
+      // reg_get -> [r11 + a*4]
+      dr = _cm4_dst_reg dst (T2_R0)
+      off = a << 2
+      if off <= 4095
+        t2_ldr_imm12 code dr (T2_R11) off
+      else
+        t2_mov_imm32 code (T2_R12) off
+        t2_ldr_reg code dr (T2_R11) (T2_R12) 0
+      end
+      _cm4_store_slot code dst dr spill_base
+    elif op == 32
+      // reg_set -> [r11 + dst*4]
+      sr = _cm4_load_slot code a (T2_R0) spill_base 1
+      off = dst << 2
+      if off <= 4095
+        t2_str_imm12 code sr (T2_R11) off
+      else
+        t2_mov_imm32 code (T2_R12) off
+        t2_str_reg code sr (T2_R11) (T2_R12) 0
+      end
+    elif op == 33
+      // OP_PRINT: dst = value, a = 0 (println) / 1 (print no newline)
+      _cm4_load_slot code dst (T2_R0) spill_base 0
+      t2_movw code (T2_R1) a
+      _cm4_emit_call cm (-2)
+    elif op == 34
+      // OP_STR: fixed-width movw+movt patched to Flash .rodata address
+      dr = _cm4_dst_reg dst (T2_R0)
+      sp_pos = _cm4_emit_addr32_placeholder code dr
+      vec_push cm.str_sites ((sp_pos << 4) | dr)
+      vec_push cm.str_ids a
+      _cm4_store_slot code dst dr spill_base
+    elif op == 35
+      // OP_CONST_GET: load 32-bit element from Flash const table
+      cp_pos = _cm4_emit_addr32_placeholder code (T2_R0)
+      vec_push cm.const_sites ((cp_pos << 4) | (T2_R0))
+      vec_push cm.const_ids a
+      ri = _cm4_load_slot code b (T2_R1) spill_base 1
+      dr = _cm4_dst_reg dst (T2_R0)
+      t2_ldr_reg code dr (T2_R0) ri 2
+      _cm4_store_slot code dst dr spill_base
+    elif op == 36
+      clv:vec = u.const_len
+      dr = _cm4_dst_reg dst (T2_R0)
+      t2_mov_imm32 code dr clv[a]
+      _cm4_store_slot code dst dr spill_base
+    elif op == 39
+      ra = _cm4_load_slot code a (T2_R0) spill_base 1
+      rb = _cm4_load_slot code b (T2_R1) spill_base 1
+      dr = _cm4_dst_reg dst (T2_R0)
+      t2_ldrb_reg code dr ra rb
+      _cm4_store_slot code dst dr spill_base
+    elif op == 40
+      rd = _cm4_load_slot code dst (T2_R0) spill_base 1
+      ra = _cm4_load_slot code a (T2_R1) spill_base 1
+      rb = _cm4_load_slot code b (T2_R2) spill_base 1
+      t2_strb_reg code rb rd ra
+    elif op == 41
+      ra = _cm4_load_slot code a (T2_R0) spill_base 1
+      rb = _cm4_load_slot code b (T2_R1) spill_base 1
+      dr = _cm4_dst_reg dst (T2_R0)
+      t2_ldr_reg code dr ra rb 2
+      _cm4_store_slot code dst dr spill_base
+    elif op == 42
+      rd = _cm4_load_slot code dst (T2_R0) spill_base 1
+      ra = _cm4_load_slot code a (T2_R1) spill_base 1
+      rb = _cm4_load_slot code b (T2_R2) spill_base 1
+      t2_str_reg code rb rd ra 2
+    elif op == 63
+      ra = _cm4_load_slot code a (T2_R0) spill_base 1
+      dr = _cm4_dst_reg dst (T2_R0)
+      t2_rev_w code dr ra
+      _cm4_store_slot code dst dr spill_base
+    elif op == 59
+      t2_dmb_sy code
+    elif op == 46
+      // OP_ASSERT_FAIL -> print "FAIL\n" and exit 1
+      t2_movw code (T2_R0) 1
+      _cm4_emit_call cm (-8)
+    elif op == 45
+      bid = a
+      if bid == 31 || bid == 208 || bid == 220 || bid == 200 || bid == 221 || bid == 32 || bid == 201 || bid == 222 || bid == 242 || bid == 244
+        ra = _cm4_load_slot code arg_slots[0] (T2_R0) spill_base 1
+        rb = _cm4_load_slot code arg_slots[1] (T2_R1) spill_base 1
+        dr = _cm4_dst_reg dst (T2_R0)
+        if bid >= 220 && bid <= 222; t2_dmb_sy code; end
+        if bid == 31 || bid == 208 || bid == 220
+          t2_ldrb_reg code dr ra rb
+        elif bid == 200 || bid == 221 || bid == 242
+          sh_lh = if bid == 242 then 1 else 0 end
+          t2_ldrh_reg code dr ra rb sh_lh
+        elif bid == 244
+          t2_ldr_reg code dr ra rb 2
+        else
+          t2_ldr_reg code dr ra rb 0
+        end
+        if bid >= 220 && bid <= 222; t2_dmb_sy code; end
+        _cm4_store_slot code dst dr spill_base
+      elif bid == 34 || bid == 210 || bid == 224 || bid == 202 || bid == 225 || bid == 35 || bid == 203 || bid == 226 || bid == 243 || bid == 245
+        ra = _cm4_load_slot code arg_slots[0] (T2_R0) spill_base 1
+        rb = _cm4_load_slot code arg_slots[1] (T2_R1) spill_base 1
+        rc = _cm4_load_slot code arg_slots[2] (T2_R2) spill_base 1
+        if bid >= 224 && bid <= 226; t2_dmb_sy code; end
+        if bid == 34 || bid == 210 || bid == 224
+          t2_strb_reg code rc ra rb
+        elif bid == 202 || bid == 225 || bid == 243
+          sh_sh = if bid == 243 then 1 else 0 end
+          t2_strh_reg code rc ra rb sh_sh
+        elif bid == 245
+          t2_str_reg code rc ra rb 2
+        else
+          t2_str_reg code rc ra rb 0
+        end
+        if bid >= 224 && bid <= 226; t2_dmb_sy code; end
+        dr = _cm4_dst_reg dst (T2_R0)
+        t2_movw code dr 0
+        _cm4_store_slot code dst dr spill_base
+      elif bid == 45
+        // io_write(fd, ptr, len) -> CMSDK UART0
+        _cm4_load_slot code arg_slots[0] (T2_R0) spill_base 0
+        _cm4_load_slot code arg_slots[1] (T2_R1) spill_base 0
+        _cm4_load_slot code arg_slots[2] (T2_R2) spill_base 0
+        _cm4_emit_call cm (-1)
+        _cm4_store_slot code dst (T2_R0) spill_base
+      elif bid == 68
+        // io_write_err(ptr, len) -> CMSDK UART0
+        t2_movw code (T2_R0) 2
+        _cm4_load_slot code arg_slots[0] (T2_R1) spill_base 0
+        _cm4_load_slot code arg_slots[1] (T2_R2) spill_base 0
+        _cm4_emit_call cm (-1)
+        _cm4_store_slot code dst (T2_R0) spill_base
+      elif bid == 72
+        // clock_ns -> SysTick elapsed ticks (0 if CVR==0 pre-reload, else 0x00FFFFFF - CVR)
+        t2_mov_imm32 code (T2_R0) (CM4_SYSTICK_BASE)
+        t2_ldr_imm12 code (T2_R1) (T2_R0) 8
+        dr = _cm4_dst_reg dst (T2_R0)
+        t2_cmp_imm8 code (T2_R1) 0
+        j_z = bytes_len code
+        t2_bcc_w code (T2_CC_EQ) 0
+        t2_mov_imm32 code (T2_R2) 0x00FFFFFF
+        t2_sub_reg code dr (T2_R2) (T2_R1)
+        j_d = bytes_len code
+        t2_b_w code 0
+        t2_patch_bcc_w code j_z (T2_CC_EQ) (bytes_len code)
+        t2_movw code dr 0
+        t2_patch_b_w code j_d (bytes_len code)
+        _cm4_store_slot code dst dr spill_base
+      elif bid == 62
+        _cm4_load_slot code arg_slots[0] (T2_R0) spill_base 0
+        _cm4_emit_call cm (-8)
+      elif bid == 63
+        t2_movw code (T2_R0) 1
+        _cm4_emit_call cm (-8)
+      elif bid == 55
+        _cm4_load_slot code arg_slots[0] (T2_R0) spill_base 0
+        _cm4_load_slot code arg_slots[1] (T2_R1) spill_base 0
+        _cm4_load_slot code arg_slots[2] (T2_R2) spill_base 0
+        _cm4_emit_call cm (-3)
+        _cm4_store_slot code dst (T2_R0) spill_base
+      elif bid == 61
+        // str_eq(p1, l1, p2, l2)
+        ra = _cm4_load_slot code arg_slots[1] (T2_R2) spill_base 0
+        rb = _cm4_load_slot code arg_slots[3] (T2_R3) spill_base 0
+        t2_cmp_reg code ra rb
+        j_neq = bytes_len code
+        t2_bcc_w code (T2_CC_NE) 0
+        _cm4_load_slot code arg_slots[0] (T2_R0) spill_base 0
+        _cm4_load_slot code arg_slots[2] (T2_R1) spill_base 0
+        _cm4_load_slot code arg_slots[1] (T2_R2) spill_base 0
+        _cm4_emit_call cm (-3)
+        j_end = bytes_len code
+        t2_b_w code 0
+        t2_patch_bcc_w code j_neq (T2_CC_NE) (bytes_len code)
+        t2_movw code (T2_R0) 0
+        t2_patch_b_w code j_end (bytes_len code)
+        _cm4_store_slot code dst (T2_R0) spill_base
+      elif bid == 58
+        _cm4_load_slot code arg_slots[0] (T2_R0) spill_base 0
+        _cm4_load_slot code arg_slots[1] (T2_R1) spill_base 0
+        _cm4_load_slot code arg_slots[2] (T2_R2) spill_base 0
+        _cm4_emit_call cm (-4)
+        _cm4_store_slot code dst (T2_R0) spill_base
+      elif bid == 59
+        _cm4_load_slot code arg_slots[0] (T2_R0) spill_base 0
+        _cm4_load_slot code arg_slots[1] (T2_R1) spill_base 0
+        _cm4_load_slot code arg_slots[2] (T2_R2) spill_base 0
+        _cm4_emit_call cm (-5)
+        _cm4_store_slot code dst (T2_R0) spill_base
+      elif bid == 84
+        _cm4_load_slot code arg_slots[0] (T2_R0) spill_base 0
+        _cm4_load_slot code arg_slots[1] (T2_R1) spill_base 0
+        _cm4_load_slot code arg_slots[2] (T2_R2) spill_base 0
+        _cm4_emit_call cm (-6)
+        _cm4_store_slot code dst (T2_R0) spill_base
+      elif bid == 71
+        _cm4_load_slot code arg_slots[0] (T2_R0) spill_base 0
+        _cm4_emit_call cm (-7)
+        _cm4_store_slot code dst (T2_R0) spill_base
+      elif bid == 247
+        // stack_array: zero-init [sp + sa_off[idx] .. +s_len) and return base pointer
+        s_off = sa_off[idx]
+        s_len = (sa_sz[idx] + 7) & (-8)
+        if s_off <= 4095
+          t2_addw code (T2_R0) (T2_SP) s_off
+        else
+          t2_mov_imm32 code (T2_R0) s_off
+          t2_add_reg code (T2_R0) (T2_SP) (T2_R0)
+        end
+        t2_mov_reg code (T2_R1) (T2_R0)
+        t2_mov_imm32 code (T2_R2) s_len
+        t2_add_reg code (T2_R2) (T2_R0) (T2_R2)
+        t2_movw code (T2_R3) 0
+        lp_z = bytes_len code
+        t2_str_imm12 code (T2_R3) (T2_R1) 0
+        t2_addw code (T2_R1) (T2_R1) 4
+        t2_cmp_reg code (T2_R1) (T2_R2)
+        t2_bcc_w code (T2_CC_CC) (lp_z - ((bytes_len code) + 4))
+        _cm4_store_slot code dst (T2_R0) spill_base
+      end
+    end
+
+    pc += 4
+    idx += 1
+  end
+
+  insn_offs[n_insns] = bytes_len code
+
+  // Epilogue
+  epil_off = bytes_len code
+  for ei in 0..(vec_len epil_sites)
+    t2_patch_b_w code epil_sites[ei] epil_off
+  end
+  if sub_sp > 0
+    if sub_sp <= 4095
+      t2_addw code (T2_SP) (T2_SP) sub_sp
+    else
+      t2_mov_imm32 code (T2_R12) sub_sp
+      t2_add_reg code (T2_SP) (T2_SP) (T2_R12)
+    end
+  end
+  if push_mask != 0
+    pc_bit = if has_call != 0 then 0x8000 else 0 end
+    pop_mask = (push_mask & 0x0FFF) | pc_bit
+    t2_pop_w code pop_mask
+    if has_call == 0
+      t2_bx code (T2_LR)
+    end
+  else
+    t2_bx code (T2_LR)
+  end
+
+  // Patch intra-function branches
+  for bi in 0..(vec_len br_sites)
+    site = br_sites[bi]
+    tgt_i = br_tgts[bi]
+    cond = br_conds[bi]
+    tgt_off = if tgt_i >= 0 && tgt_i <= n_insns then insn_offs[tgt_i] else epil_off end
+    if cond < 0
+      t2_patch_b_w code site tgt_off
+    else
+      t2_patch_bcc_w code site cond tgt_off
+    end
+  end
+end
+
+// --- Top-level entrypoints ---
+
+fn ultra_emit_cortex_m4_mps2 (u:UltraEnv, out_elf:bytes, err:bytes) -> i64 effects(read,write,alloc)
+  bytes_clear out_elf
+  bytes_clear err
+  live_fn:vec = ultra_opt_dce u 0
+
+  cm = alloc _Cm4Ctx
+  cm.code = bytes_new 2048
+  cm.call_sites = vec_new 32
+  cm.call_targets = vec_new 32
+  cm.str_sites = vec_new 16
+  cm.str_ids = vec_new 16
+  cm.const_sites = vec_new 8
+  cm.const_ids = vec_new 8
+  cm.fn_offs = vec_new (u.fn_count + 1)
+  cm.str_offs = vec_new (u.str_count + 1)
+  cm.const_offs = vec_new (u.const_count + 1)
+  for fi in 0..(u.fn_count); vec_push cm.fn_offs 0; end
+
+  if (_cm4_verify_and_scan u cm live_fn err) == 0
+    return 0
+  end
+
+  // 1. Vector table + _start + semihosting exit
+  _cm4_emit_start cm u
+
+  // 2. Compiled functions (4-byte aligned)
+  fn_offs:vec = cm.fn_offs
+  for f in 0..(u.fn_count)
+    if live_fn[f] == 0; continue; end
+    while ((bytes_len cm.code) & 3) != 0; t2_nop cm.code; end
+    fn_offs[f] = bytes_len cm.code
+    _cm4_emit_fn cm u f
+  end
+
+  // 3. On-demand Thumb-2 runtime helpers
+  while ((bytes_len cm.code) & 3) != 0; t2_nop cm.code; end
+  _cm4_emit_helpers cm
+
+  // 4. Patch all BL calls (user functions & helpers)
+  csites:vec = cm.call_sites
+  ctgts:vec = cm.call_targets
+  for ci in 0..(vec_len csites)
+    site = csites[ci]
+    tid = ctgts[ci]
+    tgt = 0
+    if tid >= 0; tgt = fn_offs[tid]
+    elif tid == (-1); tgt = cm.h_write
+    elif tid == (-2); tgt = cm.h_print_i64
+    elif tid == (-3); tgt = cm.h_mem_eq
+    elif tid == (-4); tgt = cm.h_mem_copy
+    elif tid == (-5); tgt = cm.h_mem_set
+    elif tid == (-6); tgt = cm.h_crc32
+    elif tid == (-7); tgt = cm.h_strlen
+    elif tid == (-8); tgt = cm.h_exit
+    end
+    t2_patch_bl cm.code site tgt
+  end
+
+  // 5. Append .rodata (strings + 32-bit const tables, 4-byte aligned)
+  while ((bytes_len cm.code) & 3) != 0; bytes_push_u8 cm.code 0; end
+  sv:vec = u.str_off
+  slv:vec = u.str_len
+  sbuf:bytes = u.str_data
+  str_offs:vec = cm.str_offs
+  for si in 0..(u.str_count)
+    vec_push str_offs (bytes_len cm.code)
+    if slv[si] > 0
+      bytes_push cm.code ((bytes_ptr sbuf) + sv[si]) slv[si]
+    end
+    bytes_push_u8 cm.code 0
+  end
+  while ((bytes_len cm.code) & 3) != 0; bytes_push_u8 cm.code 0; end
+  co:vec = u.const_off
+  cl:vec = u.const_len
+  cd:vec = u.const_vals
+  const_offs:vec = cm.const_offs
+  for ci in 0..(u.const_count)
+    vec_push const_offs (bytes_len cm.code)
+    base = co[ci]
+    for k in 0..cl[ci]
+      t2_u32_le cm.code (cd[base + k] & 0xFFFFFFFF)
+    end
+  end
+
+  // 6. Patch 32-bit Flash addresses for strings & const tables
+  ssites:vec = cm.str_sites
+  sids:vec = cm.str_ids
+  for si in 0..(vec_len ssites)
+    enc = ssites[si]
+    pos = enc >> 4
+    rd = enc & 15
+    sid = sids[si]
+    _cm4_patch_addr32 cm.code pos rd ((CM4_FLASH_BASE) + str_offs[sid])
+  end
+  consites:vec = cm.const_sites
+  conids:vec = cm.const_ids
+  for ci in 0..(vec_len consites)
+    enc = consites[ci]
+    pos = enc >> 4
+    rd = enc & 15
+    cid = conids[ci]
+    _cm4_patch_addr32 cm.code pos rd ((CM4_FLASH_BASE) + const_offs[cid])
+  end
+
+  // 7. Wrap in bare-metal ARM ELF32 (e_machine = EM_ARM = 40, e_entry = 0x00000009)
+  elf32_build_arm_bare out_elf cm.code (CM4_FLASH_BASE) ((CM4_FLASH_BASE) + 9)
+  return 1
+end
+
+fn ultra_emit_cortex_m4_mps2_bytes (u:UltraEnv, err:bytes) -> bytes effects(read,write,alloc)
+  out = bytes_new 4096
+  if (ultra_emit_cortex_m4_mps2 u out err) == 0
+    bytes_clear out
+  end
+  return out
+end

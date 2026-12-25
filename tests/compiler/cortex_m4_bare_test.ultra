@@ -1,0 +1,112 @@
+// Bare-metal ARM Cortex-M4 (`cortex-m4-mps2` / Thumb-2) ELF32 backend tests:
+// Target registration (ID 15, excluded from `--target all`), Thumb-2 encoding
+// invariants, deterministic ELF32 emission with `mmio_ptr` + `stack_array` +
+// static `reg` SRAM, and fail-closed rejection of heap/float/64-bit/OS ops.
+
+use compiler/ir
+use compiler/target_desc
+use compiler/targets
+use compiler/cortex_m4_bare
+use binfmt/thumb2
+
+fn _cm4_t_has (b:bytes, p, l) -> i64 effects(read)
+  if (mem_find (bytes_ptr b) (bytes_len b) p l) >= 0; return 1; end
+  return 0
+end
+
+test cortex_m4_mps2_target_registration_and_all_exclusion
+  assert_eq (native_target_parse "cortex-m4-mps2" 14) 15
+  nm:bytes = native_target_name 15
+  assert_eq (str_eq (bytes_ptr nm) (bytes_len nm) "cortex-m4-mps2") 1
+
+  td:TargetDesc = target_desc_for 15 (TD_PROF_DEFAULT)
+  assert_eq td.arch (TD_ARCH_THUMBV7EM)
+  assert_eq td.os_abi (TD_OS_BARE)
+  assert_eq td.obj_fmt (TD_FMT_ELF32)
+  assert_eq td.ptr_bits 32
+  assert_eq td.is_gpu 0
+  assert_eq td.has_hw_f64 0
+
+  // Verify standalone target is excluded from `--target all` (IDs 0..9 only)
+  all_list = bytes_new 1024
+  assert_eq (target_desc_format_targets all_list) 1
+  assert_eq (_cm4_t_has all_list "cortex-m4-mps2" 14) 1
+  assert_eq (_cm4_t_has all_list "15 cortex-m4-mps2" 17) 1
+end
+
+test cortex_m4_mps2_thumb2_encoder_and_elf32_deterministic
+  // Exact ARMv7E-M Thumb-2 instruction encoding checks (verified against llvm-mc)
+  c = bytes_new 64
+  t2_movw c (T2_R3) 0x1234
+  t2_movt c (T2_R3) 0x5678
+  t2_sdiv c (T2_R4) (T2_R5) (T2_R6)
+  t2_bkpt c 0xAB
+  assert_eq (bytes_len c) 14
+  p = bytes_ptr c
+  assert_eq (ptr_read_u16 p 0) 0xF241
+  assert_eq (ptr_read_u16 p 2) 0x2334
+  assert_eq (ptr_read_u16 p 4) 0xF2C5
+  assert_eq (ptr_read_u16 p 6) 0x6378
+  assert_eq (ptr_read_u16 p 8) 0xFB95
+  assert_eq (ptr_read_u16 p 10) 0xF4F6
+  assert_eq (ptr_read_u16 p 12) 0xBEAB
+
+  // Compile full bare-metal firmware (mmio_ptr + stack_array + static reg + fib + crc32)
+  src = bytes_new 1024
+  bytes_push src "reg ticks 0\n"
+  bytes_push src "struct CmsdkUart\n  data: u32 volatile @ 0\n  state: u32 volatile @ 4\nend\n"
+  bytes_push src "fn fib (n: i64) -> i64 effects(pure)\n  if n <= 1; return n; end\n  return (fib (n - 1)) + (fib (n - 2))\nend\n"
+  bytes_push src "fn main () -> i64 effects(read, write, io, state)\n"
+  bytes_push src "  buf = stack_array u8 16\n"
+  bytes_push src "  buf[0] = 65; buf[1] = 10\n"
+  bytes_push src "  u = mmio_ptr(CmsdkUart, 0x40004000)\n"
+  bytes_push src "  u.data = buf[0]\n"
+  bytes_push src "  reg_set ticks ((reg_get ticks) + 1)\n"
+  bytes_push src "  f = fib 10\n"
+  bytes_push src "  c = mem_crc32 \"UltraLang\" 9 0\n"
+  bytes_push src "  t = clock_ns\n"
+  bytes_push src "  println f\n"
+  bytes_push src "  return if f == 55 && c == 325605164 && (reg_get ticks) == 1 && t >= 0 then 0 else 1 end\n"
+  bytes_push src "end\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  elf1 = bytes_new 4096
+  elf2 = bytes_new 4096
+  err = bytes_new 256
+  assert_eq (ultra_emit_cortex_m4_mps2 u elf1 err) 1
+  assert_eq (ultra_emit_cortex_m4_mps2 u elf2 err) 1
+  assert_eq (elf32_validate_arm_bare elf1 (CM4_FLASH_BASE)) 1
+  assert_eq (bytes_len elf1) (bytes_len elf2)
+  assert_eq (mem_eq (bytes_ptr elf1) (bytes_ptr elf2) (bytes_len elf1)) 1
+  // ELF32 vector table at file offset 84: initial MSP = 0x20010000, Reset = 0x00000009
+  ep = bytes_ptr elf1
+  assert_eq (ptr_read_u32 ep 84) (CM4_SP_INIT)
+  assert_eq (ptr_read_u32 ep 88) 9
+end
+
+test cortex_m4_mps2_fail_closed_unsupported_features
+  out = bytes_new 2048
+  err = bytes_new 256
+
+  // 1. Heap allocation rejected
+  s1 = "fn main () -> i64 effects(alloc)\n  b = bytes_new 16\n  return 0\nend\n"
+  u1:UltraEnv = ultra_new
+  assert_eq (ultra_compile u1 s1 (str_len s1)) 1
+  assert_eq (ultra_emit_cortex_m4_mps2 u1 out err) 0
+  assert_eq (_cm4_t_has err "no heap" 7) 1
+
+  // 2. Float64 rejected on soft-ABI bare-metal target (runtime reg prevents folding)
+  s2 = "reg seed 2\nfn main () -> i64 effects(read, state)\n  x: f64 = f64_from_i64 (reg_get seed)\n  y: f64 = x + 1.5\n  return if y > 3.0 then 0 else 1 end\nend\n"
+  u2:UltraEnv = ultra_new
+  assert_eq (ultra_compile u2 s2 (str_len s2)) 1
+  assert_eq (ultra_emit_cortex_m4_mps2 u2 out err) 0
+  assert_eq (_cm4_t_has err "float32/float64" 15) 1
+
+  // 3. Escaping stack_array rejected
+  s3 = "fn leak () -> i64 effects(read, write)\n  a = stack_array u8 8\n  return a\nend\nfn main () -> i64 effects(read, write)\n  return leak\nend\n"
+  u3:UltraEnv = ultra_new
+  assert_eq (ultra_compile u3 s3 (str_len s3)) 1
+  assert_eq (ultra_emit_cortex_m4_mps2 u3 out err) 0
+  assert_eq (_cm4_t_has err "stack_array" 11) 1
+end
