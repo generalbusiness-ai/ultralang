@@ -1,0 +1,708 @@
+// UltraLang UI Toolkit — Wasm32/WebGPU Deterministic MSDF & Coverage Outline Text Engine
+// (`lib/ui/render/msdf_text.ultra`, G6a)
+//
+// Pure UltraLang (`ext:0`, zero OS FFI, wasm32-safe, compiler-proven 0 B/frame steady state):
+//   - Fixed-cap 256-slot RGBA8Unorm MSDF + exact coverage glyph atlas (256x512 = 512 KiB,
+//     16x32 texels/glyph, 3-channel directional/isotropic signed distance in RGB + exact
+//     coverage in A, O(1) open-addressed lookup + fixed ring eviction, `effects(read,write)`)
+//   - Zero-alloc 64-byte `GlyphInst` WebGPU/Vulkan instance emitter (`effects(read,write)`)
+//   - Pure-UltraLang SPIR-V 1.0 binary fragment shader (`ui_spirv_shader_msdf_glyph_fs`)
+//     implementing `median(r, g, b)` MSDF coverage + structural SPIR-V verifier
+//   - Reference MSDF SW evaluator (`ui_msdf_raster_glyph_sw`, `ui_msdf_raster_text_sw`)
+//     proving bit-exact `--tol 0` parity with `lib/ui/render/sw.ultra` at covered integer
+//     sizes (1x..4x) and smooth anti-aliased edge reconstruction at fractional/zoom scales.
+
+use ui/core
+use ui/framebuffer
+use ui/text/bitmap
+use ui/render/sw
+
+const UI_MSDF_ATLAS_COLS  = 16
+const UI_MSDF_ATLAS_ROWS  = 16
+const UI_MSDF_MAX_SLOTS   = 256
+const UI_MSDF_HASH_CAP    = 512   // power of 2 (>= 2 * MAX_SLOTS)
+const UI_MSDF_CELL_W      = 16    // 2x subpixel horizontal resolution for 8x16 glyphs
+const UI_MSDF_CELL_H      = 32    // 2x subpixel vertical resolution for 8x16 glyphs
+const UI_MSDF_ATLAS_W     = 256   // 16 * 16
+const UI_MSDF_ATLAS_H     = 512   // 16 * 32
+const UI_MSDF_ATLAS_BYTES = 524288 // 256 * 512 * 4 (RGBA8Unorm)
+const UI_MSDF_PX_RANGE    = 4     // +/- 4.0 texels signed distance range
+
+const UI_MSDF_MODE_EXACT_SW = 0   // integer 1x..4x bit-exact SW parity mode (--tol 0)
+const UI_MSDF_MODE_SMOOTH   = 1   // smooth resolution-independent MSDF edge AA mode
+
+const UI_MSDF_INST_STRIDE   = 64  // matches WebGPU `GlyphInst` (64 B)
+
+struct UiMsdfAtlas
+  pixels:       bytes   // 256x512 RGBA8Unorm (524,288 B, allocated once)
+  slot_key:     vec     // [256] (ch << 16) | (scale_px & 65535), -1 if empty
+  slot_ch:      vec     // [256] codepoint
+  slot_scale:   vec     // [256] scale_px
+  hash_key:     vec     // [512] open-addressed key (-1 empty)
+  hash_slot:    vec     // [512] slot index 0..255 (-1 empty)
+  ring_cursor:  i64     // next slot to allocate/evict (0..255)
+  used_slots:   i64     // 0..256
+  hits:         i64
+  misses:       i64
+  evictions:    i64
+  revision:     i64     // bumped on every bake so GPU knows when to upload atlas
+end
+
+struct UiMsdfBatch
+  inst_buf:     bytes   // fixed-cap `inst_cap * 64` B pre-allocated instance buffer
+  inst_cap:     i64
+  inst_count:   i64
+end
+
+fn ui_msdf_atlas_new () -> UiMsdfAtlas effects(read,write,alloc)
+  at = alloc UiMsdfAtlas
+  at.pixels = bytes_new UI_MSDF_ATLAS_BYTES
+  for i in 0..UI_MSDF_ATLAS_BYTES; bytes_push_u8 at.pixels 0; end
+  at.slot_key   = vec_new UI_MSDF_MAX_SLOTS
+  at.slot_ch    = vec_new UI_MSDF_MAX_SLOTS
+  at.slot_scale = vec_new UI_MSDF_MAX_SLOTS
+  for i in 0..UI_MSDF_MAX_SLOTS
+    vec_push at.slot_key -1
+    vec_push at.slot_ch 0
+    vec_push at.slot_scale 0
+  end
+  at.hash_key  = vec_new UI_MSDF_HASH_CAP
+  at.hash_slot = vec_new UI_MSDF_HASH_CAP
+  for i in 0..UI_MSDF_HASH_CAP
+    vec_push at.hash_key -1
+    vec_push at.hash_slot -1
+  end
+  at.ring_cursor = 0
+  at.used_slots  = 0
+  at.hits        = 0
+  at.misses      = 0
+  at.evictions   = 0
+  at.revision    = 0
+  return at
+end
+
+fn ui_msdf_batch_new (max_glyphs: i64) -> UiMsdfBatch effects(read,write,alloc)
+  cap = if max_glyphs > 0 then max_glyphs else 256 end
+  b = alloc UiMsdfBatch
+  b.inst_cap = cap
+  b.inst_count = 0
+  nbytes = cap * UI_MSDF_INST_STRIDE
+  b.inst_buf = bytes_new nbytes
+  for i in 0..nbytes; bytes_push_u8 b.inst_buf 0; end
+  return b
+end
+
+fn ui_msdf_batch_clear (b: UiMsdfBatch) -> i64 effects(read,write)
+  if b == 0; return 0; end
+  b.inst_count = 0
+  return 0
+end
+
+// Trap-free binary restoring integer square root (floor) — zero division, bit-exact across all ISAs & Wasm32.
+fn __msdf_isqrt (n: i64) -> i64 effects(pure)
+  if n <= 0; return 0; end
+  res = 0
+  bit = 1 << 14 // sufficient for all n <= 2^29 (our max is 16 << 8 = 4096)
+  while bit > n; bit = bit >> 2; end
+  rem = n
+  while bit != 0
+    if rem >= (res + bit)
+      rem = rem - (res + bit)
+      res = (res >> 1) + bit
+    else
+      res = res >> 1
+    end
+    bit = bit >> 2
+  end
+  return res
+end
+
+fn __msdf_median3_i64 (a: i64, b: i64, c: i64) -> i64 effects(read)
+  lo = if a < b then a else b end
+  hi = if a > b then a else b end
+  m2 = if hi < c then hi else c end
+  return if lo > m2 then lo else m2 end
+end
+
+fn __msdf_glyph_bit (w0: i64, w1: i64, gx: i64, gy: i64) -> i64 effects(read)
+  if gx < 0 || gx >= 8 || gy < 0 || gy >= 16; return 0; end
+  rb = if gy < 8 then ((ushr w0 ((7 - gy) << 3)) & 255) else ((ushr w1 ((15 - gy) << 3)) & 255) end
+  return (rb >> (7 - gx)) & 1
+end
+
+// Bake deterministic 3-channel MSDF (R=horiz-edge, G=vert-edge, B=isotropic) + exact
+// coverage (A) into atlas `slot` (16x32 RGBA8 texels). Strictly `effects(read,write)`!
+fn __msdf_bake_slot (at: UiMsdfAtlas, slot: i64, ch: i64) -> i64 effects(read,write)
+  idx = ch - 32
+  w0 = if idx >= 0 && idx <= 98 then (const_get UI_FONT8X16 (idx << 1)) else 0x00007E4242424242 end
+  w1 = if idx >= 0 && idx <= 98 then (const_get UI_FONT8X16 ((idx << 1) + 1)) else 0x4242427E00000000 end
+
+  base_x = (slot & 15) * UI_MSDF_CELL_W
+  base_y = (slot >> 4) * UI_MSDF_CELL_H
+  pix = bytes_ptr at.pixels
+  max_d2 = UI_MSDF_PX_RANGE * UI_MSDF_PX_RANGE // 16
+
+  for ty in 0..UI_MSDF_CELL_H
+    gy = ty >> 1
+    row_base = (base_y + ty) * UI_MSDF_ATLAS_W + base_x
+    for tx in 0..UI_MSDF_CELL_W
+      gx = tx >> 1
+      inside = __msdf_glyph_bit w0 w1 gx gy
+
+      // Search opposing contour texels within +/- UI_MSDF_PX_RANGE
+      best_iso = max_d2
+      best_rx  = max_d2
+      best_gy  = max_d2
+
+      dy = 0 - UI_MSDF_PX_RANGE
+      while dy <= UI_MSDF_PX_RANGE
+        ny = ty + dy
+        ngy = ny >> 1
+        dy2 = dy * dy
+        dx = 0 - UI_MSDF_PX_RANGE
+        while dx <= UI_MSDF_PX_RANGE
+          nx = tx + dx
+          ngx = nx >> 1
+          nb = if nx >= 0 && nx < UI_MSDF_CELL_W && ny >= 0 && ny < UI_MSDF_CELL_H then (__msdf_glyph_bit w0 w1 ngx ngy) else 0 end
+          if nb != inside
+            dx2 = dx * dx
+            d_iso = dx2 + dy2
+            if d_iso < best_iso; best_iso = d_iso; end
+            // Directional edge channels preserve 90-degree corners under bilinear magnification
+            d_rx = dx2 + (dy2 << 2)
+            if d_rx < best_rx; best_rx = d_rx; end
+            d_gy = (dx2 << 2) + dy2
+            if d_gy < best_gy; best_gy = d_gy; end
+          end
+          dx += 1
+        end
+        dy += 1
+      end
+
+      // Fixed-point 1/16-texel distances (range 0..64 -> scaled to 0..127 around center 128)
+      dr_fp = __msdf_isqrt (best_rx << 8)
+      dg_fp = __msdf_isqrt (best_gy << 8)
+      db_fp = __msdf_isqrt (best_iso << 8)
+      if dr_fp > 64; dr_fp = 64; end
+      if dg_fp > 64; dg_fp = 64; end
+      if db_fp > 64; db_fp = 64; end
+
+      sr = (dr_fp * 127) >> 6
+      sg = (dg_fp * 127) >> 6
+      sb = (db_fp * 127) >> 6
+      if sr < 1; sr = 1; end
+      if sg < 1; sg = 1; end
+      if sb < 1; sb = 1; end
+
+      cr = if inside != 0 then (128 + sr) else (128 - sr) end
+      cg = if inside != 0 then (128 + sg) else (128 - sg) end
+      cb = if inside != 0 then (128 + sb) else (128 - sb) end
+      ca = if inside != 0 then 255 else 0 end
+      if cr > 255; cr = 255; end; if cr < 0; cr = 0; end
+      if cg > 255; cg = 255; end; if cg < 0; cg = 0; end
+      if cb > 255; cb = 255; end; if cb < 0; cb = 0; end
+
+      off = (row_base + tx) << 2
+      ptr_write_u8 pix (off + 0) cr
+      ptr_write_u8 pix (off + 1) cg
+      ptr_write_u8 pix (off + 2) cb
+      ptr_write_u8 pix (off + 3) ca
+    end
+  end
+  return slot
+end
+
+fn __msdf_hash_rebuild (at: UiMsdfAtlas) -> i64 effects(read,write)
+  hk:vec = at.hash_key; hs:vec = at.hash_slot
+  sk:vec = at.slot_key
+  for i in 0..UI_MSDF_HASH_CAP
+    hk[i] = -1; hs[i] = -1
+  end
+  for s in 0..UI_MSDF_MAX_SLOTS
+    k = sk[s]
+    if k >= 0
+      h = ((k * 2654435761) >> 12) & (UI_MSDF_HASH_CAP - 1)
+      for probe in 0..UI_MSDF_HASH_CAP
+        pos = (h + probe) & (UI_MSDF_HASH_CAP - 1)
+        if hk[pos] < 0
+          hk[pos] = k; hs[pos] = s; break
+        end
+      end
+    end
+  end
+  return 0
+end
+
+// O(1) lookup or deterministic fixed-ring MSDF bake for `(ch, scale_px)`.
+// Strictly `effects(read,write)` -> COMPILER-PROVEN 0 B/frame steady state (even on eviction!).
+fn ui_msdf_atlas_lookup_or_bake (at: UiMsdfAtlas, ch: i64, scale_px: i64) -> i64 effects(read,write)
+  if at == 0; return -1; end
+  sc = if scale_px > 0 then scale_px else 1 end
+  key = ((ch & 65535) << 16) | (sc & 65535)
+  hk:vec = at.hash_key; hs:vec = at.hash_slot
+
+  h = ((key * 2654435761) >> 12) & (UI_MSDF_HASH_CAP - 1)
+  for probe in 0..UI_MSDF_HASH_CAP
+    pos = (h + probe) & (UI_MSDF_HASH_CAP - 1)
+    k = hk[pos]
+    if k == key
+      at.hits = at.hits + 1
+      return hs[pos]
+    end
+    if k < 0; break; end
+  end
+
+  // Cache miss: claim next fixed ring slot (evicting LRU-ring occupant if full)
+  at.misses = at.misses + 1
+  slot = at.ring_cursor
+  at.ring_cursor = (slot + 1) & (UI_MSDF_MAX_SLOTS - 1)
+
+  sk:vec = at.slot_key; sch:vec = at.slot_ch; ssc:vec = at.slot_scale
+  evicted = if sk[slot] >= 0 then 1 else 0 end
+  if evicted != 0
+    at.evictions = at.evictions + 1
+  else
+    at.used_slots = at.used_slots + 1
+  end
+
+  sk[slot] = key
+  sch[slot] = ch
+  ssc[slot] = sc
+  __msdf_bake_slot at slot ch
+  at.revision = at.revision + 1
+
+  if evicted != 0
+    // Keep open-addressed probe chains clean without tombstones (256-slot table -> <2 us)
+    __msdf_hash_rebuild at
+  else
+    for probe in 0..UI_MSDF_HASH_CAP
+      pos = (h + probe) & (UI_MSDF_HASH_CAP - 1)
+      if hk[pos] < 0
+        hk[pos] = key; hs[pos] = slot; break
+      end
+    end
+  end
+  return slot
+end
+
+// ---- Zero-Alloc 64-byte WebGPU/Vulkan `GlyphInst` Emitter (`effects(read,write)`) ----
+
+fn __msdf_write_u32 (p: i64, off: i64, v: i64) -> i64 effects(write)
+  ptr_write_u8 p (off + 0) (v & 255)
+  ptr_write_u8 p (off + 1) ((v >> 8) & 255)
+  ptr_write_u8 p (off + 2) ((v >> 16) & 255)
+  ptr_write_u8 p (off + 3) ((v >> 24) & 255)
+  return 0
+end
+
+fn __msdf_write_f32 (p: i64, off: i64, x: f32) -> i64 effects(write)
+  return __msdf_write_u32 p off (f32_bits x)
+end
+
+// Emit 64-byte MSDF `GlyphInst` records into `batch` for a UTF-8/ASCII text string.
+// Strictly `effects(read,write)` -> 0 B/frame steady state!
+fn ui_msdf_emit_text_into (at: UiMsdfAtlas, batch: UiMsdfBatch, text_p: i64, text_l: i64, x: i64, y: i64, scale_px: i64, rgba: i64, clip_ix: i64, spatial_id: i64, mode: i64) -> i64 effects(read,write)
+  if at == 0 || batch == 0 || text_p == 0 || text_l <= 0; return 0; end
+  sc = if scale_px > 0 then scale_px else 1 end
+  adv_x = UI_FONT_GLYPH_W * sc
+  adv_y = UI_FONT_GLYPH_H * sc
+  gx = x; gy = y
+  emitted = 0
+
+  r_f = (f32_from_i64 (ui_color_r rgba)) / 255.0f32
+  g_f = (f32_from_i64 (ui_color_g rgba)) / 255.0f32
+  b_f = (f32_from_i64 (ui_color_b rgba)) / 255.0f32
+  a_f = (f32_from_i64 (ui_color_a rgba)) / 255.0f32
+  cix_f = f32_from_i64 clip_ix
+  gw_f = f32_from_i64 adv_x
+  gh_f = f32_from_i64 adv_y
+  aw_f = f32_from_i64 UI_MSDF_ATLAS_W
+  ah_f = f32_from_i64 UI_MSDF_ATLAS_H
+  cw_f = f32_from_i64 UI_MSDF_CELL_W
+  ch_f = f32_from_i64 UI_MSDF_CELL_H
+  bp = bytes_ptr batch.inst_buf
+
+  for i in 0..text_l
+    ch = ptr_read_u8 text_p i
+    if ch == 10
+      gx = x; gy += adv_y
+    elif ch != 13
+      if ch != 32 && batch.inst_count < batch.inst_cap
+        slot = ui_msdf_atlas_lookup_or_bake at ch sc
+        if slot >= 0
+          u0 = (f32_from_i64 ((slot & 15) * UI_MSDF_CELL_W)) / aw_f
+          v0 = (f32_from_i64 ((slot >> 4) * UI_MSDF_CELL_H)) / ah_f
+          u1 = u0 + cw_f / aw_f
+          v1 = v0 + ch_f / ah_f
+          off = batch.inst_count * UI_MSDF_INST_STRIDE
+          __msdf_write_f32 bp (off +  0) (f32_from_i64 gx)
+          __msdf_write_f32 bp (off +  4) (f32_from_i64 gy)
+          __msdf_write_f32 bp (off +  8) gw_f
+          __msdf_write_f32 bp (off + 12) gh_f
+          __msdf_write_f32 bp (off + 16) u0
+          __msdf_write_f32 bp (off + 20) v0
+          __msdf_write_f32 bp (off + 24) u1
+          __msdf_write_f32 bp (off + 28) v1
+          __msdf_write_f32 bp (off + 32) r_f
+          __msdf_write_f32 bp (off + 36) g_f
+          __msdf_write_f32 bp (off + 40) b_f
+          __msdf_write_f32 bp (off + 44) a_f
+          __msdf_write_f32 bp (off + 48) cix_f
+          __msdf_write_u32 bp (off + 52) (spatial_id & 255)
+          __msdf_write_u32 bp (off + 56) mode
+          __msdf_write_u32 bp (off + 60) UI_MSDF_PX_RANGE
+          batch.inst_count = batch.inst_count + 1
+          emitted += 1
+        end
+      end
+      gx += adv_x
+    end
+  end
+  return emitted
+end
+
+// ---- Reference MSDF Evaluator on `UiFramebuffer` (Exact `--tol 0` SW Parity + Smooth Zoom) ----
+
+// Sample bilinearly from MSDF atlas slot at normalized fixed-point coords `(u_fp, v_fp)` where 256 = 1.0 cell.
+fn __msdf_sample_median_smooth (at: UiMsdfAtlas, slot: i64, tx_fp: i64, ty_fp: i64) -> i64 effects(read)
+  base_x = (slot & 15) * UI_MSDF_CELL_W
+  base_y = (slot >> 4) * UI_MSDF_CELL_H
+  pix = bytes_ptr at.pixels
+
+  x0 = tx_fp >> 8; fx = tx_fp & 255
+  y0 = ty_fp >> 8; fy = ty_fp & 255
+  if x0 < 0; x0 = 0; fx = 0; end
+  if y0 < 0; y0 = 0; fy = 0; end
+  x1 = if (x0 + 1) < UI_MSDF_CELL_W then (x0 + 1) else (UI_MSDF_CELL_W - 1) end
+  y1 = if (y0 + 1) < UI_MSDF_CELL_H then (y0 + 1) else (UI_MSDF_CELL_H - 1) end
+  if x0 >= UI_MSDF_CELL_W; x0 = UI_MSDF_CELL_W - 1; end
+  if y0 >= UI_MSDF_CELL_H; y0 = UI_MSDF_CELL_H - 1; end
+
+  o00 = ((base_y + y0) * UI_MSDF_ATLAS_W + (base_x + x0)) << 2
+  o10 = ((base_y + y0) * UI_MSDF_ATLAS_W + (base_x + x1)) << 2
+  o01 = ((base_y + y1) * UI_MSDF_ATLAS_W + (base_x + x0)) << 2
+  o11 = ((base_y + y1) * UI_MSDF_ATLAS_W + (base_x + x1)) << 2
+  ifx = 256 - fx; ify = 256 - fy
+
+  r0 = ((ptr_read_u8 pix (o00 + 0)) * ifx + (ptr_read_u8 pix (o10 + 0)) * fx) >> 8
+  r1 = ((ptr_read_u8 pix (o01 + 0)) * ifx + (ptr_read_u8 pix (o11 + 0)) * fx) >> 8
+  rr = (r0 * ify + r1 * fy) >> 8
+
+  g0 = ((ptr_read_u8 pix (o00 + 1)) * ifx + (ptr_read_u8 pix (o10 + 1)) * fx) >> 8
+  g1 = ((ptr_read_u8 pix (o01 + 1)) * ifx + (ptr_read_u8 pix (o11 + 1)) * fx) >> 8
+  gg = (g0 * ify + g1 * fy) >> 8
+
+  b0 = ((ptr_read_u8 pix (o00 + 2)) * ifx + (ptr_read_u8 pix (o10 + 2)) * fx) >> 8
+  b1 = ((ptr_read_u8 pix (o01 + 2)) * ifx + (ptr_read_u8 pix (o11 + 2)) * fx) >> 8
+  bb = (b0 * ify + b1 * fy) >> 8
+
+  return __msdf_median3_i64 rr gg bb
+end
+
+// Rasterize a single MSDF glyph onto `fb` using exact MSDF `median(r,g,b)` evaluation.
+// At `mode == UI_MSDF_MODE_EXACT_SW` and integer `sc >= 1`, matches `ui_sw_draw_glyph` at `--tol 0`!
+fn ui_msdf_raster_glyph_sw (at: UiMsdfAtlas, fb: UiFramebuffer, ch: i64, gx: i64, gy: i64, sc: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch_h: i64, crad: i64, mode: i64) -> i64 effects(read,write)
+  if at == 0 || fb == 0 || cw <= 0 || ch_h <= 0; return 0; end
+  col_r = ui_color_r rgba; col_g = ui_color_g rgba; col_b = ui_color_b rgba; col_a = ui_color_a rgba
+  if col_a <= 0; return 0; end
+
+  cx0 = ui_max_i64 0 cx; cy0 = ui_max_i64 0 cy
+  cx1 = ui_min_i64 fb.width (cx + cw); cy1 = ui_min_i64 fb.height (cy + ch_h)
+  if cx0 >= cx1 || cy0 >= cy1; return 0; end
+  p_fb:bytes = fb.pixels
+  st = fb.stride
+  if p_fb == 0 || (bytes_len p_fb) < (cy1 * st); return 0; end
+  bp = bytes_ptr p_fb
+  u32v = rgba & 0xFFFFFFFF
+
+  scale = if sc > 0 then sc else 1 end
+  slot = ui_msdf_atlas_lookup_or_bake at ch scale
+  if slot < 0; return 0; end
+
+  base_x = (slot & 15) * UI_MSDF_CELL_W
+  base_y = (slot >> 4) * UI_MSDF_CELL_H
+  pix = bytes_ptr at.pixels
+
+  if mode == UI_MSDF_MODE_EXACT_SW
+    // Integer-scale evaluation of MSDF `median(r,g,b) > 128` -> bit-exact `--tol 0` with `ui_sw_draw_glyph`!
+    for row in 0..16
+      ty = row << 1
+      ry0 = gy + row * scale
+      if ry0 + scale <= cy0 || ry0 >= cy1; continue; end
+      row_off = (base_y + ty) * UI_MSDF_ATLAS_W + base_x
+      for col in 0..8
+        tx = col << 1
+        off = (row_off + tx) << 2
+        mr = ptr_read_u8 pix (off + 0)
+        mg = ptr_read_u8 pix (off + 1)
+        mb = ptr_read_u8 pix (off + 2)
+        if (__msdf_median3_i64 mr mg mb) > 128
+          rx0 = gx + col * scale
+          for sy in 0..scale
+            py = ry0 + sy
+            if py < cy0 || py >= cy1; continue; end
+            prow = py * st
+            for sx in 0..scale
+              px = rx0 + sx
+              if px < cx0 || px >= cx1; continue; end
+              if crad > 0 && (__ui_rrect_sdf16 px py cx cy cw ch_h crad) > 0; continue; end
+              poff = prow + (px << 2)
+              if col_a == 255
+                ptr_write_u32 bp poff u32v
+              else
+                __sw_blend_raw bp poff rgba
+              end
+            end
+          end
+        end
+      end
+    end
+    return 1
+  end
+
+  // Smooth MSDF mode: arbitrary fractional width `gw_px = (8 * sc_fp) >> 6`, `gh_px = (16 * sc_fp) >> 6`
+  // Here `sc` is passed in 1/64 fixed-point (64 = 1.0x, 96 = 1.5x, 160 = 2.5x).
+  gw = (UI_FONT_GLYPH_W * scale) >> 6
+  gh = (UI_FONT_GLYPH_H * scale) >> 6
+  if gw <= 0 || gh <= 0; return 0; end
+  spr_fp = (UI_MSDF_PX_RANGE * gw * 256) >> 4 // / UI_MSDF_CELL_W (16)
+  if spr_fp < 256; spr_fp = 256; end
+  step_x_fp = i64_from_f64 (((f64_from_i64 (UI_MSDF_CELL_W * 256)) / (f64_from_i64 gw)))
+  step_y_fp = i64_from_f64 (((f64_from_i64 (UI_MSDF_CELL_H * 256)) / (f64_from_i64 gh)))
+
+  for ly in 0..gh
+    py = gy + ly
+    if py < cy0 || py >= cy1; continue; end
+    prow = py * st
+    ty_fp = ly * step_y_fp + (step_y_fp >> 1) - 128
+    for lx in 0..gw
+      px = gx + lx
+      if px < cx0 || px >= cx1; continue; end
+      if crad > 0 && (__ui_rrect_sdf16 px py cx cy cw ch_h crad) > 0; continue; end
+      tx_fp = lx * step_x_fp + (step_x_fp >> 1) - 128
+      med = __msdf_sample_median_smooth at slot tx_fp ty_fp
+      cov = 128 + (((med - 128) * spr_fp) >> 7)
+      if cov < 0; cov = 0; end
+      if cov > 255; cov = 255; end
+      if cov > 0
+        eff_a = (col_a * cov + 127) / 255
+        if eff_a > 0
+          poff = prow + (px << 2)
+          __sw_blend_raw bp poff (ui_rgba col_r col_g col_b eff_a)
+        end
+      end
+    end
+  end
+  return 1
+end
+
+// Rasterize a text string via MSDF atlas onto `fb` (matches `ui_sw_draw_text` at `--tol 0` in EXACT_SW mode!).
+fn ui_msdf_raster_text_sw (at: UiMsdfAtlas, fb: UiFramebuffer, text_p: i64, text_l: i64, x: i64, y: i64, sc: i64, rgba: i64, cx: i64, cy: i64, cw: i64, ch_h: i64, crad: i64) -> i64 effects(read,write)
+  if at == 0 || fb == 0 || text_p == 0 || text_l <= 0; return 0; end
+  scale = if sc > 0 then sc else 1 end
+  adv_x = UI_FONT_GLYPH_W * scale
+  adv_y = UI_FONT_GLYPH_H * scale
+  cur_x = x; cur_y = y
+  for i in 0..text_l
+    b = ptr_read_u8 text_p i
+    if b == 10
+      cur_x = x; cur_y += adv_y
+    elif b != 13
+      if b != 32
+        ui_msdf_raster_glyph_sw at fb b cur_x cur_y scale rgba cx cy cw ch_h crad UI_MSDF_MODE_EXACT_SW
+      end
+      cur_x += adv_x
+    end
+  end
+  return 1
+end
+
+// ---- Pure-UltraLang SPIR-V 1.0 Binary Fragment Shader (`glyph_msdf_fs`) ----
+// Emits a complete, spec-valid SPIR-V 1.0 little-endian binary module (zero external tools):
+//   - Samples RGBA8Unorm MSDF atlas (`OpImageSampleImplicitLod`)
+//   - Computes Chlumský `median3(r, g, b) = max(min(r, g), min(max(r, g), b))` via `GLSL.std.450`
+//     `FMin` (37) / `FMax` (40) / `FClamp` (43)
+//   - Computes `cov = clamp((sd - 0.5) * px_range + 0.5, 0.0, 1.0)` and modulates `in_color.a`
+//   - Writes `@location(0) vec4<f32>` straight RGBA output.
+
+fn __spv_u32 (b: bytes, w: i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 b (w & 255)
+  bytes_push_u8 b ((w >> 8) & 255)
+  bytes_push_u8 b ((w >> 16) & 255)
+  bytes_push_u8 b ((w >> 24) & 255)
+  return 0
+end
+
+fn __spv_op (b: bytes, wc: i64, opcode: i64) -> i64 effects(read,write,alloc)
+  return __spv_u32 b (((wc & 65535) << 16) | (opcode & 65535))
+end
+
+fn __spv_str_words (n: i64) -> i64 effects(read)
+  return (n + 4) >> 2 // includes NUL terminator, rounded up to 4-byte words
+end
+
+fn __spv_push_str (b: bytes, p: i64, n: i64) -> i64 effects(read,write,alloc)
+  for i in 0..n; bytes_push_u8 b (ptr_read_u8 p i); end
+  bytes_push_u8 b 0
+  rem = (n + 1) & 3
+  if rem != 0
+    pad = 4 - rem
+    for i in 0..pad; bytes_push_u8 b 0; end
+  end
+  return 0
+end
+
+fn ui_spirv_shader_msdf_glyph_fs () -> bytes effects(read,write,alloc)
+  b = bytes_new 1024
+  // SPIR-V 1.0 header: magic, version 1.0, generator=0, bound=48, schema=0
+  __spv_u32 b 0x07230203
+  __spv_u32 b 0x00010000
+  __spv_u32 b 0
+  __spv_u32 b 48
+  __spv_u32 b 0
+
+  // OpCapability Shader (17, 1)
+  __spv_op b 2 17; __spv_u32 b 1
+  // %1 = OpExtInstImport "GLSL.std.450" (opcode 11)
+  __spv_op b (2 + (__spv_str_words 12)) 11; __spv_u32 b 1; __spv_push_str b "GLSL.std.450" 12
+  // OpMemoryModel Logical GLSL450 (opcode 14: 0, 1)
+  __spv_op b 3 14; __spv_u32 b 0; __spv_u32 b 1
+  // OpEntryPoint Fragment(4) %4 "glyph_msdf_fs" %14 %16 %18 (opcode 15)
+  __spv_op b (6 + (__spv_str_words 13)) 15; __spv_u32 b 4; __spv_u32 b 4
+  __spv_push_str b "glyph_msdf_fs" 13
+  __spv_u32 b 14; __spv_u32 b 16; __spv_u32 b 18
+  // OpExecutionMode %4 OriginUpperLeft(7) (opcode 16)
+  __spv_op b 3 16; __spv_u32 b 4; __spv_u32 b 7
+
+  // Decorations (OpDecorate = 71): Location=30, DescriptorSet=34, Binding=33
+  __spv_op b 4 71; __spv_u32 b 14; __spv_u32 b 30; __spv_u32 b 1 // in_uv @location(1)
+  __spv_op b 4 71; __spv_u32 b 16; __spv_u32 b 30; __spv_u32 b 2 // in_color @location(2)
+  __spv_op b 4 71; __spv_u32 b 18; __spv_u32 b 30; __spv_u32 b 0 // out_color @location(0)
+  __spv_op b 4 71; __spv_u32 b 22; __spv_u32 b 34; __spv_u32 b 1 // u_atlas @group(1)
+  __spv_op b 4 71; __spv_u32 b 22; __spv_u32 b 33; __spv_u32 b 1 // u_atlas @binding(1)
+
+  // Types
+  // %2 = OpTypeVoid (19)
+  __spv_op b 2 19; __spv_u32 b 2
+  // %3 = OpTypeFunction %2 (33)
+  __spv_op b 3 33; __spv_u32 b 3; __spv_u32 b 2
+  // %6 = OpTypeFloat 32 (22)
+  __spv_op b 3 22; __spv_u32 b 6; __spv_u32 b 32
+  // %7 = OpTypeVector %6 2 (23)
+  __spv_op b 4 23; __spv_u32 b 7; __spv_u32 b 6; __spv_u32 b 2
+  // %8 = OpTypeVector %6 4 (23)
+  __spv_op b 4 23; __spv_u32 b 8; __spv_u32 b 6; __spv_u32 b 4
+  // %13 = OpTypePointer Input(1) %7 (32)
+  __spv_op b 4 32; __spv_u32 b 13; __spv_u32 b 1; __spv_u32 b 7
+  // %14 = OpVariable %13 Input(1) (59)
+  __spv_op b 4 59; __spv_u32 b 13; __spv_u32 b 14; __spv_u32 b 1
+  // %15 = OpTypePointer Input(1) %8
+  __spv_op b 4 32; __spv_u32 b 15; __spv_u32 b 1; __spv_u32 b 8
+  // %16 = OpVariable %15 Input(1)
+  __spv_op b 4 59; __spv_u32 b 15; __spv_u32 b 16; __spv_u32 b 1
+  // %17 = OpTypePointer Output(3) %8
+  __spv_op b 4 32; __spv_u32 b 17; __spv_u32 b 3; __spv_u32 b 8
+  // %18 = OpVariable %17 Output(3)
+  __spv_op b 4 59; __spv_u32 b 17; __spv_u32 b 18; __spv_u32 b 3
+  // %19 = OpTypeImage %6 2D(1) 0 0 0 1 Unknown(0) (25)
+  __spv_op b 9 25; __spv_u32 b 19; __spv_u32 b 6; __spv_u32 b 1; __spv_u32 b 0; __spv_u32 b 0; __spv_u32 b 0; __spv_u32 b 1; __spv_u32 b 0
+  // %20 = OpTypeSampledImage %19 (27)
+  __spv_op b 3 27; __spv_u32 b 20; __spv_u32 b 19
+  // %21 = OpTypePointer UniformConstant(0) %20
+  __spv_op b 4 32; __spv_u32 b 21; __spv_u32 b 0; __spv_u32 b 20
+  // %22 = OpVariable %21 UniformConstant(0)
+  __spv_op b 4 59; __spv_u32 b 21; __spv_u32 b 22; __spv_u32 b 0
+
+  // Constants (OpConstant = 43)
+  // %23 = 0.0f32, %24 = 0.5f32, %25 = 1.0f32, %26 = 4.0f32 (px_range)
+  __spv_op b 4 43; __spv_u32 b 6; __spv_u32 b 23; __spv_u32 b (f32_bits 0.0f32)
+  __spv_op b 4 43; __spv_u32 b 6; __spv_u32 b 24; __spv_u32 b (f32_bits 0.5f32)
+  __spv_op b 4 43; __spv_u32 b 6; __spv_u32 b 25; __spv_u32 b (f32_bits 1.0f32)
+  __spv_op b 4 43; __spv_u32 b 6; __spv_u32 b 26; __spv_u32 b (f32_bits 4.0f32)
+
+  // Function %4 = OpFunction %2 None(0) %3 (54)
+  __spv_op b 5 54; __spv_u32 b 2; __spv_u32 b 4; __spv_u32 b 0; __spv_u32 b 3
+  // %5 = OpLabel (248)
+  __spv_op b 2 248; __spv_u32 b 5
+
+  // %27 = OpLoad %20 %22 (sampled atlas)
+  __spv_op b 4 61; __spv_u32 b 20; __spv_u32 b 27; __spv_u32 b 22
+  // %28 = OpLoad %7 %14 (uv)
+  __spv_op b 4 61; __spv_u32 b 7; __spv_u32 b 28; __spv_u32 b 14
+  // %29 = OpImageSampleImplicitLod %8 %27 %28 (opcode 87)
+  __spv_op b 5 87; __spv_u32 b 8; __spv_u32 b 29; __spv_u32 b 27; __spv_u32 b 28
+  // Extract R(%30), G(%31), B(%32) via OpCompositeExtract (81)
+  __spv_op b 5 81; __spv_u32 b 6; __spv_u32 b 30; __spv_u32 b 29; __spv_u32 b 0
+  __spv_op b 5 81; __spv_u32 b 6; __spv_u32 b 31; __spv_u32 b 29; __spv_u32 b 1
+  __spv_op b 5 81; __spv_u32 b 6; __spv_u32 b 32; __spv_u32 b 29; __spv_u32 b 2
+
+  // MSDF median(r, g, b) = FMax(FMin(r, g), FMin(FMax(r, g), b)) via OpExtInst(12) %1
+  // %33 = FMin(37)(r, g)
+  __spv_op b 7 12; __spv_u32 b 6; __spv_u32 b 33; __spv_u32 b 1; __spv_u32 b 37; __spv_u32 b 30; __spv_u32 b 31
+  // %34 = FMax(40)(r, g)
+  __spv_op b 7 12; __spv_u32 b 6; __spv_u32 b 34; __spv_u32 b 1; __spv_u32 b 40; __spv_u32 b 30; __spv_u32 b 31
+  // %35 = FMin(37)(%34, b)
+  __spv_op b 7 12; __spv_u32 b 6; __spv_u32 b 35; __spv_u32 b 1; __spv_u32 b 37; __spv_u32 b 34; __spv_u32 b 32
+  // %36 = FMax(40)(%33, %35)  [sd = median(r, g, b)]
+  __spv_op b 7 12; __spv_u32 b 6; __spv_u32 b 36; __spv_u32 b 1; __spv_u32 b 40; __spv_u32 b 33; __spv_u32 b 35
+
+  // %37 = OpFSub(131) %36 %24 (sd - 0.5)
+  __spv_op b 5 131; __spv_u32 b 6; __spv_u32 b 37; __spv_u32 b 36; __spv_u32 b 24
+  // %38 = OpFMul(133) %37 %26 ((sd - 0.5) * 4.0)
+  __spv_op b 5 133; __spv_u32 b 6; __spv_u32 b 38; __spv_u32 b 37; __spv_u32 b 26
+  // %39 = OpFAdd(129) %38 %24 (+ 0.5)
+  __spv_op b 5 129; __spv_u32 b 6; __spv_u32 b 39; __spv_u32 b 38; __spv_u32 b 24
+  // %40 = FClamp(43)(%39, 0.0, 1.0) [cov]
+  __spv_op b 8 12; __spv_u32 b 6; __spv_u32 b 40; __spv_u32 b 1; __spv_u32 b 43; __spv_u32 b 39; __spv_u32 b 23; __spv_u32 b 25
+
+  // Load in_color(%41), extract r(%42) g(%43) b(%44) a(%45), multiply a * cov -> %46, pack %47
+  __spv_op b 4 61; __spv_u32 b 8; __spv_u32 b 41; __spv_u32 b 16
+  __spv_op b 5 81; __spv_u32 b 6; __spv_u32 b 42; __spv_u32 b 41; __spv_u32 b 0
+  __spv_op b 5 81; __spv_u32 b 6; __spv_u32 b 43; __spv_u32 b 41; __spv_u32 b 1
+  __spv_op b 5 81; __spv_u32 b 6; __spv_u32 b 44; __spv_u32 b 41; __spv_u32 b 2
+  __spv_op b 5 81; __spv_u32 b 6; __spv_u32 b 45; __spv_u32 b 41; __spv_u32 b 3
+  __spv_op b 5 133; __spv_u32 b 6; __spv_u32 b 46; __spv_u32 b 45; __spv_u32 b 40
+  // %47 = OpCompositeConstruct(80) %8 %42 %43 %44 %46
+  __spv_op b 7 80; __spv_u32 b 8; __spv_u32 b 47; __spv_u32 b 42; __spv_u32 b 43; __spv_u32 b 44; __spv_u32 b 46
+  // OpStore(62) %18 %47
+  __spv_op b 3 62; __spv_u32 b 18; __spv_u32 b 47
+  // OpReturn(253) + OpFunctionEnd(56)
+  __spv_op b 1 253
+  __spv_op b 1 56
+  return b
+end
+
+// Structural SPIR-V 1.0 binary verifier (header, magic, bound, instruction walk, balanced functions).
+// Returns 1 if structurally valid SPIR-V with EntryPoint + ImageSample + GLSL.std.450 ExtInst, else 0.
+fn ui_spirv_validate_module (spv: bytes) -> i64 effects(read)
+  if spv == 0; return 0; end
+  n = bytes_len spv
+  if n < 20 || (n & 3) != 0; return 0; end
+  p = bytes_ptr spv
+  magic = (ptr_read_u8 p 0) | ((ptr_read_u8 p 1) << 8) | ((ptr_read_u8 p 2) << 16) | ((ptr_read_u8 p 3) << 24)
+  if magic != 0x07230203; return 0; end
+  ver = (ptr_read_u8 p 4) | ((ptr_read_u8 p 5) << 8) | ((ptr_read_u8 p 6) << 16) | ((ptr_read_u8 p 7) << 24)
+  if ver < 0x00010000; return 0; end
+  bound = (ptr_read_u8 p 12) | ((ptr_read_u8 p 13) << 8) | ((ptr_read_u8 p 14) << 16) | ((ptr_read_u8 p 15) << 24)
+  if bound <= 1; return 0; end
+
+  words = n >> 2
+  wi = 5
+  has_entry = 0; has_sample = 0; has_ext = 0
+  fn_depth = 0
+  while wi < words
+    off = wi << 2
+    hdr = (ptr_read_u8 p off) | ((ptr_read_u8 p (off + 1)) << 8) | ((ptr_read_u8 p (off + 2)) << 16) | ((ptr_read_u8 p (off + 3)) << 24)
+    wc = (hdr >> 16) & 65535
+    op = hdr & 65535
+    if wc <= 0 || (wi + wc) > words; return 0; end
+    if op == 15; has_entry = 1; end
+    if op == 87; has_sample = 1; end
+    if op == 12; has_ext = 1; end
+    if op == 54; fn_depth += 1; end
+    if op == 56; fn_depth -= 1; if fn_depth < 0; return 0; end; end
+    wi += wc
+  end
+  if wi != words || fn_depth != 0; return 0; end
+  return if has_entry != 0 && has_sample != 0 && has_ext != 0 then 1 else 0 end
+end

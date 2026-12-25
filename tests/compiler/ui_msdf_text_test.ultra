@@ -1,0 +1,177 @@
+// Compiler/UI Test: Wasm32/WebGPU Deterministic MSDF & Coverage Outline Text (G6a)
+// Verifies:
+//   1. Exact --tol 0 pixel & BLAKE3 parity against SW `ui_sw_draw_text` across scales 1x..4x,
+//      full printable ASCII + icons, translucent blending, and rounded-rect clipping
+//   2. Smooth MSDF fractional zoom antialiasing (`median(r,g,b)`) at 1.5x / 2.5x
+//   3. Compiler-proven `0 B/frame` steady state (`effects(read,write)`) for both hit paths
+//      and fixed-cap 256-slot ring eviction (>256 distinct keys)
+//   4. WGSL (`UI_WGPU_SHADER_MSDF_GLYPH`) & SPIR-V 1.0 binary (`ui_spirv_shader_msdf_glyph_fs`)
+//      structural validity and determinism.
+
+use crypto/blake3
+use ui/core
+use ui/framebuffer
+use ui/render/sw
+use ui/render/shaders_wgsl
+use ui/render/webgpu
+use ui/render/msdf_text
+
+fn __fb_max_diff (a: UiFramebuffer, b: UiFramebuffer) -> i64 effects(read)
+  if a.width != b.width || a.height != b.height; return 999; end
+  n = a.width * a.height * 4
+  pa = bytes_ptr a.pixels
+  pb = bytes_ptr b.pixels
+  mx = 0
+  for i in 0..n
+    d = (ptr_read_u8 pa i) - (ptr_read_u8 pb i)
+    if d < 0; d = 0 - d; end
+    if d > mx; mx = d; end
+  end
+  return mx
+end
+
+fn __has_substr (hay: bytes, needle: ptr, nlen: i64) -> i64 effects(read)
+  hlen = bytes_len hay
+  if nlen <= 0 || nlen > hlen; return 0; end
+  hp = bytes_ptr hay
+  lim = hlen - nlen + 1
+  for i in 0..lim
+    if (mem_eq (hp + i) needle nlen) != 0; return 1; end
+  end
+  return 0
+end
+
+// Strictly `effects(read,write)` -> compiler proves 0 heap allocations in steady-state & eviction!
+fn __hot_msdf_steady_and_evict (at: UiMsdfAtlas, batch: UiMsdfBatch, txt: ptr, tlen: i64) -> i64 effects(read,write)
+  total = 0
+  // 200 steady-state frames: 100% cache hits, 0 allocs
+  for f in 0..200
+    ui_msdf_batch_clear batch
+    total += ui_msdf_emit_text_into at batch txt tlen 12 16 2 (ui_rgba 240 245 255 255) -1 0 UI_MSDF_MODE_EXACT_SW
+  end
+  // Stress fixed-cap 256-slot ring with 320 distinct (ch, scale) keys: still 0 allocs!
+  for sc in 1..5
+    for ch in 33..113
+      ui_msdf_atlas_lookup_or_bake at ch sc
+    end
+  end
+  return total
+end
+
+test ui_msdf_exact_tol0_parity_with_sw_across_covered_sizes
+  at = ui_msdf_atlas_new
+  fb_sw   = ui_fb_new 320 200
+  fb_msdf = ui_fb_new 320 200
+  bg = ui_rgba 18 22 32 255
+  fg1 = ui_rgba 242 246 255 255
+  fg2 = ui_rgba 96 196 255 210
+
+  // Test scales 1x, 2x, 3x, 4x including multiline, icons, translucent color, and rounded clip
+  s_a = "Hello UltraLang 0123456789!\nABCxyz[]{}@#%&"
+  s_b = "Scale 2x & 3x"
+  s_c = "4x!"
+
+  ui_fb_clear fb_sw bg
+  ui_fb_clear fb_msdf bg
+
+  // 1x multiline (full viewport clip)
+  ui_sw_draw_text        fb_sw   s_a 42 8 8 1 fg1 0 0 320 200 0
+  ui_msdf_raster_text_sw at fb_msdf s_a 42 8 8 1 fg1 0 0 320 200 0
+
+  // 2x with rounded clip + translucent alpha
+  ui_sw_draw_text        fb_sw   s_b 13 10 48 2 fg2 8 44 220 40 8
+  ui_msdf_raster_text_sw at fb_msdf s_b 13 10 48 2 fg2 8 44 220 40 8
+
+  // 3x
+  ui_sw_draw_text        fb_sw   s_b 6 10 92 3 fg1 0 0 320 200 0
+  ui_msdf_raster_text_sw at fb_msdf s_b 6 10 92 3 fg1 0 0 320 200 0
+
+  // 4x
+  ui_sw_draw_text        fb_sw   s_c 3 160 92 4 fg2 0 0 320 200 0
+  ui_msdf_raster_text_sw at fb_msdf s_c 3 160 92 4 fg2 0 0 320 200 0
+
+  // Icons 127..130 at 2x
+  for ic in 127..131
+    ix = 10 + (ic - 127) * 24
+    ui_sw_draw_glyph        fb_sw   ic ix 152 2 fg1 0 0 320 200 0
+    ui_msdf_raster_glyph_sw at fb_msdf ic ix 152 2 fg1 0 0 320 200 0 UI_MSDF_MODE_EXACT_SW
+  end
+
+  // Strict --tol 0 parity + identical BLAKE3 digest!
+  assert_eq (__fb_max_diff fb_sw fb_msdf) 0
+  h_sw   = blake3_bytes_hex fb_sw.pixels
+  h_msdf = blake3_bytes_hex fb_msdf.pixels
+  assert_eq (mem_eq (bytes_ptr h_sw) (bytes_ptr h_msdf) 64) 1
+
+  // Every printable ASCII glyph (33..126) at 1x exact --tol 0 parity
+  ui_fb_clear fb_sw bg
+  ui_fb_clear fb_msdf bg
+  for ch in 33..127
+    col = (ch - 33) & 31
+    row = (ch - 33) >> 5
+    gx = 4 + col * 9
+    gy = 4 + row * 18
+    ui_sw_draw_glyph        fb_sw   ch gx gy 1 fg1 0 0 320 200 0
+    ui_msdf_raster_glyph_sw at fb_msdf ch gx gy 1 fg1 0 0 320 200 0 UI_MSDF_MODE_EXACT_SW
+  end
+  assert_eq (__fb_max_diff fb_sw fb_msdf) 0
+end
+
+test ui_msdf_smooth_fractional_zoom_zero_alloc_ring_and_shaders
+  at = ui_msdf_atlas_new
+  batch = ui_msdf_batch_new 256
+
+  // 1. Smooth MSDF fractional zoom (2.5x -> sc_fp = 160) produces anti-aliased edge pixels
+  fb = ui_fb_new 96 96
+  ui_fb_clear fb (ui_rgba 0 0 0 255)
+  ui_msdf_raster_glyph_sw at fb 65 16 16 160 (ui_rgba 255 255 255 255) 0 0 96 96 0 UI_MSDF_MODE_SMOOTH
+  solid = 0; aa = 0
+  p = bytes_ptr fb.pixels
+  for i in 0..(96 * 96)
+    r = ptr_read_u8 p (i << 2)
+    if r == 255; solid += 1; elif r > 0; aa += 1; end
+  end
+  assert (solid > 60)
+  assert (aa > 10)
+
+  // 2. Warm steady-state (0 B/frame) + fixed-cap 256-slot ring eviction
+  txt = "ZeroAllocMSDF!"
+  // Warm once
+  ui_msdf_emit_text_into at batch txt 14 0 0 2 (ui_rgba 255 255 255 255) -1 0 UI_MSDF_MODE_EXACT_SW
+  misses_before = at.misses
+  emitted = __hot_msdf_steady_and_evict at batch txt 14
+  assert_eq emitted (200 * 14)
+  assert_eq at.used_slots UI_MSDF_MAX_SLOTS
+  assert (at.evictions >= 64)
+  assert (at.hits >= 2800)
+  assert (at.misses > misses_before)
+
+  // 3. WGSL MSDF shader (via both standalone fn and UiWebGpuState registry)
+  wg = ui_webgpu_new
+  sp = ui_webgpu_shader_ptr wg UI_WGPU_SHADER_MSDF_GLYPH
+  sl = ui_webgpu_shader_len wg UI_WGPU_SHADER_MSDF_GLYPH
+  assert (sp != 0 && sl > 1500)
+  sh = ui_webgpu_shader_msdf_glyph_wgsl
+  assert_eq (bytes_len sh) sl
+  assert_eq (__has_substr sh "glyph_msdf_vs" 13) 1
+  assert_eq (__has_substr sh "glyph_msdf_fs" 13) 1
+  assert_eq (__has_substr sh "msdf_median" 11) 1
+  assert_eq (__has_substr sh "fwidth" 6) 1
+  assert_eq (__has_substr sh "eval_spatial_alpha" 18) 1
+  // Balanced braces in WGSL
+  depth = 0
+  shp = bytes_ptr sh
+  for i in 0..(bytes_len sh)
+    c = ptr_read_u8 shp i
+    if c == 123; depth += 1; elif c == 125; depth -= 1; assert (depth >= 0); end
+  end
+  assert_eq depth 0
+
+  // 4. Pure-UltraLang SPIR-V 1.0 binary MSDF fragment shader
+  spv1 = ui_spirv_shader_msdf_glyph_fs
+  spv2 = ui_spirv_shader_msdf_glyph_fs
+  assert ((bytes_len spv1) >= 400)
+  assert_eq (bytes_len spv1) (bytes_len spv2)
+  assert_eq (mem_eq (bytes_ptr spv1) (bytes_ptr spv2) (bytes_len spv1)) 1
+  assert_eq (ui_spirv_validate_module spv1) 1
+end
