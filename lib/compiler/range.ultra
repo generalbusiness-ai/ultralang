@@ -3000,6 +3000,79 @@ fn __ur_op_defines_dst (op) // @effects(pure)
   end
   return 0
 
+fn __ur_bid_is_single_handle_mut (bid) effects(pure)
+  if bid == 6 || bid == 7 || bid == 8 || bid == 9 || bid == 70
+    return 1
+  end
+  if (bid >= 15 && bid <= 19) || bid == 231 || bid == 232 || bid == 233
+    return 1
+  end
+  if bid == 21 || bid == 22 || bid == 26 || bid == 28 || bid == 29
+    return 1
+  end
+  return 0
+
+fn __ur_has_handle_alloc (u:UltraEnv, fid) effects(read)
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  s_pc = fpc[fid]
+  e_pc = fepc[fid]
+  p = s_pc
+  while p < e_pc
+    if cv[p] == 45
+      b = cv[p + 2]
+      if b == 1 || b == 10 || b == 20 || b == 230
+        return 1
+      end
+    end
+    p += 4
+  end
+  return 0
+
+fn __ur_find_fresh_handles (u:UltraEnv, fid, out_fresh:i64[]) effects(read,write,trap)
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  far:vec = u.fn_arity
+  floc:vec = u.fn_locals
+  s_pc = fpc[fid]
+  e_pc = fepc[fid]
+  arity = far[fid]
+  nl = floc[fid]
+  if nl <= 0; return 0; end
+  for s in 0..nl; out_fresh[s] = 0; end
+  // State in out_fresh[s]: 0=unseen, 1=ctor-only, -1=non-ctor-def
+  p = s_pc
+  while p < e_pc
+    op = cv[p]; dst = cv[p + 1]; a = cv[p + 2]
+    if op == 45
+      if a == 214 || a == 215 || a == 216 || a == 246
+        for s in 0..nl; out_fresh[s] = 0; end
+        return 0
+      end
+      if dst >= 0 && dst < nl
+        if a == 1 || a == 10 || a == 20 || a == 230
+          if out_fresh[dst] == 0; out_fresh[dst] = 1; end
+        else
+          out_fresh[dst] = -1
+        end
+      end
+    elif (__ur_op_defines_dst op) != 0 && dst >= 0 && dst < nl
+      out_fresh[dst] = -1
+    end
+    p += 4
+  end
+  n_found = 0
+  for s in 0..nl
+    if s >= arity && out_fresh[s] == 1
+      n_found += 1
+    else
+      out_fresh[s] = 0
+    end
+  end
+  return n_found
+
 fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) // @effects(read,write,alloc,trap)
   if res == 0 || res.valid == 0 || res.verified == 0
     return 0
@@ -3023,6 +3096,8 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
     fresh_arr_lp = array i64 nl
     __ur_find_fresh_arrays u fid fresh_arr_lp
   end
+  fresh_h_lp:i64[] = 0
+  has_fh_lp = 0
 
   bb_of_insn:i64[] = res.bb_of_insn
   in_reach:i64[] = res.in_reach
@@ -3047,6 +3122,9 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
   lp_need_slow = array i64 max_loops
   lp_req_min_iv = array i64 max_loops
   lp_skip_min_chk = array i64 max_loops
+  lp_nres = array i64 max_loops
+  lp_res_s = array i64 64
+  lp_res_in_lp = array i64 64
   lh_slot = array i64 64
   lh_kind = array i64 64
   lh_has_iv = array i64 64
@@ -3175,7 +3253,15 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
     body_ok = 1
     iv_def_cnt = 0
     iv_def_i = -1
+    cur_nres = 0
+    rb = n_loops * 4
+    scan_bb = -1
+    scan_arg0 = -1
     for j in hdr_i..(back_i + 1)
+      if bb_of_insn[j] != scan_bb
+        scan_bb = bb_of_insn[j]
+        scan_arg0 = -1
+      end
       jip = s_pc + (j << 2)
       jop = cv[jip]; jdst = cv[jip + 1]; ja = cv[jip + 2]
       if (__ur_op_defines_dst jop) != 0 && jdst >= 0 && jdst < nl
@@ -3185,13 +3271,16 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
           iv_def_i = j
         end
       end
-      if jop == 38 || jop == 40 || jop == 42
+      if jop == 28
+        if jdst == 0; scan_arg0 = ja; end
+      elif jop == 38 || jop == 40 || jop == 42
         if fresh_arr_lp == 0 || jdst < 0 || jdst >= nl || fresh_arr_lp[jdst] == 0
           body_ok = 0; break
         end
       elif jop == 44 || (jop >= 53 && jop <= 61) || jop == 64
         body_ok = 0; break
       elif jop == 29
+        scan_arg0 = -1
         if effects == 0 || ja < 0 || ja >= u.fn_count
           body_ok = 0; break
         end
@@ -3203,6 +3292,44 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
         if !(ja == 2 || ja == 3 || ja == 4 || ja == 5 || ja == 11 || ja == 12 || ja == 13 || ja == 14 || (ja >= 204 && ja <= 211) || (ja >= 234 && ja <= 245))
           beff = __u_builtin_effects ja
           if (beff & 26) != 0
+            if (__ur_bid_is_single_handle_mut ja) != 0 && scan_arg0 >= 0 && scan_arg0 < nl
+              found_r = 0
+              for rk in 0..cur_nres
+                if lp_res_s[rb + rk] == scan_arg0
+                  found_r = 1; break
+                end
+              end
+              if found_r == 0
+                if cur_nres < 4
+                  lp_res_s[rb + cur_nres] = scan_arg0
+                  lp_res_in_lp[rb + cur_nres] = 0
+                  cur_nres += 1
+                else
+                  body_ok = 0; break
+                end
+              end
+            else
+              body_ok = 0; break
+            end
+          end
+        end
+        scan_arg0 = -1
+      end
+    end
+    if body_ok != 0 && cur_nres > 0
+      if has_fh_lp == 0
+        has_fh_lp = 1
+        if (__ur_has_handle_alloc u fid) != 0
+          fresh_h_lp = array i64 nl
+          __ur_find_fresh_handles u fid fresh_h_lp
+        end
+      end
+      for rk in 0..cur_nres
+        rs_k = lp_res_s[rb + rk]
+        if def_in_lp[rs_k] != 0
+          if fresh_h_lp != 0 && fresh_h_lp[rs_k] != 0
+            lp_res_in_lp[rb + rk] = 1
+          else
             body_ok = 0; break
           end
         end
@@ -3315,7 +3442,13 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
         is_s = l_arg_s[1]
         hk = if ja == 4 || ja == 5 || ja == 204 || ja == 206 then 1 else 2 end
         already_proven = if ja >= 204 then 1 else 0 end
-        if hs >= 0 && hs < nl && def_in_lp[hs] == 0 && hi_i >= hdr_i && is_s >= 0 && is_s < nl
+        hs_is_res = 0
+        for rk in 0..cur_nres
+          if lp_res_s[rb + rk] == hs
+            hs_is_res = 1; break
+          end
+        end
+        if hs_is_res == 0 && hs >= 0 && hs < nl && def_in_lp[hs] == 0 && hi_i >= hdr_i && is_s >= 0 && is_s < nl
           ik = ek[is_s]; ioff = eo[is_s]; irow = er[is_s]
           acc_ok = 0
           if already_proven != 0
@@ -3486,6 +3619,20 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
       end
     end
 
+    if cur_nres > 0
+      for k in 0..nh
+        hs_a = lh_slot[hb + k]
+        for rk in 0..cur_nres
+          if lp_res_in_lp[rb + rk] == 0
+            rs_a = lp_res_s[rb + rk]
+            if fresh_h_lp == 0 || fresh_h_lp[rs_a] == 0 || hs_a >= arity
+              need_slow = 1
+            end
+          end
+        end
+      end
+    end
+
     lp_hdr[n_loops] = hdr_i
     lp_back[n_loops] = back_i
     lp_mode[n_loops] = mode
@@ -3499,6 +3646,7 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
     lp_need_slow[n_loops] = need_slow
     lp_req_min_iv[n_loops] = req_min_iv
     lp_skip_min_chk[n_loops] = skip_min_chk
+    lp_nres[n_loops] = cur_nres
     n_loops += 1
   end
 
@@ -3544,6 +3692,24 @@ fn __ur_version_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) //
       vec_push patch_pc j_empty; vec_push patch_kind 1; vec_push patch_val L
 
       if need_slow != 0
+        cur_nres_e = lp_nres[L]
+        if cur_nres_e > 0
+          for k in 0..nh
+            hs_e = lh_slot[hb + k]
+            for rk in 0..cur_nres_e
+              if lp_res_in_lp[hb + rk] == 0
+                rs_e = lp_res_s[hb + rk]
+                if fresh_h_lp == 0 || fresh_h_lp[rs_e] == 0 || hs_e >= arity
+                  t_neq = next_slot; next_slot += 1
+                  __ur_emit4 cv 9 t_neq hs_e rs_e
+                  j_al = __ur_emit4 cv 27 t_neq 0 0
+                  vec_push patch_pc j_al; vec_push patch_kind 2; vec_push patch_val L
+                end
+              end
+            end
+          end
+        end
+
         if mode == 1 && lp_skip_min_chk[L] == 0
           t_c = next_slot; next_slot += 1
           t_ok = next_slot; next_slot += 1
@@ -3892,6 +4058,110 @@ fn __ur_fn_is_non_resizing (u:UltraEnv, fid, effects:vec) effects(read,write,all
   end
   return 1
 
+fn __ur_fn_params_non_resizing (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,trap)
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  floc:vec = u.fn_locals
+  s_pc = fpc[fid]
+  e_pc = fepc[fid]
+  n_insns = (e_pc - s_pc) >> 2
+  nl = floc[fid]
+  if n_insns <= 0 || nl <= 0; return 0; end
+  // Zero-alloc pre-screen: check for any disqualifying op before allocating anything!
+  has_mut = 0
+  has_ctor = 0
+  has_arr_st = 0
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    op = cv[ip]; a = cv[ip + 2]
+    if op == 38 || op == 40 || op == 42
+      has_arr_st = 1
+    elif op == 44 || op == 46 || (op >= 53 && op <= 64)
+      return 0
+    elif op == 29
+      if effects == 0 || a < 0 || a >= u.fn_count
+        return 0
+      end
+      ceff = effects[a] - 1
+      if ceff < 0 || (ceff & 26) != 0
+        return 0
+      end
+    elif op == 45
+      if a == 1 || a == 10 || a == 20 || a == 230
+        has_ctor = 1
+      elif !(a == 2 || a == 3 || a == 4 || a == 5 || a == 11 || a == 12 || a == 13 || a == 14 || a == 44 || (a >= 204 && a <= 211) || (a >= 234 && a <= 245))
+        beff = __u_builtin_effects a
+        if (beff & 26) != 0
+          if (__ur_bid_is_single_handle_mut a) != 0
+            has_mut = 1
+          else
+            return 0
+          end
+        end
+      end
+    end
+  end
+  if has_mut != 0 && has_ctor == 0
+    return 0
+  end
+  if has_arr_st != 0
+    if (__ur_has_arr_alloc u fid) == 0; return 0; end
+    fresh_arr = array i64 nl
+    __ur_find_fresh_arrays u fid fresh_arr
+    for i in 0..n_insns
+      ip = s_pc + (i << 2)
+      op = cv[ip]; dst = cv[ip + 1]
+      if op == 38 || op == 40 || op == 42
+        if dst < 0 || dst >= nl || fresh_arr[dst] == 0
+          return 0
+        end
+      end
+    end
+  end
+  if has_mut == 0
+    return 1
+  end
+  fresh_h = array i64 nl
+  if (__ur_find_fresh_handles u fid fresh_h) == 0
+    return 0
+  end
+  is_ldr_p = array i64 n_insns
+  is_ldr_p[0] = 1
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    op = cv[ip]
+    if op == 26 || op == 27
+      ti = (cv[ip + 2] - s_pc) >> 2
+      if ti >= 0 && ti < n_insns; is_ldr_p[ti] = 1; end
+      if i + 1 < n_insns; is_ldr_p[i + 1] = 1; end
+    elif op == 30
+      if i + 1 < n_insns; is_ldr_p[i + 1] = 1; end
+    end
+  end
+  arg0 = -1
+  for i in 0..n_insns
+    if is_ldr_p[i] != 0; arg0 = -1; end
+    ip = s_pc + (i << 2)
+    op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]
+    if op == 28
+      if dst == 0; arg0 = a; end
+    elif op == 29
+      arg0 = -1
+    elif op == 45
+      if !(a == 2 || a == 3 || a == 4 || a == 5 || a == 11 || a == 12 || a == 13 || a == 14 || a == 44 || (a >= 204 && a <= 211) || (a >= 234 && a <= 245))
+        beff = __u_builtin_effects a
+        if (beff & 26) != 0
+          if arg0 < 0 || arg0 >= nl || fresh_h[arg0] == 0
+            return 0
+          end
+        end
+      end
+      arg0 = -1
+    end
+  end
+  return 1
+
 fn __ur_hoist_frozen_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,trap)
   cv:vec = u.code
   fpc:vec = u.fn_pc
@@ -3906,7 +4176,7 @@ fn __ur_hoist_frozen_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,
   if arity <= 0 || arity > 8 || n_insns < 6 || nl <= 0
     return 0
   end
-  if (__ur_fn_is_non_resizing u fid effects) == 0
+  if (__ur_fn_params_non_resizing u fid effects) == 0
     return 0
   end
 
@@ -5730,7 +6000,7 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
   n_ver = 0
   if has_back_jmp0 != 0 && has_bv_acc0 != 0
     if cur_res == 0
-      cur_res = ultra_range_analyze_fn u fid effects
+      cur_res = __ur_analyze_fn_sc u fid effects usc
     end
     if cur_res.valid != 0
       if cur_res.verified == 0
