@@ -1,0 +1,123 @@
+// Compiler/UI Test: Two-Stage Shaped-Run & Width-Only Rewrap Cache (`lib/ui/text/rewrap.ultra`, G5a)
+// Verifies:
+//   1. 100% bit-exact line parity vs `ui_text_layout_wrap` across ASCII, hyphens, oversized tokens,
+//      CRLF/trailing LF, UTF-8 multi-byte clusters, letter spacing, and `max_lines` truncation
+//   2. UAX #9 Bidi parity (`para_dir`, `has_rtl`, cached `UiBidiLayout`) across resize widths
+//   3. Compiler-proven `0 B/frame` steady-state width-only rewrap (`effects(read,write)`)
+//   4. Fixed-capacity ring eviction bounds
+
+use ui/core
+use ui/tokens/text_wrap
+use ui/tokens/bidi
+use ui/text/rewrap
+
+fn __rw_test_slen (p: ptr) -> i64 effects(read)
+  n = 0
+  while (ptr_read_u8 p n) != 0; n += 1; end
+  return n
+end
+
+fn __assert_wrap_parity (rc: UiRewrapCache, spec: UiFontSpec, txt: ptr, max_w_pt: i64, max_lines: i64, out: UiWrapOut) -> i64 effects(read,write,alloc,io,trap)
+  tl = __rw_test_slen txt
+  mw = if max_w_pt > 0 then (ui_pt max_w_pt) else 0 end
+  ref = ui_text_layout_wrap spec 0 txt tl mw max_lines
+  ui_rewrap_into rc spec 0 txt tl UI_BIDI_DIR_AUTO mw max_lines out
+
+  assert_eq out.line_cnt ref.line_cnt
+  assert_eq out.total_w_fp ref.total_w_fp
+  assert_eq out.total_h_fp ref.total_h_fp
+  assert_eq out.line_h_fp ref.line_h_fp
+  assert_eq out.truncated ref.truncated
+
+  rs:vec = ref.line_start; rl:vec = ref.line_len; rw:vec = ref.line_w_fp
+  os:vec = out.line_start; ol:vec = out.line_len; ow:vec = out.line_w_fp
+  for i in 0..(ref.line_cnt)
+    assert_eq os[i] rs[i]
+    assert_eq ol[i] rl[i]
+    assert_eq ow[i] rw[i]
+  end
+  return 0
+end
+
+// Compiler-enforced zero-alloc steady-state resize rewrap loop (`effects(read,write)`, NO `alloc`!)
+fn __hot_resize_rewrap_loop (e: UiShapedPara, out: UiWrapOut) -> i64 effects(read,write)
+  acc = 0
+  for step in 0..100
+    w_pt = 80 + ((step * 7) & 255)
+    acc += ui_rewrap_shaped_into e (ui_pt w_pt) 0 out
+  end
+  return acc
+end
+
+test ui_rewrap_exact_parity_with_text_layout_wrap
+  rc = ui_rewrap_cache_new 32
+  out = ui_wrap_out_new 128
+  spec = ui_font_spec_default
+
+  s1 = "The quick brown fox jumps over the lazy dog while resizing a live window cleanly."
+  s2 = "supercalifragilisticexpialidocious-hyphenated-token-without-spaces"
+  s3 = "Line one\r\nLine two with trailing newline\n"
+  s4 = "Caf\xC3\xA9 na\xC3\xAFve r\xC3\xA9sum\xC3\xA9 \xE2\x80\x94 UTF-8 multi-byte clusters wrap identically!"
+  s5 = ""
+
+  // Sweep multiple widths on every corpus -> 100% bit-exact line parity + Stage-1 hits on resize!
+  for wi in 0..5
+    w_pt = if wi == 0 then 0 elif wi == 1 then 64 elif wi == 2 then 120 elif wi == 3 then 200 else 320 end
+    __assert_wrap_parity rc spec s1 w_pt 0 out
+    __assert_wrap_parity rc spec s2 w_pt 0 out
+    __assert_wrap_parity rc spec s3 w_pt 0 out
+    __assert_wrap_parity rc spec s4 w_pt 0 out
+    __assert_wrap_parity rc spec s5 w_pt 0 out
+  end
+  // 5 unique strings shaped ONCE each (5 misses), 20 subsequent width changes hit Stage-1!
+  assert_eq rc.shape_misses 5
+  assert_eq rc.shape_hits 20
+  assert_eq rc.rewrap_count 25
+
+  // Truncation (`max_lines = 2`) & letter_spacing_fp > 0 parity
+  spec.letter_spacing_fp = ui_pt 1
+  __assert_wrap_parity rc spec s1 110 2 out
+  assert_eq out.truncated 1
+  assert_eq out.line_cnt 2
+end
+
+test ui_rewrap_bidi_parity_zero_alloc_resize_and_ring_eviction
+  rc = ui_rewrap_cache_new 4
+  out = ui_wrap_out_new 64
+  spec = ui_font_spec_default
+
+  // Hebrew RTL text ("שלום עולם 123") in UTF-8
+  heb = "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D \xD7\xA2\xD7\x95\xD7\x9C\xD7\x9D 123 hello world"
+  hl = __rw_test_slen heb
+  ref_bidi = ui_bidi_resolve heb hl UI_BIDI_DIR_AUTO
+
+  // First call shapes + resolves Bidi once; subsequent width changes preserve Bidi with 0 misses!
+  ui_rewrap_into rc spec 0 heb hl UI_BIDI_DIR_AUTO (ui_pt 160) 0 out
+  assert_eq rc.shape_misses 1
+  assert_eq out.para_dir ref_bidi.para_level
+  assert_eq out.para_dir UI_BIDI_DIR_RTL
+  assert_eq out.has_rtl 1
+
+  ui_rewrap_into rc spec 0 heb hl UI_BIDI_DIR_AUTO (ui_pt 80) 0 out
+  assert_eq rc.shape_misses 1
+  assert_eq rc.shape_hits 1
+  assert_eq out.para_dir UI_BIDI_DIR_RTL
+  assert_eq out.has_rtl 1
+  assert (out.line_cnt >= 2)
+
+  // Compiler-proven 0 B/frame steady-state resize loop (100 widths)
+  e = ui_rewrap_lookup rc spec 0 heb hl UI_BIDI_DIR_AUTO
+  assert (e != 0)
+  lines_sum = __hot_resize_rewrap_loop e out
+  assert (lines_sum >= 100)
+
+  // Fixed-cap ring eviction (cap=4, insert 6 more unique strings -> evictions == 3)
+  t1 = "alpha"; t2 = "beta"; t3 = "gamma"; t4 = "delta"; t5 = "epsilon"; t6 = "zeta"
+  ui_rewrap_into rc spec 0 t1 5 UI_BIDI_DIR_AUTO (ui_pt 100) 0 out
+  ui_rewrap_into rc spec 0 t2 4 UI_BIDI_DIR_AUTO (ui_pt 100) 0 out
+  ui_rewrap_into rc spec 0 t3 5 UI_BIDI_DIR_AUTO (ui_pt 100) 0 out
+  ui_rewrap_into rc spec 0 t4 5 UI_BIDI_DIR_AUTO (ui_pt 100) 0 out
+  ui_rewrap_into rc spec 0 t5 7 UI_BIDI_DIR_AUTO (ui_pt 100) 0 out
+  ui_rewrap_into rc spec 0 t6 4 UI_BIDI_DIR_AUTO (ui_pt 100) 0 out
+  assert_eq rc.evictions 3
+end
