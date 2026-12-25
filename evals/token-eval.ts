@@ -119,6 +119,23 @@ function classifyBucket(rel: string): string {
   return "other/";
 }
 
+/**
+ * Policy: token budgets gate ONLY program-facing `.ultra` files (final programs
+ * agents read/write: `examples/**` excluding compiler drivers, `bench/**`,
+ * `sites/**`, `tests/**`, `evals/token-tasks/**`, etc.).
+ * Libraries (`lib/**`, including `lib/std`, `lib/ui`, `lib/compiler`) and
+ * compiler/bootstrap driver source (`examples/ultrac/**`, `examples/ultra/**`,
+ * `tools/ultraboot/**`) are reported separately as informational and NOT gated.
+ */
+export function isLibOrCompilerSource(rel: string): boolean {
+  return (
+    rel.startsWith("lib/") ||
+    rel.startsWith("examples/ultrac/") ||
+    rel.startsWith("examples/ultra/") ||
+    rel.startsWith("tools/ultraboot/")
+  );
+}
+
 function emptyAgg(): AggregateMetric {
   return { files: 0, loc: 0, code_loc: 0, bytes: 0, tokens_o200k: 0 };
 }
@@ -300,12 +317,107 @@ function printReport(report: TokenReport, topN: number): void {
   );
 }
 
-function printComparison(base: TokenReport, cur: TokenReport, baselinePath: string): {
+export interface ComparisonSummary {
   corpusDeltaPct: number;
+  programSameFilesDeltaPct: number;
+  programSameFilesCount: number;
+  libCompilerSameFilesDeltaPct: number;
+  libCompilerSameFilesCount: number;
+  libTotalTokens: number;
   sameFilesDeltaPct: number;
   sameFilesCount: number;
   tasksDeltaPct: number;
-} {
+}
+
+export function computeComparisonSummary(base: TokenReport, cur: TokenReport): ComparisonSummary {
+  const bt = base.corpus.totals;
+  const ct = cur.corpus.totals;
+  const dTotTok = ct.tokens_o200k - bt.tokens_o200k;
+
+  const baseFiles = new Map(base.corpus.files.map((f) => [f.path, f]));
+  const curFiles = new Map(cur.corpus.files.map((f) => [f.path, f]));
+
+  let sameFilesCount = 0;
+  let sameBaseTok = 0;
+  let sameCurTok = 0;
+
+  let progSameCount = 0;
+  let progSameBaseTok = 0;
+  let progSameCurTok = 0;
+
+  let libCompSameCount = 0;
+  let libCompSameBaseTok = 0;
+  let libCompSameCurTok = 0;
+
+  for (const [p, bf] of baseFiles) {
+    const cf = curFiles.get(p);
+    if (!cf) continue;
+    sameFilesCount += 1;
+    sameBaseTok += bf.tokens_o200k;
+    sameCurTok += cf.tokens_o200k;
+    if (isLibOrCompilerSource(p)) {
+      libCompSameCount += 1;
+      libCompSameBaseTok += bf.tokens_o200k;
+      libCompSameCurTok += cf.tokens_o200k;
+    } else {
+      progSameCount += 1;
+      progSameBaseTok += bf.tokens_o200k;
+      progSameCurTok += cf.tokens_o200k;
+    }
+  }
+
+  let libTotalTokens = 0;
+  for (const f of cur.corpus.files) {
+    if (f.path.startsWith("lib/")) libTotalTokens += f.tokens_o200k;
+  }
+
+  const bct = base.canonical_tasks.totals;
+  const cct = cur.canonical_tasks.totals;
+  const dTaskTok = cct.tokens_o200k - bct.tokens_o200k;
+
+  return {
+    corpusDeltaPct: bt.tokens_o200k > 0 ? (100 * dTotTok) / bt.tokens_o200k : 0,
+    programSameFilesDeltaPct:
+      progSameBaseTok > 0 ? (100 * (progSameCurTok - progSameBaseTok)) / progSameBaseTok : 0,
+    programSameFilesCount: progSameCount,
+    libCompilerSameFilesDeltaPct:
+      libCompSameBaseTok > 0
+        ? (100 * (libCompSameCurTok - libCompSameBaseTok)) / libCompSameBaseTok
+        : 0,
+    libCompilerSameFilesCount: libCompSameCount,
+    libTotalTokens,
+    sameFilesDeltaPct: sameBaseTok > 0 ? (100 * (sameCurTok - sameBaseTok)) / sameBaseTok : 0,
+    sameFilesCount,
+    tasksDeltaPct: bct.tokens_o200k > 0 ? (100 * dTaskTok) / bct.tokens_o200k : 0,
+  };
+}
+
+export function checkRegressionGate(
+  summary: ComparisonSummary,
+  failMaxPct: number
+): { passed: boolean; message: string } {
+  const failed =
+    summary.tasksDeltaPct > failMaxPct || summary.programSameFilesDeltaPct > failMaxPct;
+  const detail =
+    `(tasks: ${summary.tasksDeltaPct.toFixed(2)}%, ` +
+    `program-same-files[${summary.programSameFilesCount}]: ${summary.programSameFilesDeltaPct.toFixed(2)}%; ` +
+    `info: lib/compiler-same-files[${summary.libCompilerSameFilesCount}]: ${summary.libCompilerSameFilesDeltaPct.toFixed(2)}%, ` +
+    `lib/** total: ${fmtInt(summary.libTotalTokens)} tok, ` +
+    `all-same-files[${summary.sameFilesCount}]: ${summary.sameFilesDeltaPct.toFixed(2)}%, ` +
+    `total-corpus: ${summary.corpusDeltaPct.toFixed(2)}%)`;
+  if (failed) {
+    return {
+      passed: false,
+      message: `FAIL: token regression exceeded +${failMaxPct}% ${detail}`,
+    };
+  }
+  return {
+    passed: true,
+    message: `PASS: token regression check <= +${failMaxPct}% ${detail}`,
+  };
+}
+
+function printComparison(base: TokenReport, cur: TokenReport, baselinePath: string): ComparisonSummary {
   console.log(
     `\n=== Token Comparison: ${baselinePath} (${base.git_commit.slice(0, 12)}) -> CURRENT (${cur.git_commit.slice(0, 12)}) ===\n`
   );
@@ -343,7 +455,7 @@ function printComparison(base: TokenReport, cur: TokenReport, baselinePath: stri
     fmtSignedPct(dTotTok, bt.tokens_o200k),
   ]);
 
-  // Same-file corpus delta (isolates edits to existing files from newly added files)
+  // Same-file deltas split between GATED program-facing files and INFORMATIONAL lib/compiler files
   const baseFiles = new Map(base.corpus.files.map((f) => [f.path, f]));
   const curFiles = new Map(cur.corpus.files.map((f) => [f.path, f]));
   let sameFilesCount = 0;
@@ -351,19 +463,64 @@ function printComparison(base: TokenReport, cur: TokenReport, baselinePath: stri
   let sameCurTok = 0;
   let sameBaseLoc = 0;
   let sameCurLoc = 0;
+
+  let progCount = 0;
+  let progBaseTok = 0;
+  let progCurTok = 0;
+  let progBaseLoc = 0;
+  let progCurLoc = 0;
+
+  let libCompCount = 0;
+  let libCompBaseTok = 0;
+  let libCompCurTok = 0;
+  let libCompBaseLoc = 0;
+  let libCompCurLoc = 0;
+
   for (const [p, bf] of baseFiles) {
     const cf = curFiles.get(p);
-    if (cf) {
-      sameFilesCount += 1;
-      sameBaseTok += bf.tokens_o200k;
-      sameCurTok += cf.tokens_o200k;
-      sameBaseLoc += bf.loc;
-      sameCurLoc += cf.loc;
+    if (!cf) continue;
+    sameFilesCount += 1;
+    sameBaseTok += bf.tokens_o200k;
+    sameCurTok += cf.tokens_o200k;
+    sameBaseLoc += bf.loc;
+    sameCurLoc += cf.loc;
+    if (isLibOrCompilerSource(p)) {
+      libCompCount += 1;
+      libCompBaseTok += bf.tokens_o200k;
+      libCompCurTok += cf.tokens_o200k;
+      libCompBaseLoc += bf.loc;
+      libCompCurLoc += cf.loc;
+    } else {
+      progCount += 1;
+      progBaseTok += bf.tokens_o200k;
+      progCurTok += cf.tokens_o200k;
+      progBaseLoc += bf.loc;
+      progCurLoc += cf.loc;
     }
   }
+  const dProgTok = progCurTok - progBaseTok;
+  const dLibCompTok = libCompCurTok - libCompBaseTok;
   const dSameTok = sameCurTok - sameBaseTok;
   bRows.push([
-    `SAME FILES (${sameFilesCount})`,
+    `PROGRAM SAME FILES (${progCount}) [GATED]`,
+    "0",
+    fmtSigned(progCurLoc - progBaseLoc),
+    fmtInt(progBaseTok),
+    fmtInt(progCurTok),
+    fmtSigned(dProgTok),
+    fmtSignedPct(dProgTok, progBaseTok),
+  ]);
+  bRows.push([
+    `LIB/COMPILER SAME FILES (${libCompCount}) [INFO]`,
+    "0",
+    fmtSigned(libCompCurLoc - libCompBaseLoc),
+    fmtInt(libCompBaseTok),
+    fmtInt(libCompCurTok),
+    fmtSigned(dLibCompTok),
+    fmtSignedPct(dLibCompTok, libCompBaseTok),
+  ]);
+  bRows.push([
+    `ALL SAME FILES (${sameFilesCount}) [INFO]`,
     "0",
     fmtSigned(sameCurLoc - sameBaseLoc),
     fmtInt(sameBaseTok),
@@ -451,12 +608,7 @@ function printComparison(base: TokenReport, cur: TokenReport, baselinePath: stri
     console.log("\n(Zero file-level token deltas vs baseline.)");
   }
 
-  return {
-    corpusDeltaPct: bt.tokens_o200k > 0 ? (100 * dTotTok) / bt.tokens_o200k : 0,
-    sameFilesDeltaPct: sameBaseTok > 0 ? (100 * dSameTok) / sameBaseTok : 0,
-    sameFilesCount,
-    tasksDeltaPct: bct.tokens_o200k > 0 ? (100 * dTaskTok) / bct.tokens_o200k : 0,
-  };
+  return computeComparisonSummary(base, cur);
 }
 
 function usage(): void {
@@ -470,7 +622,7 @@ Options:
   --quiet                       Suppress table output (use with --out)
   --top <N>                     Number of heaviest files to show (default: 15)
   --root <dir>                  Repository root directory (default: parent of evals/)
-  --fail-on-regression [pct]    Exit 1 if canonical tasks or same-file corpus tokens grow > pct% (default: 0)
+  --fail-on-regression [pct]    Exit 1 if canonical tasks or program-facing same-file tokens grow > pct% (default: 0; lib/** and compiler source are informational only)
   -h, --help                    Show this help`);
 }
 
@@ -625,25 +777,18 @@ async function main(): Promise<void> {
       process.exit(2);
     }
     const baseline = JSON.parse(readFileSync(absBase, "utf8")) as TokenReport;
-    const { corpusDeltaPct, sameFilesDeltaPct, sameFilesCount, tasksDeltaPct } = printComparison(
-      baseline,
-      report,
-      comparePath
-    );
+    const summary = printComparison(baseline, report, comparePath);
     if (failMaxPct !== null) {
-      if (tasksDeltaPct > failMaxPct || sameFilesDeltaPct > failMaxPct) {
-        console.error(
-          `\nFAIL: token regression exceeded +${failMaxPct}% ` +
-            `(tasks: ${tasksDeltaPct.toFixed(2)}%, same-files[${sameFilesCount}]: ${sameFilesDeltaPct.toFixed(2)}%, total-corpus: ${corpusDeltaPct.toFixed(2)}%)`
-        );
+      const verdict = checkRegressionGate(summary, failMaxPct);
+      if (!verdict.passed) {
+        console.error(`\n${verdict.message}`);
         process.exit(1);
       }
-      console.log(
-        `\nPASS: token regression check <= +${failMaxPct}% ` +
-          `(tasks: ${tasksDeltaPct.toFixed(2)}%, same-files[${sameFilesCount}]: ${sameFilesDeltaPct.toFixed(2)}%, total-corpus: ${corpusDeltaPct.toFixed(2)}%)`
-      );
+      console.log(`\n${verdict.message}`);
     }
   }
 }
 
-await main();
+if (import.meta.main) {
+  await main();
+}
