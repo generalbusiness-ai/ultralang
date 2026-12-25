@@ -1,0 +1,125 @@
+// Adversarial Correctness Sweep — Round 14 Regression Tests
+// Covers:
+//  1. 47ec9bf range.ultra __ur_version_loops_fn: reassigned parameter aliasing fresh handle (UAF / BCE bypass)
+//  2. bad7ae0 win_arm64.ultra _wa64_dlsym: content-hash FNV-1a cache (no raw name_ptr aliasing)
+//  3. bad7ae0 arm64.ultra ffi_call_fp: negative n_fp clamped to 0 (no (-1)&255 OOB read)
+//  4. pe.ultra + win_arm64.ultra: DataDirectory[12] vs FirstThunk cross-check & size_of_image < 4 GiB cap
+//  5. ui/platform/windows.ultra ui_win_wndproc: 32-bit UINT msg mask against Win64 upper-32 garbage
+
+use compiler/ir
+use compiler/win_arm64
+use binfmt/pe
+use ui/platform/windows
+use ui/render/sw
+use ui/kit/overlays
+
+fn _r14_victim_clear (a:bytes) -> i64 effects(read,write,alloc,trap)
+  loc = bytes_new 4
+  for i in 0..4; bytes_push_u8 loc (20 + i); end
+  a = loc
+  s = 0
+  for i in 0..4
+    if i == 2; bytes_clear loc; end
+    s += a[i]
+  end
+  return s
+
+fn _r14_victim_grow (a:bytes) -> i64 effects(read,write,alloc,trap)
+  loc = bytes_new 4
+  for i in 0..4; bytes_push_u8 loc (10 + i); end
+  a = loc
+  s = 0
+  for i in 0..4
+    for k in 0..64; bytes_push_u8 loc 77; end
+    bytes_set loc i (50 + i)
+    s += a[i]
+  end
+  return s
+
+test r14_range_param_reassign_alias_guard
+  d = bytes_new 1
+  assert_eq (_r14_victim_clear d) 41
+  assert_eq (_r14_victim_grow d) 206
+
+test r14_pe_iat_crosscheck_4gib_cap_and_wa64_dlsym_hash
+  // 1. x86-64 PE32+: DataDirectory[12] shifted +8 away from desc.FirstThunk MUST fail pe_validate_x86_64
+  exe_x = bytes_new 4096
+  sz_x = pe_build_hello_exe exe_x
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe_x) sz_x) 1
+  e_lfa = (bytes_get exe_x 0x3C) | ((bytes_get exe_x 0x3D) << 8)
+  dd_x = e_lfa + 4 + 20 + 112
+  orig_lo = bytes_get exe_x (dd_x + 96)
+  bytes_set exe_x (dd_x + 96) (orig_lo + 8)
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe_x) sz_x) 0
+  bytes_set exe_x (dd_x + 96) orig_lo
+  assert_eq (pe_validate_x86_64 (bytes_ptr exe_x) sz_x) 1
+
+  // 2. x86-64 & ARM64 PE32+: size_of_image >= 4 GiB MUST be rejected (return 0)
+  code_t = bytes_new 16; bytes_push_u8 code_t 0xC3; bytes_push_u8 code_t 0xC3; bytes_push_u8 code_t 0xC3; bytes_push_u8 code_t 0xC3
+  ro_t = bytes_new 16; bytes_push_u8 ro_t 0
+  spec:PeImportSpec = pe_import_spec_kernel32
+  spec.bss_size = 0xFFFFE000
+  out_big = bytes_new 64
+  assert_eq (pe_build_x86_64_with_imports (bytes_ptr code_t) 4 (bytes_ptr ro_t) 1 0 spec out_big) 0
+  assert_eq (pe_build_arm64_exe_ex (bytes_ptr code_t) 4 (bytes_ptr ro_t) 1 0 15 0xFFFFE000 out_big) 0
+
+  // 3. ARM64 PE32+: DataDirectory[12] mismatch rejected & _wa64_dlsym uses FNV-1a byte-loop hash
+  src = "fn main () -> i64 effects(read,write,alloc,io)\n  h = dl_open(\"kernel32.dll\")\n  f = dl_sym(h, \"GetTickCount64\")\n  return ffi_call(f) + dl_close(h)\nend\n"
+  u = ultra_new
+  assert_eq (ultra_compile u src (str_len src)) 1
+  exe_a = ultra_emit_win_arm64 u
+  sz_a = bytes_len exe_a
+  assert sz_a > 512
+  assert_eq (pe_validate_arm64 (bytes_ptr exe_a) sz_a) 1
+  // Corrupt dd[12].RVA (+8) -> must fail pe_validate_arm64
+  dd_a = 0x80 + 4 + 20 + 112
+  oa = bytes_get exe_a (dd_a + 96)
+  bytes_set exe_a (dd_a + 96) (oa + 8)
+  assert_eq (pe_validate_arm64 (bytes_ptr exe_a) sz_a) 0
+  bytes_set exe_a (dd_a + 96) oa
+  assert_eq (pe_validate_arm64 (bytes_ptr exe_a) sz_a) 1
+  // Verify FNV-1a prime 0x01B3 (movz x11, #0x1B3 = 0xD280366B) in _wa64_dlsym
+  fnv_pat = bytes_new 4
+  bytes_push_u8 fnv_pat 0x6B; bytes_push_u8 fnv_pat 0x36; bytes_push_u8 fnv_pat 0x80; bytes_push_u8 fnv_pat 0xD2
+  assert (mem_find (bytes_ptr exe_a) sz_a (bytes_ptr fnv_pat) 4) >= 0
+
+test r14_win_wndproc_u32_msg_mask
+  // Win32 WM_ERASEBKGND = 0x0014 with non-zero upper-32 Win64 garbage must still return 1!
+  assert_eq (ui_win_wndproc 0 (0xDEAD00000014) 0 0) 1
+
+test r14_sw_spatial_skip_clr_text_cull_and_menu_aim_degenerate
+  // 1. 541b942 sw.ultra skip_clr: full-screen quad with spatial_id > 0 (dx=40) MUST clear uncovered pixels!
+  fb = ui_fb_new 64 64
+  ui_fb_clear fb 0xFFFF00FF
+  dl = ui_sw_dl_new 64 64
+  tbuf = bytes_new 16; bytes_push tbuf "HI"
+  tex = ui_sw_tex_store_new
+  sp = ui_sw_dl_spatial_table dl
+  ui_spatial_set_px sp 1 40 0 255 0 0 0 0 0
+  ui_sw_dl_reset dl 64 64 0xFF001122
+  ui_sw_dl_set_spatial_id dl 1
+  ui_sw_dl_emit_quad dl 0 0 (-1) 0 0 64 64 0 0xFF334455 0 0
+  ui_sw_dl_set_spatial_id dl 0
+  ui_sw_rasterize_ex fb dl tbuf tex 0xFF001122
+  assert_eq ((ptr_read_u32 (bytes_ptr fb.pixels) 0) & 0xFFFFFFFF) (0xFF001122 & 0xFFFFFFFF)
+
+  // 2. 541b942 sw.ultra UI_CMD_TEXT with h=0 at y=0 & spatial_id > 0 MUST NOT be culled!
+  fb2 = ui_fb_new 64 64
+  dl2 = ui_sw_dl_new 64 64
+  sp2 = ui_sw_dl_spatial_table dl2
+  ui_spatial_set_px sp2 1 0 0 255 0 0 0 0 0
+  ui_sw_dl_reset dl2 64 64 0xFF000000
+  ui_sw_dl_set_spatial_id dl2 1
+  ui_sw_dl_emit_text dl2 0 0 (-1) 4 0 0 0 0 2 1 0xFFFFFFFF
+  ui_sw_dl_set_spatial_id dl2 0
+  ui_sw_rasterize_ex fb2 dl2 tbuf tex 0xFF000000
+  nz = 0
+  for i in 0..(64 * 64)
+    if ((ptr_read_u32 (bytes_ptr fb2.pixels) (i * 4)) & 0xFFFFFF) != 0; nz += 1; end
+  end
+  assert nz > 0
+
+  // 3. ef390a7 ui_menu_aim_point_in_tri: degenerate collinear / 0-area triangles MUST return 0!
+  assert_eq (ui_menu_aim_point_in_tri 0 999999 0 0 0 10 0 20) 0
+  assert_eq (ui_menu_aim_point_in_tri 500 500 0 0 0 0 0 0) 0
+  assert_eq (ui_menu_aim_point_in_tri 5 5 0 0 20 0 0 20) 1
