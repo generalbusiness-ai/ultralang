@@ -1,0 +1,476 @@
+// G12a 2D `UiVGrid` tests: dual Fenwick trees (Y rows + X cols), frozen header
+// row & top rows, pinned left columns, deterministic 1/64-pt fixed-point math,
+// O(log R + log C) resize/seek/hit-test/scroll-into-view, static 0 B/frame
+// steady-state proof, and deterministic SW framebuffer rendering.
+
+use ui/core
+use ui/layout
+use ui/framebuffer
+use ui/render/sw
+use crypto/blake3
+
+// Statically proven 0-allocation (`effects(read,write)`, NO `alloc`) steady-state
+// 2D scroll + visible-window + cell-rect + hit-test + scroll-to-cell loop.
+fn _vgrid_warm_scroll_step (vg: UiVGrid, sx: i64, sy: i64, vw: i64, vh: i64, win: i64[], rc: i64[], hit: i64[]) -> i64 effects(read,write)
+  csx = ui_vgrid_clamp_scroll_x vg sx vw
+  csy = ui_vgrid_clamp_scroll_y vg sy vh
+  vis = ui_vgrid_visible_window vg csx csy vw vh win
+  r0 = win[0]; r1 = win[1]
+  c0 = win[2]; c1 = win[3]
+  fr = win[4]; pc = win[5]
+  acc = vis
+  // Corner & header band cells
+  if vg.header_h_fp > 0
+    for c in 0..pc
+      acc += ui_vgrid_cell_rect vg (-1) c csx csy rc
+    end
+    for c in c0..c1
+      acc += ui_vgrid_cell_rect vg (-1) c csx csy rc
+    end
+  end
+  // Frozen data rows (corner + header quadrants)
+  for r in 0..fr
+    for c in 0..pc
+      acc += ui_vgrid_cell_rect vg r c csx csy rc
+    end
+    for c in c0..c1
+      acc += ui_vgrid_cell_rect vg r c csx csy rc
+    end
+  end
+  // Pinned left columns + scrollable body
+  for r in r0..r1
+    for c in 0..pc
+      acc += ui_vgrid_cell_rect vg r c csx csy rc
+    end
+    for c in c0..c1
+      acc += ui_vgrid_cell_rect vg r c csx csy rc
+    end
+  end
+  acc += ui_vgrid_hit_test vg (vw / 2) (vh / 2) csx csy vw vh hit
+  return acc
+end
+
+// Render a 2D virtualized grid in strict z-order (Body -> Pinned -> Header -> Corner)
+// with per-quadrant clip rects into a SW framebuffer.
+fn _vgrid_render_sw (vg: UiVGrid, sx: i64, sy: i64, vw_px: i64, vh_px: i64, dl: UiSwDrawList, tb: bytes, fb: UiFramebuffer) -> i64 effects(read,write,alloc)
+  bg = ui_rgb 18 22 30
+  ui_sw_dl_reset dl vw_px vh_px bg
+  vw = ui_pt vw_px
+  vh = ui_pt vh_px
+  win = array i64 8
+  rc = array i64 4
+  csx = ui_vgrid_clamp_scroll_x vg sx vw
+  csy = ui_vgrid_clamp_scroll_y vg sy vh
+  ui_vgrid_visible_window vg csx csy vw vh win
+  r0 = win[0]; r1 = win[1]
+  c0 = win[2]; c1 = win[3]
+  fr = win[4]; pc = win[5]
+  top_px = ui_pt_to_px win[6]
+  pin_px = ui_pt_to_px win[7]
+
+  // 1. Scrollable Body quadrant
+  if vw_px > pin_px && vh_px > top_px
+    clp = ui_sw_dl_intern_clip dl pin_px top_px (vw_px - pin_px) (vh_px - top_px) 0
+    for r in r0..r1
+      for c in c0..c1
+        ui_vgrid_cell_rect vg r c csx csy rc
+        x = ui_pt_to_px rc[0]; y = ui_pt_to_px rc[1]
+        w = ui_pt_to_px rc[2]; h = ui_pt_to_px rc[3]
+        col_bg = ui_rgb (30 + ((r * 17) & 63)) (40 + ((c * 29) & 63)) (64 + (((r + c) * 13) & 63))
+        ui_sw_dl_emit_quad dl 0 10 clp x y (w - 1) (h - 1) 0 col_bg 0 0
+      end
+    end
+  end
+
+  // 2. Pinned Left Columns quadrant
+  if pin_px > 0 && vh_px > top_px
+    clp = ui_sw_dl_intern_clip dl 0 top_px pin_px (vh_px - top_px) 0
+    for r in r0..r1
+      for c in 0..pc
+        ui_vgrid_cell_rect vg r c csx csy rc
+        x = ui_pt_to_px rc[0]; y = ui_pt_to_px rc[1]
+        w = ui_pt_to_px rc[2]; h = ui_pt_to_px rc[3]
+        col_bg = ui_rgb (42 + ((r * 11) & 31)) (64 + (c * 24)) 110
+        ui_sw_dl_emit_quad dl 0 20 clp x y (w - 1) (h - 1) 0 col_bg 0 0
+      end
+    end
+  end
+
+  // 3. Frozen Header / Frozen Rows quadrant (scrolls X)
+  if top_px > 0 && vw_px > pin_px
+    clp = ui_sw_dl_intern_clip dl pin_px 0 (vw_px - pin_px) top_px 0
+    if vg.header_h_fp > 0
+      for c in c0..c1
+        ui_vgrid_cell_rect vg (-1) c csx csy rc
+        x = ui_pt_to_px rc[0]; y = ui_pt_to_px rc[1]
+        w = ui_pt_to_px rc[2]; h = ui_pt_to_px rc[3]
+        ui_sw_dl_emit_quad dl 0 30 clp x y (w - 1) (h - 1) 0 (ui_rgb 58 84 (120 + ((c * 19) & 63))) 0 0
+      end
+    end
+    for r in 0..fr
+      for c in c0..c1
+        ui_vgrid_cell_rect vg r c csx csy rc
+        x = ui_pt_to_px rc[0]; y = ui_pt_to_px rc[1]
+        w = ui_pt_to_px rc[2]; h = ui_pt_to_px rc[3]
+        ui_sw_dl_emit_quad dl 0 30 clp x y (w - 1) (h - 1) 0 (ui_rgb 70 (92 + r * 12) (130 + ((c * 17) & 63))) 0 0
+      end
+    end
+  end
+
+  // 4. Corner quadrant (fixed X & Y)
+  if top_px > 0 && pin_px > 0
+    clp = ui_sw_dl_intern_clip dl 0 0 pin_px top_px 0
+    if vg.header_h_fp > 0
+      for c in 0..pc
+        ui_vgrid_cell_rect vg (-1) c csx csy rc
+        x = ui_pt_to_px rc[0]; y = ui_pt_to_px rc[1]
+        w = ui_pt_to_px rc[2]; h = ui_pt_to_px rc[3]
+        ui_sw_dl_emit_quad dl 0 40 clp x y (w - 1) (h - 1) 0 (ui_rgb 96 124 (168 + c * 16)) 0 0
+      end
+    end
+    for r in 0..fr
+      for c in 0..pc
+        ui_vgrid_cell_rect vg r c csx csy rc
+        x = ui_pt_to_px rc[0]; y = ui_pt_to_px rc[1]
+        w = ui_pt_to_px rc[2]; h = ui_pt_to_px rc[3]
+        ui_sw_dl_emit_quad dl 0 40 clp x y (w - 1) (h - 1) 0 (ui_rgb 110 (132 + r * 10) (176 + c * 16)) 0 0
+      end
+    end
+  end
+
+  ui_sw_rasterize fb dl tb bg
+  return 0
+end
+
+test ui_vgrid_empty_and_edge_clamps
+  vg = ui_vgrid_new 8 8
+  win = array i64 8
+  rc = array i64 4
+  hit = array i64 3
+  assert_eq (ui_vgrid_row_count vg) 0
+  assert_eq (ui_vgrid_col_count vg) 0
+  assert_eq (ui_vgrid_visible_window vg 0 0 (ui_pt 400) (ui_pt 300) win) 0
+  assert_eq win[0] 0
+  assert_eq win[1] 0
+  assert_eq win[2] 0
+  assert_eq win[3] 0
+  assert_eq (ui_vgrid_cell_rect vg 0 0 0 0 rc) UI_VGRID_REGION_NONE
+  assert_eq (ui_vgrid_cell_rect vg (-1) 0 0 0 rc) UI_VGRID_REGION_NONE
+  assert_eq (ui_vgrid_hit_test vg 0 0 0 0 (ui_pt 400) (ui_pt 300) hit) UI_VGRID_REGION_NONE
+  assert_eq hit[0] UI_VGRID_REGION_NONE
+
+  // Header band with columns but 0 data rows still hits header cleanly
+  ui_vgrid_set_header_h vg (ui_pt 32)
+  ui_vgrid_set_frozen vg 5 5
+  ui_vgrid_push_col vg (ui_pt 80)
+  ui_vgrid_push_col vg (ui_pt 120)
+  assert_eq (ui_vgrid_pinned_cols vg) 2
+  assert_eq (ui_vgrid_frozen_rows vg) 0
+  assert_eq (ui_vgrid_pinned_w vg) (ui_pt 200)
+  assert_eq (ui_vgrid_frozen_h vg) (ui_pt 32)
+  assert_eq (ui_vgrid_hit_test vg (ui_pt 10) (ui_pt 10) 0 0 (ui_pt 400) (ui_pt 300) hit) UI_VGRID_REGION_CORNER
+  assert_eq hit[1] (-1)
+  assert_eq hit[2] 0
+  assert_eq (ui_vgrid_hit_test vg (ui_pt 100) (ui_pt 10) 0 0 (ui_pt 400) (ui_pt 300) hit) UI_VGRID_REGION_CORNER
+  assert_eq hit[1] (-1)
+  assert_eq hit[2] 1
+  // Below header with 0 rows -> NONE
+  assert_eq (ui_vgrid_hit_test vg (ui_pt 10) (ui_pt 40) 0 0 (ui_pt 400) (ui_pt 300) hit) UI_VGRID_REGION_NONE
+  // Negative coords / out of viewport -> NONE
+  assert_eq (ui_vgrid_hit_test vg (-1) (ui_pt 10) 0 0 (ui_pt 400) (ui_pt 300) hit) UI_VGRID_REGION_NONE
+  assert_eq (ui_vgrid_hit_test vg (ui_pt 400) (ui_pt 10) 0 0 (ui_pt 400) (ui_pt 300) hit) UI_VGRID_REGION_NONE
+  // Viewport narrower than pinned pane -> 0 scrollable cols visible
+  ui_vgrid_push_col vg (ui_pt 100)
+  ui_vgrid_set_frozen vg 0 2
+  ui_vgrid_push_row vg (ui_pt 24)
+  assert_eq (ui_vgrid_visible_window vg 0 0 (ui_pt 150) (ui_pt 200) win) 0
+  assert_eq win[2] 2
+  assert_eq win[3] 2
+end
+
+test ui_vgrid_dual_fenwick_prefix_and_dynamic_resize
+  vg = ui_vgrid_new 16 16
+  ui_vgrid_set_header_h vg (ui_pt 28)
+  ui_vgrid_set_frozen vg 1 2
+
+  // Push 500 variable-height rows and 200 variable-width cols (including 0-size holes)
+  exp_y = 0
+  for r in 0..500
+    h = if (r % 17) == 0 && r > 2 then 0 else ui_pt (20 + (r % 7) * 4) end
+    ui_vgrid_push_row vg h
+    assert_eq (ui_vgrid_row_y vg r) exp_y
+    exp_y += h
+  end
+  exp_x = 0
+  for c in 0..200
+    w = if (c % 19) == 0 && c > 2 then 0 else ui_pt (60 + (c % 5) * 15) end
+    ui_vgrid_push_col vg w
+    assert_eq (ui_vgrid_col_x vg c) exp_x
+    exp_x += w
+  end
+  assert_eq (ui_vgrid_total_h vg) ((ui_pt 28) + exp_y)
+  assert_eq (ui_vgrid_total_w vg) exp_x
+
+  // Resize pinned column 1 and frozen row 0 -> pinned_w & frozen_h update in O(log N)
+  old_pw = ui_vgrid_pinned_w vg
+  old_fh = ui_vgrid_frozen_h vg
+  old_c5 = ui_vgrid_col_x vg 5
+  old_r5 = ui_vgrid_row_y vg 5
+  ui_vgrid_set_col_w vg 1 ((ui_vgrid_col_w vg 1) + (ui_pt 40))
+  ui_vgrid_set_row_h vg 0 ((ui_vgrid_row_h vg 0) + (ui_pt 12))
+  assert_eq (ui_vgrid_pinned_w vg) (old_pw + (ui_pt 40))
+  assert_eq (ui_vgrid_frozen_h vg) (old_fh + (ui_pt 12))
+  assert_eq (ui_vgrid_col_x vg 5) (old_c5 + (ui_pt 40))
+  assert_eq (ui_vgrid_row_y vg 5) (old_r5 + (ui_pt 12))
+  assert_eq (ui_vgrid_total_w vg) (exp_x + (ui_pt 40))
+  assert_eq (ui_vgrid_total_h vg) ((ui_pt 28) + exp_y + (ui_pt 12))
+
+  // Zero-width column at c=19 is skipped cleanly by hit_test
+  assert_eq (ui_vgrid_col_w vg 19) 0
+  hit = array i64 3
+  cx19 = ui_vgrid_col_x vg 19
+  sx19 = cx19 - (ui_vgrid_pinned_w vg)
+  reg = ui_vgrid_hit_test vg (ui_vgrid_pinned_w vg) (ui_vgrid_frozen_h vg) sx19 0 (ui_pt 600) (ui_pt 400) hit
+  assert_eq reg UI_VGRID_REGION_BODY
+  assert_eq hit[2] 20
+end
+
+test ui_vgrid_quadrants_roundtrip_hittest_and_zorder
+  vg = ui_vgrid_new 64 32
+  ui_vgrid_set_header_h vg (ui_pt 30)
+  ui_vgrid_set_frozen vg 2 2
+  for r in 0..120
+    ui_vgrid_push_row vg (ui_pt (22 + (r % 4) * 6))
+  end
+  for c in 0..48
+    ui_vgrid_push_col vg (ui_pt (64 + (c % 5) * 16))
+  end
+
+  vw = ui_pt 520
+  vh = ui_pt 360
+  max_sx = ui_vgrid_max_scroll_x vg vw
+  max_sy = ui_vgrid_max_scroll_y vg vh
+  assert max_sx > 0 && max_sy > 0
+
+  win = array i64 8
+  rc = array i64 4
+  hit = array i64 3
+
+  // Sweep 5x5 = 25 2D scroll positions from (0,0) through mid-grid to (max_sx, max_sy)
+  for iy in 0..5
+    sy = (max_sy * iy) / 4
+    for ix in 0..5
+      sx = (max_sx * ix) / 4
+      n_body = ui_vgrid_visible_window vg sx sy vw vh win
+      assert n_body > 0
+      r0 = win[0]; r1 = win[1]
+      c0 = win[2]; c1 = win[3]
+      fr = win[4]; pc = win[5]
+      top_h = win[6]; pw = win[7]
+      assert_eq fr 2
+      assert_eq pc 2
+      assert r0 >= fr && r1 <= 120
+      assert c0 >= pc && c1 <= 48
+
+      // 1. Corner: header band (-1) x pinned cols [0..pc)
+      for c in 0..pc
+        assert_eq (ui_vgrid_cell_rect vg (-1) c sx sy rc) UI_VGRID_REGION_CORNER
+        assert_eq rc[1] 0
+        assert_eq rc[3] (ui_pt 30)
+        px = rc[0] + (rc[2] / 2)
+        py = rc[1] + (rc[3] / 2)
+        assert_eq (ui_vgrid_hit_test vg px py sx sy vw vh hit) UI_VGRID_REGION_CORNER
+        assert_eq hit[1] (-1)
+        assert_eq hit[2] c
+      end
+
+      // 2. Corner: frozen rows [0..fr) x pinned cols [0..pc)
+      for r in 0..fr
+        for c in 0..pc
+          assert_eq (ui_vgrid_cell_rect vg r c sx sy rc) UI_VGRID_REGION_CORNER
+          px = rc[0] + (rc[2] / 2)
+          py = rc[1] + (rc[3] / 2)
+          assert_eq (ui_vgrid_hit_test vg px py sx sy vw vh hit) UI_VGRID_REGION_CORNER
+          assert_eq hit[1] r
+          assert_eq hit[2] c
+        end
+      end
+
+      // 3. Header: header band (-1) & frozen rows x visible scrollable cols [c0..c1)
+      for c in c0..c1
+        assert_eq (ui_vgrid_cell_rect vg (-1) c sx sy rc) UI_VGRID_REGION_HEADER
+        x_lo = ui_max_i64 pw rc[0]
+        x_hi = ui_min_i64 vw (rc[0] + rc[2])
+        if x_hi > x_lo
+          px = (x_lo + x_hi) / 2
+          py = ui_pt 15
+          assert_eq (ui_vgrid_hit_test vg px py sx sy vw vh hit) UI_VGRID_REGION_HEADER
+          assert_eq hit[1] (-1)
+          assert_eq hit[2] c
+        end
+        for r in 0..fr
+          assert_eq (ui_vgrid_cell_rect vg r c sx sy rc) UI_VGRID_REGION_HEADER
+          if x_hi > x_lo
+            px = (x_lo + x_hi) / 2
+            py = rc[1] + (rc[3] / 2)
+            assert_eq (ui_vgrid_hit_test vg px py sx sy vw vh hit) UI_VGRID_REGION_HEADER
+            assert_eq hit[1] r
+            assert_eq hit[2] c
+          end
+        end
+      end
+
+      // 4. Pinned left cols: visible scrollable rows [r0..r1) x pinned cols [0..pc)
+      for r in r0..r1
+        for c in 0..pc
+          assert_eq (ui_vgrid_cell_rect vg r c sx sy rc) UI_VGRID_REGION_PINNED
+          y_lo = ui_max_i64 top_h rc[1]
+          y_hi = ui_min_i64 vh (rc[1] + rc[3])
+          if y_hi > y_lo
+            px = rc[0] + (rc[2] / 2)
+            py = (y_lo + y_hi) / 2
+            assert_eq (ui_vgrid_hit_test vg px py sx sy vw vh hit) UI_VGRID_REGION_PINNED
+            assert_eq hit[1] r
+            assert_eq hit[2] c
+          end
+        end
+      end
+
+      // 5. Scrollable Body: [r0..r1) x [c0..c1)
+      for r in r0..r1
+        for c in c0..c1
+          assert_eq (ui_vgrid_cell_rect vg r c sx sy rc) UI_VGRID_REGION_BODY
+          x_lo = ui_max_i64 pw rc[0]
+          x_hi = ui_min_i64 vw (rc[0] + rc[2])
+          y_lo = ui_max_i64 top_h rc[1]
+          y_hi = ui_min_i64 vh (rc[1] + rc[3])
+          if x_hi > x_lo && y_hi > y_lo
+            px = (x_lo + x_hi) / 2
+            py = (y_lo + y_hi) / 2
+            assert_eq (ui_vgrid_hit_test vg px py sx sy vw vh hit) UI_VGRID_REGION_BODY
+            assert_eq hit[1] r
+            assert_eq hit[2] c
+          end
+        end
+      end
+    end
+  end
+
+  // Overscan clamps strictly to [frozen_rows..row_count) and [pinned_cols..col_count)
+  ui_vgrid_set_overscan vg 3 2
+  ui_vgrid_visible_window vg 0 0 vw vh win
+  assert_eq win[0] 2
+  assert_eq win[2] 2
+  ui_vgrid_visible_window vg max_sx max_sy vw vh win
+  assert_eq win[1] 120
+  assert_eq win[3] 48
+end
+
+test ui_vgrid_scroll_to_col_and_row
+  vg = ui_vgrid_new 32 32
+  ui_vgrid_set_header_h vg (ui_pt 30)
+  ui_vgrid_set_frozen vg 1 1
+  for r in 0..40; ui_vgrid_push_row vg (ui_pt 25); end
+  for c in 0..20; ui_vgrid_push_col vg (ui_pt 100); end
+  // Oversized column at col=15 (wider than scrollable viewport 300pt)
+  ui_vgrid_set_col_w vg 15 (ui_pt 450)
+
+  vw = ui_pt 400 // pinned_w = 100pt, body_w = 300pt
+  vh = ui_pt 255 // top_h = 30 + 25 = 55pt, body_h = 200pt (8 rows)
+
+  // Pinned col / frozen row -> no-op
+  assert_eq (ui_vgrid_scroll_to_col vg 0 (ui_pt 250) vw) (ui_pt 250)
+  assert_eq (ui_vgrid_scroll_to_row vg 0 (ui_pt 125) vh) (ui_pt 125)
+
+  // Scroll right to bring col 10 (scrollable offset 900..1000pt) into 300pt body -> sx = 700pt
+  sx = ui_vgrid_scroll_to_col vg 10 0 vw
+  assert_eq sx (ui_pt 700)
+  // Already visible -> no-op
+  assert_eq (ui_vgrid_scroll_to_col vg 10 sx vw) sx
+  // Scroll back left to col 2 (scrollable offset 100..200pt) -> sx = 100pt
+  sx2 = ui_vgrid_scroll_to_col vg 2 sx vw
+  assert_eq sx2 (ui_pt 100)
+
+  // Oversized column 15 aligns its leading edge cleanly (never scrolls past left edge!)
+  sx_big = ui_vgrid_scroll_to_col vg 15 0 vw
+  rc = array i64 4
+  ui_vgrid_cell_rect vg 2 15 sx_big 0 rc
+  assert_eq rc[0] (ui_vgrid_pinned_w vg)
+
+  // Scroll down to row 25 (scrollable offset 24*25=600..625pt) into 200pt body -> sy = 425pt
+  sy = ui_vgrid_scroll_to_row vg 25 0 vh
+  assert_eq sy (ui_pt 425)
+  assert_eq (ui_vgrid_scroll_to_row vg 25 sy vh) sy
+  sy2 = ui_vgrid_scroll_to_row vg 3 sy vh
+  assert_eq sy2 (ui_pt 50)
+end
+
+test ui_vgrid_100k_by_1k_zero_alloc_steady_state
+  // 100,000 rows x 1,000 cols = 100,000,000 virtual cells!
+  vg = ui_vgrid_new 100000 1000
+  ui_vgrid_set_header_h vg (ui_pt 32)
+  ui_vgrid_set_frozen vg 1 2
+  for r in 0..100000
+    ui_vgrid_push_row vg (ui_pt (24 + (r & 3) * 4))
+  end
+  for c in 0..1000
+    ui_vgrid_push_col vg (ui_pt (80 + (c & 7) * 12))
+  end
+
+  vw = ui_pt 1280
+  vh = ui_pt 720
+  max_sx = ui_vgrid_max_scroll_x vg vw
+  max_sy = ui_vgrid_max_scroll_y vg vh
+  assert max_sx > (ui_pt 100000)
+  assert max_sy > (ui_pt 2800000)
+
+  win = array i64 8
+  rc = array i64 4
+  hit = array i64 3
+  chk = 0
+  // 200 warm frames executing statically-proven 0-alloc `_vgrid_warm_scroll_step`
+  for f in 0..200
+    sx = (max_sx * f) / 199
+    sy = (max_sy * f) / 199
+    chk += _vgrid_warm_scroll_step vg sx sy vw vh win rc hit
+  end
+  assert chk > 0
+  // Verify exact hit at the bottom-right corner of the 100M-cell grid
+  assert_eq (ui_vgrid_hit_test vg (vw - (ui_pt 1)) (vh - (ui_pt 1)) max_sx max_sy vw vh hit) UI_VGRID_REGION_BODY
+  assert_eq hit[1] 99999
+  assert_eq hit[2] 999
+end
+
+test ui_vgrid_sw_render_deterministic_blake3
+  vg = ui_vgrid_new 128 64
+  ui_vgrid_set_header_h vg (ui_pt 28)
+  ui_vgrid_set_frozen vg 1 2
+  for r in 0..100; ui_vgrid_push_row vg (ui_pt (20 + (r % 3) * 4)); end
+  for c in 0..50; ui_vgrid_push_col vg (ui_pt (52 + (c % 4) * 12)); end
+
+  dl = ui_sw_dl_new 320 200
+  tb = bytes_new 16
+  fb1 = ui_fb_new 320 200
+  fb2 = ui_fb_new 320 200
+
+  sx = ui_pt 410
+  sy = ui_pt 615
+  _vgrid_render_sw vg sx sy 320 200 dl tb fb1
+  dig1:bytes = blake3_bytes_hex fb1.pixels
+
+  // Scroll away to bottom-right, resize a col + restore it, then scroll back -> bit-exact BLAKE3!
+  _vgrid_render_sw vg (ui_pt 2400) (ui_pt 1800) 320 200 dl tb fb2
+  dig_far:bytes = blake3_bytes_hex fb2.pixels
+  assert_eq (mem_eq (bytes_ptr dig1) (bytes_ptr dig_far) 64) 0
+
+  old_w = ui_vgrid_col_w vg 1
+  ui_vgrid_set_col_w vg 1 (old_w + (ui_pt 24))
+  _vgrid_render_sw vg sx sy 320 200 dl tb fb2
+  dig_resized:bytes = blake3_bytes_hex fb2.pixels
+  assert_eq (mem_eq (bytes_ptr dig1) (bytes_ptr dig_resized) 64) 0
+
+  ui_vgrid_set_col_w vg 1 old_w
+  _vgrid_render_sw vg sx sy 320 200 dl tb fb2
+  dig_back:bytes = blake3_bytes_hex fb2.pixels
+  assert_eq (mem_eq (bytes_ptr dig1) (bytes_ptr dig_back) 64) 1
+end

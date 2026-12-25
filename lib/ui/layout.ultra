@@ -7,6 +7,7 @@
 //   - Sizing: UI_SIZE_HUG, UI_SIZE_FIXED, UI_SIZE_FILL + min_w/max_w/min_h/max_h
 //   - Alignment: pad_t/r/b/l, gap, align (START/CENTER/END/STRETCH), justify (START/CENTER/END/BETWEEN)
 //   - Virtualized list: UiVList backed by a 1/64-pt Fenwick tree (O(log N) seek/prefix/resize/push)
+//   - Virtualized 2D grid: UiVGrid composing X & Y Fenwick trees with frozen header/rows & pinned cols
 
 use ui/core
 use ui/text/bitmap
@@ -602,4 +603,331 @@ fn ui_vlist_visible_range (vl: UiVList, scroll_y_fp: i64, view_h_fp: i64, out_ra
   out_range[0] = first
   out_range[1] = end_ex
   return end_ex - first
+end
+
+// =============================================================================
+// 2D Fenwick-Tree Virtualized Grid (`UiVGrid`, G12a, 1/64 pt fixed-point units)
+// Composes two 1/64-pt Fenwick trees (`rows` on Y, `cols` on X) with frozen
+// header row / top rows and pinned left columns; O(log R + log C), 0 B/frame.
+// =============================================================================
+
+const UI_VGRID_REGION_NONE   = 0
+const UI_VGRID_REGION_CORNER = 1 // frozen header/rows x pinned cols (fixed)
+const UI_VGRID_REGION_HEADER = 2 // frozen header/rows x scrollable cols (scrolls X)
+const UI_VGRID_REGION_PINNED = 3 // scrollable rows x pinned cols (scrolls Y)
+const UI_VGRID_REGION_BODY   = 4 // scrollable rows x scrollable cols (scrolls X & Y)
+
+struct UiVGrid
+  rows:        UiVList // Y-axis Fenwick tree (row heights in 1/64 pt)
+  cols:        UiVList // X-axis Fenwick tree (column widths in 1/64 pt)
+  header_h_fp: i64     // dedicated frozen header band height in 1/64 pt (0 = none)
+  frozen_rows: i64     // top data rows [0..frozen_rows) pinned on Y
+  pinned_cols: i64     // left columns [0..pinned_cols) pinned on X
+  overscan_r:  i64     // extra scrollable rows on each side
+  overscan_c:  i64     // extra scrollable cols on each side
+end
+
+fn ui_vgrid_new (row_cap: i64, col_cap: i64) -> UiVGrid effects(read,write,alloc)
+  vg = alloc UiVGrid
+  vg.rows        = ui_vlist_new row_cap
+  vg.cols        = ui_vlist_new col_cap
+  vg.header_h_fp = 0
+  vg.frozen_rows = 0
+  vg.pinned_cols = 0
+  vg.overscan_r  = 0
+  vg.overscan_c  = 0
+  return vg
+end
+
+fn ui_vgrid_set_header_h (vg: UiVGrid, header_h_fp: i64) -> i64 effects(write)
+  if vg == 0; return 0; end
+  h = if header_h_fp > 0 then header_h_fp else 0 end
+  vg.header_h_fp = h
+  return h
+end
+
+fn ui_vgrid_set_frozen (vg: UiVGrid, frozen_rows: i64, pinned_cols: i64) -> i64 effects(write)
+  if vg == 0; return 0; end
+  vg.frozen_rows = if frozen_rows > 0 then frozen_rows else 0 end
+  vg.pinned_cols = if pinned_cols > 0 then pinned_cols else 0 end
+  return 0
+end
+
+fn ui_vgrid_set_overscan (vg: UiVGrid, overscan_r: i64, overscan_c: i64) -> i64 effects(write)
+  if vg == 0; return 0; end
+  vg.overscan_r = if overscan_r > 0 then overscan_r else 0 end
+  vg.overscan_c = if overscan_c > 0 then overscan_c else 0 end
+  return 0
+end
+
+fn ui_vgrid_push_row (vg: UiVGrid, h_fp: i64) -> i64 effects(read,write,alloc)
+  return ui_vlist_push vg.rows h_fp
+end
+
+fn ui_vgrid_push_col (vg: UiVGrid, w_fp: i64) -> i64 effects(read,write,alloc)
+  return ui_vlist_push vg.cols w_fp
+end
+
+fn ui_vgrid_set_row_h (vg: UiVGrid, row: i64, new_h_fp: i64) -> i64 effects(read,write)
+  return ui_vlist_set_height vg.rows row new_h_fp
+end
+
+fn ui_vgrid_set_col_w (vg: UiVGrid, col: i64, new_w_fp: i64) -> i64 effects(read,write)
+  return ui_vlist_set_height vg.cols col new_w_fp
+end
+
+fn ui_vgrid_row_count (vg: UiVGrid) -> i64 effects(read); return vg.rows.count; end
+fn ui_vgrid_col_count (vg: UiVGrid) -> i64 effects(read); return vg.cols.count; end
+fn ui_vgrid_total_h (vg: UiVGrid) -> i64 effects(read); return vg.header_h_fp + vg.rows.total_h; end
+fn ui_vgrid_total_w (vg: UiVGrid) -> i64 effects(read); return vg.cols.total_h; end
+
+fn ui_vgrid_row_h (vg: UiVGrid, row: i64) -> i64 effects(read)
+  if row < 0 || row >= vg.rows.count; return 0; end
+  hv:vec = vg.rows.heights
+  return hv[row]
+end
+
+fn ui_vgrid_col_w (vg: UiVGrid, col: i64) -> i64 effects(read)
+  if col < 0 || col >= vg.cols.count; return 0; end
+  wv:vec = vg.cols.heights
+  return wv[col]
+end
+
+fn ui_vgrid_row_y (vg: UiVGrid, row: i64) -> i64 effects(read)
+  return ui_vlist_offset_of vg.rows row
+end
+
+fn ui_vgrid_col_x (vg: UiVGrid, col: i64) -> i64 effects(read)
+  return ui_vlist_offset_of vg.cols col
+end
+
+fn ui_vgrid_pinned_cols (vg: UiVGrid) -> i64 effects(read)
+  return ui_clamp_i64 vg.pinned_cols 0 vg.cols.count
+end
+
+fn ui_vgrid_frozen_rows (vg: UiVGrid) -> i64 effects(read)
+  return ui_clamp_i64 vg.frozen_rows 0 vg.rows.count
+end
+
+fn ui_vgrid_pinned_w (vg: UiVGrid) -> i64 effects(read)
+  return ui_vlist_offset_of vg.cols (ui_vgrid_pinned_cols vg)
+end
+
+fn ui_vgrid_frozen_h (vg: UiVGrid) -> i64 effects(read)
+  return vg.header_h_fp + (ui_vlist_offset_of vg.rows (ui_vgrid_frozen_rows vg))
+end
+
+fn ui_vgrid_max_scroll_x (vg: UiVGrid, view_w_fp: i64) -> i64 effects(read)
+  pw = ui_vgrid_pinned_w vg
+  bw = ui_max_i64 0 (view_w_fp - pw)
+  cw = ui_max_i64 0 (vg.cols.total_h - pw)
+  return ui_max_i64 0 (cw - bw)
+end
+
+fn ui_vgrid_max_scroll_y (vg: UiVGrid, view_h_fp: i64) -> i64 effects(read)
+  fh = ui_vlist_offset_of vg.rows (ui_vgrid_frozen_rows vg)
+  bh = ui_max_i64 0 (view_h_fp - (vg.header_h_fp + fh))
+  ch = ui_max_i64 0 (vg.rows.total_h - fh)
+  return ui_max_i64 0 (ch - bh)
+end
+
+fn ui_vgrid_clamp_scroll_x (vg: UiVGrid, scroll_x_fp: i64, view_w_fp: i64) -> i64 effects(read)
+  return ui_clamp_i64 scroll_x_fp 0 (ui_vgrid_max_scroll_x vg view_w_fp)
+end
+
+fn ui_vgrid_clamp_scroll_y (vg: UiVGrid, scroll_y_fp: i64, view_h_fp: i64) -> i64 effects(read)
+  return ui_clamp_i64 scroll_y_fp 0 (ui_vgrid_max_scroll_y vg view_h_fp)
+end
+
+// Compute visible 2D scrollable cell window in O(log R + log C) with 0 B/frame:
+//   out_win[0..1] = [r0, r1) scrollable rows (>= frozen_r)
+//   out_win[2..3] = [c0, c1) scrollable cols (>= pinned_c)
+//   out_win[4]    = frozen_r, out_win[5] = pinned_c
+//   out_win[6]    = top_fixed_h_fp (header_h + frozen_rows_h)
+//   out_win[7]    = pinned_w_fp
+// Returns visible body cell count `(r1 - r0) * (c1 - c0)`.
+fn ui_vgrid_visible_window (vg: UiVGrid, scroll_x_fp: i64, scroll_y_fp: i64, view_w_fp: i64, view_h_fp: i64, out_win: i64[]) -> i64 effects(read,write)
+  rc = vg.rows.count
+  cc = vg.cols.count
+  fr = ui_clamp_i64 vg.frozen_rows 0 rc
+  pc = ui_clamp_i64 vg.pinned_cols 0 cc
+  fh = ui_vlist_offset_of vg.rows fr
+  pw = ui_vlist_offset_of vg.cols pc
+  top_h = vg.header_h_fp + fh
+  out_win[4] = fr
+  out_win[5] = pc
+  out_win[6] = top_h
+  out_win[7] = pw
+
+  r0 = fr; r1 = fr
+  bw_h = view_h_fp - top_h
+  if rc > fr && bw_h > 0
+    sy = if scroll_y_fp > 0 then scroll_y_fp else 0 end
+    y0 = fh + sy
+    y1 = y0 + bw_h - 1
+    if y0 < vg.rows.total_h
+      r0 = ui_max_i64 fr (ui_vlist_seek vg.rows y0)
+      rl = ui_vlist_seek vg.rows y1
+      r1 = if rl < rc then (rl + 1) else rc end
+      if vg.overscan_r > 0
+        r0 = ui_max_i64 fr (r0 - vg.overscan_r)
+        r1 = ui_min_i64 rc (r1 + vg.overscan_r)
+      end
+      if r1 < r0; r1 = r0; end
+    end
+  end
+
+  c0 = pc; c1 = pc
+  bw_w = view_w_fp - pw
+  if cc > pc && bw_w > 0
+    sx = if scroll_x_fp > 0 then scroll_x_fp else 0 end
+    x0 = pw + sx
+    x1 = x0 + bw_w - 1
+    if x0 < vg.cols.total_h
+      c0 = ui_max_i64 pc (ui_vlist_seek vg.cols x0)
+      cl = ui_vlist_seek vg.cols x1
+      c1 = if cl < cc then (cl + 1) else cc end
+      if vg.overscan_c > 0
+        c0 = ui_max_i64 pc (c0 - vg.overscan_c)
+        c1 = ui_min_i64 cc (c1 + vg.overscan_c)
+      end
+      if c1 < c0; c1 = c0; end
+    end
+  end
+
+  out_win[0] = r0
+  out_win[1] = r1
+  out_win[2] = c0
+  out_win[3] = c1
+  return (r1 - r0) * (c1 - c0)
+end
+
+// Compute viewport-local cell rect `[x_fp, y_fp, w_fp, h_fp]` in O(log R + log C), 0 B/frame.
+// `row == -1` addresses the dedicated frozen header band (when `header_h_fp > 0`).
+// Returns `UI_VGRID_REGION_*` (`UI_VGRID_REGION_NONE` if out of bounds).
+fn ui_vgrid_cell_rect (vg: UiVGrid, row: i64, col: i64, scroll_x_fp: i64, scroll_y_fp: i64, out_rect: i64[]) -> i64 effects(read,write)
+  cc = vg.cols.count
+  rc = vg.rows.count
+  if col < 0 || col >= cc
+    out_rect[0] = 0; out_rect[1] = 0; out_rect[2] = 0; out_rect[3] = 0
+    return UI_VGRID_REGION_NONE
+  end
+  is_hdr_band = if row == (-1) && vg.header_h_fp > 0 then 1 else 0 end
+  if is_hdr_band == 0 && (row < 0 || row >= rc)
+    out_rect[0] = 0; out_rect[1] = 0; out_rect[2] = 0; out_rect[3] = 0
+    return UI_VGRID_REGION_NONE
+  end
+  pc = ui_clamp_i64 vg.pinned_cols 0 cc
+  fr = ui_clamp_i64 vg.frozen_rows 0 rc
+  sx = if scroll_x_fp > 0 then scroll_x_fp else 0 end
+  sy = if scroll_y_fp > 0 then scroll_y_fp else 0 end
+
+  cx = ui_vlist_offset_of vg.cols col
+  cw = ui_vgrid_col_w vg col
+  is_pin = if col < pc then 1 else 0 end
+  rx = if is_pin != 0 then cx else (cx - sx) end
+
+  ry = 0; rh = 0; is_top = 0
+  if is_hdr_band != 0
+    ry = 0; rh = vg.header_h_fp; is_top = 1
+  else
+    ry_c = ui_vlist_offset_of vg.rows row
+    rh = ui_vgrid_row_h vg row
+    if row < fr
+      ry = vg.header_h_fp + ry_c; is_top = 1
+    else
+      ry = vg.header_h_fp + ry_c - sy; is_top = 0
+    end
+  end
+
+  out_rect[0] = rx; out_rect[1] = ry; out_rect[2] = cw; out_rect[3] = rh
+  if is_top != 0 && is_pin != 0; return UI_VGRID_REGION_CORNER; end
+  if is_top != 0; return UI_VGRID_REGION_HEADER; end
+  if is_pin != 0; return UI_VGRID_REGION_PINNED; end
+  return UI_VGRID_REGION_BODY
+end
+
+// O(log R + log C) 2D hit-test respecting z-order (Corner > Header > Pinned > Body), 0 B/frame.
+// Writes `out_hit[0] = region`, `out_hit[1] = row (-1 for header band)`, `out_hit[2] = col`.
+fn ui_vgrid_hit_test (vg: UiVGrid, px_fp: i64, py_fp: i64, scroll_x_fp: i64, scroll_y_fp: i64, view_w_fp: i64, view_h_fp: i64, out_hit: i64[]) -> i64 effects(read,write)
+  out_hit[0] = UI_VGRID_REGION_NONE; out_hit[1] = -2; out_hit[2] = -2
+  cc = vg.cols.count; rc = vg.rows.count
+  if cc <= 0 || px_fp < 0 || py_fp < 0 || px_fp >= view_w_fp || py_fp >= view_h_fp
+    return UI_VGRID_REGION_NONE
+  end
+  pc = ui_clamp_i64 vg.pinned_cols 0 cc
+  fr = ui_clamp_i64 vg.frozen_rows 0 rc
+  pw = ui_vlist_offset_of vg.cols pc
+  fh = ui_vlist_offset_of vg.rows fr
+  top_h = vg.header_h_fp + fh
+  sx = if scroll_x_fp > 0 then scroll_x_fp else 0 end
+  sy = if scroll_y_fp > 0 then scroll_y_fp else 0 end
+
+  // Resolve X -> (col, is_pin)
+  col = -1; is_pin = 0
+  if px_fp < pw
+    col = ui_vlist_seek vg.cols px_fp
+    if col >= pc; return UI_VGRID_REGION_NONE; end
+    is_pin = 1
+  else
+    gx = px_fp + sx
+    if gx >= vg.cols.total_h; return UI_VGRID_REGION_NONE; end
+    col = ui_vlist_seek vg.cols gx
+    if col < pc || col >= cc; return UI_VGRID_REGION_NONE; end
+  end
+
+  // Resolve Y -> (row, is_top)
+  row = -2; is_top = 0
+  if vg.header_h_fp > 0 && py_fp < vg.header_h_fp
+    row = -1; is_top = 1
+  elif py_fp < top_h
+    gy_f = py_fp - vg.header_h_fp
+    row = ui_vlist_seek vg.rows gy_f
+    if row >= fr; return UI_VGRID_REGION_NONE; end
+    is_top = 1
+  else
+    if rc <= fr; return UI_VGRID_REGION_NONE; end
+    gy = (py_fp - vg.header_h_fp) + sy
+    if gy >= vg.rows.total_h; return UI_VGRID_REGION_NONE; end
+    row = ui_vlist_seek vg.rows gy
+    if row < fr || row >= rc; return UI_VGRID_REGION_NONE; end
+  end
+
+  reg = if is_top != 0 && is_pin != 0 then UI_VGRID_REGION_CORNER elif is_top != 0 then UI_VGRID_REGION_HEADER elif is_pin != 0 then UI_VGRID_REGION_PINNED else UI_VGRID_REGION_BODY end
+  out_hit[0] = reg; out_hit[1] = row; out_hit[2] = col
+  return reg
+end
+
+// Minimal scroll_x_fp update to bring `col` fully into the scrollable viewport (O(log C)).
+fn ui_vgrid_scroll_to_col (vg: UiVGrid, col: i64, cur_scroll_x_fp: i64, view_w_fp: i64) -> i64 effects(read)
+  pc = ui_vgrid_pinned_cols vg
+  if col < pc || col >= vg.cols.count; return ui_vgrid_clamp_scroll_x vg cur_scroll_x_fp view_w_fp; end
+  pw = ui_vgrid_pinned_w vg
+  bw = ui_max_i64 0 (view_w_fp - pw)
+  cx = (ui_vlist_offset_of vg.cols col) - pw
+  cw = ui_vgrid_col_w vg col
+  sx = ui_vgrid_clamp_scroll_x vg cur_scroll_x_fp view_w_fp
+  if cx < sx
+    sx = cx
+  elif (cx + cw) > (sx + bw)
+    sx = ui_min_i64 cx ((cx + cw) - bw)
+  end
+  return ui_vgrid_clamp_scroll_x vg sx view_w_fp
+end
+
+// Minimal scroll_y_fp update to bring `row` fully into the scrollable viewport (O(log R)).
+fn ui_vgrid_scroll_to_row (vg: UiVGrid, row: i64, cur_scroll_y_fp: i64, view_h_fp: i64) -> i64 effects(read)
+  fr = ui_vgrid_frozen_rows vg
+  if row < fr || row >= vg.rows.count; return ui_vgrid_clamp_scroll_y vg cur_scroll_y_fp view_h_fp; end
+  fh = ui_vlist_offset_of vg.rows fr
+  bh = ui_max_i64 0 (view_h_fp - (vg.header_h_fp + fh))
+  ry = (ui_vlist_offset_of vg.rows row) - fh
+  rh = ui_vgrid_row_h vg row
+  sy = ui_vgrid_clamp_scroll_y vg cur_scroll_y_fp view_h_fp
+  if ry < sy
+    sy = ry
+  elif (ry + rh) > (sy + bh)
+    sy = ui_min_i64 ry ((ry + rh) - bh)
+  end
+  return ui_vgrid_clamp_scroll_y vg sy view_h_fp
 end
