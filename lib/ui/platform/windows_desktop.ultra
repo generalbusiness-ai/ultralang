@@ -1,0 +1,537 @@
+// UltraLang UI Toolkit: Windows Desktop Services (`lib/ui/platform/windows_desktop.ultra`, RFD0033 M4 / RFD0035)
+//
+// 100% pure UltraLang dynamic PE32+ FFI (`dl_open`/`dl_sym`/`ffi_call`, zero `.c`/`.h`, `ext:0`):
+//   1. Shell Open URL & Reveal File in Explorer (`shell32.dll`: `ShellExecuteW`, safe scheme validation)
+//   2. Native Open / Save File Dialogs (`comdlg32.dll`: `GetOpenFileNameW`, `GetSaveFileNameW`)
+//      with exact Win64 152-byte `OPENFILENAMEW` C-ABI layout
+//   3. Windows Credential Manager (`advapi32.dll`: `CredWriteW`, `CredReadW`, `CredDeleteW`, `CredFree`)
+//      with exact Win64 80-byte `CREDENTIALW` C-ABI layout
+//   4. Windows Clipboard PNG (`user32.dll` + `kernel32.dll`: `RegisterClipboardFormatW("PNG")`,
+//      `OpenClipboard`/`EmptyClipboard`/`SetClipboardData`/`GetClipboardData`/`GlobalAlloc`)
+//   5. Injectable `UiWinDesktopMockOps` (`fn_ref`/`call_ind`) for deterministic headless CI tests.
+// Fails closed cleanly on non-Windows hosts (`0` / `UI_WDSK_ERR_UNAVAILABLE`).
+
+use ui/framebuffer
+use ui/inspect/png
+use ui/platform/windows
+
+const UI_WDSK_OK              = 0
+const UI_WDSK_CANCELLED       = 1
+const UI_WDSK_ERR_UNAVAILABLE = -1
+const UI_WDSK_ERR_INVALID_ARG = -2
+const UI_WDSK_ERR_FAILED      = -3
+const UI_WDSK_ERR_NOT_FOUND   = -4
+
+// ---- Win32 Shell / Dialog / Cred / Clipboard Constants ----
+const _SW_SHOWNORMAL          = 1
+const _OFN_OVERWRITEPROMPT    = 0x00000002
+const _OFN_NOCHANGEDIR        = 0x00000008
+const _OFN_FILEMUSTEXIST      = 0x00001000
+const _OFN_EXPLORER           = 0x00080000
+const _CRED_TYPE_GENERIC      = 1
+const _CRED_PERSIST_LOCAL_MCH = 2
+const _GMEM_MOVEABLE          = 0x0002
+
+// ---- Exact Win64 (x86_64 & ARM64 LLP64) C-ABI Struct Layouts ----
+
+// 152-byte `OPENFILENAMEW` (`<commdlg.h>`)
+struct(align(8), size(152)) C _WinOpenFileNameW
+  lStructSize:       u32
+  _pad0:             u32
+  hwndOwner:         i64
+  hInstance:         i64
+  lpstrFilter:       i64
+  lpstrCustomFilter: i64
+  nMaxCustFilter:    u32
+  nFilterIndex:      u32
+  lpstrFile:         i64
+  nMaxFile:          u32
+  _pad1:             u32
+  lpstrFileTitle:    i64
+  nMaxFileTitle:     u32
+  _pad2:             u32
+  lpstrInitialDir:   i64
+  lpstrTitle:        i64
+  Flags:             u32
+  nFileOffset:       u16
+  nFileExtension:    u16
+  lpstrDefExt:       i64
+  lCustData:         i64
+  lpfnHook:          i64
+  lpTemplateName:    i64
+  pvReserved:        i64
+  dwReserved:        u32
+  FlagsEx:           u32
+end
+
+comptime assert size_of(_WinOpenFileNameW) == 152 && align_of(_WinOpenFileNameW) == 8
+comptime assert offset_of(_WinOpenFileNameW, lpstrFilter) == 24
+comptime assert offset_of(_WinOpenFileNameW, lpstrFile) == 48
+comptime assert offset_of(_WinOpenFileNameW, lpstrTitle) == 88
+comptime assert offset_of(_WinOpenFileNameW, Flags) == 96
+comptime assert offset_of(_WinOpenFileNameW, lpstrDefExt) == 104
+
+// 80-byte `CREDENTIALW` (`<wincred.h>`)
+struct(align(8), size(80)) C _WinCredentialW
+  Flags:              u32
+  Type:               u32
+  TargetName:         i64
+  Comment:            i64
+  LastWritten:        u64
+  CredentialBlobSize: u32
+  _pad0:              u32
+  CredentialBlob:     i64
+  Persist:            u32
+  AttributeCount:     u32
+  Attributes:         i64
+  TargetAlias:        i64
+  UserName:           i64
+end
+
+comptime assert size_of(_WinCredentialW) == 80 && align_of(_WinCredentialW) == 8
+comptime assert offset_of(_WinCredentialW, TargetName) == 8
+comptime assert offset_of(_WinCredentialW, CredentialBlobSize) == 32
+comptime assert offset_of(_WinCredentialW, CredentialBlob) == 40
+comptime assert offset_of(_WinCredentialW, Persist) == 48
+comptime assert offset_of(_WinCredentialW, UserName) == 72
+
+// ---- Injectable Mock Ops (Headless Cross-OS Unit Testing) ----
+
+struct UiWinDesktopMockOps
+  ctx:            i64
+  fn_shell_exec:  i64 // (ctx, target:bytes, params:bytes) -> rc (>32 ok)
+  fn_file_dlg:    i64 // (ctx, is_save, title:bytes, out_path:bytes) -> status (0 ok, 1 cancel)
+  fn_cred_set:    i64 // (ctx, target:bytes, sec:bytes) -> status (0 ok)
+  fn_cred_get:    i64 // (ctx, target:bytes, out_sec:bytes) -> status (0 ok, -4 not found)
+  fn_cred_del:    i64 // (ctx, target:bytes) -> status (0 ok, -4 not found)
+  fn_clip_set:    i64 // (ctx, png:bytes) -> status (0 ok)
+  fn_clip_get:    i64 // (ctx, out_png:bytes) -> status (0 ok, -4 empty)
+end
+
+struct UiWinDesktopCtx
+  h_shell32:      i64
+  h_comdlg32:     i64
+  h_advapi32:     i64
+  h_user32:       i64
+  h_kernel32:     i64
+  mock_ops:       UiWinDesktopMockOps
+  fn_ShellExecW:  i64
+  fn_GetOpenFNW:  i64
+  fn_GetSaveFNW:  i64
+  fn_CredWriteW:  i64
+  fn_CredReadW:   i64
+  fn_CredDeleteW: i64
+  fn_CredFree:    i64
+  fn_RegClipFmtW: i64
+  fn_OpenClip:    i64
+  fn_EmptyClip:   i64
+  fn_SetClipData: i64
+  fn_GetClipData: i64
+  fn_CloseClip:   i64
+  fn_GlobalAlloc: i64
+  fn_GlobalLock:  i64
+  fn_GlobalUnlk:  i64
+  fn_GlobalSize:  i64
+  fn_GlobalFree:  i64
+  clip_fmt_png:   i64
+end
+
+// ---- Pure Helpers ----
+
+fn __uwd_to_w16 (p:i64, n:i64) -> bytes effects(read,write,alloc)
+  cap = ((if n > 0 then n else 0 end) * 2) + 8
+  b = bytes_new cap
+  for i in 0..cap; bytes_push_u8 b 0; end
+  if p != 0 && n > 0
+    nu = ui_win_utf8_to_utf16le p n (bytes_ptr b) cap
+    if nu < 0; return 0; end
+  end
+  return b
+end
+
+fn __uwd_has_ctrl (p:i64, n:i64) -> i64 effects(read)
+  if p == 0 || n <= 0; return 1; end
+  for i in 0..n
+    ch = ptr_read_u8 p i
+    if ch == 0 || ch == 10 || ch == 13; return 1; end
+  end
+  return 0
+end
+
+// Validate external URL scheme (accepts https://, http://, mailto: only; fail-closed on others).
+fn ui_win_desktop_url_allowed (url_p:i64, url_l:i64) -> i64 effects(read)
+  if url_p == 0 || url_l < 8; return 0; end
+  if (__uwd_has_ctrl url_p url_l) != 0; return 0; end
+  if url_l >= 8 && (mem_eq url_p "https://" 8) != 0; return 1; end
+  if url_l >= 7 && (mem_eq url_p "http://" 7) != 0; return 1; end
+  if url_l >= 8 && (mem_eq url_p "mailto:" 7) != 0; return 1; end
+  return 0
+end
+
+// Build a canonical Windows Credential Manager target name: "UltraLang:<service>/<account>".
+fn ui_win_cred_target_name (svc_p:i64, svc_l:i64, acc_p:i64, acc_l:i64, out_utf8:bytes) -> i64 effects(read,write,alloc)
+  if out_utf8 == 0 || svc_p == 0 || svc_l <= 0 || acc_p == 0 || acc_l <= 0; return UI_WDSK_ERR_INVALID_ARG; end
+  if (__uwd_has_ctrl svc_p svc_l) != 0 || (__uwd_has_ctrl acc_p acc_l) != 0; return UI_WDSK_ERR_INVALID_ARG; end
+  bytes_clear out_utf8
+  bytes_push out_utf8 "UltraLang:"
+  bytes_push out_utf8 svc_p svc_l
+  bytes_push_u8 out_utf8 47 // '/'
+  bytes_push out_utf8 acc_p acc_l
+  return UI_WDSK_OK
+end
+
+// Build a double-NUL-terminated UTF-16LE OPENFILENAMEW filter buffer:
+//   "<desc>\0<pat>\0All Files\0*.*\0\0" (or "All Files\0*.*\0\0" if desc/pat empty).
+fn ui_win_desktop_build_filter_w16 (desc_p:i64, desc_l:i64, pat_p:i64, pat_l:i64, out_w16:bytes) -> i64 effects(read,write,alloc)
+  if out_w16 == 0; return UI_WDSK_ERR_INVALID_ARG; end
+  bytes_clear out_w16
+  if desc_p != 0 && desc_l > 0 && pat_p != 0 && pat_l > 0
+    d16:bytes = __uwd_to_w16 desc_p desc_l
+    p16:bytes = __uwd_to_w16 pat_p pat_l
+    if d16 == 0 || p16 == 0; return UI_WDSK_ERR_INVALID_ARG; end
+    du = 0
+    while (ptr_read_u16 (bytes_ptr d16) (du * 2)) != 0; du += 1; end
+    bytes_push out_w16 (bytes_ptr d16) ((du + 1) * 2)
+    pu = 0
+    while (ptr_read_u16 (bytes_ptr p16) (pu * 2)) != 0; pu += 1; end
+    bytes_push out_w16 (bytes_ptr p16) ((pu + 1) * 2)
+  end
+  a1:bytes = __uwd_to_w16 "All Files" 9
+  a2:bytes = __uwd_to_w16 "*.*" 3
+  bytes_push out_w16 (bytes_ptr a1) (10 * 2)
+  bytes_push out_w16 (bytes_ptr a2) (4 * 2)
+  // Final extra NUL terminator (double-NUL)
+  bytes_push_u8 out_w16 0
+  bytes_push_u8 out_w16 0
+  return UI_WDSK_OK
+end
+
+// ---- Lifecycle ----
+
+fn ui_win_desktop_open_with_ops (ops:UiWinDesktopMockOps) -> UiWinDesktopCtx effects(read,write,alloc)
+  if ops == 0; return 0; end
+  c = alloc UiWinDesktopCtx
+  c.mock_ops = ops
+  return c
+end
+
+fn ui_win_desktop_open () -> UiWinDesktopCtx effects(read,write,alloc,io)
+  if (ui_win_available) == 0; return 0; end
+  c = alloc UiWinDesktopCtx
+  c.h_shell32  = dl_open "shell32.dll"
+  c.h_comdlg32 = dl_open "comdlg32.dll"
+  c.h_advapi32 = dl_open "advapi32.dll"
+  c.h_user32   = dl_open "user32.dll"
+  c.h_kernel32 = dl_open "kernel32.dll"
+  if c.h_shell32 != 0
+    c.fn_ShellExecW = dl_sym c.h_shell32 "ShellExecuteW"
+  end
+  if c.h_comdlg32 != 0
+    c.fn_GetOpenFNW = dl_sym c.h_comdlg32 "GetOpenFileNameW"
+    c.fn_GetSaveFNW = dl_sym c.h_comdlg32 "GetSaveFileNameW"
+  end
+  if c.h_advapi32 != 0
+    c.fn_CredWriteW  = dl_sym c.h_advapi32 "CredWriteW"
+    c.fn_CredReadW   = dl_sym c.h_advapi32 "CredReadW"
+    c.fn_CredDeleteW = dl_sym c.h_advapi32 "CredDeleteW"
+    c.fn_CredFree    = dl_sym c.h_advapi32 "CredFree"
+  end
+  if c.h_user32 != 0
+    c.fn_RegClipFmtW = dl_sym c.h_user32 "RegisterClipboardFormatW"
+    c.fn_OpenClip    = dl_sym c.h_user32 "OpenClipboard"
+    c.fn_EmptyClip   = dl_sym c.h_user32 "EmptyClipboard"
+    c.fn_SetClipData = dl_sym c.h_user32 "SetClipboardData"
+    c.fn_GetClipData = dl_sym c.h_user32 "GetClipboardData"
+    c.fn_CloseClip   = dl_sym c.h_user32 "CloseClipboard"
+  end
+  if c.h_kernel32 != 0
+    c.fn_GlobalAlloc = dl_sym c.h_kernel32 "GlobalAlloc"
+    c.fn_GlobalLock  = dl_sym c.h_kernel32 "GlobalLock"
+    c.fn_GlobalUnlk  = dl_sym c.h_kernel32 "GlobalUnlock"
+    c.fn_GlobalSize  = dl_sym c.h_kernel32 "GlobalSize"
+    c.fn_GlobalFree  = dl_sym c.h_kernel32 "GlobalFree"
+  end
+  if c.fn_RegClipFmtW != 0
+    png_w16:bytes = __uwd_to_w16 "PNG" 3
+    if png_w16 != 0
+      c.clip_fmt_png = (ffi_call(c.fn_RegClipFmtW, (bytes_ptr png_w16))) & 0xFFFFFFFF
+    end
+  end
+  return c
+end
+
+fn ui_win_desktop_close (c:UiWinDesktopCtx) -> i64 effects(read,write,alloc,io)
+  if c == 0; return 0; end
+  if c.h_shell32  != 0; dl_close c.h_shell32;  c.h_shell32  = 0; end
+  if c.h_comdlg32 != 0; dl_close c.h_comdlg32; c.h_comdlg32 = 0; end
+  if c.h_advapi32 != 0; dl_close c.h_advapi32; c.h_advapi32 = 0; end
+  if c.h_user32   != 0; dl_close c.h_user32;   c.h_user32   = 0; end
+  if c.h_kernel32 != 0; dl_close c.h_kernel32; c.h_kernel32 = 0; end
+  return 0
+end
+
+// =============================================================================
+// 1. Open URL & Reveal File in Explorer (`shell32!ShellExecuteW`)
+// =============================================================================
+
+fn ui_win_desktop_open_url (c:UiWinDesktopCtx, url_p:i64, url_l:i64) -> i64 effects(read,write,alloc,io)
+  if c == 0; return UI_WDSK_ERR_UNAVAILABLE; end
+  if (ui_win_desktop_url_allowed url_p url_l) == 0; return UI_WDSK_ERR_INVALID_ARG; end
+  ops:UiWinDesktopMockOps = c.mock_ops
+  if ops != 0
+    if ops.fn_shell_exec == 0; return UI_WDSK_OK; end
+    tb = bytes_new url_l; bytes_push tb url_p url_l
+    r = call_ind ops.fn_shell_exec ops.ctx tb 0
+    return if r > 32 then UI_WDSK_OK else UI_WDSK_ERR_FAILED end
+  end
+  if c.fn_ShellExecW == 0; return UI_WDSK_ERR_UNAVAILABLE; end
+  v16:bytes = __uwd_to_w16 "open" 4
+  u16:bytes = __uwd_to_w16 url_p url_l
+  if v16 == 0 || u16 == 0; return UI_WDSK_ERR_INVALID_ARG; end
+  rc = ffi_call(c.fn_ShellExecW, 0, (bytes_ptr v16), (bytes_ptr u16), 0, 0, _SW_SHOWNORMAL)
+  return if rc > 32 then UI_WDSK_OK else UI_WDSK_ERR_FAILED end
+end
+
+fn ui_win_desktop_reveal_file (c:UiWinDesktopCtx, path_p:i64, path_l:i64) -> i64 effects(read,write,alloc,io)
+  if c == 0; return UI_WDSK_ERR_UNAVAILABLE; end
+  if path_p == 0 || path_l <= 0 || (__uwd_has_ctrl path_p path_l) != 0; return UI_WDSK_ERR_INVALID_ARG; end
+  for i in 0..path_l
+    if (ptr_read_u8 path_p i) == 34; return UI_WDSK_ERR_INVALID_ARG; end // reject embedded '"'
+  end
+  params = bytes_new (path_l + 12)
+  bytes_push params "/select,\""
+  bytes_push params path_p path_l
+  bytes_push_u8 params 34
+  ops:UiWinDesktopMockOps = c.mock_ops
+  if ops != 0
+    if ops.fn_shell_exec == 0; return UI_WDSK_OK; end
+    eb = bytes_new 16; bytes_push eb "explorer.exe"
+    r = call_ind ops.fn_shell_exec ops.ctx eb params
+    return if r > 32 then UI_WDSK_OK else UI_WDSK_ERR_FAILED end
+  end
+  if c.fn_ShellExecW == 0; return UI_WDSK_ERR_UNAVAILABLE; end
+  v16:bytes = __uwd_to_w16 "open" 4
+  e16:bytes = __uwd_to_w16 "explorer.exe" 12
+  p16:bytes = __uwd_to_w16 (bytes_ptr params) (bytes_len params)
+  if v16 == 0 || e16 == 0 || p16 == 0; return UI_WDSK_ERR_INVALID_ARG; end
+  rc = ffi_call(c.fn_ShellExecW, 0, (bytes_ptr v16), (bytes_ptr e16), (bytes_ptr p16), 0, _SW_SHOWNORMAL)
+  return if rc > 32 then UI_WDSK_OK else UI_WDSK_ERR_FAILED end
+end
+
+// =============================================================================
+// 2. Native Open / Save File Dialogs (`comdlg32!GetOpenFileNameW` / `GetSaveFileNameW`)
+// =============================================================================
+
+fn __uwd_file_dialog (c:UiWinDesktopCtx, is_save:i64, hwnd:i64, title_p:i64, title_l:i64, desc_p:i64, desc_l:i64, pat_p:i64, pat_l:i64, def_p:i64, def_l:i64, out_path:bytes) -> i64 effects(read,write,alloc,io)
+  if c == 0 || out_path == 0; return UI_WDSK_ERR_INVALID_ARG; end
+  bytes_clear out_path
+  ops:UiWinDesktopMockOps = c.mock_ops
+  if ops != 0
+    if ops.fn_file_dlg == 0; return UI_WDSK_CANCELLED; end
+    tb = bytes_new (if title_l > 0 then title_l else 4 end)
+    if title_p != 0 && title_l > 0; bytes_push tb title_p title_l; end
+    return call_ind ops.fn_file_dlg ops.ctx is_save tb out_path
+  end
+  fn_dlg = if is_save != 0 then c.fn_GetSaveFNW else c.fn_GetOpenFNW end
+  if fn_dlg == 0; return UI_WDSK_ERR_UNAVAILABLE; end
+
+  flt16 = bytes_new 256
+  if (ui_win_desktop_build_filter_w16 desc_p desc_l pat_p pat_l flt16) != UI_WDSK_OK
+    return UI_WDSK_ERR_INVALID_ARG
+  end
+  t16:bytes = if title_p != 0 && title_l > 0 then (__uwd_to_w16 title_p title_l) else 0 end
+  file_buf = bytes_new 2048 // 1024 UTF-16 code units
+  for i in 0..2048; bytes_push_u8 file_buf 0; end
+  if def_p != 0 && def_l > 0
+    _ = ui_win_utf8_to_utf16le def_p def_l (bytes_ptr file_buf) 2046
+  end
+
+  ofn = bytes_new 152
+  for i in 0..152; bytes_push_u8 ofn 0; end
+  op = bytes_ptr ofn
+  ptr_write_u32 op 0 152
+  ptr_write_i64 op 8 hwnd
+  ptr_write_i64 op 24 (bytes_ptr flt16)
+  ptr_write_u32 op 44 1
+  ptr_write_i64 op 48 (bytes_ptr file_buf)
+  ptr_write_u32 op 56 1024
+  if t16 != 0; ptr_write_i64 op 88 (bytes_ptr t16); end
+  flags = _OFN_EXPLORER | _OFN_NOCHANGEDIR | (if is_save != 0 then _OFN_OVERWRITEPROMPT else _OFN_FILEMUSTEXIST end)
+  ptr_write_u32 op 96 flags
+
+  ok = (ffi_call(fn_dlg, op)) & 0xFFFFFFFF
+  if ok == 0; return UI_WDSK_CANCELLED; end
+  tmp = bytes_new 3072
+  for i in 0..3072; bytes_push_u8 tmp 0; end
+  nb = ui_win_utf16le_to_utf8 (bytes_ptr file_buf) 1024 (bytes_ptr tmp) 3072
+  if nb < 0; return UI_WDSK_ERR_FAILED; end
+  if nb > 0; bytes_push out_path (bytes_ptr tmp) nb; end
+  return UI_WDSK_OK
+end
+
+fn ui_win_desktop_open_file_dialog (c:UiWinDesktopCtx, hwnd:i64, title_p:i64, title_l:i64, desc_p:i64, desc_l:i64, pat_p:i64, pat_l:i64, out_path:bytes) -> i64 effects(read,write,alloc,io)
+  return __uwd_file_dialog c 0 hwnd title_p title_l desc_p desc_l pat_p pat_l 0 0 out_path
+end
+
+fn ui_win_desktop_save_file_dialog (c:UiWinDesktopCtx, hwnd:i64, title_p:i64, title_l:i64, desc_p:i64, desc_l:i64, pat_p:i64, pat_l:i64, def_p:i64, def_l:i64, out_path:bytes) -> i64 effects(read,write,alloc,io)
+  return __uwd_file_dialog c 1 hwnd title_p title_l desc_p desc_l pat_p pat_l def_p def_l out_path
+end
+
+// =============================================================================
+// 3. Windows Credential Manager (`advapi32!CredWriteW` / `CredReadW` / `CredDeleteW`)
+// =============================================================================
+
+fn ui_win_cred_set (c:UiWinDesktopCtx, svc_p:i64, svc_l:i64, acc_p:i64, acc_l:i64, sec_p:i64, sec_l:i64) -> i64 effects(read,write,alloc,io)
+  if c == 0; return UI_WDSK_ERR_UNAVAILABLE; end
+  if sec_p == 0 || sec_l < 0 || sec_l > 512; return UI_WDSK_ERR_INVALID_ARG; end
+  tgt = bytes_new 128
+  if (ui_win_cred_target_name svc_p svc_l acc_p acc_l tgt) != UI_WDSK_OK; return UI_WDSK_ERR_INVALID_ARG; end
+
+  ops:UiWinDesktopMockOps = c.mock_ops
+  if ops != 0
+    if ops.fn_cred_set == 0; return UI_WDSK_OK; end
+    sb = bytes_new (if sec_l > 0 then sec_l else 4 end)
+    if sec_l > 0; bytes_push sb sec_p sec_l; end
+    return call_ind ops.fn_cred_set ops.ctx tgt sb
+  end
+  if c.fn_CredWriteW == 0; return UI_WDSK_ERR_UNAVAILABLE; end
+
+  t16:bytes = __uwd_to_w16 (bytes_ptr tgt) (bytes_len tgt)
+  u16:bytes = __uwd_to_w16 acc_p acc_l
+  if t16 == 0 || u16 == 0; return UI_WDSK_ERR_INVALID_ARG; end
+
+  cbuf = bytes_new 80
+  for i in 0..80; bytes_push_u8 cbuf 0; end
+  cp = bytes_ptr cbuf
+  ptr_write_u32 cp 4 _CRED_TYPE_GENERIC
+  ptr_write_i64 cp 8 (bytes_ptr t16)
+  ptr_write_u32 cp 32 sec_l
+  ptr_write_i64 cp 40 (if sec_l > 0 then sec_p else 0 end)
+  ptr_write_u32 cp 48 _CRED_PERSIST_LOCAL_MCH
+  ptr_write_i64 cp 72 (bytes_ptr u16)
+
+  ok = (ffi_call(c.fn_CredWriteW, cp, 0)) & 0xFFFFFFFF
+  return if ok != 0 then UI_WDSK_OK else UI_WDSK_ERR_FAILED end
+end
+
+fn ui_win_cred_get (c:UiWinDesktopCtx, svc_p:i64, svc_l:i64, acc_p:i64, acc_l:i64, out_sec:bytes) -> i64 effects(read,write,alloc,io)
+  if c == 0 || out_sec == 0; return UI_WDSK_ERR_INVALID_ARG; end
+  bytes_clear out_sec
+  tgt = bytes_new 128
+  if (ui_win_cred_target_name svc_p svc_l acc_p acc_l tgt) != UI_WDSK_OK; return UI_WDSK_ERR_INVALID_ARG; end
+
+  ops:UiWinDesktopMockOps = c.mock_ops
+  if ops != 0
+    if ops.fn_cred_get == 0; return UI_WDSK_ERR_NOT_FOUND; end
+    return call_ind ops.fn_cred_get ops.ctx tgt out_sec
+  end
+  if c.fn_CredReadW == 0 || c.fn_CredFree == 0; return UI_WDSK_ERR_UNAVAILABLE; end
+
+  t16:bytes = __uwd_to_w16 (bytes_ptr tgt) (bytes_len tgt)
+  if t16 == 0; return UI_WDSK_ERR_INVALID_ARG; end
+  pcred_out = array i64 1
+  pcred_out[0] = 0
+  ok = (ffi_call(c.fn_CredReadW, (bytes_ptr t16), _CRED_TYPE_GENERIC, 0, pcred_out)) & 0xFFFFFFFF
+  if ok == 0 || pcred_out[0] == 0; return UI_WDSK_ERR_NOT_FOUND; end
+  pcred = pcred_out[0]
+  bsz = (ptr_read_u32 pcred 32) & 0xFFFFFFFF
+  bptr = ptr_read_i64 pcred 40
+  if bsz > 0 && bptr != 0
+    bytes_push out_sec bptr bsz
+  end
+  _ = ffi_call(c.fn_CredFree, pcred)
+  return UI_WDSK_OK
+end
+
+fn ui_win_cred_delete (c:UiWinDesktopCtx, svc_p:i64, svc_l:i64, acc_p:i64, acc_l:i64) -> i64 effects(read,write,alloc,io)
+  if c == 0; return UI_WDSK_ERR_UNAVAILABLE; end
+  tgt = bytes_new 128
+  if (ui_win_cred_target_name svc_p svc_l acc_p acc_l tgt) != UI_WDSK_OK; return UI_WDSK_ERR_INVALID_ARG; end
+
+  ops:UiWinDesktopMockOps = c.mock_ops
+  if ops != 0
+    if ops.fn_cred_del == 0; return UI_WDSK_ERR_NOT_FOUND; end
+    return call_ind ops.fn_cred_del ops.ctx tgt
+  end
+  if c.fn_CredDeleteW == 0; return UI_WDSK_ERR_UNAVAILABLE; end
+
+  t16:bytes = __uwd_to_w16 (bytes_ptr tgt) (bytes_len tgt)
+  if t16 == 0; return UI_WDSK_ERR_INVALID_ARG; end
+  ok = (ffi_call(c.fn_CredDeleteW, (bytes_ptr t16), _CRED_TYPE_GENERIC, 0)) & 0xFFFFFFFF
+  return if ok != 0 then UI_WDSK_OK else UI_WDSK_ERR_NOT_FOUND end
+end
+
+// =============================================================================
+// 4. Windows Clipboard PNG (`RegisterClipboardFormatW("PNG")` + `GlobalAlloc`)
+// =============================================================================
+
+fn ui_win_clipboard_set_png (c:UiWinDesktopCtx, png_b:bytes) -> i64 effects(read,write,alloc,io)
+  if c == 0 || png_b == 0 || (bytes_len png_b) < 24; return UI_WDSK_ERR_INVALID_ARG; end
+  if (png_b[0] & 255) != 137 || (png_b[1] & 255) != 80 || (png_b[2] & 255) != 78 || (png_b[3] & 255) != 71
+    return UI_WDSK_ERR_INVALID_ARG
+  end
+  ops:UiWinDesktopMockOps = c.mock_ops
+  if ops != 0
+    if ops.fn_clip_set == 0; return UI_WDSK_OK; end
+    return call_ind ops.fn_clip_set ops.ctx png_b
+  end
+  if c.clip_fmt_png == 0 || c.fn_OpenClip == 0 || c.fn_GlobalAlloc == 0; return UI_WDSK_ERR_UNAVAILABLE; end
+
+  n = bytes_len png_b
+  hmem = ffi_call(c.fn_GlobalAlloc, _GMEM_MOVEABLE, n)
+  if hmem == 0; return UI_WDSK_ERR_FAILED; end
+  dst = ffi_call(c.fn_GlobalLock, hmem)
+  if dst == 0
+    _ = ffi_call(c.fn_GlobalFree, hmem)
+    return UI_WDSK_ERR_FAILED
+  end
+  mem_copy dst (bytes_ptr png_b) n
+  _ = ffi_call(c.fn_GlobalUnlk, hmem)
+
+  if ((ffi_call(c.fn_OpenClip, 0)) & 0xFFFFFFFF) == 0
+    _ = ffi_call(c.fn_GlobalFree, hmem)
+    return UI_WDSK_ERR_FAILED
+  end
+  _ = ffi_call(c.fn_EmptyClip)
+  res = ffi_call(c.fn_SetClipData, c.clip_fmt_png, hmem)
+  _ = ffi_call(c.fn_CloseClip)
+  if res == 0
+    _ = ffi_call(c.fn_GlobalFree, hmem)
+    return UI_WDSK_ERR_FAILED
+  end
+  return UI_WDSK_OK
+end
+
+fn ui_win_clipboard_get_png (c:UiWinDesktopCtx, out_png:bytes) -> i64 effects(read,write,alloc,io)
+  if c == 0 || out_png == 0; return UI_WDSK_ERR_INVALID_ARG; end
+  bytes_clear out_png
+  ops:UiWinDesktopMockOps = c.mock_ops
+  if ops != 0
+    if ops.fn_clip_get == 0; return UI_WDSK_ERR_NOT_FOUND; end
+    return call_ind ops.fn_clip_get ops.ctx out_png
+  end
+  if c.clip_fmt_png == 0 || c.fn_OpenClip == 0 || c.fn_GlobalLock == 0; return UI_WDSK_ERR_UNAVAILABLE; end
+
+  if ((ffi_call(c.fn_OpenClip, 0)) & 0xFFFFFFFF) == 0; return UI_WDSK_ERR_FAILED; end
+  hmem = ffi_call(c.fn_GetClipData, c.clip_fmt_png)
+  rc = UI_WDSK_ERR_NOT_FOUND
+  if hmem != 0
+    sz = ffi_call(c.fn_GlobalSize, hmem)
+    src = ffi_call(c.fn_GlobalLock, hmem)
+    if src != 0 && sz > 0
+      bytes_push out_png src sz
+      rc = UI_WDSK_OK
+    end
+    if src != 0; _ = ffi_call(c.fn_GlobalUnlk, hmem); end
+  end
+  _ = ffi_call(c.fn_CloseClip)
+  return rc
+end
+
+// Convenience: encode a `UiFramebuffer` to PNG and place it onto the Windows clipboard.
+fn ui_win_clipboard_set_fb_png (c:UiWinDesktopCtx, fb:UiFramebuffer) -> i64 effects(read,write,alloc,io,trap)
+  if c == 0 || fb == 0; return UI_WDSK_ERR_INVALID_ARG; end
+  png = bytes_new 4096
+  ui_png_encode_fb fb png
+  return ui_win_clipboard_set_png c png
+end

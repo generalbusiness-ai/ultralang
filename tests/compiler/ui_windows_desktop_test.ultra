@@ -1,0 +1,199 @@
+// UltraLang UI Toolkit: Windows Desktop Services Tests (`tests/compiler/ui_windows_desktop_test.ultra`)
+//
+// Headless & CI safe on all hosts (macOS, Linux, Windows):
+//   - Win64 C-ABI layout verification (`OPENFILENAMEW == 152 B`, `CREDENTIALW == 80 B`)
+//   - Fail-closed behavior on non-Windows hosts (`ui_win_desktop_open == 0`, null guards)
+//   - URL scheme allowlist, Explorer `/select,"..."` quote-injection guard, UTF-16LE double-NUL filters
+//   - Injectable `UiWinDesktopMockOps` round-trip for open_url, reveal_file, open/save dialogs,
+//     Credential Manager CRUD, and Clipboard PNG encode/decode pixel parity.
+
+use ui/framebuffer
+use ui/inspect/png
+use ui/platform/windows
+use ui/platform/windows_desktop
+
+struct _WinDeskMockState
+  last_target: bytes
+  last_params: bytes
+  cred_key:    bytes
+  cred_val:    bytes
+  has_cred:    i64
+  clip_png:    bytes
+  dlg_cancel:  i64
+end
+
+fn _mock_shell_exec (ctx:i64, tgt:bytes, par:bytes) -> i64 effects(read,write,alloc)
+  st:_WinDeskMockState = ctx
+  bytes_clear st.last_target
+  if tgt != 0 && (bytes_len tgt) > 0; bytes_push st.last_target (bytes_ptr tgt) (bytes_len tgt); end
+  bytes_clear st.last_params
+  if par != 0 && (bytes_len par) > 0; bytes_push st.last_params (bytes_ptr par) (bytes_len par); end
+  return 42
+end
+
+fn _mock_file_dlg (ctx:i64, is_save:i64, title:bytes, out_p:bytes) -> i64 effects(read,write,alloc)
+  st:_WinDeskMockState = ctx
+  if st.dlg_cancel != 0; return UI_WDSK_CANCELLED; end
+  if is_save != 0
+    bytes_push out_p "C:\\Users\\demo\\saved.png"
+  else
+    bytes_push out_p "C:\\Users\\demo\\opened.png"
+  end
+  return UI_WDSK_OK
+end
+
+fn _mock_cred_set (ctx:i64, tgt:bytes, sec:bytes) -> i64 effects(read,write,alloc)
+  st:_WinDeskMockState = ctx
+  bytes_clear st.cred_key
+  bytes_push st.cred_key (bytes_ptr tgt) (bytes_len tgt)
+  bytes_clear st.cred_val
+  if sec != 0 && (bytes_len sec) > 0; bytes_push st.cred_val (bytes_ptr sec) (bytes_len sec); end
+  st.has_cred = 1
+  return UI_WDSK_OK
+end
+
+fn _mock_cred_get (ctx:i64, tgt:bytes, out_s:bytes) -> i64 effects(read,write,alloc)
+  st:_WinDeskMockState = ctx
+  if st.has_cred == 0 || (bytes_len st.cred_key) != (bytes_len tgt) || (mem_eq (bytes_ptr st.cred_key) (bytes_ptr tgt) (bytes_len tgt)) == 0
+    return UI_WDSK_ERR_NOT_FOUND
+  end
+  bytes_push out_s (bytes_ptr st.cred_val) (bytes_len st.cred_val)
+  return UI_WDSK_OK
+end
+
+fn _mock_cred_del (ctx:i64, tgt:bytes) -> i64 effects(read,write,alloc)
+  st:_WinDeskMockState = ctx
+  if st.has_cred == 0 || (bytes_len st.cred_key) != (bytes_len tgt) || (mem_eq (bytes_ptr st.cred_key) (bytes_ptr tgt) (bytes_len tgt)) == 0
+    return UI_WDSK_ERR_NOT_FOUND
+  end
+  st.has_cred = 0
+  bytes_clear st.cred_val
+  return UI_WDSK_OK
+end
+
+fn _mock_clip_set (ctx:i64, png:bytes) -> i64 effects(read,write,alloc)
+  st:_WinDeskMockState = ctx
+  bytes_clear st.clip_png
+  bytes_push st.clip_png (bytes_ptr png) (bytes_len png)
+  return UI_WDSK_OK
+end
+
+fn _mock_clip_get (ctx:i64, out_p:bytes) -> i64 effects(read,write,alloc)
+  st:_WinDeskMockState = ctx
+  if (bytes_len st.clip_png) == 0; return UI_WDSK_ERR_NOT_FOUND; end
+  bytes_push out_p (bytes_ptr st.clip_png) (bytes_len st.clip_png)
+  return UI_WDSK_OK
+end
+
+test ui_windows_desktop_abi_guards_and_filters
+  // 1. Non-Windows fail-closed & null-context guards
+  if (ui_win_available) == 0
+    assert_eq (ui_win_desktop_open) 0
+  end
+  assert_eq (ui_win_desktop_open_url 0 "https://ultra.leostera.dev" 26) UI_WDSK_ERR_UNAVAILABLE
+  assert_eq (ui_win_desktop_reveal_file 0 "C:\\a.txt" 8) UI_WDSK_ERR_UNAVAILABLE
+  assert_eq (ui_win_cred_set 0 "svc" 3 "acc" 3 "sec" 3) UI_WDSK_ERR_UNAVAILABLE
+
+  // 2. URL scheme allowlist (security fail-closed)
+  assert_eq (ui_win_desktop_url_allowed "https://ultra.leostera.dev" 26) 1
+  assert_eq (ui_win_desktop_url_allowed "http://localhost:8080" 21) 1
+  assert_eq (ui_win_desktop_url_allowed "mailto:hi@example.com" 21) 1
+  assert_eq (ui_win_desktop_url_allowed "javascript:alert(1)" 19) 0
+  assert_eq (ui_win_desktop_url_allowed "file:///C:/Windows/cmd.exe" 26) 0
+  assert_eq (ui_win_desktop_url_allowed "https://a.com\r\nbad" 18) 0
+
+  // 3. Canonical Credential Manager target name
+  tgt = bytes_new 64
+  assert_eq (ui_win_cred_target_name "UltraApp" 8 "leostera" 8 tgt) UI_WDSK_OK
+  assert_eq (bytes_len tgt) 27
+  assert (mem_eq (bytes_ptr tgt) "UltraLang:UltraApp/leostera" 27) != 0
+  assert_eq (ui_win_cred_target_name "" 0 "acc" 3 tgt) UI_WDSK_ERR_INVALID_ARG
+  assert_eq (ui_win_cred_target_name "a\nb" 3 "acc" 3 tgt) UI_WDSK_ERR_INVALID_ARG
+
+  // 4. Double-NUL UTF-16LE OPENFILENAMEW filter buffer
+  flt = bytes_new 128
+  assert_eq (ui_win_desktop_build_filter_w16 "PNG Images" 10 "*.png" 5 flt) UI_WDSK_OK
+  // "PNG Images\0" (11) + "*.png\0" (6) + "All Files\0" (10) + "*.*\0" (4) + "\0" (1) = 32 UTF-16 units = 64 bytes
+  assert_eq (bytes_len flt) 64
+  fp = bytes_ptr flt
+  assert_eq (ptr_read_u16 fp 0) 80   // 'P'
+  assert_eq (ptr_read_u16 fp 20) 0   // NUL after "PNG Images"
+  assert_eq (ptr_read_u16 fp 22) 42  // '*'
+  assert_eq (ptr_read_u16 fp 32) 0   // NUL after "*.png"
+  assert_eq (ptr_read_u16 fp 60) 0   // NUL after "*.*"
+  assert_eq (ptr_read_u16 fp 62) 0   // final double-NUL
+end
+
+test ui_windows_desktop_mock_services_roundtrip
+  st = alloc _WinDeskMockState
+  st.last_target = bytes_new 64
+  st.last_params = bytes_new 64
+  st.cred_key    = bytes_new 64
+  st.cred_val    = bytes_new 64
+  st.clip_png    = bytes_new 4096
+
+  ops = alloc UiWinDesktopMockOps
+  ops.ctx           = st
+  ops.fn_shell_exec = fn_ref _mock_shell_exec
+  ops.fn_file_dlg   = fn_ref _mock_file_dlg
+  ops.fn_cred_set   = fn_ref _mock_cred_set
+  ops.fn_cred_get   = fn_ref _mock_cred_get
+  ops.fn_cred_del   = fn_ref _mock_cred_del
+  ops.fn_clip_set   = fn_ref _mock_clip_set
+  ops.fn_clip_get   = fn_ref _mock_clip_get
+
+  c:UiWinDesktopCtx = ui_win_desktop_open_with_ops ops
+  assert c != 0
+
+  // 1. Open URL & reveal file + reject quote injection
+  assert_eq (ui_win_desktop_open_url c "https://ultra.leostera.dev" 26) UI_WDSK_OK
+  assert (mem_eq (bytes_ptr st.last_target) "https://ultra.leostera.dev" 26) != 0
+  assert_eq (ui_win_desktop_open_url c "cmd.exe /c calc" 15) UI_WDSK_ERR_INVALID_ARG
+
+  assert_eq (ui_win_desktop_reveal_file c "C:\\Users\\demo\\a.png" 19) UI_WDSK_OK
+  assert (mem_eq (bytes_ptr st.last_target) "explorer.exe" 12) != 0
+  assert (mem_eq (bytes_ptr st.last_params) "/select,\"C:\\Users\\demo\\a.png\"" 29) != 0
+  assert_eq (ui_win_desktop_reveal_file c "C:\\bad\"quote.txt" 16) UI_WDSK_ERR_INVALID_ARG
+
+  // 2. Open / Save File Dialogs (ok + cancel)
+  picked = bytes_new 128
+  assert_eq (ui_win_desktop_open_file_dialog c 0 "Open" 4 "PNG" 3 "*.png" 5 picked) UI_WDSK_OK
+  assert (mem_eq (bytes_ptr picked) "C:\\Users\\demo\\opened.png" 24) != 0
+  assert_eq (ui_win_desktop_save_file_dialog c 0 "Save" 4 "PNG" 3 "*.png" 5 "out.png" 7 picked) UI_WDSK_OK
+  assert (mem_eq (bytes_ptr picked) "C:\\Users\\demo\\saved.png" 23) != 0
+  st.dlg_cancel = 1
+  assert_eq (ui_win_desktop_open_file_dialog c 0 "Open" 4 "PNG" 3 "*.png" 5 picked) UI_WDSK_CANCELLED
+  assert_eq (bytes_len picked) 0
+
+  // 3. Credential Manager CRUD
+  sec_out = bytes_new 64
+  assert_eq (ui_win_cred_get c "UltraApp" 8 "alice" 5 sec_out) UI_WDSK_ERR_NOT_FOUND
+  assert_eq (ui_win_cred_set c "UltraApp" 8 "alice" 5 "s3cr3t-tok" 10) UI_WDSK_OK
+  assert_eq (ui_win_cred_get c "UltraApp" 8 "alice" 5 sec_out) UI_WDSK_OK
+  assert_eq (bytes_len sec_out) 10
+  assert (mem_eq (bytes_ptr sec_out) "s3cr3t-tok" 10) != 0
+  assert_eq (ui_win_cred_delete c "UltraApp" 8 "alice" 5) UI_WDSK_OK
+  assert_eq (ui_win_cred_get c "UltraApp" 8 "alice" 5 sec_out) UI_WDSK_ERR_NOT_FOUND
+
+  // 4. Clipboard PNG framebuffer round-trip + reject non-PNG bytes
+  fb:UiFramebuffer = ui_fb_new 8 8
+  ui_fb_clear fb (ui_rgba 12 34 56 255)
+  ui_fb_set_pixel fb 3 4 (ui_rgba 250 180 60 255)
+  assert_eq (ui_win_clipboard_set_fb_png c fb) UI_WDSK_OK
+  got_png = bytes_new 4096
+  assert_eq (ui_win_clipboard_get_png c got_png) UI_WDSK_OK
+  dims = array i64 2
+  dec_px = bytes_new (8 * 8 * 4)
+  assert_eq (ui_png_decode_rgba got_png dims dec_px) 1
+  assert_eq dims[0] 8
+  assert_eq dims[1] 8
+  po = (4 * 8 + 3) * 4
+  assert_eq (dec_px[po] & 255) 250
+  assert_eq (dec_px[po + 1] & 255) 180
+  assert_eq (dec_px[po + 2] & 255) 60
+  assert_eq (dec_px[po + 3] & 255) 255
+
+  bad_png = bytes_new 32; bytes_push bad_png "NOT_A_PNG_AT_ALL_0123456789"
+  assert_eq (ui_win_clipboard_set_png c bad_png) UI_WDSK_ERR_INVALID_ARG
+  _ = ui_win_desktop_close c
+end
