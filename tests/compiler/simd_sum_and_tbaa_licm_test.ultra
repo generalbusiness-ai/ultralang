@@ -1,0 +1,196 @@
+// Regression tests for RFD0036 Option (c) Item 2:
+// 1. TP_IDIOM_SUM_I64 SIMD reduction (ARM64 NEON, x86-64 SSE2, Wasm SIMD128) on nullable i64[].
+// 2. Whole-program sound TBAA-lite LICM on existing T[] + fresh_arr across param writes.
+use compiler/ir
+use compiler/range
+
+fn _s2_sum_i64 (p:i64[], lo, hi, init) -> i64 effects(read)
+  acc = init
+  i = lo
+  while i < hi
+    acc = acc + p[i]
+    i += 1
+  end
+  return acc
+
+fn _s2_sum_ret_i (p:i64[], lo, hi, init, out_i:i64[]) -> i64 effects(read,write)
+  acc = init
+  i = lo
+  while i < hi
+    acc = acc + p[i]
+    i += 1
+  end
+  out_i[0] = i
+  return acc
+
+fn _s2_tbaa_clean (dst:u8[], cfg:i64[], n) -> i64 effects(read,write)
+  for i in 0..n
+    dst[i] = (cfg[0] + cfg[1] + cfg[2] + cfg[3] + i) & 255
+  end
+  s = 0
+  for i in 0..n; s += dst[i]; end
+  return s
+
+fn _s2_tbaa_aliased (dst:u8[], cfg:i64[], n) -> i64 effects(read,write)
+  // Adversarial: called below with the SAME buffer via bytes_ptr!
+  // Writing dst[0] mutates byte 0 of cfg[0]; LICM MUST fail closed so i>=1 sees the new cfg[0]!
+  for i in 0..n
+    v = (cfg[0] + i) & 255
+    dst[i] = v ^ 0x55
+  end
+  return dst[1]
+
+fn _s2_tbaa_fresh (dst:u8[], n) -> i64 effects(read,write,alloc)
+  cfg = array i64 4
+  cfg[0] = 11; cfg[1] = 22; cfg[2] = 33; cfg[3] = 44
+  for i in 0..n
+    dst[i] = (cfg[0] + cfg[1] + cfg[2] + cfg[3] + i) & 255
+  end
+  return dst[n - 1]
+
+test simd_sum_i64_lengths_null_post_iv_and_overflow
+  arr = array i64 1030
+  for k in 0..1030
+    arr[k] = (k * 1000003) - 500000
+  end
+  // Test all tail/unroll boundaries: 0,1,2,3,4,5,6,7,8,9,15,16,17,63,64,65,1023
+  lens = array i64 17
+  lens[0] = 0; lens[1] = 1; lens[2] = 2; lens[3] = 3; lens[4] = 4
+  lens[5] = 5; lens[6] = 6; lens[7] = 7; lens[8] = 8; lens[9] = 9
+  lens[10] = 15; lens[11] = 16; lens[12] = 17; lens[13] = 63
+  lens[14] = 64; lens[15] = 65; lens[16] = 1023
+  for li in 0..17
+    n = lens[li]
+    want = 12345
+    for k in 0..n; want += (k * 1000003) - 500000; end
+    assert_eq (_s2_sum_i64 arr 0 n 12345) want
+  end
+
+  // Non-zero start offset lo=3..29
+  want_sub = 777
+  for k in 3..29; want_sub += (k * 1000003) - 500000; end
+  assert_eq (_s2_sum_i64 arr 3 29 777) want_sub
+
+  // Empty range (lo >= hi): acc unchanged AND post-loop i == lo
+  out_i = array i64 1
+  out_i[0] = -1
+  assert_eq (_s2_sum_ret_i arr 10 5 999 out_i) 999
+  assert_eq out_i[0] 10
+
+  // Nullable i64[] (p == 0): acc MUST stay unchanged AND post-loop i MUST equal hi!
+  out_i[0] = -1
+  assert_eq (_s2_sum_ret_i 0 3 19 4242 out_i) 4242
+  assert_eq out_i[0] 19
+
+  // Nullable i64[] with empty range: i MUST stay lo
+  out_i[0] = -1
+  assert_eq (_s2_sum_ret_i 0 19 3 4242 out_i) 4242
+  assert_eq out_i[0] 19
+
+  // Wrapping overflow associativity parity
+  ov = array i64 9
+  maxv = 9223372036854775807
+  minv = (-9223372036854775807) - 1
+  ov[0] = maxv; ov[1] = maxv; ov[2] = minv; ov[3] = 7
+  ov[4] = -1; ov[5] = maxv; ov[6] = minv; ov[7] = 1234567890123; ov[8] = -999999999999
+  want_ov = maxv + maxv + minv + 7 + (-1) + maxv + minv + 1234567890123 + (-999999999999)
+  assert_eq (_s2_sum_i64 ov 0 9 0) want_ov
+
+test tbaa_licm_clean_fresh_and_adversarial_aliasing
+  // 1. Clean typed array callers
+  d = array u8 64
+  c = array i64 4
+  c[0] = 10; c[1] = 20; c[2] = 30; c[3] = 40
+  want_s = 0
+  for i in 0..64; want_s += (100 + i) & 255; end
+  assert_eq (_s2_tbaa_clean d c 64) want_s
+
+  // 2. Fresh local array across param writes (even with raw bytes_ptr caller!)
+  fb = bytes_new 64
+  for i in 0..64; bytes_push_u8 fb 0; end
+  assert_eq (_s2_tbaa_fresh (bytes_ptr fb) 64) ((110 + 63) & 255)
+
+  // 3. Adversarial overlapping bytes_ptr passed to BOTH u8[] and i64[]!
+  ab = bytes_new 32
+  for i in 0..32; bytes_push_u8 ab 0; end
+  bytes_set ab 0 1
+  // Iter 0: cfg[0] == 1 -> dst[0] = (1 + 0) ^ 0x55 = 0x54 (now byte 0 of cfg[0] is 0x54!)
+  // Iter 1: cfg[0] == 0x54 -> dst[1] = (0x54 + 1) ^ 0x55 = 0x55 ^ 0x55 = 0x00!
+  // (If unsoundly hoisted, iter 1 would see old cfg[0]==1 and write (1+1)^0x55 = 0x57!)
+  assert_eq (_s2_tbaa_aliased (bytes_ptr ab) (bytes_ptr ab) 8) 0
+
+test tbaa_licm_ir_stats_and_transitive_taint
+  src = bytes_new 2048
+  bytes_push src "fn clean_mix (dst:u8[], cfg:i64[], n) effects(read,write)\n"
+  bytes_push src "  for i in 0..n\n"
+  bytes_push src "    dst[i] = (cfg[0] + cfg[1] + cfg[2] + cfg[3] + i) & 255\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return dst[0]\n"
+  bytes_push src "fn dirty_mix (dst:u8[], cfg:i64[], n) effects(read,write)\n"
+  bytes_push src "  for i in 0..n\n"
+  bytes_push src "    dst[i] = (cfg[0] + cfg[1] + i) & 255\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return dst[0]\n"
+  bytes_push src "fn trans_inner (dst:u8[], cfg:i64[], n) effects(read,write)\n"
+  bytes_push src "  for i in 0..n\n"
+  bytes_push src "    dst[i] = (cfg[0] + cfg[1] + i) & 255\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return dst[0]\n"
+  bytes_push src "fn trans_outer (dst:u8[], cfg:i64[], n) effects(read,write)\n"
+  bytes_push src "  return trans_inner dst cfg n\n"
+  bytes_push src "fn fresh_mix (dst:u8[], n) effects(read,write,alloc)\n"
+  bytes_push src "  cfg = array i64 4\n"
+  bytes_push src "  cfg[0] = 1; cfg[1] = 2; cfg[2] = 3; cfg[3] = 4\n"
+  bytes_push src "  for i in 0..n\n"
+  bytes_push src "    dst[i] = (cfg[0] + cfg[1] + cfg[2] + cfg[3] + i) & 255\n"
+  bytes_push src "  end\n"
+  bytes_push src "  return dst[0]\n"
+  bytes_push src "fn driver () effects(read,write,alloc,trap)\n"
+  bytes_push src "  d = array u8 16\n"
+  bytes_push src "  c = array i64 4\n"
+  bytes_push src "  r1 = clean_mix d c 16\n"
+  bytes_push src "  b = bytes_new 32\n"
+  bytes_push src "  r2 = dirty_mix (bytes_ptr b) (bytes_ptr b) 8\n"
+  bytes_push src "  r3 = trans_outer (bytes_ptr b) (bytes_ptr b) 8\n"
+  bytes_push src "  r4 = fresh_mix (bytes_ptr b) 8\n"
+  bytes_push src "  return r1 + r2 + r3 + r4\n"
+
+  u:UltraEnv = ultra_new
+  assert_eq (ultra_compile u (bytes_ptr src) (bytes_len src)) 1
+  effects:vec = u.fn_effects
+  tu:vec = u.fn_tbaa_unsafe
+
+  f_clean = map_get_i64 u.fn_map "clean_mix" 9 -1
+  f_dirty = map_get_i64 u.fn_map "dirty_mix" 9 -1
+  f_tin   = map_get_i64 u.fn_map "trans_inner" 11 -1
+  f_fresh = map_get_i64 u.fn_map "fresh_mix" 9 -1
+  assert (f_clean >= 0 && f_dirty >= 0 && f_tin >= 0 && f_fresh >= 0)
+
+  // Whole-program TBAA safety flags:
+  assert_eq tu[f_clean] 0
+  assert_eq tu[f_dirty] 1
+  assert_eq tu[f_tin] 1
+
+  // clean_mix MUST hoist cfg[0..3] (stats[7] >= 4) and verify clean!
+  st_c = array i64 8
+  _ = ultra_opt_range_fn u f_clean effects st_c 1
+  assert (st_c[7] >= 4)
+  assert_eq st_c[6] 0
+
+  // dirty_mix MUST fail closed (stats[7] == 0)!
+  st_d = array i64 8
+  _ = ultra_opt_range_fn u f_dirty effects st_d 1
+  assert_eq st_d[7] 0
+  assert_eq st_d[6] 0
+
+  // trans_inner MUST fail closed via transitive taint (stats[7] == 0)!
+  st_t = array i64 8
+  _ = ultra_opt_range_fn u f_tin effects st_t 1
+  assert_eq st_t[7] 0
+  assert_eq st_t[6] 0
+
+  // fresh_mix MUST STILL hoist local fresh_arr cfg[0..3] even though caller passed bytes_ptr!
+  st_f = array i64 8
+  _ = ultra_opt_range_fn u f_fresh effects st_f 1
+  assert (st_f[7] >= 4)
+  assert_eq st_f[6] 0

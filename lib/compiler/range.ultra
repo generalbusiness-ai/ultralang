@@ -4969,6 +4969,30 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
     end
   end
 
+  // Per-param TBAA-lite width bitmask (1=8B i64/f64[], 2=1B u8/i8[], 4=4B i32/u32/f32[])
+  // Enabled ONLY when whole-program analysis verified every caller passed strictly typed T[].
+  tbaa_safe_fn = 0
+  p_tbaa_bit = array i64 (if arity > 0 then arity else 1 end)
+  if arity > 0 && u.fn_tbaa_unsafe != 0 && u.fn_param_off != 0 && u.fn_param_kind != 0
+    tu_lc:vec = u.fn_tbaa_unsafe
+    fpo_lc:vec = u.fn_param_off
+    fpk_lc:vec = u.fn_param_kind
+    if fid < (vec_len tu_lc) && tu_lc[fid] == 0 && fid < (vec_len fpo_lc)
+      po_lc = fpo_lc[fid]
+      has_any_tbaa = 0
+      for pi_lc in 0..arity
+        if po_lc + pi_lc < (vec_len fpk_lc)
+          tb_lc = __u_tbaa_arr_bit fpk_lc[po_lc + pi_lc]
+          if tb_lc != 0 && total_defs[pi_lc] == 0
+            p_tbaa_bit[pi_lc] = tb_lc
+            has_any_tbaa = 1
+          end
+        end
+      end
+      if has_any_tbaa != 0; tbaa_safe_fn = 1; end
+    end
+  end
+
   ptr_owner_h = array i64 nl
   ptr_owner_k = array i64 nl
   for s in 0..nl; ptr_owner_h[s] = -1; end
@@ -5107,7 +5131,11 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
     end
     lp_clob_bytes = 0
     lp_clob_vec = 0
+    lp_clob_bv = 0
     lp_clob_mem = 0
+    lp_clob_raw = 0
+    lp_tbaa_wr = 0
+    lp_tbaa_nonparam_wr = 0
     for j in hdr_i..(back_i + 1)
       jip = s_pc + (j << 2)
       jop = cv[jip]; jdst = cv[jip + 1]; ja = cv[jip + 2]
@@ -5119,27 +5147,32 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
           arr_written[jdst] = 1
         else
           lp_clob_bytes = 1; lp_clob_vec = 1; lp_clob_mem = 1
+          wb_lc = if jop == 38 then 1 elif jop == 40 then 2 else 4 end
+          lp_tbaa_wr = lp_tbaa_wr | wb_lc
+          if !(tbaa_safe_fn != 0 && jdst >= 0 && jdst < arity && p_tbaa_bit[jdst] == wb_lc)
+            lp_tbaa_nonparam_wr = 1
+          end
         end
       elif jop == 44 || (jop >= 53 && jop <= 61) || jop == 64
-        lp_clob_bytes = 1; lp_clob_vec = 1; lp_clob_mem = 1
+        lp_clob_bytes = 1; lp_clob_vec = 1; lp_clob_mem = 1; lp_clob_raw = 1
       elif jop == 29
         if effects == 0 || ja < 0 || ja >= u.fn_count
-          lp_clob_bytes = 1; lp_clob_vec = 1; lp_clob_mem = 1
+          lp_clob_bytes = 1; lp_clob_vec = 1; lp_clob_mem = 1; lp_clob_raw = 1
         else
           ceff = effects[ja] - 1
           if ceff < 0 || (ceff & 26) != 0
-            lp_clob_bytes = 1; lp_clob_vec = 1; lp_clob_mem = 1
+            lp_clob_bytes = 1; lp_clob_vec = 1; lp_clob_mem = 1; lp_clob_raw = 1
           end
         end
       elif jop == 45
         if ja == 5 || ja == 206 || ja == 210
-          lp_clob_bytes = 1
+          lp_clob_bytes = 1; lp_clob_bv = 1
         elif ja == 14 || ja == 207 || ja == 211
-          lp_clob_vec = 1
+          lp_clob_vec = 1; lp_clob_bv = 1
         elif !(ja == 2 || ja == 3 || ja == 4 || ja == 11 || ja == 12 || ja == 13 || ja == 204 || ja == 205 || ja == 208 || ja == 209 || ja == 44)
           beff = __u_builtin_effects ja
           if (beff & 26) != 0
-            lp_clob_bytes = 1; lp_clob_vec = 1; lp_clob_mem = 1
+            lp_clob_bytes = 1; lp_clob_vec = 1; lp_clob_mem = 1; lp_clob_raw = 1
           end
         end
       end
@@ -5340,7 +5373,20 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
               did_hoist = 1
             end
           elif (jop == 37 || jop == 39 || jop == 41) && ja >= 0 && ja < nl && jb >= 0 && jb < nl
-            if fresh_arr != 0 && fresh_arr[ja] != 0 && def_in_lp[ja] == 0 && arr_written[ja] == 0 && lp_clob_mem == 0 && cur_bb == body_bb0 && hdr_can_guard != 0
+            arr_load_ok = 0
+            if def_in_lp[ja] == 0 && arr_written[ja] == 0 && cur_bb == body_bb0 && hdr_can_guard != 0 && lp_clob_raw == 0
+              if fresh_arr != 0 && fresh_arr[ja] != 0
+                arr_load_ok = 1
+              elif lp_clob_mem == 0 && lp_clob_bytes == 0 && lp_clob_vec == 0
+                arr_load_ok = 1
+              elif tbaa_safe_fn != 0 && lp_tbaa_nonparam_wr == 0 && lp_clob_bv == 0 && ja < arity
+                lb_lc = if jop == 37 then 1 elif jop == 39 then 2 else 4 end
+                if p_tbaa_bit[ja] == lb_lc && (lp_tbaa_wr & lb_lc) == 0
+                  arr_load_ok = 1
+                end
+              end
+            end
+            if arr_load_ok != 0
               b_c = if bb_is_c[jb] != 0 && def_in_lp[jb] == 1 then 1 else 0 end
               if b_c != 0 || slot_inv[jb] != 0
                 hoist_tag[j] = 1
@@ -6047,7 +6093,9 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
   if n_rec == 0 && has_back_jmp0 != 0 && (__ur_licm_has_cand_loop u fid) != 0
     if cur_res == 0
       cur_res = __ur_analyze_fn_sc u fid effects usc
-      if cur_res.valid != 0 && (ultra_range_verify_fn u fid effects cur_res) == 0
+    end
+    if cur_res.valid != 0 && cur_res.verified == 0
+      if (ultra_range_verify_fn u fid effects cur_res) == 0
         if stats != 0; stats[6] = stats[6] + 1; end
         return if verify_mode != 0 then (-1) else (n_hoist_pre + n_bce + n_pow2 + n_mod_id + n_ver + n_hoist) end
       end

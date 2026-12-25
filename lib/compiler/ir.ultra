@@ -112,6 +112,9 @@ struct UltraEnv
   observed_reg: i64
   prev_observed_reg: i64
   skip_canon: i64
+  fn_param_off: i64
+  fn_param_kind: i64
+  fn_tbaa_unsafe: i64
 end
 
 struct __UComp
@@ -199,6 +202,8 @@ struct __UComp
   cur_fn_bound: i64
   cur_fn_id: i64
   fn_is_kernel: i64
+  fn_tbaa_unsafe: i64
+  tbaa_global_unsafe: i64
   tx_status: i64
   tx_fid: i64
   field_kind: i64
@@ -422,6 +427,9 @@ fn ultra_new () effects(write,alloc)
   u.struct_layout_buf = 0
   u.prev_struct_layout_buf = 0
   u.range_done_fns = 0
+  u.fn_param_off = 0
+  u.fn_param_kind = 0
+  u.fn_tbaa_unsafe = 0
   u.prev_range_done_fns = 0
   u.verify_opt = 0
   u.fn_frame_bytes = vec_new 32
@@ -2269,6 +2277,22 @@ fn __u_mb_pop_depth (c:__UComp, depth) effects(read,write,alloc)
       map_set_i64 c.loc_kind np ln pk
     end
   end
+  return 0
+
+fn __u_tbaa_arr_bit (k) effects(pure)
+  if k == 4 || k == 18; return 1; end
+  if k == 5 || k == 7; return 2; end
+  if k == 6 || k == 16 || k == 22; return 4; end
+  return 0
+
+fn __u_mark_tbaa_unsafe (c:__UComp, fid) effects(read,write,alloc)
+  if fid < 0; return 0; end
+  tu:vec = c.fn_tbaa_unsafe
+  if tu == 0; return 0; end
+  while (vec_len tu) <= fid
+    vec_push tu 0
+  end
+  tu[fid] = 1
   return 0
 
 fn __u_kinds_compat (c:__UComp, exp_k, got_k) effects(read)
@@ -4278,6 +4302,9 @@ fn __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
       __u_append_kind_name c em got_ak
       __u_err_bytes c em
       return 0
+    end
+    if (__u_tbaa_arr_bit exp_k) != 0 && got_ak != exp_k
+      __u_mark_tbaa_unsafe c fid
     end
     if (poff + ai) < (vec_len fpc_v) && fpc_v[poff + ai] != 0 && avl[ai] > 0
       __u_lin_consume c avp[ai] avl[ai]
@@ -6723,6 +6750,7 @@ fn __u_parse_atom_context (c:__UComp, end_pos, expression_head, inline_stop) eff
       end
       dst = __u_alloc_tmp c
       __u_emit c 60 dst ffid 1
+      __u_mark_tbaa_unsafe c ffid
       c.last_expr_kind = 0; c.last_str_id = -1
       return dst
     end
@@ -9325,6 +9353,9 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         __u_err_bytes c em
         return 0
       end
+      if (__u_tbaa_arr_bit lkind) != 0 && rhs_k != lkind
+        __u_mark_tbaa_unsafe c c.cur_fn_id
+      end
       if rhs_vl > 0 && (__u_is_linear_kind c rhs_k) != 0 && !(rhs_vl == ll && (mem_eq rhs_vp lp ll) != 0)
         __u_lin_consume c rhs_vp rhs_vl
         if c.had_err != 0; return 0; end
@@ -9425,6 +9456,9 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           __u_append_kind_name c em rhs_k
           __u_err_bytes c em
           return 0
+        end
+        if asgn_cop == 0 && (__u_tbaa_arr_bit fk) != 0 && rhs_k != fk
+          c.tbaa_global_unsafe = 1
         end
         if asgn_cop == 0 && (__u_is_struct_kind fk) != 0 && rhs_k == 1
           src_rc_fw:vec = c.struct_is_repr_c
@@ -10695,6 +10729,9 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       __u_append_kind_name c em ret_k
       __u_err_bytes c em
       return 0
+    end
+    if (__u_tbaa_arr_bit c.cur_fn_ret_kind) != 0 && ret_k != c.cur_fn_ret_kind
+      c.tbaa_global_unsafe = 1
     end
     ret_nw = __u_narrow_kind_to_width c.cur_fn_ret_kind
     if ret_nw != 0
@@ -16057,6 +16094,8 @@ fn __u_compile_mode (src_p, src_l, err_buf, status_p, status_l) effects(read,wri
   c.cur_fn_bound = 0
   c.cur_fn_id = -1
   c.fn_is_kernel = vec_new 32
+  c.fn_tbaa_unsafe = vec_new 32
+  c.tbaa_global_unsafe = 0
   c.field_kind = map_new
   c.proto_map = map_new
   c.proto_names = bytes_new 64
@@ -20083,6 +20122,41 @@ fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap
   u.fn_effects = c.effect_bounds
   u.fn_ret_kind = c.fn_ret_kind
   u.fn_is_kernel = c.fn_is_kernel
+  u.fn_param_off = c.fn_param_off
+  u.fn_param_kind = c.fn_param_kind
+  // Finalize whole-program TBAA-lite safety vector (transitive call propagation + fail-closed global taint)
+  tu_fin:vec = c.fn_tbaa_unsafe
+  nf_tu = c.fn_count
+  while (vec_len tu_fin) < nf_tu
+    vec_push tu_fin 0
+  end
+  if c.tbaa_global_unsafe != 0
+    for f_tu in 0..nf_tu; tu_fin[f_tu] = 1; end
+  else
+    cv_tu:vec = u.code
+    fpc_tu:vec = u.fn_pc
+    fepc_tu:vec = u.fn_end_pc
+    tu_changed = 1
+    while tu_changed != 0
+      tu_changed = 0
+      for f_tu in 0..nf_tu
+        if tu_fin[f_tu] == 0; continue; end
+        pc_tu = fpc_tu[f_tu]
+        epc_tu = fepc_tu[f_tu]
+        while pc_tu < epc_tu
+          if cv_tu[pc_tu] == 29
+            cf_tu = cv_tu[pc_tu + 2]
+            if cf_tu >= 0 && cf_tu < nf_tu && tu_fin[cf_tu] == 0
+              tu_fin[cf_tu] = 1
+              tu_changed = 1
+            end
+          end
+          pc_tu += 4
+        end
+      end
+    end
+  end
+  u.fn_tbaa_unsafe = tu_fin
   u.struct_layout_buf = __u_build_struct_layout_buf c
   u.range_done_fns = 0
   u.canon_src = if u.skip_canon != 0 then 0 else __u_build_canon c end
