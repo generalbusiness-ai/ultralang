@@ -1,0 +1,193 @@
+// Compiler/UI Test: Linux AT-SPI2 D-Bus Bridge (G10a) & A11y Golden Diffs (G10c)
+// Verifies:
+//   1. 18-role AT-SPI2 ID/name mapping, 64-bit AT-SPI2 state bitmask, D-Bus object paths
+//   2. D-Bus Wire v1 message framing (header alignment, serial, body_len, Embed/Signals)
+//   3. Stateful UiLinuxAtspi2Bridge incremental UiScene/UiSemTree diff syncing via mock transport
+//   4. Canonical a11y golden JSON + BLAKE3 checksum + structural UiA11yDiff (all 8 diff kinds)
+
+use std/json
+use ui/facade
+use ui/a11y
+use ui/app/a11y_bridge
+use ui/platform/linux_atspi2
+use ui/inspect/a11y_golden
+
+struct MockDbusSink
+  frames:     i64
+  total_bytes: i64
+  last_type:  i64
+  last_serial: i64
+end
+
+fn __mock_dbus_send (ctx: i64, frame_p: i64, frame_l: i64) -> i64 effects(read,write)
+  s:MockDbusSink = ctx
+  if frame_l < 16; return -1; end
+  // Verify D-Bus wire v1 invariants on every emitted frame
+  if (ptr_read_u8 frame_p 0) != DBUS_ENDIAN_LITTLE; return -2; end
+  if (ptr_read_u8 frame_p 3) != DBUS_PROTO_VERSION; return -3; end
+  body_len = (ptr_read_u8 frame_p 4) | ((ptr_read_u8 frame_p 5) << 8) | ((ptr_read_u8 frame_p 6) << 16) | ((ptr_read_u8 frame_p 7) << 24)
+  serial   = (ptr_read_u8 frame_p 8) | ((ptr_read_u8 frame_p 9) << 8) | ((ptr_read_u8 frame_p 10) << 16) | ((ptr_read_u8 frame_p 11) << 24)
+  hf_len   = (ptr_read_u8 frame_p 12) | ((ptr_read_u8 frame_p 13) << 8) | ((ptr_read_u8 frame_p 14) << 16) | ((ptr_read_u8 frame_p 15) << 24)
+  hdr_raw  = 16 + hf_len
+  hdr_pad  = (hdr_raw + 7) & (7 ^ -1)
+  if (hdr_pad + body_len) != frame_l; return -4; end
+  s.frames = s.frames + 1
+  s.total_bytes = s.total_bytes + frame_l
+  s.last_type = ptr_read_u8 frame_p 1
+  s.last_serial = serial
+  return 0
+end
+
+test ui_atspi2_roles_states_wire_framing_and_incremental_sync
+  // 1. Role IDs & canonical names
+  assert_eq (ui_a11y_role_to_atspi_id UI_ROLE_WINDOW) ATSPI_ROLE_FRAME
+  assert_eq (ui_a11y_role_to_atspi_id UI_ROLE_BUTTON) ATSPI_ROLE_PUSH_BUTTON
+  assert_eq (ui_a11y_role_to_atspi_id UI_ROLE_CHECKBOX) ATSPI_ROLE_CHECK_BOX
+  assert_eq (ui_a11y_role_to_atspi_id UI_ROLE_TEXT_FIELD) ATSPI_ROLE_TEXT
+  assert_eq (ui_a11y_role_to_atspi_id UI_ROLE_DIALOG) ATSPI_ROLE_DIALOG
+  assert_eq (ui_a11y_role_to_atspi_id UI_ROLE_PROGRESS) ATSPI_ROLE_PROGRESS_BAR
+  assert_eq (mem_eq (ui_a11y_role_to_atspi_name UI_ROLE_BUTTON) "push button" 11) 1
+  assert_eq (mem_eq (ui_a11y_role_to_atspi_name UI_ROLE_CHECKBOX) "check box" 9) 1
+
+  // 2. State bitmask
+  st_foc = ui_a11y_flags_to_atspi_states (UI_A11Y_FOCUSED | UI_A11Y_CHECKED)
+  assert ((st_foc & (1 << ATSPI_STATE_FOCUSED)) != 0)
+  assert ((st_foc & (1 << ATSPI_STATE_CHECKED)) != 0)
+  assert ((st_foc & (1 << ATSPI_STATE_ENABLED)) != 0)
+  st_dis = ui_a11y_flags_to_atspi_states UI_A11Y_DISABLED
+  assert ((st_dis & (1 << ATSPI_STATE_ENABLED)) == 0)
+
+  // 3. Object path formatting & Embed method call wire integrity
+  p_root = bytes_new 48
+  ui_a11y_atspi_object_path (ui_id_root) p_root
+  assert_eq (bytes_len p_root) 31
+  assert_eq (mem_eq (bytes_ptr p_root) "/org/a11y/atspi/accessible/root" 31) 1
+
+  embed = bytes_new 128
+  n_emb = ui_atspi_build_embed_call 7 ":1.42" 5 embed
+  assert (n_emb > 64)
+  assert_eq (ptr_read_u8 (bytes_ptr embed) 0) DBUS_ENDIAN_LITTLE
+  assert_eq (ptr_read_u8 (bytes_ptr embed) 1) DBUS_MSG_METHOD_CALL
+
+  // 4. Incremental sync across frames with mock D-Bus transport
+  sink = alloc MockDbusSink
+  sink.frames = 0; sink.total_bytes = 0; sink.last_type = 0; sink.last_serial = 0
+  br = ui_atspi2_bridge_new "DemoApp" 7
+  assert_eq (ui_atspi2_bridge_attach_mock br sink (fn_ref __mock_dbus_send)) UI_ATSPI_OK
+
+  t1 = ui_sem_tree_new 1
+  ui_sem_tree_push t1 1 0 UI_ROLE_WINDOW 0 0.0f32 0.0f32 400.0f32 300.0f32 "Main" 4
+  ui_sem_tree_push t1 10 1 UI_ROLE_BUTTON UI_A11Y_FOCUSED 12.0f32 12.0f32 80.0f32 28.0f32 "Save" 4
+  ui_sem_tree_push t1 20 1 UI_ROLE_CHECKBOX 0 12.0f32 48.0f32 120.0f32 24.0f32 "Dark mode" 9
+
+  // Frame 1: 3 adds + 1 focus signal = 4 signals
+  s1 = ui_atspi2_bridge_sync_tree br t1
+  assert_eq s1 4
+  assert_eq br.last_added 3
+  assert_eq br.last_focus_ev 1
+  assert_eq sink.frames 4
+  assert_eq sink.last_type DBUS_MSG_SIGNAL
+
+  // Frame 2: identical tree -> 0 signals!
+  t2 = ui_sem_tree_new 1
+  ui_sem_tree_push t2 1 0 UI_ROLE_WINDOW 0 0.0f32 0.0f32 400.0f32 300.0f32 "Main" 4
+  ui_sem_tree_push t2 10 1 UI_ROLE_BUTTON UI_A11Y_FOCUSED 12.0f32 12.0f32 80.0f32 28.0f32 "Save" 4
+  ui_sem_tree_push t2 20 1 UI_ROLE_CHECKBOX 0 12.0f32 48.0f32 120.0f32 24.0f32 "Dark mode" 9
+  assert_eq (ui_atspi2_bridge_sync_tree br t2) 0
+  assert_eq sink.frames 4
+
+  // Frame 3: rename button, remove checkbox, add slider, move focus 10 -> 30
+  t3 = ui_sem_tree_new 1
+  ui_sem_tree_push t3 1 0 UI_ROLE_WINDOW 0 0.0f32 0.0f32 400.0f32 300.0f32 "Main" 4
+  ui_sem_tree_push t3 10 1 UI_ROLE_BUTTON 0 12.0f32 12.0f32 80.0f32 28.0f32 "Saved" 5
+  ui_sem_tree_push t3 30 1 UI_ROLE_SLIDER UI_A11Y_FOCUSED 12.0f32 48.0f32 160.0f32 24.0f32 "Volume" 6
+  s3 = ui_atspi2_bridge_sync_tree br t3
+  // 1 add (30) + 1 remove (20) + 1 change (10) + 2 focus (old=10 off, new=30 on) = 5 signals
+  assert_eq s3 5
+  assert_eq br.last_added 1
+  assert_eq br.last_removed 1
+  assert_eq br.last_changed 1
+  assert_eq br.last_focus_ev 2
+  assert_eq sink.frames 9
+end
+
+test ui_a11y_golden_snapshot_checksum_and_structural_diff
+  // Build real UiScene and verify canonical golden JSON + BLAKE3 stability
+  sc = ui_scene_new 360 200
+  it0 = sc_bytes "Enable telemetry"
+  ui_scene_begin_frame sc
+  sc_vbox_fill sc "root" (sc_style_pad_gap sc 12 8)
+    sc_text sc "hdr" "Settings"
+    sc_checkbox_item sc 0 it0 1 10
+    sc_btn_primary sc "apply" "Apply" 42
+  sc_vbox_end sc
+  ui_scene_end_frame sc
+
+  t_sc = ui_scene_sem_tree sc
+  assert (t_sc.count >= 3)
+  js_sc = bytes_new 512
+  ui_a11y_golden_scene_json sc js_sc
+  // Valid RFC 8259 JSON
+  jp = json_parse (bytes_ptr js_sc) (bytes_len js_sc)
+  assert (jp != 0)
+
+  h1 = ui_a11y_golden_checksum_hex t_sc
+  h2 = ui_a11y_golden_checksum_hex t_sc
+  assert_eq (bytes_len h1) 64
+  assert_eq (mem_eq (bytes_ptr h1) (bytes_ptr h2) 64) 1
+
+  // Identical trees -> 0 diffs
+  d0 = ui_a11y_golden_diff t_sc t_sc 0
+  assert_eq (ui_a11y_diff_is_equal d0) 1
+  txt0 = bytes_new 64
+  ui_a11y_diff_format_text d0 txt0
+  assert_eq (mem_eq (bytes_ptr txt0) "A11Y GOLDEN OK (0 diffs)\n" 25) 1
+
+  // Construct golden vs regressed tree exercising all structural diff categories
+  exp = ui_sem_tree_new 1
+  ui_sem_tree_push exp 1  0 UI_ROLE_WINDOW   0               0.0f32  0.0f32 400.0f32 300.0f32 "App" 3
+  ui_sem_tree_push exp 10 1 UI_ROLE_BUTTON   UI_A11Y_FOCUSED 10.0f32 10.0f32 80.0f32 30.0f32 "Save" 4
+  ui_sem_tree_push exp 20 1 UI_ROLE_CHECKBOX UI_A11Y_CHECKED 10.0f32 50.0f32 90.0f32 24.0f32 "Auto" 4
+  ui_sem_tree_push exp 30 1 UI_ROLE_STATIC_TEXT 0            10.0f32 80.0f32 90.0f32 18.0f32 "Hint" 4
+
+  act = ui_sem_tree_new 1
+  ui_sem_tree_push act 1  0 UI_ROLE_WINDOW   0               0.0f32  0.0f32 400.0f32 300.0f32 "App" 3
+  // node 10: role changed (BUTTON -> CHECKBOX), label changed ("Save" -> "Store"), flags changed, bounds shifted +10px
+  ui_sem_tree_push act 10 1 UI_ROLE_CHECKBOX 0               20.0f32 10.0f32 80.0f32 30.0f32 "Store" 5
+  // node 20: parent changed (1 -> 10) + gained focus
+  ui_sem_tree_push act 20 10 UI_ROLE_CHECKBOX (UI_A11Y_CHECKED | UI_A11Y_FOCUSED) 10.0f32 50.0f32 90.0f32 24.0f32 "Auto" 4
+  // node 30 removed; node 40 added
+  ui_sem_tree_push act 40 1 UI_ROLE_SLIDER   0               10.0f32 90.0f32 120.0f32 20.0f32 "Zoom" 4
+
+  // Checksums must differ
+  he = ui_a11y_golden_checksum_hex exp
+  ha = ui_a11y_golden_checksum_hex act
+  assert_eq (mem_eq (bytes_ptr he) (bytes_ptr ha) 64) 0
+
+  diff = ui_a11y_golden_diff exp act 0
+  assert_eq (ui_a11y_diff_is_equal diff) 0
+
+  // Verify every single diff category was caught!
+  mask = 0
+  for i in 0..(diff.count)
+    mask = mask | (1 << diff.kind[i])
+  end
+  assert ((mask & (1 << UI_A11Y_DIFF_ADDED))   != 0)
+  assert ((mask & (1 << UI_A11Y_DIFF_REMOVED)) != 0)
+  assert ((mask & (1 << UI_A11Y_DIFF_ROLE))    != 0)
+  assert ((mask & (1 << UI_A11Y_DIFF_LABEL))   != 0)
+  assert ((mask & (1 << UI_A11Y_DIFF_FLAGS))   != 0)
+  assert ((mask & (1 << UI_A11Y_DIFF_PARENT))  != 0)
+  assert ((mask & (1 << UI_A11Y_DIFF_BOUNDS))  != 0)
+  assert ((mask & (1 << UI_A11Y_DIFF_FOCUS))   != 0)
+
+  // Verify both text and JSON diff outputs are well-formed
+  dtxt = bytes_new 256
+  ui_a11y_diff_format_text diff dtxt
+  assert ((bytes_len dtxt) > 100)
+
+  djs = bytes_new 256
+  ui_a11y_diff_format_json diff djs
+  jd = json_parse (bytes_ptr djs) (bytes_len djs)
+  assert (jd != 0)
+end

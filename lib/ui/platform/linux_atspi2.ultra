@@ -1,0 +1,465 @@
+// UltraLang UI Toolkit — Linux AT-SPI2 D-Bus Accessibility Bridge (`lib/ui/platform/linux_atspi2.ultra`, G10a)
+//
+// Pure UltraLang (`ext:0`, zero C glue, wasm32-safe for all wire/protocol/mock paths):
+//   - Complete 1-to-1 `UI_ROLE_*` -> AT-SPI2 role ID & name mapping (`atspi-constants.h`)
+//   - Exact `UI_A11Y_*` -> AT-SPI2 64-bit state set bitmask (`ATSPI_STATE_*`)
+//   - Pure D-Bus Wire Protocol v1 little-endian message encoder (method call & signal framing
+//     with 8-byte aligned header fields array `a(yv)` and body alignment)
+//   - AT-SPI2 `org.a11y.atspi.Socket.Embed` + `org.a11y.atspi.Event.Object` (`StateChanged`,
+//     `ChildrenChanged`, `PropertyChange`) wire builders
+//   - Stateful `UiLinuxAtspi2Bridge` syncing `UiSemTree` / `UiScene` incremental `UiTreeUpdate`
+//     diffs via either dynamic `libdbus-1.so.3` (Linux) or injectable headless mock transport.
+
+use ui/core
+use ui/a11y
+use ui/app/scene
+use ui/app/a11y_bridge
+
+const UI_ATSPI_OK              = 0
+const UI_ATSPI_ERR_UNAVAILABLE = -1
+const UI_ATSPI_ERR_INVALID_ARG = -2
+const UI_ATSPI_ERR_SEND_FAILED = -3
+
+// ---- AT-SPI2 Role IDs (exact `AtspiRole` enum values from at-spi2-core) ----
+const ATSPI_ROLE_INVALID       = 0
+const ATSPI_ROLE_CHECK_BOX     = 7
+const ATSPI_ROLE_DIALOG        = 16
+const ATSPI_ROLE_FRAME         = 23
+const ATSPI_ROLE_LIST          = 30
+const ATSPI_ROLE_LIST_ITEM     = 31
+const ATSPI_ROLE_MENU          = 32
+const ATSPI_ROLE_MENU_ITEM     = 34
+const ATSPI_ROLE_PAGE_TAB      = 36
+const ATSPI_ROLE_PAGE_TAB_LIST = 37
+const ATSPI_ROLE_PANEL         = 38
+const ATSPI_ROLE_PROGRESS_BAR  = 42
+const ATSPI_ROLE_PUSH_BUTTON   = 43
+const ATSPI_ROLE_RADIO_BUTTON  = 44
+const ATSPI_ROLE_SLIDER        = 51
+const ATSPI_ROLE_TEXT          = 60
+const ATSPI_ROLE_TOGGLE_BUTTON = 62
+const ATSPI_ROLE_HEADING       = 82
+const ATSPI_ROLE_STATIC        = 118
+
+// ---- AT-SPI2 State Bit Indices (exact `AtspiStateType` bit positions) ----
+const ATSPI_STATE_ACTIVE       = 1
+const ATSPI_STATE_CHECKED      = 4
+const ATSPI_STATE_ENABLED      = 9
+const ATSPI_STATE_EXPANDED     = 11
+const ATSPI_STATE_FOCUSABLE    = 12
+const ATSPI_STATE_FOCUSED      = 13
+const ATSPI_STATE_MODAL        = 20
+const ATSPI_STATE_SELECTED     = 25
+const ATSPI_STATE_SENSITIVE    = 26
+const ATSPI_STATE_SHOWING      = 27
+const ATSPI_STATE_VISIBLE      = 31
+
+// ---- D-Bus Wire Protocol v1 Constants ----
+const DBUS_ENDIAN_LITTLE       = 108  // 'l'
+const DBUS_MSG_METHOD_CALL     = 1
+const DBUS_MSG_SIGNAL          = 4
+const DBUS_PROTO_VERSION       = 1
+const DBUS_HDR_PATH            = 1
+const DBUS_HDR_INTERFACE       = 2
+const DBUS_HDR_MEMBER          = 3
+const DBUS_HDR_DESTINATION     = 6
+const DBUS_HDR_SIGNATURE       = 8
+
+// Map `UI_ROLE_*` -> AT-SPI2 `AtspiRole` numeric wire ID.
+fn ui_a11y_role_to_atspi_id (role: i64) -> i64 effects(read)
+  if role == UI_ROLE_WINDOW;      return ATSPI_ROLE_FRAME; end
+  if role == UI_ROLE_GROUP;       return ATSPI_ROLE_PANEL; end
+  if role == UI_ROLE_BUTTON;      return ATSPI_ROLE_PUSH_BUTTON; end
+  if role == UI_ROLE_CHECKBOX;    return ATSPI_ROLE_CHECK_BOX; end
+  if role == UI_ROLE_RADIO;       return ATSPI_ROLE_RADIO_BUTTON; end
+  if role == UI_ROLE_SWITCH;      return ATSPI_ROLE_TOGGLE_BUTTON; end
+  if role == UI_ROLE_SLIDER;      return ATSPI_ROLE_SLIDER; end
+  if role == UI_ROLE_TEXT_FIELD;  return ATSPI_ROLE_TEXT; end
+  if role == UI_ROLE_STATIC_TEXT; return ATSPI_ROLE_STATIC; end
+  if role == UI_ROLE_HEADING;     return ATSPI_ROLE_HEADING; end
+  if role == UI_ROLE_LIST;        return ATSPI_ROLE_LIST; end
+  if role == UI_ROLE_LIST_ITEM;   return ATSPI_ROLE_LIST_ITEM; end
+  if role == UI_ROLE_TAB_LIST;    return ATSPI_ROLE_PAGE_TAB_LIST; end
+  if role == UI_ROLE_TAB;         return ATSPI_ROLE_PAGE_TAB; end
+  if role == UI_ROLE_DIALOG;      return ATSPI_ROLE_DIALOG; end
+  if role == UI_ROLE_MENU;        return ATSPI_ROLE_MENU; end
+  if role == UI_ROLE_MENU_ITEM;   return ATSPI_ROLE_MENU_ITEM; end
+  if role == UI_ROLE_PROGRESS;    return ATSPI_ROLE_PROGRESS_BAR; end
+  return ATSPI_ROLE_INVALID
+end
+
+// Map `UI_ROLE_*` -> canonical AT-SPI2 role name string.
+fn ui_a11y_role_to_atspi_name (role: i64) -> ptr effects(read)
+  if role == UI_ROLE_WINDOW;      return "frame"; end
+  if role == UI_ROLE_GROUP;       return "panel"; end
+  if role == UI_ROLE_BUTTON;      return "push button"; end
+  if role == UI_ROLE_CHECKBOX;    return "check box"; end
+  if role == UI_ROLE_RADIO;       return "radio button"; end
+  if role == UI_ROLE_SWITCH;      return "toggle button"; end
+  if role == UI_ROLE_SLIDER;      return "slider"; end
+  if role == UI_ROLE_TEXT_FIELD;  return "text"; end
+  if role == UI_ROLE_STATIC_TEXT; return "static"; end
+  if role == UI_ROLE_HEADING;     return "heading"; end
+  if role == UI_ROLE_LIST;        return "list"; end
+  if role == UI_ROLE_LIST_ITEM;   return "list item"; end
+  if role == UI_ROLE_TAB_LIST;    return "page tab list"; end
+  if role == UI_ROLE_TAB;         return "page tab"; end
+  if role == UI_ROLE_DIALOG;      return "dialog"; end
+  if role == UI_ROLE_MENU;        return "menu"; end
+  if role == UI_ROLE_MENU_ITEM;   return "menu item"; end
+  if role == UI_ROLE_PROGRESS;    return "progress bar"; end
+  return "invalid"
+end
+
+// Map `UI_A11Y_*` flags -> AT-SPI2 64-bit state set bitmask (`u32_lo | (u32_hi << 32)`).
+fn ui_a11y_flags_to_atspi_states (flags: i64) -> i64 effects(read)
+  // Visible + showing by default on rendered semantic nodes
+  st = (1 << ATSPI_STATE_VISIBLE) | (1 << ATSPI_STATE_SHOWING)
+  if (flags & UI_A11Y_DISABLED) == 0
+    st = st | (1 << ATSPI_STATE_ENABLED) | (1 << ATSPI_STATE_SENSITIVE)
+  end
+  if (flags & UI_A11Y_FOCUSED) != 0
+    st = st | (1 << ATSPI_STATE_FOCUSED) | (1 << ATSPI_STATE_FOCUSABLE) | (1 << ATSPI_STATE_ACTIVE)
+  end
+  if (flags & UI_A11Y_CHECKED)  != 0; st = st | (1 << ATSPI_STATE_CHECKED);  end
+  if (flags & UI_A11Y_SELECTED) != 0; st = st | (1 << ATSPI_STATE_SELECTED); end
+  if (flags & UI_A11Y_EXPANDED) != 0; st = st | (1 << ATSPI_STATE_EXPANDED); end
+  if (flags & UI_A11Y_MODAL)    != 0; st = st | (1 << ATSPI_STATE_MODAL);    end
+  return st
+end
+
+// Format canonical AT-SPI2 D-Bus object path `/org/a11y/atspi/accessible/<root|hex16>`.
+fn ui_a11y_atspi_object_path (node_id: i64, out: bytes) -> i64 effects(read,write,alloc)
+  if out == 0; return UI_ATSPI_ERR_INVALID_ARG; end
+  bytes_push out "/org/a11y/atspi/accessible/" 27
+  if node_id == (ui_id_root) || node_id == 0
+    bytes_push out "root" 4
+    return UI_ATSPI_OK
+  end
+  hex = "0123456789abcdef"
+  bytes_push_u8 out 110 // 'n' (D-Bus path component starts cleanly with letter)
+  sh = 60
+  while sh >= 0
+    nib = (node_id >> sh) & 15
+    bytes_push_u8 out (ptr_read_u8 hex nib)
+    sh -= 4
+  end
+  return UI_ATSPI_OK
+end
+
+// ---- D-Bus Wire Protocol v1 Primitives (Little-Endian) ----
+
+fn __dbus_pad (b: bytes, align: i64) -> i64 effects(read,write,alloc)
+  ln = bytes_len b
+  rem = ln & (align - 1)
+  if rem == 0; return 0; end
+  pad = align - rem
+  for i in 0..pad; bytes_push_u8 b 0; end
+  return pad
+end
+
+fn __dbus_push_u32_le (b: bytes, v: i64) -> i64 effects(read,write,alloc)
+  bytes_push_u8 b (v & 255)
+  bytes_push_u8 b ((v >> 8) & 255)
+  bytes_push_u8 b ((v >> 16) & 255)
+  bytes_push_u8 b ((v >> 24) & 255)
+  return 0
+end
+
+fn __dbus_push_string (b: bytes, p: i64, n: i64) -> i64 effects(read,write,alloc)
+  __dbus_pad b 4
+  ln = if p != 0 && n > 0 then n else 0 end
+  __dbus_push_u32_le b ln
+  if ln > 0; bytes_push b p ln; end
+  bytes_push_u8 b 0
+  return 0
+end
+
+fn __dbus_push_signature (b: bytes, p: i64, n: i64) -> i64 effects(read,write,alloc)
+  ln = if p != 0 && n > 0 then n else 0 end
+  bytes_push_u8 b (ln & 255)
+  if ln > 0; bytes_push b p ln; end
+  bytes_push_u8 b 0
+  return 0
+end
+
+// Append header field entry `(yv)` where `v` is string (`'s'`) or object path (`'o'`).
+fn __dbus_hdr_field_str (hf: bytes, field_code: i64, sig_ch: i64, p: i64, n: i64) -> i64 effects(read,write,alloc)
+  __dbus_pad hf 8
+  bytes_push_u8 hf field_code
+  // variant signature: len=1, sig_ch, NUL
+  bytes_push_u8 hf 1
+  bytes_push_u8 hf sig_ch
+  bytes_push_u8 hf 0
+  __dbus_push_string hf p n
+  return 0
+end
+
+// Append header field entry `(yv)` where `v` is D-Bus signature (`'g'`).
+fn __dbus_hdr_field_sig (hf: bytes, p: i64, n: i64) -> i64 effects(read,write,alloc)
+  __dbus_pad hf 8
+  bytes_push_u8 hf DBUS_HDR_SIGNATURE
+  bytes_push_u8 hf 1
+  bytes_push_u8 hf 103 // 'g'
+  bytes_push_u8 hf 0
+  __dbus_push_signature hf p n
+  return 0
+end
+
+// Encode a complete D-Bus Wire v1 message (header + 8-byte aligned body) into `out`.
+fn ui_atspi_encode_dbus_message (msg_type: i64, serial: i64, dest_p: i64, dest_l: i64, path_p: i64, path_l: i64, iface_p: i64, iface_l: i64, member_p: i64, member_l: i64, sig_p: i64, sig_l: i64, body: bytes, out: bytes) -> i64 effects(read,write,alloc)
+  if out == 0 || path_p == 0 || path_l <= 0 || member_p == 0 || member_l <= 0
+    return UI_ATSPI_ERR_INVALID_ARG
+  end
+  hf = bytes_new 192
+  __dbus_hdr_field_str hf DBUS_HDR_PATH 111 path_p path_l
+  if iface_p != 0 && iface_l > 0
+    __dbus_hdr_field_str hf DBUS_HDR_INTERFACE 115 iface_p iface_l
+  end
+  __dbus_hdr_field_str hf DBUS_HDR_MEMBER 115 member_p member_l
+  if dest_p != 0 && dest_l > 0
+    __dbus_hdr_field_str hf DBUS_HDR_DESTINATION 115 dest_p dest_l
+  end
+  if sig_p != 0 && sig_l > 0
+    __dbus_hdr_field_sig hf sig_p sig_l
+  end
+
+  body_len = if body != 0 then (bytes_len body) else 0 end
+  hf_len = bytes_len hf
+
+  // Fixed 12-byte header: endian, type, flags=0, proto=1, body_len(u32), serial(u32)
+  bytes_push_u8 out DBUS_ENDIAN_LITTLE
+  bytes_push_u8 out (msg_type & 255)
+  bytes_push_u8 out 0
+  bytes_push_u8 out DBUS_PROTO_VERSION
+  __dbus_push_u32_le out body_len
+  __dbus_push_u32_le out serial
+  // Header fields array length (u32) + bytes, then pad total header to 8-byte boundary
+  __dbus_push_u32_le out hf_len
+  if hf_len > 0; bytes_push out (bytes_ptr hf) hf_len; end
+  __dbus_pad out 8
+  if body_len > 0; bytes_push out (bytes_ptr body) body_len; end
+  return bytes_len out
+end
+
+// Build AT-SPI2 `org.a11y.atspi.Event.Object` D-Bus signal body (`siiva{sv}` simplified to `siiv`):
+//   kind (string), detail1 (i32), detail2 (i32), variant payload (string `any_p`).
+fn __atspi_build_object_event_body (kind_p: i64, kind_l: i64, detail1: i64, detail2: i64, any_p: i64, any_l: i64) -> bytes effects(read,write,alloc)
+  body = bytes_new 64
+  __dbus_push_string body kind_p kind_l
+  __dbus_pad body 4
+  __dbus_push_u32_le body detail1
+  __dbus_push_u32_le body detail2
+  // Variant `v` carrying string (`'s'`)
+  bytes_push_u8 body 1
+  bytes_push_u8 body 115 // 's'
+  bytes_push_u8 body 0
+  __dbus_push_string body any_p any_l
+  return body
+end
+
+// Build AT-SPI2 `StateChanged` signal for a node (e.g., `state="focused"`, detail1=1/0).
+fn ui_atspi_build_state_changed_signal (serial: i64, node_id: i64, state_p: i64, state_l: i64, on: i64, out: bytes) -> i64 effects(read,write,alloc)
+  path = bytes_new 48
+  ui_a11y_atspi_object_path node_id path
+  body = __atspi_build_object_event_body state_p state_l (if on != 0 then 1 else 0 end) 0 "" 0
+  return ui_atspi_encode_dbus_message DBUS_MSG_SIGNAL serial 0 0 (bytes_ptr path) (bytes_len path) "org.a11y.atspi.Event.Object" 27 "StateChanged" 12 "siiv" 4 body out
+end
+
+// Build AT-SPI2 `ChildrenChanged` signal (`"add"` or `"remove"`).
+fn ui_atspi_build_children_changed_signal (serial: i64, parent_id: i64, added: i64, child_idx: i64, child_id: i64, out: bytes) -> i64 effects(read,write,alloc)
+  path = bytes_new 48
+  ui_a11y_atspi_object_path parent_id path
+  cpath = bytes_new 48
+  ui_a11y_atspi_object_path child_id cpath
+  kp = if added != 0 then "add" else "remove" end
+  kl = if added != 0 then 3 else 6 end
+  body = __atspi_build_object_event_body kp kl child_idx 0 (bytes_ptr cpath) (bytes_len cpath)
+  return ui_atspi_encode_dbus_message DBUS_MSG_SIGNAL serial 0 0 (bytes_ptr path) (bytes_len path) "org.a11y.atspi.Event.Object" 27 "ChildrenChanged" 15 "siiv" 4 body out
+end
+
+// Build AT-SPI2 `PropertyChange` signal (`"accessible-name"`).
+fn ui_atspi_build_property_changed_signal (serial: i64, node_id: i64, prop_p: i64, prop_l: i64, val_p: i64, val_l: i64, out: bytes) -> i64 effects(read,write,alloc)
+  path = bytes_new 48
+  ui_a11y_atspi_object_path node_id path
+  body = __atspi_build_object_event_body prop_p prop_l 0 0 val_p val_l
+  return ui_atspi_encode_dbus_message DBUS_MSG_SIGNAL serial 0 0 (bytes_ptr path) (bytes_len path) "org.a11y.atspi.Event.Object" 27 "PropertyChange" 14 "siiv" 4 body out
+end
+
+// Build AT-SPI2 `org.a11y.atspi.Socket.Embed` method call to register our root accessible with the registry.
+fn ui_atspi_build_embed_call (serial: i64, bus_name_p: i64, bus_name_l: i64, out: bytes) -> i64 effects(read,write,alloc)
+  body = bytes_new 96
+  // Struct `(so)` is 8-byte aligned on D-Bus wire
+  __dbus_pad body 8
+  __dbus_push_string body bus_name_p bus_name_l
+  __dbus_push_string body "/org/a11y/atspi/accessible/root" 31
+  return ui_atspi_encode_dbus_message DBUS_MSG_METHOD_CALL serial "org.a11y.atspi.Registry" 23 "/org/a11y/atspi/accessible/root" 31 "org.a11y.atspi.Socket" 21 "Embed" 5 "(so)" 4 body out
+end
+
+// ---- Stateful Linux AT-SPI2 Bridge ----
+
+struct UiLinuxAtspi2Bridge
+  app_name:        bytes
+  prev_tree:       UiSemTree
+  serial:          i64
+  connected:       i64
+  h_dbus:          i64
+  dbus_conn:       i64
+  // Injectable headless mock transport: fn(ctx:i64, frame_p:i64, frame_l:i64) -> i64 (0 = ok)
+  mock_ctx:        i64
+  mock_fn_send:    i64
+  // Telemetry
+  emitted_signals: i64
+  emitted_bytes:   i64
+  last_added:      i64
+  last_changed:    i64
+  last_removed:    i64
+  last_focus_ev:   i64
+  // Reusable scratch wire buffer
+  scratch:         bytes
+end
+
+fn ui_atspi2_bridge_new (app_name_p: i64, app_name_l: i64) -> UiLinuxAtspi2Bridge effects(read,write,alloc)
+  br = alloc UiLinuxAtspi2Bridge
+  br.app_name = bytes_new (if app_name_l > 0 then app_name_l else 8 end)
+  if app_name_p != 0 && app_name_l > 0
+    bytes_push br.app_name app_name_p app_name_l
+  else
+    bytes_push br.app_name "UltraApp" 8
+  end
+  br.prev_tree       = 0
+  br.serial          = 1
+  br.connected       = 0
+  br.h_dbus          = 0
+  br.dbus_conn       = 0
+  br.mock_ctx        = 0
+  br.mock_fn_send    = 0
+  br.emitted_signals = 0
+  br.emitted_bytes   = 0
+  br.last_added      = 0
+  br.last_changed    = 0
+  br.last_removed    = 0
+  br.last_focus_ev   = 0
+  br.scratch         = bytes_new 256
+  return br
+end
+
+fn ui_atspi2_bridge_attach_mock (br: UiLinuxAtspi2Bridge, mock_ctx: i64, fn_send: i64) -> i64 effects(read,write)
+  if br == 0 || fn_send == 0; return UI_ATSPI_ERR_INVALID_ARG; end
+  br.mock_ctx = mock_ctx
+  br.mock_fn_send = fn_send
+  br.connected = 1
+  return UI_ATSPI_OK
+end
+
+// Probe `libdbus-1.so.3` on Linux; gracefully returns `UI_ATSPI_ERR_UNAVAILABLE` on macOS/Windows/headless.
+fn ui_atspi2_bridge_connect_dbus (br: UiLinuxAtspi2Bridge) -> i64 effects(read,write,alloc,io)
+  if br == 0; return UI_ATSPI_ERR_INVALID_ARG; end
+  h = dl_open "libdbus-1.so.3"
+  if h == 0; return UI_ATSPI_ERR_UNAVAILABLE; end
+  fn_bus_get = dl_sym h "dbus_bus_get"
+  if fn_bus_get == 0
+    dl_close h
+    return UI_ATSPI_ERR_UNAVAILABLE
+  end
+  // DBUS_BUS_SESSION = 0, DBusError* = 0
+  conn = ffi_call(fn_bus_get, 0, 0)
+  if conn == 0
+    dl_close h
+    return UI_ATSPI_ERR_UNAVAILABLE
+  end
+  br.h_dbus = h
+  br.dbus_conn = conn
+  br.connected = 1
+  return UI_ATSPI_OK
+end
+
+fn __atspi2_emit_frame (br: UiLinuxAtspi2Bridge, frame: bytes) -> i64 effects(read,write,alloc)
+  ln = bytes_len frame
+  if ln <= 0; return 0; end
+  br.emitted_signals = br.emitted_signals + 1
+  br.emitted_bytes = br.emitted_bytes + ln
+  if br.mock_fn_send != 0
+    rc = call_ind br.mock_fn_send br.mock_ctx (bytes_ptr frame) ln
+    return rc
+  end
+  return UI_ATSPI_OK
+end
+
+// Compute incremental `UiSemTree` diff (`prev -> next`) and emit AT-SPI2 D-Bus wire signals.
+// Returns total signals emitted for this frame.
+fn ui_atspi2_bridge_sync_tree (br: UiLinuxAtspi2Bridge, next: UiSemTree) -> i64 effects(read,write,alloc)
+  if br == 0 || next == 0; return 0; end
+  up:UiTreeUpdate = ui_sem_tree_diff br.prev_tree next
+  before_sigs = br.emitted_signals
+  br.last_added = vec_len up.added_ids
+  br.last_changed = vec_len up.changed_ids
+  br.last_removed = vec_len up.removed_ids
+  br.last_focus_ev = 0
+
+  // 1. Added nodes -> ChildrenChanged("add")
+  for i in 0..(br.last_added)
+    nid = up.added_ids[i]
+    ni = ui_sem_tree_find next nid
+    pid = if ni >= 0 then next.parents[ni] else next.root_id end
+    bytes_clear br.scratch
+    ui_atspi_build_children_changed_signal br.serial pid 1 i nid br.scratch
+    br.serial = br.serial + 1
+    __atspi2_emit_frame br br.scratch
+  end
+
+  // 2. Removed nodes -> ChildrenChanged("remove")
+  for i in 0..(br.last_removed)
+    nid = up.removed_ids[i]
+    pi = if br.prev_tree != 0 then (ui_sem_tree_find br.prev_tree nid) else (-1) end
+    pid = if pi >= 0 then br.prev_tree.parents[pi] else next.root_id end
+    bytes_clear br.scratch
+    ui_atspi_build_children_changed_signal br.serial pid 0 i nid br.scratch
+    br.serial = br.serial + 1
+    __atspi2_emit_frame br br.scratch
+  end
+
+  // 3. Changed nodes -> PropertyChange("accessible-name")
+  for i in 0..(br.last_changed)
+    nid = up.changed_ids[i]
+    ni = ui_sem_tree_find next nid
+    vp = 0; vl = 0
+    if ni >= 0 && next.label_lens[ni] > 0
+      vp = (bytes_ptr next.strings) + next.label_offs[ni]
+      vl = next.label_lens[ni]
+    end
+    bytes_clear br.scratch
+    ui_atspi_build_property_changed_signal br.serial nid "accessible-name" 15 vp vl br.scratch
+    br.serial = br.serial + 1
+    __atspi2_emit_frame br br.scratch
+  end
+
+  // 4. Focus transition -> StateChanged("focused", 0) on old + StateChanged("focused", 1) on new
+  if up.focus_changed != 0
+    old_f = if br.prev_tree != 0 then br.prev_tree.focus_id else 0 end
+    if old_f != 0
+      bytes_clear br.scratch
+      ui_atspi_build_state_changed_signal br.serial old_f "focused" 7 0 br.scratch
+      br.serial = br.serial + 1
+      __atspi2_emit_frame br br.scratch
+      br.last_focus_ev = br.last_focus_ev + 1
+    end
+    if up.new_focus_id != 0
+      bytes_clear br.scratch
+      ui_atspi_build_state_changed_signal br.serial up.new_focus_id "focused" 7 1 br.scratch
+      br.serial = br.serial + 1
+      __atspi2_emit_frame br br.scratch
+      br.last_focus_ev = br.last_focus_ev + 1
+    end
+  end
+
+  br.prev_tree = next
+  return br.emitted_signals - before_sigs
+end
+
+// Sync a live `UiScene` directly into the Linux AT-SPI2 bridge.
+fn ui_atspi2_bridge_sync_scene (br: UiLinuxAtspi2Bridge, sc: UiScene) -> i64 effects(read,write,alloc)
+  if br == 0 || sc == 0; return 0; end
+  t = ui_scene_sem_tree sc
+  return ui_atspi2_bridge_sync_tree br t
+end

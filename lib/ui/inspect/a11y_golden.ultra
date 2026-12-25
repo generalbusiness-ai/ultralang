@@ -1,0 +1,310 @@
+// UltraLang UI Toolkit — Accessibility Tree Golden Snapshots & Structural Diffs
+// (`lib/ui/inspect/a11y_golden.ultra`, G10c)
+//
+// Pure headless UltraLang (zero OS FFI, wasm32-safe):
+//   - Canonical RFC 8259 JSON golden serialization of `UiSemTree` / `UiScene` including
+//     cross-platform roles (`role`, `ax_role`, `atspi_role`), AT-SPI2 state bitmask,
+//     resolved pixel bounds, and labels
+//   - Deterministic BLAKE3 golden checksum (`ui_a11y_golden_checksum_hex`)
+//   - Fine-grained structural golden diff (`ui_a11y_golden_diff`) detecting ADDED, REMOVED,
+//     ROLE, LABEL, FLAGS, PARENT, BOUNDS, and FOCUS regressions with human-readable unified
+//     text and machine-readable JSON diff formatters.
+
+use std/json
+use crypto/blake3
+use ui/core
+use ui/a11y
+use ui/app/scene
+use ui/app/a11y_bridge
+use ui/platform/linux_atspi2
+
+const UI_A11Y_DIFF_ADDED   = 1
+const UI_A11Y_DIFF_REMOVED = 2
+const UI_A11Y_DIFF_ROLE    = 3
+const UI_A11Y_DIFF_LABEL   = 4
+const UI_A11Y_DIFF_FLAGS   = 5
+const UI_A11Y_DIFF_PARENT  = 6
+const UI_A11Y_DIFF_BOUNDS  = 7
+const UI_A11Y_DIFF_FOCUS   = 8
+
+struct UiA11yDiff
+  count:        i64
+  kind:         vec   // UI_A11Y_DIFF_*
+  node_id:      vec
+  expected_val: vec   // role / flags / parent / focus_id / 0
+  actual_val:   vec
+  detail_off:   vec   // optional detail string offset in detail_buf
+  detail_len:   vec
+  detail_buf:   bytes
+end
+
+fn __a11y_cstr_len (p: i64) -> i64 effects(read)
+  if p == 0; return 0; end
+  n = 0
+  while (ptr_read_u8 p n) != 0; n += 1; end
+  return n
+end
+
+fn __a11y_f32_bits_to_px (bits: i64) -> i64 effects(read)
+  f = f32_from_bits bits
+  return i64_from_f64 ((f64_from_f32 f) + 0.5)
+end
+
+fn __a11y_push_i64 (out: bytes, val: i64) -> i64 effects(read,write,alloc)
+  v = val
+  if v < 0; bytes_push_u8 out 45; v = 0 - v; end
+  if v == 0; bytes_push_u8 out 48; return 0; end
+  start = bytes_len out
+  while v > 0
+    q = v / 10
+    d = v - q * 10
+    bytes_push_u8 out (48 + d)
+    v = q
+  end
+  bp = bytes_ptr out
+  lo = start
+  hi = (bytes_len out) - 1
+  while lo < hi
+    a = ptr_read_u8 bp lo
+    b = ptr_read_u8 bp hi
+    ptr_write_u8 bp lo b
+    ptr_write_u8 bp hi a
+    lo += 1; hi -= 1
+  end
+  return 0
+end
+
+fn __a11y_push_hex16 (out: bytes, val: i64) -> i64 effects(read,write,alloc)
+  hex = "0123456789abcdef"
+  sh = 60
+  while sh >= 0
+    nib = (val >> sh) & 15
+    bytes_push_u8 out (ptr_read_u8 hex nib)
+    sh -= 4
+  end
+  return 0
+end
+
+fn __a11y_diff_kind_name (k: i64) -> ptr effects(read)
+  if k == UI_A11Y_DIFF_ADDED;   return "added"; end
+  if k == UI_A11Y_DIFF_REMOVED; return "removed"; end
+  if k == UI_A11Y_DIFF_ROLE;    return "role"; end
+  if k == UI_A11Y_DIFF_LABEL;   return "label"; end
+  if k == UI_A11Y_DIFF_FLAGS;   return "flags"; end
+  if k == UI_A11Y_DIFF_PARENT;  return "parent"; end
+  if k == UI_A11Y_DIFF_BOUNDS;  return "bounds"; end
+  if k == UI_A11Y_DIFF_FOCUS;   return "focus"; end
+  return "unknown"
+end
+
+// Serialize `UiSemTree` into canonical deterministic RFC 8259 JSON golden snapshot.
+fn ui_a11y_golden_dump_json (t: UiSemTree, out: bytes) -> i64 effects(read,write,alloc)
+  if out == 0; return -1; end
+  bytes_push_u8 out 123 // '{'
+  json_write_kv_i64 out "schema" 6 1 0
+  json_write_kv_i64 out "root_id" 7 (if t != 0 then t.root_id else 0 end) 1
+  json_write_kv_i64 out "focus_id" 8 (if t != 0 then t.focus_id else 0 end) 1
+  n = if t != 0 then t.count else 0 end
+  json_write_kv_i64 out "count" 5 n 1
+  bytes_push out ",\"nodes\":[" 10
+  for i in 0..n
+    if i > 0; bytes_push_u8 out 44; end
+    bytes_push_u8 out 123
+    nid = t.ids[i]; pid = t.parents[i]; rl = t.roles[i]; fl = t.flags[i]
+    ax = ui_a11y_role_to_ax rl
+    atn = ui_a11y_role_to_atspi_name rl
+    at_id = ui_a11y_role_to_atspi_id rl
+    at_st = ui_a11y_flags_to_atspi_states fl
+
+    json_write_kv_i64 out "id" 2 nid 0
+    json_write_kv_i64 out "parent_id" 9 pid 1
+    json_write_kv_i64 out "role_id" 7 rl 1
+    json_write_kv_str out "ax_role" 7 ax (__a11y_cstr_len ax) 1
+    json_write_kv_str out "atspi_role" 10 atn (__a11y_cstr_len atn) 1
+    json_write_kv_i64 out "atspi_role_id" 13 at_id 1
+    json_write_kv_i64 out "flags" 5 fl 1
+    json_write_kv_i64 out "atspi_states" 12 at_st 1
+    json_write_kv_i64 out "x" 1 (__a11y_f32_bits_to_px t.xs[i]) 1
+    json_write_kv_i64 out "y" 1 (__a11y_f32_bits_to_px t.ys[i]) 1
+    json_write_kv_i64 out "w" 1 (__a11y_f32_bits_to_px t.ws[i]) 1
+    json_write_kv_i64 out "h" 1 (__a11y_f32_bits_to_px t.hs[i]) 1
+    lo = t.label_offs[i]; ll = t.label_lens[i]
+    lp = if ll > 0 then ((bytes_ptr t.strings) + lo) else "" end
+    json_write_kv_str out "label" 5 lp ll 1
+    bytes_push_u8 out 125
+  end
+  bytes_push out "]}" 2
+  return bytes_len out
+end
+
+// Dump canonical a11y golden JSON directly from a live `UiScene`.
+fn ui_a11y_golden_scene_json (sc: UiScene, out: bytes) -> i64 effects(read,write,alloc)
+  t = ui_scene_sem_tree sc
+  return ui_a11y_golden_dump_json t out
+end
+
+// Compute 64-char hex BLAKE3 golden checksum of a `UiSemTree`'s canonical JSON snapshot.
+fn ui_a11y_golden_checksum_hex (t: UiSemTree) -> bytes effects(read,write,alloc)
+  js = bytes_new 512
+  ui_a11y_golden_dump_json t js
+  return blake3_bytes_hex js
+end
+
+fn __a11y_diff_push (d: UiA11yDiff, kind: i64, nid: i64, exp_v: i64, act_v: i64, det_p: i64, det_l: i64) -> i64 effects(read,write,alloc)
+  off = bytes_len d.detail_buf
+  ln = if det_p != 0 && det_l > 0 then det_l else 0 end
+  if ln > 0; bytes_push d.detail_buf det_p ln; end
+  vec_push d.kind kind
+  vec_push d.node_id nid
+  vec_push d.expected_val exp_v
+  vec_push d.actual_val act_v
+  vec_push d.detail_off off
+  vec_push d.detail_len ln
+  d.count = d.count + 1
+  return d.count - 1
+end
+
+fn __iabs (x: i64) -> i64 effects(read)
+  return if x < 0 then (0 - x) else x end
+end
+
+// Structural golden diff between `expected` and `actual` `UiSemTree` with pixel tolerance `bounds_eps_px`.
+fn ui_a11y_golden_diff (expected: UiSemTree, actual: UiSemTree, bounds_eps_px: i64) -> UiA11yDiff effects(read,write,alloc)
+  d = alloc UiA11yDiff
+  d.count        = 0
+  d.kind         = vec_new 16
+  d.node_id      = vec_new 16
+  d.expected_val = vec_new 16
+  d.actual_val   = vec_new 16
+  d.detail_off   = vec_new 16
+  d.detail_len   = vec_new 16
+  d.detail_buf   = bytes_new 128
+
+  eps = if bounds_eps_px < 0 then 0 else bounds_eps_px end
+  ef = if expected != 0 then expected.focus_id else 0 end
+  af = if actual   != 0 then actual.focus_id   else 0 end
+  if ef != af
+    __a11y_diff_push d UI_A11Y_DIFF_FOCUS 0 ef af "focus_id" 8
+  end
+
+  // 1. Check all expected nodes (removed / modified)
+  if expected != 0
+    for i in 0..(expected.count)
+      nid = expected.ids[i]
+      ai = if actual != 0 then (ui_sem_tree_find actual nid) else (-1) end
+      if ai < 0
+        lp = if expected.label_lens[i] > 0 then ((bytes_ptr expected.strings) + expected.label_offs[i]) else 0 end
+        __a11y_diff_push d UI_A11Y_DIFF_REMOVED nid expected.roles[i] 0 lp expected.label_lens[i]
+      else
+        if expected.roles[i] != actual.roles[ai]
+          __a11y_diff_push d UI_A11Y_DIFF_ROLE nid expected.roles[i] actual.roles[ai] 0 0
+        end
+        if expected.parents[i] != actual.parents[ai]
+          __a11y_diff_push d UI_A11Y_DIFF_PARENT nid expected.parents[i] actual.parents[ai] 0 0
+        end
+        if expected.flags[i] != actual.flags[ai]
+          __a11y_diff_push d UI_A11Y_DIFF_FLAGS nid expected.flags[i] actual.flags[ai] 0 0
+        end
+        // Compare labels
+        ell = expected.label_lens[i]; all = actual.label_lens[ai]
+        same_lbl = 0
+        if ell == all
+          if ell == 0 || (mem_eq ((bytes_ptr expected.strings) + expected.label_offs[i]) ((bytes_ptr actual.strings) + actual.label_offs[ai]) ell) != 0
+            same_lbl = 1
+          end
+        end
+        if same_lbl == 0
+          det = bytes_new (ell + all + 8)
+          if ell > 0; bytes_push det ((bytes_ptr expected.strings) + expected.label_offs[i]) ell; end
+          bytes_push det " -> " 4
+          if all > 0; bytes_push det ((bytes_ptr actual.strings) + actual.label_offs[ai]) all; end
+          __a11y_diff_push d UI_A11Y_DIFF_LABEL nid ell all (bytes_ptr det) (bytes_len det)
+        end
+        // Compare bounds within `eps` px
+        ex = __a11y_f32_bits_to_px expected.xs[i]; ey = __a11y_f32_bits_to_px expected.ys[i]
+        ew = __a11y_f32_bits_to_px expected.ws[i]; eh = __a11y_f32_bits_to_px expected.hs[i]
+        ax = __a11y_f32_bits_to_px actual.xs[ai];   ay = __a11y_f32_bits_to_px actual.ys[ai]
+        aw = __a11y_f32_bits_to_px actual.ws[ai];   ah = __a11y_f32_bits_to_px actual.hs[ai]
+        if (__iabs (ex - ax)) > eps || (__iabs (ey - ay)) > eps || (__iabs (ew - aw)) > eps || (__iabs (eh - ah)) > eps
+          __a11y_diff_push d UI_A11Y_DIFF_BOUNDS nid ((ex << 16) | (ew & 65535)) ((ax << 16) | (aw & 65535)) 0 0
+        end
+      end
+    end
+  end
+
+  // 2. Check for added nodes in actual
+  if actual != 0
+    for i in 0..(actual.count)
+      nid = actual.ids[i]
+      ei = if expected != 0 then (ui_sem_tree_find expected nid) else (-1) end
+      if ei < 0
+        lp = if actual.label_lens[i] > 0 then ((bytes_ptr actual.strings) + actual.label_offs[i]) else 0 end
+        __a11y_diff_push d UI_A11Y_DIFF_ADDED nid 0 actual.roles[i] lp actual.label_lens[i]
+      end
+    end
+  end
+
+  return d
+end
+
+fn ui_a11y_diff_is_equal (d: UiA11yDiff) -> i64 effects(read)
+  if d == 0; return 1; end
+  return if d.count == 0 then 1 else 0 end
+end
+
+// Format human-readable unified golden diff text (`+ added`, `- removed`, `~ role/label/flags/bounds/focus`).
+fn ui_a11y_diff_format_text (d: UiA11yDiff, out: bytes) -> i64 effects(read,write,alloc)
+  if out == 0; return -1; end
+  if d == 0 || d.count == 0
+    bytes_push out "A11Y GOLDEN OK (0 diffs)\n" 25
+    return bytes_len out
+  end
+  for i in 0..(d.count)
+    k = d.kind[i]
+    if k == UI_A11Y_DIFF_ADDED;        bytes_push out "+ " 2
+    else if k == UI_A11Y_DIFF_REMOVED; bytes_push out "- " 2
+    else;                              bytes_push out "~ " 2
+    end
+    kn = __a11y_diff_kind_name k
+    bytes_push out kn (__a11y_cstr_len kn)
+    bytes_push out " node=0x" 8
+    __a11y_push_hex16 out d.node_id[i]
+    bytes_push out " exp=" 5
+    __a11y_push_i64 out d.expected_val[i]
+    bytes_push out " act=" 5
+    __a11y_push_i64 out d.actual_val[i]
+    dl = d.detail_len[i]
+    if dl > 0
+      bytes_push out " [" 2
+      bytes_push out ((bytes_ptr d.detail_buf) + d.detail_off[i]) dl
+      bytes_push_u8 out 93
+    end
+    bytes_push_u8 out 10
+  end
+  return bytes_len out
+end
+
+// Format machine-readable RFC 8259 JSON golden diff report.
+fn ui_a11y_diff_format_json (d: UiA11yDiff, out: bytes) -> i64 effects(read,write,alloc)
+  if out == 0; return -1; end
+  cnt = if d != 0 then d.count else 0 end
+  bytes_push_u8 out 123
+  json_write_kv_i64 out "equal" 5 (if cnt == 0 then 1 else 0 end) 0
+  json_write_kv_i64 out "diff_count" 10 cnt 1
+  bytes_push out ",\"diffs\":[" 10
+  for i in 0..cnt
+    if i > 0; bytes_push_u8 out 44; end
+    bytes_push_u8 out 123
+    kn = __a11y_diff_kind_name d.kind[i]
+    json_write_kv_str out "kind" 4 kn (__a11y_cstr_len kn) 0
+    json_write_kv_i64 out "node_id" 7 d.node_id[i] 1
+    json_write_kv_i64 out "expected" 8 d.expected_val[i] 1
+    json_write_kv_i64 out "actual" 6 d.actual_val[i] 1
+    dl = d.detail_len[i]
+    dp = if dl > 0 then ((bytes_ptr d.detail_buf) + d.detail_off[i]) else "" end
+    json_write_kv_str out "detail" 6 dp dl 1
+    bytes_push_u8 out 125
+  end
+  bytes_push out "]}" 2
+  return bytes_len out
+end
