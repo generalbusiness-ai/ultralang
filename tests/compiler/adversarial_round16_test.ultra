@@ -1,0 +1,97 @@
+// Adversarial Round 16 regression tests:
+// 1. 2192065 lifetime.ultra: indirect handle loaded from param 0 must NOT classify as Category 4 p0-mutator (heap UAF)
+// 2. f37fee1 ir.ultra: stack_array rejects esz*cnt 64-bit wrap overflow & invalid element types
+// 3. 2a05f67 ui/text/rewrap.ultra: ui_rewrap_shape null cache guard & negative text_l normalization
+// 4. 010b7f9 ui/inspect/devtools.ultra: __insp_put_i64 MIN_I64 formatting
+
+use compiler/ir
+use ui/text/rewrap
+use ui/tokens/text_wrap
+use ui/inspect/devtools
+
+fn _r16_mut_inner (v:vec) -> i64 effects(read,write,alloc)
+  b:bytes = vec_get v 0
+  for i in 0..200000
+    bytes_push_u8 b (65 + (i & 15))
+  end
+  return 0
+
+fn _r16_victim_uaf (ext:bytes) -> i64 effects(read,write,alloc)
+  loc = vec_new 4
+  vec_push loc ext
+  _r16_mut_inner loc
+  return 7
+
+fn _r16_direct_p0_mut (b:bytes) -> i64 effects(read,write,alloc)
+  bytes_push b "hello"
+  return bytes_len b
+
+fn _r16_use_direct_p0 () -> i64 effects(read,write,alloc)
+  loc = bytes_new 8
+  return _r16_direct_p0_mut loc
+
+test r16_lifetime_interproc_indirect_p0_uaf
+  ext = bytes_new 8
+  r = _r16_victim_uaf ext
+  assert_eq r 7
+  n = bytes_len ext
+  assert_eq n 200000
+  s = 0
+  for i in 0..n
+    s += bytes_get ext i
+  end
+  assert_eq s 14500000
+  // Positive Category 4 direct p0 mutator still works cleanly
+  assert_eq _r16_use_direct_p0 5
+
+test r16_stack_array_overflow_and_type_checks
+  u = ultra_new
+  // 8 * 0x2000000000000001 wraps in i64 to 8 <= 16384 -> MUST be rejected
+  s_ovf = "fn f () -> i64 effects(read,write,trap)\n  a = stack_array i64 0x2000000000000001\n  return a[0]\n"
+  assert_eq (ultra_compile u s_ovf (str_len s_ovf)) 0
+  // Unknown element type MUST be rejected
+  s_bad = "fn f () -> i64 effects(read,write,trap)\n  a = stack_array NotAType 4\n  return a[0]\n"
+  assert_eq (ultra_compile u s_bad (str_len s_bad)) 0
+  // Boundary valid scalar stack_array sizes compile cleanly
+  s_ok = "fn f () -> i64 effects(read,write,trap)\n  a = stack_array u8 1\n  b = stack_array i64 2048\n  a[0] = 9; b[2047] = 11\n  return a[0] + b[2047]\n"
+  assert_eq (ultra_compile u s_ok (str_len s_ok)) 1
+  // Runtime check of local stack_array u8 1 + i32 4
+  t1 = stack_array u8 1
+  t1[0] = 77
+  assert_eq t1[0] 77
+  t2 = stack_array i32 4
+  t2[0] = 10; t2[3] = 32
+  assert_eq (t2[0] + t2[3]) 42
+
+test r16_rewrap_null_and_neg_len
+  spec = ui_font_spec_default
+  out = ui_wrap_out_new 16
+  // Null cache must fail closed (return 0) instead of crashing
+  assert_eq (ui_rewrap_shape 0 spec 0 "abc" 3 0) 0
+  assert_eq (ui_rewrap_into 0 spec 0 "abc" 3 0 6400 8 out) 0
+  // Negative text_l normalizes to 0 and hits cache on repeat lookup
+  rc = ui_rewrap_cache_new 4
+  e1 = ui_rewrap_shape rc spec 0 "abc" (-5) 0
+  assert e1 != 0
+  assert_eq rc.shape_misses 1
+  e2 = ui_rewrap_shape rc spec 0 "abc" (-5) 0
+  assert_eq e2 e1
+  assert_eq rc.shape_hits 1
+
+test r16_devtools_min_i64_format
+  in = ui_inspector_new
+  in.hit_node = 0
+  in.hit_style_id = -9223372036854775807 - 1
+  in.hit_kind = 1
+  _ = ui_inspector_format_hud in
+  n = in.line1_len
+  assert n > 0
+  // HUD line1 must contain full MIN_I64 digits (not bare "-")
+  bp = bytes_ptr in.line1_buf
+  found = 0
+  for i in 0..(n - 3)
+    if (ptr_read_u8 bp i) == '9' && (ptr_read_u8 bp (i + 1)) == '2' && (ptr_read_u8 bp (i + 2)) == '2' && (ptr_read_u8 bp (i + 3)) == '3'
+      found = 1; break
+    end
+  end
+  assert_eq found 1
