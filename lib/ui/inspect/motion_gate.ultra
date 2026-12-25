@@ -1,0 +1,376 @@
+// UltraLang UI Toolkit — Headless Animation-Defect Linter (`motion_gate`, G11a)
+//
+// Pure headless UltraLang (zero OS FFI, fixed ring buffers, 0 B/frame during recording & checks).
+// Integrates directly with `UiFakeShell` + `UiClock` + `Ui` (`UiShown`/`UiDecl`) or scalar channels.
+//
+// Detects 5 dynamic animation defects single-frame PNG goldens cannot catch:
+//   1. `UI_MG_SNAP`      : single-frame position/value jump > threshold without `instant` cut marker
+//   2. `UI_MG_FLASH`     : 1-2 frame visibility blip (present->absent->present) or transient value spike
+//   3. `UI_MG_OVERSHOOT` : trajectory passes settled target beyond `overshoot_tol`
+//   4. `UI_MG_JIGGLE`    : >= `jiggle_min_flips` velocity sign reversals >= `jiggle_eps`
+//   5. `UI_MG_CUT_EXIT`  : tracked item vanishes abruptly while alpha/progress > `cut_exit_min_alpha`
+
+use ui/core
+use ui/motion/spring
+use ui/inspect/fake_shell
+
+const UI_MG_OK        = 0
+const UI_MG_SNAP      = 1
+const UI_MG_FLASH     = 2
+const UI_MG_OVERSHOOT = 3
+const UI_MG_JIGGLE    = 4
+const UI_MG_CUT_EXIT  = 5
+
+const UI_MG_MAX_DEFECTS = 128
+
+// Fixed-capacity defect report (pre-allocated once; `ui_motion_gate_check` writes 0 B/frame).
+struct UiMotionGateReport
+  total_defects: i64
+  snaps:         i64
+  flashes:       i64
+  overshoots:    i64
+  jiggles:       i64
+  cut_exits:     i64
+  defect_kind:   vec    // fixed-cap i64[UI_MG_MAX_DEFECTS]
+  defect_track:  vec    // fixed-cap i64[UI_MG_MAX_DEFECTS] (track key)
+  defect_frame:  vec    // fixed-cap i64[UI_MG_MAX_DEFECTS] (frame index)
+end
+
+// Fixed-capacity multi-frame trace recorder & motion defect detector (0 B/frame warm).
+struct UiMotionGate
+  max_tracks:          i64
+  max_frames:          i64
+  track_count:         i64
+  frame_count:         i64
+  // Thresholds (tunable per suite)
+  snap_thresh:         f64   // default 48.0 (pt or value units per frame)
+  flash_thresh:        f64   // default 0.35 (transient spike magnitude)
+  overshoot_tol:       f64   // default 2.0 (allowed overshoot past settled final value)
+  jiggle_eps:          f64   // default 0.25 (minimum reversal amplitude counted as jiggle)
+  jiggle_min_flips:    i64   // default 3 (number of velocity sign flips to flag jiggle)
+  cut_exit_min_alpha:  f64   // default 0.25 (vanishing above this opacity/progress flags cut-exit)
+  // Fixed SoA tables (all pre-filled at construction -> zero allocations during record/check!)
+  track_keys:          vec   // i64[max_tracks]
+  frame_times_ms:      vec   // i64[max_frames]
+  frame_instant:       vec   // i64[max_frames] (1 = intentional cut/teleport frame)
+  // Flat 2D grid indexed by `track_slot * max_frames + frame_ix`
+  val_fp:              vec   // i64[max_tracks * max_frames] fixed-point (val * 10000)
+  alpha_fp:            vec   // i64[max_tracks * max_frames] fixed-point (alpha * 10000, 0..10000)
+  present:             vec   // i64[max_tracks * max_frames] (0 or 1)
+  report:              UiMotionGateReport
+end
+
+fn ui_motion_gate_report_new () -> UiMotionGateReport effects(read,write,alloc)
+  r = alloc UiMotionGateReport
+  r.total_defects = 0
+  r.snaps = 0; r.flashes = 0; r.overshoots = 0; r.jiggles = 0; r.cut_exits = 0
+  r.defect_kind  = vec_new UI_MG_MAX_DEFECTS
+  r.defect_track = vec_new UI_MG_MAX_DEFECTS
+  r.defect_frame = vec_new UI_MG_MAX_DEFECTS
+  for i in 0..UI_MG_MAX_DEFECTS
+    vec_push r.defect_kind 0
+    vec_push r.defect_track 0
+    vec_push r.defect_frame 0
+  end
+  return r
+end
+
+fn ui_motion_gate_report_clear (r: UiMotionGateReport) -> i64 effects(read,write)
+  if r == 0; return 0; end
+  r.total_defects = 0
+  r.snaps = 0; r.flashes = 0; r.overshoots = 0; r.jiggles = 0; r.cut_exits = 0
+  return 0
+end
+
+fn __mg_add_defect (r: UiMotionGateReport, kind: i64, track_key: i64, frame_ix: i64) -> i64 effects(read,write)
+  idx = r.total_defects
+  if idx < UI_MG_MAX_DEFECTS
+    dk:vec = r.defect_kind
+    dt:vec = r.defect_track
+    df:vec = r.defect_frame
+    dk[idx] = kind
+    dt[idx] = track_key
+    df[idx] = frame_ix
+  end
+  r.total_defects = idx + 1
+  if kind == UI_MG_SNAP;      r.snaps = r.snaps + 1; end
+  if kind == UI_MG_FLASH;     r.flashes = r.flashes + 1; end
+  if kind == UI_MG_OVERSHOOT; r.overshoots = r.overshoots + 1; end
+  if kind == UI_MG_JIGGLE;    r.jiggles = r.jiggles + 1; end
+  if kind == UI_MG_CUT_EXIT;  r.cut_exits = r.cut_exits + 1; end
+  return r.total_defects
+end
+
+fn ui_motion_gate_new (max_tracks_in: i64, max_frames_in: i64) -> UiMotionGate effects(read,write,alloc)
+  mt = if max_tracks_in > 0 then max_tracks_in else 64 end
+  mf = if max_frames_in > 0 then max_frames_in else 128 end
+  cells = mt * mf
+  mg = alloc UiMotionGate
+  mg.max_tracks         = mt
+  mg.max_frames         = mf
+  mg.track_count        = 0
+  mg.frame_count        = 0
+  mg.snap_thresh        = 48.0
+  mg.flash_thresh       = 0.35
+  mg.overshoot_tol      = 2.0
+  mg.jiggle_eps         = 0.25
+  mg.jiggle_min_flips   = 3
+  mg.cut_exit_min_alpha = 0.25
+  mg.track_keys         = vec_new mt
+  mg.frame_times_ms     = vec_new mf
+  mg.frame_instant      = vec_new mf
+  mg.val_fp             = vec_new cells
+  mg.alpha_fp           = vec_new cells
+  mg.present            = vec_new cells
+  for i in 0..mt; vec_push mg.track_keys 0; end
+  for i in 0..mf
+    vec_push mg.frame_times_ms 0
+    vec_push mg.frame_instant 0
+  end
+  for i in 0..cells
+    vec_push mg.val_fp 0
+    vec_push mg.alpha_fp 0
+    vec_push mg.present 0
+  end
+  mg.report = ui_motion_gate_report_new
+  return mg
+end
+
+// Reset recorded trace without allocating (0 B/frame).
+fn ui_motion_gate_reset (mg: UiMotionGate) -> i64 effects(read,write)
+  if mg == 0; return 0; end
+  cells = mg.track_count * mg.max_frames
+  pr:vec = mg.present
+  for i in 0..cells; pr[i] = 0; end
+  mg.track_count = 0
+  mg.frame_count = 0
+  ui_motion_gate_report_clear mg.report
+  return 0
+end
+
+fn __mg_find_or_add_track (mg: UiMotionGate, key: i64) -> i64 effects(read,write)
+  tk:vec = mg.track_keys
+  n = mg.track_count
+  for i in 0..n
+    if tk[i] == key; return i; end
+  end
+  if n >= mg.max_tracks; return -1; end
+  tk[n] = key
+  // Clear this track's presence row (0 allocs)
+  pr:vec = mg.present
+  base = n * mg.max_frames
+  for f in 0..(mg.max_frames); pr[base + f] = 0; end
+  mg.track_count = n + 1
+  return n
+end
+
+// Begin recording a new virtual frame at `t_ms` (returns frame index, or -1 if full). Zero allocs.
+fn ui_motion_gate_begin_frame (mg: UiMotionGate, t_ms: i64, instant_cut: i64) -> i64 effects(read,write)
+  if mg == 0 || mg.frame_count >= mg.max_frames; return -1; end
+  fi = mg.frame_count
+  ft:vec = mg.frame_times_ms
+  fin:vec = mg.frame_instant
+  ft[fi] = t_ms
+  fin[fi] = if instant_cut != 0 then 1 else 0 end
+  // Mark all existing tracks absent for this frame until sampled
+  pr:vec = mg.present
+  for t in 0..(mg.track_count)
+    pr[t * mg.max_frames + fi] = 0
+  end
+  mg.frame_count = fi + 1
+  return fi
+end
+
+// Record a scalar sample `(val, alpha01)` for `track_key` on the current frame (0 allocs).
+fn ui_motion_gate_sample (mg: UiMotionGate, track_key: i64, val: f64, alpha01: f64) -> i64 effects(read,write)
+  if mg == 0 || mg.frame_count <= 0; return -1; end
+  fi = mg.frame_count - 1
+  slot = __mg_find_or_add_track mg track_key
+  if slot < 0; return -1; end
+  idx = slot * mg.max_frames + fi
+  vf:vec = mg.val_fp
+  af:vec = mg.alpha_fp
+  pr:vec = mg.present
+  vf[idx] = i64_from_f64 (val * 10000.0)
+  a_cl = if alpha01 < 0.0 then 0.0 elif alpha01 > 1.0 then 1.0 else alpha01 end
+  af[idx] = i64_from_f64 (a_cl * 10000.0 + 0.5)
+  pr[idx] = 1
+  return slot
+end
+
+// Capture every visible node in `u: Ui` keyed by `UiId` on `UiFakeShell` + `UiClock` (0 B/frame).
+// Tracks X and Y channels separately (`ui_id_index id 1` and `ui_id_index id 2`) with style alpha.
+fn ui_motion_gate_capture_ui (mg: UiMotionGate, sh: UiFakeShell, clk: UiClock, u: Ui, instant_cut: i64) -> i64 effects(read,write)
+  if mg == 0 || u == 0; return -1; end
+  t_ms = if clk != 0 then (i64_from_f64 (clk.now_sec * 1000.0 + 0.5)) elif sh != 0 then (sh.now_ns / 1000000) else 0 end
+  fi = ui_motion_gate_begin_frame mg t_ms instant_cut
+  if fi < 0; return -1; end
+  d:UiDecl = u.decl
+  sw:UiShown = u.shown
+  st:UiStyleTable = u.styles
+  ids:vec = d.id
+  sx:vec = sw.x; sy:vec = sw.y; svis:vec = sw.visible; ssty:vec = sw.style_id
+  st_bg:vec = st.bg
+  captured = 0
+  for i in 0..(sw.count)
+    if svis[i] == 0; continue; end
+    nid = ids[i]
+    if nid == UI_NO_KEY; continue; end
+    bg_a = ui_color_a st_bg[ssty[i]]
+    alpha = if bg_a > 0 then ((f64_from_i64 bg_a) / 255.0) else 1.0 end
+    x_pt = (f64_from_i64 sx[i]) / (f64_from_i64 UI_PT_SCALE)
+    y_pt = (f64_from_i64 sy[i]) / (f64_from_i64 UI_PT_SCALE)
+    ui_motion_gate_sample mg (ui_id_index nid 1) x_pt alpha
+    ui_motion_gate_sample mg (ui_id_index nid 2) y_pt alpha
+    captured += 1
+  end
+  return captured
+end
+
+fn __mg_abs_f64 (x: f64) -> f64 effects(pure)
+  return if x < 0.0 then (0.0 - x) else x end
+end
+
+// Analyze all recorded tracks for `snap`, `flash`, `overshoot`, `jiggle`, and `cut-exit` defects.
+// Writes results into `mg.report` with ZERO heap allocations (`effects(read,write)`).
+fn ui_motion_gate_check (mg: UiMotionGate) -> UiMotionGateReport effects(read,write)
+  r:UiMotionGateReport = mg.report
+  ui_motion_gate_report_clear r
+  nf = mg.frame_count
+  if nf < 2; return r; end
+
+  tk:vec = mg.track_keys
+  fin:vec = mg.frame_instant
+  vf:vec = mg.val_fp
+  af:vec = mg.alpha_fp
+  pr:vec = mg.present
+  mf = mg.max_frames
+
+  for t in 0..(mg.track_count)
+    key = tk[t]
+    base = t * mf
+
+    // Track first & last present frame for overshoot envelope
+    first_f = -1
+    last_f = -1
+    for f in 0..nf
+      if pr[base + f] != 0
+        if first_f < 0; first_f = f; end
+        last_f = f
+      end
+    end
+    if first_f < 0 || first_f == last_f; continue; end
+
+    start_v = (f64_from_i64 vf[base + first_f]) / 10000.0
+    end_v   = (f64_from_i64 vf[base + last_f]) / 10000.0
+    env_lo = if start_v < end_v then start_v else end_v end
+    env_hi = if start_v > end_v then start_v else end_v end
+    // For symmetric enter -> hold plateau -> exit traces (`|end - start| <= tol`),
+    // include any settled hold plateau (`|dv| <= 0.05` across >= 2 consecutive frames)
+    // in the valid envelope so intentional enter+exit lifecycles don't false-positive.
+    if (__mg_abs_f64 (end_v - start_v)) <= mg.overshoot_tol
+      flat_run = 0
+      for pf in (first_f + 1)..(last_f + 1)
+        if pr[base + pf - 1] != 0 && pr[base + pf] != 0
+          pv0 = (f64_from_i64 vf[base + pf - 1]) / 10000.0
+          pv1 = (f64_from_i64 vf[base + pf]) / 10000.0
+          if (__mg_abs_f64 (pv1 - pv0)) <= 0.05
+            flat_run += 1
+            if flat_run >= 2
+              if pv1 < env_lo; env_lo = pv1; end
+              if pv1 > env_hi; env_hi = pv1; end
+            end
+          else
+            flat_run = 0
+          end
+        else
+          flat_run = 0
+        end
+      end
+    end
+    has_overshoot = 0
+    overshoot_f = -1
+
+    prev_dir = 0
+    flips = 0
+    jiggle_f = -1
+
+    for f in (first_f + 1)..nf
+      p_prev = pr[base + f - 1]
+      p_cur  = pr[base + f]
+      inst   = fin[f]
+
+      // 1. Visibility flash (present -> absent -> present across 1-2 frames) & cut-exit
+      if p_prev != 0 && p_cur == 0 && inst == 0
+        // Check if it reappears within 1..2 frames -> flash!
+        reappears = 0
+        if (f + 1) < nf && pr[base + f + 1] != 0; reappears = 1; end
+        if (f + 2) < nf && pr[base + f + 2] != 0; reappears = 1; end
+        if reappears != 0
+          __mg_add_defect r UI_MG_FLASH key f
+        else
+          prev_alpha = (f64_from_i64 af[base + f - 1]) / 10000.0
+          if prev_alpha > mg.cut_exit_min_alpha
+            __mg_add_defect r UI_MG_CUT_EXIT key f
+          end
+        end
+      end
+
+      if p_prev != 0 && p_cur != 0
+        v0 = (f64_from_i64 vf[base + f - 1]) / 10000.0
+        v1 = (f64_from_i64 vf[base + f]) / 10000.0
+        dv = v1 - v0
+        adv = __mg_abs_f64 dv
+
+        // 2. Single-frame snap (large jump without intentional cut marker)
+        if inst == 0 && adv > mg.snap_thresh
+          __mg_add_defect r UI_MG_SNAP key f
+        end
+
+        // 3. 1-frame value/alpha flash spike (jumps away then immediately reverts)
+        if inst == 0 && (f + 1) < nf && pr[base + f + 1] != 0 && fin[f + 1] == 0
+          v2 = (f64_from_i64 vf[base + f + 1]) / 10000.0
+          a0 = (f64_from_i64 af[base + f - 1]) / 10000.0
+          a1 = (f64_from_i64 af[base + f]) / 10000.0
+          a2 = (f64_from_i64 af[base + f + 1]) / 10000.0
+          // Value spike that returns within 15% of baseline OR alpha spike >= flash_thresh
+          a_spike = (__mg_abs_f64 (a1 - a0)) >= mg.flash_thresh && (__mg_abs_f64 (a2 - a0)) <= (mg.flash_thresh * 0.25)
+          v_spike = adv >= mg.flash_thresh && (__mg_abs_f64 (v2 - v0)) <= (adv * 0.15) && (__mg_abs_f64 (v1 - v2)) >= mg.flash_thresh
+          if a_spike || (v_spike && adv > (mg.jiggle_eps * 2.0))
+            __mg_add_defect r UI_MG_FLASH key f
+          end
+        end
+
+        // 4. Overshoot past [min(start, end), max(start, end)] beyond tolerance
+        if inst == 0 && (v1 < (env_lo - mg.overshoot_tol) || v1 > (env_hi + mg.overshoot_tol))
+          if has_overshoot == 0
+            has_overshoot = 1
+            overshoot_f = f
+          end
+        end
+
+        // 5. Jiggle: repeated velocity sign reversals >= jiggle_eps
+        if inst == 0 && adv >= mg.jiggle_eps
+          cur_dir = if dv > 0.0 then 1 else -1 end
+          if prev_dir != 0 && cur_dir != prev_dir
+            flips += 1
+            if flips == mg.jiggle_min_flips
+              jiggle_f = f
+            end
+          end
+          prev_dir = cur_dir
+        elif inst != 0
+          prev_dir = 0
+        end
+      end
+    end
+
+    if has_overshoot != 0
+      __mg_add_defect r UI_MG_OVERSHOOT key overshoot_f
+    end
+    if jiggle_f >= 0
+      __mg_add_defect r UI_MG_JIGGLE key jiggle_f
+    end
+  end
+  return r
+end

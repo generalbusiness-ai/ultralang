@@ -191,15 +191,20 @@ fn ui_spring_eval (seg: UiSpringSegment, now_sec: f64, out: UiPose) -> i64 effec
   return 0
 end
 
-// Retarget an in-flight spring cleanly preserving instantaneous position AND velocity!
-fn ui_spring_retarget (seg: UiSpringSegment, now_sec: f64, new_target: f64) -> i64 effects(read,write,alloc)
-  p = alloc UiPose
-  ui_spring_eval seg now_sec p
-  seg.x0     = p.pos
-  seg.v0     = p.vel
+// Retarget an in-flight spring cleanly preserving instantaneous position AND velocity (0 allocs).
+fn ui_spring_retarget_into (seg: UiSpringSegment, now_sec: f64, new_target: f64, scratch: UiPose) -> i64 effects(read,write)
+  ui_spring_eval seg now_sec scratch
+  seg.x0     = scratch.pos
+  seg.v0     = scratch.vel
   seg.target = new_target
   seg.t0_sec = now_sec
   return 0
+end
+
+// Retarget an in-flight spring cleanly preserving instantaneous position AND velocity!
+fn ui_spring_retarget (seg: UiSpringSegment, now_sec: f64, new_target: f64) -> i64 effects(read,write,alloc)
+  p = alloc UiPose
+  return ui_spring_retarget_into seg now_sec new_target p
 end
 
 // Compute approximate settle duration (seconds) via bisection over [0..10s].
@@ -359,4 +364,167 @@ fn ui_motion_track_step (book: UiMotionBook, clk: UiClock, node_id: i64, track_k
     book.active = book.active + 1
   end
   return pose.pos
+end
+
+// =============================================================================
+// 4. Presence Exit-Hold Helper (`UiPresenceBook`, G11b, 0 B/frame warm)
+// =============================================================================
+
+const UI_PRESENCE_GONE     = 0
+const UI_PRESENCE_ENTERING = 1
+const UI_PRESENCE_PRESENT  = 2
+const UI_PRESENCE_EXITING  = 3
+
+struct UiPresenceBook
+  count:         i64
+  cur_gen:       i64
+  exiting_count: i64
+  keys:          vec    // vec<i64> item keys
+  phases:        vec    // vec<i64> UI_PRESENCE_*
+  seen_gen:      vec    // vec<i64> last frame generation seen
+  segs:          vec    // vec<UiSpringSegment> progress 0.0..1.0
+  vals:          vec    // vec<i64> fixed-point 1/10000 progress cache (0..10000)
+  pose:          UiPose // scratch pose (0 B/frame)
+end
+
+fn ui_presence_book_new () -> UiPresenceBook effects(read,write,alloc)
+  pb = alloc UiPresenceBook
+  pb.count         = 0
+  pb.cur_gen       = 0
+  pb.exiting_count = 0
+  pb.keys          = vec_new 32
+  pb.phases        = vec_new 32
+  pb.seen_gen      = vec_new 32
+  pb.segs          = vec_new 32
+  pb.vals          = vec_new 32
+  pb.pose          = alloc UiPose
+  return pb
+end
+
+fn ui_presence_begin_frame (pb: UiPresenceBook) -> i64 effects(read,write)
+  if pb == 0; return 0; end
+  pb.cur_gen = pb.cur_gen + 1
+  return pb.cur_gen
+end
+
+fn __ui_pres_clamp01 (x: f64) -> f64 effects(pure)
+  if x <= 0.0; return 0.0; end
+  if x >= 1.0; return 1.0; end
+  return x
+end
+
+// Keep `key` mounted in the current frame; starts enter spring 0->1 for new keys and
+// smoothly retargets exiting keys back to 1.0 without snap or allocation on warm slots.
+fn ui_presence_keep (pb: UiPresenceBook, clk: UiClock, key: i64, tok: i64) -> f64 effects(read,write,alloc)
+  ks:vec = pb.keys
+  ps:vec = pb.phases
+  sg:vec = pb.seen_gen
+  ss:vec = pb.segs
+  vs:vec = pb.vals
+  slot = -1
+  free_slot = -1
+  for i in 0..(pb.count)
+    if ks[i] == key && ps[i] != UI_PRESENCE_GONE
+      slot = i
+      break
+    end
+    if free_slot < 0 && ps[i] == UI_PRESENCE_GONE
+      free_slot = i
+    end
+  end
+  if slot < 0
+    if free_slot >= 0
+      slot = free_slot
+      ks[slot] = key
+      ps[slot] = UI_PRESENCE_ENTERING
+      sg[slot] = pb.cur_gen
+      seg0:UiSpringSegment = ss[slot]
+      ui_motion_token tok clk.pref seg0.spring
+      seg0.x0 = 0.0; seg0.v0 = 0.0; seg0.target = 1.0; seg0.t0_sec = clk.now_sec
+      vs[slot] = 0
+    else
+      sp = ui_spring_new 320.0 36.0 1.0
+      ui_motion_token tok clk.pref sp
+      seg = ui_spring_segment_new 0.0 0.0 1.0 clk.now_sec sp
+      vec_push ks key
+      vec_push ps UI_PRESENCE_ENTERING
+      vec_push sg pb.cur_gen
+      vec_push ss seg
+      vec_push vs 0
+      slot = pb.count
+      pb.count = pb.count + 1
+    end
+  else
+    sg[slot] = pb.cur_gen
+    seg_e:UiSpringSegment = ss[slot]
+    ui_motion_token tok clk.pref seg_e.spring
+    if ps[slot] == UI_PRESENCE_EXITING || (__ui_fabs (seg_e.target - 1.0)) > 0.0001
+      ui_spring_retarget_into seg_e clk.now_sec 1.0 pb.pose
+      ps[slot] = UI_PRESENCE_ENTERING
+    end
+  end
+  seg_c:UiSpringSegment = ss[slot]
+  pose:UiPose = pb.pose
+  settled = ui_spring_eval seg_c clk.now_sec pose
+  val = __ui_pres_clamp01 pose.pos
+  if settled != 0 && val >= 0.995
+    ps[slot] = UI_PRESENCE_PRESENT
+    val = 1.0
+  end
+  vs[slot] = i64_from_f64 (val * 10000.0 + 0.5)
+  return val
+end
+
+// Sweep unseen entries: transition removed keys into `UI_PRESENCE_EXITING` (retargeting spring -> 0.0),
+// advance exiting springs, and release slots to `UI_PRESENCE_GONE` once settled. Zero allocs.
+fn ui_presence_end_frame (pb: UiPresenceBook, clk: UiClock, tok: i64) -> i64 effects(read,write)
+  if pb == 0; return 0; end
+  ps:vec = pb.phases
+  sg:vec = pb.seen_gen
+  ss:vec = pb.segs
+  vs:vec = pb.vals
+  pose:UiPose = pb.pose
+  exiting = 0
+  for i in 0..(pb.count)
+    ph = ps[i]
+    if ph == UI_PRESENCE_GONE; continue; end
+    if sg[i] != pb.cur_gen
+      seg:UiSpringSegment = ss[i]
+      ui_motion_token tok clk.pref seg.spring
+      if ph != UI_PRESENCE_EXITING
+        ui_spring_retarget_into seg clk.now_sec 0.0 pose
+        ps[i] = UI_PRESENCE_EXITING
+      end
+      settled = ui_spring_eval seg clk.now_sec pose
+      val = __ui_pres_clamp01 pose.pos
+      if settled != 0 || val <= 0.005
+        ps[i] = UI_PRESENCE_GONE
+        vs[i] = 0
+      else
+        vs[i] = i64_from_f64 (val * 10000.0 + 0.5)
+        exiting += 1
+      end
+    end
+  end
+  pb.exiting_count = exiting
+  return exiting
+end
+
+fn ui_presence_slot_count (pb: UiPresenceBook) -> i64 effects(read)
+  return if pb != 0 then pb.count else 0 end
+end
+
+fn ui_presence_slot_key (pb: UiPresenceBook, slot: i64) -> i64 effects(read)
+  ks:vec = pb.keys
+  return ks[slot]
+end
+
+fn ui_presence_slot_phase (pb: UiPresenceBook, slot: i64) -> i64 effects(read)
+  ps:vec = pb.phases
+  return ps[slot]
+end
+
+fn ui_presence_slot_progress (pb: UiPresenceBook, slot: i64) -> f64 effects(read)
+  vs:vec = pb.vals
+  return (f64_from_i64 vs[slot]) / 10000.0
 end

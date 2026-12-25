@@ -564,3 +564,426 @@ fn ui_kit_toast_stack (u: Ui, th: UiThemeSpec, lp: UiLayerPlan, cmds: UiCmds, q:
   ui_col_end u
   return q.count
 end
+
+// =============================================================================
+// 10. 12-Placement Floating Collision Solver (`G3a`, fixed-point, 0 B/frame)
+// =============================================================================
+
+const UI_FALIGN_START  = 0
+const UI_FALIGN_CENTER = 1
+const UI_FALIGN_END    = 2
+
+// All 12 placements (`side * 3 + align`)
+const UI_PLACE_TOP_START    = 0
+const UI_PLACE_TOP          = 1
+const UI_PLACE_TOP_END      = 2
+const UI_PLACE_BOTTOM_START = 3
+const UI_PLACE_BOTTOM       = 4
+const UI_PLACE_BOTTOM_END   = 5
+const UI_PLACE_LEFT_START   = 6
+const UI_PLACE_LEFT         = 7
+const UI_PLACE_LEFT_END     = 8
+const UI_PLACE_RIGHT_START  = 9
+const UI_PLACE_RIGHT        = 10
+const UI_PLACE_RIGHT_END    = 11
+
+struct UiFloatingCfg
+  placement:  i64   // UI_PLACE_* (0..11)
+  gap_fp:     i64   // main-axis gap from anchor (1/64 pt)
+  margin_fp:  i64   // viewport boundary margin (1/64 pt)
+  flip:       i64   // 1 = flip main axis if overflowing
+  flip_align: i64   // 1 = flip cross alignment (start <-> end) if overflowing
+  shift:      i64   // 1 = clamp inside viewport margin
+  round:      i64   // 1 = snap x/y to integer pixels (multiple of UI_PT_SCALE)
+  fit:        i64   // 1 = shrink w/h to fit remaining viewport space
+end
+
+struct UiFloatingOut
+  x_fp:          i64
+  y_fp:          i64
+  w_fp:          i64
+  h_fp:          i64
+  side:          i64
+  align:         i64
+  placement:     i64
+  flipped_side:  i64
+  flipped_align: i64
+  shifted:       i64
+  clamped_fit:   i64
+end
+
+fn ui_floating_cfg_new (placement: i64) -> UiFloatingCfg effects(write,alloc)
+  c = alloc UiFloatingCfg
+  c.placement  = ui_clamp_i64 placement 0 11
+  c.gap_fp     = ui_pt 4
+  c.margin_fp  = ui_pt 8
+  c.flip       = 1
+  c.flip_align = 1
+  c.shift      = 1
+  c.round      = 1
+  c.fit        = 0
+  return c
+end
+
+fn ui_floating_out_new () -> UiFloatingOut effects(write,alloc)
+  o = alloc UiFloatingOut
+  o.x_fp = 0; o.y_fp = 0; o.w_fp = 0; o.h_fp = 0
+  o.side = 0; o.align = 0; o.placement = 0
+  o.flipped_side = 0; o.flipped_align = 0; o.shifted = 0; o.clamped_fit = 0
+  return o
+end
+
+fn ui_floating_opposite_side (side: i64) -> i64 effects(pure)
+  if side == UI_SIDE_TOP;    return UI_SIDE_BOTTOM; end
+  if side == UI_SIDE_BOTTOM; return UI_SIDE_TOP; end
+  if side == UI_SIDE_LEFT;   return UI_SIDE_RIGHT; end
+  return UI_SIDE_LEFT
+end
+
+fn ui_floating_opposite_align (align: i64) -> i64 effects(pure)
+  if align == UI_FALIGN_START; return UI_FALIGN_END; end
+  if align == UI_FALIGN_END;   return UI_FALIGN_START; end
+  return UI_FALIGN_CENTER
+end
+
+fn __ui_flt_main_pos (side: i64, ax: i64, ay: i64, aw: i64, ah: i64, fw: i64, fh: i64, gap: i64) -> i64 effects(pure)
+  if side == UI_SIDE_TOP;    return ay - gap - fh; end
+  if side == UI_SIDE_BOTTOM; return ay + ah + gap; end
+  if side == UI_SIDE_LEFT;   return ax - gap - fw; end
+  return ax + aw + gap
+end
+
+fn __ui_flt_cross_pos (side: i64, align: i64, ax: i64, ay: i64, aw: i64, ah: i64, fw: i64, fh: i64) -> i64 effects(pure)
+  is_vert = if side == UI_SIDE_TOP || side == UI_SIDE_BOTTOM then 1 else 0 end
+  a0 = if is_vert != 0 then ax else ay end
+  as = if is_vert != 0 then aw else ah end
+  fs = if is_vert != 0 then fw else fh end
+  if align == UI_FALIGN_START; return a0; end
+  if align == UI_FALIGN_END;   return a0 + as - fs; end
+  return a0 + ((as - fs) / 2)
+end
+
+fn __ui_flt_overflow_1d (pos: i64, size: i64, lo: i64, hi: i64) -> i64 effects(pure)
+  ov = 0
+  if pos < lo; ov += lo - pos; end
+  if (pos + size) > hi; ov += (pos + size) - hi; end
+  return ov
+end
+
+fn __ui_flt_round_fp (v: i64) -> i64 effects(pure)
+  half = UI_PT_SCALE / 2
+  if v >= 0
+    return ((v + half) / UI_PT_SCALE) * UI_PT_SCALE
+  end
+  return ((v - half) / UI_PT_SCALE) * UI_PT_SCALE
+end
+
+// Solve 12-placement floating geometry in 1/64 pt fixed-point (deterministic, 0 B/frame).
+fn ui_floating_compute (cfg: UiFloatingCfg, ax: i64, ay: i64, aw: i64, ah: i64, fw_in: i64, fh_in: i64, vx: i64, vy: i64, vw: i64, vh: i64, out: UiFloatingOut) -> i64 effects(read,write)
+  if cfg == 0 || out == 0; return -1; end
+  pl = ui_clamp_i64 cfg.placement 0 11
+  side = pl / 3
+  align = pl % 3
+  gap = cfg.gap_fp
+  m = if cfg.margin_fp > 0 then cfg.margin_fp else 0 end
+  min_x = vx + m
+  min_y = vy + m
+  max_x = vx + vw - m
+  max_y = vy + vh - m
+  if max_x < min_x; max_x = min_x; end
+  if max_y < min_y; max_y = min_y; end
+
+  fw = if fw_in > 0 then fw_in else 0 end
+  fh = if fh_in > 0 then fh_in else 0 end
+  flipped_side = 0
+  flipped_align = 0
+  shifted = 0
+  clamped_fit = 0
+
+  is_vert = if side == UI_SIDE_TOP || side == UI_SIDE_BOTTOM then 1 else 0 end
+  main_lo = if is_vert != 0 then min_y else min_x end
+  main_hi = if is_vert != 0 then max_y else max_x end
+  main_sz = if is_vert != 0 then fh else fw end
+
+  // 1. Main-axis flip if primary side overflows viewport margin and opposite fits better
+  main_p = __ui_flt_main_pos side ax ay aw ah fw fh gap
+  if cfg.flip != 0
+    ov0 = __ui_flt_overflow_1d main_p main_sz main_lo main_hi
+    if ov0 > 0
+      opp = ui_floating_opposite_side side
+      opp_p = __ui_flt_main_pos opp ax ay aw ah fw fh gap
+      ov1 = __ui_flt_overflow_1d opp_p main_sz main_lo main_hi
+      if ov1 < ov0
+        side = opp
+        main_p = opp_p
+        flipped_side = 1
+      end
+    end
+  end
+
+  // 2. Optional `fit`: shrink floating size on main & cross axes to available viewport space
+  if cfg.fit != 0
+    avail_main = 0
+    if side == UI_SIDE_TOP;    avail_main = (ay - gap) - min_y; end
+    if side == UI_SIDE_BOTTOM; avail_main = max_y - (ay + ah + gap); end
+    if side == UI_SIDE_LEFT;   avail_main = (ax - gap) - min_x; end
+    if side == UI_SIDE_RIGHT;  avail_main = max_x - (ax + aw + gap); end
+    if avail_main < 0; avail_main = 0; end
+    avail_w = max_x - min_x
+    avail_h = max_y - min_y
+    if is_vert != 0
+      if fh > avail_main && avail_main > 0; fh = avail_main; clamped_fit = 1; end
+      if fw > avail_w && avail_w > 0;       fw = avail_w;    clamped_fit = 1; end
+    else
+      if fw > avail_main && avail_main > 0; fw = avail_main; clamped_fit = 1; end
+      if fh > avail_h && avail_h > 0;       fh = avail_h;    clamped_fit = 1; end
+    end
+    main_p = __ui_flt_main_pos side ax ay aw ah fw fh gap
+  end
+
+  // 3. Cross-axis align-flip (`start <-> end`) if overflowing cross bounds
+  cross_lo = if is_vert != 0 then min_x else min_y end
+  cross_hi = if is_vert != 0 then max_x else max_y end
+  cross_sz = if is_vert != 0 then fw else fh end
+  cross_p = __ui_flt_cross_pos side align ax ay aw ah fw fh
+  if cfg.flip_align != 0 && align != UI_FALIGN_CENTER
+    cov0 = __ui_flt_overflow_1d cross_p cross_sz cross_lo cross_hi
+    if cov0 > 0
+      opp_a = ui_floating_opposite_align align
+      opp_cp = __ui_flt_cross_pos side opp_a ax ay aw ah fw fh
+      cov1 = __ui_flt_overflow_1d opp_cp cross_sz cross_lo cross_hi
+      if cov1 < cov0
+        align = opp_a
+        cross_p = opp_cp
+        flipped_align = 1
+      end
+    end
+  end
+
+  rx = if is_vert != 0 then cross_p else main_p end
+  ry = if is_vert != 0 then main_p else cross_p end
+
+  // 4. Shift / clamp inside viewport margins
+  if cfg.shift != 0
+    ox = rx; oy = ry
+    hi_x = max_x - fw
+    hi_y = max_y - fh
+    if hi_x < min_x
+      rx = min_x
+    else
+      if rx < min_x; rx = min_x; end
+      if rx > hi_x;  rx = hi_x; end
+    end
+    if hi_y < min_y
+      ry = min_y
+    else
+      if ry < min_y; ry = min_y; end
+      if ry > hi_y;  ry = hi_y; end
+    end
+    if rx != ox || ry != oy; shifted = 1; end
+  end
+
+  // 5. Pixel rounding
+  if cfg.round != 0
+    rx = __ui_flt_round_fp rx
+    ry = __ui_flt_round_fp ry
+  end
+
+  out.x_fp          = rx
+  out.y_fp          = ry
+  out.w_fp          = fw
+  out.h_fp          = fh
+  out.side          = side
+  out.align         = align
+  out.placement     = side * 3 + align
+  out.flipped_side  = flipped_side
+  out.flipped_align = flipped_align
+  out.shifted       = shifted
+  out.clamped_fit   = clamped_fit
+  return out.placement
+end
+
+// =============================================================================
+// 11. Submenu Safe-Triangle Guard (`MenuAim`, G9a, clock-injected, 0 B/frame)
+// =============================================================================
+
+const UI_AIM_ALLOW = 0
+const UI_AIM_DEFER = 1
+
+struct UiMenuAim
+  // Config
+  rest_timeout_ms: i64   // default 100 ms
+  max_stall_ms:    i64   // default 1000 ms
+  back_shift_fp:   i64   // default 8 pt behind anchor along approach axis
+  edge_pad_fp:     i64   // default 8 pt padding on submenu leading edge
+  // Open submenu state
+  active_item:     i64   // -1 when no submenu is open
+  side:            i64   // UI_SIDE_RIGHT / LEFT / BOTTOM / TOP
+  sub_x_fp:        i64
+  sub_y_fp:        i64
+  sub_w_fp:        i64
+  sub_h_fp:        i64
+  // Pointer & grace tracking (clock-injected ms, zero globals)
+  has_anchor:      i64
+  anchor_x_fp:     i64
+  anchor_y_fp:     i64
+  prev_dist_fp:    i64
+  last_move_ms:    i64
+  defer_start_ms:  i64
+end
+
+fn ui_menu_aim_new () -> UiMenuAim effects(write,alloc)
+  a = alloc UiMenuAim
+  a.rest_timeout_ms = 100
+  a.max_stall_ms    = 1000
+  a.back_shift_fp   = ui_pt 8
+  a.edge_pad_fp     = ui_pt 8
+  a.active_item     = -1
+  a.side            = UI_SIDE_RIGHT
+  a.sub_x_fp = 0; a.sub_y_fp = 0; a.sub_w_fp = 0; a.sub_h_fp = 0
+  a.has_anchor      = 0
+  a.anchor_x_fp = 0; a.anchor_y_fp = 0; a.prev_dist_fp = 0
+  a.last_move_ms    = -1
+  a.defer_start_ms  = -1
+  return a
+end
+
+fn __ui_aim_edge_dist (side: i64, px: i64, py: i64, sx: i64, sy: i64, sw: i64, sh: i64) -> i64 effects(pure)
+  if side == UI_SIDE_RIGHT;  return sx - px; end
+  if side == UI_SIDE_LEFT;   return px - (sx + sw); end
+  if side == UI_SIDE_BOTTOM; return sy - py; end
+  return py - (sy + sh)
+end
+
+fn ui_menu_aim_open (a: UiMenuAim, item_ix: i64, side: i64, sx: i64, sy: i64, sw: i64, sh: i64, ptr_x: i64, ptr_y: i64, now_ms: i64) -> i64 effects(read,write)
+  if a == 0; return 0; end
+  a.active_item    = item_ix
+  a.side           = side
+  a.sub_x_fp       = sx
+  a.sub_y_fp       = sy
+  a.sub_w_fp       = sw
+  a.sub_h_fp       = sh
+  a.has_anchor     = 1
+  a.anchor_x_fp    = ptr_x
+  a.anchor_y_fp    = ptr_y
+  a.prev_dist_fp   = __ui_aim_edge_dist side ptr_x ptr_y sx sy sw sh
+  a.last_move_ms   = now_ms
+  a.defer_start_ms = now_ms
+  return 1
+end
+
+fn ui_menu_aim_close (a: UiMenuAim) -> i64 effects(read,write)
+  if a == 0; return 0; end
+  a.active_item    = -1
+  a.has_anchor     = 0
+  a.last_move_ms   = -1
+  a.defer_start_ms = -1
+  return 0
+end
+
+// Exact 64-bit integer cross-product point-in-triangle test (inclusive of edges).
+fn ui_menu_aim_point_in_tri (px: i64, py: i64, ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> i64 effects(pure)
+  d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by)
+  d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy)
+  d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay)
+  has_neg = if d1 < 0 || d2 < 0 || d3 < 0 then 1 else 0 end
+  has_pos = if d1 > 0 || d2 > 0 || d3 > 0 then 1 else 0 end
+  return if has_neg != 0 && has_pos != 0 then 0 else 1 end
+end
+
+fn __ui_aim_in_sub_rect (a: UiMenuAim, px: i64, py: i64) -> i64 effects(read)
+  if px >= a.sub_x_fp && px <= (a.sub_x_fp + a.sub_w_fp) && py >= a.sub_y_fp && py <= (a.sub_y_fp + a.sub_h_fp)
+    return 1
+  end
+  return 0
+end
+
+// Record a pointer move at `(ptr_x, ptr_y)` (1/64 pt) and clock `now_ms`.
+// Returns `UI_AIM_DEFER` (1) while pointer stays inside safe-triangle closing on submenu,
+// or `UI_AIM_ALLOW` (0) when sibling hover should switch immediately.
+fn ui_menu_aim_on_move (a: UiMenuAim, ptr_x: i64, ptr_y: i64, now_ms: i64) -> i64 effects(read,write)
+  if a == 0 || a.active_item < 0 || a.has_anchor == 0; return UI_AIM_ALLOW; end
+
+  // Inside target submenu rect: always keep submenu open and reset stall timer
+  if (__ui_aim_in_sub_rect a ptr_x ptr_y) != 0
+    a.last_move_ms = now_ms
+    a.defer_start_ms = now_ms
+    a.prev_dist_fp = 0
+    return UI_AIM_DEFER
+  end
+
+  // Enforce monotonic max-stall cap so slow creeping or jitter unlocks sibling hover
+  // (`defer_start_ms == -2` latches stalled until re-opened or entering submenu rect)
+  if a.defer_start_ms == -2
+    return UI_AIM_ALLOW
+  end
+  if a.defer_start_ms >= 0 && (now_ms - a.defer_start_ms) >= a.max_stall_ms
+    a.defer_start_ms = -2
+    return UI_AIM_ALLOW
+  end
+
+  // Construct safe triangle: apex A shifted behind anchor, base (V1, V2) = padded leading edge
+  side = a.side
+  bs = a.back_shift_fp
+  ep = a.edge_pad_fp
+  ax = a.anchor_x_fp; ay = a.anchor_y_fp
+  v1x = 0; v1y = 0; v2x = 0; v2y = 0
+  if side == UI_SIDE_RIGHT
+    ax = ax - bs
+    v1x = a.sub_x_fp; v1y = a.sub_y_fp - ep
+    v2x = a.sub_x_fp; v2y = a.sub_y_fp + a.sub_h_fp + ep
+  elif side == UI_SIDE_LEFT
+    ax = ax + bs
+    v1x = a.sub_x_fp + a.sub_w_fp; v1y = a.sub_y_fp - ep
+    v2x = a.sub_x_fp + a.sub_w_fp; v2y = a.sub_y_fp + a.sub_h_fp + ep
+  elif side == UI_SIDE_BOTTOM
+    ay = ay - bs
+    v1x = a.sub_x_fp - ep; v1y = a.sub_y_fp
+    v2x = a.sub_x_fp + a.sub_w_fp + ep; v2y = a.sub_y_fp
+  else
+    ay = ay + bs
+    v1x = a.sub_x_fp - ep; v1y = a.sub_y_fp + a.sub_h_fp
+    v2x = a.sub_x_fp + a.sub_w_fp + ep; v2y = a.sub_y_fp + a.sub_h_fp
+  end
+
+  dist = __ui_aim_edge_dist side ptr_x ptr_y a.sub_x_fp a.sub_y_fp a.sub_w_fp a.sub_h_fp
+  in_tri = ui_menu_aim_point_in_tri ptr_x ptr_y ax ay v1x v1y v2x v2y
+  closing = if dist <= a.prev_dist_fp then 1 else 0 end
+  if in_tri != 0 && closing != 0
+    if a.defer_start_ms < 0; a.defer_start_ms = now_ms; end
+    a.last_move_ms = now_ms
+    a.prev_dist_fp = dist
+    return UI_AIM_DEFER
+  end
+
+  // Outside triangle or retreating away from submenu: unlock sibling hover promptly
+  a.defer_start_ms = -1
+  a.anchor_x_fp = ptr_x
+  a.anchor_y_fp = ptr_y
+  a.prev_dist_fp = dist
+  return UI_AIM_ALLOW
+end
+
+// Query whether hovering `sibling_ix` at `now_ms` should be deferred (`UI_AIM_DEFER`) or allowed (`UI_AIM_ALLOW`).
+fn ui_menu_aim_check_sibling (a: UiMenuAim, sibling_ix: i64, now_ms: i64) -> i64 effects(read,write)
+  if a == 0 || a.active_item < 0 || sibling_ix == a.active_item; return UI_AIM_ALLOW; end
+  if a.defer_start_ms < 0 || a.last_move_ms < 0; return UI_AIM_ALLOW; end
+  if (now_ms - a.defer_start_ms) >= a.max_stall_ms
+    a.defer_start_ms = -1
+    return UI_AIM_ALLOW
+  end
+  if (now_ms - a.last_move_ms) >= a.rest_timeout_ms
+    a.defer_start_ms = -1
+    return UI_AIM_ALLOW
+  end
+  return UI_AIM_DEFER
+end
+
+// Remaining grace duration in ms before rest_timeout or max_stall expires (0 if expired/inactive).
+fn ui_menu_aim_remaining_ms (a: UiMenuAim, now_ms: i64) -> i64 effects(read)
+  if a == 0 || a.active_item < 0 || a.defer_start_ms < 0 || a.last_move_ms < 0; return 0; end
+  rem_rest  = a.rest_timeout_ms - (now_ms - a.last_move_ms)
+  rem_stall = a.max_stall_ms - (now_ms - a.defer_start_ms)
+  rem = if rem_rest < rem_stall then rem_rest else rem_stall end
+  return if rem > 0 then rem else 0 end
+end
