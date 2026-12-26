@@ -1,0 +1,171 @@
+use UltraEngine/render/metal/commands
+use UltraEngine/render/metal/raster
+use UltraEngine/render/metal
+use UltraEngine/runtime/editor/shot
+use ../platform
+
+// Compute and present on a single command buffer. The shared pixel buffer
+// stays on the device unless the caller explicitly requests a PNG.
+struct CinemaDisplay
+  host: StudioHost
+  ctx: MetalCtx
+  commands: MetalCommands
+  cover: MetalRaster
+  buffers: vec
+  params: ptr i32
+  width: i64
+  height: i64
+  quality: i64
+  layer: i64
+  next: i64
+  texture: i64
+  present: i64
+  start: i64
+  end_time: i64
+  gpu_ns: i64
+end
+
+fn display_layout (d:CinemaDisplay) effects(io)
+  h = d.host
+  p = h.platform
+  send = p.fn_msg_send
+  sel = p.fn_reg_sel
+  tx = ffi_call(p.fn_get_class, "CATransaction")
+  ffi_call(send, tx, ffi_call(sel, "begin"))
+  ffi_call(send, tx, ffi_call(sel, "setDisableActions:"), 1)
+  w = min h.width (h.height*16/9)
+  height = min h.height (h.width*9/16)
+  args = p.iargs
+  rect = p.fargs
+  args[0] = d.layer
+  args[1] = ffi_call(sel, "setFrame:")
+  rect[0] = f64_bits (f64_from_i64 ((h.width-w)/2))
+  rect[1] = f64_bits (f64_from_i64 ((h.height-height)/2))
+  rect[2] = f64_bits (f64_from_i64 w)
+  rect[3] = f64_bits (f64_from_i64 height)
+  ui_macos_call_with_rect p send args 2 rect
+  args[1] = ffi_call(sel, "setDrawableSize:")
+  rect[0] = f64_bits (f64_from_i64 d.width)
+  rect[1] = f64_bits (f64_from_i64 d.height)
+  ffi_call_fp(send, args, 2, rect, 2, 0)
+  ffi_call(send, tx, ffi_call(sel, "commit"))
+  ffi_call(send, tx, ffi_call(sel, "flush"))
+  return 1
+
+fn _attach (d:CinemaDisplay, title:str) effects(io)
+  h = d.host
+  p = h.platform
+  send = p.fn_msg_send
+  sel = p.fn_reg_sel
+  if !h.window.layer; return 0; end
+  pool = ffi_call(p.fn_pool_push)
+  defer ffi_call(p.fn_pool_pop, pool)
+  layer = ffi_call(send, ffi_call(p.fn_get_class, "CAMetalLayer"), ffi_call(sel, "layer"))
+  if !layer; return 0; end
+  ffi_call(send, layer, ffi_call(sel, "setDevice:"), d.ctx.dev)
+  ffi_call(send, layer, ffi_call(sel, "setPixelFormat:"), RASTER_BGRA8)
+  ffi_call(send, layer, ffi_call(sel, "setFramebufferOnly:"), 1)
+  black = ffi_call(send, ffi_call(p.fn_get_class, "NSColor"), ffi_call(sel, "blackColor"))
+  ffi_call(send, h.window.ns_window, ffi_call(sel, "setBackgroundColor:"), black)
+  ffi_call(send, h.window.ns_window, p.sel_set_title, (ui_macos_nsstring p title title.len))
+  ffi_call(send, h.window.layer, ffi_call(sel, "addSublayer:"), layer)
+  d.layer = layer
+  d.next = ffi_call(sel, "nextDrawable")
+  d.texture = ffi_call(sel, "texture")
+  d.present = ffi_call(sel, "presentDrawable:")
+  return display_layout d
+
+fn cinema_close (d:CinemaDisplay) effects(io)
+  if d == 0 || d.ctx == 0; return 0; end
+  ctx = d.ctx
+  if d.layer; ffi_call(ctx.fn_msg_send, d.layer, ffi_call(ctx.fn_reg_sel, "removeFromSuperlayer")); end
+  raster_close d.cover
+  metal_commands_close d.commands
+  for buffer in d.buffers; metal_release ctx buffer; end
+  metal_close ctx
+  d.ctx = 0
+  return 1
+
+fn _display_setup (d:CinemaDisplay, title:str) effects(io)
+  ctx = d.ctx
+  src = cinema_metal_source
+  bytes_push src "\nvertex float4 movieCover(uint i [[vertex_id]]) { return float4(i==1?3.f:-1.f, i==2?3.f:-1.f, 0.f, 1.f); }\n"
+  bytes_push src "fragment half4 movieColor(float4 xy [[position]], constant int *p [[buffer(0)]], device const uint *image [[buffer(1)]]) {\n"
+  bytes_push src "    return half4(as_type<uchar4>(image[uint(xy.y)*uint(p[0])+uint(xy.x)]))*(1.h/255.h);\n}\n"
+  library = metal_compile_library ctx src
+  bytes_free src
+  if !library; return 0; end
+  defer metal_release ctx library
+  plan = metal_plan d.width d.height 1
+  if d.quality == 2
+    if !(metal_plan_dispatch plan "cinemaHDR" d.width d.height 8 8 0); return 0; end
+    if !(metal_plan_dispatch plan "cinemaResolve" d.width d.height 8 8 0); return 0; end
+  elif !(metal_plan_dispatch plan "cinema" d.width d.height 8 8 0); return 0
+  end
+  d.commands = metal_commands ctx library plan
+  if d.commands == 0; return 0; end
+  if d.host.window != 0
+    d.cover = raster_open_drawable ctx library "movieCover" "movieColor"
+    if d.cover == 0 || !(_attach d title); return 0; end
+  end
+  size = d.width*d.height
+  vec_push d.buffers (metal_buffer_new ctx (SHOT_WORDS*4))
+  vec_push d.buffers (metal_buffer_new ctx (size*4))
+  vec_push d.buffers (metal_buffer_new ctx (size*4))
+  vec_push d.buffers (metal_buffer_new ctx (size*8))
+  for buffer in d.buffers
+    if !buffer; return 0; end
+  end
+  d.params = ptr_cast(i32,metal_buffer_ptr ctx d.buffers[0])
+  d.start = ffi_call(ctx.fn_reg_sel, "GPUStartTime")
+  d.end_time = ffi_call(ctx.fn_reg_sel, "GPUEndTime")
+  return d.params != 0
+
+fn cinema_display (h:StudioHost, title:str, uhd, quality) -> CinemaDisplay effects(io)
+  d = alloc CinemaDisplay
+  d.host = h
+  d.quality = quality
+  d.width = if uhd then 3840 else 1920 end
+  d.height = if uhd then 2160 else 1080 end
+  d.ctx = metal_open
+  if d.ctx == 0; return 0; end
+  d.buffers = vec_new 4
+  if !(_display_setup d title)
+    println (metal_last_error d.ctx)
+    cinema_close d
+    return 0
+  end
+  return d
+
+fn _stamp_ns (d:CinemaDisplay, cb, selector) effects(io)
+  p = d.host.platform
+  args = p.iargs
+  args[0] = cb
+  args[1] = selector
+  ffi_call_fp(d.ctx.fn_msg_send, args, 2, 0, 0, p.fout)
+  return i64_from_f64 ((f64_from_bits p.fout[0])*1000000000.0)
+
+fn cinema_draw (d:CinemaDisplay) effects(io)
+  ctx = d.ctx
+  send = ctx.fn_msg_send
+  pool = ffi_call(ctx.fn_pool_push)
+  defer ffi_call(ctx.fn_pool_pop, pool)
+  cb = ffi_call(send, ctx.queue, ctx.sel_cmd_buf)
+  if !(metal_commands_encode d.commands cb d.buffers 0); return 0; end
+  if d.layer
+    drawable = ffi_call(send, d.layer, d.next)
+    tex = ffi_call(send, drawable, d.texture)
+    if !(raster_drawable d.cover cb tex 0 d.buffers); return 0; end
+    ffi_call(send, cb, d.present, drawable)
+  end
+  ffi_call(send, cb, ctx.sel_commit)
+  ffi_call(send, cb, ctx.sel_wait)
+  if ffi_call(send, cb, ctx.sel_status) != 4; return 0; end
+  start = _stamp_ns d cb d.start
+  finish = _stamp_ns d cb d.end_time
+  d.gpu_ns = if start > 0 && finish > start then finish-start else 0 end
+  return 1
+
+fn cinema_png (d:CinemaDisplay, path:str) effects(io)
+  pixels = ptr_cast(u32,metal_buffer_ptr d.ctx d.buffers[1])
+  return studio_bitmap d.host path pixels d.width d.height

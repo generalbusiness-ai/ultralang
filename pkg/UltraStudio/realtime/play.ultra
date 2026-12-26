@@ -1,0 +1,132 @@
+use ./reel
+
+struct _Transport
+  duration: i64
+  ns: i64
+  paused: i64
+  changed: i64
+  redraw: i64
+end
+
+fn _transport_event (t:_Transport, event:UiEvent) effects(write)
+  if event.kind == UI_EVT_CLOSE || event.kind == UI_EVT_QUIT; return 0; end
+  if event.kind == UI_EVT_RESIZE || event.kind == UI_EVT_REDRAW; t.redraw = 1; end
+  if event.kind != UI_EVT_KEY_DOWN; return 1; end
+  key = event.key
+  if key == UI_KEY_ESCAPE || (key == UI_KEY_Q && event.modifiers&UI_MOD_META); return 0; end
+  if key == UI_KEY_SPACE
+    t.paused = !t.paused
+  elif key == UI_KEY_LEFT || key == UI_KEY_RIGHT
+    step = if event.modifiers&UI_MOD_SHIFT then 60 else 1 end
+    tick = (cine_frame_at t.ns 60)+(if key == UI_KEY_LEFT then -step else step end)
+    t.ns = cine_frame_ns (max 0 (min tick (cine_frame_at (t.duration-1) 60))) 60
+  elif key == 15 || key == 115
+    t.ns = 0
+  else
+    return 1
+  end
+  t.changed = 1
+  t.redraw = 1
+  return 1
+
+fn _sound_offset (ns) effects(pure)
+  return ((ns*48000+500000000)/1000000000)*4
+
+fn _restart_sound (r:LiveReel, t:_Transport) effects(io)
+  e = r.session
+  cut_stop e
+  if t.paused || !e.mix.count; return 1; end
+  offset = _sound_offset t.ns
+  if offset >= e.mix.length; return 1; end
+  pcm = ptr_cast(u8,e.mix.samples)
+  e.player = sound_play r.display.host (pcm+offset) (e.mix.length-offset)
+  if !e.player; println "Audio output unavailable. Continuing with picture only."; end
+  return 1
+
+// Use absolute deadlines. When the GPU misses a deadline we skip to the
+// current picture instead of slowing the playhead or replaying stale audio.
+fn live_play (r:LiveReel, start, limit_ms) effects(io,trap)
+  if !(cut_mix r.session); return 0; end
+  d = r.display
+  h = d.host
+  t = alloc _Transport
+  t.ns = start
+  t.duration = r.duration
+  if !(live_draw r start); return 0; end
+  _restart_sound r t
+  begin = clock_ns
+  origin = begin-start
+  tick = cine_frame_at start 60
+  completed = 1
+  repaints = 0
+  skipped = 0
+  gpu = d.gpu_ns
+  while !h.closed
+    now = clock_ns
+    if limit_ms && now-begin >= limit_ms*1000000; break; end
+    delay = 120
+    if !t.paused
+      due = origin+(cine_frame_ns (tick+1) 60)
+      delay = max 0 ((due-now)/1000000)
+    end
+    if limit_ms; delay = min delay (max 0 (limit_ms-(now-begin)/1000000)); end
+    studio_poll h delay
+    if limit_ms && (clock_ns)-begin >= limit_ms*1000000; break; end
+    previous = t.ns
+    while 1
+      event = studio_event h
+      if event == 0; break; end
+      if !(_transport_event t event); return 1; end
+    end
+    if t.changed
+      _restart_sound r t
+      origin = (clock_ns)-t.ns
+      tick = cine_frame_at t.ns 60
+      t.changed = 0
+    end
+    if t.redraw; display_layout d; end
+    if !t.paused
+      elapsed = (clock_ns)-origin
+      if elapsed >= t.duration; break; end
+      current = cine_frame_at elapsed 60
+      if current > tick
+        skipped += current-tick-1
+        tick = current
+        t.ns = cine_frame_ns tick 60
+        t.redraw = 1
+      end
+    end
+    if t.redraw
+      if !(live_draw r t.ns); return 0; end
+      if previous == t.ns; repaints += 1; end
+      gpu += d.gpu_ns
+      completed += 1
+      t.redraw = 0
+    end
+  end
+  if limit_ms
+    elapsed_ns = (clock_ns)-begin
+    println "Live {d.width}x{d.height} completed={completed} repaints={repaints} skipped={skipped} elapsed_ns={elapsed_ns} mean_gpu_ns={gpu/completed}"
+  end
+  return 1
+
+test realtime_transport_preserves_pause_while_seeking
+  t = alloc _Transport
+  t.duration = cine_ms 2000
+  assert _transport_event t (ui_event_key UI_EVT_KEY_DOWN UI_KEY_SPACE 0 0 0)
+  assert t.paused
+  assert _transport_event t (ui_event_key UI_EVT_KEY_DOWN UI_KEY_RIGHT UI_MOD_SHIFT 0 0)
+  assert_eq t.ns 1000000000
+  assert _transport_event t (ui_event_key UI_EVT_KEY_DOWN UI_KEY_RIGHT 0 0 0)
+  assert_eq t.ns 1016666667
+  assert_eq (_sound_offset t.ns) (61*800*4)
+  assert _transport_event t (ui_event_key UI_EVT_KEY_DOWN UI_KEY_RIGHT UI_MOD_SHIFT 0 0)
+  assert_eq t.ns (cine_frame_ns 119 60)
+  assert t.paused
+  assert _transport_event t (ui_event_key UI_EVT_KEY_DOWN 15 0 0 0)
+  assert _transport_event t (ui_event_key UI_EVT_KEY_DOWN UI_KEY_LEFT 0 0 0)
+  assert_eq t.ns 0
+  assert _transport_event t (ui_event_key UI_EVT_KEY_DOWN UI_KEY_SPACE 0 0 0)
+  assert !t.paused
+  assert_eq (_transport_event t (ui_event_key UI_EVT_KEY_DOWN UI_KEY_ESCAPE 0 0 0)) 0
+end

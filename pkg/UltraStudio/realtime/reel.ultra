@@ -1,0 +1,194 @@
+use ./display
+use ../film/check
+
+struct LiveShot
+  stage: FilmStage
+  sample: CineFrame
+  doc: StudioDocument
+end
+
+struct LiveReel
+  session: EditSession
+  display: CinemaDisplay
+  shots: Map<str, LiveShot>
+  camera: ShotCamera
+  duration: i64
+end
+
+fn _live_shot (e:EditSession, name:str) -> LiveShot effects(io,trap)
+  shot = alloc LiveShot
+  asset = film_binding e.script name
+  if asset != 0 && asset.program != 0
+    shot.stage = asset
+    shot.sample = cine_frame asset.program
+    if shot.sample == 0; return 0; end
+    return shot
+  end
+  doc = document_create
+  b = if asset != 0 then asset.data else studio_read (film_relative e.path name) end
+  if b == 0 || b.len < 1 || b.len > doc.capacity; return 0; end
+  n = b.len
+  mem_copy doc.data b.ptr n
+  if asset == 0; bytes_free b; end
+  if !(document_load doc n); return 0; end
+  doc.selected = -1
+  shot.doc = doc
+  return shot
+
+fn live_reel (e:EditSession, display:CinemaDisplay) -> LiveReel effects(io,trap)
+  reel = alloc LiveReel
+  reel.session = e
+  reel.display = display
+  reel.shots = map_new<str, LiveShot>
+  c = shot_camera
+  c.fps = 60
+  c.move = 1
+  c.lens = 1
+  c.smooth = 1
+  c.quality = display.quality
+  reel.camera = c
+  film = e.cut.film
+  reel.duration = cine_frame_ns film.frames STUDIO_FPS
+  covered = 0
+  for i in 0..film.count
+    cue = film_get film i
+    if cue.kind == FILM_AUDIO; continue; end
+    if cue.kind != FILM_VIDEO || !(film_is_scene cue.value); return 0; end
+    if !(map_has reel.shots cue.value)
+      shot = _live_shot e cue.value
+      if shot == 0; return 0; end
+      reel.shots[cue.value] = shot
+    end
+    item = reel.shots[cue.value]
+    frames = if item.stage == 0 then STUDIO_FRAMES else item.stage.frames end
+    if cue.trim+cue.frames > frames; return 0; end
+    covered += cue.frames
+  end
+  if covered != film.frames; return 0; end
+  return reel
+
+fn _live_gain (cue:FilmCue, tick) effects(read,trap)
+  gain = 256
+  if tick < cue.fade_in*2; gain = 128*tick/cue.fade_in; end
+  left = cue.frames*2-1-tick
+  if left < cue.fade_out*2; gain = 128*left/cue.fade_out; end
+  return min 256 (gain*cue.gain/1000)
+
+fn live_draw (r:LiveReel, ns) effects(io,trap)
+  if ns < 0 || ns >= r.duration; return 0; end
+  film = r.session.cut.film
+  at = cine_frame_at ns STUDIO_FPS
+  cue = film_get film (film_find film FILM_VIDEO at)
+  if cue == 0; return 0; end
+  shot = r.shots[cue.value]
+  frame = at-cue.start+cue.trim
+  d = r.display
+  offset = ns-(cine_frame_ns at STUDIO_FPS)
+  tick = cine_frame_at ns 60
+  if shot.stage != 0
+    source = shot.stage.first+frame
+    t = film_sample_ns source 0 offset
+    if ns == (cine_frame_ns tick 60); t = film_sample_ns source (tick&1) 0; end
+    if !(cine_write shot.stage.program shot.sample t 60 0 d.quality d.width d.height d.params SHOT_WORDS); return 0; end
+  else
+    r.camera.subframe = min 255 ((offset*7680+500000000)/1000000000)
+    if !(document_seek shot.doc frame); return 0; end
+    if !(shot_write r.camera shot.doc d.width d.height d.params SHOT_WORDS); return 0; end
+  end
+  // A negative grid word attenuates the final display color in the kernel.
+  d.params[8] = (_live_gain cue (tick-2*cue.start))-256
+  return cinema_draw d
+
+fn _stats (name:str, values:Vec<i64>) effects(io,trap)
+  count = values.len
+  if !count; return 0; end
+  total = 0
+  late = 0
+  for ns in values
+    total += ns
+    if ns*60 > 1000000000; late += 1; end
+  end
+  vec_sort values
+  mean = total/count
+  p95 = values[(count*95-1)/100]
+  worst = values[count-1]
+  println "{name} frames={count} mean_ns={mean} p95_ns={p95} max_ns={worst} over_60hz={late}"
+  return 1
+
+// Warm the first frame outside the interval. No logging or PNG compression
+// runs between the two clock reads. Never treat a submission as completion.
+fn live_benchmark (r:LiveReel, start, count) effects(io,trap)
+  if count < 1 || count > 10800 || !(live_draw r start); return 0; end
+  wall = vec_new<i64>
+  gpu = vec_new<i64>
+  for i in 0..count
+    ns = (start+(cine_frame_ns i 60))%r.duration
+    before = clock_ns
+    if !(live_draw r ns); return 0; end
+    elapsed = (clock_ns)-before
+    if elapsed <= 0 || !r.display.gpu_ns; println "Missing Metal completion timestamp."; return 0; end
+    vec_push wall elapsed
+    vec_push gpu r.display.gpu_ns
+  end
+  mode = if r.display.quality == 2 then "final" else "draft" end
+  println "Offscreen {r.display.width}x{r.display.height} {mode} at 60 Hz, one warm-up frame"
+  println "frame,source_ns,completed_ns,gpu_ns"
+  for i in 0..count
+    ns = (start+(cine_frame_ns i 60))%r.duration
+    println "{i},{ns},{wall[i]},{gpu[i]}"
+  end
+  _stats "GPU" gpu
+  return _stats "CPU+GPU" wall
+
+test realtime_fade_follows_half_frames
+  cue = alloc FilmCue
+  cue.gain = 1000
+  cue.frames = 8
+  cue.fade_in = 2
+  cue.fade_out = 2
+  for i in 0..=4
+    assert_eq (_live_gain cue i) (64*i)
+    assert_eq (_live_gain cue (15-i)) (64*i)
+  end
+  cue.gain = 500
+  assert_eq (_live_gain cue 6) 128
+end
+
+fn _moving_subject (rig, f:CineFrame) effects(write)
+  o = f.parts[0]
+  o.x = f.t*100.0
+  o.y = 100.0
+  o.size = 40.0
+  o.rgb = 0xff7700
+  return 1
+
+test realtime_continuous_and_baked_frame_clocks
+  if (ui_macos_available) && (metal_available)
+    h = studio_host 128 72 1
+    assert_ne h 0
+    defer studio_close h
+    d = cinema_display h "Seek" 0 2
+    assert_ne d 0
+    defer cinema_close d
+    p = cine_program "Sphere" (cine_ms 1000) (fn_ref _moving_subject) 0
+    assert_eq (cine_actor p "Sphere" STUDIO_SPHERE) 0
+    s = film_script "Seek"
+    assert film_cinema s "Motion.uestudio" p 1 4
+    assert film_scene s "Baked.uestudio" (cine_bake p 1 4) 0 4
+    e = alloc EditSession
+    e.cut = alloc Cut
+    e.cut.film = film_resolve s
+    e.script = s
+    reel = live_reel e d
+    assert_ne reel 0
+    assert live_draw reel 50000000
+    motion = reel.shots["Motion.uestudio"]
+    assert_eq motion.sample.time_ns 83333333
+    assert_eq d.params[9] 2
+    assert live_draw reel (cine_frame_ns 11 60)
+    assert_eq reel.camera.subframe 128
+    assert live_draw reel 1234567
+    assert_eq motion.sample.time_ns 34567900
+    assert_eq (live_draw reel reel.duration) 0
+  end
+end

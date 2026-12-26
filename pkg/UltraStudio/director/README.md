@@ -1,5 +1,7 @@
 # Direct a film from the command line
 
+[Play a live program or saved scene at 60 Hz](../realtime/) with `--realtime`. Add `--4k` for 3840 × 2160, `--at 1.5s --png Still.png` for a single frame or `--bench-frames 300` for timing.
+
 Import `UltraStudio/director` to declare controls once and use the returned values in your [film script](../../UltraEngine/film/). Read the controls before building scenes or generating sound. A program that needs to inspect settings before doing any work can call `director_inspect` directly.
 
 ```ultra

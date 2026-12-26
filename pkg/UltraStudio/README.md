@@ -1,5 +1,7 @@
 # UltraStudio
 
+[Play a cinematic scene on Metal](realtime/) with `--realtime --4k` or measure completed frames with `--realtime --4k --bench-frames 300`.
+
 [Direct a scene in Ultra](../UltraEngine/film/cinema/) or try [UltraUmbra](../../examples/ultraumbra/). Use the [director commands](director/) to inspect a time, check framing, preview the live scene, render at 30 or 60 fps or save an editable project.
 
 [Perform an interactive shot](../../examples/ultrarelay/) with `director_play take channel limit_ms`. A click or Space sends payload 1 to the chosen channel, R restarts and Esc cancels. Pass 0 for the full duration. The [recording](../UltraEngine/runtime/program/) can be resampled, baked or cut into a film.
