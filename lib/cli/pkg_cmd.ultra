@@ -271,37 +271,33 @@ fn _pkg_parse_flags (start_i, o:PkgCliOpts, allow_setup, allow_mod) -> i64 effec
   return 0
 end
 
-// Helper: load CWD ultra.json into maps (name, ver, ultra, reqs, reps).
-// Returns 1 if loaded, 0 if not present, -2 if malformed.
-fn _pkg_load_cwd_manifest (name_out:bytes, ver_out:bytes, ultra_out:bytes, reqs:map, reps:map, err_out:bytes) -> i64 effects(read,write,alloc,io)
-  bytes_clear name_out
-  bytes_clear ver_out
-  bytes_clear ultra_out
+// Keep the original document for get and tidy. Dependency resolution only
+// needs maps, but those maps cannot represent the rest of an authored manifest.
+// A missing file returns 0 with an empty error.
+fn _pkg_load_cwd_manifest (reqs:map, reps:map, err_out:bytes) -> JsonDoc effects(alloc,io)
   bytes_clear err_out
   if (path_stat "ultra.json" 10) < 0
     return 0
   end
   raw = file_read "ultra.json" 10
   if raw == 0
-    bytes_push err_out "cannot read ultra.json" 22
-    return -2
+    bytes_push err_out "cannot read ultra.json"
+    return 0
   end
-  doc:JsonDoc = json_parse (bytes_as_ptr raw) raw.len
-  if (json_ok doc) == 0 || (json_kind doc (json_root doc)) != (JSON_OBJ)
-    bytes_push err_out "malformed ultra.json" 20
-    return -2
-  end
+  doc = json_parse raw.ptr raw.len
   root = json_root doc
-  nn = json_get doc root "name" 4
-  if nn >= 0; _ = json_as_str doc nn name_out; end
-  vn = json_get doc root "version" 7
-  if vn >= 0; _ = json_as_str doc vn ver_out; end
-  un = json_get doc root "ultra" 5
-  if un >= 0; _ = json_as_str doc un ultra_out; end
+  if !(json_ok doc) || (json_kind doc root) != (JSON_OBJ)
+    bytes_push err_out "malformed ultra.json"
+    return 0
+  end
   kbuf = bytes_new 128
   vbuf = bytes_new 256
   req_n = json_get doc root "requires" 8
-  if req_n >= 0 && (json_kind doc req_n) == (JSON_OBJ)
+  if req_n >= 0
+    if (json_kind doc req_n) != (JSON_OBJ)
+      bytes_push err_out "ultra.json requires must be an object"
+      return 0
+    end
     cnt = vec_get doc.child_count req_n
     cs = vec_get doc.child_start req_n
     for i in 0..cnt
@@ -312,9 +308,11 @@ fn _pkg_load_cwd_manifest (name_out:bytes, ver_out:bytes, ultra_out:bytes, reqs:
       if koff >= 0 && klen > 0
         bytes_push kbuf (doc.src_ptr + koff) klen
       end
-      if kbuf.len > 0 && (json_as_str doc cid vbuf) != 0
-        map_set reqs (bytes_as_ptr kbuf) kbuf.len (bytes_as_ptr vbuf) vbuf.len
+      if !kbuf.len || !(json_as_str doc cid vbuf)
+        bytes_push err_out "ultra.json requires must map modules to version strings"
+        return 0
       end
+      map_set reqs (bytes_as_ptr kbuf) kbuf.len (bytes_as_ptr vbuf) vbuf.len
     end
   end
   rep_n = json_get doc root "replace" 7
@@ -334,7 +332,13 @@ fn _pkg_load_cwd_manifest (name_out:bytes, ver_out:bytes, ultra_out:bytes, reqs:
       end
     end
   end
-  return 1
+  return doc
+end
+
+fn _pkg_save_requires (doc:JsonDoc, reqs:map) effects(io)
+  out = pkg_manifest_with_requires doc reqs
+  if out == 0; return 0; end
+  return (file_write "ultra.json" 10 out.ptr out.len) == 0
 end
 
 // Helper: load CWD ultra.lock into (lock_h1, lock_sha, lock_src) keyed by "<mod>@<ver>".
@@ -1052,17 +1056,14 @@ fn native_cli_get () -> i64 effects(read,write,alloc,io,net,state,trap)
   end
 
   // If `ultra.json` exists in CWD, update requires + MVS transitive lockfile!
-  mname = bytes_new 128
-  mver = bytes_new 32
-  multra = bytes_new 16
   reqs = map_new
   reps = map_new
   err_b = bytes_new 128
-  mstat = _pkg_load_cwd_manifest mname mver multra reqs reps err_b
-  if mstat == -2
+  manifest = _pkg_load_cwd_manifest reqs reps err_b
+  if err_b.len
     return _pkg_err PKG_EXIT_USAGE (bytes_as_ptr err_b) err_b.len
   end
-  if mstat == 1
+  if manifest != 0
     map_set reqs mod_p mod_l (bytes_as_ptr rv) rv.len
     lock_h1 = map_new
     lock_sha = map_new
@@ -1082,7 +1083,7 @@ fn native_cli_get () -> i64 effects(read,write,alloc,io,net,state,trap)
     if mrc != 0
       return mrc
     end
-    if (pkg_write_manifest_file "ultra.json" 10 (bytes_as_ptr mname) mname.len (bytes_as_ptr mver) mver.len (bytes_as_ptr multra) multra.len reqs reps) == 0
+    if (_pkg_save_requires manifest reqs) == 0
       return _pkg_err PKG_EXIT_ERR "cannot write ultra.json" 23
     end
     if (pkg_write_lock_file "ultra.lock" 10 lock_h1 lock_sha lock_src) == 0
@@ -1107,7 +1108,7 @@ fn native_cli_get () -> i64 effects(read,write,alloc,io,net,state,trap)
     end
   end
 
-  if mstat == 1
+  if manifest != 0
     io_write 1 "Added    "
   else
     io_write 1 "Cached   "
@@ -1117,7 +1118,7 @@ fn native_cli_get () -> i64 effects(read,write,alloc,io,net,state,trap)
   io_write 1 (bytes_as_ptr rv) rv.len
   io_write 1 " " 1
   io_write 1 (bytes_as_ptr rh) rh.len
-  if mstat == 1
+  if manifest != 0
     io_write 1 "\nUpdated  ultra.json and ultra.lock\n"
   else
     io_write 1 "\nNo ultra.json here. Use 'ultra mod init <module>' to start a project.\n"
@@ -1188,18 +1189,15 @@ fn _pkg_mod_download (o:PkgCliOpts) -> i64 effects(read,write,alloc,io,net,state
   cp = bytes_as_ptr cache
   cl = cache.len
 
-  mname = bytes_new 128
-  mver = bytes_new 32
-  multra = bytes_new 16
   reqs = map_new
   reps = map_new
   err_b = bytes_new 128
-  mstat = _pkg_load_cwd_manifest mname mver multra reqs reps err_b
-  if mstat == 0
-    return _pkg_no_manifest
-  end
-  if mstat < 0
+  manifest = _pkg_load_cwd_manifest reqs reps err_b
+  if err_b.len
     return _pkg_err PKG_EXIT_USAGE (bytes_as_ptr err_b) err_b.len
+  end
+  if manifest == 0
+    return _pkg_no_manifest
   end
   lock_h1 = map_new
   lock_sha = map_new
@@ -1306,18 +1304,15 @@ fn _pkg_mod_tidy (o:PkgCliOpts) -> i64 effects(read,write,alloc,io,net,state,tra
   cp = bytes_as_ptr cache
   cl = cache.len
 
-  mname = bytes_new 128
-  mver = bytes_new 32
-  multra = bytes_new 16
   reqs = map_new
   reps = map_new
   err_b = bytes_new 128
-  mstat = _pkg_load_cwd_manifest mname mver multra reqs reps err_b
-  if mstat == 0
-    return _pkg_no_manifest
-  end
-  if mstat < 0
+  manifest = _pkg_load_cwd_manifest reqs reps err_b
+  if err_b.len
     return _pkg_err PKG_EXIT_USAGE (bytes_as_ptr err_b) err_b.len
+  end
+  if manifest == 0
+    return _pkg_no_manifest
   end
   lock_h1 = map_new
   lock_sha = map_new
@@ -1383,7 +1378,7 @@ fn _pkg_mod_tidy (o:PkgCliOpts) -> i64 effects(read,write,alloc,io,net,state,tra
       end
     end
   end
-  if (pkg_write_manifest_file "ultra.json" 10 (bytes_as_ptr mname) mname.len (bytes_as_ptr mver) mver.len (bytes_as_ptr multra) multra.len needed reps) == 0
+  if (_pkg_save_requires manifest needed) == 0
     return _pkg_err PKG_EXIT_ERR "cannot write ultra.json" 23
   end
   if (pkg_write_lock_file "ultra.lock" 10 lock_h1 lock_sha lock_src) == 0
@@ -1672,19 +1667,18 @@ fn _pkg_mod_graph (o:PkgCliOpts) -> i64 effects(read,write,alloc,io)
   cp = bytes_as_ptr cache
   cl = cache.len
 
-  mname = bytes_new 128
-  mver = bytes_new 32
-  multra = bytes_new 16
   reqs = map_new
   reps = map_new
   err_b = bytes_new 128
-  mstat = _pkg_load_cwd_manifest mname mver multra reqs reps err_b
-  if mstat == 0
-    return _pkg_no_manifest
-  end
-  if mstat < 0
+  manifest = _pkg_load_cwd_manifest reqs reps err_b
+  if err_b.len
     return _pkg_err PKG_EXIT_USAGE (bytes_as_ptr err_b) err_b.len
   end
+  if manifest == 0
+    return _pkg_no_manifest
+  end
+  mname = bytes_new 128
+  _ = json_as_str manifest (json_get manifest (json_root manifest) "name" 4) mname
   map_sort reqs 0
   rn = reqs.len
   for i in 0..rn

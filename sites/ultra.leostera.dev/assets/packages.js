@@ -186,7 +186,11 @@ function remoteEntry(name, versions) {
   const body = element('div','','pkg-body'), left = element('div'), kv = element('dl')
   const block = element('div','','pkg-sample'), line = element('div'), code = element('code')
   line.append(code, element('button','Copy','pkg-copy'))
-  block.append(element('span','Get this version with the Ultra package CLI'), line)
+  const hint = element('span', 'This command needs the ')
+  const install = element('a', 'CLI built from main')
+  install.href = 'https://github.com/leostera/ultralang#bootstrapping-from-source'
+  hint.append(install, '. Ultra v0.89 lacks package commands.')
+  block.append(hint, line)
   const links = element('div','','pkg-links')
   const picker = element('select')
   picker.setAttribute('aria-label', 'Version of ' + name)
