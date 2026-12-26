@@ -2,7 +2,7 @@
 
 ## Decision
 
-A struct or enum can have type parameters. A program describes its own data with them, and the language gets no further built-in container types.
+Structs, enums, functions and fibers can have type parameters. A program describes its own data with them, and the language gets no further built-in container types.
 
 ```
 struct Pair<A, B> (a:A, b:B)
@@ -30,7 +30,38 @@ end
 * A case of an enum doesn't have to name them when they are already written down: in the type of the variable, field, parameter or result that the value goes to, or in the values that the case holds. The compiler looks at nothing else, so `t = Tree.Leaf` is an error that asks for `Tree<..>.Leaf`.
 * `Pair<i64, str>` and `Pair<i64, i64>` are different types. Passing one for the other is an error, and so is text for an `A` that stands for `i64`.
 
-This is step one of #131. Functions with type parameters are next, then `Option` and `Result` as ordinary enums.
+A function names the types it leaves open after its name. A function that belongs to a type knows the names of that type:
+
+```
+fn largest<T> (v:Vec<T>) -> T effects(read)
+  best = v[0]
+  for x in v; if x > best; best = x; end; end
+  best
+
+struct Stack<T> (items:Vec<T>)
+
+fn Stack.new () -> Stack<T> effects(alloc)
+  s = alloc Stack<T>
+  s.items = vec_new<T>
+  s
+
+fn Stack.push (self, x:T) effects(alloc)
+  vec_push self.items x
+
+fn main () effects(io)
+  s = Stack<i64>.new
+  s.push 4
+  s.push 9
+  println (largest s.items)   // 9
+end
+```
+
+* A call says nothing about the types when its arguments do: `largest s.items`. A result decides them too, when the place it goes to has a type: `s:Stack<i64> = Stack.new`. Otherwise the call names them: `Stack<i64>.new`, `empty<str>`. A call that leaves a type open is an error that asks for it.
+* The body may do with a `T` whatever the type it stands for can do: add, compare, print, index, call `T.new`. There are no constraints to declare. When a type can't do it, the error names the line in the body and the types: `cannot add strings with + (use fmt "{a}{b}") (in twice<str>)`.
+* Operators, `for`, printing and `vec_sort` find the functions of a type with type parameters like those of any other type.
+* A function with type parameters can only be called. It has no address and can't be `main` or a kernel.
+
+`Option` and `Result` become ordinary enums in the next step of #131.
 
 ## Why
 
@@ -43,8 +74,11 @@ The alternative was one more built-in type for each case, as `Option`, `Result`,
 `struct Pair<A, B>` adds no type to the program, only a description. The first use with new types makes a struct or enum of its own: same fields, with the names standing for the given types while the fields are laid out. From there on it is an ordinary type with its own size, alignment and errors, so the rest of the compiler and every backend stay as they are, and a use costs nothing at run time.
 
 * A field that holds a `Pair<u8, u16>` inside a C struct has the 4 bytes that two such fields need.
-* A type that contains itself with ever larger types (`struct Grow<T> (next:Grow<Vec<T>>)`) is an error, found when types nest 16 deep.
+* A type that uses itself with ever larger types (`struct Grow<T> (next:Grow<Vec<T>>)`) is an error, found when types nest 16 deep.
 * A description is also checked once by itself, so `struct Pair<A, B> (a:A, b:C)` is an error in a program that never uses it.
+* A function is compiled once for each combination of types that the program calls it with, from the same lines of source. The calls inside are decided then, so `largest` on numbers is the loop that one would write by hand. A function that calls itself with ever larger types is an error.
+* A function that is never called has only its header checked. Its body has no meaning before the types are known.
+* In the model checker every value is an integer, so there the names stand for `i64`.
 * `>>` closes two lists of types when a `<` stands right behind a name with a capital letter: `Vec<Pair<i64, Vec<i64>>>`. In `v.len<8>>1` it is still a shift.
 
 ## Measurements
