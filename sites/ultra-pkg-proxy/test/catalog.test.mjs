@@ -23,6 +23,14 @@ function loadMiniflare() {
 const base = new URL("../.cloudflare/output/v1/workers/default/", import.meta.url);
 const read = (file) => fs.readFileSync(new URL(file, base));
 const config = JSON.parse(read("worker.config.json"));
+const v1 = JSON.parse(read("../../config.json"));
+const v0 = JSON.parse(read("../../../v0/config.json"));
+assert.equal(v1.buildContext.mode, "catalog");
+assert.ok(v1.settings.accountId);
+assert.deepEqual(v0, { accountId: v1.settings.accountId, buildContext: v1.buildContext });
+for (const part of ["worker.config.json", "bundle/index.mjs", "bundle/catalog.wasm"]) {
+  assert.deepEqual(read(part), read("../../../v0/workers/default/" + part));
+}
 assert.equal(config.name, "ultra-pkg-catalog");
 assert.deepEqual(config.triggers, [{ type: "fetch", pattern: "ultra.leostera.dev/pkg/catalog", zone: "leostera.dev" }]);
 assert.deepEqual(Object.keys(config.env).sort(), ["DENYLIST", "PKG_CACHE"]);

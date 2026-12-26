@@ -20,6 +20,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../..");
 const SRC_DIR = path.join(__dirname, "src");
 const OUT_ROOT = path.join(__dirname, ".cloudflare/output");
+const OUT_V0 = path.join(OUT_ROOT, "v0");
 const OUT_V1 = path.join(OUT_ROOT, "v1");
 const WORKER_DIR = path.join(OUT_V1, "workers/default");
 const BUNDLE_DIR = path.join(WORKER_DIR, "bundle");
@@ -50,7 +51,7 @@ for (let i = 0; i < args.length; i++) {
 
 const isCatalog = mode === "catalog";
 if (mode !== "production" && mode !== "staging" && !isCatalog) {
-  console.error(`build.mjs: invalid --mode '${mode}' (expected production or staging)`);
+  console.error(`build.mjs: invalid --mode '${mode}' (expected production, staging or catalog)`);
   process.exit(2);
 }
 if (engine !== "ultra" && engine !== "js") {
@@ -63,6 +64,7 @@ if (isCatalog && engine !== "ultra") {
   process.exit(2);
 }
 const isStaging = mode === "staging";
+fs.rmSync(OUT_V0, { recursive: true, force: true });
 fs.rmSync(OUT_V1, { recursive: true, force: true });
 fs.mkdirSync(BUNDLE_DIR, { recursive: true });
 
@@ -201,3 +203,13 @@ if (engine === "ultra") {
     `Built ultra-pkg-proxy (${mode}, engine=js) -> .cloudflare/output/v1 (${MODULES.length} ESM modules, ${totalBytes} B)`,
   );
 }
+
+// cf 1.0.0-beta.32 reads the v0 root and expects accountId at the top
+// level. Generate both layouts from the same completed worker on every
+// build so changing modes cannot leave a different deployment in v0.
+const { settings, buildContext } = JSON.parse(fs.readFileSync(path.join(OUT_V1, "config.json"), "utf8"));
+fs.cpSync(path.join(OUT_V1, "workers"), path.join(OUT_V0, "workers"), { recursive: true });
+fs.writeFileSync(
+  path.join(OUT_V0, "config.json"),
+  JSON.stringify({ accountId: settings.accountId, buildContext }, null, 2) + "\n",
+);
