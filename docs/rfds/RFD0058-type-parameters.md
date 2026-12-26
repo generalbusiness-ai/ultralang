@@ -49,14 +49,14 @@ fn Stack.push (self, x:T) effects(alloc)
   vec_push self.items x
 
 fn main () effects(io)
-  s = Stack<i64>.new
-  s.push 4
-  s.push 9
-  println (largest s.items)   // 9
+  s = Stack<str>.new
+  s.push "pen"
+  s.push "ink"
+  println (largest s.items)   // pen
 end
 ```
 
-* A call says nothing about the types when its arguments do: `largest s.items`. A result decides them too, when the place it goes to has a type: `s:Stack<i64> = Stack.new`. Otherwise the call names them: `Stack<i64>.new`, `empty<str>`. A call that leaves a type open is an error that asks for it.
+* A call says nothing about the types when its arguments do: `largest s.items`. A result decides them too, when the place it goes to has a type: `s:Stack<str> = Stack.new`. Otherwise the call names them: `Stack<str>.new`, `empty<i64>`. A call that leaves a type open is an error that asks for it.
 * The body may do with a `T` whatever the type it stands for can do: add, compare, print, index, call `T.new`. There are no constraints to declare. When a type can't do it, the error names the line in the body and the types: `cannot add strings with + (use fmt "{a}{b}") (in twice<str>)`.
 * Operators, `for`, printing and `vec_sort` find the functions of a type with type parameters like those of any other type.
 * A function with type parameters can only be called. It has no address and can't be `main` or a kernel.
