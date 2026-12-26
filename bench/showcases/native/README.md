@@ -11,6 +11,27 @@ Native play opens with a six-second shot sequence. In Vesper, follow the walkers
 
 Run with `--no-intro --play` to start immediately. The openings use the game renderer, simulation state and stereo effects. Both games work without audio output.
 
+Ashfall shows 18 tiles across in play. The last shot settles on the same lens and position the player takes over. [Camera parameters](rpg/camera.ultra) drive both renderers and [click targeting](rpg/play.ultra).
+
+## Bundle the assets
+
+The two Mac games can start from one archive each. A game’s `--cook` command puts the complete Metal scene and every stereo sound cue into a deterministic [UPAK v1 archive](../../../docs/rfds/RFD0065-asset-archives.md). The simulation stays in the executable. The browser loads the generated WebGPU shader and Wasm separately.
+
+With the native binaries available, choose new output paths and run these commands from the repository root.
+
+```sh
+"$ULTRAC" build --native --strip --deny-legacy-ptrs --lib-dir lib pkg/UltraStudio/pak/main.ultra -o "$bin/UltraPak"
+"$RUN_NATIVE" "$bin/dungeon" --cook "$project/UltraAshfall.pak"
+"$RUN_NATIVE" "$bin/shooter" --cook "$project/UltraVesper.pak"
+"$RUN_NATIVE" "$bin/UltraPak" verify "$project/UltraAshfall.pak"
+"$RUN_NATIVE" "$bin/UltraPak" list "$project/UltraAshfall.pak"
+"$RUN_NATIVE" "$bin/dungeon" --pak "$project/UltraAshfall.pak" --play
+```
+
+To package your own models, textures, recordings and other files, run `UltraPak pack DIRECTORY NEW.pak`. Relative paths become lookup keys. Use `UltraPak extract FILE.pak KEY NEWFILE` to copy out one entry.
+
+For a Mac app put the matching archive in `Contents/Resources/UltraAshfall.pak` or `Contents/Resources/UltraVesper.pak` before signing. Use `--pak FILE` first to select a specific archive for any play, capture or profiling command. A standalone executable without that flag generates its own assets. Missing or invalid selected archives stop startup. The games accept trusted shaders only. Rebuild their packs when changing the scene or sound code.
+
 ## Play in a browser
 
 [UltraVesper](https://ultra.leostera.dev/examples/ultravesper/) and [UltraAshfall](https://ultra.leostera.dev/examples/ashfall/) run the same encounters at 3840 × 2160 on WebGPU. Select Play to take over from the replay. P pauses and F toggles fullscreen. A device without the necessary GPU support gets a labeled recording. The original [Ashfall Classic](https://ultra.leostera.dev/examples/ashfall-classic/) remains available separately.

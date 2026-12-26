@@ -1,0 +1,138 @@
+use ./voices
+use UltraEngine/assets/pak
+use UltraStudio/platform/sound
+
+// Names include the game so a single pack can contain both sound banks.
+// Every entry is a standalone, canonical 44-byte PCM WAV plus its samples.
+const _VESPER_CLIPS = [
+  "audio/vesper-rain.wav", "audio/vesper-foundry.wav",
+  "audio/vesper-step-left.wav", "audio/vesper-step-right.wav",
+  "audio/vesper-rifle-1.wav", "audio/vesper-rifle-2.wav",
+  "audio/vesper-rifle-3.wav", "audio/vesper-rifle-4.wav",
+  "audio/vesper-ricochet-left.wav", "audio/vesper-ricochet-right.wav",
+  "audio/vesper-walker-collapse.wav"
+]
+const _ASHFALL_CLIPS = [
+  "audio/ashfall-wind.wav", "audio/ashfall-chapel.wav",
+  "audio/ashfall-step-left.wav", "audio/ashfall-step-right.wav",
+  "audio/ashfall-sword-1.wav", "audio/ashfall-sword-2.wav",
+  "audio/ashfall-sword-3.wav", "audio/ashfall-sword-4.wav",
+  "audio/ashfall-hit-left.wav", "audio/ashfall-hit-right.wav",
+  "audio/ashfall-fall.wav", "audio/ashfall-nova.wav",
+  "audio/ashfall-hurt.wav", "audio/ashfall-heal.wav"
+]
+const GAME_SOUND_BYTES = 3200
+comptime assert GAME_SOUND_BYTES*60 == 48000*4
+
+fn game_clip_count (vesper) effects(pure)
+  return if vesper then FX_SPECIAL else FX_COUNT end
+
+fn _key (vesper, id) -> str effects(alloc)
+  return if vesper then _VESPER_CLIPS[id] else _ASHFALL_CLIPS[id] end
+
+// A replacement clip must preserve its cue length, including the tail.
+// Durations here are game ticks at 60 Hz. The foley tracks use 30 Hz.
+fn _pcm_size (vesper, id) effects(pure)
+  ticks = 30
+  if id == FX_FLOOR; ticks = 480
+  elif id == FX_TAKE; ticks = 420
+  elif id == FX_DEATH || id == FX_SPECIAL; ticks = 102
+  elif vesper && id >= FX_WOUND && id < FX_DEATH; ticks = 8
+  end
+  return ticks*GAME_SOUND_BYTES
+
+fn sound_pack (b:PakBuilder, vesper) effects(alloc,trap)
+  if b == 0; return 0; end
+  header = ptr_cast(u8,buf_alloc 44)
+  for id in 0..(game_clip_count vesper)
+    pcm = game_clip vesper id
+    if pcm == 0; return 0; end
+    if pcm.len != (_pcm_size vesper id) || !(studio_wave_header header pcm.len)
+      bytes_free pcm
+      return 0
+    end
+    wave = bytes_new (44+pcm.len)
+    bytes_push wave header 44
+    bytes_push wave pcm.ptr pcm.len
+    bytes_free pcm
+    ok = pak_add b (_key vesper id) wave
+    bytes_free wave
+    if !ok; return 0; end
+  end
+  return 1
+
+fn _verified_wave (archive:Pak, vesper, id) -> bytes effects(alloc,trap)
+  if id < 0 || id >= (game_clip_count vesper); return 0; end
+  n = _pcm_size vesper id
+  wave = pak_get_bounded archive (_key vesper id) (44+n)
+  if wave == 0; return 0; end
+  header = ptr_cast(u8,buf_alloc 44)
+  if wave.len != 44+n || !(studio_wave_header header n) || !(mem_eq wave.ptr header 44)
+    bytes_free wave
+    return 0
+  end
+  return wave
+
+fn sound_verify (archive:Pak, vesper) effects(alloc,trap)
+  for id in 0..(game_clip_count vesper)
+    wave = _verified_wave archive vesper id
+    if wave == 0; return 0; end
+    bytes_free wave
+  end
+  return 1
+
+fn packed_game_clip (archive:Pak, vesper, id) -> bytes effects(alloc,trap)
+  wave = _verified_wave archive vesper id
+  if wave == 0; return 0; end
+  pcm = bytes_new (wave.len-44)
+  bytes_push pcm (wave.ptr+44) (wave.len-44)
+  bytes_free wave
+  return pcm
+
+fn _single_wave (wave:bytes) -> Pak effects(alloc,trap)
+  b = pak_builder
+  if !(pak_add b (_key 1 FX_WOUND) wave); return 0; end
+  data = pak_finish b
+  pak_builder_close b
+  p = pak_read data
+  bytes_free data
+  return p
+
+test packed_sound_replacement_format_and_length
+  assert_eq _VESPER_CLIPS.len (game_clip_count 1)
+  assert_eq _ASHFALL_CLIPS.len (game_clip_count 0)
+  n = _pcm_size 1 FX_WOUND
+  raw = ptr_cast(u8,buf_alloc (44+n+4))
+  mem_set raw 0 (44+n+4)
+  assert studio_wave_header raw n
+  raw[45] = 112
+  wave = bytes_new (44+n)
+  bytes_push wave raw (44+n)
+  archive = _single_wave wave
+  assert_ne archive 0
+  assert !(sound_verify archive 1)
+  replacement = packed_game_clip archive 1 FX_WOUND
+  assert_ne replacement 0
+  assert_eq replacement.len n
+  assert_eq replacement[1] 112
+  bytes_free replacement
+  assert pak_close archive
+  // These archives have valid UPAK checksums. The audio format itself
+  // must reject the wrong sample rate and an unexpected duration.
+  wave[24] = 0
+  archive = _single_wave wave
+  assert_ne archive 0
+  assert_eq (packed_game_clip archive 1 FX_WOUND) 0
+  assert pak_close archive
+  for i in 0..2
+    length = if i == 0 then n-4 else n+4 end
+    assert studio_wave_header raw length
+    bytes_clear wave
+    bytes_push wave raw (44+length)
+    archive = _single_wave wave
+    assert_ne archive 0
+    assert_eq (packed_game_clip archive 1 FX_WOUND) 0
+    assert pak_close archive
+  end
+  bytes_free wave
+end

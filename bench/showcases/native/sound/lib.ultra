@@ -1,12 +1,9 @@
-use ./voices
+use ./pack
 use UltraStudio/platform/mixer
 
 // 48 kHz stereo. Capture and device playback use the same voice starts.
 // Capture owns only the current block, which the caller consumes before
 // the next simulation tick.
-const GAME_SOUND_BYTES = 3200
-comptime assert GAME_SOUND_BYTES*60 == 48000*4
-
 struct GameVoice
   clip: bytes
   length: i64
@@ -51,6 +48,11 @@ fn game_sound_close (s:GameSound) effects(io)
   return 1
 
 fn game_sound (h:StudioHost, vesper) -> GameSound effects(io,trap)
+  return game_sound_from h vesper 0
+
+// A supplied archive is the sole source for every clip. The playback
+// graph and captured mix can both outlive the archive's backing bytes.
+fn game_sound_from (h:StudioHost, vesper, archive:Pak) -> GameSound effects(io,trap)
   s = alloc GameSound
   s.vesper = vesper
   s.ambience = 1000
@@ -59,11 +61,11 @@ fn game_sound (h:StudioHost, vesper) -> GameSound effects(io,trap)
     s.pcm = ptr_cast(u8, buf_alloc GAME_SOUND_BYTES)
     s.mix = ptr_cast(i32, buf_alloc (GAME_SOUND_BYTES*2))
   end
-  count = if vesper then FX_SPECIAL else FX_COUNT end
+  count = game_clip_count vesper
   for id in 0..count
     v = alloc GameVoice
     v.cursor = -1
-    v.clip = game_clip vesper id
+    v.clip = if archive == 0 then game_clip vesper id else packed_game_clip archive vesper id end
     vec_push s.voices v
     if v.clip == 0 || !v.clip.len || (v.clip.len % GAME_SOUND_BYTES) != 0
       game_sound_close s
@@ -359,4 +361,47 @@ test game_impacts_overlap_and_steal_the_oldest_tail
   assert_eq s.voices[FX_DEATH].cursor 0
   assert_eq s.voices.len count
   assert game_sound_close s
+end
+
+test packed_and_generated_sound_are_sample_identical
+  for vesper in 0..2
+    b = pak_builder
+    assert sound_pack b vesper
+    data = pak_finish b
+    assert pak_builder_close b
+    archive = pak_read data
+    bytes_free data
+    assert_ne archive 0
+    assert_eq (pak_count archive) (game_clip_count vesper)
+    assert sound_verify archive vesper
+    assert !(sound_verify archive (!vesper))
+    assert_eq (game_sound_from 0 (!vesper) archive) 0
+    packed = game_sound_from 0 vesper archive
+    assert_ne packed 0
+    assert pak_close archive
+    source = game_sound 0 vesper
+    assert_ne source 0
+    assert_eq packed.voices.len source.voices.len
+    for i in 0..(game_clip_count vesper)
+      assert_eq packed.voices[i].clip source.voices[i].clip
+    end
+    // Exercise the ambience loop, handoff, overlaps and ducking.
+    p = ptr_cast(i32,buf_alloc 2048)
+    mem_set p 0 2048
+    for frame in 0..660
+      intro = frame < 360
+      t = if intro then frame else frame-360 end
+      p[3] = t*2
+      p[5] = 60-t/30
+      p[8] = t%8
+      p[9] = t%8
+      p[10] = t%143
+      p[21] = if t < 157 then 2 else 1 end
+      assert game_sound_tick source intro t p
+      assert game_sound_tick packed intro t p
+      assert mem_eq source.pcm packed.pcm GAME_SOUND_BYTES
+    end
+    assert game_sound_close source
+    assert game_sound_close packed
+  end
 end

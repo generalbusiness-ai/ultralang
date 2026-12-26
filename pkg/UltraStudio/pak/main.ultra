@@ -1,0 +1,180 @@
+use UltraEngine/assets/pak
+
+fn _usage () effects(io)
+  println "UltraPak pack DIRECTORY NEW.pak"
+  println "UltraPak list ARCHIVE.pak"
+  println "UltraPak verify ARCHIVE.pak"
+  println "UltraPak extract ARCHIVE.pak KEY NEWFILE"
+  println "Keys are relative to DIRECTORY. Outputs must be new paths."
+  return 0
+
+fn _error (reason:str, path:str) effects(io)
+  io_write 2 "UltraPak: "
+  io_write 2 reason
+  io_write 2 " "
+  io_write 2 path
+  io_write 2 "\n"
+  return 0
+
+// Check each directory component before descending. In particular, a
+// trailing slash on a link can make a directory stat follow the link.
+fn _parents (path:str) effects(io)
+  if !path.len || path[path.len-1] == '/'; return 0; end
+  for i in 1..path.len
+    if path[i] == '/' && path[i-1] != '/' && (path_stat path.ptr i) != -2; return 0; end
+  end
+  return 1
+
+fn _root (dir:str) -> str effects(alloc)
+  n = dir.len
+  while n > 1 && dir[n-1] == '/'; n -= 1; end
+  return dir[..n]
+
+fn _add_file (builder:PakBuilder, path:str, key:str, size) effects(io,trap)
+  if size < 0 || size > PAK_MAX_BYTES; return _error "Invalid file size for" path; end
+  data = file_read path
+  if data == 0; return _error "Cannot read" path; end
+  defer bytes_free data
+  if data.len != size; return _error "File changed while reading" path; end
+  if !(pak_add builder key data); return _error "Cannot add entry" key; end
+  return 1
+
+// Only the relative key enters the archive. Check the leaf before making
+// a disk path, then confirm its type with a fresh no-follow stat.
+fn _entry (builder:PakBuilder, dir:str, prefix:str, kind, leaf:str) effects(io,trap)
+  if !(pak_valid_name leaf) || (mem_find leaf "/") >= 0
+    return _error "Invalid entry name under" dir
+  end
+  disk = fmt "{dir}/{leaf}"
+  defer bytes_free disk
+  path = disk.ptr[0..disk.len]
+  relative = if prefix.len then fmt "{prefix}/{leaf}" else fmt "{leaf}" end
+  defer bytes_free relative
+  key = relative.ptr[0..relative.len]
+  if !(pak_valid_name key); return _error "Unsupported asset key" key; end
+  size = path_stat path
+  if kind == 'd' && size == -2; return _walk builder path key; end
+  if kind == 'f' && size >= 0; return _add_file builder path key size; end
+  return _error "Expected a regular file or directory at" path
+
+fn _walk (builder:PakBuilder, dir:str, prefix:str) effects(io,trap)
+  listing = dir_list_typed dir
+  if listing == 0; return _error "Cannot list directory" dir; end
+  defer bytes_free listing
+  start = 0
+  for i in 0..listing.len
+    if listing[i] != '\n'; continue; end
+    if i-start < 3 || listing[start+1] != '\t'; return _error "Invalid entry under" dir; end
+    kind = listing[start]
+    leaf = listing.ptr[start+2..i]
+    start = i+1
+    if leaf == "." || leaf == ".."; continue; end
+    if !(_entry builder dir prefix kind leaf); return 0; end
+  end
+  if start != listing.len; return _error "Incomplete directory listing for" dir; end
+  return 1
+
+fn _new_output (path:str) effects(io)
+  if !(_parents path); return _error "Invalid destination" path; end
+  if (path_stat path) != -1; return _error "Refusing to replace" path; end
+  return 1
+
+fn _pack (directory:str, output:str) effects(io,trap)
+  root = _root directory
+  if !(_parents root) || (path_stat root) != -2; return _error "Expected an asset directory at" directory; end
+  if !(_new_output output); return 0; end
+  builder = pak_builder
+  if builder == 0; return _error "Cannot create archive for" directory; end
+  defer pak_builder_close builder
+  if !(_walk builder root ""); return 0; end
+  if !(pak_write builder output); return _error "Cannot write archive" output; end
+  println "Packed {directory} into {output}"
+  return 1
+
+fn _extract (pak:Pak, key:str, output:str) effects(io,trap)
+  if !(pak_valid_name key); return _error "Invalid key" key; end
+  if !(_new_output output); return 0; end
+  data = pak_get pak key
+  if data == 0; return _error "Missing asset" key; end
+  defer bytes_free data
+  if file_write_new output output.len (bytes_as_ptr data) data.len 420
+    return _error "Cannot write file" output
+  end
+  println "Extracted {key} to {output}"
+  return 1
+
+fn main () effects(io,trap)
+  if arg_count == 1 && ((arg 0) == "--help" || (arg 0) == "-h"); return _usage; end
+  if arg_count < 2; _usage; return 2; end
+  op:str = arg 0
+  path:str = arg 1
+  if op == "pack" && arg_count == 3; return !(_pack path (arg 2)); end
+  if !((op == "extract" && arg_count == 4) || ((op == "list" || op == "verify") && arg_count == 2))
+    _usage
+    return 2
+  end
+  if !(_parents path) || (path_stat path) < 0; _error "Expected an archive file at" path; return 1; end
+  pak = pak_open path
+  if pak == 0; _error "Cannot read or verify archive" path; return 1; end
+  defer pak_close pak
+  if op == "extract"; return !(_extract pak (arg 2) (arg 3)); end
+  count = pak_count pak
+  if op == "list"
+    for i in 0..count
+      size = pak_size pak i
+      name = pak_name pak i
+      println "{size}\t{name}"
+    end
+  else
+    println "Verified {path} ({count} entries)"
+  end
+  return 0
+
+test ultrapak_input_paths
+  assert_eq (_root "folder/") "folder"
+  assert_eq (_root "/tmp/data///") "/tmp/data"
+  assert_eq (_root "./") "."
+  assert_eq (_root "") ""
+  assert !(_parents "")
+  assert !(_parents "file/")
+  assert _parents "single.pak"
+end
+
+test ultrapak_walk_nested_binary_and_empty_files
+  nonce = clock_ns
+  tmp:bytes = env_get "TMPDIR"
+  base = if tmp.len then fmt "{tmp}/ultrapak-{nonce}" else fmt "/tmp/ultrapak-{nonce}" end
+  nested = fmt "{base}/Act 1"
+  source = fmt "{nested}/星.dat"
+  empty = fmt "{base}/empty"
+  raw = bytes_new 3
+  bytes_push_u8 raw 0
+  bytes_push_u8 raw 255
+  bytes_push_u8 raw 10
+  assert_eq (path_stat base) (-1)
+  assert_eq (dir_create base) 0
+  defer path_remove base
+  assert_eq (dir_create nested) 0
+  defer path_remove nested
+  assert_eq (file_write_new (bytes_as_ptr source) source.len raw.ptr raw.len 384) 0
+  defer path_remove source
+  assert_eq (file_write_new (bytes_as_ptr empty) empty.len raw.ptr 0 384) 0
+  defer path_remove empty
+
+  builder = pak_builder
+  defer pak_builder_close builder
+  assert _walk builder base.ptr[0..base.len] ""
+  archive = pak_finish builder
+  assert_ne archive 0
+  defer bytes_free archive
+  pak = pak_read archive
+  assert_ne pak 0
+  defer pak_close pak
+  assert_eq (pak_count pak) 2
+  assert_eq (pak_name pak 0) "Act 1/星.dat"
+  assert_eq (pak_name pak 1) "empty"
+  assert_eq (pak_size pak 1) 0
+  payload = pak_get pak "Act 1/星.dat"
+  assert_eq payload raw
+  bytes_free payload
+end

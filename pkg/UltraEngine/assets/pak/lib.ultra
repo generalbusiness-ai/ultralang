@@ -1,0 +1,461 @@
+use std/utf8
+
+// UPAK v1. Integers are unsigned little-endian 32-bit words. The header
+// stores magic, version, file count, first payload, total length and an
+// IEEE CRC-32 over the first five fields followed by the complete index.
+// Each index row is name length, absolute offset, length, payload CRC and
+// the UTF-8 name. Rows and payloads follow the same bytewise name order.
+const PAK_MAX_PATH = 4096
+const PAK_MAX_BYTES = 1073741824
+const PAK_MAX_ENTRIES = 65536
+const _PAK_HEADER = 24
+const _PAK_ROW = 16
+
+struct PakBuilder
+  files: Map<str, bytes>
+  index_end: i64
+  total: i64
+end
+
+struct PakEntry
+  name: str
+  offset: i64
+  size: i64
+end
+
+struct Pak
+  blob: bytes
+  entries: Vec<PakEntry>
+end
+
+// Keys are virtual paths. Never normalize an ambiguous key into a
+// different asset. A host's filesystem case rules do not affect lookup.
+fn _valid_path (name:ptr u8, n) effects(read)
+  if !n || n > PAK_MAX_PATH || !(utf8_is_valid_slice name n); return 0; end
+  first = 0
+  for i in 0..(n+1)
+    if i < n
+      ch = name[i]
+      if ch < 32 || ch == 127 || ch == 92 || ch == ':'; return 0; end
+      if ch == 194 && name[i+1] <= 159; return 0; end
+      if ch != '/'; continue; end
+    end
+    if first == i; return 0; end
+    if name[first] == '.' && (i == first+1 || (i == first+2 && name[first+1] == '.')); return 0; end
+    first = i+1
+  end
+  return 1
+
+fn pak_valid_name (name:str) effects(read)
+  return _valid_path name.ptr name.len
+
+fn _word (out:bytes, value) effects(alloc)
+  for i in 0..4; bytes_push_u8 out ((value >> (8*i)) & 255); end
+
+fn _read (data:bytes, off) effects(read)
+  return data[off] | (data[off+1] << 8) | (data[off+2] << 16) | (data[off+3] << 24)
+
+fn _directory_crc (data:bytes, limit) effects(read)
+  first = mem_crc32 (bytes_as_ptr data) 20 0
+  return mem_crc32 ((bytes_as_ptr data)+_PAK_HEADER) (limit-_PAK_HEADER) first
+
+fn _copy (data:bytes, at, n) -> bytes effects(alloc)
+  copy = bytes_new (max 1 n)
+  if n; bytes_push copy ((bytes_as_ptr data)+at) n; end
+  return copy
+
+fn pak_builder () -> PakBuilder effects(alloc)
+  b = alloc PakBuilder
+  b.files = map_new<str, bytes>
+  b.index_end = _PAK_HEADER
+  b.total = _PAK_HEADER
+  return b
+
+// Snapshot both name and data. The caller may immediately reuse its
+// scratch buffers. Failure leaves the previously added files intact.
+fn pak_add (b:PakBuilder, name:str, data:bytes) effects(alloc,trap)
+  if b == 0 || !b.total || data == 0 || !(pak_valid_name name); return 0; end
+  if b.files.len >= PAK_MAX_ENTRIES || (map_has b.files name); return 0; end
+  row = _PAK_ROW+name.len
+  if data.len > PAK_MAX_BYTES-b.total-row; return 0; end
+  b.files[name] = _copy data 0 data.len
+  b.index_end += row
+  b.total += row+data.len
+  return 1
+
+fn pak_builder_close (b:PakBuilder) effects(alloc)
+  if b == 0 || !b.total; return 0; end
+  for key, payload in b.files; bytes_free payload; end
+  map_clear b.files
+  b.total = 0
+  return 1
+
+fn pak_finish (b:PakBuilder) -> bytes effects(alloc,trap)
+  if b == 0 || !b.total; return 0; end
+  map_sort b.files
+  out = bytes_new b.total
+  bytes_push out "UPAK"
+  _word out 1
+  _word out b.files.len
+  _word out b.index_end
+  _word out b.total
+  _word out 0
+  offset = b.index_end
+  for name, payload in b.files
+    _word out name.len
+    _word out offset
+    _word out payload.len
+    _word out (mem_crc32 payload)
+    bytes_push out name
+    offset += payload.len
+  end
+  crc = _directory_crc out b.index_end
+  for i in 0..4; out[20+i] = (crc >> (i*8)) & 255; end
+  for name, payload in b.files
+    if payload.len; bytes_push out (bytes_as_ptr payload) payload.len; end
+  end
+  return out
+
+fn pak_write (b:PakBuilder, path:str) effects(io,trap)
+  if !path.len || (path_stat path path.len) != -1; return 0; end
+  data = pak_finish b
+  if data == 0; return 0; end
+  status = file_write_new path path.len (bytes_as_ptr data) data.len 420
+  bytes_free data
+  return status == 0
+
+// Validate the entire index and every payload before exposing the first
+// asset. Advancing both cursors exactly rules out overlaps, gaps, duplicate
+// offsets for nonempty data and unindexed bytes after the last payload.
+fn _parse (data:bytes) -> Pak effects(alloc,trap)
+  if data.len < _PAK_HEADER || data.len > PAK_MAX_BYTES; return 0; end
+  if !(data.ptr[0..4] == "UPAK") || (_read data 4) != 1; return 0; end
+  count = _read data 8
+  limit = _read data 12
+  if count > PAK_MAX_ENTRIES || (_read data 16) != data.len; return 0; end
+  if limit > data.len || limit < _PAK_HEADER+count*(_PAK_ROW+1); return 0; end
+  if (_read data 20) != (_directory_crc data limit); return 0; end
+  p = alloc Pak
+  p.blob = data
+  p.entries = vec_new<PakEntry>
+  pos = _PAK_HEADER
+  offset = limit
+  previous:str = ""
+  for i in 0..count
+    if limit-pos < _PAK_ROW; return 0; end
+    length = _read data pos
+    if (_read data (pos+4)) != offset; return 0; end
+    n = _read data (pos+8)
+    crc = _read data (pos+12)
+    pos += _PAK_ROW
+    if length > PAK_MAX_PATH || length > limit-pos || n > data.len-offset; return 0; end
+    // Unlike bytes, str may stop at a NUL. Validate the raw span first.
+    if !(_valid_path (data.ptr+pos) length); return 0; end
+    name:str = data.ptr[pos..(pos+length)]
+    if !(previous < name); return 0; end
+    if crc != (mem_crc32 ((bytes_as_ptr data)+offset) n 0); return 0; end
+    entry = alloc PakEntry
+    entry.name = name
+    entry.size = n
+    entry.offset = offset
+    vec_push p.entries entry
+    previous = name
+    pos += length
+    offset += n
+  end
+  if pos != limit || offset != data.len; return 0; end
+  return p
+
+fn _adopt (data:bytes) -> Pak effects(alloc,trap)
+  p = _parse data
+  if p == 0; bytes_free data; end
+  return p
+
+fn pak_read (data:bytes) -> Pak effects(alloc,trap)
+  if data == 0 || data.len < _PAK_HEADER || data.len > PAK_MAX_BYTES; return 0; end
+  return _adopt (_copy data 0 data.len)
+
+fn pak_open (path:str) -> Pak effects(io,trap)
+  if !path.len; return 0; end
+  size = path_stat path path.len
+  if size < _PAK_HEADER || size > PAK_MAX_BYTES; return 0; end
+  data = file_read path path.len
+  if data == 0; return 0; end
+  if data.len != size; bytes_free data; return 0; end
+  return _adopt data
+
+fn pak_close (p:Pak) effects(alloc)
+  if p == 0 || p.blob == 0; return 0; end
+  bytes_free p.blob
+  p.blob = 0
+  vec_clear p.entries
+  return 1
+
+fn pak_count (p:Pak) effects(read)
+  if p == 0 || p.blob == 0; return 0; end
+  return p.entries.len
+
+// Names are borrowed until pak_close. Requested file data is owned by
+// the caller and stays valid even after the archive has been closed.
+fn pak_name (p:Pak, index) -> str effects(read)
+  if index < 0 || index >= (pak_count p); return ""; end
+  return p.entries[index].name
+
+fn pak_size (p:Pak, index) effects(read)
+  if index < 0 || index >= (pak_count p); return -1; end
+  return p.entries[index].size
+
+// The bound is inclusive. Reject oversized entries before allocating
+// their copy, even when the archive and payload CRCs are valid.
+fn pak_get_bounded (p:Pak, name:str, limit) -> bytes effects(alloc,trap)
+  lo = 0
+  hi = pak_count p
+  while lo < hi
+    mid = (lo+hi)/2
+    item = p.entries[mid]
+    if item.name == name
+      if item.size > limit; return 0; end
+      return _copy p.blob item.offset item.size
+    end
+    if item.name < name; lo = mid+1; else; hi = mid; end
+  end
+  return 0
+
+fn pak_get (p:Pak, name:str) -> bytes effects(alloc,trap)
+  return pak_get_bounded p name PAK_MAX_BYTES
+
+test pak_bounded_lookup_inclusive_limit
+  b = pak_builder
+  payload = bytes_new 4
+  assert pak_add b "empty" payload
+  bytes_push payload "test"
+  assert pak_add b "full" payload
+  bytes_free payload
+  data = pak_finish b
+  assert pak_builder_close b
+  p = pak_read data
+  bytes_free data
+  assert_ne p 0
+  assert_eq (pak_get_bounded p "empty" (-1)) 0
+  empty = pak_get_bounded p "empty" 0
+  assert_ne empty 0
+  assert_eq empty.len 0
+  bytes_free empty
+  assert_eq (pak_get_bounded p "full" 3) 0
+  assert_eq (pak_get_bounded p "missing" 4) 0
+  full = pak_get_bounded p "full" 4
+  assert_ne full 0
+  assert pak_close p
+  assert_eq full "test"
+  bytes_free full
+  assert_eq (pak_get_bounded p "full" 4) 0
+end
+
+test pak_empty_archive_and_closed_handles
+  assert_eq (pak_read 0) 0
+  assert_eq (pak_count 0) 0
+  assert_eq (pak_name 0 0) ""
+  assert_eq (pak_size 0 0) (-1)
+  assert_eq (pak_get 0 "hero") 0
+  b = pak_builder
+  data = pak_finish b
+  assert_eq data.len _PAK_HEADER
+  p = pak_read data
+  assert_ne p 0
+  assert_eq (pak_count p) 0
+  assert pak_close p
+  assert !(pak_close p)
+  assert pak_builder_close b
+  assert !(pak_builder_close b)
+  assert_eq (pak_finish b) 0
+  assert !(pak_add b "hero" data)
+  bytes_free data
+end
+
+test pak_sorted_binary_and_independent_lifetimes
+  b = pak_builder
+  key = fmt "z"
+  payload = fmt "123456789"
+  binary = bytes_new 256
+  for i in 0..256; bytes_push_u8 binary i; end
+  empty = bytes_new 0
+  assert pak_add b key.ptr[0..1] payload
+  key[0] = 'b'
+  payload[0] = 'X'
+  assert !(pak_add b "z" payload)
+  assert pak_add b "éclair/灰" binary
+  assert pak_add b "a" empty
+  assert pak_add b "a.bin" binary
+  assert pak_add b "A" payload
+  first = pak_finish b
+  assert pak_builder_close b
+  b = pak_builder
+  assert pak_add b "A" payload
+  assert pak_add b "a.bin" binary
+  assert pak_add b "a" empty
+  assert pak_add b "éclair/灰" binary
+  assert pak_add b "z" (fmt "123456789")
+  second = pak_finish b
+  assert_eq first second
+  assert_eq (pak_finish b) second
+  assert pak_builder_close b
+  bytes_free second
+  p = pak_read first
+  assert_ne p 0
+  first[first.len-1] = 0
+  bytes_free first
+  assert_eq (pak_count p) 5
+  assert_eq (pak_name p (-1)) ""
+  assert_eq (pak_size p 5) (-1)
+  assert_eq (pak_name p 0) "A"
+  assert_eq (pak_name p 1) "a"
+  assert_eq (pak_name p 2) "a.bin"
+  assert_eq (pak_name p 3) "z"
+  assert_eq (pak_name p 4) "éclair/灰"
+  assert_eq (pak_get p "missing") 0
+  assert_eq (pak_size p 1) 0
+  v = pak_get p "a"
+  assert_ne v 0
+  assert_eq v.len 0
+  assert_eq (pak_size p 2) 256
+  assert_eq (pak_get p "a.bin") binary
+  assert_eq (pak_get p "A") "X23456789"
+  assert_eq (pak_get p "z") "123456789"
+  v = pak_get p "éclair/灰"
+  v[120] = 0
+  saved = pak_get p "éclair/灰"
+  assert pak_close p
+  assert_eq saved binary
+  assert_eq (pak_count p) 0
+  assert_eq (pak_get p "a.bin") 0
+end
+
+test pak_relative_utf8_paths
+  assert pak_valid_name ".hidden/fade v2"
+  assert pak_valid_name "rooms/chapel/.../φ"
+  assert !(pak_valid_name "")
+  assert !(pak_valid_name ".")
+  assert !(pak_valid_name "foo/..")
+  assert !(pak_valid_name "foo/./room")
+  assert !(pak_valid_name "../textures")
+  assert !(pak_valid_name "textures/")
+  assert !(pak_valid_name "fx//boss")
+  assert !(pak_valid_name "C:/absolute")
+  assert !(pak_valid_name "/absolute")
+  assert !(pak_valid_name "fx\\hero")
+  assert !(pak_valid_name "fx\nhero")
+  bad = fmt "fxAhero"
+  bad[2] = 0
+  assert !(_valid_path bad.ptr 7)
+  bad[2] = 192
+  assert !(_valid_path bad.ptr 7)
+  long = bytes_new (PAK_MAX_PATH+1)
+  for i in 0..(PAK_MAX_PATH+1); bytes_push_u8 long 'x'; end
+  assert pak_valid_name long.ptr[0..PAK_MAX_PATH]
+  assert !(pak_valid_name long.ptr[0..long.len])
+end
+
+test pak_every_truncation_and_single_byte_corruption
+  b = pak_builder
+  assert pak_add b "hero" (fmt "123456789")
+  data = pak_finish b
+  assert pak_builder_close b
+  assert_eq (_read data 36) 0xcbf43926
+  for i in 0..data.len
+    prefix = _copy data 0 i
+    assert_eq (pak_read prefix) 0
+    bytes_free prefix
+    was = data[i]
+    data[i] = was ^ 1
+    assert_eq (pak_read data) 0
+    data[i] = was
+  end
+  bytes_push_u8 data 0
+  assert_eq (pak_read data) 0
+  bytes_free data
+end
+
+// Exercise structure checks separately from the checksum. In this
+// fixture each index row spans 17 bytes and each payload spans two.
+fn _bad_row (data:bytes, at, value) effects(alloc,trap)
+  copy = _copy data 0 data.len
+  copy[at] = value
+  crc = _directory_crc copy 58
+  for i in 0..4; copy[20+i] = (crc >> (8*i)) & 255; end
+  p = pak_read copy
+  bytes_free copy
+  return p == 0
+
+test pak_structural_errors_with_recomputed_directory_checksum
+  b = pak_builder
+  assert pak_add b "a" (fmt "XY")
+  assert pak_add b "b" (fmt "XY")
+  data = pak_finish b
+  assert_eq data.len 62
+  assert _bad_row data 4 2
+  assert _bad_row data 8 1
+  assert _bad_row data 11 255
+  assert _bad_row data 24 0
+  assert _bad_row data 27 255
+  assert _bad_row data 28 57
+  assert _bad_row data 28 59
+  assert _bad_row data 35 255
+  assert _bad_row data 40 0
+  assert _bad_row data 40 '/'
+  assert _bad_row data 40 255
+  assert _bad_row data 45 58
+  assert _bad_row data 57 'a'
+  assert _bad_row data 57 'A'
+  assert pak_builder_close b
+  bytes_free data
+end
+
+test pak_lookup_after_shuffled_insertion_and_repeated_finish
+  b = pak_builder
+  payload = bytes_new 1
+  bytes_push_u8 payload 0
+  for i in 0..64
+    id = (i*41)%64
+    payload[0] = id
+    key = fmt "actor/{id}.mesh"
+    assert pak_add b key.ptr[0..key.len] payload
+    bytes_free key
+  end
+  preview = pak_finish b
+  assert !(pak_add b "actor/23.mesh" payload)
+  assert !(pak_add b "actor/../scene" payload)
+  assert pak_add b "map.scene" payload
+  final = pak_finish b
+  assert pak_builder_close b
+  bytes_free payload
+  old = pak_read preview
+  p = pak_read final
+  bytes_free preview
+  bytes_free final
+  assert_eq (pak_count old) 64
+  assert_eq (pak_get old "map.scene") 0
+  assert_eq (pak_count p) 65
+  for i in 0..64
+    key = fmt "actor/{i}.mesh"
+    item = pak_get p key.ptr[0..key.len]
+    assert_ne item 0
+    assert_eq item.len 1
+    assert_eq item[0] i
+    bytes_free key
+    bytes_free item
+  end
+  assert pak_close old
+  assert pak_close p
+end
+
+test pak_nul_cannot_alias_a_shorter_name
+  b = pak_builder
+  assert pak_add b "fx0fire" (bytes_new 1)
+  data = pak_finish b
+  assert pak_builder_close b
+  data[42] = 0
+  crc = _directory_crc data data.len
+  for i in 0..4; data[20+i] = (crc >> (8*i)) & 255; end
+  assert_eq (pak_read data) 0
+  bytes_free data
+end

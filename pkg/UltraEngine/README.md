@@ -21,6 +21,7 @@ Build a fixed-step game or sample a short film at a specific frame. Ultra handle
 | Build the native film shader | [Metal](render/metal/) and [shot rendering](../../docs/rfds/RFD0045-shot-rendering.md) |
 | Draw the flight examples at 3840 × 2160 in a browser | [Draw stream](render/stream/) and [live 4K cameras](../../docs/rfds/RFD0046-live-flight-rendering.md) |
 | Keep nearby parts of a level resident | [Streaming](world/stream/) |
+| Pack and verify game assets | [UPAK archives](assets/pak/lib.ultra) and [UltraPak commands](../../docs/rfds/RFD0065-asset-archives.md#tools-and-games) |
 | Choose separate camera and shadow lists | [Filtered device](render/device/) and [district benchmark](../../bench/engine/city/) |
 | Switch and blend skeletal clips | [Animation controller](animation/controller/) |
 | Align mixed PCM to rational video frames | [Audio timeline](audio/timeline/) |

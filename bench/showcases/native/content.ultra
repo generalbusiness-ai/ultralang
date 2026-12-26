@@ -1,0 +1,105 @@
+use ./combat
+use ./sound
+
+// Named by game so that a valid archive for the other encounter cannot
+// be mounted with the wrong scene ABI. Each archive is self-contained.
+fn scene_asset (vesper) -> str effects(read)
+  return if vesper then "shaders/UltraVesper.metal" else "shaders/UltraAshfall.metal" end
+
+fn game_cook (file:str, vesper, source:bytes) effects(io,trap)
+  if !file.len || file[0] == '-' || (path_stat file file.len) != -1
+    println "Choose a new path for the game archive."
+    return 1
+  end
+  b = pak_builder
+  ok = (pak_add b (scene_asset vesper) source) && (sound_pack b vesper) && (pak_write b file)
+  pak_builder_close b
+  if !ok; println "Could not write the game archive."; end
+  return !ok
+
+// Resolve relative to the executable, independent of Finder's working
+// directory. A standalone developer executable can still run from source.
+fn _resource (exe:str, title:str) -> str effects(alloc,trap)
+  at = exe.len
+  while at > 0 && exe[at-1] != '/'; at -= 1; end
+  suffix:str = ".app/Contents/MacOS/"
+  if at < suffix.len || exe[at-suffix.len..at] != suffix; return ""; end
+  out = bytes_new (at+32)
+  bytes_push out exe (at-6)
+  bytes_push out "Resources/"
+  bytes_push out title
+  bytes_push out ".pak"
+  return out.ptr[0..out.len]
+
+fn _mac_resource (c:CombatCapture, title:str) effects(io,trap)
+  lib = dl_open "/usr/lib/libSystem.B.dylib"
+  if !lib; return 0; end
+  get = dl_sym lib "_NSGetExecutablePath"
+  path = ptr_cast(u8,buf_alloc 4096)
+  n = ptr_cast(u32,buf_alloc 4)
+  n[0] = 4096
+  if get == 0; dl_close lib; return 0; end
+  ok = !(ffi_call(get, path, n)&0xffffffff)
+  dl_close lib
+  if !ok; return 0; end
+  length = 0
+  while length < 4096 && path[length]; length += 1; end
+  if !length || length >= 4096; return 0; end
+  c.content = _resource path[0..length] title
+  return 1
+
+fn game_mount (c:CombatCapture, title:str, vesper) effects(io,trap)
+  if !c.content.len && !(_mac_resource c title)
+    println "Could not resolve the game executable. Specify --pak FILE.pak."
+    return 0
+  end
+  if !c.content.len; return 1; end
+  // Both complete games together fit in 9 MiB. Limit startup memory
+  // independently of the higher limit on general-purpose archives.
+  if (path_stat c.content c.content.len) > 64*1024*1024
+    println "Game archives must fit in 64 MiB."
+    return 0
+  end
+  c.archive = pak_open c.content
+  if c.archive == 0
+    println "The game archive is missing or damaged."
+    return 0
+  end
+  if !(sound_verify c.archive vesper)
+    println "The archive is missing required audio or contains an invalid sound."
+    return 0
+  end
+  return 1
+
+// Metal takes a NUL-terminated UTF-8 string. Do not accept a prefix.
+fn _shader_text (s:bytes) effects(read,trap)
+  if s == 0 || !s.len; return 0; end
+  return mem_find_u8(s.ptr, s.len, 0) < 0 && (utf8_is_valid_slice s.ptr s.len)
+
+fn game_source (c:CombatCapture, vesper) -> bytes effects(io,trap)
+  shader = pak_get_bounded c.archive (scene_asset vesper) (2*1024*1024)
+  if !(_shader_text shader)
+    if shader != 0; bytes_free shader; end
+    println "Expected a UTF-8 game shader of at most 2 MiB."
+    return 0
+  end
+  return shader
+
+test content_lookup_uses_app_resources
+  assert (_resource "/Applications/My Games/A.app/Contents/MacOS/A" "UltraAshfall") == "/Applications/My Games/A.app/Contents/Resources/UltraAshfall.pak"
+  assert (_resource "/tmp/UltraVesper" "UltraVesper") == ""
+  assert (_resource "/tmp/game.app/Contents/MacOSx/A" "A") == ""
+  assert (scene_asset 1) != (scene_asset 0)
+end
+
+test game_shader_rejects_truncated_text
+  s = bytes_new 8
+  assert !(_shader_text s)
+  bytes_push s "metal"
+  assert _shader_text s
+  s.ptr[1] = 0
+  assert !(_shader_text s)
+  s.ptr[1] = 255
+  assert !(_shader_text s)
+  bytes_free s
+end

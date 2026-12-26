@@ -45,6 +45,7 @@ function visit(file) {
   const source = readFileSync(join(root, file), 'utf8')
   const [layer, group] = file.split('/')
   for (const [, spec] of source.matchAll(/^\s*use\s+([^\s]+)/gm)) {
+    if (spec === 'std/utf8' && file === 'assets/pak/lib.ultra') continue
     if (spec === 'std/gpu/metal' && metalHosts.includes(file)) continue
     if (spec === 'std/float64' && ['film/cinema/model.ultra', 'animation/time/lib.ultra', 'audio/foley/lib.ultra'].includes(file)) continue
     const dest = resolve(file, spec)
