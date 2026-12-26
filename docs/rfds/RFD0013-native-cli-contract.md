@@ -508,6 +508,8 @@ milestone described below; no new builtin is introduced by the audit/slice.
 
 ### Scalar pure-function totality slice
 
+*(Removed by [RFD 0064](RFD0064-ranges-belong-to-the-model.md).)*
+
 `std/interval` implements closed i64 intervals with saturating add/sub/multiply,
 negation/absolute value and MIN/-1 division, matching inspected Rust interval
 arithmetic without relying on overflowing native operations. It is a library,

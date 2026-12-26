@@ -67,7 +67,7 @@ fn first_byte (p: ptr u8) effects(read)
 Semantic rules derived directly from the `effects(...)` mask (replacing the old `fn` and `io` keyword split):
 
 - `effects(pure)`: pure-call and `comptime const`-eligible; cannot call non-pure targets.
-- `effects(pure)` and `effects(trap)`: eligible for COI model checking and `std/scalar_check` totality verification (covering `div`/`rem`/`mod`).
+- `effects(pure)` and `effects(trap)`: eligible for COI model checking. *(The interval check for divisors and shifts was removed by [RFD 0064](RFD0064-ranges-belong-to-the-model.md).)*
 - `effects(..., state, ...)`: enables reads and writes of the module's registers. In a function without `state`, using a register's name is an error that says so, and a type starts a local variable with that name (`total:i64 = 0`). Before, `total = 0` silently made a local variable there and left the register alone.
 - `effects(..., io, ...)`: gates `native_image_target` (opcode `61`).
 - `comptime const` runs a function inside the compiler, so everything the function reaches must already be compiled and be pure. That is checked before it runs.
