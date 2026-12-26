@@ -428,7 +428,7 @@ fn uc_line_has_pure_effect (p, l, start) effects(read)
   i = start
   while i < l
     c = _p_u8[i]
-    if i + 7 <= l && (mem_eq (p + i) "effects" 7) != 0
+    if c == 'e' && i + 7 <= l && (mem_eq (p + i) "effects" 7) != 0
       j = i + 7
       while j < l && ((_p_u8[j]) == ' ' || (_p_u8[j]) == '\t')
         j += 1
@@ -2288,8 +2288,8 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
   rp = bytes_as_ptr raw
   rl = raw.len
 
-  // Pass 1: Resolve and recursively load all `use` dependencies first; collect `as <alias>` bindings
-  // and `export` whitelist in a single scan (col-0 fast-filter avoids scanning non-directive lines).
+  // Resolve imports and record the ranges to blank while visiting each line
+  // once. Keep newline bytes so diagnostics refer to the original source.
   alias_names:vec = vec_new 8
   alias_mids:vec = vec_new 8
   unaliased_mids:vec = vec_new 8
@@ -2299,10 +2299,30 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
   exp_syms = bytes_new 64
   has_exp = 0
   is_std_flag = array i64 1
+  omitted = vec_new 32
+  lines = 0
+  functions = 0
+  pure_functions = 0
   for_lines lp ll in rp rl
-    if ll < 5; continue; end
-    b0 = ptr_cast(u8, lp)[0]
-    if b0 == 'u'
+    lines += 1
+    if ll == 0; continue; end
+    line = ptr_cast(u8, lp)
+    b0 = line[0]
+    if b0 == ' ' || b0 == '\t'
+      s = uc_skip_ws lp ll 0
+      if s < ll && !(s + 1 < ll && line[s] == '/' && line[s + 1] == '/'); continue; end
+    elif b0 == '/'
+      if ll < 2 || line[1] != '/'; continue; end
+    elif b0 == '#'
+      // Preserve bundle directives and invalid hash comments for the parser.
+      if lines != 1 || ll < 2 || line[1] != '!'; continue; end
+    elif b0 == 'f'
+      if ll > 2 && line[1] == 'n' && (uc_is_ident_ch line[2]) == 0 && (uc_next_non_ws_is_op lp ll 2) == 0 && (uc_line_has_lparen lp ll 2) != 0
+        functions += 1
+        if (uc_line_has_pure_effect lp ll 2) != 0; pure_functions += 1; end
+      end
+      continue
+    elif b0 == 'u' && ll >= 5
       ukind = uc_parse_use_line lp ll uspec ualias
       if ukind == 0
         continue
@@ -2340,11 +2360,16 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
       elif t_mid > 0
         vec_push unaliased_mids t_mid
       end
-    elif b0 == 'e'
-      if (uc_parse_export_line lp ll exp_syms) != 0
-        has_exp = 1
-      end
+      if (uc_has_hash_comment lp ll) != 0; continue; end
+    elif b0 == 'e' && ll >= 6 && (mem_eq lp "export" 6) != 0
+      if (uc_parse_export_line lp ll exp_syms) != 0; has_exp = 1; end
+      if ll > 6 && (uc_is_ident_ch line[6]) != 0; continue; end
+      if (uc_next_non_ws_is_op lp ll 6) != 0 || (uc_has_hash_comment lp ll) != 0; continue; end
+    else
+      continue
     end
+    vec_push omitted (lp - rp)
+    vec_push omitted (lp - rp + ll)
   end
 
   // Assign unique 1-based module id (after dependency recursion so module IDs match DFS post-order).
@@ -2408,64 +2433,30 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
   ld.merged_line_next = ld.merged_line_next + hdr_lines
 
   unit.merged_line_start = ld.merged_line_next
-  next_line = unit.merged_line_start
-  for_lines lp ll in rp rl
-    next_line += 1
-    s = uc_skip_ws lp ll 0
-    if s >= ll
-      bytes_push_u8 out 10
-      if is_std == 0 && proj != 0; bytes_push_u8 proj 10; end
-      continue
+  // Copy contiguous source spans after all dependencies have been emitted.
+  // for_lines also yields the last unterminated line, which needs a final LF.
+  include_proj = if is_std == 0 && proj != 0 then 1 else 0 end
+  start = 0
+  for i in 0..(omitted.len / 2)
+    count = omitted[2 * i] - start
+    if count > 0
+      bytes_push out (rp + start) count
+      if include_proj != 0; bytes_push proj (rp + start) count; end
     end
-    c0 = ptr_cast(u8, lp)[s]
-    // Preserve structured `#@mod` / `#@alias` / `#@export` compilation-unit directives verbatim!
-    if s == 0 && ll >= 6 && c0 == '#' && (ptr_cast(u8, lp)[1]) == '@'
-      bytes_push out lp ll
-      bytes_push_u8 out 10
-      if is_std == 0 && proj != 0
-        bytes_push proj lp ll
-        bytes_push_u8 proj 10
-      end
-      continue
-    end
-    is_shebang = if c0 == '#' && s == 0 && next_line == unit.merged_line_start + 1 && ll >= 2 && (ptr_cast(u8, lp)[1]) == '!' then 1 else 0 end
-    if is_shebang != 0 || (c0 == '/' && s + 1 < ll && (ptr_cast(u8, lp)[s + 1]) == '/')
-      bytes_push_u8 out 10
-      if is_std == 0 && proj != 0; bytes_push_u8 proj 10; end
-      continue
-    end
-    // `use`, `export`, and top-level `fn` directives only occur at column 0 (`s == 0`).
-    if s == 0 && (c0 == 'u' || c0 == 'e' || c0 == 'f')
-      we = 0
-      while we < ll && (uc_is_ident_ch (ptr_cast(u8, lp)[we])) != 0
-        we += 1
-      end
-      next_op = uc_next_non_ws_is_op lp ll we
-      // Skip `use` and `export` directives (already recorded in `#@mod` / `#@alias` / `#@export` headers)
-      // A line with a removed `#` comment stays, so the compiler reports it.
-      if (uc_has_hash_comment lp ll) == 0 && ((c0 == 'u' && (uc_parse_use_line lp ll uspec ualias) != 0) || (c0 == 'e' && next_op == 0 && we == 6 && (mem_eq lp "export" 6) != 0))
-        bytes_push_u8 out 10
-        if is_std == 0 && proj != 0; bytes_push_u8 proj 10; end
-        continue
-      end
-      // Count top-level fn definitions + pure subset for `ultrac check` reporting
-      if we == 2 && next_op == 0 && (mem_eq lp "fn" 2) != 0 && (uc_line_has_lparen lp ll we) != 0
-        ld.fn_n = ld.fn_n + 1
-        if (uc_line_has_pure_effect lp ll we) != 0
-          ld.pure_fn_n = ld.pure_fn_n + 1
-        end
-      end
-    end
-    bytes_push out lp ll
-    bytes_push_u8 out 10
-    if is_std == 0 && proj != 0
-      bytes_push proj lp ll
-      bytes_push_u8 proj 10
-    end
+    start = omitted[2 * i + 1]
   end
-
-  unit.merged_line_end = next_line
-  ld.merged_line_next = next_line
+  if start < rl
+    bytes_push out (rp + start) (rl - start)
+    if include_proj != 0; bytes_push proj (rp + start) (rl - start); end
+  end
+  if rl > 0 && ptr_cast(u8, rp)[rl - 1] != 10
+    bytes_push_u8 out 10
+    if include_proj != 0; bytes_push_u8 proj 10; end
+  end
+  ld.fn_n = ld.fn_n + functions
+  ld.pure_fn_n = ld.pure_fn_n + pure_functions
+  unit.merged_line_end = unit.merged_line_start + lines
+  ld.merged_line_next = unit.merged_line_end
 
   // Pop DFS stack and mark DONE (2) for diamond deduplication
   vec_pop stack

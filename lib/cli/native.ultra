@@ -745,9 +745,14 @@ end
 // declaration record. All library/project units participate without origin trust.
 // Return the SAME checked AST for scalar analysis and full-graph model execution.
 fn native_cli_require_model_coverage (loader:UltracLoader, merged:bytes, _project:bytes) -> UltraChecker effects(read,write,alloc,io,trap)
+  return _native_cli_coverage loader merged 1
+end
+
+fn _native_cli_coverage (loader:UltracLoader, merged:bytes, report) -> UltraChecker effects(read,write,alloc,io,trap)
   graph:UltraChecker = checker_parse (bytes_as_ptr merged) merged.len
   coverage:NativeModelCoverage = native_model_coverage loader graph
   if coverage.accepted == 0
+    if !report; return 0; end
     if graph.status == -1
       io_write 2 "ultra-native: model-check error: "
       io_write 2 (native_model_error loader graph.err_buf)
@@ -796,7 +801,13 @@ end
 // Consume the SAME covered graph; no reparse or schema/name-based bypass.
 fn native_cli_verify_graph_ex (loader:UltracLoader, u:UltraEnv, checker:UltraChecker, max_states, max_cap, max_param_domain, strict_exhaustive) -> UltraChecker effects(read,write,alloc,io,trap)
   merged:bytes = loader.merged
-  if (ultra_compile u (bytes_as_ptr merged) merged.len) != 1
+  compiled = ultra_compile u (bytes_as_ptr merged) merged.len
+  _native_cli_require_compiled u compiled
+  return _native_cli_model loader checker max_states max_cap max_param_domain strict_exhaustive 1
+end
+
+fn _native_cli_require_compiled (u:UltraEnv, compiled) effects(read,write,alloc,io,trap)
+  if compiled != 1
     if (ultra_legacy_ptr_count u) == 0
       io_write 2 "ultra-native: compile error: "
     end
@@ -804,8 +815,13 @@ fn native_cli_verify_graph_ex (loader:UltracLoader, u:UltraEnv, checker:UltraChe
     io_write 2 "\n"
     exit 1
   end
+  return 0
+end
+
+fn _native_cli_model (loader:UltracLoader, checker:UltraChecker, max_states, max_cap, max_param_domain, strict_exhaustive, diagnose) -> UltraChecker effects(read,write,alloc,io,trap)
   types:ScalarFnCheck = scalar_check checker
   if types.error.len != 0
+    if !diagnose; return 0; end
     io_write 2 "ultra-native: type error: "
     io_write 2 types.error
     io_write 2 "\n"
@@ -819,6 +835,7 @@ fn native_cli_verify_graph_ex (loader:UltracLoader, u:UltraEnv, checker:UltraChe
   end
   ms = if max_states > 0 then max_states else 4096 end
   result = checker_run checker ms
+  if !diagnose && result != 1; return 0; end
   detail = bytes_new 256
   if result == -1
     checker_err checker detail
@@ -841,12 +858,51 @@ fn native_cli_verify_graph_ex (loader:UltracLoader, u:UltraEnv, checker:UltraChe
     exit 1
   end
   if strict_exhaustive != 0 && (checker_exhaustive checker) == 0
+    if !diagnose; return 0; end
     report = bytes_new 192
     fmt_into report "ultra-native: model check was not exhaustive (states:{} exhaustive:false; increase --max-states/--max-cap/--max-param-domain)\n" (checker_states checker)
     io_write 2 (bytes_as_ptr report) report.len
     exit 1
   end
   return checker
+end
+
+struct _NativeModelJob
+  loader: UltracLoader
+  command: NativeCliCommand
+end
+
+// Build consumes only the verdict. The covered graph, scalar analysis and
+// model execution all stay on one thread, whose heap is released at join.
+fn _native_cli_model_worker (job:_NativeModelJob) effects(read,write,alloc,io,trap)
+  loader = job.loader
+  cmd = job.command
+  checker = _native_cli_coverage loader loader.merged 0
+  if checker == 0; return 0; end
+  return (_native_cli_model loader checker cmd.max_states cmd.max_cap cmd.max_param_domain cmd.strict_exhaustive 0) != 0
+end
+
+fn _native_cli_parallel_build (loader:UltracLoader, u:UltraEnv, cmd:NativeCliCommand) effects(read,write,alloc,io,state,trap)
+  // Build only consumes the raw source capsule. Canonical text is for
+  // formatting and check summaries, neither of which can run on this path.
+  ultra_set_skip_canon u 1
+  job = alloc _NativeModelJob
+  job.loader = loader
+  job.command = cmd
+  worker = thread_spawn _native_cli_model_worker job
+  merged:bytes = loader.merged
+  compiled = ultra_compile u (bytes_as_ptr merged) merged.len
+  // On any failure replay verification from the same immutable loader bytes
+  // in diagnostic order: coverage, compilation, scalar checks, model execution.
+  checker:UltraChecker = 0
+  if worker <= 0 || (thread_join worker) != 1
+    checker = _native_cli_coverage loader merged 1
+  end
+  _native_cli_require_compiled u compiled
+  if checker != 0
+    _native_cli_model loader checker cmd.max_states cmd.max_cap cmd.max_param_domain cmd.strict_exhaustive 1
+  end
+  return 0
 end
 
 fn native_cli_verify_graph (loader:UltracLoader, u:UltraEnv, checker:UltraChecker) -> UltraChecker effects(read,write,alloc,io,trap)
@@ -899,7 +955,7 @@ fn native_cli_write_image (exe:bytes, output:bytes) effects(read,write,alloc,io,
   return 0
 end
 
-fn native_cli_build_wasm_ex (u:UltraEnv, output:bytes, target, profile_id, strip_capsule, wopts:WasmEmitOpts) effects(read,write,alloc,io,trap)
+fn native_cli_build_wasm_ex (u:UltraEnv, output:bytes, target, profile_id, strip_capsule, wopts:WasmEmitOpts) effects(read,write,alloc,io,state,trap)
   paths = vec_new 10
   images = vec_new 10
   first = if target == 10 then 0 else target end
@@ -917,7 +973,12 @@ fn native_cli_build_wasm_ex (u:UltraEnv, output:bytes, target, profile_id, strip
     vec_push paths path
   end
   for id in first..last
-    image:bytes = native_target_emit_wasm_ex u id profile_id strip_capsule wopts
+    image:bytes = 0
+    if (native_image_target) == 0 && target == 0
+      image = ultra_emit_arm64_jobs u 0 0 profile_id
+    else
+      image = native_target_emit_wasm_ex u id profile_id strip_capsule wopts
+    end
     if image == 0
       io_write 2 "ultra-native: native build failed: "
       io_write 2 (ultra_err_ptr u) (ultra_err_len u)
@@ -932,15 +993,15 @@ fn native_cli_build_wasm_ex (u:UltraEnv, output:bytes, target, profile_id, strip
   return 0
 end
 
-fn native_cli_build_profile_ex (u:UltraEnv, output:bytes, target, profile_id, strip_capsule) effects(read,write,alloc,io,trap)
+fn native_cli_build_profile_ex (u:UltraEnv, output:bytes, target, profile_id, strip_capsule) effects(read,write,alloc,io,state,trap)
   return native_cli_build_wasm_ex u output target profile_id strip_capsule 0
 end
 
-fn native_cli_build_profile (u:UltraEnv, output:bytes, target, profile_id) effects(read,write,alloc,io,trap)
+fn native_cli_build_profile (u:UltraEnv, output:bytes, target, profile_id) effects(read,write,alloc,io,state,trap)
   return native_cli_build_profile_ex u output target profile_id 0
 end
 
-fn native_cli_build (u:UltraEnv, output:bytes, target) effects(read,write,alloc,io,trap)
+fn native_cli_build (u:UltraEnv, output:bytes, target) effects(read,write,alloc,io,state,trap)
   return native_cli_build_profile u output target (TD_PROF_DEFAULT)
 end
 
@@ -1383,7 +1444,13 @@ fn native_cli_main () effects(read,write,alloc,io,net,state,trap)
   if cmd.verify_regalloc != 0
     ultra_set_verify_regalloc u 1
   end
-  checker:UltraChecker = native_cli_verify_ex loader project u cmd.max_states cmd.max_cap cmd.max_param_domain cmd.strict_exhaustive
+  merged:bytes = loader.merged
+  checker:UltraChecker = 0
+  if (native_image_target) == 0 && kind == 2 && (cmd.target == -1 || cmd.target == 0) && merged.len >= 1048576 && (cpu_count) > 1
+    _native_cli_parallel_build loader u cmd
+  else
+    checker = native_cli_verify_ex loader project u cmd.max_states cmd.max_cap cmd.max_param_domain cmd.strict_exhaustive
+  end
   if cmd.stack_report != 0 || cmd.max_stack_bytes >= 0
     if cmd.target == -2
       if (ultra_compute_frame_bytes_c99 u 0) != 0

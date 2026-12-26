@@ -396,6 +396,7 @@ struct __UComp
   mod_alias_map: i64
   mod_unaliased: i64
   mod_export_map: i64
+  literal_names: map
   mod_key_tmp: i64
   fn_mod: i64
   fn_is_pure: i64
@@ -850,6 +851,11 @@ fn __u_is_mod_priv (c:__UComp, mid, np, nl) effects(read,write,alloc)
   return 0
 
 fn __u_sym_set (c:__UComp, tbl, np, nl, val) effects(read,write,alloc)
+  // Index constant and enum names across all modules. A hit still needs
+  // the normal visibility, shadowing and ambiguity checks.
+  if tbl == c.sconst_map || tbl == c.enum_map || tbl == c.const_map || tbl == c.bconst_map || tbl == c.sarr_map
+    map_set_i64 c.literal_names np nl 1
+  end
   mid = c.cur_mod
   if mid > 0
     kb:bytes = __u_mod_key c mid np nl
@@ -931,6 +937,8 @@ fn __u_err_ambiguous (c:__UComp, np, nl) effects(read,write,alloc)
   return 0
 
 fn __u_sym_get (c:__UComp, tbl, np, nl, def) effects(read,write,alloc)
+  entries:map = tbl
+  if entries.len == 0; return def; end
   mid = c.cur_mod
   if mid > 0
     kb:bytes = __u_mod_key c mid np nl
@@ -941,7 +949,9 @@ fn __u_sym_get (c:__UComp, tbl, np, nl, def) effects(read,write,alloc)
     if mv != sent
       return mv
     end
-    if (map_has tbl kp kl) != 0
+    // Only scalar constants can store the sentinel itself. The other
+    // tables contain nonnegative ids or a marker for an ambiguous name.
+    if tbl == c.sconst_map && (map_has tbl kp kl) != 0
       return sent
     end
     // This module's own definition, of whatever kind, comes before the other modules'.
@@ -955,6 +965,8 @@ fn __u_sym_get (c:__UComp, tbl, np, nl, def) effects(read,write,alloc)
   return v
 
 fn __u_sym_has (c:__UComp, tbl, np, nl) effects(read,write,alloc)
+  entries:map = tbl
+  if entries.len == 0; return 0; end
   mid = c.cur_mod
   if mid > 0
     kb:bytes = __u_mod_key c mid np nl
@@ -6441,7 +6453,8 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
   base_p = c.last_var_ptr; base_l = c.last_var_len
   while c.tpos < end_pos
     tk = __u_tok_kind c c.tpos
-    if tk == 5 && (__u_tok_eq c c.tpos "?" 1) != 0
+    suffix = if tk == 5 && c.tlen[c.tpos] == 1 then ptr_cast(u8, c.toff[c.tpos])[0] else 0 end
+    if suffix == '?'
       is_res = __u_is_result_kind cur_k
       is_opt = __u_is_option_kind cur_k
       if is_res == 0 && is_opt == 0
@@ -6485,7 +6498,7 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
       cur_sid = -1
       continue
     end
-    if tk == 5 && (__u_tok_eq c c.tpos "." 1) != 0 && c.tpos + 1 < end_pos && (__u_tok_kind c (c.tpos + 1)) == 1
+    if suffix == '.' && c.tpos + 1 < end_pos && (__u_tok_kind c (c.tpos + 1)) == 1
       if require_adj != 0 && (__u_tok_adj c c.tpos) == 0
         break
       end
@@ -8017,7 +8030,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
     __u_emit c 34 dst sid 0
     return __u_apply_postfix c dst 0 sid end_pos 1
   end
-  if k == 1 && (__u_tok_eq c pos "if" 2) != 0
+  if k == 1 && c.tlen[pos] == 2 && (__u_tok_eq c pos "if" 2) != 0
     then_p = -1
     pd_i = 0; bd_i = 0; id_i = 0
     for ti_i in (pos + 1)..end_pos
@@ -8203,10 +8216,41 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
     c.last_str_id = -1
     return res
   end
+  // Keep ordinary local references out of the much larger parser for
+  // built-ins and global names. Reserved spellings have their own precedence.
+  special = 0
   if k == 1
+    np = c.toff[pos]
+    nl = c.tlen[pos]
+    special = __u_atom_kw1_maybe np nl
+    if special == 0
+      slot = map_get_i64 c.loc_map np nl -1
+      if slot >= 0; return __u_local_atom c end_pos pos np nl slot; end
+    end
+  end
+  return __u_parse_atom_tail c end_pos expression_head inline_stop ek_in special
+
+fn __u_local_atom (c:__UComp, end_pos, pos, np, nl, lslot) effects(read,write,alloc,trap)
+  if (__u_lin_check_live c np nl) == 0; return 0; end
+  lkind = map_get_i64 c.loc_kind np nl 0
+  if (__u_is_ptr_kind lkind) != 0 && (__u_is_nonnull_ptr_kind lkind) == 0 && (__u_is_ptr_narrowed c lslot) != 0
+    lkind = 7000000 + (__u_ptr_elem_kind lkind)
+  end
+  c.last_var_ptr = np; c.last_var_len = nl
+  c.last_is_err_ctor = 0
+  c.tpos = pos + 1
+  if lkind == 20
+    len_sl = __u_get_slot_len c lslot
+    if len_sl != 0; return __u_apply_postfix c lslot 0 (0 - 1000 - len_sl) end_pos 0; end
+  end
+  return __u_apply_postfix c lslot lkind -1 end_pos 0
+
+fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in, special) effects(read,write,alloc,trap)
+  pos = c.tpos
+  if c.tkind[pos] == 1
     np = __u_tok_ptr c pos
     nl = __u_tok_len c pos
-    if (__u_atom_kw1_maybe np nl) != 0
+    if special != 0
     if (__u_tok_eq c pos "abs" 3) != 0 && (map_has c.loc_map np nl) == 0
       if (__u_sym_has c c.fn_map np nl) != 0; __u_err_shadowed_builtin c np nl; return 0; end
       a = 0; ak = 0
@@ -9358,22 +9402,8 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
       c.last_var_ptr = 0; c.last_var_len = 0
       return sl_cs
     end
-    end
-    lslot = map_get_i64 c.loc_map np nl -1
-    if lslot >= 0
-      if (__u_lin_check_live c np nl) == 0; return 0; end
-      lkind = map_get_i64 c.loc_kind np nl 0
-      if (__u_is_ptr_kind lkind) != 0 && (__u_is_nonnull_ptr_kind lkind) == 0 && (__u_is_ptr_narrowed c lslot) != 0
-        lkind = 7000000 + (__u_ptr_elem_kind lkind)
-      end
-      c.last_var_ptr = np; c.last_var_len = nl
-      c.last_is_err_ctor = 0
-      c.tpos = pos + 1
-      if lkind == 20
-        len_sl = __u_get_slot_len c lslot
-        if len_sl != 0; return __u_apply_postfix c lslot 0 (0 - 1000 - len_sl) end_pos 0; end
-      end
-      return __u_apply_postfix c lslot lkind -1 end_pos 0
+      lslot = map_get_i64 c.loc_map np nl -1
+      if lslot >= 0; return __u_local_atom c end_pos pos np nl lslot; end
     end
     if (map_has c.ct_var_map np nl) != 0
       c.tpos = pos + 1
@@ -9519,13 +9549,14 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
         return 0
       end
     end
-    if (__u_sym_has c c.sconst_map np nl) != 0
+    literal = map_has c.literal_names np nl
+    if literal != 0 && (__u_sym_has c c.sconst_map np nl) != 0
       c.tpos = pos + 1
       dst = __u_emit_num_lit c (__u_sym_get c c.sconst_map np nl 0)
       c.last_expr_kind = if (__u_sym_has c c.sconst_f64 np nl) != 0 then 17 else 0 end; c.last_str_id = -1
       return dst
     end
-    eid = __u_sym_get c c.enum_map np nl -1
+    eid = if literal != 0 then (__u_sym_get c c.enum_map np nl -1) else -1 end
     if eid >= 0
       return __u_parse_enum_value c eid pos end_pos ek_in
     end
@@ -9541,7 +9572,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
       __u_emit c 31 dst rid 0
       return dst
     end
-    cid = __u_sym_get c c.const_map np nl -1
+    cid = if literal != 0 then (__u_sym_get c c.const_map np nl -1) else -1 end
     if cid >= 0
       c.tpos = pos + 1
       if c.tpos + 1 < end_pos && (__u_tok_kind c c.tpos) == 5 && (__u_tok_eq c c.tpos "." 1) != 0 && (__u_tok_eq c (c.tpos + 1) "len" 3) != 0
@@ -9571,7 +9602,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
       c.last_expr_kind = if (__u_sym_has c c.sconst_f64 np nl) != 0 then 18 else 0 end; c.last_str_id = -1
       return dst
     end
-    bsid = __u_sym_get c c.bconst_map np nl -1
+    bsid = if literal != 0 then (__u_sym_get c c.bconst_map np nl -1) else -1 end
     if bsid >= 0
       c.tpos = pos + 1
       slv_b:vec = c.str_len
@@ -9624,7 +9655,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
       c.last_expr_kind = 0; c.last_str_id = bsid
       return __u_emit_text_lit c bsid
     end
-    said = __u_sym_get c c.sarr_map np nl -1
+    said = if literal != 0 then (__u_sym_get c c.sarr_map np nl -1) else -1 end
     if said >= 0
       c.tpos = pos + 1
       sbs:vec = c.sarr_base_sid
@@ -11503,9 +11534,10 @@ fn __u_lin_register (c:__UComp, np, nl) effects(read,write,alloc)
   return 0
 
 fn __u_lin_check_live (c:__UComp, np, nl) effects(read,write,alloc)
+  lst:vec = c.lin_state
+  if lst.len == 0; return 1; end
   lid = map_get_i64 c.lin_id_map np nl -1
   if lid < 0; return 1; end
-  lst:vec = c.lin_state
   if lst[lid] == 2
     __u_lin_err_name c "use of consumed linear handle '" 31 np nl "'" 1
     return 0
@@ -17740,6 +17772,23 @@ fn __u_top_kw_maybe (tl, c0) effects(pure)
   end
   return 0
 
+// A statement whose first token cannot start a declaration, a deferred
+// action, or the end of a function. An inner end closes an ordinary block.
+fn __u_plain_stmt (c:__UComp, depth) effects(read)
+  if c.tcnt == 0; return 0; end
+  p = c.toff[0]
+  n = c.tlen[0]
+  ch = ptr_cast(u8, p)[0]
+  if ch == '@'; return 0; end
+  if n == 5 && ch == 'd' && (mem_eq p "defer" 5) != 0; return 0; end
+  if ch == 'e'
+    if depth == 0 && n == 3 && (mem_eq p "end" 3) != 0; return 0; end
+    if n == 8 && (mem_eq p "errdefer" 8) != 0; return 0; end
+    if n == 4 && ((mem_eq p "else" 4) != 0 || (mem_eq p "elif" 4) != 0); return 1; end
+  end
+  if n == 2 && ch == 'i' && (mem_eq p "if" 2) != 0; return 1; end
+  return if (__u_top_kw_maybe n ch) != 0 then 0 else 1 end
+
 fn __u_is_model_ext_decl (c:__UComp) effects(read)
   if c.tcnt < 2 || (__u_tok_kind c 0) != 1; return 0; end
   if (__u_tok_eq c 1 "=" 1) != 0 || (__u_tok_eq c 1 "+=" 2) != 0 || (__u_tok_eq c 1 "-=" 2) != 0 || (__u_tok_eq c 1 ":" 1) != 0 || (__u_tok_eq c 1 "." 1) != 0 || (__u_tok_eq c 1 "[" 1) != 0 || (__u_tok_eq c 1 "(" 1) != 0
@@ -17794,12 +17843,23 @@ fn __u_is_top_decl (c:__UComp) effects(read,write,alloc,trap)
   return 0
 
 fn __u_src_has_ident (p, l, sp, sl) effects(read)
+  return __u_src_has_ident_at p l sp sl 0
+
+// Search by a selective byte in each fixed spelling. Compare the full name
+// and scan its line for quotes and comments only at candidate positions.
+fn __u_src_has_ident_at (p, l, sp, sl, at) effects(read)
+  if at < 0 || at >= sl || l < sl; return 0; end
   _p_u8 = ptr_cast(u8, p)
   pos = 0
-  while pos < l
-    hit = mem_find (p + pos) (l - pos) sp sl
+  key = ptr_cast(u8, sp)[at]
+  first = ptr_cast(u8, sp)[0]
+  last = ptr_cast(u8, sp)[sl - 1]
+  while pos + sl <= l
+    hit = mem_find_u8 (p + pos + at) (l - pos - sl + 1) key
     if hit < 0; return 0; end
     abs = pos + hit
+    pos = abs + 1
+    if _p_u8[abs] != first || _p_u8[abs + sl - 1] != last || (mem_eq (p + abs) sp sl) == 0; continue; end
     pos = abs + sl
     if abs > 0 && (__u_is_alnum (_p_u8[abs - 1])) != 0; continue; end
     if pos < l && (__u_is_alnum (_p_u8[pos])) != 0; continue; end
@@ -17852,19 +17912,19 @@ fn __u_src_has_float_lit (p, l) effects(read)
 fn __u_src_scan_rt_flags (p, l) effects(read)
   if p == 0 || l <= 0; return 0; end
   flags = 0
-  if (__u_src_has_ident p l "__ure_compile" 13) != 0; flags = flags | 2; end
-  if (__u_src_has_ident p l "re_compile" 10) != 0 || (__u_src_has_ident p l "re_find" 7) != 0 || (__u_src_has_ident p l "re_match" 8) != 0
+  if (__u_src_has_ident_at p l "__ure_compile" 13 8) != 0; flags = flags | 2; end
+  if (__u_src_has_ident_at p l "re_compile" 10 5) != 0 || (__u_src_has_ident_at p l "re_find" 7 3) != 0 || (__u_src_has_ident_at p l "re_match" 8 7) != 0
     flags = flags | 4
   end
-  if (__u_src_has_ident p l "__uz_compress" 13) != 0; flags = flags | 8; end
+  if (__u_src_has_ident_at p l "__uz_compress" 13 3) != 0; flags = flags | 8; end
   if (__u_src_has_ident p l "mem_compress" 12) != 0 || (__u_src_has_ident p l "mem_decompress" 14) != 0
     flags = flags | 16
   end
-  if (__u_src_has_ident p l "__u_rt_fmt_f64" 14) != 0; flags = flags | 32; end
-  if ((__u_src_has_ident p l "print" 5) != 0 || (__u_src_has_ident p l "println" 7) != 0 || (__u_src_has_ident p l "fmt" 3) != 0 || (__u_src_has_ident p l "assert_eq" 9) != 0 || (__u_src_has_ident p l "assert_ne" 9) != 0) && ((__u_src_has_float_lit p l) != 0 || (mem_find p l "f64" 3) >= 0 || (mem_find p l "f32" 3) >= 0)
+  if (__u_src_has_ident_at p l "__u_rt_fmt_f64" 14 12) != 0; flags = flags | 32; end
+  if ((__u_src_has_ident p l "print" 5) != 0 || (__u_src_has_ident p l "println" 7) != 0 || (__u_src_has_ident_at p l "fmt" 3 1) != 0 || (__u_src_has_ident_at p l "assert_eq" 9 8) != 0 || (__u_src_has_ident p l "assert_ne" 9) != 0) && ((__u_src_has_float_lit p l) != 0 || (mem_find p l "f64" 3) >= 0 || (mem_find p l "f32" 3) >= 0)
     flags = flags | 64
   end
-  if (__u_src_has_ident p l "vec_sort" 8) != 0 && (__u_src_has_ident p l "__u_rt_sort" 11) == 0; flags = flags | 128; end
+  if (__u_src_has_ident p l "vec_sort" 8) != 0 && (__u_src_has_ident_at p l "__u_rt_sort" 11 2) == 0; flags = flags | 128; end
   return flags
 
 fn __u_src_uses_ident (p, l, np, nl) effects(read)
@@ -20293,7 +20353,9 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c = alloc __UComp
   c.tx_status = -1
   observed = -1
-  c.code = vec_new 256
+  // The compiler itself emits about two words per three source bytes. Limit
+  // the initial reservation for large inputs and allow ordinary vector growth.
+  c.code = vec_new (max 256 (min 4194304 (src_l - src_l / 3)))
   c.fn_map = map_new
   c.pure_fn_map = map_new
   c.fn_names = bytes_new 256
@@ -20320,6 +20382,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.const_off = vec_new 16
   c.const_len = vec_new 16
   c.const_count = 0
+  c.literal_names = map_new
   c.sconst_map = map_new
   c.sconst_f64 = map_new
   c.enum_map = map_new
@@ -21819,6 +21882,15 @@ fn __u_compile_bodies (c:__UComp, src_p, src_l, observed, only) -> __UComp effec
         continue
       end
     end
+    // Reuse the complete line when no splitting or string interning remains.
+    if cur_fn >= 0 && (__u_plain_stmt c cfk.len) != 0 && (mem_find_u8 lp ll ';') < 0 && (mem_find_u8 lp ll '"') < 0
+      c.intern_strs = 1
+      if cfk.len > 0 && (__u_check_indent c lp ll) == 0; return c; end
+      __u_compile_stmt c
+      if c.had_err != 0; return c; end
+      __u_note_blocks c lp ll
+      continue
+    end
     semi_p2 = __u_find_semi lp ll
     if semi_p2 < ll
       __u_tokenize c lp semi_p2
@@ -22260,8 +22332,10 @@ fn __u_compile_bodies (c:__UComp, src_p, src_l, observed, only) -> __UComp effec
       if is_sep != 0
         seg_l = si - seg_s
         if seg_l > 0
-          __u_tokenize c (lp + seg_s) seg_l
-          if c.had_err != 0; return c; end
+          if seg_s != 0 || si != semi_p2 || (mem_find_u8 lp seg_l '"') >= 0
+            __u_tokenize c (lp + seg_s) seg_l
+            if c.had_err != 0; return c; end
+          end
           if c.tcnt > 0
             if cur_fn < 0
               __u_err c "statement outside fn/io block" 29
@@ -22750,51 +22824,182 @@ fn __u_opt_inline (u:UltraEnv) effects(read,write,alloc,trap)
 
   return (n_const_fold << 32) | n_leaf_inl
 
-fn __u_opt_cnt_du (cv:vec, s_pc, n_insns, nl, def_cnt:i64[], use_cnt:i64[]) effects(read,write)
-  _def_cnt_i64 = ptr_cast(i64, def_cnt)
-  _use_cnt_i64 = ptr_cast(i64, use_cnt)
+// Decode operand roles once per pass. The same roles drive counting,
+// copy propagation and the use-count updates when dropping dead code.
+fn __u_opt_operand_flags () -> i64[] effects(read,write,alloc)
+  flags = array i64 95
+  for op in 1..95
+    bits = 0
+    // Reads of dst, a and b respectively. Negative operands are not slots.
+    if op == 27 || op == 30 || op == 33 || op == 38 || op == 40 || op == 42 || op == 44 || op == 54 || op == 58; bits |= 1; end
+    if (op >= 2 && op <= 25) || op == 28 || op == 32 || (op >= 37 && op <= 43) || (op >= 47 && op <= 54) || (op >= 56 && op <= 58) || op >= 62; bits |= 2; end
+    if (op >= 3 && op <= 22) || op == 35 || (op >= 37 && op <= 42) || op == 44 || (op >= 47 && op <= 54) || (op >= 56 && op <= 58) || op == 62 || (op >= 65 && op <= 74) || (op >= 79 && op <= 88); bits |= 4; end
+    if (__u_insn_writes op 0) == 0; bits |= 8; end
+    // Operations safe to remove for an unused result. MOD needs a proven
+    // nonzero divisor and is handled at the instruction, not here.
+    if op <= 5 || (op >= 8 && op <= 25) || (op >= 34 && op <= 36) || op == 46 || (op >= 48 && op <= 52) || op == 62 || op == 63 || op >= 65; bits |= 16; end
+    flags[op] = bits
+  end
+  return flags
+
+fn __u_opt_cnt_du (cv:vec, s_pc, n_insns, nl, def_cnt:i64[], use_cnt:i64[], flags:i64[], leaders:i64[], last_def:i64[]) effects(read,write)
   mem_set def_cnt 0 (nl << 3)
   mem_set use_cnt 0 (nl << 3)
-  cvp = (vec_as_ptr cv) + (s_pc << 3)
-  _cvp_i64 = ptr_cast(i64, cvp)
-  lim = n_insns << 5
-  off = 0
-  while off < lim
-    op = ptr_cast(i64, ptr_cast(u8, cvp) + (off))[0]
-    if op == 0; off += 32; continue; end
-    dst = ptr_cast(i64, ptr_cast(u8, cvp) + (off + 8))[0]
-    a = ptr_cast(i64, ptr_cast(u8, cvp) + (off + 16))[0]
-    b = ptr_cast(i64, ptr_cast(u8, cvp) + (off + 24))[0]
-    off += 32
-    if op == 1 || op == 29 || op == 31 || op == 34 || op == 36 || op == 45 || op == 46 || op == 55 || op == 60 || op == 61
-      if dst >= 0 && dst < nl; d_o = dst << 3; ptr_cast(i64, ptr_cast(u8, def_cnt) + (d_o))[0] = ((ptr_cast(i64, ptr_cast(u8, def_cnt) + (d_o))[0]) + 1); end
-    elif op == 2 || (op >= 23 && op <= 25) || op == 43 || op == 63 || op == 64 || (op >= 75 && op <= 78) || (op >= 89 && op <= 94)
-      if a >= 0 && a < nl; a_o = a << 3; ptr_cast(i64, ptr_cast(u8, use_cnt) + (a_o))[0] = ((ptr_cast(i64, ptr_cast(u8, use_cnt) + (a_o))[0]) + 1); end
-      if dst >= 0 && dst < nl; d_o = dst << 3; ptr_cast(i64, ptr_cast(u8, def_cnt) + (d_o))[0] = ((ptr_cast(i64, ptr_cast(u8, def_cnt) + (d_o))[0]) + 1); end
-    elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 37 || op == 39 || op == 41 || op == 53 || op == 56 || op == 57 || op == 62 || (op >= 65 && op <= 74) || (op >= 79 && op <= 88)
-      if a >= 0 && a < nl; a_o = a << 3; ptr_cast(i64, ptr_cast(u8, use_cnt) + (a_o))[0] = ((ptr_cast(i64, ptr_cast(u8, use_cnt) + (a_o))[0]) + 1); end
-      if b >= 0 && b < nl; b_o = b << 3; ptr_cast(i64, ptr_cast(u8, use_cnt) + (b_o))[0] = ((ptr_cast(i64, ptr_cast(u8, use_cnt) + (b_o))[0]) + 1); end
-      if dst >= 0 && dst < nl; d_o = dst << 3; ptr_cast(i64, ptr_cast(u8, def_cnt) + (d_o))[0] = ((ptr_cast(i64, ptr_cast(u8, def_cnt) + (d_o))[0]) + 1); end
-    elif op == 27 || op == 30 || op == 33
-      if dst >= 0 && dst < nl; d_o = dst << 3; ptr_cast(i64, ptr_cast(u8, use_cnt) + (d_o))[0] = ((ptr_cast(i64, ptr_cast(u8, use_cnt) + (d_o))[0]) + 1); end
-    elif op == 28 || op == 32
-      if a >= 0 && a < nl; a_o = a << 3; ptr_cast(i64, ptr_cast(u8, use_cnt) + (a_o))[0] = ((ptr_cast(i64, ptr_cast(u8, use_cnt) + (a_o))[0]) + 1); end
-    elif op == 35
-      if b >= 0 && b < nl; b_o = b << 3; ptr_cast(i64, ptr_cast(u8, use_cnt) + (b_o))[0] = ((ptr_cast(i64, ptr_cast(u8, use_cnt) + (b_o))[0]) + 1); end
-      if dst >= 0 && dst < nl; d_o = dst << 3; ptr_cast(i64, ptr_cast(u8, def_cnt) + (d_o))[0] = ((ptr_cast(i64, ptr_cast(u8, def_cnt) + (d_o))[0]) + 1); end
-    elif op == 38 || op == 40 || op == 42 || op == 54 || op == 58
-      if dst >= 0 && dst < nl; d_o = dst << 3; ptr_cast(i64, ptr_cast(u8, use_cnt) + (d_o))[0] = ((ptr_cast(i64, ptr_cast(u8, use_cnt) + (d_o))[0]) + 1); end
-      if a >= 0 && a < nl; a_o = a << 3; ptr_cast(i64, ptr_cast(u8, use_cnt) + (a_o))[0] = ((ptr_cast(i64, ptr_cast(u8, use_cnt) + (a_o))[0]) + 1); end
-      if b >= 0 && b < nl; b_o = b << 3; ptr_cast(i64, ptr_cast(u8, use_cnt) + (b_o))[0] = ((ptr_cast(i64, ptr_cast(u8, use_cnt) + (b_o))[0]) + 1); end
-    elif op == 44
-      if dst >= 0 && dst < nl; d_o = dst << 3; ptr_cast(i64, ptr_cast(u8, use_cnt) + (d_o))[0] = ((ptr_cast(i64, ptr_cast(u8, use_cnt) + (d_o))[0]) + 1); end
-      if b >= 0 && b < nl; b_o = b << 3; ptr_cast(i64, ptr_cast(u8, use_cnt) + (b_o))[0] = ((ptr_cast(i64, ptr_cast(u8, use_cnt) + (b_o))[0]) + 1); end
-    elif op == 47
-      if a >= 0 && a < nl; a_o = a << 3; ptr_cast(i64, ptr_cast(u8, use_cnt) + (a_o))[0] = ((ptr_cast(i64, ptr_cast(u8, use_cnt) + (a_o))[0]) + 1); end
-      if b >= 0 && b < nl; b_o = b << 3; ptr_cast(i64, ptr_cast(u8, use_cnt) + (b_o))[0] = ((ptr_cast(i64, ptr_cast(u8, use_cnt) + (b_o))[0]) + 1); end
+  code = ptr_cast(i64, (vec_as_ptr cv) + (s_pc << 3))
+  if leaders != 0
+    mem_set leaders 0 ((n_insns + 1) << 3)
+    leaders[0] = 1
+  end
+  for i in 0..n_insns
+    ip = i << 2
+    op = code[ip]
+    if op <= 0 || op >= 95; continue; end
+    bits = flags[op]
+    dst = code[ip + 1]
+    a = code[ip + 2]
+    b = code[ip + 3]
+    if leaders != 0
+      if op == 26 || op == 27
+        ti = (a - s_pc) >> 2
+        if ti >= 0 && ti <= n_insns; leaders[ti] = 1; end
+        leaders[i + 1] = 1
+      elif op == 30
+        leaders[i + 1] = 1
+      end
     end
+    if (bits & 8) != 0 && dst >= 0 && dst < nl
+      def_cnt[dst] += 1
+      if last_def != 0; last_def[dst] = s_pc + ip; end
+    end
+    if (bits & 1) != 0 && dst >= 0 && dst < nl; use_cnt[dst] += 1; end
+    if (bits & 2) != 0 && a >= 0 && a < nl; use_cnt[a] += 1; end
+    if (bits & 4) != 0 && b >= 0 && b < nl; use_cnt[b] += 1; end
   end
   return 0
+
+// Follow fallthrough directly and put only branch targets on the worklist.
+fn __u_opt_remove_unreachable (code:ptr i64, s_pc, n_insns, ar, reach:i64[], workq:i64[], lost:vec) effects(read,write,alloc)
+  mem_set reach 0 (n_insns << 3)
+  reach[0] = 1
+  workq[0] = 0
+  head = 0; tail = 1; direct = 0
+  while head < tail
+    i = workq[head]; head += 1
+    while 1
+      op = code[i << 2]
+      if op == 26 || op == 27
+        ti = (code[(i << 2) + 2] - s_pc) >> 2
+        if ti >= 0 && ti < n_insns && reach[ti] == 0
+          reach[ti] = 1; workq[tail] = ti; tail += 1
+        end
+      end
+      if op == 26 || op == 30; break; end
+      i += 1
+      if i >= n_insns || reach[i] != 0; break; end
+      reach[i] = 1; direct += 1
+    end
+  end
+  vec_clear lost
+  if direct + tail == n_insns; return 0; end
+  removed = 0
+  for i in 0..n_insns
+    if reach[i] != 0; continue; end
+    ip = i << 2
+    if code[ip] != 0
+      dst = __u_insn_writes code[ip] code[ip + 1]
+      if dst >= ar; vec_push lost dst; end
+      code[ip] = 0
+      removed += 1
+    end
+  end
+  return removed
+
+fn __u_opt_remove_dead (code:ptr i64, s_pc, e_pc, nl, def_cnt:i64[], use_cnt:i64[], const_def_pc:i64[], flags:i64[], last_def:i64[]) effects(read,write)
+  removed = 0
+  for round in 0..3
+    retry = 0
+    ip = e_pc
+    while ip > s_pc
+      ip -= 4
+      op = code[ip]
+      if op <= 0 || op >= 95; continue; end
+      dst = code[ip + 1]
+      if dst < 0 || dst >= nl || use_cnt[dst] != 0; continue; end
+      bits = flags[op]
+      b = code[ip + 3]
+      if op == 7
+        if b < 0 || b >= nl || def_cnt[b] != 1; continue; end
+        pc = const_def_pc[b]
+        if pc < s_pc || pc >= e_pc || code[pc] != 1 || code[pc + 1] != b || code[pc + 2] == 0; continue; end
+      elif (bits & 16) == 0
+        continue
+      end
+      a = code[ip + 2]
+      // Earlier definitions are still ahead in the backward walk. Repeat
+      // only when a use just died and its definition was already visited.
+      if (bits & 2) != 0 && a >= 0 && a < nl
+        use_cnt[a] -= 1
+        if use_cnt[a] == 0 && def_cnt[a] != 0 && last_def[a] > ip; retry = 1; end
+      end
+      if (bits & 4) != 0 && b >= 0 && b < nl
+        use_cnt[b] -= 1
+        if use_cnt[b] == 0 && def_cnt[b] != 0 && last_def[b] > ip; retry = 1; end
+      end
+      code[ip] = 0
+      removed += 1
+    end
+    if retry == 0; break; end
+  end
+  return removed
+
+// All reads precede any write that could overwrite them. The vector cannot
+// grow while compacting in place, so its backing pointer remains valid.
+fn __u_compact_body (code:ptr i64, s_pc, n_insns, pc_map:i64[]) effects(read,write)
+  out = s_pc
+  for i in 0..n_insns
+    pc_map[i] = out
+    if code[s_pc + (i << 2)] != 0; out += 4; end
+  end
+  pc_map[n_insns] = out
+  out = s_pc
+  for i in 0..n_insns
+    ip = s_pc + (i << 2)
+    op = code[ip]
+    if op == 0; continue; end
+    a = code[ip + 2]
+    if op == 26 || op == 27
+      ti = (a - s_pc) >> 2
+      if ti >= 0 && ti <= n_insns; a = pc_map[ti]; end
+    end
+    code[out] = op; code[out + 1] = code[ip + 1]
+    code[out + 2] = a; code[out + 3] = code[ip + 3]
+    out += 4
+  end
+  return out
+
+fn __u_opt_coalesce_mov (code:ptr i64, n_insns, ar, nl, is_leader:i64[], def_cnt:i64[], use_cnt:i64[]) effects(read,write)
+  removed = 0
+  i = 0
+  while i + 1 < n_insns
+    ip = i << 2
+    if code[ip + 4] == 2 && is_leader[i + 1] == 0
+      op = code[ip]
+      dst = code[ip + 1]
+      if dst >= ar && dst < nl && dst == code[ip + 6] && def_cnt[dst] == 1 && use_cnt[dst] == 1
+        if (op >= 1 && op <= 25) || (op >= 48 && op <= 52) || op == 29 || op == 31 || (op >= 34 && op <= 37) || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || (op >= 62 && op <= 94)
+          code[ip + 1] = code[ip + 5]
+          code[ip + 4] = 0
+          def_cnt[dst] = 0
+          use_cnt[dst] = 0
+          removed += 1
+          i += 2
+          continue
+        end
+      end
+    end
+    i += 1
+  end
+  return removed
 
 fn __u_opt_res (s, nl, bb_gen, copy_gen:i64[], copy_of:i64[], copy_ver:i64[], ver:i64[]) effects(read)
   if s >= 0 && s < nl && copy_gen[s] == bb_gen
@@ -22863,6 +23068,7 @@ fn __u_opt_simplify_core_mask (u:UltraEnv, stats:i64[], effects:vec, only_mask:i
   if nf <= 0
     return 0
   end
+  op_flags = __u_opt_operand_flags
   cv:vec = u.code
   fpc:vec = u.fn_pc
   fepc:vec = u.fn_end_pc
@@ -22942,41 +23148,8 @@ fn __u_opt_simplify_core_mask (u:UltraEnv, stats:i64[], effects:vec, only_mask:i
     end
 
     cvp = (vec_as_ptr cv) + (s_pc << 3)
-    mem_set is_leader 0 ((n_insns + 1) << 3)
-    is_leader[0] = 1
-    for i in 0..n_insns
-      off_i = i << 5
-      op = ptr_cast(i64, ptr_cast(u8, cvp) + (off_i))[0]
-      if op == 26 || op == 27
-        ti = ((ptr_cast(i64, ptr_cast(u8, cvp) + (off_i + 16))[0]) - s_pc) >> 2
-        if ti >= 0 && ti <= n_insns; is_leader[ti] = 1; end
-        if i + 1 < n_insns; is_leader[i + 1] = 1; end
-      elif op == 30
-        if i + 1 < n_insns; is_leader[i + 1] = 1; end
-      end
-    end
-
-    __u_opt_cnt_du cv s_pc n_insns nl def_cnt use_cnt
-    i = 0
-    while i + 1 < n_insns
-      off_i = i << 5
-      if is_leader[i + 1] == 0 && (ptr_cast(i64, ptr_cast(u8, cvp) + (off_i + 32))[0]) == 2
-        op = ptr_cast(i64, ptr_cast(u8, cvp) + (off_i))[0]
-        dst = ptr_cast(i64, ptr_cast(u8, cvp) + (off_i + 8))[0]
-        if dst >= ar && dst < nl && dst == (ptr_cast(i64, ptr_cast(u8, cvp) + (off_i + 48))[0]) && def_cnt[dst] == 1 && use_cnt[dst] == 1
-          if (op >= 1 && op <= 25) || (op >= 48 && op <= 52) || op == 29 || op == 31 || (op >= 34 && op <= 37) || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || op == 62 || op == 63 || op == 64 || (op >= 65 && op <= 94)
-            ptr_cast(i64, ptr_cast(u8, cvp) + (off_i + 8))[0] = (ptr_cast(i64, ptr_cast(u8, cvp) + (off_i + 40))[0])
-            ptr_cast(i64, ptr_cast(u8, cvp) + (off_i + 32))[0] = 0
-            def_cnt[dst] = 0
-            use_cnt[dst] = 0
-            n_dead_elim += 1
-            i += 2
-            continue
-          end
-        end
-      end
-      i += 1
-    end
+    __u_opt_cnt_du cv s_pc n_insns nl def_cnt use_cnt op_flags is_leader 0
+    n_dead_elim += __u_opt_coalesce_mov (ptr_cast(i64, cvp)) n_insns ar nl is_leader def_cnt use_cnt
 
     mem_set const_def_pc 255 (nl << 3)
     // Starting over keeps a function's code independent of the functions before it.
@@ -23008,23 +23181,19 @@ fn __u_opt_simplify_core_mask (u:UltraEnv, stats:i64[], effects:vec, only_mask:i
       a = ptr_cast(i64, ptr_cast(u8, cvp) + (off_i + 16))[0]
       b = ptr_cast(i64, ptr_cast(u8, cvp) + (off_i + 24))[0]
 
-      rd = 0; ra = 0; rb = 0
-      if op == 27 || op == 30 || op == 33 || op == 38 || op == 40 || op == 42 || op == 44 || op == 54 || op == 58; rd = 1; end
-      if (op >= 2 && op <= 25) || (op >= 48 && op <= 52) || op == 28 || op == 32 || (op >= 37 && op <= 43) || op == 53 || op == 54 || op == 56 || op == 57 || op == 58 || op == 62 || op == 63 || op == 64 || (op >= 65 && op <= 94); ra = 1; end
-      if (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 35 || (op >= 37 && op <= 42) || op == 44 || op == 53 || op == 54 || op == 56 || op == 57 || op == 58 || op == 62 || (op >= 65 && op <= 74) || (op >= 79 && op <= 88); rb = 1; end
-      if op == 47
-        if a >= 0; ra = 1; end
-        if b >= 0; rb = 1; end
-      end
-      if rd != 0 && dst >= 0 && dst < nl && copy_gen[dst] == bb_gen
+      flags = if op >= 0 && op < 95 then op_flags[op] else 0 end
+      if (flags & 1) != 0 && dst >= 0 && dst < nl && copy_gen[dst] == bb_gen
         nv = __u_opt_res dst nl bb_gen copy_gen copy_of copy_ver ver
         if nv != dst; dst = nv; ptr_cast(i64, ptr_cast(u8, cvp) + (off_i + 8))[0] = dst; n_copy_prop += 1; end
       end
-      if ra != 0 && a >= 0 && a < nl && copy_gen[a] == bb_gen
+      if (flags & 2) != 0 && a >= 0 && a < nl && copy_gen[a] == bb_gen
         nv = __u_opt_res a nl bb_gen copy_gen copy_of copy_ver ver
         if nv != a; a = nv; ptr_cast(i64, ptr_cast(u8, cvp) + (off_i + 16))[0] = a; n_copy_prop += 1; end
       end
-      if rb != 0 && b >= 0 && b < nl && copy_gen[b] == bb_gen
+      // ARG only consumes a. It preserves the previous call for matching
+      // repeated calls with the same input versions.
+      if op == 28; continue; end
+      if (flags & 4) != 0 && b >= 0 && b < nl && copy_gen[b] == bb_gen
         nv = __u_opt_res b nl bb_gen copy_gen copy_of copy_ver ver
         if nv != b; b = nv; ptr_cast(i64, ptr_cast(u8, cvp) + (off_i + 24))[0] = b; n_copy_prop += 1; end
       end
@@ -23246,8 +23415,9 @@ fn __u_opt_simplify_core_mask (u:UltraEnv, stats:i64[], effects:vec, only_mask:i
         end
       elif op == 26
         if a == ip + 4
-          cv[ip] = 0; n_br_fold += 1; continue
+          cv[ip] = 0; n_br_fold += 1
         end
+        continue
       elif op == 27
         if a == ip + 4
           cv[ip] = 0; n_br_fold += 1; continue
@@ -23258,8 +23428,8 @@ fn __u_opt_simplify_core_mask (u:UltraEnv, stats:i64[], effects:vec, only_mask:i
             cv[ip] = 26; cv[ip + 1] = 0; cv[ip + 2] = a; cv[ip + 3] = 0
           end
           n_br_fold += 1
-          continue
         end
+        continue
       end
 
       if op == 29
@@ -23398,79 +23568,30 @@ fn __u_opt_simplify_core_mask (u:UltraEnv, stats:i64[], effects:vec, only_mask:i
       end
     end
 
-    for i in 0..n_insns; reach[i] = 0; end
-    reach[0] = 1; workq[0] = 0; qh = 0; qt = 1
-    while qh < qt
-      ci = workq[qh]; qh += 1
-      cip = s_pc + (ci << 2)
-      cop = cv[cip]
-      if cop == 26 || cop == 27
-        ti = (cv[cip + 2] - s_pc) >> 2
-        if ti >= 0 && ti < n_insns && reach[ti] == 0
-          reach[ti] = 1; workq[qt] = ti; qt += 1
-        end
-      end
-      if cop != 26 && cop != 30 && ci + 1 < n_insns && reach[ci + 1] == 0
-        reach[ci + 1] = 1; workq[qt] = ci + 1; qt += 1
-      end
-    end
-    vec_clear lost
-    for i in 0..n_insns
-      if reach[i] == 0
-        ip = s_pc + (i << 2)
-        if cv[ip] != 0
-          dst = __u_insn_writes cv[ip] cv[ip + 1]
-          if dst >= ar; vec_push lost dst; end
-          cv[ip] = 0; n_dead_elim += 1
-        end
-      end
-    end
+    n_dead_elim += __u_opt_remove_unreachable (ptr_cast(i64, cvp)) s_pc n_insns ar reach workq lost
 
-    __u_opt_cnt_du cv s_pc n_insns nl def_cnt use_cnt
-    for round in 0..3
-      del_any = 0
-      i = n_insns - 1
-      while i >= 0
-        ip = s_pc + (i << 2)
-        op = cv[ip]
-        if (op >= 1 && op <= 5) || (op >= 8 && op <= 25) || (op >= 48 && op <= 52) || op == 34 || op == 35 || op == 36 || op == 46 || op == 62 || op == 63 || (op >= 65 && op <= 94) || (op == 7 && cv[ip + 3] >= 0 && cv[ip + 3] < nl && def_cnt[cv[ip + 3]] == 1 && const_def_pc[cv[ip + 3]] >= s_pc && const_def_pc[cv[ip + 3]] < e_pc && cv[const_def_pc[cv[ip + 3]]] == 1 && cv[const_def_pc[cv[ip + 3]] + 1] == cv[ip + 3] && cv[const_def_pc[cv[ip + 3]] + 2] != 0)
-          dst = cv[ip + 1]
-          if dst >= 0 && dst < nl && use_cnt[dst] == 0
-            a_d = cv[ip + 2]; b_d = cv[ip + 3]
-            if op == 2 || op == 23 || op == 24 || op == 25 || op == 63 || (op >= 75 && op <= 78) || (op >= 89 && op <= 94)
-              if a_d >= 0 && a_d < nl; use_cnt[a_d] = use_cnt[a_d] - 1; end
-            elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 62 || (op >= 65 && op <= 74) || (op >= 79 && op <= 88)
-              if a_d >= 0 && a_d < nl; use_cnt[a_d] = use_cnt[a_d] - 1; end
-              if b_d >= 0 && b_d < nl; use_cnt[b_d] = use_cnt[b_d] - 1; end
-            elif op == 35
-              if b_d >= 0 && b_d < nl; use_cnt[b_d] = use_cnt[b_d] - 1; end
-            end
-            cv[ip] = 0; n_dead_elim += 1; del_any = 1
-          end
-        end
-        i -= 1
-      end
-      if del_any == 0; break; end
-    end
+    // Version numbers are now dead. Reuse the slots for last-definition PCs.
+    __u_opt_cnt_du cv s_pc n_insns nl def_cnt use_cnt op_flags 0 ver
+    code = ptr_cast(i64, vec_as_ptr cv)
+    n_dead_elim += __u_opt_remove_dead code s_pc e_pc nl def_cnt use_cnt const_def_pc op_flags ver
 
     next_live = n_insns
-    bi = n_insns - 1
-    while bi >= 0
-      ip = s_pc + (bi << 2)
-      op = cv[ip]
-      if op == 26 || op == 27
-        if ((cv[ip + 2] - s_pc) >> 2) == next_live
-          cv[ip] = 0; n_br_fold += 1
-        else
-          next_live = bi
-        end
-      elif op != 0
-        next_live = bi
-      end
+    has_nop = 0; need_append = 0
+    bi = n_insns
+    while bi > 0
       bi -= 1
+      ip = s_pc + (bi << 2)
+      op = code[ip]
+      if (op == 26 || op == 27) && ((code[ip + 2] - s_pc) >> 2) == next_live
+        code[ip] = 0; n_br_fold += 1; has_nop = 1
+      elif op == 0
+        has_nop = 1
+      else
+        next_live = bi
+        if has_neg_shl != 0 && op == 17 && code[ip + 3] < 0; need_append = 1; end
+      end
     end
 
-    has_nop = 0; need_append = 0
     // A variable whose assignments were all unreachable is 0 where it is read.
     n_lost = 0
     for i in 0..lost.len
@@ -23482,36 +23603,10 @@ fn __u_opt_simplify_core_mask (u:UltraEnv, stats:i64[], effects:vec, only_mask:i
         need_append = 1
       end
     end
-    for i in 0..n_insns
-      op = cv[s_pc + (i << 2)]
-      if op == 0; has_nop = 1
-      elif has_neg_shl != 0 && op == 17 && cv[s_pc + (i << 2) + 3] < 0; need_append = 1
-      end
-    end
     if has_nop == 0 && need_append == 0; continue; end
 
     if need_append == 0
-      w_pc = s_pc
-      for i in 0..n_insns
-        pc_map[i] = w_pc
-        if cv[s_pc + (i << 2)] != 0; w_pc += 4; end
-      end
-      pc_map[n_insns] = w_pc
-      w_pc = s_pc
-      for i in 0..n_insns
-        ip = s_pc + (i << 2)
-        op = cv[ip]
-        if op != 0
-          a = cv[ip + 2]
-          if op == 26 || op == 27
-            ti = (a - s_pc) >> 2
-            if ti >= 0 && ti <= n_insns; a = pc_map[ti]; end
-          end
-          cv[w_pc] = op; cv[w_pc + 1] = cv[ip + 1]; cv[w_pc + 2] = a; cv[w_pc + 3] = cv[ip + 3]
-          w_pc += 4
-        end
-      end
-      fepc[f] = w_pc
+      fepc[f] = __u_compact_body code s_pc n_insns pc_map
     else
       new_s_pc = cv.len
       for i in 0..n_lost; vec_push cv 1; vec_push cv lost[i]; vec_push cv 0; vec_push cv 0; end
@@ -23572,6 +23667,7 @@ fn __u_opt_tce (u:UltraEnv) effects(read,write,alloc)
   if nf <= 0
     return 0
   end
+  op_flags = __u_opt_operand_flags
   cv:vec = u.code
   fpc:vec = u.fn_pc
   fepc:vec = u.fn_end_pc
@@ -23873,7 +23969,7 @@ fn __u_opt_tce (u:UltraEnv) effects(read,write,alloc)
 
     def_cnt_t = array i64 nl
     use_cnt_t = array i64 nl
-    __u_opt_cnt_du cv s_pc n_insns nl def_cnt_t use_cnt_t
+    __u_opt_cnt_du cv s_pc n_insns nl def_cnt_t use_cnt_t op_flags 0 0
     i = body_start_i
     while i < n_insns
       pc_map[i] = cv.len

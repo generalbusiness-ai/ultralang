@@ -6202,6 +6202,10 @@ fn __ur_hoist_frozen_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,
   floc[fid] = next_slot
   return n_hoisted
 
+// Splitting appends a new function and requires ordered access to the module.
+fn __ur_can_split_arity (arity) effects(pure)
+  return arity > 0 && arity <= 4
+
 fn __ur_split_recursive_fn (u:UltraEnv, fid, effects:vec, live_fn:vec, done:vec) effects(read,write,alloc,trap)
   cv:vec = u.code
   fpc:vec = u.fn_pc
@@ -6213,7 +6217,7 @@ fn __ur_split_recursive_fn (u:UltraEnv, fid, effects:vec, live_fn:vec, done:vec)
   n_insns = (e_pc - s_pc) >> 2
   arity = far[fid]
   nl = floc[fid]
-  if arity <= 0 || arity > 4 || n_insns < 6 || n_insns > 256 || nl <= 0
+  if (__ur_can_split_arity arity) == 0 || n_insns < 6 || n_insns > 256 || nl <= 0
     return 0
   end
   if (__ur_fn_is_non_resizing u fid effects) == 0
@@ -8655,37 +8659,41 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
 fn ultra_opt_range_fn (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode) effects(read,write,alloc,trap)
   return __ur_opt_fn_ex u fid effects stats verify_mode 0 0 0
 
-fn ultra_opt_range_env_live_ex (u:UltraEnv, live_fn:vec, enable_peep) effects(read,write,alloc,trap)
+fn __ur_done_fns (u:UltraEnv) -> vec effects(read,write,alloc)
   nf = u.fn_count
-  if nf <= 0; return 0; end
   done:vec = u.range_done_fns
   if done == 0 || done.len < nf
     done = vec_new nf
     for i in 0..nf; vec_push done 0; end
     u.range_done_fns = done
   end
-  effects:vec = u.fn_effects
-  sc = __ur_sc_new
-  cv:vec = u.code
+  return done
+
+fn __ur_opt_live_fn (u:UltraEnv, f, live_fn:vec, done:vec, sc:__UrScratch, enable_peep) effects(read,write,alloc,trap)
+  __ur_opt_fn_ex u f u.fn_effects 0 0 live_fn done sc
+  if enable_peep == 0; return 0; end
   fp:vec = u.fn_pc
   fe:vec = u.fn_end_pc
   fl:vec = u.fn_locals
   fa:vec = u.fn_arity
+  pc = fp[f]
+  cnt = (fe[f] - pc) >> 2
+  if cnt >= 2 && (target_pass_peephole_rewrite u.code pc cnt fl[f] fa[f] 1 0) > 0
+    u.reclaim_cache = 0
+  end
+  return 1
+
+fn ultra_opt_range_env_live_ex (u:UltraEnv, live_fn:vec, enable_peep) effects(read,write,alloc,trap)
+  nf = u.fn_count
+  if nf <= 0; return 0; end
+  done = __ur_done_fns u
+  sc = __ur_sc_new
   for f in 0..nf
     if done[f] != 0; continue; end
     if live_fn != 0 && f < live_fn.len && live_fn[f] == 0
       continue
     end
-    __ur_opt_fn_ex u f effects 0 0 live_fn done sc
-    if enable_peep != 0
-      fpc = fp[f]
-      fn_n = (fe[f] - fpc) >> 2
-      if fn_n >= 2
-        if (target_pass_peephole_rewrite cv fpc fn_n fl[f] fa[f] 1 0) > 0
-          u.reclaim_cache = 0
-        end
-      end
-    end
+    __ur_opt_live_fn u f live_fn done sc enable_peep
     done[f] = 1
   end
   if (__u_run_verify_ir u "range" 5) == 0; return 0; end
@@ -8693,6 +8701,200 @@ fn ultra_opt_range_env_live_ex (u:UltraEnv, live_fn:vec, enable_peep) effects(re
 
 fn ultra_opt_range_env_live (u:UltraEnv, live_fn:vec) effects(read,write,alloc,trap)
   return ultra_opt_range_env_live_ex u live_fn 1
+
+// Only scalar offsets and copied IR outlive worker arenas. Writes to each
+// result interval are owned by the single worker claiming its function.
+struct __UrBatch
+  next: i64
+  capacity: i64
+  src: UltraEnv
+  start: i64[]
+  words: i64[]
+  sizes: i64[]
+  pc: i64[]
+  end_pc: i64[]
+  locals: i64[]
+  changed: i64[]
+end
+
+fn __ur_worker (batch:__UrBatch) effects(read,write,alloc,io,trap)
+  src = batch.src
+  nf = src.fn_count
+  code:vec = src.code
+  pc:vec = src.fn_pc
+  ep:vec = src.fn_end_pc
+  locals:vec = src.fn_locals
+  ar:vec = src.fn_arity
+  // Read-only facts are shared. All rewrites and any vector growth are local.
+  u:UltraEnv = alloc UltraEnv
+  u.fn_count = nf
+  u.fn_arity = src.fn_arity
+  u.fn_effects = src.fn_effects
+  u.fn_ret_kind = src.fn_ret_kind
+  u.fn_param_off = src.fn_param_off
+  u.fn_param_kind = src.fn_param_kind
+  u.fn_tbaa_unsafe = src.fn_tbaa_unsafe
+  u.const_len = src.const_len
+  u.const_count = src.const_count
+  cv = vec_new 4096
+  fp = vec_new nf
+  fe = vec_new nf
+  fl = vec_new nf
+  for j in 0..nf
+    vec_push fp 0; vec_push fe 0; vec_push fl 0
+  end
+  u.code = cv; u.fn_pc = fp; u.fn_end_pc = fe; u.fn_locals = fl
+  sc = __ur_sc_new
+  starts = batch.start
+  sizes = batch.sizes
+  result_pc = batch.pc
+  result_end = batch.end_pc
+  result_locals = batch.locals
+  result_changed = batch.changed
+  while 1
+    f = atomic_fetch_add_i64 batch.next 0 1
+    if f >= nf; break; end
+    if starts[f] < 0; continue; end
+    could_split = __ur_can_split_arity ar[f]
+    base = pc[f]
+    limit = ep[f]
+    n = limit - base
+    vec_clear cv
+    ip = base
+    while ip < limit
+      op = code[ip]
+      a = code[ip + 2]
+      // Recursive splitting creates new function IDs in source order.
+      if op == 29 && ((a == f && could_split != 0) || a >= nf); break; end
+      if op == 26 || op == 27
+        if a < base || a > limit || (a & 3) != 0; break; end
+        a -= base
+      end
+      __ur_emit4 cv op code[ip + 1] a code[ip + 3]
+      ip += 4
+    end
+    if ip < limit; continue; end
+    fp[f] = 0; fe[f] = n; fl[f] = locals[f]
+    u.reclaim_cache = src.reclaim_cache
+    __ur_opt_live_fn u f 0 0 sc 1
+
+    // Reserve a disjoint slice of the parent allocation. Keep the zero size
+    // on overflow so the publishing thread can redo this function serially.
+    off = atomic_fetch_add_i64 batch.next 8 cv.len
+    if off + cv.len > batch.capacity; continue; end
+    starts[f] = off
+    dest = ptr_add (ptr_cast(i64, batch.words)) off
+    mem_copy dest (vec_as_ptr cv) (cv.len << 3)
+    // The original body retains its PC. Appended bodies move at publication.
+    j = 0
+    while j < n
+      if dest[j] == 26 || dest[j] == 27; dest[j + 2] += base; end
+      j += 4
+    end
+    result_pc[f] = fp[f]; result_end[f] = fe[f]
+    result_locals[f] = fl[f]
+    result_changed[f] = if u.reclaim_cache != src.reclaim_cache then 1 else 0 end
+    sizes[f] = cv.len
+  end
+  return 0
+end
+
+fn ultra_opt_range_env_live_mt (u:UltraEnv, live_fn:vec, workers) effects(read,write,alloc,io,state,trap)
+  nf = u.fn_count
+  cv:vec = u.code
+  if workers < 2 || nf < 64 || cv.len < 65536
+    return ultra_opt_range_env_live u live_fn
+  end
+  done = __ur_done_fns u
+  fp:vec = u.fn_pc
+  fe:vec = u.fn_end_pc
+  fl:vec = u.fn_locals
+  starts = array i64 nf
+  total = 0
+  // Overlapping function bodies require ordered writes, as in the serial path.
+  seen = array u8 (cv.len >> 2)
+  for f in 0..nf
+    starts[f] = -1
+    if done[f] != 0 || (live_fn != 0 && f < live_fn.len && live_fn[f] == 0); continue; end
+    lo = fp[f]; hi = fe[f]
+    if lo < 0 || hi < lo || hi > cv.len || ((lo | hi) & 3) != 0
+      return ultra_opt_range_env_live u live_fn
+    end
+    for i in (lo >> 2)..(hi >> 2)
+      if seen[i] != 0; return ultra_opt_range_env_live u live_fn; end
+      seen[i] = 1
+    end
+    starts[f] = 0
+    total += hi - lo
+  end
+  if total < 65536; return ultra_opt_range_env_live u live_fn; end
+  batch:__UrBatch = alloc __UrBatch
+  batch.next = buf_alloc 64
+  atomic_store_i64 batch.next 0 0
+  atomic_store_i64 batch.next 8 0
+  // Bound extra IR memory, even on inputs with many successive rewrites.
+  batch.capacity = total * 2
+  batch.src = u
+  batch.start = starts
+  batch.words = array i64 batch.capacity
+  batch.sizes = array i64 nf
+  batch.pc = array i64 nf
+  batch.end_pc = array i64 nf
+  batch.locals = array i64 nf
+  batch.changed = array i64 nf
+  nw = min 16 workers
+  tids = array i64 nw
+  for k in 1..nw
+    tids[k] = thread_spawn __ur_worker batch
+  end
+  // The caller drains unclaimed functions even if every spawn fails.
+  __ur_worker batch
+  failed = 0
+  for k in 1..nw
+    if tids[k] != 0 && (thread_join tids[k]) != 0; failed = 1; end
+  end
+  if failed != 0; return 0; end
+
+  // Publish in the same sequence as the serial pass, including appended
+  // intermediate rewrites. Recursion and unusually large expansions run here.
+  sc = __ur_sc_new
+  words = batch.words
+  sizes = batch.sizes
+  result_pc = batch.pc
+  result_end = batch.end_pc
+  result_locals = batch.locals
+  result_changed = batch.changed
+  for f in 0..nf
+    if starts[f] < 0; continue; end
+    if sizes[f] == 0
+      __ur_opt_live_fn u f live_fn done sc 1
+    else
+      pc = fp[f]
+      n = fe[f] - pc
+      delta = cv.len - n
+      off = starts[f]
+      mem_copy ((vec_as_ptr cv) + (pc << 3)) (ptr_add (ptr_cast(i64, words)) off) (n << 3)
+      i = n
+      while i < sizes[f]
+        idx = off + i
+        op = words[idx]
+        a = words[idx + 2]
+        if op == 26 || op == 27; a += delta; end
+        __ur_emit4 cv op words[idx + 1] a words[idx + 3]
+        i += 4
+      end
+      if result_pc[f] != 0
+        fp[f] = result_pc[f] + delta
+        fe[f] = result_end[f] + delta
+      end
+      fl[f] = result_locals[f]
+      if result_changed[f] != 0; u.reclaim_cache = 0; end
+    end
+    done[f] = 1
+  end
+  if (__u_run_verify_ir u "range" 5) == 0; return 0; end
+  return 1
+end
 
 fn ultra_opt_range_env (u:UltraEnv) effects(read,write,alloc,trap)
   return ultra_opt_range_env_live u 0
