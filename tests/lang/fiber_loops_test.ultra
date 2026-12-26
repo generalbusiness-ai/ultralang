@@ -77,6 +77,51 @@ fiber in_order (root:Node) -> i64 effects(alloc)
   end
 end
 
+// Fibers that hand on the items of their own.
+fiber walk (n:Node) -> i64 effects(alloc)
+  if n == 0; return; end
+  for v in walk(n.left); yield v; end
+  yield n.v
+  for v in walk(n.right); yield v; end
+end
+
+// Nothing is needed after the loop, but every level has an item of its own.
+fiber ones (n) -> i64 effects(alloc)
+  if n == 0; return; end
+  for x in ones(n - 1)
+    yield x
+  end
+  yield 1
+end
+
+fiber hanoi (n, from:str, to:str, over:str) -> str effects(alloc)
+  if n == 0; return; end
+  for move in hanoi(n - 1, from, over, to); yield move; end
+  yield fmt "{from}{to}"
+  for move in hanoi(n - 1, over, to, from); yield move; end
+end
+
+// The loops around it and the text s go on where they were.
+fiber nest (n, s:str) -> str effects(alloc)
+  yield s
+  if n == 2; return; end
+  for i in 0..2
+    for k in three()
+      if k == 2; continue; end
+      inner = fmt "{s}{i}{k}"
+      for t in nest(n + 1, inner.ptr[0..inner.len]); yield t; end
+    end
+  end
+  yield fmt "/{s}"
+end
+
+struct Item (next:Item, v)
+
+fiber rest (i:Item) -> i64 effects(alloc)
+  yield i.v
+  if i.next != 0; for v in rest(i.next); yield v; end; end
+end
+
 fiber pairs (v:Vec<i64>) -> bytes effects(alloc)
   for i, x in v; yield fmt "{i}={x}"; end
 end
@@ -171,6 +216,49 @@ test a_tree_walk_is_a_loop
   assert_eq out "1 2 3 5 "
 end
 
+test a_fiber_hands_on_the_items_of_its_own
+  tree = node (node 0 0 1) (node (node 0 0 3) 0 5) 2
+  out = bytes_new
+  for v in walk(tree); bytes_push out (fmt "{v} "); end
+  assert_eq out "1 2 3 5 "
+  // Stepped by hand, left early, and inside a loop over the same fiber.
+  f = fiber_new walk tree
+  while fiber_step f 0; r = fiber_result f; bytes_push out (fmt "{r} "); end
+  for v in walk(tree)
+    if v == 5; break; end
+    for w in walk(tree); if w > v; break; end; bytes_push out (fmt "{v}{w} "); end
+  end
+  assert_eq out "1 2 3 5 1 2 3 5 11 21 22 31 32 33 "
+  n = 0
+  for x in ones(1000); n += x; end
+  assert_eq n 1000
+end
+
+test what_a_level_needs_is_there_after_the_loop
+  out = bytes_new
+  for move in hanoi(3, "a", "c", "b"); bytes_push out (fmt "{move} "); end
+  assert_eq out "ac ab cb ac ba bc ac "
+  bytes_clear out
+  for t in nest(0, "-"); bytes_push out (fmt "{t} "); end
+  assert_eq out "- -01 -0101 -0103 -0111 -0113 /-01 -03 -0301 -0303 -0311 -0313 /-03 -11 -1101 -1103 -1111 -1113 /-11 -13 -1301 -1303 -1311 -1313 /-13 /- "
+end
+
+test deep_levels
+  // A list of 100,000 items needs no stack, and a tree with one long branch none of the machine's.
+  list:Item = 0; tree:Node = 0
+  for k in 0..100000
+    i = alloc Item; i.next = list; i.v = k
+    list = i
+    tree = node tree 0 k
+  end
+  sum = 0
+  for v in rest(list); sum += v; end
+  assert_eq sum 4999950000
+  last = -1; ordered = 1
+  for v in walk(tree); if v != last + 1; ordered = 0; end; last = v; end
+  assert (ordered && last == 99999)
+end
+
 test variables_start_at_zero_in_every_loop
   out = bytes_new
   for k in 0..5; for x in odd(k); bytes_push out (fmt "{x} "); end; end
@@ -213,5 +301,11 @@ test errors_name_the_line_and_the_fix
   assert_eq (err_of (fmt "fn f (n) -> i64 effects(pure)\n  yield n\nend\n")) "line 2: yield belongs in a fiber: `fiber name (params) effects(..)`"
   assert_eq (err_of (fmt "fiber f (n) effects(read)\n  yield 'a'\n  yield \"abc\"\nend\n")) "line 3: this fiber yields str: add '-> str' to its header"
   assert_eq (err_of (fmt "fiber f (n) -> i64 effects(pure)\n  yield 1.5\nend\n")) "line 2: yield type mismatch: expected i64, got f64"
-  assert_eq (err_of (fmt "fiber f (n) -> i64 effects(pure)\n  for x in f(n); yield x; end\nend\nfn g () -> i64 effects(pure)\n  for x in f(3); return x; end\nend\n")) "line 1: fiber `f` loops over itself: keep the items still to visit in a vec instead"
+  assert_eq (err_of (fmt "fiber f (n) -> i64 effects(pure)\n  for x in f(n); yield x; end\nend\nfn g () -> i64 effects(pure)\n  for x in f(3); return x; end\nend\n")) "line 1: effect contract violated in f: declared effects(pure), call to f requires effects(alloc) (use effects(alloc); also g effects(alloc))"
+  own = "fiber f (n) -> i64 effects(alloc)\n  for x in f(n - 1)"
+  only = "line 1: fiber `f` loops over itself: such a loop can only hand on the items, as in `for x in f(..); yield x; end`"
+  rest_of = "end\nend\nfn g () -> i64 effects(alloc)\n  for x in f(3); return x; end\nend\n"
+  assert_eq (err_of (fmt "{own}\n    yield x + 1\n  {rest_of}")) only
+  assert_eq (err_of (fmt "{own}\n    last = x\n    yield x\n  end\n  yield last\n  if 1\n  {rest_of}")) only
+  assert_eq (err_of (fmt "fiber f (n) -> i64 effects(alloc)\n  for x in h(n); yield x; end\nend\nfiber h (n) -> i64 effects(alloc)\n  for x in f(n); yield x; end\nend\nfn g () -> i64 effects(alloc)\n  for x in f(3); return x; end\nend\n")) "line 1: fiber `f` loops over itself through another fiber: keep the items still to visit in a vec instead"
 end

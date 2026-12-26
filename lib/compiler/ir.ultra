@@ -18305,8 +18305,9 @@ fn __u_append_z_rt (out:bytes) effects(read,write,alloc)
 //   101 sent, item, info   `yield item`: sent is the slot for the value that fiber_step passes in,
 //                          info is 8 * (1 + the slot of the text's length, or 0) + the status.
 // A loop gets a copy of the fiber's code with the loop's body in place of the yield, so it calls
-// and allocates nothing. A fiber that fiber_new starts becomes the function that runs it up to its
-// next yield, and `__finit_NAME` makes the frame (lib/fiber/sched) that keeps its variables.
+// and allocates nothing. A loop of a fiber over itself becomes a jump to its start, with a stack of
+// what is needed after the loop. A fiber that fiber_new starts becomes the function that runs it up
+// to its next yield, and `__finit_NAME` makes the frame (lib/fiber/sched) that keeps its variables.
 
 // 0 for a function, 1 for a fiber, 2 for one that fiber_new starts.
 fn __u_is_fiber (c:__UComp, f) -> i64 effects(read)
@@ -18404,7 +18405,7 @@ fn __u_parse_yield (c:__UComp, pos, end_pos, status) effects(read,write,alloc,tr
         return 0
       end
       if (__u_tbaa_arr_bit want) != 0 && got != want; c.tbaa_global_unsafe = 1; end
-      v = __u_emit_narrow c v want
+      if got != want; v = __u_emit_narrow c v want; end
     end
   end
   if (__u_defer_has_any c 0) != 0; vec_push c.fiber_defer c.cur_fn_id; end
@@ -18472,8 +18473,9 @@ fn __u_slot_operands (op) -> i64 effects(pure)
   return if op == 47 then 6 else 7 end
 
 // The slots whose values are still needed before each of the n operations from st: a set of nl bits
-// per operation, in `words` numbers each.
-fn __u_live_slots (c:__UComp, st, n, nl) -> i64[] effects(read,write,alloc)
+// per operation, in `words` numbers each. With `trim`, a copy to a slot that is not needed counts for
+// nothing: the caller leaves it out.
+fn __u_live_slots (c:__UComp, st, n, nl, trim) -> i64[] effects(read,write,alloc)
   code:vec = c.code
   words = (nl + 63) >> 6
   live:i64[] = ptr_cast(i64, array i64 ((n + 1) * words))
@@ -18493,6 +18495,9 @@ fn __u_live_slots (c:__UComp, st, n, nl) -> i64[] effects(read,write,alloc)
         f = if b >= 8 then 6 else 2 end
         set = dst; b = (b >> 3) - 1
       end
+      args = 0
+      if op == 100; f = 0; set = dst; args = __u_fiber_params c a; end
+      if trim != 0 && op == 2 && (live[next + (dst >> 6)] & (1 << (dst & 63))) == 0; f = 0; end
       if set >= 0; f = f & 6; end
       for w in 0..words
         v = live[next + w] | live[also + w]
@@ -18500,6 +18505,9 @@ fn __u_live_slots (c:__UComp, st, n, nl) -> i64[] effects(read,write,alloc)
         if (f & 1) != 0 && (dst >> 6) == w; v = v | (1 << (dst & 63)); end
         if (f & 2) != 0 && a >= 0 && (a >> 6) == w; v = v | (1 << (a & 63)); end
         if (f & 4) != 0 && b >= 0 && (b >> 6) == w; v = v | (1 << (b & 63)); end
+        for s in b..(b + args)
+          if (s >> 6) == w; v = v | (1 << (s & 63)); end
+        end
         if v != live[row + w]; live[row + w] = v; again = 1; end
       end
       i -= 1
@@ -18514,6 +18522,7 @@ struct __UFiberCopy
   at: ptr i64      // per operation: where its copy is
   jumps: vec       // jumps in the copy that still have their old target
   next: i64        // first free slot
+  own: i64         // the function
 end
 
 // Copies the operations s..e of the function.
@@ -18525,7 +18534,7 @@ fn __u_copy_ops (w:__UFiberCopy, s, e) effects(read,write,alloc)
   while pc < e
     at[(pc - w.st) >> 2] = code.len
     op = code[pc]
-    if op == 100
+    if op == 100 && code[pc + 2] != w.own
       pc = __u_copy_loop w pc
       continue
     end
@@ -18558,7 +18567,7 @@ fn __u_copy_loop (w:__UFiberCopy, pc) effects(read,write,alloc)
   turn = w.next; tmp = turn + 1
   if yields > 1; w.next += 2; end
   // A variable that the fiber may read before it sets it is 0, each time the loop starts.
-  live = __u_live_slots c st n nl
+  live = __u_live_slots c st n nl 0
   for s in np..nl
     if (live[s >> 6] & (1 << (s & 63))) != 0; __u_emit_quad code 1 (shift + s) 0 0; end
   end
@@ -18610,6 +18619,169 @@ fn __u_copy_loop (w:__UFiberCopy, pc) effects(read,write,alloc)
   end
   return after
 
+// 1 when the loop at pc only hands on the items of its fiber, `yield x`, and nothing after the loop
+// needs a variable that it sets. later is the set of slots that are still needed there.
+fn __u_hands_on (c:__UComp, pc, live:i64[], later) -> i64 effects(read,write,alloc)
+  code:vec = c.code
+  item = code[pc + 1]; back = code[pc + 6] - 4
+  if (live[later + (item >> 6)] & (1 << (item & 63))) != 0; return 0; end
+  same = vec_new 4; lens = vec_new 4
+  vec_push same item
+  vec_push lens (item + 1)
+  p = pc + 8
+  while p < back
+    op = code[p]; dst = code[p + 1]; a = code[p + 2]; b = code[p + 3]
+    if op == 101
+      len_ok = if b < 8 then 1 else __u_vec_has lens ((b >> 3) - 1) end
+      return if p + 4 == back && (b & 7) == 1 && len_ok != 0 then (__u_vec_has same a) else 0 end
+    end
+    if op != 2 || (live[later + (dst >> 6)] & (1 << (dst & 63))) != 0; return 0; end
+    if (__u_vec_has same a) != 0; vec_push same dst; end
+    if (__u_vec_has lens a) != 0; vec_push lens dst; end
+    p += 4
+  end
+  return 0
+
+fn __u_vec_has (v:vec, x) -> i64 effects(read)
+  for i in 0..v.len
+    if v[i] == x; return 1; end
+  end
+  return 0
+
+// 1 when the operations from pc on only return 0.
+fn __u_only_returns (code:vec, pc) -> i64 effects(read)
+  zero = -1
+  for _ in 0..8
+    op = code[pc]
+    if op == 30; return code[pc + 1] == zero; end
+    if op == 26; pc = code[pc + 2]; continue; end
+    if op != 1 && op != 2; return 0; end
+    if op == 1 && code[pc + 2] == 0
+      zero = code[pc + 1]
+    elif zero == code[pc + 1]
+      return 0
+    end
+    pc += 4
+  end
+  return 0
+
+// Turns a fiber f that hands on the items of its own into a loop with a stack. `for x in f(..);
+// yield x; end` saves the variables that are needed after it and starts the fiber again with the
+// new arguments. Where the fiber would end, it takes back what was saved last and goes on there.
+// Such a loop at the end of the fiber saves nothing. Returns 0 after reporting an error.
+fn __u_stack_fiber (c:__UComp, f) effects(read,write,alloc)
+  code:vec = c.code
+  st = vec_get c.fn_pc f
+  n = ((vec_get c.fn_end_pc f) - st) >> 2
+  nl = vec_get c.fn_locals f
+  np = __u_fiber_params c f
+  words = (nl + 63) >> 6
+  live = __u_live_slots c st n nl 1
+  stack = nl; t = nl + 1; u = nl + 2
+  at = array i64 (n + 1)
+  jumps = vec_new 16; ends = vec_new 4; resumes = vec_new 4
+  // The value returned last is the fiber's result. When that is always 0, a loop at the end of the
+  // fiber needs no way back.
+  same_end = 1
+  for i in 0..n
+    p = st + (i << 2)
+    op = code[p]
+    if op == 30 && (i == 0 || (__u_only_returns code (p - 4)) == 0); same_end = 0; end
+    if op == 26 || op == 27
+      if code[code[p + 2]] == 30; same_end = 0; end
+    end
+  end
+  // The other loops save the variables needed after them, and their number when there are several
+  // or no such variable: something has to be saved for every level.
+  loops = 0; marks = 0
+  for i in 0..n
+    p = st + (i << 2)
+    if code[p] != 100 || (same_end != 0 && (__u_only_returns code code[p + 6]) != 0); continue; end
+    loops += 1
+    needed = 0
+    for w in 0..words; needed |= live[((code[p + 6] - st) >> 2) * words + w]; end
+    if loops > 1 || needed == 0; marks = 1; end
+  end
+  start = code.len
+  i = 0
+  while i < n
+    p = st + (i << 2)
+    op = code[p]; dst = code[p + 1]; a = code[p + 2]; b = code[p + 3]
+    at[i] = code.len
+    i += 1
+    if op == 30 && loops > 0
+      // Nothing is saved: this is the end.
+      none = __u_emit_quad code 27 stack 0 0
+      __u_emit_quad code 28 0 stack 0
+      __u_emit_quad code 45 t 11 1
+      empty = __u_emit_quad code 27 t 0 0
+      vec_push ends (__u_emit_quad code 26 0 0 0)
+      code[none + 2] = code.len
+      code[empty + 2] = code.len
+    end
+    if op == 2 && (live[i * words + (dst >> 6)] & (1 << (dst & 63))) == 0; continue; end
+    if op == 26 || op == 27; vec_push jumps code.len; end
+    if op != 100; __u_emit_quad code op dst a b; continue; end
+
+    i = (code[p + 6] - st) >> 2
+    later = i * words
+    if (__u_hands_on c p live later) == 0; return __u_err_fiber c f " loops over itself: such a loop can only hand on the items, as in `for x in f(..); yield x; end`"; end
+    saves = same_end == 0 || (__u_only_returns code code[p + 6]) == 0
+    if saves != 0
+      fresh = __u_emit_quad code 27 stack 0 0
+      made = __u_emit_quad code 26 0 0 0
+      code[fresh + 2] = code.len
+      __u_emit_quad code 1 t 16 0
+      __u_emit_quad code 28 0 t 0
+      __u_emit_quad code 45 stack 10 1
+      code[made + 2] = code.len
+      for s in 0..nl
+        if (live[later + (s >> 6)] & (1 << (s & 63))) != 0; __u_emit_stack_push code stack s t; end
+      end
+      if marks != 0
+        __u_emit_quad code 1 u resumes.len 0
+        __u_emit_stack_push code stack u t
+      end
+    end
+    for k in 0..np; __u_emit_quad code 2 k (b + k) 0; end
+    for s in np..nl
+      if (live[s >> 6] & (1 << (s & 63))) != 0; __u_emit_quad code 1 s 0 0; end
+    end
+    __u_emit_quad code 26 0 start 0
+    if saves == 0; continue; end
+    vec_push resumes code.len
+    s = nl - 1
+    while s >= 0
+      if (live[later + (s >> 6)] & (1 << (s & 63))) != 0
+        __u_emit_quad code 28 0 stack 0
+        __u_emit_quad code 45 s 16 1
+      end
+      s -= 1
+    end
+  end
+  at[n] = code.len
+  for i in 0..jumps.len; j = jumps[i]; code[j + 2] = at[(code[j + 2] - st) >> 2]; end
+  for i in 0..ends.len; code[ends[i] + 2] = code.len; end
+  if marks != 0
+    __u_emit_quad code 28 0 stack 0
+    __u_emit_quad code 45 u 16 1
+  end
+  for k in 0..(loops - 1)
+    __u_emit_quad code 1 t k 0
+    __u_emit_quad code 4 t u t
+    __u_emit_quad code 27 t resumes[k] 0
+  end
+  if loops > 0; __u_emit_quad code 26 0 resumes[loops - 1] 0; end
+  vec_set c.fn_pc f start
+  vec_set c.fn_end_pc f code.len
+  vec_set c.fn_locals f (nl + 3)
+  return 1
+
+fn __u_emit_stack_push (code:vec, stack, slot, t) effects(read,write,alloc)
+  __u_emit_quad code 28 0 stack 0
+  __u_emit_quad code 28 1 slot 0
+  return __u_emit_quad code 45 t 15 2
+
 // Reports what is wrong with fiber f at its header.
 fn __u_err_fiber (c:__UComp, f, msg) effects(read,write,alloc)
   c.cur_mod = vec_get c.fn_mod f
@@ -18633,27 +18805,31 @@ fn __u_copy_flag (flags:vec, g, f) effects(read,write,alloc)
 // now and 2 for finished ones. Returns 0 after reporting an error.
 fn __u_expand_loops (c:__UComp, f, state:i64[]) effects(read,write,alloc)
   if state[f] == 2; return 1; end
-  if state[f] == 1; return __u_err_fiber c f " loops over itself: keep the items still to visit in a vec instead"; end
+  if state[f] == 1; return __u_err_fiber c f " loops over itself through another fiber: keep the items still to visit in a vec instead"; end
   code:vec = c.code
   st = vec_get c.fn_pc f; en = vec_get c.fn_end_pc f
-  loops = 0
+  loops = 0; own = 0
   state[f] = 1
   pc = st
   while pc < en
     if code[pc] == 100
-      loops += 1
       g = code[pc + 2]
       for i in 0..c.fiber_defer.len
         if (vec_get c.fiber_defer i) == g; return __u_err_fiber c g " has a `defer` around a yield, so it cannot be used in `for` yet"; end
       end
-      if (__u_expand_loops c g state) == 0; return 0; end
+      if g == f
+        own += 1
+      else
+        loops += 1
+        if (__u_expand_loops c g state) == 0; return 0; end
+      end
     end
     pc += 4
   end
   state[f] = 2
-  if loops == 0; return 1; end
+  if loops == 0; return if own == 0 then 1 else __u_stack_fiber c f end; end
   w = alloc __UFiberCopy
-  w.c = c; w.st = st; w.next = vec_get c.fn_locals f
+  w.c = c; w.st = st; w.own = f; w.next = vec_get c.fn_locals f
   w.at = ptr_cast(i64, array i64 (((en - st) >> 2) + 1))
   w.jumps = vec_new 32
   new_st = code.len
@@ -18674,7 +18850,7 @@ fn __u_expand_loops (c:__UComp, f, state:i64[]) effects(read,write,alloc)
   vec_set c.fn_pc f new_st
   vec_set c.fn_end_pc f code.len
   vec_set c.fn_locals f w.next
-  return 1
+  return if own == 0 then 1 else __u_stack_fiber c f end
 
 // Emits frame[cell] = slot and slot = frame[cell]; t is a free slot.
 fn __u_emit_cell_set (code:vec, frame, t, cell, slot) effects(read,write,alloc)
@@ -18695,7 +18871,7 @@ fn __u_split_fiber (c:__UComp, f, kind) -> i64 effects(read,write,alloc)
   nl = vec_get c.fn_locals f
   np = __u_fiber_params c f
   words = (nl + 63) >> 6
-  live = __u_live_slots c st n nl
+  live = __u_live_slots c st n nl 0
   cell = array i64 (nl + 1)
   cells = 5
   for s in 0..np
@@ -20020,6 +20196,8 @@ fn __u_fn_needed_effects (c:__UComp, f, allowed) effects(read,write,alloc)
     elif op == 29 || op == 100 || (op == 60 && b == 0)
       callee = a
       need = (if has_fibers != 0 then (__u_use_effects c op a) else bounds[a] - 1 end) | (if op == 60 then 8 else 0 end)
+      // A fiber that hands on its own items keeps a stack.
+      if op == 100 && a == f; need |= 7; end
     elif op == 60 && b == 1
       if ((bounds[a] - 1) | 7) != 7
         msg = __u_effect_msg c f
