@@ -1,0 +1,60 @@
+// `ultra check` explores what transactions do. What transactions and invariants use is changed by
+// transactions alone, or the check would prove something about another program (#149).
+
+use compiler/ir
+
+const MODEL = "reg stock 0..5 0\nreg limit 0..5 5\nreg seen = 0\n\ntx FILL (n:1..3) effects(state)\n  guard stock + n <= limit\n  put n\nend\nfn put (n) effects(state)\n  stock += n\nend\ninv NEVER_TOO_MUCH stock <= 5\n"
+
+// The error of the model above with this code, or "accepted".
+fn _error (code:str) -> str effects(alloc,trap)
+  return _compile (fmt "#@mod 1 shop.ultra\n{MODEL}{code}")
+end
+
+fn _compile (src:str) -> str effects(alloc,trap)
+  u:UltraEnv = ultra_new
+  if (ultra_compile u src.ptr src.len) != 0; return "accepted"; end
+  err:bytes = u.err_buf
+  return err[..]
+end
+
+fn _why (line, function:str, register:str) -> str effects(alloc)
+  return fmt "shop.ultra:{line}: `{function}` changes register `{register}`, which the model uses: only a transaction can, or a function that only transactions call"
+end
+
+test only_transactions_change_the_model
+  assert_eq (_error "fn main () effects(state)\n  FILL 3\nend\n") "accepted"
+  assert_eq (_error "fn main () effects(state)\n  stock = 9\nend\n") (_why 13 "main" "stock")
+  // A guard reads `limit`, so the check holds only for the value it knows.
+  assert_eq (_error "fn main () effects(state)\n  limit = 9\nend\n") (_why 13 "main" "limit")
+  // No transaction and no invariant uses `seen`.
+  assert_eq (_error "fn main () effects(state)\n  seen += 1\nend\n") "accepted"
+  assert_eq (_error "inv FEW seen <= 5\nfn main () effects(state)\n  seen += 1\nend\n") (_why 14 "main" "seen")
+end
+
+test a_detour_changes_nothing
+  // `put` may change the stock for FILL, but not for main.
+  assert_eq (_error "fn main () effects(state)\n  put 9\nend\n") (_why 9 "put" "stock")
+  assert_eq (_error "fn twice (n) effects(state)\n  put n\n  put n\nend\nfn main () effects(state)\n  twice 9\nend\n") (_why 9 "put" "stock")
+  assert_eq (_error "fn work (n) effects(state)\n  limit = n\nend\nfn main () effects(io,state)\n  thread_join (thread_spawn work 9)\nend\n") (_why 13 "work" "limit")
+end
+
+test others_can_call_public_functions
+  assert_eq (_error "fn reset () effects(state)\n  stock = 0\nend\n") (_why 13 "reset" "stock")
+  assert_eq (_error "fn drain (n) effects(state)\n  stock = n\n  return if n > 0 then drain (n - 1) else 0 end\nend\n") (_why 13 "drain" "stock")
+  assert_eq (_error "fn _reset () effects(state)\n  stock = 0\nend\n") "accepted"
+  assert_eq (_error "fn _reset () effects(state)\n  stock = 0\nend\nfn frame () effects(state)\n  _reset\nend\n") (_why 13 "_reset" "stock")
+end
+
+// What a module offers matters only when the program uses it.
+test unused_functions_of_other_modules
+  box = "#@mod 1 box.ultra\nreg level 0..3 0\nfn wipe () effects(state)\n  level = 0\nend\ntx TAKE () effects(state)\n  level = (level + 1) & 3\nend\n#@mod 2 app.ultra\n#@alias box 1\n"
+  assert_eq (_compile (fmt "{box}fn main () effects(state)\n  box.TAKE\nend\n")) "accepted"
+  assert_eq (_compile (fmt "{box}fn main () effects(state)\n  box.wipe\nend\n")) "box.ultra:2: `wipe` changes register `level`, which the model uses: only a transaction can, or a function that only transactions call"
+  // Both modules define `wipe`.
+  assert_eq (_compile (fmt "{box}reg left 0..3 0\nfn wipe () effects(state)\n  left = 0\nend\ntx DROP () effects(state)\n  left = 3\nend\n")) "app.ultra:2: `wipe` changes register `left`, which the model uses: only a transaction can, or a function that only transactions call"
+end
+
+test tests_may_prepare_a_state
+  assert_eq (_error "test full\n  stock = 5\n  assert_eq (FILL 1) 0\nend\n") "accepted"
+  assert_eq (_error "fn _reset () effects(state)\n  stock = 0\nend\ntest again\n  _reset\n  assert_eq (FILL 1) 1\nend\n") "accepted"
+end

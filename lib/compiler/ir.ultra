@@ -454,6 +454,7 @@ struct __UComp
   rng_vals: i64         // lo and hi of each range
   tx_guards_on: i64     // 1 in the body of a transaction
   tx_fns: vec           // the ids of the transactions
+  model_regs: vec       // per register: 1 when an invariant or another line of the model names it
   type_fns: map         // functions that belong to a type: "<kind>.<name>" -> function id
   dots: i64             // 1 when the program has such functions
   sorters: vec          // functions that sort for vec_sort: the function, then the `cmp` it calls
@@ -6208,8 +6209,6 @@ fn __u_bind_text (c:__UComp, lp, ll, lslot, rhs, k, sid) effects(read,write,allo
   map_set_i64 c.loc_kind lp ll 20
   return rhs
 
-// 1 when the current statement calls something for its effect: any call but one that only makes
-// a value, such as `fmt "{x}"` or `vec_new`.
 // 1 when slot s holds the result of a transaction that the last instruction called.
 fn __u_is_tx_result (c:__UComp, s) -> i64 effects(read)
   code:vec = c.code; txs:vec = c.tx_fns; n = code.len
@@ -6219,6 +6218,8 @@ fn __u_is_tx_result (c:__UComp, s) -> i64 effects(read)
   end
   return 0
 
+// 1 when the current statement calls something for its effect: any call but one that only makes
+// a value, such as `fmt "{x}"` or `vec_new`.
 fn __u_is_effect_call (c:__UComp) effects(read)
   if (__u_tok_kind c 0) != 1; return 0; end
   p = __u_tok_ptr c 0; l = __u_tok_len c 0
@@ -20260,19 +20261,22 @@ fn __u_fn_needed_effects (c:__UComp, f, allowed) effects(read,write,alloc)
   end
   return total
 
-// Appends the name of function f as its module writes it. Private names carry a `__mN_` prefix.
-fn __u_append_fn_name (c:__UComp, out:bytes, f) effects(read,write,alloc)
-  offs:vec = c.fn_name_off
-  lens:vec = c.fn_name_len
+// How many characters of the stored name of f only tell its module: a private name, and one that an
+// earlier module defines too, is stored as `__m3_name`.
+fn __u_fn_name_skip (c:__UComp, f) effects(read)
+  offs:vec = c.fn_name_off; lens:vec = c.fn_name_len
   np = ptr_cast(u8, (bytes_as_ptr c.fn_names) + offs[f])
   nl = lens[f]
-  i = 0
-  if nl > 4 && (mem_eq np "__m" 3) != 0
-    i = 3
-    while i < nl && np[i] >= '0' && np[i] <= '9'; i += 1; end
-    i = if i > 3 && i < nl && np[i] == '_' then i + 1 else 0 end
-  end
-  bytes_push out (np + i) (nl - i)
+  if nl <= 4 || (mem_eq np "__m" 3) == 0; return 0; end
+  i = 3
+  while i < nl && np[i] >= '0' && np[i] <= '9'; i += 1; end
+  return if i > 3 && i < nl && np[i] == '_' then i + 1 else 0 end
+
+// Appends the name of function f as its module writes it.
+fn __u_append_fn_name (c:__UComp, out:bytes, f) effects(read,write,alloc)
+  offs:vec = c.fn_name_off; lens:vec = c.fn_name_len
+  skip = __u_fn_name_skip c f
+  bytes_push out ((bytes_as_ptr c.fn_names) + offs[f] + skip) (lens[f] - skip)
   return 0
 
 // The function that f is an instance of, or f.
@@ -20436,6 +20440,108 @@ fn __u_find_writers (c:__UComp, status) effects(read,write,alloc)
     end
   end
   return ptr_cast(i64, writes)
+
+// Notes the registers that the current line, an invariant or the like, names.
+fn __u_note_model_regs (c:__UComp) effects(read,write,alloc)
+  used:vec = c.model_regs
+  for i in 1..c.tcnt
+    if (__u_tok_kind c i) != 1; continue; end
+    rid = __u_sym_get c c.reg_id_map (__u_tok_ptr c i) (__u_tok_len c i) -1
+    if rid < 0; continue; end
+    while used.len <= rid; vec_push used 0; end
+    used[rid] = 1
+  end
+  return 0
+
+// The function that the operation at pc calls or refers to, or -1.
+fn __u_op_callee (c:__UComp, pc) effects(read)
+  code:vec = c.code
+  op = code[pc]; f = code[pc + 2]
+  if op != 29 && op != 100 && (op != 60 || code[pc + 3] != 0); return -1; end
+  return if f < c.fn_count then f else -1 end
+
+// Sets seen to 1 for the functions in todo and all they call or refer to. Where it isn't 0 it stops.
+fn __u_mark_reached (c:__UComp, todo:vec, seen:i64[]) effects(read,write,alloc)
+  starts:vec = c.fn_pc; ends:vec = c.fn_end_pc
+  while todo.len > 0
+    f = vec_pop todo
+    if seen[f] != 0; continue; end
+    seen[f] = 1
+    pc = starts[f]
+    while pc < ends[f]
+      callee = __u_op_callee c pc
+      if callee >= 0; vec_push todo callee; end
+      pc += 4
+    end
+  end
+  return 0
+
+// `ultra check` explores what transactions do to the registers that they and the invariants use, so
+// an error when other code changes one of these. Tests may, to prepare a state. The register status,
+// where transactions leave whether they succeeded, is no part of the model.
+fn __u_check_model_writes (c:__UComp, status) effects(read,write,alloc)
+  txs:vec = c.tx_fns; used:vec = c.model_regs; tests:vec = c.test_fids
+  if c.had_err != 0 || (txs.len == 0 && used.len == 0); return 0; end
+  code:vec = c.code; starts:vec = c.fn_pc; ends:vec = c.fn_end_pc
+  nf = c.fn_count
+  inside = array i64 nf
+  todo = vec_new 16
+  for i in 0..txs.len; vec_push todo txs[i]; end
+  __u_mark_reached c todo inside
+  while used.len < c.reg_count; vec_push used 0; end
+  for f in 0..nf
+    if inside[f] == 0; continue; end
+    pc = starts[f]
+    while pc < ends[f]
+      rid = if code[pc] == 31 then code[pc + 2] elif code[pc] == 32 then code[pc + 1] else -1 end
+      if rid >= 0 && rid != status; used[rid] = 1; end
+      pc += 4
+    end
+  end
+  // Per function: 1 + the first of these registers that it writes. Seldom any but transactions do.
+  wrote = array i64 nf
+  outside = array i64 nf
+  for i in 0..txs.len; outside[txs[i]] = 2; end
+  for i in 0..tests.len; outside[tests[i]] = 2; end
+  any = 0
+  for f in 0..nf
+    pc = starts[f]; en = ends[f]
+    while pc < en
+      if code[pc] == 32 && code[pc + 1] >= 0 && used[code[pc + 1]] != 0
+        wrote[f] = code[pc + 1] + 1
+        if outside[f] == 0; any = 1; end
+        break
+      end
+      pc += 4
+    end
+  end
+  if any == 0; return 0; end
+  // Other code can call the public functions of the program's own file, and interrupts their
+  // handlers. What an imported module offers matters only when the program uses it.
+  paths:vec = c.mod_path_off; mods:vec = c.fn_mod; isr:vec = c.fn_isr_vec
+  offs:vec = c.fn_name_off; lens:vec = c.fn_name_len
+  own = if paths.len > 0 then paths.len - 1 else 0 end
+  for f in 0..nf
+    skip = __u_fn_name_skip c f
+    if isr[f] >= 0 || (mods[f] == own && inside[f] == 0 && (__u_is_mod_priv c own ((bytes_as_ptr c.fn_names) + offs[f] + skip) (lens[f] - skip)) == 0); vec_push todo f; end
+  end
+  __u_mark_reached c todo outside
+  for f in 0..nf
+    if outside[f] == 1 && wrote[f] != 0; return __u_err_model_write c f (wrote[f] - 1); end
+  end
+  return 0
+
+fn __u_err_model_write (c:__UComp, f, rid) effects(read,write,alloc)
+  offs:vec = c.reg_name_off; lens:vec = c.reg_name_len; mods:vec = c.fn_mod; lines:vec = c.fn_hdr_line
+  c.cur_mod = mods[f]
+  c.cur_line = lines[f]
+  msg = bytes_new 160
+  bytes_push_u8 msg 96
+  __u_append_fn_name c msg f
+  bytes_push msg "` changes register `"
+  bytes_push msg ((bytes_as_ptr c.reg_names) + offs[rid]) lens[rid]
+  bytes_push msg "`, which the model uses: only a transaction can, or a function that only transactions call"
+  return __u_err_bytes c msg
 
 // A failed guard returns 0 but does not undo writes, so an error when a write can come before one.
 // A call in the guard's own condition may write, as in `guard (TAKE n) != 0`.
@@ -20646,6 +20752,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.fn_fiber = vec_new 8
   c.fiber_defer = vec_new 8
   c.tx_fns = vec_new 8
+  c.model_regs = vec_new 8
   c.type_fns = map_new
   c.dots = 0
   c.sorters = vec_new 4
@@ -21911,6 +22018,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
 
   __u_check_effects c
   __u_check_tx_guards c observed
+  __u_check_model_writes c observed
   __u_build_sorters c
   __u_lower_fibers c
   c.tx_status = observed
@@ -22135,8 +22243,9 @@ fn __u_compile_bodies (c:__UComp, src_p, src_l, observed, only) -> __UComp effec
     is_top_skip = 0
     if (__u_tok_eq c 0 "state" 5) != 0 && c.tcnt >= 2; c.open_states += 1; end
     if (__u_tok_eq c 0 "use" 3) != 0; is_top_skip = 1; end
-    if ((__u_tok_eq c 0 "state" 5) != 0 || (__u_tok_eq c 0 "reg" 3) != 0 || (__u_tok_eq c 0 "inv" 3) != 0) && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; is_top_skip = 1; end
-    if ll > 0 && (ptr_cast(u8, lp)[0]) != ' ' && (ptr_cast(u8, lp)[0]) != '\t' && (__u_is_model_ext_decl c) != 0; is_top_skip = 1; end
+    if ((__u_tok_eq c 0 "state" 5) != 0 || (__u_tok_eq c 0 "reg" 3) != 0) && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; is_top_skip = 1; end
+    if (__u_tok_eq c 0 "inv" 3) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; __u_note_model_regs c; is_top_skip = 1; end
+    if ll > 0 && (ptr_cast(u8, lp)[0]) != ' ' && (ptr_cast(u8, lp)[0]) != '\t' && (__u_is_model_ext_decl c) != 0; __u_note_model_regs c; is_top_skip = 1; end
     if (__u_tok_eq c 0 "rel" 3) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1; is_top_skip = 5; end
     if (__u_tok_eq c 0 "enum" 4) != 0 && c.tcnt >= 2 && (__u_tok_kind c 1) == 1
       if c.tcnt >= 3 && (__u_tok_kind c 2) == 5 && (__u_tok_eq c 2 "{" 1) != 0
