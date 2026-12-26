@@ -10,6 +10,8 @@ comptime assert GAME_SOUND_BYTES*60 == 48000*4
 struct GameVoice
   clip: bytes
   length: i64
+  sibling: i64
+  shared: i64
   player: i64
   cursor: i64
 end
@@ -41,7 +43,8 @@ fn game_sound_close (s:GameSound) effects(io)
   end
   for v in s.voices
     v.player = 0
-    if v.clip != 0; bytes_free v.clip; end
+    if v.clip != 0 && !v.shared; bytes_free v.clip; end
+    v.clip = 0
     v.cursor = -1
   end
   s.closed = 1
@@ -68,11 +71,27 @@ fn game_sound (h:StudioHost, vesper) -> GameSound effects(io,trap)
     end
     v.length = v.clip.len
   end
+  // A fresh impact must start now, even while a previous room tail is
+  // still audible. Pool only effects that can overlap their own cooldown.
+  for id in FX_WOUND..count
+    capacity = if id == FX_DEATH then 4 elif !vesper && id != FX_SPECIAL then 2 else 1 end
+    prior = s.voices[id]
+    for j in 1..capacity
+      spare = alloc GameVoice
+      spare.cursor = -1
+      spare.length = prior.length
+      spare.clip = prior.clip
+      spare.shared = 1
+      prior.sibling = s.voices.len
+      vec_push s.voices spare
+      prior = spare
+    end
+  end
   // Permit silent play if the device or any of its voices is unavailable.
   if h != 0
     s.mixer = studio_mixer_open h
     if s.mixer != 0
-      for id in 0..count
+      for id in 0..s.voices.len
         v = s.voices[id]
         v.player = studio_mixer_load s.mixer (bytes_as_ptr v.clip) v.clip.len (id == FX_FLOOR)
         if !v.player
@@ -84,7 +103,7 @@ fn game_sound (h:StudioHost, vesper) -> GameSound effects(io,trap)
     end
     // The device owns its own copy. Only the capture path reads PCM.
     for v in s.voices
-      bytes_free v.clip
+      if !v.shared; bytes_free v.clip; end
       v.clip = 0
     end
   end
@@ -111,6 +130,13 @@ fn _hush (s:GameSound, id) effects(io)
 
 fn _play (s:GameSound, id) effects(io)
   v = s.voices[id]
+  // Share the same allocation policy with movie capture. If a cluster
+  // exhausts its pool, replace the oldest tail instead of growing it.
+  candidate = v
+  while v.cursor >= 0 && candidate.sibling
+    candidate = s.voices[candidate.sibling]
+    if candidate.cursor < 0 || candidate.cursor > v.cursor; v = candidate; end
+  end
   if id >= FX_ATTACK; s.duck = 5; end
   _transport s v "play"
   v.cursor = 0
@@ -311,5 +337,26 @@ test ashfall_sound_loop_and_impact_priority
   p[21] = 1
   assert game_sound_tick s 0 483 p
   assert_eq s.voices[FX_HEAL].cursor GAME_SOUND_BYTES
+  assert game_sound_close s
+end
+
+test game_impacts_overlap_and_steal_the_oldest_tail
+  s = game_sound 0 1
+  assert_ne s 0
+  count = s.voices.len
+  for i in 0..4
+    _play s FX_DEATH
+    assert _advance s
+  end
+  k = FX_DEATH
+  for i in 0..4
+    assert k
+    assert_eq s.voices[k].cursor ((4-i)*GAME_SOUND_BYTES)
+    k = s.voices[k].sibling
+  end
+  assert_eq k 0
+  _play s FX_DEATH
+  assert_eq s.voices[FX_DEATH].cursor 0
+  assert_eq s.voices.len count
   assert game_sound_close s
 end
