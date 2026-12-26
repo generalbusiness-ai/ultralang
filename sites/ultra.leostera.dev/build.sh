@@ -69,6 +69,7 @@ if [[ ! -f "$METRICS_JSON" ]]; then
   exit 1
 fi
 "$ULTRAC" check "$SITE_DIR/src/app.ultra" --lib-dir "$LIB_DIR"
+"$ULTRAC" check "$SITE_DIR/src/packages_gen.ultra" --lib-dir "$LIB_DIR"
 "$ULTRAC" check "$SITE_DIR/src/metrics_io.ultra" --lib-dir "$LIB_DIR"
 "$ULTRAC" check "$SITE_DIR/src/bench_gen.ultra" --lib-dir "$LIB_DIR"
 "$ULTRAC" check "$SITE_DIR/src/changelog_gen.ultra" --lib-dir "$LIB_DIR"
@@ -93,6 +94,10 @@ EXAMPLES_GEN_BIN="$SCRATCH/examples_gen"
 trap 'rm -rf "$SCRATCH"' EXIT
 "$ULTRAC" build --native "$SITE_DIR/src/site_gen.ultra" -o "$GEN_BIN" --lib-dir "$LIB_DIR"
 "$GEN_BIN" "$SITE_DIR/index.html" "$METRICS_JSON"
+mkdir -p "$SITE_DIR/packages"
+"$ULTRAC" test --native "$SITE_DIR/src/packages_gen.ultra" --lib-dir "$LIB_DIR"
+"$ULTRAC" build --native "$SITE_DIR/src/packages_gen.ultra" -o "$SCRATCH/packages_gen" --lib-dir "$LIB_DIR"
+"$SCRATCH/packages_gen" "$SITE_DIR/packages/index.html"
 
 echo "==> [4/6] Generating /benchmark, /benchmarks & /changelog via pure-UltraLang generators"
 mkdir -p "$SITE_DIR/benchmark" "$SITE_DIR/benchmarks" "$SITE_DIR/changelog"
@@ -343,7 +348,9 @@ if [[ -d "$CF_ASSETS" ]]; then
   rm -rf "$CF_ASSETS/examples" "$CF_ASSETS/changelog" "$CF_ASSETS/assets" "$CF_ASSETS/wasm/examples"
   mkdir -p "$CF_ASSETS/wasm" "$CF_ASSETS/benchmark" "$CF_ASSETS/benchmarks" "$CF_ASSETS/changelog" "$CF_ASSETS/examples"
   cp "$SITE_DIR/_headers" "$SITE_DIR/index.html" "$SITE_DIR/styles.css" "$SITE_DIR/boot.js" "$SITE_DIR/install.sh" "$SITE_DIR/install.ps1" "$SITE_DIR/.assetsignore" "$CF_ASSETS/"
-  cp "$SITE_DIR/benchmark.css" "$SITE_DIR/changelog.css" "$SITE_DIR/examples.css" "$SITE_DIR/tools-live.css" "$SITE_DIR/graphics.css" "$CF_ASSETS/"
+  mkdir -p "$CF_ASSETS/packages"
+  cp "$SITE_DIR/packages/index.html" "$CF_ASSETS/packages/index.html"
+  cp "$SITE_DIR/packages.css" "$SITE_DIR/benchmark.css" "$SITE_DIR/changelog.css" "$SITE_DIR/examples.css" "$SITE_DIR/tools-live.css" "$SITE_DIR/graphics.css" "$CF_ASSETS/"
   mkdir -p "$CF_ASSETS/assets"
   cp -R "$SITE_DIR/assets/." "$CF_ASSETS/assets/"
   cp "$SITE_DIR/benchmark/index.html" "$CF_ASSETS/benchmark/index.html"

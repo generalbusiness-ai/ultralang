@@ -342,13 +342,13 @@ EOF
 
 # Verify install.sh CLI flag handling (compiler-only + RFD0039 setup flags + fail-closed errors)
 HELP_OUT="$(sh "$INSTALLER" --help)"
-for flag in --version --prefix --install-dir --libc --repo --archive --sha256sums --no-std --offline --std-archive --cache-dir --proxy; do
+for flag in --quiet --verbose --version --prefix --install-dir --libc --repo --archive --sha256sums --no-std --offline --std-archive --cache-dir --proxy; do
   printf '%s\n' "$HELP_OUT" | grep -F -- "$flag" >/dev/null || {
     printf 'error: install.sh --help missing %s\n' "$flag" >&2
     exit 1
   }
 done
-for bad_args in "--version" "--prefix" "--unknown-flag" "--version v0.89.bad" "--libc invalid" "--offline" "--std-archive"; do
+for bad_args in "--prefix --no-std" "--version" "--prefix" "--unknown-flag" "--version v0.89.bad" "--libc invalid" "--offline" "--std-archive"; do
   # shellcheck disable=SC2086
   if sh "$INSTALLER" $bad_args >/dev/null 2>&1; then
     printf 'error: install.sh failed to reject invalid args: %s\n' "$bad_args" >&2
@@ -401,21 +401,70 @@ BASE_ENV="$(ULTRA_VERSION=v0.89 sh "${TMP_WORK}/install_probe.sh")"
   printf 'error: ULTRA_VERSION=v0.89 back-compat resolved unexpected URL: %s\n' "$BASE_ENV" >&2
   exit 1
 }
-# Ensure install.sh has zero ULTRA_LIB_PATH or --default-lib-dir references
-if grep -E 'ULTRA_LIB_PATH|--default-lib-dir' "$INSTALLER" >/dev/null 2>&1; then
-  printf 'error: install.sh must not reference ULTRA_LIB_PATH or --default-lib-dir\n' >&2
+# The only library path references permitted are in the optional shell
+# activation files emitted for old releases. Compiler-only installs must
+# still consist of unmodified native binaries and no activation script.
+if sed "/^  cat <<'ACTIVATE'$/,/^ACTIVATE$/d" "$INSTALLER" | grep -F ULTRA_LIB_PATH >/dev/null ||
+   grep -F -- '--default-lib-dir' "$INSTALLER" >/dev/null ||
+   grep -F ULTRA_LIB_PATH "$TMP_WORK/install.log" "$TMP_WORK/install_off.log" >/dev/null; then
+  printf 'error: install.sh must keep native tools free of library path overrides\n' >&2
   exit 1
 fi
+for bin in ultra ultrac; do
+  [ "$(sha256_file "$PREFIX_BIN/$bin")" = "$(sha256_file "$TMP_WORK/prefix2/bin/$bin")" ] || exit 1
+done
+
+# Recreate the layout in the v0.89 archive with the current verified tools.
+# A space and an apostrophe exercise the exact activation command shown.
+legacy="$TMP_WORK/Lee's Ultra"
+fixture="$TMP_WORK/bundled"
+mkdir -p "$fixture/bin" "$fixture/share/ultralang/lib/std"
+cp "$PREFIX_BIN/ultra" "$PREFIX_BIN/ultrac" "$fixture/bin/"
+cp "$REPO_ROOT/lib/std/math.ultra" "$fixture/share/ultralang/lib/std/"
+tar -czf "$TMP_WORK/bundled.tar.gz" -C "$fixture" bin share
+printf '%s  bundled.tar.gz\n' "$(sha256_file "$TMP_WORK/bundled.tar.gz")" > "$TMP_WORK/bundled.sums"
+legacy_install() {
+  SHELL=/bin/sh sh "$INSTALLER" --offline --archive "$TMP_WORK/bundled.tar.gz" \
+    --sha256sums "$TMP_WORK/bundled.sums" "$@"
+}
+legacy_install --prefix "$legacy" > "$TMP_WORK/bundled.out"
+legacy_install --prefix "$legacy" > "$TMP_WORK/again.out"
+legacy_install --prefix "$TMP_WORK/skipped" --no-std > "$TMP_WORK/skipped.out"
+[ ! -d "$TMP_WORK/skipped/share" ] || exit 1
+[ "$(sha256_file "$TMP_WORK/bundled.out")" = "$(sha256_file "$TMP_WORK/again.out")" ] || exit 1
+for bin in ultra ultrac; do
+  [ "$(sha256_file "$legacy/bin/$bin")" = "$(sha256_file "$PREFIX_BIN/$bin")" ] || exit 1
+done
+activation="$(find "$legacy/share" -name activate -type f)"
+[ -f "$activation" ] || exit 1
+(
+  export ULTRA_LIB_PATH="$TMP_WORK/project-lib"
+  . "$activation"
+  . "$activation"
+  [ "$(command -v ultra)" = "$legacy/bin/ultra" ]
+  [ "$(command -v ultrac)" = "$legacy/bin/ultrac" ]
+  [ "$(printenv ULTRA_LIB_PATH)" = "$TMP_WORK/project-lib:$(dirname "$activation")/lib" ]
+  [ -f "$(dirname "$activation")/lib/std/math.ultra" ]
+)
+printf 'invalid  bundled.tar.gz\n' > "$TMP_WORK/bundled.sums"
+if legacy_install --prefix "$TMP_WORK/unverified" >"$TMP_WORK/rejected.out" 2>&1; then
+  printf 'error: install.sh accepted a mismatched archive\n' >&2
+  exit 1
+fi
+[ ! -d "$TMP_WORK/unverified" ] || exit 1
+grep -F "SHA-256 verification failed" "$TMP_WORK/rejected.out" >/dev/null
+
 # Verify install.ps1 exposes PowerShell parameter flags with CmdletBinding fail-closed parsing & zero wrappers
 PS1_INSTALLER="$(dirname "$INSTALLER")/install.ps1"
-for tok in '[CmdletBinding()]' '[string]$Version' '[string]$Prefix' '[string]$InstallDir' '[string]$Repo' '[string]$Archive' '[switch]$NoStd' '[switch]$Offline' '[string]$StdArchive' '[string]$CacheDir' '[string]$Proxy' '[switch]$NoModifyPath'; do
+for tok in '[CmdletBinding()]' '[string]$Version' '[string]$Prefix' '[string]$InstallDir' '[string]$Repo' '[string]$Archive' '[string]$Sha256Sums' '[switch]$Quiet' '[switch]$NoStd' '[switch]$Offline' '[string]$StdArchive' '[string]$CacheDir' '[string]$Proxy' '[switch]$NoModifyPath'; do
   grep -F -- "$tok" "$PS1_INSTALLER" >/dev/null || {
     printf 'error: install.ps1 missing required parameter token: %s\n' "$tok" >&2
     exit 1
   }
 done
-if grep -E 'ULTRA_LIB_PATH|--default-lib-dir' "$PS1_INSTALLER" >/dev/null 2>&1; then
-  printf 'error: install.ps1 must not reference ULTRA_LIB_PATH or --default-lib-dir\n' >&2
+if sed '/^  \$commands = @($/,/^  )$/d' "$PS1_INSTALLER" | grep -F ULTRA_LIB_PATH >/dev/null ||
+   grep -F -- '--default-lib-dir' "$PS1_INSTALLER" >/dev/null; then
+  printf 'error: install.ps1 must keep native tools free of library path overrides\n' >&2
   exit 1
 fi
 

@@ -3,8 +3,9 @@ set -euo pipefail
 
 # Build and deploy `sites/ultra-pkg-proxy/` via the `cf` CLI (never CLOUDFLARE_API_TOKEN).
 #
+# --mode catalog selects the isolated read-only /pkg/catalog Worker.
 # Usage:
-#   bash sites/ultra-pkg-proxy/deploy.sh [--profile personal] [--mode staging|production] [--engine ultra|js] [--ultrac <path>] [--dry-run]
+#   bash sites/ultra-pkg-proxy/deploy.sh [--profile personal] [--mode staging|production|catalog] [--engine ultra|js] [--ultrac <path>] [--dry-run]
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROFILE="personal"
@@ -21,7 +22,7 @@ while [[ $# -gt 0 ]]; do
     --ultrac) ULTRAC_BIN="$2"; shift 2 ;;
     --dry-run) DRY_RUN="--dry-run"; shift ;;
     -h|--help)
-      printf 'Usage: %s [--profile <name>] [--mode staging|production] [--engine ultra|js] [--ultrac <path>] [--dry-run]\n' "$0"
+      printf 'Usage: %s [--profile <name>] [--mode staging|production|catalog] [--engine ultra|js] [--ultrac <path>] [--dry-run]\n' "$0"
       exit 0
       ;;
     *)

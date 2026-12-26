@@ -104,7 +104,7 @@ function setCommands({ ex, json, call }) {
     link.textContent = selected ? 'PowerShell script' : 'shell script'
   }
   os.forEach((b, i) => { b.onclick = () => selectOs(i) })
-  selectOs(0)
+  selectOs(/Win/i.test(navigator.userAgentData?.platform || navigator.platform) ? 1 : 0)
   const menu = $('target-menu')
   for (let i = 0; i < 10; ++i) menu.add(new Option(json(ex.app_target_json, BigInt(i)).title, i))
   menu.onchange = () => {

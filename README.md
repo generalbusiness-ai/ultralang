@@ -152,14 +152,18 @@ Numbers below come from the audited Mac Studio benchmark suite at `c84c86e` (122
 ### Quick install (prebuilt releases)
 
 ```sh
-# macOS & Linux — installs the compiler-only `ultra` binary and runs `ultra setup` for the pinned `std` package
+# macOS and Linux
 curl -fsSL https://ultra.leostera.dev/install.sh | sh
 
 # Windows (x86_64 / arm64) PowerShell
 irm https://ultra.leostera.dev/install.ps1 | iex
 ```
 
-Both installers verify `SHA256SUMS.txt` and bootstrap the hash-pinned `std` package into the user package cache (`~/.cache/ultra/pkg` on Linux/macOS, `%LOCALAPPDATA%\ultra\cache\pkg` on Windows; skip with `--no-std` / `-NoStd` or `--offline`). Inside a repository checkout, workspace `./lib/` resolves automatically with zero network access (override with `--lib-dir`).
+Follow the activation command printed by the installer, then run `ultra version` and `ultra --help`. The installer checks the archive against `SHA256SUMS.txt`. Releases such as v0.89 include the library in the download. For these releases, source the printed activation file in each new shell or add that line to your shell profile. Compiler-only releases with `ultra setup` fetch the pinned library separately.
+
+To skip library installation, pass `--no-std` or `-NoStd`. Inside the Ultra repository, the tools find the workspace library automatically. Use `--lib-dir` to select another one.
+
+[Browse packages and modules](https://ultra.leostera.dev/packages/) to see which libraries come with Ultra, which require a source checkout and which have public versions. Builds from main also support `ultra help <command>`, for example `ultra help build`.
 
 ### Bootstrapping from source
 

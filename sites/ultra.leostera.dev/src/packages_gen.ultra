@@ -1,0 +1,239 @@
+// Build an offline directory from the same manifests accepted by the CLI.
+// Network discovery is optional. A failed request never hides local entries.
+use pkg/manifest
+use web/html
+use ./shell
+
+struct Catalog
+  packages: Map<str, bytes>
+  modules: Map<str, bytes>
+end
+
+fn _catalog () -> Catalog effects(alloc)
+  c = alloc Catalog
+  c.packages = map_new<str, bytes>
+  c.modules = map_new<str, bytes>
+  return c
+
+fn _text (out:bytes, s:str) effects(alloc,trap)
+  html_escape_ptr out s.ptr s.len
+
+fn _slot (out:bytes, s:str) effects(alloc,trap)
+  html_push out "<span>"
+  _text out s
+  html_push out "</span>"
+
+fn _icon (out:bytes, name:str) effects(alloc,trap)
+  html_push out "<svg aria-hidden=\"true\" class=\"pkg-icon\" viewBox=\"0 0 32 32\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linejoin=\"round\" stroke-linecap=\"round\">"
+  if name == "std"
+    html_push out "<path d=\"M3 9 16 3l13 6-13 6zM3 16l13 6 13-6M3 23l13 6 13-6\"/>"
+  elif name == "ultralang/UltraStudio"
+    html_push out "<rect x=\"3\" y=\"5\" width=\"26\" height=\"22\" rx=\"2\"/><path d=\"M3 10h26M3 22h26M12 5v5M20 5v5M12 22v5M20 22v5M14 13l5 3-5 3z\"/>"
+  elif name == "ultralang/cf"
+    html_push out "<path d=\"M8 23a6 6 0 0 1 0-12 9 9 0 0 1 17 1 5.6 5.6 0 0 1 0 11h-4M13 13l-3 5 6 0-3 8 10-12h-6l2-4\"/>"
+  else
+    html_push out "<path d=\"M16 2 29 9v14l-13 7-13-7V9zM3 9l13 7 13-7M16 16v14M9.5 5.5l13 7V20\"/>"
+  end
+  html_push out "</svg>"
+
+fn _summary (out:bytes, title:str, ver:str, description:str, origin:str, target:str) effects(alloc,trap)
+  html_push out "<summary>"
+  _icon out title
+  html_push out "<span class=\"identity\"><span class=\"pkg-title\">"
+  _text out title
+  if ver.len
+    html_push out " <small>"
+    if ver[0] != 'v'; html_push out "v"; end
+    _text out ver
+    html_push out "</small>"
+  end
+  html_push out "</span><span class=\"summary\">"
+  _text out description
+  html_push out "</span></span>"
+  _slot out origin
+  _slot out target
+  html_push out "<i aria-hidden=\"true\"></i></summary>"
+
+fn _snippet (out:bytes, label:str, example:str) effects(alloc,trap)
+  html_push out "<div class=\"pkg-sample\"><span>"
+  _text out label
+  html_push out "</span><div><code>"
+  _text out example
+  html_push out "</code><button type=\"button\" hidden class=\"pkg-copy\">Copy</button></div></div>"
+
+fn _package (out:bytes, m:PkgManifest, repo:str, folder:str, app) effects(alloc,trap)
+  name = m.name.ptr[0..m.name.len]
+  standard = name == "std"
+  html_push out "<details class=\"pkg-entry\" data-path=\""
+  _text out name
+  html_push out "\" data-origin=\""
+  origin = if standard then "Bundled" else "Workspace" end
+  _text out origin
+  html_push out "\">"
+  ver = m.version.ptr[0..m.version.len]
+  target = bytes_new 32
+  for i in 0..m.targets.len
+    t = m.targets[i]
+    if i; bytes_push target ", "; end
+    if t.ptr[0..t.len] == "all"; bytes_push target "All targets"; else; bytes_push target t; end
+  end
+  if !target.len; bytes_push target "All targets"; end
+  _summary out name ver m.description.ptr[0..m.description.len] origin target.ptr[0..target.len]
+  html_push out "<div class=\"pkg-body\"><div>"
+  if standard
+    _snippet out "Import a module" "use std/math"
+  elif app
+    cmd = fmt "ultra build {repo} -o {folder}"
+    _snippet out "Build from the repository root" cmd.ptr[0..cmd.len]
+  else
+    cmd = fmt "use {folder}"
+    _snippet out "Import in the Ultra repository" cmd.ptr[0..cmd.len]
+  end
+  html_push out "<div class=\"pkg-links\"><a href=\"https://github.com/leostera/ultralang/tree/main/"
+  _text out repo
+  html_push out "\">Source ↗</a>"
+  if standard
+    html_push out "<a href=\"/#install\">Install Ultra</a>"
+  else
+    html_push out "<a href=\"https://github.com/leostera/ultralang/blob/main/"
+    _text out repo
+    html_push out "/ultra.json\">Manifest ↗</a>"
+  end
+  html_push out "</div></div><dl>"
+  if standard
+    html_push out "<dt>Available with</dt><dd>Ultra toolchain</dd>"
+  elif m.ultra_range.len
+    html_push out "<dt>Requires Ultra</dt><dd>"
+    html_escape out m.ultra_range
+    html_push out "</dd>"
+  end
+  if m.req_mods.len
+    html_push out "<dt>Dependencies</dt><dd>"
+    for i in 0..m.req_mods.len
+      dep = m.req_mods[i]
+      html_push out "<a href=\"/packages/?package="
+      html_escape out dep
+      html_push out "\">"
+      html_escape out dep
+      html_push out "</a> "
+      html_escape out m.req_vers[i]
+      html_push out "<br>"
+    end
+    html_push out "</dd>"
+  end
+  html_push out "</dl></div></details>"
+
+fn _public_segment (s:str) effects(read)
+  if !s.len || s[0] == '_' || s[0] == '.'; return 0; end
+  for i in 0..s.len
+    b = s[i]
+    if (b < 'A' || b > 'Z') && (b < 'a' || b > 'z') && (b < '0' || b > '9') && b != '_'; return 0; end
+  end
+  return 1
+
+// Never follow links. Collect only importable paths, excluding tests and
+// the compiler's internal implementation directories.
+fn _walk (c:Catalog, folder:str, prefix:str, depth) effects(io,trap)
+  entries = dir_list_typed folder
+  if entries == 0; return 0; end
+  start = 0
+  for i in 0..entries.len
+    if entries[i] != '\n'; continue; end
+    kind = entries[start]
+    leaf = entries.ptr[start+2..i]
+    start = i+1
+    path = fmt "{folder}/{leaf}"
+    disk = path.ptr[0..path.len]
+    if kind == 'd' && (_public_segment leaf)
+      if leaf == "tests" || leaf == "test" || leaf == "fixtures"; continue; end
+      if !depth && (leaf == "cli" || leaf == "compiler"); continue; end
+      manifest = fmt "{disk}/ultra.json"
+      if !depth && (path_stat manifest.ptr[0..manifest.len]) >= 0
+        m = pkg_manifest_read manifest
+        if !m.ok
+          println m.err
+          return 0
+        end
+        name = m.name.ptr[0..m.name.len]
+        if map_has c.packages name; return 0; end
+        page = bytes_new 1500
+        app = fmt "{disk}/main.ultra"
+        _package page m disk leaf ((path_stat app.ptr[0..app.len]) >= 0)
+        c.packages[name] = page
+      end
+      base = fmt "{prefix}{leaf}/"
+      if !(_walk c disk base.ptr[0..base.len] (depth+1)); return 0; end
+    elif kind == 'f' && leaf.len > 6 && leaf[leaf.len-6..] == ".ultra"
+      part = leaf[..leaf.len-6]
+      if !(_public_segment part) || part == "main" || part == "tests" || part == "test"; continue; end
+      if part.len > 5 && part[part.len-5..] == "_test"; continue; end
+      if part == "lib" && !prefix.len; continue; end
+      mod = if part == "lib" then fmt "{prefix[..prefix.len-1]}" else fmt "{prefix}{part}" end
+      c.modules[mod.ptr[0..mod.len]] = path
+    end
+  end
+  return 1
+
+fn _packages_page (out:bytes, c:Catalog) effects(alloc,trap)
+  head = bytes_new 512
+  site_head head
+  html_push head "<link rel=\"stylesheet\" href=\"/packages.css\"><link rel=\"canonical\" href=\"https://ultra.leostera.dev/packages/\"><meta name=\"description\" content=\"Search Ultra packages, explore modules and copy imports for your project.\">"
+  body = bytes_new 32768
+  site_nav body 4
+  html_push body "<main class=\"container registry\" id=\"top\"><section class=\"pkg-hero\"><div><h1>Packages</h1><p>Find libraries and tools for your Ultra projects.</p></div><canvas id=\"parcel\" aria-hidden=\"true\"></canvas></section>"
+  html_push body "<div class=\"pkg-tools\" hidden><label class=\"pkg-search\"><svg viewBox=\"0 0 24 24\" width=\"22\" height=\"22\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" aria-hidden=\"true\"><circle cx=\"10\" cy=\"10\" r=\"7\"/><path d=\"M15 15l6 6\"/></svg><input id=\"pkg-query\" type=\"search\" aria-label=\"Search packages and modules\" placeholder=\"Search packages and modules\" autocomplete=\"off\" spellcheck=\"false\"><kbd>/</kbd></label></div>"
+  html_push body "<div class=\"pkg-tabs\" hidden><button data-view=\"packages\" aria-pressed=\"true\">Packages <span></span></button><button data-view=\"modules\" aria-pressed=\"false\">Modules <span></span></button><label class=\"pkg-source\"><select aria-label=\"Package source\"><option value=\"\">All sources</option><option>Bundled</option><option>Workspace</option><option>Registry</option></select></label></div>"
+  html_push body "<div id=\"pkg-alert\" role=\"status\" hidden></div><div id=\"pkg-count\" class=\"a11y\" aria-live=\"polite\"></div>"
+  html_push body "<section id=\"packages\" aria-label=\"Packages\"><div class=\"pkg-heading\" aria-hidden=\"true\"><span>Package</span><span>Source</span><span>Target</span></div>"
+  map_sort c.packages
+  map_sort c.modules
+  for id, page in c.packages
+    bytes_push body page
+  end
+  html_push body "</section><section id=\"modules\" aria-label=\"Modules in the Ultra repository\" hidden><p>Modules in the current Ultra source tree. Choose a path to copy its import.</p><div id=\"module-list\">"
+  for name, file in c.modules
+    html_push body "<div class=\"mod-row\"><code>use "
+    _text body name
+    html_push body "</code><a href=\"https://github.com/leostera/ultralang/blob/main/"
+    html_escape body file
+    html_push body "\">Source ↗</a></div>"
+  end
+  html_push body "</div></section><div id=\"pkg-empty\" hidden><h2>No matches</h2><button>Clear filters</button></div>"
+  html_push body "<aside class=\"pkg-help\"><h2>Where do packages come from?</h2><p>Bundled code ships with Ultra. Workspace packages live in the <a href=\"https://github.com/leostera/ultralang/tree/main/pkg\">source tree</a>. The registry lists public packages with a valid <code>ultra.json</code> that the package service has indexed.</p></aside></main>"
+  site_footer body
+  html_push body "<script type=\"module\" src=\"/assets/packages.js\"></script>"
+  html_doc out (fmt "Packages · UltraLang") head body
+  bytes_push_u8 out 10
+  return out.len
+
+fn main () effects(io,trap)
+  if arg_count != 1; println "Run packages_gen OUTPUT from the repository root."; return 1; end
+  c = _catalog
+  seed = file_read "bootstrap/seed.json"
+  if seed == 0; return 1; end
+  doc = json_parse seed.ptr seed.len
+  if !(json_ok doc); return 1; end
+  version = bytes_new 32
+  if !(json_as_str doc (json_get doc (json_root doc) "release" 7) version); return 1; end
+  std = alloc PkgManifest
+  std.name = fmt "std"
+  std.version = version
+  std.description = fmt "Math, text, collections and I/O for everyday Ultra programs."
+  std.targets = vec_new 1
+  std.req_mods = vec_new 1
+  entry = bytes_new 1500
+  _package entry std "lib" "" 0
+  c.packages["std"] = entry
+  if !(_walk c "lib" "" 0) || !(_walk c "pkg" "" 0); return 1; end
+  out = bytes_new 65536
+  _packages_page out c
+  return (file_write (arg 0) (arg_len 0) out.ptr out.len) != 0
+
+test directory_escapes_package_text
+  out = bytes_new 512
+  _summary out "example" "1.0" "<script>&" "Registry" "wasm"
+  assert (mem_find out.ptr out.len "&lt;script&gt;&amp;" 19) >= 0
+  assert (mem_find out.ptr out.len "<script>" 8) < 0
+  assert _public_segment "UltraEngine"
+  assert !(_public_segment "../notes")
+end

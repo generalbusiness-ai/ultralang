@@ -98,6 +98,13 @@ export const ALLOWLIST = [
   // --- sites/ultra.leostera.dev/install.sh (POSIX installer) ---
   {
     file: "sites/ultra.leostera.dev/install.sh",
+    name: "ULTRA_LIB_PATH",
+    status: "ok",
+    flag: "--no-std",
+    note: "Only legacy bundle activation preserves a preconfigured search path. --no-std skips it.",
+  },
+  {
+    file: "sites/ultra.leostera.dev/install.sh",
     name: "ULTRA_REPO",
     status: "ok",
     flag: "--repo <owner/name>",
@@ -140,6 +147,13 @@ export const ALLOWLIST = [
   },
 
   // --- sites/ultra.leostera.dev/install.ps1 (Windows PowerShell installer) ---
+  {
+    file: "sites/ultra.leostera.dev/install.ps1",
+    name: "ULTRA_LIB_PATH",
+    status: "ok",
+    flag: "-NoStd",
+    note: "Only legacy bundle activation preserves a preconfigured search path. -NoStd skips it.",
+  },
   {
     file: "sites/ultra.leostera.dev/install.ps1",
     name: "ULTRA_REPO",

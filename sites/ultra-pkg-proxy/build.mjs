@@ -8,7 +8,7 @@
 //   --engine js (fallback): bundles the zero-dependency 5-module ESM JS worker.
 //
 // Usage:
-//   node sites/ultra-pkg-proxy/build.mjs [--mode production|staging] [--engine ultra|js] [--ultrac <path>] [--lib-dir <dir>]
+//   node sites/ultra-pkg-proxy/build.mjs [--mode production|staging|catalog] [--engine ultra|js] [--ultrac <path>] [--lib-dir <dir>]
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -40,7 +40,7 @@ for (let i = 0; i < args.length; i++) {
   } else if (args[i] === "--lib-dir" && args[i + 1]) {
     libDir = args[++i];
   } else if (args[i] === "--help" || args[i] === "-h") {
-    console.log("Usage: node build.mjs [--mode production|staging] [--engine ultra|js] [--ultrac <path>] [--lib-dir <dir>]");
+    console.log("Usage: node build.mjs [--mode production|staging|catalog] [--engine ultra|js] [--ultrac <path>] [--lib-dir <dir>]");
     process.exit(0);
   } else {
     console.error(`build.mjs: unknown argument '${args[i]}'`);
@@ -48,7 +48,8 @@ for (let i = 0; i < args.length; i++) {
   }
 }
 
-if (mode !== "production" && mode !== "staging") {
+const isCatalog = mode === "catalog";
+if (mode !== "production" && mode !== "staging" && !isCatalog) {
   console.error(`build.mjs: invalid --mode '${mode}' (expected production or staging)`);
   process.exit(2);
 }
@@ -57,11 +58,15 @@ if (engine !== "ultra" && engine !== "js") {
   process.exit(2);
 }
 
+if (isCatalog && engine !== "ultra") {
+  console.error("The isolated catalog requires --engine ultra.");
+  process.exit(2);
+}
 const isStaging = mode === "staging";
 fs.rmSync(OUT_V1, { recursive: true, force: true });
 fs.mkdirSync(BUNDLE_DIR, { recursive: true });
 
-const WASM_EXPORTS = [
+const WASM_EXPORTS = isCatalog ? "catalog_input,catalog_run,catalog_size" : [
   "wasm_in_ptr",
   "wasm_meta",
   "wasm_parse_route",
@@ -75,7 +80,8 @@ const WASM_EXPORTS = [
 ].join(",");
 
 if (engine === "ultra") {
-  const wasmOut = path.join(BUNDLE_DIR, "proxy_core.wasm");
+  const wasmName = isCatalog ? "catalog.wasm" : "proxy_core.wasm";
+  const wasmOut = path.join(BUNDLE_DIR, wasmName);
   execFileSync(
     ultracBin,
     [
@@ -87,7 +93,7 @@ if (engine === "ultra") {
       "--wasm-exports",
       WASM_EXPORTS,
       "--deny-legacy-ptrs",
-      path.join(SRC_DIR, "ultra/worker_core.ultra"),
+      path.join(SRC_DIR, isCatalog ? "ultra/catalog.ultra" : "ultra/worker_core.ultra"),
       "--lib-dir",
       libDir,
       "-o",
@@ -99,11 +105,11 @@ if (engine === "ultra") {
   // Validate zero-import Wasm module
   const wasmBytes = fs.readFileSync(wasmOut);
   if (!WebAssembly.validate(wasmBytes)) {
-    throw new Error("proxy_core.wasm failed WebAssembly.validate");
+    throw new Error(wasmName + " failed WebAssembly.validate");
   }
   const imps = WebAssembly.Module.imports(new WebAssembly.Module(wasmBytes));
   if (imps.length !== 0) {
-    throw new Error(`proxy_core.wasm must have zero host imports (found ${imps.length})`);
+    throw new Error(`${wasmName} must have zero host imports (found ${imps.length})`);
   }
 
   // Emit v1/config.json & worker.config.json via pure-Ultra `emit_bundle.ultra` (`use cf/bundle`)
@@ -123,13 +129,15 @@ if (engine === "ultra") {
       ],
       { stdio: "inherit" },
     );
-    execFileSync(tmpBin, ["--mode", mode, "--out", OUT_ROOT], { stdio: "inherit" });
+    const emit = ["--mode", mode, "--out", OUT_ROOT];
+    if (process.env.RUN_NATIVE) emit.unshift(tmpBin);
+    execFileSync(process.env.RUN_NATIVE || tmpBin, emit, { stdio: "inherit" });
   } finally {
     fs.rmSync(tmpBin, { force: true });
   }
 
   // Copy thin async Workers I/O shim (strip blank lines, leading indent, comments)
-  const shimSrc = path.join(SRC_DIR, "worker_ultra.mjs");
+  const shimSrc = path.join(SRC_DIR, isCatalog ? "catalog.mjs" : "worker_ultra.mjs");
   const shimDst = path.join(BUNDLE_DIR, "index.mjs");
   const compactShim = fs
     .readFileSync(shimSrc, "utf8")
@@ -142,7 +150,7 @@ if (engine === "ultra") {
   const shimSize = fs.statSync(shimDst).size;
   const totalBytes = wasmBytes.byteLength + shimSize;
   console.log(
-    `Built ultra-pkg-proxy (${mode}, engine=ultra) -> .cloudflare/output/v1 (proxy_core.wasm=${wasmBytes.byteLength} B + index.mjs=${shimSize} B, total=${totalBytes} B)`,
+    `Built ${isCatalog ? "ultra-pkg-catalog" : "ultra-pkg-proxy"} (${mode}, engine=ultra) -> .cloudflare/output/v1 (${wasmName}=${wasmBytes.byteLength} B + index.mjs=${shimSize} B, total=${totalBytes} B)`,
   );
 } else {
   const MODULES = ["index.mjs", "encoding.mjs", "ssrf.mjs", "archive.mjs", "origin.mjs"];
