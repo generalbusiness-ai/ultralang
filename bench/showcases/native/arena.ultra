@@ -1,4 +1,5 @@
 use ./present
+use ./sound
 
 // Both games use the same fixed tick clock. Controls are sampled in
 // logical points, independent of letterboxing and Retina backing scale.
@@ -8,6 +9,10 @@ const ARENA_KEY_R = 15
 
 struct Arena
   capture: CombatCapture
+  sound: GameSound
+  frame: i64
+  prepare: i64
+  skip: i64
   display: GameDisplay
   bitmap: i64
   started: i64
@@ -15,6 +20,9 @@ struct Arena
   ticks: i64
   frames: i64
   submit_ns: i64
+  first_control: i64
+  control_us: i64
+  control_history: i64
   left: i64
   top: i64
   width: i64
@@ -49,14 +57,26 @@ fn arena_fit (a:Arena, width, height) effects(write)
   a.left = (width-a.width)/2
   a.top = (space-a.height)/2
 
-fn arena_open (c:CombatCapture, title:str, hint:str) -> Arena effects(io)
+fn arena_open (c:CombatCapture, title:str, hint:str, vesper) -> Arena effects(io,trap)
   a = alloc Arena
   a.capture = c
-  if !c.live; return a; end
+  a.prepare = 1
+  a.status = bytes_new 128
+  if !c.live
+    if c.opening && (c.movie_requested || c.profile)
+      a.sound = game_sound 0 vesper
+      if a.sound == 0; return 0; end
+      if c.movie_requested; c.soundtrack = bytes_new (GAME_SOUND_BYTES*c.count); end
+    end
+    return a
+  end
   setup = clock_ns
   a.hint = if c.replay then "R  Restart      Esc  Quit" else hint end
-  a.status = bytes_new 128
-  if c.replay; bytes_push a.status "REPLAY"; end
+  if c.opening
+    bytes_push a.status title
+  elif c.replay
+    bytes_push a.status "REPLAY"
+  end
   h = c.host
   p = h.platform
   v = c.view
@@ -72,10 +92,13 @@ fn arena_open (c:CombatCapture, title:str, hint:str) -> Arena effects(io)
     a.bitmap = ffi_call(p.fn_cg_bmp_create, v.pixels, v.width, v.height, 8, 4*v.width, p.cg_colorspace, 0x4001)
     if !a.bitmap; return 0; end
   end
+  if c.opening || !c.replay; a.sound = game_sound h vesper; end
+  if a.sound != 0 && !(studio_mixer_start a.sound.mixer); println "Audio output unavailable"; end
   // Process the initial window layout before starting the game clock.
   studio_poll h 0
   arena_fit a h.width h.height
   if a.display != 0 && (!(_arena_controls a) || !(game_display_start a.display c))
+    if a.sound != 0; game_sound_close a.sound; end
     game_display_close a.display v.ctx
     return 0
   end
@@ -88,8 +111,9 @@ fn arena_open (c:CombatCapture, title:str, hint:str) -> Arena effects(io)
 
 fn arena_close (a:Arena) effects(io)
   if a == 0; return 0; end
-  if !a.capture.live; return 1; end
   elapsed = ((clock_ns)-a.started)/1000
+  if a.sound != 0; game_sound_close a.sound; end
+  if !a.capture.live; return 1; end
   ok = 1
   if a.display != 0
     ok = game_display_close a.display a.capture.view.ctx
@@ -104,6 +128,12 @@ fn arena_close (a:Arena) effects(io)
     setup = a.setup_us
     drain = ((clock_ns)-a.started)/1000-elapsed
     println "Simulation ticks {ticks}, submitted {frames}, elapsed us {elapsed}, display setup us {setup}, drain us {drain}"
+    if a.first_control
+      index = a.first_control-1
+      when = a.control_us
+      history = a.control_history
+      println "First control at tick {index}, elapsed us {when}, adjacent camera history {history}"
+    end
     if a.display != 0
       d = a.display
       completed = d.completed
@@ -149,6 +179,7 @@ fn arena_event (a:Arena, e:UiEvent) effects(write,trap)
       a.held = a.held | key
       a.pressed = a.pressed | key
       if e.key == ARENA_KEY_R; a.restart = 1; end
+      if e.key == UI_KEY_RETURN && (arena_directed a) && !a.capture.replay; a.skip = 1; end
     end
   elif e.kind == UI_EVT_MOUSE_UP && e.button == UI_BTN_LEFT
     a.down = 0
@@ -209,6 +240,7 @@ fn _arena_controls (a:Arena) effects(io)
     studio_text_buf h 16 y 12 STUDIO_MONO 0xffc784 (ptr_cast(u8,bytes_as_ptr a.status)) a.status.len
   end
   hint:str = if h.width >= 855 && !a.finished then a.hint else "R  Restart      Esc  Quit" end
+  if (arena_directed a) && !a.capture.replay; hint = "Return  Skip      Esc  Quit"; end
   if h.width >= 530
     x = h.width-16-(studio_measure h 12 STUDIO_REGULAR hint)
     if x > 32+8*a.status.len
@@ -227,15 +259,52 @@ fn _present (a:Arena) effects(io)
   deadline = a.last*1000000-a.debt*1000000/60+25000000
   return game_display_draw a.display a.capture deadline
 
+// The absolute frame drives the shutter and the movie. The game sees
+// tick zero on its first sample, including after a skip or a restart.
+fn arena_frame (a:Arena) effects(read)
+  return if a.capture.opening then a.frame else a.tick end
+
+fn arena_directed (a:Arena) effects(read)
+  return a.capture != 0 && a.capture.opening && (take_game_tick a.frame OPENING_TICKS) < 0
+
+fn _arena_resume (a:Arena) effects(write)
+  if a.restart; a.prepare = 1; end
+  a.frame = if a.capture.opening && !a.capture.replay then OPENING_TICKS else 0 end
+  a.tick = 0
+  a.restart = 0
+  a.skip = 0
+  a.finished = 0
+  a.won = 0
+  a.walking = 0
+  a.click = 0
+  a.down = 0
+  a.pressed = 0
+  a.capture.valid = 0
+  return 1
+
+fn arena_prepare (a:Arena) effects(io)
+  c = a.capture
+  frame = arena_frame a
+  if (combat_profile_tick c frame) != frame
+    a.frame = 0
+    a.tick = 0
+    c.valid = 0
+    a.prepare = 1
+  end
+  setup = a.prepare
+  a.prepare = 0
+  if c.profile; c.begin = clock_ns; end
+  return setup
+
 // A tick costs 1000 units and each millisecond accrues 60. Retain the
 // fraction across frames but never replay more than five stale inputs.
 fn arena_next (a:Arena) effects(io,trap)
   c = a.capture
-  if !c.live; return a.tick < c.count; end
+  if !c.live; return (arena_frame a) < c.count; end
   h = c.host
   while !h.closed
     if !a.finished && a.debt >= 1000; return 1; end
-    if a.dirty && a.tick
+    if a.dirty && a.ticks
       // Resizing a composited window repositions the last drawable.
       // Never submit a duplicate game frame to refresh the controls.
       if a.display != 0
@@ -260,6 +329,7 @@ fn arena_next (a:Arena) effects(io,trap)
     // A key or button released in another app never reaches this queue.
     p = h.platform
     if !a.until && !(ffi_call(p.fn_msg_send, h.window.ns_window, a.key_window) & 1)
+      if a.sound != 0; game_sound_pause a.sound; end
       a.held = 0
       a.pressed = 0
       a.click = 0
@@ -267,13 +337,9 @@ fn arena_next (a:Arena) effects(io,trap)
       a.debt = 0
       continue
     end
-    if a.restart
-      a.tick = 0
-      a.restart = 0
-      a.finished = 0
-      a.won = 0
+    if a.restart || a.skip
+      _arena_resume a
       a.debt = 1000
-      a.walking = 0
       a.last = studio_now
     end
   end
@@ -297,10 +363,9 @@ end
 
 fn arena_submit (a:Arena) effects(io,state,trap)
   c = a.capture
-  t = a.tick
-  a.tick += 1
-  if !c.live; return combat_draw c t; end
-  if !a.ticks && a.display != 0
+  t = arena_frame a
+  directed = arena_directed a
+  if c.live && !a.ticks && a.display != 0
     // Pay for first-use GPU residency at startup. The warm-up uses the
     // initial pose offscreen and neither consumes input nor presents a tick.
     copy = c.scene.params
@@ -312,8 +377,27 @@ fn arena_submit (a:Arena) effects(io,state,trap)
     a.last = ready/1000000
     if c.limit_ms; a.until = a.last+c.limit_ms; end
   end
+  if c.live && c.opening && !directed && !a.first_control
+    a.first_control = a.ticks+1
+    a.control_us = ((clock_ns)-a.started)/1000
+    a.control_history = combat_history c.valid c.prior_tick t
+  end
+  if a.sound != 0
+    phase = if directed then t else a.tick end
+    if !(game_sound_tick a.sound directed phase c.view.params); return 0; end
+    if c.soundtrack != 0; bytes_push c.soundtrack a.sound.pcm GAME_SOUND_BYTES; end
+  end
+  if !directed; a.tick += 1; end
+  a.frame += 1
+  if c.profile; c.draw = clock_ns; end
+  if !c.live; return combat_draw c t; end
   a.ticks += 1
-  if c.replay && a.tick == COMBAT_TICKS && !a.finished; a.tick = 0; end
+  if c.replay && a.tick == COMBAT_TICKS
+    a.tick = 0
+    a.frame = 0
+    a.finished = 0
+    a.prepare = 1
+  end
   a.dirty = 0
   a.click = 0
   a.pressed = 0
@@ -365,4 +449,58 @@ test arena_retina_redraw
     studio_close source
     studio_close c.host
   end
+end
+
+test arena_handoff_keeps_held_movement_and_consumes_early_click
+  c = alloc CombatCapture
+  c.live = 1
+  c.opening = 1
+  a = alloc Arena
+  a.capture = c
+  a.debt = 2000
+  a.frame = OPENING_TICKS-1
+  a.ticks = a.frame
+  a.click = 1
+  assert arena_event a (ui_event_key UI_EVT_KEY_DOWN UI_KEY_W 0 0 0)
+  assert arena_directed a
+  assert arena_submit a
+  assert !(arena_directed a)
+  assert_eq a.tick 0
+  assert_eq a.click 0
+  assert_eq (arena_axis a UI_KEY_S UI_KEY_W) 1
+  assert !(arena_prepare a)
+  a.debt = 2000
+  assert arena_submit a
+  assert_eq a.tick 1
+  assert_eq a.frame (OPENING_TICKS+1)
+  assert_eq a.first_control (OPENING_TICKS+1)
+end
+
+test arena_return_skips_and_restart_rebuilds
+  c = alloc CombatCapture
+  c.live = 1
+  c.opening = 1
+  c.valid = 1
+  a = alloc Arena
+  a.capture = c
+  a.frame = 70
+  assert arena_event a (ui_event_key UI_EVT_KEY_DOWN UI_KEY_RETURN 0 0 0)
+  assert a.skip
+  assert _arena_resume a
+  assert !(arena_directed a)
+  assert !(arena_prepare a)
+  assert_eq c.valid 0
+  assert_eq a.frame OPENING_TICKS
+  assert_eq a.tick 0
+  assert !a.pressed
+  a.tick = 19
+  a.finished = 1
+  assert arena_event a (ui_event_key UI_EVT_KEY_DOWN ARENA_KEY_R 0 0 0)
+  assert a.restart
+  assert _arena_resume a
+  assert arena_prepare a
+  assert !(arena_prepare a)
+  assert !(arena_directed a)
+  assert_eq a.tick 0
+  assert !a.finished
 end

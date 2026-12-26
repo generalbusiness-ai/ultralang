@@ -1,0 +1,315 @@
+use ./voices
+use UltraStudio/platform/mixer
+
+// 48 kHz stereo. Capture and device playback use the same voice starts.
+// Capture owns only the current block, which the caller consumes before
+// the next simulation tick.
+const GAME_SOUND_BYTES = 3200
+comptime assert GAME_SOUND_BYTES*60 == 48000*4
+
+struct GameVoice
+  clip: bytes
+  length: i64
+  player: i64
+  cursor: i64
+end
+
+struct GameSound
+  mixer: StudioMixer
+  vesper: i64
+  voices: Vec<GameVoice>
+  pcm: ptr u8
+  mix: ptr i32
+  opening: i64
+  paused: i64
+  closed: i64
+  stride: i64
+  shots: i64
+  ambience: i64
+  duck: i64
+  health: i64
+  flasks: i64
+  x: i64
+  z: i64
+end
+
+fn game_sound_close (s:GameSound) effects(io)
+  if s == 0 || s.closed; return 0; end
+  if s.mixer != 0
+    studio_mixer_close s.mixer
+    s.mixer = 0
+  end
+  for v in s.voices
+    v.player = 0
+    if v.clip != 0; bytes_free v.clip; end
+    v.cursor = -1
+  end
+  s.closed = 1
+  return 1
+
+fn game_sound (h:StudioHost, vesper) -> GameSound effects(io,trap)
+  s = alloc GameSound
+  s.vesper = vesper
+  s.ambience = 1000
+  s.voices = vec_new<GameVoice>
+  if h == 0
+    s.pcm = ptr_cast(u8, buf_alloc GAME_SOUND_BYTES)
+    s.mix = ptr_cast(i32, buf_alloc (GAME_SOUND_BYTES*2))
+  end
+  count = if vesper then FX_SPECIAL else FX_COUNT end
+  for id in 0..count
+    v = alloc GameVoice
+    v.cursor = -1
+    v.clip = game_clip vesper id
+    vec_push s.voices v
+    if v.clip == 0 || !v.clip.len || (v.clip.len % GAME_SOUND_BYTES) != 0
+      game_sound_close s
+      return 0
+    end
+    v.length = v.clip.len
+  end
+  // Permit silent play if the device or any of its voices is unavailable.
+  if h != 0
+    s.mixer = studio_mixer_open h
+    if s.mixer != 0
+      for id in 0..count
+        v = s.voices[id]
+        v.player = studio_mixer_load s.mixer (bytes_as_ptr v.clip) v.clip.len (id == FX_FLOOR)
+        if !v.player
+          studio_mixer_close s.mixer
+          s.mixer = 0
+          break
+        end
+      end
+    end
+    // The device owns its own copy. Only the capture path reads PCM.
+    for v in s.voices
+      bytes_free v.clip
+      v.clip = 0
+    end
+  end
+  return s
+
+fn _transport (s:GameSound, v:GameVoice, command:str) effects(io)
+  if s.mixer == 0; return 0; end
+  return studio_mixer_command s.mixer v.player command
+
+fn game_sound_pause (s:GameSound) effects(io)
+  if s == 0 || s.closed || s.paused; return 0; end
+  for v in s.voices
+    if v.cursor >= 0; _transport s v "pause"; end
+  end
+  s.paused = 1
+  return 1
+
+fn _hush (s:GameSound, id) effects(io)
+  v = s.voices[id]
+  if v.cursor >= 0
+    _transport s v "stop"
+    v.cursor = -1
+  end
+
+fn _play (s:GameSound, id) effects(io)
+  v = s.voices[id]
+  if id >= FX_ATTACK; s.duck = 5; end
+  _transport s v "play"
+  v.cursor = 0
+
+// Consume the same simulation snapshot as the renderer. Damage timers
+// and attack ages are edge signals, so a miss, a hit and a kill have
+// different audio even if the trigger remains held.
+fn _action (s:GameSound, tick, p:ptr i32) effects(io)
+  x = p[3]
+  z = if s.vesper then p[5] else p[4] end
+  if tick && (x != s.x || z != s.z)
+    if !(s.stride%18); _play s (FX_STEP+((s.stride/18)&1)); end
+    s.stride += 1
+  end
+  s.x = x
+  s.z = z
+  if p[8] == 0
+    _play s (FX_ATTACK+(s.shots&3))
+    s.shots += 1
+  end
+  if s.vesper
+    target = p[14]
+    if !p[9] && target >= 0 && target < 4
+      if !p[18+4*target]; _play s FX_DEATH
+      else; _play s (FX_WOUND+(p[6] > 0))
+      end
+    end
+    return 1
+  end
+  if !p[10]; _play s FX_SPECIAL; end
+  if tick && p[5] < s.health; _play s FX_HURT; end
+  if tick && p[21] < s.flasks; _play s FX_HEAL; end
+  s.health = p[5]
+  s.flasks = p[21]
+  // A nova can strike several enemies. Play its impact once per tick.
+  hit = 0
+  for i in 0..(min 7 p[18])
+    k = 24+8*i
+    if p[k+6] != 8; continue; end
+    if !p[k+2]; hit = FX_DEATH; break; end
+    hit = FX_WOUND+(p[k] > x)
+  end
+  if hit; _play s hit; end
+  return 1
+
+// Give strikes and spells a short pocket of space in the rain or wind.
+// A two-tick attack and fifteen-tick release leave the room tail alone.
+fn _advance (s:GameSound) effects(io)
+  level = if s.duck then max 700 (s.ambience-150) else min 1000 (s.ambience+20) end
+  if s.duck; s.duck -= 1; end
+  if level != s.ambience && s.mixer != 0
+    studio_mixer_gain s.mixer s.voices[FX_FLOOR].player level
+  end
+  s.ambience = level
+  if s.pcm != 0; mem_set s.mix 0 (GAME_SOUND_BYTES*2); end
+  for id in 0..s.voices.len
+    v = s.voices[id]
+    if v.cursor < 0; continue; end
+    if s.pcm != 0
+      samples = ptr_cast(i16, bytes_as_ptr v.clip)
+      from = v.cursor/2
+      if id == FX_FLOOR && level < 1000
+        for i in 0..(GAME_SOUND_BYTES/2); s.mix[i] += samples[from+i]*level/1000; end
+      else
+        for i in 0..(GAME_SOUND_BYTES/2); s.mix[i] += samples[from+i]; end
+      end
+    end
+    v.cursor += GAME_SOUND_BYTES
+    if v.cursor >= v.length
+      v.cursor = if id == FX_FLOOR then 0 else -1 end
+    end
+  end
+  if s.pcm != 0
+    dst = ptr_cast(i16, s.pcm)
+    for i in 0..(GAME_SOUND_BYTES/2); dst[i] = min 32767 (max -32768 s.mix[i]); end
+  end
+  return 1
+
+fn game_sound_tick (s:GameSound, opening, tick, p:ptr i32) effects(io,trap)
+  if s == 0 || s.closed || tick < 0 || !p; return 0; end
+  if s.paused
+    for v in s.voices
+      if v.cursor >= 0; _transport s v "resume"; end
+    end
+    s.paused = 0
+  end
+  if !tick
+    s.stride = 0
+    s.shots = 0
+    // Let the final reflections decay over the first interactive frames.
+    // A skip or a restart silences any unplayed camera cues.
+    if opening || !s.opening || s.voices[FX_TAKE].cursor < 360*GAME_SOUND_BYTES
+      for id in FX_TAKE..s.voices.len; _hush s id; end
+      s.duck = 0
+    end
+  end
+  if s.voices[FX_FLOOR].cursor < 0; _play s FX_FLOOR; end
+  if opening
+    if !tick; _play s FX_TAKE; end
+  else
+    _action s tick p
+  end
+  s.opening = opening
+  return _advance s
+
+test vesper_sound_handoff_skip_and_rearm
+  s = game_sound 0 1
+  assert_ne s 0
+  p = ptr_cast(i32,buf_alloc 2048)
+  mem_set p 0 2048
+  p[8] = 100
+  p[9] = 100
+  for i in 0..360
+    assert game_sound_tick s 1 i p
+  end
+  // Both ambience and the room's tail keep their sample positions.
+  assert game_sound_pause s
+  assert !(game_sound_pause s)
+  assert game_sound_tick s 0 0 p
+  assert !s.paused
+  assert_eq s.voices[FX_TAKE].cursor (361*GAME_SOUND_BYTES)
+  assert_eq s.voices[FX_FLOOR].cursor (361*GAME_SOUND_BYTES)
+  assert_eq s.voices[FX_ATTACK].cursor (-1)
+  tail = ptr_cast(i16,bytes_as_ptr s.voices[FX_TAKE].clip)
+  rain = ptr_cast(i16,bytes_as_ptr s.voices[FX_FLOOR].clip)
+  frame = ptr_cast(i16,s.pcm)
+  peak = 0
+  for i in 0..(GAME_SOUND_BYTES/2)
+    k = 360*(GAME_SOUND_BYTES/2)+i
+    assert_eq frame[i] (tail[k]+rain[k])
+    peak = max peak (abs frame[i])
+  end
+  assert (peak > 100)
+  p[8] = 0
+  p[9] = 0
+  p[14] = 2
+  p[26] = 4
+  p[6] = 1300
+  assert game_sound_tick s 0 1 p
+  assert_eq s.voices[FX_ATTACK].cursor GAME_SOUND_BYTES
+  assert_eq s.voices[FX_WOUND+1].cursor GAME_SOUND_BYTES
+  assert_eq s.ambience 850
+  p[26] = 0
+  assert game_sound_tick s 0 2 p
+  assert_eq s.ambience 700
+  assert_eq s.voices[FX_DEATH].cursor GAME_SOUND_BYTES
+  assert game_sound_tick s 1 0 p
+  assert_eq s.voices[FX_DEATH].cursor (-1)
+  assert_eq s.voices[FX_TAKE].cursor GAME_SOUND_BYTES
+  // Skip after one tick and immediately fire a shot that misses.
+  p[9] = 1
+  assert game_sound_tick s 0 0 p
+  assert_eq s.voices[FX_TAKE].cursor (-1)
+  assert_eq s.voices[FX_FLOOR].cursor (365*GAME_SOUND_BYTES)
+  assert_eq s.voices[FX_ATTACK].cursor GAME_SOUND_BYTES
+  assert_eq s.voices[FX_DEATH].cursor (-1)
+  assert game_sound_close s
+  assert !(game_sound_close s)
+  assert !(game_sound_tick s 0 1 p)
+end
+
+test ashfall_sound_loop_and_impact_priority
+  s = game_sound 0 0
+  assert_ne s 0
+  p = ptr_cast(i32,buf_alloc 2048)
+  mem_set p 0 2048
+  p[5] = 29
+  p[8] = 100
+  p[10] = 270
+  p[21] = 2
+  first = bytes_new GAME_SOUND_BYTES
+  for i in 0..481
+    assert game_sound_tick s 0 i p
+    if !i; bytes_push first s.pcm GAME_SOUND_BYTES; end
+  end
+  again = bytes_new GAME_SOUND_BYTES
+  bytes_push again s.pcm GAME_SOUND_BYTES
+  assert_eq first again
+  p[3] = 1
+  p[10] = 0
+  p[18] = 2
+  p[26] = 7
+  p[30] = 8
+  p[34] = 0
+  p[38] = 8
+  assert game_sound_tick s 0 481 p
+  assert_eq s.voices[FX_STEP].cursor GAME_SOUND_BYTES
+  assert_eq s.voices[FX_SPECIAL].cursor GAME_SOUND_BYTES
+  assert_eq s.voices[FX_DEATH].cursor GAME_SOUND_BYTES
+  assert_eq s.voices[FX_WOUND].cursor (-1)
+  p[30] = 7
+  p[38] = 7
+  p[5] = 21
+  p[10] = 1
+  assert game_sound_tick s 0 482 p
+  assert_eq s.voices[FX_HURT].cursor GAME_SOUND_BYTES
+  p[5] = 29
+  p[21] = 1
+  assert game_sound_tick s 0 483 p
+  assert_eq s.voices[FX_HEAL].cursor GAME_SOUND_BYTES
+  assert game_sound_close s
+end

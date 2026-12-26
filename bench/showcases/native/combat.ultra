@@ -1,14 +1,19 @@
 use UltraEngine/render/metal/native
 use UltraStudio/movie/queue
+use UltraEngine/film/take
 
 // Native replay driver. Simulate at 60 Hz even when capturing just one
 // frame. Both games share the shot clock, Metal ABI and Studio movie queue.
 const COMBAT_TICKS = 300
+const OPENING_TICKS = 360
+const TAKE_TICKS = OPENING_TICKS + COMBAT_TICKS
 
 struct CombatCapture
   plan: MetalPlan
   scene: MetalScene
+  opening: i64
   movie_requested: i64
+  soundtrack: bytes
   host: StudioHost
   view: StudioViewport
   movie: StudioMovie
@@ -30,7 +35,13 @@ end
 fn combat_close (c:CombatCapture, ok) effects(io,trap)
   if c.queue != 0; ok = movie_queue_end c.queue ok; end
   if c.movie != 0
-    if ok; ok = movie_finish c.movie; else movie_cancel c.movie; end
+    if !ok
+      movie_cancel c.movie
+    elif c.soundtrack != 0
+      ok = movie_finish_audio c.movie (bytes_as_ptr c.soundtrack) c.soundtrack.len
+    else
+      ok = movie_finish c.movie
+    end
   end
   metal_scene_close c.scene
   if c.view != 0 && c.view.ctx != 0
@@ -72,6 +83,8 @@ fn _combat_number (index) effects(io,trap)
   return parse_i64 (arg_ptr index) digits.len
 
 fn combat_usage () effects(io)
+  println "Interactive play starts with the opening. Return skips it. Use --no-intro to start in combat."
+  println "Prefix a replay, trace, profile or capture with --opening for the full 660-frame sequence."
   println "Play: [--4k | --scaled] --play, --play-ms N, --replay-ms N or --trace-ms N"
   println "Capture: [--4k | --scaled | --realtime] --frame 0..299 NEW.png or --movie NEW.mov"
   println "Native captures accept --samples 1, 4, 8 or 16 before the output option."
@@ -86,18 +99,27 @@ fn combat_profile_tick (c:CombatCapture, tick) effects(io)
 
 fn combat_options (raster) -> CombatCapture effects(io,trap)
   c = alloc CombatCapture
-  if arg_count == 2 && (arg 0) == "--profile"
-    size = _combat_number 1
+  i = 0
+  if arg_count && (arg 0) == "--opening"
+    c.opening = 1
+    i = 1
+  elif arg_count && (arg 0) == "--no-intro"
+    i = 1
+  end
+  length = if c.opening then TAKE_TICKS else COMBAT_TICKS end
+  if arg_count == i+2 && (arg i) == "--profile"
+    if i && !c.opening; return 0; end
+    size = _combat_number (i+1)
     if size < 640 || size > 3840 || size%16; return 0; end
     c.profile = 1
-    c.count = COMBAT_TICKS
+    c.count = length
     return _combat_plan c 3840 2160 size 1
   end
-  first = 0
-  if arg_count > 1 && ((arg 0) == "--4k" || (arg 0) == "--scaled"); first = 1; end
-  if !arg_count || (arg first) == "--play" || (arg first) == "--play-ms" || (arg first) == "--replay-ms" || (arg first) == "--trace-ms"
-    if !first || (arg 0) == "--4k"; raster = 3840; end
-    if arg_count && (arg first) != "--play"
+  first = i
+  if arg_count > i+1 && ((arg i) == "--4k" || (arg i) == "--scaled"); first += 1; end
+  if arg_count == first || (arg first) == "--play" || (arg first) == "--play-ms" || (arg first) == "--replay-ms" || (arg first) == "--trace-ms"
+    if first == i || (arg i) == "--4k"; raster = 3840; end
+    if arg_count > first && (arg first) != "--play"
       if arg_count != first+2; return 0; end
       c.limit_ms = _combat_number (first+1)
       if c.limit_ms < 1; return 0; end
@@ -106,15 +128,16 @@ fn combat_options (raster) -> CombatCapture effects(io,trap)
     elif arg_count > first+1
       return 0
     end
+    if !i && !c.replay; c.opening = 1; end
+    if i && !c.opening && c.replay; return 0; end
     c.live = 1
     return _combat_plan c 3840 2160 raster 1
   end
-  if arg_count < 2; return 0; end
+  if (i && !c.opening) || arg_count < i+2; return 0; end
   w = 1280
   taps = 0
   realtime = 0
   scaled = 0
-  i = 0
   while i < arg_count
     flag:str = arg i
     if flag == "--4k" && w == 1280
@@ -137,9 +160,9 @@ fn combat_options (raster) -> CombatCapture effects(io,trap)
   option:str = arg i
   if option == "--frame" && arg_count == i+3
     c.count = 1+(_combat_number (i+1))
-    if !c.count || c.count > COMBAT_TICKS; return 0; end
+    if !c.count || c.count > length; return 0; end
   elif option == "--movie" && arg_count == i+2
-    c.count = COMBAT_TICKS
+    c.count = length
   else
     return 0
   end
@@ -168,7 +191,7 @@ fn combat_start (c:CombatCapture, source:bytes) effects(io,trap)
 // The renderer can consume history only after an adjacent tick. This
 // also handles a restart, dropped frames and a repeated scripted loop.
 fn combat_history (valid, previous, tick) effects(pure)
-  return valid && tick > 0 && previous == tick-1
+  return valid && (take_history previous tick 0)
 
 fn combat_advance (c:CombatCapture, tick) effects(write)
   metal_scene_advance c.scene c.view.params

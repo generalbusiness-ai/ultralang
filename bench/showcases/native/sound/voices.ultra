@@ -1,0 +1,387 @@
+use UltraEngine/animation/time
+use UltraEngine/audio/foley
+use UltraEngine/render/optics
+
+// One ambience loop, one camera take and a bounded set of one-shots.
+const FX_FLOOR = 0
+const FX_TAKE = 1
+const FX_STEP = 2
+const FX_ATTACK = 4
+const FX_WOUND = 8
+const FX_DEATH = 10
+const FX_SPECIAL = 11
+const FX_HURT = 12
+const FX_HEAL = 13
+const FX_COUNT = 14
+
+// Camera contacts follow the 60 Hz animation clock. Add pre-roll and
+// reflections in milliseconds to the absolute frame time before sampling.
+// Durations use milliseconds. Gains and pans use thousandths.
+fn _cue_ns (frame, offset_ms) effects(pure)
+  return (cine_frame_ns frame 60)+(cine_ms offset_ms)
+
+fn _unit (value) -> f64 effects(pure)
+  return (f64_from_i64 value)/1000.0
+
+fn _burst_at (t:FoleyTrack, frame, offset_ms, span, hz, gain, pan) effects(alloc)
+  seed = frame*71+offset_ms*37+hz+span*73+pan
+  return foley_air t (_cue_ns frame offset_ms) (cine_ms span) (f64_from_i64 hz) (_unit gain) (_unit pan) seed
+
+fn _hit_at (t:FoleyTrack, frame, offset_ms, span, hz, gain, pan) effects(alloc)
+  seed = frame*83+offset_ms*23+hz*391+span+pan
+  return foley_impact t (_cue_ns frame offset_ms) (cine_ms span) (f64_from_i64 hz) (_unit gain) (_unit pan) seed
+
+// Weather and reactive clips have their own local zero.
+fn _burst (t:FoleyTrack, ms, span, hz, gain, pan) effects(alloc)
+  return _burst_at t 0 ms span hz gain pan
+
+fn _hit (t:FoleyTrack, ms, span, hz, gain, pan) effects(alloc)
+  return _hit_at t 0 ms span hz gain pan
+
+fn _limit (value) effects(pure)
+  return min 32767 (max -32768 value)
+
+// A damped partial with independent contact time, pitch sweep and position.
+// Q16 phase increments keep the long, near-static metal resonances steady.
+fn _resonate_at (pcm:bytes, frame, offset_ms, span, rise, low, high, gain, pan) effects(write,trap)
+  ns = _cue_ns frame offset_ms
+  start = (ns*48000+500000000)/1000000000
+  count = span*48
+  attack = rise*48
+  if ns < 0 || rise < 1 || span <= rise || start+count > pcm.len/4; return 0; end
+  samples = ptr_cast(i16, bytes_as_ptr pcm)
+  step = low*OPTIC_TURN*65536/48000
+  delta = (high-low)*OPTIC_TURN*65536/(48000*count)
+  phase = 0
+  for i in 0..count
+    envelope = if i < attack then i*65536/attack else (count-i)*65536/(count-attack) end
+    v = ((optic_sin (phase >> 16))*gain*envelope) >> 20
+    v = (v*envelope) >> 32
+    at = 2*(i+start)
+    samples[at] = _limit (samples[at]+v*(1000-pan)/32)
+    samples[at+1] = _limit (samples[at+1]+v*(1000+pan)/32)
+    phase += step
+    step += delta
+  end
+  return 1
+
+fn _resonate (pcm:bytes, ms, span, rise, low, high, gain, pan) effects(write,trap)
+  return _resonate_at pcm 0 ms span rise low high gain pan
+
+// Four diffusion paths in a feedback matrix. Unequal wall distances and
+// high-frequency loss separate the stone vault from the shorter steel room.
+fn _room (pcm:bytes, vault, wet) -> bytes effects(alloc,trap)
+  samples = ptr_cast(i16, bytes_as_ptr pcm)
+  frames = pcm.len/4
+  taps = ptr_cast(i32, buf_alloc (4*4096*4))
+  mem_set taps 0 (4*4096*4)
+  a = 0
+  b = 0
+  c = 0
+  d = 0
+  loss = if vault then 207 else 159 end
+  da = if vault then 1913 else 947 end
+  db = if vault then 2411 else 1327 end
+  dc = if vault then 3121 else 1777 end
+  dd = if vault then 3797 else 2053 end
+  for i in 0..frames
+    l = samples[i*2]
+    r = samples[i*2+1]
+    a = (a+taps[(i-da)&4095])/2
+    b = (b+taps[4096+((i-db)&4095)])/2
+    c = (c+taps[8192+((i-dc)&4095)])/2
+    d = (d+taps[12288+((i-dd)&4095)])/2
+    pos = i&4095
+    taps[pos] = l+(a+b+c+d)*loss/512
+    taps[4096+pos] = r+(a-b+c-d)*loss/512
+    taps[8192+pos] = l+(a+b-c-d)*loss/512
+    taps[12288+pos] = r+(a-b-c+d)*loss/512
+    fade = min 2400 (frames-1-i)
+    samples[i*2] = _limit ((l+(a+d)*wet/1000)*fade/2400)
+    samples[i*2+1] = _limit ((r+(b+c)*wet/1000)*fade/2400)
+  end
+  return pcm
+
+// Overlap the first and last two seconds of a ten-second weather recording.
+// Its loop phase is independent of game and camera resets.
+fn _weather (vesper) -> bytes effects(alloc,trap)
+  t = foley_track 300
+  for i in 0..3
+    start = i*2500
+    dir = if i&1 then 1 else -1 end
+    _burst t start 5000 (if vesper then 175 else 110 end) 117 (dir*370)
+    _burst t start 4950 (if vesper then 922 else 490 end) 33 (-dir*720)
+    _burst t (start+571) 3270 (if vesper then 4360 else 1610 end) 14 (dir*670)
+  end
+  for j in 0..38
+    drop = (j*j*151+j*5929+53)%9600
+    pan = ((j*311)%1500)-750
+    if vesper
+      _hit t drop 48 (930+j*25) (18+j%4*7) pan
+      _burst t (drop+7) 240 (3000+j*40) 9 pan
+    else
+      _burst t drop (5+j%5*3) (5300+j*15) (42+j%6*11) pan
+      _burst t (drop+29) (6+j%9) 6230 26 pan
+    end
+  end
+  pcm = foley_pcm t
+  if vesper
+    _resonate pcm 0 10000 4820 63 62 40 (-140)
+    _resonate pcm 0 10000 5930 122 127 14 360
+  end
+  samples = ptr_cast(i16, bytes_as_ptr pcm)
+  overlap = 2*48000
+  length = 8*48000
+  for i in 0..(overlap*2)
+    n = i/2
+    k = 2*length+i
+    samples[k] = (samples[k]*(overlap-n)+samples[i]*n)/overlap
+  end
+  looped = bytes_new (length*4)
+  bytes_push looped ((bytes_as_ptr pcm)+overlap*4) (length*4)
+  bytes_free pcm
+  return looped
+
+// Two tread contacts, the visor igniting, then the operator charging
+// the weapon. The last bolt reflections outlast the shot by a second.
+fn _foundry_track () -> FoleyTrack effects(alloc)
+  t = foley_track 210
+  _burst t 0 1700 95 157 (-220)
+  _burst t 45 1410 983 67 510
+  for i in 0..2
+    frame = if i then 92 else 43 end
+    pan = if i then -270 else 152 end
+    _burst_at t frame (-355) 361 1520 153 pan
+    _hit_at t frame 0 610 76 444 pan
+    _hit_at t frame 13 261 301 176 pan
+    _hit_at t frame 41 110 1004 93 pan
+    _burst_at t frame 30 343 4160 154 pan
+    _burst_at t frame 73 617 528 202 pan
+  end
+  _burst_at t 92 (-53) 617 425 265 (-210)
+  _hit_at t 108 0 730 52 296 0
+  _burst_at t 108 230 702 1610 103 (-200)
+  for j in 0..16
+    _burst_at t 143 ((j*j*5)%277) (7+j*2) (7530+j*191) (150-j*5) (j*21-170)
+  end
+  _hit_at t 153 0 587 99 293 0
+  _burst_at t 153 (-110) 856 1200 123 0
+  _burst_at t 212 (-323) 1310 912 243 (-478)
+  _burst_at t 212 (-122) 938 4300 114 630
+  _burst_at t 212 (-13) 2460 150 115 370
+  _hit_at t 212 0 920 58 353 (-202)
+  _burst_at t 254 (-221) 770 1040 186 355
+  _hit_at t 254 0 172 192 167 516
+  _hit_at t 254 67 207 118 189 275
+  _burst_at t 302 (-258) 265 3202 177 274
+  _hit_at t 302 (-102) 110 456 179 140
+  _hit_at t 302 0 313 144 354 179
+  _hit_at t 302 6 119 2017 191 150
+  _hit_at t 302 40 154 649 126 160
+  _burst_at t 302 267 1090 182 109 170
+  return t
+
+fn _foundry () -> bytes effects(alloc,trap)
+  pcm = foley_pcm (_foundry_track)
+  _resonate_at pcm 43 0 1430 9 241 240 79 101
+  _resonate_at pcm 92 0 1390 12 370 369 54 (-169)
+  _resonate_at pcm 108 0 640 3 83 32 205 10
+  _resonate_at pcm 153 (-340) 1010 340 99 234 77 0
+  _resonate_at pcm 153 (-190) 872 190 468 1950 48 32
+  _resonate_at pcm 153 0 815 2 1758 1280 59 (-23)
+  _resonate_at pcm 153 420 740 380 126 593 58 224
+  _resonate_at pcm 212 (-13) 1870 30 65 34 108 0
+  _resonate_at pcm 302 (-4) 497 6 1073 1064 52 220
+  return _room pcm 0 119
+
+fn _cathedral_track () -> FoleyTrack effects(alloc)
+  t = foley_track 210
+  _burst t 0 2150 138 205 73
+  _hit_at t 14 0 606 382 147 (-246)
+  _burst_at t 46 (-84) 432 3307 146 581
+  _burst_at t 46 0 1050 523 182 380
+  for j in 0..17
+    _burst_at t 46 ((j*j*7)%432) (9+j) (6600+j*51) (98-j*2) (620-j*15)
+  end
+  _burst_at t 88 (-367) 977 256 329 (-108)
+  _hit_at t 88 0 848 88 521 0
+  _burst_at t 88 0 535 785 147 0
+  _burst_at t 88 293 610 533 191 (-288)
+  _hit_at t 124 0 768 53 232 181
+  _burst_at t 124 113 622 1303 81 (-310)
+  _hit_at t 147 0 283 243 235 (-205)
+  _hit_at t 147 16 135 1530 135 (-90)
+  _hit_at t 147 85 120 923 110 145
+  _hit_at t 147 343 234 153 127 172
+  _burst_at t 190 (-220) 574 4100 139 428
+  _hit_at t 190 0 258 732 164 477
+  _burst_at t 190 111 510 6200 205 265
+  _hit_at t 207 0 619 95 294 328
+  _burst_at t 207 (-39) 1091 388 253 123
+  _burst_at t 207 220 1951 156 139 (-193)
+  _burst_at t 207 500 1730 800 122 (-477)
+  _burst_at t 207 650 1570 1320 104 590
+  _hit_at t 207 1080 538 146 111 (-175)
+  return t
+
+fn _cathedral () -> bytes effects(alloc,trap)
+  pcm = foley_pcm (_cathedral_track)
+  // Deliberately inharmonic decays of the bell, gate and blade.
+  _resonate_at pcm 14 0 4270 21 89 89 114 (-155)
+  _resonate_at pcm 14 5 3084 12 182 182 133 (-198)
+  _resonate_at pcm 14 3 2305 28 219 219 69 50
+  _resonate_at pcm 14 0 2608 23 374 374 105 101
+  _resonate_at pcm 14 2 1680 4 539 539 59 (-29)
+  _resonate_at pcm 14 4 1208 3 874 874 41 (-260)
+  _resonate_at pcm 88 (-457) 1410 471 89 45 144 0
+  _resonate_at pcm 88 (-288) 847 227 187 85 101 96
+  _resonate_at pcm 88 0 838 12 73 30 147 (-107)
+  _resonate_at pcm 147 0 630 1 989 973 57 (-255)
+  _resonate_at pcm 190 0 338 215 1970 2466 39 268
+  _resonate_at pcm 207 0 2270 3 1876 1871 77 412
+  _resonate_at pcm 207 3 1593 5 4324 4322 35 288
+  _resonate_at pcm 207 3 2022 1 193 192 64 (-120)
+  _resonate_at pcm 207 290 2700 352 74 41 130 0
+  return _room pcm 1 162
+
+// Four subtly different transients for each weapon. The rifle's bolt
+// and casing are distinct contacts after the muzzle blast. A sword
+// always displaces air, but only a landed blow adds an impact.
+fn _weapon (t:FoleyTrack, vesper, n) effects(alloc)
+  side = if n&1 then -1 else 1 end
+  if vesper
+    _hit t 0 72 (579+n*43) 238 88
+    _hit t 4 252 (124+n*5) 439 94
+    _burst t 0 32 (9750-n*229) 429 141
+    _burst t 11 171 (1050+n*36) 241 (-153)
+    _burst t 36 267 381 187 (-278)
+    _hit t (85+n) 70 461 197 195
+    _hit t (96+n) 54 1211 92 249
+    _hit t (209+n*12) 90 (2355+n*10) 62 562
+    _hit t (285+n*11) 62 (2190+n*13) 43 675
+  else
+    _burst t 0 112 (713+n*41) 274 (side*317)
+    _burst t 14 99 (325+n*17) 318 (-side*90)
+    _burst t 34 180 (1638-n*52) 158 (-side*550)
+    _hit t 68 183 (139+n*6) 204 (-side*214)
+    _hit t (123+n*6) 149 586 82 57
+  end
+  return 1
+
+fn _combat_clip (vesper, id) -> bytes effects(alloc,trap)
+  // A rifle can strike the same target every eight simulation ticks.
+  // Finish the ricochet and its reflections before the next contact.
+  short = vesper && id >= FX_WOUND && id < FX_DEATH
+  long = id == FX_DEATH || id == FX_SPECIAL
+  t = foley_track (if short then 4 elif long then 51 else 15 end)
+  pan = if id&1 then 330 else -330 end
+  n = id-FX_ATTACK
+  if id < FX_ATTACK
+    _hit t 0 133 (150+pan/22) 157 pan
+    _burst t 0 94 (if vesper then 1822 else 936 end) 141 pan
+    _hit t 41 92 (if vesper then 760 else 1523 end) 63 pan
+    _burst t 62 147 4150 54 pan
+  elif id < FX_WOUND
+    _weapon t vesper n
+  elif short
+    _hit t 41 91 192 305 pan
+    _hit t 46 72 1462 171 pan
+    _burst t 41 84 2710 227 pan
+  elif id < FX_DEATH
+    _hit t 53 247 104 259 pan
+    _hit t 58 133 547 135 pan
+    _burst t 53 192 1213 201 pan
+    _burst t 71 230 425 144 pan
+  elif id == FX_DEATH
+    _hit t 57 798 (if vesper then 82 else 63 end) 403 0
+    _burst t 52 410 683 273 0
+    _burst t 87 615 (if vesper then 2081 else 918 end) 154 345
+    _burst t 159 1000 173 243 (-180)
+    for i in 0..7
+      at = 123+i*i*18
+      _hit t at 144 (if vesper then 973+i*427 else 209+i*49 end) (119-i*14) (i*189-570)
+    end
+  elif id == FX_SPECIAL
+    _hit t 0 694 82 426 0
+    _burst t 0 257 1932 225 0
+    _burst t 43 312 5923 123 (-639)
+    _burst t 68 357 5830 123 714
+    _burst t 103 853 738 180 (-513)
+    _burst t 163 940 341 225 441
+  elif id == FX_HURT
+    _hit t 0 370 69 301 0
+    _hit t 31 118 329 103 (-159)
+    _burst t 15 185 714 210 (-112)
+  else
+    _hit t 0 80 1937 173 201
+    _burst t 0 419 1342 137 74
+    _burst t 20 388 582 176 (-130)
+  end
+  pcm = foley_pcm t
+  if id >= FX_ATTACK && id < FX_WOUND
+    if vesper
+      _resonate pcm 0 280 2 (98+n*4) 34 177 0
+    else
+      _resonate pcm 12 174 42 (620+n*37) 143 78 pan
+    end
+  elif short
+    _resonate pcm 43 85 2 (1478+pan) 488 67 pan
+  elif id == FX_DEATH
+    _resonate pcm 61 713 9 92 29 118 0
+    _resonate pcm 163 717 73 (if vesper then 482 else 157 end) 69 62 (-215)
+  elif id == FX_SPECIAL
+    _resonate pcm 12 584 23 1573 275 52 12
+    _resonate pcm 43 1230 15 75 31 164 0
+    _resonate pcm 98 1297 6 2112 2102 43 373
+  elif id == FX_HEAL
+    _resonate pcm 6 456 12 1272 1828 44 215
+  end
+  return _room pcm (!vesper) (if vesper then 125 else 159 end)
+
+fn game_clip (vesper, id) -> bytes effects(alloc,trap)
+  if id == FX_FLOOR; return _weather vesper; end
+  if id == FX_TAKE
+    if vesper; return _foundry; end
+    return _cathedral
+  end
+  return _combat_clip vesper id
+
+// Check the production tracks against the independent 48 kHz sample grid.
+fn _contact (t:FoleyTrack, frame, hz) -> FoleyCue effects(read)
+  for c in t.cues
+    if c.first == frame*800 && c.cycles == (f64_from_i64 hz)/48000.0; return c; end
+  end
+  return 0
+
+test cinematic_foley_contact_samples
+  v = _foundry_track
+  boot = _contact v 43 76
+  bolt = _contact v 302 144
+  assert_ne boot 0
+  assert_ne bolt 0
+  assert_ne (_contact v 92 76) 0
+  assert_ne (_contact v 108 52) 0
+  assert_ne (_contact v 143 7530) 0
+  assert_ne (_contact v 153 99) 0
+  assert_ne (_contact v 212 58) 0
+  assert_ne (_contact v 254 192) 0
+  a = _cathedral_track
+  assert_ne (_contact a 14 382) 0
+  assert_ne (_contact a 46 523) 0
+  assert_ne (_contact a 88 88) 0
+  assert_ne (_contact a 124 53) 0
+  assert_ne (_contact a 147 243) 0
+  assert_ne (_contact a 190 732) 0
+  assert_ne (_contact a 207 95) 0
+  // Isolate the two transients from their pre-roll. Rounding to integer
+  // milliseconds would shift one 16 pairs late and the other 16 early.
+  solo = foley_track 210
+  vec_push solo.cues boot
+  vec_push solo.cues bolt
+  for ch in 0..2
+    assert_eq (foley_sample solo 34399 ch) 0
+    assert_ne (foley_sample solo 34400 ch) 0
+    assert_eq (foley_sample solo 241599 ch) 0
+    assert_ne (foley_sample solo 241600 ch) 0
+  end
+end

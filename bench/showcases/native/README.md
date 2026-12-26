@@ -7,7 +7,9 @@ On an Apple silicon Mac with Metal, play two short encounters or render their sc
 | [UltraVesper](fps/lib.ultra) · [shader](fps/metal.ultra) | Take down four walkers with 24 rounds in 15 seconds. This first-person encounter limits movement and aim to the foundry corridor. | WASD moves. Aim with the mouse and click or hold to fire. |
 | [UltraAshfall](rpg/lib.ultra) · [shaders](rpg/encounter.ultra) | Clear the first chapel of the [Ashfall simulation](../../../examples/ashfall/main.ultra) in an isometric 3D view. The encounter ends on victory or death. | Click or use WASD to move. Melee is automatic. Space casts nova and H drinks a flask. |
 
-**R** restarts either encounter. **Escape** quits.
+Native play opens with a six-second shot sequence. In Vesper, follow the walkers to the gate and line up your aim as the rifle comes up. In Ashfall, the camera pulls back from the sword to the playable chapel. The game clock starts when control passes to you. **Return** skips the opening. **R** goes straight to a fresh encounter. **Escape** quits.
+
+Run with `--no-intro --play` to start immediately. The openings use the game renderer, simulation state and stereo effects. Both games work without audio output.
 
 ## Play in a browser
 
@@ -77,6 +79,19 @@ For finer edges, add `--samples N` before the output option. Choose 1, 4, 8 or 1
 "$RUN_NATIVE" "$bin/shooter" --frame 45 "$project/Foundry.png"
 "$RUN_NATIVE" "$bin/dungeon" --4k --samples 16 --frame 157 "$project/Nova.png"
 ```
+
+## Direct, play back and record an opening
+
+Prefix a capture with `--opening` to see the six-second opening plus five seconds of combat with scripted player inputs. Both parts run in the same scene. Frames 359 and 360 straddle the handoff. Frame numbers are zero-based. The original five-second replays stay available without the prefix.
+
+```sh
+"$RUN_NATIVE" "$bin/shooter" --opening --trace-ms 11000
+"$RUN_NATIVE" "$bin/dungeon" --opening --profile 3840
+"$RUN_NATIVE" "$bin/shooter" --opening --4k --frame 359 "$project/Aim.png"
+"$RUN_NATIVE" "$bin/dungeon" --opening --4k --movie "$project/Rise.mov"
+```
+
+The movie includes the stereo mix at 48 kHz. The live trace reports first control, adjacent camera history, GPU timings and observed presentation. The profile includes simulation and mixing followed by a synchronous draw. See [RFD 0063](../../../docs/rfds/RFD0063-in-game-cinematics.md) for the timing contract.
 
 ## Measure live 4K and record the same path
 

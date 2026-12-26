@@ -1,0 +1,208 @@
+use ./view
+
+// One player per preloaded clip. All players share an output device and
+// stay connected until shutdown. No file decoding or graph edits in play.
+struct StudioVoice
+  node: i64
+  buffer: i64
+  looped: i64
+end
+
+struct StudioMixer
+  host: StudioHost
+  framework: i64
+  engine: i64
+  bus: i64
+  format: i64
+  running: i64
+  silence: i64
+  voices: Vec<StudioVoice>
+end
+
+fn studio_mixer_close (m:StudioMixer) effects(io)
+  if m == 0 || !m.framework || m.host.disposed; return 0; end
+  p = m.host.platform
+  pool = ffi_call(p.fn_pool_push)
+  ms = p.fn_msg_send
+  if m.running; ffi_call(ms, m.engine, ffi_call(p.fn_reg_sel, "stop")); end
+  m.running = 0
+  for v in m.voices
+    ffi_call(ms, v.node, ffi_call(p.fn_reg_sel, "stop"))
+    ffi_call(ms, v.node, p.sel_release)
+    ffi_call(ms, v.buffer, p.sel_release)
+  end
+  if m.silence; ffi_call(ms, m.silence, p.sel_release); end
+  if m.format; ffi_call(ms, m.format, p.sel_release); end
+  if m.engine; ffi_call(ms, m.engine, p.sel_release); end
+  ffi_call(p.fn_pool_pop, pool)
+  dl_close m.framework
+  m.framework = 0
+  return 1
+
+fn studio_mixer_open (h:StudioHost) -> StudioMixer effects(io,trap)
+  if h == 0 || h.disposed || h.closed || h.platform == 0; return 0; end
+  framework = dl_open "/System/Library/Frameworks/AVFAudio.framework/AVFAudio"
+  if !framework; return 0; end
+  m = alloc StudioMixer
+  m.host = h
+  m.framework = framework
+  m.voices = vec_new<StudioVoice>
+  p = h.platform
+  pool = ffi_call(p.fn_pool_push)
+  ms = p.fn_msg_send
+  rs = p.fn_reg_sel
+  m.engine = ffi_call(ms, ffi_call(p.fn_get_class, "AVAudioEngine"), ffi_call(rs, "new"))
+  m.bus = ffi_call(ms, m.engine, ffi_call(rs, "mainMixerNode"))
+  ia = p.iargs
+  fa = p.fargs
+  ia[0] = ffi_call(ms, ffi_call(p.fn_get_class, "AVAudioFormat"), ffi_call(rs, "alloc"))
+  ia[1] = ffi_call(rs, "initStandardFormatWithSampleRate:channels:")
+  ia[2] = 2
+  fa[0] = f64_bits 48000.0
+  m.format = ffi_call_fp(ms, ia, 3, fa, 1, 0)
+  ffi_call(p.fn_pool_pop, pool)
+  if !m.format || !m.bus; studio_mixer_close m; return 0; end
+  quiet = ptr_cast(u8,buf_alloc 4)
+  mem_set quiet 0 4
+  m.silence = _mixer_buffer m quiet 4
+  if !m.silence; studio_mixer_close m; return 0; end
+  return m
+
+// The game supplies signed interleaved stereo at 48 kHz. AVAudioEngine's
+// standard format uses one Float32 plane per channel.
+fn _mixer_unpack (src:ptr i16, frames, left:ptr u32, right:ptr u32) effects(write)
+  for i in 0..frames
+    left[i] = f32_bits (f32_from_f64 ((f64_from_i64 src[2*i])/32768.0))
+    right[i] = f32_bits (f32_from_f64 ((f64_from_i64 src[2*i+1])/32768.0))
+  end
+
+fn _mixer_buffer (m:StudioMixer, samples:ptr u8, length) effects(io)
+  p = m.host.platform
+  pool = ffi_call(p.fn_pool_push)
+  ms = p.fn_msg_send
+  rs = p.fn_reg_sel
+  frames = length/4
+  raw = ffi_call(ms, ffi_call(p.fn_get_class, "AVAudioPCMBuffer"), ffi_call(rs, "alloc"))
+  buf = ffi_call(ms, raw, ffi_call(rs, "initWithPCMFormat:frameCapacity:"), m.format, frames)
+  planes = ptr_cast(i64, ffi_call(ms, buf, ffi_call(rs, "floatChannelData")))
+  if planes
+    _mixer_unpack (ptr_cast(i16,samples)) frames (ptr_cast(u32,planes[0])) (ptr_cast(u32,planes[1]))
+    ffi_call(ms, buf, ffi_call(rs, "setFrameLength:"), frames)
+  elif buf
+    ffi_call(ms, buf, p.sel_release)
+    buf = 0
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return buf
+
+fn studio_mixer_load (m:StudioMixer, samples:ptr u8, length, looped) effects(io,trap)
+  if m == 0 || !m.framework || m.running || m.host.disposed; return 0; end
+  if samples == 0 || length < 4 || length > 34560000 || (length&3); return 0; end
+  buf = _mixer_buffer m samples length
+  if !buf; return 0; end
+  p = m.host.platform
+  pool = ffi_call(p.fn_pool_push)
+  ms = p.fn_msg_send
+  rs = p.fn_reg_sel
+  node = ffi_call(ms, ffi_call(p.fn_get_class, "AVAudioPlayerNode"), ffi_call(rs, "new"))
+  if !node
+    ffi_call(ms, buf, p.sel_release)
+    ffi_call(p.fn_pool_pop, pool)
+    return 0
+  end
+  ffi_call(ms, m.engine, ffi_call(rs, "attachNode:"), node)
+  ffi_call(ms, m.engine, ffi_call(rs, "connect:to:format:"), node, m.bus, m.format)
+  v = alloc StudioVoice
+  v.node = node
+  v.buffer = buf
+  v.looped = looped != 0
+  vec_push m.voices v
+  ffi_call(p.fn_pool_pop, pool)
+  return m.voices.len
+
+fn studio_mixer_start (m:StudioMixer) effects(io)
+  if m == 0 || !m.framework || !m.voices.len || m.running || m.host.disposed; return 0; end
+  p = m.host.platform
+  pool = ffi_call(p.fn_pool_push)
+  ffi_call(p.fn_msg_send, m.engine, ffi_call(p.fn_reg_sel, "prepare"))
+  m.running = ffi_call(p.fn_msg_send, m.engine, ffi_call(p.fn_reg_sel, "startAndReturnError:"), 0) & 1
+  if m.running
+    for v in m.voices
+      ffi_call(p.fn_msg_send, v.node, ffi_call(p.fn_reg_sel, "play"))
+    end
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return m.running
+
+fn studio_mixer_command (m:StudioMixer, voice, command:str) effects(io)
+  if m == 0 || !m.running || m.host.disposed || voice <= 0 || voice > m.voices.len; return 0; end
+  p = m.host.platform
+  pool = ffi_call(p.fn_pool_push)
+  ms = p.fn_msg_send
+  rs = p.fn_reg_sel
+  v = m.voices[voice-1]
+  ok = 1
+  if command == "play" || command == "stop"
+    // Replace only this voice's pending buffer, keeping its render clock alive.
+    schedule = ffi_call(rs, "scheduleBuffer:atTime:options:completionHandler:")
+    clip = if command == "play" then v.buffer else m.silence end
+    flags = if command == "play" then 2 | v.looped else 2 end
+    ffi_call(ms, v.node, schedule, clip, 0, flags, 0)
+  elif command == "resume"
+    ffi_call(ms, v.node, ffi_call(rs, "play"))
+  elif command == "pause"
+    ffi_call(ms, v.node, ffi_call(rs, "pause"))
+  else
+    ok = 0
+  end
+  ffi_call(p.fn_pool_pop, pool)
+  return ok
+
+// A 0..1000 linear trim. Keep the voice connected while the game
+// changes the balance between background and foreground.
+fn studio_mixer_gain (m:StudioMixer, voice, level) effects(io)
+  if m == 0 || !m.running || m.host.disposed || voice <= 0 || voice > m.voices.len; return 0; end
+  if level < 0 || level > 1000; return 0; end
+  p = m.host.platform
+  ia = p.iargs
+  fa = p.fargs
+  ia[0] = m.voices[voice-1].node
+  ia[1] = ffi_call(p.fn_reg_sel, "setVolume:")
+  fa[0] = f32_bits (f32_from_f64 ((f64_from_i64 level)/1000.0))
+  ffi_call_fp(p.fn_msg_send, ia, 2, fa, 1, 0)
+  return 1
+
+test studio_mixer_stereo_channels
+  samples = ptr_cast(i16,buf_alloc 8)
+  samples[0] = -32768
+  samples[1] = 16384
+  samples[2] = 0
+  samples[3] = 32767
+  l = ptr_cast(u32,buf_alloc 8)
+  r = ptr_cast(u32,buf_alloc 8)
+  _mixer_unpack samples 2 l r
+  assert_eq l[0] 0xbf800000
+  assert_eq r[0] 0x3f000000
+  assert_eq l[1] 0
+  assert_eq r[1] 0x3f7ffe00
+  assert_eq (studio_mixer_open 0) 0
+  assert !(studio_mixer_command 0 1 "play")
+end
+
+test studio_mixer_preload_and_release
+  if ui_macos_available
+    h = studio_host 96 90 1
+    m = studio_mixer_open h
+    assert_ne m 0
+    pcm = ptr_cast(u8,buf_alloc 3200)
+    mem_set pcm 0 3200
+    assert !(studio_mixer_load m pcm 3 0)
+    assert_eq (studio_mixer_load m pcm 3200 1) 1
+    assert_eq (studio_mixer_load m pcm 3200 0) 2
+    assert !(studio_mixer_gain m 0 1000)
+    assert studio_mixer_close m
+    assert !(studio_mixer_close m)
+    assert !(studio_mixer_load m pcm 3200 0)
+    studio_close h
+  end
+end
