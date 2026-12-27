@@ -1,0 +1,365 @@
+// The current application run and the Linux release archive have separate
+// provenance. Use the recorded integer timings throughout, including plots.
+use std/json
+use web/html
+use ./metrics_io
+
+struct BenchTiming
+  suite:str
+  task:str
+  variant:str
+  samples:i64
+  errors:i64
+  items:i64
+  minimum:i64
+  median:i64
+  tail:i64
+  maximum:i64
+end
+
+fn _text (doc:JsonDoc, node, key) -> str effects(alloc)
+  buf = bytes_new 32
+  if !(json_as_str doc (metrics_get_obj doc node key) buf); return ""; end
+  return buf[..buf.len]
+
+fn _read_rows (doc:JsonDoc, root) -> Vec<BenchTiming> effects(alloc)
+  rows = vec_new<BenchTiming>
+  items = metrics_get_obj doc root "rows"
+  if (json_kind doc items) != (JSON_ARR); return 0; end
+  for i in 0..(json_len doc items)
+    node = json_at doc items i
+    r = alloc BenchTiming
+    r.suite = _text doc node "suite"
+    r.task = _text doc node "task"
+    r.variant = _text doc node "variant"
+    r.samples = metrics_i64 doc node "n" -1
+    r.errors = metrics_i64 doc node "errors" -1
+    r.items = metrics_i64 doc node "units" -1
+    r.minimum = metrics_i64 doc node "minNs" -1
+    r.median = metrics_i64 doc node "p50Ns" -1
+    r.tail = metrics_i64 doc node "p95Ns" -1
+    r.maximum = metrics_i64 doc node "maxNs" -1
+    if r.suite.len == 0 || r.task.len == 0 || r.variant.len == 0; return 0; end
+    if r.samples < 1 || r.errors < 0 || r.items < 1; return 0; end
+    if r.minimum < 0 || r.minimum > r.median || r.median > r.tail || r.tail > r.maximum; return 0; end
+    vec_push rows r
+  end
+  return rows
+
+fn _escape (out:bytes, text:str) effects(alloc)
+  return html_escape_ptr out text.ptr text.len
+
+fn _label (key:str) -> str effects(read)
+  return match key
+    "194-outputs" => "194 artifacts"
+    "compiler-build" => "Rebuild the compiler"
+    "studio-build" => "Build UltraStudio"
+    "redis-build" => "Build UltraRedis"
+    "jq-build" => "Build UltraJQ"
+    "engine-check" => "Check UltraEngine"
+    "studio-test" => "Test Studio launch options"
+    "compiler-edit" => "Rebuild after a CLI text edit"
+    "studio-edit" => "Rebuild after a Studio edit"
+    "compiler-change" => "Compiler · Change identifier rules"
+    "compiler-reject" => "Compiler · Reject an invalid effect"
+    "compiler-rollback" => "Compiler · Restore the previous rules"
+    "studio-retime" => "Studio · Restyle the timeline after a drag"
+    "restart-replay" => "New workspace and replay"
+    "process-replay" => "New process and replay"
+    "retain-swap" => "Keep state and swap"
+    "fresh-env" => "Fresh environment"
+    "swap" => "In-place swap"
+    "jq-small" => "Read one ID"
+    "jq-stream" => "Read every ID"
+    "jq-filter" => "Read IDs with status ≥ 400"
+    "ultrajq" => "UltraJQ"
+    "bloodjq" => "Blood · bjq"
+    "redis-model" => "Check the UltraRedis model"
+    "package-model" => "Check package resolution"
+    "invalid-effect" => "Reject an undeclared effect"
+    "broken-invariant" => "Find a broken invariant"
+    _ => key
+  end
+
+// Show short operations in microseconds. Keep exact nanoseconds in the data.
+fn _duration (out:bytes, ns) effects(alloc,trap)
+  if ns < 1000
+    bytes_push_i64 out ns
+    bytes_push out " ns"
+    return 0
+  end
+  divisor = if ns < 1_000_000 then 10 elif ns < 1_000_000_000 then 10_000 else 10_000_000 end
+  hundredths = ns / divisor
+  if (ns % divisor) * 2 >= divisor; hundredths += 1; end
+  bytes_push_i64 out (hundredths / 100)
+  bytes_push_u8 out '.'
+  if hundredths % 100 < 10; bytes_push_u8 out '0'; end
+  bytes_push_i64 out (hundredths % 100)
+  if ns < 1_000_000; bytes_push out " µs"; elif ns >= 1_000_000_000; bytes_push out " s"; else; bytes_push out " ms"; end
+  return 0
+
+fn _intro (out:bytes, rows:Vec<BenchTiming>, host:str, revision:str, has_fleet) effects(alloc,trap)
+  html_push out "<header class=\"bm-intro\"><div><h1>Benchmarks</h1>"
+  html_push out "<p>How long does a change take? Compare native builds, in-process updates and checks on the compiler and UltraStudio.</p></div>"
+  html_push out "<dl class=\"bm-highlights\">"
+  for r in rows
+    if r.suite == "toolchain" && r.variant == "native" && r.errors == 0 && (r.task is "compiler-build" | "studio-build")
+      html_push out "<div><dt>"
+      _escape out (_label r.task)
+      html_push out "</dt><dd>"
+      _duration out r.median
+      html_push out "<small>median · "
+      bytes_push_i64 out r.samples
+      if r.samples == 1; html_push out " run"; else; html_push out " runs"; end
+      html_push out "</small></dd></div>"
+    end
+  end
+  html_push out "</dl><div class=\"bm-meta\"><span>"
+  _escape out host
+  html_push out "</span><span>Revision <code>"
+  _escape out revision[..(min 12 revision.len)]
+  html_push out "</code></span><a href=\"https://github.com/leostera/ultralang/blob/main/bench/results/samples.jsonl\">Raw samples ↗</a><a href=\"https://github.com/leostera/ultralang/blob/main/bench/README.md\">Reproduce this run ↗</a></div></header>"
+  html_push out "<nav class=\"bm-index\" aria-label=\"Benchmark sections\"><span>On this page</span>"
+  html_push out "<a href=\"#toolchain\">Build and edit</a>"
+  if has_fleet; html_push out "<a href=\"#fleet\">Parallel builds</a>"; end
+  html_push out "<a href=\"#evolution\">Live evolution</a><a href=\"#runtime\">JSON tools</a><a href=\"#correctness\">Correctness</a><a href=\"#agents\">Agent sessions</a><a href=\"#archive\">Archive</a></nav>"
+  return 1
+
+// Build/check tasks share one axis within their section. Implementations of
+// the same edit or filter share a task axis instead. No logarithmic scaling.
+fn _scale (rows:Vec<BenchTiming>, row:BenchTiming) effects(read)
+  paired = row.suite is "runtime" | "evolution"
+  ceiling = 1
+  for r in rows
+    if r.suite != row.suite || r.errors != 0; continue; end
+    if paired && (r.task != row.task || r.items != row.items); continue; end
+    ceiling = max ceiling r.median
+  end
+  return ceiling
+
+fn _mark (out:bytes, row:BenchTiming, ceiling) effects(alloc,trap)
+  // Scale before multiplying to avoid overflow on long-running sessions.
+  numerator = row.median
+  while ceiling > 9_000_000_000_000_000
+    ceiling /= 10
+    numerator /= 10
+  end
+  permille = (numerator * 1000 + ceiling / 2) / ceiling
+  html_push out "<div class=\"bm-meter\" aria-hidden=\"true\"><i style=\"width:"
+  bytes_push_i64 out (permille / 10)
+  bytes_push_u8 out '.'
+  bytes_push_i64 out (permille % 10)
+  html_push out "%\"></i></div>"
+  return 1
+
+fn _row (out:bytes, r:BenchTiming, ceiling, paired) effects(alloc,trap)
+  html_push out "<tr><th scope=\"row\">"
+  if paired
+    if r.task == "compiler-rollback" && r.variant == "fresh-env"
+      html_push out "Restore saved environment"
+    elif r.task == "compiler-rollback" && r.variant == "swap"
+      html_push out "In-place rollback"
+    else
+      _escape out (_label r.variant)
+    end
+  else
+    _escape out (_label r.task)
+    if r.variant != "native"
+      html_push out " · "
+      _escape out (_label r.variant)
+    end
+  end
+  if r.errors > 0
+    html_push out "</th><td colspan=\"3\" class=\"bm-error\">Failed checks</td><td>"
+  else
+    html_push out "</th><td class=\"bm-median\">"
+    _mark out r ceiling
+    html_push out "<strong>"
+    _duration out r.median
+    html_push out "</strong></td><td>"
+    _duration out r.minimum
+    html_push out " – "
+    _duration out r.maximum
+    html_push out "</td><td>"
+    if r.samples >= 20
+      _duration out r.tail
+    else
+      html_push out "—"
+    end
+    html_push out "</td><td>"
+  end
+  bytes_push_i64 out r.samples
+  if r.errors > 0
+    html_push out "</td><td class=\"bm-error\">"
+  else
+    html_push out "</td><td>"
+  end
+  bytes_push_i64 out r.errors
+  html_push out "</td></tr>"
+  return 1
+
+fn _table (out:bytes, rows:Vec<BenchTiming>, suite:str, title:str) effects(alloc,trap)
+  paired = suite is "runtime" | "evolution"
+  groups = map_new<str, i64>
+  for r in rows
+    if r.suite != suite; continue; end
+    if groups.len == 0
+      html_push out "<div class=\"bm-scroll\" tabindex=\"0\" role=\"region\" aria-label=\""
+      _escape out title
+      html_push out "\"><table class=\"bm-timings\"><thead><tr><th scope=\"col\">"
+      if paired; html_push out "Method"; else; html_push out "Operation"; end
+      html_push out "</th><th scope=\"col\">Median</th><th scope=\"col\">Min – max</th><th scope=\"col\">p95</th><th scope=\"col\">Runs</th><th scope=\"col\">Errors</th></tr></thead><tbody>"
+    end
+    if !paired
+      groups[r.task] = 1
+      _row out r (_scale rows r) 0
+      continue
+    end
+    // Group by task and input size even when the runner interleaves variants.
+    key = fmt "{r.task}/{r.items}"
+    if map_has groups key; continue; end
+    groups[key] = 1
+    html_push out "</tbody><tbody><tr class=\"bm-group\"><th scope=\"rowgroup\" colspan=\"6\">"
+    _escape out (_label r.task)
+    if suite == "runtime"
+      html_push out " <small>"
+      bytes_push_i64 out r.items
+      if r.items == 1; html_push out " record"; else; html_push out " records"; end
+      html_push out "</small>"
+    end
+    html_push out "</th></tr>"
+    ceiling = _scale rows r
+    for other in rows
+      if other.suite == suite && other.task == r.task && other.items == r.items
+        _row out other ceiling 1
+      end
+    end
+  end
+  if groups.len == 0
+    html_push out "<p class=\"bm-note\">No measurements in this run.</p>"
+  else
+    html_push out "</tbody></table></div>"
+  end
+  return 1
+
+fn _section (out:bytes, rows:Vec<BenchTiming>, suite:str, title:str, question:str) effects(alloc,trap)
+  html_push out "<section id=\""
+  _escape out suite
+  html_push out "\"><h2>"
+  _escape out title
+  html_push out "</h2><p class=\"bm-lead\">"
+  _escape out question
+  html_push out "</p>"
+  return _table out rows suite title
+
+// kv-history-v1 accepts steps in order. A second agent takes over at step
+// five. A session stopped before that handoff has no post-handoff result.
+fn _pilot_row (out:bytes, doc:JsonDoc, row) effects(alloc)
+  session = metrics_get_obj doc row "session"
+  if (_text doc session "suite") != "kv-history-v1"; return 0; end
+  language = _text doc session "language"
+  mode = _text doc session "mode"
+  accepted = metrics_i64 doc row "accepted_steps" -1
+  attempts = metrics_i64 doc row "attempts" -1
+  regressions = metrics_i64 doc row "regressed_checks" -1
+  changed = metrics_get_obj doc row "handoff"
+  if language.len == 0 || mode.len == 0 || (json_kind doc changed) != (JSON_BOOL); return 0; end
+  if accepted < 0 || accepted > 6 || attempts < accepted || regressions < 0; return 0; end
+  handoff = json_as_bool doc changed
+  if (accepted > 4 && !handoff) || (accepted < 4 && handoff); return 0; end
+  name = match language
+    "ultra" => "Ultra"
+    "go" => "Go"
+    _ => language
+  end
+  html_push out "<tr><th scope=\"row\">"
+  _escape out name
+  html_push out " · "
+  _escape out mode
+  html_push out "</th><td>"
+  bytes_push_i64 out (min 4 accepted)
+  html_push out "/4</td><td>"
+  if handoff
+    bytes_push_i64 out (accepted - 4)
+    html_push out "/2"
+  else
+    html_push out "—"
+  end
+  html_push out "</td><td>"
+  bytes_push_i64 out attempts
+  html_push out "</td><td>"
+  bytes_push_i64 out regressions
+  html_push out "</td></tr>"
+  return 1
+
+fn _agent_protocol (out:bytes, doc:JsonDoc, root) effects(alloc)
+  pilots = metrics_get_obj doc root "pilots"
+  if pilots >= 0 && (json_kind doc pilots) != (JSON_ARR); return 0; end
+  count = json_len doc pilots
+  html_push out "<section id=\"agents\"><h2>Agent sessions <span>"
+  if count > 0
+    bytes_push_i64 out count
+    if count == 1; html_push out " pilot trial"; else; html_push out " pilot trials"; end
+  else
+    html_push out "Protocol"
+  end
+  html_push out "</span></h2>"
+  html_push out "<p class=\"bm-lead\">Can an agent extend a key-value store without breaking earlier work? The first agent builds the store and adds arithmetic, expiry and conditional writes. A fresh agent takes over for snapshots and transactions.</p>"
+  if count > 0
+    html_push out "<table class=\"bm-pilot\"><caption>Requirements passed across the handoff</caption><thead><tr><th scope=\"col\">Trial</th><th scope=\"col\">Before handoff</th><th scope=\"col\">After handoff</th><th scope=\"col\">Attempts</th><th scope=\"col\">Regressions</th></tr></thead><tbody>"
+    for i in 0..count
+      if !(_pilot_row out doc (json_at doc pilots i)); return 0; end
+    end
+    html_push out "</tbody></table><p class=\"bm-note\">Each row covers one session. Every submission reruns all earlier checks. Each earlier check that fails counts as a regression, even if a later attempt fixes it. This pilot is too small to rank languages or compare time and cost.</p>"
+  else
+    html_push out "<p class=\"bm-note\">The protocol tracks each attempt and reruns earlier checks after each change. There are no pilot trials in this run.</p>"
+  end
+  html_push out "<p class=\"bm-note\"><a href=\"https://github.com/leostera/ultralang/blob/main/bench/agents/README.md\">Evaluation protocol ↗</a>"
+  if count > 0
+    html_push out " · <a href=\"https://github.com/leostera/ultralang/tree/main/bench/results/agents\">Pilot logs and submissions ↗</a>"
+  end
+  html_push out "</p></section>"
+  return 1
+
+fn benchmark_report (out:bytes, raw:bytes) effects(alloc,trap)
+  doc = json_parse raw.ptr raw.len
+  if !(json_ok doc); return 0; end
+  root = json_root doc
+  if (metrics_i64 doc root "schema" -1) != 1; return 0; end
+  host = _text doc root "host"
+  revision = _text doc root "commit"
+  rows = _read_rows doc root
+  if rows == 0 || rows.len == 0 || host.len == 0 || revision.len == 0; return 0; end
+  fleet = metrics_get_obj doc root "fleet"
+  _intro out rows host revision (fleet >= 0)
+  html_push out "<div class=\"bm-results\">"
+  _section out rows "toolchain" "Build and edit" "Both edits trigger a full native rebuild. One changes the compiler’s usage text. The other changes Studio’s idle polling delay. The launch test checks arguments before a window opens."
+  html_push out "<p class=\"bm-note\">Bars show median elapsed time from zero. Shorter is faster. The range spans the fastest and slowest runs. We show p95 from 20 samples onward and omit timings for failed checks.</p></section>"
+  if fleet >= 0
+    runs = _read_rows doc fleet
+    commit = _text doc fleet "commit"
+    if runs == 0 || runs.len != 4 || commit.len != 40; return 0; end
+    for r in runs
+      if r.suite != "fleet" || r.task != "194-outputs" || r.items != 194; return 0; end
+    end
+    _section out runs "fleet" "Rebuild 194 artifacts" "Independent compiler processes build a fixed set of apps, browser modules, tools and benchmarks in parallel. Every output must match its warmup byte for byte."
+    html_push out "<p class=\"bm-note\">Same machine · revision <code>"
+    _escape out commit[..12]
+    html_push out "</code>. Wall time includes process launch and artifact writes. Tests, packaging and deployment run separately. <a href=\"https://github.com/leostera/ultralang/tree/main/bench/fleet\">Workload ↗</a> · <a href=\"https://github.com/leostera/ultralang/blob/main/bench/results/fleet.jsonl\">Raw timings ↗</a></p></section>"
+  end
+  _section out rows "evolution" "Live evolution" "What does preserving state save? Each task has its own scale. The timings exclude native rebuilds."
+  html_push out "<p class=\"bm-note\">The compiler experiment changes which characters begin an identifier. It runs in one process and keeps the original environment available for rollback.</p>"
+  html_push out "<p class=\"bm-note\">Studio changes the timeline ruler’s colors after dragging a keyframe from frame 30 to 41. It either swaps the styling function in place or replays the drag in a new workspace or process. The new process starts from an existing binary. Its timer stops at the first verified offscreen frame. All three paths must also pass an undo check after timing. <a href=\"https://github.com/leostera/ultralang/blob/main/bench/evolution/README.md\">See how state is checked ↗</a></p></section>"
+  _section out rows "runtime" "JSON tools" "Each tool reads the same newline-delimited JSON file. Timings include the command shell, process startup and output capture. Each query has its own scale."
+  html_push out "<p class=\"bm-note\">The runner checks the exit status and every output byte against the expected IDs. These results cover only the queries shown. <a href=\"/examples/ultrajq/\">Try UltraJQ ↗</a></p></section>"
+  _section out rows "correctness" "Correctness" "How fast can the checker explore a model or find a deliberately introduced error? An expected rejection counts as a successful check."
+  html_push out "<p class=\"bm-note\">The checker explores declared transactions and invariants. Passing a model check still leaves application behavior outside that model untested.</p></section>"
+  seen = map_new<str, i64>
+  for r in rows
+    if r.suite is "toolchain" | "evolution" | "runtime" | "correctness"; continue; end
+    if map_has seen r.suite; continue; end
+    seen[r.suite] = 1
+    _section out rows r.suite r.suite "Elapsed time per operation."
+    html_push out "</section>"
+  end
+  return _agent_protocol out doc root

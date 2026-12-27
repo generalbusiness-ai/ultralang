@@ -102,7 +102,7 @@ mkdir -p "$SITE_DIR/packages"
 echo "==> [4/6] Generating /benchmark, /benchmarks & /changelog via pure-UltraLang generators"
 mkdir -p "$SITE_DIR/benchmark" "$SITE_DIR/benchmarks" "$SITE_DIR/changelog"
 "$ULTRAC" build --native "$SITE_DIR/src/bench_gen.ultra" -o "$BENCH_GEN_BIN" --lib-dir "$LIB_DIR"
-"$BENCH_GEN_BIN" "$SITE_DIR/benchmark/index.html" "$METRICS_JSON"
+"$BENCH_GEN_BIN" "$SITE_DIR/benchmark/index.html" "$METRICS_JSON" "$REPO_ROOT/bench/results/current.json"
 cp "$SITE_DIR/benchmark/index.html" "$SITE_DIR/benchmarks/index.html"
 
 CL_FILES=()
@@ -347,7 +347,7 @@ if [[ -d "$CF_ASSETS" ]]; then
   rm -f "$CF_ASSETS/cosmic.js"
   rm -rf "$CF_ASSETS/examples" "$CF_ASSETS/changelog" "$CF_ASSETS/assets" "$CF_ASSETS/wasm/examples"
   mkdir -p "$CF_ASSETS/wasm" "$CF_ASSETS/benchmark" "$CF_ASSETS/benchmarks" "$CF_ASSETS/changelog" "$CF_ASSETS/examples"
-  cp "$SITE_DIR/_headers" "$SITE_DIR/index.html" "$SITE_DIR/styles.css" "$SITE_DIR/boot.js" "$SITE_DIR/install.sh" "$SITE_DIR/install.ps1" "$SITE_DIR/.assetsignore" "$CF_ASSETS/"
+  cp "$METRICS_JSON" "$SITE_DIR/_headers" "$SITE_DIR/index.html" "$SITE_DIR/styles.css" "$SITE_DIR/boot.js" "$SITE_DIR/install.sh" "$SITE_DIR/install.ps1" "$SITE_DIR/.assetsignore" "$CF_ASSETS/"
   mkdir -p "$CF_ASSETS/packages"
   cp "$SITE_DIR/packages/index.html" "$CF_ASSETS/packages/index.html"
   cp "$SITE_DIR/packages.css" "$SITE_DIR/benchmark.css" "$SITE_DIR/changelog.css" "$SITE_DIR/examples.css" "$SITE_DIR/tools-live.css" "$SITE_DIR/graphics.css" "$CF_ASSETS/"
