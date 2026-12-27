@@ -5,6 +5,21 @@ use std/json/value
 
 enum MooKind { Room, Person, Thing, Box, Tent, Exit, Clock, Type, Removed }
 
+fn moo_kind (kind:MooKind) -> str effects(read)
+  match kind
+    Room => "room"
+    Thing => "thing"
+    Person => "person"
+    Box => "box"
+    Tent => "tent"
+    Exit => "exit"
+    Clock => "clock"
+    Type => "type"
+    Removed => "removed"
+  end
+
+const MOO_RECENT = 16
+
 struct MooValues (settings:Map<bytes, MooValue>, parts:Map<bytes, MooPart>)
 struct MooReceipt (line:bytes, text:bytes)
 struct MooReply (ok, changed, text:bytes, request, repeated)
@@ -46,7 +61,13 @@ struct MooWorld
   now:i64
   next_due:i64
   frame:AvatarScratch
+  // The bounded tail is diagnostic. Receipts have their own durable index.
   journal:bytes
+  recent:Vec<bytes>
+  recorded:i64
+  change:i64
+  recorded_time:i64
+  legacy:i64
   saved_hash:bytes
   running:i64
   failed:i64
@@ -169,6 +190,7 @@ fn moo_world (capacity, depth) -> MooWorld effects(alloc)
   w.vm = moo_interpreter
   w.frame = avatar_scratch 16384
   w.journal = bytes_new
+  w.recent = vec_new MOO_RECENT
   w.deck = (moo_spawn w MooKind.Room (fmt "Deck") 0 0 0 0).id
   moo_spawn w MooKind.Room (fmt "room") 0 0 0 1
   moo_spawn w MooKind.Thing (fmt "thing") 0 0 0 1
@@ -184,21 +206,27 @@ fn moo_world (capacity, depth) -> MooWorld effects(alloc)
   w.editions = 1
   return w
 
-// Canonical, accepted inputs only. Host operations use a different record
-// kind from commands, so a player's text can never enroll another member.
-fn moo_record (w:MooWorld, kind:str, member, request, line:bytes, text:bytes) effects(alloc)
+// Keep the last few inputs between checkpoints in reusable slots. The
+// checkpoint writer commits each batch to its resulting state digest.
+fn moo_record (w:MooWorld, kind:str, member, request, line:bytes) effects(alloc)
+  w.change += 1
+  w.recorded_time = w.now
   j = JsonOut.new
   j.list ""
+  j.int "" w.change
+  j.int "" w.recorded_time
   j.str "" kind
   j.int "" member
   j.int "" request
   j.bytes "" line
-  j.bytes "" text
   j.close
   prev = alloc_set w.base.storage
   defer alloc_set prev
-  bytes_push w.journal j.out
-  bytes_push_u8 w.journal '\n'
+  slot = w.recorded & (MOO_RECENT - 1)
+  if slot == w.recent.len; vec_push w.recent (bytes_new 128); end
+  bytes_clear w.recent[slot]
+  bytes_push w.recent[slot] j.out
+  w.recorded += 1
   return 1
 
 fn moo_join (w:MooWorld, member, name:str) effects(alloc)
@@ -208,7 +236,7 @@ fn moo_join (w:MooWorld, member, name:str) effects(alloc)
   for x in w.objects; if x.kind != MooKind.Removed && (moo_same x.name label); return 0; end; end
   x = moo_spawn w MooKind.Person label 0 w.deck member 0
   if x == 0; return 0; end
-  moo_record w "join" member 0 label (fmt "{x.id}")
+  moo_record w "join" member 0 label
   return x.id
 
 fn moo_attach (w:MooWorld, member) -> MooSession effects(alloc)

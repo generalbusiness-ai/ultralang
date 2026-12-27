@@ -1,0 +1,203 @@
+// UltraMOO/2 is a state image. Only addresses, editions and plain values
+// cross the boundary. Neither the recent inputs nor part bodies run on load.
+use ./turn
+
+struct MooSnapshot (data:bytes, journal:bytes)
+
+fn _start (o:JsonOut, tag:str, id) effects(alloc)
+  o.comma = 0
+  o.list ""
+  o.str "" tag
+  o.int "" id
+  return 1
+
+fn _end (o:JsonOut) effects(alloc)
+  o.close
+  bytes_push_u8 o.out '\n'
+  return 1
+
+fn _fields (o:JsonOut, fields:Vec<MooValue>) effects(alloc)
+  o.list ""
+  for v in fields
+    o.list ""
+    o.bytes "" v.key
+    o.int "" v.schema.id
+    o.int "" v.schema.edition
+    o.bytes "" v.text
+    o.close
+  end
+  o.close
+  return 1
+
+fn _edition (o:JsonOut, p:MooPart, status) effects(alloc)
+  _start o "part" p.edition
+  o.int "" status
+  o.int "" p.author
+  o.bytes "" p.name
+  o.bytes "" p.source
+  o.int "" p.hears
+  o.int "" p.guards
+  _fields o p.defaults
+  return _end o
+
+fn _actor (o:JsonOut, x:MooObject) effects(alloc)
+  if x.kind == MooKind.Removed
+    _start o "retired" x.id
+    return _end o
+  end
+  _start o "actor" x.id
+  o.str "" (moo_kind x.kind)
+  o.bytes "" x.name
+  o.int "" x.owner
+  o.int "" x.here
+  o.int "" x.face.member
+  o.int "" x.model
+  o.int "" x.destination
+  o.int "" x.limit
+  o.int "" x.revision
+  o.int "" x.face.visit
+  return _end o
+
+fn _private (o:JsonOut, x:MooObject) effects(alloc)
+  for a in x.receipts
+    _start o "receipt" x.id
+    o.bytes "" a.line
+    o.bytes "" a.text
+    _end o
+  end
+  player = x.face
+  n = player.events.len
+  first = if player.next_event == n then 0 else player.next_event end
+  for i in 0..n
+    slot = first + i
+    if slot >= n; slot -= n; end
+    e = player.events[slot]
+    _start o "event" x.id
+    o.int "" e.sequence
+    o.int "" e.player
+    o.int "" e.target
+    o.int "" e.room
+    o.bytes "" e.verb
+    o.bytes "" e.message
+    _end o
+  end
+  return 1
+
+fn _state (o:JsonOut, x:MooObject) effects(alloc)
+  if x.kind == MooKind.Removed; return 0; end
+  if x.contents.len
+    _start o "inside" x.id
+    o.list ""
+    for id, _ in x.contents; o.int "" id; end
+    o.close
+    _end o
+  end
+  for _, p in x.own.parts
+    _start o "fit" x.id
+    o.int "" p.edition
+    _end o
+  end
+  for _, v in x.own.settings
+    _start o "set" x.id
+    o.bytes "" v.slot
+    o.int "" v.schema.id
+    o.int "" v.schema.edition
+    o.bytes "" v.text
+    _end o
+  end
+  for name, memory in x.memory
+    _start o "memory" x.id
+    o.str "" name
+    o.list ""
+    for k,v in memory.facts
+      o.list ""
+      o.str "" k
+      o.bytes "" v
+      o.close
+    end
+    o.close
+    _end o
+  end
+  if x.face.member; _private o x; end
+  return 1
+
+fn _world (w:MooWorld) -> bytes effects(alloc)
+  o = JsonOut.new
+  bytes_push o.out "UltraMOO/2\n"
+  _start o "world" w.base.actors.max_actors
+  o.int "" w.base.depth
+  o.int "" w.objects.len
+  o.int "" w.recorded_time
+  o.int "" w.change
+  o.int "" w.editions
+  _end o
+  for x in w.objects; _actor o x; end
+  for t in w.schemas
+    _start o "type" t.id
+    o.int "" t.edition
+    if t.parent == 0
+      o.int "" 0
+      o.int "" 0
+    else
+      o.int "" t.parent.id
+      o.int "" t.parent.edition
+    end
+    _fields o t.fields
+    _end o
+  end
+  // Emit each public or still installed edition once. Receivers store its
+  // number. A withdrawn publication keeps its family for later corrections.
+  seen = map_new<i64, i64>
+  for _, p in w.parts
+    _edition o p (if p.withdrawn then 2 else 1 end)
+    seen[p.edition] = 1
+  end
+  for x in w.objects
+    if x.kind == MooKind.Removed; continue; end
+    for _, p in x.own.parts
+      if !seen[p.edition]; _edition o p 0; seen[p.edition] = 1; end
+    end
+  end
+  for x in w.objects; _state o x; end
+  // Keep the order of simultaneous wakeups, independent of actor order.
+  for _, a in w[w.clock].alarms
+    _start o "alarm" a.target
+    o.bytes "" a.part
+    o.int "" a.due
+    _end o
+  end
+  return o.out
+
+fn _tail (w:MooWorld, state:bytes) -> bytes effects(alloc)
+  if w.journal.len && !w.recorded; return avatar_copy w.journal; end
+  o = JsonOut.new
+  // Keep at most MOO_RECENT committed batches, newest first.
+  _start o "checkpoint" w.change
+  o.bytes "" (blake3_bytes_hex state)
+  o.list ""
+  for i in (max 0 (w.recorded-MOO_RECENT))..w.recorded
+    o.raw "" w.recent[i & (MOO_RECENT - 1)]
+  end
+  o.close
+  _end o
+  keep = 1
+  for i in 0..w.journal.len
+    if w.journal[i] == '\n'; keep += 1; end
+    if keep == MOO_RECENT; bytes_push o.out w.journal.ptr (i + 1); return o.out; end
+  end
+  bytes_push o.out w.journal
+  return o.out
+
+fn moo_snapshot (w:MooWorld) -> MooSnapshot effects(alloc)
+  if w == 0 || w.running || w.failed; return 0; end
+  state = _world w
+  image = alloc MooSnapshot
+  image.journal = _tail w state
+  bytes_push state image.journal
+  image.data = fmt "{blake3_bytes_hex state}\n{state}"
+  return image
+
+fn moo_save (w:MooWorld) -> bytes effects(alloc)
+  image = moo_snapshot w
+  if image == 0; return 0; end
+  return image.data

@@ -1,0 +1,435 @@
+// Build a private candidate. Allocate addresses in order, then restore
+// pinned definitions and local state before linking either graph.
+use ./snapshot
+use std/str
+
+struct MooRestore
+  w:MooWorld
+  count:i64
+  actors:i64
+  parts:Map<i64, MooPart>
+  used:Map<i64, i64>
+  checkpoint:i64
+  batches:i64
+end
+
+fn _n (row:Json, i) effects(alloc)
+  return row[i].int (-1)
+
+fn _text (row:Json, i) -> bytes effects(alloc)
+  if row[i].kind != JsonKind.Text; return 0; end
+  return row[i].text
+
+fn _kind (name:bytes) -> MooKind effects(read)
+  match name
+    "room" => return MooKind.Room
+    "person" => return MooKind.Person
+    "thing" => return MooKind.Thing
+    "box" => return MooKind.Box
+    "tent" => return MooKind.Tent
+    "exit" => return MooKind.Exit
+    "clock" => return MooKind.Clock
+    "type" => return MooKind.Type
+    _ => return MooKind.Removed
+  end
+
+fn _begin (row:Json) -> MooRestore effects(alloc)
+  if row.len != 7 || row[0].text != "world"; return 0; end
+  size = _n row 1
+  count = _n row 3
+  if count < 8 || count > size; return 0; end
+  w = moo_world size (_n row 2)
+  if w == 0; return 0; end
+  w.now = _n row 4
+  w.recorded_time = w.now
+  w.change = _n row 5
+  w.editions = _n row 6
+  if w.now < 0 || w.now > 9000000000000000 || w.change < 0 || w.editions < 1; return 0; end
+  w.parts = map_new
+  f = alloc MooRestore
+  f.w = w
+  f.count = count
+  f.parts = map_new
+  f.used = map_new
+  return f
+
+fn _actor (f:MooRestore, row:Json, id, retired) effects(alloc)
+  w = f.w
+  if id != f.actors + 1 || id > f.count; return 0; end
+  f.actors = id
+  if retired
+    if id <= w.clock || row.len != 2; return 0; end
+    return (moo_spawn w MooKind.Removed (fmt "retired") 0 0 0 0) != 0
+  end
+  if row.len != 12; return 0; end
+  kind = _kind row[2].text
+  name = _text row 3
+  owner = _n row 4
+  here = _n row 5
+  member = _n row 6
+  if kind == MooKind.Removed || !(moo_name name); return 0; end
+  if owner < 0 || here < 0 || member < 0; return 0; end
+  x = w[id]
+  if id <= w.clock
+    if x.kind != kind || member || here != x.here; return 0; end
+    if x.prototype && (name != x.name || owner); return 0; end
+    if id == w.deck; x.face.name = avatar_copy name; end
+  else
+    if kind == MooKind.Clock || !owner || (kind == MooKind.Person) != (member != 0); return 0; end
+    if member && owner != id; return 0; end
+    x = moo_spawn w kind name owner 0 member 0
+    if x == 0 || x.id != id; return 0; end
+  end
+  x.owner = owner
+  x.face.here = here
+  x.model = _n row 7
+  x.destination = _n row 8
+  x.limit = _n row 9
+  x.revision = _n row 10
+  x.face.visit = _n row 11
+  if x.model < 0 || x.destination < 0 || x.limit < 0 || x.limit > 999999999 || x.revision < 1 || x.face.visit < 1; return 0; end
+  if x.limit && !x.container; return 0; end
+  if x.prototype && (x.model || x.destination || x.limit); return 0; end
+  if id > w.clock && ((kind == MooKind.Person && x.model != 6) || (kind == MooKind.Exit && x.model != 7)); return 0; end
+  return 1
+
+fn _schema (w:MooWorld, row:Json, at) -> MooType effects(alloc)
+  id = row[at].int 0
+  version = _n row (at + 1)
+  if id > 0; return w.types[fmt "#{id}.{version}"]; end
+  if version != 1; return 0; end
+  return moo_scalar id
+
+fn _fields (w:MooWorld, fields:Json, p:MooPart) -> Vec<MooValue> effects(alloc)
+  if fields.kind != JsonKind.List || fields.len > 16; return 0; end
+  out = vec_new<MooValue>
+  for row in fields
+    if row.kind != JsonKind.List || row.len != 4; return 0; end
+    t = _schema w row 1
+    if t == 0 || (p == 0 && t.id > 0); return 0; end
+    name = _text row 0
+    body = _text row 3
+    v:MooValue = 0
+    if p == 0; v = moo_field name 0 0 t body; else; v = moo_field name p.family p.name t body; end
+    if !(moo_append_field out v); return 0; end
+  end
+  return out
+
+fn _type (w:MooWorld, x:MooObject, row:Json) effects(alloc)
+  if row.len != 6 || x.kind != MooKind.Type || !(moo_type_name x.name); return 0; end
+  if w.types[x.name] != x.schema; return 0; end
+  t = alloc MooType
+  t.id = x.id
+  t.edition = _n row 2
+  if (_n row 3) || (_n row 4)
+    t.parent = _schema w row 3
+    if t.parent == 0 || t.parent.id < 1 || t.parent.id == t.id; return 0; end
+  end
+  t.fields = _fields w row[5] 0
+  if t.fields == 0 || !t.fields.len; return 0; end
+  base = x.schema
+  if base == 0
+    if t.edition != 1; return 0; end
+    base = t.parent
+  elif t.edition != base.edition + 1 || t.parent != base.parent
+    return 0
+  end
+  if base != 0
+    if base.fields.len >= t.fields.len; return 0; end
+    for i, field in base.fields
+      other = t.fields[i]
+      if other.key != field.key || other.text != field.text || !(moo_same_type other.schema field.schema); return 0; end
+    end
+  end
+  return moo_install_type w x t
+
+fn _part (f:MooRestore, row:Json, id) effects(alloc)
+  w = f.w
+  if row.len != 9 || id < 1 || id > w.editions || f.parts[id] != 0; return 0; end
+  status = _n row 2
+  p = alloc MooPart
+  p.edition = id
+  p.author = _n row 3
+  p.name = _text row 4
+  p.source = _text row 5
+  p.hears = _n row 6
+  p.guards = _n row 7
+  if status < 0 || status > 2 || !(avatar_identifier p.name); return 0; end
+  if !p.author
+    if id != 1 || p.name != "glow" || status != 1; return 0; end
+  elif w[p.author] == 0 || !w[p.author].face.member || id == 1
+    return 0
+  end
+  if p.source == 0 || !p.source.len || p.source.len > MOO_SOURCE_LIMIT; return 0; end
+  if p.hears < 0 || p.hears > 1 || p.guards < 0 || p.guards > 1; return 0; end
+  p.family = fmt "{p.author}/{p.name}"
+  p.defaults = _fields w row[8] p
+  if p.defaults == 0; return 0; end
+  p.declaration = moo_declaration p.defaults
+  head = w.parts[p.family]
+  if status
+    if head != 0; return 0; end
+    p.withdrawn = status == 2
+    w.parts[p.family] = p
+    f.used[id] = 1
+  elif head == 0 || head.edition <= id || !(moo_compatible p.defaults head.defaults)
+    return 0
+  end
+  f.parts[id] = p
+  return 1
+
+fn _setting (w:MooWorld, x:MooObject, row:Json) effects(alloc)
+  if row.len != 6; return 0; end
+  slot = _text row 2
+  t = _schema w row 3
+  raw = _text row 5
+  if t == 0 || slot == 0 || x.own.settings[slot] != 0; return 0; end
+  v:MooValue = 0
+  if slot == "about"
+    if t.id != MOO_TEXT; return 0; end
+    v = moo_value slot slot slot t raw
+  elif slot is "{author}/{verb}/{key}"
+    p = w.parts[fmt "{author}/{verb}"]
+    if p == 0; return 0; end
+    for field in p.defaults
+      if field.slot != slot; continue; end
+      cur = t
+      while cur != 0 && cur.id != field.schema.id; cur = cur.parent; end
+      if cur == 0; return 0; end
+      v = moo_value field.key slot field.qualified t raw
+    end
+  end
+  if v == 0; return 0; end
+  x.own.settings[slot] = v
+  return 1
+
+fn _memory (x:MooObject, row:Json) effects(alloc)
+  key = _text row 2
+  facts = row[3]
+  if row.len != 4 || !(avatar_identifier key) || x.memory[key] != 0; return 0; end
+  if facts.kind != JsonKind.List || facts.len > 128; return 0; end
+  mem = alloc MooMemory
+  mem.facts = map_new
+  for pair in facts
+    if pair.kind != JsonKind.List || pair.len != 2; return 0; end
+    k = _text pair 0
+    v = _text pair 1
+    if !(moo_clean_text k 128) || !k.len || !(moo_clean_text v 1024) || mem.facts[k] != 0; return 0; end
+    mem.facts[k] = v
+  end
+  x.memory[key] = mem
+  return 1
+
+fn _alarm (w:MooWorld, x:MooObject, row:Json) effects(alloc)
+  if row.len != 4; return 0; end
+  key = _text row 2
+  if key == 0; return 0; end
+  mem = x.memory[key]
+  if mem == 0 || mem.due; return 0; end
+  due = _n row 3
+  if due <= w.now || due > w.now + 86400; return 0; end
+  a = alloc MooAlarm
+  a.target = x.id
+  a.part = key
+  a.due = due
+  mem.due = due
+  w[w.clock].alarms[fmt "{x.id}/{key}"] = a
+  return 1
+
+fn _event (f:MooRestore, x:MooObject, row:Json) effects(alloc)
+  who = x.face
+  if !who.member || row.len != 8 || who.events.len >= f.w.base.depth; return 0; end
+  e = alloc AvatarEvent
+  e.sequence = _n row 2
+  e.player = _n row 3
+  e.target = _n row 4
+  e.room = _n row 5
+  e.verb = _text row 6
+  e.message = _text row 7
+  if e.sequence <= 0 || (who.sequence && e.sequence != who.sequence + 1); return 0; end
+  // A notice may still mention a retired address.
+  if e.player < 1 || e.player > f.count || e.target < 1 || e.target > f.count || e.room < 1 || e.room > f.count; return 0; end
+  if e.verb == 0 || e.message == 0; return 0; end
+  e.part = fmt "world"
+  e.broadcast = 1
+  vec_push who.events e
+  who.sequence = e.sequence
+  who.next_event = if who.events.len == f.w.base.depth then 0 else who.events.len end
+  return 1
+
+fn _inside (w:MooWorld, x:MooObject, row:Json) effects(alloc)
+  list = row[2]
+  if row.len != 3 || list.kind != JsonKind.List || !list.len || !x.container || x.contents.len; return 0; end
+  if x.limit && list.len > x.limit; return 0; end
+  exits = map_new<bytes, i64>
+  for item in list
+    id = item.int 0
+    child = w[id]
+    if child == 0 || child.prototype || child.here != x.id || x.contents[id] || id == x.id; return 0; end
+    if child.kind == MooKind.Exit
+      key = avatar_copy child.name
+      str_ascii_lower_in_place key
+      if exits[key]; return 0; end
+      exits[key] = 1
+    end
+    x.contents[id] = 1
+  end
+  return 1
+
+fn _state (f:MooRestore, row:Json) effects(alloc)
+  w = f.w
+  tag = _text row 0
+  id = _n row 1
+  if tag == "actor" || tag == "retired"; return _actor f row id (tag == "retired"); end
+  if f.actors != f.count; return 0; end
+  if tag == "part"; return _part f row id; end
+  x = w[id]
+  if x == 0 || x.prototype; return 0; end
+  if tag == "type"; return _type w x row; end
+  if x.kind == MooKind.Type; return 0; end
+  match tag
+    "inside" => return _inside w x row
+    "fit" =>
+      p = f.parts[_n row 2]
+      if row.len != 3 || p == 0 || x.own.parts[p.name] != 0; return 0; end
+      x.own.parts[p.name] = p
+      f.used[p.edition] = 1
+      return 1
+    "set" => return _setting w x row
+    "memory" => return _memory x row
+    "alarm" => return _alarm w x row
+    "receipt" =>
+      if row.len != 4 || !x.face.member; return 0; end
+      receipt = alloc MooReceipt
+      receipt.line = _text row 2
+      receipt.text = _text row 3
+      if receipt.line == 0 || !receipt.line.len || receipt.line.len > 8192 || receipt.text == 0; return 0; end
+      vec_push x.receipts receipt
+      return 1
+    "event" => return _event f x row
+    _ => return 0
+  end
+
+// Every live physical object has a single place and a path to an anchor.
+// Every model is of the same kind and has a path to a root. Traverse each
+// forest once, iteratively, including the case of a very long model chain.
+fn _links (f:MooRestore) effects(alloc)
+  w = f.w
+  if f.actors != f.count || f.parts[1] == 0 || f.parts.len != f.used.len; return 0; end
+  models = vec_new<MooObject>
+  rooms = vec_new<MooObject>
+  live = 0
+  placed = 0
+  names = map_new<bytes, i64>
+  for _, who in w.base.people
+    key = avatar_copy who.name
+    str_ascii_lower_in_place key
+    if names[key]; return 0; end
+    names[key] = 1
+  end
+  for x in w.objects
+    if x.kind == MooKind.Removed; continue; end
+    live += 1
+    if x.owner && (w[x.owner] == 0 || !w[x.owner].face.member); return 0; end
+    if x.model
+      model = w[x.model]
+      if model == 0 || model.kind != x.kind || x.kind == MooKind.Type; return 0; end
+      model.followers[x.id] = 1
+    else
+      vec_push models x
+    end
+    if x.prototype; continue; end
+    if x.kind == MooKind.Type
+      if x.schema == 0 || x.here || x.destination; return 0; end
+      continue
+    end
+    placed += 1
+    if x.kind == MooKind.Room
+      if x.here != x.id; return 0; end
+      vec_push rooms x
+    else
+      home = w[x.here]
+      if home == 0 || !home.contents[x.id]; return 0; end
+      if x.face.member
+        if !(home.kind is MooKind.Room | MooKind.Tent); return 0; end
+        if x.face.events.len != (min w.base.depth x.face.sequence); return 0; end
+      end
+    end
+    if x.kind == MooKind.Exit
+      dest = w[x.destination]
+      if w[x.here].kind != MooKind.Room || dest == 0 || dest.prototype || dest.kind != MooKind.Room || dest.id == x.here; return 0; end
+    elif x.destination
+      return 0
+    end
+  end
+  i = 0
+  while i < rooms.len
+    from = rooms[i]
+    for id, _ in from.contents; vec_push rooms w[id]; end
+    i += 1
+  end
+  if rooms.len != placed; return 0; end
+  i = 0
+  while i < models.len
+    x = models[i]
+    if x.model
+      parent = w[x.model]
+      x.seen = parent.revision
+      x.inherited = parent.current
+    else
+      x.seen = 0
+      x.inherited = 0
+    end
+    x.current = moo_image w x
+    for key, _ in x.memory; if x.current.parts[key] == 0; return 0; end; end
+    for id, _ in x.followers; vec_push models w[id]; end
+    i += 1
+  end
+  moo_next_alarm w
+  return models.len == live
+
+fn _checkpoint (f:MooRestore, row:Json, saved:bytes, start) effects(alloc)
+  w = f.w
+  serial = _n row 1
+  digest = _text row 2
+  batch = row[3]
+  if row.len != 4 || serial < 0 || digest == 0 || digest.len != 64; return 0; end
+  if batch.kind != JsonKind.List || batch.len > MOO_RECENT || batch.len > serial; return 0; end
+  if f.batches
+    if serial >= f.checkpoint || f.batches >= MOO_RECENT; return 0; end
+  else
+    if serial != w.change || digest != (blake3_hex (saved.ptr + 65) (start - 65)); return 0; end
+    bytes_push w.journal (saved.ptr + start) (saved.len - start)
+  end
+  for i, a in batch
+    if a.kind != JsonKind.List || a.len != 6 || (_n a 0) != serial - batch.len + i + 1; return 0; end
+    if (_n a 1) < 0 || (_n a 1) > w.now || a[2].kind != JsonKind.Text || a[5].kind != JsonKind.Text; return 0; end
+    if (_n a 3) < 0 || (_n a 4) < 0; return 0; end
+  end
+  f.checkpoint = serial
+  f.batches += 1
+  return 1
+
+fn moo_restore (saved:bytes, first) -> MooWorld effects(alloc)
+  f:MooRestore = 0
+  scratch = avatar_scratch 16384
+  start = first
+  for i in first..saved.len
+    if saved[i] != '\n'; continue; end
+    prev = alloc_set (avatar_reuse scratch)
+    line = bytes_slice_copy saved start (i - start)
+    row = Json.parse line
+    alloc_set prev
+    if row.kind != JsonKind.List; return 0; end
+    if f == 0
+      f = _begin row
+      if f == 0; return 0; end
+    elif row[0].text == "checkpoint"
+      if !(_checkpoint f row saved start); return 0; end
+    elif f.batches || !(_state f row)
+      return 0
+    end
+    start = i + 1
+  end
+  if f == 0 || !f.batches || !(_links f); return 0; end
+  return f.w
