@@ -1,0 +1,96 @@
+// Opt-in projection of one *lowered* function. No production compiler
+// module imports this bridge. The checked core uses immutable bindings,
+// whereas a native slot may be overwritten, even by an operation reading it.
+use ./ir
+use ./checkedcore
+
+// Births are one-based positions in the binding stack. Reading a slot
+// before it has a definition is rejected, including inside its own write.
+// Use a sparse map so a corrupt frame size cannot request a huge allocation.
+fn _bridge_read (out:vec, births:Map<i64,i64>, depth:i64, slot:i64) -> i64 effects(read,write,alloc)
+  born = births[slot]
+  guard born > 0 && born <= depth
+  vec_push out 1
+  vec_push out (depth - born)
+  return 1
+end
+
+// A closed entry calls function 1 with literal arguments and returns its
+// result. The projected function retains its arity and parameter order.
+fn _bridge_header (args:Vec<i64>) -> vec effects(alloc)
+  out = vec_new 32
+  vec_push out 2
+  vec_push out 0; vec_push out 0; vec_push out (6 + 2 * args.len)
+  vec_push out 9; vec_push out 1; vec_push out args.len
+  for value in args; vec_push out 0; vec_push out value; end
+  vec_push out 0; vec_push out 1; vec_push out 0
+  vec_push out args.len; vec_push out 0
+  for i in 0..args.len; vec_push out 0; end
+  vec_push out 0
+  return out
+end
+
+// Returns a verified wire vector, or zero for missing evidence, malformed
+// slots and unsupported bodies. Only the selected function is checked.
+// An optimized-away source construct is not visible at this boundary.
+fn checked_core_project (u:UltraEnv, f:i64, args:Vec<i64>) -> vec effects(read,write,alloc)
+  guard u != 0 && args != 0 && f >= 0 && f < u.fn_count
+  starts:vec = u.fn_pc; stops:vec = u.fn_end_pc
+  arities:vec = u.fn_arity; frames:vec = u.fn_locals
+  bounds:vec = u.fn_effects; code:vec = u.code
+  guard starts != 0 && stops != 0 && frames != 0 && arities != 0 && bounds != 0 && code != 0
+  guard f < starts.len && f < stops.len && f < frames.len && f < arities.len && f < bounds.len
+  // An effect bound is one plus the declared mask. Only 1 is pure.
+  guard bounds[f] == 1 && (ultra_ir_result_kind u f) == ULTRA_IR_I64
+  depth = arities[f]
+  guard depth == args.len && frames[f] >= depth
+  pc = starts[f]; stop = stops[f]
+  guard pc >= 0 && pc < stop && stop <= code.len && ((pc | stop) & 3) == 0
+  births = map_new<i64,i64>
+  for i in 0..depth
+    guard (ultra_ir_param_kind u f i) == ULTRA_IR_I64
+    births[i] = depth - i
+  end
+  out = _bridge_header args
+  size = out.len - 1
+  while pc < stop
+    op = code[pc]; dst = code[pc+1]; a = code[pc+2]; b = code[pc+3]
+    pc += 4
+    guard dst >= 0 && dst < frames[f]
+    if op == 30
+      guard pc == stop && a == 0 && b == 0
+      vec_push out 0
+      guard _bridge_read out births depth dst
+      out[size] = out.len - size - 1
+      guard checked_core_verify out
+      return out
+    end
+    // A constant is a copy of a literal. Otherwise read all operands
+    // before publishing this instruction's new binding.
+    if op == 1
+      guard b == 0
+      vec_push out 1; vec_push out 0; vec_push out a
+    elif op == 2
+      guard b == 0
+      vec_push out 1
+      guard _bridge_read out births depth a
+    elif op == 3 || op == 4
+      vec_push out (op - 1)
+      guard _bridge_read out births depth a
+      guard _bridge_read out births depth b
+    else
+      return 0
+    end
+    depth += 1
+    births[dst] = depth
+  end
+  return 0
+end
+
+// Never project a previously active image after a rejected compilation.
+fn checked_core_from_source (source:bytes, name:str, args:Vec<i64>) -> vec effects(read,write,alloc,trap)
+  guard source != 0 && name != 0
+  u = ultra_new
+  guard ultra_compile u source.ptr source.len
+  return checked_core_project u (map_get_i64 u.fn_map name.ptr name.len (-1)) args
+end
