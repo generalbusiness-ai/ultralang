@@ -56,9 +56,29 @@ private def primitives (file : System.FilePath) : IO Unit := do
         [a, b, c, d] == ([0,1,2,3].map (Primitive.access word)) do
       throw (IO.userError s!"inconsistent effect or memory rights on primitive {i}")
 
+private def observe : PairReturns.Program
+  | 0 => .load 0 0
+  | 1 => .load 1 8
+  | 2 => .zero 0 5
+  | 3 => .add 1 1 1
+  | 4 => .done 1
+  | 5 => .add 1 1 2
+  | _ => .done 1
+
+private def pairResults (file : System.FilePath) : IO Unit := do
+  let out ← IO.FS.Handle.mk file .write
+  let points := (List.range 513).map (fun (i : Nat) => Int.ofNat i - 256) ++ [-(2^63), 2^63-1]
+  for x in points do
+    let pair : PairReturns.Pair := ⟨if x < 0 then 0 else 1, BitVec.ofInt 64 x⟩
+    let frame : PairReturns.Frame := fun i => if i == 2 then 1 else 0
+    let .value v := PairReturns.run observe (some pair) 8 0 frame
+      | throw (IO.userError "incomplete caller")
+    out.putStrLn (toString v.toInt)
+
 def main (args : List String) : IO Unit := do
   let [dir] := args | throw (IO.userError "expected an output directory")
   primitives (System.FilePath.mk dir / "primitives.actual")
+  pairResults (System.FilePath.mk dir / "pairs.expect")
   redis (System.FilePath.mk dir / "edges.expect")
   stock (System.FilePath.mk dir / "stock.expect")
   effects (System.FilePath.mk dir / "effects.expect")

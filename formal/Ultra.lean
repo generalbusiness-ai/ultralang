@@ -11,3 +11,5 @@ import Ultra.Semantics.Compatibility
 import Ultra.Semantics.Primitive
 import Ultra.Semantics.Resolution
 import Ultra.Semantics.Resume
+import Ultra.Semantics.Ownership
+import Ultra.Semantics.PairReturns

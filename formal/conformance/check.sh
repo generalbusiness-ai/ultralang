@@ -234,3 +234,9 @@ cli live rollback "$work/six.uliv" > "$work/restored.json"
 cmp "$work/six.json" "$work/restored.json"
 cmp "$work/saved.uliv" "$work/six.uliv"
 echo 'Resolved symbols, checkpoint successors and atomic rejection matched'
+
+# Compare the native pair consumer with the boxed semantics, including wraparound.
+cp formal/conformance/pairs.ultra.inc "$work/pairs.ultra"
+cli run --verify-opt "$work/pairs.ultra" > "$work/pairs.actual"
+cmp "$work/pairs.expect" "$work/pairs.actual"
+echo '515 native pair observations matched'
