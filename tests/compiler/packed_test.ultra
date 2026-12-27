@@ -1,0 +1,220 @@
+use std/alloc
+use std/scratch
+use std/packed
+use std/packed_storage
+use compiler/regalloc
+use compiler/ir
+
+struct C packed SampleRow
+  tag:u8
+  delta:i32
+  count:i64
+  bins:[u8; 3]
+end
+
+test inline_vector_copies_rows_without_aliasing
+  v = InlineVec<SampleRow>.new 0
+  p = alloc SampleRow
+  for i in 0..67
+    p.tag = i
+    p.delta = -i
+    p.count = 4294967296 + i
+    p.bins[2] = i + 1
+    assert (v.push p)
+  end
+  assert_eq v.len 67
+  assert_eq v.block.stride 16
+  q = v[4]
+  assert_eq q.tag 4
+  assert_eq q.delta (-4)
+  assert_eq q.count 4294967300
+  assert_eq q.bins[2] 5
+  q.delta = 22
+  assert_eq v[4].delta (-4)
+  v[5] = q
+  q.delta = 88
+  assert_eq v[5].delta 22
+  assert_eq (v.set 67 p) 0
+  assert_eq (v.read_into (-1) q) 0
+  assert_eq q.delta 88
+  assert_eq (v.read_into 66 q) 1
+  assert_eq q.delta (-66)
+end
+
+test inline_columns_copy_layout_and_rebase_each_column_on_growth
+  starts = vec_new
+  vec_push starts (offset_of SampleRow tag)
+  vec_push starts (offset_of SampleRow delta)
+  vec_push starts (offset_of SampleRow count)
+  vec_push starts (offset_of SampleRow bins)
+  v = InlineVec<SampleRow>.columns 1 starts
+  starts[1] = 300
+  p = alloc SampleRow
+  for i in 0..33
+    p.tag = i + 90
+    p.delta = -i
+    p.count = 9000000000 + i
+    p.bins[2] = i * 3
+    assert (v.push p)
+  end
+  assert (v.reserve 89)
+  assert_eq v.block.cap 89
+  for i in 0..33
+    assert_eq v.block.data[i] (90 + i)
+    assert (v.read_into i p)
+    assert_eq p.tag (90 + i)
+    assert_eq p.delta (-i)
+    assert_eq p.count (9000000000 + i)
+    assert_eq p.bins[2] (i * 3)
+  end
+  v[0] = v[32]
+  assert_eq v[0].delta (-32)
+  assert_eq (v.reserve 2147483647) 0
+  assert_eq v[1].delta (-1)
+end
+
+test inline_record_storage_checks_bounds_and_shape
+  p = alloc SampleRow
+  p.count = 42
+  v = InlineVec<SampleRow>.filled 8 p
+  p.count = 77
+  v[2] = p
+  assert_eq v[2].count 77
+  assert_eq v[1].count 42
+  alias = view(SampleRow, v.block.data)
+  assert_eq (v.read_into 2 alias) 0
+  assert_eq (v.set 2 alias) 0
+  assert_eq (v.push alias) 0
+  assert_eq v.len 8
+  assert_eq v[0].count 42
+  assert_eq v[2].count 77
+  assert (InlineVec<SampleRow>.new (-1) == 0)
+  assert (packed_block 9223372036854775807 2 == 0)
+  assert (packed_block 0 0 == 0)
+  assert (packed_column v.block (-1) 1 == 0)
+  assert (packed_column v.block 15 2 == 0)
+  starts = vec_new
+  assert (InlineVec<SampleRow>.columns 4 starts == 0)
+  vec_push starts 1
+  assert (InlineVec<SampleRow>.columns 4 starts == 0)
+  starts[0] = 0
+  vec_push starts 0
+  assert (InlineVec<SampleRow>.columns 4 starts == 0)
+  starts[1] = size_of SampleRow
+  assert (InlineVec<SampleRow>.columns 4 starts == 0)
+end
+
+test register_columns_keep_signed_sentinels_and_full_weights
+  ra = ra_scratch_new 32
+  assert (ra_reserve ra 257)
+  assert_eq (size_of RaSlot) 22
+  assert_eq ra.cap_slots 257
+  assert_eq ra.cap_iv 321
+  ra.cost[256] = 8589934592
+  ra.copy_wt[0] = 17179869184
+  ra.copy_hint[256] = -1
+  ra.abi_hint[0] = 31
+  ra.abi_hint[256] = -1
+  ra.evicted[0] = 1
+  assert (ra_reserve ra 64)
+  assert_eq ra.cost[256] 8589934592
+  assert_eq ra.copy_wt[0] 17179869184
+  assert_eq ra.copy_hint[256] (-1)
+  assert_eq ra.abi_hint[0] 31
+  assert_eq ra.abi_hint[256] (-1)
+  assert_eq ra.evicted[0] 1
+end
+
+struct C PlainPoint (x:i32, y:i32)
+struct C PlainLine (a:PlainPoint, b:PlainPoint)
+struct PlainPair<T> (left:T, right:T)
+
+comptime assert (inline_size PlainLine) == 16
+comptime assert (inline_size RaSlot) == 22
+comptime assert (inline_size RaInterval) == 16
+
+test inline_size_resolves_embedded_and_specialized_fields
+  assert_eq (inline_size SampleRow) (size_of SampleRow)
+  assert_eq (inline_size PlainPair<i64>) 16
+  assert_eq (inline_size PlainPair<u8>) 2
+  a = alloc PlainLine
+  a.a.x = -5
+  a.b.y = 7
+  v = InlineVec<PlainLine>.filled 1 a
+  a.a.x = 9
+  b = v[0]
+  assert_eq b.a.x (-5)
+  assert_eq b.b.y 7
+end
+
+fn inline_error (src:str) -> bytes effects(io,state)
+  u = ultra_new
+  if (ultra_compile u src.ptr src.len) != 0; return fmt "compiled"; end
+  return u.err_buf
+end
+
+test inline_size_rejects_references_and_noncopyable_values
+  suffix = "fn main () effects(pure)\n  return inline_size Bad\nend\n"
+  expect = "line 3: inline_size cannot copy Bad.value as a plain value"
+  assert_eq (inline_error (fmt "struct Bad (value:bytes)\n{suffix}")) expect
+  assert_eq (inline_error (fmt "struct Bad (value:ptr u8)\n{suffix}")) expect
+  assert_eq (inline_error (fmt "struct Bad (value:ptr)\n{suffix}")) expect
+  assert_eq (inline_error (fmt "struct Bad (value:i64[])\n{suffix}")) expect
+  assert_eq (inline_error (fmt "struct Bad (value:Bad)\n{suffix}")) expect
+  assert_eq (inline_error (fmt "struct Bad (value:u8 volatile)\n{suffix}")) expect
+  assert_eq (inline_error (fmt "struct(linear) Bad (id)\n{suffix}")) "line 3: inline_size cannot copy a linear handle"
+  assert_eq (inline_error (fmt "struct C Inner (handle:vec)\nstruct C Bad (inner:Inner)\n{suffix}")) "line 4: inline_size cannot copy Inner.handle as a plain value"
+  assert_eq (inline_error "struct Box<T> (item:T)\nfn main () effects(pure)\n  return inline_size Box<str>\nend\n") "line 3: inline_size cannot copy Box<str>.item as a plain value"
+  assert_eq (inline_error "comptime assert inline_size i64 == 8\n") "line 1: inline_size expects a struct"
+end
+
+test register_intervals_do_not_alias_or_truncate
+  ra = ra_scratch_new 16
+  assert (ra_reserve ra 2)
+  skip = array i64 2
+  regs = array i64 2
+  lo = array i64 2
+  hi = array i64 2
+  regs[0] = 3; regs[1] = 4
+  lo[0] = 17; hi[0] = 23
+  lo[1] = 25; hi[1] = 8589934592
+  ra_build_csr ra 2 skip regs lo hi
+  assert_eq (ra_is_reg_live ra 3 22) 1
+  assert_eq (ra_is_reg_live ra 3 24) 0
+  assert_eq (ra_is_reg_live ra 4 8589934592) 1
+  assert_eq (ra_is_reg_live ra 4 8589934593) 0
+  assert_eq (ra_reserve ra 1048577) 0
+  ra_build_csr ra 1048577 skip regs lo hi
+  assert_eq (ra_is_reg_live ra 4 10) 1
+  ra_build_csr ra 2 skip regs lo hi
+  assert_eq (ra_is_reg_live ra 4 10) 0
+end
+
+test register_index_preserves_wide_start_order
+  ra = ra_scratch_new 16
+  assert (ra_reserve ra 2)
+  skip = array i64 2
+  regs = array i64 2
+  lo = array i64 2
+  hi = array i64 2
+  regs[0] = 3; regs[1] = 3
+  lo[0] = 1100000; hi[0] = 1100002
+  lo[1] = 1050000; hi[1] = 1050002
+  ra_build_csr ra 2 skip regs lo hi
+  assert_eq (ra_is_reg_live ra 3 1050001) 1
+  assert_eq (ra_is_reg_live ra 3 1070000) 0
+  assert_eq (ra_is_reg_live ra 3 1100001) 1
+  lo[1] = 4294967296; hi[1] = 4294967297
+  ra_build_csr ra 2 skip regs lo hi
+  assert_eq (ra_is_reg_live ra 3 1070000) 1
+end
+
+test descriptor_with_exhausted_allocator
+  a = arena_new 8
+  prev = alloc_set (arena_alloc a)
+  r = word_region 1
+  b = packed_block 1 1
+  alloc_set prev
+  assert_eq r 0
+  assert_eq b 0
+end

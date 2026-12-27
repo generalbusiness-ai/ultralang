@@ -1,0 +1,131 @@
+use std/byte_view
+use compiler/loader
+use compiler/ir
+
+test view_allows_empty_and_rejects_bad_ranges
+  b = bytes_new 16
+  bytes_push b "test"
+  assert ((byte_view b (-1) 0) == 0)
+  assert ((byte_view b 3 2) == 0)
+  assert ((byte_view b 4 5) == 0)
+  assert ((byte_view b 1 9223372036854775807) == 0)
+  assert ((byte_view 0 0 0) == 0)
+  v = byte_view b 4 4
+  assert (byte_view_valid v)
+  assert_eq (byte_view_at v 0) (-1)
+  empty = byte_view_copy v
+  assert_ne empty 0
+  assert_eq empty.len 0
+end
+
+test view_reads_binary_window_and_copies_explicitly
+  b = bytes_new 16
+  bytes_push b "ab"
+  bytes_push_u8 b 0
+  bytes_push_u8 b 255
+  bytes_push b "d"
+  v = byte_view b 1 4
+  assert_eq (byte_view_at v (-1)) (-1)
+  assert_eq (byte_view_at v 0) 'b'
+  assert_eq (byte_view_at v 1) 0
+  assert_eq (byte_view_at v 2) 255
+  assert_eq (byte_view_at v 3) (-1)
+  c = byte_view_copy v
+  assert_eq c.len 3
+  assert_eq c[0] 'b'
+  assert_eq c[1] 0
+  assert_eq c[2] 255
+  c[0] = 'z'
+  assert_eq (byte_view_at v 0) 'b'
+  d = bytes_new 16
+  bytes_push d "x"
+  assert (byte_view_append d v)
+  assert_eq d.len 4
+  assert_eq d[1] 'b'
+end
+
+test view_subranges_check_before_appending
+  src = bytes_new 16
+  bytes_push src "abcdef"
+  target = bytes_new 16
+  bytes_push target "abcdef"
+  v = byte_view src 1 5
+  assert_eq (byte_view_append_range target v (-1) 2) 0
+  assert_eq (byte_view_append_range target v 3 2) 0
+  assert_eq (byte_view_append_range target v 1 5) 0
+  assert_eq target "abcdef"
+  assert_eq (byte_view_append_range target v 1 3) 1
+  assert_eq target "abcdefcd"
+end
+
+test merge_preserves_checked_source_and_project_projection
+  path = fmt "/tmp/ultra_view_{clock_ns & 0xFFFFFFFF}.ultra"
+  source = bytes_new 32768
+  bytes_push source "// hidden\n  // hidden\n//@memory(borrow text)\nfn length (text:bytes) effects(read)\n  return text.len\nend\n"
+  for _ in 0..2200; bytes_push source "  // ignored\n\n"; end
+  bytes_push source "fn main () effects(pure)\n  return 0\nend"
+  assert_eq (file_write path source) 0
+  defer path_remove path
+  ld = uc_loader_new "lib" 3
+  proj = bytes_new
+  assert (uc_load_target ld path.ptr path.len proj)
+  assert_eq (mem_find proj "// hidden") (-1)
+  assert_eq (mem_find proj "//@memory(borrow text)") 2
+  assert_eq proj[proj.len - 1] 10
+  assert_eq (mem_find ld.merged proj) (ld.merged.len - proj.len)
+  units:Vec<LoaderUnit> = ld.units
+  assert_eq units.len 1
+  raw:bytes = units[0].raw_source
+  assert_eq raw source
+  streamed = uc_loader_new "lib" 3
+  context = uc_ctx_new streamed
+  second = bytes_new
+  assert (uc_load_file_ex streamed context path.ptr path.len second 0 0)
+  assert_eq streamed.merged ld.merged
+  assert_eq second proj
+end
+
+// Compile snippets against the real typed view API, including the
+// annotation retained by the loader. This checks both native entry points.
+fn _view_diagnostic (result_type:str, suffix:str) -> bytes effects(io)
+  path = "lib/std/byte_view.ultra"
+  ld = uc_loader_new "lib" 3
+  assert (uc_load_target ld path.ptr path.len 0)
+  src:bytes = ld.merged
+  bytes_push src (fmt "fn sample (input:bytes) -> {result_type} effects(alloc)\n  window = byte_view input 0 input.len\n")
+  bytes_push src suffix
+  bytes_push src "\nend\n"
+  u = ultra_new
+  _ = ultra_compile u src.ptr src.len
+  return u.err_buf
+end
+
+test view_dies_before_mutation_or_owner_transfer
+  bad = _view_diagnostic "i64" "  bytes_push_u8 input 65\n  return byte_view_at window 0"
+  assert ((mem_find bad "memory contract") >= 0)
+  alias = _view_diagnostic "i64" "  other = input\n  other[0] = 65\n  return byte_view_at window 0"
+  assert ((mem_find alias "memory contract") >= 0)
+  escape = _view_diagnostic "ByteView" "  return window"
+  assert ((mem_find escape "memory contract") >= 0)
+  good = _view_diagnostic "i64" "  owned = byte_view_copy window\n  bytes_push_u8 input 65\n  return owned.len"
+  assert_eq good ""
+end
+
+fn _mix_args (a, b, c, d, e, f, g, h) effects(pure)
+  return a + 10 * b + 100 * c + 1000 * d + 10000 * e + 100000 * f + 1000000 * g + 10000000 * h
+end
+
+fn _identity_arg<T> (x:T) -> T effects(pure)
+  return x
+end
+
+test call_scratch_keeps_nested_and_oversized_argument_lists_independent
+  b = bytes_new 8
+  bytes_push b "ABC"
+  for _ in 0..3
+    n = _mix_args(1, _identity_arg(2), _mix_args(3,0,0,0,0,0,0,0), 4, 5, 6, 7, 8)
+    assert_eq n 87654321
+    assert_eq (mem_find b (_identity_arg "B")) 1
+    assert_eq b[_identity_arg 2] 'C'
+  end
+end

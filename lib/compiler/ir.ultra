@@ -5,6 +5,8 @@
 use crypto/blake3
 use ./float_lit
 use ./reclaim
+use ./memory
+use std/scratch
 use std/quotes
 use std/removed_words
 
@@ -109,6 +111,8 @@ struct UltraEnv
   fn_isr_vec: i64
   prev_fn_isr_vec: i64
   fn_reclaim_attr: i64
+  memory: Vec<MemoryContract>
+  prev_memory: Vec<MemoryContract>
   prev_fn_reclaim_attr: i64
   reclaim_attr_count: i64
   prev_reclaim_attr_count: i64
@@ -131,7 +135,37 @@ struct UltraEnv
   legacy_ptr_count: i64
 end
 
+// The line that is being read, put aside while the compiler reads a type or a header somewhere else.
+struct __UAside
+  toff: ptr i64
+  tlen: ptr i64
+  tkind: ptr i64
+  tval: ptr i64
+  tadj: ptr i64
+  tbuf: i64
+  tcnt: i64
+  tpos: i64
+  intern_strs: i64
+  mod: i64
+  line: i64
+  scope_gen: i64
+  scope_args: i64
+  in_instance: i64
+end
+
+// One scratch frame per active call, including nested argument expressions.
+// Ordinary calls store seven words per argument in slots. Builtins use
+// columns for the raw slots, kinds, string ids and expanded arguments.
+struct __UCallScratch
+  slots: vec
+  kinds: vec
+  sids: vec
+  expanded: vec
+  next: __UCallScratch
+end
+
 struct __UComp
+  free_args: __UCallScratch
   code: vec
   fn_map: i64
   pure_fn_map: i64
@@ -300,6 +334,15 @@ struct __UComp
   fn_isr_vec: i64
   pending_isr_vec: i64
   fn_reclaim_attr: i64
+  memory: Vec<MemoryContract>
+  memory_names: map
+  defer_tokens: __UAside
+  header_params: map
+  memory_at: i64
+  memory_len: i64
+  alloc_domain: i64
+  memory_calls: i64[]
+  memory_edges: vec
   pending_reclaim_attr: i64
   reclaim_attr_count: i64
   fn_tbaa_unsafe: i64
@@ -578,6 +621,7 @@ fn ultra_set_deny_legacy_ptrs (u:UltraEnv, enabled) effects(write)
   u.deny_legacy_ptrs = if enabled != 0 then 1 else 0 end
   return 0
 
+//@memory(borrow u)
 fn ultra_legacy_ptr_count (u:UltraEnv) effects(read)
   return u.legacy_ptr_count
 
@@ -586,6 +630,7 @@ fn ultra_is_legacy_ptr_bid (bid) -> i64 effects(pure)
   if (bid >= 31 && bid <= 36) || (bid >= 38 && bid <= 43) || (bid >= 200 && bid <= 203); return 1; end
   return 0
 
+//@memory(grow out)
 fn __u_append_legacy_ptr_diag (out:bytes, bid) effects(read,write,alloc)
   bytes_push out "[deny-legacy-ptrs] legacy builtin `"
   if bid == 3
@@ -678,6 +723,7 @@ fn ultra_set_no_magic_div (u:UltraEnv, enabled) effects(write)
   u.no_magic_div = if enabled != 0 then 1 else 0 end
   return 0
 
+//@memory(borrow u)
 fn ultra_verify_opt (u:UltraEnv) effects(read)
   return u.verify_opt
 
@@ -700,6 +746,7 @@ fn ultra_record_frame_bytes (u:UltraEnv, fid, frame_bytes) effects(read,write,al
   fb[fid] = frame_bytes
   return 0
 
+//@memory(borrow u)
 fn ultra_fn_frame_bytes (u:UltraEnv, fid) effects(read)
   fb:vec = u.fn_frame_bytes
   if fb == 0 || fid < 0 || fid >= fb.len
@@ -707,9 +754,11 @@ fn ultra_fn_frame_bytes (u:UltraEnv, fid) effects(read)
   end
   return fb[fid]
 
+//@memory(borrow u)
 fn ultra_proto_count (u:UltraEnv) effects(read)
   return u.proto_count
 
+//@memory(borrow u)
 fn ultra_proto_hash (u:UltraEnv, pid) effects(read)
   if pid < 0 || pid >= u.proto_count
     return 0
@@ -721,24 +770,29 @@ fn ultra_set_skip_canon (u:UltraEnv, flag) effects(read,write)
   u.skip_canon = if flag != 0 then 1 else 0 end
   return 0
 
+//@memory(borrow u)
 fn ultra_epoch (u:UltraEnv) effects(read)
   return u.epoch
 
+//@memory(borrow u)
 fn ultra_fn_count (u:UltraEnv) effects(read)
   return u.fn_count
 
+//@memory(borrow u)
 fn ultra_test_count (u:UltraEnv) effects(read)
   return u.test_count
 
 fn ultra_err_ptr (u:UltraEnv) effects(read)
   return bytes_as_ptr u.err_buf
 
+//@memory(borrow u)
 fn ultra_err_len (u:UltraEnv) effects(read)
   return u.err_buf.len
 
 fn ultra_out_ptr (u:UltraEnv) effects(read)
   return bytes_as_ptr u.out_buf
 
+//@memory(borrow u)
 fn ultra_out_len (u:UltraEnv) effects(read)
   return u.out_buf.len
 
@@ -1270,12 +1324,14 @@ fn __u_alloc_tmp (c:__UComp) effects(read,write)
   c.next_slot = s + 1
   return s
 
+//@memory(heap 0)
 fn __u_is_alpha (ch) effects(pure)
   if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
     return 1
   end
   return 0
 
+//@memory(heap 0)
 fn __u_is_alnum (ch) effects(pure)
   if (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
     return 1
@@ -1290,24 +1346,6 @@ fn __u_tok_init (c:__UComp, cap) effects(write,alloc)
   c.tval = ptr_cast(i64, array i64 cap)
   c.tadj = ptr_cast(i64, array i64 cap)
   return 0
-
-// The line that is being read, put aside while the compiler reads a type or a header somewhere else.
-struct __UAside
-  toff: ptr i64
-  tlen: ptr i64
-  tkind: ptr i64
-  tval: ptr i64
-  tadj: ptr i64
-  tbuf: i64
-  tcnt: i64
-  tpos: i64
-  intern_strs: i64
-  mod: i64
-  line: i64
-  scope_gen: i64
-  scope_args: i64
-  in_instance: i64
-end
 
 fn __u_put_aside (c:__UComp) -> __UAside effects(read,write,alloc)
   a = alloc __UAside
@@ -1341,6 +1379,7 @@ fn __u_tok_grow (c:__UComp, cnt) effects(read,write,alloc)
   c.tbuf = ncap; c.toff = nto; c.tlen = ntl; c.tkind = ntk; c.tval = ntv; c.tadj = nta
   return ncap
 
+//@memory(borrow c)
 fn __u_tok_eq (c:__UComp, idx, sp, sl) effects(read)
   _sp_u8 = ptr_cast(u8, sp)
   if idx < 0 || idx >= c.tcnt
@@ -1358,15 +1397,19 @@ fn __u_tok_eq (c:__UComp, idx, sp, sl) effects(read)
   if sl == 2; return if (_tp_u8[1]) == (_sp_u8[1]) then 1 else 0 end; end
   return mem_eq tp sp sl
 
+//@memory(borrow c)
 fn __u_tok_ptr (c:__UComp, idx) effects(read)
   return c.toff[idx]
 
+//@memory(borrow c)
 fn __u_tok_len (c:__UComp, idx) effects(read)
   return c.tlen[idx]
 
+//@memory(borrow c)
 fn __u_tok_kind (c:__UComp, idx) effects(read)
   return c.tkind[idx]
 
+//@memory(borrow c)
 fn __u_tok_val (c:__UComp, idx) effects(read)
   return c.tval[idx]
 
@@ -1383,6 +1426,7 @@ fn __u_push_tok (c:__UComp, p, l, kind, val) effects(read,write,alloc)
   c.tcnt = tc + 1
   return 0
 
+//@memory(heap 0)
 fn __u_hex_digit (ch) -> i64 effects(pure)
   if ch >= '0' && ch <= '9'; return ch - '0'; end
   if ch >= 'a' && ch <= 'f'; return ch - 'a' + 10; end
@@ -1407,6 +1451,7 @@ fn __u_push_utf8_cp (dst:bytes, cp) effects(read,write,alloc)
   end
   return 0
 
+//@memory(borrow p)
 fn __u_utf8_validate_err (p, n) -> i64 effects(read)
   _p_u8 = ptr_cast(u8, p)
   i = 0
@@ -2288,6 +2333,7 @@ fn __u_atom_kw1_maybe (p, l) effects(read)
     if c1 == 's'; return if l == 5 then 1 else 0 end; end
     if c1 == 'o'; return if l == 7 then 1 else 0 end; end
     if c1 == '6'; return if l == 10 || l == 12 then 1 else 0 end; end
+    if c1 == 'n' && l == 11 && _p_u8[2] == 'l'; return 1; end
     return 0
   end
   if c0 == 'n'; return if l == 3 && (c1 == 'e' || c1 == 'o') then 1 else 0 end; end
@@ -3209,6 +3255,7 @@ fn __u_num_width_tok (c:__UComp, i) effects(read)
   if (__u_tok_eq c i "f64" 3) != 0; return 8; end
   return if (__u_tok_eq c i "bool" 4) != 0 then 7 else (__u_scalar_width_tok c i) end
 
+//@memory(heap 0)
 fn __u_width_size (w) effects(pure)
   if w == 1 || w == 2; return 1; end
   if w == 3 || w == 4; return 2; end
@@ -4529,11 +4576,50 @@ fn __u_args_end (c:__UComp, i, end_pos) effects(read)
   z = __u_type_stop c z end_pos
   return if z < end_pos && (__u_tok_eq c z ">" 1) != 0 then z + 1 else i end
 
-// 1, 2 or 3 when token `pos` is `size_of`, `align_of` or `offset_of`.
+// Dispatch by length before comparing layout operators.
 fn __u_layout_word (c:__UComp, pos) effects(read)
-  return if (__u_tok_eq c pos "size_of" 7) != 0 then 1 elif (__u_tok_eq c pos "align_of" 8) != 0 then 2 elif (__u_tok_eq c pos "offset_of" 9) != 0 then 3 else 0 end
+  n = __u_tok_len c pos
+  if n == 7 && (__u_tok_eq c pos "size_of" 7) != 0; return 1; end
+  if n == 8 && (__u_tok_eq c pos "align_of" 8) != 0; return 2; end
+  if n == 9 && (__u_tok_eq c pos "offset_of" 9) != 0; return 3; end
+  if n == 11 && (__u_tok_eq c pos "inline_size" 11) != 0; return 4; end
+  return 0
 
-// The value of `size_of T`, `align_of T` or `offset_of(S, field)` at token `pos`; c.tpos ends up behind it.
+// A bytewise copy must be independent. Layout has already resolved generic
+// fields and rejected recursive C embeddings. A normal struct field is a
+// reference, even when the pointed-to record contains only numbers.
+fn __u_require_inline (c:__UComp, sid, seen:ptr u8) effects(read,write,alloc)
+  if seen[sid] != 0; return 1; end
+  if c.struct_laid[sid] != 1; return __u_fail c "inline_size needs a complete record layout"; end
+  if c.struct_is_linear[sid] != 0; return __u_fail c "inline_size cannot copy a linear handle"; end
+  for i in c.struct_field_lo[sid]..(__u_struct_field_hi c sid)
+    p = (bytes_as_ptr c.sfield_names) + c.sfield_name_off[i]
+    n = c.sfield_name_len[i]
+    k = __u_field_kind c sid p n
+    tp = (bytes_as_ptr c.sfield_names) + c.sfield_ty_off[i]
+    tn = c.sfield_ty_len[i]
+    if c.sfield_is_volatile[i] == 0 && (tn == 0 || ptr_cast(u8, tp)[0] != '@')
+      if (__u_is_narrow_int_kind k) != 0 || k == 17 || k == 21 || k == 23; continue; end
+      if k >= 4000000 && k < 5000000; continue; end
+      // Untyped fields and legacy ptr, Ref and void all have kind zero.
+      if k == 0 && (tn == 0 || (tn == 3 && ((mem_eq tp "i64" 3) != 0 || (mem_eq tp "u64" 3) != 0)) || (tn == 4 && (mem_eq tp "bool" 4) != 0)); continue; end
+      if (__u_is_struct_kind k) != 0 && c.struct_is_repr_c[sid] != 0 && c.struct_is_repr_c[k - 100] != 0
+        if (__u_require_inline c (k - 100) seen) == 0; return 0; end
+        continue
+      end
+    end
+    em = bytes_new 96
+    bytes_push em "inline_size cannot copy "
+    __u_append_kind_name c em (sid + 100)
+    bytes_push_u8 em '.'
+    bytes_push em p n
+    bytes_push em " as a plain value"
+    return __u_err_bytes c em
+  end
+  seen[sid] = 1
+  return 1
+
+// Layout queries advance c.tpos past the type and any field argument.
 fn __u_layout_query (c:__UComp, pos, end_pos) effects(read,write,alloc,trap)
   word = __u_layout_word c pos
   paren = if pos + 1 < end_pos && (__u_tok_kind c (pos + 1)) == 3 then 1 else 0 end
@@ -4541,11 +4627,16 @@ fn __u_layout_query (c:__UComp, pos, end_pos) effects(read,write,alloc,trap)
   k = __u_take_type c end_pos
   if c.had_err != 0; return 0; end
   sid = if (__u_is_struct_kind k) != 0 then (k - 100) else -1 end
+  if word == 4 && sid < 0; return __u_fail c "inline_size expects a struct"; end
   if sid < 0 && (word == 3 || (k > -1000 && k != 17 && k != 21 && k != 23 && (__u_is_narrow_int_kind k) == 0))
     return __u_fail c (if word == 3 then "offset_of expects a struct and a field" else "expected a struct, an enum or a type of numbers" end)
   end
   v = __u_kind_layout c k (if word == 2 then 1 else 0 end)
   if c.had_err != 0; return 0; end
+  if word == 4
+    seen = array u8 c.struct_count
+    if (__u_require_inline c sid seen) == 0; return 0; end
+  end
   if word == 3
     if c.tpos < end_pos && (__u_tok_eq c c.tpos "," 1) != 0; c.tpos = c.tpos + 1; end
     f = c.tpos
@@ -5673,6 +5764,7 @@ fn __u_is_object_kind (c:__UComp, k) effects(read)
   return if (k >= 1 && k <= 3) || k == 19 || k == 20 || (k >= 100 && k < 4000000) || (__u_is_payload_enum_kind c k) != 0 then 1 else 0 end
 
 // 1 when the value of kind k is the address of an array.
+//@memory(heap 0)
 fn __u_is_array_kind (k) effects(pure)
   return if (k >= 4 && k <= 9) || k == 16 || k == 18 || k == 22 || (k >= 4000000 && k < 5000000) then 1 else 0 end
 
@@ -6539,6 +6631,7 @@ fn __u_emit_slice_view (c:__UComp, base_s, base_k, base_sid, lo_s, hi_s) effects
   c.last_str_id = 0 - 1000 - sl
   return sp
 
+//@memory(borrow c)
 fn __u_tok_adj (c:__UComp, idx) effects(read)
   return c.tadj[idx]
 
@@ -6572,6 +6665,17 @@ fn __u_find_dots (c:__UComp, a, b) effects(read)
     end
   end
   return -1
+
+fn __u_loan_edge (c:__UComp, owner, derived, k) effects(read,write,alloc)
+  if c.memory == 0 || owner == derived || owner < 0 || derived < 0; return 0; end
+  if (__u_is_object_kind c k) == 0 && (__u_is_array_kind k) == 0 && (__u_is_ptr_kind k) == 0; return 0; end
+  if c.memory_edges == 0; c.memory_edges = vec_new 64; end
+  code:vec = c.code
+  vec_push c.memory_edges (code.len - 4)
+  vec_push c.memory_edges owner
+  vec_push c.memory_edges derived
+  return 1
+end
 
 fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) effects(read,write,alloc,trap)
   did_step = 0
@@ -6826,6 +6930,7 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
           off_s = __u_alloc_tmp c; __u_emit c 1 off_s foff 0
           dst = __u_emit_width_load c cur_s off_s fw
         end
+        __u_loan_edge c cur_s dst fk
         cur_s = dst; cur_k = fk; cur_sid = new_sid
         continue
       end
@@ -6970,7 +7075,9 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
         cur_s = dst; cur_k = 23; cur_sid = -1
       elif (__u_is_vec_kind cur_k) != 0
         dst = __u_emit_vec_get c cur_s idx_s cur_k
-        cur_s = dst; cur_k = __u_item_kind c cur_k; cur_sid = -1
+        cur_k = __u_item_kind c cur_k
+        __u_loan_edge c cur_s dst cur_k
+        cur_s = dst; cur_sid = -1
       elif (__u_is_map_kind cur_k) != 0
         mpair = array i64 2
         if (__u_expand_map_key c cur_k idx_s idx_sid idx_k mpair) == 0; return 0; end
@@ -6981,7 +7088,9 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
         __u_emit c 28 2 mpair[1] 0
         __u_emit c 28 3 z0 0
         __u_emit c 45 dst 25 4
-        cur_s = dst; cur_k = __u_map_val_kind c cur_k; cur_sid = -1
+        cur_k = __u_map_val_kind c cur_k
+        __u_loan_edge c cur_s dst cur_k
+        cur_s = dst; cur_sid = -1
       elif cur_k >= 4000000 && cur_k < 5000000
         aid_i = cur_k - 4000000
         few_i:vec = c.farr_elem_w
@@ -7417,8 +7526,37 @@ fn __u_parse_paren_args (c:__UComp, lp_pos, end_pos, out_s:vec, out_k:vec, out_s
   c.tpos = close_p + 1
   return argc
 
+// Acquiring removes the frame from the pool before parsing a nested
+// argument. No argument vector is published. Fibers copy slots explicitly.
+// An error aborts the enclosing parse, so only completed calls recycle.
+fn __u_take_args (c:__UComp) -> __UCallScratch effects(read,write,alloc)
+  frame:__UCallScratch = c.free_args
+  if frame == 0
+    frame = alloc __UCallScratch
+    frame.slots = vec_new 28
+    frame.kinds = vec_new 8
+    frame.sids = vec_new 8
+    frame.expanded = vec_new 8
+  else
+    c.free_args = frame.next
+    frame.next = 0
+    vec_clear frame.slots
+    vec_clear frame.kinds
+    vec_clear frame.sids
+    vec_clear frame.expanded
+  end
+  return frame
+end
+
+fn __u_release_args (c:__UComp, frame:__UCallScratch) effects(read,write)
+  frame.next = c.free_args
+  c.free_args = frame
+  return 0
+end
+
 // Adds an argument to a call: 7 values each, slot, kind, string id, the variable's name (pointer
 // and length), and its tokens ts..te, or -1.
+//@memory(grow args)
 fn __u_push_arg (c:__UComp, args:vec, slot, ts, te) effects(read,write,alloc)
   vec_push args slot
   vec_push args c.last_expr_kind
@@ -7435,8 +7573,9 @@ fn __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
   nl = __u_tok_len c callee_pos
   want = c.call_want; c.call_want = 0
   gen = max 0 (__u_fn_gen c fid)
-  targs = vec_new 4
+  targs:vec = 0
   if gen > 0
+    targs = vec_new c.gen_cnt[gen - 1]
     for i in 0..c.gen_cnt[gen - 1]; vec_push targs 0; end
     if self_kind != 0; __u_learn_self c gen self_kind targs; end
     t_end = __u_args_end c (callee_pos + 1) end_pos
@@ -7490,7 +7629,8 @@ fn __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
   fpo:vec = c.fn_param_off
   fpk:vec = c.fn_param_kind
   poff = fpo[fid]
-  args = vec_new 28
+  frame = __u_take_args c
+  args:vec = frame.slots
   got = 0
   if self_slot >= 0
     c.last_expr_kind = self_kind; c.last_str_id = self_sid
@@ -7588,6 +7728,7 @@ fn __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
     if (__u_fn_gen c fid) > 0; return __u_err_unknown_fn_type c fid targs; end
   end
   dst = __u_emit_fn_call c fid args how
+  __u_release_args c frame
   if c.had_err != 0 || fiber != 0; return dst; end
   return __u_apply_postfix c dst c.last_expr_kind -1 end_pos 1
 
@@ -7709,6 +7850,11 @@ fn __u_emit_fn_call (c:__UComp, fid, args:vec, how) effects(read,write,alloc,tra
   end
   dst = __u_alloc_tmp c
   __u_emit c 29 dst fid arity
+  // Reborrowing a view extends its source's lifetime through the last reader.
+  if c.memory != 0 && fid < c.memory.len && c.memory[fid] != 0
+    rights = c.memory[fid]
+    if rights.view != 0; __u_loan_edge c args[(rights.view - 1) * 7] dst 1; end
+  end
   c.last_var_ptr = 0; c.last_var_len = 0; c.last_is_err_ctor = 0
   c.last_expr_kind = if fiber != 0 then 0 else (vec_get c.fn_ret_kind fid) end
   c.last_str_id = -1
@@ -8958,6 +9104,7 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
       end
       dst = __u_alloc_tmp c
       __u_emit c 3 dst pa_p pa_off
+      __u_loan_edge c pa_p dst pa_pk
       if (__u_slot_tbaa_dirty c pa_p) != 0; __u_slot_set_tbaa_dirty c dst 1; end
       c.last_expr_kind = pa_pk; c.last_str_id = -1
       return __u_apply_postfix c dst pa_pk -1 end_pos 1
@@ -10143,13 +10290,14 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
         if (__u_is_map_kind vec_new_vk) == 0; __u_err c "invalid map_new<K, V> type syntax" 33; return 0; end
         arg_start = gt_mn + 1
       end
-      args = vec_new 8
-      ak_fb = vec_new 8
+      fixed = __u_take_args c
+      args:vec = fixed.slots
+      ak_fb:vec = fixed.kinds
       alloc_ov_slot = -1
       val_ts = -1
       val_te = -1
       is_paren_fb = __u_is_call_paren c arg_start end_pos
-      pa_sid = vec_new 8
+      pa_sid = fixed.sids
       if is_paren_fb != 0
         c.fill_bid = bid
         npa = __u_parse_paren_args c arg_start end_pos args ak_fb pa_sid
@@ -10292,6 +10440,7 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
           __u_emit c 28 0 args[0] 0
           dst = __u_alloc_tmp c
           __u_emit c 29 dst sort_f 1
+          __u_release_args c fixed
           c.last_expr_kind = 0; c.last_str_id = -1
           return dst
         end
@@ -10450,15 +10599,17 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
       if (orig_bid == 13 || orig_bid == 16) && ak_fb.len >= 1
         rk_fb = __u_item_kind c ak_fb[0]
       end
+      __u_release_args c fixed
       return __u_apply_postfix c dst rk_fb -1 end_pos 1
     end
     vb = __u_var_builtin c pos
     if vb != 0
       bid = vb & 255
       max_a = vb >> 8
-      raw_s = vec_new 8
-      raw_sid = vec_new 8
-      raw_k = vec_new 8
+      variable = __u_take_args c
+      raw_s:vec = variable.slots
+      raw_sid:vec = variable.sids
+      raw_k:vec = variable.kinds
       rcnt = 0
       if (__u_is_call_paren c (pos + 1) end_pos) != 0
         c.fill_bid = bid
@@ -10515,7 +10666,7 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
           return 0
         end
       end
-      fargs = vec_new 8
+      fargs:vec = variable.expanded
       pair = array i64 2
       if bid == 6 || bid == 45
         if bid == 6 && rcnt >= 1 && (__u_kinds_compat c 1 (__u_eff_kind raw_k[0] raw_sid[0])) == 0
@@ -10781,6 +10932,7 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
           end
           dst = __u_alloc_tmp c
           __u_emit c 29 dst rfid nfa
+          __u_release_args c variable
           c.last_expr_kind = if bid == 95 || bid == 96 then 1 else 0 end
           c.last_str_id = -1
           return dst
@@ -10792,6 +10944,7 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
       if bid == 25 && raw_k.len >= 1
         rk_vb = __u_map_val_kind c raw_k[0]
       end
+      __u_release_args c variable
       return __u_apply_postfix c dst rk_vb -1 end_pos 1
     end
     pid = __u_sym_get c c.proto_map np nl -1
@@ -11101,6 +11254,7 @@ fn __u_patch_cf_fj (c:__UComp, depth, target_pc) effects(read,write)
   end
   return 0
 
+//@memory(heap 0)
 fn __u_invert_cmp_op (op) -> i64 effects(pure)
   if op == 8; return 9; end
   if op == 9; return 8; end
@@ -11139,8 +11293,8 @@ fn __u_compile_cond_jump_pol (c:__UComp, start_i, end_i, out_jumps:vec, jump_on_
     s += 1
     e -= 1
   end
-  or_pos = vec_new 4
-  and_pos = vec_new 4
+  or_pos:vec = 0
+  and_pos:vec = 0
   pdep = 0; bdep = 0; idep = 0
   for ti in s..e
     tk = __u_tok_kind c ti
@@ -11153,12 +11307,16 @@ fn __u_compile_cond_jump_pol (c:__UComp, start_i, end_i, out_jumps:vec, jump_on_
       elif (__u_tok_eq c ti "end" 3) != 0 && idep > 0; idep -= 1
       end
     elif pdep == 0 && bdep == 0 && idep == 0 && tk == 5
-      if (__u_tok_eq c ti "||" 2) != 0; vec_push or_pos ti
-      elif (__u_tok_eq c ti "&&" 2) != 0; vec_push and_pos ti
+      if (__u_tok_eq c ti "||" 2) != 0
+        if or_pos == 0; or_pos = vec_new 4; end
+        vec_push or_pos ti
+      elif or_pos == 0 && (__u_tok_eq c ti "&&" 2) != 0
+        if and_pos == 0; and_pos = vec_new 4; end
+        vec_push and_pos ti
       end
     end
   end
-  nor = or_pos.len
+  nor = if or_pos != 0 then or_pos.len else 0 end
   if nor > 0
     seg_s = s
     c.nn_sc_depth = c.nn_sc_depth + 1
@@ -11203,7 +11361,7 @@ fn __u_compile_cond_jump_pol (c:__UComp, start_i, end_i, out_jumps:vec, jump_on_
     end
     return 0
   end
-  nand = and_pos.len
+  nand = if and_pos != 0 then and_pos.len else 0 end
   if nand > 0
     seg_s = s
     c.nn_sc_depth = c.nn_sc_depth + 1
@@ -11695,7 +11853,17 @@ fn __u_emit_defers (c:__UComp, min_depth, is_err_exit) effects(read,write,alloc,
   saved_lin = vec_new (if lin_n > 0 then lin_n else 1 end)
   for li in 0..lin_n; vec_push saved_lin lst[li]; end
 
-  __u_tok_init c 64
+  // Nested defer emission is forbidden. The same five columns can serve
+  // every exit, including those of subsequent functions.
+  if c.defer_tokens == 0
+    c.defer_tokens = alloc __UAside
+    __u_tok_init c 64
+  else
+    saved_tokens = c.defer_tokens
+    c.tbuf = saved_tokens.tbuf; c.toff = saved_tokens.toff; c.tlen = saved_tokens.tlen
+    c.tkind = saved_tokens.tkind; c.tval = saved_tokens.tval; c.tadj = saved_tokens.tadj
+    c.tcnt = 0; c.tpos = 0
+  end
   c.in_defer_emit = 1
 
   db:bytes = c.defer_buf
@@ -11716,6 +11884,9 @@ fn __u_emit_defers (c:__UComp, min_depth, is_err_exit) effects(read,write,alloc,
   end
 
   c.in_defer_emit = 0
+  spare = c.defer_tokens
+  spare.tbuf = c.tbuf; spare.toff = c.toff; spare.tlen = c.tlen
+  spare.tkind = c.tkind; spare.tval = c.tval; spare.tadj = c.tadj
   for li in 0..lin_n; lst[li] = saved_lin[li]; end
   c.tbuf = old_tb; c.toff = old_to; c.tlen = old_tl
   c.tkind = old_tk; c.tval = old_tv; c.tadj = old_ta
@@ -12825,6 +12996,7 @@ fn __u_open_each (c:__UComp, src_s, src_k, a_tok, b_tok) effects(read,write,allo
     __u_emit c 2 b_s el_s 0
   elif is_map == 0
     __u_emit c 2 b_s (__u_emit_vec_get c over i_s src_k) 0
+    __u_loan_edge c over b_s e_k
     __u_set_slot_narrow c b_s e_k
   else
     kp = __u_emit_call c 80 over i_s
@@ -15531,6 +15703,76 @@ fn __u_par_kind (c:__UComp, s, e) effects(read,write,alloc,trap)
   if (__u_tok_eq c 0 "tx" 2) != 0 && (__u_find_dots c s e) >= 0; return 0; end
   return __u_parse_type c s e
 
+// Parse after the function header so parameter names refer to this declaration.
+fn __u_memory_header (c:__UComp, f) effects(read,write,alloc)
+  if c.hdr_params.len != 0 || (mem_find (__u_tok_ptr c 1) (__u_tok_len c 1) "." 1) >= 0
+    return __u_fail c "@memory requires a concrete, named function"
+  end
+  __u_tokenize c c.memory_at c.memory_len
+  c.memory_at = 0
+  if c.tcnt < 5 || (__u_tok_eq c 1 "memory" 6) == 0 || (__u_tok_kind c 2) != 3 || (__u_tok_kind c (c.tcnt - 1)) != 4
+    return __u_fail c "expected @memory(...)"
+  end
+  m = alloc MemoryContract
+  m.heap = -1
+  m.stack = -1
+  i = 3
+  while i < c.tcnt - 1
+    if (__u_tok_eq c i "region" 6) != 0 && m.region == 0
+      m.region = 1
+    elif (__u_tok_eq c i "uninit" 6) != 0 && m.uninit == 0
+      m.uninit = 1
+    elif (__u_tok_eq c i "stack" 5) != 0 || (__u_tok_eq c i "heap" 4) != 0
+      stack = __u_tok_eq c i "stack" 5
+      i += 1
+      if (__u_tok_eq c i "=" 1) != 0; i += 1; end
+      if i >= c.tcnt - 1 || (__u_tok_kind c i) != 2 || (__u_tok_val c i) < 0
+        return __u_fail c "expected a nonnegative byte budget in @memory"
+      end
+      if stack != 0 && m.stack < 0; m.stack = __u_tok_val c i
+      elif stack == 0 && m.heap < 0; m.heap = __u_tok_val c i
+      else; return __u_fail c "duplicate @memory budget"
+      end
+    else
+      if i + 1 >= c.tcnt - 1 || (__u_tok_kind c (i + 1)) != 1
+        return __u_fail c "expected a memory right and parameter name"
+      end
+      k = map_get_i64 c.memory_names (__u_tok_ptr c (i + 1)) (__u_tok_len c (i + 1)) (-1)
+      if k < 0 || k >= 63; return __u_fail c "unknown or unsupported @memory parameter"; end
+      bit = 1 << k
+      if (__u_tok_eq c i "view" 4) != 0 && m.view == 0; m.view = k + 1
+      elif ((m.borrow | m.mut | m.own) & bit) != 0; return __u_fail c "conflicting memory rights"
+      elif (__u_tok_eq c i "borrow" 6) != 0; m.borrow |= bit
+      elif (__u_tok_eq c i "mut" 3) != 0; m.mut |= bit
+      elif (__u_tok_eq c i "grow" 4) != 0; m.mut |= bit; m.grow |= bit
+      elif (__u_tok_eq c i "own" 3) != 0; m.own |= bit
+      else; return __u_fail c "unknown or duplicate @memory clause"
+      end
+      i += 1
+    end
+    i += 1
+    if i == c.tcnt - 1; break; end
+    if (__u_tok_eq c i "," 1) == 0 || i + 1 >= c.tcnt - 1; return __u_fail c "expected another @memory clause after comma"; end
+    i += 1
+  end
+  if m.view != 0 && (m.borrow & (1 << (m.view - 1))) == 0
+    return __u_fail c "a view result requires a matching borrow"
+  end
+  return __u_install_memory c f m
+end
+
+fn __u_install_memory (c:__UComp, f, m:MemoryContract) effects(read,write,alloc)
+  if c.memory == 0; c.memory = vec_new 32; end
+  while c.memory.len <= f; vec_push c.memory 0; end
+  c.memory[f] = m
+  if m.region != 0 || m.heap == 0
+    attrs:vec = c.fn_reclaim_attr
+    if attrs[f] == 0; c.reclaim_attr_count += 1; end
+    attrs[f] |= m.region | (if m.heap == 0 then 2 else 0 end)
+  end
+  return 1
+end
+
 fn __u_parse_fn_hdr (c:__UComp, fill_locals) effects(read,write,alloc,trap)
   if c.tcnt < 4 || (__u_tok_kind c 1) != 1 || (__u_tok_kind c 2) != 3
     __u_err c "invalid fn/io header (expected: io|fn name (params))" 52
@@ -15541,7 +15783,11 @@ fn __u_parse_fn_hdr (c:__UComp, fill_locals) effects(read,write,alloc,trap)
     __u_err c "fn/io header missing ')'" 24
     return -1
   end
-  seen = map_new
+  // Header declarations do not nest. Keep the buckets for the next one.
+  if c.header_params == 0; c.header_params = map_new; end
+  seen = c.header_params
+  map_clear seen
+  if c.memory_at != 0; c.memory_names = seen; end
   arity = 0
   ti = 3
   while ti < rp
@@ -15997,6 +16243,7 @@ fn __u_build_canon (c:__UComp) -> bytes effects(read,write,alloc)
   cv:vec = c.code
   _lim_f = c.fn_count
   for f in 0.._lim_f
+    if c.memory != 0 && f < c.memory.len && c.memory[f] != 0; memory_write out c.memory[f]; end
     bytes_push out "fn "
     bytes_push out ((bytes_as_ptr fn_b) + fno[f]) fnl[f]
     bytes_push out " ("
@@ -17625,7 +17872,7 @@ fn __u_is_top_decl (c:__UComp) effects(read,write,alloc,trap)
   if c.tcnt == 0
     return 0
   end
-  if (__u_tok_kind c 0) == 5 && (__u_tok_eq c 0 "@" 1) != 0 && c.tcnt >= 2 && ((__u_tok_eq c 1 "isr" 3) != 0 || (__u_tok_eq c 1 "reclaim" 7) != 0 || (__u_tok_eq c 1 "noalloc" 7) != 0)
+  if (__u_tok_kind c 0) == 5 && (__u_tok_eq c 0 "@" 1) != 0 && c.tcnt >= 2 && ((__u_tok_eq c 1 "memory" 6) != 0 || (__u_tok_eq c 1 "isr" 3) != 0 || (__u_tok_eq c 1 "reclaim" 7) != 0 || (__u_tok_eq c 1 "noalloc" 7) != 0)
     return 1
   end
   if (__u_tok_kind c 0) != 1
@@ -19649,6 +19896,7 @@ fn ultra_print_layout (u:UltraEnv, filter_p, filter_l, out:bytes) -> i64 effects
   return found
 
 // The bit of a built-in effect, 0 for pure, or -1.
+//@memory(borrow p)
 fn __u_effect_bit (p, n) effects(read)
   if n == 4 && (mem_eq p "pure" 4) != 0; return 0; end
   if n == 4 && (mem_eq p "read" 4) != 0; return 1; end
@@ -19661,6 +19909,7 @@ fn __u_effect_bit (p, n) effects(read)
 
 // Each of read, write, alloc and io includes the ones before it, and io includes trap. Returns
 // mask with every effect it includes.
+//@memory(heap 0)
 fn __u_close_effects (mask) effects(pure)
   if (mask & 8) != 0; return mask | 47; end
   if (mask & 4) != 0; return mask | 3; end
@@ -19760,6 +20009,19 @@ fn __u_parse_effects_toks (c:__UComp, eff_i) effects(read,write,alloc)
       bit = __u_resolve_effect_name c (__u_tok_ptr c ti) (__u_tok_len c ti)
       if c.had_err != 0; return -1; end
       ti += 1
+      if bit == 4 && ti < c.tcnt && (__u_tok_kind c ti) == 3
+        domain = 0
+        if (__u_tok_eq c (ti + 1) "stack" 5) != 0; domain = 1
+        elif (__u_tok_eq c (ti + 1) "scratch" 7) != 0; domain = 2
+        elif (__u_tok_eq c (ti + 1) "persistent" 10) != 0; domain = 3
+        end
+        if domain == 0 || ti + 2 >= c.tcnt || (__u_tok_kind c (ti + 2)) != 4
+          __u_fail c "expected alloc(stack), alloc(scratch) or alloc(persistent)"
+          return -1
+        end
+        c.alloc_domain = domain
+        ti += 3
+      end
     end
     if bit < 0 || (bit & mask) != 0 || (bit == 0 && mask != 0)
       __u_err c msg (str_len msg)
@@ -19852,6 +20114,7 @@ fn __u_write_effects (c:__UComp, out:bytes, mask) effects(read,write,alloc)
   bytes_push_u8 out ')'
   return 0
 
+//@memory(heap 0)
 fn __u_builtin_effects (bid) effects(pure)
   if (bid >= 2 && bid <= 4) || (bid >= 11 && bid <= 13); return 1; end
   if (bid >= 23 && bid <= 25) || bid == 27 || bid == 30; return 1; end
@@ -19892,6 +20155,7 @@ fn __u_builtin_effects (bid) effects(pure)
   if bid == 265; return 1; end
   return 63
 
+//@memory(heap 0)
 fn __u_op_effects (op, a) effects(pure)
   if op >= 0 && op <= 30
     if op == 6 || op == 7; return 32; end
@@ -19995,10 +20259,16 @@ fn __u_fn_needed_effects (c:__UComp, f, allowed) effects(read,write,alloc)
       end
     elif op == 29 || op == 100 || (op == 60 && b == 0)
       callee = a
+      if c.memory != 0 && a < c.memory.len && c.memory[a] != 0
+        if op == 60; return __u_memory_error c f "thread entry cannot erase a memory contract"; end
+        call_rights = c.memory[a]
+        if (call_rights.own | call_rights.borrow | call_rights.mut) != 0; c.memory_calls[f] = 1; end
+      end
       need = (if has_fibers != 0 then (__u_use_effects c op a) else bounds[a] - 1 end) | (if op == 60 then 8 else 0 end)
       // A fiber that hands on its own items keeps a stack.
       if op == 100 && a == f; need |= 7; end
     elif op == 60 && b == 1
+      if c.memory != 0 && a < c.memory.len && c.memory[a] != 0; return __u_memory_error c f "fn_ref cannot erase a memory contract"; end
       if ((bounds[a] - 1) | 7) != 7
         msg = __u_effect_msg c f
         bytes_push msg ": a function used with fn_ref can have at most effects(alloc), and "
@@ -20381,6 +20651,244 @@ fn __u_check_tx_guards (c:__UComp, status) effects(read,write,alloc)
   end
   return 0
 
+// Old programs carry no table. Compare before installing code so even a
+// failed update after an earlier successful swap leaves rollback available.
+fn __u_memory_compat (u:UltraEnv, c:__UComp) effects(read,write,alloc)
+  if c.memory == 0 && u.memory == 0; return 1; end
+  names:bytes = u.fn_names
+  offsets:vec = u.fn_name_off
+  lengths:vec = u.fn_name_len
+  for f in 0..u.fn_count
+    p = (bytes_as_ptr names) + offsets[f]
+    n = lengths[f]
+    next = map_get_i64 c.fn_map p n (-1)
+    old = memory_contract u.memory f
+    if (memory_compatible old (memory_contract c.memory next)) == 0
+      bytes_clear u.err_buf
+      bytes_push u.err_buf "incompatible memory contract on swap of "
+      bytes_push u.err_buf p n
+      return 0
+    end
+  end
+  return 1
+end
+
+fn __u_memory_error (c:__UComp, f, reason:str) effects(read,write,alloc)
+  c.cur_mod = vec_get c.fn_mod f
+  c.cur_line = vec_get c.fn_hdr_line f
+  msg = bytes_new 128
+  bytes_push msg "memory contract in "
+  __u_append_fn_name c msg f
+  bytes_push msg ": "
+  bytes_push msg reason (str_len reason)
+  return __u_err_bytes c msg
+end
+
+// On a move every alias must be dead on both successors, including the
+// back edge of a loop. Reinitializing a local kills its previous value.
+fn __u_alias_live (code:vec, lo, hi, pc, root:i64[], nl, key) effects(read,write,alloc)
+  count = (hi - lo) >> 2
+  seen = array i64 (count + 1)
+  todo = array i64 (2 * count + 2)
+  for s in 0..nl
+    if root[s] == key && (__u_slot_live_at code lo count ((pc + 4 - lo) >> 2) s seen todo) != 0; return 1; end
+  end
+  return 0
+end
+
+// rights: 1 shared, 2 exclusive, 3 exclusive with growth. A result
+// carrying a loan is tracked separately from its source.
+fn __u_check_loan (c:__UComp, f, aliases:i64[], key, rights, start, returns, source) effects(read,write,alloc)
+  code:vec = c.code
+  lo = vec_get c.fn_pc f
+  hi = vec_get c.fn_end_pc f
+  nl = vec_get c.fn_locals f
+  root = memory_family c.memory_edges lo hi aliases nl key 0
+  owners = if source >= 0 then (memory_family c.memory_edges lo hi aliases nl source 0) else aliases end
+  pc = start
+  while pc < hi
+    op = code[pc]; d = code[pc + 1]; a = code[pc + 2]; b = code[pc + 3]
+    if op == 30 || op == 33 || op == 61
+      if d >= 0 && root[d] == key && (op != 30 || returns == 0) && (memory_reachable code lo hi pc) != 0
+        return __u_memory_error c f "loan escapes through a result"
+      end
+    elif op == 32 || op == 35
+      slot = if op == 32 then a else b end; if root[slot] == key; return __u_memory_error c f "loan escapes into state"; end
+    elif op == 38 || op == 40 || op == 42 || op == 44 || op == 54 || op == 58
+      if root[d] == key && rights == 1; return __u_memory_error c f "write through a shared loan"; end
+      if root[b] == key
+        // A view constructor may initialize its own freshly allocated result.
+        if op != 44 || returns == 0 || (memory_result_owner code lo hi root root[d] (vec_get c.fn_arity f)) == 0
+          return __u_memory_error c f "loan escapes into another object"
+        end
+      end
+      if source >= 0 && owners[d] == source && (__u_alias_live code lo hi pc root nl key) != 0
+        return __u_memory_error c f "write while a view is live"
+      end
+    elif op == 100
+      // Fiber loops stage argument slots directly and bypass OP_ARG.
+      for i in 0..vec_get c.fn_arity a
+        if root[b + i] == key || (owners[b + i] == source && (__u_alias_live code lo hi pc root nl key) != 0)
+          return __u_memory_error c f "loan passed to an unchecked fiber"
+        end
+      end
+    elif op == 28
+      value = root[a]
+      if value == key || owners[a] == source
+        call = pc + 4
+        while call < hi && (code[call] == 28 || code[call] == 1); call += 4; end
+        need = 0
+        if call < hi && code[call] == 45
+          need = memory_builtin code[call + 2] d
+        elif call < hi && code[call] == 29
+          target = memory_contract c.memory code[call + 2]
+          if target != 0 && d < 63
+            bit = 1 << d
+            if (target.borrow & bit) != 0; need = 1
+            elif (target.grow & bit) != 0; need = 3
+            elif (target.mut & bit) != 0; need = 2
+            end
+          end
+        end
+        if value == key
+          if need == 0; return __u_memory_error c f "loan passed to an unchecked or retaining operation"; end
+          if need > rights; return __u_memory_error c f "operation exceeds loan rights"; end
+        elif need != 1 && (__u_alias_live code lo hi call root nl key) != 0
+          return __u_memory_error c f "source may change while a view is live"
+        end
+      end
+    end
+    pc += 4
+  end
+  return 1
+end
+
+fn __u_memory_calls (c:__UComp, f, m:MemoryContract, scratch:WordRegion) effects(read,write,alloc)
+  cv:vec = c.code
+  lo = vec_get c.fn_pc f; hi = vec_get c.fn_end_pc f
+  nl = vec_get c.fn_locals f
+  if !(region_begin scratch (2 * (nl + 1))); return __u_memory_error c f "cannot reserve alias tables"; end
+  root = memory_aliases cv lo hi nl (region_take scratch (nl + 1))
+  if m != 0
+    for i in 0..vec_get c.fn_arity f
+      if i >= 63; break; end
+      bit = 1 << i
+      if ((m.borrow | m.mut) & bit) == 0; continue; end
+      rights = if (m.borrow & bit) != 0 then 1 elif (m.grow & bit) != 0 then 3 else 2 end
+      if (__u_check_loan c f root root[i] rights lo (m.view == i + 1) (-1)) == 0; return 0; end
+    end
+  end
+  if c.memory_calls[f] == 0; return 1; end
+  // The graph is immutable within a function. Consecutive calls often
+  // reborrow the same compiler state. Keep only its latest closure.
+  work = region_take scratch (nl + 1)
+  family:i64[] = root
+  last_key = -1
+  pc = lo
+  while pc < hi
+    op = cv[pc]
+    if op == 29
+      target = memory_contract c.memory cv[pc + 2]
+      if target != 0 && (target.own | target.mut | target.borrow) != 0
+        n = cv[pc + 3]
+        for i in 0..n
+          if i >= 63; break; end
+          bit = 1 << i
+          if ((target.own | target.mut | target.borrow) & bit) == 0; continue; end
+          src = memory_arg cv lo pc i
+          if src < 0; return __u_memory_error c f "unresolved loan argument"; end
+          key = root[src]
+          if n == 1 && (target.own & bit) == 0 && target.view == 0; continue; end
+          if key != last_key
+            family = memory_family c.memory_edges lo hi root nl key work
+            last_key = key
+          end
+          for j in 0..n
+            if i == j || ((target.borrow & bit) != 0 && j < 63 && (target.borrow & (1 << j)) != 0); continue; end
+            other = memory_arg cv lo pc j
+            if other < 0 || family[other] == key
+              return __u_memory_error c f "conflicting arguments alias one another"
+            end
+          end
+          if (target.own & bit) != 0
+            if (memory_published cv lo pc family key) != 0; return __u_memory_error c f "cannot move a published alias"; end
+            if (__u_alias_live cv lo hi pc family nl key) != 0
+              return __u_memory_error c f "use after move"
+            end
+          end
+          if target.view == i + 1
+            keep = if m != 0 && m.view != 0 && root[m.view - 1] == key then 1 else 0 end
+            if (__u_check_loan c f root root[cv[pc + 1]] 1 (pc + 4) keep key) == 0; return 0; end
+          end
+        end
+      end
+    end
+    pc += 4
+  end
+  return 1
+end
+
+fn __u_memory_budget (c:__UComp, f, m:MemoryContract) effects(read,write,alloc)
+  code:vec = c.code
+  lo = vec_get c.fn_pc f; hi = vec_get c.fn_end_pc f
+  n = (hi - lo) >> 2
+  small = array i64 (n + 1)
+  large = array i64 (n + 1)
+  __ul_fn_stack_arrays_raw code c.fn_pc c.fn_end_pc c.fn_locals c.fn_arity c.fn_count f 3072 small
+  __ul_fn_stack_arrays_raw code c.fn_pc c.fn_end_pc c.fn_locals c.fn_arity c.fn_count f 16384 large
+  stack = 0; heap = 0; arrays = 0; loops = 0
+  bounds:vec = c.effect_bounds
+  for i in 0..n
+    pc = lo + (i << 2)
+    op = code[pc]; a = code[pc + 2]
+    stack += large[i]
+    if (op == 26 || op == 27) && a <= pc; loops = 1; end
+    if op == 45 && (a == 44 || a == 247)
+      arrays += 1
+      if m.uninit != 0 && small[i] == 0; return __u_memory_error c f "uninit needs a nonescaping stack array"; end
+    end
+    if m.heap <= 0 || small[i] > 0; continue; end
+    if op == 29
+      if ((bounds[a] - 1) & 4) != 0
+        callee = memory_contract c.memory a
+        if callee == 0 || callee.heap < 0 || callee.heap > m.heap - heap || a == f
+          return __u_memory_error c f "unbounded or excessive callee allocation"
+        end
+        heap += callee.heap
+      end
+    elif op == 45 && (a == 44 || a == 247 || a == 37)
+      charge = memory_charge code lo pc
+      if charge < 0 || charge > m.heap - heap; return __u_memory_error c f "heap budget exceeded or unknown allocation size"; end
+      heap += charge
+    elif ((__u_op_effects op a) & 4) != 0
+      return __u_memory_error c f "unknown heap charge"
+    end
+  end
+  if m.stack >= 0 && stack > m.stack; return __u_memory_error c f "stack array budget exceeded"; end
+  if heap > 0 && loops != 0; return __u_memory_error c f "heap budget cannot bound a loop"; end
+  if m.uninit != 0
+    proof = array i64 (n + 1)
+    if arrays == 0 || (memory_initialized code c.fn_pc c.fn_end_pc c.fn_locals c.fn_arity c.fn_count f small proof) != arrays
+      return __u_memory_error c f "uninit array needs a complete overwrite before use"
+    end
+  end
+  return 1
+end
+
+fn __u_check_memory (c:__UComp) effects(read,write,alloc)
+  scratch = word_region 268435455
+  for f in 0..c.fn_count
+    m = memory_contract c.memory f
+    if m != 0 && (m.stack >= 0 || m.heap > 0 || m.uninit != 0)
+      if (__u_memory_budget c f m) == 0; return 0; end
+    end
+    if c.memory_calls[f] != 0 || (m != 0 && (m.borrow | m.mut) != 0)
+      if (__u_memory_calls c f m scratch) == 0; return 0; end
+    end
+  end
+  return 1
+end
+
 fn __u_check_effects (c:__UComp) effects(read,write,alloc)
   if (__u_err_no_clause c 1) != 0; return 0; end
   bounds:vec = c.effect_bounds
@@ -20409,7 +20917,13 @@ fn ultra_effect_report (u:UltraEnv, p, n, out:bytes) effects(read,write,alloc,tr
     bytes_push out ((bytes_as_ptr names) + offsets[f]) lengths[f]
     bytes_push_u8 out ' '
     __u_write_effects c out (bounds[f] - 1)
-    bytes_push_u8 out 10
+    contract = memory_contract c.memory f
+    if contract != 0
+      bytes_push_u8 out ' '
+      memory_write out contract
+    else
+      bytes_push_u8 out 10
+    end
   end
   return 1
 
@@ -20440,9 +20954,9 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c = alloc __UComp
   c.tx_status = -1
   observed = -1
-  // The compiler itself emits about two words per three source bytes. Limit
-  // the initial reservation for large inputs and allow ordinary vector growth.
-  c.code = vec_new (max 256 (min 4194304 (src_l - src_l / 3)))
+  // Include the bodies appended by the range pass. A second full buffer
+  // would keep both generations resident through final emission.
+  c.code = vec_new (max 256 (min 8388608 src_l))
   c.fn_map = map_new
   c.pure_fn_map = map_new
   c.fn_names = bytes_new 256
@@ -20780,6 +21294,14 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
     ln += 1
     c.cur_line = ln
     c.decl_open = if in_struct >= 0 || in_enum >= 0 then 1 else 0 end
+    if c.memory_at != 0
+      first_mem = 0
+      while first_mem < ll && ((ptr_cast(u8, lp)[first_mem]) == 32 || (ptr_cast(u8, lp)[first_mem]) == 9); first_mem += 1; end
+      if ll - first_mem < 3 || (mem_eq (lp + first_mem) "fn" 2) == 0 || ((ptr_cast(u8, lp)[first_mem + 2]) != 32 && (ptr_cast(u8, lp)[first_mem + 2]) != 9)
+        __u_fail c "@memory must immediately precede fn"
+        return c
+      end
+    end
     if ll >= 6 && (ptr_cast(u8, lp)[0]) == '#' && (ptr_cast(u8, lp)[1]) == '@'
       if ll >= 7 && (mem_eq lp "#@mod " 6) != 0
         if c.pending_reclaim_attr != 0
@@ -20812,6 +21334,15 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       end
       if ws_p1 >= ll; continue; end
       fc_p1 = ptr_cast(u8, lp)[ws_p1]
+      if fc_p1 == '@' || fc_p1 == '/'
+        am = ws_p1
+        if am + 2 <= ll && (mem_eq (lp + am) "//" 2) != 0; am += 2; end
+        if am + 7 <= ll && (mem_eq (lp + am) "@memory" 7) != 0
+          c.memory_at = lp + am
+          c.memory_len = ll - am
+          continue
+        end
+      end
       if fc_p1 == '#'
         __u_err c "deprecated `#` comment was removed; use `//`" 44
         return c
@@ -21677,8 +22208,13 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       vec_push fpo 0
       vec_push frk 0; vec_push c.fn_ret_i64 0
       c.fn_count = fid + 1
+      if c.memory_at != 0
+        __u_memory_header c fid
+        if c.had_err != 0; return c; end
+      end
     end
   end
+  if c.memory_at != 0; __u_fail c "@memory must immediately precede fn"; return c; end
   if c.pending_isr_vec >= 0
     __u_err c "@isr annotation must immediately precede fn" 43
     return c
@@ -21734,8 +22270,27 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       c.intern_strs = 0
       __u_tokenize c (src_p + fho_1b[f1b]) hl1b
       if c.had_err != 0; return c; end
+      c.alloc_domain = 0
       bound = __u_effect_bound_toks c (src_p + fho_1b[f1b]) hl1b
       if c.had_err != 0; return c; end
+      if c.alloc_domain != 0
+        if (__u_tok_eq c 0 "fn" 2) == 0 || c.hdr_params.len != 0
+          __u_fail c "scoped allocation requires a concrete function"
+          return c
+        end
+        contract = memory_contract c.memory f1b
+        if contract == 0
+          contract = alloc MemoryContract
+          contract.heap = -1; contract.stack = -1
+        end
+        if (c.alloc_domain == 1 && contract.heap > 0) || (c.alloc_domain == 3 && (contract.region != 0 || contract.heap == 0))
+          __u_fail c "allocation domain conflicts with @memory"
+          return c
+        end
+        if c.alloc_domain == 1; contract.heap = 0; end
+        if c.alloc_domain == 2; contract.region = 1; end
+        __u_install_memory c f1b contract
+      end
       is_tx_1b = __u_tok_eq c 0 "tx" 2
       // __u_check_effects reports a missing clause, when it knows what the body needs.
       declared[f1b] = if bound >= 0 then bound + 1 elif is_tx_1b != 0 then -17 else -1 end
@@ -21779,7 +22334,9 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   end
   c.scope_gen = 0; c.in_instance = 0
 
+  if c.memory != 0; c.memory_calls = array i64 c.fn_count; end
   __u_check_effects c
+  if c.had_err == 0 && c.memory != 0; __u_check_memory c; end
   __u_check_tx_guards c observed
   __u_check_model_writes c observed
   __u_build_sorters c
@@ -22133,7 +22690,7 @@ fn __u_compile_bodies (c:__UComp, src_p, src_l, observed, only) -> __UComp effec
       __u_emit c 1 c.last_slot 0 0
       if semi_p2 == ll; continue; end
       inline_seg_start = semi_p2 + 1
-    elif (__u_tok_kind c 0) == 5 && (__u_tok_eq c 0 "@" 1) != 0 && ((c.tcnt >= 3 && (__u_tok_eq c 1 "isr" 3) != 0) || (c.tcnt == 2 && ((__u_tok_eq c 1 "reclaim" 7) != 0 || (__u_tok_eq c 1 "noalloc" 7) != 0)))
+    elif (__u_tok_kind c 0) == 5 && (__u_tok_eq c 0 "@" 1) != 0 && ((__u_tok_eq c 1 "memory" 6) != 0 || (c.tcnt >= 3 && (__u_tok_eq c 1 "isr" 3) != 0) || (c.tcnt == 2 && ((__u_tok_eq c 1 "reclaim" 7) != 0 || (__u_tok_eq c 1 "noalloc" 7) != 0)))
       if cur_fn >= 0
         if cfk.len != 0
           __u_err_open_block c
@@ -22515,12 +23072,14 @@ fn __u_walk_zero_tests (cv:vec, s_pc, e_pc, bit_of:i64[], at:i64[], up:i64[], va
 // Drops the tests for a divisor 0 that can't fail because the divisor was tested or compared before, or counts up.
 fn __u_opt_zero_tests (u:UltraEnv) effects(read,write,alloc)
   cv:vec = u.code; starts:vec = u.fn_pc; ends:vec = u.fn_end_pc; locals:vec = u.fn_locals; arity:vec = u.fn_arity
+  scratch = word_region 268435455
   for f in 0..u.fn_count
     s_pc = starts[f]; e_pc = ends[f]; nl = locals[f]
     if (__u_ends_in_zero_fail cv s_pc e_pc) == 0; continue; end
     n = (e_pc - s_pc) >> 2
-    at = array i64 (n + 1)
-    bit_of = array i64 nl
+    if !(region_begin scratch (n + 1 + 4 * nl)); continue; end
+    at = region_take scratch (n + 1)
+    bit_of = region_take scratch nl
     bits = 0
     for i in 0..n
       pc = s_pc + (i << 2); to = cv[pc + 2]
@@ -22533,10 +23092,10 @@ fn __u_opt_zero_tests (u:UltraEnv) effects(read,write,alloc)
       end
     end
     if bits == 0; continue; end
-    up = array i64 nl
+    up = region_take scratch nl
     for i in arity[f]..nl; up[i] = 1; end
-    val = array i64 nl
-    tag = array i64 nl
+    val = region_take scratch nl
+    tag = region_take scratch nl
     gen = 1
     while (__u_walk_zero_tests cv s_pc e_pc bit_of at up val tag gen 0) != 0; gen += n + 2; end
     __u_walk_zero_tests cv s_pc e_pc bit_of at up val tag (gen + n + 2) 1
@@ -22782,6 +23341,8 @@ fn __u_opt_inline (u:UltraEnv) effects(read,write,alloc,trap)
   arg_slots = array i64 8
   slot_map = array i64 32
   n_leaf_inl = 0
+  scratch = word_region 8002
+  jmp_fix = vec_new 16
 
   for f in 0..nf
     // Any call in a leaf comes after its `return`, and moving a leaf would leave `fn_ret_pc` behind.
@@ -22811,9 +23372,10 @@ fn __u_opt_inline (u:UltraEnv) effects(read,write,alloc,trap)
     end
 
     new_s_pc = cv.len
-    is_jt = array i64 (n_insns + 1)
-    pc_map = array i64 (n_insns + 1)
-    jmp_fix = vec_new 16
+    if !(region_begin scratch (2 * (n_insns + 1))); continue; end
+    is_jt = region_take scratch (n_insns + 1)
+    pc_map = region_take scratch (n_insns + 1)
+    vec_clear jmp_fix
     for i in 0..n_insns
       ip = s_pc + (i << 2)
       jop = cv[ip]
@@ -24669,6 +25231,7 @@ fn __u_slot_live_at (cv:vec, s_pc, n_insns, start_idx, slot, vis:i64[], workq:i6
   end
   return 0
 
+//@memory(grow cv)
 fn __u_emit_quad (cv:vec, op, dst, a, b) effects(read,write,alloc)
   pos = cv.len
   vec_push cv op
@@ -24683,6 +25246,7 @@ fn __u_opt_loop_idiom (u:UltraEnv) effects(read,write,alloc)
 // A byte loop starts with a comparison and exit branch, then a load
 // (indexed or via ptr_read_u8). Its last two instructions increment by one.
 // Only inspect these positions after finding a jump to a short loop.
+//@memory(borrow cv)
 fn __u_byte_loop_header (cv:vec, base, back) effects(read)
   jump = base + (back << 2)
   hdr = (cv[jump + 2] - base) >> 2
@@ -24702,6 +25266,9 @@ fn __u_opt_loop_idiom_mask (u:UltraEnv, out_mask:i64[]) effects(read,write,alloc
   fpc:vec = u.fn_pc
   fepc:vec = u.fn_end_pc
   floc:vec = u.fn_locals
+  // One local region across the pass, eleven columns plus queue spill.
+  // Targets and match tags require zeroes on every iteration.
+  scratch = word_region (12 * ((cv.len >> 2) + 1))
   n_rewritten = 0
 
   for f in 0..nf
@@ -24721,7 +25288,8 @@ fn __u_opt_loop_idiom_mask (u:UltraEnv, out_mask:i64[]) effects(read,write,alloc
     end
     if first_back == n_insns; continue; end
 
-    is_jt = array i64 (n_insns + 1)
+    if !(region_begin scratch (12 * (n_insns + 1))); continue; end
+    is_jt = region_take scratch (n_insns + 1)
     for i in 0..n_insns
       ip = s_pc + (i << 2)
       op = cv[ip]
@@ -24733,17 +25301,17 @@ fn __u_opt_loop_idiom_mask (u:UltraEnv, out_mask:i64[]) effects(read,write,alloc
       end
     end
 
-    vis = array i64 (n_insns + 1)
-    workq = array i64 (n_insns + 1)
+    vis = region_take scratch (n_insns + 1)
+    workq = region_take scratch (2 * (n_insns + 1))
 
-    m_kind = array i64 n_insns
-    m_back = array i64 n_insns
-    m_ptr = array i64 n_insns
-    m_len = array i64 n_insns
-    m_k = array i64 n_insns
-    m_kc = array i64 n_insns
-    m_kv = array i64 n_insns
-    m_out = array i64 n_insns
+    m_kind = region_take scratch n_insns
+    m_back = region_take scratch n_insns
+    m_ptr = region_take scratch n_insns
+    m_len = region_take scratch n_insns
+    m_k = region_take scratch n_insns
+    m_kc = region_take scratch n_insns
+    m_kv = region_take scratch n_insns
+    m_out = region_take scratch n_insns
     n_matched = 0
 
     for back in first_back..n_insns
@@ -25532,6 +26100,7 @@ fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap
     u.prev_fn_ret_kind = u.fn_ret_kind
     u.prev_fn_is_kernel = u.fn_is_kernel
     u.prev_fn_isr_vec = u.fn_isr_vec
+    u.prev_memory = u.memory
     u.prev_fn_reclaim_attr = u.fn_reclaim_attr
     u.prev_reclaim_attr_count = u.reclaim_attr_count
     u.prev_struct_layout_buf = u.struct_layout_buf
@@ -25597,6 +26166,7 @@ fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap
   u.fn_ret_kind = c.fn_ret_kind
   u.fn_is_kernel = c.fn_is_kernel
   u.fn_isr_vec = c.fn_isr_vec
+  u.memory = c.memory
   u.fn_reclaim_attr = c.fn_reclaim_attr
   u.reclaim_attr_count = c.reclaim_attr_count
   u.fn_param_off = c.fn_param_off
@@ -25742,7 +26312,16 @@ fn ultra_compile_observed (u:UltraEnv, src_p, src_l, name, len) effects(read,wri
   end
   return __u_compile_into u src_p src_l name len
 
+// Transfer the whole source buffer. Raw-pointer callers retain snapshot semantics.
+//@memory(own src)
+fn ultra_compile_owned (u:UltraEnv, src:bytes) effects(read,write,alloc,trap)
+  if src == 0; return ultra_compile u 0 0; end
+  return __u_compile_input u (bytes_as_ptr src) src.len 0 0 src
+
 fn __u_compile_into (u:UltraEnv, src_p, src_l, status_p, status_l) effects(read,write,alloc,trap)
+  return __u_compile_input u src_p src_l status_p status_l 0
+
+fn __u_compile_input (u:UltraEnv, src_p, src_l, status_p, status_l, owner:bytes) effects(read,write,alloc,trap)
   bytes_clear u.err_buf
   u.legacy_ptr_count = 0
   c:__UComp = __u_compile_mode_ex src_p src_l u.err_buf status_p status_l u.deny_legacy_ptrs
@@ -25754,11 +26333,13 @@ fn __u_compile_into (u:UltraEnv, src_p, src_l, status_p, status_l) effects(read,
   end
   ok = __u_activate u c 0
   if ok != 0
-    rs = bytes_new (if src_l > 0 then src_l else 16 end)
-    if src_p != 0 && src_l > 0
-      bytes_push rs src_p src_l
+    if owner != 0
+      u.raw_src = owner
+    else
+      rs = bytes_new (if src_l > 0 then src_l else 16 end)
+      if src_p != 0 && src_l > 0; bytes_push rs src_p src_l; end
+      u.raw_src = rs
     end
-    u.raw_src = rs
   end
   return ok
 
@@ -25768,6 +26349,7 @@ fn ultra_swap (u:UltraEnv, src_p, src_l) effects(read,write,alloc,trap)
   if c.had_err != 0
     return 0
   end
+  if (__u_memory_compat u c) == 0; return 0; end
   if (__u_check_proto_compat u c) == 0
     return 0
   end
@@ -25833,6 +26415,7 @@ fn ultra_rollback (u:UltraEnv) effects(read,write)
   u.fn_ret_kind = u.prev_fn_ret_kind
   u.fn_is_kernel = u.prev_fn_is_kernel
   u.fn_isr_vec = u.prev_fn_isr_vec
+  u.memory = u.prev_memory
   u.fn_reclaim_attr = u.prev_fn_reclaim_attr
   u.reclaim_attr_count = u.prev_reclaim_attr_count
   u.reclaim_cache = 0

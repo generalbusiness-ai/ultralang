@@ -1,0 +1,128 @@
+// A region with a caller-specified maximum. One reservation per generation.
+// begin invalidates all previous spans. A failed request changes no state.
+// Workers must have distinct regions. No ambient allocator is installed.
+struct WordRegion
+  words: ptr i64
+  capacity: i64
+  used: i64
+  bound: i64
+  limit: i64
+  peak: i64
+  epoch: i64
+  parent: WordRegion
+  child: WordRegion
+end
+
+fn word_region (limit) -> WordRegion effects(write,alloc)
+  if limit < 0 || limit > 268435455; return 0; end
+  region = alloc WordRegion
+  if region == 0; return 0; end
+  region.limit = limit
+  return region
+end
+
+fn region_begin (region:WordRegion, count) effects(read,write,alloc)
+  if region == 0 || count < 0 || count > region.limit; return 0; end
+  if region.child != 0 || region.epoch < 0 || region.epoch == 9223372036854775807; return 0; end
+  if count > region.capacity
+    cap = max count (min region.limit (region.capacity * 2))
+    fresh = ptr_cast(i64, array i64 cap)
+    if fresh == 0; return 0; end
+    region.words = fresh
+    region.capacity = cap
+  end
+  region.epoch += 1
+  region.used = 0
+  region.peak = max region.peak count
+  region.bound = count
+  return 1
+end
+
+// Reserve initialized words. Clear reused storage even when the last
+// generation ended early and never consumed its full reservation.
+fn region_take (region:WordRegion, count) -> ptr i64 effects(read,write)
+  if region == 0 || region.child != 0 || count <= 0 || count > region.bound - region.used; return ptr_cast(i64, 0); end
+  base = ptr_add region.words region.used
+  region.used += count
+  mem_set base 0 (count << 3)
+  return base
+end
+
+// Descriptors are opaque to callers. The checked API never returns a raw
+// pointer. The caller must keep descriptors alive until all uses finish.
+struct WordSpan
+  owner: WordRegion
+  epoch: i64
+  start: i64
+  count: i64
+end
+
+// Lend the unused tail. Parent spans are disjoint from this loan. The
+// parent cannot advance or reset until the innermost child closes.
+fn region_child (parent:WordRegion, count) -> WordRegion effects(read,write,alloc)
+  if parent == 0 || parent.child != 0 || count <= 0 || count > parent.bound - parent.used; return 0; end
+  sub = word_region count
+  if sub == 0; return 0; end
+  sub.words = ptr_add parent.words parent.used
+  sub.capacity = count
+  sub.bound = count
+  sub.peak = count
+  sub.epoch = 1
+  sub.parent = parent
+  parent.child = sub
+  return sub
+end
+
+// Closed children are never reused, even if their words are lent again.
+fn region_close (sub:WordRegion) effects(read,write)
+  if sub == 0 || sub.child != 0 || sub.parent == 0; return 0; end
+  parent = sub.parent
+  if parent.child != sub; return 0; end
+  parent.child = 0
+  sub.parent = 0
+  sub.epoch = -1
+  sub.words = ptr_cast(i64, 0)
+  sub.bound = 0
+  sub.used = 0
+  sub.capacity = 0
+  return 1
+end
+
+fn region_span (r:WordRegion, count) -> WordSpan effects(read,write,alloc)
+  if r == 0 || r.child != 0 || count <= 0 || count > r.bound - r.used; return 0; end
+  s = alloc WordSpan
+  if s == 0; return 0; end
+  s.owner = r
+  s.epoch = r.epoch
+  s.start = r.used
+  s.count = count
+  if (region_take r count) == 0; return 0; end
+  return s
+end
+
+fn span_valid (s:WordSpan) effects(read)
+  if s == 0 || s.owner == 0 || s.epoch <= 0 || s.epoch != s.owner.epoch; return 0; end
+  return s.start >= 0 && s.count > 0 && s.count <= s.owner.used - s.start
+end
+
+fn span_get (s:WordSpan, idx, fallback) effects(read)
+  if !(span_valid s) || idx < 0 || idx >= s.count; return fallback; end
+  words = s.owner.words
+  return words[s.start + idx]
+end
+
+fn span_set (s:WordSpan, idx, value) effects(read,write)
+  if !(span_valid s) || idx < 0 || idx >= s.count; return 0; end
+  words = s.owner.words
+  words[s.start + idx] = value
+  return 1
+end
+
+// Copy the whole result into a reserved destination in the immediate
+// parent. Both spans survive a failed copy. Closing invalidates only src.
+fn region_copy_out (dest:WordSpan, src:WordSpan) effects(read,write)
+  if !(span_valid dest) || !(span_valid src) || dest.count < src.count; return 0; end
+  if src.owner.child != 0 || src.owner.parent != dest.owner || dest.owner.child != src.owner; return 0; end
+  mem_copy (ptr_add dest.owner.words dest.start) (ptr_add src.owner.words src.start) (src.count << 3)
+  return 1
+end

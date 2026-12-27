@@ -1,0 +1,104 @@
+use compiler/ir
+use compiler/jumptable
+use compiler/range
+use compiler/target_passes
+
+test lowering_capacity_tracks_live_functions_in_this_lane
+  live = vec_new 5
+  pc = vec_new 5
+  ep = vec_new 5
+  arity = vec_new 5
+  locals = vec_new 5
+  for f in 0..5
+    // Only the middle three belong to this lane. The largest is dead.
+    vec_push live (f != 2)
+    vec_push pc (f * 4096)
+    count = if f == 1 then 12 elif f == 3 then 8 else 1000 end
+    vec_push ep ((f * 4096) + (count << 2))
+    vec_push arity (if f == 3 then 9 else 1 end)
+    vec_push locals (if f == 1 || f == 3 then 4 else 250 end)
+  end
+  batch = target_batch live pc ep arity locals 1 4
+  assert_eq batch.insns 12
+  assert_eq batch.slots 9
+  assert_eq batch.count 2
+  empty = target_batch live pc ep arity locals 2 3
+  assert_eq empty.count 0
+  assert_eq empty.slots 1
+  assert_eq empty.insns 0
+end
+
+test lowering_columns_grow_independently
+  tp = alloc TargetPlan
+  target_plan_reserve tp 13 9
+  assert_eq tp.cap_slots 9
+  assert_eq tp.cap_insns 13
+  slots = tp.slot_ub_neg
+  insns = tp.insn_nonnull
+  for s in 0..9; assert_eq slots[s] (-1); end
+  target_plan_reserve tp 8 6
+  assert tp.slot_ub_neg == slots
+  assert tp.insn_nonnull == insns
+  target_plan_reserve tp 17 6
+  assert tp.slot_ub_neg == slots
+  assert_eq tp.cap_insns 17
+  insns = tp.insn_nonnull
+  target_plan_reserve tp 10 14
+  assert tp.insn_nonnull == insns
+  assert_eq tp.cap_slots 14
+  slots = tp.slot_ub_neg
+  for s in 0..14; assert_eq slots[s] (-1); end
+end
+
+test rejected_jump_candidates_allocate_no_output_columns
+  cv = vec_new 128
+  for i in 0..32
+    // Comparisons alone provide enough candidates for CFG construction,
+    // but there are no branches to support an actual table.
+    vec_push cv 8
+    vec_push cv 2
+    vec_push cv 0
+    vec_push cv 1
+  end
+  plan = jt_analyze_fn_simple cv 0 32 3
+  assert_eq plan.n_tables 0
+  assert plan.jt_head == 0
+  assert plan.jt_skip == 0
+  assert plan.jt_is_tgt == 0
+  assert plan.jt_targets == 0
+end
+
+fn _backend_words_equal (a:vec, b:vec) effects(read)
+  return a.len == b.len && (mem_eq (vec_as_ptr a) (vec_as_ptr b) (a.len << 3)) != 0
+end
+
+test range_loop_storage_matches_fresh_generations
+  // Alternate sizes to exercise both growth and reuse. Each body includes
+  // a loop-invariant expression, a store, and a wide integer constant.
+  src = bytes_new 65536
+  for f in 0..8
+    bytes_push src (fmt "fn step{f} (a:i64[], x, n) effects(read,write)\n  z = x\n  for i in 0..n\n")
+    count = if (f & 1) != 0 then 2 else 8 + (f * 4) end
+    for k in 1..count
+      bytes_push src (fmt "    z = (z - (x * {k})) ^ 8589934593\n")
+    end
+    bytes_push src "    a[i] = z\n  end\n  return z\nend\n"
+  end
+  bytes_push src "fn main () effects(pure); return 0; end\n"
+  shared = ultra_new
+  fresh = ultra_new
+  assert_eq (ultra_compile shared (bytes_as_ptr src) src.len) 1
+  assert_eq (ultra_compile fresh (bytes_as_ptr src) src.len) 1
+  assert_eq (ultra_opt_range_env_live shared 0) 1
+  live = vec_new fresh.fn_count
+  for f in 0..fresh.fn_count; vec_push live 0; end
+  for f in 0..fresh.fn_count
+    live[f] = 1
+    assert_eq (ultra_opt_range_env_live fresh live) 1
+    live[f] = 0
+  end
+  assert (_backend_words_equal shared.code fresh.code)
+  assert (_backend_words_equal shared.fn_pc fresh.fn_pc)
+  assert (_backend_words_equal shared.fn_end_pc fresh.fn_end_pc)
+  assert (_backend_words_equal shared.fn_locals fresh.fn_locals)
+end
