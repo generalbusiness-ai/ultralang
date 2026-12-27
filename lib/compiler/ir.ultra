@@ -24153,6 +24153,19 @@ fn __u_emit_quad (cv:vec, op, dst, a, b) effects(read,write,alloc)
 fn __u_opt_loop_idiom (u:UltraEnv) effects(read,write,alloc)
   return __u_opt_loop_idiom_mask u 0
 
+// A byte loop starts with a comparison and exit branch, then a load
+// (indexed or via ptr_read_u8). Its last two instructions increment by one.
+// Only inspect these positions after finding a jump to a short loop.
+fn __u_byte_loop_header (cv:vec, base, back) effects(read)
+  jump = base + (back << 2)
+  hdr = (cv[jump + 2] - base) >> 2
+  if hdr < 1 || back - hdr < 5 || back - hdr > 18; return 0; end
+  head = base + (hdr << 2)
+  if cv[head] != 10 || cv[head + 4] != 27 || ((cv[head + 6] - base) >> 2) != back + 1; return 0; end
+  if cv[head + 8] != 39 && cv[head + 8] != 28; return 0; end
+  if cv[jump - 8] != 1 || cv[jump - 6] != 1 || cv[jump - 4] != 3; return 0; end
+  return hdr
+
 fn __u_opt_loop_idiom_mask (u:UltraEnv, out_mask:i64[]) effects(read,write,alloc)
   nf = u.fn_count
   if nf <= 0
@@ -24173,20 +24186,13 @@ fn __u_opt_loop_idiom_mask (u:UltraEnv, out_mask:i64[]) effects(read,write,alloc
       continue
     end
 
-    has_back = 0
-    has_bread = 0
-    for i in 0..n_insns
-      ip = s_pc + (i << 2)
-      op = cv[ip]
-      if op == 26 && cv[ip + 2] < ip
-        has_back = 1
-      elif op == 39 || (op == 45 && cv[ip + 2] == 31)
-        has_bread = 1
-      end
+    // Most loops cannot match. Avoid allocating eleven tables for them.
+    first_back = 8
+    while first_back < n_insns
+      if cv[s_pc + (first_back << 2)] == 26 && (__u_byte_loop_header cv s_pc first_back) != 0; break; end
+      first_back += 1
     end
-    if has_back == 0 || has_bread == 0
-      continue
-    end
+    if first_back == n_insns; continue; end
 
     is_jt = array i64 (n_insns + 1)
     for i in 0..n_insns
@@ -24213,22 +24219,12 @@ fn __u_opt_loop_idiom_mask (u:UltraEnv, out_mask:i64[]) effects(read,write,alloc
     m_out = array i64 n_insns
     n_matched = 0
 
-    for back in 8..n_insns
+    for back in first_back..n_insns
       bpc = s_pc + (back << 2)
-      if cv[bpc] != 26
-        continue
-      end
-      hdr = (cv[bpc + 2] - s_pc) >> 2
-      if hdr < 1 || hdr >= back || (back - hdr) > 18
-        continue
-      end
+      if cv[bpc] != 26; continue; end
+      hdr = __u_byte_loop_header cv s_pc back
+      if hdr == 0 || m_kind[hdr] != 0; continue; end
       exit_idx = back + 1
-      if exit_idx > n_insns
-        continue
-      end
-      if m_kind[hdr] != 0
-        continue
-      end
 
       eff_ok = 1
       for j in hdr..(back + 1)
@@ -24240,32 +24236,14 @@ fn __u_opt_loop_idiom_mask (u:UltraEnv, out_mask:i64[]) effects(read,write,alloc
       end
       if eff_ok == 0; continue; end
 
-      ext_ok = 1
-      for j in 0..n_insns
-        if j >= hdr && j <= back; continue; end
-        jp = s_pc + (j << 2)
-        jop = cv[jp]
-        if jop == 26 || jop == 27
-          ti = (cv[jp + 2] - s_pc) >> 2
-          if ti >= hdr && ti <= back
-            ext_ok = 0
-            break
-          end
-        end
-      end
-      if ext_ok == 0; continue; end
-
       hpc = s_pc + (hdr << 2)
-      if cv[hpc] != 10
-        continue
-      end
       cmp_s = cv[hpc + 1]
       i_slot = cv[hpc + 2]
       len_slot = cv[hpc + 3]
       if i_slot == len_slot || cmp_s == i_slot || cmp_s == len_slot
         continue
       end
-      if cv[hpc + 4] != 27 || cv[hpc + 5] != cmp_s || ((cv[hpc + 6] - s_pc) >> 2) != exit_idx
+      if cv[hpc + 5] != cmp_s
         continue
       end
 
@@ -24379,14 +24357,11 @@ fn __u_opt_loop_idiom_mask (u:UltraEnv, out_mask:i64[]) effects(read,write,alloc
       end
 
       spc = s_pc + (step_idx << 2)
-      if cv[spc] != 1 || cv[spc + 2] != 1
-        continue
-      end
       one_s = cv[spc + 1]
       if one_s == i_slot || one_s == ptr_slot || one_s == len_slot || one_s == k_slot
         continue
       end
-      if cv[spc + 4] != 3 || cv[spc + 5] != i_slot
+      if cv[spc + 5] != i_slot
         continue
       end
       sa = cv[spc + 6]
@@ -24422,6 +24397,22 @@ fn __u_opt_loop_idiom_mask (u:UltraEnv, out_mask:i64[]) effects(read,write,alloc
         end
       end
       if kind == 0; continue; end
+
+      // Check for external entries only after the whole body matches.
+      ext_ok = 1
+      for j in 0..n_insns
+        if j >= hdr && j <= back; continue; end
+        jp = s_pc + (j << 2)
+        jop = cv[jp]
+        if jop == 26 || jop == 27
+          ti = (cv[jp + 2] - s_pc) >> 2
+          if ti >= hdr && ti <= back
+            ext_ok = 0
+            break
+          end
+        end
+      end
+      if ext_ok == 0; continue; end
 
       if (__u_slot_live_at cv s_pc n_insns exit_idx i_slot vis workq) != 0; continue; end
       if (__u_slot_live_at cv s_pc n_insns exit_idx cmp_s vis workq) != 0; continue; end
