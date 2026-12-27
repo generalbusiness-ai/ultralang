@@ -240,3 +240,8 @@ cp formal/conformance/pairs.ultra.inc "$work/pairs.ultra"
 cli run --verify-opt "$work/pairs.ultra" > "$work/pairs.actual"
 cmp "$work/pairs.expect" "$work/pairs.actual"
 echo '515 native pair observations matched'
+
+cp formal/conformance/property.ultra.inc "$work/property.ultra"
+cli run "$work/property.ultra" > "$work/properties.actual"
+cmp "$work/properties.expect" "$work/properties.actual"
+echo '231 finite-domain outcomes and first witnesses matched'

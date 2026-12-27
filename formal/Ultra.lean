@@ -13,3 +13,4 @@ import Ultra.Semantics.Resolution
 import Ultra.Semantics.Resume
 import Ultra.Semantics.Ownership
 import Ultra.Semantics.PairReturns
+import Ultra.Semantics.Property

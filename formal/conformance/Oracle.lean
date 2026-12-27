@@ -75,10 +75,23 @@ private def pairResults (file : System.FilePath) : IO Unit := do
       | throw (IO.userError "incomplete caller")
     out.putStrLn (toString v.toInt)
 
+private def properties (file : System.FilePath) : IO Unit := do
+  let out ← IO.FS.Handle.mk file .write
+  for i in [:7] do
+    for j in [:33] do
+      let left : Property.Interval := ⟨-2, Int.ofNat i - 3⟩
+      match Property.checkPairs (fun p => if p.1 < p.2 then 1 else 0)
+          left ⟨0, 4⟩ (Int.ofNat j - 1) with
+      | .verified n => out.putStrLn s!"pass {n}"
+      | .incomplete n => out.putStrLn s!"short {n}"
+      | .invalid => out.putStrLn "invalid"
+      | .counterexample n (x, y) => out.putStrLn s!"fail {n} {x} {y}"
+
 def main (args : List String) : IO Unit := do
   let [dir] := args | throw (IO.userError "expected an output directory")
   primitives (System.FilePath.mk dir / "primitives.actual")
   pairResults (System.FilePath.mk dir / "pairs.expect")
+  properties (System.FilePath.mk dir / "properties.expect")
   redis (System.FilePath.mk dir / "edges.expect")
   stock (System.FilePath.mk dir / "stock.expect")
   effects (System.FilePath.mk dir / "effects.expect")
