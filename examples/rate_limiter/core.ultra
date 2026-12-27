@@ -1,7 +1,9 @@
 // Millitoken-precision token bucket engine and command dispatcher.
 
-use fmt
 use ./schema
+
+enum CreateError { InvalidLimit, BucketsFull }
+enum Decision { Allow(i64), Deny(i64), UnknownBucket }
 
 fn rl_new () -> RateLimiterState effects(alloc,trap)
   st = alloc RateLimiterState
@@ -11,7 +13,6 @@ fn rl_new () -> RateLimiterState effects(alloc,trap)
   st.rates = vec_new 128
   st.mtoks = vec_new 128
   st.last_ms = vec_new 128
-  st.alive = vec_new 128
   st.bucket_count = 0
   st.allowed_total = 0
   st.denied_total = 0
@@ -22,78 +23,72 @@ fn _rl_refill (st: RateLimiterState, slot: i64, now_ms: i64) -> i64 effects(writ
   prev = st.last_ms[slot]
   if now_ms > prev
     dt = now_ms - prev
-    // rate tokens/sec * dt ms == rate * dt millitokens
+    // Saturate before multiplying so a long idle interval cannot wrap the balance.
     cap_m = st.caps[slot] * 1000
-    cur = st.mtoks[slot] + dt * st.rates[slot]
-    st.mtoks[slot] = if cur > cap_m then cap_m else cur end
+    rate = st.rates[slot]
+    if dt > (cap_m - st.mtoks[slot]) / rate
+      st.mtoks[slot] = cap_m
+    else
+      st.mtoks[slot] += dt * rate
+    end
     st.last_ms[slot] = now_ms
   end
   return st.mtoks[slot] / 1000
 end
 
-fn rl_create (st: RateLimiterState, key: bytes, cap: i64, rate: i64, now_ms: i64) -> i64 effects(alloc,state,trap)
-  if cap <= 0 || rate <= 0; return -1; end
-  slot = map_get_i64 st.idx_map (bytes_as_ptr key) key.len -1
-  if slot >= 0
+fn rl_create (st: RateLimiterState, key: bytes, cap: i64, rate: i64, now_ms: i64) -> Result<i64, CreateError> effects(alloc,state,trap)
+  if cap <= 0 || cap > 9_223_372_036_854_775_807 / 1000 || rate <= 0; return Err(CreateError.InvalidLimit); end
+  if map_has st.idx_map key
+    slot = st.idx_map[key]
     st.caps[slot] = cap
     st.rates[slot] = rate
     st.mtoks[slot] = cap * 1000
     st.last_ms[slot] = now_ms
-    if st.alive[slot] == 0
-      st.alive[slot] = 1
-      st.bucket_count += 1
-    end
   else
-    if st.bucket_count >= RL_MAX_BUCKETS; return -2; end
+    if st.bucket_count >= RL_MAX_BUCKETS; return Err(CreateError.BucketsFull); end
     slot = st.keys.len
     vec_push st.keys key
     vec_push st.caps cap
     vec_push st.rates rate
     vec_push st.mtoks (cap * 1000)
     vec_push st.last_ms now_ms
-    vec_push st.alive 1
-    map_set_i64 st.idx_map (bytes_as_ptr key) key.len slot
+    st.idx_map[key] = slot
     st.bucket_count += 1
   end
   RL_MUTATE 1
-  return slot
+  return Ok(slot)
 end
 
-// Returns >=0 remaining whole tokens if ALLOWED, or -(remaining + 1) if DENIED, or -999999 if missing.
-fn rl_check (st: RateLimiterState, key: bytes, cost: i64, now_ms: i64) -> i64 effects(write,state,trap)
-  slot = map_get_i64 st.idx_map (bytes_as_ptr key) key.len -1
-  if slot < 0 || st.alive[slot] == 0; return -999999; end
+fn rl_check (st: RateLimiterState, key: bytes, cost: i64, now_ms: i64) -> Decision effects(alloc,state,trap)
+  if !(map_has st.idx_map key); return Decision.UnknownBucket; end
+  slot = st.idx_map[key]
   rem = _rl_refill st slot now_ms
-  need = cost * 1000
-  if st.mtoks[slot] >= need
-    st.mtoks[slot] -= need
+  if rem >= cost
+    st.mtoks[slot] -= cost * 1000
     st.allowed_total += 1
-    return st.mtoks[slot] / 1000
+    return Decision.Allow(rem - cost)
   end
   st.denied_total += 1
   RL_RECORD_DENY
-  return 0 - (rem + 1)
+  return Decision.Deny(rem)
 end
 
-fn rl_peek (st: RateLimiterState, key: bytes, now_ms: i64) -> i64 effects(write,trap)
-  slot = map_get_i64 st.idx_map (bytes_as_ptr key) key.len -1
-  if slot < 0 || st.alive[slot] == 0; return -1; end
-  return _rl_refill st slot now_ms
+fn rl_peek (st: RateLimiterState, key: bytes, now_ms: i64) -> Option<i64> effects(alloc,trap)
+  if !(map_has st.idx_map key); return None; end
+  return Some(_rl_refill st st.idx_map[key] now_ms)
 end
 
 fn rl_reset (st: RateLimiterState, key: bytes, now_ms: i64) -> i64 effects(write,trap)
-  slot = map_get_i64 st.idx_map (bytes_as_ptr key) key.len -1
-  if slot < 0 || st.alive[slot] == 0; return 0; end
+  if !(map_has st.idx_map key); return 0; end
+  slot = st.idx_map[key]
   st.mtoks[slot] = st.caps[slot] * 1000
   st.last_ms[slot] = now_ms
   return 1
 end
 
 fn rl_delete (st: RateLimiterState, key: bytes) -> i64 effects(alloc,state,trap)
-  slot = map_get_i64 st.idx_map (bytes_as_ptr key) key.len -1
-  if slot < 0 || st.alive[slot] == 0; return 0; end
-  st.alive[slot] = 0
-  map_del st.idx_map (bytes_as_ptr key) key.len
+  if !(map_has st.idx_map key); return 0; end
+  map_del st.idx_map key
   if st.bucket_count > 0; st.bucket_count -= 1; end
   RL_MUTATE (if st.bucket_count > 0 then 1 else 0 end)
   return 1

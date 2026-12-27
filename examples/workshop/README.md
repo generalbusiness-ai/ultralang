@@ -168,5 +168,5 @@ with two independent pairs of blocking pipes. Use 0 and 1 for Ada,
 and 3 and 4 for Ivo. The supervisor must keep both output pipes drained.
 
 [The library reference](../../lib/avatar/) describes the frame API for
-other hosts. [RFD0076](../../docs/rfds/RFD0076-avatars-as-the-interface.md)
+other hosts. [RFD0077](../../docs/rfds/RFD0077-avatars-as-the-interface.md)
 explains why every player sees a different menu.

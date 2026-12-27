@@ -50,7 +50,7 @@ Coverage alone says that some arm applies. The stronger question is whether the 
 
 An `Option<Color>` can introduce a fresh color binding when the program matches `Some(c)`. The proof needs a rule for the transfer. [Payload.lean](../Ultra/Semantics/Payload.lean) selects the destination type for each of `Some`, `Ok` and `Err`. The theorem `bind_sound` proves that checking the constructor payload against that destination establishes the extended environment required by the match body.
 
-[Issue 177](https://github.com/leostera/ultralang/issues/177) records a counterexample at `ffc7bcd9`. Directly returning 42 as a color fails. Returning `Some(42)` as `Option<Color>` succeeds. Passing the extracted word into `show` produces zero on native ARM64. Both positions of `Result` reproduce the error.
+[Issue 177](https://github.com/leostera/ultralang/issues/177) records a counterexample at `ffc7bcd9`. Directly returning 42 as a color fails. Returning `Some(42)` as `Option<Color>` succeeds. Passing the extracted word into `show` produces zero on native ARM64. Both positions of `Result` reproduce the error. The compiler has since rejected such payloads and declarations with a repeated discriminant ([issue 178](https://github.com/leostera/ultralang/issues/178)). The [comparison script](../conformance/check.sh) checks both.
 
 `Payload.Issue177.missing_arm` proves that the word 42 violates the environment premise and reaches no arm in the reference evaluator. The evaluator returns `none` in this situation. Zero is an observation of the executable. A compiler correspondence proof must explain why the invalid path is impossible for every accepted program.
 

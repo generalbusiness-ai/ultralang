@@ -1,12 +1,12 @@
-# RFD0076 - Avatars as the interface for people and agents
+# RFD0077 - Avatars as the interface for people and agents
 
 - Feature Name — `avatar`
 - Status — Draft, with a working library in [`lib/avatar`](../../lib/avatar/)
 - Start Date — 2026-12-26
 - Builds on — [RFD0006](RFD0006-stackless-fibers-and-actors.md) (actors),
   [RFD0007](RFD0007-typed-actor-protocols.md) (typed actor protocols)
-- Continued in — [RFD0077](RFD0077-inheritance-for-actor-behavior.md) (inheritance),
-  [RFD0078](RFD0078-recorded-rules-for-avatar-actions.md) (recorded rules)
+- Continued in — [RFD0078](RFD0078-inheritance-for-actor-behavior.md) (inheritance),
+  [RFD0079](RFD0079-recorded-rules-for-avatar-actions.md) (recorded rules)
 
 ## Summary
 
@@ -164,7 +164,7 @@ counter and its own visitors. Both offer `ask`, and the interface shows the name
 part in front of the verb.
 
 A copy has no connection to the original. If Ivo's part gained a new verb, Ada's avatar
-would otherwise start offering something that she had never seen. RFD0077 describes how
+would otherwise start offering something that she had never seen. RFD0078 describes how
 creatures can follow the changes to a model, and why an avatar should do so only if its
 owner agrees.
 
@@ -239,7 +239,7 @@ read.
 - **The world exists only in memory.** Its state is lost when the process ends. Each
   avatar keeps a limited number of notices and reports how many were dropped.
 - **A client that loses a reply can't find out whether its request was carried out.**
-  RFD0078 addresses this for actions that matter.
+  RFD0079 addresses this for actions that matter.
 - **One slow reader delays everybody,** because the supplied loop waits until each reply
   has been written. A host can use the message functions with its own output queues.
 - **The host and its functions are trusted.** A portable part must also be safe in the

@@ -21,6 +21,8 @@
 
 use ./ir
 use ./target_passes
+use std/packed_storage
+use std/scratch
 
 struct UltraRangeResult
   valid: i64
@@ -88,9 +90,67 @@ struct __UrRel
   in_hsrc: i64
 end
 
+// LICM and carry reassociation execute in sequence. They borrow the
+// same two blocks with distinct column schemas. No column escapes a pass.
+// Wide values precede narrow ones so every column is naturally aligned.
+// The slot and instruction indices fit i32 under both passes' input caps.
+struct C packed __UrHoistStep
+  hoist_a_cval:i64
+  hoist_b_cval:i64
+  hoist_a1_cval:i64
+  hoist_a0:i32
+  hoist_a1:i32
+  hoist_tag:u8
+  hoist_direct:u8
+  hoist_a_is_c:u8
+  hoist_b_is_c:u8
+  hoist_a1_is_c:u8
+end
+
+struct C packed __UrCarryStep
+  pre_re_cval:i64
+  rw_arg1:i32
+  rw_arg2:i32
+  pre_re_dst:i32
+  pre_re_inv:i32
+  pre_ca_arr:i32
+  pre_ca_slot:i32
+  rw_tag:u8
+  pre_re_op:u8
+  is_tgt:u8
+end
+
+struct C packed __UrHoistSlot
+  h_lo:i64
+  h_hi:i64
+  h_sym_off:i64
+  bb_cval:i64
+  total_defs:i32
+  ptr_owner_h:i32
+  def_in_lp:i32
+  h_sym_h:i32
+  arr_written:u8
+  slot_inv:u8
+  h_sym_k:u8
+  bb_is_c:u8
+  ptr_owner_k:u8
+end
+
+struct C packed __UrCarrySlot
+  c_val:i64
+  def_cnt:i32
+  def_idx:i32
+  use_cnt:i32
+  c_ok:u8
+end
+
 struct __UrScratch
+  loop_region: WordRegion
+  loop_steps: PackedBlock
+  loop_slots: PackedBlock
   cap_i: i64
   cap_b: i64
+  cap_cse: i64
   cap_s: i64
   cap_t: i64
   cap_tn: i64
@@ -250,10 +310,33 @@ fn __ur_sc_new () -> __UrScratch effects(read,write,alloc)
   sc.ht_head = array i64 64; sc.ht_gen = array i64 64
   return sc
 
+// The two loop passes never overlap. Give each a fresh generation of the
+// lane's region with exactly its active rows. Column views expire before
+// the next call. A failed reservation declines this optional transformation.
+fn __ur_loop_storage (sc:__UrScratch, steps, slots, step_width, slot_width) effects(read,write,alloc)
+  if steps <= 0 || slots <= 0 || steps > 2147483647 || slots > 2147483647; return 0; end
+  if sc.loop_region == 0
+    // Packed columns use signed 32-bit byte offsets.
+    sc.loop_region = word_region 268435455
+    sc.loop_steps = alloc PackedBlock
+    sc.loop_slots = alloc PackedBlock
+  end
+  step_words = (steps * step_width + 7) >> 3
+  slot_words = (slots * slot_width + 7) >> 3
+  if !(region_begin sc.loop_region (step_words + slot_words)); return 0; end
+  a = sc.loop_steps
+  b = sc.loop_slots
+  a.data = ptr_cast(u8, region_take sc.loop_region step_words)
+  a.cap = steps
+  a.stride = step_width
+  b.data = ptr_cast(u8, region_take sc.loop_region slot_words)
+  b.cap = slots
+  b.stride = slot_width
+  return a.data != 0 && b.data != 0
+
 fn __ur_sc_grow_i (sc:__UrScratch, need) effects(read,write,alloc)
   if need <= sc.cap_i; return 0; end
-  cap = if sc.cap_i > 0 then sc.cap_i else 256 end
-  while cap < need; cap = cap << 1; end
+  cap = max need (max 64 (sc.cap_i << 1))
   sc.cap_i = cap
   sc.is_leader = array i64 cap; sc.bb_of_insn = array i64 cap
   sc.cse_rew = array i64 cap; sc.rew_kind = array i64 cap; sc.rew_imm = array i64 cap
@@ -261,8 +344,7 @@ fn __ur_sc_grow_i (sc:__UrScratch, need) effects(read,write,alloc)
 
 fn __ur_sc_grow_b (sc:__UrScratch, need) effects(read,write,alloc)
   if need <= sc.cap_b; return 0; end
-  cap = if sc.cap_b > 0 then sc.cap_b else 128 end
-  while cap < need; cap = cap << 1; end
+  cap = max need (max 64 (sc.cap_b << 1))
   sc.cap_b = cap
   sc.bb_start = array i64 cap; sc.bb_end = array i64 cap
   sc.pred_cnt = array i64 cap; sc.pred_bb = array i64 cap
@@ -271,17 +353,26 @@ fn __ur_sc_grow_b (sc:__UrScratch, need) effects(read,write,alloc)
   sc.dirty = array i64 cap; sc.visits = array i64 cap; sc.is_back_tgt = array i64 cap
   return 0
 
+// CSE also visits functions beyond the dataflow cutoff. Keep the ten
+// shared columns in their own group so a large function cannot inflate
+// the two relation tables that only bounded range analysis can consume.
+fn __ur_sc_grow_cse (sc:__UrScratch, need) effects(read,write,alloc)
+  if need <= sc.cap_cse; return 0; end
+  cap = max need (sc.cap_cse << 1)
+  sc.cap_cse = cap
+  sc.sver = array i64 cap; sc.cmp_op = array i64 cap; sc.cmp_a = array i64 cap
+  sc.cmp_b = array i64 cap; sc.cmp_va = array i64 cap; sc.cmp_vb = array i64 cap
+  sc.lo = array i64 cap; sc.hi = array i64 cap; sc.zmask = array i64 cap; sc.sym_h = array i64 cap
+  return 0
+
 fn __ur_sc_grow_s (sc:__UrScratch, need) effects(read,write,alloc)
   if need <= sc.cap_s; return 0; end
-  cap = if sc.cap_s > 0 then sc.cap_s else 256 end
-  while cap < need; cap = cap << 1; end
+  cap = max need (max 64 (sc.cap_s << 1))
   sc.cap_s = cap
   sc.last_def_bb = array i64 cap; sc.cross_bb = array i64 cap
   sc.slot_to_live = array i64 cap; sc.live_slots = array i64 cap
-  sc.lo = array i64 cap; sc.hi = array i64 cap; sc.zmask = array i64 cap; sc.omask = array i64 cap
-  sc.sym_h = array i64 cap; sc.sym_k = array i64 cap; sc.sym_off = array i64 cap; sc.sym_list = array i64 cap
-  sc.sver = array i64 cap; sc.cmp_op = array i64 cap; sc.cmp_a = array i64 cap
-  sc.cmp_b = array i64 cap; sc.cmp_va = array i64 cap; sc.cmp_vb = array i64 cap
+  sc.omask = array i64 cap
+  sc.sym_k = array i64 cap; sc.sym_off = array i64 cap; sc.sym_list = array i64 cap
   sc.fresh_arr = array i64 cap
   sc.rel_s = array i64 cap; sc.rel_o = array i64 cap; sc.rel_lst = array i64 cap
   sc.rel_ls = array i64 cap; sc.rel_lo = array i64 cap; sc.rel_llst = array i64 cap
@@ -295,8 +386,7 @@ fn __ur_sc_grow_s (sc:__UrScratch, need) effects(read,write,alloc)
 
 fn __ur_sc_grow_t (sc:__UrScratch, need) effects(read,write,alloc)
   if need <= sc.cap_t; return 0; end
-  cap = if sc.cap_t > 0 then sc.cap_t else 1024 end
-  while cap < need; cap = cap << 1; end
+  cap = max need (max 64 (sc.cap_t << 1))
   sc.cap_t = cap
   sc.in_lo = array i64 cap; sc.in_hi = array i64 cap; sc.in_zmask = array i64 cap; sc.in_omask = array i64 cap
   sc.in_sym_h = array i64 cap; sc.in_sym_k = array i64 cap; sc.in_sym_off = array i64 cap
@@ -307,8 +397,7 @@ fn __ur_sc_grow_t (sc:__UrScratch, need) effects(read,write,alloc)
 
 fn __ur_sc_grow_tn (sc:__UrScratch, need) effects(read,write,alloc)
   if need <= sc.cap_tn; return 0; end
-  cap = if sc.cap_tn > 0 then sc.cap_tn else 1024 end
-  while cap < need; cap = cap << 1; end
+  cap = max need (max 64 (sc.cap_tn << 1))
   sc.cap_tn = cap
   sc.n_lo = array i64 cap; sc.n_hi = array i64 cap; sc.n_zmask = array i64 cap; sc.n_omask = array i64 cap
   sc.n_sym_h = array i64 cap; sc.n_sym_k = array i64 cap; sc.n_sym_off = array i64 cap
@@ -1319,7 +1408,7 @@ fn __ur_cse_local_fn_sc (u:UltraEnv, fid, effects:vec, usc:__UrScratch) effects(
 
   if usc != 0
     __ur_sc_grow_i usc (n_insns + 1)
-    __ur_sc_grow_s usc (nl + 1)
+    __ur_sc_grow_cse usc (nl + 1)
   end
   is_ldr = if usc != 0 then usc.is_leader else (array i64 n_insns) end
   if usc != 0; mem_set is_ldr 0 (n_insns << 3); end
@@ -3594,7 +3683,6 @@ fn __ur_analyze_fn_sc (u:UltraEnv, fid, effects:vec, usc:__UrScratch) -> UltraRa
 
   if usc != 0
     __ur_sc_grow_i usc (n_insns + 1)
-    __ur_sc_grow_s usc (nl + 1)
   end
   cvp_a = (vec_as_ptr cv) + (s_pc << 3)
   _cvp_a_i64 = ptr_cast(i64, cvp_a)
@@ -3621,7 +3709,11 @@ fn __ur_analyze_fn_sc (u:UltraEnv, fid, effects:vec, usc:__UrScratch) -> UltraRa
     return res
   end
 
-  if usc != 0; __ur_sc_grow_b usc (n_bb + 1); end
+  if usc != 0
+    __ur_sc_grow_cse usc (nl + 1)
+    __ur_sc_grow_s usc (nl + 1)
+    __ur_sc_grow_b usc (n_bb + 1)
+  end
   bb_start = if usc != 0 then usc.bb_start else (array i64 n_bb) end
   bb_end = if usc != 0 then usc.bb_end else (array i64 n_bb) end
   bb_of_insn = if usc != 0 then usc.bb_of_insn else (array i64 n_insns) end
@@ -4634,6 +4726,7 @@ fn __ur_ctz_pow2 (c) effects(pure)
   end
   return k
 
+//@memory(grow cv)
 fn __ur_emit4 (cv:vec, op, dst, a, b) effects(read,write,alloc)
   pc = cv.len
   vec_push cv op
@@ -4648,6 +4741,7 @@ fn __ur_op_defines_dst (op) effects(pure)
   end
   return 0
 
+//@memory(heap 0)
 fn __ur_bid_is_single_handle_mut (bid) effects(pure)
   if bid == 6 || bid == 7 || bid == 8 || bid == 9 || bid == 70
     return 1
@@ -6706,7 +6800,7 @@ fn __ur_insn_reads_slot (op, dst, a, b, s) effects(pure)
   if op == 47 && (dst == s || a == s || b == s); return 1; end
   return 0
 
-fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effects(read,write,alloc,trap)
+fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult, storage:__UrScratch) effects(read,write,alloc,trap)
   if res == 0 || res.valid == 0 || res.verified == 0
     return 0
   end
@@ -6738,7 +6832,23 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
     __ur_find_fresh_arrays u fid fresh_arr
   end
 
-  total_defs = array i64 nl
+  sc:__UrScratch = if storage == 0 then (alloc __UrScratch) else storage end
+  if !(__ur_loop_storage sc (n_insns + 1) nl (size_of __UrHoistStep) (size_of __UrHoistSlot)); return 0; end
+  steps = sc.loop_steps
+  slots = sc.loop_slots
+  h_lo = ptr_cast(i64, packed_column slots (offset_of __UrHoistSlot h_lo) 8)
+  h_hi = ptr_cast(i64, packed_column slots (offset_of __UrHoistSlot h_hi) 8)
+  h_sym_off = ptr_cast(i64, packed_column slots (offset_of __UrHoistSlot h_sym_off) 8)
+  bb_cval = ptr_cast(i64, packed_column slots (offset_of __UrHoistSlot bb_cval) 8)
+  total_defs = ptr_cast(i32, packed_column slots (offset_of __UrHoistSlot total_defs) 4)
+  ptr_owner_h = ptr_cast(i32, packed_column slots (offset_of __UrHoistSlot ptr_owner_h) 4)
+  def_in_lp = ptr_cast(i32, packed_column slots (offset_of __UrHoistSlot def_in_lp) 4)
+  h_sym_h = ptr_cast(i32, packed_column slots (offset_of __UrHoistSlot h_sym_h) 4)
+  arr_written = packed_column slots (offset_of __UrHoistSlot arr_written) 1
+  slot_inv = packed_column slots (offset_of __UrHoistSlot slot_inv) 1
+  h_sym_k = packed_column slots (offset_of __UrHoistSlot h_sym_k) 1
+  bb_is_c = packed_column slots (offset_of __UrHoistSlot bb_is_c) 1
+  ptr_owner_k = packed_column slots (offset_of __UrHoistSlot ptr_owner_k) 1
   for i in 0..n_insns
     ip = s_pc + (i << 2)
     op = cv[ip]; dst = cv[ip + 1]
@@ -6771,8 +6881,6 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
     end
   end
 
-  ptr_owner_h = array i64 nl
-  ptr_owner_k = array i64 nl
   for s in 0..nl; ptr_owner_h[s] = -1; end
   cur_bb_p = -1
   a0_p = -1
@@ -6811,30 +6919,20 @@ fn __ur_licm_loops_fn (u:UltraEnv, fid, effects:vec, res:UltraRangeResult) effec
   lp_need_guard = array i64 16
   lp_count = array i64 16
 
-  hoist_tag = array i64 n_insns
-  hoist_direct = array i64 n_insns
-  hoist_a0 = array i64 n_insns
-  hoist_a1 = array i64 n_insns
-  hoist_a_is_c = array i64 n_insns
-  hoist_a_cval = array i64 n_insns
-  hoist_b_is_c = array i64 n_insns
-  hoist_b_cval = array i64 n_insns
-  hoist_a1_is_c = array i64 n_insns
-  hoist_a1_cval = array i64 n_insns
+  hoist_a_cval = ptr_cast(i64, packed_column steps (offset_of __UrHoistStep hoist_a_cval) 8)
+  hoist_b_cval = ptr_cast(i64, packed_column steps (offset_of __UrHoistStep hoist_b_cval) 8)
+  hoist_a1_cval = ptr_cast(i64, packed_column steps (offset_of __UrHoistStep hoist_a1_cval) 8)
+  hoist_a0 = ptr_cast(i32, packed_column steps (offset_of __UrHoistStep hoist_a0) 4)
+  hoist_a1 = ptr_cast(i32, packed_column steps (offset_of __UrHoistStep hoist_a1) 4)
+  hoist_tag = packed_column steps (offset_of __UrHoistStep hoist_tag) 1
+  hoist_direct = packed_column steps (offset_of __UrHoistStep hoist_direct) 1
+  hoist_a_is_c = packed_column steps (offset_of __UrHoistStep hoist_a_is_c) 1
+  hoist_b_is_c = packed_column steps (offset_of __UrHoistStep hoist_b_is_c) 1
+  hoist_a1_is_c = packed_column steps (offset_of __UrHoistStep hoist_a1_is_c) 1
   for j in 0..n_insns
     hoist_a0[j] = -1; hoist_a1[j] = -1
   end
 
-  def_in_lp = array i64 nl
-  arr_written = array i64 nl
-  slot_inv = array i64 nl
-  h_lo = array i64 nl
-  h_hi = array i64 nl
-  h_sym_h = array i64 nl
-  h_sym_k = array i64 nl
-  h_sym_off = array i64 nl
-  bb_is_c = array i64 nl
-  bb_cval = array i64 nl
   l_arg_s = array i64 16
   l_arg_i = array i64 16
   minv = (-9223372036854775807) - 1
@@ -7466,7 +7564,7 @@ fn __ur_licm_has_cand_loop (u:UltraEnv, fid) effects(read)
 //      array `arr` with size >= 8B), load `carry = arr[0]` before the header, replace `arr[iv - 1]`
 //      loaded before the store with `carry`, and update `carry = val` right after the store.
 //      Eliminates 5-6 cycle store-to-load forwarding stalls on 2D/1D DP kernels (`edit`, `coins`).
-fn __ur_loop_carry_reassoc_fn (u:UltraEnv, fid) -> i64 effects(read,write,alloc,trap)
+fn __ur_loop_carry_reassoc_fn (u:UltraEnv, fid, storage:__UrScratch) -> i64 effects(read,write,alloc,trap)
   if fid < 0 || fid >= u.fn_count; return 0; end
   cv:vec = u.code
   fpc:vec = u.fn_pc
@@ -7496,15 +7594,28 @@ fn __ur_loop_carry_reassoc_fn (u:UltraEnv, fid) -> i64 effects(read,write,alloc,
   end
   if has_back == 0 || has_cand == 0; return 0; end
 
-  def_cnt = array i64 nl
-  def_idx = array i64 nl
-  use_cnt = array i64 nl
-  c_ok = array i64 nl
-  c_val = array i64 nl
+  sc:__UrScratch = if storage == 0 then (alloc __UrScratch) else storage end
+  if !(__ur_loop_storage sc (n_insns + 1) nl (size_of __UrCarryStep) (size_of __UrCarrySlot)); return 0; end
+  steps = sc.loop_steps
+  slots = sc.loop_slots
+  c_val = ptr_cast(i64, packed_column slots (offset_of __UrCarrySlot c_val) 8)
+  def_cnt = ptr_cast(i32, packed_column slots (offset_of __UrCarrySlot def_cnt) 4)
+  def_idx = ptr_cast(i32, packed_column slots (offset_of __UrCarrySlot def_idx) 4)
+  use_cnt = ptr_cast(i32, packed_column slots (offset_of __UrCarrySlot use_cnt) 4)
+  c_ok = packed_column slots (offset_of __UrCarrySlot c_ok) 1
   for s in 0..nl; def_idx[s] = -1; end
   for ai in 0..ar; def_cnt[ai] = 1; end
 
-  is_tgt = array i64 (n_insns + 1)
+  pre_re_cval = ptr_cast(i64, packed_column steps (offset_of __UrCarryStep pre_re_cval) 8)
+  rw_arg1 = ptr_cast(i32, packed_column steps (offset_of __UrCarryStep rw_arg1) 4)
+  rw_arg2 = ptr_cast(i32, packed_column steps (offset_of __UrCarryStep rw_arg2) 4)
+  pre_re_dst = ptr_cast(i32, packed_column steps (offset_of __UrCarryStep pre_re_dst) 4)
+  pre_re_inv = ptr_cast(i32, packed_column steps (offset_of __UrCarryStep pre_re_inv) 4)
+  pre_ca_arr = ptr_cast(i32, packed_column steps (offset_of __UrCarryStep pre_ca_arr) 4)
+  pre_ca_slot = ptr_cast(i32, packed_column steps (offset_of __UrCarryStep pre_ca_slot) 4)
+  rw_tag = packed_column steps (offset_of __UrCarryStep rw_tag) 1
+  pre_re_op = packed_column steps (offset_of __UrCarryStep pre_re_op) 1
+  is_tgt = packed_column steps (offset_of __UrCarryStep is_tgt) 1
   for i in 0..n_insns
     ip = s_pc + (i << 2)
     op = cv[ip]; dst = cv[ip + 1]; a = cv[ip + 2]; b = cv[ip + 3]
@@ -7567,16 +7678,6 @@ fn __ur_loop_carry_reassoc_fn (u:UltraEnv, fid) -> i64 effects(read,write,alloc,
   //   tag == 2: replace with `op 3 dst = reassoc_slot + iv`
   //   tag == 3: replace `op 37 dst = arr[iv-1]` with `op 2 dst = carry_slot`
   //   tag == 4: keep `op 38 arr[iv] = val` AND emit `op 2 carry_slot = val` immediately after
-  rw_tag = array i64 n_insns
-  rw_arg1 = array i64 n_insns
-  rw_arg2 = array i64 n_insns
-  // Pre-header insertions keyed by header index `hdr_i` (at most 1 reassociation + 1 carry per loop)
-  pre_re_op = array i64 n_insns
-  pre_re_dst = array i64 n_insns
-  pre_re_inv = array i64 n_insns
-  pre_re_cval = array i64 n_insns
-  pre_ca_arr = array i64 n_insns
-  pre_ca_slot = array i64 n_insns
   for i in 0..n_insns
     pre_ca_arr[i] = -1
     pre_ca_slot[i] = -1
@@ -7932,7 +8033,7 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
     end
     n_cr_fast = 0
     if n_rec_fast == 0 && has_back_jmp0 != 0
-      n_cr_fast = __ur_loop_carry_reassoc_fn u fid
+      n_cr_fast = __ur_loop_carry_reassoc_fn u fid usc
     end
     return n_hoist_pre + n_rec_fast + n_hoist_fast + n_cr_fast
   end
@@ -8617,7 +8718,7 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
       end
     end
     if cur_res.valid != 0
-      n_licm = __ur_licm_loops_fn u fid effects cur_res
+      n_licm = __ur_licm_loops_fn u fid effects cur_res usc
       if stats != 0
         stats[7] = stats[7] + n_licm
       end
@@ -8630,7 +8731,7 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
 
   n_cr = 0
   if n_rec == 0 && has_back_jmp0 != 0
-    n_cr = __ur_loop_carry_reassoc_fn u fid
+    n_cr = __ur_loop_carry_reassoc_fn u fid usc
     if n_cr > 0
       cur_res = 0
       need_final_verify = 1
@@ -8671,15 +8772,22 @@ fn __ur_done_fns (u:UltraEnv) -> vec effects(read,write,alloc)
 
 fn __ur_opt_live_fn (u:UltraEnv, f, live_fn:vec, done:vec, sc:__UrScratch, enable_peep) effects(read,write,alloc,trap)
   __ur_opt_fn_ex u f u.fn_effects 0 0 live_fn done sc
-  if enable_peep == 0; return 0; end
   fp:vec = u.fn_pc
   fe:vec = u.fn_end_pc
+  fe[f] = __u_cut_zero_fail u.code fp[f] fe[f]
+  if enable_peep == 0; return 0; end
   fl:vec = u.fn_locals
   fa:vec = u.fn_arity
   pc = fp[f]
   cnt = (fe[f] - pc) >> 2
-  if cnt >= 2 && (target_pass_peephole_rewrite u.code pc cnt fl[f] fa[f] 1 0) > 0
-    u.reclaim_cache = 0
+  // CSE and range facts are dead after this function's final rewrite.
+  // Recheck sizes here because the preceding pass may have appended IR.
+  if cnt >= 2 && fl[f] > 0
+    __ur_sc_grow_i sc (cnt + 1)
+    __ur_sc_grow_cse sc (fl[f] + 1)
+    if (target_pass_peephole_rewrite_into u.code pc cnt fl[f] fa[f] 0 sc.is_leader sc.lo sc.hi sc.zmask sc.cur_ver_box) > 0
+      u.reclaim_cache = 0
+    end
   end
   return 1
 
@@ -8883,10 +8991,9 @@ fn ultra_opt_range_env_live_mt (u:UltraEnv, live_fn:vec, workers) effects(read,w
         __ur_emit4 cv op words[idx + 1] a words[idx + 3]
         i += 4
       end
-      if result_pc[f] != 0
-        fp[f] = result_pc[f] + delta
-        fe[f] = result_end[f] + delta
-      end
+      at = if result_pc[f] != 0 then delta else pc end
+      fp[f] = result_pc[f] + at
+      fe[f] = result_end[f] + at
       fl[f] = result_locals[f]
       if result_changed[f] != 0; u.reclaim_cache = 0; end
     end

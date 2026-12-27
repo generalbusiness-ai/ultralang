@@ -2,8 +2,8 @@
 
 These examples are small programs whose decisions matter to somebody else. Each one
 has to keep working, and keep its promises, while its rules are being changed. They
-use the libraries described in [RFD0074](../../docs/rfds/RFD0074-recorded-decisions-and-rule-changes.md) and
-[RFD0075](../../docs/rfds/RFD0075-search-from-any-state.md).
+use the libraries described in [RFD0075](../../docs/rfds/RFD0075-recorded-decisions-and-rule-changes.md) and
+[RFD0076](../../docs/rfds/RFD0076-search-from-any-state.md).
 
 | Example | What it does | What it shows |
 | --- | --- | --- |

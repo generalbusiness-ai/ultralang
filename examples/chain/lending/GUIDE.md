@@ -9,7 +9,7 @@ This guide works through those questions using [Lending](README.md), a small too
 library whose members can change its rules while they have bookings. The same
 questions arise when a team shortens a [lease](../lease/), reduces a customer's
 quota, or changes the number of reviews that a merge needs.
-[RFD0074](../../../docs/rfds/RFD0074-recorded-decisions-and-rule-changes.md) describes the library that this
+[RFD0075](../../../docs/rfds/RFD0075-recorded-decisions-and-rule-changes.md) describes the library that this
 example uses.
 
 The club owns one workshop drill, which members book by the day. Una has booked it

@@ -3,6 +3,7 @@
 use crypto/blake3
 use compiler/select
 use compiler/std_pin
+use std/byte_view
 use std/json
 use std/quotes
 
@@ -387,6 +388,7 @@ fn uc_basename_eq (p, l, np, nl) effects(read)
   return mem_eq (p + bs) np nl
 end
 
+//@memory(borrow p)
 fn uc_ends_with_ultra (p, l) effects(read)
   if l < 6
     return 0
@@ -394,6 +396,7 @@ fn uc_ends_with_ultra (p, l) effects(read)
   return mem_eq (p + (l - 6)) ".ultra" 6
 end
 
+//@memory(heap 0)
 fn uc_is_ident_ch (ch) effects(pure)
   if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
     return 1
@@ -505,6 +508,7 @@ fn uc_is_top_decl_kw (wp, wl) effects(read)
   return 0
 end
 
+//@memory(heap 0)
 fn uc_is_ident_start (ch) effects(pure)
   if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
     return 1
@@ -2170,6 +2174,16 @@ end
 // RFD0020 Phase B: Text-level `_private` / `alias.sym` mangling removed; modules emit
 // structured `#@mod` / `#@library` / `#@alias` / `#@export` headers resolved in `lib/compiler/ir.ultra`.
 
+// Headers and skip ranges follow DFS postorder. Each source borrows the
+// selected bytes retained by LoaderUnit. No file is reopened at merge time.
+struct _MergePart
+  header: bytes
+  source: bytes
+  omitted: vec
+  include_project: i64
+  final_lf: i64
+end
+
 // What loading a program keeps from file to file.
 struct LoaderCtx
   stack: Vec<bytes>  // the files being loaded, the innermost last
@@ -2177,6 +2191,8 @@ struct LoaderCtx
   lib_root: bytes    // the folder of the library, normalized
   in_library: i64    // 1 when the program itself is a file of the library, such as lib/std/str.ultra
   pkg_aliases: map   // possible pkg/ aliases only, separate from logical keys
+  pending: Vec<_MergePart>   // null for direct, streaming uc_load_file_ex calls
+  merge_size: i64
 end
 
 fn uc_ctx_new (ld:UltracLoader) -> LoaderCtx effects(read,write,alloc)
@@ -2232,6 +2248,36 @@ fn _uc_pkg_alias (ld:UltracLoader, candidates, path:bytes) -> bytes effects(read
   end
   vec_push paths path
   return 0
+end
+
+// Each pair in omitted removes text up to the line ending. Keep that
+// newline to preserve the per-unit mapping used by coverage and diagnostics.
+fn _uc_append_part (ld:UltracLoader, part:_MergePart, proj:bytes) effects(read,write,alloc)
+  out:bytes = ld.merged
+  bytes_push out (bytes_as_ptr part.header) part.header.len
+  source:ByteView = byte_view part.source 0 part.source.len
+  if source == 0; uc_set_err ld "invalid source view" 19; return 0; end
+  omitted:vec = part.omitted
+  start = 0
+  for i in 0..(omitted.len / 2 + 1)
+    last = if 2 * i == omitted.len then source.length else omitted[2 * i] end
+    if last != start
+      if !(byte_view_append_range out source start last)
+        uc_set_err ld "invalid source view" 19
+        return 0
+      end
+      if part.include_project && !(byte_view_append_range proj source start last)
+        uc_set_err ld "invalid project view" 20
+        return 0
+      end
+    end
+    if 2 * i < omitted.len; start = omitted[2 * i + 1]; end
+  end
+  if part.final_lf
+    bytes_push_u8 out 10
+    if part.include_project; bytes_push_u8 proj 10; end
+  end
+  return 1
 end
 
 // Load a single .ultra file with 3-color DFS (diamond dedup + cycle detection),
@@ -2333,6 +2379,7 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:LoaderCtx, path_p, path_l, proj:bytes, 
   is_std_flag = array i64 1
   omitted = vec_new 32
   lines = 0
+  removed = 0
   functions = 0
   pure_functions = 0
   for_lines lp ll in rp rl
@@ -2343,8 +2390,10 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:LoaderCtx, path_p, path_l, proj:bytes, 
     if b0 == ' ' || b0 == '\t'
       s = uc_skip_ws lp ll 0
       if s < ll && !(s + 1 < ll && line[s] == '/' && line[s + 1] == '/'); continue; end
+      if ll - s >= 9 && (mem_eq (lp + s) "//@memory" 9) != 0; continue; end
     elif b0 == '/'
       if ll < 2 || line[1] != '/'; continue; end
+      if ll >= 9 && (mem_eq lp "//@memory" 9) != 0; continue; end
     elif b0 == '#'
       // Preserve bundle directives and invalid hash comments for the parser.
       if lines != 1 || ll < 2 || line[1] != '!'; continue; end
@@ -2411,6 +2460,7 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:LoaderCtx, path_p, path_l, proj:bytes, 
     else
       continue
     end
+    removed += ll
     vec_push omitted (lp - rp)
     vec_push omitted (lp - rp + ll)
   end
@@ -2429,7 +2479,7 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:LoaderCtx, path_p, path_l, proj:bytes, 
   // then emit clean UNMANGLED module source lines.
   // If the input is already a `pull`-recovered compilation bundle starting with `#@mod `,
   // preserve its `#@mod`/`#@alias`/`#@export` headers verbatim (zero duplicate header -> quine identity!).
-  out:bytes = ld.merged
+  out = bytes_new (64 + nl)
   is_prebundled = if rl >= 6 && (mem_eq rp "#@mod " 6) != 0 then 1 else 0 end
   hdr_lines = 0
   if is_prebundled == 0
@@ -2470,25 +2520,17 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:LoaderCtx, path_p, path_l, proj:bytes, 
   ld.merged_line_next = ld.merged_line_next + hdr_lines
 
   unit.merged_line_start = ld.merged_line_next
-  // Copy contiguous source spans after all dependencies have been emitted.
-  // for_lines also yields the last unterminated line, which needs a final LF.
-  include_proj = if is_std == 0 && proj != 0 then 1 else 0 end
-  start = 0
-  for i in 0..(omitted.len / 2)
-    count = omitted[2 * i] - start
-    if count > 0
-      bytes_push out (rp + start) count
-      if include_proj != 0; bytes_push proj (rp + start) count; end
-    end
-    start = omitted[2 * i + 1]
-  end
-  if start < rl
-    bytes_push out (rp + start) (rl - start)
-    if include_proj != 0; bytes_push proj (rp + start) (rl - start); end
-  end
-  if rl > 0 && ptr_cast(u8, rp)[rl - 1] != 10
-    bytes_push_u8 out 10
-    if include_proj != 0; bytes_push_u8 proj 10; end
+  part = alloc _MergePart
+  part.header = out
+  part.source = raw
+  part.omitted = omitted
+  part.include_project = if is_std == 0 && proj != 0 then 1 else 0 end
+  part.final_lf = if rl > 0 && ptr_cast(u8, rp)[rl - 1] != 10 then 1 else 0 end
+  if ctx.pending == 0
+    if !(_uc_append_part ld part proj); return 0; end
+  else
+    vec_push ctx.pending part
+    ctx.merge_size += out.len + (rl - removed) + part.final_lf
   end
   ld.fn_n = ld.fn_n + functions
   ld.pure_fn_n = ld.pure_fn_n + pure_functions
@@ -2567,8 +2609,22 @@ fn uc_collect_ultra_recursive (dir_p, dir_l, pool:bytes, p_offs:vec, p_lens:vec,
 end
 
 fn uc_load_target_ex (ld:UltracLoader, tp, tl, proj:bytes, recursive) effects(read,write,alloc,io)
-  _tp_u8 = ptr_cast(u8, tp)
   ctx:LoaderCtx = uc_ctx_new ld
+  ctx.pending = vec_new 16
+  ok = _uc_load_graph ld ctx tp tl proj recursive
+  // Keep the existing buffer when appending to a loaded program.
+  // A fresh target needs one exact allocation for its merged source.
+  if ld.merged.len == 0 && ctx.merge_size > 4096
+    ld.merged = bytes_new ctx.merge_size
+  end
+  for i in 0..ctx.pending.len
+    if !(_uc_append_part ld ctx.pending[i] proj); return 0; end
+  end
+  return ok
+end
+
+fn _uc_load_graph (ld:UltracLoader, ctx:LoaderCtx, tp, tl, proj:bytes, recursive) effects(read,write,alloc,io)
+  _tp_u8 = ptr_cast(u8, tp)
   if (uc_is_dir tp tl) != 0
     if recursive != 0
       pool = bytes_new 2048

@@ -2,50 +2,52 @@ use ../schema
 use ../scheduler
 use ../server
 
-fn _tq_cmd (b: TaskBroker, s: ptr, n: i64, now_ms: i64, out: bytes) -> i64 effects(alloc,state,trap)
-  line = bytes_new n
-  bytes_push line s n
-  bytes_clear out
-  return tq_exec_line b line now_ms out
+fn _tq_expect (b: TaskBroker, now_ms, command:str, expected:str) effects(io,state)
+  line = fmt "{command}\r\n"
+  out = bytes_new 256
+  assert_eq (tq_exec_line b line now_ms out) (command != "QUIT")
+  assert_eq out[..out.len] expected
 end
 
 test task_queue_priority_lease_retry_dead_and_reap
   TQ_START
   b = tq_new
-  out = bytes_new 256
+  _tq_expect b 1000 "CLAIM w1" "ERR unknown_worker\r\n"
+  _tq_expect b 1000 "REGISTER w1" "WORKER 0\r\n"
+  _tq_expect b 1000 "REGISTER w1" "WORKER 0\r\n"
+  _tq_expect b 1000 "CLAIM w1" "EMPTY\r\n"
+  _tq_expect b 1000 "STATUS 1" "ERR not_found\r\n"
+  _tq_expect b 1000 "PUSH x 1 bad" "ERR push_failed\r\n"
+  _tq_expect b 1000 "PUSH 1 1 low_job" "JOB 1\r\n"
+  _tq_expect b 1000 "PUSH 10 2 hi_job" "JOB 2\r\n"
+  _tq_expect b 1000 "STATUS 2" "READY\r\n"
 
-  assert_eq (_tq_cmd b "REGISTER w1\r\n" 13 1000 out) 1
-  assert_eq out[..10] "WORKER 0\r\n"
+  // An unknown worker must never act as worker zero.
+  _tq_expect b 1000 "CLAIM w1 1000" "LEASED 2 10 hi_job\r\n"
+  _tq_expect b 1100 "ACK 2 ghost" "ERR invalid_lease\r\n"
+  _tq_expect b 1100 "REGISTER w2" "WORKER 1\r\n"
+  _tq_expect b 1100 "NACK 2 w2" "ERR invalid_lease\r\n"
+  _tq_expect b 1100 "STATUS 2" "LEASED\r\n"
+  _tq_expect b 1200 "NACK 2 w1" "REQUEUED\r\n"
+  _tq_expect b 1300 "CLAIM w1 1000" "LEASED 2 10 hi_job\r\n"
+  _tq_expect b 1400 "ACK 2 w1" "OK\r\n"
+  _tq_expect b 1400 "STATUS 2" "ACKED\r\n"
+  _tq_expect b 1400 "ACK 2 w1" "ERR invalid_lease\r\n"
 
-  // Push low-priority (1) then high-priority (10)
-  assert_eq (_tq_cmd b "PUSH 1 1 low_job\r\n" 18 1000 out) 1
-  assert_eq out[..7] "JOB 1\r\n"
-  assert_eq (_tq_cmd b "PUSH 10 2 hi_job\r\n" 18 1000 out) 1
-  assert_eq out[..7] "JOB 2\r\n"
-
-  // Highest priority job (2) is claimed first
-  assert_eq (_tq_cmd b "CLAIM w1 1000\r\n" 15 1000 out) 1
-  assert_eq out[..20] "LEASED 2 10 hi_job\r\n"
-
-  // NACK once -> requeued (max_tries=2), claim again, ACK
-  assert_eq (_tq_cmd b "NACK 2 w1\r\n" 11 1200 out) 1
-  assert_eq out[..10] "REQUEUED\r\n"
-  assert_eq (_tq_cmd b "CLAIM w1 1000\r\n" 15 1300 out) 1
-  assert_eq out[..20] "LEASED 2 10 hi_job\r\n"
-  assert_eq (_tq_cmd b "ACK 2 w1\r\n" 10 1400 out) 1
-  assert_eq out[..4] "OK\r\n"
-
-  // Claim job 1 (max_tries=1) and let lease expire -> REAP moves it to DEAD
-  assert_eq (_tq_cmd b "CLAIM w1 500\r\n" 14 1500 out) 1
-  assert_eq out[..20] "LEASED 1 1 low_job\r\n"
-  assert_eq (_tq_cmd b "REAP\r\n" 6 2500 out) 1
-  assert_eq out[..10] "REAPED 1\r\n"
-  assert_eq (_tq_cmd b "STATUS 1\r\n" 10 2500 out) 1
-  assert_eq out[..6] "DEAD\r\n"
-
+  // Job 1 exhausts its only try at the lease boundary.
+  _tq_expect b 1500 "CLAIM w1 500" "LEASED 1 1 low_job\r\n"
+  _tq_expect b 1999 "REAP" "REAPED 0\r\n"
+  _tq_expect b 2000 "REAP" "REAPED 1\r\n"
+  _tq_expect b 2000 "STATUS 1" "DEAD\r\n"
   assert_eq b.acked_total 1
   assert_eq b.dead_total 1
   assert_eq b.active_jobs 0
-  assert_eq (_tq_cmd b "QUIT\r\n" 6 2500 out) 0
+
+  _tq_expect b 2500 "PUSH 0 1 retry" "JOB 3\r\n"
+  _tq_expect b 2500 "CLAIM w2" "LEASED 3 0 retry\r\n"
+  _tq_expect b 2500 "NACK 3 w2" "DEAD\r\n"
+  _tq_expect b 2500 "CLAIM w2" "EMPTY\r\n"
+  assert_eq b.leased_count 0
+  _tq_expect b 2500 "QUIT" "BYE\r\n"
   TQ_STOP
 end

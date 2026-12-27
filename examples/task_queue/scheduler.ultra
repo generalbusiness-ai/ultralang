@@ -2,6 +2,9 @@
 
 use ./schema
 
+enum Claim { Claimed(i64), Empty, UnknownWorker }
+enum Retry { Requeued, Exhausted, InvalidLease }
+
 fn tq_new () -> TaskBroker effects(alloc,trap)
   b = alloc TaskBroker
   b.job_ids = vec_new 128
@@ -9,8 +12,6 @@ fn tq_new () -> TaskBroker effects(alloc,trap)
   b.job_status = vec_new 128
   b.job_tries = vec_new 128
   b.job_max_tries = vec_new 128
-  b.job_owner = vec_new 128
-  b.job_lease_until = vec_new 128
   b.job_payloads = vec_new 128
   b.workers = vec_new 32
   b.worker_map = map_new 64
@@ -22,127 +23,116 @@ fn tq_new () -> TaskBroker effects(alloc,trap)
   return b
 end
 
-fn tq_register_worker (b: TaskBroker, name: bytes) -> i64 effects(alloc,trap)
-  wid = map_get_i64 b.worker_map (bytes_as_ptr name) name.len -1
-  if wid >= 0; return wid; end
-  if b.workers.len >= TQ_MAX_WORKERS; return -1; end
+fn tq_register_worker (b: TaskBroker, name: bytes) -> Option<i64> effects(alloc,trap)
+  if map_has b.worker_map name; return Some(b.worker_map[name]); end
+  if b.workers.len >= TQ_MAX_WORKERS; return None; end
   wid = b.workers.len
   vec_push b.workers name
-  map_set_i64 b.worker_map (bytes_as_ptr name) name.len wid
-  return wid
+  b.worker_map[name] = wid
+  return Some(wid)
 end
 
-fn tq_push (b: TaskBroker, prio: i64, max_tries: i64, payload: bytes) -> i64 effects(alloc,state,trap)
-  if b.active_jobs >= TQ_MAX_JOBS || max_tries <= 0; return -1; end
+fn tq_push (b: TaskBroker, prio: i64, max_tries: i64, payload: bytes) -> Option<i64> effects(alloc,state,trap)
+  if b.active_jobs >= TQ_MAX_JOBS || prio < 0 || max_tries <= 0; return None; end
   id = b.next_job_id
   b.next_job_id += 1
   vec_push b.job_ids id
   vec_push b.job_prios prio
-  vec_push b.job_status JOB_READY
+  vec_push b.job_status JobStatus.Ready
   vec_push b.job_tries 0
   vec_push b.job_max_tries max_tries
-  vec_push b.job_owner -1
-  vec_push b.job_lease_until 0
   vec_push b.job_payloads payload
   b.active_jobs += 1
   TQ_ENQUEUE
-  return id
+  return Some(id)
 end
 
-fn tq_reap (b: TaskBroker, now_ms: i64) -> i64 effects(write,state,trap)
+fn tq_reap (b: TaskBroker, now_ms: i64) -> i64 effects(alloc,state,trap)
   reaped = 0
   dead_added = 0
   for i in 0..b.job_ids.len
-    if b.job_status[i] == JOB_LEASED && now_ms >= b.job_lease_until[i]
+    if b.job_status[i] is Leased(_, until_ms) && now_ms >= until_ms
       b.leased_count -= 1
-      b.job_owner[i] = -1
-      b.job_lease_until[i] = 0
       if b.job_tries[i] >= b.job_max_tries[i]
-        b.job_status[i] = JOB_DEAD
+        b.job_status[i] = JobStatus.Dead
         b.active_jobs -= 1
         b.dead_total += 1
         dead_added = 1
       else
-        b.job_status[i] = JOB_READY
+        b.job_status[i] = JobStatus.Ready
       end
       reaped += 1
     end
   end
   if reaped > 0
-    TQ_RELEASE (if b.leased_count > 0 then 1 else 0 end) (if b.active_jobs > 0 then 1 else 0 end) dead_added
+    TQ_RELEASE (b.leased_count > 0) (b.active_jobs > 0) dead_added
   end
   return reaped
 end
 
-// Claims highest-priority READY job for registered worker. Returns slot index or -1.
-fn tq_claim (b: TaskBroker, worker_name: bytes, lease_ms: i64, now_ms: i64) -> i64 effects(write,state,trap)
-  wid = map_get_i64 b.worker_map (bytes_as_ptr worker_name) worker_name.len -1
-  if wid < 0; return -2; end
+// Equal priorities keep insertion order.
+fn tq_claim (b: TaskBroker, worker_name: bytes, lease_ms: i64, now_ms: i64) -> Claim effects(alloc,state,trap)
+  if !(map_has b.worker_map worker_name); return Claim.UnknownWorker; end
   tq_reap b now_ms
-  best = -1
-  best_prio = -1
-  for i in 0..b.job_ids.len
-    if b.job_status[i] == JOB_READY
-      pr = b.job_prios[i]
-      if best < 0 || pr > best_prio
-        best = i
-        best_prio = pr
-      end
-    end
+  best = 0
+  while best < b.job_status.len && b.job_status[best] is not Ready; best += 1; end
+  if best == b.job_status.len; return Claim.Empty; end
+  for i in (best + 1)..b.job_status.len
+    if b.job_status[i] is Ready && b.job_prios[i] > b.job_prios[best]; best = i; end
   end
-  if best < 0; return -1; end
-  b.job_status[best] = JOB_LEASED
-  b.job_owner[best] = wid
+  until_ms = now_ms + (if lease_ms > 0 then lease_ms else 5000 end)
+  b.job_status[best] = JobStatus.Leased(b.worker_map[worker_name], until_ms)
   b.job_tries[best] += 1
-  b.job_lease_until[best] = now_ms + (if lease_ms > 0 then lease_ms else 5000 end)
   b.leased_count += 1
   TQ_LEASE
-  return best
+  return Claim.Claimed(best)
 end
 
-fn _tq_find_job (b: TaskBroker, job_id: i64) -> i64 effects(read,trap)
+fn _tq_find_job (b: TaskBroker, job_id: i64) -> Option<i64> effects(alloc,trap)
   for i in 0..b.job_ids.len
-    if b.job_ids[i] == job_id; return i; end
+    if b.job_ids[i] == job_id; return Some(i); end
   end
-  return -1
+  return None
 end
 
-fn tq_ack (b: TaskBroker, job_id: i64, worker_name: bytes) -> i64 effects(write,state,trap)
-  wid = map_get_i64 b.worker_map (bytes_as_ptr worker_name) worker_name.len -1
-  slot = _tq_find_job b job_id
-  if wid < 0 || slot < 0 || b.job_status[slot] != JOB_LEASED || b.job_owner[slot] != wid; return 0; end
-  b.job_status[slot] = JOB_ACKED
-  b.job_owner[slot] = -1
-  b.job_lease_until[slot] = 0
-  b.leased_count -= 1
-  b.active_jobs -= 1
-  b.acked_total += 1
-  TQ_RELEASE (if b.leased_count > 0 then 1 else 0 end) (if b.active_jobs > 0 then 1 else 0 end) 0
-  return 1
+fn _tq_lease (b: TaskBroker, job_id: i64, worker_name: bytes) -> Option<i64> effects(alloc,trap)
+  slot = (_tq_find_job b job_id)?
+  if b.job_status[slot] is Leased(owner, _) && (map_has b.worker_map worker_name) && b.worker_map[worker_name] == owner
+    return Some(slot)
+  end
+  return None
 end
 
-// Returns 1 if requeued as READY, 2 if moved to DEAD, 0 on error.
-fn tq_nack (b: TaskBroker, job_id: i64, worker_name: bytes) -> i64 effects(write,state,trap)
-  wid = map_get_i64 b.worker_map (bytes_as_ptr worker_name) worker_name.len -1
-  slot = _tq_find_job b job_id
-  if wid < 0 || slot < 0 || b.job_status[slot] != JOB_LEASED || b.job_owner[slot] != wid; return 0; end
-  b.job_owner[slot] = -1
-  b.job_lease_until[slot] = 0
-  b.leased_count -= 1
-  if b.job_tries[slot] >= b.job_max_tries[slot]
-    b.job_status[slot] = JOB_DEAD
+fn tq_ack (b: TaskBroker, job_id: i64, worker_name: bytes) -> i64 effects(alloc,state,trap)
+  if (_tq_lease b job_id worker_name) is Some(slot)
+    b.job_status[slot] = JobStatus.Acked
+    b.leased_count -= 1
     b.active_jobs -= 1
-    b.dead_total += 1
-    TQ_RELEASE (if b.leased_count > 0 then 1 else 0 end) (if b.active_jobs > 0 then 1 else 0 end) 1
-    return 2
+    b.acked_total += 1
+    TQ_RELEASE (b.leased_count > 0) (b.active_jobs > 0) 0
+    return 1
   end
-  b.job_status[slot] = JOB_READY
-  TQ_RELEASE (if b.leased_count > 0 then 1 else 0 end) (if b.active_jobs > 0 then 1 else 0 end) 0
-  return 1
+  return 0
 end
 
-fn tq_status (b: TaskBroker, job_id: i64) -> i64 effects(read,trap)
-  slot = _tq_find_job b job_id
-  if slot < 0; return -1; end
-  return b.job_status[slot]
+fn tq_nack (b: TaskBroker, job_id: i64, worker_name: bytes) -> Retry effects(alloc,state,trap)
+  if (_tq_lease b job_id worker_name) is Some(slot)
+    b.leased_count -= 1
+    if b.job_tries[slot] >= b.job_max_tries[slot]
+      b.job_status[slot] = JobStatus.Dead
+      b.active_jobs -= 1
+      b.dead_total += 1
+      TQ_RELEASE (b.leased_count > 0) (b.active_jobs > 0) 1
+      return Retry.Exhausted
+    end
+    b.job_status[slot] = JobStatus.Ready
+    TQ_RELEASE (b.leased_count > 0) (b.active_jobs > 0) 0
+    return Retry.Requeued
+  end
+  return Retry.InvalidLease
+end
+
+fn tq_status (b: TaskBroker, job_id: i64) -> Option<JobStatus> effects(alloc,trap)
+  slot = (_tq_find_job b job_id)?
+  return Some(b.job_status[slot])
 end

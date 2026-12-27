@@ -267,6 +267,7 @@ fn target_pass_compute_live_intervals (nl, ar, n_loops, has_call, skip_slot:i64[
   return target_pass_compute_live_intervals_n (-1) nl ar n_loops has_call skip_slot first_def_idx s_def_idx first_use_idx last_use_idx is_target tgt_min_src tgt_max_src lp_s lp_e call_prefix iv_lo iv_hi slot_dom crosses_call
 end
 
+//@memory(region)
 fn target_pass_compute_live_intervals_n (n_insns, nl, ar, n_loops, has_call, skip_slot:i64[], first_def_idx:i64[], s_def_idx:i64[], first_use_idx:i64[], last_use_idx:i64[], is_target:i64[], tgt_min_src:i64[], tgt_max_src:i64[], lp_s:i64[], lp_e:i64[], call_prefix:i64[], iv_lo:i64[], iv_hi:i64[], slot_dom:i64[], crosses_call:i64[]) effects(read,write,alloc)
   // Pre-collect sorted jump targets once when n_insns >= 0 so the per-slot dominance walk
   // only visits actual targets in (di, hi] instead of scanning every instruction O(nl * n_insns).
@@ -382,6 +383,7 @@ end
 
 // Shared whole-function sound `is_nonneg[s]` & `is_nonzero[s]` analysis (called when a
 // function uses `/`/`%` or `buf_get/set_*`).
+//@memory(region)
 fn target_pass_analyze_nonneg_nonzero (cv:vec, start_pc, n_insns, nl, ar, fn_count, fn_ret_kind:vec, is_target:i64[], def_cnt:i64[], first_def_bb:i64[], slot_dom:i64[], is_nonneg:i64[], is_nonzero:i64[]) effects(read,write,alloc)
   nl_sz = if nl > 0 then nl else 1 end
   nn_ok = array i64 nl_sz
@@ -1644,20 +1646,35 @@ fn __tp_has_const_nonpow2_div (cv:vec, start_pc, n_insns, nl, ar, is_target:i64[
   return 0
 end
 
-// Build (or populate reusable) `TargetPlan` side table for a given `TargetDesc`.
-// If `pre_flags >= 0`, reuses feature bits collected in `scan1` without re-scanning `cv`!
-// Never mutates `cv` (`UltraEnv.code`).
-fn target_plan_build_into_flags (tp:TargetPlan, td:TargetDesc, cv:vec, start_pc, n_insns, nl, ar, fn_count, fn_ret_kind:vec, is_target:i64[], def_cnt:i64[], first_def_idx:i64[], first_def_bb:i64[], slot_dom:i64[], pre_flags:i64) -> TargetPlan effects(read,write,alloc)
-  nl_sz = if nl > 0 then nl else 1 end
-  ins_sz = if n_insns > 0 then n_insns else 1 end
-  sflags = if pre_flags >= 0 then pre_flags else (target_pass_scan_features cv start_pc (start_pc + (n_insns << 2))) end
-  tp.scan_flags = sflags
-  tp.has_mod_or_buf = sflags & 3
+// Measure only the live functions assigned to one lowering lane. Count
+// original instructions and slots here. Backend-specific sentinels and
+// cold-block slots are added by each emitter.
+struct TargetBatch
+  insns:i64
+  slots:i64
+  count:i64
+end
 
-  // Reuse backing arrays on `tp`; zero only active prefix via `mem_set` (hot in L1 cache)!
-  if tp.cap_slots < nl_sz
-    nc = if tp.cap_slots > 0 then tp.cap_slots else 256 end
-    while nc < nl_sz; nc = nc << 1; end
+//@memory(borrow live, borrow pc, borrow ep, borrow arity, borrow locals)
+fn target_batch (live:vec, pc:vec, ep:vec, arity:vec, locals:vec, first, limit) -> TargetBatch effects(read,write,alloc)
+  batch = alloc TargetBatch
+  batch.slots = 1
+  for f in first..limit
+    if live[f] == 0; continue; end
+    batch.count += 1
+    batch.insns = max batch.insns ((ep[f] - pc[f]) >> 2)
+    batch.slots = max batch.slots (max locals[f] arity[f])
+  end
+  return batch
+end
+
+// A lowering lane owns one plan. Batch emitters know its largest live
+// function before they start, so reserve the two columns independently.
+// insns includes the CFG sentinel. Slots and instruction offsets are
+// unrelated, especially in code with long runs of stores.
+fn target_plan_reserve (tp:TargetPlan, insns, slots) effects(read,write,alloc)
+  if tp.cap_slots < slots
+    nc = slots
     tp.cap_slots = nc
     tp.is_nonnull = array i64 nc
     tp.is_nonneg = array i64 nc
@@ -1668,12 +1685,9 @@ fn target_plan_build_into_flags (tp:TargetPlan, td:TargetDesc, cv:vec, start_pc,
     tp.lc_val = array i64 nc
     tp.slot_ub_neg = array i64 nc
     mem_set tp.slot_ub_neg 255 (nc << 3)
-  else
-    mem_set tp.is_nonnull 0 (nl_sz << 3)
   end
-  if tp.cap_insns < (ins_sz + 1)
-    nc = if tp.cap_insns > 0 then tp.cap_insns else 512 end
-    while nc < (ins_sz + 1); nc = nc << 1; end
+  if tp.cap_insns < insns
+    nc = insns
     tp.cap_insns = nc
     tp.insn_nonnull = array i64 nc
     tp.bb_guard_nn = array i64 nc
@@ -1682,9 +1696,30 @@ fn target_plan_build_into_flags (tp:TargetPlan, td:TargetDesc, cv:vec, start_pc,
     tp.peep_aux = array i64 nc
     tp.peep_aux2 = array i64 nc
     tp.peep_end = array i64 nc
-  else
-    mem_set tp.insn_nonnull 0 (ins_sz << 3)
   end
+  return 1
+end
+
+// Build (or populate reusable) `TargetPlan` side table for a given `TargetDesc`.
+// If `pre_flags >= 0`, reuses feature bits collected in `scan1` without re-scanning `cv`!
+// Never mutates `cv` (`UltraEnv.code`).
+fn target_plan_build_into_flags (tp:TargetPlan, td:TargetDesc, cv:vec, start_pc, n_insns, nl, ar, fn_count, fn_ret_kind:vec, is_target:i64[], def_cnt:i64[], first_def_idx:i64[], first_def_bb:i64[], slot_dom:i64[], pre_flags:i64) -> TargetPlan effects(read,write,alloc)
+  nl_sz = if nl > 0 then nl else 1 end
+  ins_sz = if n_insns > 0 then n_insns else 1 end
+  sflags = if pre_flags >= 0 then pre_flags else (target_pass_scan_features cv start_pc (start_pc + (n_insns << 2))) end
+  tp.scan_flags = sflags
+  tp.has_mod_or_buf = sflags & 3
+
+  if tp.cap_slots < nl_sz || tp.cap_insns <= ins_sz
+    // Single-function callers and incremental users may not have reserved.
+    slots = max 1 tp.cap_slots
+    insns = max 2 tp.cap_insns
+    while slots < nl_sz; slots = slots << 1; end
+    while insns <= ins_sz; insns = insns << 1; end
+    target_plan_reserve tp insns slots
+  end
+  mem_set tp.is_nonnull 0 (nl_sz << 3)
+  mem_set tp.insn_nonnull 0 (ins_sz << 3)
   is_nonnull = tp.is_nonnull
   insn_nonnull = tp.insn_nonnull
   bb_guard_nn = tp.bb_guard_nn
@@ -2599,6 +2634,12 @@ fn target_pass_peephole_rewrite (cv:vec, start_pc, n_insns, nl, ar, enabled, sta
   use_cnt = array i64 nl
   first_def_idx = array i64 nl
   cok = array i64 1
+  return target_pass_peephole_rewrite_into cv start_pc n_insns nl ar stats is_target def_cnt use_cnt first_def_idx cok
+end
+
+// The caller lends four dead analysis columns and a one-word success
+// flag. The scan overwrites their live prefixes before observing any data.
+fn target_pass_peephole_rewrite_into (cv:vec, start_pc, n_insns, nl, ar, stats:i64[], is_target:i64[], def_cnt:i64[], use_cnt:i64[], first_def_idx:i64[], cok:i64[]) effects(read,write)
   total = 0
 
   for _iter in 0..2

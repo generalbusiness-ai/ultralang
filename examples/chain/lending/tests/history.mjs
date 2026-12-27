@@ -1,4 +1,4 @@
-// Run the RFD0075 questions on a reproducible history. Optionally read
+// Run the RFD0076 questions on a reproducible history. Optionally read
 // the earlier archived bytes, receipt and separate journal of denials.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'

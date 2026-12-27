@@ -20,7 +20,85 @@ use std/pull
 const _RV_SHA256_IV = [1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]
 const _RV_SHA256_K = [1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298]
 
+// The image owns one set of temporary columns. A new function
+// invalidates their contents, never any data in the emitted image.
+struct _RvScratch
+  tp:TargetPlan
+  arg_slots:i64[]
+  is_target:i64[]
+  tgt_min_src:i64[]
+  tgt_max_src:i64[]
+  back_end:i64[]
+  loop_wt:i64[]
+  pc_offs:i64[]
+  lp_s:i64[]
+  lp_e:i64[]
+  slot_wt:i64[]
+  def_cnt:i64[]
+  use_cnt:i64[]
+  first_def_idx:i64[]
+  first_def_bb:i64[]
+  s_def_idx:i64[]
+  first_use_idx:i64[]
+  last_use_idx:i64[]
+  reg_of_slot:i64[]
+  slot_off:i64[]
+  rv_skip_z:i64[]
+  rv_iv_lo:i64[]
+  rv_iv_hi:i64[]
+  slot_dom:i64[]
+  rv_cc:i64[]
+  const_seen:i64[]
+  const_val:i64[]
+  nn_gen:i64[]
+  fix_off:vec
+  fix_tgt:vec
+  ret_fix:vec
+  jt_auipc_off:vec
+  jt_emit_id:vec
+end
+
+fn _rv_scratch (insns, slots) -> _RvScratch effects(read,write,alloc)
+  sc = alloc _RvScratch
+  sc.tp = alloc TargetPlan
+  target_plan_reserve sc.tp (max 2 insns) slots
+  sc.arg_slots = array i64 32
+  sc.is_target = array i64 insns
+  sc.tgt_min_src = array i64 insns
+  sc.tgt_max_src = array i64 insns
+  sc.back_end = array i64 insns
+  sc.loop_wt = array i64 insns
+  sc.pc_offs = array i64 insns
+  sc.lp_s = array i64 insns
+  sc.lp_e = array i64 insns
+  sc.slot_wt = array i64 slots
+  sc.def_cnt = array i64 slots
+  sc.use_cnt = array i64 slots
+  sc.first_def_idx = array i64 slots
+  sc.first_def_bb = array i64 slots
+  sc.s_def_idx = array i64 slots
+  sc.first_use_idx = array i64 slots
+  sc.last_use_idx = array i64 slots
+  sc.reg_of_slot = array i64 slots
+  sc.slot_off = array i64 slots
+  sc.rv_skip_z = array i64 slots
+  sc.rv_iv_lo = array i64 slots
+  sc.rv_iv_hi = array i64 slots
+  sc.slot_dom = array i64 slots
+  sc.rv_cc = array i64 slots
+  sc.const_seen = array i64 slots
+  sc.const_val = array i64 slots
+  sc.nn_gen = array i64 slots
+  sc.fix_off = vec_new 32
+  sc.fix_tgt = vec_new 32
+  sc.ret_fix = vec_new 16
+  sc.jt_auipc_off = vec_new 4
+  sc.jt_emit_id = vec_new 4
+  return sc
+end
+
 struct _URv
+  sc:_RvScratch
   td: TargetDesc
   div_strategy: i64
   bounded_mod_max_k: i64
@@ -136,6 +214,7 @@ fn _rv_apply_target_desc (rv:_URv, td:TargetDesc) effects(read,write)
   rv.enable_nonnull_ext = td.enable_nonnull_ext
   return 0
 
+//@memory(grow out)
 fn _rv_u32_le (out:bytes, v) effects(read,write,alloc)
   bytes_push_u8 out (v & 0xFF)
   bytes_push_u8 out ((v >> 8) & 0xFF)
@@ -143,6 +222,7 @@ fn _rv_u32_le (out:bytes, v) effects(read,write,alloc)
   bytes_push_u8 out ((v >> 24) & 0xFF)
   return 0
 
+//@memory(grow out)
 fn _rv_u64_le (out:bytes, v) effects(read,write,alloc)
   _rv_u32_le out (v & 0xFFFFFFFF)
   _rv_u32_le out ((v >> 32) & 0xFFFFFFFF)
@@ -268,6 +348,69 @@ fn _rv_bswap32 (code:bytes, rd, rs, t1, t2) effects(read,write,alloc)
 //      [s11+32]=argv, [s11+40]=envp, [s11+48]=test_sp, [s11+56]=test_ret_pc,
 //      [s11+64 + r*8]=global registers.
 // =============================================================================
+
+// Runtime routine 27 (a0 kind, a1 a, a2 b, a3 line): prints the text of a failure and ends the program, or the
+// running test when [s11 + 16] is set. s1 to s4 hold the arguments, s5 the message, s6 that flag.
+fn _rv_emit_rt_fail (rv:_URv) effects(read,write,alloc)
+  code:bytes = rv.code
+  rv64_mv code (RV_S1) (RV_A0)
+  for r in 1..4; rv64_mv code (RV_S2 + r - 1) (RV_A0 + r); end
+  rv64_addi code (RV_A0) (RV_ZERO) 128
+  _rv_emit_call rv (-2)
+  rv64_mv code (RV_S5) (RV_A0)
+  rv64_ld code (RV_S6) (RV_S11) 16
+  j_ind = code.len
+  rv64_beq code (RV_S6) (RV_ZERO) 0
+  _rv_emit_fail_text rv "    "
+  rv64_patch_branch code j_ind code.len
+  done = vec_new 8
+  for kind in 1..6
+    j_next = -1
+    if kind < 5
+      rv64_addi code (RV_T0) (RV_ZERO) kind
+      j_next = code.len
+      rv64_bne code (RV_S1) (RV_T0) 0
+    end
+    for part in 0..3
+      t = __u_fail_text kind part
+      if (str_len t) > 0
+        _rv_emit_fail_text rv t
+        rv64_mv code (RV_A0) (RV_S5)
+        rv64_mv code (RV_A1) (if part == 0 then (RV_S4) else (RV_S1) + part end)
+        _rv_emit_call rv (-9)
+      end
+    end
+    if kind < 5
+      vec_push done code.len
+      rv64_jal code (RV_ZERO) 0
+      rv64_patch_branch code j_next code.len
+    end
+  end
+  for i in 0..done.len; rv64_patch_jal code done[i] code.len; end
+  rv64_mv code (RV_A0) (RV_S5)
+  rv64_addi code (RV_A1) (RV_ZERO) 10
+  _rv_emit_call rv (-7)
+  rv64_addi code (RV_A0) (RV_ZERO) 2
+  rv64_ld code (RV_A1) (RV_S5) 0
+  rv64_ld code (RV_A2) (RV_S5) 8
+  _rv_emit_call rv (-18)
+  j_exit = code.len
+  rv64_beq code (RV_S6) (RV_ZERO) 0
+  rv64_addi code (RV_T0) (RV_ZERO) 2
+  rv64_sd code (RV_T0) (RV_S11) 16
+  rv64_ld code (RV_SP) (RV_S11) 48
+  rv64_ld code (RV_T1) (RV_S11) 56
+  rv64_jalr code (RV_ZERO) (RV_T1) 0
+  rv64_patch_branch code j_exit code.len
+  return rv64_emit_exit code 1
+
+// Appends a text to the message of routine 27.
+fn _rv_emit_fail_text (rv:_URv, t:str) effects(read,write,alloc)
+  code:bytes = rv.code
+  rv64_mv code (RV_A0) (RV_S5)
+  _rv_emit_data_addr rv (RV_A1) (_rv_add_rostr rv t (str_len t))
+  rv64_addi code (RV_A2) (RV_ZERO) (str_len t)
+  return _rv_emit_call rv (-6)
 
 fn _rv_emit_runtime_core (rv:_URv) effects(read,write,alloc)
   code:bytes = rv.code
@@ -1506,24 +1649,8 @@ fn _rv_emit_runtime_core (rv:_URv) effects(read,write,alloc)
   rv64_addi code (RV_A0) (RV_ZERO) 0
   rv64_ret code
 
-  // --- rid 27: __rt_assert_fail(a0=kind, a1=a, a2=b, a3=line) ---
   rto[27] = code.len
-  af_msg_doff = _rv_add_rostr rv "ASSERT FAILED\n" 14
-  // Check native test-isolation flag `[s11 + 16]`
-  rv64_ld code (RV_T0) (RV_S11) 16
-  j_af_norm = code.len
-  rv64_beq code (RV_T0) (RV_ZERO) 0
-  rv64_addi code (RV_T0) (RV_ZERO) 2
-  rv64_sd code (RV_T0) (RV_S11) 16
-  rv64_ld code (RV_SP) (RV_S11) 48
-  rv64_ld code (RV_T1) (RV_S11) 56
-  rv64_jalr code (RV_ZERO) (RV_T1) 0
-  rv64_patch_branch code j_af_norm code.len
-  rv64_addi code (RV_A0) (RV_ZERO) 2
-  _rv_emit_data_addr rv (RV_A1) af_msg_doff
-  rv64_addi code (RV_A2) (RV_ZERO) 14
-  _rv_emit_call rv (-18)
-  rv64_emit_exit code 1
+  _rv_emit_rt_fail rv
 
   // --- rid 28: __rt_bytes_append(a0=dst, a1=src) -> 0 ---
   rto[28] = code.len
@@ -5658,15 +5785,31 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
   max_call_argc = 0
   has_call = 0
   nl_sz = if nl > 0 then nl else 1 end
-  slot_wt = array i64 (nl + 1)
+  if rv.sc == 0; rv.sc = _rv_scratch (n_insns + 1) (nl + 1); end
+  sc = rv.sc
+  // Prefixes with complete initialization below need no extra clearing.
+  mem_set sc.is_target 0 ((n_insns + 1) << 3)
+  mem_set sc.back_end 0 ((n_insns + 1) << 3)
+  slot_bytes = nl_sz << 3
+  mem_set sc.def_cnt 0 slot_bytes
+  mem_set sc.use_cnt 0 slot_bytes
+  mem_set sc.rv_skip_z 0 slot_bytes
+  mem_set sc.rv_iv_lo 0 slot_bytes
+  mem_set sc.rv_iv_hi 0 slot_bytes
+  mem_set sc.slot_dom 0 slot_bytes
+  mem_set sc.rv_cc 0 slot_bytes
+  mem_set sc.const_seen 0 slot_bytes
+  mem_set sc.const_val 0 slot_bytes
+  mem_set sc.nn_gen 0 slot_bytes
+  slot_wt = sc.slot_wt
   for i in 0..(nl + 1); slot_wt[i] = 0; end
 
   // Identify basic-block leaders, target source ranges, and backward-branch loop ranges
-  is_target = array i64 (n_insns + 1)
-  tgt_min_src = array i64 (n_insns + 1)
-  tgt_max_src = array i64 (n_insns + 1)
-  back_end = array i64 (n_insns + 1)
-  loop_wt = array i64 (n_insns + 1)
+  is_target = sc.is_target
+  tgt_min_src = sc.tgt_min_src
+  tgt_max_src = sc.tgt_max_src
+  back_end = sc.back_end
+  loop_wt = sc.loop_wt
   for i in 0..(n_insns + 1)
     tgt_min_src[i] = n_insns
     tgt_max_src[i] = (-1)
@@ -5682,7 +5825,7 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
     if sop == 29 || sop == 64
       has_call = 1
       if sb > max_call_argc; max_call_argc = sb; end
-    elif sop == 33 || sop == 45
+    elif sop == 33 || (sop == 45 && (__u_is_last_fail cv scan end_pc) == 0)
       has_call = 1
     elif sop == 26 || sop == 27
       ti = (sa - start_pc) >> 2
@@ -5710,8 +5853,8 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
   for ti in 0..n_insns
     if back_end[ti] > 0; n_loops += 1; end
   end
-  lp_s = array i64 (if n_loops > 0 then n_loops else 1 end)
-  lp_e = array i64 (if n_loops > 0 then n_loops else 1 end)
+  lp_s = sc.lp_s
+  lp_e = sc.lp_e
   if n_loops > 0
     lpi = 0
     for ti in 0..n_insns
@@ -5724,13 +5867,13 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
   end
 
   // Pass 2: loop-weighted slot hotness + per-slot def/use/first_def_bb for shared dominance & nonnull_ext.
-  def_cnt = array i64 nl_sz
-  use_cnt = array i64 nl_sz
-  first_def_idx = array i64 nl_sz
-  first_def_bb = array i64 nl_sz
-  s_def_idx = array i64 nl_sz
-  first_use_idx = array i64 nl_sz
-  last_use_idx = array i64 nl_sz
+  def_cnt = sc.def_cnt
+  use_cnt = sc.use_cnt
+  first_def_idx = sc.first_def_idx
+  first_def_bb = sc.first_def_bb
+  s_def_idx = sc.s_def_idx
+  first_use_idx = sc.first_use_idx
+  last_use_idx = sc.last_use_idx
   for i in 0..nl_sz
     first_def_idx[i] = (-1)
     first_def_bb[i] = (-2)
@@ -5811,8 +5954,8 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
   end
 
   // Allocate up to 11 hottest local slots into callee-saved registers s0..s10!
-  reg_of_slot = array i64 (nl + 1)
-  slot_off = array i64 (nl + 1)
+  reg_of_slot = sc.reg_of_slot
+  slot_off = sc.slot_off
   for i in 0..(nl + 1)
     reg_of_slot[i] = (-1)
     slot_off[i] = 0
@@ -5882,15 +6025,15 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
   end
 
   // --- Tier 2 TargetDesc-gated Shared Analyses (`slot_dom`, `nonnull_ext`, DivMagic `slot_ub`, dominated constants) ---
-  rv_skip_z = array i64 nl_sz
-  rv_iv_lo = array i64 nl_sz
-  rv_iv_hi = array i64 nl_sz
-  slot_dom = array i64 nl_sz
-  rv_cc = array i64 nl_sz
+  rv_skip_z = sc.rv_skip_z
+  rv_iv_lo = sc.rv_iv_lo
+  rv_iv_hi = sc.rv_iv_hi
+  slot_dom = sc.slot_dom
+  rv_cc = sc.rv_cc
   rv_cp = array i64 1
   target_pass_compute_live_intervals nl ar n_loops 0 rv_skip_z first_def_idx s_def_idx first_use_idx last_use_idx is_target tgt_min_src tgt_max_src lp_s lp_e rv_cp rv_iv_lo rv_iv_hi slot_dom rv_cc
 
-  tp:TargetPlan = target_plan_build rv.td cv start_pc n_insns nl ar u.fn_count u.fn_ret_kind is_target def_cnt first_def_idx first_def_bb slot_dom
+  tp:TargetPlan = target_plan_build_into sc.tp rv.td cv start_pc n_insns nl ar u.fn_count u.fn_ret_kind is_target def_cnt first_def_idx first_def_bb slot_dom
   has_mod = tp.has_mod_or_buf
   is_nonnull = tp.is_nonnull
   insn_nonnull = tp.insn_nonnull
@@ -5902,8 +6045,8 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
   tp_pa2 = tp.peep_aux2
   tp_pe = tp.peep_end
 
-  const_seen = array i64 nl_sz
-  const_val = array i64 nl_sz
+  const_seen = sc.const_seen
+  const_val = sc.const_val
   for si2 in ar..nl
     if def_cnt[si2] == 1 && first_def_idx[si2] >= 0 && (first_def_bb[si2] == 0 || slot_dom[si2] != 0)
       dpc = start_pc + (first_def_idx[si2] << 2)
@@ -5914,15 +6057,15 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
     end
   end
   const_gen = 1
-  nn_gen = array i64 nl_sz
+  nn_gen = sc.nn_gen
 
   // --- Instruction Emission ---
-  pc_offs = array i64 (n_insns + 1)
-  fix_off = vec_new 32
-  fix_tgt = vec_new 32
-  ret_fix = vec_new 16
+  pc_offs = sc.pc_offs
+  fix_off:vec = sc.fix_off; vec_clear fix_off
+  fix_tgt:vec = sc.fix_tgt; vec_clear fix_tgt
+  ret_fix:vec = sc.ret_fix; vec_clear ret_fix
   arg_cap = if max_call_argc > 32 then max_call_argc else 32 end
-  arg_slots = array i64 arg_cap
+  arg_slots = if arg_cap > 32 then (array i64 arg_cap) else sc.arg_slots end
   for ai in 0..arg_cap; arg_slots[ai] = 0; end
 
   rv_dsc_z = array i64 1
@@ -5938,8 +6081,8 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
   jt_def_v:vec = jt_plan.jt_def
   jt_off_v:vec = jt_plan.jt_off
   jt_tgts_v:vec = jt_plan.jt_targets
-  jt_auipc_off = vec_new 4
-  jt_emit_id = vec_new 4
+  jt_auipc_off:vec = sc.jt_auipc_off; vec_clear jt_auipc_off
+  jt_emit_id:vec = sc.jt_emit_id; vec_clear jt_emit_id
 
   pc = start_pc
   idx = 0
@@ -6312,11 +6455,16 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
           rb = _rv_load_slot code b (RV_T1) reg_of_slot slot_off 1
           if ra == dest_reg; rv64_mv code (RV_T0) ra; ra = RV_T0; end
           if rb == dest_reg; rv64_mv code (RV_T1) rb; rb = RV_T1; end
-          rv64_addi code dest_reg (RV_ZERO) 0
-          j_dz = code.len
-          rv64_beq code rb (RV_ZERO) 0
-          if op == 6; rv64_div code dest_reg ra rb; else; rv64_rem code dest_reg ra rb; end
-          rv64_patch_branch code j_dz code.len
+          // `%` has a test for the divisor 0 before it, `divz` gives 0 then.
+          if op == 7
+            rv64_rem code dest_reg ra rb
+          else
+            rv64_addi code dest_reg (RV_ZERO) 0
+            j_dz = code.len
+            rv64_beq code rb (RV_ZERO) 0
+            rv64_div code dest_reg ra rb
+            rv64_patch_branch code j_dz code.len
+          end
         end
       else
         rb = _rv_load_slot code b (RV_T1) reg_of_slot slot_off 1
@@ -7018,9 +7166,9 @@ fn _rv_emit_native_ex (u:UltraEnv, is_test) -> bytes effects(read,write,alloc,tr
   end
   rv.code = bytes_new 65536
   rv.data = bytes_new 4096
-  rv.const_doff = vec_new 16
-  rv.str_doff = vec_new 32
-  rv.fn_offs = vec_new 32
+  rv.const_doff = vec_new (max 16 u.const_count)
+  rv.str_doff = vec_new (max 32 u.str_count)
+  rv.fn_offs = vec_new (max 32 u.fn_count)
   rv.call_off = vec_new 64
   rv.call_fid = vec_new 64
   rv.data_fix_off = vec_new 64
@@ -7233,6 +7381,8 @@ fn _rv_emit_native_ex (u:UltraEnv, is_test) -> bytes effects(read,write,alloc,tr
   while foffs.len < _lim_f
     vec_push foffs 0
   end
+  batch = target_batch live_fn u.fn_pc u.fn_end_pc u.fn_arity u.fn_locals 0 _lim_f
+  rv.sc = _rv_scratch (batch.insns + 1) (batch.slots + 1)
   for f in 0.._lim_f
     if live_fn[f] != 0
       _rv_emit_fn u rv f

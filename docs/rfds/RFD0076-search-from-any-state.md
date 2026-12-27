@@ -1,11 +1,11 @@
-# RFD0075 - Searching for problems from any state of a program
+# RFD0076 - Searching for problems from any state of a program
 
 - Feature Name — `study`
 - Status — Draft, with a working library in [`lib/study`](../../lib/study/)
 - Start Date — 2026-12-24
-- Builds on — [RFD0074](RFD0074-recorded-decisions-and-rule-changes.md) (recorded decisions)
+- Builds on — [RFD0075](RFD0075-recorded-decisions-and-rule-changes.md) (recorded decisions)
 - Works beside — [RFD0072](RFD0072-executable-semantics.md) (executable semantics)
-- Used by — [RFD0078](RFD0078-recorded-rules-for-avatar-actions.md) (actions in an avatar
+- Used by — [RFD0079](RFD0079-recorded-rules-for-avatar-actions.md) (actions in an avatar
   world)
 
 ## Summary
@@ -18,7 +18,7 @@ question is what could go wrong from the state that it is in now.
 This RFD describes a library, `study`, that can start from any state: the current one,
 one that was recorded last month, or the one that a new version would take over. You
 give it a rule as described in
-[RFD0074](RFD0074-recorded-decisions-and-rule-changes.md), a starting point, a list of
+[RFD0075](RFD0075-recorded-decisions-and-rule-changes.md), a starting point, a list of
 the requests that people might make, and a condition to test. It tries those requests in
 every order, by calling the same function that makes the real decisions. If the
 condition can be broken, it returns a shortest sequence of requests that breaks it.
@@ -31,8 +31,8 @@ The library is about 430 lines of Ultra, and it adds no new syntax.
 
 ## The problem
 
-RFD0074 begins with [an
-example](RFD0074-recorded-decisions-and-rule-changes.md#example-shortening-a-lease-that-someone-holds)
+RFD0075 begins with [an
+example](RFD0075-recorded-decisions-and-rule-changes.md#example-shortening-a-lease-that-someone-holds)
 in which client A holds a lease on a shard until tick 10. An operator then shortens the
 length of a lease from ten ticks to five. Both versions pass `ultra check`, which
 explores every state that can be reached from their defaults. We want to know something

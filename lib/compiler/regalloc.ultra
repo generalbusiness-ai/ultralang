@@ -3,14 +3,29 @@
 // spill-cost eviction, move/ABI coalescing, post-eviction gap filling, and
 // an unlimited sorted CSR per-register interval index (zero fixed-16 cap).
 
+use std/packed_storage
+
+// One owned block for slot scratch. Each field forms a contiguous column.
+// Widths follow the 20-bit slot id and the 32 physical registers below.
+// The two weights retain all 64 bits.
+struct C packed RaSlot
+  cost:i64
+  copy_wt:i64
+  copy_hint:i32
+  abi_hint:i8
+  evicted:u8
+end
+
+struct RaInterval (lo:i64, hi:i64)
+
 struct RegAllocScratch
   cap_slots: i64
   cap_iv: i64
   n_regs: i64
-  cost: i64[]
-  copy_hint: i64[]
-  copy_wt: i64[]
-  abi_hint: i64[]
+  cost: ptr i64
+  copy_hint: ptr i32
+  copy_wt: ptr i64
+  abi_hint: ptr i8
   active_slot: i64[]
   active_end: i64[]
   active_cost: i64[]
@@ -18,9 +33,8 @@ struct RegAllocScratch
   pool_flag: i64[]
   reg_off: i64[]
   reg_cnt: i64[]
-  reg_lo: i64[]
-  reg_hi: i64[]
-  evicted: i64[]
+  intervals: ptr i64
+  evicted: ptr u8
   ord_v: vec
   gap_v: vec
   ib_free: i64[]
@@ -32,6 +46,7 @@ struct RegAllocScratch
 end
 
 fn ra_scratch_new (n_regs) -> RegAllocScratch effects(alloc,write)
+  if n_regs < 1 || n_regs > 32; return 0; end
   ra = alloc RegAllocScratch
   ra.cap_slots = 0
   ra.cap_iv = 0
@@ -54,26 +69,40 @@ fn ra_scratch_new (n_regs) -> RegAllocScratch effects(alloc,write)
   return ra
 end
 
+// CSR searches consume both endpoints. Keep each [lo, hi] inline.
+fn __ra_intervals (ra:RegAllocScratch, count) effects(read,write,alloc)
+  if ra.cap_iv >= count; return 1; end
+  rows = packed_block count (size_of RaInterval)
+  if rows == 0; return 0; end
+  ra.intervals = ptr_cast(i64, rows.data)
+  ra.cap_iv = count
+  return 1
+end
+
+// Reserve once at batch entry. No previous scratch is live across this call.
+// An unbatched caller grows geometrically in __ra_ensure.
+fn ra_reserve (ra:RegAllocScratch, slots) effects(read,write,alloc)
+  if slots < 0 || slots > 1048576; return 0; end
+  if ra.cap_slots < slots
+    cols = packed_block slots (size_of RaSlot)
+    if cols == 0; return 0; end
+    ra.cost = ptr_cast(i64, packed_column cols (offset_of RaSlot cost) 8)
+    ra.copy_wt = ptr_cast(i64, packed_column cols (offset_of RaSlot copy_wt) 8)
+    ra.copy_hint = ptr_cast(i32, packed_column cols (offset_of RaSlot copy_hint) 4)
+    ra.abi_hint = ptr_cast(i8, packed_column cols (offset_of RaSlot abi_hint) 1)
+    ra.evicted = packed_column cols (offset_of RaSlot evicted) 1
+    ra.cap_slots = slots
+  end
+  return __ra_intervals ra (slots + 64)
+end
+
 fn __ra_ensure (ra:RegAllocScratch, need_slots) effects(read,write,alloc)
-  if ra.cap_slots < need_slots
-    nc = if ra.cap_slots > 0 then ra.cap_slots else 256 end
-    while nc < need_slots; nc = nc << 1; end
-    ra.cap_slots = nc
-    ra.cost = array i64 nc
-    ra.copy_hint = array i64 nc
-    ra.copy_wt = array i64 nc
-    ra.abi_hint = array i64 nc
-    ra.evicted = array i64 nc
-  end
-  need_iv = need_slots + 64
-  if ra.cap_iv < need_iv
-    ni = if ra.cap_iv > 0 then ra.cap_iv else 256 end
-    while ni < need_iv; ni = ni << 1; end
-    ra.cap_iv = ni
-    ra.reg_lo = array i64 ni
-    ra.reg_hi = array i64 ni
-  end
-  return 0
+  if need_slots > 1048576; return 0; end
+  if ra.cap_slots >= need_slots && ra.cap_iv >= need_slots + 64; return 1; end
+  nc = if ra.cap_slots > 0 then ra.cap_slots else 256 end
+  while nc < need_slots; nc = nc << 1; end
+  if nc > 1048576; nc = 1048576; end
+  return ra_reserve ra nc
 end
 
 fn ra_ilg2 (x) -> i64 effects(pure)
@@ -88,32 +117,41 @@ fn ra_ilg2 (x) -> i64 effects(pure)
   return lg
 end
 
+// Never use a partial index or stale intervals after a failed rebuild.
+// A negative count makes every query conservative until the next build.
+//@memory(mut ra)
+fn __ra_no_index (ra:RegAllocScratch) effects(read,write)
+  for r in 0..ra.n_regs; ra.reg_cnt[r] = -1; end
+  return 0
+end
+
 // Returns 1 if any assigned interval in physical register `r` overlaps `[lo..hi]`.
-// Intervals in `reg_lo[off..off+cnt]` are sorted and mutually disjoint.
+// Intervals in each register are sorted and mutually disjoint.
+//@memory(borrow ra)
 fn ra_reg_conflicts (ra:RegAllocScratch, r, lo, hi) -> i64 effects(read)
   cnt = ra.reg_cnt[r]
-  if cnt <= 0; return 0; end
+  if cnt <= 0; return cnt < 0; end
   base = ra.reg_off[r]
-  rlo:i64[] = ra.reg_lo
-  rhi:i64[] = ra.reg_hi
-  // Binary search for first interval with rhi[mid] >= lo
+  pairs:ptr i64 = ra.intervals
+  // Binary search for the first interval whose high endpoint reaches lo.
   l = 0
   h = cnt
   while l < h
     m = (l + h) >> 1
-    if rhi[base + m] < lo
+    if pairs[((base + m) << 1) + 1] < lo
       l = m + 1
     else
       h = m
     end
   end
-  if l < cnt && rlo[base + l] <= hi
+  if l < cnt && pairs[(base + l) << 1] <= hi
     return 1
   end
   return 0
 end
 
 // Returns 1 if physical register `r` is live at instruction index `idx`.
+//@memory(borrow ra)
 fn ra_is_reg_live (ra:RegAllocScratch, r, idx) -> i64 effects(read)
   return ra_reg_conflicts ra r idx idx
 end
@@ -121,6 +159,8 @@ end
 // Build the sorted CSR per-register interval table from `reg_of_slot[0..nl]`.
 // Also includes optional extra intervals (`n_extra`, `ex_reg`, `ex_lo`, `ex_hi`).
 fn ra_build_csr_ex (ra:RegAllocScratch, nl, skip_slot:i64[], reg_of_slot:i64[], iv_lo:i64[], iv_hi:i64[], n_extra, ex_reg:i64[], ex_lo:i64[], ex_hi:i64[]) effects(read,write,alloc)
+  // The low 20 bits in the sort key identify a slot or extra interval.
+  if nl < 0 || nl > 1048576 || n_extra < 0 || n_extra > 1048576 - nl; return __ra_no_index ra; end
   n_regs = ra.n_regs
   rcnt:i64[] = ra.reg_cnt
   roff:i64[] = ra.reg_off
@@ -145,9 +185,7 @@ fn ra_build_csr_ex (ra:RegAllocScratch, nl, skip_slot:i64[], reg_of_slot:i64[], 
   if ra.cap_iv < tot + 16
     ni = if ra.cap_iv > 0 then ra.cap_iv else 256 end
     while ni < tot + 16; ni = ni << 1; end
-    ra.cap_iv = ni
-    ra.reg_lo = array i64 ni
-    ra.reg_hi = array i64 ni
+    if (__ra_intervals ra ni) == 0; return __ra_no_index ra; end
   end
   cur = 0
   for r in 0..n_regs
@@ -156,9 +194,8 @@ fn ra_build_csr_ex (ra:RegAllocScratch, nl, skip_slot:i64[], reg_of_slot:i64[], 
     rcnt[r] = 0
   end
   roff[n_regs] = cur
-  rlo:i64[] = ra.reg_lo
-  rhi:i64[] = ra.reg_hi
-  // Collect packed (reg << 56) | (lo << 28) | hi or sort per-register via ord_v
+  pairs:ptr i64 = ra.intervals
+  // Sort by (5-bit register, 32-bit start, 20-bit source id) before copying endpoints.
   ov:vec = ra.ord_v
   vec_clear ov
   for si in 0..nl
@@ -166,9 +203,8 @@ fn ra_build_csr_ex (ra:RegAllocScratch, nl, skip_slot:i64[], reg_of_slot:i64[], 
       r = reg_of_slot[si]
       if r >= 0 && r < n_regs
         lo = iv_lo[si]
-        if lo < 0; lo = 0; end
-        if lo > 1048575; lo = 1048575; end
-        vec_push ov (((r & 31) << 40) | ((lo & 1048575) << 20) | (si & 1048575))
+        if lo < 0 || lo > 4294967295; return __ra_no_index ra; end
+        vec_push ov ((r << 52) | (lo << 20) | (si & 1048575))
       end
     end
   end
@@ -176,25 +212,24 @@ fn ra_build_csr_ex (ra:RegAllocScratch, nl, skip_slot:i64[], reg_of_slot:i64[], 
     r = ex_reg[ei]
     if r >= 0 && r < n_regs
       lo = ex_lo[ei]
-      if lo < 0; lo = 0; end
-      if lo > 1048575; lo = 1048575; end
-      vec_push ov (((r & 31) << 40) | ((lo & 1048575) << 20) | ((nl + ei) & 1048575))
+      if lo < 0 || lo > 4294967295; return __ra_no_index ra; end
+      vec_push ov ((r << 52) | (lo << 20) | ((nl + ei) & 1048575))
     end
   end
   vec_sort ov
   n_ov = ov.len
   for i in 0..n_ov
     k = ov[i]
-    r = (k >> 40) & 31
+    r = (k >> 52) & 31
     id = k & 1048575
-    pos = roff[r] + rcnt[r]
+    pos = (roff[r] + rcnt[r]) << 1
     if id < nl
-      rlo[pos] = iv_lo[id]
-      rhi[pos] = iv_hi[id]
+      pairs[pos] = iv_lo[id]
+      pairs[pos + 1] = iv_hi[id]
     else
       ei = id - nl
-      rlo[pos] = ex_lo[ei]
-      rhi[pos] = ex_hi[ei]
+      pairs[pos] = ex_lo[ei]
+      pairs[pos + 1] = ex_hi[ei]
     end
     rcnt[r] += 1
   end
@@ -209,9 +244,9 @@ end
 
 // Collect OP_MOV copy-coalescing hints and ABI argument hints in one linear scan.
 fn __ra_collect_hints (ra:RegAllocScratch, cv:vec, start_pc, n_insns, nl, ar, skip_slot:i64[], is_ib_temp:i64[], iv_lo:i64[], iv_hi:i64[], crosses_call:i64[], loop_wt:i64[], arg_reg_map:i64[], reg_ar_chk, enable_call_arg_hints) effects(read,write)
-  ch:i64[] = ra.copy_hint
-  cw:i64[] = ra.copy_wt
-  ah:i64[] = ra.abi_hint
+  ch:ptr i32 = ra.copy_hint
+  cw:ptr i64 = ra.copy_wt
+  ah:ptr i8 = ra.abi_hint
   for si in 0..nl
     ch[si] = (-1)
     cw[si] = 0
@@ -220,7 +255,7 @@ fn __ra_collect_hints (ra:RegAllocScratch, cv:vec, start_pc, n_insns, nl, ar, sk
   for a in 0..reg_ar_chk
     if a < nl && skip_slot[a] == 0
       ar_r = arg_reg_map[a]
-      if ar_r >= 0
+      if ar_r >= 0 && ar_r < ra.n_regs
         ah[a] = ar_r
       end
     end
@@ -250,7 +285,7 @@ fn __ra_collect_hints (ra:RegAllocScratch, cv:vec, start_pc, n_insns, nl, ar, sk
       sa = cv[pc + 2]
       if ai >= 0 && ai < reg_ar_chk && sa >= ar && sa < nl && skip_slot[sa] == 0 && is_ib_temp[sa] == 0 && crosses_call[sa] == 0 && ah[sa] < 0
         hr = arg_reg_map[ai]
-        if hr >= 0
+        if hr >= 0 && hr < ra.n_regs
           ah[sa] = hr
         end
       end
@@ -282,7 +317,8 @@ fn ra_linear_scan (ra:RegAllocScratch, cv:vec, start_pc, n_insns, nl, ar, has_ca
   if nl <= 0
     return 0
   end
-  __ra_ensure ra nl
+  // The scan key has two 20-bit endpoints. Spill if either could wrap.
+  if n_insns > 1048575 || (__ra_ensure ra nl) == 0; return __ra_no_index ra; end
   __ra_collect_hints ra cv start_pc n_insns nl ar skip_slot is_ib_temp iv_lo iv_hi crosses_call loop_wt arg_reg_map reg_ar_chk enable_call_arg_hints
 
   n_regs = ra.n_regs
@@ -291,10 +327,10 @@ fn ra_linear_scan (ra:RegAllocScratch, cv:vec, start_pc, n_insns, nl, ar, has_ca
   acost:i64[] = ra.active_cost
   apin:i64[] = ra.active_pin
   pflag:i64[] = ra.pool_flag
-  cost:i64[] = ra.cost
-  ch:i64[] = ra.copy_hint
-  ah:i64[] = ra.abi_hint
-  evicted:i64[] = ra.evicted
+  cost:ptr i64 = ra.cost
+  ch:ptr i32 = ra.copy_hint
+  ah:ptr i8 = ra.abi_hint
+  evicted:ptr u8 = ra.evicted
 
   for r in 0..n_regs
     aslot[r] = (-1)

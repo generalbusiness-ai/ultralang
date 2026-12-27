@@ -2,39 +2,47 @@ use ../schema
 use ../core
 use ../server
 
-fn _rl_cmd (st: RateLimiterState, s: ptr, n: i64, now_ms: i64, out: bytes) -> i64 effects(alloc,state,trap)
-  line = bytes_new n
-  bytes_push line s n
-  bytes_clear out
-  return rl_exec_line st line now_ms out
+fn _rl_expect (st: RateLimiterState, now_ms, command:str, expected:str) effects(io,state)
+  line = fmt "{command}\r\n"
+  out = bytes_new 128
+  assert_eq (rl_exec_line st line now_ms out) (command != "QUIT")
+  assert_eq out[..out.len] expected
 end
 
 test rate_limiter_burst_deny_and_refill
   RL_START
   st = rl_new
-  out = bytes_new 128
+  _rl_expect st 1000 "CREATE api 0 2" "ERR invalid or full\r\n"
+  _rl_expect st 1000 "CREATE api 9223372036854776 1" "ERR invalid or full\r\n"
+  _rl_expect st 1000 "CREATE api 3 2" "OK\r\n"
+  _rl_expect st 1000 "CHECK api" "ALLOW 2\r\n"
+  _rl_expect st 1000 "CHECK api 2" "ALLOW 0\r\n"
+  _rl_expect st 1000 "CHECK api" "DENY 0\r\n"
+  _rl_expect st 1000 "PEEK api" "TOKENS 0\r\n"
 
-  assert_eq (_rl_cmd st "CREATE api 3 2\r\n" 16 1000 out) 1
-  assert_eq out[..4] "OK\r\n"
-
-  // Burst 3 tokens allowed, 4th denied
-  assert_eq (_rl_cmd st "CHECK api\r\n" 11 1000 out) 1
-  assert_eq out[..9] "ALLOW 2\r\n"
-  assert_eq (_rl_cmd st "CHECK api 2\r\n" 13 1000 out) 1
-  assert_eq out[..9] "ALLOW 0\r\n"
-  assert_eq (_rl_cmd st "CHECK api\r\n" 11 1000 out) 1
-  assert_eq out[..8] "DENY 0\r\n"
-
-  // After 1000ms at rate=2/sec, 2 tokens refilled
-  assert_eq (_rl_cmd st "PEEK api\r\n" 10 2000 out) 1
-  assert_eq out[..10] "TOKENS 2\r\n"
-  assert_eq (_rl_cmd st "CHECK api 2\r\n" 13 2000 out) 1
-  assert_eq out[..9] "ALLOW 0\r\n"
-
+  // Fractional refills survive a peek.
+  _rl_expect st 1250 "PEEK api" "TOKENS 0\r\n"
+  _rl_expect st 2000 "PEEK api" "TOKENS 2\r\n"
+  _rl_expect st 2000 "CHECK api 2" "ALLOW 0\r\n"
   assert_eq st.allowed_total 3
   assert_eq st.denied_total 1
-  assert_eq (_rl_cmd st "DELETE api\r\n" 12 2000 out) 1
+  _rl_expect st 2000 "DELETE api" "OK\r\n"
   assert_eq st.bucket_count 0
-  assert_eq (_rl_cmd st "QUIT\r\n" 6 2000 out) 0
+  _rl_expect st 2000 "PEEK api" "ERR not_found\r\n"
+  _rl_expect st 2000 "CHECK api" "ERR not_found\r\n"
+
+  // A denial with 999998 tokens left used to collide with the missing-key code.
+  _rl_expect st 2000 "CREATE api 999998 1" "OK\r\n"
+  _rl_expect st 2000 "CHECK api 999999" "DENY 999998\r\n"
+  _rl_expect st 2000 "PEEK api" "TOKENS 999998\r\n"
+  _rl_expect st 2000 "CREATE api 7 1" "OK\r\n"
+  _rl_expect st 2000 "CHECK api" "ALLOW 6\r\n"
+  _rl_expect st 2000 "RESET api" "OK\r\n"
+  _rl_expect st 2000 "PEEK api" "TOKENS 7\r\n"
+  assert_eq st.bucket_count 1
+  _rl_expect st 2000 "CREATE fast 1 9223372036854775807" "OK\r\n"
+  _rl_expect st 2000 "CHECK fast" "ALLOW 0\r\n"
+  _rl_expect st 2002 "PEEK fast" "TOKENS 1\r\n"
+  _rl_expect st 2002 "QUIT" "BYE\r\n"
   RL_STOP
 end

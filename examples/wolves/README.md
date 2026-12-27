@@ -65,5 +65,5 @@ complete MCP frame, including successive requests in the same read.
 
 [The tests](tests/suite.ultra) also deliver a short-lived change through
 one-slot mailboxes. The two wolves finish with identical rules and
-different clocks. [RFD0077](../../docs/rfds/RFD0077-inheritance-for-actor-behavior.md)
+different clocks. [RFD0078](../../docs/rfds/RFD0078-inheritance-for-actor-behavior.md)
 explains why the order of accepted changes matters.

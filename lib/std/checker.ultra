@@ -55,9 +55,13 @@ struct UltraChecker
   viol_buf:bytes
   trace_buf:bytes
 
-  // Enum definitions: variant_name -> value; enum_name -> max_val
-  enum_val_map:i64
-  enum_hi_map:i64
+  const_map:i64     // constants by name
+  // Enums. A value of enum e has the type 1 + e, a number the type 0.
+  enum_ids:map      // the number e of each enum by name
+  enum_off:vec      // where the values of its cases start in case_vals, in the order of the program
+  enum_cnt:vec      // how many there are, or -1 when one of them is unknown
+  case_vals:vec
+  case_map:map      // the value of `e:Case`
 
   // Registers
   reg_count:i64
@@ -94,6 +98,8 @@ struct UltraChecker
   fn_count:i64
   fn_map:i64
   fn_param_cnt:i64
+  fn_ret_p:vec      // the declared result type
+  fn_ret_l:vec
   fn_op_start:i64
   fn_op_count:i64
   fn_valid:i64
@@ -130,6 +136,7 @@ struct UltraChecker
   op_b:i64
   op_c:i64
   op_d:i64
+  op_ty:vec         // the type of the operation's value
   op_args:vec
   expr_depth:i64
 
@@ -144,6 +151,7 @@ struct UltraChecker
   tx_op_count:i64
   param_lo:vec
   param_hi:i64
+  param_ty:vec
 
   // Invariants
   // inv_kind:
@@ -177,6 +185,8 @@ struct UltraChecker
   cur_param_map:i64
   cur_op_start:i64
   cur_param_cnt:i64
+  arg_ty:vec        // the types of the parameters of the body being parsed
+  range_ty:i64      // the type that __chk_parse_range has read
   cur_line:i64
   // Actual successfully parsed model declaration kind by one-based source line:
   // 1=state, 2=reg, 3=table, 4=rel, 5=queue, 6=tx, 7=inv. Zero is not coverage.
@@ -201,7 +211,7 @@ struct UltraChecker
   set_name:vec      // assignments in the open arms: the variable, its length, its slot before or -1
   set_len:vec
   set_old:vec
-  widths:i64        // variables declared with a narrow integer type
+  widths:i64        // variables declared with a type, as `__chk_type_width` gives it
   type_names:map    // names that stand for types in the last header
   ret_width:i64
   ret_cond:vec      // each `return` of a function: when it runs given that no earlier one did, and its value
@@ -324,8 +334,12 @@ fn __chk_new () -> UltraChecker effects(write,alloc)
   ch.viol_buf = bytes_new 64
   ch.trace_buf = bytes_new 256
 
-  ch.enum_val_map = map_new
-  ch.enum_hi_map = map_new
+  ch.const_map = map_new
+  ch.enum_ids = map_new
+  ch.enum_off = vec_new 16
+  ch.enum_cnt = vec_new 16
+  ch.case_vals = vec_new 64
+  ch.case_map = map_new
   ch.const_arr_map = map_new
   ch.const_arr_vals = vec_new 64
   ch.const_arr_off = vec_new 8
@@ -390,6 +404,8 @@ fn __chk_new () -> UltraChecker effects(write,alloc)
   ch.fn_count = 0
   ch.fn_map = map_new
   ch.fn_param_cnt = vec_new 16
+  ch.fn_ret_p = vec_new 16
+  ch.fn_ret_l = vec_new 16
   ch.fn_op_start = vec_new 16
   ch.fn_op_count = vec_new 16
   ch.fn_valid = vec_new 16
@@ -399,6 +415,7 @@ fn __chk_new () -> UltraChecker effects(write,alloc)
   ch.op_b = vec_new 256
   ch.op_c = vec_new 256
   ch.op_d = vec_new 256
+  ch.op_ty = vec_new 256
   ch.op_args = vec_new 128
 
   ch.tx_count = 0
@@ -411,6 +428,8 @@ fn __chk_new () -> UltraChecker effects(write,alloc)
   ch.tx_op_count = vec_new 16
   ch.param_lo = vec_new 32
   ch.param_hi = vec_new 32
+  ch.param_ty = vec_new 32
+  ch.arg_ty = vec_new 8
 
   ch.inv_count = 0
   ch.inv_name_buf = bytes_new 128
@@ -809,7 +828,27 @@ fn __chk_emit4 (ch:UltraChecker, kind, a, b, c, d) effects(read,write,alloc)
   vec_push ch.op_b b
   vec_push ch.op_c c
   vec_push ch.op_d d
+  ty = 0
+  if kind == 2
+    ty = __chk_ty ch a
+  elif kind == 6 && (__chk_ty ch b) == (__chk_ty ch c)
+    ty = __chk_ty ch b
+  end
+  vec_push ch.op_ty ty
   return ch.cur_param_cnt + (idx - ch.cur_op_start)
+
+// The type of the value in `slot`: 1 + e for enum e, or 0 for a number.
+fn __chk_ty (ch:UltraChecker, slot) -> i64 effects(read)
+  if slot < 0; return 0; end
+  if slot < ch.cur_param_cnt; return if slot < ch.arg_ty.len then (vec_get ch.arg_ty slot) else 0 end; end
+  return vec_get ch.op_ty (slot - ch.cur_param_cnt + ch.cur_op_start)
+
+// The value in `slot` as one of type ty.
+fn __chk_typed (ch:UltraChecker, slot, ty) effects(read,write,alloc)
+  if (__chk_ty ch slot) == ty; return slot; end
+  slot = __chk_emit4 ch 2 slot 0 0 0
+  vec_set ch.op_ty (ch.op_ty.len - 1) ty
+  return slot
 
 fn __chk_resolve_tbl_col (ch:UltraChecker, tid, tok_idx) effects(read,write,alloc)
   if tok_idx < 0 || tok_idx >= ch.tok_end
@@ -834,7 +873,51 @@ fn __chk_resolve_tbl_col (ch:UltraChecker, tid, tok_idx) effects(read,write,allo
   end
   return -1
 
-// Parses an integer constant, optional leading `-`, `true`/`false`, or enum variant.
+// The value of case p[0..l] of enum e goes to out_val[0]. 0 when e has no such case, or its value is unknown.
+fn __chk_case (ch:UltraChecker, e, p, l, out_val) effects(read,write,alloc)
+  key:bytes = ch.col_key_tmp
+  bytes_clear key
+  bytes_push_i64 key e
+  bytes_push_u8 key ':'
+  bytes_push key p l
+  if (map_has ch.case_map (bytes_as_ptr key) key.len) == 0; return 0; end
+  vec_set out_val 0 (map_get_i64 ch.case_map (bytes_as_ptr key) key.len 0)
+  return 1
+
+// 1 + e when `Enum.Case` stands at token p, with the value in out_val[0], or 0.
+fn __chk_enum_case (ch:UltraChecker, p, out_val) effects(read,write,alloc)
+  if p + 2 >= ch.tok_end || (__chk_tok_eq ch (p + 1) "." 1) == 0 || (__chk_tok_kind ch (p + 2)) != 1; return 0; end
+  e = map_get_i64 ch.enum_ids (__chk_tok_ptr ch p) (__chk_tok_len ch p) -1
+  if e < 0 || (__chk_case ch e (__chk_tok_ptr ch (p + 2)) (__chk_tok_len ch (p + 2)) out_val) == 0; return 0; end
+  return e + 1
+
+// 1 + e when e is the only enum with the case p[0..l], whose value goes to out_val[0]. 0 when no
+// enum has it, -1 when several do.
+fn __chk_one_case (ch:UltraChecker, p, l, out_val) effects(read,write,alloc)
+  one = 0
+  for e in 0..ch.enum_off.len
+    if (__chk_case ch e p l out_val) == 0; continue; end
+    if one != 0; return -1; end
+    one = e + 1
+  end
+  return one
+
+// The value of a name in a trace goes to out_val[0]: a constant, `Enum.Case`, or a case that only
+// one enum has. Returns 0 when it is none of them.
+fn __chk_name_value (ch:UltraChecker, p:ptr u8, l, out_val) effects(read,write,alloc)
+  if (map_has ch.const_map p l) != 0
+    vec_set out_val 0 (map_get_i64 ch.const_map p l 0)
+    return 1
+  end
+  for i in 1..l
+    if p[i] != '.'; continue; end
+    e = map_get_i64 ch.enum_ids p i -1
+    return if e < 0 then 0 else (__chk_case ch e (p + i + 1) (l - i - 1) out_val) end
+  end
+  return if (__chk_one_case ch p l out_val) > 0 then 1 else 0 end
+
+// Parses an integer constant, optional leading `-`, `true`/`false`, `Enum.Case`, or a case that only
+// one enum has.
 fn __chk_try_const (ch:UltraChecker, out_val) effects(read,write,alloc)
   p = ch.tok_pos
   if p >= ch.tok_end
@@ -865,18 +948,16 @@ fn __chk_try_const (ch:UltraChecker, out_val) effects(read,write,alloc)
     tp = __chk_tok_ptr ch p
     tl = __chk_tok_len ch p
     if p + 2 < ch.tok_end && (__chk_tok_eq ch (p + 1) "." 1) != 0 && (__chk_tok_kind ch (p + 2)) == 1
-      bytes_clear ch.col_key_tmp
-      bytes_push ch.col_key_tmp tp tl
-      bytes_push_u8 ch.col_key_tmp '.'
-      bytes_push ch.col_key_tmp (__chk_tok_ptr ch (p + 2)) (__chk_tok_len ch (p + 2))
-      kp = bytes_as_ptr ch.col_key_tmp; kl = ch.col_key_tmp.len
-      if (map_has ch.enum_val_map kp kl) == 0; return 0; end
-      vec_set out_val 0 (map_get_i64 ch.enum_val_map kp kl 0)
+      if (__chk_enum_case ch p out_val) == 0; return 0; end
       ch.tok_pos = p + 3
       return 1
     end
-    if (map_has ch.enum_val_map tp tl) != 0
-      vec_set out_val 0 (map_get_i64 ch.enum_val_map tp tl 0)
+    if (map_has ch.const_map tp tl) != 0
+      vec_set out_val 0 (map_get_i64 ch.const_map tp tl 0)
+      ch.tok_pos = p + 1
+      return 1
+    end
+    if (__chk_one_case ch tp tl out_val) > 0
       ch.tok_pos = p + 1
       return 1
     end
@@ -959,7 +1040,7 @@ fn __chk_is_resolvable_ident (ch:UltraChecker, idx) effects(read)
   if ch.in_fn_mode == 0 && (map_has ch.reg_map tp tl) != 0
     return 1
   end
-  if (map_has ch.enum_val_map tp tl) != 0
+  if (map_has ch.const_map tp tl) != 0
     return 1
   end
   return 0
@@ -1677,20 +1758,17 @@ fn __chk_parse_primary_body (ch:UltraChecker) effects(read,write,alloc,trap)
       return __chk_emit ch 50 cid_t ix_s 0
     end
   end
-  // Scoped enum lookup: `Enum.Variant`
-  if p + 2 < ch.tok_end && (__chk_tok_eq ch (p + 1) "." 1) != 0 && (__chk_tok_kind ch (p + 2)) == 1
-    bytes_clear ch.col_key_tmp
-    bytes_push ch.col_key_tmp tp tl
-    bytes_push_u8 ch.col_key_tmp '.'
-    bytes_push ch.col_key_tmp (__chk_tok_ptr ch (p + 2)) (__chk_tok_len ch (p + 2))
-    if (map_has ch.enum_val_map (bytes_as_ptr ch.col_key_tmp) ch.col_key_tmp.len) != 0
-      ev_q = map_get_i64 ch.enum_val_map (bytes_as_ptr ch.col_key_tmp) ch.col_key_tmp.len 0
+  if (map_has ch.enum_ids tp tl) != 0
+    val = vec_new 1
+    vec_push val 0
+    ty = __chk_enum_case ch p val
+    if ty != 0
       ch.tok_pos = p + 3
-      return __chk_emit ch 1 ev_q 0 0
+      return __chk_typed ch (__chk_emit ch 1 (vec_get val 0) 0 0) ty
     end
   end
-  if (map_has ch.enum_val_map tp tl) != 0
-    ev = map_get_i64 ch.enum_val_map tp tl 0
+  if (map_has ch.const_map tp tl) != 0
+    ev = map_get_i64 ch.const_map tp tl 0
     ch.tok_pos = p + 1
     return __chk_emit ch 1 ev 0 0
   end
@@ -1848,19 +1926,39 @@ fn __chk_parse_primary_body (ch:UltraChecker) effects(read,write,alloc,trap)
     for jd in 0..argc_d
       vec_push ch.op_args (vec_get tmp_ad jd)
     end
-    return __chk_emit ch 24 fid_d ast_d argc_d
+    r = __chk_emit ch 24 fid_d ast_d argc_d
+    return __chk_typed ch r (1 + (map_get_i64 ch.enum_ids (vec_get ch.fn_ret_p fid_d) (vec_get ch.fn_ret_l fid_d) -1))
   end
   if (map_has ch.call_map tp tl) != 0; return __chk_follow ch (map_get_i64 ch.call_map tp tl -1) p; end
 
-  return __chk_err_tok ch "unknown identifier in expression" p
+  // A case of an enum can stand alone when no other enum has one with that name.
+  val = vec_new 1
+  vec_push val 0
+  ty = __chk_one_case ch tp tl val
+  if ty < 0; return __chk_err_tok ch "more than one enum has this case, write Enum.Case" p; end
+  if ty == 0; return __chk_err_tok ch "unknown identifier in expression" p; end
+  ch.tok_pos = p + 1
+  return __chk_typed ch (__chk_emit ch 1 (vec_get val 0) 0 0) ty
+
+// The constant at tok_pos in a pattern for a value of type ty. The cases of an enum go by their own
+// names there, which other enums and constants may have too.
+fn __chk_pat_value (ch:UltraChecker, ty) effects(read,write,alloc,trap)
+  p = ch.tok_pos
+  if ty == 0 || p >= ch.tok_end || (__chk_tok_kind ch p) != 1 || (__chk_tok_eq ch (p + 1) "." 1) != 0; return __chk_parse_primary ch; end
+  val = vec_new 1
+  vec_push val 0
+  if (__chk_case ch (ty - 1) (__chk_tok_ptr ch p) (__chk_tok_len ch p) val) == 0; return __chk_err_tok ch "this enum has no case with a known value and the name" p; end
+  ch.tok_pos = p + 1
+  return __chk_emit ch 1 (vec_get val 0) 0 0
 
 // Reads pattern alternatives (`3 | 5..9 | 20..`) and returns a slot holding 1 when x is one of them.
 fn __chk_parse_alts (ch:UltraChecker, x) effects(read,write,alloc,trap)
   acc = -1
+  ty = __chk_ty ch x
   while 1
     one = -1
     if ch.tok_pos >= ch.tok_end || (__chk_tok_eq ch ch.tok_pos ".." 2) == 0
-      lo = __chk_parse_primary ch
+      lo = __chk_pat_value ch ty
       if ch.status == -1; return -1; end
       if ch.tok_pos >= ch.tok_end || (__chk_tok_eq ch ch.tok_pos ".." 2) == 0
         one = __chk_emit ch 8 9 x lo
@@ -1872,8 +1970,8 @@ fn __chk_parse_alts (ch:UltraChecker, x) effects(read,write,alloc,trap)
       ch.tok_pos += 1
       cmp = 11
       if ch.tok_pos < ch.tok_end && (__chk_tok_eq ch ch.tok_pos "=" 1) != 0; ch.tok_pos += 1; cmp = 12; end
-      if ch.tok_pos < ch.tok_end && ((__chk_is_resolvable_ident ch ch.tok_pos) != 0 || (__chk_tok_eq ch ch.tok_pos "-" 1) != 0)
-        hi = __chk_parse_primary ch
+      if ch.tok_pos < ch.tok_end && ((__chk_is_resolvable_ident ch ch.tok_pos) != 0 || (__chk_tok_eq ch ch.tok_pos "-" 1) != 0 || (map_has ch.enum_ids (__chk_tok_ptr ch ch.tok_pos) (__chk_tok_len ch ch.tok_pos)) != 0)
+        hi = __chk_pat_value ch ty
         if ch.status == -1; return -1; end
         below = __chk_emit ch 8 cmp x hi
         one = if one < 0 then below else (__chk_emit ch 8 15 one below) end
@@ -1959,6 +2057,7 @@ fn __chk_const (ch:UltraChecker, one, out_val) effects(read,write,alloc,trap)
   for i in n..ch.op_kind.len
     k = vec_get ch.op_kind i; a = vec_get ch.op_a i; b = vec_get ch.op_b i; c = vec_get ch.op_c i
     if k == 1; v = a
+    elif k == 2; v = vec_get vals a
     elif k == 6; v = if (vec_get vals a) != 0 then (vec_get vals b) else (vec_get vals c) end
     elif k == 7; v = __chk_eval_un a (vec_get vals b)
     elif k == 8
@@ -1992,8 +2091,11 @@ fn __chk_parse_bounds (ch:UltraChecker, out_pair) effects(read,write,alloc,trap)
   vec_set out_pair 1 hi
   return 1
 
+// Parses the type or range of a parameter: its smallest and largest value go to out_pair, and its
+// type to ch.range_ty.
 fn __chk_parse_range (ch:UltraChecker, out_pair) effects(read,write,alloc,trap)
   p = ch.tok_pos
+  ch.range_ty = 0
   if p >= ch.tok_end
     return 0
   end
@@ -2018,9 +2120,22 @@ fn __chk_parse_range (ch:UltraChecker, out_pair) effects(read,write,alloc,trap)
   if (__chk_tok_kind ch p) == 1
     tp = __chk_tok_ptr ch p
     tl = __chk_tok_len ch p
-    if (map_has ch.enum_hi_map tp tl) != 0
-      vec_set out_pair 0 0
-      vec_set out_pair 1 (map_get_i64 ch.enum_hi_map tp tl 0)
+    e = map_get_i64 ch.enum_ids tp tl -1
+    if e >= 0
+      n = vec_get ch.enum_cnt e
+      if n <= 0
+        __chk_err_tok ch "the model checker does not know all values of this enum" p
+        return 0
+      end
+      at = vec_get ch.enum_off e
+      vec_set out_pair 0 (vec_get ch.case_vals at)
+      vec_set out_pair 1 (vec_get ch.case_vals at)
+      for i in at..(at + n)
+        v = vec_get ch.case_vals i
+        if v < (vec_get out_pair 0); vec_set out_pair 0 v; end
+        if v > (vec_get out_pair 1); vec_set out_pair 1 v; end
+      end
+      ch.range_ty = e + 1
       ch.tok_pos = p + 1
       return 1
     end
@@ -2170,6 +2285,8 @@ fn __chk_parse_q_decl (ch:UltraChecker) effects(read,write,alloc,trap)
 
 fn __chk_parse_const_vals (ch:UltraChecker, start_i) effects(read,write,alloc)
   p = start_i
+  one = vec_new 1
+  vec_push one 0
   while p < ch.tok_end
     if (__chk_tok_eq ch p "]" 1) != 0; return 1; end
     if (__chk_tok_eq ch p "," 1) != 0; p += 1; continue; end
@@ -2182,9 +2299,12 @@ fn __chk_parse_const_vals (ch:UltraChecker, start_i) effects(read,write,alloc)
     if tk == 2
       vec_push ch.const_arr_vals (sgn * (vec_get ch.tok_val p))
       p += 1
-    elif tk == 1 && (map_has ch.enum_val_map (__chk_tok_ptr ch p) (__chk_tok_len ch p)) != 0
-      vec_push ch.const_arr_vals (sgn * (map_get_i64 ch.enum_val_map (__chk_tok_ptr ch p) (__chk_tok_len ch p) 0))
+    elif tk == 1 && (map_has ch.const_map (__chk_tok_ptr ch p) (__chk_tok_len ch p)) != 0
+      vec_push ch.const_arr_vals (sgn * (map_get_i64 ch.const_map (__chk_tok_ptr ch p) (__chk_tok_len ch p) 0))
       p += 1
+    elif tk == 1 && (__chk_enum_case ch p one) != 0
+      vec_push ch.const_arr_vals (vec_get one 0)
+      p += 3
     else
       // Non-integer element (e.g. string table or complex expr): skip remaining line
       return -1
@@ -2192,17 +2312,25 @@ fn __chk_parse_const_vals (ch:UltraChecker, start_i) effects(read,write,alloc)
   end
   return 0
 
-fn __chk_parse_scoped_enum_elems (ch:UltraChecker, en_p, en_l, start_i, next_v:i64[]) effects(read,write,alloc)
-  p = start_i
+// Starts the enum p[0..l], whose cases follow.
+fn __chk_new_enum (ch:UltraChecker, p, l) effects(read,write,alloc)
+  map_set_i64 ch.enum_ids p l ch.enum_off.len
+  vec_push ch.enum_off ch.case_vals.len
+  vec_push ch.enum_cnt 0
+  return 0
+
+// Reads cases of the last enum from token p on, as in `Red, Green = 4, Round(i64)`. Returns 1 when
+// `}` or `)` ends them. A value that the checker can't compute leaves this case and those after it
+// unknown, which is only an error where the model uses them.
+fn __chk_parse_cases (ch:UltraChecker, p) effects(read,write,alloc,trap)
+  e = ch.enum_off.len - 1
+  val = vec_new 1
+  vec_push val 0
   while p < ch.tok_end
     if (__chk_tok_eq ch p "}" 1) != 0 || (__chk_tok_eq ch p ")" 1) != 0; return 1; end
-    if (__chk_tok_eq ch p "," 1) != 0 || (__chk_tok_eq ch p "|" 1) != 0; p += 1; continue; end
     if (__chk_tok_kind ch p) != 1; p += 1; continue; end
-    vp = __chk_tok_ptr ch p
-    vl = __chk_tok_len ch p
-    val = next_v[0]
+    name = p
     p += 1
-    // Skip optional payload field list `Variant(T1, name: T2)` (RFD0030).
     if p < ch.tok_end && (__chk_tok_eq ch p "(" 1) != 0
       depth = 1
       p += 1
@@ -2215,61 +2343,38 @@ fn __chk_parse_scoped_enum_elems (ch:UltraChecker, en_p, en_l, start_i, next_v:i
         p += 1
       end
     end
-    if p + 1 < ch.tok_end && (__chk_tok_eq ch p "=" 1) != 0
-      p += 1
-      sgn = 1
-      if (__chk_tok_eq ch p "-" 1) != 0 && p + 1 < ch.tok_end
-        sgn = -1; p += 1
+    n = vec_get ch.enum_cnt e
+    vec_set val 0 (if n > 0 then (vec_get ch.case_vals (ch.case_vals.len - 1)) + 1 else 0 end)
+    if p < ch.tok_end && (__chk_tok_eq ch p "=" 1) != 0
+      to = p + 1
+      depth = 0
+      while to < ch.tok_end
+        if (__chk_tok_eq ch to "(" 1) != 0
+          depth += 1
+        elif depth > 0 && (__chk_tok_eq ch to ")" 1) != 0
+          depth -= 1
+        elif depth == 0 && ((__chk_tok_eq ch to "," 1) != 0 || (__chk_tok_eq ch to "}" 1) != 0 || (__chk_tok_eq ch to ")" 1) != 0)
+          break
+        end
+        to += 1
       end
-      if (__chk_tok_kind ch p) == 2
-        val = sgn * (vec_get ch.tok_val p)
-        p += 1
-      end
+      end_tok = ch.tok_end
+      ch.tok_end = to
+      ch.tok_pos = p + 1
+      if (__chk_const ch 0 val) == 0 || ch.tok_pos < to; vec_set ch.enum_cnt e -1; n = -1; end
+      ch.tok_end = end_tok
+      p = to
     end
-    bytes_clear ch.col_key_tmp
-    bytes_push ch.col_key_tmp en_p en_l
-    bytes_push_u8 ch.col_key_tmp '.'
-    bytes_push ch.col_key_tmp vp vl
-    map_set_i64 ch.enum_val_map (bytes_as_ptr ch.col_key_tmp) ch.col_key_tmp.len val
-    if (map_has ch.enum_val_map vp vl) == 0
-      map_set_i64 ch.enum_val_map vp vl val
-    end
-    next_v[0] = val + 1
+    if n < 0; continue; end
+    vec_push ch.case_vals (vec_get val 0)
+    vec_set ch.enum_cnt e (n + 1)
+    key:bytes = ch.col_key_tmp
+    bytes_clear key
+    bytes_push_i64 key e
+    bytes_push_u8 key ':'
+    bytes_push key (__chk_tok_ptr ch name) (__chk_tok_len ch name)
+    map_set_i64 ch.case_map (bytes_as_ptr key) key.len (vec_get val 0)
   end
-  return 0
-
-fn __chk_parse_enum (ch:UltraChecker) effects(read,write,alloc,trap)
-  if ch.tok_end < 3 || (__chk_tok_kind ch 1) != 1
-    return __chk_err ch "invalid enum declaration" 24
-  end
-  en_p = __chk_tok_ptr ch 1
-  en_l = __chk_tok_len ch 1
-  p = 2
-  if p < ch.tok_end && (__chk_tok_eq ch p "=" 1) != 0
-    p += 1
-  end
-  vidx = 0
-  while p < ch.tok_end
-    if (__chk_tok_kind ch p) != 1
-      return __chk_err ch "expected enum variant identifier" 32
-    end
-    vp = __chk_tok_ptr ch p
-    vl = __chk_tok_len ch p
-    map_set_i64 ch.enum_val_map vp vl vidx
-    vidx += 1
-    p += 1
-    if p < ch.tok_end
-      if (__chk_tok_eq ch p "|" 1) != 0
-        p += 1
-      else
-        return __chk_err ch "expected '|' between enum variants" 34
-      end
-    end
-  end
-  if vidx == 0
-    return __chk_err ch "empty enum declaration" 22
-  end
-  map_set_i64 ch.enum_hi_map en_p en_l (vidx - 1)
   return 0
 
 fn __chk_parse_state_line (ch:UltraChecker) effects(read,write,alloc,trap)
@@ -2329,7 +2434,7 @@ fn __chk_parse_state_line (ch:UltraChecker) effects(read,write,alloc,trap)
         if (__chk_tok_kind ch p) != 1
           return __chk_err ch "expected inline enum variant" 28
         end
-        map_set_i64 ch.enum_val_map (__chk_tok_ptr ch p) (__chk_tok_len ch p) vidx
+        map_set_i64 ch.const_map (__chk_tok_ptr ch p) (__chk_tok_len ch p) vidx
         vidx += 1
         p += 1
         if p < ch.tok_end && (__chk_tok_eq ch p "|" 1) != 0
@@ -2975,6 +3080,9 @@ fn __chk_register_fn_header (ch:UltraChecker) effects(read,write,alloc)
   vec_push ch.fn_err_off 0
   vec_push ch.fn_err_len 0
   vec_push ch.fn_param_cnt pcnt
+  named = if p + 2 < ch.tok_end && (__chk_tok_eq ch (p + 1) "->" 2) != 0 then p + 2 else -1 end
+  vec_push ch.fn_ret_p (if named > 0 then (__chk_tok_ptr ch named) else (bytes_as_ptr ch.src_buf) end)
+  vec_push ch.fn_ret_l (if named > 0 then (__chk_tok_len ch named) else 0 end)
   vec_push ch.fn_op_start 0
   vec_push ch.fn_op_count 0
   vec_push ch.fn_valid 0
@@ -3072,11 +3180,11 @@ fn __chk_find_tok (ch:UltraChecker, from, to, p, l) effects(read)
   return -1
 end
 
-// The integer type in tokens from..to: 0 for 64 bits, a range or an enum, the bits of a narrower
-// type (negative when signed), and 1 for a type that is not modelled.
+// The type in tokens from..to: 1000 + e for enum e, 64 for `i64` and a range, the bits of a narrower
+// integer (negative when signed), 0 for a type parameter, and 1 for a type that is not modelled.
 fn __chk_type_width (ch:UltraChecker, from, to) effects(read)
-  if to - from != 1; return if (__chk_find_tok ch from to ".." 2) > from then 0 else 1 end; end
-  if (__chk_tok_eq ch from "i64" 3) != 0 || (__chk_tok_eq ch from "u64" 3) != 0 || (__chk_tok_eq ch from "bool" 4) != 0; return 0; end
+  if to - from != 1; return if (__chk_find_tok ch from to ".." 2) > from then 64 else 1 end; end
+  if (__chk_tok_eq ch from "i64" 3) != 0 || (__chk_tok_eq ch from "u64" 3) != 0 || (__chk_tok_eq ch from "bool" 4) != 0; return 64; end
   if (__chk_tok_eq ch from "u8" 2) != 0; return 8; end
   if (__chk_tok_eq ch from "i8" 2) != 0; return -8; end
   if (__chk_tok_eq ch from "u16" 3) != 0; return 16; end
@@ -3085,12 +3193,16 @@ fn __chk_type_width (ch:UltraChecker, from, to) effects(read)
   if (__chk_tok_eq ch from "i32" 3) != 0; return -32; end
   np = __chk_tok_ptr ch from
   nl = __chk_tok_len ch from
-  return if (map_has ch.enum_hi_map np nl) != 0 || (map_has ch.type_names np nl) != 0 then 0 else 1 end
+  if (map_has ch.type_names np nl) != 0; return 0; end
+  e = map_get_i64 ch.enum_ids np nl -1
+  return if e >= 0 then 1000 + e else 1 end
 end
 
-// The value cut to `width`, as `__chk_type_width` gives it.
+// The value as one of the type that `__chk_type_width` gave.
 fn __chk_narrow (ch:UltraChecker, slot, width) effects(read,write,alloc)
   if width == 0; return slot; end
+  if width == 64; return __chk_typed ch slot 0; end
+  if width >= 1000; return __chk_typed ch slot (width - 999); end
   if width > 0
     mask = __chk_emit4 ch 1 ((1 << width) - 1) 0 0 0
     return __chk_emit4 ch 8 15 slot mask 0
@@ -3202,10 +3314,6 @@ end
 
 // Opens the block whose condition or subject is in tokens from..to.
 fn __chk_open_block (ch:UltraChecker, kind, from, to, use_kind, np, nl) effects(read,write,alloc,trap)
-  // `match x Color` names the type of x.
-  if kind == 2 && to >= from + 2 && (__chk_tok_kind ch (to - 1)) == 1 && (map_has ch.enum_hi_map (__chk_tok_ptr ch (to - 1)) (__chk_tok_len ch (to - 1))) != 0
-    to -= 1
-  end
   s = __chk_whole_expr ch from to
   if ch.status == -1; return 0; end
   b = alloc ChkBlk
@@ -3400,6 +3508,7 @@ fn __chk_ops_cut (ch:UltraChecker, n) effects(read,write)
   vec_trunc ch.op_b n
   vec_trunc ch.op_c n
   vec_trunc ch.op_d n
+  vec_trunc ch.op_ty n
   return 0
 end
 
@@ -3622,6 +3731,7 @@ fn __chk_begin_fn (ch:UltraChecker, stop) effects(read,write,alloc,trap)
   fid = map_get_i64 ch.fn_map (__chk_tok_ptr ch 1) (__chk_tok_len ch 1) -1
   if fid < 0; return 0; end
   map_clear ch.cur_param_map
+  vec_clear ch.arg_ty
   ch.cur_param_cnt = vec_get ch.fn_param_cnt fid
   __chk_start_body ch 1 fid
   vec_set ch.fn_op_start fid ch.cur_op_start
@@ -3639,15 +3749,17 @@ fn __chk_fn_params (ch:UltraChecker, stop, args:vec) effects(read,write,alloc,tr
     if (__chk_tok_kind ch p) != 1; p += 1; continue; end
     q = p + 1
     while q < stop && (__chk_tok_eq ch q "," 1) == 0 && (__chk_tok_eq ch q ")" 1) == 0; q += 1; end
-    w = if (__chk_tok_eq ch (p + 1) ":" 1) != 0 then (__chk_type_width ch (p + 2) q) else 0 end
+    w = if (__chk_tok_eq ch (p + 1) ":" 1) != 0 then (__chk_type_width ch (p + 2) q) else 64 end
     if w == 1; return __chk_err_tok ch "the model checker does not follow values of this type" (p + 2); end
     np = __chk_tok_ptr ch p
     nl = __chk_tok_len ch p
     map_set_i64 ch.widths np nl w
+    if args == 0; vec_push ch.arg_ty (if w >= 1000 then w - 999 else 0 end); end
     map_set_i64 ch.cur_param_map np nl (__chk_narrow ch (if args == 0 then i else (vec_get args i) end) w)
     i += 1
     p = if (__chk_tok_eq ch q "," 1) != 0 then q + 1 else q end
   end
+  ch.ret_width = 64
   if (__chk_tok_eq ch (p + 1) "->" 2) != 0
     e = __chk_find_tok ch (p + 2) stop "effects" 7
     ch.ret_width = __chk_type_width ch (p + 2) (if e < 0 then stop else e end)
@@ -3707,14 +3819,19 @@ fn __chk_tx_args (ch:UltraChecker, args:vec) effects(read,write,alloc,trap)
   ok = -1
   p = 3
   for i in 0..args.len
-    a = vec_get args i
-    if (__chk_tok_eq ch (p + 1) ":" 1) != 0
-      map_set_i64 ch.cur_param_map (__chk_tok_ptr ch p) (__chk_tok_len ch p) a
-      p += 2
-    end
+    named = if (__chk_tok_eq ch (p + 1) ":" 1) != 0 then p else -1 end
+    if named >= 0; p += 2; end
     ch.tok_pos = p
-    if (__chk_parse_range ch pair) == 0; return __chk_err ch "invalid tx parameter range" 26; end
+    if (__chk_parse_range ch pair) == 0
+      if ch.status != -1; __chk_err ch "invalid tx parameter range" 26; end
+      return 0
+    end
     p = ch.tok_pos + 1
+    ty = ch.range_ty
+    a = __chk_typed ch (vec_get args i) ty
+    if named >= 0; map_set_i64 ch.cur_param_map (__chk_tok_ptr ch named) (__chk_tok_len ch named) a; end
+    // A case is always one of the cases.
+    if ty != 0; continue; end
     lo = vec_get pair 0
     hi = vec_get pair 1
     op = a - ch.cur_param_cnt + ch.cur_op_start
@@ -3741,7 +3858,12 @@ fn __chk_called_body (ch:UltraChecker, from, args:vec) effects(read,write,alloc,
   stop = __chk_header_end ch
   is_tx = __chk_tok_eq ch 0 "tx" 2
   ch.in_tx = is_tx
-  if is_tx != 0; __chk_tx_args ch args; else; __chk_fn_params ch stop args; end
+  if is_tx != 0
+    ch.ret_width = 64
+    __chk_tx_args ch args
+  else
+    __chk_fn_params ch stop args
+  end
   if ch.status == -1; return -1; end
   done = if stop + 1 < ch.tok_end then (__chk_body_line ch (stop + 1)) else 0 end
   while done == 0 && ch.status != -1 && next < ch.src_buf.len
@@ -3813,6 +3935,7 @@ fn __chk_parse_tx_header (ch:UltraChecker) effects(read,write,alloc,trap)
   bytes_push tb np nl
 
   map_clear ch.cur_param_map
+  vec_clear ch.arg_ty
   pstart = ch.param_lo.len
   pcnt = 0
   pair = vec_new 2
@@ -3831,6 +3954,7 @@ fn __chk_parse_tx_header (ch:UltraChecker) effects(read,write,alloc,trap)
       end
       ch.tok_pos = p
       if (__chk_parse_range ch pair) == 0
+        if ch.status == -1; return -1; end
         return __chk_err ch "invalid tx parameter range" 26
       end
       p = ch.tok_pos
@@ -3839,6 +3963,8 @@ fn __chk_parse_tx_header (ch:UltraChecker) effects(read,write,alloc,trap)
       end
       vec_push ch.param_lo (vec_get pair 0)
       vec_push ch.param_hi (vec_get pair 1)
+      vec_push ch.param_ty ch.range_ty
+      vec_push ch.arg_ty ch.range_ty
       pcnt += 1
       if p < ch.tok_end && (__chk_tok_eq ch p "," 1) != 0
         p += 1
@@ -4008,6 +4134,11 @@ fn __chk_is_skip_decl (ch:UltraChecker) effects(read)
   if (__chk_tok_eq ch 1 "=" 1) != 0 || (__chk_tok_eq ch 1 "+=" 2) != 0 || (__chk_tok_eq ch 1 "-=" 2) != 0
     return 0
   end
+  // The compiler validates the rights. This line opens no model body.
+  // The following function still participates in ordinary model analysis.
+  if (__chk_tok_eq ch 0 "@" 1) != 0 && (__chk_tok_eq ch 1 "memory" 6) != 0
+    return ch.tok_end >= 5 && (__chk_tok_eq ch 2 "(" 1) != 0 && (__chk_tok_eq ch (ch.tok_end - 1) ")" 1) != 0
+  end
   if (__chk_tok_eq ch 0 "@" 1) != 0 && ((__chk_tok_eq ch 1 "reclaim" 7) != 0 || (__chk_tok_eq ch 1 "noalloc" 7) != 0 || (__chk_tok_eq ch 1 "isr" 3) != 0); return 1; end
   if (__chk_tok_eq ch 0 "struct" 6) != 0 && ((__chk_tok_kind ch 1) == 1 || (__chk_tok_eq ch 1 "(" 1) != 0); return 1; end
   if (__chk_tok_eq ch 0 "effect" 6) != 0 && (__chk_tok_kind ch 1) == 1; return 1; end
@@ -4085,8 +4216,6 @@ fn checker_parse (src_ptr, src_len) -> UltraChecker effects(read,write,alloc,tra
   section = 0
   p1_cname = bytes_new 64
   p1_coff = 0
-  p1_ename = bytes_new 64
-  p1_env = array i64 1
   p1_val = vec_new 1; vec_push p1_val 0
   pos = 0
   line_no = 0
@@ -4143,14 +4272,10 @@ fn checker_parse (src_ptr, src_len) -> UltraChecker effects(read,write,alloc,tra
     end
     if section == 6 || section == 7
       if section == 7 && ntok == 1 && (__chk_tok_eq ch 0 "end" 3) != 0
-        if p1_env[0] > 0; map_set_i64 ch.enum_hi_map (bytes_as_ptr p1_ename) p1_ename.len (p1_env[0] - 1); end
         section = 0
         continue
       end
-      if (__chk_parse_scoped_enum_elems ch (bytes_as_ptr p1_ename) p1_ename.len 0 p1_env) != 0
-        if p1_env[0] > 0; map_set_i64 ch.enum_hi_map (bytes_as_ptr p1_ename) p1_ename.len (p1_env[0] - 1); end
-        section = 0
-      end
+      if (__chk_parse_cases ch 0) != 0; section = 0; end
       continue
     end
 
@@ -4198,33 +4323,20 @@ fn checker_parse (src_ptr, src_len) -> UltraChecker effects(read,write,alloc,tra
             // A constant that models cannot evaluate, such as text, is unknown in them, not an error.
             ch.tok_pos = eq_ci + 1
             if (__chk_const ch 0 p1_val) != 0 && ch.tok_pos == ch.tok_end
-              map_set_i64 ch.enum_val_map (bytes_as_ptr p1_cname) p1_cname.len (vec_get p1_val 0)
+              map_set_i64 ch.const_map (bytes_as_ptr p1_cname) p1_cname.len (vec_get p1_val 0)
             end
             section = 0
             continue
           end
         end
       end
-      if (__chk_tok_eq ch 0 "enum" 4) != 0 && ch.tok_end >= 2 && (__chk_tok_kind ch 1) == 1 && (ch.tok_end == 2 || (__chk_tok_eq ch 2 "{" 1) != 0 || (__chk_tok_eq ch 2 "(" 1) != 0)
-        bytes_clear p1_ename
-        bytes_push p1_ename (__chk_tok_ptr ch 1) (__chk_tok_len ch 1)
-        p1_env[0] = 0
-        if ch.tok_end >= 3 && ((__chk_tok_eq ch 2 "{" 1) != 0 || (__chk_tok_eq ch 2 "(" 1) != 0)
-          if (__chk_parse_scoped_enum_elems ch (bytes_as_ptr p1_ename) p1_ename.len 3 p1_env) != 0
-            if p1_env[0] > 0; map_set_i64 ch.enum_hi_map (bytes_as_ptr p1_ename) p1_ename.len (p1_env[0] - 1); end
-            section = 0
-          else
-            section = 6
-          end
-        else
-          section = 7
+      if (__chk_tok_eq ch 0 "enum" 4) != 0 && ch.tok_end >= 2 && (__chk_tok_kind ch 1) == 1
+        __chk_new_enum ch (__chk_tok_ptr ch 1) (__chk_tok_len ch 1)
+        section = 7
+        if ch.tok_end >= 3
+          // `enum Color = Red | Green`, or `enum Color {` or `(`, which a later line may close.
+          section = if (__chk_parse_cases ch 3) != 0 || (__chk_tok_eq ch 2 "=" 1) != 0 then 0 else 6 end
         end
-        continue
-      end
-      if (__chk_is_enum_decl ch) != 0
-        __chk_parse_enum ch
-        if ch.status == -1; return ch; end
-        if section == 3; section = 0; end
         continue
       end
       if (__chk_is_fn_decl ch) != 0
@@ -5363,7 +5475,7 @@ fn __chk_eval_bin (bop, a, b) effects(trap)
   if bop == 1; return a + b; end
   if bop == 2; return a - b; end
   if bop == 3; return a * b; end
-  // 4 is `/` and 28 is `divz`: both are 0 when the divisor is 0.
+  // 4 is `/` and 28 is `divz`. A divisor 0 of `/` and `%` is a finding of its own, div_by_zero or rem_by_zero.
   if bop == 4 || bop == 28
     if b == 0; return 0; end
     return a / b
@@ -6984,6 +7096,13 @@ fn __chk_build_tx_combos (ch:UltraChecker, tx_idx, use_obs, obs, arg_pool:vec, t
   for p in 0..pcnt
     lo = vec_get ch.param_lo (pstart + p)
     hi_decl = vec_get ch.param_hi (pstart + p)
+    // For an enum, v counts its cases.
+    ty = vec_get ch.param_ty (pstart + p)
+    cases = 0
+    if ty > 0
+      cases = vec_get ch.enum_off (ty - 1)
+      lo = 0; hi_decl = (vec_get ch.enum_cnt (ty - 1)) - 1
+    end
     hi = hi_decl
     if use_obs != 0 && (vec_get obs p) == 0
       hi = lo
@@ -7015,7 +7134,7 @@ fn __chk_build_tx_combos (ch:UltraChecker, tx_idx, use_obs, obs, arg_pool:vec, t
         for j in 0..p
           vec_push nxt (vec_get cur (base + j))
         end
-        vec_push nxt v
+        vec_push nxt (if ty > 0 then (vec_get ch.case_vals (cases + v)) else v end)
         nxt_cnt += 1
         if v == hi
           break
@@ -8892,20 +9011,20 @@ test checker_valid_traffic_light
   spec = bytes_new 512
   bytes_push spec "enum Light = RED | GREEN | YELLOW\n"
   bytes_push spec "state TrafficLight\n"
-  bytes_push spec "  light: Light = RED\n"
+  bytes_push spec "  light: Light = Light.RED\n"
   bytes_push spec "  ped_walk: bool = false\n"
-  bytes_push spec "inv safe_walk light != RED => !ped_walk\n"
+  bytes_push spec "inv safe_walk light != Light.RED => !ped_walk\n"
   bytes_push spec "tx GO_GREEN ()\n"
-  bytes_push spec "  guard light == RED && !ped_walk\n"
-  bytes_push spec "  light = GREEN\n"
+  bytes_push spec "  guard light == Light.RED && !ped_walk\n"
+  bytes_push spec "  light = Light.GREEN\n"
   bytes_push spec "tx GO_YELLOW ()\n"
-  bytes_push spec "  guard light == GREEN\n"
-  bytes_push spec "  light = YELLOW\n"
+  bytes_push spec "  guard light == Light.GREEN\n"
+  bytes_push spec "  light = Light.YELLOW\n"
   bytes_push spec "tx GO_RED ()\n"
-  bytes_push spec "  guard light == YELLOW\n"
-  bytes_push spec "  light = RED\n"
+  bytes_push spec "  guard light == Light.YELLOW\n"
+  bytes_push spec "  light = Light.RED\n"
   bytes_push spec "tx WALK_ON ()\n"
-  bytes_push spec "  guard light == RED\n"
+  bytes_push spec "  guard light == Light.RED\n"
   bytes_push spec "  ped_walk = true\n"
   bytes_push spec "tx WALK_OFF ()\n"
   bytes_push spec "  guard ped_walk\n"

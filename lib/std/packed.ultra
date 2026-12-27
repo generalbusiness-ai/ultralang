@@ -1,0 +1,142 @@
+// Dense storage for plain struct values. A record occupies size_of T bytes,
+// including layout padding. The compiler checks every field at specialization.
+// Numeric scalars, fixed arrays and embedded plain C records are safe to
+// copy. The descriptor and its backing block are internal to the module.
+// No operation hands out a reference into the block.
+//
+//   struct Point (x:i32, y:i32)
+//   points = InlineVec<Point>.new 128
+//   p = alloc Point
+//   p.x = 7
+//   points.push p
+//   p.x = 8                        // points[0].x is still 7
+//   points.read_into 0 p           // reuse p without allocating
+//
+// For column order pass the ascending starts of the fields, beginning at
+// zero. Column copies preserve any padding before the next field. Grouping
+// adjacent fields in one column is legal.
+use ./packed_storage
+
+struct InlineVec<T>
+  block:PackedBlock
+  cuts:vec
+  len:i64
+end
+
+fn InlineVec.new (capacity) -> InlineVec<T> effects(alloc)
+  b = packed_block capacity (inline_size T)
+  if b == 0; return 0; end
+  v = alloc InlineVec<T>
+  if v == 0; return 0; end
+  v.block = b
+  return v
+end
+
+fn InlineVec.columns (capacity, starts:vec) -> InlineVec<T> effects(alloc)
+  stride = size_of T
+  if starts == 0 || starts.len < 1 || starts[0] != 0; return 0; end
+  for k in 1..starts.len
+    if starts[k] <= starts[k - 1] || starts[k] >= stride; return 0; end
+  end
+  v = InlineVec<T>.new capacity
+  if v == 0; return 0; end
+  v.cuts = vec_new (starts.len + 1)
+  if v.cuts == 0; return 0; end
+  for k in 0..starts.len; vec_push v.cuts starts[k]; end
+  vec_push v.cuts stride
+  return v
+end
+
+fn InlineVec.reserve (self, capacity) effects(alloc)
+  if self == 0 || self.block == 0 || capacity < 0; return 0; end
+  if self.len < 0 || self.len > self.block.cap; return 0; end
+  old = self.block
+  if capacity <= old.cap; return 1; end
+  next = packed_block capacity old.stride
+  if next == 0; return 0; end
+  if self.len > 0
+    if self.cuts == 0
+      mem_copy next.data old.data (self.len * old.stride)
+    else
+      // Each column starts at a different byte offset after a resize.
+      for k in 1..self.cuts.len
+        off = self.cuts[k - 1]
+        width = self.cuts[k] - off
+        mem_copy (packed_column next off width) (packed_column old off width) (self.len * width)
+      end
+    end
+  end
+  self.block = next
+  return 1
+end
+
+fn _inline_copy (b:PackedBlock, cuts:vec, i, record:ptr u8, store) effects(write)
+  if cuts == 0
+    row = b.data + (i * b.stride)
+    if store; mem_copy row record b.stride; else; mem_copy record row b.stride; end
+  else
+    for k in 1..cuts.len
+      off = cuts[k - 1]
+      width = cuts[k] - off
+      cell = (packed_column b off width) + (i * width)
+      if store; mem_copy cell (record + off) width; else; mem_copy (record + off) cell width; end
+    end
+  end
+  return 1
+end
+
+// A caller using raw view(T, ...) could supply a record that overlaps
+// this very block. Reject that before growing or copying any column.
+fn _inline_external<T> (v:InlineVec<T>, record:T) effects(read)
+  if v == 0 || v.block == 0 || v.block.stride != (inline_size T); return 0; end
+  if v.len < 0 || v.len > v.block.cap; return 0; end
+  p = ptr_cast(u8, record)
+  if p == 0; return 0; end
+  b = v.block
+  return p >= b.data + (b.cap * b.stride) || p + b.stride <= b.data
+end
+
+fn InlineVec.push (self, value:T) effects(alloc)
+  if !(_inline_external self value); return 0; end
+  if self.len == self.block.cap
+    cap = if self.len == 0 then 1 else self.len * 2 end
+    if (self.reserve cap) == 0; return 0; end
+  end
+  _inline_copy self.block self.cuts self.len (ptr_cast(u8, value)) 1
+  self.len += 1
+  return 1
+end
+
+fn InlineVec.filled (count, value:T) -> InlineVec<T> effects(alloc)
+  v = InlineVec<T>.new count
+  if v == 0; return 0; end
+  for i in 0..count
+    if (v.push value) == 0; return 0; end
+  end
+  return v
+end
+
+// Return zero on invalid input without touching the destination. These
+// paths let hot loops use caller-provided scratch without allocating.
+fn InlineVec.read_into (self, i, dest:T) effects(write)
+  if !(_inline_external self dest) || i < 0 || i >= self.len; return 0; end
+  return _inline_copy self.block self.cuts i (ptr_cast(u8, dest)) 0
+end
+
+fn InlineVec.set (self, i, value:T) effects(write)
+  if !(_inline_external self value) || i < 0 || i >= self.len; return 0; end
+  return _inline_copy self.block self.cuts i (ptr_cast(u8, value)) 1
+end
+
+// Indexed reads return a fresh snapshot. Invalid subscripts fail through
+// assert, so use read_into and set to handle a failed lookup explicitly.
+fn InlineVec.at (self, i) -> T effects(io)
+  out = alloc T
+  assert (self.read_into i out)
+  return out
+end
+
+fn InlineVec.put (self, i, value:T) effects(io)
+  assert (self.set i value)
+  return 1
+end

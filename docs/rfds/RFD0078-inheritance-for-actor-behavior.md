@@ -1,12 +1,12 @@
-# RFD0077 - Inheritance for actor behavior
+# RFD0078 - Inheritance for actor behavior
 
 - Feature Name — `UltraEngine/runtime/prototype`
 - Status — Draft, with a working library in
   [`pkg/UltraEngine/runtime/prototype`](../../pkg/UltraEngine/runtime/prototype/)
 - Start Date — 2026-12-27
 - Builds on — [RFD0056](RFD0056-performances.md) (shared behavior tables)
-- Works beside — [RFD0076](RFD0076-avatars-as-the-interface.md) (avatars),
-  [RFD0078](RFD0078-recorded-rules-for-avatar-actions.md) (recorded rules)
+- Works beside — [RFD0077](RFD0077-avatars-as-the-interface.md) (avatars),
+  [RFD0079](RFD0079-recorded-rules-for-avatar-actions.md) (recorded rules)
 
 ## Summary
 
@@ -267,7 +267,7 @@ setting of its own. Sending an event and advancing time allocate no memory.
   one.
 - **Build inheritance into avatars.** An avatar decides who may ask for something, and a
   creature decides how it reacts to an event. If both used the same mechanism, a change
-  to a model could affect the invitations that a person has given. RFD0076 therefore
+  to a model could affect the invitations that a person has given. RFD0077 therefore
   lets avatars copy parts instead.
 
 ## Open questions
@@ -276,5 +276,5 @@ setting of its own. Sending an event and advancing time allocate no memory.
   reached and states without a way out. Some of these are intended, such as the death of
   a creature, so the author would need a way to say so.
 - **How should several authors edit one model?** If two people start from the same
-  version, the second edit may no longer mean what its author intended. RFD0078 suggests
+  version, the second edit may no longer mean what its author intended. RFD0079 suggests
   recording the edits so that this is noticed.

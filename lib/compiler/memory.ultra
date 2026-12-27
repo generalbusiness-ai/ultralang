@@ -1,0 +1,533 @@
+// Function memory rights. Bit i names argument i. The result loan uses
+// index + 1 so that zero means an independent result.
+struct MemoryContract
+  borrow: i64
+  mut: i64
+  grow: i64
+  own: i64
+  view: i64
+  heap: i64
+  stack: i64
+  region: i64
+  uninit: i64
+end
+
+fn memory_contract (table:Vec<MemoryContract>, f) -> MemoryContract effects(read)
+  if table == 0 || f < 0 || f >= table.len; return 0; end
+  return table[f]
+end
+
+fn memory_compatible (old:MemoryContract, next:MemoryContract) effects(read)
+  if old == 0 || next == 0; return old == next; end
+  if old.borrow != next.borrow || old.mut != next.mut || old.own != next.own || old.view != next.view; return 0; end
+  if (next.grow & old.grow) != next.grow || next.region < old.region; return 0; end
+  if old.heap >= 0 && (next.heap < 0 || next.heap > old.heap); return 0; end
+  if old.stack >= 0 && (next.stack < 0 || next.stack > old.stack); return 0; end
+  return 1
+end
+
+// Canonical parameter names are positional. Never hash the user's spelling.
+fn memory_write (out:bytes, m:MemoryContract) effects(read,write,alloc)
+  bytes_push out "@memory("
+  start = out.len
+  for i in 0..63
+    bit = 1 << i
+    if ((m.borrow | m.mut | m.own) & bit) == 0; continue; end
+    if out.len != start; bytes_push out ", "; end
+    if (m.borrow & bit) != 0; bytes_push out "borrow v"
+    elif (m.grow & bit) != 0; bytes_push out "grow v"
+    elif (m.mut & bit) != 0; bytes_push out "mut v"
+    else; bytes_push out "own v"
+    end
+    bytes_push_i64 out i
+    if m.view == i + 1; bytes_push out ", view v"; bytes_push_i64 out i; end
+  end
+  if m.region != 0
+    if out.len != start; bytes_push out ", "; end
+    bytes_push out "region"
+  end
+  if m.uninit != 0
+    if out.len != start; bytes_push out ", "; end
+    bytes_push out "uninit"
+  end
+  if m.heap >= 0
+    if out.len != start; bytes_push out ", "; end
+    bytes_push out "heap "; bytes_push_i64 out m.heap
+  end
+  if m.stack >= 0
+    if out.len != start; bytes_push out ", "; end
+    bytes_push out "stack "; bytes_push_i64 out m.stack
+  end
+  bytes_push out ")\n"
+end
+
+// Connect assignments in either direction, including at control flow joins.
+// A may-alias set is conservative if one local is bound on several paths.
+fn memory_root (parent:i64[], i) effects(read)
+  while parent[i] != i; i = parent[i]; end
+  return i
+end
+
+fn memory_union (parent:i64[], left, right) effects(read,write)
+  a = memory_root parent left
+  b = memory_root parent right
+  if a < b; parent[b] = a; else; parent[a] = b; end
+end
+
+// The arguments of an UltraIR call are staged immediately before it.
+fn memory_arg (code:vec, lo, pc, index) effects(read)
+  pos = pc - 4
+  while pos >= lo && (code[pos] == 28 || code[pos] == 1)
+    if code[pos] == 28 && code[pos + 1] == index; return code[pos + 2]; end
+    pos -= 4
+  end
+  return -1
+end
+
+fn memory_aliases (code:vec, lo, hi, nl, root:i64[]) -> i64[] effects(read,write)
+  for s in 0..nl; root[s] = s; end
+  pc = lo
+  while pc < hi
+    op = code[pc]; d = code[pc + 1]; a = code[pc + 2]
+    if op == 2
+      memory_union root d a
+    elif op == 45 && (a == 3 || a == 12 || a == 23)
+      arg = memory_arg code lo pc 0
+      if arg >= 0; memory_union root d arg; end
+    end
+    pc += 4
+  end
+  for s in 0..nl; root[s] = memory_root root s; end
+  return root
+end
+
+// 1 read, 2 write, 3 grow, 0 unrecognized or retaining.
+fn memory_builtin (bid, i) effects(pure)
+  if bid == 63; return 1; end  // failure diagnostics consume scalar values locally
+  if i == 0
+    if bid == 204 || bid == 205 || bid == 234 || bid == 236 || bid == 238 || bid == 240 || bid == 242 || bid == 244; return 1; end
+    if bid == 206 || bid == 207 || bid == 232 || bid == 233 || bid == 235 || bid == 237 || bid == 239 || bid == 241 || bid == 243 || bid == 245; return 2; end
+    if bid == 70; return 3; end
+    if (bid >= 2 && bid <= 4) || (bid >= 11 && bid <= 13) || (bid >= 23 && bid <= 25) || bid == 27 || bid == 30; return 1; end
+    if bid == 5 || bid == 9 || bid == 14 || (bid >= 16 && bid <= 19) || bid == 28 || bid == 29; return 2; end
+    if (bid >= 6 && bid <= 8) || bid == 15 || bid == 21 || bid == 22 || bid == 26; return 3; end
+    if (bid >= 31 && bid <= 33) || (bid >= 38 && bid <= 40) || (bid >= 55 && bid <= 57) || bid == 60 || bid == 61 || bid == 68 || bid == 69 || bid == 71 || (bid >= 74 && bid <= 77) || bid == 83 || bid == 84 || bid == 86; return 1; end
+    if (bid >= 34 && bid <= 36) || (bid >= 41 && bid <= 43) || bid == 58 || bid == 59; return 2; end
+    if bid == 200 || bid == 201 || bid == 208 || bid == 209 || (bid >= 220 && bid <= 223); return 1; end
+    if bid == 202 || bid == 203 || bid == 210 || bid == 211 || (bid >= 224 && bid <= 227); return 2; end
+  elif i == 1
+    if bid == 6 || bid == 70 || bid == 45 || bid == 55 || bid == 58; return 1; end
+    if bid == 46; return 2; end
+  elif i == 2
+    if bid == 56 || bid == 61 || bid == 69 || bid == 75 || bid == 76 || bid == 77 || bid == 86; return 1; end
+  end
+  return 0
+end
+
+fn memory_result_owner (code:vec, lo, hi, root:i64[], key, arity) effects(read)
+  for s in 0..arity
+    if root[s] == key; return 0; end
+  end
+  fresh = 0; result = 0; pc = lo
+  while pc < hi
+    op = code[pc]; d = code[pc + 1]
+    if op == 45 && code[pc + 2] == 37 && root[d] == key; fresh = 1; end
+    if op == 30 && d >= 0 && root[d] == key; result = 1; end
+    if (op == 28 || op == 32) && root[code[pc + 2]] == key; return 0; end
+    if (op == 38 || op == 40 || op == 42 || op == 44) && root[code[pc + 3]] == key; return 0; end
+    pc += 4
+  end
+  return fresh && result
+end
+
+// Charge only literal, immediately staged sizes. An unknown size is a
+// diagnostic, never an assumed zero. Include all array elements.
+fn memory_charge (code:vec, lo, pc) effects(read)
+  if code[pc + 2] == 37
+    if pc < lo + 8 || code[pc - 8] != 1 || code[pc - 7] != code[pc - 2]; return -1; end
+    return max 16 code[pc - 6]
+  end
+  if pc < lo + 16 || code[pc - 16] != 1 || code[pc - 12] != 1; return -1; end
+  x = code[pc - 14]; y = code[pc - 10]
+  if x <= 0 || y <= 0 || x > 2147483647 || y > 2147483647; return -1; end
+  if code[pc - 15] != code[pc - 6] || code[pc - 11] != code[pc - 2]; return -1; end
+  return max 16 (x * y)
+end
+
+// Conservative write-before-read zeroing-elision pass for stack-promoted arrays.
+// Sets `out_nozero[ii] = 1` ONLY when a stack array at `ii` (size `stack_arr_sz[ii]`)
+// is immediately followed in straight-line code by a canonical single-block counted loop
+// `iv = 0; while iv < N { arr[iv] = val; iv += 1 }` that overwrites ALL `stack_arr_sz[ii]`
+// bytes before any read of `arr`, call, branch, or escape. Fail-closed (0) otherwise.
+//@memory(region)
+fn memory_initialized (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fid, stack_arr_sz:i64[], out_nozero:i64[]) -> i64 effects(read,write,alloc)
+  if fid < 0 || fid >= nf; return 0; end
+  lo = fp[fid]
+  hi = fe[fid]
+  n_insns = (hi - lo) >> 2
+  if n_insns <= 0; return 0; end
+  ar = fa[fid]
+  nl = fl[fid]
+  if nl < ar; nl = ar; end
+  if nl <= 0; return 0; end
+
+  for i in 0..n_insns; out_nozero[i] = 0; end
+
+  is_tgt = array i64 (n_insns + 1)
+  def_cnt = array i64 nl
+  gconst_ok = array i64 nl
+  gconst_val = array i64 nl
+  gconst_idx = array i64 nl
+  for ai in 0..ar; def_cnt[ai] = 1; end
+  for ii in 0..n_insns
+    pc = lo + (ii << 2)
+    op = cv[pc]; dst = cv[pc + 1]; a = cv[pc + 2]
+    if op == 26 || op == 27
+      ti = (a - lo) >> 2
+      if ti >= 0 && ti <= n_insns; is_tgt[ti] = 1; end
+    end
+    if dst >= 0 && dst < nl && ((op >= 1 && op <= 25) || (op >= 48 && op <= 52) || op == 29 || op == 31 || op == 34 || op == 35 || op == 36 || op == 37 || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || op == 53 || op == 55 || op == 56 || op == 57 || op == 60 || op == 61 || op == 62 || op == 63 || op == 64 || (op >= 65 && op <= 94))
+      def_cnt[dst] += 1
+      if op == 1; gconst_ok[dst] = 1; gconst_val[dst] = a; gconst_idx[dst] = ii; end
+    end
+  end
+  // Compute straight-line entry block `[0..entry_end)` so only unconditionally-executed
+  // entry-block constants (`def_cnt == 1` and defined before any branch/target) propagate.
+  entry_end = n_insns
+  for ii in 0..n_insns
+    if ii > 0 && is_tgt[ii] != 0
+      entry_end = ii
+      break
+    end
+    eop = cv[lo + (ii << 2)]
+    if eop == 26 || eop == 27 || eop == 30
+      entry_end = ii
+      break
+    end
+  end
+  for s in 0..nl
+    if def_cnt[s] != 1 || gconst_idx[s] >= entry_end; gconst_ok[s] = 0; end
+  end
+
+  n_elided = 0
+  loc_c_ok = array i64 nl
+  loc_c_val = array i64 nl
+  loc_c_in_body = array i64 nl
+  body_wrote = array i64 nl
+  inc_slot = array i64 nl
+  inc_step_s = array i64 nl
+  inc_step_b = array i64 nl
+  for ii in 0..n_insns
+    asz = stack_arr_sz[ii]
+    if asz <= 0; continue; end
+    arr_slot = cv[lo + (ii << 2) + 1]
+    if arr_slot < ar || arr_slot >= nl; continue; end
+    scan_i = ii + 1
+    // Follow optional immediate `OP_MOV owner, tmp` from `arr = array T N`
+    if scan_i < n_insns && is_tgt[scan_i] == 0
+      npc = lo + (scan_i << 2)
+      if cv[npc] == 2 && cv[npc + 2] == arr_slot && cv[npc + 1] >= ar && cv[npc + 1] < nl
+        arr_slot = cv[npc + 1]
+        scan_i += 1
+      end
+    end
+    // Path A (from sweat/SCOPED_SCRATCH): Straight-line full-element overwrite before any read,
+    // branch, jump target, or call (covers small fixed arrays initialized element-by-element
+    // `a[0] = ...; a[1] = ...; ...; a[N-1] = ...`, up to 64 elements).
+    for s in 0..nl
+      if gconst_ok[s] != 0 && gconst_idx[s] < ii
+        loc_c_ok[s] = 1
+        loc_c_val[s] = gconst_val[s]
+      else
+        loc_c_ok[s] = 0
+        loc_c_val[s] = 0
+      end
+    end
+    sl_i = scan_i
+    sl_es = 0
+    sl_nelem = 0
+    sl_mask = 0
+    sl_elided = 0
+    while sl_i < n_insns && is_tgt[sl_i] == 0
+      spc = lo + (sl_i << 2)
+      sop = cv[spc]; sdst = cv[spc + 1]; sa = cv[spc + 2]; sb = cv[spc + 3]
+      if sop == 1
+        if sdst == arr_slot; break; end
+        if sdst >= 0 && sdst < nl; loc_c_ok[sdst] = 1; loc_c_val[sdst] = sa; end
+      elif sop == 2
+        if sdst == arr_slot || sa == arr_slot; break; end
+        if sdst >= 0 && sdst < nl
+          if sa >= 0 && sa < nl && loc_c_ok[sa] != 0
+            loc_c_ok[sdst] = 1; loc_c_val[sdst] = loc_c_val[sa]
+          else
+            loc_c_ok[sdst] = 0
+          end
+        end
+      elif sop == 38 || sop == 40 || sop == 42
+        if sdst == arr_slot
+          if sb == arr_slot || sa < 0 || sa >= nl || loc_c_ok[sa] == 0; break; end
+          es = if sop == 38 then 8 elif sop == 42 then 4 else 1 end
+          sh = if sop == 38 then 3 elif sop == 42 then 2 else 0 end
+          if sl_es == 0
+            if (asz & (es - 1)) != 0; break; end
+            ne = asz >> sh
+            if ne < 1 || ne > 64; break; end
+            sl_es = es
+            sl_nelem = ne
+          elif sl_es != es
+            break
+          end
+          idx = loc_c_val[sa]
+          if idx < 0 || idx >= sl_nelem; break; end
+          sl_mask = sl_mask | (1 << idx)
+          full_m = if sl_nelem == 64 then (-1) else ((1 << sl_nelem) - 1) end
+          if sl_mask == full_m
+            out_nozero[ii] = 1
+            n_elided += 1
+            sl_elided = 1
+            break
+          end
+        else
+          if sa == arr_slot || sb == arr_slot; break; end
+        end
+      elif sop == 37 || sop == 39 || sop == 41
+        if sdst == arr_slot || sa == arr_slot || sb == arr_slot; break; end
+        if sdst >= 0 && sdst < nl; loc_c_ok[sdst] = 0; end
+      elif sop == 26 || sop == 27 || sop == 29 || sop == 30 || sop == 33 || sop == 35 || sop == 44 || sop == 45 || sop == 47 || sop == 53 || sop == 54 || sop == 55 || sop == 56 || sop == 57 || sop == 58 || sop == 61 || sop == 64
+        break
+      else
+        if sdst == arr_slot || sa == arr_slot || sb == arr_slot; break; end
+        if sdst >= 0 && sdst < nl; loc_c_ok[sdst] = 0; end
+      end
+      sl_i += 1
+    end
+    if sl_elided != 0; continue; end
+
+    // Path B: Require straight-line setup to canonical counted init loop `hdr` with zero reads/writes of `arr_slot`
+    for s in 0..nl
+      if gconst_ok[s] != 0 && gconst_idx[s] < ii
+        loc_c_ok[s] = 1
+        loc_c_val[s] = gconst_val[s]
+      else
+        loc_c_ok[s] = 0
+        loc_c_val[s] = 0
+      end
+    end
+    setup_ok = 1
+    while scan_i < n_insns && is_tgt[scan_i] == 0
+      spc = lo + (scan_i << 2)
+      sop = cv[spc]; sdst = cv[spc + 1]; sa = cv[spc + 2]; sb = cv[spc + 3]
+      if sop == 1
+        if sdst == arr_slot; setup_ok = 0; break; end
+        if sdst >= 0 && sdst < nl; loc_c_ok[sdst] = 1; loc_c_val[sdst] = sa; end
+      elif sop == 2
+        if sdst == arr_slot || sa == arr_slot; setup_ok = 0; break; end
+        if sdst >= 0 && sdst < nl
+          if sa >= 0 && sa < nl && loc_c_ok[sa] != 0
+            loc_c_ok[sdst] = 1; loc_c_val[sdst] = loc_c_val[sa]
+          else
+            loc_c_ok[sdst] = 0
+          end
+        end
+      elif sop == 26 || sop == 27 || sop == 29 || sop == 30 || sop == 33 || sop == 35 || sop == 44 || sop == 45 || sop == 47 || sop == 53 || sop == 54 || sop == 55 || sop == 56 || sop == 57 || sop == 58 || sop == 61 || sop == 64
+        setup_ok = 0; break
+      else
+        if sdst == arr_slot || sa == arr_slot || sb == arr_slot; setup_ok = 0; break; end
+        if sdst >= 0 && sdst < nl; loc_c_ok[sdst] = 0; end
+      end
+      scan_i += 1
+    end
+    if setup_ok == 0 || scan_i + 4 >= n_insns || is_tgt[scan_i] == 0; continue; end
+
+    // Parse loop header `hdr = scan_i`: optional OP_CONST lim, then OP_LT cond, iv, lim; OP_JZ cond, exit_pc
+    hdr = scan_i
+    hi_i = hdr
+    // Allow at most 2 OP_CONST loads at top of header (e.g. loop bound constant)
+    while hi_i < hdr + 2 && hi_i < n_insns
+      hpc = lo + (hi_i << 2)
+      if cv[hpc] == 1 && cv[hpc + 1] != arr_slot && cv[hpc + 1] >= 0 && cv[hpc + 1] < nl
+        if hi_i > hdr && is_tgt[hi_i] != 0; break; end
+        loc_c_ok[cv[hpc + 1]] = 1
+        loc_c_val[cv[hpc + 1]] = cv[hpc + 2]
+        hi_i += 1
+      else
+        break
+      end
+    end
+    if hi_i + 2 >= n_insns; continue; end
+    if hi_i > hdr && is_tgt[hi_i] != 0; continue; end
+    lt_pc = lo + (hi_i << 2)
+    jz_pc = lo + ((hi_i + 1) << 2)
+    if is_tgt[hi_i + 1] != 0; continue; end
+    if cv[lt_pc] != 10 || cv[jz_pc] != 27; continue; end
+    cond_s = cv[lt_pc + 1]
+    iv = cv[lt_pc + 2]
+    lim = cv[lt_pc + 3]
+    if cv[jz_pc + 1] != cond_s; continue; end
+    if iv < ar || iv >= nl || iv == arr_slot || lim < 0 || lim >= nl || lim == arr_slot; continue; end
+    if loc_c_ok[iv] == 0 || loc_c_val[iv] != 0; continue; end
+    if loc_c_ok[lim] == 0 || loc_c_val[lim] <= 0; continue; end
+    n_elem = loc_c_val[lim]
+    exit_idx = (cv[jz_pc + 2] - lo) >> 2
+    if exit_idx <= hi_i + 2 || exit_idx > n_insns; continue; end
+    back_idx = exit_idx - 1
+    back_pc = lo + (back_idx << 2)
+    if is_tgt[back_idx] != 0 || cv[back_pc] != 26 || ((cv[back_pc + 2] - lo) >> 2) != hdr; continue; end
+
+    // Scan loop body `(hi_i + 2) .. back_idx` for exact single full-width store `arr[iv] = v` + `iv += 1`
+    for s in 0..nl
+      inc_slot[s] = 0; inc_step_s[s] = -1; inc_step_b[s] = 0
+      loc_c_in_body[s] = 0; body_wrote[s] = 0
+    end
+    body_ok = 1
+    saw_store = 0
+    saw_inc = 0
+    store_es = 0
+    step_s = -1
+    step_b = 0
+    for bi in (hi_i + 2)..back_idx
+      if is_tgt[bi] != 0; body_ok = 0; break; end
+      bpc = lo + (bi << 2)
+      bop = cv[bpc]; bdst = cv[bpc + 1]; ba = cv[bpc + 2]; bb = cv[bpc + 3]
+      if bop == 38 || bop == 40 || bop == 42
+        if bdst == arr_slot
+          if saw_store != 0 || saw_inc != 0 || ba != iv || bb == arr_slot
+            body_ok = 0; break
+          end
+          saw_store = 1
+          store_es = if bop == 38 then 8 elif bop == 42 then 4 else 1 end
+        else
+          if ba == arr_slot || bb == arr_slot; body_ok = 0; break; end
+        end
+      elif bop == 1
+        if bdst == arr_slot || bdst == iv || bdst == lim; body_ok = 0; break; end
+        if bdst >= 0 && bdst < nl
+          loc_c_ok[bdst] = 1; loc_c_val[bdst] = ba; loc_c_in_body[bdst] = 1
+          body_wrote[bdst] = 1; inc_slot[bdst] = 0
+        end
+      elif bop == 3 && bdst == iv
+        if saw_store == 0 || saw_inc != 0; body_ok = 0; break; end
+        ok_inc = 0
+        if ba == iv && bb >= 0 && bb < nl && loc_c_ok[bb] != 0 && loc_c_val[bb] == 1
+          ok_inc = 1; step_s = bb; step_b = loc_c_in_body[bb]
+        elif bb == iv && ba >= 0 && ba < nl && loc_c_ok[ba] != 0 && loc_c_val[ba] == 1
+          ok_inc = 1; step_s = ba; step_b = loc_c_in_body[ba]
+        end
+        if ok_inc == 0; body_ok = 0; break; end
+        saw_inc = 1
+      elif bop == 3
+        if bdst == arr_slot || bdst == lim || ba == arr_slot || bb == arr_slot; body_ok = 0; break; end
+        if bdst >= 0 && bdst < nl
+          loc_c_ok[bdst] = 0; loc_c_in_body[bdst] = 0; body_wrote[bdst] = 1
+          ok_is = 0; iss = -1; isb = 0
+          if saw_inc == 0
+            if ba == iv && bb >= 0 && bb < nl && loc_c_ok[bb] != 0 && loc_c_val[bb] == 1
+              ok_is = 1; iss = bb; isb = loc_c_in_body[bb]
+            elif bb == iv && ba >= 0 && ba < nl && loc_c_ok[ba] != 0 && loc_c_val[ba] == 1
+              ok_is = 1; iss = ba; isb = loc_c_in_body[ba]
+            end
+          end
+          inc_slot[bdst] = ok_is; inc_step_s[bdst] = iss; inc_step_b[bdst] = isb
+        end
+      elif bop == 2 && bdst == iv
+        if saw_store == 0 || saw_inc != 0 || ba < 0 || ba >= nl || inc_slot[ba] == 0; body_ok = 0; break; end
+        saw_inc = 1; step_s = inc_step_s[ba]; step_b = inc_step_b[ba]
+      elif bop == 6 || bop == 7 || bop == 26 || bop == 27 || bop == 29 || bop == 30 || bop == 33 || bop == 35 || bop == 37 || bop == 39 || bop == 41 || bop == 43 || bop == 44 || bop == 45 || bop == 47 || bop == 53 || bop == 54 || bop == 55 || bop == 56 || bop == 57 || bop == 58 || bop == 61 || bop == 64
+        // Fail closed on any branch, call, builtin, or memory read in the init loop (except pure array reads of OTHER arrays)
+        if (bop == 37 || bop == 39 || bop == 41) && bdst != arr_slot && ba != arr_slot && bb != arr_slot && bdst != iv && bdst != lim
+          if bdst >= 0 && bdst < nl; loc_c_ok[bdst] = 0; loc_c_in_body[bdst] = 0; body_wrote[bdst] = 1; inc_slot[bdst] = 0; end
+        else
+          body_ok = 0; break
+        end
+      else
+        if bdst == arr_slot || bdst == iv || bdst == lim || ba == arr_slot || bb == arr_slot
+          body_ok = 0; break
+        end
+        if bdst >= 0 && bdst < nl; loc_c_ok[bdst] = 0; loc_c_in_body[bdst] = 0; body_wrote[bdst] = 1; inc_slot[bdst] = 0; end
+      end
+    end
+    step_inv = if step_b != 0 || (step_s >= 0 && body_wrote[step_s] == 0) then 1 else 0 end
+    if body_ok != 0 && saw_store != 0 && saw_inc != 0 && step_inv != 0 && (n_elem * store_es) == asz
+      out_nozero[ii] = 1
+      n_elided += 1
+    end
+  end
+  return n_elided
+end
+
+// Follow reference-valued fields, container elements and typed pointer
+// offsets. A scalar load remains an independent copy.
+fn memory_family (edges:vec, lo, hi, aliases:i64[], nl, owner, workspace:i64[]) -> i64[] effects(read,write,alloc)
+  if edges == 0 || edges.len == 0; return aliases; end
+  left = 0; right = edges.len / 3
+  while left < right
+    mid = (left + right) >> 1
+    if edges[mid * 3] < lo; left = mid + 1; else; right = mid; end
+  end
+  start = left * 3
+  if start >= edges.len || edges[start] >= hi; return aliases; end
+  // Most scalar arguments have no projections. Keep the original partition
+  // until the first field, view or pointer needs a distinct family.
+  pos = start
+  while pos < edges.len && edges[pos] < hi
+    from = edges[pos + 1]
+    if from < nl && aliases[from] == owner; break; end
+    pos += 3
+  end
+  if pos >= edges.len || edges[pos] >= hi; return aliases; end
+  roots = if workspace == 0 then (array i64 (nl + 1)) else workspace end
+  for i in 0..nl; roots[i] = aliases[i]; end
+  changed = 1
+  while changed != 0
+    changed = 0; at = start
+    while at < edges.len && edges[at] < hi
+      src = edges[at + 1]; dst = edges[at + 2]
+      if src < nl && dst < nl && roots[aliases[src]] == owner && roots[aliases[dst]] != owner
+        roots[aliases[dst]] = owner
+        changed = 1
+      end
+      at += 3
+    end
+  end
+  for i in 0..nl; roots[i] = roots[aliases[i]]; end
+  return roots
+end
+
+fn memory_published (code:vec, start, stop, root:i64[], key) effects(read)
+  pc = start
+  while pc < stop
+    op = code[pc]
+    if op == 44 || op == 38 || op == 40 || op == 42 || op == 35 || op == 54 || op == 58
+      if root[code[pc + 3]] == key; return 1; end
+    elif op == 32 && root[code[pc + 2]] == key; return 1
+    elif op == 45
+      bid = code[pc + 2]
+      if bid == 14 || bid == 15 || bid == 207 || bid == 22 || bid == 36
+        value = memory_arg code start pc (if bid == 15 then 1 elif bid == 22 then 3 else 2 end)
+        if value >= 0 && root[value] == key; return 1; end
+      end
+    end
+    pc += 4
+  end
+  return 0
+end
+
+// The frontend can append an implicit return after an explicit return.
+// Only a real path from entry can publish a loan.
+fn memory_reachable (code:vec, lo, hi, wanted) effects(read,write,alloc)
+  seen = array i64 ((hi - lo) >> 2)
+  todo = vec_new 8
+  vec_push todo lo
+  while todo.len != 0
+    pc = vec_pop todo
+    while pc >= lo && pc < hi && seen[(pc - lo) >> 2] == 0
+      if pc == wanted; return 1; end
+      seen[(pc - lo) >> 2] = 1
+      op = code[pc]
+      if op == 30; break; end
+      if op == 27; vec_push todo code[pc + 2]; end
+      pc = if op == 26 then code[pc + 2] else pc + 4 end
+    end
+  end
+  return 0
+end

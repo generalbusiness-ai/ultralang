@@ -1,0 +1,124 @@
+use compiler/ir
+use std/scratch
+
+fn memory_error (src:str) -> bytes effects(io)
+  u = ultra_new
+  if (ultra_compile u src.ptr src.len) != 0; return fmt "compiled"; end
+  return u.err_buf
+end
+
+fn memory_reject (src:str, expected:str) effects(io)
+  err:bytes = memory_error src
+  if (mem_find err expected) < 0; println "unexpected result: {err}"; end
+  assert ((mem_find err expected) >= 0)
+end
+
+test memory_shared_exclusive_and_growth
+  memory_reject "@memory(borrow x)\nfn f (x:bytes) effects(write)\n  a = x\n  a[0] = 4\n  return 1\nend\n" "loan rights"
+  memory_reject "@memory(mut x)\nfn f (x:bytes) effects(alloc)\n  bytes_push_u8 x 4\n  return 1\nend\n" "loan rights"
+  assert_eq (memory_error "@memory(grow x)\nfn f (x:bytes) effects(alloc)\n  bytes_push_u8 x 4\n  return x.len\nend\n") "compiled"
+  memory_reject "@memory(borrow x, mut y)\nfn f (x:bytes,y:bytes) effects(write)\n  y[0] = x[0]\n  return 1\nend\nfn main () effects(alloc)\n  b = bytes_new\n  a = b\n  return f b a\nend\n" "conflicting arguments"
+  memory_reject "@memory(borrow x)\nfn f (x:bytes) -> bytes effects(pure)\n  return x\nend\n" "loan escapes"
+end
+
+test memory_declarations_fail_closed
+  memory_reject "@memory(borrow xx)\nfn f (x:bytes) effects(pure)\n  1\n" "unknown"
+  memory_reject "@memory(mut x, borrow x)\nfn f (x:bytes) effects(pure)\n  1\n" "conflicting"
+  memory_reject "@memory(view x)\nfn f (x:bytes) effects(pure)\n  1\n" "matching borrow"
+  memory_reject "@memory(heap 0, heap 0)\nfn f () effects(pure)\n  1\n" "duplicate"
+  memory_reject "@memory(region)\n" "immediately precede"
+  memory_reject "//@memory(borrow x)\nfn f (x:bytes) effects(write)\n  bytes_clear x\n  return 1\n" "loan rights"
+end
+
+test memory_move_across_paths
+  prefix = "@memory(own x)\nfn take (x:bytes) effects(read)\n  return x.len\nend\nfn body (b:bytes, flag) effects(alloc)\n"
+  memory_reject (fmt "{prefix}  other = b\n  take b\n  return other.len\nend\n") "use after move"
+  memory_reject (fmt "{prefix}  if flag; take b; end\n  return b.len\nend\n") "use after move"
+  memory_reject (fmt "{prefix}  while flag; take b; end\n  return 1\nend\n") "use after move"
+  assert_eq (memory_error (fmt "{prefix}  take b\n  b = bytes_new\n  return b.len\nend\n")) "compiled"
+end
+
+test memory_checked_storage_limits
+  assert_eq (memory_error "@memory(heap 0, stack 64)\nfn f (x) effects(alloc)\n  b = stack_array i64 8\n  b[0] = x\n  return b[0]\nend\n") "compiled"
+  memory_reject "@memory(stack 63)\nfn f (x) effects(alloc)\n  b = stack_array i64 8\n  b[0] = x\n  return b[0]\nend\n" "stack array budget"
+  memory_reject "@memory(heap 0)\nfn f () -> bytes effects(alloc)\n  return bytes_new\nend\n" "noalloc"
+  memory_reject "@memory(region)\nfn f () -> bytes effects(alloc)\n  return bytes_new\nend\n" "reclaim"
+  memory_reject "@memory(heap 31)\nfn f () effects(alloc)\n  return buf_alloc 32\nend\n" "heap budget"
+  assert_eq (memory_error "@memory(heap 32)\nfn f () effects(alloc)\n  return buf_alloc 32\nend\n") "compiled"
+  memory_reject "@memory(heap 128)\nfn f (n) effects(alloc)\n  return buf_alloc n\nend\n" "heap budget"
+end
+
+test memory_no_uninitialized_read
+  src = "@memory(uninit)\nfn init (i) effects(alloc)\n  buf = array i64 2\n"
+  memory_reject (fmt "{src}  buf[0] = 42\n  return buf[i]\nend\n") "uninit"
+  memory_reject (fmt "{src}  buf[0] = buf[1]\n  buf[1] = 1\n  return buf[i]\nend\n") "uninit"
+  assert_eq (memory_error (fmt "{src}  buf[0] = 10\n  buf[1] = 20\n  return buf[i]\nend\n")) "compiled"
+end
+
+test memory_swap_is_atomic_and_rollback_restores_contract
+  u = ultra_new
+  a = "@memory(borrow b, stack 32)\nfn f (b:bytes) effects(read)\n  return b.len\nend\n"
+  good = "@memory(borrow b, stack 16)\nfn f (b:bytes) effects(read)\n  return b.len + 1\nend\n"
+  bad = "@memory(own b, stack 16)\nfn f (b:bytes) effects(read)\n  return b.len + 2\nend\n"
+  assert (ultra_compile u a.ptr a.len)
+  x = fmt "abc"
+  assert_eq (ultra_call1 u "f" 1 x) 3
+  assert (ultra_swap u good.ptr good.len)
+  before = ultra_epoch u
+  assert_eq (ultra_swap u bad.ptr bad.len) 0
+  assert_eq (ultra_swap u a.ptr a.len) 0
+  assert_eq (ultra_epoch u) before
+  assert_eq (ultra_call1 u "f" 1 x) 4
+  assert (ultra_rollback u)
+  assert_eq (ultra_call1 u "f" 1 x) 3
+  assert (ultra_swap u a.ptr a.len)
+end
+
+test memory_region_reuse_bounds_and_zeroes
+  r = word_region 8
+  assert (region_begin r 8)
+  a = region_take r 5
+  a[0] = 99
+  assert_eq (region_take r 4) 0
+  assert_eq r.used 5
+  assert_eq (region_begin r 9) 0
+  assert_eq r.used 5
+  assert (region_begin r 3)
+  b = region_take r 3
+  assert_eq b[0] 0
+  assert_eq (region_take r 1) 0
+  assert_eq r.peak 8
+end
+
+test memory_nested_aliases_and_offsets
+  memory_reject "@memory(borrow b)\nfn corrupt (b:bytes, other:bytes) effects(write)\n  other[0] = 7\n  return b[0]\nend\nfn main () effects(alloc)\n  b = fmt \"x\"\n  return corrupt b b\nend\n" "conflicting arguments"
+  memory_reject "struct Box (data:bytes)\n@memory(own src)\nfn consume (src:bytes) effects(read)\n  return src.len\nend\nfn main () effects(alloc)\n  b = fmt \"x\"\n  obj = alloc Box\n  obj.data = b\n  consume b\n  return obj.data.len\nend\n" "published alias"
+  memory_reject "struct Box (data:bytes)\n@memory(borrow obj)\nfn corrupt (obj:Box) effects(write)\n  b = obj.data\n  b[0] = 7\n  return 1\nend\nfn main () effects(alloc)\n  obj = alloc Box\n  obj.data = fmt \"x\"\n  return corrupt obj\nend\n" "loan rights"
+  memory_reject "@memory(borrow b)\nfn corrupt (b:bytes) effects(write)\n  p = ptr_cast(u8, b.ptr)\n  q = ptr_add p 1\n  q[0] = 7\n  return b[1]\nend\nfn main () effects(alloc)\n  b = fmt \"xy\"\n  return corrupt b\nend\n" "shared loan"
+  memory_reject "struct Window (data:bytes)\n@memory(borrow b, view b)\nfn window (b:bytes) -> Window effects(alloc)\n  w = alloc Window\n  w.data = b\n  return w\nend\nfn main () effects(alloc)\n  b = fmt \"xy\"\n  w = window b\n  extracted = w.data\n  bytes_clear b\n  return extracted.len\nend\n" "source may change"
+end
+
+test memory_allocation_domains_refine_permissions
+  assert_eq (memory_error "fn f (x) effects(alloc(stack))\n  v = stack_array i64 2\n  v[1] = x\n  return v[1]\nend\n") "compiled"
+  assert_eq (memory_error "fn f () -> bytes effects(alloc(persistent))\n  return bytes_new\nend\n") "compiled"
+  memory_reject "fn f () -> bytes effects(alloc(scratch))\n  return bytes_new\nend\n" "reclaim"
+  memory_reject "fn f () -> bytes effects(alloc(stack))\n  return bytes_new\nend\n" "noalloc"
+  memory_reject "fn f () effects(alloc(unknown))\n  return 0\nend\n" "expected alloc"
+end
+
+test memory_nested_view_and_field_exclusivity
+  memory_reject "@memory(borrow b, view b)\nfn alias (b:bytes) -> bytes effects(pure)\n  return b\nend\nfn main () effects(alloc)\n  b = fmt \"x\"\n  p = alias b\n  q = alias p\n  bytes_clear b\n  return q.len\nend\n" "source may change"
+  memory_reject "struct Box (data:bytes)\n@memory(borrow box, mut b)\nfn corrupt (box:Box,b:bytes) effects(write)\n  b[0] = 9\n  return box.data[0]\nend\nfn main () effects(alloc)\n  o = alloc Box\n  o.data = fmt \"x\"\n  return corrupt o o.data\nend\n" "conflicting arguments"
+  assert_eq (word_region 268435456) 0
+end
+
+test memory_effect_report_keeps_refinements
+  src = "@memory(borrow input, stack 16)\nfn measure (input:bytes) effects(read)\n  return input.len\nend\n"
+  out = bytes_new 128
+  assert (ultra_effect_report (ultra_new) src.ptr src.len out)
+  assert ((mem_find out "@memory(borrow v0, stack 16)") >= 0)
+end
+
+test memory_loan_cannot_escape_through_a_fiber_loop
+  memory_reject "fiber clobber (b:bytes) -> i64 effects(write)\n  bytes_clear b\n  yield 1\nend\n@memory(borrow b)\nfn leak (b:bytes) effects(write)\n  for i in clobber(b); end\n  return b.len\nend\n" "unchecked fiber"
+end

@@ -48,7 +48,7 @@ The script uses the repository's [macOS sandbox](../bench/macos.sh). [Oracle.lea
 * Redis covers all 8,224 tuples in the declared register ranges, including unreachable inputs, and all nine actions.
 * Stock covers all 21 reachable tuples with six FILL arguments and SELL.
 * The direct-call matrix crosses nine caller clauses with nine callee clauses. Two distinct user effects test nominal separation.
-* Small compiled cases exercise both directions of enum conversion and an actual ULIV rejection, accepted migration and rollback. Rejection and rollback compare checkpoint bytes as well.
+* Small compiled cases exercise both directions of enum conversion, the payload of an `Option`, distinct discriminants and an actual ULIV rejection, accepted migration and rollback. Rejection and rollback compare checkpoint bytes as well.
 
 The comparison retains its raw files in the requested directory. It tests concrete observations. It does not establish parsing, code generation or runtime equivalence for arbitrary programs. The documented counterexamples [#176](https://github.com/leostera/ultralang/issues/176), [#177](https://github.com/leostera/ultralang/issues/177) and [#178](https://github.com/leostera/ultralang/issues/178) are separate from the passing comparisons. Their Lean witnesses remain useful after native fixes.
 

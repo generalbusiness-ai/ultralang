@@ -193,7 +193,7 @@ end
 enum OptBytes (Empty, Present(bytes))
 enum ScalarBox { Int8(u8), Float(f64) }
 
-comptime assert size_of(OptBytes) == 16
+comptime assert size_of(OptBytes) == 8
 comptime assert size_of(ScalarBox) == 16
 
 fn nested_shadow_test (a: JVal, b: JVal) -> i64 effects(read)
@@ -318,7 +318,7 @@ test payload_enum_print_layout_and_niche_hook
   out = bytes_new 512
   ok = ultra_print_layout u 0 0 out
   assert_eq ok 1
-  assert ((mem_find (bytes_as_ptr out) out.len "layout enum OptH (payload, size=16, align=8, max_slots=1, niche_eligible=nonnull)" 81) >= 0)
+  assert ((mem_find (bytes_as_ptr out) out.len "layout enum OptH (payload, size=8, align=8, max_slots=1, direct)" 64) >= 0)
   assert ((mem_find (bytes_as_ptr out) out.len "layout enum PairE (payload, size=24, align=8, max_slots=2)" 58) >= 0)
   // Filtered layout lookup by enum name
   filt = bytes_new 256
@@ -416,8 +416,8 @@ test payload_enum_negative_compile_errors
   bytes_clear n; bytes_push n "unknown type 'NoSuchType'"
   _assert_pe_err s n
 
-  // 17. Effect enforcement: constructing payload enum in `effects(pure)` fails closed
-  bytes_clear s; bytes_push s "enum E\n  N(x: i64)\nend\nfn f () -> E effects(pure)\n  return E.N(1)\nend\n"
+  // 17. A boxed pair still allocates. The single-field wrapper is covered below.
+  bytes_clear s; bytes_push s "enum E\n  N(x: i64, y: i64)\nend\nfn f () -> E effects(pure)\n  return E.N(1, 2)\nend\n"
   bytes_clear n; bytes_push n "effect contract violated"
   _assert_pe_err s n
 
@@ -425,4 +425,119 @@ test payload_enum_negative_compile_errors
   bytes_clear s; bytes_push s "union C Reg\n  a: u64\nend\nfn main () effects(pure)\n  return 0\n"
   bytes_clear n; bytes_push n "use 'struct(union) C Name'"
   _assert_pe_err s n
+end
+
+// A sparse tag is a source value. Its position in the declaration is private
+// to the implementation, including for the field carried without a box.
+enum Reading<T>
+  Pending = -17
+  Ready(T) = 75
+  Lost = 3
+end
+
+enum FrameId (At(i64))
+enum Cursor (Missing, Point(ptr? u8))
+
+fn reading_for (which, b:bytes) -> Reading<bytes> effects(read)
+  if which == 0; return Reading.Pending; end
+  if which == 1; return Reading.Ready(b); end
+  return Reading.Lost
+end
+
+fn reading_value (r:Reading<bytes>) effects(read)
+  match r
+    Pending => -1
+    Ready(b) => b.len
+    Lost => -2
+  end
+end
+
+fn cursor_for (p:ptr? u8) -> Cursor effects(pure)
+  return Cursor.Point(p)
+end
+
+fn frame_id (n) -> FrameId effects(pure)
+  return FrameId.At(n)
+end
+
+test unboxed_wrappers_and_unit_cases
+  assert_eq (size_of Reading<bytes>) 8
+  assert_eq (size_of Reading<i64>) 16
+  assert_eq (size_of FrameId) 8
+  assert_eq (size_of Cursor) 8
+  b = fmt "12345"
+  assert_eq (reading_value (reading_for 0 b)) -1
+  assert_eq (reading_value (reading_for 1 b)) 5
+  assert_eq (reading_value (reading_for 2 b)) -2
+  r = reading_for 1 b
+  if r is Ready(buf)
+    bytes_push buf "6"
+  else
+    assert 0
+  end
+  assert_eq b.len 6
+  p:ptr? u8 = 0
+  cur = cursor_for p
+  assert (cur is Point(_))
+  match cur
+    Missing => assert 0
+    Point(raw) => assert (raw == 0)
+  end
+  match frame_id (-93)
+    At(n) => assert_eq n (-93)
+  end
+end
+
+test empty_cases_have_constant_storage
+  src = bytes_new 256
+  bytes_push src "enum E (Zero, One(i64), Pair(i64, i64))\n"
+  bytes_push src "fn empty () -> E effects(read)\n  return E.Zero\nend\n"
+  bytes_push src "fn run () effects(read)\n  match empty\n    Zero => 9\n    One(_) | Pair(_, _) => 0\n  end\nend\n"
+  u = ultra_new
+  assert_eq (ultra_compile u (bytes_as_ptr src) src.len) 1
+  assert_eq (ultra_call0 u "run" 3) 9
+  code:vec = u.code
+  pc = 0
+  while pc < code.len
+    assert !(code[pc] == 45 && code[pc + 2] == 37)
+    pc += 4
+  end
+end
+
+// '?' propagates the same empty case between a directly stored reference
+// and a boxed integer in either direction.
+fn maybe_length (item:Option<bytes>) -> Option<i64> effects(alloc)
+  b = item?
+  return Option<i64>.Some(b.len)
+end
+
+fn maybe_buffer (item:Option<i64>, b:bytes) -> Option<bytes> effects(read)
+  _ = item?
+  return Option<bytes>.Some(b)
+end
+
+fn checked_length (item:Option<bytes>, log:vec) -> Result<i64, str> effects(alloc)
+  errdefer vec_push log 1
+  if item is Some(b); return Result<i64, str>.Ok(b.len); end
+  Result<i64, str>.Err("missing")
+end
+
+test absent_values_cross_specializations
+  b = fmt "123"
+  absent = Option<bytes>.None
+  present = Option<bytes>.Some(b)
+  assert_eq (maybe_length absent).unwrap_or(9) 9
+  assert_eq (maybe_length present).unwrap_or(9) 3
+  assert (maybe_buffer(maybe_length(absent), b) is None)
+  assert_eq maybe_buffer(maybe_length(present), b).unwrap_or("unknown") "123"
+  nested:Option<Option<str>> = Some(None)
+  match nested
+    Some(inner) => assert inner.is_none()
+    None => assert 0
+  end
+  log = vec_new
+  assert_eq checked_length(present, log).unwrap_or(-1) 3
+  assert_eq log.len 0
+  assert checked_length(absent, log).is_err()
+  assert_eq log.len 1
 end
