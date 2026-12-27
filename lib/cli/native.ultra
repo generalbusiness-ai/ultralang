@@ -39,9 +39,9 @@ use fmt
 struct NativeCliCommand
   kind: i64
   source_path: bytes
-  output_path: i64
-  lib_dir: i64
-  temp_dir: i64
+  output_path: bytes
+  lib_dir: bytes
+  temp_dir: bytes
   argv_start: i64
   target:i64
   bench_iterations:i64
@@ -66,7 +66,7 @@ struct NativeCliCommand
   wasm_min_pages:i64
   wasm_max_pages:i64
   wasm_ptr_i32:i64
-  cache_dir:i64
+  cache_dir:bytes
   pkg_offline:i64
   pkg_frozen:i64
   pkg_vendor:i64
@@ -77,6 +77,13 @@ struct NativeCliCommand
   prove:i64
   prove_solver:bytes
   emit_smt2:bytes
+end
+
+// A program that a command compiles. With @target in the source, the targets of a command can need different ones.
+struct _Program
+  loader: UltracLoader
+  checked: i64
+  unit: UltraEnv
 end
 
 fn _command_error () effects(read,io)
@@ -93,9 +100,18 @@ fn _usage_hint () effects(read,io)
   io_write 2 "' for options and examples.\n"
 end
 
-fn native_cli_loader_error (loader:UltracLoader) effects(read,io,trap)
+// An error of a program that is not the same for all targets comes after the targets that get it.
+fn _name_targets (loader:UltracLoader) effects(read,alloc,io)
+  if loader.varies == 0; return 0; end
+  _command_error
+  io_write 2 (fmt "for {loader.target}:\n")
+  return 0
+end
+
+fn native_cli_loader_error (loader:UltracLoader) effects(read,alloc,io,trap)
   error:bytes = loader.err_buf
   code = if loader.err_code >= 2 then loader.err_code else 1 end
+  _name_targets loader
   _command_error
   io_write 2 (bytes_as_ptr error) error.len
   io_write 2 "\n"
@@ -783,6 +799,7 @@ fn _native_cli_coverage (loader:UltracLoader, merged:bytes, report) -> UltraChec
   coverage:NativeModelCoverage = native_model_coverage loader graph
   if coverage.accepted == 0
     if !report; return 0; end
+    _name_targets loader
     if graph.status == -1
       io_write 2 "ultra: model-check error: "
       io_write 2 (native_model_error loader graph.err_buf)
@@ -832,12 +849,14 @@ end
 fn native_cli_verify_graph_ex (loader:UltracLoader, u:UltraEnv, checker:UltraChecker, max_states, max_cap, max_param_domain, strict_exhaustive) -> UltraChecker effects(read,write,alloc,io,trap)
   merged:bytes = loader.merged
   compiled = ultra_compile u (bytes_as_ptr merged) merged.len
-  _native_cli_require_compiled u compiled
+  _native_cli_require_compiled loader u compiled
   return _native_cli_model loader checker max_states max_cap max_param_domain strict_exhaustive 1
 end
 
-fn _native_cli_require_compiled (u:UltraEnv, compiled) effects(read,write,alloc,io,trap)
+fn _native_cli_require_compiled (loader:UltracLoader, u:UltraEnv, compiled) effects(read,write,alloc,io,trap)
   if compiled != 1
+    _name_targets loader
+    select_explain u.err_buf loader.others
     if (ultra_legacy_ptr_count u) == 0
       io_write 2 "ultra: compile error: "
     end
@@ -859,6 +878,7 @@ fn _native_cli_model (loader:UltracLoader, checker:UltraChecker, max_states, max
   result = checker_run checker ms
   if !diagnose && result != 1; return 0; end
   detail = bytes_new 256
+  if result != 1; _name_targets loader; end
   if result == -1
     checker_err checker detail
     io_write 2 "ultra: model-check error: "
@@ -881,6 +901,7 @@ fn _native_cli_model (loader:UltracLoader, checker:UltraChecker, max_states, max
   end
   if strict_exhaustive != 0 && (checker_exhaustive checker) == 0
     if !diagnose; return 0; end
+    _name_targets loader
     report = bytes_new 192
     fmt_into report "ultra: model check was not exhaustive (states:{} exhaustive:false; increase --max-states/--max-cap/--max-param-domain)\n" (checker_states checker)
     io_write 2 (bytes_as_ptr report) report.len
@@ -920,7 +941,7 @@ fn _native_cli_parallel_build (loader:UltracLoader, u:UltraEnv, cmd:NativeCliCom
   if worker <= 0 || (thread_join worker) != 1
     checker = _native_cli_coverage loader merged 1
   end
-  _native_cli_require_compiled u compiled
+  _native_cli_require_compiled loader u compiled
   if checker != 0
     _native_cli_model loader checker cmd.max_states cmd.max_cap cmd.max_param_domain cmd.strict_exhaustive 1
   end
@@ -963,15 +984,18 @@ fn native_model_summary (checker:UltraChecker) -> bytes effects(alloc,trap)
   end
   return out
 
-fn native_cli_report_check (u:UltraEnv, checker:UltraChecker, summary, source:bytes) effects(read,write,alloc,io,trap)
+fn native_cli_report_check (loader:UltracLoader, u:UltraEnv, checker:UltraChecker, summary, source:bytes) effects(read,write,alloc,io,trap)
   report = bytes_new 160
   ex = if (checker_exhaustive checker) != 0 then "true" else "false" end
   if summary != 0
     hh:bytes = ultra_hash u
-    fmt_into3 report "OK hash:{b} states:{} exhaustive:{s}\n" hh (checker_states checker) ex
+    fmt_into3 report "OK hash:{b} states:{} exhaustive:{s}" hh (checker_states checker) ex
+    if loader.varies != 0; bytes_push report (fmt " targets:{loader.target}"); end
+    bytes_push_u8 report 10
   else
     bytes_push report "Checked  "
     bytes_push report source
+    if loader.varies != 0; bytes_push report (fmt " for {loader.target}"); end
     bytes_push_u8 report 10
     if (native_cli_has_model_declarations checker) || !(checker_exhaustive checker)
       bytes_push report (native_model_summary checker)
@@ -1021,7 +1045,7 @@ fn native_cli_write_image (exe:bytes, output:bytes) effects(read,write,alloc,io,
   return 0
 end
 
-fn native_cli_build_wasm_ex (u:UltraEnv, output:bytes, target, profile_id, strip_capsule, wopts:WasmEmitOpts, receipt:bytes) effects(read,write,alloc,io,state,trap)
+fn native_cli_build_wasm_ex (units:Vec<UltraEnv>, output:bytes, target, profile_id, strip_capsule, wopts:WasmEmitOpts, receipt:bytes) effects(read,write,alloc,io,state,trap)
   paths = vec_new<bytes> 10
   images = vec_new<bytes> 10
   first = if target == 10 then 0 else target end
@@ -1040,8 +1064,15 @@ fn native_cli_build_wasm_ex (u:UltraEnv, output:bytes, target, profile_id, strip
   end
   for id in first..last
     image:bytes = 0
+    u = units[id]
     if (native_image_target) == 0 && target == 0
       image = ultra_emit_arm64_jobs u 0 0 profile_id
+    elif id == 2
+      // Each slice of a universal binary has the program of its own target.
+      arm = native_target_emit_wasm_ex units[0] 0 profile_id strip_capsule wopts
+      intel = native_target_emit_wasm_ex units[1] 1 profile_id strip_capsule wopts
+      if arm != 0 && intel != 0; image = fat_macho_build arm intel; end
+      u = if arm == 0 then units[0] else units[1] end
     else
       image = native_target_emit_wasm_ex u id profile_id strip_capsule wopts
     end
@@ -1063,18 +1094,6 @@ fn native_cli_build_wasm_ex (u:UltraEnv, output:bytes, target, profile_id, strip
     end
   end
   return 0
-end
-
-fn native_cli_build_profile_ex (u:UltraEnv, output:bytes, target, profile_id, strip_capsule) effects(read,write,alloc,io,state,trap)
-  return native_cli_build_wasm_ex u output target profile_id strip_capsule 0 0
-end
-
-fn native_cli_build_profile (u:UltraEnv, output:bytes, target, profile_id) effects(read,write,alloc,io,state,trap)
-  return native_cli_build_profile_ex u output target profile_id 0
-end
-
-fn native_cli_build (u:UltraEnv, output:bytes, target) effects(read,write,alloc,io,state,trap)
-  return native_cli_build_profile u output target (TD_PROF_DEFAULT)
 end
 
 fn native_cli_run (u:UltraEnv, argv_start, iterations, compile_ns, temp_dir:bytes) effects(read,write,alloc,io,trap)
@@ -1245,6 +1264,10 @@ fn native_cli_test () effects(read,write,alloc,io,trap)
     loader:UltracLoader = uc_loader_new (bytes_as_ptr lib_dir) lib_dir.len
     tcd:bytes = options.cache_dir
     uc_loader_set_pkg_opts loader (bytes_as_ptr tcd) tcd.len options.pkg_offline options.pkg_frozen options.pkg_vendor
+    if options.target >= 0
+      name = native_target_name options.target
+      uc_loader_set_target loader name.ptr name.len
+    end
     project = bytes_new 4096
     if (native_test_load_target loader label project) == 0
       io_write 2 "ERR load `"
@@ -1257,6 +1280,7 @@ fn native_cli_test () effects(read,write,alloc,io,trap)
     end
     catalog:NativeTestCatalog = native_test_catalog loader label options.filter
     if catalog.status != 0
+      select_explain catalog.diagnostic loader.others
       io_write 2 "ERR test `"
       io_write 2 label
       io_write 2 "`: "
@@ -1326,6 +1350,8 @@ fn native_cli_effects () effects(read,write,alloc,io,trap)
   msrc:bytes = loader.merged
   effects = bytes_new 1024
   if (ultra_effect_report u (bytes_as_ptr msrc) msrc.len effects) == 0
+    _name_targets loader
+    select_explain u.err_buf loader.others
     io_write 2 "ultra: compile error: "
     io_write 2 (ultra_err_ptr u) (ultra_err_len u)
     io_write 2 "\n"
@@ -1351,6 +1377,7 @@ fn native_cli_live () effects(read,write,alloc,io,trap)
       diagnostic:bytes = loader.err_buf
       native_cli_operation_error (bytes_as_ptr diagnostic) diagnostic.len
     end
+    if loader.varies != 0; return native_live_error "a live program can't use @target" 32; end
     program:UltraEnv = ultra_new
     merged:bytes = loader.merged
     checker = native_cli_require_model_coverage loader merged source
@@ -1361,6 +1388,227 @@ fn native_cli_live () effects(read,write,alloc,io,trap)
     source = merged
   end
   return native_live_execute options checker source
+end
+
+// The files of the program for a target: -1 is the host and -2 is C. A universal binary asks for the declarations of
+// each of its two slices.
+fn _native_cli_load (cmd:NativeCliCommand, target) -> UltracLoader effects(read,write,alloc,io,trap)
+  loader = uc_loader_new cmd.lib_dir.ptr cmd.lib_dir.len
+  uc_loader_set_pkg_opts loader cmd.cache_dir.ptr cmd.cache_dir.len cmd.pkg_offline cmd.pkg_frozen cmd.pkg_vendor
+  if target >= 0
+    output = native_target_name (if cmd.target == 2 then 2 else target end)
+    uc_loader_set_target loader output.ptr output.len
+    uc_loader_select loader (native_target_name target)
+  elif target == -2
+    uc_loader_select loader (fmt "c99")
+  end
+  if !(uc_load_target loader cmd.source_path.ptr cmd.source_path.len (bytes_new)); native_cli_loader_error loader; end
+  return loader
+end
+
+// The programs for these targets, one for each. Targets that get the same text share a program; only an @target or a
+// package for some targets makes a difference.
+fn _native_cli_programs (cmd:NativeCliCommand, targets:Vec<i64>) -> Vec<_Program> effects(read,write,alloc,io,trap)
+  out = vec_new<_Program>
+  for target in targets
+    if out.len > 0 && !(out[0].loader.varies | out[0].loader.limited); vec_push out out[0]; continue; end
+    program = alloc _Program
+    program.loader = _native_cli_load cmd target
+    for other in out
+      if other.loader.merged == program.loader.merged
+        bytes_push other.loader.target ", "
+        bytes_push other.loader.target program.loader.target
+        program = other
+        break
+      end
+    end
+    vec_push out program
+  end
+  return out
+end
+
+// Compiles and verifies the program for a target, and prints what the command asks about it. Ends with an error when
+// something is wrong.
+fn _native_cli_checked (cmd:NativeCliCommand, loader:UltracLoader, target) -> UltraEnv effects(read,write,alloc,io,state,trap)
+  kind = cmd.kind
+  if kind == 1 && (cmd.prove != 0 || cmd.emit_smt2.len > 0)
+    merged_p:bytes = loader.merged
+    if cmd.emit_smt2.len > 0
+      smt = bytes_new 4096
+      perr = bytes_new 128
+      if (checker_prove_emit_smt2 merged_p smt perr) == 0
+        io_write 2 "ultra: prove error: "
+        io_write 2 (bytes_as_ptr perr) perr.len
+        io_write 2 "\n"
+        exit 1
+      end
+      es_out:bytes = cmd.emit_smt2
+      if (file_write (bytes_as_ptr es_out) es_out.len (bytes_as_ptr smt) smt.len) != 0
+        native_cli_operation_error "cannot write --emit-smt2 file" 29
+      end
+      if cmd.prove == 0
+        ebuf = bytes_new 128
+        fmt_into2 ebuf "emitted {} bytes to {b}\n" smt.len es_out
+        io_write 1 (bytes_as_ptr ebuf) ebuf.len
+        return 0
+      end
+    end
+    solver_p:bytes = cmd.prove_solver
+    if solver_p.len == 0
+      bytes_push solver_p "z3"
+    end
+    bfs_budget = if cmd.max_states > 0 then cmd.max_states else 50000 end
+    pres:ProveResult = checker_prove_run merged_p solver_p bfs_budget
+    prep:bytes = checker_prove_format_report pres
+    io_write 1 (bytes_as_ptr prep) prep.len
+    if pres.status == PROVE_OK
+      return 0
+    end
+    exit 1
+  end
+  u:UltraEnv = ultra_new
+  if cmd.deny_legacy_ptrs != 0
+    ultra_set_deny_legacy_ptrs u 1
+  end
+  vo = cmd.verify_opt
+  if vo == 0
+    ev_vo = env_get "ULTRA_VERIFY_OPT" 16
+    if ev_vo != 0 && ev_vo.len > 0 && (str_eq (bytes_as_ptr ev_vo) ev_vo.len "0") == 0
+      vo = 1
+    end
+  end
+  if vo == 0
+    ev_ci = env_get "CI" 2
+    if ev_ci != 0 && ev_ci.len > 0 && (str_eq (bytes_as_ptr ev_ci) ev_ci.len "0") == 0
+      vo = 1
+    end
+  end
+  ultra_set_verify_opt u vo
+  ultra_set_verify_ir u (if cmd.verify_ir != 0 || vo != 0 then 1 else 0 end)
+  if cmd.verify_regalloc != 0
+    ultra_set_verify_regalloc u 1
+  end
+  merged:bytes = loader.merged
+  checker:UltraChecker = 0
+  if (native_image_target) == 0 && kind == 2 && (target == -1 || target == 0) && merged.len >= 1048576 && (cpu_count) > 1
+    _native_cli_parallel_build loader u cmd
+  else
+    checker = native_cli_verify_ex loader 0 u cmd.max_states cmd.max_cap cmd.max_param_domain cmd.strict_exhaustive
+  end
+  if cmd.stack_report != 0 || cmd.max_stack_bytes >= 0
+    if target == -2
+      if (ultra_compute_frame_bytes_c99 u 0) != 0
+        native_cli_operation_error (ultra_err_ptr u) (ultra_err_len u)
+      end
+      brep_c:UltraStackBudgetReport = ultra_verify_stack_budget_ex u 0 (if cmd.max_stack_bytes >= 0 then cmd.max_stack_bytes else (-1) end) (TD_ARCH_C99) (if cmd.max_stack_bytes >= 0 then 1 else 0 end) 10
+      bsum_c:bytes = brep_c.summary
+      if brep_c.ok == 0
+        native_cli_operation_error (bytes_as_ptr bsum_c) bsum_c.len
+      end
+      io_write 1 (bytes_as_ptr bsum_c) bsum_c.len
+      io_write 1 "\n"
+    elif target == 8 || target == 9
+      prev_vr = ultra_verify_regalloc_enabled u
+      ultra_set_verify_regalloc u 1
+      wb_chk = ultra_emit_native_wasm_profile u (if target == 9 then 1 else 0 end) cmd.strip_capsule cmd.profile_id
+      if prev_vr == 0; ultra_set_verify_regalloc u 0; end
+      if wb_chk == 0
+        native_cli_operation_error (ultra_err_ptr u) (ultra_err_len u)
+      end
+      brep_w:UltraStackBudgetReport = ultra_verify_stack_budget_ex u 0 (if cmd.max_stack_bytes >= 0 then cmd.max_stack_bytes else (-1) end) (TD_ARCH_WASM32) (if cmd.max_stack_bytes >= 0 then 1 else 0 end) 10
+      bsum_w:bytes = brep_w.summary
+      if brep_w.ok == 0
+        native_cli_operation_error (bytes_as_ptr bsum_w) bsum_w.len
+      end
+      io_write 1 (bytes_as_ptr bsum_w) bsum_w.len
+      io_write 1 "\n"
+    else
+      st_tid = if target >= 0 && target <= 9 then target else (native_host_target) end
+      if st_tid < 0; st_tid = 0; end
+      st_td:TargetDesc = target_desc_default st_tid
+      s_arch = if st_td != 0 then st_td.arch else (TD_ARCH_ARM64) end
+      srep:UltraStackReport = ultra_stack_verify u cmd.max_stack_bytes s_arch
+      ssum:bytes = srep.summary
+      if srep.ok == 0
+        native_cli_operation_error (bytes_as_ptr ssum) ssum.len
+      end
+      if cmd.stack_report != 0
+        brep:UltraStackBudgetReport = ultra_verify_stack_budget_ex u 0 (if cmd.max_stack_bytes >= 0 then cmd.max_stack_bytes else (-1) end) s_arch 0 10
+        bsum:bytes = brep.summary
+        if kind == 1
+          io_write 1 (bytes_as_ptr ssum) ssum.len
+          io_write 1 "\n"
+        end
+        io_write 1 (bytes_as_ptr bsum) bsum.len
+        io_write 1 "\n"
+      end
+    end
+  elif cmd.verify_regalloc != 0 && kind == 1
+    if target == -2
+      if (ultra_compute_frame_bytes_c99 u 0) != 0
+        native_cli_operation_error (ultra_err_ptr u) (ultra_err_len u)
+      end
+      brep_c2:UltraStackBudgetReport = ultra_verify_stack_budget_ex u 0 (ULTRA_DEFAULT_STACK_BUDGET) (TD_ARCH_C99) 0 5
+      if brep_c2.ok == 0
+        bsum_c2:bytes = brep_c2.summary
+        native_cli_operation_error (bytes_as_ptr bsum_c2) bsum_c2.len
+      end
+    elif target == 8 || target == 9
+      wb_chk2 = ultra_emit_native_wasm_profile u (if target == 9 then 1 else 0 end) cmd.strip_capsule cmd.profile_id
+      if wb_chk2 == 0
+        native_cli_operation_error (ultra_err_ptr u) (ultra_err_len u)
+      end
+      brep_w2:UltraStackBudgetReport = ultra_verify_stack_budget_ex u 0 (ULTRA_DEFAULT_STACK_BUDGET) (TD_ARCH_WASM32) 0 5
+      if brep_w2.ok == 0
+        bsum_w2:bytes = brep_w2.summary
+        native_cli_operation_error (bytes_as_ptr bsum_w2) bsum_w2.len
+      end
+    else
+      st_tid = if target >= 0 && target <= 9 then target else (native_host_target) end
+      if st_tid < 0; st_tid = 0; end
+      st_td:TargetDesc = target_desc_default st_tid
+      s_arch = if st_td != 0 then st_td.arch else (TD_ARCH_ARM64) end
+      if s_arch == (TD_ARCH_ARM64) || s_arch == (TD_ARCH_X86_64)
+        rc_fb = if s_arch == (TD_ARCH_X86_64) then (ultra_compute_frame_bytes_x64 u) else (ultra_compute_frame_bytes_arm64 u) end
+        if rc_fb != 0
+          native_cli_operation_error (ultra_err_ptr u) (ultra_err_len u)
+        end
+        brep:UltraStackBudgetReport = ultra_verify_stack_budget_ex u 0 (ULTRA_DEFAULT_STACK_BUDGET) s_arch 0 5
+        if brep.ok == 0
+          bsum:bytes = brep.summary
+          native_cli_operation_error (bytes_as_ptr bsum) bsum.len
+        end
+      end
+    end
+  end
+  if cmd.ct_audit != 0
+    crep:UltraCtReport = ultra_ct_audit u
+    csum:bytes = crep.summary
+    if crep.ok == 0
+      io_write 2 (bytes_as_ptr csum) csum.len
+      exit 1
+    end
+    if kind == 1
+      io_write 1 (bytes_as_ptr csum) csum.len
+      io_write 1 "\n"
+    end
+  end
+  if kind == 1 && cmd.print_layout != 0
+    lout = bytes_new 512
+    if (ultra_print_layout u cmd.layout_flt_p cmd.layout_flt_l lout) == 0
+      io_write 2 "ultra: --print-layout: unknown struct '"
+      io_write 2 cmd.layout_flt_p cmd.layout_flt_l
+      io_write 2 "'\n"
+      exit 1
+    end
+    if lout.len > 0
+      io_write 1 (bytes_as_ptr lout) lout.len
+    end
+  end
+  if kind == 1
+    native_cli_report_check loader u checker cmd.check_summary cmd.source_path
+  end
+  return u
 end
 
 fn native_cli_main () effects(read,write,alloc,io,net,state,trap)
@@ -1447,197 +1695,24 @@ fn native_cli_main () effects(read,write,alloc,io,net,state,trap)
   end
   started = clock_ns
   source:bytes = cmd.source_path
-  libraries:bytes = cmd.lib_dir
-  loader:UltracLoader = uc_loader_new (bytes_as_ptr libraries) libraries.len
-  ccd:bytes = cmd.cache_dir
-  uc_loader_set_pkg_opts loader (bytes_as_ptr ccd) ccd.len cmd.pkg_offline cmd.pkg_frozen cmd.pkg_vendor
-  if kind == 2 && cmd.target >= 0 && cmd.target != 10
-    tn:bytes = native_target_name cmd.target
-    if tn != 0 && tn.len > 0
-      uc_loader_set_target loader (bytes_as_ptr tn) tn.len
+  targets = native_target_slices cmd.target
+  programs = _native_cli_programs cmd targets
+  if cmd.emit_smt2.len > 0 && programs[0].loader.target != programs[programs.len - 1].loader.target
+    native_cli_usage_error "--emit-smt2 writes the program of one target: name it with --target" 67
+  end
+  // The compiled program of each output.
+  units = vec_new<UltraEnv> 17
+  for i in 0..programs.len
+    program = programs[i]
+    if !program.checked
+      program.unit = _native_cli_checked cmd program.loader (if program.loader.varies then targets[i] else cmd.target end)
+      program.checked = 1
     end
   end
-  project = bytes_new 4096
-  if (uc_load_target loader (bytes_as_ptr source) source.len project) == 0
-    native_cli_loader_error loader
-  end
-  if kind == 1 && (cmd.prove != 0 || cmd.emit_smt2.len > 0)
-    merged_p:bytes = loader.merged
-    if cmd.emit_smt2.len > 0
-      smt = bytes_new 4096
-      perr = bytes_new 128
-      if (checker_prove_emit_smt2 merged_p smt perr) == 0
-        io_write 2 "ultra: prove error: "
-        io_write 2 (bytes_as_ptr perr) perr.len
-        io_write 2 "\n"
-        exit 1
-      end
-      es_out:bytes = cmd.emit_smt2
-      if (file_write (bytes_as_ptr es_out) es_out.len (bytes_as_ptr smt) smt.len) != 0
-        native_cli_operation_error "cannot write --emit-smt2 file" 29
-      end
-      if cmd.prove == 0
-        ebuf = bytes_new 128
-        fmt_into2 ebuf "emitted {} bytes to {b}\n" smt.len es_out
-        io_write 1 (bytes_as_ptr ebuf) ebuf.len
-        return 0
-      end
-    end
-    solver_p:bytes = cmd.prove_solver
-    if solver_p.len == 0
-      bytes_push solver_p "z3"
-    end
-    bfs_budget = if cmd.max_states > 0 then cmd.max_states else 50000 end
-    pres:ProveResult = checker_prove_run merged_p solver_p bfs_budget
-    prep:bytes = checker_prove_format_report pres
-    io_write 1 (bytes_as_ptr prep) prep.len
-    if pres.status == PROVE_OK
-      return 0
-    end
-    exit 1
-  end
-  u:UltraEnv = ultra_new
-  if cmd.deny_legacy_ptrs != 0
-    ultra_set_deny_legacy_ptrs u 1
-  end
-  vo = cmd.verify_opt
-  if vo == 0
-    ev_vo = env_get "ULTRA_VERIFY_OPT" 16
-    if ev_vo != 0 && ev_vo.len > 0 && (str_eq (bytes_as_ptr ev_vo) ev_vo.len "0") == 0
-      vo = 1
-    end
-  end
-  if vo == 0
-    ev_ci = env_get "CI" 2
-    if ev_ci != 0 && ev_ci.len > 0 && (str_eq (bytes_as_ptr ev_ci) ev_ci.len "0") == 0
-      vo = 1
-    end
-  end
-  ultra_set_verify_opt u vo
-  ultra_set_verify_ir u (if cmd.verify_ir != 0 || vo != 0 then 1 else 0 end)
-  if cmd.verify_regalloc != 0
-    ultra_set_verify_regalloc u 1
-  end
-  merged:bytes = loader.merged
-  checker:UltraChecker = 0
-  if (native_image_target) == 0 && kind == 2 && (cmd.target == -1 || cmd.target == 0) && merged.len >= 1048576 && (cpu_count) > 1
-    _native_cli_parallel_build loader u cmd
-  else
-    checker = native_cli_verify_ex loader project u cmd.max_states cmd.max_cap cmd.max_param_domain cmd.strict_exhaustive
-  end
-  if cmd.stack_report != 0 || cmd.max_stack_bytes >= 0
-    if cmd.target == -2
-      if (ultra_compute_frame_bytes_c99 u 0) != 0
-        native_cli_operation_error (ultra_err_ptr u) (ultra_err_len u)
-      end
-      brep_c:UltraStackBudgetReport = ultra_verify_stack_budget_ex u 0 (if cmd.max_stack_bytes >= 0 then cmd.max_stack_bytes else (-1) end) (TD_ARCH_C99) (if cmd.max_stack_bytes >= 0 then 1 else 0 end) 10
-      bsum_c:bytes = brep_c.summary
-      if brep_c.ok == 0
-        native_cli_operation_error (bytes_as_ptr bsum_c) bsum_c.len
-      end
-      io_write 1 (bytes_as_ptr bsum_c) bsum_c.len
-      io_write 1 "\n"
-    elif cmd.target == 8 || cmd.target == 9
-      prev_vr = ultra_verify_regalloc_enabled u
-      ultra_set_verify_regalloc u 1
-      wb_chk = ultra_emit_native_wasm_profile u (if cmd.target == 9 then 1 else 0 end) cmd.strip_capsule cmd.profile_id
-      if prev_vr == 0; ultra_set_verify_regalloc u 0; end
-      if wb_chk == 0
-        native_cli_operation_error (ultra_err_ptr u) (ultra_err_len u)
-      end
-      brep_w:UltraStackBudgetReport = ultra_verify_stack_budget_ex u 0 (if cmd.max_stack_bytes >= 0 then cmd.max_stack_bytes else (-1) end) (TD_ARCH_WASM32) (if cmd.max_stack_bytes >= 0 then 1 else 0 end) 10
-      bsum_w:bytes = brep_w.summary
-      if brep_w.ok == 0
-        native_cli_operation_error (bytes_as_ptr bsum_w) bsum_w.len
-      end
-      io_write 1 (bytes_as_ptr bsum_w) bsum_w.len
-      io_write 1 "\n"
-    else
-      st_tid = if cmd.target >= 0 && cmd.target <= 9 then cmd.target else (native_host_target) end
-      if st_tid < 0; st_tid = 0; end
-      st_td:TargetDesc = target_desc_default st_tid
-      s_arch = if st_td != 0 then st_td.arch else (TD_ARCH_ARM64) end
-      srep:UltraStackReport = ultra_stack_verify u cmd.max_stack_bytes s_arch
-      ssum:bytes = srep.summary
-      if srep.ok == 0
-        native_cli_operation_error (bytes_as_ptr ssum) ssum.len
-      end
-      if cmd.stack_report != 0
-        brep:UltraStackBudgetReport = ultra_verify_stack_budget_ex u 0 (if cmd.max_stack_bytes >= 0 then cmd.max_stack_bytes else (-1) end) s_arch 0 10
-        bsum:bytes = brep.summary
-        if kind == 1
-          io_write 1 (bytes_as_ptr ssum) ssum.len
-          io_write 1 "\n"
-        end
-        io_write 1 (bytes_as_ptr bsum) bsum.len
-        io_write 1 "\n"
-      end
-    end
-  elif cmd.verify_regalloc != 0 && kind == 1
-    if cmd.target == -2
-      if (ultra_compute_frame_bytes_c99 u 0) != 0
-        native_cli_operation_error (ultra_err_ptr u) (ultra_err_len u)
-      end
-      brep_c2:UltraStackBudgetReport = ultra_verify_stack_budget_ex u 0 (ULTRA_DEFAULT_STACK_BUDGET) (TD_ARCH_C99) 0 5
-      if brep_c2.ok == 0
-        bsum_c2:bytes = brep_c2.summary
-        native_cli_operation_error (bytes_as_ptr bsum_c2) bsum_c2.len
-      end
-    elif cmd.target == 8 || cmd.target == 9
-      wb_chk2 = ultra_emit_native_wasm_profile u (if cmd.target == 9 then 1 else 0 end) cmd.strip_capsule cmd.profile_id
-      if wb_chk2 == 0
-        native_cli_operation_error (ultra_err_ptr u) (ultra_err_len u)
-      end
-      brep_w2:UltraStackBudgetReport = ultra_verify_stack_budget_ex u 0 (ULTRA_DEFAULT_STACK_BUDGET) (TD_ARCH_WASM32) 0 5
-      if brep_w2.ok == 0
-        bsum_w2:bytes = brep_w2.summary
-        native_cli_operation_error (bytes_as_ptr bsum_w2) bsum_w2.len
-      end
-    else
-      st_tid = if cmd.target >= 0 && cmd.target <= 9 then cmd.target else (native_host_target) end
-      if st_tid < 0; st_tid = 0; end
-      st_td:TargetDesc = target_desc_default st_tid
-      s_arch = if st_td != 0 then st_td.arch else (TD_ARCH_ARM64) end
-      if s_arch == (TD_ARCH_ARM64) || s_arch == (TD_ARCH_X86_64)
-        rc_fb = if s_arch == (TD_ARCH_X86_64) then (ultra_compute_frame_bytes_x64 u) else (ultra_compute_frame_bytes_arm64 u) end
-        if rc_fb != 0
-          native_cli_operation_error (ultra_err_ptr u) (ultra_err_len u)
-        end
-        brep:UltraStackBudgetReport = ultra_verify_stack_budget_ex u 0 (ULTRA_DEFAULT_STACK_BUDGET) s_arch 0 5
-        if brep.ok == 0
-          bsum:bytes = brep.summary
-          native_cli_operation_error (bytes_as_ptr bsum) bsum.len
-        end
-      end
-    end
-  end
-  if cmd.ct_audit != 0
-    crep:UltraCtReport = ultra_ct_audit u
-    csum:bytes = crep.summary
-    if crep.ok == 0
-      io_write 2 (bytes_as_ptr csum) csum.len
-      exit 1
-    end
-    if kind == 1
-      io_write 1 (bytes_as_ptr csum) csum.len
-      io_write 1 "\n"
-    end
-  end
-  if kind == 1 && cmd.print_layout != 0
-    lout = bytes_new 512
-    if (ultra_print_layout u cmd.layout_flt_p cmd.layout_flt_l lout) == 0
-      io_write 2 "ultra: --print-layout: unknown struct '"
-      io_write 2 cmd.layout_flt_p cmd.layout_flt_l
-      io_write 2 "'\n"
-      exit 1
-    end
-    if lout.len > 0
-      io_write 1 (bytes_as_ptr lout) lout.len
-    end
-  end
-  if kind == 1
-    return native_cli_report_check u checker cmd.check_summary source
-  end
+  if kind == 1; return 0; end
+  u = programs[0].unit
+  for _ in 0..17; vec_push units u; end
+  for i in 0..programs.len; if targets[i] >= 0; units[targets[i]] = programs[i].unit; end; end
   // Build messages use stderr. Delay success until all requested checks pass.
   receipt:bytes = if kind == 2 && !cmd.quiet_build then bytes_new 96 else 0 end
   has_wasm_flags = if cmd.wasm_exports_l > 0 || cmd.wasm_min_pages > 0 || cmd.wasm_max_pages > 0 || cmd.wasm_ptr_i32 != 0 then 1 else 0 end
@@ -1663,19 +1738,23 @@ fn native_cli_main () effects(read,write,alloc,io,net,state,trap)
     if (target_profile_valid_for cmd.target cmd.profile_id) == 0
       native_cli_usage_error "--target-profile is incompatible with target" 44
     end
-    result = native_cli_build_wasm_ex u output cmd.target cmd.profile_id cmd.strip_capsule 0 receipt
+    result = native_cli_build_wasm_ex units output cmd.target cmd.profile_id cmd.strip_capsule 0 receipt
     if !result && receipt != 0; io_write 2 receipt; end
     return result
   end
   // Freestanding Wasm libraries (--target wasm) do not require main().
-  if !(kind == 2 && cmd.target == 8)
+  for i in 0..programs.len
+    if kind == 2 && targets[i] == 8; continue; end
     // The shared IR erases fn/io distinction; require a zero-argument main.
-    fid = map_get_i64 u.fn_map "main" 4 (-1)
+    unit = programs[i].unit
+    fid = map_get_i64 unit.fn_map "main" 4 (-1)
     if fid < 0
+      _name_targets programs[i].loader
       native_cli_operation_error "native build/run requires main" 30
     end
-    arities:vec = u.fn_arity
+    arities:vec = unit.fn_arity
     if arities[fid] != 0
+      _name_targets programs[i].loader
       native_cli_operation_error "native main must have zero arguments" 36
     end
   end
@@ -1712,7 +1791,7 @@ fn native_cli_main () effects(read,write,alloc,io,net,state,trap)
     wopts.max_pages = cmd.wasm_max_pages
     wopts.ptr_i32 = cmd.wasm_ptr_i32
   end
-  rc_b = native_cli_build_wasm_ex u output cmd.target cmd.profile_id cmd.strip_capsule wopts receipt
+  rc_b = native_cli_build_wasm_ex units output cmd.target cmd.profile_id cmd.strip_capsule wopts receipt
   if rc_b == 0 && cmd.verify_regalloc != 0 && cmd.max_stack_bytes < 0 && cmd.stack_report == 0
     st_td2:TargetDesc = target_desc_default cmd.target
     s_arch2 = if st_td2 != 0 then st_td2.arch else (-1) end

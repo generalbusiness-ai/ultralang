@@ -1,6 +1,7 @@
 // Shared native module loader, mechanically extracted from examples/ultrac (RFD0013).
 // Both entrypoints share resolution semantics; historical extraction is immutable.
 use crypto/blake3
+use compiler/select
 use compiler/std_pin
 use std/json
 use std/quotes
@@ -25,7 +26,7 @@ end
 struct UltracLoader
   std_dir: i64
   visited_paths: i64
-  merged: i64
+  merged: bytes
   err_buf: bytes
   had_err: i64
   err_code: i64
@@ -56,6 +57,15 @@ struct UltracLoader
   pkg_lock_ver: i64
   pkg_lock_h1: i64
   pkg_mod_root_by_path: i64
+  // The target whose declarations are loaded: the machine's own unless somebody asks for another. See
+  // lib/compiler/select.ultra.
+  target: bytes
+  // 1 when a file has an @target, so that another target may give another program.
+  varies: i64
+  // 1 when a package lists the targets it supports, so that another target may give none.
+  limited: i64
+  // The declarations that were left out, for messages.
+  others: bytes
 end
 
 fn uc_set_err_code (ld:UltracLoader, code, p, l) effects(read,write,alloc)
@@ -130,6 +140,10 @@ fn uc_loader_new (sd_p, sd_l) -> UltracLoader effects(read,write,alloc)
   ld.pkg_vendor = 0
   ld.pkg_no_workspace_lib = 0
   ld.pkg_target = bytes_new 32
+  ld.target = bytes_new 16
+  ld.varies = 0
+  ld.limited = 0
+  ld.others = bytes_new 16
   ld.pkg_std_h1_override = bytes_new 64
   ld.pkg_std_verified = 0
   ld.pkg_manifest_checked = 0
@@ -159,11 +173,33 @@ fn uc_loader_set_pkg_opts (ld:UltracLoader, cache_p, cache_l, offline, frozen, v
   return 0
 end
 
+// Loads the declarations for this target, without asking the packages whether they support it.
+fn uc_loader_select (ld:UltracLoader, name:bytes) effects(read,write,alloc)
+  bytes_clear ld.target
+  bytes_push ld.target name
+  return 0
+end
+
+// The name of the target that this program was built for, which is the machine it runs on; empty for one without a name.
+fn uc_host_target (out:bytes) effects(read,write,alloc,io)
+  id = native_image_target
+  if id == 0; bytes_push out "macos-arm64"
+  elif id == 1; bytes_push out "macos-x86_64"
+  elif id == 3; bytes_push out "linux-arm64"
+  elif id == 4; bytes_push out "linux-x86_64"
+  elif id == 5; bytes_push out "linux-riscv64"
+  elif (uc_host_is_windows) != 0; bytes_push out "windows-x86_64"
+  end
+  return 0
+end
+
 fn uc_loader_set_target (ld:UltracLoader, tp, tl) effects(read,write,alloc)
   tb:bytes = ld.pkg_target
   bytes_clear tb
+  bytes_clear ld.target
   if tl > 0
     bytes_push tb tp tl
+    bytes_push ld.target tp tl
   end
   return 0
 end
@@ -1346,7 +1382,8 @@ fn uc_ensure_pkg_manifest (ld:UltracLoader, bd_p, bd_l) -> i64 effects(read,writ
   return 1
 end
 
-// Validate module's `ultra.json` `"targets"` list against `ld.pkg_target` (if non-empty).
+// Validate module's `ultra.json` `"targets"` list against `ld.pkg_target` (if non-empty) or the slice of a universal
+// program that is loaded.
 // Returns 1 if compatible (or no target constraint), 0 if incompatible (sets err_code=3).
 fn _uc_check_pkg_targets (ld:UltracLoader, mod_root_p, mod_root_l, mod_p, mod_l) -> i64 effects(read,write,alloc,io)
   tb:bytes = ld.pkg_target
@@ -1375,13 +1412,14 @@ fn _uc_check_pkg_targets (ld:UltracLoader, mod_root_p, mod_root_l, mod_p, mod_l)
   if cnt <= 0
     return 1
   end
+  ld.limited = 1
   tval = bytes_new 32
-  want_p = bytes_as_ptr tb
-  want_l = tb.len
+  want_p = bytes_as_ptr ld.target
+  want_l = ld.target.len
   for i in 0..cnt
     enid = json_at doc tnid i
     if (json_as_str doc enid tval) != 0
-      if (str_eq (bytes_as_ptr tval) tval.len "all") != 0 || (str_eq (bytes_as_ptr tval) tval.len want_p want_l) != 0
+      if (str_eq (bytes_as_ptr tval) tval.len "all") != 0 || (str_eq (bytes_as_ptr tval) tval.len want_p want_l) != 0 || (str_eq (bytes_as_ptr tval) tval.len (bytes_as_ptr tb) tb.len) != 0
         return 1
       end
     end
@@ -2258,8 +2296,18 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:LoaderCtx, path_p, path_l, proj:bytes, 
     uc_set_err2 ld "cannot read file: " 18 np nl
     return 0
   end
-
   unit:LoaderUnit = uc_record_unit ld norm raw is_std load_role
+  if ld.target.len == 0; uc_host_target ld.target; end
+  picked:Selection = select_declarations raw norm ld.target ld.others
+  if picked.error != 0
+    uc_set_err ld (bytes_as_ptr picked.error) picked.error.len
+    return 0
+  end
+  if picked.varies != 0
+    ld.varies = 1
+    raw = picked.text
+    unit.raw_source = raw
+  end
 
   // Mark IN-PROGRESS (1) and push onto DFS stack
   map_set_i64 ld.visited_paths np nl 1
@@ -2275,6 +2323,7 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:LoaderCtx, path_p, path_l, proj:bytes, 
   // once. Keep newline bytes so diagnostics refer to the original source.
   alias_names:Vec<bytes> = vec_new 8
   alias_mids:vec = vec_new 8
+  alias_lines:vec = vec_new 8
   unaliased_mids:vec = vec_new 8
   uspec = bytes_new 128
   ualias = bytes_new 64
@@ -2311,13 +2360,15 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:LoaderCtx, path_p, path_l, proj:bytes, 
         continue
       end
       if ukind < 0
-        uc_set_err ld "invalid use directive" 21
+        msg = fmt "{norm}:{lines}: invalid use directive"
+        uc_set_err ld (bytes_as_ptr msg) msg.len
         return 0
       end
       is_q = if ukind == 2 then 1 else 0 end
       ucls = uc_classify_import (bytes_as_ptr uspec) uspec.len is_q
       if (uc_resolve_module ld (bytes_as_ptr basedir) basedir.len (bytes_as_ptr uspec) uspec.len is_q mpath is_std_flag) == 0
-        uc_set_err2 ld "cannot resolve module: " 23 (bytes_as_ptr uspec) uspec.len
+        msg = fmt "{norm}:{lines}: cannot resolve module: {uspec}"
+        uc_set_err ld (bytes_as_ptr msg) msg.len
         return 0
       end
       // Enforce package-root jail on relative imports inside fetched remote modules (RFD0039 §3.6)
@@ -2325,7 +2376,8 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:LoaderCtx, path_p, path_l, proj:bytes, 
         jroot_p = map_get_ptr ld.pkg_mod_root_by_path np nl
         jroot_l = map_get_len ld.pkg_mod_root_by_path np nl
         if (_uc_path_within (bytes_as_ptr mpath) mpath.len jroot_p jroot_l) == 0
-          uc_set_err2_code ld 3 "remote module relative import escapes package root: " 52 (bytes_as_ptr uspec) uspec.len
+          msg = fmt "{norm}:{lines}: remote module relative import escapes package root: {uspec}"
+          uc_set_err_code ld 3 (bytes_as_ptr msg) msg.len
           return 0
         end
         map_set ld.pkg_mod_root_by_path (bytes_as_ptr mpath) mpath.len jroot_p jroot_l
@@ -2338,8 +2390,16 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:LoaderCtx, path_p, path_l, proj:bytes, 
       if ualias.len > 0
         ab = bytes_new ualias.len
         bytes_push ab (bytes_as_ptr ualias) ualias.len
+        for ai in 0..alias_names.len
+          other:bytes = alias_names[ai]
+          if (str_eq (bytes_as_ptr other) other.len (bytes_as_ptr ab) ab.len) == 0; continue; end
+          msg = fmt "{norm}:{lines}: {ab} is defined twice, first on line {alias_lines[ai]}"
+          uc_set_err ld (bytes_as_ptr msg) msg.len
+          return 0
+        end
         vec_push alias_names ab
         vec_push alias_mids t_mid
+        vec_push alias_lines lines
       elif t_mid > 0
         vec_push unaliased_mids t_mid
       end

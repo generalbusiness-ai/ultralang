@@ -1,0 +1,203 @@
+// `@target(name)` before a top-level `use`, `const` or `fn` (RFD 0068): a program has the declarations for its target.
+
+use compiler
+use compiler/loader
+use cli/model_coverage
+
+const CLOCK = "@target(wasm)\nconst STEP = 100\n@target(macos-arm64)\nconst STEP = 40\n\nfn clamp (dt:i64) -> i64 effects(pure)\n  if dt > STEP; return STEP; end\n  return dt\nend\n"
+
+// The file for a target, with the declarations that were left out behind it, or what is wrong.
+fn _select (text:str, target:str) -> bytes effects(alloc)
+  others = bytes_new
+  s = select_declarations (fmt "{text}") (fmt "a.ultra") (fmt "{target}") others
+  if s.error != 0; return s.error; end
+  return fmt "{s.text}--\n{others}"
+
+test other_targets_leave_empty_lines
+  assert_eq (_select CLOCK "wasm") "\nconst STEP = 100\n\n\n\nfn clamp (dt:i64) -> i64 effects(pure)\n  if dt > STEP; return STEP; end\n  return dt\nend\n--\nSTEP macos-arm64 (a.ultra:4)\n"
+  assert_eq (_select CLOCK "wasi") "\n\n\n\n\nfn clamp (dt:i64) -> i64 effects(pure)\n  if dt > STEP; return STEP; end\n  return dt\nend\n--\nSTEP wasm (a.ultra:2)\nSTEP macos-arm64 (a.ultra:4)\n"
+end
+
+const WHOLE = [
+  // a function with nested blocks, annotations, comments and its `end`
+  "@target(wasi)\n// about f\n\n@noalloc\nfn f (n:i64) effects(pure)\n  if n > 1\n    return 2 // end\n  end\n// in it\n  return 1\nend\nconst A = 1\n", "\n\n\n\n\n\n\n\n\n\n\nconst A = 1\n--\nf wasi (a.ultra:5)\n",
+  // a function without `end`, before a comment that belongs to the next declaration
+  "@target(wasi)\nfn f () effects(pure)\n  return 1\n\n// about g\nfn g () effects(pure)\n  return 2\n", "\n\n\n\n// about g\nfn g () effects(pure)\n  return 2\n--\nf wasi (a.ultra:2)\n",
+  // a list over several lines
+  "@target(wasi)\nconst A = [\n  \"]\", // ]\n  \"b\",\n]\nconst B = 1\n", "\n\n\n\n\nconst B = 1\n--\nA wasi (a.ultra:2)\n",
+  // imports count with a name of their own; functions of a type have two names
+  "@target(wasi)\nuse ./web as show\n@target(wasi)\nuse ./web\n@target(wasi)\nfn Page.show (p:Page) effects(pure)\n  return 1\n", "\n\n\n\n\n\n\n--\nshow wasi (a.ultra:2)\nPage.show wasi (a.ultra:6)\n",
+  // no line feed at the end
+  "@target(wasi)\nconst A = 1", "\n--\nA wasi (a.ultra:2)\n",
+  // not annotations
+  "const A = \"@target(x)\" // @target(y)\n// @target(z)\n", "const A = \"@target(x)\" // @target(y)\n// @target(z)\n--\n",
+]
+
+test whole_declarations_are_left_out
+  for i in 0..WHOLE.len / 2; assert_eq (_select WHOLE[2 * i] "wasm") WHOLE[2 * i + 1]; end
+end
+
+const WRONG = [
+  "@target(wasm)\n", "1: no declaration after @target(wasm)",
+  "@target(wasm)\n@target(wasi)\nconst A = 1\n", "2: one @target for a declaration: for another target write the declaration again",
+  "@target(wasm) const A = 1\n", "1: @target(wasm) stands on a line of its own",
+  "@target wasm\nconst A = 1\n", "1: @target names one target, as in @target(wasm)",
+  "@target(wasm\nconst A = 1\n", "1: @target names one target, as in @target(wasm)",
+  "\n@target(wasm)\nstruct A\n  x:i64\nend\n", "2: @target(wasm) belongs to a whole top-level use, const or fn",
+  "@target(wasm)\nreg x 0\n", "1: @target(wasm) belongs to a whole top-level use, const or fn",
+  "@target(wasm)\ntx up () effects(state)\n  x = 1\n", "1: @target(wasm) belongs to a whole top-level use, const or fn",
+  "@target(wasm)\ntest a\n  assert 1\nend\n", "1: @target(wasm) belongs to a whole top-level use, const or fn",
+  "@target(wasm)\ncomptime const A = 1\n", "1: @target(wasm) belongs to a whole top-level use, const or fn",
+  "struct A\n  @target(wasm)\n  x:i64\nend\n", "2: @target stands before a whole top-level use, const or fn",
+  "fn f () effects(pure)\n  @target(wasm)\n  return 1\n", "2: @target stands before a whole top-level use, const or fn",
+  "@noalloc\n@target(wasm)\nfn f () effects(pure)\n  return 1\n", "2: @target comes before the other annotations of a function",
+  "@target(wasi)\nfn f () effects(pure)\nx = 1\nend\n", "3: the body of a function after @target is indented",
+]
+
+const NO_TARGETS = ["osx", "Wasm", "all", "macos-universal", "metal", "*", "!wasm", "wasm, wasi", ""]
+
+test misuse_is_refused_whatever_the_target_is
+  for i in 0..WRONG.len / 2
+    assert_eq (_select WRONG[2 * i] "wasm") (fmt "a.ultra:{WRONG[2 * i + 1]}")
+    assert_eq (_select WRONG[2 * i] "linux-arm64") (fmt "a.ultra:{WRONG[2 * i + 1]}")
+  end
+  for name in NO_TARGETS
+    refused = fmt "a.ultra:1: @target({name}) names no target: the targets are "
+    assert_eq (_select (fmt "@target({name})\nconst A = 1\n") "wasm")[..refused.len] refused
+  end
+  // Outputs that are not for one target take no such file.
+  assert_eq (_select CLOCK "metal") "a.ultra:1: @target needs a program for one target, not for metal"
+  assert_eq (_select CLOCK "macos-universal") "a.ultra:1: @target needs a program for one target, not for macos-universal"
+end
+
+fn _dir () -> bytes effects(io)
+  dir = fmt "/tmp/ultra_target_{clock_ns & 0xFFFFFFFF}"
+  _ = dir_create dir
+  return dir
+
+fn _load (path:bytes, target:str) -> UltracLoader effects(io)
+  ld = uc_loader_new "lib" 3
+  uc_loader_set_target ld target.ptr target.len
+  _ = uc_load_target ld path.ptr path.len (bytes_new)
+  return ld
+
+// The number that a function of the file gives for n on a target.
+fn _call (path:bytes, target:str, name:str, n:i64) -> i64 effects(io)
+  ld = _load path target
+  assert_eq ld.err_buf ""
+  u = ultra_new
+  assert_eq (ultra_compile u ld.merged.ptr ld.merged.len) 1
+  return ultra_call1 u name.ptr name.len n
+
+// What the compiler says about the file on a target.
+fn _error (path:bytes, target:str) -> bytes effects(io)
+  ld = _load path target
+  if ld.had_err; return ld.err_buf; end
+  u = ultra_new
+  _ = ultra_compile u ld.merged.ptr ld.merged.len
+  select_explain u.err_buf ld.others
+  return u.err_buf
+
+test the_program_has_the_declarations_of_its_target
+  dir = _dir
+  clock = fmt "{dir}/clock.ultra"
+  _ = file_write clock CLOCK
+  assert_eq (_call clock "wasm" "clamp" 75) 75
+  assert_eq (_call clock "wasm" "clamp" 175) 100
+  assert_eq (_call clock "macos-arm64" "clamp" 75) 40
+  assert_eq (_error clock "wasi") (fmt "{clock}:7: undefined identifier: 'STEP', declared only for wasm ({clock}:2), macos-arm64 ({clock}:4)")
+end
+
+test only_active_imports_are_loaded
+  dir = _dir
+  main = fmt "{dir}/main.ultra"
+  _ = file_write main "@target(wasm)\nuse ./web as show\n\n@target(macos-arm64)\nuse ./metal as show\n\nfn draw (n:i64) -> i64 effects(pure)\n  return show.frame n\n"
+  _ = file_write (fmt "{dir}/web.ultra") "fn frame (n:i64) -> i64 effects(pure)\n  return n + 1\n"
+  assert_eq (_call main "wasm" "draw" 5) 6
+  assert_eq (_error main "macos-arm64") (fmt "{main}:5: cannot resolve module: ./metal")
+  assert_eq (_error main "wasi") (fmt "{main}:8: undefined identifier: 'show', declared only for wasm ({main}:2), macos-arm64 ({main}:5)")
+  _ = file_write (fmt "{dir}/metal.ultra") "fn frame (n:i64) -> i64 effects(pure)\n  return n * 2\n"
+  assert_eq (_call main "macos-arm64" "draw" 5) 10
+  // Only the import of the target is in the program.
+  assert_eq (mem_find (_load main "wasm").merged "n * 2") (-1)
+end
+
+test names_are_defined_once_for_each_target
+  dir = _dir
+  f = fmt "{dir}/f.ultra"
+  _ = file_write (fmt "{dir}/a.ultra") "const X = 1\n"
+  _ = file_write (fmt "{dir}/b.ultra") "const X = 2\n"
+  _ = file_write f "const STEP = 1\n@target(wasm)\nconst STEP = 2\n\nfn step (n:i64) -> i64 effects(pure)\n  return STEP\n"
+  assert_eq (_call f "wasi" "step" 0) 1
+  assert_eq (_error f "wasm") (fmt "{f}:3: STEP is defined twice, first on line 1")
+  _ = file_write f "use ./a as m\n@target(wasm)\nuse ./b as m\n\nfn x (n:i64) -> i64 effects(pure)\n  return m.X\n"
+  assert_eq (_call f "wasi" "x" 0) 1
+  assert_eq (_error f "wasm") (fmt "{f}:3: m is defined twice, first on line 1")
+end
+
+fn _explained (message:str, others:bytes) -> bytes effects(alloc)
+  said = fmt "{message}"
+  select_explain said others
+  return said
+
+test a_message_about_a_missing_name_tells_where_it_is
+  others = fmt "Page.show wasm (a.ultra:3)\nshow wasm (a.ultra:1)\nshow wasi (a.ultra:2)\n"
+  assert_eq (_explained "a.ultra:9: undefined identifier: 'show'" others) "a.ultra:9: undefined identifier: 'show', declared only for wasm (a.ultra:1), wasi (a.ultra:2)"
+  assert_eq (_explained "a.ultra:9: unknown module alias 'show' in type" others) "a.ultra:9: unknown module alias 'show' in type, declared only for wasm (a.ultra:1), wasi (a.ultra:2)"
+  assert_eq (_explained "a.ultra:9: Page has no function named show" others) "a.ultra:9: Page has no function named show, declared only for wasm (a.ultra:3)"
+  assert_eq (_explained "a.ultra:9: undefined identifier: 'shown'" others) "a.ultra:9: undefined identifier: 'shown'"
+  assert_eq (_explained "a.ultra:9: 'show' wants a number" others) "a.ultra:9: 'show' wants a number"
+end
+
+const QUEUE = "reg waiting 0..5 0\n\ntx push () effects(state)\n  guard waiting < LIMIT\n  waiting += 1\nend\n\ninv small waiting <= 3\n"
+
+// 1 when the model of the file holds on a target.
+fn _holds (path:bytes, target:str) -> i64 effects(io)
+  ld = _load path target
+  model = checker_parse ld.merged.ptr ld.merged.len
+  assert_eq (native_model_coverage ld model).accepted 1
+  return checker_run model 100
+
+test each_target_has_a_program_and_a_proof_of_its_own
+  dir = _dir
+  f = fmt "{dir}/queue.ultra"
+  // The same text as if the other declarations had never been written.
+  _ = file_write f (fmt "\nconst LIMIT = 3\n\n\n{QUEUE}")
+  by_hand = _load f "wasm"
+  assert_eq by_hand.varies 0
+  _ = file_write f (fmt "@target(wasm)\nconst LIMIT = 3\n@target(wasi)\nconst LIMIT = 5\n{QUEUE}")
+  selected = _load f "wasm"
+  assert_eq selected.varies 1
+  assert_eq selected.merged by_hand.merged
+  assert_eq (_holds f "wasm") 1
+  assert_eq (_holds f "wasi") 0
+end
+
+// What the loader says when an output takes the declarations of `slice` from a program that uses a package for `targets`.
+fn _package_error (targets:str, use:str, output:str, slice:str) -> bytes effects(io)
+  dir = _dir
+  _ = dir_create (fmt "{dir}/pkg")
+  _ = file_write (fmt "{dir}/pkg/ultra.json") (fmt "{{\"name\":\"example.org/x/pkg\",\"version\":\"1.0.0\",\"targets\":[{targets}]}}")
+  _ = file_write (fmt "{dir}/pkg/lib.ultra") "fn one () -> i64 effects(pure)\n  return 1\n"
+  _ = file_write (fmt "{dir}/ultra.json") "{\"name\":\"example.org/x/app\",\"replace\":{\"example.org/x/pkg\":\"./pkg\"}}"
+  main = fmt "{dir}/main.ultra"
+  _ = file_write main (fmt "{use} example.org/x/pkg\n\nfn main () effects(io)\n  println 1\n")
+  ld = uc_loader_new "lib" 3
+  uc_loader_set_target ld output.ptr output.len
+  uc_loader_select ld (fmt "{slice}")
+  _ = uc_load_target ld main.ptr main.len (bytes_new)
+  return ld.err_buf
+
+test packages_are_asked_for_the_target_that_is_loaded
+  no = "module `example.org/x/pkg` does not support target `"
+  assert_eq (_package_error "\"wasm\"" "use" "wasm" "wasm") ""
+  assert_eq (_package_error "\"wasm\"" "use" "wasi" "wasi") (fmt "{no}wasi`")
+  // Both halves of a universal program need the package, by their own name or as the universal output.
+  assert_eq (_package_error "\"macos-arm64\"" "use" "macos-universal" "macos-arm64") ""
+  assert_eq (_package_error "\"macos-arm64\"" "use" "macos-universal" "macos-x86_64") (fmt "{no}macos-x86_64`")
+  assert_eq (_package_error "\"macos-universal\"" "use" "macos-universal" "macos-x86_64") ""
+  assert_eq (_package_error "\"macos-universal\"" "use" "macos-x86_64" "macos-x86_64") (fmt "{no}macos-x86_64`")
+  assert_eq (_package_error "\"all\"" "use" "linux-arm64" "linux-arm64") ""
+  // An import for another target asks nobody.
+  assert_eq (_package_error "\"wasm\"" "@target(wasm)\nuse" "wasi" "wasi") ""
+end

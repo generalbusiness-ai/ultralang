@@ -1,0 +1,294 @@
+// `@target(wasm)` before a top-level `use`, `const` or `fn` (RFD 0068): the declaration belongs to programs for that
+// target only. The loader picks the declarations of a file before it resolves an import, so everything behind it sees an
+// ordinary program.
+use std/quotes
+
+struct Selection
+  // The file for one target, line for line: the other declarations and the annotations are empty lines.
+  text:bytes
+  // 1 when the file has an annotation.
+  varies:i64
+  // What is wrong in the file, after its path and line; 0 when nothing is.
+  error:bytes
+end
+
+const _BEFORE = 1
+const _FN = 2
+const _CONST = 3
+
+fn select_known_target (p:ptr u8, n:i64) -> i64 effects(read)
+  if n == 4; return if (mem_eq p "wasm" 4) != 0 || (mem_eq p "wasi" 4) != 0 then 1 else 0 end; end
+  if n == 11; return if (mem_eq p "macos-arm64" 11) != 0 || (mem_eq p "linux-arm64" 11) != 0 then 1 else 0 end; end
+  if n == 12; return if (mem_eq p "macos-x86_64" 12) != 0 || (mem_eq p "linux-x86_64" 12) != 0 then 1 else 0 end; end
+  if n == 13; return if (mem_eq p "linux-riscv64" 13) != 0 || (mem_eq p "windows-arm64" 13) != 0 then 1 else 0 end; end
+  if n == 14; return if (mem_eq p "windows-x86_64" 14) != 0 then 1 else 0 end; end
+  return 0
+end
+
+fn _word_end (p:ptr u8, n:i64, i:i64) -> i64 effects(read)
+  k = i
+  while k < n
+    c = p[k]
+    if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_'; break; end
+    k += 1
+  end
+  return k
+end
+
+fn _skip_blanks (p:ptr u8, n:i64, i:i64) -> i64 effects(read)
+  k = i
+  while k < n && (p[k] == ' ' || p[k] == '\t' || p[k] == '\r'); k += 1; end
+  return k
+end
+
+// 1 when nothing but blanks and a comment stands at i.
+fn _is_rest (p:ptr u8, n:i64, i:i64) -> i64 effects(read)
+  k = _skip_blanks p n i
+  return if k >= n || (k + 1 < n && p[k] == '/' && p[k + 1] == '/') then 1 else 0 end
+end
+
+// 1 when the word at i starts an annotation `@target`.
+fn _is_annotation (p:ptr u8, n:i64, i:i64) -> i64 effects(read)
+  if n - i < 7 || (mem_eq (p + i) "@target" 7) == 0; return 0; end
+  return if (_word_end p n (i + 7)) == i + 7 then 1 else 0 end
+end
+
+// 1 when a line of the file starts with `@target`.
+fn _has_annotation (p:ptr u8, n:i64) -> i64 effects(read)
+  i = mem_find p n "@target" 7
+  while i >= 0
+    k = i
+    while k > 0 && (p[k - 1] == ' ' || p[k - 1] == '\t'); k -= 1; end
+    if k == 0 || p[k - 1] == '\n'; return 1; end
+    i += 7
+    next = mem_find (p + i) (n - i) "@target" 7
+    i = if next < 0 then -1 else i + next end
+  end
+  return 0
+end
+
+// How many brackets the line leaves open.
+fn _open_brackets (p:ptr u8, n:i64) -> i64 effects(read)
+  open = 0
+  i = 0
+  while i < n
+    c = p[i]
+    if c == '"' || c == '\''
+      i = quoted_end p n i
+      continue
+    end
+    if c == '/' && i + 1 < n && p[i + 1] == '/'; break; end
+    if c == '[' || c == '(' || c == '{'; open += 1; end
+    if c == ']' || c == ')' || c == '}'; open -= 1; end
+    i += 1
+  end
+  return open
+end
+
+// 1 when the line may start a top-level declaration: a word and a name, but no statement.
+fn _is_declaration (p:ptr u8, n:i64) -> i64 effects(read)
+  if n > 0 && (p[0] == '@' || p[0] == '#'); return 1; end
+  e = _word_end p n 0
+  if e == 2 && (mem_eq p "if" 2) != 0; return 0; end
+  if e == 3 && (mem_eq p "for" 3) != 0; return 0; end
+  if e == 5 && ((mem_eq p "while" 5) != 0 || (mem_eq p "match" 5) != 0 || (mem_eq p "defer" 5) != 0); return 0; end
+  if e == 6 && (mem_eq p "return" 6) != 0; return 0; end
+  if e == 8 && (mem_eq p "errdefer" 8) != 0; return 0; end
+  if e > 0 && e < n && p[e] == '('; return 1; end
+  k = _skip_blanks p n e
+  return if e > 0 && k > e && (_word_end p n k) > k then 1 else 0 end
+end
+
+fn _wrong (s:Selection, path:bytes, line:i64, text:bytes) -> Selection effects(read,write,alloc)
+  s.error = fmt "{path}:{line}: {text}"
+  return s
+end
+
+// Notes a declaration that was left out, as `NAME TARGET (PATH:LINE)`. An import counts only with a name of its own, as
+// in `use ./web as display`.
+fn _leave_out (others:bytes, p:ptr u8, n:i64, target:bytes, path:bytes, line:i64) effects(read,write,alloc)
+  i = _skip_blanks p n (_word_end p n 0)
+  if n > 3 && p[0] == 'u'
+    k = i
+    i = n
+    while k + 4 < n
+      if p[k] == ' ' && p[k + 1] == 'a' && p[k + 2] == 's' && p[k + 3] == ' '; i = _skip_blanks p n (k + 4); end
+      k += 1
+    end
+  end
+  e = _word_end p n i
+  if e == i; return 0; end
+  while e + 1 < n && p[e] == '.'; e = _word_end p n (e + 1); end
+  bytes_push others (p + i) (e - i)
+  bytes_push others (fmt " {target} ({path}:{line})\n")
+  return 0
+end
+
+// Tells for which targets a program declares the name that a message calls unknown. others are the declarations that
+// were left out.
+fn select_explain (message:bytes, others:bytes) effects(read,write,alloc)
+  p = bytes_as_ptr message
+  name = bytes_new 32
+  at = mem_find p message.len "undefined identifier: '" 23
+  from = at + 23
+  if at < 0
+    at = mem_find p message.len "unknown module alias '" 22
+    from = at + 22
+  end
+  if at < 0
+    // `T has no function named f`
+    at = mem_find p message.len " has no " 8
+    if at < 0; return 0; end
+    from = at
+    while from > 0 && p[from - 1] != ' '; from -= 1; end
+    bytes_push name (p + from) (at - from)
+    bytes_push_u8 name '.'
+    at = mem_find p message.len " named " 7
+    if at < 0; return 0; end
+    from = at + 7
+  end
+  bytes_push name (p + from) ((_word_end p message.len from) - from)
+  bytes_push_u8 name ' '
+  note = bytes_new 64
+  for_lines lp ll in (bytes_as_ptr others) others.len
+    if ll <= name.len || (mem_eq lp (bytes_as_ptr name) name.len) == 0; continue; end
+    if note.len == 0; bytes_push note ", declared only for "
+    else; bytes_push note ", "
+    end
+    bytes_push note (lp + name.len) (ll - name.len)
+  end
+  bytes_push message note
+  return 0
+end
+
+// The declarations of raw, the file at path, that belong to target. Notes the ones it leaves out in others.
+fn select_declarations (raw:bytes, path:bytes, target:bytes, others:bytes) -> Selection effects(read,write,alloc)
+  s = alloc Selection
+  s.text = raw
+  s.varies = 0
+  s.error = 0
+  src = bytes_as_ptr raw
+  if (_has_annotation src raw.len) == 0; return s; end
+  s.varies = 1
+  out = bytes_new (raw.len + 1)
+  name = bytes_new 16
+  at = 0           // where the parser is: 0 outside an annotated declaration, else _BEFORE, _FN or _CONST
+  keep = 1         // 1 when the declaration belongs to the target
+  noted = 0        // the line of the annotation
+  attribute = 0    // 1 when the line before is another annotation, such as @noalloc
+  open = 0         // open brackets of a constant
+  held = 0         // comments and empty lines after a function's body, which may belong to what follows
+  held_p = src
+  held_n = 0
+  line = 0
+  for_lines lp ll in src raw.len
+    line += 1
+    p = ptr_cast(u8, lp)
+    n = ll
+    size = if lp + ll < src + raw.len then ll + 1 else ll end
+    i = _skip_blanks p n 0
+    rest = _is_rest p n i
+    if at == (_FN) && rest != 0
+      if held == 0; held_p = p; held_n = 0; end
+      held += 1
+      held_n += size
+      continue
+    end
+    if at == (_FN)
+      last = if i == 0 && (_word_end p n 0) == 3 && (mem_eq p "end" 3) != 0 then 1 else 0 end
+      if i > 0 || last != 0
+        // The held lines are part of the function.
+        if keep != 0
+          bytes_push out held_p held_n
+          bytes_push out p size
+        else
+          while held > 0; bytes_push_u8 out 10; held -= 1; end
+          if size > ll; bytes_push_u8 out 10; end
+        end
+        held = 0
+        held_n = 0
+        if last != 0; at = 0; end
+        continue
+      end
+      bytes_push out held_p held_n
+      held = 0
+      held_n = 0
+      at = 0
+      if (_is_declaration p n) == 0
+        return _wrong s path line (fmt "the body of a function after @target is indented")
+      end
+    end
+    if at == (_CONST)
+      if keep != 0; bytes_push out p size
+      elif size > ll; bytes_push_u8 out 10
+      end
+      open += _open_brackets p n
+      if open <= 0; at = 0; end
+      continue
+    end
+    if rest != 0
+      if at == 0 || keep != 0; bytes_push out p size
+      elif size > ll; bytes_push_u8 out 10
+      end
+      continue
+    end
+    if (_is_annotation p n i) != 0
+      if i > 0; return _wrong s path line (fmt "@target stands before a whole top-level use, const or fn"); end
+      if at == (_BEFORE)
+        return _wrong s path line (fmt "one @target for a declaration: for another target write the declaration again")
+      end
+      if attribute != 0; return _wrong s path line (fmt "@target comes before the other annotations of a function"); end
+      k = 7
+      if k >= n || p[k] != '('; return _wrong s path line (fmt "@target names one target, as in @target(wasm)"); end
+      e = k + 1
+      while e < n && p[e] != ')'; e += 1; end
+      if e >= n; return _wrong s path line (fmt "@target names one target, as in @target(wasm)"); end
+      bytes_clear name
+      bytes_push name (p + k + 1) (e - k - 1)
+      if (select_known_target (bytes_as_ptr name) name.len) == 0
+        return _wrong s path line (fmt "@target({name}) names no target: the targets are wasm, wasi, macos-arm64, macos-x86_64, linux-arm64, linux-x86_64, linux-riscv64, windows-arm64, windows-x86_64")
+      end
+      if (_is_rest p n (e + 1)) == 0; return _wrong s path line (fmt "@target({name}) stands on a line of its own"); end
+      if (select_known_target (bytes_as_ptr target) target.len) == 0
+        if target.len == 0; return _wrong s path line (fmt "@target needs a target: name one with --target"); end
+        return _wrong s path line (fmt "@target needs a program for one target, not for {target}")
+      end
+      keep = if name.len == target.len && (mem_eq (bytes_as_ptr name) (bytes_as_ptr target) name.len) != 0 then 1 else 0 end
+      noted = line
+      at = _BEFORE
+      if size > ll; bytes_push_u8 out 10; end
+      continue
+    end
+    attribute = if i == 0 && p[0] == '@' then 1 else 0 end
+    if at == (_BEFORE) && attribute == 0
+      e = _word_end p n i
+      l = e - i
+      kind = 0
+      if i == 0 && e < n && (p[e] == ' ' || p[e] == '\t')
+        if l == 3 && (mem_eq p "use" 3) != 0; kind = 1; end
+        if l == 5 && (mem_eq p "const" 5) != 0; kind = _CONST; end
+        if l == 2 && (mem_eq p "fn" 2) != 0; kind = _FN; end
+      end
+      if kind == 0; return _wrong s path noted (fmt "@target({name}) belongs to a whole top-level use, const or fn"); end
+      if keep == 0; _leave_out others p n name path line; end
+      at = kind
+      if kind == 1; at = 0; end
+      if kind == (_CONST)
+        open = _open_brackets p n
+        if open <= 0; at = 0; end
+      end
+      if keep == 0
+        if size > ll; bytes_push_u8 out 10; end
+        continue
+      end
+    elif at == (_BEFORE) && keep == 0
+      if size > ll; bytes_push_u8 out 10; end
+      continue
+    end
+    bytes_push out p size
+  end
+  if at == (_BEFORE); return _wrong s path noted (fmt "no declaration after @target({name})"); end
+  bytes_push out held_p held_n
+  s.text = out
+  return s
+end
