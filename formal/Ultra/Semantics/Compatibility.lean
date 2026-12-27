@@ -265,4 +265,60 @@ theorem order_independent {xs ys : List Fact} (order : xs.Perm ys) :
 
 end Operand
 
+/-!
+## Integer expressions reaching a reference boundary
+
+`word` stands for a resolved integer read (a declared parameter or local,
+a typed collection read or a computed integer). Its bits may be zero.
+Only literal zero can stand for a missing reference, including through
+copies and joins of such zeros. This fragment excludes legacy unknown
+results, explicitly cast addresses, and C-layout interop.
+-/
+namespace WordExpr
+
+inductive Expr where
+  | word (bits : BitVec 64)
+  | zero
+  | copy (source : Expr)
+  | choose (condition : Bool) (left right : Expr)
+  | add (left right : Expr)
+
+def eval : Expr → BitVec 64
+  | .word bits => bits
+  | .zero => 0
+  | .copy x => eval x
+  | .choose b x y => if b then eval x else eval y
+  | .add x y => eval x + eval y
+
+/-- The reference boundary needs evidence of a sentinel, never a test
+    of the run-time integer. Either branch could execute. -/
+def sentinel : Expr → Bool
+  | .zero => true
+  | .copy x => sentinel x
+  | .choose _ x y => sentinel x && sentinel y
+  | _ => false
+
+theorem sentinel_safe (e : Expr) (ok : sentinel e = true) : eval e = 0 := by
+  induction e with
+  | zero => rfl
+  | copy x ih => exact ih ok
+  | choose b x y ihx ihy =>
+    obtain ⟨hx, hy⟩ := Bool.and_eq_true_iff.mp ok
+    simp [eval, ihx hx, ihy hy]
+  | _ => contradiction
+
+/-- Aliasing cannot erase a known integer, even when its bits are zero.
+    A join cannot erase it by putting a sentinel in the other arm. -/
+inductive CarriesWord : Expr → Prop where
+  | read (bits) : CarriesWord (.word bits)
+  | arithmetic (x y) : CarriesWord (.add x y)
+  | copy {x} : CarriesWord x → CarriesWord (.copy x)
+  | left {x} (b y) : CarriesWord x → CarriesWord (.choose b x y)
+  | right {y} (b x) : CarriesWord y → CarriesWord (.choose b x y)
+
+theorem word_excluded {e} (h : CarriesWord e) : sentinel e = false := by
+  induction h <;> simp_all [sentinel]
+
+end WordExpr
+
 end Ultra.Semantics.Compatibility
