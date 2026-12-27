@@ -780,9 +780,13 @@ ultra live rollback state.uliv
 the same covered full merged graph used by ordinary verification; imported model
 violations fail BEFORE checkpoint writes. Only scalar-register schemas are
 accepted; tables, relations and queues are explicitly rejected rather than dropped.
-Swap checks register preservation/bounds and evaluates ALL new invariants on actual
-migrated current values with the existing checker evaluator. Incomplete helper
-evaluation rejects. Only then does `live_swap` commit the in-memory snapshot.
+Swap checks register preservation and bounds. Init and swap explore the complete
+scalar tuple from the actual starting values, including any migrated values.
+Each successful transaction must satisfy the step invariants even if it leaves
+the tuple unchanged. Any counterexample, incomplete exploration, failed helper
+evaluation or invalid start rejects the operation before publication. See
+[the resumption argument](../../formal/papers/02-live-updates.md) for the limits
+of this stronger admission check.
 
 Init is create-new 0644, inspect is read-only, and swap/rollback persist the changed
 ULIV through the existing cooperative single-writer `file_write` contract. That

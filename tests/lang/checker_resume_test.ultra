@@ -1,0 +1,78 @@
+// A migrated checkpoint can be valid in isolation and unsafe on its next call.
+use std/checker
+use std/live
+
+fn _resume_model (body:str) -> UltraChecker effects(alloc,trap)
+  source = fmt "reg score 0..10 0\n{body}\n"
+  return checker_parse source.ptr source.len
+end
+
+fn _resume_at (m:UltraChecker, score, bound) -> CheckerVerdict effects(io)
+  start = vec_new
+  vec_push start score
+  result = checker_verify_from m start bound
+  assert_eq start[0] score
+  return result
+end
+
+test checkpoint_safety_depends_on_the_actual_start
+  m = _resume_model "tx STEP () effects(state)\n  guard score == 7\n  score = 8\nend\ninv within score <= 7"
+  assert_eq (checker_verify m 4096) CheckerVerdict.Verified
+  assert_eq (_resume_at m 7 4096) CheckerVerdict.Counterexample
+  assert_eq m.viol_buf "within"
+  assert_eq m.trace_buf "init -> STEP"
+  assert_eq (_resume_at m 8 4096) CheckerVerdict.Counterexample
+  assert_eq m.trace_buf "init"
+  assert_eq (_resume_at m 6 4096) CheckerVerdict.Verified
+  assert_eq (checker_verify m 4096) CheckerVerdict.Verified
+  assert_eq (vec_get m.reg_init 0) 0
+end
+
+test checkpoint_safety_checks_deep_edges_and_committed_self_loops
+  m = _resume_model "tx STEP () effects(state)\n  guard score >= 7 && score <= 8\n  score += 1\nend\nstep_inv stop score <= 8"
+  assert_eq (_resume_at m 7 1) CheckerVerdict.Incomplete
+  assert_eq (checker_exhaustive m) 0
+  assert_eq (_resume_at m 7 4096) CheckerVerdict.Counterexample
+  assert_eq m.viol_buf "stop"
+  assert_eq m.trace_buf "init -> STEP -> STEP"
+  same = _resume_model "tx HOLD () effects(state)\n  guard score == 7\n  score = 7\nend\nstep_inv changed score != old(score)"
+  assert_eq (_resume_at same 6 4096) CheckerVerdict.Verified
+  assert_eq (_resume_at same 7 4096) CheckerVerdict.Counterexample
+  assert_eq same.viol_buf "changed"
+end
+
+test checkpoint_safety_requires_complete_action_coverage
+  m = _resume_model "tx STEP (x:0..9) effects(state)\n  guard score == 7\n  score = x\nend\ninv within score <= 8"
+  assert_eq (_resume_at m 7 4096) CheckerVerdict.Incomplete
+  assert_eq (checker_exhaustive m) 0
+  checker_set_param_domain m 10
+  assert_eq (_resume_at m 7 4096) CheckerVerdict.Counterexample
+  assert_eq m.trace_buf "init -> STEP(9)"
+  assert_eq (_resume_at m 6 4096) CheckerVerdict.Verified
+end
+
+test checkpoint_safety_rejects_a_malformed_start_and_preserves_the_schema
+  m = _resume_model "inv within score <= 7"
+  assert_eq (_resume_at m 0 0) CheckerVerdict.Incomplete
+  assert_eq (checker_verify_from m (vec_new) 4096) CheckerVerdict.Invalid
+  assert_eq (checker_exhaustive m) 0
+  assert_eq (_resume_at m 11 4096) CheckerVerdict.Invalid
+  assert_eq (_resume_at m 6 4096) CheckerVerdict.Verified
+  assert_eq (checker_exhaustive m) 1
+  assert_eq (vec_get m.reg_init 0) 0
+end
+
+test checkpoint_installs_the_explored_tuple_after_reordering
+  host = live_new "old" 3
+  assert_eq (live_add_reg host "score" 5 0 10 7) 0
+  schema = live_schema_new
+  assert_eq (live_schema_add_reg schema "bonus" 5 0 5 3) 0
+  assert_eq (live_schema_add_reg schema "score" 5 0 9 0) 1
+  start = live_migrated_values host schema 0
+  assert_eq start[0] 3
+  assert_eq start[1] 7
+  assert_eq host.epoch 0
+  assert_eq (live_swap host schema "next" 4 1) 1
+  assert_eq (vec_get host.reg_val 0) start[0]
+  assert_eq (vec_get host.reg_val 1) start[1]
+end

@@ -33,7 +33,7 @@ sed '1s/10 0/10 7/' next.ultra >resumed.ultra
 ultra check resumed.ultra
 ```
 
-The first check exhausts one reachable state. At zero the guard always fails. The swap preserves seven, which passes the tighter invariant, and inspection shows epoch 1. The final check reports `init -> STEP`. Eight fits the register's range but violates `within`. Replacing the initializer reproduces the migrated starting point for the checker. The checkpoint commands themselves never run `STEP`.
+The first check exhausts one reachable state. At zero the guard always fails. At the original revision the swap preserved seven, which passed the tighter invariant. Inspection showed epoch 1. The current CLI rejects the swap with `unsafe continuation (within)`. Inspection still shows epoch 0 and the file is unchanged. The final check independently reproduces the trace `init -> STEP`. Eight fits the register's range but violates `within`. Replacing the initializer reproduces the migrated starting point for the checker. The checkpoint commands themselves never run `STEP`.
 
 [Migration.migration_gap](../Ultra/Semantics/Transition.lean#L114) proves all three facts together. The replacement is safe from zero, its invariant holds at seven, and it is unsafe from seven. The same example would pass strict range compatibility because the bounds never changed.
 
@@ -59,10 +59,20 @@ By induction on execution length, every state visited from **m** stays in **R**.
 
 The replacement's original region `{0}` excludes seven. Any closed region containing seven must contain eight, so none can meet property 2. By contrast, migrating six would be safe even though six is unreachable from zero. The singleton `{6}` suffices.
 
-An implementation promising safe resumption could reuse a verified region containing **m** or establish a fresh one from **m** before commit. This is a proposed stronger guarantee than the point check reproduced above.
+The native CLI establishes a fresh region from **m** before commit. Reusing a previous certificate would require binding its region to this exact model, action domain and set of obligations.
 
 ## Connecting the two proofs
 
-[Continuation.lean](../Ultra/Semantics/Continuation.lean) gives an executable policy for this example. `restrictTo` keeps the candidate's existing checks and also requires successful decoding into a certified region. `continue_after_swap` composes the commit theorem with the closure theorem. Every accepted checkpoint decodes to a state from which the new machine is safe. The instance with region `{0, 6}` accepts six and rejects seven. The extra gate is a specification experiment. The native CLI currently implements the point check.
+[Continuation.lean](../Ultra/Semantics/Continuation.lean) gives an executable policy for this example. `restrictTo` keeps the candidate's existing checks and also requires successful decoding into a certified region. `continue_after_swap` composes the commit theorem with the closure theorem. Every accepted checkpoint decodes to a state from which the new machine is safe. The instance with region `{0, 6}` accepts six and rejects seven. This policy assumes a trusted region. The next argument constructs the region by exploring successors.
+
+[Resume.lean](../Ultra/Semantics/Resume.lean) defines a worklist starting at the decoded tuple. Every visited state satisfies its invariant. Each committing action from it has an approved edge to a visited or pending state. Checking edges before deduplication catches violations on self-loops. Once the queue empties, the visited set is closed. `verified_safe` requires that the action list covers every committing action. `accepted_safe` applies this result to the tuple installed by the swap. `incomplete_unchanged` rules out a commit when the action enumeration is incomplete.
+
+## Native admission
+
+The [checker](../../lib/std/checker.ultra) exposes `checker_verify` for ordinary verification and `checker_verify_from` for a full register vector in declaration order. Both return `CheckerVerdict`. Only `Verified` permits checkpoint admission. `Counterexample` retains the trace, `Incomplete` covers truncated exploration or unfinished evaluation, and `Invalid` covers malformed models or starts. The numeric `checker_run` interface remains for compatibility.
+
+Ordinary verification can project each property onto its relevant registers and skip stuttering in that projection. Live admission checks all commits on the complete scalar tuple, including self-loops. A schema can therefore pass an ordinary check and fail live admission. The live commands use the existing bound of 4,096 states, the default limit of six values per parameter and a ceiling of 256 argument combinations per transaction. Exceeding coverage rejects the operation before any write. This stronger check can cost more than verifying one projected invariant.
+
+The Lean worklist counts state expansions. The native implementation bounds stored states, detects some violations before enqueuing their targets and also evaluates goals and liveness. The proof concerns safety under complete enumeration. Agreement of the evaluators and the native state encodings remains a separate obligation.
 
 [UltraRedis](../Ultra/Semantics/Redis.lean) illustrates the special case where a point check suffices. Its lifecycle predicate includes register domains and all ten state invariants. The theorem `closed` proves that every committed transaction preserves that predicate and all three step invariants. Moreover `reachable_iff` proves that every tuple satisfying the predicate has a trace from startup. These results concern the five lifecycle registers. A server also has sockets, buffered commands and a database, all outside that model.

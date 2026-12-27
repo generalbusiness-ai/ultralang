@@ -74,7 +74,7 @@ struct UltraChecker
   reg_name_len:i64
   reg_lo:i64
   reg_hi:i64
-  reg_init:i64
+  reg_init:vec
 
   // Tables
   tbl_count:i64
@@ -7769,15 +7769,51 @@ fn __chk_compute_vacuous_invs (ch:UltraChecker) effects(read,write,alloc,trap)
 
 // ---- Exhaustive BFS Model Checker ----
 
-// Public API: Run exhaustive BFS up to `max_states` per COI slice.
-// Returns: 1=OK, 0=FAIL(counterexample), -1=parse/model error (including incomplete fn).
+// Only Verified certifies all declared obligations. The checker retains the
+// counterexample trace, diagnostics and exploration counts for the last run.
+enum CheckerVerdict
+  Verified
+  Counterexample
+  Incomplete
+  Invalid
+end
+
+// Ordinary verification uses property-specific projections of the declared
+// initial state. A bounded run is distinct from a complete proof.
+fn checker_verify (ch:UltraChecker, max_states) -> CheckerVerdict effects(read,write,alloc,trap)
+  return __chk_explore ch max_states 0 0
+end
+
+// Verify a complete scalar register tuple in declaration order. For live
+// admission, examine every transaction and every committed edge, including
+// self-loops. The schema and the caller's register vector remain unchanged.
+fn checker_verify_from (ch:UltraChecker, start:vec, max_states) -> CheckerVerdict effects(read,write,alloc,trap)
+  return __chk_explore ch max_states start 1
+end
+
+// Legacy callers distinguish a truncated success using checker_exhaustive.
+// An incomplete helper evaluation still reports the original error.
 fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
-  if ch == 0
-    return -1
-  end
-  if ch.status == -1
-    return -1
-  end
+  _ = checker_verify ch max_states
+  return checker_ok ch
+end
+
+fn __chk_invalid_start (ch:UltraChecker, reason:str) -> CheckerVerdict effects(read,write,alloc)
+  ch.status = 2
+  ch.exhaustive = 0
+  bytes_clear ch.err_buf
+  bytes_push ch.err_buf reason
+  return CheckerVerdict.Invalid
+end
+
+fn __chk_incomplete (ch:UltraChecker) -> CheckerVerdict effects(read,write,alloc,trap)
+  __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
+  return CheckerVerdict.Incomplete
+end
+
+fn __chk_explore (ch:UltraChecker, max_states, start:vec, whole) -> CheckerVerdict effects(read,write,alloc,trap)
+  if ch == 0 || ch.status == -1; return CheckerVerdict.Invalid; end
+  bytes_clear ch.err_buf
   ch.states = 0
   ch.transitions = 0
   ch.exhaustive = 1
@@ -7798,12 +7834,27 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
   bytes_clear ch.trace_buf
 
   need_dl = if ch.check_deadlock != 0 || ch.term_count > 0 then 1 else 0 end
-  if (ch.inv_count == 0 && ch.step_inv_count == 0 && ch.goal_count == 0 && ch.live_prop_count == 0 && need_dl == 0 && ch.tx_count == 0) || max_states <= 0
-    ch.status = 1
-    if max_states <= 0
-      ch.exhaustive = 0
+  if whole != 0
+    if ch.tbl_count != 0 || ch.rel_count != 0 || ch.q_count != 0
+      return __chk_invalid_start ch "verification from a register tuple requires a scalar model"
     end
-    return 1
+    if start == 0 || start.len != ch.reg_count
+      return __chk_invalid_start ch "wrong number of initial register values"
+    end
+    for r in 0..ch.reg_count
+      if start[r] < (vec_get ch.reg_lo r) || start[r] > (vec_get ch.reg_hi r)
+        return __chk_invalid_start ch "initial register value is outside its declared range"
+      end
+    end
+  end
+  if max_states <= 0
+    ch.status = 1
+    ch.exhaustive = 0
+    return CheckerVerdict.Incomplete
+  end
+  if ch.inv_count == 0 && ch.step_inv_count == 0 && ch.goal_count == 0 && ch.live_prop_count == 0 && need_dl == 0 && ch.tx_count == 0
+    ch.status = 1
+    return CheckerVerdict.Verified
   end
 
   __chk_compute_vacuous_invs ch
@@ -7816,12 +7867,15 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
   cur_st:ChkState = __chk_state_new ch
   nxt_st:ChkState = __chk_state_new ch
   init_regs = init_st.regs
+  if whole != 0
+    for r in 0..rc; vec_set init_regs r start[r]; end
+  end
 
   // 1. Check ALL invariants on initial state
   for iv in 0..(ch.inv_count)
     ok_iv = __chk_eval_inv ch iv init_st slots tmp_tup
     if ch.fn_incomplete != 0
-      return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
+      return __chk_incomplete ch
     end
     if ch.eval_trap != 0
       ch.status = 0
@@ -7829,7 +7883,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
       ch.exhaustive = 0
       __chk_set_trap_viol ch
       bytes_push ch.trace_buf "init"
-      return 0
+      return CheckerVerdict.Counterexample
     end
     if ok_iv == 0
       ch.status = 0
@@ -7839,7 +7893,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
       il = vec_get ch.inv_name_len iv
       __chk_set_viol ch ip il
       bytes_push ch.trace_buf "init"
-      return 0
+      return CheckerVerdict.Counterexample
     end
   end
 
@@ -7847,7 +7901,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
   for gi in 0..(ch.goal_count)
     ok_g = __chk_eval_expr_ops ch (vec_get ch.goal_op_start gi) (vec_get ch.goal_op_count gi) init_st init_st slots tmp_tup
     if ch.fn_incomplete != 0
-      return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
+      return __chk_incomplete ch
     end
     if ch.eval_trap != 0
       ch.status = 0
@@ -7855,7 +7909,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
       ch.exhaustive = 0
       __chk_set_trap_viol ch
       bytes_push ch.trace_buf "init"
-      return 0
+      return CheckerVerdict.Counterexample
     end
     if ok_g != 0
       vec_set ch.goal_reached gi 1
@@ -7904,7 +7958,23 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
     vec_push covered_tx 0
   end
 
+  // A checkpoint is a new root, possibly unreachable from the initializer.
+  // One group preserves the complete tuple and bypasses static discharges.
+  if whole != 0
+    grp_count = 1
+    vec_push grp_tx_st 0
+    vec_push grp_tx_cnt ch.tx_count
+    vec_push grp_is_dl need_dl
+    vec_push grp_exh 1
+    for s in 0..slen; vec_push grp_slices 1; end
+    for t in 0..ch.tx_count
+      vec_push grp_tx_pool t
+      vec_set covered_tx t 1
+    end
+  end
+
   for iv in 0..(ch.inv_count)
+    if whole != 0; vec_set inv_group iv 0; continue; end
     if (__chk_is_statically_discharged ch iv) != 0
       continue
     end
@@ -7961,6 +8031,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
 
   // 3a. Add COI groups for transition invariants (`step_inv`) and unreached goals (`goal`)
   for si in 0..(ch.step_inv_count)
+    if whole != 0; vec_set step_inv_group si 0; continue; end
     __chk_compute_expr_coi ch (vec_get ch.step_inv_op_start si) (vec_get ch.step_inv_op_count si) tmp_slice tmp_txs tmp_obs
     nt = tmp_txs.len
     found_g = -1
@@ -8003,6 +8074,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
 
   for gi in 0..(ch.goal_count)
     if (vec_get ch.goal_reached gi) != 0; continue; end
+    if whole != 0; vec_set goal_group gi 0; continue; end
     __chk_compute_expr_coi ch (vec_get ch.goal_op_start gi) (vec_get ch.goal_op_count gi) tmp_slice tmp_txs tmp_obs
     nt = tmp_txs.len
     found_g = -1
@@ -8094,7 +8166,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
   end
 
   // 3c. Add/merge whole-system deadlock group when deadlock checking or `terminal` is enabled
-  if need_dl != 0
+  if need_dl != 0 && whole == 0
     __chk_compute_deadlock_coi ch tmp_slice tmp_txs tmp_obs
     nt = tmp_txs.len
     found_g = -1
@@ -8173,10 +8245,10 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
         is_term0 = 0
         for ti in 0..(ch.term_count)
           tv0 = __chk_eval_expr_ops ch (vec_get ch.term_op_start ti) (vec_get ch.term_op_count ti) init_st init_st slots tmp_tup
-          if ch.fn_incomplete != 0; return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id; end
+          if ch.fn_incomplete != 0; return __chk_incomplete ch; end
           if ch.eval_trap != 0
             ch.status = 0; ch.states = total_states + 1; ch.transitions = total_trans; ch.exhaustive = 0
-            __chk_set_trap_viol ch; bytes_clear ch.trace_buf; bytes_push ch.trace_buf "init"; return 0
+            __chk_set_trap_viol ch; bytes_clear ch.trace_buf; bytes_push ch.trace_buf "init"; return CheckerVerdict.Counterexample
           end
           if tv0 != 0; is_term0 = 1; break; end
         end
@@ -8192,7 +8264,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
           end
           bytes_clear ch.trace_buf
           bytes_push ch.trace_buf "init"
-          return 0
+          return CheckerVerdict.Counterexample
         end
       end
       total_states += 1
@@ -8249,8 +8321,8 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
     params_truncated = 0
     for ti_i in 0..nt
       tx_idx = vec_get grp_tx_pool (tbase + ti_i)
-      __chk_compute_tx_obs_params ch tx_idx tmp_slice tmp_obs
-      tr = __chk_build_tx_combos ch tx_idx 1 tmp_obs arg_pool tx_cstart tx_ccount
+      if whole == 0; __chk_compute_tx_obs_params ch tx_idx tmp_slice tmp_obs; end
+      tr = __chk_build_tx_combos ch tx_idx (whole == 0) tmp_obs arg_pool tx_cstart tx_ccount
       if tr != 0
         params_truncated = 1
       end
@@ -8299,7 +8371,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
           total_trans += 1
 
           if res == -3 || ch.fn_incomplete != 0
-            return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
+            return __chk_incomplete ch
           end
 
           if res == -2 || ch.eval_trap != 0
@@ -8309,7 +8381,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
             ch.exhaustive = 0
             __chk_set_trap_viol ch
             __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head tx_idx ai arg_pool tx_cstart
-            return 0
+            return CheckerVerdict.Counterexample
           end
 
           if res < 0
@@ -8319,7 +8391,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
             ch.exhaustive = 0
             __chk_set_viol ch "reg_range_safety" 16
             __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head tx_idx ai arg_pool tx_cstart
-            return 0
+            return CheckerVerdict.Counterexample
           end
           if res == 0
             continue
@@ -8335,7 +8407,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
             iv = vec_get grp_invs gi
             ok_iv = __chk_eval_inv ch iv nxt_st slots tmp_tup
             if ch.fn_incomplete != 0
-              return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
+              return __chk_incomplete ch
             end
             if ch.eval_trap != 0
               ch.status = 0
@@ -8344,7 +8416,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
               ch.exhaustive = 0
               __chk_set_trap_viol ch
               __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head tx_idx ai arg_pool tx_cstart
-              return 0
+              return CheckerVerdict.Counterexample
             end
             if ok_iv == 0
               ch.status = 0
@@ -8355,12 +8427,13 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
               il = vec_get ch.inv_name_len iv
               __chk_set_viol ch ip il
               __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head tx_idx ai arg_pool tx_cstart
-              return 0
+              return CheckerVerdict.Counterexample
             end
           end
 
-          // Check all transition invariants (`step_inv`) on non-stuttering `(cur_st, nxt_st)` edges
-          if n_gsinvs > 0 && (__chk_state_eq ch cur_st nxt_st) == 0
+          // Projection verification skips stuttering. Full-state verification
+          // includes every committed edge, even a return to the same tuple.
+          if n_gsinvs > 0 && (whole != 0 || (__chk_state_eq ch cur_st nxt_st) == 0)
             for sgi in 0..n_gsinvs
               si = vec_get grp_step_invs sgi
               plan:ChkStepBranch = vec_get step_plans si
@@ -8374,7 +8447,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
                 ok_si = __chk_eval_expr_ops ch (vec_get ch.step_inv_op_start si) (vec_get ch.step_inv_op_count si) cur_st nxt_st slots tmp_tup
               end
               if ch.fn_incomplete != 0
-                return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
+                return __chk_incomplete ch
               end
               if ch.eval_trap != 0
                 ch.status = 0
@@ -8383,7 +8456,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
                 ch.exhaustive = 0
                 __chk_set_trap_viol ch
                 __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head tx_idx ai arg_pool tx_cstart
-                return 0
+                return CheckerVerdict.Counterexample
               end
               if ok_si == 0
                 ch.status = 0
@@ -8394,7 +8467,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
                 sp_l = vec_get ch.step_inv_name_len si
                 __chk_set_viol ch sp_p sp_l
                 __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head tx_idx ai arg_pool tx_cstart
-                return 0
+                return CheckerVerdict.Counterexample
               end
             end
           end
@@ -8405,7 +8478,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
             if (vec_get ch.goal_reached gi) != 0; continue; end
             ok_g = __chk_eval_expr_ops ch (vec_get ch.goal_op_start gi) (vec_get ch.goal_op_count gi) cur_st nxt_st slots tmp_tup
             if ch.fn_incomplete != 0
-              return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
+              return __chk_incomplete ch
             end
             if ch.eval_trap != 0
               ch.status = 0
@@ -8414,7 +8487,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
               ch.exhaustive = 0
               __chk_set_trap_viol ch
               __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head tx_idx ai arg_pool tx_cstart
-              return 0
+              return CheckerVerdict.Counterexample
             end
             if ok_g != 0
               vec_set ch.goal_reached gi 1
@@ -8449,7 +8522,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
         for ti in 0..(ch.term_count)
           tv = __chk_eval_expr_ops ch (vec_get ch.term_op_start ti) (vec_get ch.term_op_count ti) cur_st cur_st slots tmp_tup
           if ch.fn_incomplete != 0
-            return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
+            return __chk_incomplete ch
           end
           if ch.eval_trap != 0
             ch.status = 0
@@ -8458,7 +8531,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
             ch.exhaustive = 0
             __chk_set_trap_viol ch
             __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head -1 0 arg_pool tx_cstart
-            return 0
+            return CheckerVerdict.Counterexample
           end
           if tv != 0; is_term = 1; break; end
         end
@@ -8473,7 +8546,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
             __chk_set_viol ch "deadlock" 8
           end
           __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head -1 0 arg_pool tx_cstart
-          return 0
+          return CheckerVerdict.Counterexample
         end
       end
 
@@ -8502,7 +8575,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
         bytes_push vb ((bytes_as_ptr ch.goal_name_buf) + (vec_get ch.goal_name_off gi)) (vec_get ch.goal_name_len gi)
         bytes_clear ch.trace_buf
         bytes_push ch.trace_buf "unreachable"
-        return 0
+        return CheckerVerdict.Counterexample
       else
         all_exh = 0
       end
@@ -8609,7 +8682,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
           res = __chk_exec_tx ch tx_idx arg_pool aoff nxt_st slots tmp_tup
           total_trans += 1
           if res == -3 || ch.fn_incomplete != 0
-            return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
+            return __chk_incomplete ch
           end
           if res == -2 || ch.eval_trap != 0
             ch.status = 0
@@ -8618,7 +8691,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
             ch.exhaustive = 0
             __chk_set_trap_viol ch
             __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head tx_idx ai arg_pool tx_cstart
-            return 0
+            return CheckerVerdict.Counterexample
           end
           if res < 0
             ch.status = 0
@@ -8627,7 +8700,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
             ch.exhaustive = 0
             __chk_set_viol ch "reg_range_safety" 16
             __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head tx_idx ai arg_pool tx_cstart
-            return 0
+            return CheckerVerdict.Counterexample
           end
           if res == 0; continue; end
           vec_set ch.tx_fired tx_idx 1
@@ -8673,7 +8746,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
         __chk_state_deserialize_sliced ch state_pool (vec_get state_off sid) cur_st pk_live
         pv = __chk_eval_expr_ops ch p_st p_cnt cur_st cur_st slots tmp_tup
         if ch.fn_incomplete != 0
-          return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
+          return __chk_incomplete ch
         end
         if ch.eval_trap != 0
           ch.status = 0
@@ -8682,13 +8755,13 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
           ch.exhaustive = 0
           __chk_set_trap_viol ch
           __chk_build_trace ch bfs_parent bfs_tx bfs_args sid -1 0 arg_pool tx_cstart
-          return 0
+          return CheckerVerdict.Counterexample
         end
         vec_push p_mask pv
         if lkind == 2
           qv = __chk_eval_expr_ops ch q_st q_cnt cur_st cur_st slots tmp_tup
           if ch.fn_incomplete != 0
-            return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
+            return __chk_incomplete ch
           end
           if ch.eval_trap != 0
             ch.status = 0
@@ -8697,7 +8770,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
             ch.exhaustive = 0
             __chk_set_trap_viol ch
             __chk_build_trace ch bfs_parent bfs_tx bfs_args sid -1 0 arg_pool tx_cstart
-            return 0
+            return CheckerVerdict.Counterexample
           end
           vec_push q_mask qv
         end
@@ -8722,7 +8795,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
       ch.exhaustive = 0
       live_checker_violated_name lc ch.viol_buf
       live_checker_lasso_trace lc ch.trace_buf
-      return 0
+      return CheckerVerdict.Counterexample
     end
     if lrc == LIVE_INCOMPLETE
       all_exh = 0
@@ -8732,7 +8805,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
       ch.exhaustive = 0
       bytes_clear ch.err_buf
       bytes_push ch.err_buf "liveness checker internal error"
-      return -1
+      return CheckerVerdict.Invalid
     end
   end
 
@@ -8755,7 +8828,7 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
       __chk_state_copy ch nxt_st init_st
       res = __chk_exec_tx ch tx_idx arg_pool (cbase + ai * pcnt) nxt_st slots tmp_tup
       if res == -3 || ch.fn_incomplete != 0
-        return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
+        return __chk_incomplete ch
       end
       if res == 1
         vec_set ch.tx_fired tx_idx 1
@@ -8877,14 +8950,15 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
     bytes_push vb ((bytes_as_ptr ch.tx_name_buf) + (vec_get ch.tx_name_off first_dead)) (vec_get ch.tx_name_len first_dead)
     bytes_clear ch.trace_buf
     bytes_push ch.trace_buf "unreachable"
-    return 0
+    return CheckerVerdict.Counterexample
   end
 
   ch.status = 1
   ch.states = total_states
   ch.transitions = total_trans
   ch.exhaustive = all_exh
-  return 1
+  if all_exh == 0; return CheckerVerdict.Incomplete; end
+  return CheckerVerdict.Verified
 
 // ---- Public Query API ----
 
