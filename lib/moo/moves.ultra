@@ -1,4 +1,4 @@
-use ./models
+use ./behavior
 
 fn _full (x:MooObject) effects(read)
   return x.limit && x.contents.len >= x.limit
@@ -48,18 +48,19 @@ fn moo_go (r:MooRun, direction:bytes) effects(alloc)
   if door == 0; return 0; end
   return r.post door.id MooMessage.Traverse
 
-fn _move (r:MooRun, x:MooObject, to:MooObject, line:bytes) effects(alloc)
+fn _move (r:MooRun, x:MooObject, to:MooObject, via, line:bytes) effects(alloc)
   m = alloc MooMove
   m.item = x.id
   m.origin = x.here
   m.destination = to.id
+  m.via = via
   m.version = x.face.visit + 1
   m.line = line
   return r.post to.id MooMessage.Offer(m)
 
 fn moo_traverse (r:MooRun, door:MooObject) effects(alloc)
   if door.here != r.me.here || door.kind != MooKind.Exit; return r.refuse "You cannot go that way."; end
-  return _move r r.me r.w[door.destination] (fmt "go {door.name}")
+  return _move r r.me r.w[door.destination] door.id (fmt "go {door.name}")
 
 fn moo_enter (r:MooRun, name:bytes) effects(alloc)
   tent = r.find name 0
@@ -67,11 +68,11 @@ fn moo_enter (r:MooRun, name:bytes) effects(alloc)
   if tent.kind != MooKind.Tent || tent.here != r.me.here
     return r.refuse "Enter a tent standing here. Put it down first if you are carrying it."
   end
-  return _move r r.me tent (fmt "enter {tent.name}")
+  return _move r r.me tent 0 (fmt "enter {tent.name}")
 
 fn moo_leave (r:MooRun) effects(alloc)
   if r.here.kind != MooKind.Tent; return r.refuse "Use an exit to leave a room."; end
-  return _move r r.me r.w[r.here.here] (fmt "leave {r.here.name}")
+  return _move r r.me r.w[r.here.here] 0 (fmt "leave {r.here.name}")
 
 fn _box (r:MooRun, name:bytes) -> MooObject effects(alloc)
   box = r.find name 0
@@ -95,21 +96,21 @@ fn moo_transfer (r:MooRun, op:str, item:bytes, other:bytes) effects(alloc)
   if !x.portable || x == r.here; return r.refuse "You cannot carry that."; end
   if op == "take"
     if !other.len && x.here != r.me.here; return r.refuse "You already have it."; end
-    return _move r x r.me (fmt "take {x.name}")
+    return _move r x r.me 0 (fmt "take {x.name}")
   end
   if x.here != r.me.id; return r.refuse (fmt "You are not carrying {x.name}."); end
-  if op == "drop"; return _move r x r.here (fmt "drop {x.name}"); end
+  if op == "drop"; return _move r x r.here 0 (fmt "drop {x.name}"); end
   if op == "put"
     box = _box r other
     if box == 0; return 0; end
-    return _move r x box (fmt "put {x.name} in {box.name}")
+    return _move r x box 0 (fmt "put {x.name} in {box.name}")
   end
   person = r.find other 0
   if person == 0; return 0; end
   if person.kind != MooKind.Person || person == r.me || person.here != r.me.here
     return r.refuse "Give it to someone else who is here."
   end
-  return _move r x person (fmt "give {x.name} to {person.name}")
+  return _move r x person 0 (fmt "give {x.name} to {person.name}")
 
 fn _inside (w:MooWorld, x:MooObject, id) effects(read)
   cursor = x
@@ -123,14 +124,34 @@ fn _inside (w:MooWorld, x:MooObject, id) effects(read)
 // this transfer runs between the offer and arrival, even at depth one.
 fn moo_offer (r:MooRun, dest:MooObject, m:MooMove) effects(alloc)
   x = r.w[m.item]
+  if m.origin == dest.id; return r.refuse "It is already there."; end
   if !dest.container || (_inside r.w dest x.id); return r.refuse "An object cannot contain itself."; end
   if _full dest; return r.refuse (fmt "{dest.name} is full."); end
-  if x.portable && x.container
+  driving = r.automatic && x == r.me && m.via && x.kind == MooKind.Tent && dest.kind == MooKind.Room
+  if x.portable && x.container && !driving
     for _, person in r.w.base.people
       if _inside r.w r.w[person.id] x.id; return r.refuse "Someone is still inside."; end
     end
   end
+  if r.w.importing; return r.post m.origin MooMessage.Release(m); end
+  return _next_check r m
+
+// Ask each actor in order. No release, position, event or other change
+// is sent until the last one agrees.
+fn _next_check (r:MooRun, m:MooMove) effects(alloc)
+  while m.stage < 4
+    m.stage += 1
+    id = m.via
+    if m.stage == 2; id = m.item; end
+    if m.stage == 3; id = m.origin; end
+    if m.stage == 4; id = m.destination; end
+    if id; return r.post id MooMessage.Check(m); end
+  end
   return r.post m.origin MooMessage.Release(m)
+
+fn moo_check_move (r:MooRun, x:MooObject, m:MooMove) effects(alloc,trap)
+  if !(moo_permit_move r x m); return 0; end
+  return _next_check r m
 
 fn moo_release (r:MooRun, src:MooObject, m:MooMove) effects(alloc)
   x = r.w[m.item]
@@ -152,6 +173,9 @@ fn moo_position (r:MooRun, x:MooObject, m:MooMove) effects(alloc)
   if x == r.me
     dest = r.w[m.destination]
     moo_notice r.w x.id x.id dest.id (fmt "arrive") (fmt "{x.name} arrives.")
+    if x.kind == MooKind.Tent
+      moo_notice r.w x.id x.id x.id (fmt "arrive") (fmt "{x.name} arrives at {dest.name}.")
+    end
     return r.accept (fmt "{dest.name}.")
   end
   r.announce x.id "move" (fmt "{r.me.name} moved {x.name} to {r.w[m.destination].name}.")

@@ -10,6 +10,8 @@ fn moo_write_part (r:MooRun, signature:bytes, body:bytes) effects(alloc,trap)
     name = fmt "{verb}"
     declaration = fmt "{fields}"
   end
+  guards = 0
+  if name is "{guard} before move"; name = fmt "{guard}"; guards = 1; end
   hears = 0
   if name is "{listener} on say"; name = fmt "{listener}"; hears = 1; end
   if !(avatar_identifier name) || (_reserved name)
@@ -23,6 +25,7 @@ fn moo_write_part (r:MooRun, signature:bytes, body:bytes) effects(alloc,trap)
   part.family = family
   part.source = body
   part.hears = hears
+  part.guards = guards
   defaults:Vec<MooValue> = 0
   if old != 0 && !declaration.len
     defaults = old.defaults
@@ -47,6 +50,7 @@ fn moo_write_part (r:MooRun, signature:bytes, body:bytes) effects(alloc,trap)
   edition.edition = r.w.editions
   edition.source = avatar_copy body
   edition.hears = hears
+  edition.guards = guards
   edition.declaration = moo_declaration defaults
   edition.defaults = vec_new
   for d in defaults; vec_push edition.defaults (moo_copy_value d); end
@@ -63,7 +67,7 @@ fn moo_withdraw (r:MooRun, name:bytes) effects(alloc)
   r.announce r.me.id "withdraw" (fmt "{r.me.name} withdrew {name}.")
   return r.accept (fmt "You withdrew {name}. Installed copies keep working.")
 
-fn _scene (w:MooWorld, x:MooObject) -> MooObject effects(read)
+fn moo_scene (w:MooWorld, x:MooObject) -> MooObject effects(read)
   if x.kind == MooKind.Room; return x; end
   place = w[x.here]
   while place.kind != MooKind.Room && place.kind != MooKind.Tent
@@ -80,6 +84,11 @@ fn _draft (r:MooRun, x:MooObject, key:bytes, input:bytes, event:str) -> MooTurn 
   t.input = avatar_copy input
   t.now = r.w.now
   t.after = -1
+  t.id = x.id
+  t.actor = if t.timer then x.id else r.me.id end
+  t.room = (moo_scene r.w x).id
+  t.held = map_new
+  t.actions = vec_new
   t.settings = map_new
   t.facts = map_new
   for v in moo_settings x
@@ -106,6 +115,62 @@ fn _check (mem:MooMemory, t:MooTurn) -> bytes effects(alloc)
   end
   if n > 128; return fmt "A part can remember up to 128 facts."; end
   return 0
+
+// The proposed command runs as this actor, never on the caller's seat.
+// Only a portable container may transfer its goods. Even a worn part
+// cannot spend a player's possessions, edit another object or build.
+fn moo_permits (x:MooObject, line:bytes) effects(alloc)
+  if line == 0 || !(moo_clean_text line 4096); return 0; end
+  match line
+    "say {words}" => return 1
+    "go {way}" => return x.portable || x.kind == MooKind.Person
+    "set {key} of me to {value}" => return 1
+    "clear {key} of me" => return 1
+    "take {what}" => return x.portable && x.container
+    "give {what} to {whom}" => return x.portable && x.container
+    "put {what} in {box}" => return x.portable && x.container
+    "drop {what}" => return x.portable && x.container
+    _ => return 0
+  end
+
+fn _requests (r:MooRun, x:MooObject, t:MooTurn) -> bytes effects(alloc)
+  if t.actions == 0 || r.queue.len + t.actions.len > MOO_ACTIONS
+    return fmt "Parts can request at most {MOO_ACTIONS} actions per turn."
+  end
+  for line in t.actions
+    if !(moo_permits x line); return fmt "That part cannot request this command."; end
+  end
+  for line in t.actions
+    a = alloc MooAction
+    a.actor = x.id
+    a.line = avatar_copy line
+    vec_push r.queue a
+  end
+  return 0
+
+// Check the same detached Turn as a direct call, but retain only a veto.
+// In particular, a successful earlier check cannot charge a fare if the
+// destination subsequently declines to admit the visitor.
+fn moo_permit_move (r:MooRun, x:MooObject, m:MooMove) effects(alloc,trap)
+  for key, part in x.current.parts
+    if !part.guards && x.kind != MooKind.Exit; continue; end
+    t = _draft r x (fmt "{key}") m.line "move"
+    t.item = m.item
+    t.origin = m.origin
+    t.destination = m.destination
+    t.via = m.via
+    for id, _ in r.me.contents
+      t.held[avatar_copy r.w[id].name] = 1
+      t.held[fmt "#{id}"] = 1
+    end
+    why = moo_interpret r.w.vm part t
+    if why == 0; why = _check x.memory[key] t; end
+    if why != 0
+      if !why.len || !(moo_clean_text why 1024); why = fmt "The move was refused."; end
+      return r.refuse why
+    end
+  end
+  return 1
 
 fn _commit (w:MooWorld, x:MooObject, part:MooPart, t:MooTurn) effects(alloc)
   prev = alloc_set w.base.storage
@@ -136,18 +201,19 @@ fn moo_invoke (r:MooRun, x:MooObject, key:bytes, input:bytes, event:str) effects
   t = _draft r x key input event
   why = moo_interpret r.w.vm part t
   if why == 0; why = _check x.memory[key] t; end
+  if why == 0; why = _requests r x t; end
   if why != 0
-    if !(moo_clean_text why 1024); why = fmt "Part refused the call."; end
+    if !why.len || !(moo_clean_text why 1024); why = fmt "Part refused the call."; end
     if direct; return r.refuse why; end
     if event == "say"; return 0; end
-    moo_notice r.w x.id x.id (_scene r.w x).id key (fmt "{x.name} could not finish its reminder. {why}")
+    moo_notice r.w x.id x.id (moo_scene r.w x).id key (fmt "{x.name} could not finish its reminder. {why}")
     return 0
   end
   _commit r.w x part t
   if t.after >= 0; moo_remind r x part.name (if t.after then r.w.now + t.after else 0 end); end
   if t.show != 0 && t.show.len
     actor = if direct then r.me.id else x.id end
-    room = if event == "timer" then _scene r.w x else r.here end
+    room = if event == "timer" then moo_scene r.w x else r.here end
     moo_notice r.w actor x.id room.id key (fmt "{x.name} · {t.show}")
     if direct; return r.accept t.show; end
   elif direct
