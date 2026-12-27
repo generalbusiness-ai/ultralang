@@ -90,6 +90,38 @@ Hosts driving several `McpConn` instances can use the same timer as
 to the poller and check `clock.take` after it returns. A zero interval
 disables timer turns. See [the shared avatar server](../../lib/avatar/stream.ultra).
 
+## Deliver events
+
+A server with at least one event advertises `io.modelcontextprotocol/events` to callers using revision `2026-07-28`. Clients discover the types with `events/list`, subscribe with `events/stream`, or call `events/poll` for one page. These are the [beta Events methods](https://modelcontextprotocol.io/extensions/events/overview). Older clients can keep using the tools.
+
+[The meter](../../examples/mcp_events/) keeps sixteen readings. Its tool records a measurement. The event reader selects the measurements a subscriber asked for.
+
+```ultra
+fn read_meter (meter:Meter, event:McpOccurrence) effects(alloc)
+  sample = meter.ring[(event.position - 1) % HISTORY]
+  minimum = event.arguments.get "minimum"
+  if minimum.ok && sample.value < minimum.int(0); return 0; end
+  event.ms = sample.ms
+  event.data = fmt "{{\"value\":{sample.value}}}"
+  1
+```
+
+Register the reader and declare its filter and payload on the server.
+
+```ultra
+feed = McpFeed.new scope (fn_ref read_meter) (ptr_to_i64 meter)
+event = s.event "reading" "A measurement arrived" "{\"type\":\"object\"}" feed
+event.arg "minimum" "integer?" "Include readings at least this high"
+```
+
+- Give each principal and log generation a distinct, nonempty `scope` in bytes. Persist it if the history persists. Authorize the source independently. Set `feed.allows` to a function reference taking the same context and the filter as a `Json` if access can change.
+- Call `feed.window floor through now_ms` whenever the source changes and before serving requests. Use consecutive positions from `floor + 1` to `through`. Give a current Unix time in milliseconds for age-limited replay. With `-1` an age-limited request for a backlog resets to now and reports a gap.
+- Keep the reader repeatable. Return 0 to skip a row, 1 with Unix milliseconds and a JSON object to deliver it. Set `event.id` when the upstream supplies a stable ID. Otherwise the package derives one from the source, type and position.
+- Keep the most recent cursor per type and filter. Missing or null starts at the present. A gap yields `truncated: true` and a fresh cursor. Poll again immediately on `hasMore`. A push stream stays open across a gap. To stop it send `notifications/cancelled` with the original request ID.
+- `s.stdio` handles delivery and heartbeats between calls. For a custom transport retain one `McpStreams.new` per connection in connection storage, assign it to `conn.streams` before dispatch and drain `streams.next s` until zero after changes. Each result is one JSON notification. Wake at `streams.deadline` in monotonic nanoseconds if nonzero. A host that handles cancellation itself calls `streams.cancel (mcp_request_id requestId)`.
+
+For the wire sequence, resource limits and recovery rules see [RFD 0088](../../docs/rfds/RFD0088-mcp-events.md).
+
 ## Test a server
 
 A connection works without a client:
@@ -103,6 +135,6 @@ println conn.out
 
 ## What there is of the protocol
 
-One program speaks every revision: 2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25 and 2026-07-28. Each client gets what its revision knows. [RFD 0070](../../docs/rfds/RFD0070-mcp-servers.md) has the design and what comes next: HTTP, authorization and the extensions.
+One program speaks every revision: 2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25 and 2026-07-28. Each client gets what its revision knows. [RFD 0070](../../docs/rfds/RFD0070-mcp-servers.md) has the design and what comes next: HTTP and authorization.
 
 A call costs about 5 µs and 10 KB of memory, which the program gives back when it ends.

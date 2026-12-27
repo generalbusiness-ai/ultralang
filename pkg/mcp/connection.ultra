@@ -7,6 +7,7 @@ use encoding/base64
 use crypto/hmac
 use crypto/random
 use ./server
+use ./events
 use ./pipe
 
 const MCP_LEVELS = ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"]
@@ -24,6 +25,7 @@ struct McpConn
   asked                  // how many questions it has sent
   call:McpCall           // what the program is working on
   watches:Vec<McpWatch>
+  streams:McpStreams
   seen                   // how many changes of the server it has heard of
   pipe:McpPipe           // moves the bytes; 0 when the program does that itself
 end
@@ -78,6 +80,7 @@ fn McpConn.new (server:Mcp) -> McpConn effects(alloc)
   conn.todo = vec_new
   conn.replies = vec_new
   conn.watches = vec_new
+  conn.streams = McpStreams.new
   conn.seen = server.change
   return conn
 
@@ -119,12 +122,15 @@ fn _sort (conn:McpConn, m:Json) effects(io)
   end
 
 fn _cancel (conn:McpConn, id:Json) effects(alloc,trap)
-  if conn.call != 0 && conn.call.id == id.raw; conn.call.stopped = 1; end
+  key = mcp_request_id id
+  if key == 0; return; end
+  if conn.streams.cancel key; return; end
+  if conn.call != 0 && (mcp_request_id (Json.parse conn.call.id)) == key; conn.call.stopped = 1; end
   keep = vec_new<Json>
   for m in conn.todo; if m.get("id") != id; vec_push keep m; end; end
   conn.todo = keep
   still = vec_new<McpWatch>
-  for w in conn.watches; if w.id == 0 || w.id != id.raw; vec_push still w; end; end
+  for w in conn.watches; if w.id == 0 || w.id != key; vec_push still w; end; end
   conn.watches = still
 
 // Everything that the program is asked for. The answer to a call goes out when the loop comes back for the next one.
@@ -141,6 +147,7 @@ fiber McpConn.calls (self) -> McpCall effects(io)
       _finish self c
     end
     self.flush
+    if self.pipe != 0 && self.streams.count; _deliver_events self; end
   end
 end
 
@@ -201,6 +208,20 @@ fn _answer (c:McpCall, method:bytes) -> McpCall effects(io)
   conn = c.conn
   s = conn.server
   modern = c.rev >= McpRev.R2026_07
+  if s.events.len || conn.streams.count
+    key = mcp_request_id (Json.parse c.id)
+    if conn.streams.busy key; return _refused c (-32600) (fmt "Request ID already active") 0; end
+    for w in conn.watches
+      if w.id != 0 && w.id == key; return _refused c (-32600) (fmt "Request ID already active") 0; end
+    end
+    if modern && s.events.len
+      match method
+        "events/list" | "events/stream" | "events/poll" | "events/subscribe" | "events/unsubscribe" =>
+          return _events_reply c method key
+        _ => 0
+      end
+    end
+  end
   match method
     "server/discover" if modern =>
       o = _result c "complete"
@@ -228,6 +249,25 @@ fn _answer (c:McpCall, method:bytes) -> McpCall effects(io)
     "resources/read" if s.has McpKind.Read => return _start c McpKind.Read c.params.get("uri").text "resource"
     "completion/complete" if s.completes => return _complete c
     _ => return _refused c (-32601) (fmt "Method not found: {method}") 0
+  end
+
+fn _events_reply (c:McpCall, method:bytes, key:bytes) -> McpCall effects(io)
+  conn = c.conn
+  s = conn.server
+  o = _result c "complete"
+  notice = JsonOut.new
+  code = conn.streams.request s method key c.params o notice
+  match code
+    0 => return _done c o
+    1 =>
+      conn.send notice
+      return 0
+    -32023 => return _refused c code (fmt "Event not found") (fmt "{{\"kind\":\"event\"}}")
+    -32024 => return _refused c code (fmt "Forbidden") 0
+    -32025 => return _refused c code (fmt "Too many streams") (fmt "{{\"limit\":\"subscriptions\",\"max\":{MCP_EVENT_STREAMS}}}")
+    -32026 => return _refused c code (fmt "Unsupported delivery mode") (fmt "{{\"feature\":\"deliveryMode\",\"value\":\"webhook\"}}")
+    -32603 => return _refused c code (fmt "Invalid event source or payload") 0
+    _ => return _refused c (-32602) (fmt "Invalid event parameters") 0
   end
 
 // `initialize` opens a session of the revisions up to 2025-11-25.
@@ -261,6 +301,12 @@ fn _describe (c:McpCall, o:JsonOut) effects(alloc)
   _ability s o "resources" McpKind.Read
   if s.completes && c.rev >= McpRev.R2025_03
     o.obj "completions"
+    o.close
+  end
+  if c.rev >= McpRev.R2026_07 && s.events.len
+    o.obj "extensions"
+    o.obj "io.modelcontextprotocol/events"
+    o.close
     o.close
   end
   o.obj "logging"
@@ -357,7 +403,8 @@ fn _listen (c:McpCall) -> McpCall effects(alloc)
   s = c.conn.server
   filter = c.params.get "notifications"
   w = alloc McpWatch
-  w.id = c.id
+  w.id = mcp_request_id (Json.parse c.id)
+  if w.id == 0; return _refused c (-32600) (fmt "Expected a string or integer id") 0; end
   w.tools = filter.get("toolsListChanged").bool && s.has McpKind.Tool
   w.prompts = filter.get("promptsListChanged").bool && s.has McpKind.Prompt
   w.resources = filter.get("resourcesListChanged").bool && s.has McpKind.Read
@@ -592,9 +639,23 @@ fn McpConn.flush (self) effects(io)
   _ = io_write_all 1 self.out.ptr self.out.len
   bytes_clear self.out
 
+fn _deliver_events (self:McpConn) effects(io)
+  while self.streams.count
+    notice = self.streams.next self.server
+    if notice == 0; break; end
+    self.send notice
+    self.flush
+  end
+
 // Takes in what has arrived: waits for `ms` milliseconds, or until there is something when `ms` is -1. Returns 0 once the client is gone.
 fn McpConn.wait (self, ms) effects(io)
+  _deliver_events self
   self.flush
   if self.pipe == 0; return 0; end
+  due = self.streams.deadline
+  if due && self.pipe.poll >= 0
+    left = max 0 ((due - clock_ns + 999999) / 1_000_000)
+    if ms < 0 || left < ms; ms = left; end
+  end
   self.take (self.pipe.read ms)
   return !self.pipe.closed
