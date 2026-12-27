@@ -1,19 +1,21 @@
 // UltraLang Pure Standard Library: std/float64
-// IEEE-754 binary64 (f64) math library, parser, and decimal formatter (ext:0, zero C calls).
-// All f64 values in the public API remain IEEE-754 i64 bit patterns.
-// Core arithmetic/comparison/conversion primitives delegate directly to native FP64 opcodes;
-// bit-level helpers (f64_round_pack, f64_trunc, f64_floor, f64_ldexp, f64_fmod) and decimal
-// parsing/formatting state machines stay in pure UltraLang for exactness and zero C dependency.
+// What the language has no operator or built-in function for: exp, log, sin, cos, atan2, pow,
+// fmod, floor, and numbers as text in both directions. No C calls.
 
-// Pack (sign: 0|1, exp: biased 11-bit, mant56: bit 55 = MSB, bits 2..0 = G/R/S) into IEEE-754 f64 bits.
-fn f64_round_pack (sign, exp, mant56) -> i64 effects(pure)
+const _INF = f64_from_bits 0x7FF0000000000000
+const _NAN = f64_from_bits 0x7FF8000000000000
+const _PI = 3.141592653589793
+const _HALF_PI = 1.5707963267948966
+
+// Pack (sign: 0|1, exp: biased 11-bit, mant56: bit 55 = MSB, bits 2..0 = G/R/S) into an f64.
+fn _round_pack (sign:i64, exp:i64, mant56:i64) -> f64 effects(pure)
   sgn_bit = if sign != 0 then (1 << 63) else 0 end
   e = exp
   m = mant56
   if e <= 0
     shift = 1 - e
     if shift >= 56
-      return sgn_bit
+      return f64_from_bits sgn_bit
     end
     mask = (1 << shift) - 1
     sticky = if (m & mask) != 0 then 1 else 0 end
@@ -36,148 +38,44 @@ fn f64_round_pack (sign, exp, mant56) -> i64 effects(pure)
     end
   end
   if e >= 2047
-    return sgn_bit | 0x7FF0000000000000
+    return f64_from_bits (sgn_bit | 0x7FF0000000000000)
   end
   if e == 0 && q == 0
-    return sgn_bit
+    return f64_from_bits sgn_bit
   end
-  sgn_bit | (e << 52) | (q & 0x000FFFFFFFFFFFFF)
+  return f64_from_bits (sgn_bit | (e << 52) | (q & 0x000FFFFFFFFFFFFF))
 
-fn f64_is_nan (x) -> i64 effects(pure)
-  (x & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000
+// x without its fraction.
+fn _trunc (x:f64) -> f64 effects(pure)
+  // From 2^52 on an f64 has no fraction; NaN and infinities stay as they are.
+  if !((abs x) < 4503599627370496.0); return x; end
+  t = f64_from_i64 (i64_from_f64 x)
+  // -0.5 becomes -0.0.
+  return f64_from_bits ((f64_bits t) | ((f64_bits x) & (1 << 63)))
 
-fn f64_is_inf (x) -> i64 effects(pure)
-  (x & 0x7FFFFFFFFFFFFFFF) == 0x7FF0000000000000
+// Is x a finite number without a fraction?
+fn _is_whole (x:f64) -> i64 effects(pure)
+  return (abs x) < _INF && (_trunc x) == x
 
-fn f64_is_zero (x) -> i64 effects(pure)
-  (x & 0x7FFFFFFFFFFFFFFF) == 0
+// Is x a number without a fraction below 2^62, so that `i64_from_f64 x` is the same number?
+fn f64_is_exact_i64 (x:f64) -> i64 effects(pure)
+  return (abs x) < 4611686018427387904.0 && (_trunc x) == x
 
-fn f64_abs (x) -> i64 effects(pure)
-  x & 0x7FFFFFFFFFFFFFFF
+// The largest number without a fraction that is not above x.
+fn f64_floor (x:f64) -> f64 effects(pure)
+  t = _trunc x
+  return if t > x then t - 1.0 else t end
 
-fn f64_neg (x) -> i64 effects(pure)
-  x ^ (1 << 63)
-
-// Convert signed i64 to exact IEEE-754 f64 bits (native hardware FP64 conversion).
-fn f64_from_i64 (v) -> i64 effects(pure)
-  return f64_bits (__f64_from_i64 v)
-
-// Truncate f64 toward zero into signed i64 (native saturating RTZ, NaN->0).
-fn f64_trunc_i64 (x) -> i64 effects(pure)
-  return i64_from_f64 (f64_from_bits x)
-
-// Return 1 iff x is finite, exact integer (no fractional part), and fits in [-9e18, 9e18] (safe i64).
-fn f64_is_exact_i64 (x) -> i64 effects(pure)
-  ax = x & 0x7FFFFFFFFFFFFFFF
-  if ax == 0
-    return 1
-  end
-  e_raw = (ax >> 52) & 0x7FF
-  if e_raw == 2047
-    return 0
-  end
-  exp = e_raw - 1023
-  if exp < 0 || exp >= 62
-    return 0
-  end
-  if exp >= 52
-    return 1
-  end
-  frac_bits = 52 - exp
-  mask = (1 << frac_bits) - 1
-  if (ax & mask) == 0 then 1 else 0 end
-
-// Return 1 iff x is finite and has zero fractional part (even if > 2^62).
-fn f64_is_int_val (x) -> i64 effects(pure)
-  ax = x & 0x7FFFFFFFFFFFFFFF
-  if ax == 0
-    return 1
-  end
-  e_raw = (ax >> 52) & 0x7FF
-  if e_raw == 2047
-    return 0
-  end
-  exp = e_raw - 1023
-  if exp < 0
-    return 0
-  end
-  if exp >= 52
-    return 1
-  end
-  frac_bits = 52 - exp
-  mask = (1 << frac_bits) - 1
-  if (ax & mask) == 0 then 1 else 0 end
-
-// Compare two f64 values: returns -1 (a < b), 0 (a == b), 1 (a > b), or 2 (NaN).
-fn f64_cmp (a, b) -> i64 effects(pure)
-  fa = f64_from_bits a
-  fb = f64_from_bits b
-  if fa < fb; return -1; end
-  if fa == fb; return 0; end
-  if fa > fb; return 1; end
-  return 2
-
-// IEEE-754 f64 addition: a + b (native hardware FP64).
-fn f64_add (a, b) -> i64 effects(pure)
-  return f64_bits ((f64_from_bits a) + (f64_from_bits b))
-
-// IEEE-754 f64 subtraction: a - b (native hardware FP64).
-fn f64_sub (a, b) -> i64 effects(pure)
-  return f64_bits ((f64_from_bits a) - (f64_from_bits b))
-
-// IEEE-754 f64 multiplication: a * b (native hardware FP64).
-fn f64_mul (a, b) -> i64 effects(pure)
-  return f64_bits ((f64_from_bits a) * (f64_from_bits b))
-
-// IEEE-754 f64 division: a / b (native hardware FP64).
-fn f64_div (a, b) -> i64 effects(pure)
-  return f64_bits ((f64_from_bits a) / (f64_from_bits b))
-
-// Truncate f64 toward zero (returns f64).
-fn f64_trunc (x) -> i64 effects(pure)
-  ax = x & 0x7FFFFFFFFFFFFFFF
-  e_raw = (ax >> 52) & 0x7FF
-  if e_raw == 2047 || ax == 0
-    return x
-  end
-  exp = e_raw - 1023
-  if exp < 0
-    return x & (1 << 63)
-  end
-  if exp >= 52
-    return x
-  end
-  mask = (1 << (52 - exp)) - 1
-  x & (0 - 1 - mask)
-
-// Floor f64 toward -infinity (returns f64).
-fn f64_floor (x) -> i64 effects(pure)
-  t = f64_trunc x
-  if x < 0 && t != x
-    return f64_sub t 0x3FF0000000000000
-  end
-  t
-
-// Floating-point remainder fmod(a, b) with sign of a.
-fn f64_fmod (a, b) -> i64 effects(pure)
-  if (f64_is_nan a) != 0 || (f64_is_nan b) != 0 || (f64_is_inf a) != 0 || (f64_is_zero b) != 0
-    return 0x7FF8000000000000
-  end
-  if (f64_is_inf b) != 0 || (f64_is_zero a) != 0
-    return a
-  end
-  sign = if a < 0 then 1 else 0 end
-  aa = a & 0x7FFFFFFFFFFFFFFF
-  bb = b & 0x7FFFFFFFFFFFFFFF
-  if aa < bb
-    return a
-  end
-  if aa == bb
-    return if sign != 0 then (1 << 63) else 0 end
-  end
+// Remainder of a / b with the sign of a.
+fn f64_fmod (a:f64, b:f64) -> f64 effects(pure)
+  aa = f64_bits (abs a)
+  bb = f64_bits (abs b)
+  if !((abs a) < _INF) || isnan b || b == 0.0; return _NAN; end
+  if aa < bb; return a; end
+  sign = (f64_bits a) >> 63
   // Exact binary long remainder reduction:
-  ea = (aa >> 52) & 0x7FF
-  eb = (bb >> 52) & 0x7FF
+  ea = aa >> 52
+  eb = bb >> 52
   ma = aa & 0x000FFFFFFFFFFFFF
   mb = bb & 0x000FFFFFFFFFFFFF
   if ea == 0
@@ -199,28 +97,19 @@ fn f64_fmod (a, b) -> i64 effects(pure)
     n -= 1
   end
   if ma >= mb; ma -= mb; end
-  if ma == 0
-    return if sign != 0 then (1 << 63) else 0 end
-  end
+  if ma == 0; return f64_from_bits (sign << 63); end
   e = eb
   while ma < 0x0010000000000000
     ma = ma << 1
     e -= 1
   end
-  f64_round_pack sign e (ma << 3)
+  return _round_pack sign e (ma << 3)
 
-// IEEE-754 square root (native hardware `fsqrt`/`sqrtsd`/`f64.sqrt`/`fsqrt.d`, 0-ULP exact).
-fn f64_sqrt (x) -> i64 effects(pure)
-  return f64_bits (sqrt (f64_from_bits x))
-
-// Scale f64 by 2^k (ldexp).
-fn f64_ldexp (x, k) -> i64 effects(pure)
-  if (f64_is_zero x) != 0 || (f64_is_inf x) != 0 || (f64_is_nan x) != 0 || k == 0
-    return x
-  end
-  sign = if x < 0 then 1 else 0 end
-  ax = x & 0x7FFFFFFFFFFFFFFF
-  e = (ax >> 52) & 0x7FF
+// x * 2^k.
+fn _scale2 (x:f64, k:i64) -> f64 effects(pure)
+  ax = f64_bits (abs x)
+  if ax == 0 || ax >= 0x7FF0000000000000; return x; end
+  e = ax >> 52
   m = ax & 0x000FFFFFFFFFFFFF
   if e == 0
     e = 1
@@ -228,89 +117,64 @@ fn f64_ldexp (x, k) -> i64 effects(pure)
   else
     m = m | 0x0010000000000000
   end
-  ne = e + k
-  if ne >= 2047
-    return (if sign != 0 then (1 << 63) else 0 end) | 0x7FF0000000000000
-  end
-  if ne <= -60
-    return if sign != 0 then (1 << 63) else 0 end
-  end
-  f64_round_pack sign ne (m << 3)
+  return _round_pack ((f64_bits x) >> 63) (e + k) (m << 3)
 
-// Natural exponential exp(x) accurate to < 1e-15.
-fn f64_exp (x) -> i64 effects(pure)
-  if (f64_is_nan x) != 0; return 0x7FF8000000000000; end
-  if (f64_is_zero x) != 0; return 0x3FF0000000000000; end
-  if (f64_is_inf x) != 0
-    return if x < 0 then 0 else 0x7FF0000000000000 end
-  end
-  // Overflow / underflow bounds: exp(710) = +inf, exp(-746) = 0
-  if (f64_cmp x 0x4086300000000000) > 0
-    return 0x7FF0000000000000
-  end
-  if (f64_cmp x (f64_neg 0x4087500000000000)) < 0
-    return 0
-  end
+// e^x, accurate to < 1e-15.
+fn f64_exp (x:f64) -> f64 effects(pure)
+  if isnan x; return _NAN; end
+  if x == 0.0; return 1.0; end
+  // Overflow / underflow bounds: exp(710) = inf, exp(-746) = 0
+  if x > 710.0; return _INF; end
+  if x < -746.0; return 0.0; end
   // Range reduction: x = k * ln(2) + r, |r| <= ln(2)/2
-  xf = f64_from_bits x
   inv_ln2 = f64_from_bits 0x3FF71547652B82FE
   ln2_hi = f64_from_bits 0x3FE62E42FEE00000
   ln2_lo = f64_from_bits 0x3DEA39EF35793C76
-  kf = xf * inv_ln2
+  kf = x * inv_ln2
   // Round to nearest integer
-  adj = if (f64_bits kf) < 0 then -0.5 else 0.5 end
-  k = i64_from_f64 (kf + adj)
-  k_f = __f64_from_i64 k
-  r = (xf - k_f * ln2_hi) - k_f * ln2_lo
+  k = i64_from_f64 (kf + (if kf < 0.0 then -0.5 else 0.5 end))
+  k_f = f64_from_i64 k
+  r = (x - k_f * ln2_hi) - k_f * ln2_lo
   // Taylor series sum_{n=0}^{14} r^n / n!
   sum = 1.0
   term = 1.0
   for n in 1..15
-    term = (term * r) / (__f64_from_i64 n)
+    term = (term * r) / (f64_from_i64 n)
     sum = sum + term
   end
-  return f64_ldexp (f64_bits sum) k
+  return _scale2 sum k
 
-// Natural logarithm log(x) accurate to < 1e-15.
-fn f64_log (x) -> i64 effects(pure)
-  if (f64_is_nan x) != 0 || x < 0; return 0x7FF8000000000000; end
-  if (f64_is_zero x) != 0; return (1 << 63) | 0x7FF0000000000000; end
-  if (f64_is_inf x) != 0; return x; end
-  if x == 0x3FF0000000000000; return 0; end
-  e = (x >> 52) & 0x7FF
-  m = x & 0x000FFFFFFFFFFFFF
+// Natural logarithm, accurate to < 1e-15.
+fn f64_log (x:f64) -> f64 effects(pure)
+  if !(x >= 0.0) || (f64_bits x) < 0; return _NAN; end
+  if x == 0.0; return -_INF; end
+  if x == _INF; return x; end
+  if x == 1.0; return 0.0; end
+  bits = f64_bits x
+  e = bits >> 52
+  m = bits & 0x000FFFFFFFFFFFFF
   if e == 0
     e = 1
     while (m & 0x0010000000000000) == 0; m = m << 1; e -= 1; end
-  else
-    m = m | 0x0010000000000000
   end
   k = e - 1023
   // Normalize mf into [sqrt(0.5), sqrt(2)]
-  mf = (1023 << 52) | (m & 0x000FFFFFFFFFFFFF)
-  sqrt2 = 0x3FF6A09E667F3BCD
-  if (f64_cmp mf sqrt2) > 0
-    mf = f64_ldexp mf -1
+  mf = f64_from_bits ((1023 << 52) | (m & 0x000FFFFFFFFFFFFF))
+  if mf > (f64_from_bits 0x3FF6A09E667F3BCD)
+    mf = mf * 0.5
     k += 1
   end
   // y = (mf - 1) / (mf + 1), |y| <= 0.1716
-  mff = f64_from_bits mf
-  y = (mff - 1.0) / (mff + 1.0)
+  y = (mf - 1.0) / (mf + 1.0)
   y2 = y * y
   // ln(mf) = 2 * (y + y^3/3 + y^5/5 + ... + y^19/19)
   sum = y
   ypow = y
   for i in 1..10
     ypow = ypow * y2
-    denom = __f64_from_i64 (2 * i + 1)
-    sum = sum + ypow / denom
+    sum = sum + ypow / (f64_from_i64 (2 * i + 1))
   end
-  ln_m = f64_ldexp (f64_bits sum) 1
-  if k == 0
-    return ln_m
-  end
-  ln2 = f64_from_bits 0x3FE62E42FEFA39EF
-  return f64_bits ((f64_from_bits ln_m) + (__f64_from_i64 k) * ln2)
+  return sum * 2.0 + (f64_from_i64 k) * (f64_from_bits 0x3FE62E42FEFA39EF)
 
 // sin and cos follow fdlibm (k_sin.c, k_cos.c, e_rem_pio2.c), whose notice reads:
 //   Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
@@ -392,10 +256,10 @@ fn _f64_sin_huge (x:f64, q) -> f64 effects(pure)
   // The fraction as hi + lo.
   unit = f64_from_bits ((1023 - sh) << 52)
   step = 0.000000000000003552713678800501
-  t0 = (__f64_from_i64 n0) * unit
-  t1 = (__f64_from_i64 n1) * unit * step
-  t2 = (__f64_from_i64 n2) * unit * step * step
-  t3 = (__f64_from_i64 n3) * unit * step * step * step
+  t0 = (f64_from_i64 n0) * unit
+  t1 = (f64_from_i64 n1) * unit * step
+  t2 = (f64_from_i64 n2) * unit * step * step
+  t3 = (f64_from_i64 n3) * unit * step * step * step
   hi = ((t3 + t2) + t1) + t0
   lo = (((t0 - hi) + t1) + t2) + t3
   // (hi + lo) * pi/2 as r + y, with the exact error of hi * pi/2.
@@ -440,201 +304,120 @@ fn _f64_sin_shifted (x:f64, q) -> f64 effects(pure)
   end
   return _f64_sin_quadrant (q + k) hi ((r - hi) - w)
 
-fn f64_sin (x) -> i64 effects(pure)
-  size = x & 0x7FFFFFFFFFFFFFFF
-  if size >= 0x7FF0000000000000; return 0x7FF8000000000000; end
-  if size < 0x3FE921FB54442D18
+fn f64_sin (x:f64) -> f64 effects(pure)
+  size = abs x
+  if !(size < _INF); return _NAN; end
+  if size < 0.7853981633974483
     // Below 2^-27 sin(x) rounds to x, which also keeps the sign of zero.
-    if size < 0x3E40000000000000; return x; end
-    r = f64_from_bits x
-    z = r * r
+    if size < 0.000000007450580596923828125; return x; end
+    z = x * x
     p = 0.00833333333332248946124 + z * (-0.000198412698298579493134 + z * 0.00000275573137070700676789)
     p = p + z * (z * z) * (-0.0000000250507602534068634195 + z * 0.000000000158969099521155010221)
-    return f64_bits (r + z * r * (z * p - 0.166666666666666324348))
+    return x + z * x * (z * p - 0.166666666666666324348)
   end
-  return (f64_bits (_f64_sin_shifted (f64_from_bits size) 0)) ^ (x ^ size)
+  s = _f64_sin_shifted size 0
+  return if x < 0.0 then -s else s end
 
-fn f64_cos (x) -> i64 effects(pure)
-  size = x & 0x7FFFFFFFFFFFFFFF
-  if size >= 0x7FF0000000000000; return 0x7FF8000000000000; end
-  if size < 0x3FE921FB54442D18
-    r = f64_from_bits x
-    z = r * r
+fn f64_cos (x:f64) -> f64 effects(pure)
+  size = abs x
+  if !(size < _INF); return _NAN; end
+  if size < 0.7853981633974483
+    z = x * x
     w = z * z
     p = z * (0.0416666666666666019037 + z * (-0.00138888888888741095749 + z * 0.0000248015872894767294178))
     p = p + w * w * (-0.000000275573143513906633035 + z * (0.00000000208757232129817482790 - z * 0.0000000000113596475577881948265))
     half = 0.5 * z
     a = 1.0 - half
-    return f64_bits (a + (((1.0 - a) - half) + z * p))
+    return a + (((1.0 - a) - half) + z * p)
   end
-  return f64_bits (_f64_sin_shifted (f64_from_bits size) 1)
-
-// Keep source compatibility for callers of the earlier single-argument
-// kernels. Public paths also handle unreduced and non-finite inputs.
-fn f64_sin_core (r) -> i64 effects(pure)
-  return f64_sin r
-
-fn f64_cos_core (r) -> i64 effects(pure)
-  return f64_cos r
-
-fn f64_sincos (x, want_cos) -> i64 effects(pure)
-  return if want_cos then f64_cos x else f64_sin x end
+  return _f64_sin_shifted size 1
 
 // atan(t) for t >= 0.
-fn f64_atan_pos (t) -> i64 effects(pure)
-  one = 0x3FF0000000000000
-  half_pi = 0x3FF921FB54442D18
-  if (f64_cmp t one) > 0
-    return f64_sub half_pi (f64_atan_pos (f64_div one t))
-  end
-  // Now 0 <= t <= 1. If t > tan(pi/12) ≈ 0.267949, shift by pi/6:
-  tan_p12 = 0x3FD126145E9ECD56
+fn _atan_pos (t:f64) -> f64 effects(pure)
+  if t > 1.0; return _HALF_PI - (_atan_pos (1.0 / t)); end
+  // Now 0 <= t <= 1. If t > tan(pi/12), shift by pi/6:
   shifted = 0
   u = t
-  if (f64_cmp u tan_p12) > 0
-    sqrt3 = 0x3FFBB67AE8584CAA
-    u = f64_div (f64_sub (f64_mul u sqrt3) one) (f64_add sqrt3 u)
+  if u > (f64_from_bits 0x3FD126145E9ECD56)
+    sqrt3 = f64_from_bits 0x3FFBB67AE8584CAA
+    u = (u * sqrt3 - 1.0) / (sqrt3 + u)
     shifted = 1
   end
   // Now |u| <= 0.268: series u - u^3/3 + u^5/5 - ... (12 terms -> < 1e-16)
-  uf = f64_from_bits u
-  nu2 = -(uf * uf)
-  sum = uf
-  upow = uf
+  nu2 = -(u * u)
+  sum = u
+  upow = u
   for i in 1..13
     upow = upow * nu2
-    sum = sum + upow / (__f64_from_i64 (2 * i + 1))
+    sum = sum + upow / (f64_from_i64 (2 * i + 1))
   end
-  if shifted != 0
-    pi_over_6 = f64_from_bits 0x3FE0C152382D7365
-    return f64_bits (pi_over_6 + sum)
-  end
-  return f64_bits sum
+  return if shifted then (f64_from_bits 0x3FE0C152382D7365) + sum else sum end
 
-// atan2(y, x).
-fn f64_atan2 (y, x) -> i64 effects(pure)
-  if (f64_is_nan y) != 0 || (f64_is_nan x) != 0
-    return 0x7FF8000000000000
+// The angle of the point (x, y) between -pi and pi.
+fn f64_atan2 (y:f64, x:f64) -> f64 effects(pure)
+  if isnan y || isnan x; return _NAN; end
+  // The sign also counts for zeros.
+  down = (f64_bits y) < 0
+  left = (f64_bits x) < 0
+  if y == 0.0 && !left; return y; end
+  ang = _PI
+  if x == 0.0 && y != 0.0
+    ang = _HALF_PI
+  elif y != 0.0
+    ang = _atan_pos (if isinf x && isinf y then 1.0 else (abs y) / (abs x) end)
+    if left; ang = _PI - ang; end
   end
-  pi = 0x400921FB54442D18
-  half_pi = 0x3FF921FB54442D18
-  sy = if y < 0 then 1 else 0 end
-  sx = if x < 0 then 1 else 0 end
-  if (f64_is_zero y) != 0
-    if sx != 0
-      return if sy != 0 then (f64_neg pi) else pi end
-    end
-    return y
-  end
-  if (f64_is_zero x) != 0
-    return if sy != 0 then (f64_neg half_pi) else half_pi end
-  end
-  ay = f64_abs y
-  ax = f64_abs x
-  ang = f64_atan_pos (f64_div ay ax)
-  if sx != 0
-    ang = f64_sub pi ang
-  end
-  if sy != 0
-    ang = f64_neg ang
-  end
-  ang
+  return if down then -ang else ang end
 
-// pow(x, y): handles integer exponents (including negative bases & 0^0=1) and general positive base.
-fn f64_pow (x, y) -> i64 effects(pure)
-  one = 0x3FF0000000000000
-  if (f64_is_zero y) != 0
-    return one
-  end
-  if (f64_is_nan x) != 0 || (f64_is_nan y) != 0
-    return 0x7FF8000000000000
-  end
-  if x == one
-    return one
-  end
-  // Fast & exact path for integer exponents in [-1024, 1024]
-  if (f64_is_exact_i64 y) != 0
-    yi = f64_trunc_i64 y
-    if yi >= -1024 && yi <= 1024
-      neg_e = yi < 0
-      e = if neg_e != 0 then 0 - yi else yi end
-      res = one
-      base = x
-      while e > 0
-        if (e & 1) != 0
-          res = f64_mul res base
-        end
-        e = e >> 1
-        if e > 0
-          base = f64_mul base base
-        end
-      end
-      return if neg_e != 0 then (f64_div one res) else res end
+// x^y. Exact products for whole exponents up to 1024; 0^0 = 1.
+fn f64_pow (x:f64, y:f64) -> f64 effects(pure)
+  if y == 0.0 || x == 1.0; return 1.0; end
+  if isnan x || isnan y; return _NAN; end
+  if (abs y) <= 1024.0 && _is_whole y
+    e = i64_from_f64 (abs y)
+    res = 1.0
+    base = x
+    while e > 0
+      if (e & 1) != 0; res = res * base; end
+      e = e >> 1
+      if e > 0; base = base * base; end
     end
+    return if y < 0.0 then 1.0 / res else res end
   end
-  if (f64_is_zero x) != 0
-    return if y < 0 then 0x7FF0000000000000 else 0 end
-  end
-  if x < 0
-    // Negative base with integer exponent outside [-1024, 1024]
-    if (f64_is_int_val y) != 0
-      ax = f64_abs x
-      mag = f64_exp (f64_mul y (f64_log ax))
-      // Odd integer? Check if y / 2 is integer
-      hy = f64_ldexp y -1
-      if (f64_is_int_val hy) == 0
-        return f64_neg mag
-      end
-      return mag
-    end
-    return 0x7FF8000000000000
-  end
-  f64_exp (f64_mul y (f64_log x))
+  if x == 0.0; return if y < 0.0 then _INF else 0.0 end; end
+  if x > 0.0; return f64_exp (y * (f64_log x)); end
+  if !(_is_whole y); return _NAN; end
+  mag = f64_exp (y * (f64_log (-x)))
+  // An odd exponent keeps the sign.
+  return if _is_whole (y * 0.5) then mag else -mag end
 
-// Positive power of 10: 10^e for e >= 0 (binary exponentiation with exact IEEE-754 constants).
-fn f64_pow10_pos (e) -> i64 effects(pure)
-  if e <= 0; return 0x3FF0000000000000; end
-  if e > 308; return 0x7FF0000000000000; end
+// 10^e for e >= 0, from exact powers.
+fn _pow10 (e:i64) -> f64 effects(pure)
+  if e > 308; return _INF; end
   res = 1.0
-  rem = e
-  if (rem & 1) != 0; res = res * (f64_from_bits 0x4024000000000000); end
-  if (rem & 2) != 0; res = res * (f64_from_bits 0x4059000000000000); end
-  if (rem & 4) != 0; res = res * (f64_from_bits 0x40C3880000000000); end
-  if (rem & 8) != 0; res = res * (f64_from_bits 0x4197D78400000000); end
-  if (rem & 16) != 0; res = res * (f64_from_bits 0x4341C37937E08000); end
-  if (rem & 32) != 0; res = res * (f64_from_bits 0x4693B8B5B5056E17); end
-  if (rem & 64) != 0; res = res * (f64_from_bits 0x4D384F03E93FF9F5); end
-  if (rem & 128) != 0; res = res * (f64_from_bits 0x5A827748F9301D32); end
-  if (rem & 256) != 0; res = res * (f64_from_bits 0x75154FDD7F73BF3C); end
-  return f64_bits res
+  if (e & 1) != 0; res = res * 10.0; end
+  if (e & 2) != 0; res = res * 100.0; end
+  if (e & 4) != 0; res = res * 10000.0; end
+  if (e & 8) != 0; res = res * 100000000.0; end
+  if (e & 16) != 0; res = res * 10000000000000000.0; end
+  if (e & 32) != 0; res = res * (f64_from_bits 0x4693B8B5B5056E17); end
+  if (e & 64) != 0; res = res * (f64_from_bits 0x4D384F03E93FF9F5); end
+  if (e & 128) != 0; res = res * (f64_from_bits 0x5A827748F9301D32); end
+  if (e & 256) != 0; res = res * (f64_from_bits 0x75154FDD7F73BF3C); end
+  return res
 
-// Scale f64 value x by 10^e (handles full range including subnormals).
-fn f64_scale10 (x, e) -> i64 effects(pure)
-  if e == 0 || (f64_is_zero x) != 0
-    return x
-  end
-  xf = f64_from_bits x
-  if e > 0
-    if e <= 308
-      return f64_bits (xf * (f64_from_bits (f64_pow10_pos e)))
-    end
-    // Split huge positive shift (e.g. subnormal * 10^320)
-    h = e >> 1
-    return f64_bits ((xf * (f64_from_bits (f64_pow10_pos h))) * (f64_from_bits (f64_pow10_pos (e - h))))
-  else
-    ne = 0 - e
-    if ne <= 308
-      return f64_bits (xf / (f64_from_bits (f64_pow10_pos ne)))
-    end
-    h = ne >> 1
-    return f64_bits ((xf / (f64_from_bits (f64_pow10_pos h))) / (f64_from_bits (f64_pow10_pos (ne - h))))
-  end
+// x * 10^e, also where 10^e alone does not fit.
+fn _scale10 (x:f64, e:i64) -> f64 effects(pure)
+  if x == 0.0; return x; end
+  n = abs e
+  h = if n > 308 then n >> 1 else 0 end
+  return if e >= 0 then x * (_pow10 h) * (_pow10 (n - h)) else x / (_pow10 h) / (_pow10 (n - h)) end
 
 // Classify a POSIX AWK numeric string `p[0..l]`:
 //   0 = not numeric
 //   1 = pure integer fitting safely in i64 (<= 18 digits, no '.', no 'e'/'E')
 //   2 = floating-point or big integer numeric string
-fn f64_classify_numstr (p: ptr u8, l) -> i64 effects(read)
+fn f64_classify_numstr (p: ptr u8, l:i64) -> i64 effects(read)
   _p_p = p
   i = 0
   while i < l
@@ -698,8 +481,8 @@ fn f64_classify_numstr (p: ptr u8, l) -> i64 effects(read)
   end
   1
 
-// Parse leading number from `p[0..l]` into f64 bits (POSIX strtod prefix semantics).
-fn f64_parse (p: ptr u8, l) -> i64 effects(read)
+// The number at the start of `p[0..l]`, 0 when there is none (like strtod).
+fn f64_parse (p: ptr u8, l:i64) -> f64 effects(read)
   _p_p = p
   i = 0
   while i < l
@@ -707,7 +490,7 @@ fn f64_parse (p: ptr u8, l) -> i64 effects(read)
     if c != ' ' && c != '\t' && c != '\r' && c != '\n'; break; end
     i += 1
   end
-  if i >= l; return 0; end
+  if i >= l; return 0.0; end
   neg = 0
   c0 = _p_p[i]
   if c0 == '-'
@@ -752,7 +535,7 @@ fn f64_parse (p: ptr u8, l) -> i64 effects(read)
     end
   end
   if seen_dig == 0
-    return 0
+    return 0.0
   end
   if i < l && ((_p_p[i]) == 'e' || (_p_p[i]) == 'E')
     sv = i
@@ -778,22 +561,13 @@ fn f64_parse (p: ptr u8, l) -> i64 effects(read)
       exp10 += if eneg != 0 then (0 - ev) else ev end
     end
   end
-  if mant == 0
-    return if neg != 0 then (1 << 63) else 0 end
-  end
-  if exp10 > 320
-    return (if neg != 0 then (1 << 63) else 0 end) | 0x7FF0000000000000
-  end
-  if exp10 < -340
-    return if neg != 0 then (1 << 63) else 0 end
-  end
-  val = f64_scale10 (f64_from_i64 mant) exp10
-  if neg != 0 then (f64_neg val) else val end
+  val = _scale10 (f64_from_i64 mant) exp10
+  return if neg != 0 then -val else val end
 
 // Format f64 `x` with printf specifier `spec` ('f','F','e','E','g','G') into `dst`.
-fn f64_fmt_spec (x, spec, width, has_prec, prec_in, left, zpad, plus, sp_flag, alt_hash, dst) effects(read,write,alloc,trap)
+fn f64_fmt_spec (x:f64, spec:i64, width:i64, has_prec:i64, prec_in:i64, left:i64, zpad:i64, plus:i64, sp_flag:i64, alt_hash:i64, dst:bytes) effects(alloc,trap)
   // Special values: NaN, Inf
-  if (f64_is_nan x) != 0
+  if isnan x
     nb = bytes_new 8
     if spec == 'F' || spec == 'E' || spec == 'G'
       bytes_push nb "NAN"
@@ -807,7 +581,7 @@ fn f64_fmt_spec (x, spec, width, has_prec, prec_in, left, zpad, plus, sp_flag, a
     return
   end
 
-  neg = if x < 0 then 1 else 0 end
+  neg = (f64_bits x) < 0
   sign_ch = 0
   if neg != 0
     sign_ch = '-'
@@ -817,7 +591,7 @@ fn f64_fmt_spec (x, spec, width, has_prec, prec_in, left, zpad, plus, sp_flag, a
     sign_ch = ' '
   end
 
-  if (f64_is_inf x) != 0
+  if isinf x
     nb = bytes_new 8
     if spec == 'F' || spec == 'E' || spec == 'G'
       bytes_push nb "INF"
@@ -836,36 +610,34 @@ fn f64_fmt_spec (x, spec, width, has_prec, prec_in, left, zpad, plus, sp_flag, a
   prec = if has_prec != 0 then prec_in else 6 end
   is_upper = (spec == 'E' || spec == 'G' || spec == 'F')
   e_char = if is_upper != 0 then 'E' else 'e' end
-  ax = f64_abs x
+  ax = abs x
 
   // Extract 17 significant decimal digits in `digs[0..16]` and base-10 exponent `exp10`
   // such that ax ≈ digs[0].digs[1..16] * 10^exp10.
   digs = vec_new 24
   for di in 0..18; vec_push digs 0; end
   exp10 = 0
-  if ax != 0
-    e2 = ((ax >> 52) & 0x7FF) - 1023
-    if ((ax >> 52) & 0x7FF) == 0
+  if ax != 0.0
+    e2 = ((f64_bits ax) >> 52) - 1023
+    if e2 == -1023
       // Subnormal
-      m = ax & 0x000FFFFFFFFFFFFF
+      m = f64_bits ax
       e2 = -1022
       while (m & 0x0010000000000000) == 0; m = m << 1; e2 -= 1; end
     end
     exp10 = (e2 * 30103) / 100000
     // Scale ax into [10^16, 10^17)
-    p10_16 = 0x4341C37937E08000
-    p10_17 = 0x4376345785D8A000
-    scaled = f64_scale10 ax (16 - exp10)
-    while (f64_cmp scaled p10_17) >= 0
+    scaled = _scale10 ax (16 - exp10)
+    while scaled >= 100000000000000000.0
       exp10 += 1
-      scaled = f64_scale10 ax (16 - exp10)
+      scaled = _scale10 ax (16 - exp10)
     end
-    while (f64_cmp scaled p10_16) < 0
+    while scaled < 10000000000000000.0
       exp10 -= 1
-      scaled = f64_scale10 ax (16 - exp10)
+      scaled = _scale10 ax (16 - exp10)
     end
     // Round scaled to nearest integer n in [10^16, 10^17]
-    n = f64_trunc_i64 (f64_add scaled 0x3FE0000000000000)
+    n = i64_from_f64 (scaled + 0.5)
     if n >= 100000000000000000
       n = 10000000000000000
       exp10 += 1
@@ -917,7 +689,7 @@ fn f64_fmt_spec (x, spec, width, has_prec, prec_in, left, zpad, plus, sp_flag, a
         end
       end
     end
-    if ax == 0
+    if ax == 0.0
       mode = 0
       f_prec = p_sig - 1
     elif exp10 < -4 || exp10 >= p_sig
@@ -931,7 +703,7 @@ fn f64_fmt_spec (x, spec, width, has_prec, prec_in, left, zpad, plus, sp_flag, a
   end
 
   // For non-g modes, round digs to the exact number of output digits!
-  if g_mode == 0 && ax != 0
+  if g_mode == 0 && ax != 0.0
     nd = if mode == 1 then (f_prec + 1) else (exp10 + 1 + f_prec) end
     if nd <= 0
       if nd == 0 && digs[0] >= 5
@@ -1084,24 +856,21 @@ fn f64_fmt_spec (x, spec, width, has_prec, prec_in, left, zpad, plus, sp_flag, a
   end
 
 // Format an f64 using AWK OFMT/CONVFMT (integers format without OFMT per POSIX!).
-fn f64_fmt_awk (x, fmt_p: ptr u8, fmt_l, dst) effects(read,write,alloc,trap)
+fn f64_fmt_awk (x:f64, fmt_p: ptr u8, fmt_l:i64, dst:bytes) effects(alloc,trap)
   // -0.0 formats as "0" in AWK!
   _fmt_p_p = fmt_p
-  if (f64_is_zero x) != 0
+  if x == 0.0
     bytes_push_u8 dst '0'
     return
   end
-  if (f64_is_exact_i64 x) != 0
-    bytes_push_i64 dst (f64_trunc_i64 x)
+  if f64_is_exact_i64 x
+    bytes_push_i64 dst (i64_from_f64 x)
     return
   end
-  if (f64_is_int_val x) != 0
+  if (abs x) < 1000000000000000000000000.0 && _is_whole x
     // Large integer-valued float (e.g. 1e20): BWK awk formats as %.0f if |x| < 1e24
-    ax = f64_abs x
-    if (f64_cmp ax 0x44E52D02C7E14AF6) < 0
-      f64_fmt_spec x 'f' 0 1 0 0 0 0 0 0 dst
-      return
-    end
+    f64_fmt_spec x 'f' 0 1 0 0 0 0 0 0 dst
+    return
   end
   // Parse simple printf format string (typically "%.6g", "%.2f", etc.)
   i = 0
@@ -1155,7 +924,7 @@ fn f64_fmt_awk (x, fmt_p: ptr u8, fmt_l, dst) effects(read,write,alloc,trap)
       f64_fmt_spec x spec width has_prec prec left zpad plus sp_flag alt_hash dst
       used = 1
     elif spec == 'd' || spec == 'i'
-      bytes_push_i64 dst (f64_trunc_i64 x)
+      bytes_push_i64 dst (i64_from_f64 x)
       used = 1
     else
       f64_fmt_spec x 'g' width has_prec prec left zpad plus sp_flag alt_hash dst
@@ -1166,252 +935,189 @@ fn f64_fmt_awk (x, fmt_p: ptr u8, fmt_l, dst) effects(read,write,alloc,trap)
     f64_fmt_spec x 'g' 0 1 6 0 0 0 0 0 dst
   end
 
-// Convenience standard aliases
-fn f64_to_i64 (x) -> i64 effects(pure)
-  f64_trunc_i64 x
-
-fn f64_mod (a, b) -> i64 effects(pure)
-  f64_fmod a b
-
-fn f64_fmt (x, dst) effects(read,write,alloc,trap)
+// The number with up to 15 digits, as `println` writes it.
+fn f64_fmt (x:f64, dst:bytes) effects(alloc,trap)
   f64_fmt_spec x 'g' 0 1 15 0 0 0 0 0 dst
 
-test f64_int_conversions
-  assert_eq (f64_from_i64 0) 0
-  assert_eq (f64_from_i64 1) 0x3FF0000000000000
-  assert_eq (f64_from_i64 -1) (0x3FF0000000000000 | (1 << 63))
-  assert_eq (f64_from_i64 42) 0x4045000000000000
-  assert_eq (f64_to_i64 (f64_from_i64 0)) 0
-  assert_eq (f64_to_i64 (f64_from_i64 123456789)) 123456789
-  assert_eq (f64_to_i64 (f64_from_i64 -987654321)) -987654321
-  assert_eq (f64_is_exact_i64 (f64_from_i64 42)) 1
-  assert_eq (f64_is_int_val (f64_from_i64 -7)) 1
-  half = f64_div (f64_from_i64 1) (f64_from_i64 2)
-  assert_eq (f64_is_exact_i64 half) 0
-  assert_eq (f64_is_int_val half) 0
+// The number that the text s stands for.
+fn _num (s:str) -> f64 effects(read)
+  return f64_parse (ptr_cast(u8, s)) s.len
+
+test f64_whole_numbers
+  assert f64_is_exact_i64 42.0
+  assert f64_is_exact_i64 -0.0
+  assert !(f64_is_exact_i64 0.5)
+  assert !(f64_is_exact_i64 4611686018427387904.0)
+  assert !(f64_is_exact_i64 _INF)
+  assert !(f64_is_exact_i64 _NAN)
+  assert _is_whole -7.0
+  assert _is_whole 1000000000000000000000.0
+  assert !(_is_whole 0.5)
+  assert !(_is_whole _INF)
+  assert !(_is_whole _NAN)
+  assert (_trunc -3.7) == -3.0
+  assert (_trunc 4503599627370497.0) == 4503599627370497.0
+  assert_eq (f64_bits (_trunc -0.5)) (f64_bits -0.0)
+  assert (f64_floor -3.7) == -4.0
+  assert (f64_floor -4.0) == -4.0
+  assert (f64_floor 3.7) == 3.0
+  assert isnan (f64_floor _NAN)
+  assert (f64_floor -_INF) == -_INF
 end
 
-test f64_add_sub_exact
-  a = f64_parse "1.5" 3
-  b = f64_parse "2.25" 4
-  s = f64_add a b
-  assert_eq s 0x400E000000000000
-  d = f64_sub s b
-  assert_eq d a
-  // Exact cancellation produces +0.0
-  z = f64_sub a a
-  assert_eq z 0
-  // IEEE-754 0.1 + 0.2 == 0x3FD3333333333334 (0.30000000000000004)
-  p1 = f64_parse "0.1" 3
-  p2 = f64_parse "0.2" 3
-  assert_eq (f64_add p1 p2) 0x3FD3333333333334
-end
-
-test f64_mul_div_mod
-  a = f64_from_i64 6
-  b = f64_from_i64 7
-  assert_eq (f64_to_i64 (f64_mul a b)) 42
-  assert_eq (f64_div (f64_from_i64 1) (f64_from_i64 4)) 0x3FD0000000000000
-  // 7.5 % 2.0 == 1.5
-  x = f64_parse "7.5" 3
-  y = f64_from_i64 2
-  assert_eq (f64_mod x y) (f64_parse "1.5" 3)
-  // -7.5 % 2.0 == -1.5
-  assert_eq (f64_mod (f64_neg x) y) (f64_neg (f64_parse "1.5" 3))
-end
-
-test f64_special_nan_inf_neg_zero
-  pz = 0
-  nz = 1 << 63
-  pinf = 0x7FF0000000000000
-  ninf = pinf | (1 << 63)
-  qnan = 0x7FF8000000000000
-
-  assert_eq (f64_is_zero pz) 1
-  assert_eq (f64_is_zero nz) 1
-  assert_eq (f64_is_inf pinf) 1
-  assert_eq (f64_is_inf ninf) 1
-  assert_eq (f64_is_nan qnan) 1
-  assert_eq (f64_is_nan pinf) 0
-  assert_eq (f64_abs nz) 0
-  assert_eq (f64_neg pz) nz
-
-  one = f64_from_i64 1
-  assert_eq (f64_div one pz) pinf
-  assert_eq (f64_div (f64_neg one) pz) ninf
-  assert_eq (f64_is_nan (f64_div pz pz)) 1
-  assert_eq (f64_is_nan (f64_sub pinf pinf)) 1
-  assert_eq (f64_is_nan (f64_mul pz pinf)) 1
-  // (-0.0) + (-0.0) == -0.0, (-0.0) + (+0.0) == +0.0
-  assert_eq (f64_add nz nz) nz
-  assert_eq (f64_add nz pz) pz
-end
-
-test f64_comparisons
-  pz = 0
-  nz = 1 << 63
-  pinf = 0x7FF0000000000000
-  ninf = pinf | (1 << 63)
-  qnan = 0x7FF8000000000000
-  one = f64_from_i64 1
-  mone = f64_from_i64 -1
-
-  assert_eq (f64_cmp pz nz) 0
-  assert_eq (f64_cmp ninf mone) -1
-  assert_eq (f64_cmp mone pz) -1
-  assert_eq (f64_cmp pz one) -1
-  assert_eq (f64_cmp one pinf) -1
-  assert_eq (f64_cmp pinf one) 1
-  assert_eq (f64_cmp qnan one) 2
-  assert_eq (f64_cmp qnan qnan) 2
-end
-
-test f64_sqrt_and_rounding
-  assert_eq (f64_sqrt 0) 0
-  assert_eq (f64_sqrt (1 << 63)) (1 << 63)
-  assert_eq (f64_sqrt (f64_from_i64 4)) (f64_from_i64 2)
-  assert_eq (f64_sqrt (f64_from_i64 9)) (f64_from_i64 3)
-  // sqrt(2) within 1 ULP of 0x3FF6A09E667F3BCD (1.4142135623730951)
-  s2 = f64_sqrt (f64_from_i64 2)
-  assert (s2 >= 0x3FF6A09E667F3BCC && s2 <= 0x3FF6A09E667F3BCE)
-  assert_eq (f64_is_nan (f64_sqrt (f64_from_i64 -1))) 1
-  assert_eq (f64_sqrt 0x7FF0000000000000) 0x7FF0000000000000
-
-  assert_eq (f64_to_i64 (f64_trunc (f64_parse "-3.7" 4))) -3
-  assert_eq (f64_to_i64 (f64_floor (f64_parse "-3.7" 4))) -4
-  assert_eq (f64_to_i64 (f64_floor (f64_parse "3.7" 3))) 3
+test f64_remainders
+  assert (f64_fmod 7.5 2.0) == 1.5
+  assert (f64_fmod -7.5 2.0) == -1.5
+  assert (f64_fmod 7.5 -2.0) == 1.5
+  assert (f64_fmod 1.5 _INF) == 1.5
+  assert_eq (f64_bits (f64_fmod -6.0 2.0)) (f64_bits -0.0)
+  assert (f64_fmod 1000000000000000000000.0 7.0) == 6.0
+  assert isnan (f64_fmod 1.0 0.0)
+  assert isnan (f64_fmod _INF 2.0)
+  assert isnan (f64_fmod _NAN 2.0)
+  assert isnan (f64_fmod 2.0 _NAN)
 end
 
 test f64_transcendentals
-  // 2^10 == 1024, 9^0.5 == 3
-  assert_eq (f64_to_i64 (f64_pow (f64_from_i64 2) (f64_from_i64 10))) 1024
-  assert_eq (f64_to_i64 (f64_pow (f64_from_i64 9) (f64_parse "0.5" 3))) 3
-  // exp(0) == 1, log(1) == 0, sin(0) == 0, cos(0) == 1
-  assert_eq (f64_exp 0) 0x3FF0000000000000
-  assert_eq (f64_log 0x3FF0000000000000) 0
-  assert_eq (f64_sin 0) 0
-  assert_eq (f64_cos 0) 0x3FF0000000000000
-  // log(exp(1)) ~= 1 within 1e-12
-  e1 = f64_exp 0x3FF0000000000000
-  diff = f64_abs (f64_sub (f64_log e1) 0x3FF0000000000000)
-  eps = f64_parse "1e-12" 5
-  assert_eq (f64_cmp diff eps) -1
+  assert (f64_pow 2.0 10.0) == 1024.0
+  assert (f64_pow 2.0 -2.0) == 0.25
+  assert (f64_pow 0.0 0.0) == 1.0
+  assert (f64_pow -2.0 3.0) == -8.0
+  assert (f64_pow -1.0 1025.0) == -1.0
+  assert (f64_pow -1.0 1026.0) == 1.0
+  assert (f64_pow 0.0 -0.5) == _INF
+  assert (f64_pow 0.0 0.5) == 0.0
+  assert isnan (f64_pow -8.0 0.5)
+  assert isnan (f64_pow _NAN 2.0)
+  assert (abs ((f64_pow 9.0 0.5) - 3.0)) < 0.000000000001
+  assert (f64_exp 0.0) == 1.0
+  assert (f64_exp 1000.0) == _INF
+  assert (f64_exp -_INF) == 0.0
+  assert isnan (f64_exp _NAN)
+  assert (f64_log 1.0) == 0.0
+  assert (f64_log 0.0) == -_INF
+  assert (f64_log _INF) == _INF
+  assert isnan (f64_log -1.0)
+  assert isnan (f64_log _NAN)
+  assert (abs ((f64_log (f64_exp 1.0)) - 1.0)) < 0.000000000001
 end
 
-test f64_compatibility_entry_points
-  x = 0xbfe0000000000000
-  assert_eq (f64_sin_core x) (f64_sin x)
-  assert_eq (f64_cos_core x) (f64_cos x)
-  assert_eq (f64_sincos x 0) (f64_sin x)
-  assert_eq (f64_sincos x (-1)) (f64_cos x)
-  assert_eq (f64_sincos 0x8000000000000000 0) 0x8000000000000000
-  assert_eq (f64_sincos 0x8000000000000000 1) 0x3FF0000000000000
-  assert_eq (f64_sincos 1 0) 1
-  assert_eq (f64_sincos 0x7FF0000000000000 0) 0x7FF8000000000000
-  assert_eq (f64_sincos 0xFFF0000000000000 1) 0x7FF8000000000000
-  assert_eq (f64_sincos 0xFFF8000000000001 0) 0x7FF8000000000000
+test f64_angles
+  assert (f64_atan2 0.0 1.0) == 0.0
+  assert (f64_atan2 0.0 -1.0) == _PI
+  assert (f64_atan2 -0.0 -1.0) == -_PI
+  assert (f64_atan2 2.0 0.0) == _HALF_PI
+  assert (f64_atan2 -2.0 0.0) == -_HALF_PI
+  assert (f64_atan2 0.0 -0.0) == _PI
+  assert (abs ((f64_atan2 1.0 1.0) - _PI * 0.25)) < 0.000000000000001
+  assert (abs ((f64_atan2 -1.0 -1.0) + _PI * 0.75)) < 0.000000000000001
+  assert (f64_atan2 _INF _INF) == (f64_atan2 1.0 1.0)
+  assert (f64_atan2 -_INF -_INF) == (f64_atan2 -1.0 -1.0)
+  assert (f64_atan2 1.0 _INF) == 0.0
+  assert (f64_atan2 1.0 -_INF) == _PI
+  assert isnan (f64_atan2 _NAN 1.0)
 end
 
 // Is the f64 at most one step away from the correctly rounded value?
-fn _f64_near (got, want) -> i64 effects(pure)
-  d = got - want
+fn _near (got:f64, want:i64) -> i64 effects(pure)
+  d = (f64_bits got) - want
   return d >= -1 && d <= 1
 
-// Compare the primary functions with the high precision references, then
-// require every older entry point to match the primary result bit for bit.
-fn _f64_trig_matches (x, want_sin, want_cos) effects(pure)
-  s = f64_sin x
-  c = f64_cos x
-  if !(_f64_near s want_sin) || !(_f64_near c want_cos); return 0; end
-  if (f64_sin_core x) != s || (f64_cos_core x) != c; return 0; end
-  return (f64_sincos x 0) == s && (f64_sincos x 1) == c
+fn _trig_matches (x:i64, want_sin:i64, want_cos:i64) -> i64 effects(pure)
+  return _near (f64_sin (f64_from_bits x)) want_sin && _near (f64_cos (f64_from_bits x)) want_cos
 
 test f64_sin_cos_against_exact_values
   // x, sin(x) and cos(x), rounded from 2200-bit arithmetic: near multiples of pi/2, at the
   // border between the two reductions, and up to the largest f64.
-  assert _f64_trig_matches 0x3FE0000000000000 0x3FDEAEE8744B05F0 0x3FEC1528065B7D50
-  assert _f64_trig_matches 0x3FF0000000000000 0x3FEAED548F090CEE 0x3FE14A280FB5068C
-  assert _f64_trig_matches 0xC004000000000000 0xBFE326AF0DCFCAB1 0xBFE9A2F7EF858B7D
-  assert _f64_trig_matches 0x3FF921FB54442D18 0x3FF0000000000000 0x3C91A62633145C07
-  assert _f64_trig_matches 0x400921FB54442D18 0x3CA1A62633145C07 0xBFF0000000000000
-  assert _f64_trig_matches 0xC012D97C7F3321D2 0x3FF0000000000000 0xBCAA79394C9E8A0A
-  assert _f64_trig_matches 0x4059000000000000 0xBFE03425B78C4DB8 0x3FEB981DBF665FDF
-  assert _f64_trig_matches 0x40F3DF51848A0414 0xBFF0000000000000 0xBD2B3D4B22B50FF2
-  assert _f64_trig_matches 0x412FFFFF00000000 0xBFC4CB305757FA66 0x3FEF932EC65B1D71
-  assert _f64_trig_matches 0x4130000000000000 0x3FD526CCB2FC8656 0x3FEE33ADA92FE2AE
-  assert _f64_trig_matches 0xC1CDCD6500000000 0xBFE1778CAE83C69B 0x3FEACFF8C7364234
-  assert _f64_trig_matches 0x430C6BF526340000 0x3FEB76F88136CEBA 0xBFE06C154609D33F
-  assert _f64_trig_matches 0x4480F0CF064DD592 0xBFEB453AB76BF397 0x3FE0BE2CEF01C8F4
-  assert _f64_trig_matches 0x7506AC5B262CA1FF 0x3FF0000000000000 0xBC214AE72E6BA22F
-  assert _f64_trig_matches 0xFFEFFFFFFFFFFFFF 0xBF7452FC98B34E97 0xBFEFFFE62ECFAB75
+  assert _trig_matches 0x3FE0000000000000 0x3FDEAEE8744B05F0 0x3FEC1528065B7D50
+  assert _trig_matches 0x3FF0000000000000 0x3FEAED548F090CEE 0x3FE14A280FB5068C
+  assert _trig_matches 0xC004000000000000 0xBFE326AF0DCFCAB1 0xBFE9A2F7EF858B7D
+  assert _trig_matches 0x3FF921FB54442D18 0x3FF0000000000000 0x3C91A62633145C07
+  assert _trig_matches 0x400921FB54442D18 0x3CA1A62633145C07 0xBFF0000000000000
+  assert _trig_matches 0xC012D97C7F3321D2 0x3FF0000000000000 0xBCAA79394C9E8A0A
+  assert _trig_matches 0x4059000000000000 0xBFE03425B78C4DB8 0x3FEB981DBF665FDF
+  assert _trig_matches 0x40F3DF51848A0414 0xBFF0000000000000 0xBD2B3D4B22B50FF2
+  assert _trig_matches 0x412FFFFF00000000 0xBFC4CB305757FA66 0x3FEF932EC65B1D71
+  assert _trig_matches 0x4130000000000000 0x3FD526CCB2FC8656 0x3FEE33ADA92FE2AE
+  assert _trig_matches 0xC1CDCD6500000000 0xBFE1778CAE83C69B 0x3FEACFF8C7364234
+  assert _trig_matches 0x430C6BF526340000 0x3FEB76F88136CEBA 0xBFE06C154609D33F
+  assert _trig_matches 0x4480F0CF064DD592 0xBFEB453AB76BF397 0x3FE0BE2CEF01C8F4
+  assert _trig_matches 0x7506AC5B262CA1FF 0x3FF0000000000000 0xBC214AE72E6BA22F
+  assert _trig_matches 0xFFEFFFFFFFFFFFFF 0xBF7452FC98B34E97 0xBFEFFFE62ECFAB75
   // Where the reduction by parts takes one, two and three steps, and the f64 nearest to a multiple of pi/2.
-  assert _f64_trig_matches 0x412FFFFF578B8D51 0x3F800002BEBDF974 0x3FEFFFBFFFAA0962
-  assert _f64_trig_matches 0x412FFFFF578B869B 0x3F7FFFCFCDE752C4 0x3FEFFFC00080C8D3
-  assert _f64_trig_matches 0x412FF953DEE8DD1F 0x3FE6A09E66804AE8 0x3FE6A09E667E2CB1
-  assert _f64_trig_matches 0x41139C6FD67805A7 0xBFF0000000000000 0xBC8988EFE18FF83F
-  assert _f64_trig_matches 0x7506AC5B262CA1FF 0x3FF0000000000000 0xBC214AE72E6BA22F
+  assert _trig_matches 0x412FFFFF578B8D51 0x3F800002BEBDF974 0x3FEFFFBFFFAA0962
+  assert _trig_matches 0x412FFFFF578B869B 0x3F7FFFCFCDE752C4 0x3FEFFFC00080C8D3
+  assert _trig_matches 0x412FF953DEE8DD1F 0x3FE6A09E66804AE8 0x3FE6A09E667E2CB1
+  assert _trig_matches 0x41139C6FD67805A7 0xBFF0000000000000 0xBC8988EFE18FF83F
+  assert _trig_matches 0x7506AC5B262CA1FF 0x3FF0000000000000 0xBC214AE72E6BA22F
 end
 
 test f64_sin_cos_special_values
-  negative_zero = 1 << 63
-  assert_eq (f64_sin negative_zero) negative_zero
-  assert_eq (f64_cos negative_zero) 0x3FF0000000000000
+  assert_eq (f64_bits (f64_sin -0.0)) (f64_bits -0.0)
+  assert (f64_cos -0.0) == 1.0
   // The smallest f64 is its own sine.
-  assert_eq (f64_sin 1) 1
-  assert_eq (f64_cos 1) 0x3FF0000000000000
-  assert_eq (f64_is_nan (f64_sin 0x7FF0000000000000)) 1
-  assert_eq (f64_is_nan (f64_cos 0x7FF0000000000000)) 1
-  assert_eq (f64_is_nan (f64_sin 0xFFF0000000000000)) 1
-  assert_eq (f64_is_nan (f64_cos 0xFFF0000000000000)) 1
-  assert_eq (f64_is_nan (f64_sin 0x7FF8000000000000)) 1
-  assert_eq (f64_is_nan (f64_cos 0x7FF8000000000000)) 1
+  assert_eq (f64_bits (f64_sin (f64_from_bits 1))) 1
+  assert (f64_cos (f64_from_bits 1)) == 1.0
+  assert (f64_sin -0.5) == -(f64_sin 0.5)
+  assert isnan (f64_sin _INF)
+  assert isnan (f64_cos _INF)
+  assert isnan (f64_sin -_INF)
+  assert isnan (f64_cos -_INF)
+  assert isnan (f64_sin _NAN)
+  assert isnan (f64_cos _NAN)
 end
 
 test f64_parse_decimal_and_specials
-  assert_eq (f64_parse "0" 1) 0
-  assert_eq (f64_parse "-0.0" 4) (1 << 63)
-  assert_eq (f64_parse "125e-2" 6) (f64_parse "1.25" 4)
-  assert_eq (f64_parse "  +42.5 " 8) 0x4045400000000000
-  assert_eq (f64_is_inf (f64_parse "1e400" 5)) 1
-  assert_eq (f64_is_inf (f64_parse "-1e400" 6)) 1
-  assert_eq (f64_is_zero (f64_parse "1e-400" 6)) 1
-  assert_eq (f64_parse "abc" 3) 0
+  assert (_num "0") == 0.0
+  assert_eq (f64_bits (_num "-0.0")) (f64_bits -0.0)
+  assert (_num "125e-2") == 1.25
+  assert (_num "0.1") + (_num "0.2") == 0.30000000000000004
+  assert (_num "  +42.5 ") == 42.5
+  assert (_num "1e400") == _INF
+  assert (_num "-1e400") == -_INF
+  assert (_num "1e99999") == _INF
+  assert (_num "1e-400") == 0.0
+  assert (_num "1e-99999") == 0.0
+  assert_eq (f64_bits (_num "5e-324")) 1
+  assert (_num "abc") == 0.0
 end
 
-test f64_fmt_spec_and_awk
+fn _is_spec (x:f64, spec:i64, width:i64, prec:i64, zpad:i64, plus:i64, want:str) -> i64 effects(alloc,trap)
   o = bytes_new 64
-  f64_fmt_spec (f64_parse "3.14159" 7) 'f' 0 1 2 0 0 0 0 0 o
-  assert (str_eq (bytes_as_ptr o) o.len "3.14")
+  f64_fmt_spec x spec width 1 prec 0 zpad plus 0 0 o
+  return o == want
 
-  bytes_clear o
-  f64_fmt_spec (f64_from_i64 42) 'f' 8 1 1 0 1 1 0 0 o
-  assert (str_eq (bytes_as_ptr o) o.len "+00042.0")
+fn _is_awk (x:f64, want:str) -> i64 effects(alloc,trap)
+  o = bytes_new 64
+  f64_fmt_awk x "%.6g" 4 o
+  return o == want
 
-  bytes_clear o
-  f64_fmt_awk (1 << 63) "%.6g" 4 o
-  assert (str_eq (bytes_as_ptr o) o.len "0")
+fn _is_text (x:f64, want:str) -> i64 effects(alloc,trap)
+  o = bytes_new 64
+  f64_fmt x o
+  return o == want
 
-  bytes_clear o
-  f64_fmt_awk (f64_from_i64 -17) "%.6g" 4 o
-  assert (str_eq (bytes_as_ptr o) o.len "-17")
+test f64_numbers_as_text
+  assert _is_spec 3.14159 'f' 0 2 0 0 "3.14"
+  assert _is_spec 42.0 'f' 8 1 1 1 "+00042.0"
+  assert _is_spec -_INF 'f' 6 1 0 0 "  -inf"
+  assert _is_spec _NAN 'G' 0 1 0 0 "NAN"
+  assert _is_spec 0.0 'e' 0 2 0 0 "0.00e+00"
+  assert _is_spec 5e-324 'e' 0 3 0 0 "4.941e-324"
+  assert _is_awk -0.0 "0"
+  assert _is_awk -17.0 "-17"
+  assert _is_awk 3.14159265 "3.14159"
+  assert _is_awk 100000000000000000000.0 "100000000000000000000"
+  assert _is_text -12345.6789 "-12345.6789"
+  assert _is_text 0.000000000125 "1.25e-10"
 end
 
-test f64_decimal_parse_format_roundtrip
-  o = bytes_new 64
-  x1 = f64_parse "3.14159265358979" 16
-  f64_fmt x1 o
-  x1_rt = f64_parse (bytes_as_ptr o) o.len
-  assert_eq (f64_cmp (f64_abs (f64_sub x1 x1_rt)) (f64_parse "1e-13" 5)) -1
+const _SAMPLES = [3.14159265358979, -12345.6789, 0.000000000125, 299792458.0, -0.5, 0.0]
 
-  bytes_clear o
-  x2 = f64_parse "-12345.6789" 11
-  f64_fmt x2 o
-  assert (str_eq (bytes_as_ptr o) o.len "-12345.6789")
-  assert_eq (f64_parse (bytes_as_ptr o) o.len) x2
-
-  bytes_clear o
-  x3 = f64_parse "1.25e-10" 8
-  f64_fmt x3 o
-  x3_rt = f64_parse (bytes_as_ptr o) o.len
-  assert_eq (f64_cmp (f64_abs (f64_sub x3 x3_rt)) (f64_parse "1e-24" 5)) -1
+test f64_text_and_back
+  for x in _SAMPLES
+    o = bytes_new 64
+    f64_fmt x o
+    assert (abs ((f64_parse o.ptr o.len) - x)) <= (abs x) * 0.00000000000001
+  end
 end
