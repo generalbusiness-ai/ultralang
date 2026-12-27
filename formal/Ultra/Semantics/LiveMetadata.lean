@@ -212,6 +212,11 @@ theorem project_iff (s : Slot) (t : Ty) :
   · cases t <;> simp [project, omitted, Nat.lt_of_not_ge omitted, word.1, word.2, abi, tag]
   cases t <;> simp [project, omitted, Nat.lt_of_not_ge omitted, word, abi, tag]
 
+/-- An omitted annotation has a numeric calling convention, but confers
+    no right to claim that a source declaration named an exact type. -/
+theorem default_no_projection (a : Int) : project ⟨a, 2⟩ = none := by
+  simp [project]
+
 theorem project_retain (t : Ty) (low : Bool) : project (retain t low) = some t := by
   cases t <;> cases low <;> rfl
 
