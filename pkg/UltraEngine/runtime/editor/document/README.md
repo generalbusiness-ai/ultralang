@@ -73,3 +73,19 @@ Choose **Globe** in the Meshes shelf for a planet surface. **Sphere** stays a pl
 Version 3 appends one twelve-word optics row per camera key, in the same order, after the version 2 camera data. The camera count gives the number of rows. `d.optics_count` counts only enabled rows. Removing the last setup restores version 2 on the next save.
 
 The [executable tests](lib.ultra) cover full capacity, rejected files, undo rollover, animation at the loop seam and a complete Circuit playthrough.
+
+## Checking timeline navigation
+
+[Studio's history proof](../../../../../tests/modelcheck/studio_history_spec.ultra) imports [the same controls](controls.ultra) that the editor calls to begin, seek, commit, undo and redo. The editor keeps the mutable fields on each document. Only the proof declares checker registers, so ordinary Studio builds never run this search.
+
+From the repository root, use the verified native CLI under the usual host confinement.
+
+```sh
+ultra check --strict-exhaustive --max-states 400000 tests/modelcheck/studio_history_spec.ultra
+ultra test pkg/UltraEngine/runtime/editor/document
+ultra test pkg/UltraStudio/workflow.ultra --filter studio_pointer_drag_and_retime
+```
+
+There are 561 possible cursor and history-length pairs. Each supports 240 frame positions and an open or closed edit. The four properties share a single search of 269,280 states. The checker verifies the cursor bounds, the lock against navigation during an edit, adjacent undo and redo steps, and the effect of a new change on the redo branch. The frame participates in the actual edit and commit guards. Removing the editing guard from `doc_history_target` exposes an illegal undo in the sequence `BEGIN_EDIT → COMMIT → BEGIN_EDIT → UNDO`.
+
+For history navigation the model checks the destination checkpoint. It leaves the contents of the checkpoint and the frame restored from those bytes to native tests. The test `document_navigation_across_every_checkpoint_and_frame` reaches every control tuple through the document API, including cancellation and unchanged commits. The macOS Studio test drives the pointer from frame 30 to 41 and undoes the edit.
