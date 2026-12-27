@@ -28,6 +28,60 @@ def Covers : Prop := ∀ s a t, m.step s a = some t → a ∈ actions
 
 def successors (s : S) : List S := actions.filterMap (m.step s)
 
+/-- Absence of a successor is a deadlock witness at a nonterminal state
+only if all actions that can commit were considered. -/
+theorem no_commit_iff (covers : Covers m actions) (s : S) :
+    successors m actions s = [] ↔ ∀ a, m.step s a = none := by
+  constructor
+  · intro empty a
+    cases h : m.step s a with
+    | none => rfl
+    | some t =>
+      have edge : t ∈ successors m actions s :=
+        List.mem_filterMap.mpr ⟨a, covers s a t h, h⟩
+      simp [empty] at edge
+  · intro disabled
+    simp [successors, disabled]
+
+/-- A collection operation that needs a new slot. The program can
+observe success or a full collection. Only the checker sees exhaustion. -/
+def grow (size capacity budget : Nat) : Option Bool :=
+  if capacity ≤ size then some false
+  else if budget ≤ size then none
+  else some true
+
+theorem observed_growth {size cap budget : Nat} {result : Bool}
+    (seen : grow size cap budget = some result) :
+    result = decide (size < cap) := by
+  unfold grow at seen
+  split at seen
+  · rename_i full
+    simp [Nat.not_lt.mpr full] at seen ⊢
+    exact seen
+  · rename_i free
+    split at seen
+    · contradiction
+    · simp [Nat.lt_of_not_ge free] at seen ⊢
+      exact seen
+
+theorem budget_exhausted (size cap budget : Nat) :
+    grow size cap budget = none ↔ budget ≤ size ∧ size < cap := by
+  unfold grow
+  split <;> simp_all <;> omega
+
+/-- A size limit can hide a result but cannot reverse it. -/
+theorem more_space {size cap small large : Nat} {v : Bool}
+    (le : small ≤ large) (saw : grow size cap small = some v) :
+    grow size cap large = some v := by
+  unfold grow at *
+  split at saw <;> rename_i h
+  · simp [h, saw.symm]
+  · split at saw
+    · contradiction
+    · have enough : ¬ large ≤ size := by omega
+      simp [h, enough, saw.symm]
+
+
 /-- Unlike a complete certificate, a search prefix can lead into its pending queue. -/
 structure Prefix (done pending : List S) : Prop where
   valid : ∀ s ∈ done, m.invariant s
