@@ -6980,7 +6980,7 @@ fn __u_tok_adj (c:__UComp, idx) effects(read)
   return c.tadj[idx]
 
 // Indexing, `.len` or a loop over a parameter declared without a type would treat a vec, bytes or
-// struct handle as raw memory (`p:i64` asks for that). Returns 1 after reporting it.
+// struct handle as raw memory. Returns 1 after reporting it.
 //@memory(mut c, stack 0)
 fn __u_err_untyped_param (c:__UComp, slot, k, sid, np, nl) effects(read,write,alloc)
   return __u_err_untyped c slot k sid np nl ":vec, or bytes, str, i64[], a struct"
@@ -6988,7 +6988,7 @@ fn __u_err_untyped_param (c:__UComp, slot, k, sid, np, nl) effects(read,write,al
 //@memory(mut c, borrow types, stack 0)
 fn __u_err_untyped (c:__UComp, slot, k, sid, np, nl, types:str) effects(read,write,alloc)
   fa:vec = c.fn_arity
-  if k != 0 || sid != -1 || slot < 0 || c.cur_fn_id < 0 || c.cur_fn_id >= fa.len; return 0; end
+  if (k != 0 && k != 23) || sid != -1 || slot < 0 || c.cur_fn_id < 0 || c.cur_fn_id >= fa.len; return 0; end
   if slot >= (ptr_read_i64 (vec_ptr fa) (c.cur_fn_id << 3)) || nl <= 0; return 0; end
   if ((ptr_read_i64 (vec_ptr c.fn_param_consume) (((ptr_read_i64 (vec_ptr c.fn_param_off) (c.cur_fn_id << 3)) + slot) << 3)) & 2) == 0; return 0; end
   em = bytes_new 128
@@ -6998,6 +6998,14 @@ fn __u_err_untyped (c:__UComp, slot, k, sid, np, nl, types:str) effects(read,wri
   bytes_push em np nl
   bytes_push em types (str_len types)
   __u_err_bytes c em
+  return 1
+
+// A number is never an implicit pointer, even when it came from a call.
+//@memory(mut c, stack 0)
+fn __u_err_index_base (c:__UComp, slot, k, np, nl) effects(read,write,alloc)
+  if (__u_err_untyped_param c slot k -1 np nl) != 0; return 1; end
+  if k != 23 && (__u_is_narrow_int_kind k) == 0; return 0; end
+  __u_err_bytes c (fmt "cannot index an integer: use an array or an explicit ptr_cast")
   return 1
 
 // The token of the `..` that is outside inner brackets between tokens a and b, or -1.
@@ -7482,7 +7490,7 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
         __u_emit c 37 dst cur_s idx_s
         cur_s = dst; cur_k = 17; cur_sid = -1
       else
-        if (__u_err_untyped_param c cur_s cur_k -1 base_p base_l) != 0 || (__u_err_own_index c cur_k "at") != 0; return 0; end
+        if (__u_err_index_base c cur_s cur_k base_p base_l) != 0 || (__u_err_own_index c cur_k "at") != 0; return 0; end
         dst = __u_alloc_tmp c
         __u_emit c 37 dst cur_s idx_s
         cur_s = dst; cur_k = if cur_k == 4 then 23 else 0 end; cur_sid = -1
@@ -7781,7 +7789,9 @@ fn __u_fit_builtin_args (c:__UComp, np, nl, bid, args:vec, slots:vec, kinds:vec,
   for i in 0..n
     w = letters[i]
     if w == '*'; continue; end
-    j = 0
+    // A cast can change the type while reusing a slot. Prefer the
+    // argument position. Only slice expansion inserts extra operands.
+    j = if args.len == slots.len then i else 0 end
     while j < slots.len && slots[j] != args[i]; j += 1; end
     if j == slots.len; continue; end
     k = __u_eff_kind kinds[j] sids[j]
@@ -13380,12 +13390,12 @@ fn __u_end_value_block (c:__UComp, depth, lslot) effects(read,write,alloc,trap)
   end
   if cfnl[d] > 0; return __u_end_var_block c cfnp[d] cfnl[d] lslot k d; end
   want = cfdk[d]
-  if k == -1 || (want > -1000 && (k == 0 || k == 24)); return 0; end
+  if k == -1; return 0; end
   if k == 24; k = 0; end
   c.val_k = k
-  is_text_or_float = if k == 17 || k == 19 || k == 21 || want == 17 || want == 19 || want == 21 then 1 else 0 end
-  numeric_address = (want == 19 || (__u_is_array_kind want) != 0) && (__u_is_int_kind c k) != 0
-  if numeric_address != 0 || (want != 0 && (is_text_or_float != 0 || want <= -1000 || (__u_kinds_clash c want k) != 0) && (__u_kinds_compat c want k) == 0)
+  // A multiline value has the same destination contract as a direct
+  // assignment. In particular a different array width is not a join.
+  if want != 0 && ((want == 19 && (k == 23 || (__u_is_narrow_int_kind k) != 0)) || (__u_kinds_compat c want k) == 0)
     em = bytes_new 96
     bytes_push em "type mismatch in block value: expected "
     __u_append_kind_name c em want
@@ -14302,7 +14312,9 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       ll = __u_tok_len c 0
       lkind = __u_parse_type c 2 eq_pos
       if c.had_err != 0; return 0; end
-      if (__u_retype c lp ll -1 (if lkind == 0 && (__u_tok_eq c 2 "i64" 3) != 0 then 23 else lkind end) m_depth) == -1; return 0; end
+      dest = lkind
+      if dest == 0 && ((__u_tok_eq c 2 "i64" 3) != 0 || (__u_tok_eq c 2 "u64" 3) != 0 || (__u_tok_eq c 2 "bool" 4) != 0); dest = 23; end
+      if (__u_retype c lp ll -1 dest m_depth) == -1; return 0; end
       if (__u_tok_kind c (eq_pos + 1)) == 1 && (__u_tok_eq c (eq_pos + 1) "match" 5) != 0
         lslot = map_get_i64 c.loc_map lp ll -1
         if lslot < 0
@@ -14314,7 +14326,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         __u_set_slot_narrow c lslot lkind
         __u_set_note c lslot 1
         __u_open_match c (eq_pos + 2) lslot
-        __u_mark_value_block c lp 0 lkind
+        __u_mark_value_block c lp 0 dest
         return 0
       end
       if (__u_tok_kind c (eq_pos + 1)) == 1 && (__u_tok_eq c (eq_pos + 1) "if" 2) != 0 && (__u_has_top_then c (eq_pos + 2)) == 0
@@ -14328,7 +14340,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         __u_set_slot_narrow c lslot lkind
         __u_set_note c lslot 1
         __u_open_if c (eq_pos + 2) lslot 0
-        __u_mark_value_block c lp 0 lkind
+        __u_mark_value_block c lp 0 dest
         return 0
       end
       c.tpos = eq_pos + 1
@@ -14344,7 +14356,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         __u_err_tok c "unexpected trailing tokens in typed assign" 42 c.tpos
         return 0
       end
-      if (__u_kinds_compat c lkind rhs_k) == 0 || ((__u_is_reference_kind c rhs_k) != 0 && lkind == 0 && (__u_tok_eq c 2 "i64" 3) != 0)
+      if (__u_kinds_compat c dest rhs_k) == 0
         em = bytes_new 128
         bytes_push em "type mismatch in assignment: expected "
         __u_append_kind_name c em lkind
@@ -14825,7 +14837,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           elif base_k == 6
             __u_emit c 42 base_s idx_s val_s
           else
-            if (__u_err_untyped_param c base_s base_k -1 (__u_tok_ptr c 0) (__u_tok_len c 0)) != 0; return 0; end
+            if (__u_err_index_base c base_s base_k (__u_tok_ptr c 0) (__u_tok_len c 0)) != 0; return 0; end
             __u_emit c 38 base_s idx_s val_s
             if (__u_slot_tbaa_dirty c val_s) != 0; c.tbaa_global_unsafe = 1; end
           end
