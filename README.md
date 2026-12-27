@@ -95,7 +95,10 @@ Everything runs in one process today. The participants communicate only through 
 
 The [press](examples/press/) checks that an editor can change the maximum
 line length while preserving an existing approval. The [lookout](examples/lookout/)
-shows why a retry should leave the wolves' clocks alone. The
+shows why a retry should leave the wolves' clocks alone. In the
+[rulebook](examples/rulebook/), two members edit one wolf model and
+try an event on a fresh creature. Each example can serve an
+[avatar](lib/avatar/) over MCP with `--mcp`. The
 [design note](docs/rfds/RFD0079-recorded-rules-for-avatar-actions.md) explains
 where the avatar, the chain owner and the engine each make a decision.
 

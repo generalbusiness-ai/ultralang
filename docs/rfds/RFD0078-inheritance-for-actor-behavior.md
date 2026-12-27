@@ -210,6 +210,18 @@ it.
 A model names its parent when it is created and keeps it from then on, so a circle of
 parents can't arise.
 
+### Two authors of one model
+
+In the [rulebook](../../examples/rulebook/), Una adds a state called `playing`
+and a way back to `calm` in the same edit. Rook can try the new rule on a fresh
+wolf without changing Ash. If he then tries to edit the version he read before
+Una's change, the owner asks him to read the new one first.
+
+The rule in [RFD0079](RFD0079-recorded-rules-for-avatar-actions.md) records
+each accepted edit. A host can read the intervening entries in order after
+several edits arrive together. Each edition still belongs to the same model,
+so Ash can adopt it and keep the time she has spent playing.
+
 ## Cost
 
 The [benchmark](../../bench/engine/prototype/) compares the compiled tables with a
@@ -235,12 +247,13 @@ setting of its own. Sending an event and advancing time allocate no memory.
 
 ## Limits
 
-- **A mistake is reported only as 0.** An edit that fails returns 0 without a reason,
-  which is hard to act on if the author is an agent or a player.
-- **Misspelled states are accepted.** A state exists as soon as a rule mentions it. A
+- **The engine reports a failed edit as 0.** The rulebook gives its authors reasons,
+  including overlapping ranges, unreachable states and missing return paths.
+- **The engine accepts misspelled states.** A state exists as soon as a rule mentions it. A
   rule that starts in `clam` instead of `calm` therefore creates a new state that no
   creature ever reaches. In the same way, a rule can lead to a state without a way out,
-  and a creature that enters it stays there.
+  and a creature that enters it stays there. The editor checks reachability in both
+  directions. It can't detect a misspelling that still gives a connected graph.
 - **Settings are integers,** and a rule can only test whether a value is below one.
 - **Models exist within one process.** Saving them, sending them to another process and
   changing the parent of an existing model need further design.
@@ -276,6 +289,6 @@ setting of its own. Sending an event and advancing time allocate no memory.
 - **Should publishing check the states?** The library could report states that can't be
   reached and states without a way out. Some of these are intended, such as the death of
   a creature, so the author would need a way to say so.
-- **How should several authors edit one model?** If two people start from the same
-  version, the second edit may no longer mean what its author intended. RFD0079 suggests
-  recording the edits so that this is noticed.
+- **What should happen when an author removes an occupied state?** A creature can
+  keep its old edition. An author may also want to name a replacement state and say
+  how much of the old timer to keep.

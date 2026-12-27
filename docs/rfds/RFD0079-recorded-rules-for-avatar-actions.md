@@ -1,8 +1,8 @@
 # RFD0079 - Recorded rules for actions that others rely on
 
-- Feature Name — none yet. This RFD combines three existing libraries.
-- Status — Experiment, with two examples: [`examples/press`](../../examples/press/) and
-  [`examples/lookout`](../../examples/lookout/)
+- Feature Name — `avatar_record` and `avatar_command`
+- Status — Experiment in [the press](../../examples/press/),
+  [the lookout](../../examples/lookout/) and [the rulebook](../../examples/rulebook/)
 - Start Date — 2026-12-27
 - Builds on — [RFD0075](RFD0075-recorded-decisions-and-rule-changes.md) (recorded decisions),
   [RFD0076](RFD0076-search-from-any-state.md) (search),
@@ -19,12 +19,9 @@ promised something needs that promise to survive a change to the object's rules.
 This RFD proposes that an object makes such decisions with a rule from the `chain`
 library (RFD0075), which records each accepted request and gives the caller a receipt.
 The avatar library continues to decide which actions are visible, and most objects need
-no rule. Two examples test the idea: a printing press, whose rules can be changed while
-an approval is outstanding, and a keeper of wolves, whose visitors can safely repeat a
-request.
-
-The examples run beside the existing workshop and wolves examples and are compared with
-them. The avatar library itself is unchanged.
+no rule. A press can change its policy while an approval is outstanding. A visitor can
+safely repeat a request to the keeper of wolves. Two members can edit one wolf model
+without losing each other's work.
 
 ## The problem
 
@@ -53,9 +50,9 @@ An action passes through two decisions, each made in one place:
    the result and the identity of the rule as an entry in a chain, and returns a
    receipt.
 
-This answers the three questions. Each request has a number that the caller chooses.
-When a request with the same number arrives again, the caller gets the original receipt
-and nothing is done twice. When an editor replaces the rule, the old rule first tries
+Each member numbers their requests to an installation, starting at one. A retry of
+the same command returns the original receipt. Using its number for a different
+command is refused. When an editor replaces the rule, the old rule first tries
 the new one on the current state, and refuses it if it would break a promise. The
 entries show who approved which text, and which rule was in force.
 
@@ -67,12 +64,37 @@ We suggest using a rule if someone else relies on the decision after it has been
 | --- | --- | --- |
 | Press | May this author print this edition? | Yes. An approval has to remain valid, and a print must happen once. |
 | Keeper | Is this a new request to wait, or a repeated one? | Yes, if clients can lose replies. |
-| Model with several authors | Was this edit made to the version that the author saw? | Probably. This is the next experiment that we suggest. |
+| Model with several authors | Was this edit made to the version that the author saw? | Yes. A stale edit could undo somebody else's work. |
 | Creature | How does it react to an event? | No. The behavior tables of RFD0078 are faster, and nobody needs a receipt for each reaction. |
 | Room, menu, reading of notices | What can be seen, and how is it shown? | No. This can be worked out again at any time. |
 
 Copying a part gives the new owner a fresh state. The receipts and promises of the
 original stay with the original.
+
+### A rule belongs to one installation
+
+`avatar_record` gives a part a starting state and a function that calls the typed
+rule. Installing the part opens a new chain. Each `avatar_command` translates its
+validated arguments into the request the rule expects. A regular verb such as
+`status` can read a copy of the committed state without recording a request.
+
+For example, Scout sees `record`, `version` and `lastRequest` on the keeper's
+`wait` action in `avatar_look`. The first time, Scout sends
+`{"request":1,"value":4}`. The library supplies the member from the controller
+and records the verb with the request. The JSON-RPC ID only pairs a message with
+its reply. A new connection can use a different ID for the same request.
+
+Only an acceptance spends a number. The [dispatcher](../../lib/avatar/lib.ultra)
+checks the offer again, and the [owner](../../lib/avatar/record.ultra) looks up
+the request before running the rule. It checks the destination and text of any
+notice before committing. A repeat returns the same receipt without sending
+the notice again.
+
+If the invitation has since been withdrawn, the old action key fails even on a
+retry. Scout can still call `avatar_receipt` with the original `record` and
+`request`. This reads a copy kept by Scout's avatar. It reveals only the two
+numbers, the accepted version and the reply. It neither runs a verb nor reads the
+keeper's current state. Another member has a separate set of receipts.
 
 ## Example 1: changing the rules of a press
 
@@ -177,14 +199,34 @@ Shortening the recovery changes the wolves' model. The keeper's own rule stays t
 so no change of rule is recorded. In the press, by contrast, the limit on new lines
 changes what the press promises to its authors, and is recorded as a change of rule.
 
+## Example 3: editing a wolf together
+
+Una and Rook can see the same [rulebook](../../examples/rulebook/room.ultra).
+Una reads version 0 and sends a single request.
+
+```json
+{"request":1,"basis":0,"edits":"when play calm 4 0 5 playing\nafter playing 3 calm"}
+```
+
+The editor compiles the whole batch before accepting it. Either line on its own
+would fail. Together they let Ash play for three ticks and return to calm.
+If Rook's first request also names version 0, the owner refuses it as stale.
+After reading version 1 he can submit his edit with `basis` set to 1, still using
+his own request number 1. Either person can use `try_event` to see how a fresh
+wolf reacts.
+
+The chain stores the local declarations. Each host compiles the editions it
+needs and delivers them to running creatures. `avatar_entry_at` lets it catch
+up one accepted version at a time. Reconstructing a particular creature's life
+also takes the events it received and the ticks at which it adopted each edition.
+
 ## Limits
 
-- **The rules run beside the real objects.** The live press and the live keeper still
-  use their own properties. To replace them, an installed part would have to hold the
-  state of a rule. A verb currently receives only a copy of its numbers and strings.
-- **MCP clients can't send a request number yet.** The examples supply it in code. The
-  avatar library needs a field for it, and a client needs a way to find out which number
-  to use next.
+- **The host supplies the code.** An editor can change declarations in the model.
+  Adding a new kind of rule or a new conversion still takes a change to the program.
+- **An installed rule can send one public notice per command.** The host names its
+  destination and the installation must be shared with the room. A decision with
+  unsupported deliveries is refused before any entry is made.
 - **Everything is kept in memory.** For recovery after a crash, the host has to save
   each entry before it sends the reply and the notices. The receiver of a notice also
   has to recognize one that arrives twice.
@@ -206,24 +248,11 @@ changes what the press promises to its authors, and is recorded as a change of r
 
 ## Open questions
 
-- **May a client look up a receipt after its invitation was withdrawn?** The keeper
-  currently checks the invitation first, so a visitor who lost both the reply and the
-  invitation can't find out what happened. Asking about an earlier request could be
-  allowed for the member who made it, without allowing a new one.
+- **How long should a member keep a receipt?** Today the member keeps it until the
+  world ends, even if the installation goes away. A persistent world needs a way
+  to limit this history without losing a receipt before a client can retry.
 - **Can the editor undo a change?** The press can adopt the limit but has no way back.
   Returning to the earlier rule would be another change, with its own check.
-
-## Next steps
-
-1. **Let the press in the workshop use the rule directly.** The avatar verb would
-   translate its arguments into a request and show the result. This needs a part that
-   can hold the state of a rule, and a request number in the MCP call.
-2. **Let several members edit one creature model.** Each edit to a model from RFD0078
-   becomes a request that names the version its author was looking at. The rule compiles
-   the edited model and refuses it with a reason if it contains unknown states or a
-   state without a way out. Two authors then can't overwrite each other by accident,
-   every edit can be undone, and the record provides the editions in the order in which
-   the creatures need them.
 
 ## Running the examples
 
@@ -233,5 +262,9 @@ From the root of the repository:
 export ULTRA_LIB_PATH="$PWD/lib"
 ultra run examples/press
 ultra run examples/lookout
-ultra test examples/press/tests/suite.ultra examples/lookout/tests/suite.ultra
+ultra run examples/rulebook
+ultra test examples/press/tests/suite.ultra examples/lookout/tests/suite.ultra examples/rulebook/tests/suite.ultra
 ```
+
+Use `--mcp` on any of the three executables to work with the installed rule.
+The press and rulebook also take `--pair` for two clients in one world.

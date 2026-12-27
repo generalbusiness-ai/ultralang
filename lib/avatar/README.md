@@ -6,7 +6,8 @@ avatar. Both use the same observations and actor mailboxes.
 
 - [Office hours](../../examples/officehours/) is a small stdio server.
 - [The print workshop](../../examples/workshop/) pairs a terminal with MCP or two MCP clients with each other.
-- [The lookout](../../examples/wolves/) runs a keeper between frames to update two live creatures.
+- In [the wolves example](../../examples/wolves/), Scout talks to Ash, Birch and the keeper as time passes between requests.
+- [The press](../../examples/press/), [the recorded keeper](../../examples/lookout/) and [the rulebook](../../examples/rulebook/) give senders receipts.
 - [RFD0077](../../docs/rfds/RFD0077-avatars-as-the-interface.md) explains the ownership model and trade-offs.
 
 A person or program controls an object in a room. That object is their
@@ -39,13 +40,14 @@ fn serve_member (session:AvatarSession) -> i64 effects(read,write,alloc,io,trap)
 | `avatar_mcp_server session` | Opens an iterable stdio server for a host that acts between frames. |
 | `avatar_server peers` | Opens the same loop over several streams. Returns 0 for a retired or repeated controller, conflicting descriptors, or a failed poll setup. |
 | `avatar_mcp session` | Returns an `AvatarMcp` for the current controller. A retired session returns 0. |
+| `avatar_compact_mcp session` | Returns a peer with seven fixed tools. Use `peer.stdio`, `peer.server` or `peer.stream input output` with either kind of peer. |
 | `avatar_mcp_handle server frame` | Handles one UTF-8 JSON-RPC message without its newline. Returns response or acknowledgment bytes, or 0 for silence. |
 | `avatar_mcp_poll server` | Returns one pending catalogue change, or 0. A host drains this for each peer after a world change. |
 | `avatar_mcp_stream session input output` | Binds an MCP endpoint to an input and output descriptor. |
 | `avatar_stream session input output handler context` | Binds a different line interface. `handler(context, frame)` and optional `stream.poll(context)` return a fresh response or 0. |
 | `avatar_serve peers after context` | Runs a vector of streams. The optional `after(context)` function runs between frames, before polling all peers. Zero disables it. |
 
-Each stream has its own controller and descriptors. Multiple inputs must
+Each stream has its own controller and descriptors. Multiple or timed inputs must
 support `kqueue` or `epoll`. Output descriptors must accept blocking writes.
 EOF discards an incomplete line and detaches that player. The host owns
 the descriptors. An I/O error ends the loop. The host handles cleanup.
@@ -57,6 +59,9 @@ Use a server as an iterator when the host needs to call ordinary Ultra
 functions, including functions with `effects(trap)`. The loop runs once
 per complete input line, after answering it and before sending any changes
 to the other clients. Several lines in one read still take separate turns.
+Set `server.tick` in milliseconds before entering the loop to get timer
+turns even on a silent or partially written input. Zero disables the timer.
+The [MCP clock](../../pkg/mcp/stdio.ultra) coalesces missed turns.
 
 ```ultra
 use avatar/mcp
@@ -65,8 +70,12 @@ fn host (s:AvatarSession) effects(io)
   server = avatar_mcp_server s
   if server == 0; return -1; end
   defer server.close
+  server.tick = 1000
   for peer in server
-    // Run other actors here. The sender is peer.session.
+    if peer == 0
+      // A timer turn. Advance other actors here.
+      continue
+    end
     if (avatar_player peer.session) == 0; return -1; end
   end
   return server.status
@@ -119,7 +128,8 @@ fn doorbell () -> AvatarPart effects(read,write,alloc)
 `avatar_verb` takes a trusted `fn_ref` with the signature above and 1–512
 bytes of UTF-8 help. `AVATAR_PRIVATE` restricts a verb to its wearer.
 `AVATAR_SHARED` makes it available to the part's audience.
-`avatar_field` accepts `AVATAR_TEXT`, `AVATAR_INTEGER`, or `AVATAR_BOOLEAN`.
+`avatar_field` accepts `AVATAR_TEXT`, `AVATAR_INTEGER`, `AVATAR_BOOLEAN` or
+`AVATAR_OBJECT`. The last checks the outer object. Its receiver checks the contents.
 Fields added this way are required. Arguments are one UTF-8 JSON object
 of at most 8,192 bytes. Duplicate names and additional fields fail.
 Integers are decimal signed 64-bit literals without fractions or exponents. `avatar_number`
@@ -195,14 +205,17 @@ and delivery. A synchronous call can process earlier messages.
 | `AVATAR_BUSY` | The receiver's mailbox is full. |
 | `AVATAR_BROKEN` | The handler returned an invalid decision or delivery failed internally. |
 
-The handler sees `t.player`, `t.target`, `t.room`, `t.part`, `t.verb`, and `t.args`.
+The handler sees `t.player`, `t.target`, `t.room`, `t.part`, `t.verb`, the
+offered key `t.action` and `t.args`.
 Its `t.numbers` and `t.strings` maps are private drafts for integer and byte
 string properties. A callback keeps handles out of those maps.
 `avatar_accept reply` commits both drafts. `avatar_refuse reason` discards
 them. `avatar_tell reply message` also sends a private notice to the
 receiving avatar. `avatar_announce reply message` sends to the room and
 requires a shared verb with a room-wide audience. Replies stay with the
-caller. Notices are data from participants.
+caller. Notices are data from participants. Set `decision.renew = 1` to
+retire the installation's action keys on acceptance, as the workshop does
+when the question changes.
 
 `avatar_events session after` returns `items`, `through`, and `missed`.
 Zero starts at the oldest retained notice. The next cursor is `through`.
@@ -210,24 +223,69 @@ Zero starts at the oldest retained notice. The next cursor is `through`.
 cursor or retired session returns 0. Events carry the sender, receiver,
 room, part, verb, original message, and the recipient's display text.
 
+## When a reply matters later
+
+For a decision such as printing an approved edition, attach a
+[typed rule](../chain/) to a part. See the complete
+[press](../../examples/press/room.ultra) and
+[two-person editor](../../examples/rulebook/room.ultra).
+
+1. Call `r = avatar_record part root (fn_ref trial)` with a genesis entry.
+   The function `trial(id, state, request, facts)` calls
+   `(chain_versions<S>).trial id state request facts`. Each installation
+   receives a fresh history. Copies start at the same initial state.
+2. Declare `avatar_command part name help access (fn_ref encode)`. Its
+   encoder takes an `AvatarTurn` and returns the command bytes used by
+   the rule. Validation happens first. The library adds a required
+   integer `request`. To require the version the author saw, also declare
+   the integer `basis`. The owner resolves it to the corresponding entry.
+3. The owner binds the authenticated member with `avatar_identity` and
+   records the verb name as the observation. It accepts at most one
+   room notice. Set `r.room` to its expected destination digest and use
+   a shared verb with a room-wide audience. Set `r.explain` to a function
+   reference that translates a refusal code to text if needed.
+
+Ordinary verbs on that part receive copies in `t.rule` and `t.state`
+and the current `t.version`. They can present a status without recording
+a command. The host can inspect the latest committed snapshot with
+`avatar_entry world target part` and catch up in order with
+`avatar_entry_at world target part version`, starting at version zero.
+
+In `avatar_look`, a command has `record`, `version` and `lastRequest`
+(`action.last` in Ultra). Start each member at request 1 for each record.
+Only acceptance spends the number. Repeat the same command, including
+its original basis, to get the same receipt without resending a notice.
+To recover a reply after losing an invitation, use
+`avatar_receipt session record request`. Only the sender can read it.
+A new controller for that member can still read it after removal of the
+part. The world retains these receipts in memory for its lifetime.
+
 ## MCP tools and limits
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `avatar_look` | None | Local objects, presence, visible actions and their input schemas |
+| `avatar_look` | Optional `object` ID | Local objects, presence, visible actions and their input schemas |
 | `avatar_events` | `after` | Personal notices and cursor |
 | `avatar_learn` | `action` and optional `name` | A fresh private copy of a portable part |
 | `avatar_share` | `action`, `audience` | New audience for the wearer's part |
 | `avatar_forget` | `action`, `confirm` set to `true` | Removal of a learned part |
-| Current action key | Fields from its `inputSchema` | The receiver's reply |
+| `avatar_receipt` | `record` and `request` | Your original receipt |
+| `avatar_call` in compact mode | `action` and `arguments` | The receiver's reply |
+| Current action key in the default mode | Fields from its `inputSchema` | The receiver's reply |
 
-The server supports the [2025-11-25 handshake](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
+The default catalogue adds `avatar_receipt` when the member sees a
+recorded command or has a receipt. The compact catalogue always includes
+it. In compact mode use `avatar_look` to refresh the available actions.
+The seven tool names stay fixed across moves and invitation changes.
+
+The server uses [`pkg/mcp`](../../pkg/mcp/) for its four session revisions
+through the [2025-11-25 handshake](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
 and [2026-07-28 discovery](https://modelcontextprotocol.io/specification/2026-07-28/server/discover).
 The latter uses per-request metadata and tagged [list change subscriptions](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions).
 There are at most eight active listens per connection. The catalogue
 fits one page by design for small worlds. Modern lists have private cache
-scope and zero TTL. Look and events return structured content and JSON
-text. An unknown tool returns JSON-RPC error -32602. Argument and handler
+scope and zero TTL. Look and events return JSON text, plus structured
+content from 2025-06-18 onward. An unknown tool returns JSON-RPC error -32602. Argument and handler
 refusals return `isError`. Frames above 16,384 bytes fail. Standard output
 contains only newline-delimited JSON-RPC.
 

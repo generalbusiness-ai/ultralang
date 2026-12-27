@@ -11,6 +11,22 @@ Scout waits four ticks. Find Ash's first report. Ash is still fleeing
 when Scout retries. The keeper shortens recovery. Ash has now been
 calm for one tick. A fresh request to wait four ticks advances time to eight.
 
+## Ask the recorded keeper over MCP
+
+Run `ultra run examples/lookout -- --mcp`. Call `avatar_look` and note
+the `record` and the action key for `wait`. Call that key twice with
+`{"request":1,"value":4}`. Use `report` to see Ash still fleeing at
+tick four. Call `shorten` with `{"request":2}`. Ash has now been calm
+for one tick.
+
+You can also call `avatar_receipt` with `{"record":1,"request":1}` in
+this fresh world. Scout keeps that reply even after the keeper withdraws
+the invitation. Acting again requires a current offer.
+
+The [installed part](room.ultra) records only the clock and the first
+model change. Use [the full lookout](../wolves/) to feed or follow
+individual wolves.
+
 Run the comparisons with the [live keeper](../wolves/).
 
 ```sh

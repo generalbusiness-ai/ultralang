@@ -107,6 +107,10 @@ the notices delivered to Ada. To copy the same behavior again, supply
 `name` with `action` in `avatar_learn`. For example, use `"paper"` for a
 second brief. A new copy starts with no topic, responses or invitations.
 
+Changing a question with `focus` retires the old action keys. If Ivo
+changes his question while Ada is writing, her old `respond` fails. She
+can read the new brief before deciding whether her reply still fits.
+
 ## Give a person and an MCP client the same press
 
 Starting two processes makes two separate worlds. Use `--together`

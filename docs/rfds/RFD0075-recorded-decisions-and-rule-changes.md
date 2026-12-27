@@ -344,8 +344,10 @@ fn Lease.transfer (self, to:bytes) -> ChainDecision<Lease> effects(alloc)
 
 `next.keeps` is the check, and it calls the same `decide` that the owner will call after
 the change. Returning 0 means that the program has no way to go from one rule to the
-other. The library also confirms that the converted state can be saved, and can be
-loaded again under the new rule. A rule that changes the version of its own state
+other. The converted state must name the requested rule before it is saved.
+Two rules may read the same byte as either the number used or the number left.
+The library also confirms that the new rule can load the saved state.
+A rule that changes the version of its own state
 without going through `transfer` is treated as faulty, and nothing is recorded.
 
 A program that uses the registry supplies the conversion and the check as two functions,

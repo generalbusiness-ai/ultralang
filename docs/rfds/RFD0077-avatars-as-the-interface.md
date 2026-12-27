@@ -4,7 +4,8 @@
 - Status — Draft, with a working library in [`lib/avatar`](../../lib/avatar/)
 - Start Date — 2026-12-26
 - Builds on — [RFD0006](RFD0006-stackless-fibers-and-actors.md) (actors),
-  [RFD0007](RFD0007-typed-actor-protocols.md) (typed actor protocols)
+  [RFD0007](RFD0007-typed-actor-protocols.md) (typed actor protocols),
+  [RFD0070](RFD0070-mcp-servers.md) (MCP servers)
 - Continued in — [RFD0078](RFD0078-inheritance-for-actor-behavior.md) (inheritance),
   [RFD0079](RFD0079-recorded-rules-for-avatar-actions.md) (recorded rules)
 
@@ -190,14 +191,28 @@ of the part, and the current visit of both avatars to the room.
 
 The receiver compares the complete key when the message leaves the queue. A key stops
 working if somebody has left and come back, if an invitation was withdrawn and given
-again, or if the part was removed and copied again. The client then looks again and
-offers the current action. MCP clients see each key as the name of a tool, and receive a
-notification when their own list changes.
+again, or if the part was removed and copied again. A verb can also retire its offers
+by setting `renew` on an accepted decision. When Ivo changes his question, an answer
+that Ada wrote to the old one can no longer land on the new one.
 
 A key says which *action* was meant. The *data* needs its own check. If Ada and Ivo both
 compose a new line for the press, each supplies the number of the edition that they
 started from. The press accepts the first and refuses the second, because the edition
 has changed. An approval also names an edition, and a new edition clears it.
+
+### Two ways to show an agent the same actions
+
+The library uses [`pkg/mcp`](../../pkg/mcp/) to serve one avatar per connection.
+By default each action key names a tool. A client can subscribe to changes to its
+own list. If Ivo shares a part with Ada, another person in the room hears nothing.
+The server marks discovery and lists private, with a cache lifetime of zero.
+
+With forty objects offering four actions each, a client sees 165 tools even before
+any of the actions have receipts. An agent can instead use a fixed set of seven.
+It calls `avatar_look`, optionally naming one object, then passes the chosen key and
+arguments to `avatar_call`. In the [test](../../lib/avatar/mcp_tests.ultra) the
+fixed list stays under 4 KB as all 160 actions appear. Both ways use the same
+mailbox, permission checks and argument limits.
 
 ### One world in one process
 
@@ -207,39 +222,36 @@ Several controllers can connect to the same process, for example one terminal an
 MCP client. Each connection is bound to a member before the first message is read, so a
 client can't claim to be somebody else.
 
-A verb is limited to `effects(alloc)`, so it can't run a timer or search a map. Work of
-that kind belongs to the host, which gets a turn after each message:
+A verb is limited to `effects(alloc)`. The host can also read a clock or find a
+route across a map. It gets a turn after each message and can ask for regular
+turns while the room is quiet.
 
 ```ultra
 server = avatar_mcp_server session
 if server == 0; return -1; end
 defer server.close
+server.tick = 1000
 for peer in server
-  // Ordinary host code runs here, between two messages.
+  // A zero peer means a second has passed. Otherwise peer.session sent a line.
 end
 ```
 
-In the [wolves example](../../examples/wolves/), a visitor asks the keeper to change
-something. The keeper is an avatar controlled by the host. It reads the request in its
-next turn, does the work with the full engine, and records a report that the visitor can
-read.
+In the [wolves example](../../examples/wolves/), the keeper, Ash and Birch each
+have a mailbox. Scout can ask the keeper to change the model, offer Birch a ration
+and follow Ash. Only Scout receives Ash's reports. In `--live` mode both wolves'
+clocks advance even if Scout says nothing.
 
 ## Limits
 
-- **The world acts only when a message arrives.** The loop above waits for input without
-  a timeout, so a creature can't move while everybody is silent. A world that lives on
-  its own needs a timer in this loop.
-- **Rooms, things and new behavior come from the host.** Members can copy, configure and
-  share parts that the host has defined. They can't create a room or an object, or write
-  a verb.
-- **The list of tools grows with the room.** A room with 40 objects that have four verbs
-  each gives an MCP client 165 tools, which take 37 KB. The list also changes when the
-  avatar moves. Agents may work better with one fixed tool that takes the key of an
-  action.
+- **The host supplies rooms, objects and code.** Members can copy, configure and share
+  parts. In the [rulebook](../../examples/rulebook/) they can also write named rules
+  for a creature. They can't create a room or install code over MCP.
+- **A fixed list still needs a fresh view.** Moving or changing an invitation can
+  invalidate an action key. A client using `avatar_call` has to look again.
 - **The world exists only in memory.** Its state is lost when the process ends. Each
   avatar keeps a limited number of notices and reports how many were dropped.
-- **A client that loses a reply can't find out whether its request was carried out.**
-  RFD0079 addresses this for actions that matter.
+- **Only recorded commands have receipts.** RFD0079 describes how a sender can check
+  whether such a command took effect, even after losing the invitation.
 - **One slow reader delays everybody,** because the supplied loop waits until each reply
   has been written. A host can use the message functions with its own output queues.
 - **The host and its functions are trusted.** A portable part must also be safe in the
@@ -254,9 +266,8 @@ one took about 6 KB.
 
 ## Alternatives
 
-- **Keep a fixed list of tools and check permission on each call.** This is simpler, and
-  it is enough if the actions rarely change. Participants would still depend on the
-  developer for anything new.
+- **Define a tool in advance for each possible verb.** This works for a small,
+  predictable vocabulary. It would make a new part depend on a change to the server.
 - **Let verbs be inherited from a parent object, as in LambdaMOO.** A change by the
   owner of the parent would then take effect immediately on the avatars of other people,
   including code that acts in their name. Copying keeps that decision with the wearer.

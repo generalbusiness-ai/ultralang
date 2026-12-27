@@ -20,6 +20,26 @@ ultra run examples/rulebook
 ultra test examples/rulebook/tests/suite.ultra
 ```
 
+## Edit together over MCP
+
+Start the [room](room.ultra) with `ultra run examples/rulebook -- --mcp`
+to work as Una. The `--pair` option gives Una standard input and output,
+and Rook descriptors 3 and 4 in the same process.
+
+Use `avatar_look` to find the model's three actions. Call each by its
+current key. Start with `read`, then try `try_event` with
+`{"channel":1,"value":12}`. The fresh wolf flees. Call `edit` with
+
+```json
+{"request":1,"basis":0,"edits":"set bravery 5\nwhen play calm 4 0 5 playing\nafter playing 3 calm"}
+```
+
+The same health event now leaves the wolf calm. With
+`{"channel":4,"value":2}` it plays. Each preview starts a fresh wolf
+and leaves the model alone. If Rook was also looking at version 0, he
+has to read version 1 before making his first change. A refused edit
+leaves his request number free.
+
 ## What a member can change
 
 The [rulebook](lib.ultra) stores local declarations for one dire wolf model.
@@ -59,8 +79,10 @@ accepted number conflicts. A refusal or stale version leaves the number free.
 
 Use only entries the owner committed or verified by replay. The writer checks
 that the state matches its saved digest and that each entry follows the last.
-Keep one `WolfEditions.new` writer per world. Start with `writer.next book.tip`
-and pass each newly accepted entry to `writer.next` in order. Share the resulting
+Keep one `WolfEditions.new` writer per model history. A copied or replaced
+installation has a new `record` and needs its own writer. Start with
+`writer.next book.tip` and pass accepted entries to `writer.next` in order.
+Use `avatar_entry_at` to read any intervening versions. Share the resulting
 [edition](../../pkg/UltraEngine/runtime/prototype/) among creatures. Each
 creature can adopt it between turns. A creature whose current state was
 removed keeps its earlier edition until it can adopt the change.

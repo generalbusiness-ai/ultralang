@@ -17,6 +17,22 @@ The editor then tries two versions of a 24-character limit. The press
 refuses the version that would block an approved line. It accepts the
 version that limits only new submissions.
 
+## Use the recorded press in the workshop
+
+Run `ultra run examples/press -- --mcp` or give an MCP client the built
+executable and `--mcp`. In `--pair` mode Ada uses standard input and
+output and Ivo uses descriptors 3 and 4 in the same process.
+
+Call `avatar_look` and use the action keys it gives you. As Ada, call
+`compose` with `{"request":1,"base":0,"line":"red"}`. Pica approves the
+short line. Check `status`, then call `pull` with
+`{"request":2,"revision":1}`. Repeat that request. You get the same
+receipt and the room sees only one print. Ada, Ivo and Pica each have
+their own request numbers.
+
+The [installed part](room.ultra) uses the same typed decision as the
+search. The ordinary workshop remains useful for comparison.
+
 Run the comparisons with the [workshop](../workshop/).
 
 ```sh

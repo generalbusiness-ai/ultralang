@@ -79,6 +79,17 @@ With the newest revision of the protocol the client calls again and brings the a
 
 With `s.tick = 1000` the loop also gets a call of the kind `McpKind.Tick` every second. Look for changes there and report them: `s.changed "note://index"` for a resource, `s.changed "tools"` for a list.
 
+## Serve several clients
+
+Discovery and lists have public cache scope by default. When each client
+sees a different catalogue, set `s.scope = "private"` and `s.fresh = 0`.
+Resource reads have their own private lifetime.
+
+Hosts driving several `McpConn` instances can use the same timer as
+`s.stdio`. Create `clock = McpClock.new milliseconds`, pass `clock.timeout`
+to the poller and check `clock.take` after it returns. A zero interval
+disables timer turns. See [the shared avatar server](../../lib/avatar/stream.ultra).
+
 ## Test a server
 
 A connection works without a client:
