@@ -45,6 +45,7 @@ struct UltraEnv
   hash_hex: i64
   err_buf: bytes
   out_buf: bytes
+  vm_fuel: i64          // zero for ordinary calls, remaining budget + 1 for ultra_try_call
   epoch: i64
   has_prev: i64
   prev_code: i64
@@ -26438,6 +26439,13 @@ fn __u_vm_call (u:UltraEnv, fid, argc, a0, a1, a2) effects(read,write,alloc,trap
 
 fn __u_vm_alloc_with (u:UltraEnv, abox:i64[], sz, alloc_ptr) effects(read,write,alloc,trap)
   n = if sz < 16 then 16 else ((sz + 15) & (-16)) end
+  if u.vm_fuel != 0
+    if n <= 0 || sz < 0 || (n >> 4) >= u.vm_fuel
+      u.vm_fuel = 1
+      return 0
+    end
+    u.vm_fuel -= n >> 4
+  end
   prev = abox[0]
   if alloc_ptr != 0
     abox[0] = alloc_ptr
@@ -26670,6 +26678,29 @@ fn __u_vm_call_vec (u:UltraEnv, fid, args:vec, argc, max_steps, err_box) effects
   abox[0] = 0
   return __u_vm_call_vec_ex u fid args argc max_steps err_box abox
 
+// A cooperative budget for trusted, interpreted functions. Use a detached
+// argument draft: failures stop execution but cannot undo earlier writes.
+// Count instructions, stack slots and VM allocations, including nested calls.
+// This is neither pointer isolation nor a time limit on an individual builtin.
+fn ultra_try_call (u:UltraEnv, name:str, arg, steps) -> Result<i64, bytes> effects(alloc,trap)
+  if u == 0 || u.fn_count == 0; return Err(fmt "No compiled program."); end
+  if steps <= 0 || steps > 1000000000 || u.vm_fuel; return Err(fmt "Invalid interpreter budget."); end
+  fid = map_get_i64 u.fn_map name.ptr name.len (-1)
+  arity:vec = u.fn_arity
+  if fid < 0 || arity[fid] != 1; return Err(fmt "Unknown function or wrong arity."); end
+  args = vec_new 1
+  vec_push args arg
+  bytes_clear u.err_buf
+  error = array i64 1
+  error[0] = 0
+  u.vm_fuel = steps + 1
+  value = __u_vm_call_vec u fid args args.len 0 error
+  u.vm_fuel = 0
+  if error[0] == 1; return Err(fmt "Stopped after {steps} steps."); end
+  if u.err_buf.len; return Err(fmt "{u.err_buf}"); end
+  if error[0] != 0; return Err(fmt "Interpreter failed."); end
+  return Ok(value)
+
 fn __u_vm_call_vec_ex (u:UltraEnv, fid, args:vec, argc, max_steps, err_box:i64[], abox:i64[]) effects(read,write,alloc,trap)
   if fid < 0 || fid >= u.fn_count
     return 0
@@ -26697,6 +26728,14 @@ fn __u_vm_call_vec_ex (u:UltraEnv, fid, args:vec, argc, max_steps, err_box:i64[]
 
   base = 0
   nloc = floc[fid]
+  bounded = u.vm_fuel != 0
+  literals:vec = 0
+  if bounded
+    if nloc >= u.vm_fuel; err_box[0] = 1; return 0; end
+    u.vm_fuel -= nloc
+    literals = vec_new u.str_count
+    for i in 0..u.str_count; vec_push literals 0; end
+  end
   for i in 0..nloc
     vec_push regs 0
   end
@@ -26707,7 +26746,10 @@ fn __u_vm_call_vec_ex (u:UltraEnv, fid, args:vec, argc, max_steps, err_box:i64[]
   steps = 0
 
   while 1 == 1
-    if max_steps > 0
+    if bounded
+      if u.vm_fuel <= 1; err_box[0] = 1; return 0; end
+      u.vm_fuel -= 1
+    elif max_steps > 0
       steps += 1
       if steps > max_steps
         err_box[0] = 1
@@ -26826,6 +26868,10 @@ fn __u_vm_call_vec_ex (u:UltraEnv, fid, args:vec, argc, max_steps, err_box:i64[]
       vec_push ret_dsts dst
       new_base = regs.len
       cnloc = floc[a]
+      if bounded
+        if cnloc >= u.vm_fuel; err_box[0] = 1; return 0; end
+        u.vm_fuel -= cnloc
+      end
       for i in 0..cnloc
         vec_push regs 0
       end
@@ -26860,7 +26906,22 @@ fn __u_vm_call_vec_ex (u:UltraEnv, fid, args:vec, argc, max_steps, err_box:i64[]
     elif op == 34
       sd_vm:bytes = u.str_data
       so_vm:vec = u.str_off
-      regs[base + dst] = (bytes_as_ptr sd_vm) + so_vm[a]
+      addr = (bytes_as_ptr sd_vm) + so_vm[a]
+      // Packed literals in the IR need their own terminators when passed
+      // around as str. Keep copies local to the caller's allocation scope.
+      if bounded
+        if literals[a] == 0
+          sizes:vec = u.str_len
+          len = sizes[a]
+          p = __u_vm_alloc_with u abox (len + 1) 0
+          if p == 0; err_box[0] = 1; return 0; end
+          mem_copy p addr len
+          ptr_cast(u8, p)[len] = 0
+          literals[a] = p
+        end
+        addr = ptr_cast(u8, literals[a])
+      end
+      regs[base + dst] = addr
     elif op == 35
       cvals:vec = u.const_vals
       coff:vec = u.const_off
@@ -26899,7 +26960,10 @@ fn __u_vm_call_vec_ex (u:UltraEnv, fid, args:vec, argc, max_steps, err_box:i64[]
       regs[base + dst] = (vec_ptr u.const_vals) + (coff[a] << 3)
     elif op >= 45
       if op == 45
-        if a == 212
+        if bounded && (a == 212 || a == 213)
+          bytes_push u.err_buf "Allocator switching is unavailable in a bounded call."
+          return 0
+        elif a == 212
           regs[base + dst] = abox[0]
         elif a == 213
           old_a = abox[0]
@@ -26974,6 +27038,11 @@ fn __u_vm_call_vec_ex (u:UltraEnv, fid, args:vec, argc, max_steps, err_box:i64[]
         elif a == 37
           regs[base + dst] = __u_vm_alloc_with u abox arg_stage[0] 0
         elif a == 44 || a == 247
+          // Check before multiplying so a wrapped byte count cannot pass.
+          if bounded && (arg_stage[0] < 0 || arg_stage[1] < 0 || (arg_stage[1] > 0 && arg_stage[0] > (u.vm_fuel << 4) / arg_stage[1]))
+            err_box[0] = 1
+            return 0
+          end
           regs[base + dst] = __u_vm_alloc_with u abox (arg_stage[0] * arg_stage[1]) 0
         elif a == 1
           bcap = if arg_stage[0] < 16 then 16 else arg_stage[0] end
@@ -27029,11 +27098,22 @@ fn __u_vm_call_vec_ex (u:UltraEnv, fid, args:vec, argc, max_steps, err_box:i64[]
             ptr_cast(i64, bh7)[1] = (bl7 + 1)
           end
           regs[base + dst] = 0
+        elif a == 8
+          bh8 = arg_stage[0]
+          num = bytes_new 24
+          bytes_push_i64 num arg_stage[1]
+          if bh8 != 0 && (__u_vm_bytes_grow u abox bh8 num.len) != 0
+            bl8 = ptr_cast(i64, bh8)[1]
+            mem_copy ((ptr_cast(i64, bh8)[0]) + bl8) num.ptr num.len
+            ptr_cast(i64, bh8)[1] = bl8 + num.len
+          end
+          regs[base + dst] = 0
         elif a == 9
           if arg_stage[0] != 0; ptr_cast(i64, arg_stage[0])[1] = 0; end
           regs[base + dst] = 0
         elif a == 10
           vcap = if arg_stage[0] < 8 then 8 else arg_stage[0] end
+          if bounded && vcap > (u.vm_fuel << 1); err_box[0] = 1; return 0; end
           ca10 = abox[0]
           vh = __u_vm_alloc_with u abox 32 0
           if vh == 0
@@ -27205,7 +27285,7 @@ fn __u_vm_call_vec_ex (u:UltraEnv, fid, args:vec, argc, max_steps, err_box:i64[]
           regs[base + dst] = if arg_stage[0] != 0 then (ptr_cast(i32, ptr_cast(u8, arg_stage[0]) + (arg_stage[1]))[0]) else 0 end
         elif a == 33 || a == 209 || a == 223
           regs[base + dst] = if arg_stage[0] != 0 then (ptr_cast(i64, ptr_cast(u8, arg_stage[0]) + (if a == 209 then (arg_stage[1] << 3) else arg_stage[1] end))[0]) else 0 end
-        elif a == 34 || a == 210 || a == 224
+        elif a == 34 || a == 41 || a == 210 || a == 224
           if arg_stage[0] != 0; ptr_cast(u8, arg_stage[0])[arg_stage[1]] = arg_stage[2]; end
           regs[base + dst] = 0
         elif a == 35
@@ -27230,6 +27310,7 @@ fn __u_vm_call_vec_ex (u:UltraEnv, fid, args:vec, argc, max_steps, err_box:i64[]
         elif a == 230
           vcap_s = if arg_stage[0] < 8 then 8 else arg_stage[0] end
           vsh_s = arg_stage[1] & 3
+          if bounded && vcap_s > ((u.vm_fuel << 4) >> vsh_s); err_box[0] = 1; return 0; end
           ca230 = abox[0]
           vh230 = __u_vm_alloc_with u abox 32 0
           if vh230 == 0
@@ -27366,6 +27447,8 @@ fn __u_vm_call_vec_ex (u:UltraEnv, fid, args:vec, argc, max_steps, err_box:i64[]
         elif a == 59
           if arg_stage[0] != 0 && arg_stage[2] > 0; mem_set arg_stage[0] arg_stage[1] arg_stage[2]; end
           regs[base + dst] = 0
+        elif a == 60
+          regs[base + dst] = parse_i64 arg_stage[0] arg_stage[1]
         elif a == 61
           regs[base + dst] = str_eq arg_stage[0] arg_stage[1] arg_stage[2] arg_stage[3]
         elif a == 63; return __u_vm_fail u err_box arg_stage[0] arg_stage[1] arg_stage[2] arg_stage[3]
@@ -27385,14 +27468,28 @@ fn __u_vm_call_vec_ex (u:UltraEnv, fid, args:vec, argc, max_steps, err_box:i64[]
           regs[base + dst] = 0
         elif a == 71
           regs[base + dst] = if arg_stage[0] != 0 then (str_len arg_stage[0]) else 0 end
+        elif a == 73
+          regs[base + dst] = fmt_i64 arg_stage[0] arg_stage[1] arg_stage[2]
         elif a == 74
           regs[base + dst] = mem_count_u8 arg_stage[0] arg_stage[1] arg_stage[2]
+        elif a >= 80 && a <= 82
+          m80 = arg_stage[0]; i80 = arg_stage[1]
+          if m80 != 0 && i80 >= 0 && i80 < ptr_cast(i64, m80)[1]
+            f80 = if a == 82 then 4 else (a - 80) end
+            regs[base + dst] = ptr_cast(i64, (ptr_cast(i64, m80)[0]) + (i80 << 6))[f80]
+          else
+            regs[base + dst] = 0
+          end
         elif a == 83
           regs[base + dst] = mem_hash arg_stage[0] arg_stage[1]
         elif a == 84
           regs[base + dst] = mem_crc32 arg_stage[0] arg_stage[1] arg_stage[2]
         elif a == 86
           regs[base + dst] = mem_find arg_stage[0] arg_stage[1] arg_stage[2] arg_stage[3]
+        elif bounded
+          bytes_push u.err_buf "Unsupported interpreter builtin "
+          bytes_push_i64 u.err_buf a
+          return 0
         elif a == 112
           regs[base + dst] = -4
         elif a == 113
@@ -27449,6 +27546,10 @@ fn __u_vm_call_vec_ex (u:UltraEnv, fid, args:vec, argc, max_steps, err_box:i64[]
           vec_push ret_dsts dst
           new_base = regs.len
           cnloc = floc[cfid]
+          if bounded
+            if cnloc >= u.vm_fuel; err_box[0] = 1; return 0; end
+            u.vm_fuel -= cnloc
+          end
           for i in 0..cnloc
             vec_push regs 0
           end
