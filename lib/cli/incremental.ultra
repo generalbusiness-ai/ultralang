@@ -1,0 +1,113 @@
+// RFD 0077. One loaded application, together with any independent proof
+// roots a tool requires before publishing a new macOS ARM64 image.
+use compiler/incremental
+use compiler/arm64_incremental
+use cli/incremental_models
+use std/bytes
+
+struct UltraBuild
+  ok: i64
+  error: bytes
+  image: bytes
+  front: UltraFrontier
+  native: UltraArm64Cache
+  proofs: ModelBatch
+  compile_ns: i64
+  emit_ns: i64
+  elapsed_ns: i64
+end
+
+// A real edit must reach its resolved source unit. In particular a stale
+// editor path must not silently produce a successful build of the old text.
+fn _loaded (loader:UltracLoader) effects(read)
+  if loader == 0 || loader.had_err || loader.merged == 0 || loader.units == 0; return 0; end
+  if loader.target == 0 || loader.target != "macos-arm64"; return 0; end
+  units:Vec<LoaderUnit> = loader.units
+  if !units.len; return 0; end
+  for unit in units
+    if unit == 0 || unit.resolved_path == 0 || unit.raw_source == 0; return 0; end
+  end
+  if loader.edits != 0
+    for edit in loader.edits
+      if !edit.applied; return 0; end
+    end
+  end
+  return 1
+end
+
+// Models and programs may import the same controls. All loaders in one
+// generation must agree on a shared dependency, even on a proof cache hit.
+fn _agree (a:UltracLoader, b:UltracLoader) effects(read,trap)
+  if !(bytes_eq a.target b.target); return 0; end
+  left:Vec<LoaderUnit> = a.units
+  right:Vec<LoaderUnit> = b.units
+  for x in left
+    for y in right
+      if (bytes_eq x.resolved_path y.resolved_path) && !(bytes_eq x.raw_source y.raw_source); return 0; end
+    end
+  end
+  return 1
+end
+
+fn incremental_inputs_agree (app:UltracLoader, roots:Vec<UltracLoader>) effects(read,trap)
+  if !(_loaded app) || roots == 0; return 0; end
+  for i in 0..roots.len
+    if !(_loaded roots[i]) || !(_agree app roots[i]); return 0; end
+    for j in 0..i
+      if !(_agree roots[i] roots[j]); return 0; end
+    end
+  end
+  return 1
+end
+
+// The previous successful result remains usable until the coordinator
+// chooses to adopt the returned build. There is no installation side effect.
+fn ultra_build_incremental (base:UltraBuild, app:UltracLoader, roots:Vec<UltracLoader>, max_states, lanes) -> UltraBuild effects(read,write,alloc,io,state,trap)
+  start = clock_ns
+  result = alloc UltraBuild
+  result.error = bytes_new 128
+  if (base != 0 && !base.ok) || lanes < 1 || max_states < 1 || !(incremental_inputs_agree app roots)
+    bytes_push result.error "invalid base, limits or inconsistent build inputs"
+    return result
+  end
+  old_front:UltraFrontier = 0
+  old_native:UltraArm64Cache = 0
+  old_proofs:ModelBatch = 0
+  if base != 0
+    old_front = base.front
+    old_native = base.native
+    old_proofs = base.proofs
+  end
+  slots = min lanes (cpu_count)
+  batch = incremental_build_models_begin old_proofs app roots max_states (slots-1)
+  budget = max 1 (slots-batch.workers)
+  tick = clock_ns
+  front = ultra_compile_incremental old_front app.merged budget
+  result.compile_ns = (clock_ns) - tick
+  image:bytes = 0
+  packets = ultra_arm64_fork old_native
+  if front.ok
+    tick = clock_ns
+    image = ultra_emit_arm64_incremental front.program packets budget
+    result.emit_ns = (clock_ns) - tick
+  end
+
+  // Always join, even after a front end or emitter error. No partial
+  // candidate can become the basis for a later request.
+  proven = incremental_models_finish batch
+  result.elapsed_ns = (clock_ns) - start
+  if !front.ok
+    bytes_push result.error front.program.err_buf
+  elif !proven
+    bytes_push result.error batch.error
+  elif image == 0 || image.len == 0
+    bytes_push result.error "native emission failed"
+  else
+    result.front = front
+    result.native = packets
+    result.proofs = batch
+    result.image = image
+    result.ok = 1
+  end
+  return result
+end

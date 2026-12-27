@@ -1,0 +1,166 @@
+use compiler/incremental
+use std/bytes
+
+fn _front_same (a:vec, b:vec) effects(read)
+  return a.len == b.len && (mem_eq (vec_as_ptr a) (vec_as_ptr b) (a.len << 3))
+
+fn _front_reference (result:UltraFrontier, src:bytes) effects(alloc,trap)
+  fresh = ultra_new
+  ordinary = ultra_compile fresh (bytes_as_ptr src) src.len
+  guard result.ok == ordinary
+  if !ordinary; return bytes_eq fresh.err_buf result.program.err_buf; end
+  current = result.program
+  guard bytes_eq current.raw_src src
+  guard bytes_eq (ultra_hash current) (ultra_hash fresh)
+  guard _front_same current.code fresh.code
+  guard _front_same current.fn_pc fresh.fn_pc
+  guard _front_same current.fn_end_pc fresh.fn_end_pc
+  guard _front_same current.fn_locals fresh.fn_locals
+  return 1
+
+// Extract the production definitions so edits continue to exercise the same
+// classifier and color choices as the full-application benchmark.
+fn _front_source (out:bytes, path:str, header:str, end_marker:str) effects(io)
+  src = file_read path
+  guard src != 0
+  from = mem_find src.ptr src.len header header.len
+  guard from >= 0
+  p = ptr_add src.ptr from
+  n = mem_find p (src.len-from) end_marker end_marker.len
+  guard n > 0
+  bytes_push out p n
+  bytes_push out "\n"
+  return 1
+
+fn _front_change (src:bytes, marker:str, ch) -> bytes effects(alloc)
+  at = mem_find src.ptr src.len marker marker.len
+  if at < 0; return 0; end
+  out = bytes_new src.len
+  bytes_push out src
+  out.ptr[at + marker.len - 1] = ch
+  return out
+
+test front_reuses_checked_compiler_and_studio_leaves_across_generations
+  src = fmt "//@memory(heap 0, stack 0)\n"
+  assert (_front_source src "lib/compiler/loader.ultra" "fn uc_is_ident_start (ch)" "\nend\n")
+  assert (_front_source src "pkg/UltraStudio/session.ultra" "fn workspace_swatch (i)" "\nfn workspace_time_x")
+  bytes_push src "fn apply (x) effects(pure)\n  return (uc_is_ident_start x) + (workspace_swatch 0)\n"
+  first = ultra_compile_incremental 0 src 1
+  assert first.ok && !first.hit
+  assert_eq first.compiled 3
+  assert_eq first.reused 0
+  assert_eq first.lanes 1
+  changed = _front_change src "ch == '_" '$'
+  assert_ne changed 0
+  next = ultra_compile_incremental first changed 4
+  assert next.hit && (_front_reference next changed)
+  assert_eq next.reused 2
+  assert_eq next.compiled 1
+  assert_eq (ultra_call1 next.program "apply" 5 '$') (0xe6b362+1)
+  other = _front_change changed "0xe6b362" '3'
+  assert_ne other 0
+  last = ultra_compile_incremental next other 1
+  assert last.hit && (_front_reference last other)
+  assert_eq last.compiled 1
+  assert_eq (ultra_call1 last.program "apply" 5 '$') (0xe6b363+1)
+  assert_eq (ultra_call1 last.program "apply" 5 '_') 0xe6b363
+  assert_eq (ultra_call1 first.program "apply" 5 '_') (0xe6b362+1)
+  // Both independent changes in one submission, then reverse just one.
+  pair = ultra_compile_incremental first other 1
+  assert pair.hit && (_front_reference pair other)
+  assert_eq pair.compiled 2
+  assert_eq pair.reused 1
+  back = ultra_compile_incremental pair changed 1
+  assert back.hit && (_front_reference back changed)
+  assert_eq back.compiled 1
+  assert (_front_reference first src)
+  assert (_front_reference next changed)
+end
+
+test front_reoptimizes_inlined_callers_and_owns_the_checked_snapshot
+  src = fmt "fn add (i) effects(pure)\n  return i+1\nfn caller (i) effects(pure)\n  return add i\n"
+  changed = _front_change src "i+1" '9'
+  first = ultra_compile_incremental 0 src 1
+  assert first.ok
+  // Caller buffers and emitted program tables are not cache evidence.
+  bytes_clear src
+  bytes_clear first.program.raw_src
+  vec_clear first.program.code
+  vec_clear first.program.fn_pc
+  map_clear first.program.fn_map
+  next = ultra_compile_incremental first changed 1
+  assert next.hit && (_front_reference next changed)
+  assert_eq (ultra_call1 next.program "caller" 6 33) 42
+  repeated = ultra_compile_incremental next changed 1
+  assert repeated.hit && (_front_reference repeated changed)
+  assert_eq repeated.compiled 0
+  assert_eq repeated.reused 2
+  vec_clear repeated.program.code
+  assert_eq (ultra_call1 next.program "caller" 6 33) 42
+end
+
+test front_invalidates_comptime_users_and_changed_runtime_selection
+  src = fmt "fn add (i) effects(pure)\n  return i+1\ncomptime const VALUE = add 4\nfn read_value () effects(pure)\n  return VALUE\n"
+  first = ultra_compile_incremental 0 src 1
+  assert first.ok
+  changed = _front_change src "i+1" '2'
+  next = ultra_compile_incremental first changed 1
+  assert !next.hit && next.ok && (_front_reference next changed)
+  assert_eq (ultra_call0 next.program "read_value" 10) 6
+  // Runtime selection can see "f64" inside a hex literal.
+  other = fmt "fn ink (x) effects(pure)\n  return 0xff63\nfn main () effects(io)\n  println (ink 0)\n"
+  base = ultra_compile_incremental 0 other 1
+  assert base.ok
+  text = _front_change other "0xff63" '4'
+  update = ultra_compile_incremental base text 1
+  assert !update.hit && update.ok && (_front_reference update text)
+end
+
+test front_misses_preserve_fresh_diagnostics_and_last_good_revision
+  original = fmt "fn add (x) effects(pure)\n  return x+1\nfn g (x) effects(pure)\n  return add x\n"
+  base = ultra_compile_incremental 0 original 1
+  assert base.ok
+  invalid = fmt "fn add (x) effects(pure)\n  return x+clock_ns\nfn g (x) effects(pure)\n  return add x\n"
+  rejected = ultra_compile_incremental base invalid 4
+  assert !rejected.ok && !rejected.hit && (_front_reference rejected invalid)
+  // A body with a new declared effect invalidates the old caller evidence.
+  widened = fmt "fn add (x) effects(io)\n  return x+clock_ns\nfn g (x) effects(pure)\n  return add x\n"
+  failed = ultra_compile_incremental base widened 4
+  assert !failed.ok && !failed.hit && (_front_reference failed widened)
+  damaged = _front_change original "x+1" ')'
+  syntax = ultra_compile_incremental base damaged 1
+  assert !syntax.ok && !syntax.hit && (_front_reference syntax damaged)
+  two = fmt "fn add (x) effects(pure)\n  return x+3\nfn h (x) effects(pure)\n  return add x\n"
+  both = ultra_compile_incremental base two 1
+  assert both.ok && !both.hit && (_front_reference both two)
+  corrected = _front_change original "x+1" '4'
+  valid = ultra_compile_incremental base corrected 1
+  assert valid.ok && valid.hit && (_front_reference valid corrected)
+  assert_eq (ultra_call1 valid.program "g" 1 38) 42
+  assert_eq (ultra_call1 base.program "g" 1 38) 39
+end
+
+test front_checks_several_scalar_parameters_and_discards_partial_work
+  src = fmt "fn sum (x:i64, y:i64) -> i64 effects(pure)\n  return x+y+10\nfn mul (a,b,c) effects(pure)\n  return a*b*c+20\nfn call_both (n) effects(pure)\n  return (sum n 1)+(mul n 2 3)\n"
+  base = ultra_compile_incremental 0 src 1
+  assert base.ok
+  a = _front_change src "x+y+10" '1'
+  b = _front_change a "a*b*c+20" '3'
+  next = ultra_compile_incremental base b 1
+  assert next.ok && next.hit && (_front_reference next b)
+  assert_eq next.compiled 2
+  assert_eq next.reused 1
+  assert_eq (ultra_call1 next.program "call_both" 9 1) 42
+  assert_eq (ultra_call1 base.program "call_both" 9 1) 38
+  // A later syntax error cannot publish the earlier valid edit.
+  broken = _front_change a "a*b*c+20" ')'
+  failed = ultra_compile_incremental base broken 1
+  assert !failed.ok && !failed.hit && (_front_reference failed broken)
+  assert (_front_reference base src)
+  // A second changed literal in one body takes the ordinary path.
+  broad = fmt "fn sum (x) effects(pure)\n  return x*3+5\n"
+  original = ultra_compile_incremental 0 broad 1
+  text = fmt "fn sum (x) effects(pure)\n  return x*4+6\n"
+  fallback = ultra_compile_incremental original text 1
+  assert fallback.ok && !fallback.hit && (_front_reference fallback text)
+end
