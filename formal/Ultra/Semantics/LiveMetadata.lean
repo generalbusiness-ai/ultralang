@@ -214,8 +214,17 @@ theorem project_iff (s : Slot) (t : Ty) :
 
 /-- An omitted annotation has a numeric calling convention, but confers
     no right to claim that a source declaration named an exact type. -/
-theorem default_no_projection (a : Int) : project ⟨a, 2⟩ = none := by
-  simp [project]
+theorem default_no_projection (a : Int) (consume : Bool) :
+    project ⟨a, 2 + consume.toNat⟩ = none := by
+  cases consume <;> simp [project]
+
+/-- Ownership bit zero never supplies type evidence. A parameter decoder
+    can clear that bit without changing any checked projection. -/
+theorem clear_consume (a : Int) (flags : Nat) :
+    project ⟨a, flags - flags % 2⟩ = project ⟨a, flags⟩ := by
+  have defaultBit : (flags - flags % 2) % 4 ≥ 2 ↔ flags % 4 ≥ 2 := by omega
+  have high : (flags - flags % 2) / 4 = flags / 4 := by omega
+  simp [project, defaultBit, high]
 
 theorem project_retain (t : Ty) (low : Bool) : project (retain t low) = some t := by
   cases t <;> cases low <;> rfl
