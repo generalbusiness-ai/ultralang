@@ -48,7 +48,11 @@ Coverage alone says that some arm applies. The stronger question is whether the 
 
 ## Crossing a constructor boundary
 
-An `Option<Color>` can introduce a fresh color binding when the program matches `Some(c)`. The proof needs a rule for the transfer. [Payload.lean](../Ultra/Semantics/Payload.lean) selects the destination type for each of `Some`, `Ok` and `Err`. The theorem `bind_sound` proves that checking the constructor payload against that destination establishes the extended environment required by the match body.
+The checker learns the type of a binding from the selected constructor. In `Packet<Color>.Data(3, Green)`, for example, a pattern `Data(_, c)` discards the first field and binds `c` to a `Color`. An earlier `Data(n, c) if n > 0` arm takes priority only when its guard succeeds. A guard alone does not cover the constructor.
+
+[GenericADT.lean](../Ultra/Semantics/GenericADT.lean) uses a list of field types per resolved constructor. The executable check handles arbitrary arity. Given the local typing rule for a field, `constructor_sound` proves that each operand evaluates to a value of its declared type. An ignored binder drops a type and value together. The theorem `select_sound` shows that coverage of the declared signatures supplies a first enabled arm with well-typed bindings, for any total guard predicate.
+
+[Payload.lean](../Ultra/Semantics/Payload.lean) instantiates these rules with scalar expressions. The theorem `bind_sound` proves that the selected body executes under the extended environment and its result has the declared type. `Option`, `Result` and [the sparse Packet example](../../tests/lang/flat_patterns_test.ultra) are ordinary instances. Resolution, unique tags, substitution and decoding the physical representation remain separate obligations. The pattern fragment covers flat constructors and wildcards.
 
 [Issue 177](https://github.com/leostera/ultralang/issues/177) records a counterexample at `ffc7bcd9`. Directly returning 42 as a color fails. Returning `Some(42)` as `Option<Color>` succeeds. Passing the extracted word into `show` produces zero on native ARM64. Both positions of `Result` reproduce the error. The compiler has since rejected such payloads and declarations with a repeated discriminant ([issue 178](https://github.com/leostera/ultralang/issues/178)). The [comparison script](../conformance/check.sh) checks both.
 

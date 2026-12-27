@@ -1,56 +1,82 @@
 import Ultra.Semantics.Scalar
+import Ultra.Semantics.GenericADT
 
 /-!
-# Scalar payloads of Option and Result
+# Constructor payloads with scalar fields
 
-This is the **reference obligation** from RFD 0067. Issue #177 records a
-violation in the native compiler at ffc7bcd9. The abstraction starts with a
-resolved constructor and the enclosing type. It covers the word transferred
-from that constructor into the corresponding pattern binder. `None` transfers
-no word. Allocation, layout, type inference for omitted parts, and dispatch
-on the outer constructor are outside this boundary.
+Specialize the generic ADT transfer rule to resolved scalar expressions.
+The expected field types come from the declaration after substitution.
+An exhaustive list of flat arms supplies an enabled body for every case.
+This proof does not model layout, allocations or source name resolution.
 -/
 
 namespace Ultra.Semantics.Payload
 
-open Scalar
+open Scalar GenericADT
 
-/-- The constructor and its expected enclosing type select one destination. -/
-inductive Slot where
-  | someOf (item : Ty)
-  | okOf (ok error : Ty)
-  | errOf (ok error : Ty)
-
-def target : Slot → Ty
-  | .someOf t | .okOf t _ | .errOf _ t => t
-
-/-- Check directionally, even though both the number and the enum fit a word. -/
-def check (Γ : List Ty) (slot : Slot) (payload : Expr) : Bool :=
+def acceptsField (Γ : List Ty) (dst : Ty) (payload : Expr) : Bool :=
   match infer Γ payload with
-  | some src => accepts (target slot) src
+  | some src => accepts dst src
   | none => false
 
-theorem enum_iff {Γ slot payload d} (destination : target slot = .tag d) :
-    check Γ slot payload = true ↔ infer Γ payload = some (.tag d) := by
-  unfold check
-  rw [destination]
+theorem enum_iff {Γ payload d} :
+    acceptsField Γ (.tag d) payload = true ↔ infer Γ payload = some (.tag d) := by
+  unfold acceptsField
   cases infer Γ payload <;> simp [accepts_tag_iff]
 
-/-- Checking a constructor establishes exactly the extra premise that the
-    scalar soundness theorem needs for a pattern arm with a fresh slot. -/
-theorem bind_sound {Γ ρ slot payload body t}
-    (env : EnvFits Γ ρ) (ok : check Γ slot payload = true)
-    (arm : infer (target slot :: Γ) body = some t) :
-    ∃ v w, eval ρ payload = some v ∧ EnvFits (target slot :: Γ) (v :: ρ) ∧
-      eval (v :: ρ) body = some w ∧ Fits t w := by
-  unfold check at ok
+private theorem field_sound {Γ ρ} (env : EnvFits Γ ρ) :
+    ∀ t e, acceptsField Γ t e = true → ∃ v, eval ρ e = some v ∧ Fits t v := by
+  intro t e ok
+  unfold acceptsField at ok
   split at ok
   next src h =>
-    obtain ⟨v, hv, valid⟩ := Scalar.sound h env
-    have extended := env.extend (coerce_fits ok valid)
-    obtain ⟨w, hw, result⟩ := Scalar.sound arm extended
-    exact ⟨v, w, hv, extended, hw, result⟩
+    obtain ⟨v, ev, hv⟩ := Scalar.sound h env
+    exact ⟨v, ev, coerce_fits ok hv⟩
   next => contradiction
+
+private theorem extend_fields {Γ ρ ts vs} (env : EnvFits Γ ρ) (fields : Fields Fits ts vs) :
+    EnvFits (ts ++ Γ) (vs ++ ρ) := by
+  induction fields with
+  | empty => exact env
+  | cons hv _ ih => exact ih.extend hv
+
+/-- Constructor checking and pattern coverage suffice to run the selected
+    body under its declared bindings, including ignored and empty fields. -/
+theorem bind_sound {Γ ρ decl arms operands t} {c : Signature Ty}
+    (env : EnvFits Γ ρ) (member : c ∈ decl)
+    (checked : check (acceptsField Γ) c.fields operands = true)
+    (covers : exhaustive decl arms = true) (test : Nat → Bool) (body : Arm → Expr)
+    (typed : ∀ a, a ∈ arms → a.pattern.matches c = true →
+      infer (a.pattern.bind c.fields ++ Γ) (body a) = some t) :
+    ∃ a vs w, select c test arms = some a ∧ operands.mapM (eval ρ) = some vs ∧
+      EnvFits (a.pattern.bind c.fields ++ Γ) (a.pattern.bind vs ++ ρ) ∧
+      eval (a.pattern.bind vs ++ ρ) (body a) = some w ∧ Fits t w := by
+  obtain ⟨vs, ev, fields⟩ := constructor_sound (field_sound env) checked
+  obtain ⟨a, selected, matchesCase, bound, _⟩ := select_sound member fields covers test
+  have extended := extend_fields env bound
+  have mem : a ∈ arms := List.mem_of_find?_eq_some selected
+  obtain ⟨w, hw, valid⟩ := Scalar.sound (typed a mem matchesCase) extended
+  exact ⟨a, vs, w, selected, ev, extended, hw, valid⟩
+
+namespace Packet
+
+-- enum Packet<T> { Idle = 9, Data(i64, T) = 43 }
+private def dataCase : Signature Ty :=
+  (Signature.mk 43 [false, true]).specialize (fun payload => if payload then .tag ⟨"Color", [0, 1]⟩ else .i64)
+private def idle : Signature Ty := ⟨9, []⟩
+private def positive : Arm := ⟨.ctor 43 [true, true], some 0⟩
+private def fallback : Arm := ⟨.ctor 43 [false, true], none⟩
+private def empty : Arm := ⟨.ctor 9 [], none⟩
+private def arms := [positive, fallback, empty]
+
+example : exhaustive [idle, dataCase] arms = true := by decide
+example : exhaustive [idle, dataCase] [positive, empty] = false := by decide
+example : exhaustive [idle, dataCase] [⟨.ctor 43 [true], none⟩, empty] = false := by decide
+example : select dataCase (fun _ => true) arms = some positive := by rfl
+example : select dataCase (fun _ => false) arms = some fallback := by rfl
+example : fallback.pattern.bind [(-1 : Int), 1] = [1] := by decide
+
+end Packet
 
 namespace Issue177
 
@@ -58,11 +84,16 @@ private def color : Decl := ⟨"Color", [0, 1]⟩
 private def showColor : Expr :=
   .cases color (.slot 0) .i64 2 (fun i => if i.val = 0 then .num 10 else .num 20)
 
--- The three constructor positions from the native reproducer.
-example : check [] (.someOf (.tag color)) (.num 42) = false := by decide
-example : check [] (.okOf (.tag color) .i64) (.num 42) = false := by decide
-example : check [] (.errOf .i64 (.tag color)) (.num 42) = false := by decide
-example : check [] (.someOf (.tag color)) (.ctor color 1) = true := by decide
+-- Option<T> and both Result<T,E> cases use ordinary signatures.
+private def option : Signature Ty :=
+  (Signature.mk 0 [()]).specialize (fun _ => .tag color)
+private def result (tag : BitVec 64) (ok err : Ty) : Signature Ty :=
+  (Signature.mk tag [tag]).specialize (fun i => if i = 0 then ok else err)
+
+example : check (acceptsField []) option.fields [.num 42] = false := by decide
+example : check (acceptsField []) (result 0 (.tag color) .i64).fields [.num 42] = false := by decide
+example : check (acceptsField []) (result 1 .i64 (.tag color)).fields [.num 42] = false := by decide
+example : check (acceptsField []) option.fields [.ctor color 1] = true := by decide
 example : eval [1] showColor = some 20 := by decide
 
 /-- Bypassing the check lets 42 reach a well-typed exhaustive match with no
