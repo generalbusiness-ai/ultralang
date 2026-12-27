@@ -115,10 +115,10 @@ event.arg "minimum" "integer?" "Include readings at least this high"
 ```
 
 - Give each principal and log generation a distinct, nonempty `scope` in bytes. Persist it if the history persists. Authorize the source independently. Set `feed.allows` to a function reference taking the same context and the filter as a `Json` if access can change.
-- Call `feed.window floor through now_ms` whenever the source changes and before serving requests. Use consecutive positions from `floor + 1` to `through`. Give a current Unix time in milliseconds for age-limited replay. With `-1` an age-limited request for a backlog resets to now and reports a gap.
-- Keep the reader repeatable. Return 0 to skip a row, 1 with Unix milliseconds and a JSON object to deliver it. Set `event.id` when the upstream supplies a stable ID. Otherwise the package derives one from the source, type and position.
+- Call `feed.window floor through now_ms` whenever the source changes and before serving requests. Use consecutive positions from `floor + 1` to `through`. Give a current Unix time in milliseconds for age-limited replay. With `-1` an age-limited request for a backlog resets to now and reports a gap. `s.stdio` answers event requests itself, so set `s.tick` if the source changes outside a tool call, and call `feed.window` on each tick.
+- Keep the reader repeatable. Return 0 to skip a row, 1 with Unix milliseconds and a JSON object to deliver it. A row that does not match the payload schema reaches subscribers as a gap. Set `event.id` when the upstream supplies a stable ID. Otherwise the package derives one from the source, type and position.
 - Keep the most recent cursor per type and filter. Missing or null starts at the present. A gap yields `truncated: true` and a fresh cursor. Poll again immediately on `hasMore`. A push stream stays open across a gap. To stop it send `notifications/cancelled` with the original request ID.
-- `s.stdio` handles delivery and heartbeats between calls. For a custom transport retain one `McpStreams.new` per connection in connection storage, assign it to `conn.streams` before dispatch and drain `streams.next s` until zero after changes. Each result is one JSON notification. Wake at `streams.deadline` in monotonic nanoseconds if nonzero. A host that handles cancellation itself calls `streams.cancel (mcp_request_id requestId)`.
+- `s.stdio` handles delivery and heartbeats between calls. For a custom transport retain one `McpStreams.new` per connection in connection storage, assign it to `conn.streams` before dispatch and drain `streams.next s` until zero after changes. Each result is one JSON notification. Send or copy it before asking for the next one. Wake at `streams.deadline` in monotonic nanoseconds if nonzero. A host that handles cancellation itself calls `streams.cancel (mcp_request_id requestId)`.
 
 For the wire sequence, resource limits and recovery rules see [RFD 0088](../../docs/rfds/RFD0088-mcp-events.md).
 
@@ -137,4 +137,4 @@ println conn.out
 
 One program speaks every revision: 2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25 and 2026-07-28. Each client gets what its revision knows. [RFD 0070](../../docs/rfds/RFD0070-mcp-servers.md) has the design and what comes next: HTTP and authorization.
 
-A call costs about 5 µs and 10 KB of memory, which the program gives back when it ends.
+A call costs about 5 µs and 10 KB of memory, which the program gives back when it ends. Standalone Events requests on an idle stdio connection reuse the event work area. Queued calls, batches and work that exceeds the 2 MiB area use ordinary memory.

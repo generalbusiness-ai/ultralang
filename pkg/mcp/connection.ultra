@@ -73,14 +73,14 @@ end
 fn McpConn.new (server:Mcp) -> McpConn effects(alloc)
   conn = alloc McpConn
   conn.server = server
-  conn.out = bytes_new
+  conn.streams = McpStreams.new
+  conn.out = bytes_with_alloc conn.streams.storage 256
   conn.line = bytes_new
   conn.rev = -1
   conn.able = Json.none
   conn.todo = vec_new
   conn.replies = vec_new
   conn.watches = vec_new
-  conn.streams = McpStreams.new
   conn.seen = server.change
   return conn
 
@@ -89,15 +89,42 @@ fn McpConn.feed<T> (self, v:T) effects(io)
   self.take (fmt "{v}")
 
 fn McpConn.take (self, text:bytes) effects(io)
+  if !text.len; return; end
   from = 0
   for i in 0..text.len
     if text[i] != '\n'; continue; end
     bytes_push self.line text[from..i]
     from = i + 1
-    self.message self.line
-    self.line = bytes_new
+    if _event_line self
+      bytes_clear self.line
+      self.flush
+    else
+      self.message self.line
+      self.line = bytes_new
+    end
   end
   bytes_push self.line text[from..]
+
+// A stdio event request is fully answered by the library. Parse and
+// answer it in the same reusable area. Anything a tool can retain, a
+// batch, or a request behind another call takes the ordinary queue.
+fn _event_line (conn:McpConn) effects(io)
+  if conn.pipe == 0 || !conn.server.events.len || conn.call != 0 || conn.todo.len; return 0; end
+  // Only a hint to avoid parsing most non-event calls twice. Escaped
+  // spellings still reach the normal dispatcher.
+  if (mem_find conn.line "events/") < 0; return 0; end
+  prev = alloc_set conn.streams.work
+  defer alloc_set prev
+  mark = arena_mark conn.streams.room
+  defer arena_reset_to conn.streams.room mark
+  m = Json.parse conn.line
+  if m.kind != JsonKind.Object || m.get("method").kind != JsonKind.Text; return 0; end
+  if !(_event_method m.get("method").text); return 0; end
+  _ = _take conn m
+  return 1
+
+fn _event_method (name:bytes) effects(read)
+  return name is "events/list" | "events/stream" | "events/poll" | "events/subscribe" | "events/unsubscribe"
 
 // One message, or a list of them. Cancellations, answers and `ping` count at once, also while a call is running; the rest waits for `calls`.
 fn McpConn.message (self, text:bytes) effects(io)
@@ -214,13 +241,7 @@ fn _answer (c:McpCall, method:bytes) -> McpCall effects(io)
     for w in conn.watches
       if w.id != 0 && w.id == key; return _refused c (-32600) (fmt "Request ID already active") 0; end
     end
-    if modern && s.events.len
-      match method
-        "events/list" | "events/stream" | "events/poll" | "events/subscribe" | "events/unsubscribe" =>
-          return _events_reply c method key
-        _ => 0
-      end
-    end
+    if modern && s.events.len && (_event_method method); return _events_reply c method key; end
   end
   match method
     "server/discover" if modern =>
@@ -254,9 +275,14 @@ fn _answer (c:McpCall, method:bytes) -> McpCall effects(io)
 fn _events_reply (c:McpCall, method:bytes, key:bytes) -> McpCall effects(io)
   conn = c.conn
   s = conn.server
+  // The host may still hold the last notice, so work after it.
+  prev = alloc_set conn.streams.work
+  mark = arena_mark conn.streams.room
+  defer arena_reset_to conn.streams.room mark
   o = _result c "complete"
   notice = JsonOut.new
   code = conn.streams.request s method key c.params o notice
+  alloc_set prev
   match code
     0 => return _done c o
     1 =>
@@ -645,6 +671,8 @@ fn _deliver_events (self:McpConn) effects(io)
     if notice == 0; break; end
     self.send notice
     self.flush
+    // A long replay must still hear that its client has cancelled it.
+    if self.pipe != 0; self.take (self.pipe.read 0); end
   end
 
 // Takes in what has arrived: waits for `ms` milliseconds, or until there is something when `ms` is -1. Returns 0 once the client is gone.
@@ -652,6 +680,12 @@ fn McpConn.wait (self, ms) effects(io)
   _deliver_events self
   self.flush
   if self.pipe == 0; return 0; end
+  // Checking for cancellation during replay can also read EOF or queue
+  // a normal call. Give control back to stdio before another timed read.
+  if self.call == 0
+    if self.pipe.closed; return 0; end
+    if self.todo.len; return 1; end
+  end
   due = self.streams.deadline
   if due && self.pipe.poll >= 0
     left = max 0 ((due - clock_ns + 999999) / 1_000_000)
