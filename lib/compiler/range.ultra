@@ -8090,6 +8090,30 @@ fn __ur_loop_carry_reassoc_fn (u:UltraEnv, fid, storage:__UrScratch) -> i64 effe
   return n_changes
 end
 
+// Lowering a signed integer to i8, i16 or i32 emits a left shift
+// followed by an arithmetic right shift. A prior conversion or a guard
+// can already establish the target interval. Use the current value's
+// verified range, never the slot's declared type or its incoming ABI.
+//@memory(heap 0, stack 0)
+fn __ur_fits_signed_shift (lo:i64, hi:i64, shift:i64) -> i64 effects(pure)
+  if lo > hi; return 0; end
+  if shift == 56; return lo >= -128 && hi <= 127; end
+  if shift == 48; return lo >= -32768 && hi <= 32767; end
+  if shift == 32; return lo >= -2147483648 && hi <= 2147483647; end
+  return 0
+end
+
+// Match shl tmp, src, count; sar dst, tmp, count; ret dst.
+// The caller checks all three instructions belong to this basic block.
+//@memory(borrow code, heap 0, stack 0)
+fn __ur_signed_return (code:vec, pos:i64) -> i64 effects(read)
+  tmp = code[pos + 1]
+  count = code[pos + 3]
+  if tmp == count || code[pos + 4] != 18; return 0; end
+  if code[pos + 6] != tmp || code[pos + 7] != count; return 0; end
+  return code[pos + 8] == 30 && code[pos + 9] == code[pos + 5]
+end
+
 //@memory(mut u, grow effects, mut stats, grow live_fn, grow done, stack 0)
 fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_fn:vec, done:vec, usc:__UrScratch) effects(read,write,alloc,trap)
   n_hoist_pre = 0
@@ -8445,7 +8469,24 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
           end
         elif op == 17 || op == 18 || op == 48
           if a >= 0 && a < nl && b >= 0 && b < nl
-            if zmask[a] == (-1)
+            // A terminal pair in one block has no other incoming edge
+            // or surviving local writes. Preserve the first conversion
+            // when a raw argument, new assignment or join may be wide.
+            if op == 17 && i + 3 == be_c && lo[b] == hi[b] && (__ur_signed_return cv ip) != 0 && (__ur_fits_signed_shift lo[a] hi[a] lo[b]) != 0
+              if res.verified == 0 && (ultra_range_verify_fn u fid effects res) == 0
+                if stats != 0; stats[6] = stats[6] + 1; end
+                return n_hoist_pre
+              end
+              if i > bs_c && a != b && cv[ip - 4] == 1 && cv[ip - 3] == b
+                rew_kind[i - 1] = 5
+              end
+              rew_kind[i] = 5
+              rew_kind[i + 1] = 5
+              rew_kind[i + 2] = 6
+              rew_imm[i + 2] = a
+              n_expand += 1
+              n_mod_id += 1
+            elif zmask[a] == (-1)
               if res.verified == 0
                 if (ultra_range_verify_fn u fid effects res) == 0
                   if stats != 0; stats[6] = stats[6] + 1; end
@@ -8738,6 +8779,9 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
           vec_push cv 4; vec_push cv mdst; vec_push cv mdst; vec_push cv b_use
         elif rk == 5
           continue
+        elif rk == 6
+          // Return the already normalized value.
+          __ur_emit4 cv 30 rew_imm[i] cv[ip + 2] cv[ip + 3]
         else
           vec_push cv cv[ip]
           vec_push cv cv[ip + 1]
