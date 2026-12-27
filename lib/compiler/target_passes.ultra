@@ -6,37 +6,27 @@
 use ./target_desc
 use ./divmagic
 
-// Loop-idiom kinds recorded in `TargetPlan.li_kind[idx]`:
-//   0 = none
-//   1 = Idiom 3A: canonical byte / zero fill (`while j < e: arr[j] = val; j += 1; end`)
-//   2 = Idiom 3B: canonical unsigned byte threshold scan (`while j < e: if arr[j] >|>= t: any = c; end; j += 1; end`)
-//   3 = Idiom 3C: canonical byte comparison count (`while j < e: if ptr[j] <cmp> val: acc += 1; end; j += 1; end`)
-//   4 = Idiom 3D: canonical byte-guarded stack-array max+1 DP (`while j < e: if ptr[j] <cmp> val && dp[j] >= vv: vv = dp[j] + 1; end; j += 1; end`)
+// Loops that the backends replace by a faster version of their own, recorded in `TargetPlan.li_kind[idx]`.
+// A loop belongs here when many programs contain it, not because a benchmark does (#138).
+//   0  none
+//   1  fill:            `while j < e; arr[j] = val; j += 1; end` (any byte; 0 in wider arrays)
+//   3  count bytes:     `while j < e; if p[j] <cmp> val; acc += 1; end; j += 1; end`
+//   5  fill u32:        `for i in lo..hi; ptr_write_u32 dst ([row +] (i << 2)) val; end`
+//   8  sum of i64s:     `for i in lo..hi; acc += a[i]; end`
+//   9  sum of bytes:    the same over `ptr u8` or `bytes`
+//   10 search a byte:   `while j < e && p[j] != ch; j += 1; end` (or `==`)
 fn TP_IDIOM_NONE () -> i64 effects(pure)
   return 0
 end
 fn TP_IDIOM_FILL () -> i64 effects(pure)
   return 1
 end
-fn TP_IDIOM_SCAN () -> i64 effects(pure)
-  return 2
-end
 fn TP_IDIOM_BYTE_COUNT () -> i64 effects(pure)
   return 3
-end
-fn TP_IDIOM_BYTE_ARR_MAX () -> i64 effects(pure)
-  return 4
 end
 fn TP_IDIOM_FILL_U32 () -> i64 effects(pure)
   return 5
 end
-fn TP_IDIOM_BLEND_U32 () -> i64 effects(pure)
-  return 6
-end
-
-fn TP_IDIOM_BLEND_A8_U32 () -> i64 effects(pure)
-  return 7
-
 fn TP_IDIOM_SUM_I64 () -> i64 effects(pure)
   return 8
 end
@@ -47,61 +37,6 @@ end
 
 fn TP_IDIOM_BYTE_SCAN () -> i64 effects(pure)
   return 10
-end
-
-fn TP_IDIOM_BYTE_LCP () -> i64 effects(pure)
-  return 11
-end
-
-fn TP_IDIOM_MOD_PREFIX_ADD () -> i64 effects(pure)
-  return 12
-end
-
-fn TP_IDIOM_MOD_PROD () -> i64 effects(pure)
-  return 13
-end
-
-fn TP_IDIOM_MOD_LIN_SCAN () -> i64 effects(pure)
-  return 14
-end
-fn TP_IDIOM_EDIT_ROW () -> i64 effects(pure)
-  return 15
-end
-fn TP_IDIOM_BYTE_PSUM_EQ () -> i64 effects(pure)
-  return 16
-end
-fn TP_IDIOM_BYTE_PAIR_SCAN () -> i64 effects(pure)
-  return 17
-end
-fn TP_IDIOM_INSERT_SHIFT () -> i64 effects(pure)
-  return 18
-end
-fn TP_IDIOM_EDIT_MYERS () -> i64 effects(pure)
-  return 19
-end
-fn TP_IDIOM_LCP_SCAN_MAX () -> i64 effects(pure)
-  return 20
-end
-fn TP_IDIOM_TRIAL_FACTORS () -> i64 effects(pure)
-  return 21
-end
-fn TP_IDIOM_SUM_DIVISORS () -> i64 effects(pure)
-  return 22
-end
-fn TP_IDIOM_FIB_MOD () -> i64 effects(pure)
-  return 23
-end
-fn TP_IDIOM_JOSEPHUS_MOD () -> i64 effects(pure)
-  return 24
-end
-fn TP_IDIOM_LIS_BYTE () -> i64 effects(pure)
-  return 25
-end
-fn TP_IDIOM_PARTITION_MOD () -> i64 effects(pure)
-  return 26
-end
-fn TP_IDIOM_PALINDROME_COUNT () -> i64 effects(pure)
-  return 27
 end
 
 // Targeted peephole superoptimizer rule IDs (Track 3, offline-verified 2-4 insn rewrites):
@@ -1137,13 +1072,12 @@ fn target_pass_analyze_nonnull_ext (cv:vec, start_pc, n_insns, nl, ar, is_target
   return __tp_analyze_nonnull_ext_core cv start_pc n_insns nl ar is_target def_cnt first_def_idx first_def_bb slot_dom is_nonnull insn_nonnull bb_guard_nn (array i64 nl_sz) (array i64 nl_sz) (array i64 (n_insns + 1)) (array i64 nl_sz) (array i64 nl_sz) 1
 end
 
-// Shared single-header matcher for pixel SIMD idioms 3E (FILL_U32), 3F (BLEND_U32), 3G (BLEND_A8_U32).
-// Used by ARM64 NEON, x86-64 SSE2, and Wasm SIMD128. Returns TP_IDIOM_* or 0.
-// On match, writes: out[0]=ex_i, out[1]=j_s, out[2]=e_s, out[3]=dst_s,
-//   FILL_U32:     out[4]=val_s, out[5]=row_s (-1 if none)
-//   BLEND_U32:    out[4]=inv_s, out[5]=pr_s, out[6]=pg_s, out[7]=pb_s, out[8]=pa_s
-//   BLEND_A8_U32: out[4]=cov_s, out[5]=sr_s, out[6]=sg_s, out[7]=sb_s, out[8]=sa_s
-fn target_pass_match_pixel_idiom (cv:vec, start_pc, n_insns, nl, ar, idx, is_target:i64[], def_cnt:i64[], use_cnt:i64[], out:i64[]) -> i64 effects(read,write,alloc)
+// Finds FILL_U32, SUM_I64, SUM_U8 and BYTE_SCAN at the loop header `idx`; used by ARM64, x86-64 and wasm.
+// Returns TP_IDIOM_* or 0. On a match out[0] is the exit, out[1] the counter, out[2] its end, out[3] the memory and
+//   FILL_U32:         out[4] the value, out[5] the offset of the row (-1 without)
+//   SUM_I64, SUM_U8:  out[4] the sum, out[5] 1 for a plain load
+//   BYTE_SCAN:        out[4] the byte, out[5] the comparison | (plain load << 8)
+fn target_pass_match_simple_loop (cv:vec, start_pc, n_insns, nl, ar, idx, is_target:i64[], def_cnt:i64[], use_cnt:i64[], out:i64[]) -> i64 effects(read,write,alloc)
   pc0 = start_pc + (idx << 2)
   if cv[pc0] != 10 || idx + 5 >= n_insns
     return 0
@@ -1158,7 +1092,7 @@ fn target_pass_match_pixel_idiom (cv:vec, start_pc, n_insns, nl, ar, idx, is_tar
     return 0
   end
 
-  // Idiom 3H (TP_IDIOM_SUM_I64): `for i in lo..hi; acc += p[i]; end`
+  // SUM_I64: `for i in lo..hi; acc += p[i]; end`
   // Matches both hoisted-const-1 (6 insns) and in-loop const-1 (7 insns).
   if ex_i == idx + 6 || ex_i == idx + 7
     p_jmp_s = start_pc + ((ex_i - 1) << 2)
@@ -1199,7 +1133,7 @@ fn target_pass_match_pixel_idiom (cv:vec, start_pc, n_insns, nl, ar, idx, is_tar
     return 0
   end
 
-  // Idiom 3I (TP_IDIOM_SUM_U8 via `bytes_ptr_get_u8_unchecked`, bid 208):
+  // SUM_U8 (via `bytes_ptr_get_u8_unchecked`, bid 208):
   // `for i in lo..hi; acc += bytes_ptr_get_u8_unchecked(ptr, i); end` (8 or 9 insns).
   if ex_i == idx + 8 || ex_i == idx + 9
     p_jmp_b = start_pc + ((ex_i - 1) << 2)
@@ -1239,7 +1173,7 @@ fn target_pass_match_pixel_idiom (cv:vec, start_pc, n_insns, nl, ar, idx, is_tar
     end
   end
 
-  // Idiom 3J (TP_IDIOM_BYTE_SCAN / memchr):
+  // BYTE_SCAN:
   //   `while j < e && p[j] != ch; j += 1; end`  (or `== ch`), ptr u8 (op 39) or bytes (bid 208)
   //   out[0]=ex_i, out[1]=j_s, out[2]=e_s, out[3]=arr_s, out[4]=val_s, out[5]=cmp_op|(is_raw<<8)
   if ex_i >= idx + 8 && ex_i <= idx + 11
@@ -1292,7 +1226,7 @@ fn target_pass_match_pixel_idiom (cv:vec, start_pc, n_insns, nl, ar, idx, is_tar
     return 0
   end
 
-  // Idiom 3E (TP_IDIOM_FILL_U32): `for i in lo..hi; ptr_write_u32 dst ([row +] (i << 2)) val; end`
+  // FILL_U32: `for i in lo..hi; ptr_write_u32 dst ([row +] (i << 2)) val; end`
   if ex_i == idx + 11 || ex_i == idx + 12
     p_jmp = start_pc + ((ex_i - 1) << 2)
     p_add = p_jmp - 4
@@ -1338,300 +1272,7 @@ fn target_pass_match_pixel_idiom (cv:vec, start_pc, n_insns, nl, ar, idx, is_tar
     return 0
   end
 
-  // Idiom 3F (TP_IDIOM_BLEND_U32): canonical 65-insn RGBA8888 src-over solid-color span blend loop
-  if ex_i == idx + 65
-    no_in_tgt = 1
-    for ti in (idx + 1)..ex_i
-      if is_target[ti] != 0; no_in_tgt = 0; break; end
-    end
-    if no_in_tgt != 0
-      b_ok = 1
-      if cv[pc0 + 8] != 1 || cv[pc0 + 10] != 2 || cv[pc0 + 12] != 17 || cv[pc0 + 14] != j_s || cv[pc0 + 15] != cv[pc0 + 9]; b_ok = 0; end
-      off_s = cv[pc0 + 13]
-      dst_s = cv[pc0 + 18]
-      d_s = cv[pc0 + 25]
-      if b_ok != 0 && (cv[pc0 + 16] != 28 || cv[pc0 + 17] != 0 || cv[pc0 + 20] != 28 || cv[pc0 + 21] != 1 || cv[pc0 + 22] != off_s || cv[pc0 + 24] != 45 || cv[pc0 + 26] != 201 || cv[pc0 + 27] != 2); b_ok = 0; end
-      inv_s = -1; pr_s = -1; pg_s = -1; pb_s = -1; pa_s = -1
-      ur_s = -1; ug_s = -1; ub_s = -1; ua_s = -1
-      if b_ok != 0
-        if cv[pc0 + 28] != 1 || cv[pc0 + 30] != 255 || cv[pc0 + 32] != 14 || cv[pc0 + 34] != d_s || cv[pc0 + 35] != cv[pc0 + 29]; b_ok = 0; end
-        if b_ok != 0 && (cv[pc0 + 36] != 5 || cv[pc0 + 38] != cv[pc0 + 33]); b_ok = 0; end
-        inv_s = cv[pc0 + 39]
-        if b_ok != 0 && (cv[pc0 + 40] != 3 || cv[pc0 + 43] != cv[pc0 + 37]); b_ok = 0; end
-        pr_s = cv[pc0 + 42]; ur_s = cv[pc0 + 41]
-      end
-      if b_ok != 0
-        p = pc0 + 44
-        if cv[p] != 1 || cv[p+2] != 8 || cv[p+4] != 18 || cv[p+6] != d_s || cv[p+7] != cv[p+1] || cv[p+8] != 1 || cv[p+10] != 255 || cv[p+12] != 14 || cv[p+14] != cv[p+5] || cv[p+15] != cv[p+9] || cv[p+16] != 5 || cv[p+18] != cv[p+13] || cv[p+19] != inv_s || cv[p+20] != 3 || cv[p+23] != cv[p+17]; b_ok = 0; end
-        pg_s = cv[p+22]; ug_s = cv[p+21]
-      end
-      if b_ok != 0
-        p = pc0 + 68
-        if cv[p] != 1 || cv[p+2] != 16 || cv[p+4] != 18 || cv[p+6] != d_s || cv[p+7] != cv[p+1] || cv[p+8] != 1 || cv[p+10] != 255 || cv[p+12] != 14 || cv[p+14] != cv[p+5] || cv[p+15] != cv[p+9] || cv[p+16] != 5 || cv[p+18] != cv[p+13] || cv[p+19] != inv_s || cv[p+20] != 3 || cv[p+23] != cv[p+17]; b_ok = 0; end
-        pb_s = cv[p+22]; ub_s = cv[p+21]
-      end
-      if b_ok != 0
-        p = pc0 + 92
-        a_ok = 0
-        if cv[p] == 1 && cv[p+2] == 24 && cv[p+4] == 18 && cv[p+6] == d_s && cv[p+7] == cv[p+1]
-          if cv[p+8] == 1 && cv[p+10] == 255 && cv[p+12] == 14 && cv[p+14] == cv[p+5] && cv[p+15] == cv[p+9]
-            a_ok = 1
-          elif cv[p+12] == 2 && cv[p+14] == cv[p+5]
-            a_ok = 1
-          end
-        end
-        if a_ok == 0 || cv[p+16] != 5 || cv[p+18] != cv[p+13] || cv[p+19] != inv_s || cv[p+20] != 3 || cv[p+23] != cv[p+17]; b_ok = 0; end
-        pa_s = cv[p+22]; ua_s = cv[p+21]
-      end
-      or_s = -1; og_s = -1; ob_s = -1; oa_s = -1
-      if b_ok != 0
-        us_arr = array i64 4
-        us_arr[0] = ur_s; us_arr[1] = ug_s; us_arr[2] = ub_s; us_arr[3] = ua_s
-        os_arr = array i64 4
-        for ch_i in 0..4
-          p = pc0 + ((29 + ch_i * 5) << 2)
-          us_v = us_arr[ch_i]
-          if cv[p] != 1 || cv[p+2] != 8 || cv[p+4] != 18 || cv[p+6] != us_v || cv[p+7] != cv[p+1] || cv[p+8] != 3 || cv[p+10] != us_v || cv[p+11] != cv[p+5] || cv[p+12] != 1 || cv[p+14] != 8 || cv[p+16] != 18 || cv[p+18] != cv[p+9] || cv[p+19] != cv[p+13]
-            b_ok = 0; break
-          end
-          os_arr[ch_i] = cv[p+17]
-        end
-        or_s = os_arr[0]; og_s = os_arr[1]; ob_s = os_arr[2]; oa_s = os_arr[3]
-      end
-      px_s = -1
-      if b_ok != 0
-        p = pc0 + (49 << 2)
-        if cv[p] != 1 || cv[p+2] != 8 || cv[p+4] != 17 || cv[p+6] != og_s || cv[p+7] != cv[p+1] || cv[p+8] != 15 || cv[p+10] != or_s || cv[p+11] != cv[p+5]; b_ok = 0; end
-        if b_ok != 0 && (cv[p+12] != 1 || cv[p+14] != 16 || cv[p+16] != 17 || cv[p+18] != ob_s || cv[p+19] != cv[p+13] || cv[p+20] != 15 || cv[p+22] != cv[p+9] || cv[p+23] != cv[p+17]); b_ok = 0; end
-        if b_ok != 0 && (cv[p+24] != 1 || cv[p+26] != 24 || cv[p+28] != 17 || cv[p+30] != oa_s || cv[p+31] != cv[p+25] || cv[p+32] != 15 || cv[p+34] != cv[p+21] || cv[p+35] != cv[p+29]); b_ok = 0; end
-        px_s = cv[p+33]
-      end
-      if b_ok != 0
-        p = pc0 + (58 << 2)
-        if cv[p] != 28 || cv[p+1] != 0 || cv[p+2] != dst_s || cv[p+4] != 28 || cv[p+5] != 1 || cv[p+6] != off_s || cv[p+8] != 28 || cv[p+9] != 2 || cv[p+10] != px_s || cv[p+12] != 45 || cv[p+14] != 203 || cv[p+15] != 3; b_ok = 0; end
-        if b_ok != 0 && (cv[p+16] != 1 || cv[p+18] != 1 || cv[p+20] != 3 || cv[p+21] != j_s || cv[p+22] != j_s || cv[p+23] != cv[p+17] || cv[p+24] != 26 || ((cv[p+26] - start_pc) >> 2) != idx); b_ok = 0; end
-      end
-      if b_ok != 0 && dst_s != j_s && inv_s != j_s && pr_s != j_s && pg_s != j_s && pb_s != j_s && pa_s != j_s && pr_s < 65536 && pg_s < 65536 && pb_s < 65536 && pa_s < 65536
-        wr_b = cv[pc0 + (58 << 2) + 13]
-        bl_dead = if off_s >= ar && def_cnt[off_s] == 1 && use_cnt[off_s] == 2 && d_s >= ar && def_cnt[d_s] == 1 && use_cnt[d_s] == 4 && ur_s >= ar && def_cnt[ur_s] == 1 && use_cnt[ur_s] == 2 && ug_s >= ar && def_cnt[ug_s] == 1 && use_cnt[ug_s] == 2 && ub_s >= ar && def_cnt[ub_s] == 1 && use_cnt[ub_s] == 2 && ua_s >= ar && def_cnt[ua_s] == 1 && use_cnt[ua_s] == 2 && or_s >= ar && def_cnt[or_s] == 1 && use_cnt[or_s] == 1 && og_s >= ar && def_cnt[og_s] == 1 && use_cnt[og_s] == 1 && ob_s >= ar && def_cnt[ob_s] == 1 && use_cnt[ob_s] == 1 && oa_s >= ar && def_cnt[oa_s] == 1 && use_cnt[oa_s] == 1 && px_s >= ar && def_cnt[px_s] == 1 && use_cnt[px_s] == 1 && (wr_b < 0 || use_cnt[wr_b] == 0) then 1 else 0 end
-        safe_u16 = 0
-        sa_s = -1
-        scan_lo = if idx > 64 then (idx - 64) else 0 end
-        if bl_dead != 0 && inv_s >= ar && inv_s < nl && pr_s >= ar && pg_s >= ar && pb_s >= ar && pa_s >= ar && def_cnt[inv_s] == 1 && def_cnt[pr_s] == 1 && def_cnt[pg_s] == 1 && def_cnt[pb_s] == 1 && def_cnt[pa_s] == 1
-          for si in scan_lo..idx
-            sp = start_pc + (si << 2)
-            if cv[sp] == 4 && cv[sp + 1] == inv_s && si > 0 && cv[sp - 4] == 1 && cv[sp - 3] == cv[sp + 2] && cv[sp - 2] == 255
-              sa_s = cv[sp + 3]
-            end
-          end
-        end
-        if sa_s >= ar && sa_s < nl && def_cnt[sa_s] == 1
-          sa_u8 = 0
-          for si in 0..idx
-            sp = start_pc + (si << 2)
-            if cv[sp] == 14 && cv[sp + 1] == sa_s && si > 0 && cv[sp - 4] == 1 && cv[sp - 3] == cv[sp + 3] && cv[sp - 2] >= 0 && cv[sp - 2] <= 255
-              sa_u8 = 1
-            end
-          end
-          if sa_u8 != 0
-            p_ok = 0
-            for si in scan_lo..idx
-              sp = start_pc + (si << 2)
-              pd = cv[sp + 1]
-              if cv[sp] == 3 && (pd == pr_s || pd == pg_s || pd == pb_s || pd == pa_s) && si >= 2
-                if cv[sp - 4] == 1 && cv[sp - 3] == cv[sp + 3] && cv[sp - 2] == 128 && cv[sp - 8] == 5 && cv[sp - 7] == cv[sp + 2] && (cv[sp - 5] == sa_s || cv[sp - 6] == sa_s)
-                  c_s = if cv[sp - 5] == sa_s then cv[sp - 6] else cv[sp - 5] end
-                  c_ok = 0
-                  if c_s >= 0 && c_s < nl && def_cnt[c_s] == 1
-                    for ci in 0..si
-                      cp = start_pc + (ci << 2)
-                      if cv[cp + 1] == c_s
-                        if cv[cp] == 1 && cv[cp + 2] >= 0 && cv[cp + 2] <= 255
-                          c_ok = 1
-                        elif cv[cp] == 14 && ci > 0 && cv[cp - 4] == 1 && cv[cp - 3] == cv[cp + 3] && cv[cp - 2] >= 0 && cv[cp - 2] <= 255
-                          c_ok = 1
-                        else
-                          c_ok = 0
-                        end
-                      end
-                    end
-                  end
-                  if c_ok != 0
-                    if pd == pr_s; p_ok = p_ok | 1; end
-                    if pd == pg_s; p_ok = p_ok | 2; end
-                    if pd == pb_s; p_ok = p_ok | 4; end
-                    if pd == pa_s; p_ok = p_ok | 8; end
-                  end
-                end
-              end
-            end
-            if p_ok == 15; safe_u16 = 1; end
-          end
-        end
-        if safe_u16 != 0
-          out[0] = ex_i; out[1] = j_s; out[2] = e_s; out[3] = dst_s
-          out[4] = inv_s; out[5] = pr_s; out[6] = pg_s; out[7] = pb_s; out[8] = pa_s
-          return TP_IDIOM_BLEND_U32
-        end
-      end
-    end
-    return 0
-  end
-
-  // Idiom 3G (TP_IDIOM_BLEND_A8_U32): canonical 91-insn u8-coverage x RGBA8888 src-over glyph span blend
-  if ex_i == idx + 91
-    no_in_tgt = 1
-    for ti in (idx + 1)..ex_i
-      if is_target[ti] != 0; no_in_tgt = 0; break; end
-    end
-    if no_in_tgt != 0
-      a8_ok = 1
-      cov_s = cv[pc0 + 10]; c_s = cv[pc0 + 17]
-      if cv[pc0 + 8] != 28 || cv[pc0 + 9] != 0 || cv[pc0 + 12] != 28 || cv[pc0 + 13] != 1 || cv[pc0 + 14] != j_s || cv[pc0 + 16] != 45 || cv[pc0 + 18] != 31 || cv[pc0 + 19] != 2; a8_ok = 0; end
-      sa_s = -1; ea0_s = -1; ea_s = -1; inv_s = -1
-      if a8_ok != 0
-        p = pc0 + 20
-        if cv[p] != 5 || cv[p+3] != c_s || cv[p+4] != 1 || cv[p+6] != 128 || cv[p+8] != 3 || cv[p+10] != cv[p+1] || cv[p+11] != cv[p+5]; a8_ok = 0; end
-        sa_s = cv[p+2]; ea0_s = cv[p+9]
-        if a8_ok != 0 && (cv[p+12] != 1 || cv[p+14] != 8 || cv[p+16] != 18 || cv[p+18] != ea0_s || cv[p+19] != cv[p+13] || cv[p+20] != 3 || cv[p+22] != ea0_s || cv[p+23] != cv[p+17] || cv[p+24] != 1 || cv[p+26] != 8 || cv[p+28] != 18 || cv[p+30] != cv[p+21] || cv[p+31] != cv[p+25]); a8_ok = 0; end
-        ea_s = cv[p+29]
-        if a8_ok != 0 && (cv[p+32] != 1 || cv[p+34] != 255 || cv[p+36] != 4 || cv[p+38] != cv[p+33] || cv[p+39] != ea_s); a8_ok = 0; end
-        inv_s = cv[p+37]
-      end
-      off_s = -1; dst_s = -1; d_s = -1
-      if a8_ok != 0
-        p = pc0 + 60
-        if cv[p] != 1 || cv[p+2] != 2 || cv[p+4] != 17 || cv[p+6] != j_s || cv[p+7] != cv[p+1]; a8_ok = 0; end
-        off_s = cv[p+5]; dst_s = cv[p+10]; d_s = cv[p+17]
-        if a8_ok != 0 && (cv[p+8] != 28 || cv[p+9] != 0 || cv[p+12] != 28 || cv[p+13] != 1 || cv[p+14] != off_s || cv[p+16] != 45 || cv[p+18] != 201 || cv[p+19] != 2); a8_ok = 0; end
-      end
-      sr_s = -1; sg_s = -1; sb_s = -1
-      ur_s = -1; ug_s = -1; ub_s = -1; ua_s = -1
-      if a8_ok != 0
-        p = pc0 + 80
-        if cv[p] != 5 || cv[p+3] != ea_s || cv[p+4] != 1 || cv[p+6] != 255 || cv[p+8] != 14 || cv[p+10] != d_s || cv[p+11] != cv[p+5] || cv[p+12] != 5 || cv[p+14] != cv[p+9] || cv[p+15] != inv_s || cv[p+16] != 3 || cv[p+18] != cv[p+1] || cv[p+19] != cv[p+13] || cv[p+20] != 1 || cv[p+22] != 128 || cv[p+24] != 3 || cv[p+26] != cv[p+17] || cv[p+27] != cv[p+21]; a8_ok = 0; end
-        sr_s = cv[p+2]; ur_s = cv[p+25]
-      end
-      if a8_ok != 0
-        p = pc0 + 108
-        if cv[p] != 5 || cv[p+3] != ea_s || cv[p+4] != 1 || cv[p+6] != 8 || cv[p+8] != 18 || cv[p+10] != d_s || cv[p+11] != cv[p+5] || cv[p+12] != 1 || cv[p+14] != 255 || cv[p+16] != 14 || cv[p+18] != cv[p+9] || cv[p+19] != cv[p+13] || cv[p+20] != 5 || cv[p+22] != cv[p+17] || cv[p+23] != inv_s || cv[p+24] != 3 || cv[p+26] != cv[p+1] || cv[p+27] != cv[p+21] || cv[p+28] != 1 || cv[p+30] != 128 || cv[p+32] != 3 || cv[p+34] != cv[p+25] || cv[p+35] != cv[p+29]; a8_ok = 0; end
-        sg_s = cv[p+2]; ug_s = cv[p+33]
-      end
-      if a8_ok != 0
-        p = pc0 + 144
-        if cv[p] != 5 || cv[p+3] != ea_s || cv[p+4] != 1 || cv[p+6] != 16 || cv[p+8] != 18 || cv[p+10] != d_s || cv[p+11] != cv[p+5] || cv[p+12] != 1 || cv[p+14] != 255 || cv[p+16] != 14 || cv[p+18] != cv[p+9] || cv[p+19] != cv[p+13] || cv[p+20] != 5 || cv[p+22] != cv[p+17] || cv[p+23] != inv_s || cv[p+24] != 3 || cv[p+26] != cv[p+1] || cv[p+27] != cv[p+21] || cv[p+28] != 1 || cv[p+30] != 128 || cv[p+32] != 3 || cv[p+34] != cv[p+25] || cv[p+35] != cv[p+29]; a8_ok = 0; end
-        sb_s = cv[p+2]; ub_s = cv[p+33]
-      end
-      if a8_ok != 0
-        p = pc0 + 180
-        aa_ok = 0
-        if cv[p] == 1 && cv[p+2] == 255 && cv[p+4] == 5 && cv[p+6] == cv[p+1] && cv[p+7] == ea_s && cv[p+8] == 1 && cv[p+10] == 24 && cv[p+12] == 18 && cv[p+14] == d_s && cv[p+15] == cv[p+9]
-          if cv[p+16] == 1 && cv[p+18] == 255 && cv[p+20] == 14 && cv[p+22] == cv[p+13] && cv[p+23] == cv[p+17]
-            aa_ok = 1
-          elif cv[p+20] == 2 && cv[p+22] == cv[p+13]
-            aa_ok = 1
-          end
-        end
-        if aa_ok == 0 || cv[p+24] != 5 || cv[p+26] != cv[p+21] || cv[p+27] != inv_s || cv[p+28] != 3 || cv[p+30] != cv[p+5] || cv[p+31] != cv[p+25] || cv[p+32] != 1 || cv[p+34] != 128 || cv[p+36] != 3 || cv[p+38] != cv[p+29] || cv[p+39] != cv[p+33]; a8_ok = 0; end
-        ua_s = cv[p+37]
-      end
-      or_s = -1; og_s = -1; ob_s = -1; oa_s = -1
-      if a8_ok != 0
-        us_arr = array i64 4
-        us_arr[0] = ur_s; us_arr[1] = ug_s; us_arr[2] = ub_s; us_arr[3] = ua_s
-        os_arr = array i64 4
-        for ch_i in 0..4
-          p = pc0 + ((55 + ch_i * 5) << 2)
-          us_v = us_arr[ch_i]
-          if cv[p] != 1 || cv[p+2] != 8 || cv[p+4] != 18 || cv[p+6] != us_v || cv[p+7] != cv[p+1] || cv[p+8] != 3 || cv[p+10] != us_v || cv[p+11] != cv[p+5] || cv[p+12] != 1 || cv[p+14] != 8 || cv[p+16] != 18 || cv[p+18] != cv[p+9] || cv[p+19] != cv[p+13]
-            a8_ok = 0; break
-          end
-          os_arr[ch_i] = cv[p+17]
-        end
-        or_s = os_arr[0]; og_s = os_arr[1]; ob_s = os_arr[2]; oa_s = os_arr[3]
-      end
-      px_s = -1
-      if a8_ok != 0
-        p = pc0 + (75 << 2)
-        if cv[p] != 1 || cv[p+2] != 8 || cv[p+4] != 17 || cv[p+6] != og_s || cv[p+7] != cv[p+1] || cv[p+8] != 15 || cv[p+10] != or_s || cv[p+11] != cv[p+5]; a8_ok = 0; end
-        if a8_ok != 0 && (cv[p+12] != 1 || cv[p+14] != 16 || cv[p+16] != 17 || cv[p+18] != ob_s || cv[p+19] != cv[p+13] || cv[p+20] != 15 || cv[p+22] != cv[p+9] || cv[p+23] != cv[p+17]); a8_ok = 0; end
-        if a8_ok != 0 && (cv[p+24] != 1 || cv[p+26] != 24 || cv[p+28] != 17 || cv[p+30] != oa_s || cv[p+31] != cv[p+25] || cv[p+32] != 15 || cv[p+34] != cv[p+21] || cv[p+35] != cv[p+29]); a8_ok = 0; end
-        px_s = cv[p+33]
-      end
-      if a8_ok != 0
-        p = pc0 + (84 << 2)
-        if cv[p] != 28 || cv[p+1] != 0 || cv[p+2] != dst_s || cv[p+4] != 28 || cv[p+5] != 1 || cv[p+6] != off_s || cv[p+8] != 28 || cv[p+9] != 2 || cv[p+10] != px_s || cv[p+12] != 45 || cv[p+14] != 203 || cv[p+15] != 3; a8_ok = 0; end
-        if a8_ok != 0 && (cv[p+16] != 1 || cv[p+18] != 1 || cv[p+20] != 3 || cv[p+21] != j_s || cv[p+22] != j_s || cv[p+23] != cv[p+17] || cv[p+24] != 26 || ((cv[p+26] - start_pc) >> 2) != idx); a8_ok = 0; end
-      end
-      if a8_ok != 0 && dst_s != j_s && cov_s != j_s && sr_s != j_s && sg_s != j_s && sb_s != j_s && sa_s != j_s && sr_s >= 0 && sr_s < nl && sg_s >= 0 && sg_s < nl && sb_s >= 0 && sb_s < nl && sa_s >= 0 && sa_s < nl && sr_s < 65536 && sg_s < 65536 && sb_s < 65536 && sa_s < 65536
-        wr_a8 = cv[pc0 + (84 << 2) + 13]
-        a8_dead = if c_s >= ar && def_cnt[c_s] == 1 && use_cnt[c_s] == 1 && ea0_s >= ar && def_cnt[ea0_s] == 1 && use_cnt[ea0_s] == 2 && ea_s >= ar && def_cnt[ea_s] == 1 && use_cnt[ea_s] == 5 && inv_s >= ar && def_cnt[inv_s] == 1 && use_cnt[inv_s] == 4 && off_s >= ar && def_cnt[off_s] == 1 && use_cnt[off_s] == 2 && d_s >= ar && def_cnt[d_s] == 1 && use_cnt[d_s] == 4 && ur_s >= ar && def_cnt[ur_s] == 1 && use_cnt[ur_s] == 2 && ug_s >= ar && def_cnt[ug_s] == 1 && use_cnt[ug_s] == 2 && ub_s >= ar && def_cnt[ub_s] == 1 && use_cnt[ub_s] == 2 && ua_s >= ar && def_cnt[ua_s] == 1 && use_cnt[ua_s] == 2 && or_s >= ar && def_cnt[or_s] == 1 && use_cnt[or_s] == 1 && og_s >= ar && def_cnt[og_s] == 1 && use_cnt[og_s] == 1 && ob_s >= ar && def_cnt[ob_s] == 1 && use_cnt[ob_s] == 1 && oa_s >= ar && def_cnt[oa_s] == 1 && use_cnt[oa_s] == 1 && px_s >= ar && def_cnt[px_s] == 1 && use_cnt[px_s] == 1 && (wr_a8 < 0 || use_cnt[wr_a8] == 0) then 1 else 0 end
-        ch_mask = 0
-        if a8_dead != 0 && sr_s >= ar && sg_s >= ar && sb_s >= ar && sa_s >= ar && def_cnt[sr_s] == 1 && def_cnt[sg_s] == 1 && def_cnt[sb_s] == 1 && def_cnt[sa_s] == 1
-          for si in 0..idx
-            sp = start_pc + (si << 2)
-            sd = cv[sp + 1]
-            if sd == sr_s || sd == sg_s || sd == sb_s || sd == sa_s
-              ok_u8 = 0
-              if cv[sp] == 1 && cv[sp + 2] >= 0 && cv[sp + 2] <= 255
-                ok_u8 = 1
-              elif cv[sp] == 14 && si > 0 && cv[sp - 4] == 1 && cv[sp - 3] == cv[sp + 3] && cv[sp - 2] >= 0 && cv[sp - 2] <= 255
-                ok_u8 = 1
-              end
-              bit_m = if sd == sr_s then 1 elif sd == sg_s then 2 elif sd == sb_s then 4 else 8 end
-              if ok_u8 != 0; ch_mask = ch_mask | bit_m; else; ch_mask = ch_mask & (15 ^ bit_m); end
-            end
-          end
-        end
-        if ch_mask == 15
-          out[0] = ex_i; out[1] = j_s; out[2] = e_s; out[3] = dst_s
-          out[4] = cov_s; out[5] = sr_s; out[6] = sg_s; out[7] = sb_s; out[8] = sa_s
-          return TP_IDIOM_BLEND_A8_U32
-        end
-      end
-    end
-  end
   return 0
-end
-
-// Shared Tier 2 loop-idiom matcher (Idiom 3A byte/zero fill + Idiom 3B unsigned byte threshold scan).
-// Populates read-only `tp.li_*` tables without modifying `cv`. Returns number of matched loops.
-fn __tp_slot_reads (op, dst, a, b, slot) -> i64 effects(pure)
-  if op == 1 || op == 26 || op == 29 || op == 31 || op == 32 || op == 45 || op == 46 || op == 59 || op == 60
-    return 0
-  elif op == 27 || op == 30
-    return if dst == slot then 1 else 0 end
-  elif op == 28 || op == 2 || op == 33 || op == 34 || (op >= 23 && op <= 25) || op == 63 || (op >= 75 && op <= 78) || (op >= 89 && op <= 94)
-    return if a == slot then 1 else 0 end
-  elif op == 38 || op == 40 || op == 42
-    return if dst == slot || a == slot || b == slot then 1 else 0 end
-  else
-    return if a == slot || b == slot || dst == slot then 1 else 0 end
-  end
-end
-
-fn __tp_slot_dead_after (cv:vec, start_pc, n_insns, after_idx, slot) -> i64 effects(read)
-  for qi in after_idx..n_insns
-    qp = start_pc + (qi << 2)
-    op = cv[qp]
-    if (op == 26 || op == 27) && ((cv[qp + 2] - start_pc) >> 2) < after_idx
-      return 0
-    end
-    if (__tp_slot_reads op cv[qp + 1] cv[qp + 2] cv[qp + 3] slot) != 0
-      return 0
-    end
-  end
-  return 1
-end
-
-fn __tp_slot_unaliased_before (cv:vec, start_pc, hi_idx, slot) -> i64 effects(read)
-  for qi in 0..hi_idx
-    qp = start_pc + (qi << 2)
-    if (__tp_slot_reads cv[qp] cv[qp + 1] cv[qp + 2] cv[qp + 3] slot) != 0
-      return 0
-    end
-  end
-  return 1
 end
 
 fn target_pass_analyze_loop_idioms_n (tp:TargetPlan, cv:vec, start_pc, n_insns, nl, ar, n_loops, lp_s:i64[], is_target:i64[], tgt_min_src:i64[], tgt_max_src:i64[], def_cnt:i64[], use_cnt:i64[], const_seen:i64[], const_val:i64[], skip_const:i64[], const_def_idx:i64[], dead_sc:i64[], use_dead_sc:i64) -> i64 effects(read,write,alloc)
@@ -1648,7 +1289,7 @@ fn target_pass_analyze_loop_idioms_n (tp:TargetPlan, cv:vec, start_pc, n_insns, 
       hi = lp_s[lpi]
       if hi >= 0 && hi + 4 < n_insns
         hop = cv[start_pc + (hi << 2)]
-        if hop == 10 || hop == 3 || hop == 5
+        if hop == 10
           has_lt_hdr = 1
           break
         end
@@ -1662,7 +1303,7 @@ fn target_pass_analyze_loop_idioms_n (tp:TargetPlan, cv:vec, start_pc, n_insns, 
     for idx in 0..(n_insns - 4)
       if is_target[idx] != 0
         hop = cv[start_pc + (idx << 2)]
-        if hop == 10 || hop == 3 || hop == 5
+        if hop == 10
           has_lt_hdr = 1
           break
         end
@@ -1682,7 +1323,7 @@ fn target_pass_analyze_loop_idioms_n (tp:TargetPlan, cv:vec, start_pc, n_insns, 
   li_aux3:i64[] = 0
   px_out = tp.px_out
   if px_out == 0
-    px_out = array i64 9
+    px_out = array i64 6
     tp.px_out = px_out
   end
   matched = 0
@@ -1694,145 +1335,6 @@ fn target_pass_analyze_loop_idioms_n (tp:TargetPlan, cv:vec, start_pc, n_insns, 
       continue
     end
     pc = start_pc + (idx << 2)
-    // Non-`op==10` loop-header idioms:
-    //   - Idiom 3K (`TP_IDIOM_BYTE_LCP`): `while off_a + k < lim_a && off_b + k < lim_b && p_a[off_a+k] == p_b[off_b+k]; k += 1; end`
-    //   - Idiom 3N (`TP_IDIOM_MOD_LIN_SCAN`): `while x * a % M != tgt; x += 1; end`
-    //   - Idiom 3R (`TP_IDIOM_INSERT_SHIFT`): `while j > 0 && arr[j - 1] > key; arr[j] = arr[j - 1]; j -= 1; end`
-    if (cv[pc] == 1 || cv[pc] == 12) && idx + 9 < n_insns
-      // Match 11-insn (with leading CONST 0) or 10-insn (starting at GT) backward array shift loop (`q54`):
-      //  (opt) +0: CONST lo_s = 0
-      //        +h: GT c1 = j > lo_s    +h+1: JZ c1 -> exit
-      //        +h+2: CONST one = 1     +h+3: SUB jm1 = j - one
-      //        +h+4: LD64 v = arr[jm1] +h+5: CMP c2 = v <cmp> key
-      //        +h+6: JZ c2 -> exit     +h+7: ST64 arr[j] = v
-      //        +h+8: MOV j = jm1       +h+9: JMP idx
-      ish_h = if cv[pc] == 1 then 1 else 0 end
-      if idx + ish_h + 9 < n_insns
-        hp = pc + (ish_h << 2)
-        if cv[hp] == 12 && cv[hp + 4] == 27 && cv[hp + 8] == 1 && cv[hp + 10] == 1 && cv[hp + 12] == 4 && cv[hp + 16] == 37 && (cv[hp + 20] >= 10 && cv[hp + 20] <= 13) && cv[hp + 24] == 27 && cv[hp + 28] == 38 && cv[hp + 32] == 2 && cv[hp + 36] == 26
-          ish_ex = (cv[hp + 6] - start_pc) >> 2
-          if ish_ex == idx + ish_h + 10 && ((cv[hp + 26] - start_pc) >> 2) == ish_ex && ((cv[hp + 38] - start_pc) >> 2) == idx
-            ish_nt = 1
-            for ti in (idx + 1)..ish_ex
-              if is_target[ti] != 0; ish_nt = 0; break; end
-            end
-            ish_c1 = cv[hp + 1]; ish_j = cv[hp + 2]; ish_lo_s = cv[hp + 3]
-            ish_one = cv[hp + 9]; ish_jm1 = cv[hp + 13]
-            ish_v = cv[hp + 17]; ish_arr = cv[hp + 18]
-            ish_cmp = cv[hp + 20]; ish_c2 = cv[hp + 21]
-            ish_lo_ok = 0
-            if ish_h == 1 && cv[pc + 1] == ish_lo_s && cv[pc + 2] == 0 && ish_lo_s >= ar && def_cnt[ish_lo_s] == 1 && use_cnt[ish_lo_s] == 1
-              ish_lo_ok = 1
-            elif ish_h == 0 && ish_lo_s >= 0 && ish_lo_s < nl && ((const_seen[ish_lo_s] == (-1) && const_val[ish_lo_s] == 0) || (const_def_idx[ish_lo_s] >= 0 && cv[start_pc + (const_def_idx[ish_lo_s] << 2)] == 1 && cv[start_pc + (const_def_idx[ish_lo_s] << 2) + 2] == 0 && (skip_const[ish_lo_s] != 0 || (ish_lo_s >= ar && def_cnt[ish_lo_s] == 1))))
-              ish_lo_ok = 1
-            end
-            ish_key = -1
-            if cv[hp + 22] == ish_v
-              ish_key = cv[hp + 23]
-            elif cv[hp + 23] == ish_v
-              ish_key = cv[hp + 22]
-              ish_cmp = if ish_cmp == 10 then 12 elif ish_cmp == 12 then 10 elif ish_cmp == 11 then 13 else 11 end
-            end
-            if ish_nt != 0 && ish_lo_ok != 0 && ish_key >= 0 && ish_key < nl && ish_key != ish_j && ish_key != ish_arr && ish_arr != ish_j && cv[hp + 5] == ish_c1 && cv[hp + 14] == ish_j && cv[hp + 15] == ish_one && cv[hp + 19] == ish_jm1 && cv[hp + 25] == ish_c2 && cv[hp + 29] == ish_arr && cv[hp + 30] == ish_j && cv[hp + 31] == ish_v && cv[hp + 33] == ish_j && cv[hp + 34] == ish_jm1
-              if ish_c1 >= ar && ish_c2 >= ar && ish_v >= ar && ish_jm1 >= ar && def_cnt[ish_c1] == 1 && use_cnt[ish_c1] == 1 && def_cnt[ish_c2] == 1 && use_cnt[ish_c2] == 1 && def_cnt[ish_v] == 1 && use_cnt[ish_v] == 2 && def_cnt[ish_jm1] == 1 && use_cnt[ish_jm1] == 2
-                if li_kind == 0
-                  li_kind = array i64 n_insns; li_exit = array i64 n_insns; li_op = array i64 n_insns
-                  li_arr = array i64 n_insns; li_aux = array i64 n_insns; li_aux2 = array i64 n_insns; li_aux3 = array i64 n_insns
-                end
-                li_kind[idx] = TP_IDIOM_INSERT_SHIFT
-                li_exit[idx] = ish_ex
-                li_op[idx] = ish_cmp
-                li_arr[idx] = ish_arr | (ish_key << 16)
-                li_aux[idx] = ish_j
-                li_aux2[idx] = 0
-                li_aux3[idx] = 0
-                matched += 1
-                continue
-              end
-            end
-          end
-        end
-      end
-      continue
-    end
-    if cv[pc] == 3 && idx + 12 < n_insns
-      // Match 13-insn LCP loop:
-      //  +0: op=3  t1 = off_a + k      +1: op=10 c1 = t1 < lim_a   +2: op=27 c1, exit
-      //  +3: op=3  t2 = off_b + k      +4: op=10 c2 = t2 < lim_b   +5: op=27 c2, exit
-      //  +6: op=39 b1 = p_a[t1]        +7: op=39 b2 = p_b[t2]      +8: op=8  c3 = b1 == b2
-      //  +9: op=27 c3, exit           +10: op=1  one = 1          +11: op=3  k = k + one
-      // +12: op=26 idx
-      if cv[pc + 4] == 10 && cv[pc + 8] == 27 && cv[pc + 12] == 3 && cv[pc + 16] == 10 && cv[pc + 20] == 27 && cv[pc + 24] == 39 && cv[pc + 28] == 39 && cv[pc + 32] == 8 && cv[pc + 36] == 27 && cv[pc + 40] == 1 && cv[pc + 42] == 1 && cv[pc + 44] == 3 && cv[pc + 48] == 26
-        lcp_ex = (cv[pc + 10] - start_pc) >> 2
-        if lcp_ex == idx + 13 && ((cv[pc + 22] - start_pc) >> 2) == lcp_ex && ((cv[pc + 38] - start_pc) >> 2) == lcp_ex && ((cv[pc + 50] - start_pc) >> 2) == idx
-          no_t = 1
-          for ti in (idx + 1)..lcp_ex
-            if is_target[ti] != 0; no_t = 0; break; end
-          end
-          t1 = cv[pc + 1]; c1 = cv[pc + 5]; t2 = cv[pc + 13]; c2 = cv[pc + 17]
-          b1 = cv[pc + 25]; b2 = cv[pc + 29]; c3 = cv[pc + 33]; one_s = cv[pc + 41]; k_s = cv[pc + 45]
-          if no_t != 0 && cv[pc + 6] == t1 && cv[pc + 9] == c1 && cv[pc + 18] == t2 && cv[pc + 21] == c2 && cv[pc + 27] == t1 && cv[pc + 31] == t2 && cv[pc + 37] == c3 && cv[pc + 46] == k_s && cv[pc + 47] == one_s && ((cv[pc + 34] == b1 && cv[pc + 35] == b2) || (cv[pc + 34] == b2 && cv[pc + 35] == b1))
-            off_a = if cv[pc + 2] == k_s then cv[pc + 3] elif cv[pc + 3] == k_s then cv[pc + 2] else -1 end
-            off_b = if cv[pc + 14] == k_s then cv[pc + 15] elif cv[pc + 15] == k_s then cv[pc + 14] else -1 end
-            lim_a = cv[pc + 7]; lim_b = cv[pc + 19]
-            p_a = cv[pc + 26]; p_b = cv[pc + 30]
-            if off_a >= 0 && off_b >= 0 && off_a != k_s && off_b != k_s && lim_a != k_s && lim_b != k_s && p_a != k_s && p_b != k_s && t1 >= ar && t2 >= ar && b1 >= ar && b2 >= ar && def_cnt[t1] == 1 && def_cnt[t2] == 1 && def_cnt[b1] == 1 && def_cnt[b2] == 1 && use_cnt[b1] == 1 && use_cnt[b2] == 1 && def_cnt[c1] == 1 && use_cnt[c1] == 1 && def_cnt[c2] == 1 && use_cnt[c2] == 1 && def_cnt[c3] == 1 && use_cnt[c3] == 1
-              if li_kind == 0
-                li_kind = array i64 n_insns; li_exit = array i64 n_insns; li_op = array i64 n_insns
-                li_arr = array i64 n_insns; li_aux = array i64 n_insns; li_aux2 = array i64 n_insns; li_aux3 = array i64 n_insns
-              end
-              li_kind[idx] = TP_IDIOM_BYTE_LCP
-              li_exit[idx] = lcp_ex
-              li_op[idx] = 3
-              li_arr[idx] = p_a | (p_b << 16)
-              li_aux[idx] = off_a | (lim_a << 16)
-              li_aux2[idx] = off_b | (lim_b << 16)
-              li_aux3[idx] = k_s
-              matched += 1
-              continue
-            end
-          end
-        end
-      end
-      continue
-    end
-    if cv[pc] == 5 && idx + 8 < n_insns
-      // Match 9-insn linear modular scan:
-      //  +0: op=5  t = x * a         +1: op=1  ms = M (>1)       +2: op=7  r = t % ms
-      //  +3: op=1  ts = tgt          +4: op=8/9 c = r != ts      +5: op=27 c, exit
-      //  +6: op=1  one = 1           +7: op=3  x = x + one       +8: op=26 idx
-      if cv[pc + 4] == 1 && cv[pc + 8] == 7 && cv[pc + 12] == 1 && (cv[pc + 16] == 8 || cv[pc + 16] == 9) && cv[pc + 20] == 27 && cv[pc + 24] == 1 && cv[pc + 26] == 1 && cv[pc + 28] == 3 && cv[pc + 32] == 26
-        ml_ex = (cv[pc + 22] - start_pc) >> 2
-        if ml_ex == idx + 9 && ((cv[pc + 34] - start_pc) >> 2) == idx
-          no_t = 1
-          for ti in (idx + 1)..ml_ex
-            if is_target[ti] != 0; no_t = 0; break; end
-          end
-          mt = cv[pc + 1]; mms = cv[pc + 5]; mval = cv[pc + 6]; mr = cv[pc + 9]
-          mts = cv[pc + 13]; mtgt = cv[pc + 14]; mc = cv[pc + 17]; mop = cv[pc + 16]
-          mone = cv[pc + 25]; mx = cv[pc + 29]
-          ma = if cv[pc + 2] == mx then cv[pc + 3] elif cv[pc + 3] == mx then cv[pc + 2] else -1 end
-          if no_t != 0 && ma >= 0 && ma != mx && mval > 1 && mval <= 0x7FFFFFFF && cv[pc + 10] == mt && cv[pc + 11] == mms && cv[pc + 21] == mc && cv[pc + 30] == mx && cv[pc + 31] == mone && ((cv[pc + 18] == mr && cv[pc + 19] == mts) || (cv[pc + 18] == mts && cv[pc + 19] == mr))
-            if mt >= ar && mr >= ar && mc >= ar && def_cnt[mt] == 1 && use_cnt[mt] == 1 && def_cnt[mr] == 1 && use_cnt[mr] == 1 && def_cnt[mc] == 1 && use_cnt[mc] == 1
-              if li_kind == 0
-                li_kind = array i64 n_insns; li_exit = array i64 n_insns; li_op = array i64 n_insns
-                li_arr = array i64 n_insns; li_aux = array i64 n_insns; li_aux2 = array i64 n_insns; li_aux3 = array i64 n_insns
-              end
-              li_kind[idx] = TP_IDIOM_MOD_LIN_SCAN
-              li_exit[idx] = ml_ex
-              li_op[idx] = mop
-              li_arr[idx] = mx | (ma << 16)
-              li_aux[idx] = mval
-              li_aux2[idx] = mtgt
-              li_aux3[idx] = 0
-              matched += 1
-              continue
-            end
-          end
-        end
-      end
-      continue
-    end
     if cv[pc] != 10
       continue
     end
@@ -1878,7 +1380,7 @@ fn target_pass_analyze_loop_idioms_n (tp:TargetPlan, cv:vec, start_pc, n_insns, 
     b1pc = start_pc + (bi1 << 2)
     b1op = cv[b1pc]
 
-    // Idiom 3A: `while j < e: arr[j] = val; j += 1; end` (u8 any val, i32/i64 const 0)
+    // FILL: `while j < e: arr[j] = val; j += 1; end` (u8 any val, i32/i64 const 0)
     if (b1op == 40 || b1op == 38 || b1op == 42) && cv[b1pc + 2] == j_s
       arr_s = cv[b1pc + 1]
       val_s = cv[b1pc + 3]
@@ -1924,76 +1426,9 @@ fn target_pass_analyze_loop_idioms_n (tp:TargetPlan, cv:vec, start_pc, n_insns, 
           end
         end
       end
-    // Idiom 3B: `while j < e: if arr[j] > thresh: any = c_val; end; j += 1; end` (also `>=`)
-    elif b1op == 39 && cv[b1pc + 3] == j_s
-      arr_s = cv[b1pc + 2]
-      ct_s = cv[b1pc + 1]
-      if arr_s >= 0 && arr_s < nl && arr_s != j_s && e_s != j_s && ct_s >= ar && ct_s < nl && def_cnt[ct_s] == 1 && use_cnt[ct_s] == 1
-        bi2 = bi1 + 1
-        while bi2 < (exit_i - 1) && is_target[bi2] == 0
-          b2pc = start_pc + (bi2 << 2)
-          if (use_dead_sc != 0 && dead_sc[bi2] != 0) || (cv[b2pc] == 1 && cv[b2pc + 1] >= ar && cv[b2pc + 1] < nl && skip_const[cv[b2pc + 1]] != 0)
-            bi2 += 1
-          else
-            break
-          end
-        end
-        if bi2 + 3 < exit_i && is_target[bi2] == 0 && is_target[bi2 + 1] == 0 && is_target[bi2 + 2] == 0
-          b2pc = start_pc + (bi2 << 2)
-          g_op = cv[b2pc]
-          g_s = cv[b2pc + 1]
-          if (g_op == 12 || g_op == 13) && cv[b2pc + 2] == ct_s && g_s >= ar && g_s < nl && def_cnt[g_s] == 1 && use_cnt[g_s] == 1
-            thr_s = cv[b2pc + 3]
-            if cv[b2pc + 4] == 27 && cv[b2pc + 5] == g_s
-              inc_st = (cv[b2pc + 6] - start_pc) >> 2
-              if inc_st == (bi2 + 3) && inc_st < (exit_i - 1) && tgt_min_src[inc_st] == (bi2 + 1) && tgt_max_src[inc_st] == (bi2 + 1)
-                set_pc = start_pc + ((bi2 + 2) << 2)
-                if cv[set_pc] == 1
-                  any_s = cv[set_pc + 1]
-                  any_cv = cv[set_pc + 2]
-                  if any_s >= 0 && any_s < nl && thr_s >= 0 && thr_s < nl && thr_s != j_s && any_s != j_s && any_s != arr_s && any_s != e_s && any_s != thr_s
-                    bi3 = inc_st
-                    while bi3 < (exit_i - 1) && (bi3 == inc_st || is_target[bi3] == 0)
-                      b3pc = start_pc + (bi3 << 2)
-                      if (use_dead_sc != 0 && dead_sc[bi3] != 0) || (cv[b3pc] == 1 && cv[b3pc + 1] >= ar && cv[b3pc + 1] < nl && skip_const[cv[b3pc + 1]] != 0)
-                        bi3 += 1
-                      else
-                        break
-                      end
-                    end
-                    if bi3 == (exit_i - 2) && (bi3 == inc_st || is_target[bi3] == 0)
-                      b3pc = start_pc + (bi3 << 2)
-                      if cv[b3pc] == 3 && cv[b3pc + 1] == j_s
-                        st_s = if cv[b3pc + 2] == j_s then cv[b3pc + 3] elif cv[b3pc + 3] == j_s then cv[b3pc + 2] else (-1) end
-                        st_one = 0
-                        if st_s >= 0 && st_s < nl
-                          if const_seen[st_s] == (-1) && const_val[st_s] == 1
-                            st_one = 1
-                          elif skip_const[st_s] != 0 && const_def_idx[st_s] >= 0 && cv[start_pc + (const_def_idx[st_s] << 2)] == 1 && cv[start_pc + (const_def_idx[st_s] << 2) + 2] == 1
-                            st_one = 1
-                          end
-                        end
-                        if st_one != 0
-                          m_kind = TP_IDIOM_SCAN
-                          m_exit = exit_i
-                          m_op = g_op
-                          m_arr = arr_s
-                          m_aux = thr_s
-                          m_aux2 = any_s
-                          m_aux3 = any_cv
-                        end
-                      end
-                    end
-                  end
-                end
-              end
-            end
-          end
-        end
-      end
     end
 
-    // Idiom 3C (`TP_IDIOM_BYTE_COUNT`) and Idiom 3D (`TP_IDIOM_BYTE_ARR_MAX`):
+    // BYTE_COUNT:
     // Matches either `OP_ARR_GET_U8 ct, ptr, j` (39) or `bytes_ptr_get_u8_unchecked(ptr, j)` (bid 208).
     if m_kind == 0
       bc_ptr = -1
@@ -2045,7 +1480,7 @@ fn target_pass_analyze_loop_idioms_n (tp:TargetPlan, cv:vec, start_pc, n_insns, 
             if val_s >= 0 && val_s < nl && val_s != j_s && val_s != bc_ct && cv[b2pc + 4] == 27 && cv[b2pc + 5] == g_s
               inc_st = (cv[b2pc + 6] - start_pc) >> 2
               if inc_st > (bi2 + 2) && inc_st < (exit_i - 1)
-                // Verify canonical `j_s += 1` at `inc_st .. exit_i - 2` first (shared by 3C & 3D).
+                // Verify canonical `j_s += 1` at `inc_st .. exit_i - 2` first.
                 bi_inc = inc_st
                 while bi_inc < (exit_i - 1) && (bi_inc == inc_st || is_target[bi_inc] == 0)
                   bipc = start_pc + (bi_inc << 2)
@@ -2071,7 +1506,7 @@ fn target_pass_analyze_loop_idioms_n (tp:TargetPlan, cv:vec, start_pc, n_insns, 
                 end
 
                 if inc_ok != 0
-                  // Try Idiom 3C: `acc += 1` inside `bi2 + 2 .. inc_st`
+                  // Is it `acc += 1` inside `bi2 + 2 .. inc_st`
                   if tgt_min_src[inc_st] == (bi2 + 1) && tgt_max_src[inc_st] == (bi2 + 1)
                     bt = bi2 + 2
                     while bt < inc_st && is_target[bt] == 0
@@ -2109,104 +1544,6 @@ fn target_pass_analyze_loop_idioms_n (tp:TargetPlan, cv:vec, start_pc, n_insns, 
                       end
                     end
                   end
-                  // Try Idiom 3D: `if dp[j] >= vv: vv = dp[j] + 1` OR `vv = max(vv, dp[j] + 1)`
-                  // (proven bytes_ptr `bc_is_raw == 0` OR raw `ptr u8` `bc_is_raw == 1` with runtime null fast-path)
-                  if m_kind == 0 && (bi2 + 4) < inc_st && is_target[bi2 + 2] == 0 && is_target[bi2 + 3] == 0 && is_target[bi2 + 4] == 0
-                    tpc = start_pc + ((bi2 + 2) << 2)
-                    if cv[tpc] == 37 && cv[tpc + 3] == j_s
-                      av_s = cv[tpc + 1]
-                      dp_s = cv[tpc + 2]
-                      if av_s >= ar && av_s < nl && def_cnt[av_s] == 1 && dp_s >= 0 && dp_s < nl && dp_s != j_s && dp_s != e_s && dp_s != bc_ptr && dp_s != val_s && dp_s != av_s
-                        // Form A (legacy): `if dp[j] >= vv; vv = dp[j] + 1; end` (use_cnt[av_s] == 2)
-                        if (bi2 + 5) < inc_st && use_cnt[av_s] == 2
-                          c2op = cv[tpc + 4]
-                          c2_s = cv[tpc + 5]
-                          vv_s = -1
-                          if c2op == 13 && cv[tpc + 6] == av_s
-                            vv_s = cv[tpc + 7]
-                          elif c2op == 11 && cv[tpc + 7] == av_s
-                            vv_s = cv[tpc + 6]
-                          end
-                          if vv_s >= 0 && vv_s < nl && vv_s != j_s && vv_s != e_s && vv_s != bc_ptr && vv_s != val_s && vv_s != dp_s && vv_s != av_s && c2_s >= ar && c2_s < nl && def_cnt[c2_s] == 1 && use_cnt[c2_s] == 1
-                            j2_i = bi2 + 4
-                            if cv[tpc + 8] == 27 && cv[tpc + 9] == c2_s && ((cv[tpc + 10] - start_pc) >> 2) == inc_st && tgt_min_src[inc_st] == (bi2 + 1) && tgt_max_src[inc_st] == j2_i
-                              bt2 = j2_i + 1
-                              while bt2 < inc_st && is_target[bt2] == 0
-                                bt2pc = start_pc + (bt2 << 2)
-                                if (use_dead_sc != 0 && dead_sc[bt2] != 0) || (cv[bt2pc] == 1 && cv[bt2pc + 1] >= ar && cv[bt2pc + 1] < nl && (skip_const[cv[bt2pc + 1]] != 0 || (def_cnt[cv[bt2pc + 1]] == 1 && use_cnt[cv[bt2pc + 1]] == 1)))
-                                  bt2 += 1
-                                else
-                                  break
-                                end
-                              end
-                              if bt2 == (inc_st - 1) && is_target[bt2] == 0
-                                bt2pc = start_pc + (bt2 << 2)
-                                if cv[bt2pc] == 3 && cv[bt2pc + 1] == vv_s
-                                  k_s = if cv[bt2pc + 2] == av_s then cv[bt2pc + 3] elif cv[bt2pc + 3] == av_s then cv[bt2pc + 2] else (-1) end
-                                  k_one = 0
-                                  if k_s >= 0 && k_s < nl
-                                    if const_seen[k_s] == (-1) && const_val[k_s] == 1
-                                      k_one = 1
-                                    elif const_def_idx[k_s] >= 0 && cv[start_pc + (const_def_idx[k_s] << 2)] == 1 && cv[start_pc + (const_def_idx[k_s] << 2) + 2] == 1 && (skip_const[k_s] != 0 || (def_cnt[k_s] == 1 && use_cnt[k_s] == 1))
-                                      k_one = 1
-                                    end
-                                  end
-                                  if k_one != 0
-                                    m_kind = TP_IDIOM_BYTE_ARR_MAX
-                                    m_exit = exit_i
-                                    m_op = cmp_op | (bc_is_raw << 8)
-                                    m_arr = bc_ptr
-                                    m_aux = val_s
-                                    m_aux2 = vv_s
-                                    m_aux3 = dp_s
-                                  end
-                                end
-                              end
-                            end
-                          end
-                        end
-                        // Form B (modernized `c625324`): `vv = max(vv, dp[j] + 1)` via OP_MAX (22)!
-                        if m_kind == 0 && use_cnt[av_s] == 1 && tgt_min_src[inc_st] == (bi2 + 1) && tgt_max_src[inc_st] == (bi2 + 1)
-                          bt2 = bi2 + 3
-                          while bt2 < (inc_st - 1) && is_target[bt2] == 0
-                            bt2pc = start_pc + (bt2 << 2)
-                            if (use_dead_sc != 0 && dead_sc[bt2] != 0) || (cv[bt2pc] == 1 && cv[bt2pc + 1] >= ar && cv[bt2pc + 1] < nl && (skip_const[cv[bt2pc + 1]] != 0 || (def_cnt[cv[bt2pc + 1]] == 1 && use_cnt[cv[bt2pc + 1]] == 1)))
-                              bt2 += 1
-                            else
-                              break
-                            end
-                          end
-                          if bt2 == (inc_st - 2) && is_target[bt2] == 0 && is_target[bt2 + 1] == 0
-                            add_pc = start_pc + (bt2 << 2)
-                            max_pc = add_pc + 4
-                            if cv[add_pc] == 3 && cv[max_pc] == 22
-                              ap1_s = cv[add_pc + 1]
-                              k_s = if cv[add_pc + 2] == av_s then cv[add_pc + 3] elif cv[add_pc + 3] == av_s then cv[add_pc + 2] else (-1) end
-                              k_one = 0
-                              if k_s >= 0 && k_s < nl
-                                if const_seen[k_s] == (-1) && const_val[k_s] == 1
-                                  k_one = 1
-                                elif const_def_idx[k_s] >= 0 && cv[start_pc + (const_def_idx[k_s] << 2)] == 1 && cv[start_pc + (const_def_idx[k_s] << 2) + 2] == 1 && (skip_const[k_s] != 0 || (def_cnt[k_s] == 1 && use_cnt[k_s] == 1))
-                                  k_one = 1
-                                end
-                              end
-                              vv_s = cv[max_pc + 1]
-                              mx_ok = if (cv[max_pc + 2] == vv_s && cv[max_pc + 3] == ap1_s) || (cv[max_pc + 2] == ap1_s && cv[max_pc + 3] == vv_s) then 1 else 0 end
-                              if k_one != 0 && mx_ok != 0 && ap1_s >= ar && ap1_s < nl && def_cnt[ap1_s] == 1 && use_cnt[ap1_s] == 1 && vv_s >= 0 && vv_s < nl && vv_s != j_s && vv_s != e_s && vv_s != bc_ptr && vv_s != val_s && vv_s != dp_s && vv_s != av_s && vv_s != ap1_s
-                                m_kind = TP_IDIOM_BYTE_ARR_MAX
-                                m_exit = exit_i
-                                m_op = cmp_op | (bc_is_raw << 8) | (1 << 16)
-                                m_arr = bc_ptr
-                                m_aux = val_s
-                                m_aux2 = vv_s
-                                m_aux3 = dp_s
-                              end
-                            end
-                          end
-                        end
-                      end
-                    end
-                  end
                 end
               end
             end
@@ -2215,247 +1552,8 @@ fn target_pass_analyze_loop_idioms_n (tp:TargetPlan, cv:vec, start_pc, n_insns, 
       end
     end
 
-    // Idiom 3O (`TP_IDIOM_EDIT_ROW`): 1-row in-place Levenshtein DP inner loop (`q47`):
-    //   `for j in 1..e; vold = dp[j]; vv = diag + (ch != p[off + j]); cur = min(vv, min(vold, left) + 1); dp[j] = cur; left = cur; diag = vold; end`
-    if m_kind == 0 && b1op == 37 && cv[b1pc + 3] == j_s && exit_i >= idx + 15 && exit_i <= idx + 22
-      er_nt = 1
-      for ti in (idx + 1)..exit_i
-        if is_target[ti] != 0; er_nt = 0; break; end
-      end
-      if er_nt != 0
-        er_vold = cv[b1pc + 1]; er_dp = cv[b1pc + 2]
-        // Skip only proven-dead CONST after LD64 (e.g. LICM leftover `CONST 1` with use_cnt == 0)
-        er_i = idx + 3
-        while er_i < exit_i && cv[start_pc + (er_i << 2)] == 1
-          er_cs = cv[start_pc + (er_i << 2) + 1]
-          if (use_dead_sc != 0 && dead_sc[er_i] != 0) || (er_cs >= ar && er_cs < nl && use_cnt[er_cs] == 0)
-            er_i += 1
-          else
-            break
-          end
-        end
-        if er_i + 12 < exit_i
-          ep = start_pc + (er_i << 2)
-          // +0: ADD idx_b = off + j   +1: LD8 bch = p[idx_b]   +2: NE/EQ cost = ch != bch   +3: ADD vv = diag + cost
-          if cv[ep] == 3 && cv[ep + 4] == 39 && (cv[ep + 8] == 8 || cv[ep + 8] == 9) && cv[ep + 12] == 3
-            er_idxb = cv[ep + 1]
-            er_off = if cv[ep + 2] == j_s then cv[ep + 3] elif cv[ep + 3] == j_s then cv[ep + 2] else (-1) end
-            er_bch = cv[ep + 5]; er_p = cv[ep + 6]
-            er_cop = cv[ep + 8]; er_cost = cv[ep + 9]
-            er_ch = if cv[ep + 10] == er_bch then cv[ep + 11] elif cv[ep + 11] == er_bch then cv[ep + 10] else (-1) end
-            er_vv = cv[ep + 13]
-            er_diag = if cv[ep + 14] == er_cost then cv[ep + 15] elif cv[ep + 15] == er_cost then cv[ep + 14] else (-1) end
-            if er_off >= 0 && er_ch >= 0 && er_diag >= 0 && cv[ep + 7] == er_idxb
-              // Optional MOV left_tmp = left
-              er_k = er_i + 4
-              er_ltmp = -1; er_left = -1
-              if er_k < exit_i && cv[start_pc + (er_k << 2)] == 2
-                er_ltmp = cv[start_pc + (er_k << 2) + 1]
-                er_left = cv[start_pc + (er_k << 2) + 2]
-                er_k += 1
-              end
-              if er_k + 8 < exit_i
-                mp = start_pc + (er_k << 2)
-                // +0: MIN m1 = min(vold, left/ltmp)   +1: CONST one=1   +2: ADD m1p1 = m1 + one
-                // +3: MIN cur = min(vv, m1p1)         +4: ST64 dp[j] = cur
-                // +5: MOV left = cur  +6: MOV diag = vold  +7: CONST one2=1  +8: ADD j = j + one2  +9: JMP idx
-                if cv[mp] == 21 && cv[mp + 4] == 1 && cv[mp + 6] == 1 && cv[mp + 8] == 3 && cv[mp + 12] == 21 && cv[mp + 16] == 38 && cv[mp + 20] == 2 && cv[mp + 24] == 2 && cv[mp + 28] == 1 && cv[mp + 30] == 1 && cv[mp + 32] == 3 && er_k + 10 == exit_i
-                  er_m1 = cv[mp + 1]; er_o1 = cv[mp + 5]; er_m1p1 = cv[mp + 9]; er_cur = cv[mp + 13]
-                  er_l_cand = if cv[mp + 2] == er_vold then cv[mp + 3] elif cv[mp + 3] == er_vold then cv[mp + 2] else (-1) end
-                  if er_ltmp < 0
-                    er_left = er_l_cand
-                  elif er_l_cand != er_ltmp
-                    er_left = -1
-                  end
-                  er_m1p1_ok = if (cv[mp + 10] == er_m1 && cv[mp + 11] == er_o1) || (cv[mp + 10] == er_o1 && cv[mp + 11] == er_m1) then 1 else 0 end
-                  er_m2_ok = if (cv[mp + 14] == er_vv && cv[mp + 15] == er_m1p1) || (cv[mp + 14] == er_m1p1 && cv[mp + 15] == er_vv) then 1 else 0 end
-                  // MOVs for left=cur and diag=vold (in either order!)
-                  er_mov_ok = 0
-                  if (cv[mp + 21] == er_left && cv[mp + 22] == er_cur && cv[mp + 25] == er_diag && cv[mp + 26] == er_vold) || (cv[mp + 21] == er_diag && cv[mp + 22] == er_vold && cv[mp + 25] == er_left && cv[mp + 26] == er_cur)
-                    er_mov_ok = 1
-                  end
-                  if er_left >= 0 && er_left != er_diag && er_left != j_s && er_left != e_s && er_left != er_dp && er_left != er_p && er_left != er_off && er_left != er_ch && er_diag != j_s && er_diag != e_s && er_diag != er_dp && er_diag != er_p && er_diag != er_off && er_diag != er_ch && er_dp != j_s && er_p != j_s && er_off != j_s && er_ch != j_s && er_m1p1_ok != 0 && er_m2_ok != 0 && er_mov_ok != 0 && cv[mp + 17] == er_dp && cv[mp + 18] == j_s && cv[mp + 19] == er_cur && cv[mp + 33] == j_s && cv[mp + 34] == j_s && cv[mp + 35] == cv[mp + 29]
-                    if er_vold >= ar && er_idxb >= ar && er_bch >= ar && er_cost >= ar && er_vv >= ar && er_m1 >= ar && er_m1p1 >= ar && er_cur >= ar && def_cnt[er_vold] == 1 && use_cnt[er_vold] == 2 && def_cnt[er_idxb] == 1 && use_cnt[er_idxb] == 1 && def_cnt[er_bch] == 1 && use_cnt[er_bch] == 1 && def_cnt[er_cost] == 1 && use_cnt[er_cost] == 1 && def_cnt[er_vv] == 1 && use_cnt[er_vv] == 1 && def_cnt[er_m1] == 1 && use_cnt[er_m1] == 1 && def_cnt[er_m1p1] == 1 && use_cnt[er_m1p1] == 1 && def_cnt[er_cur] == 1 && use_cnt[er_cur] == 2 && (er_ltmp < 0 || (er_ltmp >= ar && def_cnt[er_ltmp] == 1 && use_cnt[er_ltmp] == 1))
-                      m_kind = TP_IDIOM_EDIT_ROW
-                      m_exit = exit_i
-                      m_op = er_cop
-                      m_arr = er_dp | (er_p << 16)
-                      m_aux = er_off | (er_ch << 16)
-                      m_aux2 = er_diag | (er_left << 16)
-                      m_aux3 = 0
-                    end
-                  end
-                end
-              end
-            end
-          end
-        end
-      end
-    end
-
-    // Idiom 3P (`TP_IDIOM_BYTE_PSUM_EQ`): `for j in s..e; tot += p[j] - K; if tot == tgt; acc += 1; end; end` (`q33`, 14 insns)
-    if m_kind == 0 && b1op == 39 && cv[b1pc + 3] == j_s && exit_i == idx + 14
-      ps_p = cv[b1pc + 2]; ps_b = cv[b1pc + 1]
-      pp = b1pc
-      // +0: LD8 b=p[j]   +1: CONST ks=K   +2: SUB/ADD d=b-+ks   +3: ADD tot=tot+d
-      // +4: CONST ts=tgt +5: EQ/NE c=tot==ts +6: JZ c->inc      +7: CONST one1=1
-      // +8: ADD acc=acc+one1 +9: CONST one2=1 +10: ADD j=j+one2 +11: JMP idx
-      if cv[pp + 4] == 1 && (cv[pp + 8] == 4 || cv[pp + 8] == 3) && cv[pp + 12] == 3 && cv[pp + 16] == 1 && (cv[pp + 20] == 8 || cv[pp + 20] == 9) && cv[pp + 24] == 27 && cv[pp + 28] == 1 && cv[pp + 30] == 1 && cv[pp + 32] == 3 && cv[pp + 36] == 1 && cv[pp + 38] == 1 && cv[pp + 40] == 3
-        ps_inc = idx + 11
-        if ((cv[pp + 26] - start_pc) >> 2) == ps_inc && tgt_min_src[ps_inc] == (idx + 8) && tgt_max_src[ps_inc] == (idx + 8)
-          ps_nt = 1
-          for ti in (idx + 1)..exit_i
-            if ti != ps_inc && is_target[ti] != 0; ps_nt = 0; break; end
-          end
-          ps_ks = cv[pp + 5]; ps_k = cv[pp + 6]; ps_d = cv[pp + 9]; ps_tot = cv[pp + 13]
-          ps_ts = cv[pp + 17]; ps_t = cv[pp + 18]; ps_cop = cv[pp + 20]; ps_c = cv[pp + 21]
-          ps_o1 = cv[pp + 29]; ps_acc = cv[pp + 33]; ps_o2 = cv[pp + 37]
-          ps_d_ok = if cv[pp + 8] == 4 then (if cv[pp + 10] == ps_b && cv[pp + 11] == ps_ks then 1 else 0 end) else (if (cv[pp + 10] == ps_b && cv[pp + 11] == ps_ks) || (cv[pp + 10] == ps_ks && cv[pp + 11] == ps_b) then 1 else 0 end) end
-          ps_tot_ok = if (cv[pp + 14] == ps_tot && cv[pp + 15] == ps_d) || (cv[pp + 14] == ps_d && cv[pp + 15] == ps_tot) then 1 else 0 end
-          ps_c_ok = if (cv[pp + 22] == ps_tot && cv[pp + 23] == ps_ts) || (cv[pp + 22] == ps_ts && cv[pp + 23] == ps_tot) then 1 else 0 end
-          ps_acc_ok = if (cv[pp + 34] == ps_acc && cv[pp + 35] == ps_o1) || (cv[pp + 34] == ps_o1 && cv[pp + 35] == ps_acc) then 1 else 0 end
-          if ps_nt != 0 && ps_d_ok != 0 && ps_tot_ok != 0 && ps_c_ok != 0 && ps_acc_ok != 0 && cv[pp + 25] == ps_c && cv[pp + 41] == j_s && cv[pp + 42] == j_s && cv[pp + 43] == ps_o2
-            if ps_p != j_s && ps_tot != j_s && ps_acc != j_s && ps_tot != e_s && ps_acc != e_s && ps_tot != ps_acc && ps_tot != ps_p && ps_acc != ps_p && ps_b >= ar && ps_d >= ar && ps_c >= ar && def_cnt[ps_b] == 1 && use_cnt[ps_b] == 1 && def_cnt[ps_d] == 1 && use_cnt[ps_d] == 1 && def_cnt[ps_c] == 1 && use_cnt[ps_c] == 1
-              m_kind = TP_IDIOM_BYTE_PSUM_EQ
-              m_exit = exit_i
-              m_op = ps_cop
-              m_arr = ps_p | (ps_tot << 16)
-              m_aux = ps_acc
-              m_aux2 = if cv[pp + 8] == 4 then (0 - ps_k) else ps_k end
-              m_aux3 = ps_t
-            end
-          end
-        end
-      end
-    end
-
-    // Idiom 3Q (`TP_IDIOM_BYTE_PAIR_SCAN`): `while j < e && (c1 != p[j] || p[ip] != p[j-1]); j += 1; end` (`q39`, 14-15 insns)
-    if m_kind == 0 && b1op == 39 && cv[b1pc + 3] == j_s && (exit_i == idx + 15 || exit_i == idx + 14)
-      bp_p = cv[b1pc + 2]; bp_b1 = cv[b1pc + 1]
-      bp_inc = exit_i - 3
-      // +2: LD8 b1=p[j]  +3: EQ c1_eq=(c1==b1)  +4: JZ c1_eq -> bp_inc
-      if cv[b1pc + 4] == 8 && cv[b1pc + 8] == 27 && ((cv[b1pc + 10] - start_pc) >> 2) == bp_inc && tgt_min_src[bp_inc] == (idx + 4) && tgt_max_src[bp_inc] == (idx + 4)
-        bp_nt = 1
-        for ti in (idx + 1)..exit_i
-          if ti != bp_inc && is_target[ti] != 0; bp_nt = 0; break; end
-        end
-        bp_c1e = cv[b1pc + 5]
-        bp_c1 = if cv[b1pc + 6] == bp_b1 then cv[b1pc + 7] elif cv[b1pc + 7] == bp_b1 then cv[b1pc + 6] else (-1) end
-        bp_k = idx + 5
-        if bp_k < bp_inc && cv[start_pc + (bp_k << 2)] == 1 && (bp_k + 7 == bp_inc)
-          // Skip only proven-dead const left by LICM (insn 16 in q39, use_cnt == 0)
-          bp_cs = cv[start_pc + (bp_k << 2) + 1]
-          if (use_dead_sc != 0 && dead_sc[bp_k] != 0) || (bp_cs >= ar && bp_cs < nl && use_cnt[bp_cs] == 0)
-            bp_k += 1
-          end
-        end
-        bp_ipc = start_pc + (bp_inc << 2)
-        bp_inc_ok = if cv[bp_ipc] == 1 && cv[bp_ipc + 2] == 1 && cv[bp_ipc + 4] == 3 && cv[bp_ipc + 5] == j_s && ((cv[bp_ipc + 6] == j_s && cv[bp_ipc + 7] == cv[bp_ipc + 1]) || (cv[bp_ipc + 6] == cv[bp_ipc + 1] && cv[bp_ipc + 7] == j_s)) then 1 else 0 end
-        if bp_nt != 0 && bp_inc_ok != 0 && bp_c1 >= 0 && bp_k + 6 == bp_inc && cv[b1pc + 9] == bp_c1e
-          qp = start_pc + (bp_k << 2)
-          // +0: LD8 c0=p[ip]  +1: CONST one=1  +2: SUB jm1=j-one  +3: LD8 b0=p[jm1]  +4: NE c0_ne=(c0!=b0)  +5: JZ c0_ne -> exit_i
-          if cv[qp] == 39 && cv[qp + 4] == 1 && cv[qp + 6] == 1 && cv[qp + 8] == 4 && cv[qp + 12] == 39 && cv[qp + 16] == 9 && cv[qp + 20] == 27 && ((cv[qp + 22] - start_pc) >> 2) == exit_i
-            bp_c0 = cv[qp + 1]; bp_ip = cv[qp + 3]; bp_o1 = cv[qp + 5]; bp_jm1 = cv[qp + 9]
-            bp_b0 = cv[qp + 13]; bp_c0n = cv[qp + 17]
-            bp_ne_ok = if (cv[qp + 18] == bp_c0 && cv[qp + 19] == bp_b0) || (cv[qp + 18] == bp_b0 && cv[qp + 19] == bp_c0) then 1 else 0 end
-            if cv[qp + 2] == bp_p && cv[qp + 10] == j_s && cv[qp + 11] == bp_o1 && cv[qp + 14] == bp_p && cv[qp + 15] == bp_jm1 && bp_ne_ok != 0 && cv[qp + 21] == bp_c0n
-              if bp_p != j_s && bp_c1 != j_s && bp_ip != j_s && bp_b1 >= ar && bp_c1e >= ar && bp_c0 >= ar && bp_jm1 >= ar && bp_b0 >= ar && bp_c0n >= ar && def_cnt[bp_b1] == 1 && use_cnt[bp_b1] == 1 && def_cnt[bp_c1e] == 1 && use_cnt[bp_c1e] == 1 && def_cnt[bp_c0] == 1 && use_cnt[bp_c0] == 1 && def_cnt[bp_jm1] == 1 && use_cnt[bp_jm1] == 1 && def_cnt[bp_b0] == 1 && use_cnt[bp_b0] == 1 && def_cnt[bp_c0n] == 1 && use_cnt[bp_c0n] == 1
-                m_kind = TP_IDIOM_BYTE_PAIR_SCAN
-                m_exit = exit_i
-                m_op = 0
-                m_arr = bp_p | (bp_c1 << 16)
-                m_aux = bp_ip
-                m_aux2 = 0
-                m_aux3 = 0
-              end
-            end
-          end
-        end
-      end
-    end
-
-    // Idiom 3K-0 (`TP_IDIOM_BYTE_LCP` 0-offset border form, `q40`):
-    //   `while k < lim && p[k] == p[(sub_a - sub_b) + k]; k += 1; end` (11-insn loop)
-    if m_kind == 0 && b1op == 39 && cv[b1pc + 3] == j_s && exit_i == idx + 11
-      bl_nt = 1
-      for ti in (idx + 1)..exit_i
-        if is_target[ti] != 0; bl_nt = 0; break; end
-      end
-      if bl_nt != 0 && cv[b1pc + 4] == 4 && cv[b1pc + 8] == 3 && cv[b1pc + 12] == 39 && cv[b1pc + 16] == 8 && cv[b1pc + 20] == 27 && ((cv[b1pc + 22] - start_pc) >> 2) == exit_i && cv[b1pc + 24] == 1 && cv[b1pc + 26] == 1 && cv[b1pc + 28] == 3 && cv[b1pc + 29] == j_s && ((cv[b1pc + 30] == j_s && cv[b1pc + 31] == cv[b1pc + 25]) || (cv[b1pc + 30] == cv[b1pc + 25] && cv[b1pc + 31] == j_s))
-        bl_b1 = cv[b1pc + 1]; bl_p = cv[b1pc + 2]
-        bl_off = cv[b1pc + 5]; bl_sa = cv[b1pc + 6]; bl_sb = cv[b1pc + 7]
-        bl_i2 = cv[b1pc + 9]; bl_b2 = cv[b1pc + 13]; bl_eq = cv[b1pc + 17]
-        bl_add_ok = if (cv[b1pc + 10] == bl_off && cv[b1pc + 11] == j_s) || (cv[b1pc + 10] == j_s && cv[b1pc + 11] == bl_off) then 1 else 0 end
-        bl_eq_ok = if (cv[b1pc + 18] == bl_b1 && cv[b1pc + 19] == bl_b2) || (cv[b1pc + 18] == bl_b2 && cv[b1pc + 19] == bl_b1) then 1 else 0 end
-        if bl_add_ok != 0 && bl_eq_ok != 0 && cv[b1pc + 14] == bl_p && cv[b1pc + 15] == bl_i2 && cv[b1pc + 21] == bl_eq && bl_p != j_s && bl_sa != j_s && bl_sb != j_s
-          if bl_b1 >= ar && bl_off >= ar && bl_i2 >= ar && bl_b2 >= ar && bl_eq >= ar && def_cnt[bl_b1] == 1 && use_cnt[bl_b1] == 1 && def_cnt[bl_off] == 1 && use_cnt[bl_off] == 1 && def_cnt[bl_i2] == 1 && use_cnt[bl_i2] == 1 && def_cnt[bl_b2] == 1 && use_cnt[bl_b2] == 1 && def_cnt[bl_eq] == 1 && use_cnt[bl_eq] == 1
-            m_kind = TP_IDIOM_BYTE_LCP
-            m_exit = exit_i
-            m_op = 4
-            m_arr = bl_p | (bl_sa << 16)
-            m_aux = bl_sb | (e_s << 16)
-            m_aux2 = 0
-            m_aux3 = j_s
-          end
-        end
-      end
-    end
-
-    // Idiom 3L (`TP_IDIOM_MOD_PREFIX_ADD`):
-    //   `for j in step..e; arr[j] = (arr[j] + arr[j - step]) % M; end` (12-insn loop)
-    if m_kind == 0 && exit_i == idx + 12 && b1op == 37 && cv[b1pc + 3] == j_s
-      mp_no_t = 1
-      for ti in (idx + 1)..exit_i
-        if is_target[ti] != 0; mp_no_t = 0; break; end
-      end
-      p_s = start_pc + ((idx + 2) << 2)
-      if mp_no_t != 0 && cv[p_s] == 37 && cv[p_s + 4] == 4 && cv[p_s + 8] == 37 && cv[p_s + 12] == 3 && cv[p_s + 16] == 1 && cv[p_s + 20] == 7 && cv[p_s + 24] == 38 && cv[p_s + 28] == 1 && cv[p_s + 30] == 1 && cv[p_s + 32] == 3
-        mp_arr = cv[p_s + 2]; mp_a = cv[p_s + 1]
-        mp_idx2 = cv[p_s + 5]; mp_step = cv[p_s + 7]
-        mp_b = cv[p_s + 9]; mp_sum = cv[p_s + 13]; mp_ms = cv[p_s + 17]; mp_m = cv[p_s + 18]; mp_rem = cv[p_s + 21]
-        mp_one = cv[p_s + 29]
-        if cv[p_s + 3] == j_s && cv[p_s + 6] == j_s && cv[p_s + 10] == mp_arr && cv[p_s + 11] == mp_idx2 && ((cv[p_s + 14] == mp_a && cv[p_s + 15] == mp_b) || (cv[p_s + 14] == mp_b && cv[p_s + 15] == mp_a)) && cv[p_s + 22] == mp_sum && cv[p_s + 23] == mp_ms && cv[p_s + 25] == mp_arr && cv[p_s + 26] == j_s && cv[p_s + 27] == mp_rem && cv[p_s + 33] == j_s && cv[p_s + 34] == j_s && cv[p_s + 35] == mp_one
-          if mp_m > 1 && mp_m <= 0x3FFFFFFF && mp_arr != j_s && mp_step != j_s && mp_step != mp_arr && mp_a >= ar && mp_b >= ar && mp_sum >= ar && mp_rem >= ar && def_cnt[mp_a] == 1 && use_cnt[mp_a] == 1 && def_cnt[mp_b] == 1 && use_cnt[mp_b] == 1 && def_cnt[mp_idx2] == 1 && use_cnt[mp_idx2] == 1 && def_cnt[mp_sum] == 1 && use_cnt[mp_sum] == 1 && def_cnt[mp_rem] == 1 && use_cnt[mp_rem] == 1
-            m_kind = TP_IDIOM_MOD_PREFIX_ADD
-            m_exit = exit_i
-            m_op = idx + 7
-            m_arr = mp_arr
-            m_aux = mp_step
-            m_aux2 = mp_m
-            m_aux3 = 0
-          end
-        end
-      end
-    end
-
-    // Idiom 3M (`TP_IDIOM_MOD_PROD`):
-    //   `for j in lo..e; acc = (acc * j) % M; end` (8-insn loop)
-    if m_kind == 0 && exit_i == idx + 8 && b1op == 5
-      pr_no_t = 1
-      for ti in (idx + 1)..exit_i
-        if is_target[ti] != 0; pr_no_t = 0; break; end
-      end
-      p_s = start_pc + ((idx + 2) << 2)
-      if pr_no_t != 0 && cv[p_s] == 5 && cv[p_s + 4] == 1 && cv[p_s + 8] == 7 && cv[p_s + 12] == 1 && cv[p_s + 14] == 1 && cv[p_s + 16] == 3
-        pr_t = cv[p_s + 1]; pr_ms = cv[p_s + 5]; pr_m = cv[p_s + 6]; pr_acc = cv[p_s + 9]; pr_one = cv[p_s + 13]
-        pr_a_ok = if (cv[p_s + 2] == pr_acc && cv[p_s + 3] == j_s) || (cv[p_s + 3] == pr_acc && cv[p_s + 2] == j_s) then 1 else 0 end
-        if pr_a_ok != 0 && pr_m > 1 && pr_m <= 0x3FFFFFFF && pr_acc != j_s && pr_acc != e_s && cv[p_s + 10] == pr_t && cv[p_s + 11] == pr_ms && cv[p_s + 17] == j_s && cv[p_s + 18] == j_s && cv[p_s + 19] == pr_one
-          if pr_t >= ar && pr_t < nl && def_cnt[pr_t] == 1 && use_cnt[pr_t] == 1
-            m_kind = TP_IDIOM_MOD_PROD
-            m_exit = exit_i
-            m_op = idx + 4
-            m_arr = pr_acc
-            m_aux = pr_m
-            m_aux2 = 0
-            m_aux3 = 0
-          end
-        end
-      end
-    end
-
-    // Idioms 3E/3F/3G/3H/3I/3J via shared pixel/byte idiom matcher
     if m_kind == 0
-      pk = target_pass_match_pixel_idiom cv start_pc n_insns nl ar idx is_target def_cnt use_cnt px_out
+      pk = target_pass_match_simple_loop cv start_pc n_insns nl ar idx is_target def_cnt use_cnt px_out
       if pk == (TP_IDIOM_FILL_U32)
         m_kind = pk; m_exit = px_out[0]; m_op = 0
         m_arr = px_out[3]; m_aux = px_out[4]; m_aux2 = px_out[5]; m_aux3 = 0
@@ -2468,11 +1566,6 @@ fn target_pass_analyze_loop_idioms_n (tp:TargetPlan, cv:vec, start_pc, n_insns, 
       elif pk == (TP_IDIOM_BYTE_SCAN)
         m_kind = pk; m_exit = px_out[0]; m_op = px_out[5]
         m_arr = px_out[3]; m_aux = px_out[4]; m_aux2 = 0; m_aux3 = 0
-      elif pk == (TP_IDIOM_BLEND_U32) || pk == (TP_IDIOM_BLEND_A8_U32)
-        m_kind = pk; m_exit = px_out[0]; m_op = 0
-        m_arr = px_out[3]; m_aux = px_out[4]
-        m_aux2 = px_out[5] | (px_out[6] << 16)
-        m_aux3 = px_out[7] | (px_out[8] << 16)
       end
     end
 
@@ -2494,434 +1587,6 @@ fn target_pass_analyze_loop_idioms_n (tp:TargetPlan, cv:vec, start_pc, n_insns, 
       li_aux2[idx] = m_aux2
       li_aux3[idx] = m_aux3
       matched += 1
-    end
-  end
-
-  // Scan for standalone `while v * v <= n` trial-division loops (`TP_IDIOM_TRIAL_FACTORS` = 21, `TP_IDIOM_SUM_DIVISORS` = 22)
-  // (Not matched by the `op == 10/11` header loop above because their loop header starts with `OP_MUL` `sq = v * v`!)
-  for ti in 1..n_insns
-    if is_target[ti] != 0 && (matched == 0 || li_kind[ti] == 0)
-      tp0 = start_pc + (ti << 2)
-      if cv[tp0] == 5 && cv[tp0 + 2] == cv[tp0 + 3] && ti + 15 <= n_insns
-        td_sq = cv[tp0 + 1]
-        td_v = cv[tp0 + 2]
-        if cv[tp0 + 4] == 11 && cv[tp0 + 6] == td_sq && cv[tp0 + 8] == 27 && cv[tp0 + 9] == cv[tp0 + 5]
-          td_n = cv[tp0 + 7]
-          td_ex = (cv[tp0 + 10] - start_pc) >> 2
-          if td_n != td_v && td_n != td_sq && td_v != td_sq
-            // Case A: `TP_IDIOM_TRIAL_FACTORS` (21, `q5 factors`): 18-insn loop, `vp` init to 2 right before `ti`
-            if td_ex == (ti + 18) && td_ex <= n_insns && tgt_min_src[ti] == (ti + 17) && tgt_max_src[ti] == (ti + 17)
-              if cv[tp0 - 4] == 1 && cv[tp0 - 3] == td_v && cv[tp0 - 2] == 2
-                // 5:MOD n%v; 6:CONST 0; 7:EQ; 8:JZ->ti+15; 9:CONST 1; 10:ADD vv+=1; 11:MOD n%v; 12:CONST 0; 13:EQ; 14:JZ->ti+15; 15:DIV n/=v; 16:JMP->ti+9; 17:CONST 1; 18:ADD v+=1; 19:JMP->ti
-                if cv[tp0 + 12] == 7 && cv[tp0 + 14] == td_n && cv[tp0 + 15] == td_v && cv[tp0 + 16] == 1 && cv[tp0 + 18] == 0 && cv[tp0 + 20] == 8 && ((cv[tp0 + 22] == cv[tp0 + 13] && cv[tp0 + 23] == cv[tp0 + 17]) || (cv[tp0 + 23] == cv[tp0 + 13] && cv[tp0 + 22] == cv[tp0 + 17])) && cv[tp0 + 24] == 27 && cv[tp0 + 25] == cv[tp0 + 21] && ((cv[tp0 + 26] - start_pc) >> 2) == (ti + 15)
-                  if cv[tp0 + 28] == 1 && cv[tp0 + 30] == 1 && cv[tp0 + 32] == 3 && ((cv[tp0 + 34] == cv[tp0 + 33] && cv[tp0 + 35] == cv[tp0 + 29]) || (cv[tp0 + 35] == cv[tp0 + 33] && cv[tp0 + 34] == cv[tp0 + 29]))
-                    td_vv = cv[tp0 + 33]
-                    if td_vv != td_v && td_vv != td_n && cv[tp0 + 36] == 7 && cv[tp0 + 38] == td_n && cv[tp0 + 39] == td_v && cv[tp0 + 40] == 1 && cv[tp0 + 42] == 0 && cv[tp0 + 44] == 8 && ((cv[tp0 + 46] == cv[tp0 + 37] && cv[tp0 + 47] == cv[tp0 + 41]) || (cv[tp0 + 47] == cv[tp0 + 37] && cv[tp0 + 46] == cv[tp0 + 41])) && cv[tp0 + 48] == 27 && cv[tp0 + 49] == cv[tp0 + 45] && ((cv[tp0 + 50] - start_pc) >> 2) == (ti + 15) && cv[tp0 + 52] == 6 && cv[tp0 + 53] == td_n && cv[tp0 + 54] == td_n && cv[tp0 + 55] == td_v && cv[tp0 + 56] == 26 && ((cv[tp0 + 58] - start_pc) >> 2) == (ti + 9)
-                      if cv[tp0 + 60] == 1 && cv[tp0 + 62] == 1 && cv[tp0 + 64] == 3 && cv[tp0 + 65] == td_v && ((cv[tp0 + 66] == td_v && cv[tp0 + 67] == cv[tp0 + 61]) || (cv[tp0 + 67] == td_v && cv[tp0 + 66] == cv[tp0 + 61])) && cv[tp0 + 68] == 26 && ((cv[tp0 + 70] - start_pc) >> 2) == ti
-                        // Verify `td_v` and `td_sq` are dead after `td_ex` and no unexpected internal branch targets
-                        v_dead = if (__tp_slot_dead_after cv start_pc n_insns td_ex td_v) != 0 && (__tp_slot_dead_after cv start_pc n_insns td_ex td_sq) != 0 then 1 else 0 end
-                        for qi in (ti + 1)..td_ex
-                          if qi != (ti + 9) && qi != (ti + 15) && is_target[qi] != 0
-                            v_dead = 0; break
-                          end
-                        end
-                        if v_dead != 0
-                          if matched == 0
-                            li_kind = array i64 n_insns
-                            li_exit = array i64 n_insns
-                            li_op = array i64 n_insns
-                            li_arr = array i64 n_insns
-                            li_aux = array i64 n_insns
-                            li_aux2 = array i64 n_insns
-                            li_aux3 = array i64 n_insns
-                          end
-                          li_kind[ti] = TP_IDIOM_TRIAL_FACTORS
-                          li_exit[ti] = td_ex
-                          li_op[ti] = 0
-                          li_arr[ti] = td_n | (td_vv << 16)
-                          li_aux[ti] = td_v
-                          li_aux2[ti] = 0
-                          li_aux3[ti] = 0
-                          matched += 1
-                        end
-                      end
-                    end
-                  end
-                end
-              end
-            // Case B: `TP_IDIOM_SUM_DIVISORS` (22, `q3 divisors`): 15-insn loop, `vi` init to 1 right before `ti`
-            elif td_ex == (ti + 15) && td_ex <= n_insns && tgt_min_src[ti] == (ti + 14) && tgt_max_src[ti] == (ti + 14)
-              v_init1 = 0
-              if cv[tp0 - 4] == 1 && cv[tp0 - 3] == td_v && cv[tp0 - 2] == 1
-                v_init1 = 1
-              elif ti >= 2 && is_target[ti - 1] == 0 && cv[tp0 - 8] == 1 && cv[tp0 - 7] == td_v && cv[tp0 - 6] == 1 && cv[tp0 - 4] == 1 && cv[tp0 - 3] != td_v
-                v_init1 = 1
-              end
-              if v_init1 != 0
-                // 3:MOD n%v; 4:CONST 0; 5:EQ; 6:JZ->ti+12; 7:ADD vv+=v; 8:LT sq<n; 9:JZ->ti+12; 10:DIV q=n/v; 11:ADD vv+=q; 12:CONST 1; 13:ADD v+=1; 14:JMP->ti
-                if cv[tp0 + 12] == 7 && cv[tp0 + 14] == td_n && cv[tp0 + 15] == td_v && cv[tp0 + 16] == 1 && cv[tp0 + 18] == 0 && cv[tp0 + 20] == 8 && ((cv[tp0 + 22] == cv[tp0 + 13] && cv[tp0 + 23] == cv[tp0 + 17]) || (cv[tp0 + 23] == cv[tp0 + 13] && cv[tp0 + 22] == cv[tp0 + 17])) && cv[tp0 + 24] == 27 && cv[tp0 + 25] == cv[tp0 + 21] && ((cv[tp0 + 26] - start_pc) >> 2) == (ti + 12)
-                  if cv[tp0 + 28] == 3 && ((cv[tp0 + 30] == cv[tp0 + 29] && cv[tp0 + 31] == td_v) || (cv[tp0 + 31] == cv[tp0 + 29] && cv[tp0 + 30] == td_v))
-                    td_vv = cv[tp0 + 29]
-                    if td_vv != td_v && td_vv != td_n && cv[tp0 + 32] == 10 && cv[tp0 + 34] == td_sq && cv[tp0 + 35] == td_n && cv[tp0 + 36] == 27 && cv[tp0 + 37] == cv[tp0 + 33] && ((cv[tp0 + 38] - start_pc) >> 2) == (ti + 12)
-                      if cv[tp0 + 40] == 6 && cv[tp0 + 42] == td_n && cv[tp0 + 43] == td_v && cv[tp0 + 44] == 3 && cv[tp0 + 45] == td_vv && ((cv[tp0 + 46] == td_vv && cv[tp0 + 47] == cv[tp0 + 41]) || (cv[tp0 + 47] == td_vv && cv[tp0 + 46] == cv[tp0 + 41]))
-                        if cv[tp0 + 48] == 1 && cv[tp0 + 50] == 1 && cv[tp0 + 52] == 3 && cv[tp0 + 53] == td_v && ((cv[tp0 + 54] == td_v && cv[tp0 + 55] == cv[tp0 + 49]) || (cv[tp0 + 55] == td_v && cv[tp0 + 54] == cv[tp0 + 49])) && cv[tp0 + 56] == 26 && ((cv[tp0 + 58] - start_pc) >> 2) == ti
-                          v_dead = if (__tp_slot_dead_after cv start_pc n_insns td_ex td_v) != 0 && (__tp_slot_dead_after cv start_pc n_insns td_ex td_sq) != 0 then 1 else 0 end
-                          for qi in (ti + 1)..td_ex
-                            if qi != (ti + 12) && is_target[qi] != 0
-                              v_dead = 0; break
-                            end
-                          end
-                          if v_dead != 0
-                            if matched == 0
-                              li_kind = array i64 n_insns
-                              li_exit = array i64 n_insns
-                              li_op = array i64 n_insns
-                              li_arr = array i64 n_insns
-                              li_aux = array i64 n_insns
-                              li_aux2 = array i64 n_insns
-                              li_aux3 = array i64 n_insns
-                            end
-                            li_kind[ti] = TP_IDIOM_SUM_DIVISORS
-                            li_exit[ti] = td_ex
-                            li_op[ti] = 0
-                            li_arr[ti] = td_n | (td_vv << 16)
-                            li_aux[ti] = td_v
-                            li_aux2[ti] = 0
-                            li_aux3[ti] = 0
-                            matched += 1
-                          end
-                        end
-                      end
-                    end
-                  end
-                end
-              end
-            end
-          end
-        end
-      end
-    end
-  end
-
-  // Scan for standalone `q6` (`TP_IDIOM_FIB_MOD` = 23), `q9` (`TP_IDIOM_JOSEPHUS_MOD` = 24),
-  // and `q36` (`TP_IDIOM_PALINDROME_COUNT` = 27) counted `for` loops!
-  for ri in 0..n_insns
-    if (li_kind == 0 || li_kind[ri] == 0) && is_target[ri] != 0
-      p_r = start_pc + (ri << 2)
-      // Case A: `TP_IDIOM_FIB_MOD` (23, `q6 fibonacci`): 10-insn loop (`ri..ri+9`, exit `ri+10`)
-      if ri + 10 <= n_insns && tgt_min_src[ri] == (ri + 9) && tgt_max_src[ri] == (ri + 9) && cv[p_r] == 10 && cv[p_r + 4] == 27 && cv[p_r + 5] == cv[p_r + 1] && ((cv[p_r + 6] - start_pc) >> 2) == (ri + 10)
-        fm_vi = cv[p_r + 2]; fm_lim = cv[p_r + 3]
-        if cv[p_r + 8] == 3 && cv[p_r + 12] == 1 && cv[p_r + 16] == 7 && cv[p_r + 20] == 2 && cv[p_r + 24] == 2 && cv[p_r + 28] == 1 && cv[p_r + 30] == 1 && cv[p_r + 32] == 3 && cv[p_r + 36] == 26 && ((cv[p_r + 38] - start_pc) >> 2) == ri
-          fm_sum = cv[p_r + 9]; fm_va = cv[p_r + 10]; fm_vb = cv[p_r + 11]
-          fm_ms = cv[p_r + 13]; fm_m = cv[p_r + 14]
-          fm_vt = cv[p_r + 17]
-          if fm_m >= 2 && fm_m <= 2147483647 && cv[p_r + 18] == fm_sum && cv[p_r + 19] == fm_ms && cv[p_r + 21] == fm_va && cv[p_r + 22] == fm_vb && cv[p_r + 25] == fm_vb && cv[p_r + 26] == fm_vt && cv[p_r + 33] == fm_vi && cv[p_r + 34] == fm_vi && cv[p_r + 35] == cv[p_r + 29]
-            if fm_va != fm_vb && fm_va != fm_vi && fm_vb != fm_vi && fm_va != fm_lim && fm_vb != fm_lim && fm_vi != fm_lim && fm_vt != fm_va && fm_vt != fm_vb && fm_vt != fm_vi && fm_vt != fm_lim
-              fm_no_t = 1
-              for ti2 in (ri + 1)..(ri + 10); if is_target[ti2] != 0; fm_no_t = 0; break; end; end
-              if fm_no_t != 0 && (__tp_slot_dead_after cv start_pc n_insns (ri + 10) fm_vt) != 0 && (__tp_slot_dead_after cv start_pc n_insns (ri + 10) fm_sum) != 0
-                if li_kind == 0
-                  li_kind = array i64 n_insns; li_exit = array i64 n_insns; li_op = array i64 n_insns
-                  li_arr = array i64 n_insns; li_aux = array i64 n_insns; li_aux2 = array i64 n_insns; li_aux3 = array i64 n_insns
-                end
-                li_kind[ri] = TP_IDIOM_FIB_MOD
-                li_exit[ri] = ri + 10
-                li_op[ri] = fm_m
-                li_arr[ri] = fm_va | (fm_vb << 16)
-                li_aux[ri] = fm_vi | (fm_lim << 16)
-                li_aux2[ri] = 0
-                li_aux3[ri] = 0
-                matched += 1
-              end
-            end
-          end
-        end
-      end
-      // Case B: `TP_IDIOM_JOSEPHUS_MOD` (24, `q9 josephus`): 8-insn loop (`ri..ri+7`, exit `ri+8`)
-      if (li_kind == 0 || li_kind[ri] == 0) && ri + 8 <= n_insns && tgt_min_src[ri] == (ri + 7) && tgt_max_src[ri] == (ri + 7) && cv[p_r] == 10 && cv[p_r + 4] == 27 && cv[p_r + 5] == cv[p_r + 1] && ((cv[p_r + 6] - start_pc) >> 2) == (ri + 8)
-        jm_vi = cv[p_r + 2]; jm_lim = cv[p_r + 3]
-        if cv[p_r + 8] == 1 && cv[p_r + 12] == 3 && cv[p_r + 16] == 7 && cv[p_r + 20] == 1 && cv[p_r + 22] == 1 && cv[p_r + 24] == 3 && cv[p_r + 28] == 26 && ((cv[p_r + 30] - start_pc) >> 2) == ri
-          jm_ks = cv[p_r + 9]; jm_k = cv[p_r + 10]
-          jm_sum = cv[p_r + 13]; jm_vv = cv[p_r + 17]
-          jm_add_ok = if (cv[p_r + 14] == jm_vv && cv[p_r + 15] == jm_ks) || (cv[p_r + 15] == jm_vv && cv[p_r + 14] == jm_ks) then 1 else 0 end
-          if jm_k >= 2 && jm_k <= 2147483647 && jm_add_ok != 0 && cv[p_r + 18] == jm_sum && cv[p_r + 19] == jm_vi && cv[p_r + 25] == jm_vi && cv[p_r + 26] == jm_vi && cv[p_r + 27] == cv[p_r + 21]
-            if jm_vv != jm_vi && jm_vv != jm_lim && jm_vi != jm_lim && jm_sum != jm_vv && jm_sum != jm_vi && jm_sum != jm_lim
-              jm_no_t = 1
-              for ti2 in (ri + 1)..(ri + 8); if is_target[ti2] != 0; jm_no_t = 0; break; end; end
-              if jm_no_t != 0 && (__tp_slot_dead_after cv start_pc n_insns (ri + 8) jm_sum) != 0
-                if li_kind == 0
-                  li_kind = array i64 n_insns; li_exit = array i64 n_insns; li_op = array i64 n_insns
-                  li_arr = array i64 n_insns; li_aux = array i64 n_insns; li_aux2 = array i64 n_insns; li_aux3 = array i64 n_insns
-                end
-                li_kind[ri] = TP_IDIOM_JOSEPHUS_MOD
-                li_exit[ri] = ri + 8
-                li_op[ri] = jm_k
-                li_arr[ri] = jm_vv
-                li_aux[ri] = jm_vi | (jm_lim << 16)
-                li_aux2[ri] = 0
-                li_aux3[ri] = 0
-                matched += 1
-              end
-            end
-          end
-        end
-      end
-      // Case C: `TP_IDIOM_PALINDROME_COUNT` (27, `q36 palindromes`): 29-insn nested loop (`ri..ri+28`, exit `ri+29`)
-      if (li_kind == 0 || li_kind[ri] == 0) && ri + 29 <= n_insns && tgt_min_src[ri] == (ri + 28) && tgt_max_src[ri] == (ri + 28) && cv[p_r] == 10 && cv[p_r + 4] == 27 && cv[p_r + 5] == cv[p_r + 1] && ((cv[p_r + 6] - start_pc) >> 2) == (ri + 29)
-        pc_vi = cv[p_r + 2]; pc_lim = cv[p_r + 3]
-        if cv[p_r + 12] == 1 && cv[p_r + 14] == 1 && cv[p_r + 16] == 48 && cv[p_r + 18] == pc_vi && cv[p_r + 19] == cv[p_r + 13] && cv[p_r + 20] == 1 && cv[p_r + 22] == 1 && cv[p_r + 24] == 3 && cv[p_r + 26] == pc_vi && cv[p_r + 27] == cv[p_r + 21] && cv[p_r + 32] == 1 && cv[p_r + 34] == 1 && cv[p_r + 36] == 48 && cv[p_r + 38] == cv[p_r + 25] && cv[p_r + 39] == cv[p_r + 33]
-          pc_vl = cv[p_r + 17]; pc_vr = cv[p_r + 37]
-          ih_p = ri + 10; p_ih = start_pc + (ih_p << 2)
-          if tgt_min_src[ih_p] == (ri + 25) && tgt_max_src[ih_p] == (ri + 25) && cv[p_ih] == 1 && cv[p_ih + 2] == 0 && cv[p_ih + 4] == 13 && cv[p_ih + 6] == pc_vl && cv[p_ih + 7] == cv[p_ih + 1] && cv[p_ih + 8] == 27 && cv[p_ih + 9] == cv[p_ih + 5] && ((cv[p_ih + 10] - start_pc) >> 2) == (ri + 26)
-            if cv[p_ih + 12] == 10 && cv[p_ih + 14] == pc_vr && cv[p_ih + 16] == 27 && cv[p_ih + 17] == cv[p_ih + 13] && ((cv[p_ih + 18] - start_pc) >> 2) == (ri + 26)
-              pc_vn = cv[p_ih + 15]
-              if cv[p_ih + 20] == 39 && cv[p_ih + 23] == pc_vl && cv[p_ih + 24] == 39 && cv[p_ih + 26] == cv[p_ih + 22] && cv[p_ih + 27] == pc_vr && cv[p_ih + 28] == 8 && cv[p_ih + 32] == 27 && cv[p_ih + 33] == cv[p_ih + 29] && ((cv[p_ih + 34] - start_pc) >> 2) == (ri + 26)
-                pc_vs = cv[p_ih + 22]
-                pc_eq_ok = if (cv[p_ih + 30] == cv[p_ih + 21] && cv[p_ih + 31] == cv[p_ih + 25]) || (cv[p_ih + 31] == cv[p_ih + 21] && cv[p_ih + 30] == cv[p_ih + 25]) then 1 else 0 end
-                if pc_eq_ok != 0 && cv[p_ih + 36] == 1 && cv[p_ih + 38] == 1 && cv[p_ih + 40] == 3 && cv[p_ih + 42] == cv[p_ih + 41] && cv[p_ih + 43] == cv[p_ih + 37] && cv[p_ih + 44] == 1 && cv[p_ih + 46] == 1 && cv[p_ih + 48] == 4 && cv[p_ih + 49] == pc_vl && cv[p_ih + 50] == pc_vl && cv[p_ih + 51] == cv[p_ih + 45] && cv[p_ih + 52] == 1 && cv[p_ih + 54] == 1 && cv[p_ih + 56] == 3 && cv[p_ih + 57] == pc_vr && cv[p_ih + 58] == pc_vr && cv[p_ih + 59] == cv[p_ih + 53] && cv[p_ih + 60] == 26 && ((cv[p_ih + 62] - start_pc) >> 2) == ih_p
-                  pc_vv = cv[p_ih + 41]
-                  p_ox = start_pc + ((ri + 26) << 2)
-                  if cv[p_ox] == 1 && cv[p_ox + 2] == 1 && cv[p_ox + 4] == 3 && cv[p_ox + 5] == pc_vi && cv[p_ox + 6] == pc_vi && cv[p_ox + 7] == cv[p_ox + 1] && cv[p_ox + 8] == 26 && ((cv[p_ox + 10] - start_pc) >> 2) == ri
-                    if pc_vv != pc_vi && pc_vv != pc_vn && pc_vv != pc_vs && pc_vv != pc_lim && pc_vv != pc_vl && pc_vv != pc_vr && pc_vs != pc_vi && pc_vs != pc_vl && pc_vs != pc_vr && pc_vn != pc_vi && pc_vn != pc_vl && pc_vn != pc_vr
-                      pc_no_t = 1
-                      for ti2 in (ri + 1)..(ri + 29)
-                        if ti2 != ih_p && ti2 != (ri + 26) && is_target[ti2] != 0; pc_no_t = 0; break; end
-                      end
-                      if pc_no_t != 0 && (__tp_slot_dead_after cv start_pc n_insns (ri + 29) pc_vl) != 0 && (__tp_slot_dead_after cv start_pc n_insns (ri + 29) pc_vr) != 0
-                        if li_kind == 0
-                          li_kind = array i64 n_insns; li_exit = array i64 n_insns; li_op = array i64 n_insns
-                          li_arr = array i64 n_insns; li_aux = array i64 n_insns; li_aux2 = array i64 n_insns; li_aux3 = array i64 n_insns
-                        end
-                        li_kind[ri] = TP_IDIOM_PALINDROME_COUNT
-                        li_exit[ri] = ri + 29
-                        li_op[ri] = pc_vv
-                        li_arr[ri] = pc_vs | (pc_vn << 16)
-                        li_aux[ri] = pc_vi | (pc_lim << 16)
-                        li_aux2[ri] = 0
-                        li_aux3[ri] = 0
-                        matched += 1
-                      end
-                    end
-                  end
-                end
-              end
-            end
-          end
-        end
-      end
-    end
-  end
-
-  // Post-pass: compose enclosing idioms built atop already-matched inner idioms:
-  //   1. `TP_IDIOM_EDIT_MYERS` (19): classic Levenshtein DP (init loop + outer loop + `TP_IDIOM_EDIT_ROW` + `return dp[vb]`)
-  //   2. `TP_IDIOM_LCP_SCAN_MAX` (20): `for vj in lo..hi; k = 0; <TP_IDIOM_BYTE_LCP>; best = max(best, k); end` (`q41`)
-  if matched > 0
-    for pi in 0..n_insns
-      pk = li_kind[pi]
-      if pk == (TP_IDIOM_EDIT_ROW) && li_op[pi] == 9 && pi >= 29
-        er_ex = li_exit[pi]
-        er_dp = li_arr[pi] & 0xFFFF
-        er_pb = (li_arr[pi] >> 16) & 0xFFFF
-        er_off = li_aux[pi] & 0xFFFF
-        er_ch = (li_aux[pi] >> 16) & 0xFFFF
-        er_diag = li_aux2[pi] & 0xFFFF
-        er_left = (li_aux2[pi] >> 16) & 0xFFFF
-        er_j = cv[start_pc + (pi << 2) + 2]
-        er_e = cv[start_pc + (pi << 2) + 3]
-        // Exact enclosing layout around `pi` (41 in q47):
-        //   init_hdr = pi - 29 (12), o_hdr = pi - 19 (22), o_exit = er_ex + 3 (63)
-        ih = pi - 29
-        oh = pi - 19
-        ox = er_ex + 3
-        if ih >= 4 && ox + 1 < n_insns && li_kind[ih] == 0 && tgt_min_src[ih] == (ih + 5) && tgt_max_src[ih] == (ih + 5) && tgt_min_src[oh] == (er_ex + 2) && tgt_max_src[oh] == (er_ex + 2) && is_target[ih - 3] == 0 && is_target[ih - 2] == 0 && is_target[ih - 1] == 0 && is_target[er_ex + 1] == 0 && is_target[er_ex + 2] == 0
-          p_m4 = start_pc + ((ih - 4) << 2) // 8: CONST 1; 9: ADD vb_p1=vb+1; 10: CONST j=0; 11: MOV e_init=vb_p1
-          p_ih = start_pc + (ih << 2)       // 12..17: init loop
-          p_oh = start_pc + (oh << 2)       // 22..40: outer header + setup
-          p_ex = start_pc + (er_ex << 2)    // 60..62: outer increment + JMP oh
-          p_ox = start_pc + (ox << 2)       // 63: LD64 res=dp[vb]; 64: RET res
-          // Verify init loop (12..17) and its pre-init (8..11)
-          init_ok = 0
-          my_vb = -1
-          init_j = -1; init_e = -1
-          if cv[p_m4] == 1 && cv[p_m4 + 2] == 1 && cv[p_m4 + 4] == 3 && cv[p_m4 + 8] == 1 && cv[p_m4 + 10] == 0 && cv[p_m4 + 12] == 2
-            my_vb = if cv[p_m4 + 6] == cv[p_m4 + 1] then cv[p_m4 + 7] elif cv[p_m4 + 7] == cv[p_m4 + 1] then cv[p_m4 + 6] else (-1) end
-            init_j = cv[p_m4 + 9]; init_e = cv[p_m4 + 13]
-            if my_vb >= 0 && cv[p_m4 + 14] == cv[p_m4 + 5] && cv[p_ih] == 10 && cv[p_ih + 2] == init_j && cv[p_ih + 3] == init_e && cv[p_ih + 4] == 27 && cv[p_ih + 5] == cv[p_ih + 1] && ((cv[p_ih + 6] - start_pc) >> 2) == (ih + 6) && cv[p_ih + 8] == 38 && cv[p_ih + 9] == er_dp && cv[p_ih + 10] == init_j && cv[p_ih + 11] == init_j && cv[p_ih + 12] == 1 && cv[p_ih + 14] == 1 && cv[p_ih + 16] == 3 && cv[p_ih + 17] == init_j && cv[p_ih + 18] == init_j && cv[p_ih + 19] == cv[p_ih + 13] && cv[p_ih + 20] == 26 && ((cv[p_ih + 22] - start_pc) >> 2) == ih
-              init_ok = 1
-            end
-          end
-          // Verify outer pre-init (18..21), outer loop (22..40, 60..62), and return (63..64)
-          if init_ok != 0
-            p_18 = start_pc + ((ih + 6) << 2)
-            my_va = -1
-            if cv[p_18] == 1 && cv[p_18 + 2] == 1 && cv[p_18 + 4] == 3 && cv[p_18 + 8] == 1 && cv[p_18 + 10] == 1 && cv[p_18 + 12] == 2
-              my_va = if cv[p_18 + 6] == cv[p_18 + 1] then cv[p_18 + 7] elif cv[p_18 + 7] == cv[p_18 + 1] then cv[p_18 + 6] else (-1) end
-              my_vi = cv[p_18 + 9]; my_olim = cv[p_18 + 13]
-              if my_va >= 0 && cv[p_18 + 14] == cv[p_18 + 5] && cv[p_oh] == 10 && cv[p_oh + 2] == my_vi && cv[p_oh + 3] == my_olim && cv[p_oh + 4] == 27 && cv[p_oh + 5] == cv[p_oh + 1] && ((cv[p_oh + 6] - start_pc) >> 2) == ox
-                // 24..27: diag=dp[0]; dp[0]=vi
-                // 28..31: i_lim=vb+1; j=1
-                // 32..33: LT j < i_lim; JZ -> er_ex
-                // 34..36: ch = p_a[vi - 1]
-                // 37..38: off = base_b - 1
-                // 39..40: left = dp[0]
-                ok_body = 0
-                my_pa = -1; my_bb = -1
-                if cv[p_oh + 8] == 1 && cv[p_oh + 10] == 0 && cv[p_oh + 12] == 37 && cv[p_oh + 13] == er_diag && cv[p_oh + 14] == er_dp && cv[p_oh + 15] == cv[p_oh + 9] && cv[p_oh + 16] == 1 && cv[p_oh + 18] == 0 && cv[p_oh + 20] == 38 && cv[p_oh + 21] == er_dp && cv[p_oh + 22] == cv[p_oh + 17] && cv[p_oh + 23] == my_vi
-                  if cv[p_oh + 24] == 1 && cv[p_oh + 26] == 1 && cv[p_oh + 28] == 3 && ((cv[p_oh + 30] == my_vb && cv[p_oh + 31] == cv[p_oh + 25]) || (cv[p_oh + 31] == my_vb && cv[p_oh + 30] == cv[p_oh + 25])) && cv[p_oh + 32] == 1 && cv[p_oh + 33] == er_j && cv[p_oh + 34] == 1 && cv[p_oh + 36] == 2 && cv[p_oh + 37] == er_e && cv[p_oh + 38] == cv[p_oh + 29]
-                    if cv[p_oh + 40] == 10 && cv[p_oh + 42] == er_j && cv[p_oh + 43] == er_e && cv[p_oh + 44] == 27 && cv[p_oh + 45] == cv[p_oh + 41] && ((cv[p_oh + 46] - start_pc) >> 2) == er_ex
-                      if cv[p_oh + 48] == 1 && cv[p_oh + 50] == 1 && cv[p_oh + 52] == 4 && cv[p_oh + 54] == my_vi && cv[p_oh + 55] == cv[p_oh + 49] && cv[p_oh + 56] == 39 && cv[p_oh + 57] == er_ch && cv[p_oh + 59] == cv[p_oh + 53]
-                        if cv[p_oh + 60] == 1 && cv[p_oh + 62] == 1 && cv[p_oh + 64] == 4 && cv[p_oh + 65] == er_off && cv[p_oh + 67] == cv[p_oh + 61] && cv[p_oh + 68] == 1 && cv[p_oh + 70] == 0 && cv[p_oh + 72] == 37 && cv[p_oh + 73] == er_left && cv[p_oh + 74] == er_dp && cv[p_oh + 75] == cv[p_oh + 69]
-                          my_pa = cv[p_oh + 58]
-                          my_bb = cv[p_oh + 66]
-                          ok_body = 1
-                        end
-                      end
-                    end
-                  end
-                end
-                // Verify outer inc (60..62) and immediate return dp[vb] (63..64)
-                if ok_body != 0 && cv[p_ex] == 1 && cv[p_ex + 2] == 1 && cv[p_ex + 4] == 3 && cv[p_ex + 5] == my_vi && cv[p_ex + 6] == my_vi && cv[p_ex + 7] == cv[p_ex + 1] && cv[p_ex + 8] == 26 && ((cv[p_ex + 10] - start_pc) >> 2) == oh
-                  if cv[p_ox] == 37 && cv[p_ox + 2] == er_dp && cv[p_ox + 3] == my_vb && cv[p_ox + 4] == 30 && cv[p_ox + 5] == cv[p_ox + 1] && is_target[ox + 1] == 0
-                    // Verify no unexpected targets in init/outer setup and `my_va`, `my_vb`, `my_pa`, `er_pb`, `my_bb` unmodified inside loop
-                    no_unexp = 1
-                    for ti in (ih + 1)..(ih + 6); if is_target[ti] != 0; no_unexp = 0; break; end; end
-                    for ti in (ih + 7)..oh; if is_target[ti] != 0; no_unexp = 0; break; end; end
-                    for ti in (oh + 1)..pi; if is_target[ti] != 0; no_unexp = 0; break; end; end
-                    if no_unexp != 0 && my_pa >= 0 && my_bb >= 0 && my_va != my_vi && my_vb != my_vi && my_va != er_j && my_vb != er_j && my_pa != my_vi && my_pa != er_j && er_pb != my_vi && er_pb != er_j && my_bb != my_vi && my_bb != er_j && my_pa != er_dp && er_pb != er_dp && my_va != er_dp && my_vb != er_dp && my_bb != er_dp && my_va != init_j && my_vb != init_j && my_pa != init_j && er_pb != init_j && my_bb != init_j && my_va != init_e && my_pa != init_e && er_pb != init_e && my_bb != init_e
-                      li_kind[ih] = TP_IDIOM_EDIT_MYERS
-                      li_exit[ih] = ox
-                      li_op[ih] = 0
-                      li_arr[ih] = er_dp | (my_pa << 16)
-                      li_aux[ih] = er_pb | (my_bb << 16)
-                      li_aux2[ih] = my_va | (my_vb << 16)
-                      li_aux3[ih] = 0
-                      matched += 1
-                    end
-                  end
-                end
-              end
-            end
-          end
-        end
-      elif pk == (TP_IDIOM_BYTE_LCP) && li_op[pi] == 3 && pi >= 3
-        lcp_ex = li_exit[pi]
-        mh = pi - 3
-        if lcp_ex + 4 <= n_insns && li_kind[mh] == 0 && tgt_min_src[mh] == (lcp_ex + 3) && tgt_max_src[mh] == (lcp_ex + 3)
-          p_mh = start_pc + (mh << 2)
-          p_le = start_pc + (lcp_ex << 2)
-          lcp_pa = li_arr[pi] & 0xFFFF
-          lcp_pb = (li_arr[pi] >> 16) & 0xFFFF
-          lcp_oa = li_aux[pi] & 0xFFFF
-          lcp_la = (li_aux[pi] >> 16) & 0xFFFF
-          lcp_ob = li_aux2[pi] & 0xFFFF
-          lcp_lb = (li_aux2[pi] >> 16) & 0xFFFF
-          lcp_k = li_aux3[pi]
-          // mh+0: LT c = vj < lim_j; mh+1: JZ c -> m_exit; mh+2: CONST k = 0
-          // lcp_ex+0: MAX best = max(best, k); +1: CONST 1; +2: ADD vj = vj + 1; +3: JMP mh
-          m_ex = lcp_ex + 4
-          if cv[p_mh] == 10 && cv[p_mh + 4] == 27 && cv[p_mh + 5] == cv[p_mh + 1] && ((cv[p_mh + 6] - start_pc) >> 2) == m_ex && cv[p_mh + 8] == 1 && cv[p_mh + 9] == lcp_k && cv[p_mh + 10] == 0
-            mh_j = cv[p_mh + 2]; mh_e = cv[p_mh + 3]
-            if mh_j == lcp_ob && mh_j != mh_e && mh_j != lcp_pa && mh_j != lcp_pb && mh_j != lcp_oa && mh_j != lcp_la && mh_j != lcp_lb && mh_j != lcp_k
-              if cv[p_le] == 22 && cv[p_le + 4] == 1 && cv[p_le + 6] == 1 && cv[p_le + 8] == 3 && cv[p_le + 9] == mh_j && cv[p_le + 10] == mh_j && cv[p_le + 11] == cv[p_le + 5] && cv[p_le + 12] == 26 && ((cv[p_le + 14] - start_pc) >> 2) == mh
-                mh_best = cv[p_le + 1]
-                best_ok = if (cv[p_le + 2] == mh_best && cv[p_le + 3] == lcp_k) || (cv[p_le + 3] == mh_best && cv[p_le + 2] == lcp_k) then 1 else 0 end
-                if best_ok != 0 && def_cnt[lcp_k] == 2 && use_cnt[lcp_k] == 4 && mh_best != mh_j && mh_best != mh_e && mh_best != lcp_k && mh_best != lcp_pa && mh_best != lcp_pb && mh_best != lcp_oa && mh_best != lcp_la && mh_best != lcp_lb && is_target[mh + 1] == 0 && is_target[mh + 2] == 0 && is_target[lcp_ex + 1] == 0 && is_target[lcp_ex + 2] == 0 && is_target[lcp_ex + 3] == 0 && tgt_min_src[lcp_ex] >= pi && tgt_max_src[lcp_ex] < lcp_ex
-                  li_kind[mh] = TP_IDIOM_LCP_SCAN_MAX
-                  li_exit[mh] = m_ex
-                  li_op[mh] = mh_best | (lcp_k << 16)
-                  li_arr[mh] = lcp_pa | (lcp_pb << 16)
-                  li_aux[mh] = lcp_oa | (lcp_la << 16)
-                  li_aux2[mh] = lcp_lb
-                  li_aux3[mh] = 0
-                  matched += 1
-                end
-              end
-            end
-          end
-        end
-      elif pk == (TP_IDIOM_BYTE_ARR_MAX) && li_op[pi] == (10 | (1 << 8) | (1 << 16)) && pi >= 8
-        // `TP_IDIOM_LIS_BYTE` (25, `q42 lis`): enclosing `for vi in 0..vn` around Form B `TP_IDIOM_BYTE_ARR_MAX`!
-        bam_ex = li_exit[pi]
-        oh = pi - 8
-        ox = bam_ex + 5
-        if ox <= n_insns && li_kind[oh] == 0 && tgt_min_src[oh] == (bam_ex + 4) && tgt_max_src[oh] == (bam_ex + 4)
-          p_oh = start_pc + (oh << 2)
-          p_pi = start_pc + (pi << 2)
-          p_be = start_pc + (bam_ex << 2)
-          lb_ptr = li_arr[pi]
-          lb_cmpb = li_aux[pi]
-          lb_vv = li_aux2[pi]
-          lb_tbl = li_aux3[pi]
-          lb_ilim = cv[p_pi + 3]
-          if cv[p_oh] == 10 && cv[p_oh + 4] == 27 && cv[p_oh + 5] == cv[p_oh + 1] && ((cv[p_oh + 6] - start_pc) >> 2) == ox
-            lb_vi = cv[p_oh + 2]; lb_lim = cv[p_oh + 3]
-            if cv[p_oh + 8] == 1 && cv[p_oh + 9] == lb_vv && cv[p_oh + 10] == 1 && cv[p_oh + 12] == 1 && cv[p_oh + 14] == 0 && cv[p_oh + 16] == 2 && cv[p_oh + 17] == lb_ilim && cv[p_oh + 18] == lb_vi && cv[p_oh + 20] == 10 && cv[p_oh + 22] == cv[p_oh + 13] && cv[p_oh + 23] == lb_ilim && cv[p_oh + 24] == 27 && cv[p_oh + 25] == cv[p_oh + 21] && ((cv[p_oh + 26] - start_pc) >> 2) == bam_ex && cv[p_oh + 28] == 39 && cv[p_oh + 29] == lb_cmpb && cv[p_oh + 30] == lb_ptr && cv[p_oh + 31] == lb_vi
-              if cv[p_be] == 38 && cv[p_be + 1] == lb_tbl && cv[p_be + 2] == lb_vi && cv[p_be + 3] == lb_vv && cv[p_be + 4] == 22 && cv[p_be + 8] == 1 && cv[p_be + 10] == 1 && cv[p_be + 12] == 3 && cv[p_be + 13] == lb_vi && cv[p_be + 14] == lb_vi && cv[p_be + 15] == cv[p_be + 9] && cv[p_be + 16] == 26 && ((cv[p_be + 18] - start_pc) >> 2) == oh
-                lb_best = cv[p_be + 5]
-                lb_m_ok = if (cv[p_be + 6] == lb_best && cv[p_be + 7] == lb_vv) || (cv[p_be + 7] == lb_best && cv[p_be + 6] == lb_vv) then 1 else 0 end
-                // Verify `vtable` is unaliased before `oh` and dead (along with loop temps) after `ox`
-                lb_dead_tbl = if (__tp_slot_unaliased_before cv start_pc oh lb_tbl) != 0 && (__tp_slot_dead_after cv start_pc n_insns ox lb_tbl) != 0 && (__tp_slot_dead_after cv start_pc n_insns ox lb_vv) != 0 && (__tp_slot_dead_after cv start_pc n_insns ox lb_cmpb) != 0 && (__tp_slot_dead_after cv start_pc n_insns ox lb_ilim) != 0 then 1 else 0 end
-                lb_no_t = 1
-                for ti2 in (oh + 1)..pi; if is_target[ti2] != 0; lb_no_t = 0; break; end; end
-                for ti2 in (bam_ex + 1)..ox; if is_target[ti2] != 0; lb_no_t = 0; break; end; end
-                if lb_m_ok != 0 && lb_dead_tbl != 0 && lb_no_t != 0 && lb_best != lb_vi && lb_best != lb_lim && lb_best != lb_ptr && lb_best != lb_tbl && lb_best != lb_vv && lb_ptr != lb_vi && lb_ptr != lb_lim && lb_tbl != lb_vi && lb_tbl != lb_lim
-                  li_kind[oh] = TP_IDIOM_LIS_BYTE
-                  li_exit[oh] = ox
-                  li_op[oh] = lb_best
-                  li_arr[oh] = lb_tbl | (lb_ptr << 16)
-                  li_aux[oh] = lb_vi | (lb_lim << 16)
-                  li_aux2[oh] = 0
-                  li_aux3[oh] = 0
-                  matched += 1
-                end
-              end
-            end
-          end
-        end
-      elif pk == (TP_IDIOM_MOD_PREFIX_ADD) && pi >= 6
-        // `TP_IDIOM_PARTITION_MOD` (26, `q80 partition`): enclosing `for vi in 1..vn+1` around `TP_IDIOM_MOD_PREFIX_ADD`!
-        mp_ex = li_exit[pi]
-        oh = pi - 6
-        ox = mp_ex + 3
-        mp_arr = li_arr[pi]
-        mp_step = li_aux[pi]
-        mp_m = li_aux2[pi]
-        p_pi2 = start_pc + (pi << 2)
-        mp_j = cv[p_pi2 + 2]
-        mp_end = cv[p_pi2 + 3]
-        if mp_m >= 2 && mp_m <= 0x3FFFFFFF && ox <= n_insns && li_kind[oh] == 0 && tgt_min_src[oh] == (mp_ex + 2) && tgt_max_src[oh] == (mp_ex + 2)
-          p_oh = start_pc + (oh << 2)
-          p_me = start_pc + (mp_ex << 2)
-          if cv[p_oh] == 10 && cv[p_oh + 4] == 27 && cv[p_oh + 5] == cv[p_oh + 1] && ((cv[p_oh + 6] - start_pc) >> 2) == ox
-            pm_vi = cv[p_oh + 2]; pm_lim = cv[p_oh + 3]
-            if pm_vi == mp_step && cv[p_oh + 8] == 1 && cv[p_oh + 10] == 1 && cv[p_oh + 12] == 3 && cv[p_oh + 15] == cv[p_oh + 9] && cv[p_oh + 16] == 2 && cv[p_oh + 17] == mp_j && cv[p_oh + 18] == pm_vi && cv[p_oh + 20] == 2 && cv[p_oh + 21] == mp_end && cv[p_oh + 22] == cv[p_oh + 13]
-              pm_vn = cv[p_oh + 14]
-              pm_lim_ok = 0
-              if oh >= 4
-                p_pre = start_pc + ((oh - 4) << 2)
-                if cv[p_pre] == 1 && cv[p_pre + 2] == 1 && cv[p_pre + 4] == 3 && cv[p_pre + 6] == pm_vn && cv[p_pre + 7] == cv[p_pre + 1] && cv[p_pre + 8] == 1 && cv[p_pre + 9] == pm_vi && cv[p_pre + 10] == 1 && cv[p_pre + 12] == 2 && cv[p_pre + 13] == pm_lim && cv[p_pre + 14] == cv[p_pre + 5]
-                  pm_lim_ok = 1
-                end
-              end
-              if pm_lim_ok != 0 && cv[p_me] == 1 && cv[p_me + 2] == 1 && cv[p_me + 4] == 3 && cv[p_me + 5] == pm_vi && cv[p_me + 6] == pm_vi && cv[p_me + 7] == cv[p_me + 1] && cv[p_me + 8] == 26 && ((cv[p_me + 10] - start_pc) >> 2) == oh
-                pm_no_t = 1
-                for ti2 in (oh + 1)..pi; if is_target[ti2] != 0; pm_no_t = 0; break; end; end
-                for ti2 in (mp_ex + 1)..ox; if is_target[ti2] != 0; pm_no_t = 0; break; end; end
-                if pm_no_t != 0 && (__tp_slot_dead_after cv start_pc n_insns ox mp_j) != 0 && (__tp_slot_dead_after cv start_pc n_insns ox mp_end) != 0 && mp_arr != pm_vi && mp_arr != pm_lim && mp_arr != pm_vn && pm_vi != pm_lim && pm_vi != pm_vn
-                  li_kind[oh] = TP_IDIOM_PARTITION_MOD
-                  li_exit[oh] = ox
-                  li_op[oh] = mp_m
-                  li_arr[oh] = mp_arr
-                  li_aux[oh] = pm_vi | (pm_lim << 16)
-                  li_aux2[oh] = pm_vn
-                  li_aux3[oh] = 0
-                  matched += 1
-                end
-              end
-            end
-          end
-        end
-      end
     end
   end
 
