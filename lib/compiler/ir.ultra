@@ -3109,16 +3109,20 @@ fn __u_scan_null_guards (c:__UComp, s_i, e_i, push_depth) effects(read,write,all
   return first_res
 end
 
-// Bare constructors can leave one argument open until the branches join.
-// An explicit i64 is 23 here. Zero means the case supplied no evidence.
+// A missing argument supplies no type evidence. Keep it out of the kind
+// space of expressions (0 and 23 there both denote a one-word integer).
+const _OPEN_ARGUMENT = 25
+
+// An expression receives no contextual expectation for an open argument.
 fn __u_part_kind (c:__UComp, k, part) -> i64 effects(read)
   if (__u_is_outcome c k) == 0; return 0; end
-  return __u_instance_arg c k part
+  arg = __u_instance_arg c k part
+  return if arg == _OPEN_ARGUMENT then 0 else arg end
 
 fn __u_outcome (c:__UComp, base, item, error) effects(read,write,alloc,trap)
   args = vec_new 2
-  vec_push args item
-  if base == c.result_base; vec_push args error; end
+  vec_push args (if item == 0 then _OPEN_ARGUMENT else item end)
+  if base == c.result_base; vec_push args (if error == 0 then _OPEN_ARGUMENT else error end); end
   return __u_instance c base args
 
 fn __u_is_linear_kind (c:__UComp, k) effects(read)
@@ -3594,18 +3598,14 @@ fn __u_is_payload_enum_kind (c:__UComp, k) effects(read)
   end
   return 0
 
-fn __u_enum_field_compat (c:__UComp, exp_k, got_k) effects(read)
-  if exp_k == got_k; return 1; end
-  if (__u_is_payload_enum_kind c exp_k) != 0 || (__u_is_payload_enum_kind c got_k) != 0
-    return if exp_k <= -1000 then (__u_kinds_compat c exp_k got_k) else 0 end
-  end
-  if exp_k == 0 || exp_k == 23 || (__u_is_narrow_int_kind exp_k) != 0
-    if got_k == 0 || got_k == 23 || (__u_is_narrow_int_kind got_k) != 0; return 1; end
-    if got_k <= -1000 && (__u_is_payload_enum_kind c got_k) == 0; return 1; end
-    return 0
-  end
-  if got_k == 0 || got_k == 23 || (__u_is_narrow_int_kind got_k) != 0; return 0; end
-  return __u_kinds_compat c exp_k got_k
+// All constructor fields, including Some, Ok and Err, use the same
+// directional conversion after fitting literals and copying text.
+fn __u_payload_fits (c:__UComp, want, got) effects(read)
+  if want == got; return 1; end
+  if want <= -1000; return __u_kinds_compat c want got; end
+  if (__u_is_int_kind c want) != 0; return __u_is_int_kind c got; end
+  if (__u_is_int_kind c got) != 0; return 0; end
+  return __u_kinds_compat c want got
 
 fn __u_mb_push (c:__UComp, depth, bp, bl, new_slot, new_kind) effects(read,write,alloc)
   mbn:bytes = c.mb_names
@@ -3671,21 +3671,42 @@ fn __u_mark_tbaa_unsafe (c:__UComp, fid) effects(read,write,alloc)
 fn __u_is_int_kind (c:__UComp, k) effects(read)
   return if k == 0 || k == 23 || (__u_is_narrow_int_kind k) != 0 || (k <= -1000 && (__u_is_payload_enum_kind c k) == 0) then 1 else 0 end
 
-// Whether a value of kind got_k may be the `want` part of an Option or Result. A value of kind 0
-// is an integer when is_value is set, and unknown when it is a part of another type.
-fn __u_part_compat (c:__UComp, want, got_k, is_value) -> i64 effects(read)
-  if want == got_k || want == 0; return 1; end
-  if got_k == 0 && is_value == 0; return 1; end
-  if want <= -1000; return __u_kinds_compat c want got_k; end
-  if (__u_is_int_kind c want) != 0; return __u_is_int_kind c got_k; end
-  if (__u_is_int_kind c got_k) != 0; return 0; end
-  return __u_kinds_compat c want got_k
+// An existing collection cannot convert its elements on assignment.
+// In particular Vec<Enum> cannot alias Vec<i64>, in either direction.
+fn __u_type_identity (c:__UComp, k) -> i64 effects(read)
+  return if k >= 2000000 && k < 3000000 && (__u_vec_elem_kind c k) == 0 then 2 else k end
 
-// Whether containers declared with elements of kinds a and b hold the same type.
 fn __u_elem_compat (c:__UComp, a, b) -> i64 effects(read)
-  if a == b; return 1; end
-  if (__u_is_int_kind c a) != 0 || (__u_is_int_kind c b) != 0; return 0; end
-  return __u_part_compat c a b 0
+  return if a == b || (__u_type_identity c a) == (__u_type_identity c b) then 1 else 0 end
+
+// A constructed value cannot be converted by changing its declared type.
+// Two specializations can agree by filling in missing arguments only. Look
+// through nested immutable constructors, never through mutable storage.
+fn __u_arguments_agree (c:__UComp, a, b) effects(read)
+  if a == b || a == _OPEN_ARGUMENT || b == _OPEN_ARGUMENT; return 1; end
+  if a > -1000 || b > -1000; return __u_elem_compat c a b; end
+  x = __u_gen_of c a; y = __u_gen_of c b
+  if x >= 0 || y >= 0; return 0; end
+  left = -1 - x; right = -1 - y
+  if c.inst_base[left] != c.inst_base[right]; return 0; end
+  for i in 0..c.gen_cnt[c.inst_gen[left] - 1]
+    if (__u_arguments_agree c c.inst_args[c.inst_lo[left] + i] c.inst_args[c.inst_lo[right] + i]) == 0; return 0; end
+  end
+  return 1
+
+// Merge compatible evidence, recursively. A nested None must not erase
+// the type supplied by the corresponding Some on another path.
+fn __u_merge_arguments (c:__UComp, a, b) effects(read,write,alloc,trap)
+  if a == b || b == _OPEN_ARGUMENT; return a; end
+  if a == _OPEN_ARGUMENT; return b; end
+  if a > -1000; return __u_type_identity c a; end
+  left = -1 - (__u_gen_of c a); right = -1 - (__u_gen_of c b)
+  n = c.gen_cnt[c.inst_gen[left] - 1]
+  args = vec_new n
+  for i in 0..n
+    vec_push args (__u_merge_arguments c c.inst_args[c.inst_lo[left] + i] c.inst_args[c.inst_lo[right] + i])
+  end
+  return __u_instance c c.inst_base[left] args
 
 // 1 when kinds a and b are both known, one of them is an object, and neither passes for the other.
 fn __u_kinds_clash (c:__UComp, a, b) -> i64 effects(read)
@@ -3722,35 +3743,24 @@ fn __u_join_kind (c:__UComp, a, b, want) -> i64 effects(read,write,alloc,trap)
     __u_err_bytes c em
     return 0
   end
-  is_res = if (__u_is_result_kind c a) != 0 && (__u_is_result_kind c b) != 0 then 1 else 0 end
-  is_opt = if (__u_is_option_kind c a) != 0 && (__u_is_option_kind c b) != 0 then 1 else 0 end
-  if is_res == 0 && is_opt == 0 && (__u_kinds_clash c a b) == 0
+  if a <= -1000 && b <= -1000 && (__u_arguments_agree c a b) != 0
+    return __u_merge_arguments c a b
+  end
+  if (__u_kinds_clash c a b) == 0
     if (a == 2 && (__u_is_vec_kind b) != 0) || (a == 3 && (__u_is_map_kind b) != 0); return b; end
     return if (b == 2 && (__u_is_vec_kind a) != 0) || (b == 3 && (__u_is_map_kind a) != 0) then a else 0 end
   end
-  if (is_res == 0 && is_opt == 0) || (__u_kinds_compat c a b) == 0
-    em = bytes_new 96
-    bytes_push em "branches have different types: "
-    __u_append_kind_name c em a
-    bytes_push em " and "
-    __u_append_kind_name c em b
-    __u_err_bytes c em
-    return 0
-  end
-  v = __u_part_kind c a 0
-  if v == 0; v = __u_part_kind c b 0; end
-  if is_res == 0; return if v == (__u_part_kind c a 0) then a else b end; end
-  e = __u_part_kind c a 1
-  if e == 0; e = __u_part_kind c b 1; end
-  if v == (__u_part_kind c a 0) && e == (__u_part_kind c a 1); return a; end
-  return __u_outcome c c.result_base v e
+  em = bytes_new 96
+  bytes_push em "branches have different types: "
+  __u_append_kind_name c em a
+  bytes_push em " and "
+  __u_append_kind_name c em b
+  __u_err_bytes c em
+  return 0
 
 fn __u_kinds_compat (c:__UComp, exp_k, got_k) effects(read)
   if exp_k == got_k; return 1; end
-  if ((__u_is_result_kind c exp_k) != 0 && (__u_is_result_kind c got_k) != 0) || ((__u_is_option_kind c exp_k) != 0 && (__u_is_option_kind c got_k) != 0)
-    if (__u_part_compat c (__u_part_kind c exp_k 0) (__u_part_kind c got_k 0) 0) == 0; return 0; end
-    return __u_part_compat c (__u_part_kind c exp_k 1) (__u_part_kind c got_k 1) 0
-  end
+  if exp_k <= -1000 && got_k <= -1000; return __u_arguments_agree c exp_k got_k; end
   // A value of an enum without payload can be used as a number, but a number is no value of an enum.
   if exp_k <= -1000; return 0; end
   if got_k <= -1000 && (__u_is_payload_enum_kind c got_k) == 0
@@ -4057,7 +4067,7 @@ fn __u_param_type (c:__UComp, p, l) effects(read)
   i = __u_param_index c c.scope_gen p l
   if i < 0; return 0; end
   k = if c.scope_args < 0 then 23 else c.inst_args[c.scope_args + i] end
-  return if k == 0 then 23 else k end
+  return if k == _OPEN_ARGUMENT then 23 else k end
 
 // The token after the type that starts at token s: the first `,`, `=` or `>` outside its own brackets, or e.
 fn __u_type_stop (c:__UComp, s, e) effects(read)
@@ -4168,9 +4178,7 @@ fn __u_push_inst_key (c:__UComp, key:bytes, base, args:vec) effects(read,write,a
   for i in 0..args.len
     bytes_push_u8 key ','
     // The two spellings vec and Vec<i64> name the same argument.
-    k = args[i]
-    if k >= 2000000 && k < 3000000 && (__u_vec_elem_kind c k) == 0; k = 2; end
-    bytes_push_i64 key k
+    bytes_push_i64 key (__u_type_identity c args[i])
   end
   return 0
 
@@ -4191,7 +4199,7 @@ fn __u_new_instance (c:__UComp, base, gen, args:vec, name:bytes) effects(read,wr
   for i in 0..args.len
     vec_push c.inst_args args[i]
     if i == 0; bytes_push_u8 name '<'; else; bytes_push name ", "; end
-    if args[i] == 0; bytes_push_u8 name '_'; else; __u_append_kind_name c name (if args[i] == 23 then 0 else args[i] end); end
+    if args[i] == _OPEN_ARGUMENT; bytes_push_u8 name '_'; else; __u_append_kind_name c name (if args[i] == 23 then 0 else args[i] end); end
   end
   bytes_push_u8 name '>'
   return c.inst_base.len - 1
@@ -4275,7 +4283,7 @@ fn __u_copy_enum (c:__UComp, eid, inst, name:bytes) effects(read,write,alloc)
   c.evar_count = c.evar_count + hi - lo
   return -1000 - new
 
-// Argument n of an instance, or zero when it is absent or still open.
+// Argument n of an instance, or zero when the instance has no such argument.
 fn __u_instance_arg (c:__UComp, k, n) effects(read)
   g = __u_gen_of c k
   if g >= 0; return 0; end
@@ -4300,11 +4308,12 @@ fn __u_elem_kind (k) effects(pure)
     _ => if k >= 100 then k else 23 end
   end
 
-// Finds what the parameters of generic g (its number + 1) stand for when the type in tokens s..e describes a value of kind k: `Vec<T>` and a Vec<str> make T a str. args has a place for each parameter, 0 while it is unknown.
+// Finds what the parameters of generic g (its number + 1) stand for when the type in tokens s..e describes a value of kind k: `Vec<T>` and a Vec<str> make T a str. args has a place for each parameter, _OPEN_ARGUMENT while it is unknown.
 fn __u_match_type (c:__UComp, s, e, k, g, args:vec) effects(read,write)
+  if k == _OPEN_ARGUMENT; return 0; end
   i = if s < e then (__u_param_index c g c.toff[s] c.tlen[s]) else -1 end
   if i >= 0 && s + 1 == e
-    if args[i] == 0; args[i] = if k == 0 || k == 24 then 23 elif k == 20 then 19 else k end; end
+    if args[i] == _OPEN_ARGUMENT; args[i] = if k == 0 || k == 24 then 23 elif k == 20 then 19 else k end; end
     return 0
   end
   if s < e && (__u_tok_eq c s "ptr" 3) != 0
@@ -5822,7 +5831,7 @@ fn __u_call_hook (c:__UComp, fid, vals:vec, how) effects(read,write,alloc,trap)
   if gen > 0
     // It has type parameters of its own, besides those of its type.
     targs = vec_new 4
-    for i in 0..c.gen_cnt[gen - 1]; vec_push targs 0; end
+    for i in 0..c.gen_cnt[gen - 1]; vec_push targs _OPEN_ARGUMENT; end
     for i in 0..n
       if (__u_fn_gen c fid) > 0; fid = __u_learn c fid i (__u_eff_kind vals[i * 3 + 1] vals[i * 3 + 2]) targs; end
       if c.had_err != 0; return 0; end
@@ -6296,7 +6305,7 @@ fn __u_fit_part (c:__UComp, slot, k, sid, want, what) effects(read,write,alloc)
   if got == 0; got = 23; end
   if got == 20; got = 19; end
   c.last_expr_kind = got; c.last_str_id = -1
-  if (__u_part_compat c want got 1) != 0; return __u_emit_narrow c slot want; end
+  if want == 0 || (__u_payload_fits c want got) != 0; return __u_emit_narrow c slot want; end
   em = bytes_new 96
   bytes_push em "type mismatch in "
   bytes_push em what (str_len what)
@@ -6711,7 +6720,7 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
         __u_err c "'?' on Option requires enclosing function returning Option<T>" 61
         return 0
       end
-      if is_res != 0 && (__u_part_compat c (__u_part_kind c c.cur_fn_ret_kind 1) (__u_part_kind c cur_k 1) 0) == 0
+      if is_res != 0 && (__u_arguments_agree c (__u_instance_arg c c.cur_fn_ret_kind 1) (__u_instance_arg c cur_k 1)) == 0
         em = bytes_new 128
         bytes_push em "'?' returns an error of type "
         __u_append_kind_name c em (__u_part_kind c cur_k 1)
@@ -7589,7 +7598,7 @@ fn __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
   targs:vec = 0
   if gen > 0
     targs = vec_new c.gen_cnt[gen - 1]
-    for i in 0..c.gen_cnt[gen - 1]; vec_push targs 0; end
+    for i in 0..c.gen_cnt[gen - 1]; vec_push targs _OPEN_ARGUMENT; end
     if self_kind != 0; __u_learn_self c gen self_kind targs; end
     t_end = __u_args_end c (callee_pos + 1) end_pos
     if t_end > callee_pos + 1
@@ -7753,7 +7762,7 @@ fn __u_err_unknown_fn_type (c:__UComp, fid, args:vec) effects(read,write,alloc)
   base = c.gen_self[g - 1]
   t = __u_gen_of c base
   i = 0
-  while args[i] != 0; i += 1; end
+  while args[i] != _OPEN_ARGUMENT; i += 1; end
   if t <= 0 || i >= c.gen_cnt[t - 1]; return __u_err_unknown_type c g args name 0 0; end
   head = bytes_new 32
   __u_append_kind_name c head base
@@ -7965,7 +7974,7 @@ fn __u_parse_own_call (c:__UComp, k, fid, pos, end_pos, ek_in) effects(read,writ
 // The instance of generic enum `eid` that a value of its case vidx belongs to, when `args` has all its types. Otherwise 0, and at the last argument (final = 1) an error.
 fn __u_infer_enum (c:__UComp, eid, vidx, args:vec, final) effects(read,write,alloc,trap)
   for i in 0..args.len
-    if args[i] != 0; continue; end
+    if args[i] != _OPEN_ARGUMENT; continue; end
     if final == 0; return 0; end
     name = bytes_new 32
     __u_append_enum_name c name eid
@@ -8011,7 +8020,7 @@ fn __u_emit_enum_ctor (c:__UComp, eid, vidx, end_pos, ek_in) effects(read,write,
   gen = c.enum_gen[eid]
   targs = vec_new 4
   if gen > 0
-    for i in 0..c.gen_cnt[gen - 1]; vec_push targs 0; end
+    for i in 0..c.gen_cnt[gen - 1]; vec_push targs _OPEN_ARGUMENT; end
   end
   if arity == 0
     if has_par != 0
@@ -8125,7 +8134,7 @@ fn __u_emit_enum_ctor (c:__UComp, eid, vidx, end_pos, ek_in) effects(read,write,
       end
       args[ai] = __u_fit_text c args[ai] got_k got_sid exp_k
       got_k = c.last_expr_kind
-      if (__u_enum_field_compat c exp_k got_k) == 0
+      if (__u_payload_fits c exp_k got_k) == 0
         em = bytes_new 128
         bytes_push em "enum payload type mismatch for argument "
         bytes_push_i64 em (ai + 1)
@@ -16109,7 +16118,7 @@ fn __u_fn_instance (c:__UComp, fid, args:vec) effects(read,write,alloc,trap)
   if c.had_err == 0; __u_take_back c old; end
   return f
 
-// Argument i of a call of fid has kind k, or its result (i is the number of parameters) goes to a place of kind k. Notes in args what this says about the type parameters of fid, 0 for what isn't known, and returns the instance of fid when all of them are known, else fid.
+// Argument i of a call of fid has kind k, or its result (i is the number of parameters) goes to a place of kind k. Notes in args what this says about the type parameters of fid, _OPEN_ARGUMENT for what isn't known, and returns the instance of fid when all of them are known, else fid.
 fn __u_learn (c:__UComp, fid, i, k, args:vec) effects(read,write,alloc,trap)
   g = __u_fn_gen c fid
   s = c.gen_sig[g - 1] + i
@@ -16123,13 +16132,13 @@ fn __u_learn_self (c:__UComp, g, k, args:vec) effects(read,write)
   base = c.gen_self[g - 1]
   if (__u_base_kind c k) != base || (__u_gen_of c k) >= 0; return 0; end
   for i in 0..c.gen_cnt[(__u_gen_of c base) - 1]
-    if args[i] == 0; args[i] = __u_type_arg c k i; end
+    if args[i] == _OPEN_ARGUMENT; args[i] = __u_type_arg c k i; end
   end
   return 0
 
 fn __u_when_known (c:__UComp, fid, args:vec) effects(read,write,alloc,trap)
   for i in 0..args.len
-    if args[i] == 0; return fid; end
+    if args[i] == _OPEN_ARGUMENT; return fid; end
   end
   return __u_fn_instance c fid args
 
@@ -16156,7 +16165,7 @@ fn __u_named_types (c:__UComp, fid, i, e, args:vec) effects(read,write,alloc,tra
 // Reports that nothing says what a type parameter stands for in the use of a case or a function. `head` is its type or itself, `tail` what follows the types.
 fn __u_err_unknown_type (c:__UComp, g, args:vec, head:bytes, tail_p, tail_n) effects(read,write,alloc)
   i = 0
-  while args[i] != 0; i += 1; end
+  while args[i] != _OPEN_ARGUMENT; i += 1; end
   em = bytes_new 160
   bytes_push em "the type "
   n = c.gen_lo[g - 1] + i
