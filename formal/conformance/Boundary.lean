@@ -101,6 +101,37 @@ private def numericSources (t : String) : List (String × String) :=
    ("joinedshift", program math s!"n = if f then p + q else p * q end; {assign "(n << 2) ^ q"}"),
    ("nestedjoin", read math "if f then (if p then -q else q * 2 end) else (p ^ q) end")]
 
+/-- Branches use the same resolved parameter. The join cannot invent a
+    conversion, so the declaration must enforce exactly the direct rule. -/
+private def checkBlocks (dir : System.FilePath) (out : IO.FS.Handle)
+    (dst src : BoundaryType) : IO Unit := do
+  let label := s!"{src.label}-to-{dst.label}"
+  let bind := fun value =>
+    s!"fn example (x:{src.spelling}, flag:i64) -> i64 effects(io)\n  y:{dst.spelling} = {value}\n  return 0"
+  let check := fun site value => emit dir out site label dst.kind (.value src.kind) (bind value)
+  check "ifblock" "if flag\n    x\n  else\n    x\n  end"
+  check "matchblock" "match flag\n    1 => x\n    _ => x\n  end"
+  let aliases := ["u64", "bool"]
+  if aliases.contains dst.label || aliases.contains src.label then
+    check "bind" "x"
+
+/-- An omitted parameter or result denotes a word. Read the type on
+    either side of the call, and after copying or narrowing a number. -/
+private def checkWords (dir : System.FilePath) (out : IO.FS.Handle)
+    (t : BoundaryType) : IO Unit := do
+  let read := fun (site : String) (src : BoundaryType) (input body : String) =>
+    emit dir out site s!"{src.label}-to-{t.label}" t.kind (.value src.kind)
+      s!"fn example ({input}) -> i64 effects(io)\n  {body}\n  y:{t.spelling} = x\n  return 0"
+  read "omittedparam" word "p" "x = p"
+  read "bytecopy" byte "p:u8" "x = p"
+  read "narrowcopy" byte "p:i64" "x:u8 = p"
+  read "narrowalias" byte "p:i64" "b:u8 = p\n  x = b"
+  emit dir out "omittedresult" s!"i64-to-{t.label}" t.kind (.value .number)
+    ("fn number (x:i64) effects(pure)\n  return x\nend\n" ++
+      s!"fn example (x:i64) -> i64 effects(io)\n  y:{t.spelling} = number x\n  return 0")
+  emit dir out "omittedreturn" s!"{t.label}-to-i64" .number (.value t.kind)
+    s!"fn example (x:{t.spelling}) effects(io)\n  return x"
+
 def main (args : List String) : IO Unit := do
   let [path] := args | throw (IO.userError "expected output directory")
   let dir := System.FilePath.mk path
@@ -132,3 +163,12 @@ def main (args : List String) : IO Unit := do
   for src in word :: refs do
     emit dir out "unary" s!"{src.label}-to-i64" .number (.value src.kind)
       s!"fn example (p:{src.spelling}) -> i64 effects(io)\n  return -p"
+  let numbers : List BoundaryType := [word, byte, ⟨"u64", "u64", .number⟩, ⟨"bool", "bool", .number⟩]
+  for t in numbers ++ refs do
+    checkBlocks dir out t t
+  for num in numbers do
+    for ref in refs do
+      checkBlocks dir out num ref
+      checkBlocks dir out ref num
+  for t in word :: refs do
+    checkWords dir out t

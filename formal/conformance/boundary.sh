@@ -13,7 +13,7 @@ mkdir -m 700 "$work"
 work=$(cd "$work" && pwd -P)
 export BENCH_WORK="$work"
 (cd formal && lake env lean -DwarningAsError=true --run conformance/Boundary.lean "$work")
-[[ $(wc -l < "$work/boundary.expect") -eq 834 ]]
+[[ $(wc -l < "$work/boundary.expect") -eq 1102 ]]
 while read -r name expected; do
   stem="$work/$name"
   if bench/macos.sh "$ULTRA" check "$stem.ultra" </dev/null > "$stem.log" 2>&1; then
@@ -22,7 +22,19 @@ while read -r name expected; do
     code=$?
     # A parser error, a compiler failure or a broken sandbox cannot count
     # as evidence that a type mismatch was caught.
-    if [[ $code == 1 ]] && grep -Fq 'type mismatch' "$stem.log"; then
+    # A rejected return could mask a missing block check on the local.
+    # Require the diagnostic to name the actual boundary in these cases.
+    if [[ $name == ifblock-* || $name == matchblock-* ]]; then
+      actual=error
+      if [[ $code == 1 ]] && grep -Fq 'type mismatch in block value:' "$stem.log"; then
+        actual=0
+      fi
+    elif [[ $name == omittedreturn-*-to-i64 ]]; then
+      actual=error
+      if [[ $code == 1 ]] && grep -Eq 'this function returns .+: add .+ to its header' "$stem.log"; then
+        actual=0
+      fi
+    elif [[ $code == 1 ]] && grep -Fq 'type mismatch' "$stem.log"; then
       actual=0
     elif [[ $code == 1 && $name == unary-*-to-i64 ]] &&
         grep -Fq 'cannot use - on ' "$stem.log"; then
@@ -45,4 +57,4 @@ if [[ -s "$work/boundary.failures" ]]; then
   exit 1
 fi
 cmp "$work/boundary.expect" "$work/boundary.actual"
-echo 'All 834 number boundary checks matched'
+echo 'All 1102 number boundary checks matched'
