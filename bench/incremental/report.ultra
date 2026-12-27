@@ -1,0 +1,167 @@
+// Recompute distributions and comparisons from one complete, matched run.
+use bench
+use std/json/value
+use crypto/blake3
+use ./plan
+
+struct Timings
+  wall: BenchSeries
+  compile: Vec<i64>
+  emit: Vec<i64>
+  app: Vec<i64>
+  proof: Vec<i64>
+  workers: i64
+  bodies: i64
+  reused: i64
+  lowered: i64
+end
+
+fn _series (task:str, method) -> Timings effects(alloc)
+  t = alloc Timings
+  t.wall = BenchSeries.new "incremental" task (incremental_variant method)
+  t.compile = vec_new<i64>
+  t.emit = vec_new<i64>
+  t.app = vec_new<i64>
+  t.proof = vec_new<i64>
+  return t
+end
+
+fn _hex (value:bytes, size) effects(read)
+  guard value.len == size
+  for c in value
+    guard (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+  end
+  return 1
+end
+
+fn _accept (t:Timings, v:Json, method, round, pos) effects(alloc)
+  guard t.wall.add v
+  guard t.wall.errors == 0 && v.get("round").int(-1) == round && v.get("position").int(-1) == pos
+  time = v.get("elapsedNs").int (-1)
+  compile = v.get("compileNs").int (-1)
+  emit = v.get("emitNs").int (-1)
+  app = v.get("appVerifyNs").int (-1)
+  proof = v.get("proofNs").int (-1)
+  workers = v.get("modelWorkers").int (-1)
+  bodies = v.get("functionsReused").int (-1)
+  reused = v.get("nativeReused").int 0
+  lowered = v.get("lowered").int 0
+  guard workers >= 0 && (workers > 0) == (method%2)
+  guard compile > 0 && emit > 0 && app > 0 && compile+emit <= time && app <= time
+  guard v.get("modelsReused").int(-1) == (method >= 2)
+  guard v.get("compiled").int(-1)+bodies == t.wall.units
+  if method < 2
+    guard proof > 0 && proof <= time && bodies == 0 && !reused && !lowered
+  else
+    guard proof == 0 && bodies == t.wall.units-1 && bodies > 0
+    guard reused > 0 && lowered > 0 && reused+lowered <= t.wall.units
+  end
+  if round == 0
+    t.workers = workers
+    t.bodies = bodies
+    t.reused = reused
+    t.lowered = lowered
+    return 1
+  end
+  guard workers == t.workers && bodies == t.bodies && reused == t.reused && lowered == t.lowered
+  vec_push t.compile compile
+  vec_push t.emit emit
+  vec_push t.app app
+  vec_push t.proof proof
+  return 1
+end
+
+fn _median (values:Vec<i64>) effects(alloc)
+  vec_sort values
+  return bench_percentile values 50
+end
+
+fn _summary (data:bytes, rounds, app_id, out:JsonOut) effects(alloc,trap)
+  guard data != 0 && data.len > 0 && data[data.len-1] == '\n'
+  guard rounds >= BENCH_MIN_ROUNDS && rounds <= 1000
+  task = if app_id then "compiler" else "studio" end
+  times = vec_new<Timings>
+  for m in 0..4; vec_push times (_series task m); end
+  image:bytes = 0
+  app_states = -1
+  proof_states = if app_id then 36 else 269280 end
+  seen = 0
+  for_lines p n in data.ptr data.len
+    if n == 0; return 0; end
+    line = bytes_new n
+    bytes_push line p n
+    sample = Json.parse line
+    round = seen/4
+    pos = seen%4
+    method = (pos+round)%4
+    guard _accept times[method] sample method round pos
+    current = sample.get("imageBLAKE3").text
+    states = sample.get("appStates").int (-1)
+    if seen == 0
+      guard (_hex current 64) && states >= 0 && (!app_id || states > 0)
+      image = current
+      app_states = states
+    end
+    guard current == image && states == app_states && sample.get("states").int(-1) == proof_states
+    seen += 1
+  end
+  guard seen == 4*(rounds+1)
+  out.obj task
+  out.bytes "samplesBLAKE3" (blake3_bytes_hex data)
+  out.bytes "imageBLAKE3" image
+  out.int "appStates" app_states
+  out.int "modelStates" proof_states
+  out.list "rows"
+  for t in times; guard t.wall.write out; end
+  out.close
+  out.list "phases"
+  for t in times
+    out.obj ""
+    out.bytes "variant" t.wall.variant
+    out.int "compileP50Ns" (_median t.compile)
+    out.int "emitP50Ns" (_median t.emit)
+    out.int "appVerifyP50Ns" (_median t.app)
+    out.int "proofP50Ns" (_median t.proof)
+    out.int "modelWorkers" t.workers
+    out.int "functionsReused" t.bodies
+    if t.reused
+      out.int "nativeReused" t.reused
+      out.int "lowered" t.lowered
+    end
+    out.close
+  end
+  out.close
+  out.list "pairs"
+  for i in 0..4
+    for j in (i+1)..4; guard times[i].wall.compare times[j].wall out; end
+  end
+  out.close
+  out.close
+  return 1
+end
+
+fn main () effects(io,trap)
+  if arg_count != 3; return 2; end
+  manifest = file_read (arg 0)
+  if manifest == 0; return 2; end
+  plan = Json.parse manifest
+  if plan.get("schema").int(0) != 1 || !(_hex plan.get("commit").text 40); return 3; end
+  if plan.get("maxStates").int(0) != PROOF_LIMIT || plan.get("lanes").int(0) != RETAINED_LANES; return 3; end
+  rounds = plan.get("rounds").int 0
+  out = JsonOut.new
+  out.obj ""
+  out.int "schema" 1
+  out.bytes "commit" plan.get("commit").text
+  out.bytes "manifestBLAKE3" (blake3_bytes_hex manifest)
+  if !(_summary (file_read (arg 1)) rounds 1 out); return 4; end
+  if !(_summary (file_read (arg 2)) rounds 0 out); return 5; end
+  out.close
+  println out.out
+  return 0
+end
+
+test reject_missing_rounds_and_malformed_digests
+  assert !(_summary (fmt "{{}}\n") 100 1 (JsonOut.new))
+  assert !(_hex (fmt "xyz0") 4)
+  assert (_hex (fmt "aa03") 4)
+end
