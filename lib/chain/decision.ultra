@@ -1,0 +1,188 @@
+// A rule is an ordinary function of (state, request, facts). No chain,
+// entry, registry, or authority to publish is reachable from its inputs.
+// S is the type that the rule keeps its state in. An owner records bytes.
+use crypto/blake3
+use std/bytes
+
+const CHAIN_OK = 1
+const CHAIN_REFUSED = 0
+const CHAIN_INVALID = -7
+const CHAIN_NEED = -8
+
+struct ChainInput
+  who:bytes
+  key:i64
+  ordinal:i64
+  to:bytes
+  cause:bytes
+  based_on:bytes
+  body:bytes
+end
+
+struct ChainSend
+  to:bytes
+  body:bytes
+end
+
+struct ChainChange<S>
+  state:S
+  reply:i64
+  sends:Vec<ChainSend>
+  next:bytes
+end
+
+enum ChainAnswer<S>
+  Accept(ChainChange<S>)
+  Refuse(i64)
+  Need(i64)
+end
+
+// A rule called through fn_ref returns one word. A reference to a struct
+// fits in it, and 0 says that there was no decision at all.
+struct ChainDecision<S>
+  answer:ChainAnswer<S>
+end
+
+fn _answer<S> (answer:ChainAnswer<S>) -> ChainDecision<S> effects(alloc)
+  d = alloc ChainDecision<S>
+  d.answer = answer
+  return d
+
+// The tag decides the outcome. Zero is a valid reply, reason or question.
+fn chain_accept<S> (state:S, reply:i64) -> ChainDecision<S> effects(alloc)
+  c = alloc ChainChange<S>
+  c.state = state
+  c.reply = reply
+  c.sends = vec_new<ChainSend>
+  c.next = 0
+  return _answer (ChainAnswer<S>.Accept(c))
+
+fn chain_refuse<S> (reason:i64) -> ChainDecision<S> effects(alloc)
+  return _answer (ChainAnswer<S>.Refuse(reason))
+
+fn chain_need<S> (fact:i64) -> ChainDecision<S> effects(alloc)
+  return _answer (ChainAnswer<S>.Need(fact))
+
+fn chain_change<S> (d:ChainDecision<S>) -> ChainChange<S> effects(read)
+  if d == 0; return 0; end
+  match d.answer
+    Accept(change) => return change
+    _ => return 0
+  end
+
+// Foreign hosts should branch on the tag before reading the payload.
+fn chain_outcome<S> (d:ChainDecision<S>) effects(read)
+  if d == 0; return CHAIN_INVALID; end
+  match d.answer
+    Accept(_) => return CHAIN_OK
+    Refuse(_) => return CHAIN_REFUSED
+    Need(_) => return CHAIN_NEED
+  end
+
+fn chain_detail<S> (d:ChainDecision<S>) effects(read)
+  if d == 0; return 0; end
+  match d.answer
+    Accept(c) => return c.reply
+    Refuse(reason) => return reason
+    Need(fact) => return fact
+  end
+
+fn chain_send<S> (d:ChainDecision<S>, to:bytes, body:bytes) effects(alloc)
+  c = chain_change d
+  if c == 0; return 0; end
+  send = alloc ChainSend
+  send.to = to
+  send.body = body
+  return vec_push c.sends send
+
+fn chain_adopt<S> (d:ChainDecision<S>, id:bytes) effects(write)
+  c = chain_change d
+  if c == 0; return 0; end
+  c.next = id
+  return 1
+
+fn chain_hash (data:bytes) -> bytes effects(alloc)
+  digest = bytes_new 32
+  for i in 0..32
+    bytes_push_u8 digest 0
+  end
+  blake3_hash data.ptr data.len digest.ptr
+  return digest
+
+fn chain_request (who:bytes, key:i64, body:bytes) -> ChainInput effects(alloc)
+  return chain_request_at who key body 0
+
+// A caller may require the exact entry it inspected. An absent basis
+// means "judge at the current head". A delivery already names its cause.
+fn chain_request_at (who:bytes, key:i64, body:bytes, based_on:bytes) -> ChainInput effects(alloc)
+  q = alloc ChainInput
+  q.who = who
+  q.key = key
+  q.ordinal = -1
+  q.to = 0
+  q.cause = 0
+  q.based_on = based_on
+  q.body = body
+  return q
+
+fn chain_digest (b:bytes) effects(read)
+  return b != 0 && b.len == 32
+
+// A hypothetical acceptance must be recordable. The owner and search
+// use the same test, including every outgoing destination and payload.
+fn chain_recordable (c:ChainChange<bytes>) effects(read)
+  if c == 0 || c.state == 0 || c.sends == 0 || (c.next != 0 && (chain_digest c.next) == 0)
+    return 0
+  end
+  for send in c.sends
+    if send == 0 || (chain_digest send.to) == 0 || send.body == 0
+      return 0
+    end
+  end
+  return 1
+
+fn chain_valid (q:ChainInput, recipient:bytes) effects(read)
+  if q == 0 || (chain_digest q.who) == 0 || q.key <= 0 || q.body == 0
+    return 0
+  end
+  if q.ordinal == -1
+    return q.cause == 0 && q.to == 0 && (q.based_on == 0 || (chain_digest q.based_on))
+  end
+  return q.based_on == 0 && q.ordinal >= 0 && (chain_digest q.cause) && (chain_digest q.to) && (bytes_eq q.to recipient)
+
+fn chain_current (q:ChainInput, head:bytes) effects(read)
+  return q.based_on == 0 || (bytes_eq q.based_on head)
+
+fn chain_copy (b:bytes) -> bytes effects(alloc)
+  if b == 0
+    return 0
+  end
+  copy = bytes_new b.len
+  bytes_push copy b
+  return copy
+
+fn chain_copy_request (q:ChainInput) -> ChainInput effects(alloc)
+  if q == 0
+    return 0
+  end
+  copy = chain_request (chain_copy q.who) q.key (chain_copy q.body)
+  copy.ordinal = q.ordinal
+  copy.to = chain_copy q.to
+  copy.cause = chain_copy q.cause
+  copy.based_on = chain_copy q.based_on
+  return copy
+
+// All lengths and scalar fields are signed little-endian words.
+fn chain_word (b:bytes, v:i64) effects(alloc)
+  for i in 0..8
+    bytes_push_u8 b ((v >> (8 * i)) & 255)
+  end
+  return 8
+
+// An index outside the buffer ends the program. Check the length first.
+fn chain_word_at (b:bytes, at:i64) effects(read)
+  v = 0
+  for i in 0..8
+    v = v | (b[at + i] << (8 * i))
+  end
+  return v
