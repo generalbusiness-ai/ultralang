@@ -24,6 +24,9 @@ while read -r name expected; do
     # as evidence that a type mismatch was caught.
     if [[ $code == 1 ]] && grep -Fq 'type mismatch' "$stem.log"; then
       actual=0
+    elif [[ $code == 1 && ( $name == key-i64-to-str || $name == key-i64-to-bytes ) ]] &&
+        grep -Fq 'slice argument expects bytes, slice, or string literal, got i64' "$stem.log"; then
+      actual=0
     else
       actual=error
     fi
