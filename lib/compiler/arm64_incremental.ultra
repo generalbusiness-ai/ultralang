@@ -1,0 +1,337 @@
+// Relocatable, in-process code for the default macOS ARM64 profile.
+// Pass a disposable compiled environment. Like the ordinary emitter, this
+// function runs the range pass in place and fills the frame-size table.
+use ./arm64
+
+struct __NaBody
+  start: i64
+  locals: i64
+  reclaim: i64
+  ir: bytes
+  calls: vec
+end
+
+struct __NaFragment
+  frame: i64
+  packet: i64[]
+end
+
+struct __NaSnapshot
+  layout: bytes
+  bodies: Vec<__NaBody>
+  fragments: Vec<__NaFragment>
+end
+
+struct UltraArm64Cache
+  _snapshot: __NaSnapshot
+  reused: i64
+  lowered: i64
+end
+
+// Snapshots are immutable. A speculative candidate may share its parent's
+// packets but publishes its own snapshot only after successful signing.
+//@memory(stack 0)
+fn ultra_arm64_fork (base:UltraArm64Cache) -> UltraArm64Cache effects(read,write,alloc)
+  c = alloc UltraArm64Cache
+  if base != 0; c._snapshot = base._snapshot; end
+  return c
+end
+
+//@memory(stack 0)
+fn __nai_table (dst:bytes, v:vec) effects(read,write,alloc)
+  if v == 0; return __macho_u64_le dst (-1); end
+  __macho_u64_le dst v.len
+  if v.len; bytes_push dst (vec_as_ptr v) (v.len << 3); end
+  return 1
+end
+
+// Exact cross-function inputs to __na_emit_fn and __na_part_context.
+// The target profile is fixed. Keep data, ABI tables and layout together
+// so an offset or a runtime-state change invalidates all affected fixups.
+//@memory(stack 0)
+fn __nai_layout (u:UltraEnv, na:__UNative) -> bytes effects(read,write,alloc)
+  data:bytes = na.data
+  dst = bytes_new (256 + data.len + (u.fn_count * 80) + (u.const_count * 16) + (u.str_count * 8))
+  __macho_u64_le dst u.fn_count
+  __macho_u64_le dst u.reg_count
+  __macho_u64_le dst na.temp_artifact_cell_off
+  __macho_u64_le dst na.active_alloc_off
+  __macho_u64_le dst na.thread_tbl_off
+  __macho_u64_le dst na.hdr_sz
+  __macho_u64_le dst na.heapless_entry
+  __macho_u64_le dst na.uses_cb
+  __macho_u64_le dst na.uses_threads
+  __macho_u64_le dst na.uses_ffi
+  __macho_u64_le dst na.stdout_off
+  __macho_u64_le dst na.stdout_cap
+  __macho_u64_le dst na.gpu_bundle_doff
+  __macho_u64_le dst na.gpu_bundle_len
+  __nai_table dst na.live
+  __nai_table dst na.const_doff
+  __nai_table dst na.str_doff
+  __nai_table dst u.const_len
+  __nai_table dst u.fn_arity
+  __nai_table dst u.fn_ret_kind
+  __nai_table dst u.fn_effects
+  __nai_table dst u.fn_param_off
+  __nai_table dst u.fn_param_kind
+  __nai_table dst u.fn_tbaa_unsafe
+  if data.len; bytes_push dst (bytes_as_ptr data) data.len; end
+  return dst
+end
+
+// Jump operands name absolute IR positions. Compare the origin too.
+// Include dead bodies because the stack escape proof may follow calls
+// beyond the range of functions selected by target-specific DCE.
+//@memory(stack 0)
+fn __nai_body (u:UltraEnv, f, prior:__NaBody) -> __NaBody effects(read,write,alloc)
+  cv:vec = u.code
+  starts:vec = u.fn_pc
+  ends:vec = u.fn_end_pc
+  locals:vec = u.fn_locals
+  start = starts[f]
+  n = (ends[f] - start) << 3
+  p = (vec_as_ptr cv) + (start << 3)
+  reclaim = ultra_fn_reclaims_heap u f
+  if prior != 0 && prior.start == start && prior.locals == locals[f] && prior.reclaim == reclaim && prior.ir.len == n
+    if n == 0 || (mem_eq p (bytes_as_ptr prior.ir) n) != 0; return prior; end
+  end
+  body = alloc __NaBody
+  body.start = start
+  body.locals = locals[f]
+  body.reclaim = reclaim
+  body.ir = bytes_new (max 8 n)
+  if n; bytes_push body.ir p n; end
+  body.calls = vec_new 4
+  pc = start
+  while pc < ends[f]
+    if cv[pc] == 29 || cv[pc] == 100
+      callee = cv[pc + 2]
+      if callee >= 0 && callee < u.fn_count; vec_push body.calls callee; end
+    end
+    pc += 4
+  end
+  return body
+end
+
+// A change to a callee can alter its caller's stack-array placement.
+// Propagate through cycles before assigning any native job.
+//@memory(stack 0)
+fn __nai_misses (u:UltraEnv, prior:__NaSnapshot, next:__NaSnapshot) -> vec effects(read,write,alloc)
+  dirty = vec_new u.fn_count
+  pending = vec_new u.fn_count
+  edges = 0
+  for f in 0..u.fn_count
+    old:__NaBody = 0
+    if prior != 0; old = prior.bodies[f]; end
+    body = __nai_body u f old
+    vec_push next.bodies body
+    vec_push dirty (body != old)
+    if prior != 0 && body != old; vec_push pending f; end
+    edges += body.calls.len
+  end
+  if pending.len == 0 || edges == 0; return dirty; end
+
+  // Use one-based edge indices with zero terminating each adjacency list.
+  // Even for a long call chain each edge is traversed at most once.
+  head = array i64 u.fn_count
+  caller = array i64 (edges + 1)
+  link = array i64 (edges + 1)
+  edge = 0
+  for f in 0..u.fn_count
+    body:__NaBody = next.bodies[f]
+    for callee in body.calls
+      edge += 1
+      caller[edge] = f
+      link[edge] = head[callee]
+      head[callee] = edge
+    end
+  end
+  while pending.len
+    fn_id = vec_pop pending
+    i = head[fn_id]
+    while i
+      f = caller[i]
+      if !dirty[f]
+        dirty[f] = 1
+        vec_push pending f
+      end
+      i = link[i]
+    end
+  end
+  return dirty
+end
+
+// The five groups and their column order match __na_link_part. Lowering
+// concatenates functions in ID order, so each group needs only one cursor.
+struct __NaGroup
+  offsets: vec
+  targets: vec
+  extra: vec
+  first: i64
+  limit: i64
+end
+
+//@memory(stack 0)
+fn __nai_group (positions:vec, targets:vec, extra:vec) -> __NaGroup effects(read,write,alloc)
+  group = alloc __NaGroup
+  group.offsets = positions
+  group.targets = targets
+  group.extra = extra
+  return group
+end
+
+//@memory(stack 0)
+fn __nai_groups (na:__UNative) -> Vec<__NaGroup> effects(read,write,alloc)
+  groups = vec_new<__NaGroup> 5
+  vec_push groups (__nai_group na.bl_off na.bl_fid 0)
+  vec_push groups (__nai_group na.data_fix_off na.data_fix_rd na.data_fix_doff)
+  vec_push groups (__nai_group na.fn_addr_fix_off na.fn_addr_fix_rd na.fn_addr_fix_fid)
+  vec_push groups (__nai_group na.got_fix_off na.got_fix_rd na.got_fix_slot)
+  vec_push groups (__nai_group na.probe_offs na.probe_sids na.probe_argcs)
+  return groups
+end
+
+//@memory(stack 0)
+fn __nai_column (dst:i64[], at, group:__NaGroup, src:vec, base) effects(read,write)
+  dst[at] = group.limit - group.first
+  at += 1
+  for i in group.first..group.limit
+    dst[at] = src[i] - base
+    at += 1
+  end
+  return at
+end
+
+// Copy unresolved bytes and make only location columns function-relative.
+// No pointer into an emitter, the previous input, or worker storage escapes.
+//@memory(stack 0)
+fn __nai_capture (code:bytes, groups:Vec<__NaGroup>, lo, hi, frame) -> __NaFragment effects(read,write,alloc)
+  if lo < 0 || hi <= lo || hi > code.len || frame < 0; return 0; end
+  after = 1 + ((hi - lo + 7) >> 3)
+  size = after
+  for g in groups
+    g.first = g.limit
+    while g.limit < g.offsets.len && g.offsets[g.limit] < hi
+      if g.offsets[g.limit] < lo; return 0; end
+      g.limit += 1
+    end
+    if g.targets.len != g.offsets.len || (g.extra != 0 && g.extra.len != g.offsets.len); return 0; end
+    size += (if g.extra == 0 then 2 else 3 end) * (1 + g.limit - g.first)
+  end
+  words = array i64 size
+  words[0] = hi - lo
+  mem_copy (words + 8) ((bytes_as_ptr code) + lo) (hi - lo)
+  at = after
+  for g in groups
+    at = __nai_column words at g g.offsets lo
+    at = __nai_column words at g g.targets 0
+    if g.extra != 0; at = __nai_column words at g g.extra 0; end
+  end
+  if at != size; return 0; end
+  fragment = alloc __NaFragment
+  fragment.packet = words
+  fragment.frame = frame
+  return fragment
+end
+
+//@memory(stack 0)
+fn __nai_lower (u:UltraEnv, na:__UNative, prior:__NaSnapshot, next:__NaSnapshot, lanes) effects(read,write,alloc,io,state,trap)
+  dirty = __nai_misses u prior next
+  live:vec = na.live
+  count = 0
+  for f in 0..u.fn_count
+    if live[f] == 0; dirty[f] = 0; end
+    count += dirty[f]
+  end
+  // A separate lowering sink excludes the entry code from retained packets.
+  // The ordinary emitter handles worker launch failures and ordered retries.
+  local = __na_part_context na
+  local.live = dirty
+  local.code = bytes_new 4096
+  __na_init_fixups local
+  if count > 0
+    if lanes > 1 && count > 1
+      if !(__na_parallel_functions u local (min count lanes)); return -1; end
+    elif !(__na_functions u local 0 u.fn_count)
+      return -1
+    end
+  end
+  positions:vec = local.fn_offs
+  code:bytes = local.code
+  groups = __nai_groups local
+  empty = alloc __NaFragment
+  for f in 0..u.fn_count
+    if !live[f]
+      vec_push next.fragments empty
+    elif !dirty[f]
+      vec_push next.fragments prior.fragments[f]
+    else
+      limit = f + 1
+      while limit < u.fn_count && !dirty[limit]; limit += 1; end
+      hi = if limit == u.fn_count then code.len else positions[limit] end
+      packet = __nai_capture code groups positions[f] hi (ultra_fn_frame_bytes u f)
+      if packet == 0; return -1; end
+      vec_push next.fragments packet
+    end
+  end
+  for g in groups
+    if g.limit != g.offsets.len; return -1; end
+  end
+
+  // Restore every frame and entry point. __na_finish_arm64 handles the
+  // runtime, final addresses, fresh source capsule and Mach-O signature.
+  part = alloc __NaPart
+  part.template = na
+  for f in 0..u.fn_count
+    if !live[f]; continue; end
+    packet:__NaFragment = next.fragments[f]
+    ultra_record_frame_bytes u f packet.frame
+    positions[f] = 0
+    part.first = f
+    part.limit = f + 1
+    part.block = packet.packet
+    __na_link_part part
+  end
+  return count
+end
+
+//@memory(stack 0)
+fn ultra_emit_arm64_incremental (u:UltraEnv, cache:UltraArm64Cache, lanes) -> bytes effects(read,write,alloc,io,state,trap)
+  if cache == 0 || u == 0 || lanes < 1; return 0; end
+  if (native_image_target) != 0 || u.fn_count < 200; lanes = 1; end
+  lanes = min lanes (min 16 (cpu_count))
+  na = __na_prepare_arm64 u 0 0 0 (TD_PROF_DEFAULT)
+  if na == 0; return 0; end
+  checked = u.verify_opt || u.verify_ir_cb != 0 || u.no_magic_div || (ultra_verify_regalloc_enabled u)
+  if checked; lanes = 1; end
+  if !(__na_range_jobs u na lanes 1); return 0; end
+  __na_start_arm64 u na 0
+  live:vec = na.live
+  total = 0
+  for f in 0..u.fn_count
+    if live[f]; total += 1; end
+  end
+  count = total
+  next:__NaSnapshot = 0
+  if checked
+    if !(__na_functions u na 0 u.fn_count); return 0; end
+  else
+    next = alloc __NaSnapshot
+    next.layout = __nai_layout u na
+    next.bodies = vec_new<__NaBody> u.fn_count
+    next.fragments = vec_new<__NaFragment> u.fn_count
+    prior = cache._snapshot
+    if prior != 0 && (prior.layout.len != next.layout.len || !(mem_eq (bytes_as_ptr prior.layout) (bytes_as_ptr next.layout) next.layout.len))
+      prior = 0
+    end
+    count = __nai_lower u na prior next lanes
+    if count < 0; return 0; end
+  end
+  image = __na_finish_arm64 u na 0
+  if image == 0 || image.len == 0; return 0; end
+  cache._snapshot = next
+  cache.lowered = count
+  cache.reused = total - count
+  return image
+end
