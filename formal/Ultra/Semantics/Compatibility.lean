@@ -319,6 +319,34 @@ inductive CarriesWord : Expr → Prop where
 theorem word_excluded {e} (h : CarriesWord e) : sentinel e = false := by
   induction h <;> simp_all [sentinel]
 
+/-- At an explicitly typed destination a legacy unknown contributes no
+    proof that the value is an integer. It also cannot cancel evidence
+    from any other arm. Untyped variable rebinding is outside this rule. -/
+inductive Arm where
+  | zero
+  | unknown
+  | number
+  deriving DecidableEq
+
+def typedJoin : Arm → Arm → Arm
+  | .number, _ | _, .number => .number
+  | .unknown, _ | _, .unknown => .unknown
+  | .zero, .zero => .zero
+
+theorem typedJoin_assoc (a b c : Arm) :
+    typedJoin (typedJoin a b) c = typedJoin a (typedJoin b c) := by
+  cases a <;> cases b <;> cases c <;> rfl
+
+theorem typedJoin_number_iff (arms : List Arm) :
+    arms.foldr typedJoin .zero = .number ↔ Arm.number ∈ arms := by
+  induction arms with
+  | nil => simp
+  | cons a rest ih =>
+    have step (x y : Arm) :
+        typedJoin x y = .number ↔ x = .number ∨ y = .number := by
+      cases x <;> cases y <;> simp [typedJoin]
+    simp [step, ih, eq_comm]
+
 end WordExpr
 
 end Ultra.Semantics.Compatibility
