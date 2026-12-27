@@ -73,14 +73,14 @@ end
 fn McpConn.new (server:Mcp) -> McpConn effects(alloc)
   conn = alloc McpConn
   conn.server = server
-  conn.out = bytes_new
+  conn.streams = McpStreams.new
+  conn.out = bytes_with_alloc conn.streams.storage 256
   conn.line = bytes_new
   conn.rev = -1
   conn.able = Json.none
   conn.todo = vec_new
   conn.replies = vec_new
   conn.watches = vec_new
-  conn.streams = McpStreams.new
   conn.seen = server.change
   return conn
 
@@ -89,15 +89,42 @@ fn McpConn.feed<T> (self, v:T) effects(io)
   self.take (fmt "{v}")
 
 fn McpConn.take (self, text:bytes) effects(io)
+  if !text.len; return; end
   from = 0
   for i in 0..text.len
     if text[i] != '\n'; continue; end
     bytes_push self.line text[from..i]
     from = i + 1
-    self.message self.line
-    self.line = bytes_new
+    if _event_line self
+      bytes_clear self.line
+      self.flush
+    else
+      self.message self.line
+      self.line = bytes_new
+    end
   end
   bytes_push self.line text[from..]
+
+// A stdio event request is fully answered by the library. Parse and
+// answer it in the same reusable area. Anything a tool can retain, a
+// batch, or a request behind another call takes the ordinary queue.
+fn _event_line (conn:McpConn) effects(io)
+  if conn.pipe == 0 || !conn.server.events.len || conn.call != 0 || conn.todo.len; return 0; end
+  // Only a hint to avoid parsing most non-event calls twice. Escaped
+  // spellings still reach the normal dispatcher.
+  if (mem_find conn.line "events/") < 0; return 0; end
+  prev = alloc_set conn.streams.work
+  defer alloc_set prev
+  mark = arena_mark conn.streams.room
+  defer arena_reset_to conn.streams.room mark
+  m = Json.parse conn.line
+  if m.kind != JsonKind.Object || m.get("method").kind != JsonKind.Text; return 0; end
+  if !(_event_method m.get("method").text); return 0; end
+  _ = _take conn m
+  return 1
+
+fn _event_method (name:bytes) effects(read)
+  return name is "events/list" | "events/stream" | "events/poll" | "events/subscribe" | "events/unsubscribe"
 
 // One message, or a list of them. Cancellations, answers and `ping` count at once, also while a call is running; the rest waits for `calls`.
 fn McpConn.message (self, text:bytes) effects(io)
@@ -214,13 +241,7 @@ fn _answer (c:McpCall, method:bytes) -> McpCall effects(io)
     for w in conn.watches
       if w.id != 0 && w.id == key; return _refused c (-32600) (fmt "Request ID already active") 0; end
     end
-    if modern && s.events.len
-      match method
-        "events/list" | "events/stream" | "events/poll" | "events/subscribe" | "events/unsubscribe" =>
-          return _events_reply c method key
-        _ => 0
-      end
-    end
+    if modern && s.events.len && (_event_method method); return _events_reply c method key; end
   end
   match method
     "server/discover" if modern =>

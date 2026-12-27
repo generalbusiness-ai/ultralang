@@ -27,6 +27,8 @@ There are eight reusable stream slots per connection, independent of ordinary re
 
 The first implementation has a fixed catalogue, stdio push and stateless polling. It does not advertise webhook delivery or changes to the event list. A webhook service would also need authenticated principals, verified endpoints and durable delivery policies. Revisit the wire format when the [reference schema](https://github.com/modelcontextprotocol/ext-events/blob/537c03d0815f422ce2b347651185164d53abbd32/schema/beta/schema.json) changes.
 
+A single event request on an idle stdio connection can be parsed, answered and released together. Use the same work area for its JSON envelope. Copy the answer to a connection-owned output buffer before releasing the parse. Batches, tool calls and input behind a queued request keep the usual ordering and storage. In particular, a poll behind a tool must see that tool's effects. Embedded hosts retain ownership of their frame storage.
+
 Read pending input between streamed records so cancellation can stop a long replay. The same read can queue a tool call or reach EOF. Return to the main loop in either case before sleeping for another heartbeat. On Linux, epoll declines regular files. A server with a timer must read redirected input directly when the poll set rejects it.
 
 ## Verification

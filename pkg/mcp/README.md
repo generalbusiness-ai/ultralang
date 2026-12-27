@@ -126,4 +126,4 @@ println conn.out
 
 One program speaks every revision: 2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25 and 2026-07-28. Each client gets what its revision knows. [RFD 0070](../../docs/rfds/RFD0070-mcp-servers.md) has the design and what comes next: HTTP and authorization.
 
-A call costs about 5 µs and 10 KB of memory, which the program gives back when it ends.
+A call costs about 5 µs and 10 KB of memory, which the program gives back when it ends. Standalone Events requests on an idle stdio connection reuse the event work area. Queued calls, batches and work that exceeds the 2 MiB area use ordinary memory.
