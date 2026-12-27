@@ -6,6 +6,7 @@ How long does a verified change take? Use the [application report](https://ultra
 |---|---|---|
 | How quickly can I build an app or run a test? | Native CLI on the compiler, Studio, UltraJQ, UltraRedis and Engine | [Plan and host](results/manifest.json) |
 | What happens as builds overlap? | 194 artifacts, 1/4/10/20 parallel jobs | [Targets](fleet/targets.json) · [Raw builds](results/fleet.jsonl) |
+| Which parts of a native edit can be reused? | Matched fresh and retained builds with serial and parallel verification | [Method](incremental/) · [Raw records](results/incremental/) |
 | What does preserving state save? | Compiler rule replacement and Studio timeline edit with replay, rejection and undo | [Method](evolution/) · [Raw samples](results/samples.jsonl) |
 | Does Undo still work after 100 attempts? | 100 paired sessions, with 80 accepted updates and 20 rejections in each | [Method](continuity/) · [Swap](results/retain-swap.jsonl) · [Replay](results/restart-replay.jsonl) |
 | How fast are the tools? | Identical queries and exact stdout for UltraJQ, jq and Blood's bjq | [Input generator](lab/main.ultra) |
@@ -44,7 +45,9 @@ For a single group, use `bash bench/run.sh "$OUT/application" correctness` with 
 
 To repeat the checker comparison, build and verify a second CLI at `0d120354403f7b3a236558c2ebe000d5bfb9c0dc`. Set `BENCH_BASELINE` to its absolute path and `BENCH_BASELINE_REV` to its source commit. The next revision, `ac87d9c4`, differs only in `lib/std/checker.ultra`. The two programs take turns going first and must prove exactly 269,280 states exhaustively. Omit both variables for a single-toolchain run.
 
-The [collection notes](results/README.md) give the timing windows, host load and source revisions. See [the first fleet record](results/fleet.jsonl) and [the application manifest](results/manifest.json) for binary digests. Their observation windows do not overlap. The earlier matrix also predates streaming validation of artifact digests. Digest checks are outside the timed region. Treat the results as two workloads, with no direct speedup comparison between the two source revisions.
+The [collection notes](results/README.md) give the timing windows, host load and source revisions. See [the first fleet record](results/fleet.jsonl), [the application manifest](results/manifest.json) and [the incremental build manifest](results/incremental/manifest.json) for binary digests. The observation windows do not overlap. The earlier matrix also predates streaming validation of artifact digests. Digest checks are outside the timed region. Compare matched methods within each workload. Timings from different revisions or timer boundaries do not isolate a change.
+
+To measure the compiler and Studio edits on their own, use `bash bench/incremental/run.sh "$OUT/edits"`. To verify only the published incremental data, use `bash bench/incremental/replay.sh "$OUT/edits-replay"`. [RFD 0077](../docs/rfds/RFD0077-parallel-incremental-compilation.md) describes what triggers a fresh compile or search.
 
 ## Publish
 

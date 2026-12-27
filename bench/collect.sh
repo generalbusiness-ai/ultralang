@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Collect every timing on the same checkout without overlapping the two runs.
+# Collect every timing on the same checkout, one workload at a time.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${ULTRA:?verified CLI}" "${ULTRA_ULTRAC:?verified S3}" "${JQ:?absolute path to jq}"
@@ -16,12 +16,16 @@ mkdir "$BENCH_WORK"
 [[ "$(git rev-parse HEAD)" == "$rev" && -z "$(git status --porcelain)" ]]
 bash bench/run.sh "$root/application" full
 [[ "$(git rev-parse HEAD)" == "$rev" && -z "$(git status --porcelain)" ]]
+bash bench/incremental/run.sh "$root/incremental"
+[[ "$(git rev-parse HEAD)" == "$rev" && -z "$(git status --porcelain)" ]]
 
 # Stage validated data separately, leaving the repository and old runs untouched.
 mkdir "$root/results"
 cp "$BENCH_WORK/run/results.jsonl" "$root/results/fleet.jsonl"
 cp "$root/application/"{samples.jsonl,manifest.json,retain-swap.jsonl,restart-replay.jsonl} "$root/results/"
 cp -R bench/results/agents "$root/results/agents"
+mkdir "$root/results/incremental"
+cp "$root/incremental/"{manifest.json,compiler.jsonl,studio.jsonl,report.json} "$root/results/incremental/"
 BENCH_RESULTS="$root/results" bash bench/replay.sh "$root/render" --render
 cp "$root/render/current.json" "$root/results/current.json"
 echo "Review $root/results and $root/render before publishing."

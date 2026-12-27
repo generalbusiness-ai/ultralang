@@ -19,7 +19,11 @@ native "$work/fleet-report" "$r/fleet.jsonl" > "$work/fleet.json"
 build bench/agents/main.ultra "$work/agents"
 native "$work/agents" tasks > "$work/tasks.json"
 cmp "$work/tasks.json" "$r/agents/tasks.json"
-native "$work/report" "$r/manifest.json" "$r/samples.jsonl" --fleet "$work/fleet.json" --history "$r/retain-swap.jsonl" "$r/restart-replay.jsonl" --validation "$r/agents" "$r/agents/"{ultra,go}/session.jsonl > "$work/current.json"
+bash bench/incremental/replay.sh "$work/incremental" "$r/incremental"
+native "$work/report" "$r/manifest.json" "$r/samples.jsonl" --fleet "$work/fleet.json" \
+  --incremental "$r/incremental/manifest.json" "$work/incremental/report.json" \
+  --history "$r/retain-swap.jsonl" "$r/restart-replay.jsonl" \
+  --validation "$r/agents" "$r/agents/"{ultra,go}/session.jsonl > "$work/current.json"
 site=sites/ultra.leostera.dev
 build "$site/src/bench_gen.ultra" "$work/bench-gen"
 native "$work/bench-gen" "$work/benchmark.html" "$site/metrics.json" "$work/current.json"
