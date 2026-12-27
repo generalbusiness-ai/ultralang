@@ -6,3 +6,4 @@ import Ultra.Semantics.Live
 import Ultra.Semantics.Continuation
 import Ultra.Semantics.Redis
 import Ultra.Semantics.Stock
+import Ultra.Semantics.Contracts

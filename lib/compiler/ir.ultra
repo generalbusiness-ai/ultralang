@@ -10,6 +10,16 @@ use std/scratch
 use std/quotes
 use std/removed_words
 
+// A function's ordinal, module number and emitted name can all change across
+// an edit. Keep the loader path and the exact declared spelling for a swap.
+struct LiveNames
+  modules: vec
+  paths: bytes
+  offsets: vec
+  lengths: vec
+  prefixes: vec
+end
+
 struct UltraEnv
   code: i64
   fn_map: i64
@@ -113,6 +123,8 @@ struct UltraEnv
   fn_reclaim_attr: i64
   memory: Vec<MemoryContract>
   prev_memory: Vec<MemoryContract>
+  live_names: LiveNames
+  prev_live_names: LiveNames
   prev_fn_reclaim_attr: i64
   reclaim_attr_count: i64
   prev_reclaim_attr_count: i64
@@ -336,6 +348,7 @@ struct __UComp
   fn_reclaim_attr: i64
   memory: Vec<MemoryContract>
   memory_names: map
+  fn_prefixes: vec
   defer_tokens: __UAside
   header_params: map
   memory_at: i64
@@ -20651,17 +20664,49 @@ fn __u_check_tx_guards (c:__UComp, status) effects(read,write,alloc)
   end
   return 0
 
-// Old programs carry no table. Compare before installing code so even a
-// failed update after an earlier successful swap leaves rollback available.
+// Resolve a module once per swap, including when imports change order.
+// A duplicate path cannot serve as a stable identity.
+fn __u_live_modules (old:LiveNames, c:__UComp) -> vec effects(read,write,alloc)
+  ids = map_new
+  paths:bytes = c.mod_paths; offsets:vec = c.mod_path_off; lengths:vec = c.mod_path_len
+  for i in 1..lengths.len
+    if lengths[i] == 0; continue; end
+    p = paths.ptr + offsets[i]
+    id = if (map_has ids p lengths[i]) != 0 then -1 else i end
+    map_set_i64 ids p lengths[i] id
+  end
+  result = vec_new 16
+  vec_push result 0
+  for i in 1..old.lengths.len
+    p = old.paths.ptr + old.offsets[i]
+    vec_push result (map_get_i64 ids p old.lengths[i] (-1))
+  end
+  return result
+
+// Compare before installing code so a failed update leaves rollback available.
+// Only source declarations are in the symbol table. A missing declaration
+// cannot discharge an existing memory obligation.
 fn __u_memory_compat (u:UltraEnv, c:__UComp) effects(read,write,alloc)
-  if c.memory == 0 && u.memory == 0; return 1; end
+  if u.fn_count == 0 || (c.memory == 0 && u.memory == 0); return 1; end
+  symbols = u.live_names
+  modules = __u_live_modules symbols c
   names:bytes = u.fn_names
   offsets:vec = u.fn_name_off
   lengths:vec = u.fn_name_len
   for f in 0..u.fn_count
-    p = (bytes_as_ptr names) + offsets[f]
-    n = lengths[f]
-    next = map_get_i64 c.fn_map p n (-1)
+    prefix = symbols.prefixes
+    skip = if prefix != 0 && f < prefix.len then prefix[f] else 0 end
+    p = names.ptr + offsets[f] + skip
+    n = lengths[f] - skip
+    mid = modules[symbols.modules[f]]
+    next = -1
+    if mid > 0
+      key = __u_mod_key c mid p n
+      next = map_get_i64 c.fn_map key.ptr key.len (-1)
+    elif mid == 0
+      next = map_get_i64 c.fn_map p n (-1)
+      if next >= 0 && (vec_get c.fn_mod next) != 0; next = -1; end
+    end
     old = memory_contract u.memory f
     if (memory_compatible old (memory_contract c.memory next)) == 0
       bytes_clear u.err_buf
@@ -22198,6 +22243,11 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       end
       bytes_push fb fnp fnl
       vec_push fl (fb.len - fn_no_s)
+      if need_fn_mangle != 0
+        if c.fn_prefixes == 0; c.fn_prefixes = vec_new 32; end
+        while c.fn_prefixes.len < fid; vec_push c.fn_prefixes 0; end
+        vec_push c.fn_prefixes (fb.len - fn_no_s - fnl)
+      end
       vec_push fpc 0
       vec_push fepc 0
       vec_push fa arity
@@ -26101,6 +26151,7 @@ fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap
     u.prev_fn_is_kernel = u.fn_is_kernel
     u.prev_fn_isr_vec = u.fn_isr_vec
     u.prev_memory = u.memory
+    u.prev_live_names = u.live_names
     u.prev_fn_reclaim_attr = u.fn_reclaim_attr
     u.prev_reclaim_attr_count = u.reclaim_attr_count
     u.prev_struct_layout_buf = u.struct_layout_buf
@@ -26167,6 +26218,13 @@ fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap
   u.fn_is_kernel = c.fn_is_kernel
   u.fn_isr_vec = c.fn_isr_vec
   u.memory = c.memory
+  live_names = alloc LiveNames
+  live_names.modules = c.fn_mod
+  live_names.paths = c.mod_paths
+  live_names.offsets = c.mod_path_off
+  live_names.lengths = c.mod_path_len
+  live_names.prefixes = c.fn_prefixes
+  u.live_names = live_names
   u.fn_reclaim_attr = c.fn_reclaim_attr
   u.reclaim_attr_count = c.reclaim_attr_count
   u.fn_param_off = c.fn_param_off
@@ -26416,6 +26474,7 @@ fn ultra_rollback (u:UltraEnv) effects(read,write)
   u.fn_is_kernel = u.prev_fn_is_kernel
   u.fn_isr_vec = u.prev_fn_isr_vec
   u.memory = u.prev_memory
+  u.live_names = u.prev_live_names
   u.fn_reclaim_attr = u.prev_fn_reclaim_attr
   u.reclaim_attr_count = u.prev_reclaim_attr_count
   u.reclaim_cache = 0
