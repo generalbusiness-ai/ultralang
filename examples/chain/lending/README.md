@@ -63,7 +63,7 @@ It then tests a more useful condition, which is that a member who is over the li
 can never get further over it. The search tries every combination of rule and bookings
 that it can reach, 183 in total, and the condition always holds.
 
-[RFD0074](../../../docs/rfds/RFD0074-search-from-any-state.md#finding-the-right-claim)
+[RFD0075](../../../docs/rfds/RFD0075-search-from-any-state.md#finding-the-right-claim)
 explains why the first condition was the wrong one to test.
 
 ## Build the web page
@@ -139,5 +139,5 @@ stop counting towards the limit. Saved copies are unsigned, so if you receive on
 somebody else, compare its receipt with one that you trust. The example also relies on
 the authors of rules to write them honestly, and to make sure that they finish.
 
-[RFD0073](../../../docs/rfds/RFD0073-recorded-decisions-and-rule-changes.md) describes rules and chains, and
-[RFD0074](../../../docs/rfds/RFD0074-search-from-any-state.md) describes searches.
+[RFD0074](../../../docs/rfds/RFD0074-recorded-decisions-and-rule-changes.md) describes rules and chains, and
+[RFD0075](../../../docs/rfds/RFD0075-search-from-any-state.md) describes searches.

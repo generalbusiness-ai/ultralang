@@ -7,7 +7,7 @@ avatar. Both use the same observations and actor mailboxes.
 - [Office hours](../../examples/officehours/) is a small stdio server.
 - [The print workshop](../../examples/workshop/) pairs a terminal with MCP or two MCP clients with each other.
 - [The lookout](../../examples/wolves/) runs a keeper between frames to update two live creatures.
-- [RFD0075](../../docs/rfds/RFD0075-avatars-as-the-interface.md) explains the ownership model and trade-offs.
+- [RFD0076](../../docs/rfds/RFD0076-avatars-as-the-interface.md) explains the ownership model and trade-offs.
 
 A person or program controls an object in a room. That object is their
 avatar. It wears parts. A part can offer actions, give notices a personal

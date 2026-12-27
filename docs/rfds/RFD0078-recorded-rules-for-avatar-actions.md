@@ -1,23 +1,23 @@
-# RFD0077 - Recorded rules for actions that others rely on
+# RFD0078 - Recorded rules for actions that others rely on
 
 - Feature Name — none yet. This RFD combines three existing libraries.
 - Status — Experiment, with two examples: [`examples/press`](../../examples/press/) and
   [`examples/lookout`](../../examples/lookout/)
 - Start Date — 2026-12-27
-- Builds on — [RFD0073](RFD0073-recorded-decisions-and-rule-changes.md) (recorded decisions),
-  [RFD0074](RFD0074-search-from-any-state.md) (search),
-  [RFD0075](RFD0075-avatars-as-the-interface.md) (avatars),
-  [RFD0076](RFD0076-inheritance-for-actor-behavior.md) (inheritance)
+- Builds on — [RFD0074](RFD0074-recorded-decisions-and-rule-changes.md) (recorded decisions),
+  [RFD0075](RFD0075-search-from-any-state.md) (search),
+  [RFD0076](RFD0076-avatars-as-the-interface.md) (avatars),
+  [RFD0077](RFD0077-inheritance-for-actor-behavior.md) (inheritance)
 
 ## Summary
 
-In an avatar world (RFD0075), an object checks who is asking and then decides what to
+In an avatar world (RFD0076), an object checks who is asking and then decides what to
 do. That is enough for most actions. Some decisions matter for longer. A client that has
 lost the reply needs to know whether its request was carried out, and a person who was
 promised something needs that promise to survive a change to the object's rules.
 
 This RFD proposes that an object makes such decisions with a rule from the `chain`
-library (RFD0073), which records each accepted request and gives the caller a receipt.
+library (RFD0074), which records each accepted request and gives the caller a receipt.
 The avatar library continues to decide which actions are visible, and most objects need
 no rule. Two examples test the idea: a printing press, whose rules can be changed while
 an approval is outstanding, and a keeper of wolves, whose visitors can safely repeat a
@@ -28,7 +28,7 @@ them. The avatar library itself is unchanged.
 
 ## The problem
 
-RFD0075 leaves three questions open:
+RFD0076 leaves three questions open:
 
 - **Did my request take effect?** Scout asks the keeper to let four ticks pass, and the
   connection drops before the reply arrives. If Scout asks again and the first request
@@ -68,7 +68,7 @@ We suggest using a rule if someone else relies on the decision after it has been
 | Press | May this author print this edition? | Yes. An approval has to remain valid, and a print must happen once. |
 | Keeper | Is this a new request to wait, or a repeated one? | Yes, if clients can lose replies. |
 | Model with several authors | Was this edit made to the version that the author saw? | Probably. This is the next experiment that we suggest. |
-| Creature | How does it react to an event? | No. The behavior tables of RFD0076 are faster, and nobody needs a receipt for each reaction. |
+| Creature | How does it react to an event? | No. The behavior tables of RFD0077 are faster, and nobody needs a receipt for each reaction. |
 | Room, menu, reading of notices | What can be seen, and how is it shown? | No. This can be worked out again at any time. |
 
 Copying a part gives the new owner a fresh state. The receipts and promises of the
@@ -89,7 +89,7 @@ therefore compare the two directly.
 
 Suppose that somebody finds it tedious to ask for a new approval after every correction,
 and proposes that an approval should survive an edit by the same author. The search from
-RFD0074 looks for a sequence of requests that prints something nobody approved. Starting
+RFD0075 looks for a sequence of requests that prints something nobody approved. Starting
 from an empty press, it finds four steps:
 
 ```text
@@ -150,7 +150,7 @@ twice on purpose produces two numbers.
 
 ### What the keeper has to remember
 
-RFD0076 explains that the time of a change matters. This is Ash at tick nine, after the
+RFD0077 explains that the time of a change matters. This is Ash at tick nine, after the
 same change made at two different times:
 
 | Recovery shortened at | Ash at tick nine |
@@ -212,7 +212,7 @@ changes what the press promises to its authors, and is recorded as a change of r
 1. **Let the press in the workshop use the rule directly.** The avatar verb would
    translate its arguments into a request and show the result. This needs a part that
    can hold the state of a rule, and a request number in the MCP call.
-2. **Let several members edit one creature model.** Each edit to a model from RFD0076
+2. **Let several members edit one creature model.** Each edit to a model from RFD0077
    becomes a request that names the version its author was looking at. The rule compiles
    the edited model and refuses it with a reason if it contains unknown states or a
    state without a way out. Two authors then can't overwrite each other by accident,

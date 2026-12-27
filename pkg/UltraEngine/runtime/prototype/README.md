@@ -104,7 +104,7 @@ storage. Switching to a new part or setting layout can allocate during
 `adopt`. Retire an arena only after every reader has released its contents.
 The [tests](tests.ultra) include a two-arena handoff.
 
-[RFD0076](../../../../docs/rfds/RFD0076-inheritance-for-actor-behavior.md) explains
+[RFD0077](../../../../docs/rfds/RFD0077-inheritance-for-actor-behavior.md) explains
 why an edition also carries rules hidden by more specific ones.
 The [benchmark](../../../../bench/engine/prototype/) checks that the
 compiled form agrees with direct lookup.

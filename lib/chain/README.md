@@ -5,7 +5,7 @@ write each decision as an ordinary Ultra function, called a **rule**. The librar
 runs the rule, records each request that it accepts, and can run the recorded
 requests again later to check them.
 
-This page is a reference for the calls. [RFD0073](../../docs/rfds/RFD0073-recorded-decisions-and-rule-changes.md)
+This page is a reference for the calls. [RFD0074](../../docs/rfds/RFD0074-recorded-decisions-and-rule-changes.md)
 explains the design and defines the terms, and the
 [lease](../../examples/chain/lease/) is the smallest complete example.
 
@@ -21,7 +21,7 @@ without the rest.
 | `chain/record` | Building a new entry, and reading saved entries. |
 | `chain/owner` | Recognizing repeated requests, adding entries to a chain, and restoring or checking a saved chain. It works with rules that are run outside Ultra. |
 | `chain` | Everything above, plus calls that submit or replay a request in one step using rules written in Ultra. |
-| [`study`](../study/) | [Searching](../../docs/rfds/RFD0074-search-from-any-state.md) the requests that could follow, using the same rules. |
+| [`study`](../study/) | [Searching](../../docs/rfds/RFD0075-search-from-any-state.md) the requests that could follow, using the same rules. |
 
 Because a rule is an ordinary function, there are several ways to call it:
 

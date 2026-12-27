@@ -87,16 +87,16 @@ Work is distributed across OS threads through 128-byte cache-line-isolated work-
 
 Suppose that a client has been given a lease until tick 10, and you then shorten the length of a lease to five ticks. Both versions of the program pass `ultra check`. The new version can still give the same lease to another client at tick 5, because it doesn't know that the first client was promised ten ticks.
 
-The [`chain`](docs/rfds/RFD0073-recorded-decisions-and-rule-changes.md) and [`study`](docs/rfds/RFD0074-search-from-any-state.md) libraries help with changes like this one. You write each decision as an ordinary function of your own type, with one case for each version. The library records every accepted request and identifies the version of the function that decided it, so that anyone can replay the history and check it. Before a new version takes over, it is tried on the state that it would inherit. You can also search for problems starting from any state, including the one that a running program is in now.
+The [`chain`](docs/rfds/RFD0074-recorded-decisions-and-rule-changes.md) and [`study`](docs/rfds/RFD0075-search-from-any-state.md) libraries help with changes like this one. You write each decision as an ordinary function of your own type, with one case for each version. The library records every accepted request and identifies the version of the function that decided it, so that anyone can replay the history and check it. Before a new version takes over, it is tried on the state that it would inherit. You can also search for problems starting from any state, including the one that a running program is in now.
 
 Everything runs in one process today. The participants communicate only through data that could be sent between machines, so people, agents and services can each try out changes and check the history for themselves. The [examples](examples/chain/) include a lease, a loan that involves two services, and a tool library whose members can change its booking rules.
 
-### Which actors need a rule?
+### Recorded rules for actions that others rely on
 
 The [press](examples/press/) checks that an editor can change the maximum
 line length while preserving an existing approval. The [lookout](examples/lookout/)
 shows why a retry should leave the wolves' clocks alone. The
-[design note](docs/rfds/RFD0077-recorded-rules-for-avatar-actions.md) explains
+[design note](docs/rfds/RFD0078-recorded-rules-for-avatar-actions.md) explains
 where the avatar, the chain owner and the engine each make a decision.
 
 ### Live schema evolution and self-describing binaries
