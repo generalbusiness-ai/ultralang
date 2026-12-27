@@ -45,12 +45,12 @@ fn _capture_scene (s:Workspace, count, dest:str) effects(io,trap)
 
 // Batch operations use the same editor, device and project format as
 // the native window. Flags apply in order, e.g. --frame 80 --png X.
-fn _run (s:Workspace, headless) effects(io,state,trap)
+fn _run (s:Workspace, headless, args:Vec<str>) effects(io,state,trap)
   i = 0
   limit = 0
-  while i < arg_count
-    more = i+1 < arg_count
-    match arg i
+  while i < args.len
+    more = i+1 < args.len
+    match args[i]
       "--circuit" => workspace_replace s ACT_CIRCUIT
       "--atlas" =>
         document_atlas s.doc
@@ -68,26 +68,18 @@ fn _run (s:Workspace, headless) effects(io,state,trap)
           return 2
         end
       "--fps" | "--shutter" | "--aperture" | "--focus" if more =>
-        key:str = arg i
+        key = args[i]
         i += 1
-        raw:str = arg i
-        if !raw.len || raw.len > 5; return 2; end
-        for k in 0..raw.len
-          if raw[k] < 48 || raw[k] > 57; return 2; end
-        end
-        n = parse_i64 (arg_ptr i) (arg_len i)
-        if key == "--fps"
-          if !(movie_valid_rate n); return 2; end
-          s.view.camera.fps = n
-        elif key == "--shutter"
-          if n > 360; return 2; end
-          s.view.shutter = n
-        elif key == "--aperture"
-          if n > 32000; return 2; end
-          s.view.camera.aperture = n
-        else
-          if n > 50000; return 2; end
-          s.view.camera.focus = n
+        match studio_number args[i] 5 0 50000
+          Err(reason) => println "{key} {reason}"; return 2
+          Ok(n) =>
+            match key
+              "--fps" if movie_valid_rate n => s.view.camera.fps = n
+              "--shutter" if n <= 360 => s.view.shutter = n
+              "--aperture" if n <= 32000 => s.view.camera.aperture = n
+              "--focus" => s.view.camera.focus = n
+              _ => println "Invalid value for {key}."; return 2
+            end
         end
       "--meridian" => workspace_replace s ACT_DEMO
       "--layout" => workspace_action s ACT_LAYOUT
@@ -97,37 +89,39 @@ fn _run (s:Workspace, headless) effects(io,state,trap)
         if !(workspace_playtest s); return 1; end
       "--open" if more =>
         i += 1
-        if !(workspace_open s (arg i)); return 1; end
+        if !(workspace_open s args[i]); return 1; end
       "--frame" if more =>
         i += 1
-        value:str = arg i
-        if !value.len || value.len > 3; return 1; end
-        for k in 0..value.len
-          if value[k] < 48 || value[k] > 57; return 1; end
+        match studio_number args[i] 3 0 (STUDIO_FRAMES-1)
+          Ok(frame) => workspace_seek s frame
+          Err(reason) => println "--frame {reason}"; return 1
         end
-        frame = parse_i64 (arg_ptr i) (arg_len i)
-        if frame < 0 || frame >= STUDIO_FRAMES; return 1; end
-        workspace_seek s frame
       "--live-ms" if more =>
         i += 1
-        limit = max 10 (parse_i64 (arg_ptr i) (arg_len i))
-      "--capture" if i+2 < arg_count =>
+        match studio_live_ms args[i]
+          Ok(ms) => limit = max 10 ms
+          Err(reason) => println "--live-ms {reason}"; return 2
+        end
+      "--capture" if i+2 < args.len =>
         i += 2
-        count = parse_i64 (arg_ptr (i-1)) (arg_len (i-1))
-        if !(_capture_scene s count (arg i)); return 1; end
+        match studio_capture_count args[i-1] STUDIO_FRAMES
+          Ok(count) =>
+            if !(_capture_scene s count args[i]); return 1; end
+          Err(reason) => println "--capture {reason}"; return 1
+        end
       "--save" if more =>
         i += 1
-        if !(workspace_save s (arg i)); return 1; end
+        if !(workspace_save s args[i]); return 1; end
       "--screenshot" if more =>
         i += 1
         s.notice_until = 0
-        if !(workspace_draw s) || !(studio_png s.host (arg i)); return 1; end
+        if !(workspace_draw s) || !(studio_png s.host args[i]); return 1; end
       "--png" if more =>
         i += 1
-        if !(workspace_still s (arg i)); return 1; end
+        if !(workspace_still s args[i]); return 1; end
       "--movie" if more =>
         i += 1
-        if !(workspace_movie s (arg i)); return 1; end
+        if !(workspace_movie s args[i]); return 1; end
       "--retina" => s.render = 1
       _ =>
         println "Use --open PROJECT, --circuit, --save PROJECT, --frame N, --screenshot FILE, --png FILE or --movie FILE."
@@ -181,59 +175,140 @@ fn _projects (s:Workspace, action, limit) effects(io,state,trap)
   end
   return 0
 
-fn _dispatch (s:Workspace, headless) effects(io,state,trap)
-  if !arg_count; return _projects s 0 0; end
-  first:str = arg 0
-  if first == "--home"
-    if arg_count == 1; return _projects s 0 0; end
-    if arg_count == 3
-      option:str = arg 1
-      if option != "--screenshot"; return 2; end
-      if !(home_draw s) || !(studio_png s.host (arg 2)); return 1; end
-      return 0
+// Choose the editor before opening AppKit. Scene flags still execute in
+// order, so a batch may seek and export several different frames.
+enum _StudioLaunch
+  Projects(i64)
+  HomeScreenshot(str)
+  EditFilm(str)
+  Scene
+end
+
+fn _launch (args:Vec<str>) -> Result<_StudioLaunch, str> effects(alloc)
+  if !args.len; return Ok(_StudioLaunch.Projects(0)); end
+  match args[0]
+    "--home" =>
+      if args.len == 1; return Ok(_StudioLaunch.Projects(0)); end
+      if args.len == 3 && args[1] == "--screenshot" && args[2].len
+        return Ok(_StudioLaunch.HomeScreenshot(args[2]))
+      end
+      return Err("Use --home or --home --screenshot FILE.")
+    "--live-ms" if args.len <= 2 =>
+      if args.len == 1; return Err("Supply a duration after --live-ms."); end
+      match studio_live_ms args[1]
+        Ok(ms) => return Ok(_StudioLaunch.Projects(max 10 ms))
+        Err(_) => return Err("Supply --live-ms with 1 to 999999999 milliseconds.")
+      end
+    "--film" =>
+      if args.len < 2 || !args[1].len; return Err("Supply a project after --film."); end
+      return Ok(_StudioLaunch.EditFilm(args[1]))
+    _ => return Ok(_StudioLaunch.Scene)
+  end
+
+fn _dispatch (s:Workspace, headless, launch:_StudioLaunch, args:Vec<str>) effects(io,state,trap)
+  match launch
+    Projects(limit) => return _projects s 0 limit
+    HomeScreenshot(path) => return !(home_draw s) || !(studio_png s.host path)
+    EditFilm(path) =>
+      e = cut_load s path
+      if e == 0; println "Cannot open the film or its sound files."; return 1; end
+      result = film_batch e headless
+      cut_close e
+      if result == CUT_HOME; return _projects s 0 0; end
+      if result == CUT_OPEN; return _projects s HOME_FILM_OPEN 0; end
+      return result
+    Scene =>
+      s.view = viewport_create
+      if s.view == 0; println "Studio could not initialize the Metal viewport."; return 1; end
+      rc = _run s headless args
+      if s.quitting == 2; return _projects s 0 0; end
+      return rc
+  end
+
+fn _start (launch:_StudioLaunch, args:Vec<str>) effects(io,state,trap)
+  headless = 0
+  recording = 0
+  for item in args
+    match item
+      "--check" | "--capture" | "--png" | "--movie" | "--screenshot" | "--save" =>
+        headless = max 1 headless
+        if item == "--capture"; recording = 1; end
+      "--retina" => headless = 2
+      _ => continue
     end
-    return 2
   end
-  if first == "--live-ms" && arg_count == 2
-    return _projects s 0 (max 10 (parse_i64 (arg_ptr 1) (arg_len 1)))
-  end
-  if first == "--film" && arg_count >= 2
-    e = cut_load s (arg 1)
-    if e == 0; println "Cannot open the film or its sound files."; return 1; end
-    result = film_batch e headless
-    cut_close e
-    if result == CUT_HOME; return _projects s 0 0; end
-    if result == CUT_OPEN; return _projects s HOME_FILM_OPEN 0; end
-    return result
-  end
-  s.view = viewport_create
-  if s.view == 0; println "Studio could not initialize the Metal viewport."; return 1; end
-  rc = _run s headless
-  if s.quitting == 2; return _projects s 0 0; end
-  return rc
+  h = studio_host (if recording then 1920 else 1340 end) (if recording then 1080 else 820 end) headless
+  if h == 0; println "Studio needs macOS with AppKit and CoreText."; return 1; end
+  defer studio_close h
+  s = workspace_create h 0
+  status = _dispatch s headless launch args
+  if s.view != 0; viewport_close s.view; end
+  return status
 
 fn main () effects(io,state,trap)
   if arg_count >= 3 && (arg 0) == "--film" && (arg 2) == "--realtime"
     return realtime_project (arg 1) 3
   end
-  headless = 0
+  args = vec_new<str>
   for i in 0..arg_count
-    item:str = arg i
-    if item == "--check" || item == "--capture" || item == "--png" || item == "--movie" || item == "--screenshot" || item == "--save"
-      headless = max 1 headless
-    elif item == "--retina"
-      headless = 2
-    end
+    vec_push args (arg i)
   end
-  recording = 0
-  for i in 0..arg_count
-    opt:str = arg i
-    if opt == "--capture"; recording = 1; end
+  match _launch args
+    Ok(launch) => return _start launch args
+    Err(reason) => println reason; return 2
   end
-  h = studio_host (if recording then 1920 else 1340 end) (if recording then 1080 else 820 end) headless
-  if h == 0; println "Studio needs macOS with AppKit and CoreText."; return 1; end
-  s = workspace_create h 0
-  status = _dispatch s headless
-  if s.view != 0; viewport_close s.view; end
-  studio_close h
-  return status
+
+test studio_launch_validates_project_options_before_opening_a_window
+  args = vec_new<str>
+  assert (_launch args) is Ok(home) && home is Projects
+  vec_push args "--home"
+  vec_push args "--screenshot"
+  assert (_launch args) is Err
+  vec_push args "Project.png"
+  assert (_launch args) is Ok(shot) && shot is HomeScreenshot(path) && path == "Project.png"
+  args[1] = "--png"
+  assert (_launch args) is Err
+  args[0] = "--film"
+  args[1] = "Shot.ufilm"
+  assert (_launch args) is Ok(film) && film is EditFilm(file) && file == "Shot.ufilm"
+  args[0] = "--open"
+  assert (_launch args) is Ok(scene) && scene is Scene
+end
+
+test studio_launch_timed_home_and_scene_options
+  args = vec_new<str>
+  vec_push args "--live-ms"
+  assert (_launch args) is Err
+  vec_push args "1"
+  assert (_launch args) is Ok(launch) && launch is Projects(limit) && limit == 10
+  args[1] = "10x"
+  assert (_launch args) is Err
+  args[1] = "250"
+  vec_push args "--circuit"
+  assert (_launch args) is Ok(scene) && scene is Scene
+end
+
+test studio_scene_batch_applies_each_camera_and_frame_in_order
+  v = alloc StudioViewport
+  v.camera = alloc ShotCamera
+  s = workspace_create 0 v
+  args = vec_new<str>
+  vec_push args "--fps"
+  vec_push args "60"
+  vec_push args "--shutter"
+  vec_push args "90"
+  vec_push args "--frame"
+  vec_push args "45"
+  vec_push args "--aperture"
+  vec_push args "32000"
+  vec_push args "--focus"
+  vec_push args "50000"
+  vec_push args "--frame"
+  vec_push args "239"
+  assert_eq (_run s 1 args) 0
+  assert_eq v.camera.fps 60
+  assert_eq v.shutter 90
+  assert_eq v.camera.aperture 32000
+  assert_eq v.camera.focus 50000
+  assert_eq s.doc.frame 239
+end

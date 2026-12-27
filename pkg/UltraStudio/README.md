@@ -91,6 +91,10 @@ Click the project title to rename it. Save again after changing the playhead if 
 
 The curve display is read-only. Drag keys in the sequencer or edit values in the inspector. The scene editor previews a single scene, with a fixed eight-second duration and seven primitive types. External mesh import, scripting, a general physics editor and standalone game packaging remain open.
 
+## Check a batch job
+
+Time arguments to `--at` take a unit such as `0.5s` or `500ms`. Counts such as `--frame`, `--capture` and `--live-ms` take decimal digits alone. For example, use `--live-ms 500`. The player accepts either a timed preview or a frame benchmark per run. An invalid argument reports the option and the reason.
+
 ## Rebuild on macOS ARM64
 
 Use a verified native compiler and the repository's [confinement instructions](../../tools/ultraboot/ci/README.md). Run from the root with `ULTRAC` pointing to the compiler launcher and `RUN_NATIVE` pointing to the native execution launcher for a writable scratch root. The packaging helper emits the icon and property list with Ultra's native bundle library.
@@ -125,3 +129,14 @@ Set `film` to the absolute path of a saved project. Use new output names.
 ```
 
 Use `--frame N --png FILE` to render the picture alone, or `--frame N --capture COUNT FILE` for a silent recording of the workspace. For scene rendering use `--open FILE` followed by `--macro` or `--dolly`. See [RFD 0044](../../docs/rfds/RFD0044-studio-film.md) for the timeline and [RFD 0047](../../docs/rfds/RFD0047-native-movies.md) for native rendering, encoding and output limits.
+
+## Test Studio
+
+A directory containing `main.ultra` runs as one application. To include the standalone tests in its submodules, use the verified native CLI launcher from the repository root on macOS ARM64.
+
+```sh
+export ULTRA_LIB_PATH="$PWD/lib"
+git grep -l '^test ' -- 'pkg/UltraStudio/*.ultra' | xargs "$ULTRA" test
+```
+
+Here `ULTRA` points to the confined `ultra` launcher. The command includes the director, film, archive, platform, realtime and viewport tests.

@@ -2,82 +2,99 @@ use ./observe
 use ../film/batch
 use ../realtime
 
-struct _DirectorOutput
-  preview: i64
-  timed: i64
-  save: i64
-  paths: Vec<str>
+enum _DirectorMode
+  Offscreen
+  Preview
 end
 
-fn _director_number (raw:str, digits, low, high) effects(read)
-  if !raw.len || raw.len > digits; return 0; end
-  for c in raw
-    if c < '0' || c > '9'; return 0; end
-  end
-  n = parse_i64 raw
-  return n >= low && n <= high
-
-fn _director_outputs (s:FilmScript, project:str, i) -> _DirectorOutput effects(io)
-  output = alloc _DirectorOutput
-  output.paths = vec_new<str>
+// Check all arguments before opening a window or writing the first output.
+// Capture lengths depend on the most recent seek in the command.
+fn _director_outputs (s:FilmScript, project:str, args:Vec<str>) -> Result<_DirectorMode, bytes> effects(io)
+  paths = vec_new<str>
+  mode = _DirectorMode.Offscreen
+  timed = 0
+  save = 0
   frame = 0
-  while i < arg_count
-    key:str = arg i
-    if key == "--preview"
-      if output.preview; return 0; end
-      output.preview = 1
-    elif key == "--save"
-      if output.save || !(cut_fresh project); return 0; end
-      output.save = 1
-      for j in 0..s.stages.len
-        a:FilmStage = vec_get s.stages j
-        if !(cut_fresh (film_relative project a.name)); return 0; end
-      end
-    elif key == "--capture" || key == "--png" || key == "--movie" || key == "--screenshot"
-      if key == "--capture"
-        i += 1
-        if i >= arg_count || !(_director_number (arg i) 4 1 (s.cursor-frame)); return 0; end
-      end
-      i += 1
-      if i >= arg_count; return 0; end
-      out:str = arg i
-      if !(cut_fresh out) || out == project; return 0; end
-      for j in 0..s.edit.count
-        c = film_get s.edit j
-        if (c.kind == FILM_VIDEO || c.kind == FILM_AUDIO) && out == (film_relative project c.value); return 0; end
-      end
-      for prev in output.paths
-        if out == prev; return 0; end
-      end
-      vec_push output.paths out
-    elif key == "--at"
-      i += 1
-      if i >= arg_count; return 0; end
-      ns = studio_seek_ns (arg i) s.cursor
-      if ns < 0; return 0; end
-      frame = cine_frame_at ns STUDIO_FPS
-    elif key == "--fps"
-      i += 1
-      if i >= arg_count || !(film_rate (arg i)); return 0; end
-    elif key == "--frame" || key == "--live-ms" || key == "--shutter"
-      i += 1
-      if i >= arg_count; return 0; end
-      if key == "--live-ms"
-        if output.timed || !(_director_number (arg i) 9 1 999999999); return 0; end
-        output.timed = 1
-      elif key == "--shutter"
-        if !(_director_number (arg i) 3 0 360); return 0; end
-      else
-        if !(_director_number (arg i) 4 0 (s.cursor-1)); return 0; end
-        frame = parse_i64 (arg i)
-      end
-    elif key != "--draft" && key != "--final" && key != "--clean" && key != "--4k" && key != "--1080p" && key != "--check"
-      return 0
-    end
+  i = 0
+  while i < args.len
+    key = args[i]
     i += 1
+    match key
+      "--preview" =>
+        if mode == _DirectorMode.Preview; return Err(fmt "Use --preview only once."); end
+        mode = _DirectorMode.Preview
+      "--save" =>
+        if save; return Err(fmt "Use --save only once."); end
+        if !(cut_fresh project); return Err(fmt "Choose a fresh project path for --save."); end
+        save = 1
+        for stage in s.stages
+          path = film_relative project stage.name
+          if !(cut_fresh path); return Err(fmt "Choose a fresh path for {path}."); end
+        end
+      "--capture" | "--png" | "--movie" | "--screenshot" =>
+        if key == "--capture"
+          if i >= args.len; return Err(fmt "--capture needs a frame count."); end
+          match studio_capture_count args[i] (s.cursor-frame)
+            Ok(_) => i += 1
+            Err(reason) => return Err(fmt "--capture {reason}")
+          end
+        end
+        if i >= args.len; return Err(fmt "{key} needs an output path."); end
+        out = args[i]
+        i += 1
+        if out == project || !(cut_fresh out); return Err(fmt "{key} needs a fresh output path."); end
+        for j in 0..s.edit.count
+          c = film_get s.edit j
+          if (c.kind == FILM_VIDEO || c.kind == FILM_AUDIO) && out == (film_relative project c.value)
+            return Err(fmt "{key} would overwrite a film asset.")
+          end
+        end
+        for prev in paths
+          if out == prev; return Err(fmt "Two outputs use {out}."); end
+        end
+        vec_push paths out
+      "--frame" | "--at" | "--live-ms" | "--shutter" | "--fps" =>
+        if i >= args.len; return Err(fmt "{key} needs a value."); end
+        raw = args[i]
+        i += 1
+        if key == "--fps"
+          if !(film_rate raw); return Err(fmt "--fps expects 30 or 60."); end
+          continue
+        end
+        if key == "--live-ms" && timed; return Err(fmt "Use --live-ms only once."); end
+        parsed = match key
+          "--frame" => studio_film_frame raw s.cursor
+          "--at" => studio_seek_time raw s.cursor
+          "--live-ms" => studio_live_ms raw
+          _ => studio_film_shutter raw
+        end
+        match parsed
+          Err(reason) => return Err(fmt "{key} {reason}")
+          Ok(value) =>
+            if key == "--frame"; frame = value; end
+            if key == "--at"; frame = cine_frame_at value STUDIO_FPS; end
+            if key == "--live-ms"; timed = 1; end
+        end
+      "--draft" | "--final" | "--clean" | "--4k" | "--1080p" | "--check" => continue
+      _ => return Err(fmt "Unknown render option {key}.")
+    end
   end
-  if output.timed && !output.preview; return 0; end
-  return output
+  if timed && mode == _DirectorMode.Offscreen; return Err(fmt "--live-ms requires --preview."); end
+  Ok(mode)
+
+fn _director_render (s:FilmScript, path:str, f:Film, start, mode:_DirectorMode) effects(io,state,trap)
+  headless = mode == _DirectorMode.Offscreen
+  h = studio_host 1340 820 headless
+  if h == 0; return 1; end
+  defer studio_close h
+  e = cut_open_script (workspace_create h 0) path f s
+  if e == 0
+    println "Cannot open the timeline. Check audio files relative to the project."
+    return 1
+  end
+  defer cut_close e
+  e.cut.read_only = mode == _DirectorMode.Preview
+  return film_options e headless start
 
 fn director_run (d:Director) effects(io,state,trap)
   s = d.script
@@ -99,32 +116,91 @@ fn director_run (d:Director) effects(io,state,trap)
   if (arg i) == "--realtime"; return realtime_run s path f (i+1); end
   if (arg i) == "--scout" && arg_count == i+1; return director_scout s f; end
   if (arg i) == "--inspect" && arg_count == i+2
-    ns = studio_seek_ns (arg (i+1)) f.frames
-    if ns < 0; println "Choose a time within the film in ns, ms or s."; return 2; end
-    return director_sample s f ns
+    match studio_seek_time (arg (i+1)) f.frames
+      Ok(ns) => return director_sample s f ns
+      Err(reason) =>
+        println "--inspect {reason}"
+        return 2
+    end
   end
-  output = _director_outputs s path i
-  if output == 0; println "Check render options and use fresh output paths in existing folders."; return 2; end
-  h = studio_host 1340 820 (!output.preview)
-  if h == 0; return 1; end
-  e = cut_open_script (workspace_create h 0) path f s
-  if e == 0
-    println "Cannot open the timeline. Check audio files relative to the project."
-    studio_close h
-    return 1
+  args = vec_new<str>
+  for j in i..arg_count
+    vec_push args (arg j)
   end
-  e.cut.read_only = output.preview
-  status = film_options e (!output.preview) i
-  cut_close e
-  studio_close h
-  return status
+  match _director_outputs s path args
+    Ok(mode) => return _director_render s path f i mode
+    Err(message) =>
+      println message
+      return 2
+  end
+
+fn _director_option_error (key:str, value:str) -> bytes effects(io)
+  s = film_script "Options"
+  film_clip s "#black" 0 30
+  args = vec_new<str>
+  vec_push args "--preview"
+  vec_push args key
+  vec_push args value
+  match _director_outputs s "Project.ufilm" args
+    Ok(_) => bytes_new
+    Err(message) => message
+  end
 
 test director_render_numbers
-  assert _director_number "0" 3 0 360
-  assert _director_number "360" 3 0 360
-  assert_eq (_director_number "361" 3 0 360) 0
-  assert_eq (_director_number "0360" 3 0 360) 0
-  assert_eq (_director_number "0" 9 1 999999999) 0
-  assert_eq (_director_number "300ms" 9 1 999999999) 0
-  assert _director_number "300" 9 1 999999999
+  assert_eq (_director_option_error "--shutter" "0") ""
+  assert_eq (_director_option_error "--shutter" "360") ""
+  assert_eq (_director_option_error "--shutter" "361") "--shutter is outside the allowed range."
+  assert_eq (_director_option_error "--shutter" "0360") "--shutter has the wrong number of digits."
+  assert_eq (_director_option_error "--live-ms" "0") "--live-ms is outside the allowed range."
+  assert_eq (_director_option_error "--live-ms" "300ms") "--live-ms needs decimal digits."
+  assert_eq (_director_option_error "--live-ms" "300") ""
+  assert_eq (_director_option_error "--frame" "29") ""
+  assert_eq (_director_option_error "--frame" "30") "--frame is outside the allowed range."
+  assert_eq (_director_option_error "--at" "1s") "--at must be inside the film."
+end
+
+test director_preflight_checks_seeks_before_capture
+  s = film_script "One second"
+  assert film_clip s "#black" 0 30
+  args = vec_new<str>
+  vec_push args "--at"
+  vec_push args "500ms"
+  vec_push args "--capture"
+  vec_push args "16"
+  match _director_outputs s "Project.ufilm" args
+    Ok(_) => assert 0
+    Err(message) => assert_eq message "--capture is outside the allowed range."
+  end
+  args[3] = "15"
+  match _director_outputs s "Project.ufilm" args
+    Ok(_) => assert 0
+    Err(message) => assert_eq message "--capture needs an output path."
+  end
+end
+
+test director_preview_is_required_for_timing_and_may_follow_options
+  s = film_script "Preview"
+  assert film_clip s "#black" 0 30
+  args = vec_new<str>
+  vec_push args "--check"
+  match _director_outputs s "Project.ufilm" args
+    Ok(mode) => assert (mode == _DirectorMode.Offscreen)
+    Err(_) => assert 0
+  end
+  vec_push args "--live-ms"
+  vec_push args "200"
+  match _director_outputs s "Project.ufilm" args
+    Ok(_) => assert 0
+    Err(message) => assert_eq message "--live-ms requires --preview."
+  end
+  vec_push args "--preview"
+  match _director_outputs s "Project.ufilm" args
+    Ok(mode) => assert (mode == _DirectorMode.Preview)
+    Err(_) => assert 0
+  end
+  vec_push args "--preview"
+  match _director_outputs s "Project.ufilm" args
+    Ok(_) => assert 0
+    Err(message) => assert_eq message "Use --preview only once."
+  end
 end

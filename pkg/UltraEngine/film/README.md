@@ -47,7 +47,20 @@ The first argument gives the project location and anchors relative media paths. 
 
 ## Compose a timeline
 
-Import `UltraEngine/film` alone to build, test or serialize on the CPU. `UltraStudio/director` brings in the same constructors and the native host. A script remembers its first error in `s.error`. Check the result of `film_resolve s` before using the detached `Film` with `film_write`. The director does this automatically.
+Import `UltraEngine/film` alone to build, test or serialize on the CPU. `UltraStudio/director` brings in the same constructors and the native host. While editing, use `film_snapshot s` to get a `Result<Film, str>`. The snapshot checks the cut against the same file format Studio reads. A caption can run past the current picture while you are still adding shots. A failed snapshot leaves the script open for the next clip.
+
+```ultra
+s = film_script "Rough cut"
+film_clip s "#black" 0 30
+film_caption s "Across a cut" 25 6
+film_clip s "#grid" 0 15
+match film_snapshot s
+  Ok(cut) => println "{cut.frames} frames"
+  Err(reason) => println reason
+end
+```
+
+For a final cut, `film_resolve s` returns the detached `Film` or zero and records the first failure in `s.error`. The director does this automatically. Both functions report any earlier authoring error. Later edits leave a successful snapshot unchanged.
 
 | Call | Result |
 | --- | --- |

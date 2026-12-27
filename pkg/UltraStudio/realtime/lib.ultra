@@ -1,73 +1,94 @@
 use ./play
 use ../time
 
+enum _Playback
+  Interactive
+  Timed(i64)
+  Benchmark(i64)
+end
+
 struct _PlayerOptions
   uhd: i64
   quality: i64
-  limit: i64
-  count: i64
+  playback: _Playback
   time_ns: i64
   png: str
 end
 
-fn _number (raw:str, maximum) effects(read)
-  if !raw.len || raw.len > 9; return -1; end
-  for digit in raw
-    if digit < '0' || digit > '9'; return -1; end
+fn _PlayerOptions.headless (self) effects(read)
+  match self.playback
+    Interactive => self.png.len != 0
+    Timed(_) => 0
+    Benchmark(_) => 1
   end
-  value = parse_i64 raw
-  return if value > maximum then -1 else value end
 
-fn _options (path:str, f:Film, i) -> _PlayerOptions effects(io)
+fn _options (path:str, f:Film, args:Vec<str>) -> Result<_PlayerOptions, bytes> effects(io)
   opts = alloc _PlayerOptions
   opts.png = ""
   opts.quality = 2
+  opts.playback = _Playback.Interactive
   seek = 0
-  while i < arg_count
-    key:str = arg i
+  i = 0
+  while i < args.len
+    key = args[i]
     i += 1
-    if key == "--4k"; opts.uhd = 1; continue; end
-    if key == "--1080p"; opts.uhd = 0; continue; end
-    if key == "--draft"; opts.quality = 1; continue; end
-    if key == "--final"; opts.quality = 2; continue; end
-    if i >= arg_count; return 0; end
-    raw:str = arg i
     match key
-      "--bench-frames" if !opts.limit && !opts.count =>
-        opts.count = _number raw 10800
-        if opts.count <= 0; return 0; end
-      "--live-ms" if !opts.limit && !opts.count =>
-        opts.limit = _number raw 999999999
-        if opts.limit <= 0; return 0; end
-      "--at" if !seek =>
+      "--4k" => opts.uhd = 1
+      "--1080p" => opts.uhd = 0
+      "--draft" => opts.quality = 1
+      "--final" => opts.quality = 2
+      "--bench-frames" | "--live-ms" =>
+        if !(opts.playback is Interactive); return Err(fmt "Choose --live-ms or --bench-frames once."); end
+        if i >= args.len; return Err(fmt "{key} needs a value."); end
+        raw = args[i]
+        i += 1
+        count = if key == "--live-ms" then studio_live_ms raw else studio_number raw 9 1 10800 end
+        match count
+          Err(reason) => return Err(fmt "{key} {reason}")
+          Ok(n) =>
+            opts.playback = if key == "--live-ms" then _Playback.Timed(n) else _Playback.Benchmark(n) end
+        end
+      "--at" | "--frame" =>
+        if seek; return Err(fmt "Choose --at or --frame once."); end
+        if i >= args.len; return Err(fmt "{key} needs a value."); end
         seek = 1
-        opts.time_ns = studio_seek_ns raw f.frames
-        if opts.time_ns < 0; return 0; end
-      "--frame" if !seek =>
-        seek = 1
-        frame = _number raw (f.frames-1)
-        if frame < 0; return 0; end
-        opts.time_ns = cine_frame_ns frame STUDIO_FPS
-      "--png" if !opts.png.len =>
-        if raw == path || !(cut_fresh raw); return 0; end
+        raw = args[i]
+        i += 1
+        time = if key == "--at" then studio_seek_time raw f.frames else studio_number raw 9 0 (f.frames-1) end
+        match time
+          Err(reason) => return Err(fmt "{key} {reason}")
+          Ok(n) => opts.time_ns = if key == "--at" then n else cine_frame_ns n STUDIO_FPS end
+        end
+      "--png" =>
+        if opts.png.len; return Err(fmt "Use --png only once."); end
+        if i >= args.len; return Err(fmt "--png needs an output path."); end
+        raw = args[i]
+        i += 1
+        if raw == path || !(cut_fresh raw); return Err(fmt "--png needs a fresh output path."); end
         for j in 0..f.count
           cue = film_get f j
-          if (cue.kind == FILM_VIDEO || cue.kind == FILM_AUDIO) && raw == (film_relative path cue.value); return 0; end
+          if (cue.kind == FILM_VIDEO || cue.kind == FILM_AUDIO) && raw == (film_relative path cue.value)
+            return Err(fmt "--png would overwrite a film asset.")
+          end
         end
         opts.png = raw
-      _ => return 0
+      _ => return Err(fmt "Unknown realtime option {key}.")
     end
-    i += 1
   end
-  return opts
+  Ok(opts)
 
 fn realtime_run (script:FilmScript, path:str, f:Film, start) effects(io,state,trap)
-  opts = _options path f start
-  if opts == 0
-    println "--realtime [--4k | --1080p] [--draft | --final] [--frame N | --at TIME] [--png NEW_FILE] [--live-ms N | --bench-frames N]"
-    return 2
+  args = vec_new<str>
+  for i in start..arg_count; vec_push args (arg i); end
+  match _options path f args
+    Ok(opts) => return _run_player script path f opts
+    Err(message) =>
+      println message
+      return 2
   end
-  headless = opts.count > 0 || (opts.png.len && !opts.limit)
+
+fn _run_player (script:FilmScript, path:str, f:Film, opts:_PlayerOptions) effects(io,state,trap)
+  headless = opts.headless
   h = studio_host 1280 720 headless
   if h == 0; println "Cannot open the Studio host."; return 1; end
   defer studio_close h
@@ -79,13 +100,19 @@ fn realtime_run (script:FilmScript, path:str, f:Film, start) effects(io,state,tr
   defer cinema_close d
   r = live_reel e d
   if r == 0; println "Realtime playback requires a continuous picture track of .uestudio scenes with optional PCM."; return 1; end
-  if opts.count && !(live_benchmark r opts.time_ns opts.count); return 1; end
+  limit = 0
+  match opts.playback
+    Interactive => limit = 0
+    Timed(ms) => limit = ms
+    Benchmark(count) =>
+      if !(live_benchmark r opts.time_ns count); return 1; end
+  end
   if opts.png.len
     if !(live_draw r opts.time_ns) || !(cut_fresh opts.png) || !(cinema_png d opts.png); return 1; end
   end
   if headless; return 0; end
   println "Space pauses or resumes. Arrows step. Shift moves one second. R restarts. Esc closes."
-  return !(live_play r opts.time_ns opts.limit)
+  return !(live_play r opts.time_ns limit)
 
 fn realtime_project (path:str, start) effects(io,state,trap)
   if !path.len || (path_stat path path.len) > 160000; return 1; end
@@ -93,11 +120,49 @@ fn realtime_project (path:str, start) effects(io,state,trap)
   if f == 0; println "Cannot open film."; return 1; end
   return realtime_run 0 path f start
 
+fn _player_test (key:str, raw:str) -> Result<_PlayerOptions, bytes> effects(io)
+  args = vec_new<str>
+  vec_push args key
+  vec_push args raw
+  _options "Test.ufilm" (film_new "Test" 30) args
+
 test realtime_counts_must_be_decimal_and_bounded
-  assert_eq (_number "10800" 10800) 10800
-  assert_eq (_number "10801" 10800) (-1)
-  assert_eq (_number "60fps" 10800) (-1)
-  assert_eq (_number "-1" 10800) (-1)
-  assert_eq (_number "" 10800) (-1)
-  assert_eq (_number "0" 100) 0
+  assert (_player_test "--bench-frames" "10800") is Ok(bench) && bench.headless && bench.playback is Benchmark(n) && n == 10800
+  assert (_player_test "--bench-frames" "10801") is Err
+  assert (_player_test "--bench-frames" "60fps") is Err
+  assert (_player_test "--bench-frames" "-1") is Err
+  assert (_player_test "--bench-frames" "") is Err
+  assert (_player_test "--bench-frames" "0") is Err
+  assert (_player_test "--frame" "0") is Ok(first) && first.time_ns == 0
+  assert (_player_test "--frame" "30") is Err
+  assert (_player_test "--at" "0.5s") is Ok(mid) && mid.time_ns == 500000000
+  assert (_player_test "--live-ms" "42") is Ok(live) && !live.headless && live.playback is Timed(ms) && ms == 42
+end
+
+test realtime_modes_and_seek_origins_are_exclusive
+  f = film_new "Test" 30
+  args = vec_new<str>
+  vec_push args "--live-ms"
+  vec_push args "12"
+  vec_push args "--bench-frames"
+  vec_push args "5"
+  assert (_options "Test.ufilm" f args) is Err
+  args[0] = "--frame"
+  args[2] = "--at"
+  args[3] = "50ms"
+  assert (_options "Test.ufilm" f args) is Err
+  args[2] = "--draft"
+  args[3] = "--4k"
+  assert (_options "Test.ufilm" f args) is Ok(opts) && opts.uhd && opts.quality == 1 && opts.time_ns == 400000000
+end
+
+test realtime_png_is_headless_unless_playing_for_a_duration
+  opts = alloc _PlayerOptions
+  opts.png = "Still.png"
+  opts.playback = _Playback.Interactive
+  assert opts.headless
+  opts.playback = _Playback.Timed(300)
+  assert !opts.headless
+  opts.playback = _Playback.Benchmark(30)
+  assert opts.headless
 end

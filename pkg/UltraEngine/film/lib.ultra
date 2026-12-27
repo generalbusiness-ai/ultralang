@@ -76,8 +76,7 @@ fn _film_add (s:FilmScript, c:FilmCue) effects(alloc)
   if !(_film_line c.value); return film_fail s "Cue text and paths must fit on one line."; end
   if s.edit.count >= 256; return film_fail s "A film can hold up to 256 cues."; end
   if c.kind == FILM_AUDIO || c.kind == FILM_VIDEO
-    for i in 0..s.stages.len
-      asset:FilmStage = vec_get s.stages i
+    for asset in s.stages
       if !(_film_alias asset.name c.value); continue; end
       if asset.name != c.value || (c.kind == FILM_AUDIO) != (_film_is_pcm asset.name)
         return film_fail s "Use distinct paths for different film assets."
@@ -115,18 +114,15 @@ fn film_clip (s:FilmScript, source:str, trim, length) effects(alloc)
   return 1
 
 fn film_stage (s:FilmScript, name:str) -> bytes effects(read)
-  for i in 0..s.stages.len
-    a:FilmStage = vec_get s.stages i
-    if a.name == name; return a.data; end
-  end
-  return 0
+  stage = film_binding s name
+  if stage == 0; return 0; end
+  return stage.data
 
 // Register executable shots without sampling them. Only the export boundary
 // needs an editable representation. Never persist a callback or rig handle.
 fn film_binding (s:FilmScript, name:str) -> FilmStage effects(read)
   if s == 0; return 0; end
-  for i in 0..s.stages.len
-    item:FilmStage = vec_get s.stages i
+  for item in s.stages
     if item.name == name; return item; end
   end
   return 0
@@ -162,8 +158,7 @@ fn film_sample_ns (frame, half, offset_ns) effects(pure)
 fn film_bake_stages (s:FilmScript) effects(alloc,trap)
   if s == 0 || s.error.len; return 0; end
   d:StudioDocument = 0
-  for i in 0..s.stages.len
-    a:FilmStage = vec_get s.stages i
+  for a in s.stages
     if a.program == 0 || a.data.len; continue; end
     if d == 0; d = document_create; end
     if (cine_bake_into a.program a.first a.frames d) == 0
@@ -268,16 +263,28 @@ fn _film_encoding (s:FilmScript) -> bytes effects(alloc)
   cut.count = s.edit.count
   return film_write cut
 
-// Return a detached timeline. Re-reading also checks every authored byte
-// against the same format and limits as a project reopened in Studio.
+// Check a work in progress without committing a duration error to the script.
+// A missing picture or an overlong overlay may be fixed by adding another clip.
+fn film_snapshot (s:FilmScript) -> Result<Film, str> effects(alloc)
+  if s.error.len; return Err(s.error); end
+  if !s.cursor; return Err("Add at least one picture cue."); end
+  invalid = "A cue exceeds the picture duration or project limits."
+  encoded = _film_encoding s
+  if encoded == 0; return Err(invalid); end
+  defer bytes_free encoded
+  cut = film_read encoded
+  if cut == 0; return Err(invalid); end
+  Ok(cut)
+
+// Final resolution keeps the first error on the script, as other authoring
+// calls do. Both entry points return a detached timeline on success.
 fn film_resolve (s:FilmScript) -> Film effects(alloc)
-  if s.error.len; return 0; end
-  if !s.cursor; film_fail s "Add at least one picture cue."; return 0; end
-  b = _film_encoding s
-  f = film_read b
-  if b != 0; bytes_free b; end
-  if f == 0; film_fail s "A cue exceeds the picture duration or project limits."; end
-  return f
+  match film_snapshot s
+    Ok(cut) => cut
+    Err(reason) =>
+      film_fail s reason
+      return 0
+  end
 
 // Keep ASCII case aliases out of the same project on case-insensitive
 // volumes. Reuse requires the exact spelling and identical asset bytes.
@@ -306,18 +313,16 @@ fn _film_reserved (s:FilmScript, name:str) effects(read)
   return 0
 
 fn _film_compatible (parent:FilmScript, child:FilmScript) effects(read)
-  for i in 0..parent.stages.len
-    a:FilmStage = vec_get parent.stages i
+  for a in parent.stages
     if _film_reserved child a.name; return 0; end
   end
-  for i in 0..child.stages.len
-    b:FilmStage = vec_get child.stages i
+  for b in child.stages
     if (_film_reserved child b.name) || (_film_reserved parent b.name); return 0; end
-    existing = film_stage parent b.name
-    if existing != 0
-      original = film_binding parent b.name
+    original = film_binding parent b.name
+    if original != 0
       if original.program != b.program || original.first != b.first || original.frames != b.frames; return 0; end
       if b.program != 0; continue; end
+      existing = original.data
       if existing.len != b.data.len; return 0; end
       if !(mem_eq existing.ptr b.data.ptr existing.len); return 0; end
     end
@@ -362,8 +367,7 @@ fn film_sequence (parent:FilmScript, child:FilmScript, repeats) effects(alloc)
   end
   bytes_free encoded
   if pending.error.len; return film_fail parent pending.error; end
-  for i in 0..child.stages.len
-    src:FilmStage = vec_get child.stages i
+  for src in child.stages
     if (film_stage parent src.name) == 0
       stage = alloc FilmStage
       stage.name = src.name
@@ -474,6 +478,44 @@ test film_script_rejects_invalid_cues_before_advancing
   assert_eq (film_caption (film_script "Caption") "Bad\nline" 0 1) 0
   assert_eq (film_sound (film_script "Gain") "A.pcm" 0 0 1 4001) 0
   assert_eq (film_fade (film_script "Empty") 0 0) 0
+end
+
+test film_snapshot_can_retry_an_unfinished_edit
+  s = film_script "Rough cut"
+  assert film_caption s "Across a cut" 25 6
+  match film_snapshot s
+    Ok(_) => assert 0
+    Err(reason) => assert_eq reason "Add at least one picture cue."
+  end
+  assert_eq s.error ""
+  assert film_clip s "#black" 0 30
+  match film_snapshot s
+    Ok(_) => assert 0
+    Err(reason) => assert_eq reason "A cue exceeds the picture duration or project limits."
+  end
+  assert_eq s.error ""
+  assert film_clip s "#grid" 0 1
+  match film_snapshot s
+    Ok(cut) =>
+      assert film_clip s "#black" 0 15
+      assert_eq cut.frames 31
+      assert_eq cut.count 3
+    Err(_) => assert 0
+  end
+  assert_eq (film_resolve s).frames 46
+end
+
+test film_snapshot_keeps_authoring_failures_and_resolve_records_duration_errors
+  s = film_script "Missing picture"
+  assert_eq (film_resolve s) 0
+  assert_eq s.error "Add at least one picture cue."
+  assert_eq (film_clip s "#black" 0 15) 0
+  invalid = film_script "Invalid"
+  assert_eq (film_caption invalid "Bad\nline" 0 1) 0
+  match film_snapshot invalid
+    Ok(_) => assert 0
+    Err(reason) => assert_eq reason "Cue text and paths must fit on one line."
+  end
 end
 
 test film_script_requires_picture_and_bounded_overlays
