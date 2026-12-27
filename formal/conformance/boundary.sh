@@ -13,7 +13,7 @@ mkdir -m 700 "$work"
 work=$(cd "$work" && pwd -P)
 export BENCH_WORK="$work"
 (cd formal && lake env lean -DwarningAsError=true --run conformance/Boundary.lean "$work")
-[[ $(wc -l < "$work/boundary.expect") -eq 504 ]]
+[[ $(wc -l < "$work/boundary.expect") -eq 834 ]]
 while read -r name expected; do
   stem="$work/$name"
   if bench/macos.sh "$ULTRA" check "$stem.ultra" </dev/null > "$stem.log" 2>&1; then
@@ -23,6 +23,9 @@ while read -r name expected; do
     # A parser error, a compiler failure or a broken sandbox cannot count
     # as evidence that a type mismatch was caught.
     if [[ $code == 1 ]] && grep -Fq 'type mismatch' "$stem.log"; then
+      actual=0
+    elif [[ $code == 1 && $name == unary-*-to-i64 ]] &&
+        grep -Fq 'cannot use - on ' "$stem.log"; then
       actual=0
     elif [[ $code == 1 && ( $name == key-i64-to-str || $name == key-i64-to-bytes ) ]] &&
         grep -Fq 'slice argument expects bytes, slice, or string literal, got i64' "$stem.log"; then
@@ -42,4 +45,4 @@ if [[ -s "$work/boundary.failures" ]]; then
   exit 1
 fi
 cmp "$work/boundary.expect" "$work/boundary.actual"
-echo 'All 504 number boundary checks matched'
+echo 'All 834 number boundary checks matched'

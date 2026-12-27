@@ -1,6 +1,6 @@
 import Ultra.Semantics.NumberBoundary
 
-/-! Generate independent, one-operation Ultra programs. Only the Lean
+/-! Generate independent Ultra programs with one observed boundary. Only the Lean
     category rule supplies the expected answer. Each negative uses exactly
     the same syntax as a positive destination-type control. -/
 open Ultra.Semantics.NumberBoundary
@@ -56,6 +56,51 @@ private def checkPair (dir : System.FilePath) (out : IO.FS.Handle) (dst src : Bo
   for (site, body) in programs dst src do
     emit dir out site s!"{src.label}-to-{dst.label}" dst.kind (.value src.kind) body
 
+/-- A known numeric result may pass through a projection or a control-flow
+    join before its first use at a typed destination. Each source runs once
+    per destination, with the same program accepting an ordinary i64. -/
+private def numericSources (t : String) : List (String × String) :=
+  let assign := fun (e : String) => s!"y:{t} = {e}"
+  let program := fun (args body : String) => s!"fn example ({args}) effects(io)\n  {body}\n  return 0"
+  let read := fun args e => program args (assign e)
+  let iter := fun (args names source e : String) =>
+    program args s!"for {names} in {source}; {assign e}; end"
+  let constants := "const N=7\nconst WORDS=[1,2,3]\nconst DIGITS:[u8]=[51,52]\n"
+  let nested := "struct Box (dog:Dog, count:u64, ready:bool, data:[i64;4])\n"
+  let math := "p:i64, q:i64, f:bool"
+  [("literal", read "" "5"),
+   ("named", constants ++ read "" "N"),
+   ("table", constants ++ read "p:i64" "WORDS[p]"),
+   ("constget", constants ++ read "p:i64" "const_get WORDS p"),
+   ("constlen", constants ++ read "" "const_len WORDS"),
+   ("constbyte", constants ++ read "p:i64" "DIGITS[p]"),
+   ("nestedfield", nested ++ read "x:Box" "x.dog.tag"),
+   ("unsignedfield", nested ++ read "x:Box" "x.count"),
+   ("boolfield", nested ++ read "x:Box" "x.ready"),
+   ("fixedarray", nested ++ read "x:Box" "x.data[0]"),
+   ("arrayread", read "a:i64[]" "a[0]"),
+   ("vectorread", read "v:Vec<i64>" "v[0]"),
+   ("vectorpop", read "v:Vec<i64>" "vec_pop v"),
+   ("mapvalue", read "m:Map<str,i64>" "map_val_i64 m 0"),
+   ("optionpredicate", read "o:Option<i64>" "o.is_some()"),
+   ("resultpredicate", read "r:Result<i64,str>" "r.is_err()"),
+   ("optionread", read "o:Option<i64>" "o.unwrap_or(7)"),
+   ("clock", read "" "clock_ns"),
+   ("arglength", read "" "arg_len 0"),
+   ("rangeindex", iter "" "i" "0..3" "i"),
+   ("vectorindex", iter "v:Vec<bytes>" "i,x" "v" "i"),
+   ("vectoritem", iter "v:Vec<i64>" "x" "v" "x"),
+   ("textitem", iter "s:str" "ch" "s" "ch"),
+   ("tableitem", constants ++ iter "" "x" "WORDS" "x"),
+   ("negated", read "p:i64" "-p"),
+   ("shifted", read math "((p + q) << 2) ^ q"),
+   ("negatedsum", read math "-(p + q)"),
+   ("join", read math "if f then p + q else p - q end"),
+   ("zerojoin", read math "if f then 0 else -(p + q) end"),
+   ("joinedalias", program math s!"n = if f then p * q else q - p end; x=n; {assign "x"}"),
+   ("joinedshift", program math s!"n = if f then p + q else p * q end; {assign "(n << 2) ^ q"}"),
+   ("nestedjoin", read math "if f then (if p then -q else q * 2 end) else (p ^ q) end")]
+
 def main (args : List String) : IO Unit := do
   let [path] := args | throw (IO.userError "expected output directory")
   let dir := System.FilePath.mk path
@@ -81,3 +126,9 @@ def main (args : List String) : IO Unit := do
     checkPair dir out word ref
     checkPair dir out byte ref
     checkPair dir out ref word
+  for dst in word :: refs do
+    for (site, body) in numericSources dst.spelling do
+      emit dir out site s!"i64-to-{dst.label}" dst.kind (.value .number) body
+  for src in word :: refs do
+    emit dir out "unary" s!"{src.label}-to-i64" .number (.value src.kind)
+      s!"fn example (p:{src.spelling}) -> i64 effects(io)\n  return -p"
