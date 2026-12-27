@@ -164,4 +164,84 @@ theorem retry_after_rejection (live : VM × R) (bad good : Candidate R)
       (rollback installed.1).active = live.1.active := by
   simp [activate, rejected, accepted, publish, rollback]
 
+/-!
+## Projecting retained signature information
+
+A machine word alone is insufficient. The ABI kind 0 represents omitted
+annotations, i64, u64 and bool. The pointer ABI kind 7000004 represents
+both ptr i64 and ptr u64. The parser stores the disambiguating tag above
+two flag bits. Bit zero is independent of the core type (consumption for
+parameters, numeric-result handling for returns). Bit one marks omission.
+
+We model the partial projection of an in-bounds slot, assuming the parser
+emits the indicated fields. This is a statement about declarations. It
+does not establish a heap cell's lifetime, source elaboration correctness
+or preservation by native machine code.
+-/
+namespace SignatureKind
+
+structure Slot where
+  abi : Int
+  flags : Nat
+
+def abi : Ty → Int
+  | .i64 => 0
+  | .ref => 7000004
+
+def tag : Ty → Nat
+  | .i64 => 23
+  | .ref => 7000004
+
+def retain (t : Ty) (low : Bool) : Slot :=
+  ⟨abi t, 4 * tag t + low.toNat⟩
+
+def project (s : Slot) : Option Ty :=
+  if s.flags % 4 ≥ 2 then none
+  else if s.abi = 0 ∧ s.flags / 4 = 23 then some .i64
+  else if s.abi = 7000004 ∧ s.flags / 4 = 7000004 then some .ref
+  else none
+
+/-- A successful projection requires both the matching ABI and a precise
+    declaration. No unsupported or erased tag projects by accident. -/
+theorem project_iff (s : Slot) (t : Ty) :
+    project s = some t ↔
+    s.flags % 4 < 2 ∧ s.abi = abi t ∧ s.flags / 4 = tag t := by
+  by_cases omitted : 2 ≤ s.flags % 4
+  · simp [project, omitted, Nat.not_lt_of_ge omitted]
+  by_cases word : s.abi = 0 ∧ s.flags / 4 = 23
+  · cases t <;> simp [project, omitted, Nat.lt_of_not_ge omitted, word.1, word.2, abi, tag]
+  cases t <;> simp [project, omitted, Nat.lt_of_not_ge omitted, word, abi, tag]
+
+theorem project_retain (t : Ty) (low : Bool) : project (retain t low) = some t := by
+  cases t <;> cases low <;> rfl
+
+theorem project_params (params : List Ty) :
+    (params.map (fun t => retain t false)).mapM project = some params := by
+  induction params with
+  | nil => rfl
+  | cons t ts ih => simp [List.mapM_cons, project_retain, ih]
+
+def lower (s : Signature) : List Slot × Slot :=
+  (s.1.map (fun t => retain t false), retain s.2 (decide (s.2 = .i64)))
+
+def recover (row : List Slot × Slot) : Option Signature := do
+  let params ← row.1.mapM project
+  let result ← project row.2
+  return (params, result)
+
+/-- Combining signature projection with offset lookup recovers exactly the
+    parameter order and return class checked for each core function. -/
+theorem packed_recover (p : Program) (i : Nat) (prior : List Ty) :
+    (lookup (pack p prior) i).bind (fun s => recover (lower s)) =
+    p[i]?.map signature := by
+  rw [packed_lookup]
+  cases p[i]? with
+  | none => rfl
+  | some f =>
+    change recover (lower (signature f)) = some (signature f)
+    simp only [recover, lower, project_params, project_retain]
+    rfl
+
+end SignatureKind
+
 end Ultra.Semantics.LiveMetadata
