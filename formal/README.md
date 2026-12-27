@@ -2,7 +2,7 @@
 
 This directory contains executable definitions and Lean 4 proofs about selected parts of Ultra. The first two questions are whether a well-typed match can miss every arm and whether a safe checkpoint can become unsafe on the next transaction. Both led to native reproducers.
 
-Read [Scalar safety and direct calls](papers/01-scalar-safety.md) and [When is a migrated checkpoint safe to resume?](papers/02-live-updates.md). The project contract is [RFD 0072](../docs/rfds/RFD0072-executable-semantics.md).
+Read [Scalar safety and direct calls](papers/01-scalar-safety.md), [When is a migrated checkpoint safe to resume?](papers/02-live-updates.md) and [What can the compiler preserve through lowering?](papers/03-checked-core.md). The project contract is [RFD 0072](../docs/rfds/RFD0072-executable-semantics.md).
 
 ## Check the proofs
 
@@ -20,6 +20,12 @@ All names below are in `Ultra.Semantics`. Start with the theorem statements. The
 
 | Module | A result to inspect | Boundary |
 | --- | --- | --- |
+| [NumberBoundary](Ultra/Semantics/NumberBoundary.lean) | `no_implicit_address`, `no_implicit_reference` | Finite paths through typed transfers |
+| [Address](Ultra/Semantics/Address.lean) | `run_keeps`, `after_zero`, `nonbyte_offsets_rejected` | Address views and nullability through primitive operations |
+| [CheckedCoreSafety](Ultra/Semantics/CheckedCoreSafety.lean) | `progress`, `preservation`, `run_sound` | Resolved functions, calls, wrapping words and a growing heap of cells |
+| [CheckedCoreWire](Ultra/Semantics/CheckedCoreWire.lean) | `decode_iff`, `verify_iff`, `verified_run` | Exact input consumption and safety after verification |
+| [LiveMetadata](Ultra/Semantics/LiveMetadata.lean) | `packed_recover`, `rejected_activation`, `published_rollback` | Signature projection and immutable generation changes |
+| [Narrowing](Ultra/Semantics/Narrowing.lean) | `return_original` | Eliminating a signed extension under a proven interval |
 | [Scalar](Ultra/Semantics/Scalar.lean) | `sound`, `match_covered`, `case_roundtrip_iff` | Resolved expressions with wrapping 64-bit addition, bindings, conditionals and payload-free enums, including sparse discriminants |
 | [Resolution](Ultra/Semantics/Resolution.lean) | `local_first`, `imported_iff` | Resolution under module visibility and shadowing |
 | [Compatibility](Ultra/Semantics/Compatibility.lean) | `merge_sound`, `merge_principal`, `constantFits_iff`, `Operand.order_independent` | Resolved generic arguments, signed and unsigned constant widths |
@@ -53,6 +59,9 @@ After the [native macOS ARM64 proof](../tools/ultraboot/ci/README.md#local-macos
 export ULTRA="$PROOF/current-s3/native-cli/ultra-S3"
 export ULTRA_ULTRAC="$PROOF/bootstrap/stages/S3"
 bash formal/conformance/check.sh "$PROOF/../semantics"
+bash formal/conformance/boundary.sh "$PROOF/../boundary"
+bash formal/conformance/checkedcore.sh "$PROOF/../checkedcore"
+bash formal/conformance/bridge.sh "$PROOF/../bridge"
 ```
 
 The script uses the repository's [macOS sandbox](../bench/macos.sh). [Oracle.lean](conformance/Oracle.lean) runs the same definitions used in the proofs. The native side tests the actual Redis schema and the stock example extracted from the CLI. Each attempt starts from a freshly seeded tuple. The comparison includes the return status and the full register file, even for rejected calls.
