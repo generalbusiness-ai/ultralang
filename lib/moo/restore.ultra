@@ -4,6 +4,7 @@ use ./snapshot
 use std/str
 
 struct MooRestore
+  version:i64
   w:MooWorld
   count:i64
   actors:i64
@@ -33,21 +34,27 @@ fn _kind (name:bytes) -> MooKind effects(read)
     _ => return MooKind.Removed
   end
 
-fn _begin (row:Json) -> MooRestore effects(alloc)
-  if row.len != 7 || row[0].text != "world"; return 0; end
+fn _begin (row:Json, version, reserve) -> MooRestore effects(alloc)
+  if row.len != (if version == 3 then 8 else 7 end) || row[0].text != "world"; return 0; end
   size = _n row 1
   count = _n row 3
-  if count < 8 || count > size; return 0; end
-  w = moo_world size (_n row 2)
+  if count < 8 || count > size || (reserve && reserve < size); return 0; end
+  w = moo_world (max size reserve) (_n row 2)
   if w == 0; return 0; end
   w.now = _n row 4
   w.recorded_time = w.now
   w.change = _n row 5
   w.editions = _n row 6
+  if version == 3
+    w.timeline = _text row 7
+    if w.timeline == 0 || (w.timeline.len && w.timeline.len != 64); return 0; end
+    for c in w.timeline; if !(c is 'a'..='f' | '0'..='9'); return 0; end; end
+  end
   if w.now < 0 || w.now > 9000000000000000 || w.change < 0 || w.editions < 1; return 0; end
   w.parts = map_new
   f = alloc MooRestore
   f.w = w
+  f.version = version
   f.count = count
   f.parts = map_new
   f.used = map_new
@@ -114,7 +121,7 @@ fn _fields (w:MooWorld, fields:Json, p:MooPart) -> Vec<MooValue> effects(alloc)
     body = _text row 3
     v:MooValue = 0
     if p == 0; v = moo_field name 0 0 t body; else; v = moo_field name p.family p.name t body; end
-    if !(moo_append_field out v); return 0; end
+    if !(moo_append_field out v) || !(moo_references w v); return 0; end
   end
   return out
 
@@ -202,7 +209,7 @@ fn _setting (w:MooWorld, x:MooObject, row:Json) effects(alloc)
       v = moo_value field.key slot field.qualified t raw
     end
   end
-  if v == 0; return 0; end
+  if v == 0 || !(moo_references w v); return 0; end
   x.own.settings[slot] = v
   return 1
 
@@ -231,17 +238,15 @@ fn _alarm (w:MooWorld, x:MooObject, row:Json) effects(alloc)
   if mem == 0 || mem.due; return 0; end
   due = _n row 3
   if due <= w.now || due > w.now + 86400; return 0; end
-  a = alloc MooAlarm
-  a.target = x.id
-  a.part = key
+  a = moo_alarm w x key
   a.due = due
   mem.due = due
-  w[w.clock].alarms[fmt "{x.id}/{key}"] = a
+  moo_arm w[w.clock] a
   return 1
 
 fn _event (f:MooRestore, x:MooObject, row:Json) effects(alloc)
   who = x.face
-  if !who.member || row.len != 8 || who.events.len >= f.w.base.depth; return 0; end
+  if !who.member || row.len != (if f.version == 3 then 11 else 8 end) || who.events.len >= f.w.base.depth; return 0; end
   e = alloc AvatarEvent
   e.sequence = _n row 2
   e.player = _n row 3
@@ -249,12 +254,20 @@ fn _event (f:MooRestore, x:MooObject, row:Json) effects(alloc)
   e.room = _n row 5
   e.verb = _text row 6
   e.message = _text row 7
+  e.broadcast = 1
+  e.initiated = e.player
+  if f.version == 3
+    e.initiated = json_as_i64 row.doc row[8].node (-1)
+    e.utc_ms = json_as_i64 row.doc row[9].node (-1)
+    e.broadcast = json_as_bool row.doc row[10].node
+    if e.broadcast < 0 || (!e.broadcast && e.target != x.id); return 0; end
+    if e.initiated < 0 || e.initiated > f.count || e.utc_ms < 0 || e.utc_ms > 253402300799999; return 0; end
+  end
   if e.sequence <= 0 || (who.sequence && e.sequence != who.sequence + 1); return 0; end
   // A notice may still mention a retired address.
   if e.player < 1 || e.player > f.count || e.target < 1 || e.target > f.count || e.room < 1 || e.room > f.count; return 0; end
   if e.verb == 0 || e.message == 0; return 0; end
   e.part = fmt "world"
-  e.broadcast = 1
   vec_push who.events e
   who.sequence = e.sequence
   who.next_event = if who.events.len == f.w.base.depth then 0 else who.events.len end
@@ -294,7 +307,15 @@ fn _state (f:MooRestore, row:Json) effects(alloc)
     "inside" => return _inside w x row
     "fit" =>
       p = f.parts[_n row 2]
-      if row.len != 3 || p == 0 || x.own.parts[p.name] != 0; return 0; end
+      if p == 0 || x.own.parts[p.name] != 0; return 0; end
+      if f.version == 3
+        legacy = json_as_bool row.doc row[3].node
+        if row.len != 4 || legacy < 0 || (legacy && (x.kind != MooKind.Exit || !p.author || p.guards)); return 0; end
+        moo_fit_role w x p legacy
+      else
+        if row.len != 3; return 0; end
+        moo_fit_role w x p 1
+      end
       x.own.parts[p.name] = p
       f.used[p.edition] = 1
       return 1
@@ -302,13 +323,21 @@ fn _state (f:MooRestore, row:Json) effects(alloc)
     "memory" => return _memory x row
     "alarm" => return _alarm w x row
     "receipt" =>
-      if row.len != 4 || !x.face.member; return 0; end
-      receipt = alloc MooReceipt
-      receipt.line = _text row 2
-      receipt.text = _text row 3
-      if receipt.line == 0 || !receipt.line.len || receipt.line.len > 8192 || receipt.text == 0; return 0; end
-      vec_push x.receipts receipt
-      return 1
+      if !x.face.member; return 0; end
+      at = 2
+      if f.version == 3
+        if row.len != 5 || x.receipts.len == MOO_RECEIPTS; return 0; end
+        number = json_as_i64 row.doc row[2].node (-1)
+        if number < 1 || number > MOO_LAST_REQUEST; return 0; end
+        if !x.receipts.len; x.last_request = number - 1; end
+        if number != x.last_request + 1; return 0; end
+        at = 3
+      end
+      if row.len != at + 2 || row[at].kind != JsonKind.Text || row[at+1].kind != JsonKind.Text; return 0; end
+      receipt = x.record_reply
+      json_as_str row.doc row[at].node receipt.line
+      json_as_str row.doc row[at+1].node receipt.text
+      return receipt.line.len > 0 && receipt.line.len <= 8192
     "event" => return _event f x row
     _ => return 0
   end
@@ -356,6 +385,7 @@ fn _links (f:MooRestore) effects(alloc)
       if x.face.member
         if !(home.kind is MooKind.Room | MooKind.Tent); return 0; end
         if x.face.events.len != (min w.base.depth x.face.sequence); return 0; end
+        if x.receipts.len != (min MOO_RECEIPTS x.last_request); return 0; end
       end
     end
     if x.kind == MooKind.Exit
@@ -422,7 +452,7 @@ fn _checkpoint (f:MooRestore, row:Json, saved:bytes, start) effects(alloc)
   f.batches += 1
   return 1
 
-fn moo_restore (saved:bytes, first) -> MooWorld effects(alloc)
+fn moo_restore_state (saved:bytes, first, version, reserve) -> MooWorld effects(alloc)
   f:MooRestore = 0
   scratch = avatar_scratch 16384
   start = first
@@ -434,7 +464,7 @@ fn moo_restore (saved:bytes, first) -> MooWorld effects(alloc)
     alloc_set prev
     if row.kind != JsonKind.List; return 0; end
     if f == 0
-      f = _begin row
+      f = _begin row version reserve
       if f == 0; return 0; end
     elif row[0].text == "checkpoint"
       if !(_checkpoint f row saved start); return 0; end

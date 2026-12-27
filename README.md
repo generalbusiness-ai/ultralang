@@ -109,6 +109,8 @@ Scout makes a green lantern that follows Una's. Refill the first lantern
 and the second gains oil while staying green, even across a restart.
 The [MOO library](lib/moo/) gives each object an actor mailbox. A terminal
 and an MCP client can build, speak and write Ultra parts in the same world.
+Agents can [hear the room](examples/moo/#hear-the-room) over MCP Events
+or wait for the next observation with a tool.
 At [the harbour](examples/moo/harbour.txt) a kiosk gives Scout a ticket,
 a ferry checks it and takes Scout through a guarded exit. The server
 restores a saved world directly from its actors and their relationships.

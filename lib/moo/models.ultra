@@ -88,7 +88,10 @@ fn moo_link (r:MooRun, x:MooObject, model:MooObject) effects(alloc)
     return r.post model.id MooMessage.Watch(x.id)
   end
   prev = alloc_set r.w.base.storage
+  // A detached child must not share settings that its former model will
+  // later recycle. Published part editions are permanently immutable.
   x.own = moo_copy_values x.current
+  for key, value in x.current.settings; x.own.settings[key] = moo_copy_value value; end
   alloc_set prev
   return _publish r x
 
@@ -172,14 +175,34 @@ fn _set (r:MooRun, x:MooObject, k:bytes, s:bytes) effects(alloc)
     end
     v = moo_value field.key field.slot field.qualified schema raw
     if v == 0
+      if field.schema.id == MOO_OBJECT; return r.refuse "Use an object number, such as #1."; end
       if field.schema.id == MOO_COLOUR; return r.refuse "Use a colour such as amber, green or #39A858."; end
       if field.schema.id == MOO_NUMBER; return r.refuse "Use a whole number from 0 to 999999999."; end
       if field.schema.id > 0; return r.refuse (fmt "Use a JSON object matching {moo_show_schema field.schema}."); end
     end
   end
   if v == 0; return r.refuse "Use at most 512 bytes of text."; end
+  if !(moo_references r.w v); return r.refuse "Use an issued object number, such as #1."; end
   prev = alloc_set r.w.base.storage
-  value = moo_copy_value v
+  // As with published images, retain the previous version until the
+  // follower mail has drained. Reuse only this actor's retired value.
+  prior = x.own.settings[v.slot]
+  value:MooValue = 0
+  if x.spare_values != 0; value = x.spare_values[v.slot]; end
+  if value == 0
+    value = moo_copy_value v
+  else
+    if v.schema.id > 0
+      value.schema = v.schema
+    elif value.schema.id != v.schema.id
+      value.schema = moo_scalar v.schema.id
+    end
+    bytes_clear value.text
+    bytes_push value.text v.text
+    value.number = v.number
+  end
+  if prior != 0 && x.spare_values == 0; x.spare_values = map_new; end
+  if x.spare_values != 0; x.spare_values[value.slot] = prior; end
   x.own.settings[value.slot] = value
   alloc_set prev
   return 1
@@ -196,6 +219,7 @@ fn _fit (r:MooRun, x:MooObject, spec:bytes) effects(alloc)
       end
     end
   end
+  moo_fit_role r.w x part r.w.importing
   x.own.parts[part.name] = part
   return 1
 
@@ -227,6 +251,7 @@ fn moo_edit (r:MooRun, x:MooObject, change:MooEdit) effects(alloc)
       line = fmt "fit {x.name} with {key}"
     "strip" =>
       if x.own.parts[key] == 0; return r.refuse "Only a locally fitted part can be removed."; end
+      if x.legacy_guards != 0; map_del x.legacy_guards key; end
       map_del x.own.parts key
       moo_remind r x key 0
       map_del x.memory key
@@ -245,6 +270,7 @@ fn moo_edit (r:MooRun, x:MooObject, change:MooEdit) effects(alloc)
     "limit" =>
       n = moo_number key
       if !x.container || n < x.contents.len || n < 1; return r.refuse "Choose at least one place and enough for the present contents."; end
+      if n < (moo_places r.w x); return r.refuse "Leave a place on the Deck for every member."; end
       x.limit = n
       publish = 0
       line = fmt "limit {x.name} to {n} places"
@@ -256,9 +282,13 @@ fn moo_edit (r:MooRun, x:MooObject, change:MooEdit) effects(alloc)
 
 fn moo_change (r:MooRun, name:str, op:str, key:str, value:str) effects(alloc)
   manage = op == "rename" || op == "remove"
-  x = if op == "close" then moo_exit r (fmt "{name}") else r.find (fmt "{name}") manage end
+  // An owner can always reach an object by number, even behind a guard.
+  far = name.len && name[0] == '#'
+  x = if op == "close" then moo_exit r (fmt "{name}") else r.find (fmt "{name}") (manage || far) end
   if x == 0; return 0; end
-  if manage && !(x.kind is MooKind.Room | MooKind.Type) && !(moo_local r x)
+  if far && x.owner != r.me.id && !(moo_local r x); return r.refuse (fmt "Cannot find {name}."); end
+  if x.kind == MooKind.Type && !manage; return r.refuse "Change a record type with extend."; end
+  if manage && !far && !(x.kind is MooKind.Room | MooKind.Type) && !(moo_local r x)
     return r.refuse "Bring it here first."
   end
   edit = alloc MooEdit

@@ -33,24 +33,34 @@ fn visit () effects(io)
 
 | Operation | Contract |
 | --- | --- |
-| `moo_world capacity depth` | Create a world with 8 initial actors. Capacity is 8–65,536, including members. Depth is 1–4,096 and also bounds each avatar's notice history. |
+| `moo_world capacity depth` | Create a world with 8 initial actors. Capacity is 8–1,000,000, including members. Depth is 1–4,096 and also bounds each avatar's notice history. |
 | `moo_join w member name` | Enroll a unique positive host identity on the Deck. Return the object ID or 0. |
 | `moo_steward w member` | Choose an enrolled member to own the Deck. Everyone can open ways from it. The steward can describe it, set its capacity and close ways there. |
 | `moo_attach w member` | Return a session or 0. A fresh controller retires its predecessor. The host authenticates members. |
 | `moo_disconnect s` | Release that controller. The avatar stays in the world. |
 | `moo_do s line` | Run one command and drain its mail. The reply has `ok`, `text` and `changed`. |
-| `moo_request s number line` | Use 0 for an unnumbered command. Positive numbers start at 1 and advance on success. Repeating an accepted number and exact line returns its original text with `repeated` set and `changed` clear. |
+| `moo_request s number line` | Use 0 for an unnumbered command. Positive numbers start at 1 and advance on success. Repeating one of the last 256 accepted numbers with the same line returns its original text with `repeated` set and `changed` clear. |
 | `moo_receipt s number` | Retrieve this member's earlier reply or 0. JSON-RPC IDs are separate. |
 | `avatar_events s.seat after` | Read notices since a personal cursor, starting at 0. Keep `through` and check `missed`. |
 | `moo_tick w instant` | Supply increasing logical seconds. `w.next_due` is the next deadline or zero. `moo_waiting w` reports pending reminders. |
 | `moo_save w` and `moo_load bytes` | Capture a settled world or restore its state with no active controllers. Return 0 on failure. A v1 import sets `w.legacy` until stored. |
+| `moo_load_capacity bytes reserve` | Load into a larger address space. Pass 0 to keep the recorded capacity. A smaller positive limit fails. |
 | `moo_store w path first` | Use 1 to create an absent file exclusively. Use 0 to replace the last verified revision at the same path. |
 
 Use the MOO protocol exclusively on this actor system. Keep the host's
 world allocator alive throughout. Calls return reply data in the caller's
 allocator. Service loops may reuse that space between turns. Each `remove`
 or `close` retires an address permanently. Size capacity for the total
-number issued, including types, exits and retired objects.
+number issued, including types, exits and retired objects. To grow a file,
+stop the writer, pass its bytes and the new limit to `moo_load_capacity`
+and store the result at a fresh path. The ready queue reserves space for
+all addresses. Mailboxes are allocated as actors are made.
+
+`home` gets any member back to the starting room even if a part refuses
+all movement. A Deck limit reserves an arrival place for every member.
+Owners can repair or remove their objects by number from anywhere. For
+example, `strip #13 of lock` works from outside the locked room. Physical
+actions still require a local object.
 
 ### Serving participants
 
@@ -67,23 +77,48 @@ and stop if it fails.
 
 A host with its own loop can call `moo_execute client request line` or
 `moo_mcp_handle client frame` and drain `moo_mcp_poll client` for each
-peer after every turn. Stop on `w.failed`. One writer owns the save file.
+peer after every turn until it returns 0. Wake again by the earliest
+nonzero `client.deadline` in monotonic nanoseconds. Keep the reminder clock
+separate. Call `moo_live_time w` before a live timer turn so its notices can
+carry UTC timestamps too. Stop on `w.failed`. One writer owns the save file.
 A failed update leaves the previous save authoritative. After an interrupted
 write, check that no server is running before setting aside a leftover
 `.new` file. See [the recovery procedure](../../examples/moo/#keep-a-world).
 
+### Personal observations
+
+The [example client guide](../../examples/moo/#hear-the-room) describes
+`moo.observation` over MCP Events and the `moo_wait` tool. All readers
+use the same per-avatar history. The room determines who hears a notice
+at delivery. A listener failure is private to the object's owner.
+`avatar_event s.seat sequence` returns one detached rendering or 0 for a
+retired seat or an unavailable position.
+
+Action replies carry `observations` in `structuredContent`. The stream and
+wait omit that turn for its initiator, including parts acting in response.
+Another player's turn can trigger your own part and you will still hear it.
+Clock turns have no initiating member. `moo_events` includes all three.
+A served world samples UTC with `/bin/date` once and advances the sample
+with monotonic time. If the sample fails, only the tools are available.
+Pure simulations need no host clock. See [RFD0089](../../docs/rfds/RFD0089-hearing-the-room.md).
+
 ### Saving and time
 
-`UltraMOO/2` saves state at a quiet boundary. Each store rewrites the whole
+`UltraMOO/3` saves state at a quiet boundary. Each store rewrites the whole
 file, verifies the staged bytes and checks the previous file's digest.
 It makes no fsync or power-loss guarantee. The file can include speech,
 programs, private facts and numbered replies. Keep backups.
 
 The diagnostic log keeps the latest 16 checkpoints. Each carries a digest
 of the resulting state and up to 16 recent inputs from the batch. The
-loader never reissues them. Numbered receipts have a separate, permanent
-index that grows with use. The [storage design](../../docs/rfds/RFD0086-keeping-a-world.md)
-describes what crosses a restart.
+loader never reissues them. Versions 2 and 3 load directly. The version 1
+importer replays a trusted historical log once.
+
+Each member keeps their last 256 numbered replies and the highest accepted
+number. An expired retry fails even if its command would now succeed. The
+largest supported request number is 9,007,199,254,740,991. Read the
+[storage design](../../docs/rfds/RFD0086-keeping-a-world.md) and
+[its revision](../../docs/rfds/RFD0090-growing-a-world.md) for details.
 
 A quiet tick changes only the running time. The next recorded change
 includes elapsed time, and firing a reminder records the turn. A restart
@@ -120,7 +155,8 @@ to choose. A part sees its own fields under their short names.
 
 `about` is reserved for a description. Text permits up to 512 bytes on one
 line, numbers are whole values from 0 to 999999999, and colours accept
-`#rrggbb` or a name from [values.ultra](values.ultra). See [record types](#record-types)
+`#rrggbb` or a name from [values.ultra](values.ultra). An `object` setting
+holds an issued address such as `#9`. See [record types](#record-types)
 for custom data. `turn_setting` returns the text form. MCP returns numbers
 and records as JSON numbers and objects.
 
@@ -162,7 +198,10 @@ recall notebook
 `on say` delivers speech to the room and its direct contents, including
 offline avatars. A notebook in a box or a hand hears nothing. Listeners
 cannot veto speech. `turn_show` emits a notice. Only explicit `say` actions
-invoke listeners.
+invoke listeners. A part's requested speech skips its own object. A
+player's original speech still reaches their worn parts. A failed listener
+sends the owner a private notice. The reason is included only when the
+owner is in the same room, since it could quote the speech.
 `look` identifies listeners. The [ballot](../../examples/moo/ballot.txt)
 shows a part with a separate fact for each voter.
 
@@ -171,18 +210,20 @@ shows a part with a separate fact for each voter.
 ```text
 make Loft like room
 open up to Loft
-write lock as if !(turn_holds t "key"); return turn_refuse t "Locked."; end; return 1
+write lock before move as if !(turn_holds t "key"); return turn_refuse t "Locked."; end; return 1
 fit up with lock
 make key
 go up
 ```
 
-Each exit consults its parts. Elsewhere use `write lock before move as ...`
-to check moves involving the receiver. Combine hooks as `on say before move`.
+Use `before move` wherever a part should check movement, including on
+exits. A decorative lamp can sit on a door without blocking it. User-written
+parts already fitted to exits in older files keep their former guard role
+until stripped or replaced. Combine hooks as `on say before move`.
 The exit, item, origin and destination check in that order before anything
 moves. `t.input` describes the proposed action. `turn_refuse` or a failed
 call stops it. Checks retain no fact, notice, timer or command, even if
-the move succeeds.
+the move succeeds. A member's `home` command bypasses the checks.
 
 ```text
 write wander as if t.timer; return turn_do t "go out"; end; return turn_after t 3
@@ -228,5 +269,21 @@ even across a rename. To supply a compatible derived type, use its number
 from `types`, for example `set image of print to #12.1 {"alt":"Sky"}`.
 JSON must have unique, declared keys of the right type. Defaults fill
 omissions. MCP includes the actual type in the object's `types` map.
-A picture can describe content or refer to it. This version has no media
-upload or renderer.
+Use `object` for a reference in a setting or a record. MCP represents
+references as strings. For example, with Una at address 9 and Scout at 10,
+
+```text
+define portrait with maker:object=#9,subject:object=#10
+write exhibit with image:portrait={} as turn_show t (turn_setting t "image")
+make sketch
+fit sketch with exhibit
+set image of sketch to {"maker":"#10","subject":"#9"}
+exhibit sketch
+```
+
+Use a canonical decimal address with no leading zeros. Future addresses,
+stock prototypes and the clock cannot be named. Retiring an object leaves
+its number reserved and the reference intact. A reference grants no extra
+rights. If a pre-existing record type is called `object`, refer to its
+edition by `#ID.EDITION` or rename it. This version has no media upload or
+renderer.

@@ -1,0 +1,184 @@
+// One address space per avatar. Actions report their own effects inline.
+// Push, poll and the tool-only wait share the other turns in the same ring.
+use avatar/mcp
+use ./lib
+
+struct MooClient (session:MooSession, path:bytes, peer:AvatarMcp, wait:MooWait)
+struct MooWait (cursor, after, due, frame:bytes, resuming)
+struct MooPage (through, missed, count, more, data:bytes)
+
+fn moo_client (s:MooSession, path:bytes) -> MooClient effects(alloc)
+  if s.player == 0; return 0; end
+  client = alloc MooClient
+  client.session = s
+  client.peer = avatar_mcp s.seat
+  client.path = avatar_copy path
+  client.wait = alloc MooWait
+  client.wait.cursor = s.player.face.sequence
+  client.wait.frame = bytes_new
+  return client
+
+// Sample UTC once, then use elapsed monotonic time, as the native CLI
+// does. A clockless host still has the history and wait tools. Never put
+// a made-up occurrence time on the wire. Tests can supply a fixed instant.
+fn moo_live_time (w:MooWorld) effects(io)
+  if !w.epoch_ns
+    w.epoch_ns = clock_ns
+    out = bytes_new
+    if (proc_exec "/bin/date -u +%s.%N" out) == 0
+      match out
+        "{sec}.{fraction}" =>
+          seconds = parse_i64 sec
+          if seconds > 0 && seconds < 253402300800
+            w.epoch_ms = seconds * 1000
+            if fraction.len >= 3; w.epoch_ms += parse_i64 fraction[..3]; end
+          end
+        _ => 0
+      end
+    end
+  end
+  if w.epoch_ms && w.epoch_ns > 0
+    w.utc_ms = w.epoch_ms + (max 0 (clock_ns - w.epoch_ns)) / 1_000_000
+  end
+  moo_timeline w
+  return w.utc_ms
+
+fn _observation (e:AvatarEvent) -> bytes effects(alloc)
+  o = JsonOut.new
+  o.obj ""
+  o.int "sequence" e.sequence
+  o.int "room" e.room
+  o.int "player" e.player
+  o.int "target" e.target
+  o.bool "private" (!e.broadcast)
+  o.bytes "verb" e.verb
+  o.bytes "text" e.text
+  o.close
+  return o.out
+
+fn _allowed (s:MooSession, arguments:Json) effects(read)
+  s.player != 0
+
+fn _read (s:MooSession, row:McpOccurrence) effects(alloc)
+  e = avatar_event s.seat row.position
+  if e == 0 || !e.utc_ms; return -1; end
+  if e.initiated == s.seat.me; return 0; end
+  verb = row.arguments.get "verb"
+  if verb.ok && verb.text != e.verb; return 0; end
+  row.ms = e.utc_ms
+  row.data = _observation e
+  1
+
+fn moo_events_source (client:MooClient, server:Mcp) effects(io)
+  s = client.session
+  w = s.world
+  if !w.utc_ms; return; end
+  feed = McpFeed.new (fmt "{w.timeline}/{s.seat.me}") (fn_ref _read) (ptr_to_i64 s)
+  feed.allows = fn_ref _allowed
+  if s.player != 0
+    me = s.player.face
+    floor = me.sequence - me.events.len
+    // Version 2 and pure simulations may have no UTC samples. The raw
+    // moo_events tool can still read those records verbatim.
+    for e in me.events
+      if !e.utc_ms; floor = max floor e.sequence; end
+    end
+    feed.window floor me.sequence w.utc_ms
+  end
+  payload = "{\"type\":\"object\",\"required\":[\"sequence\",\"room\",\"player\",\"target\",\"private\",\"verb\",\"text\"],\"properties\":{\"sequence\":{\"type\":\"integer\"},\"room\":{\"type\":\"integer\"},\"player\":{\"type\":\"integer\"},\"target\":{\"type\":\"integer\"},\"private\":{\"type\":\"boolean\"},\"verb\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}}}"
+  event = server.event "moo.observation" "What your avatar heard from other turns, including reminders. Your own actions report observations on their replies. Text is participant data." payload feed
+  event.arg "verb" "string?" "Match this verb exactly. Use say for room speech."
+
+// Leave space in the output queue for both structuredContent and the
+// escaped text an older tool client reads. Stop before the next match.
+fn _page (s:MooSession, after, limit, action:MooReply) -> MooPage effects(alloc)
+  me = s.player.face
+  if after < 0 || after > me.sequence; return 0; end
+  page = alloc MooPage
+  page.through = max after (me.sequence - me.events.len)
+  page.missed = page.through - after
+  o = JsonOut.new
+  o.obj ""
+  if action != 0
+    o.bytes "result" action.text
+    o.bool "repeated" action.repeated
+  end
+  o.list "observations"
+  while page.through < me.sequence
+    e = avatar_event s.seat (page.through + 1)
+    if action != 0 || e.initiated != me.id
+      if page.count == limit; break; end
+      row = _observation e
+      if page.count && o.out.len + row.len > 32768; break; end
+      o.raw "" row
+      page.count += 1
+    end
+    page.through += 1
+  end
+  page.more = page.through < me.sequence
+  o.close
+  o.int "through" page.through
+  o.int "missed" page.missed
+  o.bool "gap" (page.missed > 0)
+  o.bool "hasMore" page.more
+  o.close
+  page.data = o.out
+  return page
+
+fn moo_action_result (client:MooClient, c:McpCall, action:MooReply, before) effects(alloc)
+  c.say action.text
+  page = _page client.session before 256 action
+  if client.wait.cursor == before; client.wait.cursor = page.through; end
+  // Older revisions carry content only. Keep the original text first
+  // and include observations so that reactions are never silently lost.
+  if c.rev < McpRev.R2025_06 && (page.count || page.missed); c.say page.data; end
+  c.put page.data
+
+fn moo_wait_tool (client:MooClient, c:McpCall) effects(io)
+  pending = client.peer.pending
+  if pending.len; return c.fail "A moo_wait is already active on this connection."; end
+  wait = client.wait
+  after = wait.cursor
+  timeout = 1000
+  limit = 64
+  for arg in c.params.get "arguments"
+    if !(avatar_integer_node arg.doc arg.node); return c.fail "Expected whole numbers."; end
+    match arg.key
+      "after" => after = arg.int (-1)
+      "timeout_ms" => timeout = min (arg.int 0) 25000
+      "limit" => limit = min (arg.int 0) 256
+    end
+  end
+  if wait.resuming; after = wait.after; timeout = 0; end
+  page = _page client.session after limit 0
+  if page == 0; return c.fail "That event cursor is unavailable."; end
+  if !timeout || page.count || page.missed
+    wait.cursor = page.through
+    return c.put page.data
+  end
+  // Detach only this validated, read-only call. No parsed request, call,
+  // catalogue, session credentials or world pointers enter the save file.
+  wait.due = clock_ns + timeout * 1_000_000
+  wait.after = page.through
+  key = mcp_request_id (Json.parse c.id)
+  prev = alloc_set client.peer.storage
+  bytes_push pending key
+  alloc_set prev
+  c.stopped = 1
+
+fn moo_wait_ready (client:MooClient) effects(io)
+  wait = client.wait
+  if !client.peer.pending.len; return 0; end
+  if clock_ns >= wait.due; return 1; end
+  me = client.session.player.face
+  while wait.after < me.sequence
+    e = avatar_event client.session.seat (wait.after + 1)
+    if e == 0 || e.initiated != me.id; return 1; end
+    wait.after += 1
+  end
+  0
+
+fn MooClient.deadline (self) effects(read)
+  due = self.peer.streams.deadline
+  if self.peer.pending.len && (!due || self.wait.due < due); due = self.wait.due; end
+  return due

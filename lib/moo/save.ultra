@@ -21,7 +21,9 @@ fn _legacy_entry (w:MooWorld, sessions:Map<i64, MooSession>, entry:bytes) effect
       if !a.ok || !a.changed || a.repeated; return 0; end
       if request
         prev = alloc_set w.base.storage
-        s.player.receipts[request-1].text = row[4].text
+        receipt = s.player.receipt request
+        bytes_clear receipt.text
+        json_as_str row.doc row[4].node receipt.text
         alloc_set prev
       end
       return 1
@@ -48,10 +50,12 @@ fn _remember_file (w:MooWorld, data:bytes, tail:bytes) effects(alloc)
   end
   return 1
 
-fn _import (saved:bytes, header:bytes, first) -> MooWorld effects(alloc,trap)
+fn _import (saved:bytes, header:bytes, first, reserve) -> MooWorld effects(alloc,trap)
   w:MooWorld = 0
   if header is "UltraMOO/1 {capacity} {depth}"
-    w = moo_world (moo_number (fmt "{capacity}")) (moo_number (fmt "{depth}"))
+    size = moo_number (fmt "{capacity}")
+    if size < 8 || (reserve && reserve < size); return 0; end
+    w = moo_world (max size reserve) (moo_number (fmt "{depth}"))
   end
   if w == 0; return 0; end
   w.legacy = 1
@@ -76,24 +80,50 @@ fn _import (saved:bytes, header:bytes, first) -> MooWorld effects(alloc,trap)
   return w
 
 fn moo_load (saved:bytes) -> MooWorld effects(alloc,trap)
-  if !(_intact saved); return 0; end
+  moo_load_capacity saved 0
+
+// Resize only while constructing the private candidate. Zero keeps the
+// recorded limit. Address numbers, including tombstones, never change.
+fn moo_load_capacity (saved:bytes, reserve) -> MooWorld effects(alloc,trap)
+  if reserve < 0 || reserve > AVATAR_MAX_CAPACITY || !(_intact saved); return 0; end
   end_head = 65
   while end_head < saved.len && saved[end_head] != '\n'; end_head += 1; end
   header = bytes_slice_copy saved 65 (end_head - 65)
   w:MooWorld = 0
-  if header == "UltraMOO/2"
-    w = moo_restore saved (end_head + 1)
+  if header == "UltraMOO/2" || header == "UltraMOO/3"
+    w = moo_restore_state saved (end_head + 1) (if header == "UltraMOO/2" then 2 else 3 end) reserve
   else
-    w = _import saved header (end_head + 1)
+    w = _import saved header (end_head + 1) reserve
   end
   if w == 0; return 0; end
+  // Older worlds could let objects take the last returning player's
+  // place. Preserve their contents and reserve the missing places once.
+  home = w[w.deck]
+  if home.limit && home.limit < (moo_places w home)
+    if header == "UltraMOO/3"; return 0; end
+    home.limit = moo_places w home
+  end
   _remember_file w saved 0
   return w
+
+// Give a new file a log identity before its first cursor can escape. For
+// an older image the original digest remains stable until the next store.
+fn moo_timeline (w:MooWorld) effects(io)
+  if w.timeline.len; return; end
+  prev = alloc_set w.base.storage
+  defer alloc_set prev
+  if w.saved_hash != 0
+    bytes_push w.timeline w.saved_hash
+  else
+    bytes_push w.timeline (blake3_bytes_hex (fmt "UltraMOO {clock_ns} {w.utc_ms}"))
+  end
 
 // Hosts using the same name contend for a single exclusive staging file.
 // Check the prior digest while holding it. A second host with an old view
 // must reopen the world before it can replace a newer save.
 fn moo_store (w:MooWorld, path:str, first) effects(io)
+  if w == 0; return 0; end
+  moo_timeline w
   image = moo_snapshot w
   if image == 0 || !path.len; return 0; end
   data = image.data

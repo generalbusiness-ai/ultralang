@@ -1,0 +1,208 @@
+use ./mcp
+
+// A fixed UTC anchor makes these tests independent of sleeps and host time.
+fn _room (depth) -> MooWorld effects(alloc)
+  w = moo_world 64 depth
+  w.epoch_ns = -1
+  w.utc_ms = 1700000000077
+  moo_join w 1 "Una"
+  moo_join w 2 "Scout"
+  moo_steward w 1
+  return w
+
+fn _wire (client:MooClient, id:str, method:str, extra:str) -> Json effects(io)
+  meta = fmt "'_meta':{{'io.modelcontextprotocol/protocolVersion':'2026-07-28','io.modelcontextprotocol/clientCapabilities':{{}}}}"
+  line = fmt "{{'jsonrpc':'2.0','id':{id},'method':'{method}','params':{{{meta}{extra}}}}}"
+  for i in 0..line.len; if line[i] == '\''; line[i] = '"'; end; end
+  reply = moo_mcp_handle client line
+  if reply == 0; return Json.none; end
+  return Json.parse reply
+
+fn _wait (client:MooClient, args:str) -> Json effects(io)
+  _wire client "41" "tools/call" (fmt ",'name':'moo_wait','arguments':{args}")
+
+fn _body (r:Json) -> Json effects(alloc)
+  r.get("result").get("structuredContent")
+
+fn _poll (client:MooClient, cursor:bytes) -> Json effects(io)
+  (_wire client "13" "events/poll" (fmt ",'name':'moo.observation','cursor':{cursor}")).get "result"
+
+fn _next (c:MooClient) -> Json effects(io)
+  raw = moo_mcp_poll c
+  if raw == 0; return Json.none; end
+  return Json.parse raw
+
+test moo_room_observations_replay_across_push_poll_and_restart_only_for_the_same_avatar
+  w = _room 12
+  a = moo_client (moo_attach w 1) 0
+  b = moo_client (moo_attach w 2) 0
+  caps = (_wire b "1" "server/discover" "").get("result").get("capabilities")
+  assert caps.get("extensions").get("io.modelcontextprotocol/events").ok
+  list = (_wire b "2" "events/list" "").get("result").get("events")
+  assert_eq list.len 1
+  assert_eq list[0].get("name").text "moo.observation"
+  active = _wire b "'room'" "events/stream" ",'name':'moo.observation'"
+  assert_eq active.get("method").text "notifications/events/active"
+  cursor = active.get("params").get("cursor").raw
+  assert_eq (_poll b (fmt "null")).get("cursor").raw cursor
+  assert (moo_do a.session "say Hello, Scout.").ok
+  pushed = (_next b).get "params"
+  assert_eq pushed.get("_meta").get("io.modelcontextprotocol/subscriptionId").text "room"
+  assert_eq pushed.get("timestamp").text "2023-11-14T22:13:20.077Z"
+  data = pushed.get "data"
+  assert_eq data.get("text").text "Una says “Hello, Scout.”"
+  assert_eq (data.get("room").int 0) w.deck
+  assert !data.get("private").bool
+  polled = _poll b cursor
+  assert !polled.get("truncated").bool
+  assert_eq polled.get("cursor").raw pushed.get("cursor").raw
+  assert_eq polled.get("events")[0].get("eventId").text pushed.get("eventId").text
+  assert_eq polled.get("events")[0].get("data").raw data.raw
+  assert (_poll a cursor).get("truncated").bool
+  next = moo_load (moo_save w)
+  assert_ne next 0
+  next.epoch_ns = -1
+  next.utc_ms = w.utc_ms + 1
+  after = moo_client (moo_attach next 2) 0
+  replay = _poll after cursor
+  assert_eq replay.get("events").raw polled.get("events").raw
+  assert_eq replay.get("cursor").raw polled.get("cursor").raw
+  assert_eq (_body (_wait after "{'timeout_ms':0}")).get("observations").len 0
+  assert_eq (_body (_wait after "{'after':0}")).get("observations")[0].raw data.raw
+end
+
+test moo_wait_and_events_omit_own_actions_but_include_worn_reactions_and_timers
+  w = _room 16
+  s = moo_attach w 2
+  assert (moo_do s "write echo on say as if t.timer; return turn_show t \"tick\"; end; turn_after t 2; turn_show t t.input").ok
+  assert (moo_do s "wear echo").ok
+  b = moo_client s 0
+  a = moo_client (moo_attach w 1) 0
+  assert (_wire a "1" "events/stream" ",'name':'moo.observation'").ok
+  assert (_wire b "1" "events/stream" ",'name':'moo.observation'").ok
+  assert !(_wait b "{'timeout_ms':25000}").ok
+  args = ",'name':'moo_do','arguments':{'line':'say Hello','request':1}"
+  action = _body (_wire a "22" "tools/call" args)
+  assert_eq action.get("observations").len 2
+  assert_eq action.get("observations")[1].get("text").text "Scout · Hello"
+  assert !(action.get("repeated").bool)
+  again = _body (_wire a "23" "tools/call" args)
+  assert again.get("repeated").bool
+  assert_eq again.get("observations").len 0
+  assert !(_next a).ok
+  assert_eq (_body (_wait a "{'timeout_ms':0}")).get("observations").len 0
+  reply = _next b
+  assert_eq (reply.get("id").int 0) 41
+  assert_eq (_body reply).get("observations").raw action.get("observations").raw
+  for i in 0..2
+    assert_eq (_next b).get("params").get("data").raw action.get("observations")[i].raw
+  end
+  assert !(_next b).ok
+  assert (moo_tick w 2)
+  assert_eq (_next b).get("params").get("data").get("text").text "Scout · tick"
+  assert_eq (_next a).get("params").get("data").get("text").text "Scout · tick"
+  assert_eq (_body (_wait b "{}")).get("observations").len 1
+end
+
+test moo_observation_filters_follow_the_avatar_and_do_not_reveal_other_rooms
+  w = _room 16
+  a = moo_attach w 1
+  b = moo_client (moo_attach w 2) 0
+  stream = _wire b "3" "events/stream" ",'name':'moo.observation','arguments':{'verb':'say'}"
+  start = stream.get("params").get("cursor").raw
+  assert (moo_do a "make Loft like room").ok
+  assert (moo_do a "open up to Loft").ok
+  assert (moo_do a "go up").ok
+  before = b.session.player.face.sequence
+  assert (moo_do a "say upstairs only").ok
+  assert_eq b.session.player.face.sequence before
+  assert !(_next b).ok
+  assert (moo_do b.session "go up").ok
+  assert (moo_do a "say both here").ok
+  heard = (_next b).get("params").get("data")
+  assert_eq heard.get("text").text "Una says “both here”"
+  assert_eq (heard.get("room").int 0) a.player.here
+  assert !(_next b).ok
+  assert (_poll b start).get("truncated").bool
+  page = _body (_wait b "{'timeout_ms':0}")
+  assert (mem_find page.raw "upstairs only") < 0
+  assert (mem_find page.raw "both here") >= 0
+end
+
+test moo_wait_limits_gaps_timeouts_and_cancelled_requests_do_not_replay_actions
+  w = _room 3
+  a = moo_attach w 1
+  b = moo_client (moo_attach w 2) 0
+  cursor = (_poll b (fmt "null")).get("cursor").raw
+  for i in 1..6; assert (moo_do a (fmt "say line {i}")).ok; end
+  head = _body (_wait b "{'limit':2}")
+  assert head.get("gap").bool
+  assert head.get("hasMore").bool
+  assert_eq (head.get("missed").int 0) 2
+  assert_eq (head.get("through").int 0) 4
+  tail = _body (_wait b "{}")
+  assert_eq tail.get("observations").len 1
+  assert !tail.get("hasMore").bool
+  assert_eq (tail.get("through").int 0) 5
+  lost = _poll b cursor
+  assert lost.get("truncated").bool
+  assert_eq lost.get("events").len 0
+  assert_eq (_poll b lost.get("cursor").raw).get("events").len 3
+  assert (_wait b "{'after':6}").get("result").get("isError").bool
+  assert (_wait b "{'limit':1.2}").get("result").get("isError").bool
+  saved = moo_save w
+  assert !(_wait b "{'timeout_ms':50000}").ok
+  assert b.deadline > 0 && b.deadline <= clock_ns + 25000000000
+  assert (_wire b "41" "tools/list" "").get("error").ok
+  assert (_wire b "22" "tools/call" ",'name':'moo_wait','arguments':{}").get("result").get("isError").bool
+  assert (_wire b "'41'" "tools/list" "").get("result").ok
+  assert_eq (moo_mcp_handle b (fmt "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":41}}}}")) 0
+  assert_eq b.deadline 0
+  assert_eq b.wait.frame.len 0
+  assert !(_wait b "{}").ok
+  b.wait.due = 1
+  assert_eq (_body (_next b)).get("observations").len 0
+  assert !(_next b).ok
+  assert_eq (moo_save w) saved
+end
+
+test moo_events_and_tool_watches_share_ids_and_retire_with_the_seat
+  w = _room 8
+  a = moo_attach w 1
+  b = moo_client (moo_attach w 2) 0
+  assert (_wire b "1" "subscriptions/listen" ",'notifications':{'toolsListChanged':true}").ok
+  assert (_wire b "1" "events/stream" ",'name':'moo.observation'").get("error").ok
+  assert_eq (_wire b "'1'" "events/stream" ",'name':'moo.observation'").get("method").text "notifications/events/active"
+  assert (moo_do a "make Loft like room").ok
+  assert (moo_do a "open up to Loft").ok
+  assert_eq (_next b).get("method").text "notifications/events/event"
+  assert_eq (_next b).get("method").text "notifications/events/event"
+  assert_eq (_next b).get("method").text "notifications/tools/list_changed"
+  assert_eq (_body (_wait b "{}")).get("observations").len 2
+  assert !(_wait b "{}").ok
+  new_seat = moo_attach w 2
+  assert (moo_do a "say after takeover").ok
+  ended = _next b
+  assert_eq ended.get("method").text "notifications/events/terminated"
+  assert (mem_find ended.raw "after takeover") < 0
+  assert_eq b.peer.pending.len 0
+  assert_eq b.peer.streams.count 0
+  assert !(_next b).ok
+  assert_eq (avatar_event new_seat.seat 3).verb "say"
+end
+
+test moo_without_utc_keeps_wait_and_history_but_never_invents_a_timestamp
+  w = _room 4
+  w.utc_ms = 0
+  a = moo_attach w 1
+  b = moo_client (moo_attach w 2) 0
+  caps = (_wire b "1" "server/discover" "").get("result").get("capabilities")
+  assert !caps.get("extensions").get("io.modelcontextprotocol/events").ok
+  assert (_wire b "2" "events/list" "").get("error").ok
+  assert (moo_do a "say untimed").ok
+  assert_eq (_body (_wait b "{}")).get("observations").len 1
+  w.utc_ms = 1700000000000
+  cursor = (_poll b (fmt "null")).get("cursor").raw
+  assert (moo_do a "say timed").ok
+  assert_eq (_poll b cursor).get("events").len 1
+end

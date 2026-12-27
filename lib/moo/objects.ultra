@@ -19,11 +19,12 @@ fn moo_kind (kind:MooKind) -> str effects(read)
   end
 
 const MOO_RECENT = 16
+const MOO_RECEIPTS = 256
+const MOO_LAST_REQUEST = 9007199254740991
 
 struct MooValues (settings:Map<bytes, MooValue>, parts:Map<bytes, MooPart>)
 struct MooReceipt (line:bytes, text:bytes)
 struct MooReply (ok, changed, text:bytes, request, repeated)
-struct MooAlarm (target, part:bytes, due)
 
 struct MooObject
   face:AvatarObject
@@ -40,11 +41,15 @@ struct MooObject
   current:MooValues
   published:AvatarScratch
   spare:AvatarScratch
+  spare_values:Map<bytes, MooValue>
+  legacy_guards:Map<bytes, i64>
   revision:i64
   seen:i64
   memory:Map<bytes, MooMemory>
-  alarms:Map<bytes, MooAlarm>
+  alarms:Vec<MooAlarm>
   receipts:Vec<MooReceipt>
+  last_request:i64
+  next_receipt:i64
   schema:MooType
 end
 
@@ -60,8 +65,13 @@ struct MooWorld
   clock:i64
   now:i64
   next_due:i64
+  timeline:bytes   // stable identity of the personal histories
+  initiated:i64    // member actor for this entire turn, zero on clock turns
+  utc_ms:i64       // latest UTC sample supplied by the host
+  epoch_ms:i64     // live host's UTC anchor, never restored
+  epoch_ns:i64
   frame:AvatarScratch
-  // The bounded tail is diagnostic. Receipts have their own durable index.
+  // The bounded tail is diagnostic. Each member has a separate receipt window.
   journal:bytes
   recent:Vec<bytes>
   recorded:i64
@@ -86,6 +96,25 @@ fn MooObject.name (self) -> bytes effects(read)
 fn MooObject.here (self) effects(read)
   self.face.here
 
+// Old exits implicitly ran every installed program before traversal.
+// Preserve that role only on the original installation, never the edition
+// itself. A fresh fit on any object uses the author's explicit choice.
+fn moo_old_guard (x:MooObject, part:MooPart) effects(read)
+  return x.legacy_guards != 0 && x.legacy_guards[part.name] == part.edition
+
+fn moo_guard (x:MooObject, part:MooPart) effects(read)
+  return part.guards || (moo_old_guard x part)
+
+fn moo_fit_role (w:MooWorld, x:MooObject, part:MooPart, legacy) effects(alloc)
+  if legacy && x.kind == MooKind.Exit && part.author && !part.guards
+    prev = alloc_set w.base.storage
+    if x.legacy_guards == 0; x.legacy_guards = map_new; end
+    x.legacy_guards[part.name] = part.edition
+    alloc_set prev
+  elif x.legacy_guards != 0
+    map_del x.legacy_guards part.name
+  end
+
 fn MooObject.portable (self) effects(read)
   self.kind is MooKind.Thing | MooKind.Box | MooKind.Tent
 
@@ -97,6 +126,24 @@ fn MooWorld.at (self, id) -> MooObject effects(read)
   obj = self.objects[id - 1]
   if obj.kind == MooKind.Removed; return 0; end
   return obj
+
+// References name issued addresses, including tombstones. They grant no
+// rights to inspect, edit or move the referent. Never point at a future
+// occupant, a hidden model or the clock.
+fn _issued (w:MooWorld, text:bytes) effects(read)
+  id = moo_address text
+  return id == w.deck || (id > w.clock && id <= w.objects.len)
+
+fn moo_references (w:MooWorld, v:MooValue) effects(alloc)
+  if v.schema.id == MOO_OBJECT; return _issued w v.text; end
+  if v.schema.id < 0; return 1; end
+  obj:Json = 0
+  for f in v.schema.fields
+    if f.schema.id != MOO_OBJECT; continue; end
+    if obj == 0; obj = Json.parse v.text; end
+    if !(_issued w obj.get(f.key).text); return 0; end
+  end
+  return 1
 
 fn MooSession.player (self) -> MooObject effects(read)
   if self == 0 || self.world == 0 || self.world.failed || (avatar_player self.seat) == 0; return 0; end
@@ -190,6 +237,7 @@ fn moo_world (capacity, depth) -> MooWorld effects(alloc)
   w.schemas = vec_new
   w.vm = moo_interpreter
   w.frame = avatar_scratch 16384
+  w.timeline = bytes_new
   w.journal = bytes_new
   w.recent = vec_new MOO_RECENT
   w.deck = (moo_spawn w MooKind.Room (fmt "Deck") 0 0 0 0).id
@@ -201,7 +249,7 @@ fn moo_world (capacity, depth) -> MooWorld effects(alloc)
   moo_spawn w MooKind.Exit (fmt "exit") 0 0 0 1
   _stock w w[w.deck]
   w.clock = (moo_spawn w MooKind.Clock (fmt "clock") 0 0 0 1).id
-  w[w.clock].alarms = map_new
+  w[w.clock].alarms = vec_new
   glow = moo_glow
   w.parts[glow.family] = glow
   w.editions = 1
@@ -230,13 +278,24 @@ fn moo_record (w:MooWorld, kind:str, member, request, line:bytes) effects(alloc)
   w.recorded += 1
   return 1
 
+// A Deck limit reserves one place for every member, wherever they are.
+// The departing player leaves a reservation. A returning player uses it.
+fn moo_places (w:MooWorld, container:MooObject) effects(read)
+  used = container.contents.len
+  if container.id == w.deck && !w.importing
+    for _, person in w.base.people
+      if person.here != w.deck; used += 1; end
+    end
+  end
+  return used
+
 fn moo_join (w:MooWorld, member, name:str) effects(alloc)
   if w == 0 || w.failed || w.running || member <= 0; return 0; end
   label = fmt "{name}"
   if !(moo_name label); return 0; end
   for x in w.objects; if x.kind != MooKind.Removed && (moo_same x.name label); return 0; end; end
   home = w[w.deck]
-  if home.limit && home.contents.len >= home.limit; return 0; end
+  if home.limit && (moo_places w home) >= home.limit; return 0; end
   x = moo_spawn w MooKind.Person label 0 w.deck member 0
   if x == 0; return 0; end
   moo_record w "join" member 0 label
@@ -263,10 +322,37 @@ fn moo_reply (ok, text:bytes) -> MooReply effects(alloc)
   r.text = text
   return r
 
+// Requests are absolute, consecutive and per member. Evict only the
+// reply. The same number can never become a fresh command.
+fn MooObject.receipt (self, request) -> MooReceipt effects(read)
+  if request <= self.last_request - self.receipts.len || request > self.last_request; return 0; end
+  slot = self.next_receipt - (self.last_request - request) - 1
+  if slot < 0; slot += MOO_RECEIPTS; end
+  return self.receipts[slot]
+
+// Called only with the world's allocator selected. Reuse the two backing
+// buffers as well as the slot or an active member still grows forever.
+fn MooObject.record_reply (self) -> MooReceipt effects(alloc)
+  slot = self.next_receipt
+  if slot == self.receipts.len
+    row = alloc MooReceipt
+    row.line = bytes_new
+    row.text = bytes_new
+    vec_push self.receipts row
+  end
+  entry = self.receipts[slot]
+  bytes_clear entry.line
+  bytes_clear entry.text
+  self.next_receipt = if slot + 1 == MOO_RECEIPTS then 0 else slot + 1 end
+  self.last_request += 1
+  return entry
+
 fn moo_receipt (s:MooSession, request) -> MooReply effects(alloc)
   me = s.player
-  if me == 0 || request < 1 || request > me.receipts.len; return 0; end
-  r = moo_reply 1 (avatar_copy me.receipts[request - 1].text)
+  if me == 0; return 0; end
+  record = me.receipt request
+  if record == 0; return 0; end
+  r = moo_reply 1 (avatar_copy record.text)
   r.request = request
   r.repeated = 1
   return r
