@@ -21,5 +21,5 @@ ultra test examples/press/tests/suite.ultra
 
 [The typed rule](lib.ultra) calls the workshop's existing handlers.
 [The observer](search.ultra) checks approvals independently.
-[The design note](../../docs/rfds/RFD0077-which-actors-need-a-rule.md)
+[The design note](../../docs/rfds/RFD0077-recorded-rules-for-avatar-actions.md)
 explains the search limits and the change of policy.

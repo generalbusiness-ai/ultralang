@@ -22,5 +22,5 @@ from 0 through 12 with the edit first. They also revoke the invitation
 and try the old offer after the keeper grants access again.
 
 [The rule](lib.ultra) accepts waits and one repeatable model edit.
-[The design note](../../docs/rfds/RFD0077-which-actors-need-a-rule.md)
+[The design note](../../docs/rfds/RFD0077-recorded-rules-for-avatar-actions.md)
 explains why those two commands need only two saved numbers.
