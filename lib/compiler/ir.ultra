@@ -335,7 +335,7 @@ struct __UComp
   pm_env: i64
   sconst_map: i64
   sconst_f64: i64      // names of constants and constant tables that hold f64 values
-  ct_float: i64        // the constant expression being evaluated is an f64
+  ct_float: i64        // what the constant expression read last gives: 0 an integer, 1 an f64, 2 a literal integer that also fits an f64
   tab_float: i64       // the constant table being read holds f64 values
   enum_map: map
   enum_names: bytes
@@ -3400,7 +3400,10 @@ fn __u_check_const_width (c:__UComp, s_idx, e_idx, w) effects(read,write,alloc)
   if w < 1 || w > 6; return 1; end
   cv = array i64 1
   if (__u_try_static_int_const c s_idx e_idx cv) == 0; return 1; end
-  v = cv[0]
+  return if (__u_err_width c cv[0] w) != 0 then 0 else 1 end
+
+// Reports the constant v when it is outside of the integers of width w, 1 to 6. Returns 1 after an error.
+fn __u_err_width (c:__UComp, v, w) effects(read,write,alloc)
   lo = 0
   hi = 255
   if w == 1; lo = 0; hi = 255
@@ -3410,7 +3413,7 @@ fn __u_check_const_width (c:__UComp, s_idx, e_idx, w) effects(read,write,alloc)
   elif w == 5; lo = 0; hi = 4294967295
   elif w == 6; lo = -2147483648; hi = 2147483647
   end
-  if v >= lo && v <= hi; return 1; end
+  if v >= lo && v <= hi; return 0; end
   em = bytes_new 96
   bytes_push em "constant "
   bytes_push_i64 em v
@@ -3422,7 +3425,7 @@ fn __u_check_const_width (c:__UComp, s_idx, e_idx, w) effects(read,write,alloc)
   bytes_push_i64 em hi
   bytes_push em ")"
   __u_err_bytes c em
-  return 0
+  return 1
 
 fn __u_field_width (c:__UComp, sid, fp, fl) effects(read,write,alloc)
   fk = bytes_new 32
@@ -4375,7 +4378,7 @@ fn __u_parse_type (c:__UComp, s_idx, e_idx) effects(read,write,alloc,trap)
       end
       old_tp = c.tpos
       c.tpos = s_idx + 3
-      alen = __u_eval_ct_expr c cb_a 1 0
+      alen = __u_ct_int c (__u_eval_ct_expr c cb_a 1 0)
       c.tpos = old_tp
       if c.had_err != 0; return 0; end
       if alen <= 0 || alen > 65536
@@ -5463,6 +5466,16 @@ fn __u_lit_to_float (c:__UComp, slot, k, want) -> i64 effects(read,write,alloc)
     i -= 2
   end
   return 0
+
+// Puts a minus in front of the number literal (or constant) of kind k in slot. Returns 0 when slot
+// holds something else.
+fn __u_neg_lit (c:__UComp, slot, k) -> i64 effects(read,write)
+  lits:vec = c.num_lits
+  i = lits.len - 2
+  if (k != 0 && k != 23) || i < 0 || lits[i] != slot; return 0; end
+  p = (vec_ptr c.code) + ((lits[i + 1] + 2) << 3)
+  ptr_write_i64 p 0 (0 - (ptr_read_i64 p 0))
+  return 1
 
 // Follows the open blocks: call it before each statement.
 fn __u_sync_blocks (c:__UComp) effects(read,write,alloc)
@@ -7409,6 +7422,24 @@ fn __u_err_unknown_fn_type (c:__UComp, fid, args:vec) effects(read,write,alloc)
   dot = __u_dot_at (bytes_as_ptr name) name.len
   return __u_err_unknown_type c g args head ((bytes_as_ptr name) + dot) (name.len - dot)
 
+// Reports argument i of function f, which is a `got` where a `want` belongs.
+fn __u_err_arg_kind (c:__UComp, f, i, want, got) effects(read,write,alloc)
+  em = bytes_new 128
+  bytes_push em "argument type mismatch in call to '"
+  __u_append_fn_name c em f
+  bytes_push em "': expected "
+  __u_append_kind_name c em want
+  bytes_push em ", got "
+  __u_append_kind_name c em got
+  if want == 0 && (__u_is_float_kind got) != 0
+    bytes_push em " (declare parameter "
+    bytes_push_i64 em (i + 1)
+    bytes_push em " as "
+    __u_append_kind_name c em got
+    bytes_push em ")"
+  end
+  return __u_err_bytes c em
+
 // Emits the call of fid and returns the slot of its result; the kind is in c.last_expr_kind. For a
 // fiber that a loop runs (how = 1) it only sets c.fiber_fid and c.fiber_args.
 fn __u_emit_fn_call (c:__UComp, fid, args:vec, how) effects(read,write,alloc,trap)
@@ -7437,22 +7468,7 @@ fn __u_emit_fn_call (c:__UComp, fid, args:vec, how) effects(read,write,alloc,tra
     // Only text still passes for a parameter declared i64; one without a type takes anything.
     is_num = if exp_k == 0 && (poff + ai) < fpc_v.len && (fpc_v[poff + ai] & 2) == 0 then 1 else 0 end
     if (__u_kinds_compat c exp_k got_ak) == 0 || (is_num != 0 && got_ak != 19 && got_ak != 20 && (__u_is_object_kind got_ak) != 0)
-      em = bytes_new 128
-      bytes_push em "argument type mismatch in call to '"
-      __u_append_fn_name c em fid
-      bytes_push em "': expected "
-      __u_append_kind_name c em exp_k
-      bytes_push em ", got "
-      __u_append_kind_name c em got_ak
-      if exp_k == 0 && (__u_is_float_kind got_ak) != 0
-        bytes_push em " (declare parameter "
-        bytes_push_i64 em (ai + 1)
-        bytes_push em " as "
-        __u_append_kind_name c em got_ak
-        bytes_push em ")"
-      end
-      __u_err_bytes c em
-      return 0
+      return __u_err_arg_kind c fid ai exp_k got_ak
     end
     if (__u_tbaa_arr_bit exp_k) != 0 && (got_ak != exp_k || (__u_slot_tbaa_dirty c args[at]) != 0)
       __u_mark_tbaa_unsafe c fid
@@ -7897,7 +7913,7 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
     end
     a = __u_parse_atom c end_pos
     ak = c.last_expr_kind
-    if c.had_err != 0; return 0; end
+    if c.had_err != 0 || (__u_neg_lit c a ak) != 0; return a; end
     neg = __u_hook c ak "neg" 3
     if neg >= 0; return __u_call_hook c neg (__u_vals a ak -1) 0; end
     if (__u_err_object_op c pos (__u_eff_kind ak c.last_str_id) 0) != 0; return 0; end
@@ -15418,7 +15434,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
 
   if (__u_tok_eq c 0 "comptime" 8) != 0 && c.tcnt >= 3 && (__u_tok_eq c 1 "assert" 6) != 0
     c.tpos = 2
-    ca_val = __u_eval_ct_expr c c.tcnt 1 1
+    ca_val = __u_ct_int c (__u_eval_ct_expr c c.tcnt 1 1)
     if c.had_err != 0; return 0; end
     if c.tpos != c.tcnt
       __u_err c "unexpected trailing tokens in comptime assert" 45
@@ -16230,8 +16246,9 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
   end
   pos = c.tpos
   tk = __u_tok_kind c pos
+  c.ct_float = 0
   if tk == 2 || tk == 9
-    if tk == 9; c.ct_float = 1; end
+    c.ct_float = if tk == 9 then 1 else 2 end
     c.tpos = pos + 1
     return __u_tok_val c pos
   end
@@ -16250,14 +16267,8 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
   if tk == 5
     if (__u_tok_eq c pos "-" 1) != 0
       c.tpos = pos + 1
-      if c.tpos < end_pos && (__u_tok_kind c c.tpos) == 9
-        c.ct_float = 1
-        fv_ct = (__u_tok_val c c.tpos) ^ (1 << 63)
-        c.tpos = c.tpos + 1
-        return fv_ct
-      end
-      neg_v = __u_eval_ct_atom c end_pos allow_fn
-      return if c.ct_float != 0 then neg_v ^ (1 << 63) else 0 - neg_v end
+      v = __u_eval_ct_atom c end_pos allow_fn
+      return if c.ct_float == 1 then v ^ (1 << 63) else 0 - v end
     end
     if (__u_tok_eq c pos "+" 1) != 0
       c.tpos = pos + 1
@@ -16265,12 +16276,8 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
     end
     if (__u_tok_eq c pos "!" 1) != 0
       c.tpos = pos + 1
-      v = __u_eval_ct_atom c end_pos allow_fn
+      v = __u_ct_cond c (__u_eval_ct_atom c end_pos allow_fn)
       return if v == 0 then 1 else 0 end
-    end
-    if (__u_tok_eq c pos "~" 1) != 0
-      c.tpos = pos + 1
-      return (__u_eval_ct_atom c end_pos allow_fn) ^ (-1)
     end
     __u_err c "unexpected operator in const expression" 39
     return 0
@@ -16282,11 +16289,13 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
     if (__u_tok_eq c pos "abs" 3) != 0
       c.tpos = pos + 1
       v = __u_eval_ct_atom c end_pos allow_fn
+      if c.ct_float == 1; return v & 0x7FFFFFFFFFFFFFFF; end
+      c.ct_float = 0
       return if v < 0 then (0 - v) else v end
     end
     if (__u_tok_eq c pos "bswap" 5) != 0
       c.tpos = pos + 1
-      return __u_eval_bswap (__u_eval_ct_atom c end_pos allow_fn)
+      return __u_eval_bswap (__u_ct_int c (__u_eval_ct_atom c end_pos allow_fn))
     end
     if (__u_tok_eq c pos "if" 2) != 0
       c.tpos = pos + 1
@@ -16311,14 +16320,17 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
         __u_err c "const if expects: if <c> then <a> else <b> end" 46
         return 0
       end
-      cv_i = __u_eval_ct_expr c then_p 1 allow_fn
+      cv_i = __u_ct_cond c (__u_eval_ct_expr c then_p 1 allow_fn)
       if c.had_err != 0; return 0; end
       c.tpos = then_p + 1
       av_i = __u_eval_ct_expr c else_p 1 allow_fn
       if c.had_err != 0; return 0; end
+      a_float = if c.ct_float == 1 then 1 else 0 end
       c.tpos = else_p + 1
       bv_i = __u_eval_ct_expr c end_p 1 allow_fn
       if c.had_err != 0; return 0; end
+      c.ct_float = if c.ct_float == 1 then 1 else 0 end
+      if a_float != c.ct_float; __u_err c "cannot mix f64 with other types in inline if" 44; return 0; end
       c.tpos = end_p + 1
       return if cv_i != 0 then av_i else bv_i end
     end
@@ -16360,23 +16372,9 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
       cl_g = __u_tok_len c c.tpos
       c.tpos = c.tpos + 1
       cid = __u_sym_get c c.const_map cp_g cl_g -1
-      if cid >= 0
-        idx = __u_eval_ct_atom c end_pos allow_fn
-        if c.had_err != 0; return 0; end
-        cvals_c:vec = c.const_vals
-        coff_c:vec = c.const_off
-        clen_c:vec = c.const_len
-        return if idx >= 0 && idx < clen_c[cid] then cvals_c[coff_c[cid] + idx] else 0 end
-      end
+      if cid >= 0; return __u_ct_item c cid cp_g cl_g (__u_ct_int c (__u_eval_ct_atom c end_pos allow_fn)); end
       bsid = __u_sym_get c c.bconst_map cp_g cl_g -1
-      if bsid >= 0
-        idx = __u_eval_ct_atom c end_pos allow_fn
-        if c.had_err != 0; return 0; end
-        sov_g:vec = c.str_off
-        slv_g:vec = c.str_len
-        sd_g:bytes = c.str_data
-        return if idx >= 0 && idx < slv_g[bsid] then sd_g[sov_g[bsid] + idx] else 0 end
-      end
+      if bsid >= 0; return __u_ct_byte c bsid cp_g cl_g (__u_ct_int c (__u_eval_ct_atom c end_pos allow_fn)); end
       __u_err c "unknown const in const_get" 26
       return 0
     end
@@ -16385,16 +16383,17 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
       c.tpos = pos + 1
       av = __u_eval_ct_atom c end_pos allow_fn
       if c.had_err != 0; return 0; end
+      ak = c.ct_float
       bv = __u_eval_ct_atom c end_pos allow_fn
       if c.had_err != 0; return 0; end
-      return __u_eval_ct_binop c pbin av bv
+      return __u_eval_ct_binop c pbin av ak bv c.ct_float
     end
     if (map_has c.ct_var_map np nl) != 0
       c.tpos = pos + 1
       return map_get_i64 c.ct_var_map np nl 0
     end
-    if (__u_sym_has c c.sconst_f64 np nl) != 0; c.ct_float = 1; end
     if (__u_sym_has c c.sconst_map np nl) != 0
+      c.ct_float = if (__u_sym_has c c.sconst_f64 np nl) != 0 then 1 else 2 end
       c.tpos = pos + 1
       return __u_sym_get c c.sconst_map np nl 0
     end
@@ -16431,13 +16430,9 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
         close_br = __u_find_matching c (pos + 1) end_pos 6 7
         if close_br < 0; __u_err c "unclosed '[' in const expression" 32; return 0; end
         c.tpos = pos + 2
-        idx = __u_eval_ct_expr c close_br 1 allow_fn
-        if c.had_err != 0; return 0; end
+        idx = __u_ct_int c (__u_eval_ct_expr c close_br 1 allow_fn)
         c.tpos = close_br + 1
-        cvals_c:vec = c.const_vals
-        coff_c:vec = c.const_off
-        clen_c:vec = c.const_len
-        return if idx >= 0 && idx < clen_c[cid] then cvals_c[coff_c[cid] + idx] else 0 end
+        return __u_ct_item c cid np nl idx
       end
     end
     bsid = __u_sym_get c c.bconst_map np nl -1
@@ -16451,12 +16446,9 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
         close_br = __u_find_matching c (pos + 1) end_pos 6 7
         if close_br < 0; __u_err c "unclosed '[' in const expression" 32; return 0; end
         c.tpos = pos + 2
-        idx = __u_eval_ct_expr c close_br 1 allow_fn
-        if c.had_err != 0; return 0; end
+        idx = __u_ct_int c (__u_eval_ct_expr c close_br 1 allow_fn)
         c.tpos = close_br + 1
-        sov_b:vec = c.str_off
-        sd_b:bytes = c.str_data
-        return if idx >= 0 && idx < slv_b[bsid] then sd_b[sov_b[bsid] + idx] else 0 end
+        return __u_ct_byte c bsid np nl idx
       end
     end
     said = __u_sym_get c c.sarr_map np nl -1
@@ -16471,6 +16463,15 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
       if pfid >= 0
         fa_c:vec = c.fn_arity
         if (__u_err_ct_call c pfid) != 0; return 0; end
+        rk_ct = vec_get c.fn_ret_kind pfid
+        if (__u_is_object_kind rk_ct) != 0 || rk_ct == 21
+          em = bytes_new 96
+          bytes_push em "a constant is a number, but `"
+          bytes_push em np nl
+          bytes_push em "` returns "
+          __u_append_kind_name c em rk_ct
+          return __u_err_bytes c em
+        end
         ar = fa_c[pfid]
         av_args = vec_new (if ar > 0 then ar else 1 end)
         if (__u_is_call_paren c (pos + 1) end_pos) != 0
@@ -16491,8 +16492,10 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
               end
               if is_s != 0
                 c.tpos = seg_s
-                vec_push av_args (__u_eval_ct_expr c ti_cp 1 allow_fn)
+                v = __u_eval_ct_expr c ti_cp 1 allow_fn
+                if c.had_err == 0 && av_args.len < ar; v = __u_fit_ct_arg c pfid av_args.len v; end
                 if c.had_err != 0; return 0; end
+                vec_push av_args v
                 seg_s = ti_cp + 1
               end
               ti_cp += 1
@@ -16503,9 +16506,10 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
         else
           c.tpos = pos + 1
           for ai in 0..ar
-            av_i = __u_eval_ct_atom c end_pos allow_fn
+            v = __u_eval_ct_atom c end_pos allow_fn
+            if c.had_err == 0; v = __u_fit_ct_arg c pfid ai v; end
             if c.had_err != 0; return 0; end
-            vec_push av_args av_i
+            vec_push av_args v
           end
         end
         u_ct = alloc UltraEnv
@@ -16531,18 +16535,7 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
           __u_err c "comptime evaluation exceeded step limit" 39
           return 0
         end
-        frk_ct:vec = c.fn_ret_kind
-        rk_ct = frk_ct[pfid]
-        if rk_ct == 17
-          c.ct_float = 1
-        elif (__u_is_object_kind rk_ct) != 0 || rk_ct == 21
-          em = bytes_new 96
-          bytes_push em "a constant is a number, but `"
-          bytes_push em np nl
-          bytes_push em "` returns "
-          __u_append_kind_name c em rk_ct
-          return __u_err_bytes c em
-        end
+        c.ct_float = if rk_ct == 17 then 1 else 0 end
         return rv
       end
     end
@@ -16563,7 +16556,76 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
   __u_err_tok c "invalid identifier or token in const expression" 47 pos
   return 0
 
-fn __u_eval_ct_binop (c:__UComp, op, av, bv) effects(read,write,alloc,trap)
+// v, the constant read last, which has to be an integer.
+fn __u_ct_int (c:__UComp, v) effects(read,write,alloc)
+  if c.had_err == 0 && c.ct_float == 1; __u_fail c "expected an integer, got f64"; end
+  c.ct_float = 0
+  return v
+
+// v, the constant read last, as a condition.
+fn __u_ct_cond (c:__UComp, v) effects(read,write,alloc)
+  if c.had_err == 0 && c.ct_float == 1; __u_err_object_cond c 17; end
+  c.ct_float = 0
+  return v
+
+// Item i of the constant table cid, which is called `name`.
+fn __u_ct_item (c:__UComp, cid, np, nl, i) effects(read,write,alloc)
+  if (__u_err_ct_index c np nl i (vec_get c.const_len cid)) != 0; return 0; end
+  c.ct_float = if (__u_sym_has c c.sconst_f64 np nl) != 0 then 1 else 0 end
+  return vec_get c.const_vals ((vec_get c.const_off cid) + i)
+
+// Byte i of the constant text sid, which is called `name`.
+fn __u_ct_byte (c:__UComp, sid, np, nl, i) effects(read,write,alloc)
+  if (__u_err_ct_index c np nl i (vec_get c.str_len sid)) != 0; return 0; end
+  data:bytes = c.str_data
+  return data[(vec_get c.str_off sid) + i]
+
+// Reports an index outside of the n items of the constant `name`. Returns 1 after an error.
+fn __u_err_ct_index (c:__UComp, np, nl, i, n) effects(read,write,alloc)
+  if c.had_err != 0; return 1; end
+  if i >= 0 && i < n; return 0; end
+  em = bytes_new 96
+  bytes_push em "index "
+  bytes_push_i64 em i
+  bytes_push em " is outside of `"
+  bytes_push em np nl
+  bytes_push em "`, which has "
+  bytes_push_i64 em n
+  bytes_push em " items"
+  __u_err_bytes c em
+  return 1
+
+// The value v of the constant read last as argument i of function f, in the type of the parameter.
+fn __u_fit_ct_arg (c:__UComp, f, i, v) effects(read,write,alloc)
+  kinds:vec = c.fn_param_kind
+  k = kinds[(vec_get c.fn_param_off f) + i]
+  got = c.ct_float
+  c.ct_float = 0
+  if (__u_is_float_kind k) != 0 && got != 0
+    bits = if got == 2 then (f64_bits (f64_from_i64 v)) else v end
+    return if k == 21 then (soft_f32_from_f64 bits) else bits end
+  end
+  if got == 1 || (__u_is_float_kind k) != 0 || (__u_is_object_kind k) != 0; return __u_err_arg_kind c f i k (if got == 1 then 17 else 23 end); end
+  w = __u_narrow_kind_to_width k
+  if w != 0 && w <= 6 && (__u_err_width c v w) != 0; return 0; end
+  return v
+
+// The operator op with two constants, whose types are ak and bk as in c.ct_float.
+fn __u_eval_ct_binop (c:__UComp, op, av, ak, bv, bk) effects(read,write,alloc,trap)
+  c.ct_float = 0
+  if ak == 1 || bk == 1
+    if ak == 0 || bk == 0; return __u_err_mix c 17 23; end
+    a = if ak == 2 then (f64_bits (f64_from_i64 av)) else av end
+    b = if bk == 2 then (f64_bits (f64_from_i64 bv)) else bv end
+    if op == 19 || op == 20; return __u_err_object_cond c 17; end
+    fop = __u_f64_binop (if op == 21 then 10 elif op == 22 then 12 else op end)
+    if fop == 0; __u_err c "invalid binary operator for f64" 31; return 0; end
+    v = f64_eval_binop fop a b
+    if fop > 68 && op < 21; return v; end
+    c.ct_float = 1
+    if op < 21; return v; end
+    return if v != 0 then a else b end
+  end
   if op == 3; return av + bv; end
   if op == 4; return av - bv; end
   if op == 5; return av * bv; end
@@ -16596,9 +16658,8 @@ fn __u_eval_ct_binop (c:__UComp, op, av, bv) effects(read,write,alloc,trap)
   if op >= 49 && op <= 52; return __u_eval_ucmp op av bv; end
   return 0
 
+// The constant expression at c.tpos; its type is in c.ct_float.
 fn __u_eval_ct_expr (c:__UComp, end_pos, min_prec, allow_fn) effects(read,write,alloc,trap)
-  outer_float = c.ct_float
-  c.ct_float = 0
   lhs = __u_eval_ct_atom c end_pos allow_fn
   if c.had_err != 0; return 0; end
   while c.tpos < end_pos
@@ -16608,29 +16669,25 @@ fn __u_eval_ct_expr (c:__UComp, end_pos, min_prec, allow_fn) effects(read,write,
       break
     end
     op = info & 255
+    lk = c.ct_float
     c.tpos = c.tpos + 1
     rhs = __u_eval_ct_expr c end_pos (prec + 1) allow_fn
     if c.had_err != 0; return 0; end
-    if c.ct_float != 0
-      __u_err c "constant expressions are integer only; write a float constant as one literal" 76
-      return 0
-    end
-    lhs = __u_eval_ct_binop c op lhs rhs
+    lhs = __u_eval_ct_binop c op lhs lk rhs c.ct_float
     if c.had_err != 0; return 0; end
   end
-  if outer_float != 0; c.ct_float = 1; end
   return lhs
 
 // Evaluates `lo..hi` at c.tpos into out. A bound is a number, a name, `Enum.Variant` or an expression in parentheses.
 fn __u_parse_bounds (c:__UComp, end_pos, out:i64[]) effects(read,write,alloc,trap)
-  out[0] = __u_eval_ct_atom c end_pos 0
+  out[0] = __u_ct_int c (__u_eval_ct_atom c end_pos 0)
   if c.had_err != 0; return 0; end
   if c.tpos + 1 >= end_pos || (__u_tok_kind c c.tpos) != 5 || (__u_tok_eq c c.tpos ".." 2) == 0
     __u_err c "expected a range `lo..hi`" 25
     return 0
   end
   c.tpos = c.tpos + 1
-  out[1] = __u_eval_ct_atom c end_pos 0
+  out[1] = __u_ct_int c (__u_eval_ct_atom c end_pos 0)
   if c.had_err == 0 && out[0] > out[1]
     lo = out[0]; hi = out[1]
     __u_err_bytes c (fmt "the range {lo}..{hi} is empty")
@@ -16657,10 +16714,9 @@ fn __u_parse_reg_init (c:__UComp) effects(read,write,alloc,trap)
   name:bytes = bytes_new 32
   bytes_push name (__u_tok_ptr c 1) (__u_tok_len c 1)
   if c.tpos >= c.tcnt; return __u_err_bytes c (fmt "register `{name}` needs an initial value after its range"); end
-  c.ct_float = 0
   v = __u_eval_ct_expr c c.tcnt 1 0
   if c.had_err != 0; return 0; end
-  if c.ct_float != 0; return __u_err_bytes c (fmt "register `{name}` is an i64, so its initial value must be an integer"); end
+  if c.ct_float == 1; return __u_err_bytes c (fmt "register `{name}` is an i64, so its initial value must be an integer"); end
   if c.tpos != c.tcnt; return __u_err_tok c "unexpected token after the initial value" 40 c.tpos; end
   lo = rng[0]; hi = rng[1]
   if has_range != 0 && (v < lo || v > hi); return __u_err_bytes c (fmt "initial value {v} of register `{name}` is outside its range {lo}..{hi}"); end
@@ -16751,7 +16807,7 @@ fn __u_scan_bconst_elems (c:__UComp, start_i) effects(read,write,alloc,trap)
       ti += 1
     end
     c.tpos = es
-    bv = __u_eval_ct_expr c ti 1 0
+    bv = __u_ct_int c (__u_eval_ct_expr c ti 1 0)
     if c.had_err != 0; return 0; end
     if c.tpos != ti
       __u_err c "unexpected trailing tokens in const [u8] element" 48
@@ -16966,7 +17022,7 @@ fn __u_parse_enum_elems (c:__UComp, eid, start_i, next_val_box:i64[], close_mode
         ti += 1
       end
       c.tpos = es
-      val = __u_eval_ct_expr c ti 1 0
+      val = __u_ct_int c (__u_eval_ct_expr c ti 1 0)
       if c.had_err != 0; return 0; end
       if c.tpos != ti
         __u_err c "unexpected trailing tokens in enum discriminant" 47
@@ -17220,14 +17276,14 @@ fn __u_exec_ct_for (c:__UComp, loffs:vec, llens:vec, llns:vec, src_p, s_i, e_i) 
     return 0
   end
   c.tpos = 4
-  lo = __u_eval_ct_expr c dots 1 0
+  lo = __u_ct_int c (__u_eval_ct_expr c dots 1 0)
   if c.had_err != 0; return 0; end
   if c.tpos != dots
     __u_err c "invalid <lo> bound in comptime for" 34
     return 0
   end
   c.tpos = dots + 1
-  hi = __u_eval_ct_expr c c.tcnt 1 0
+  hi = __u_ct_int c (__u_eval_ct_expr c c.tcnt 1 0)
   if c.had_err != 0; return 0; end
   if c.tpos != c.tcnt
     __u_err c "invalid <hi> bound in comptime for" 34
@@ -17330,10 +17386,10 @@ fn __u_eval_comptime_const (c:__UComp) effects(read,write,alloc,trap)
       return 0
     end
     c.tpos = fi + 3
-    lo = __u_eval_ct_expr c dots 1 1
+    lo = __u_ct_int c (__u_eval_ct_expr c dots 1 1)
     if c.had_err != 0; return 0; end
     c.tpos = dots + 1
-    hi = __u_eval_ct_expr c arrow 1 1
+    hi = __u_ct_int c (__u_eval_ct_expr c arrow 1 1)
     if c.had_err != 0; return 0; end
     if hi < lo || (hi - lo) > 256
       __u_err c "comptime const table size must be 0..256" 40
@@ -17352,7 +17408,6 @@ fn __u_eval_comptime_const (c:__UComp) effects(read,write,alloc,trap)
     for iv in lo..hi
       map_set_i64 c.ct_var_map vnp vnl iv
       c.tpos = arrow + 1
-      c.ct_float = 0
       ev = __u_eval_ct_expr c close_br 1 1
       if c.had_err != 0; break; end
       if c.tpos != close_br
@@ -17371,7 +17426,6 @@ fn __u_eval_comptime_const (c:__UComp) effects(read,write,alloc,trap)
     return 0
   end
   c.tpos = eq_i + 1
-  c.ct_float = 0
   val = __u_eval_ct_expr c c.tcnt 1 1
   if c.had_err != 0; return 0; end
   if c.tpos != c.tcnt
@@ -17379,17 +17433,17 @@ fn __u_eval_comptime_const (c:__UComp) effects(read,write,alloc,trap)
     return 0
   end
   __u_sym_set c c.sconst_map (bytes_as_ptr cname) cname.len val
-  if c.ct_float != 0; __u_sym_set c c.sconst_f64 (bytes_as_ptr cname) cname.len 1; end
+  if c.ct_float == 1; __u_sym_set c c.sconst_f64 (bytes_as_ptr cname) cname.len 1; end
   return 0
 
 // Adds v to the constant table that starts at base. One f64 element makes every element an f64.
 fn __u_push_const_elem (c:__UComp, base, v) effects(read,write,alloc)
   cvals:vec = c.const_vals
-  if c.ct_float != 0 && c.tab_float == 0
+  if c.ct_float == 1 && c.tab_float == 0
     for i in base..cvals.len; cvals[i] = f64_bits (f64_from_i64 cvals[i]); end
     c.tab_float = 1
   end
-  vec_push cvals (if c.ct_float == 0 && c.tab_float != 0 then (f64_bits (f64_from_i64 v)) else v end)
+  vec_push cvals (if c.ct_float != 1 && c.tab_float != 0 then (f64_bits (f64_from_i64 v)) else v end)
   return 0
 
 // Ends the constant table `name` that starts at base.
@@ -17516,7 +17570,7 @@ fn __u_parse_struct_hdr (c:__UComp, out:i64[], report_err) effects(read,write,al
         end
         if report_err != 0
           c.tpos = mi + 2
-          av = __u_eval_ct_expr c cp_a 1 0
+          av = __u_ct_int c (__u_eval_ct_expr c cp_a 1 0)
           if c.had_err != 0; return -1; end
           if c.tpos != cp_a
             __u_err c "unexpected tokens inside struct align(N)" 40
@@ -17553,7 +17607,7 @@ fn __u_parse_struct_hdr (c:__UComp, out:i64[], report_err) effects(read,write,al
         end
         if report_err != 0
           c.tpos = mi + 2
-          sv = __u_eval_ct_expr c cp_s 1 0
+          sv = __u_ct_int c (__u_eval_ct_expr c cp_s 1 0)
           if c.had_err != 0; return -1; end
           if c.tpos != cp_s
             __u_err c "unexpected tokens inside struct size(N)" 39
@@ -19099,7 +19153,7 @@ fn __u_record_sfield (c:__UComp, np, nl, ty_ts, ty_te, ln) effects(read,write,al
           return 0
         end
         c.tpos = mi + 1
-        bwv = __u_eval_ct_expr c be 1 0
+        bwv = __u_ct_int c (__u_eval_ct_expr c be 1 0)
         if c.had_err != 0; return 0; end
         if c.tpos != be
           __u_err c "unexpected tokens in bitfield width expression" 46
@@ -19126,7 +19180,7 @@ fn __u_record_sfield (c:__UComp, np, nl, ty_ts, ty_te, ln) effects(read,write,al
           return 0
         end
         c.tpos = mi + 2
-        fav = __u_eval_ct_expr c cp_fa 1 0
+        fav = __u_ct_int c (__u_eval_ct_expr c cp_fa 1 0)
         if c.had_err != 0; return 0; end
         if c.tpos != cp_fa
           __u_err c "unexpected tokens inside field align(N)" 39
@@ -19165,7 +19219,7 @@ fn __u_record_sfield (c:__UComp, np, nl, ty_ts, ty_te, ln) effects(read,write,al
           return 0
         end
         c.tpos = mi + 1
-        fov = __u_eval_ct_expr c oe 1 0
+        fov = __u_ct_int c (__u_eval_ct_expr c oe 1 0)
         if c.had_err != 0; return 0; end
         if c.tpos != oe
           __u_err c "unexpected tokens in field @ offset expression" 46
@@ -21545,7 +21599,6 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
             return c
           end
           c.tpos = eq_i + 1
-          c.ct_float = 0
           cval = __u_eval_ct_expr c c.tcnt 1 0
           if c.had_err != 0; return c; end
           if c.tpos != c.tcnt
@@ -21553,7 +21606,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
             return c
           end
           __u_sym_set c c.sconst_map (bytes_as_ptr const_name_b) const_name_b.len cval
-          if c.ct_float != 0; __u_sym_set c c.sconst_f64 (bytes_as_ptr const_name_b) const_name_b.len 1; end
+          if c.ct_float == 1; __u_sym_set c c.sconst_f64 (bytes_as_ptr const_name_b) const_name_b.len 1; end
           continue
         end
       end
@@ -22047,7 +22100,7 @@ fn __u_compile_bodies (c:__UComp, src_p, src_l, observed, only) -> __UComp effec
         cur_fn = -1
       end
       c.tpos = 2
-      ca_top = __u_eval_ct_expr c c.tcnt 1 1
+      ca_top = __u_ct_int c (__u_eval_ct_expr c c.tcnt 1 1)
       if c.had_err != 0; return c; end
       if c.tpos != c.tcnt
         __u_err c "unexpected trailing tokens in comptime assert" 45
