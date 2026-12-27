@@ -88,4 +88,12 @@ example :
     lookup {old with starts := fresh.starts, kinds := fresh.kinds} 0 =
       some ([.ref], .i64) := by decide
 
+def replace (vm : VM) (fresh : Image) : VM :=
+  ⟨fresh, none, vm.epoch + 1⟩
+
+theorem fresh_history (vm : VM) (p : Program) (flags : List Bool) :
+    let next := replace vm (install p flags)
+    rollback next = next ∧ next.previous = none ∧ Coherent next.active := by
+  exact ⟨rfl, rfl, fun i => packed_lookup p i []⟩
+
 end Ultra.Semantics.LiveMetadata
