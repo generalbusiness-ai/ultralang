@@ -1,0 +1,289 @@
+// `ultra mcp`: tools to read about Ultra and to check, run and test programs, for the model in any MCP client.
+// Every tool starts this program again with the subcommand of its name, so a crash or an endless loop never reaches the server.
+
+use mcp
+use cli/help
+use compiler/loader
+
+const HELP = "Ultra is not in your training data. Call spec once before you write any, and doc for each library module that you use. Then check after every change, and run or test. check and run also take a whole program as source: that is the quickest way to try something out."
+
+// job DIRECTORY ROOT PROGRAM ARGUMENTS..: runs a program in a process group of its own, so that everything it starts can be stopped with it.
+// The directory gets its pid, the start of what it prints, and its status once it has ended.
+const JOB = [
+  "d=$1; cd \"$2\" || exit; shift 2",
+  "if command -v setsid > /dev/null; then g=setsid; else set -m; g=; fi",
+  "mkfifo \"$d/pipe\"",
+  "head -c 1000000 < \"$d/pipe\" > \"$d/out\" & h=$!",
+  "$g \"$@\" < \"$d/in\" > \"$d/pipe\" 2>&1 & p=$!",
+  "echo $p > \"$d/pid\"",
+  "wait $p; s=$?; wait $h",
+  "echo $s > \"$d/s\"; mv \"$d/s\" \"$d/status\""
+]
+
+struct Ultra
+  exe:bytes              // this program, as a word for the shell
+  lib:bytes              // the option `--lib-dir`, or nothing
+  root:bytes             // where the paths of the client start
+  work:bytes             // a directory for the jobs
+  jobs                   // how many there were
+  apps:Map<bytes, bytes>  // the built program of a file, for as long as it stays the same
+end
+
+// A program that was started, and what came of it.
+struct Job
+  out:bytes
+  status                 // -1 when it was stopped
+  late                   // it was stopped because it took too long
+end
+
+// `s` as one word for the shell.
+fn _quoted (s:bytes) -> bytes effects(alloc)
+  out = fmt "'"
+  for i in 0..s.len
+    if s[i] == '\'' then bytes_push out "'\\''" else bytes_push_u8 out s[i] end
+  end
+  bytes_push_u8 out '\''
+  return out
+
+fn Ultra.new (root:bytes, lib:bytes) -> Ultra effects(io)
+  u = alloc Ultra
+  exe = bytes_new
+  if !(uc_exe_path exe); exe = fmt "ultra"; end
+  text = bytes_new
+  _ = proc_exec (fmt "pwd; t=${{TMPDIR:-/tmp}}; cd {_quoted root} && pwd && mktemp -d \"${{t%/}}/ultra-mcp.XXXXXX\"") text
+  u.lib = bytes_new
+  u.apps = map_new
+  if text is "{here}\n{top}\n{work}\n"
+    u.root = fmt "{top}"
+    u.work = fmt "{work}"
+    // The jobs run in the root, but these two may be given relative to where this program was started.
+    start = fmt "{here}"
+    u.exe = _quoted (_from start exe)
+    if lib.len > 0; u.lib = fmt " --lib-dir {_quoted (_from start lib)}"; end
+  else
+    mcp_stop (fmt "no such directory: {root}")
+  end
+  job = bytes_new
+  for line in JOB; bytes_push job (fmt "{line}\n"); end
+  _ = u.file "job" job
+  return u
+
+// `path` as seen from `dir`. A bare name is a command that the shell finds.
+fn _from (dir:bytes, path:bytes) -> bytes effects(alloc)
+  if path[0] == '/' || (mem_find path "/") < 0; return path; end
+  return fmt "{dir}/{path}"
+
+// Writes a file of our own.
+fn Ultra.file (self, name:str, text:bytes) -> bytes effects(io)
+  path = fmt "{self.work}/{name}"
+  if (file_write path text) != 0; mcp_stop (fmt "cannot write {path}"); end
+  return path
+
+// Runs a line of the shell until it ends, `seconds` have passed, or the client does not want the answer any more.
+fn Ultra.run (self, c:McpCall, seconds, input:bytes, line:bytes) -> Job effects(io)
+  self.jobs += 1
+  j = alloc Job
+  dir = fmt "{self.work}/{self.jobs}"
+  _ = dir_create dir
+  if (file_write (fmt "{dir}/in") input) != 0; mcp_stop (fmt "cannot write to {dir}"); end
+  _ = proc_exec (fmt "sh {_quoted self.work}/job {_quoted dir} {_quoted self.root} {line} > /dev/null 2>&1 &")
+  done = fmt "{dir}/status"
+  if !(_ended c done seconds)
+    j.late = !c.stopped
+    // In a shell that gives the job no group of its own, only the program itself is stopped.
+    _ = proc_exec (fmt "p=$(cat {_quoted dir}/pid) && {{ kill -9 -- -$p || kill -9 $p; }} 2> /dev/null")
+    _ = _ended c done 1
+    j.status = -1
+  else
+    j.status = parse_i64 (file_read done)
+  end
+  j.out = file_read (fmt "{dir}/out")
+  if j.out == 0; j.out = bytes_new; end
+  for name in JOB_FILES; path_remove (fmt "{dir}/{name}"); end
+  path_remove dir
+  return j
+
+const JOB_FILES = ["in", "out", "pid", "pipe", "s", "status"]
+
+// Waits until there is a file `done`; 0 when there is none in time.
+fn _ended (c:McpCall, done:bytes, seconds) effects(io)
+  began = clock_ns
+  pause = 1
+  told = 0
+  stopped = c.stopped
+  while 1
+    if (path_stat done) >= 0; return 1; end
+    passed = (clock_ns - began) / 1_000_000_000
+    if passed >= seconds || (c.stopped && !stopped); return 0; end
+    if passed > told
+      told = passed
+      c.progress passed seconds ""
+    end
+    _ = c.wait pause
+    pause = min 40 (pause * 2)
+  end
+
+// Tells the client what a program printed and how it ended.
+fn Ultra.tell (self, c:McpCall, j:Job, seconds) effects(alloc,trap)
+  out = bytes_new
+  // The names of our own files mean nothing to the client.
+  prefix = fmt "{self.work}/"
+  text = j.out
+  from = 0
+  while 1
+    at = mem_find text[from..] prefix
+    if at < 0; break; end
+    bytes_push out text[from..from + at]
+    from += at + prefix.len
+  end
+  bytes_push out text[from..]
+  if out.len > 24000; out = fmt "{out[..16000]}\n[{out.len - 24000} bytes left out]\n{out[out.len - 8000..]}"; end
+  if j.status == 0
+    c.say (if out.len > 0 then out else fmt "It printed nothing." end)
+    return
+  end
+  if out.len > 0 && out[out.len - 1] != '\n'; bytes_push_u8 out '\n'; end
+  if j.late
+    c.fail (fmt "{out}[stopped after {seconds} s. What it printed last may be missing]")
+  elif j.out.len >= 1000000
+    c.fail (fmt "{out}[stopped after printing 1000000 bytes]")
+  else
+    c.fail (fmt "{out}[exit status {j.status}]")
+  end
+
+// A path of the client, as seen from the root; 0 when it leads out of there.
+fn Ultra.path (self, c:McpCall, given:bytes) -> bytes effects(alloc)
+  path = given
+  n = self.root.len
+  if path == self.root; path = fmt "."; end
+  if path.len > n + 1 && path[..n] == self.root && path[n] == '/'; path = fmt "{path[n + 1..]}"; end
+  if path.len == 0 || path[0] == '/' || (mem_find (fmt "/{path}/") "/../") >= 0
+    c.fail (fmt "{given} is outside of {self.root}")
+    return 0
+  end
+  return if path[0] == '-' then fmt "./{path}" else path end
+
+// The program of a call: the file that it names, or its `source`. 0 when there is none.
+fn Ultra.program (self, c:McpCall) -> bytes effects(io)
+  source = c.arg "source"
+  if source.ok; return self.file "main.ultra" source.text; end
+  path = c.arg "path"
+  if path.ok; return self.path c path.text; end
+  c.fail "Give the path or the source of a program."
+  return 0
+
+// The program built from `file` is now `app`, unless it is the same as before: macOS takes much longer to start a program that it has not seen yet.
+fn Ultra.keep (self, file:bytes, app:bytes) -> bytes effects(io)
+  old = self.apps[file]
+  if old != 0 && (proc_exec (fmt "cmp -s {_quoted old} {_quoted app}")) == 0
+    path_remove app
+    return old
+  end
+  if old != 0; path_remove old; end
+  self.apps[file] = app
+  return app
+
+fn _program (t:McpItem) effects(io)
+  t.arg "path" "string?" "A file, or a directory with a main.ultra"
+  t.arg "source" "string?" "Or a whole program. It can use the library, but no other files"
+
+fn ultra_mcp () effects(io)
+  lib = bytes_new
+  root = fmt "."
+  i = uc_cli_arg_base + 1
+  while i < arg_count
+    word = arg i
+    if word == "--help" || word == "-h"; return cli_print_help "mcp"; end
+    if word == "--lib-dir" && i + 1 < arg_count
+      lib = fmt "{arg (i + 1)}"
+      i += 1
+    elif word[0] == '-'
+      io_write 2 (fmt "ultra: unknown option {word}. Run 'ultra help mcp'.\n")
+      return 2
+    else
+      root = fmt "{word}"
+    end
+    i += 1
+  end
+  u = Ultra.new root lib
+  version = bytes_new
+  ultra_std_version_push version
+  s = Mcp.new "ultra" version.ptr
+  s.title = "UltraLang"
+  s.about = "Tools for programs in the Ultra language"
+  s.site = "https://ultra.leostera.dev"
+  s.help = (fmt "{HELP} Paths start at {u.root}.").ptr
+  t = s.tool "spec" "The whole Ultra language in a few thousand tokens. Read it before you write any"
+  t.readonly = 1
+  t.closed = 1
+  t = s.tool "doc" "The types and functions of a library module. Without a module: the list of them"
+  t.arg "module" "string?" "Such as std/json/value"
+  t.readonly = 1
+  t.closed = 1
+  t = s.tool "check" "Compiles a program and checks its state models, without running it"
+  _program t
+  t.readonly = 1
+  t.closed = 1
+  t = s.tool "run" "Builds a program and runs it. Gives what it prints"
+  _program t
+  t.arg "args" "string[]?" "Arguments for the program"
+  t.arg "input" "string?" "Its standard input"
+  t.arg "seconds" "integer 1..600 = 10" "When to stop it"
+  t = s.tool "test" "Runs the tests in a file or a directory. Gives the ones that fail"
+  t.arg "path" "string" "A file or a directory"
+  t.arg "filter" "string?" "Only tests with this in their name"
+  t.arg "seconds" "integer 1..600 = 60" "When to stop them"
+  nothing = bytes_new
+  for c in s.stdio
+    seconds = c.arg("seconds").int 30
+    match c.name
+      "spec" => u.tell c (u.run c seconds nothing (fmt "{u.exe} spec")) seconds
+      "doc" =>
+        module = c.arg "module"
+        name = if module.ok then _quoted module.text else nothing end
+        u.tell c (u.run c seconds nothing (fmt "{u.exe} doc{u.lib} {name}")) seconds
+      "check" =>
+        file = u.program c
+        if file == 0; continue; end
+        u.tell c (u.run c 120 nothing (fmt "{u.exe} check{u.lib} {_quoted file}")) 120
+      "run" =>
+        file = u.program c
+        if file == 0; continue; end
+        app = fmt "{u.work}/app{u.jobs}"
+        j = u.run c 120 nothing (fmt "{u.exe} build{u.lib} -o {_quoted app} {_quoted file}")
+        if j.status == 0
+          line = _quoted (u.keep file app)
+          for a in c.arg "args"; bytes_push line (fmt " {_quoted a.text}"); end
+          j = u.run c seconds c.arg("input").text line
+        end
+        u.tell c j seconds
+      "test" =>
+        path = u.path c c.arg("path").text
+        if path == 0; continue; end
+        filter = c.arg "filter"
+        only = if filter.ok then fmt " --filter {_quoted filter.text}" else nothing end
+        j = u.run c seconds nothing (fmt "{u.exe} test{u.lib}{only} {_quoted path}")
+        // The tests that pass are of no interest one by one: the last line counts them.
+        lines = bytes_new
+        for line in _lines(j.out); if line.len < 5 || line[..5] != "PASS "; bytes_push lines (fmt "{line}\n"); end; end
+        j.out = lines
+        u.tell c j seconds
+      _ => 0
+    end
+  end
+  for file, app in u.apps; path_remove app; end
+  path_remove (fmt "{u.work}/main.ultra")
+  path_remove (fmt "{u.work}/job")
+  path_remove u.work
+  return 0
+
+fiber _lines (text:bytes) -> bytes effects(alloc)
+  from = 0
+  for i in 0..text.len
+    if text[i] == '\n'
+      yield fmt "{text[from..i]}"
+      from = i + 1
+    end
+  end
+  if from < text.len; yield fmt "{text[from..]}"; end
+end

@@ -1,0 +1,71 @@
+// `ultra mcp` as a client sees it: messages go in, answers come out.
+
+use ../cli_harness
+use std/json/value
+
+// A call of a tool as a line of JSON; `args` is JSON with ' in place of ".
+fn _call (out:bytes, id, name:str, args:str) effects(alloc,trap)
+  o = JsonOut.new
+  o.obj ""
+  o.str "jsonrpc" "2.0"
+  o.int "id" id
+  o.str "method" "tools/call"
+  o.obj "params"
+  o.str "name" name
+  json = fmt "{args}"
+  for i in 0..json.len; if json[i] == '\''; json[i] = '"'; end; end
+  o.raw "arguments" json
+  o.raw "_meta" (fmt "{{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{{}}}}")
+  o.close
+  o.close
+  bytes_push out (fmt "{o}\n")
+
+// The answers to the messages in `first` and, a moment later, in `second`, by their ids.
+fn _answers (first:bytes, second:bytes) -> Map<i64, Json> effects(io)
+  ultrac = bytes_new
+  th_ultrac_path ultrac
+  lib = bytes_new
+  th_lib_dir lib
+  dir = bytes_new
+  th_mk_workdir "mcp_command" 11 dir
+  out = bytes_new
+  assert_eq (proc_exec (fmt "{ultrac} build --native --lib-dir {lib} -o {dir}/ultra examples/ultra 2>&1") out) 0
+  _ = file_write (fmt "{dir}/first") first
+  _ = file_write (fmt "{dir}/second") second
+  bytes_clear out
+  assert_eq (proc_exec (fmt "( cat {dir}/first; sleep 1; cat {dir}/second ) | {dir}/ultra mcp --lib-dir {lib} .") out) 0
+  answers = map_new<i64, Json>
+  start = 0
+  for i in 0..out.len
+    if out[i] != '\n'; continue; end
+    m = Json.parse (fmt "{out[start..i]}")
+    answers[m.get("id").int 0] = m.get "result"
+    start = i + 1
+  end
+  return answers
+
+fn _text (answer:Json) -> bytes effects(alloc)
+  answer.get("content")[0].get("text").text
+
+test a_model_can_read_check_run_and_test
+  first = bytes_new
+  _call first 1 "spec" "{}"
+  _call first 2 "doc" "{'module':'std/json/value'}"
+  _call first 3 "check" "{'source':'fn main () effects(io)\\n  println 1\\nend\\n'}"
+  _call first 4 "check" "{'source':'fn main () effects(io)\\n  println nothing\\nend\\n'}"
+  _call first 5 "run" "{'source':'fn main () effects(io)\\n  t = io_read_all 0\\n  println (arg 1)\\n  print t\\n  return 3\\nend\\n','args':['a','it is'],'input':'line'}"
+  _call first 6 "check" "{'path':'examples/../../secret.ultra'}"
+  _call first 7 "test" "{'path':'tests/std/json_value_test.ultra','filter':'equal'}"
+  // This one is stopped by the client while it runs.
+  _call first 8 "run" "{'source':'fn main () effects(io)\\n  while 1; end\\nend\\n','seconds':50}"
+  began = clock_ns
+  a = _answers first (fmt "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":8}}}}\n")
+  assert (clock_ns - began < 45_000_000_000)
+  assert ((mem_find (_text a[1]) "effects(") > 0 && (mem_find (_text a[2]) "fn Json.parse") >= 0)
+  assert_eq (_text a[3]) "Checked  main.ultra\n"
+  assert (a[4].get("isError").bool && (mem_find (_text a[4]) "main.ultra:2: ") > 0)
+  assert_eq (_text a[5]) "it is\nline\n[exit status 3]"
+  assert (a[6].get("isError").bool && (mem_find (_text a[6]) "outside of") > 0)
+  assert (_text(a[7]) is "OK tests: 1 passed{rest}")
+  assert !map_has(a, 8)
+end

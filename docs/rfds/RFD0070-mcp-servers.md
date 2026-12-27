@@ -57,9 +57,16 @@ The same program works for the older revisions, where `c.ask` waits for the answ
 
 A test client goes through a whole session in each revision and checks every message against the published JSON Schema of that revision, with [`std/json/schema`](../../lib/std/json/schema.ultra). All 259 messages fit.
 
+## `ultra mcp`
+
+The first server built with the package gives a model what it needs to write Ultra: `spec`, `doc`, `check`, `run` and `test`. `check` and `run` take a whole program as text, so a model can try something out without leaving files behind.
+
+Every tool runs the same `ultra` again with the subcommand of its name. An endless loop is stopped after a time that the model chooses, or when the client cancels the call. The program runs in a process group of its own, so what it has started ends with it. Output over 24 KB loses its middle, and a test run lists only the tests that fail.
+
+The server keeps the last build of each program. macOS checks a new executable before its first start, which takes about 280 ms, and 4 ms are enough after that. So running the same program again with other arguments is quick.
+
 ## Next
 
-* `ultra mcp`: check, run and test programs, and read the documentation.
 * HTTP with streams, and the older HTTP with events.
 * The official conformance tests, which need HTTP.
 * Authorization for servers on the web.

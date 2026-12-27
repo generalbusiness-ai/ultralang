@@ -75,7 +75,7 @@ With the newest revision of the protocol the client calls again and brings the a
 
 ## While a call runs
 
-`c.progress 2 10 "reading"` and `c.log "info" "…"` tell the client how it goes. `c.cancelled` is 1 when the client doesn't want the answer any more.
+`c.progress 2 10 "reading"` and `c.log "info" "…"` tell the client how it goes. `c.cancelled` is 1 when the client doesn't want the answer any more, and `c.wait 100` waits 100 ms and tells the same. [`ultra mcp`](../../examples/ultra/server.ultra) uses it to stop a program that a client gives up on.
 
 With `s.tick = 1000` the loop also gets a call of the kind `McpKind.Tick` every second. Look for changes there and report them: `s.changed "note://index"` for a resource, `s.changed "tools"` for a list.
 

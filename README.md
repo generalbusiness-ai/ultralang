@@ -213,6 +213,8 @@ If you are pointing a coding agent at this repository, start it with:
 
 > Read `.agents/AGENTS.md` and run `ultra spec`.
 
+To write Ultra anywhere else, connect the agent to the language: `claude mcp add ultra -- ultra mcp`, or give any other MCP client the command `ultra mcp`. The model can then read the reference and check, run and test programs. [`pkg/mcp`](pkg/mcp/) builds such servers.
+
 ---
 
 ## License
