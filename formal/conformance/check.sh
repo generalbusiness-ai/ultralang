@@ -245,3 +245,21 @@ cp formal/conformance/property.ultra.inc "$work/property.ultra"
 cli run "$work/property.ultra" > "$work/properties.actual"
 cmp "$work/properties.expect" "$work/properties.actual"
 echo '231 finite-domain outcomes and first witnesses matched'
+
+# #192. The new domain needs 64 bits even though its upper bound is zero.
+# A one-bit encoding would turn the migrated -2 into the minimum integer.
+echo 'reg x -2..0 -2' > "$work/negative.ultra"
+cat > "$work/full-width.ultra" <<'SRC'
+reg x -9223372036854775808..0 -1
+tx STEP () effects(state)
+  guard x == -2
+  x = 0
+end
+inv nonzero x != 0
+SRC
+cli live init "$work/negative.uliv" "$work/negative.ultra" > "$work/negative.json"
+cp "$work/negative.uliv" "$work/untouched.uliv"
+if cli live swap "$work/negative.uliv" "$work/full-width.ultra" > "$work/width.log" 2>&1; then exit 1; fi
+grep -F 'unsafe continuation (nonzero)' "$work/width.log"
+grep -F 'init -> STEP' "$work/width.log"
+cmp "$work/untouched.uliv" "$work/negative.uliv"

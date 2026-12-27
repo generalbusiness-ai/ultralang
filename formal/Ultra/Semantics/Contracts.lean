@@ -79,22 +79,40 @@ theorem caller_valid {old new caller} (ok : Refines old caller)
 /-- An index into a compiled image is local to that image. A swap compares
 the fresh and retained images at the same logical name, even after reordering. -/
 structure Image where
-  slot : Name → Nat
+  slot : Name → Option Nat
   contract : Nat → Option Memory
 
-def Accepts (previous candidate : Image) : Prop :=
-  ∀ name, fits (candidate.contract (candidate.slot name))
-               (previous.contract (previous.slot name))
+def lookup (image : Image) (name : Name) : Option Memory :=
+  (image.slot name).bind image.contract
 
-theorem renumber {old next : Image} (same : ∀ name,
-    next.contract (next.slot name) = old.contract (old.slot name)) :
+/-- The retained declarations impose obligations. A fresh helper has no
+old callers. A retained helper without a contract cannot acquire a requirement. -/
+def Accepts (previous candidate : Image) : Prop :=
+  ∀ name i, previous.slot name = some i →
+    fits (lookup candidate name) (previous.contract i)
+
+theorem renumber {old next : Image} (same : ∀ name i,
+    old.slot name = some i → lookup next name = old.contract i) :
     Accepts old next := by
-  intro name
-  rw [same]
-  cases old.contract (old.slot name) with
+  intro name i found
+  rw [same name i found]
+  cases old.contract i with
   | none => rfl
   | some m =>
     simp [fits]
     cases m.heap <;> cases m.stack <;> simp [within]
+
+theorem cannot_drop {old next : Image} (ok : Accepts old next)
+    {name i m} (found : old.slot name = some i) (held : old.contract i = some m) :
+    ∃ j n, next.slot name = some j ∧ next.contract j = some n ∧ fits (some n) (some m) := by
+  have h := ok name i found
+  rw [held] at h
+  unfold lookup at h
+  cases s : next.slot name with
+  | none => simp [s, fits] at h
+  | some j =>
+    cases t : next.contract j with
+    | none => simp [s, t, fits] at h
+    | some n => exact ⟨j, n, rfl, t, by simpa [s, t] using h⟩
 
 end Ultra.Semantics.Contracts
