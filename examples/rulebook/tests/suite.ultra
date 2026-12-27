@@ -1,0 +1,230 @@
+use ../lib
+
+fn _edit (book:Chain, seat, key, body:bytes) -> ChainResult effects(alloc,trap)
+  q = chain_request_at (rulebook_member seat) key body book.tip.head
+  chain_submit book (chain_versions<Rulebook>) q (bytes_new 0)
+
+test a_new_state_its_return_and_a_setting_take_effect_together
+  book = chain_open start_rulebook
+  old = (rulebook_edition book.tip).spawn
+  assert_eq (old.send 4 5) 0
+  assert_eq (old.send 1 10) 1
+  assert_eq (old.state "fear") "fleeing"
+  play = fmt "set bravery 5\nwhen play calm 4 0 5 playing"
+  assert_eq (_edit book 1 1 play).reason BOOK_STUCK
+  assert_eq book.tip.seq 0
+  assert_eq (_edit book 1 1 (fmt "{play}\nafter playing 3 calm")).code CHAIN_OK
+  assert_eq book.tip.seq 1
+  plan = rulebook_edition book.tip
+  ash = plan.spawn
+  birch = plan.spawn
+  assert_eq (ash.actor "fear").machine (birch.actor "fear").machine
+  assert birch.set "bravery" 20
+  assert_eq (ash.send 1 10) 0
+  assert_eq (birch.send 1 10) 1
+  assert_eq (ash.send 4 6) 0
+  assert_eq (ash.send 4 5) 1
+  assert ash.step 2
+  assert_eq (ash.state "fear") "playing"
+  assert ash.step 1
+  assert_eq (ash.state "fear") "calm"
+  assert_eq (birch.state "fear") "fleeing"
+end
+
+test only_members_edit_a_known_version_and_a_retry_recovers_its_original_receipt
+  book = chain_open start_rulebook
+  rules = chain_versions<Rulebook>
+  none = bytes_new 0
+  saw = book.tip.head
+  una = rulebook_member 1
+  body = fmt "set bravery 5"
+  assert_eq (_edit book 3 1 body).reason BOOK_MEMBER
+  assert_eq (chain_submit book rules (chain_request una 1 body) none).reason BOOK_VERSION
+  first = chain_request_at una 1 body saw
+  accepted = chain_submit book rules first none
+  assert_eq accepted.code CHAIN_OK
+  other = fmt "after fleeing 2 calm"
+  stale = chain_request_at (rulebook_member 2) 1 other saw
+  assert_eq (chain_submit book rules stale none).code CHAIN_STALE
+  assert_eq (_edit book 2 1 other).code CHAIN_OK
+  again = chain_submit book rules first none
+  assert_eq again.code CHAIN_REPEAT
+  assert_eq again.entry.head accepted.entry.head
+  assert_eq (_edit book 1 1 body).code CHAIN_CONFLICT
+  assert_eq (chain_submit book rules (chain_request_at una 1 other saw) none).code CHAIN_CONFLICT
+  assert_eq book.tip.seq 2
+end
+
+test the_setting_event_and_timer_can_share_one_name
+  book = chain_open start_rulebook
+  body = fmt "set bravery 7\nwhen bravery calm 4 0 2 bravery\nafter bravery 3 calm"
+  assert_eq (_edit book 1 1 body).entry.reply 3
+  assert_eq (_edit book 2 1 (fmt "drop set bravery")).code CHAIN_OK
+  assert_eq (_edit book 1 2 (fmt "after bravery 2 calm")).code CHAIN_OK
+  ash = (rulebook_edition book.tip).spawn
+  assert_eq (ash.get "bravery") 20
+  assert_eq (ash.send 4 2) 1
+  assert_eq (ash.state "fear") "bravery"
+  assert ash.step 2
+  assert_eq (ash.state "fear") "calm"
+  before = book.tip
+  assert_eq (_edit book 2 2 (fmt "drop set bravery")).reason BOOK_UNKNOWN
+  assert_eq (_edit book 2 2 (fmt "drop after bravery")).reason BOOK_STUCK
+  assert_eq (_edit book 2 2 (fmt "drop when bravery")).reason BOOK_UNKNOWN
+  assert_eq book.tip before
+  assert_eq (_edit book 2 2 (fmt "drop when bravery\ndrop after bravery")).code CHAIN_OK
+  assert_eq book.tip.state.len 0
+  assert_eq ((rulebook_edition book.tip).spawn.send 4 2) 0
+end
+
+test a_bad_batch_leaves_the_previous_model_intact_and_two_rules_can_swap_ranges
+  book = chain_open start_rulebook
+  a = fmt "when near calm 4 0 5 fleeing"
+  b = fmt "when far calm 4 6 9 calm"
+  assert_eq (_edit book 1 1 (fmt "{a}\n{b}")).code CHAIN_OK
+  before = book.tip
+  assert_eq (_edit book 1 2 (fmt "set bravery 7\nwhen hide clam 4 0 5 fleeing")).reason BOOK_UNKNOWN
+  assert_eq (_edit book 1 2 (fmt "when hide calm 4 5 7 fleeing")).reason BOOK_CLASH
+  assert_eq (_edit book 1 2 (fmt "drop when near\n{a}")).reason BOOK_CLASH
+  assert_eq (_edit book 1 2 (fmt "after fleeing 1 hiding\nafter hiding 2 fleeing")).reason BOOK_STUCK
+  assert_eq book.tip before
+  swap = fmt "when far calm 4 0 5 calm\nwhen near calm 4 6 9 fleeing"
+  assert_eq (_edit book 1 2 swap).code CHAIN_OK
+  ash = (rulebook_edition book.tip).spawn
+  assert_eq (ash.get "bravery") 20
+  assert_eq (ash.send 4 6) 1
+  assert_eq (ash.state "fear") "fleeing"
+end
+
+const BAD_NUMBERS = ["", "x", "4x", "00", "-1", "+1", " 3", "3 ", "2147483648", "18446744073709551616"]
+const BAD_LINES = ["", "drop", "drop bravery", "set  bravery 5", "set bravery 5\n\n", "after fleeing 0 calm", "when x calm 1 1 2 fleeing", "when x calm 4 3 2 fleeing", "when X calm 4 0 2 fleeing", "when x calm 4 0 2 bad!"]
+
+test invalid_numbers_and_names_do_not_become_declarations
+  book = chain_open start_rulebook
+  for bad in BAD_NUMBERS
+    assert_eq (_edit book 1 1 (fmt "set bravery {bad}")).reason BOOK_SYNTAX
+    assert_eq (_edit book 1 1 (fmt "when play calm 4 {bad} 5 fleeing")).reason BOOK_SYNTAX
+  end
+  for bad in BAD_LINES
+    assert_eq (_edit book 1 1 (fmt "{bad}")).reason BOOK_SYNTAX
+  end
+  assert_eq (_edit book 1 1 (fmt "set braveri 4")).reason BOOK_UNKNOWN
+  assert_eq book.tip.seq 0
+  edge = fmt "set bravery 0\nwhen near calm 2147483647 0 2147483647 fleeing\n"
+  assert_eq (_edit book 1 1 edge).code CHAIN_OK
+  ash = (rulebook_edition book.tip).spawn
+  assert_eq (ash.send 1 0) 0
+  assert_eq (ash.send 2147483647 2147483647) 1
+end
+
+test replay_rebuilds_the_behavior_of_every_edition_from_frames_alone
+  book = chain_open start_rulebook
+  assert_eq (_edit book 1 1 (fmt "when play calm 4 0 5 playing\nafter playing 2 calm")).code CHAIN_OK
+  assert_eq (_edit book 2 1 (fmt "set bravery 5\nafter fleeing 3 calm")).code CHAIN_OK
+  assert_eq (_edit book 2 2 (fmt "drop after fleeing\ndrop when play\ndrop after playing")).code CHAIN_OK
+  copy = chain_open start_rulebook
+  rules = chain_versions<Rulebook>
+  for i in 1..book.rows.len
+    expected = book.rows[i]
+    row = chain_fold copy.tip expected.frame
+    assert_eq (chain_replay copy rules row).code CHAIN_OK
+    assert_eq copy.tip.head expected.head
+    assert_eq copy.tip.state expected.state
+    x = rulebook_edition expected
+    y = rulebook_edition copy.tip
+    for v in 0..22
+      a = x.spawn
+      b = y.spawn
+      assert_eq (a.send 1 v) (b.send 1 v)
+      assert_eq (a.send 4 (v-10)) (b.send 4 (v-10))
+      for tick in 0..9
+        assert_eq (a.state "fear") (b.state "fear")
+        assert a.step 1
+        assert b.step 1
+      end
+    end
+  end
+  assert_eq (chain_submit copy rules book.rows[1].input (bytes_new 0)).code CHAIN_REPEAT
+  ash = (rulebook_edition copy.tip).spawn
+  assert_eq (ash.send 1 4) 1
+  assert ash.step 7
+  assert_eq (ash.state "fear") "fleeing"
+  assert ash.step 1
+  assert_eq (ash.state "fear") "calm"
+end
+
+test dropping_a_replacement_reveals_the_inherited_wound_rule
+  book = chain_open start_rulebook
+  assert_eq (_edit book 1 1 (fmt "when wound calm 2 0 2 fleeing")).code CHAIN_OK
+  wolf = (rulebook_edition book.tip).spawn
+  assert_eq (wolf.send 1 12) 0
+  assert_eq (wolf.send 2 2) 1
+  assert_eq (_edit book 2 1 (fmt "drop when wound")).code CHAIN_OK
+  wolf = (rulebook_edition book.tip).spawn
+  assert_eq (wolf.send 2 2) 0
+  assert_eq (wolf.send 1 12) 1
+end
+
+test a_bad_checkpoint_cannot_move_or_reset_a_live_writer
+  book = chain_open start_rulebook
+  writer = WolfEditions.new
+  root = book.tip
+  assert_ne (writer.next root) 0
+  assert_eq (_edit book 1 1 (fmt "set bravery 33")).code CHAIN_OK
+  changed = chain_fold root book.tip.frame
+  changed.state = fmt "set bravery 17\n"
+  assert_eq (writer.next changed) 0
+  assert chain_load changed book.tip.state
+  changed.head = 0
+  assert_eq (writer.next changed) 0
+  assert_eq (writer.next root) 0
+  assert_eq ((writer.next book.tip).spawn.get "bravery") 33
+end
+
+test a_live_wolf_follows_editions_in_order_and_keeps_its_own_setting
+  book = chain_open start_rulebook
+  writer = WolfEditions.new
+  original = writer.next book.tip
+  ash = original.spawn
+  assert ash.set "bravery" 12
+  assert ash.send 1 10
+  assert ash.step 4
+  first = _edit book 1 1 (fmt "set bravery 5\nafter fleeing 3 calm")
+  second = _edit book 2 1 (fmt "drop set bravery\ndrop after fleeing")
+  assert_eq (writer.next second.entry) 0
+  shortened = writer.next first.entry
+  assert_eq (writer.next first.entry) 0
+  assert ash.adopt shortened
+  assert_eq (ash.state "fear") "calm"
+  assert_eq (ash.actor "fear").elapsed 1
+  assert_eq (ash.get "bravery") 12
+  assert ash.clear "bravery"
+  assert_eq (ash.get "bravery") 5
+  assert ash.adopt (writer.next second.entry)
+  assert_eq (ash.get "bravery") 20
+  assert_eq (ash.actor "fear").machine (original.spawn.actor "fear").machine
+  assert !(ash.adopt shortened)
+end
+
+test the_writer_accepts_only_loaded_states_and_the_rule_limits_the_size_of_a_book
+  book = chain_open start_rulebook
+  writer = WolfEditions.new
+  assert_ne (writer.next book.tip) 0
+  rules = chain_versions<Rulebook>
+  assert (rules.open book.tip.rules (fmt "when play calm 4 0 5 playing\n")) is None
+  assert (rules.open book.tip.rules (fmt "set bravery 7")) is None
+  assert (rules.open book.tip.rules (fmt "set bravery 7\nset bravery 7\n")) is None
+  assert (rules.open (chain_hash (fmt "other")) book.tip.state) is None
+  body = bytes_new
+  for i in 0..64; bytes_push body (fmt "when play{i} calm 4 {i} {i} fleeing\n"); end
+  assert_eq (_edit book 1 1 body).code CHAIN_OK
+  row = chain_fold book.rows[0] book.tip.frame
+  assert_eq (writer.next row) 0
+  assert chain_load row book.tip.state
+  assert_ne (writer.next row) 0
+  assert_eq (_edit book 2 1 (fmt "set bravery 9")).reason BOOK_SYNTAX
+  long = bytes_new
+  for i in 0..4097; bytes_push_u8 long 'x'; end
+  assert_eq (_edit book 2 1 long).reason BOOK_SYNTAX
+  assert_eq book.tip.seq 1
+end

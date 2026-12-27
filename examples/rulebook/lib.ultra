@@ -1,0 +1,197 @@
+// The chain saves the child model's declarations. Each trial gets its own copy.
+use UltraEngine/runtime/prototype
+use chain
+use std/parse
+
+const BOOK_MEMBER = 1
+const BOOK_VERSION = 2
+const BOOK_SYNTAX = 3
+const BOOK_UNKNOWN = 4
+const BOOK_CLASH = 5
+const BOOK_STUCK = 6
+
+fn rulebook_reason (reason) -> bytes effects(alloc)
+  if reason == BOOK_MEMBER; return fmt "Only Una and Rook can edit."; end
+  if reason == BOOK_VERSION; return fmt "Include the version you read."; end
+  if reason == BOOK_UNKNOWN; return fmt "Unknown name or unreachable state."; end
+  if reason == BOOK_CLASH; return fmt "Duplicate edit or overlapping ranges."; end
+  if reason == BOOK_STUCK; return fmt "A state has no path back to calm."; end
+  return fmt "Check the edit syntax and limits."
+
+fn rulebook_member (seat) -> bytes effects(alloc)
+  chain_hash (fmt "rulebook/member/{seat}")
+
+struct Rulebook (lines:Map<bytes, bytes>, plan:Edition)
+
+fn Rulebook.rule (self) -> bytes effects(alloc)
+  chain_hash (fmt "dire wolf/edits/v1")
+
+fn start_rulebook () -> ChainEntry effects(alloc,trap)
+  empty = alloc Rulebook
+  chain_start (chain_hash (fmt "dire wolf")) empty.rule (bytes_new 0)
+
+fn _split (b:bytes, separator) -> Vec<bytes> effects(alloc)
+  items = vec_new<bytes>
+  start = 0
+  for i, c in b
+    if c != separator; continue; end
+    vec_push items (bytes_slice_copy b start (i-start))
+    start = i + 1
+  end
+  if start < b.len || separator == ' '
+    vec_push items (bytes_slice_copy b start (b.len-start))
+  end
+  return items
+
+fn _name (s:bytes) effects(read)
+  if !s.len || s.len > 32 || s[0] < 'a' || s[0] > 'z'; return 0; end
+  for c in s
+    if c != '_' && (c < 'a' || c > 'z') && (c < '0' || c > '9'); return 0; end
+  end
+  return 1
+
+fn _number (s:bytes) effects(read)
+  if s.len > 1 && s[0] == '0'; return -1; end
+  n = parse_u64_strict s.ptr s.len
+  if n > 2147483647; return -1; end
+  return n
+
+// Only final declarations compete for a range. Two rules can swap ranges.
+fn Rulebook._edit (self, edits:bytes) effects(alloc)
+  changed = map_new<bytes, i64>
+  for line in (_split edits '\n')
+    w = _split line ' '
+    if w.len < 2; return BOOK_SYNTAX; end
+    drop = w[0] == "drop"
+    if drop && w.len != 3; return BOOK_SYNTAX; end
+    kind = if drop then w[1] else w[0] end
+    name = if drop then w[2] else w[1] end
+    if !(_name name) || (kind != "set" && kind != "when" && kind != "after"); return BOOK_SYNTAX; end
+    key = fmt "{kind} {name}"
+    if map_has changed key; return BOOK_CLASH; end
+    changed[key] = 1
+    if drop
+      if !(map_del self.lines key); return BOOK_UNKNOWN; end
+    else
+      self.lines[key] = line
+    end
+  end
+  if self.lines.len > 64; return BOOK_SYNTAX; end
+  map_sort self.lines
+  return 0
+
+fn _declare (child:Model, w:Vec<bytes>) effects(alloc)
+  if w.len == 3 && w[0] == "set"
+    if w[1] != "bravery"; return BOOK_UNKNOWN; end
+    bravery = _number w[2]
+    if bravery < 0; return BOOK_SYNTAX; end
+    if !(child.set "bravery" bravery); return BOOK_SYNTAX; end
+  elif w.len == 4 && w[0] == "after"
+    ticks = _number w[2]
+    if ticks < 1 || !(_name w[3]); return BOOK_SYNTAX; end
+    if !(child.extend("fear").after w[1] ticks w[3]); return BOOK_SYNTAX; end
+  elif w.len == 7 && w[0] == "when"
+    channel = _number w[3]
+    lo = _number w[4]
+    hi = _number w[5]
+    if channel < 2 || lo < 0 || hi < lo || !(_name w[2]) || !(_name w[6]); return BOOK_SYNTAX; end
+    if !(child.extend("fear").when w[1] w[2] channel lo hi w[6]); return BOOK_CLASH; end
+  else
+    return BOOK_SYNTAX
+  end
+  return 0
+
+// Walk both ways from calm, once for reachability and once for a way home.
+fn _edge (seen:Map<str, i64>, from:str, to:str, backwards) effects(alloc)
+  if backwards
+    if map_has seen to; seen[from] = 1; end
+  elif map_has seen from
+    seen[to] = 1
+  end
+
+fn _connected (p:BehaviorPart, backwards) effects(alloc)
+  seen = map_new<str, i64>
+  seen["calm"] = 1
+  count = 0
+  while count < seen.len
+    count = seen.len
+    for e in p.events; _edge seen e.from e.to backwards; end
+    for from, t in p.timers; _edge seen from t.to backwards; end
+  end
+  return count == p.names.len
+
+// Keep one writer per world so living creatures can adopt later editions.
+// A rule trial gets a fresh writer and cannot change a running creature.
+struct WolfEditions (wolf:Edition, dire:Model, head:bytes)
+
+fn WolfEditions.new () -> WolfEditions effects(alloc)
+  wolf = Model.new 0
+  wolf.set "bravery" 20
+  fear = wolf.part "fear" "calm"
+  fear.below "wound" "calm" 1 "bravery" "fleeing"
+  fear.after "fleeing" 8 "calm"
+  writer = alloc WolfEditions
+  writer.wolf = wolf.publish 0
+  writer.dire = Model.new wolf
+  return writer
+
+fn Rulebook._compile (self, writer:WolfEditions) effects(alloc)
+  dire = writer.dire
+  map_del dire.settings "bravery"
+  map_del dire.parts "fear"
+  for key, line in self.lines
+    reason = _declare dire (_split line ' ')
+    if reason; return reason; end
+  end
+  plan = dire.publish writer.wolf
+  if plan == 0; return BOOK_SYNTAX; end
+  part = plan.part "fear"
+  if !(_connected part 0); return BOOK_UNKNOWN; end
+  if !(_connected part 1); return BOOK_STUCK; end
+  self.plan = plan
+  return 0
+
+fn Rulebook.save (self) -> bytes effects(alloc)
+  b = bytes_new
+  for key, line in self.lines
+    bytes_push b line
+    bytes_push_u8 b '\n'
+  end
+  return b
+
+fn WolfEditions._open (self, id:bytes, state:bytes) -> Option<Rulebook> effects(alloc)
+  k = alloc Rulebook
+  if !(chain_digest id) || id != k.rule || state == 0 || state.len > 16384; return None; end
+  k.lines = map_new<bytes, bytes>
+  if k._edit(state) || k.save != state || k._compile(self); return None; end
+  return Some(k)
+
+fn Rulebook.load (id:bytes, state:bytes) -> Option<Rulebook> effects(alloc)
+  WolfEditions.new._open id state
+
+fn Rulebook.decide (self, q:ChainInput, facts:bytes) -> ChainDecision<Rulebook> effects(alloc)
+  if q.who != (rulebook_member 1) && q.who != (rulebook_member 2); return chain_refuse BOOK_MEMBER; end
+  if !(chain_digest q.based_on); return chain_refuse BOOK_VERSION; end
+  if !q.body.len || q.body.len > 4096; return chain_refuse BOOK_SYNTAX; end
+  reason = self._edit q.body
+  if !reason; reason = self._compile WolfEditions.new; end
+  if reason; return chain_refuse reason; end
+  return chain_accept self self.lines.len
+
+fn Rulebook.transfer (self, to:bytes) -> ChainDecision<Rulebook> effects(alloc)
+  return 0
+
+// Start at any materialized receipt, then follow its successors in order.
+fn WolfEditions.next (self, entry:ChainEntry) -> Edition effects(alloc)
+  if entry == 0 || (self.head != 0 && self.head != entry.parent); return 0; end
+  if !(chain_digest entry.head) || entry.state == 0 || !(chain_digest entry.state_id); return 0; end
+  if entry.state_id != (chain_hash entry.state); return 0; end
+  match self._open entry.rules entry.state
+    Some(book) =>
+      self.head = chain_copy entry.head
+      return book.plan
+    None => return 0
+  end
+
+fn rulebook_edition (entry:ChainEntry) -> Edition effects(alloc)
+  WolfEditions.new.next entry
