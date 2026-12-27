@@ -1,0 +1,204 @@
+// Keep the scenario independent of the shorter, separately measured
+// bench/evolution probe. Its timeline and mouse fixture are identical.
+use std/json/value
+use compiler/ir
+use UltraStudio/events
+use UltraStudio/sequence
+
+fn _initial () -> str effects(read)
+  return "fn tick (frame) effects(pure)\n  if frame%30 == 0; return 0xa7acb6; end\n  return 0x818992\n"
+
+fn _broken () -> str effects(read)
+  return "fn tick (frame) effects(pure)\n  return clock_ns\n"
+
+fn _revised () -> str effects(read)
+  return "fn tick (frame) effects(pure)\n  if frame%30 == 0; return 0xf4b961; end\n  return 0x78b9fa\n"
+
+// Accentuate seconds and half seconds on top of the normal ruler. Read back
+// both kinds of ticks from the offscreen RGBA8 buffer after each update.
+fn _timeline (s:Workspace, style:UltraEnv, revised) effects(io)
+  s.hits = 0
+  workspace_layout s
+  if !(studio_sequence s); return 0; end
+  y = s.bottom+54
+  for k in 0..16
+    frame = k*15
+    x = workspace_time_x s frame
+    ink = ultra_call1 style "tick" 4 frame
+    slab s (x-1) y 3 3 ink
+  end
+  host = s.host
+  second = host.pixels[y*host.stride+(workspace_time_x s 60)]
+  half = host.pixels[y*host.stride+(workspace_time_x s 75)]
+  if revised; return second == 0xff61b9f4 && half == 0xfffab978; end
+  return second == 0xffb6aca7 && half == 0xff928981
+
+fn _pointer (s:Workspace, kind, frame, y) effects(io,state)
+  x = workspace_time_x s frame
+  return workspace_event s (ui_event_mouse kind (f64_from_i64 x) (f64_from_i64 y) 0 0)
+
+fn _unsaved (s:Workspace, id) effects(read)
+  d = s.doc
+  if d.frame != 41 || d.selected != id || d.cursor != 1 || d.revision == s.saved; return 0; end
+  return !(document_has_key d id 30) && (document_has_key d id 41)
+
+// Recreate the unsaved edit via the same mouse path as Studio's workflow test.
+fn _replay (host:StudioHost, style:UltraEnv, revised) -> Workspace effects(io,state)
+  s = workspace_create host 0
+  if !(_timeline s style revised); return 0; end
+  id = s.doc.selected
+  x = workspace_time_x s 30
+  y = s.bottom+68
+  if (workspace_hit s x y) != ACT_TRACK+id; return 0; end
+  _pointer s UI_EVT_MOUSE_DOWN 30 y
+  _pointer s UI_EVT_MOUSE_DRAG 41 y
+  _pointer s UI_EVT_MOUSE_UP 41 y
+  if !(_unsaved s id); return 0; end
+  return s
+
+const CHANGE = 0
+const PURE_ERROR = 1
+const INCOMPATIBLE = 2
+
+fn _kind (step) effects(pure)
+  if step%10 == 0; return INCOMPATIBLE; end
+  if step%10 == 5; return PURE_ERROR; end
+  return CHANGE
+
+fn _program (kind, palette) -> bytes effects(alloc)
+  fields = if kind == INCOMPATIBLE then "frame:i64 zone:i64" else "frame:i64" end
+  body = if kind == PURE_ERROR then _broken elif palette then _revised else _initial end
+  return fmt "protocol Ruler\n  Paint {fields}\nend\n{body}"
+
+struct Session
+  retain
+  host: StudioHost
+  editor: Workspace
+  active: UltraEnv
+  id
+  version
+  initial_epoch
+  contract
+end
+
+fn _begin (host:StudioHost, retain) -> Session effects(io,state)
+  s = alloc Session
+  s.retain = retain
+  s.host = host
+  s.active = ultra_new
+  src = _program CHANGE 0
+  if !(ultra_compile s.active src.ptr src.len); return 0; end
+  s.contract = ultra_proto_hash s.active 0
+  s.initial_epoch = s.active.epoch
+  s.editor = _replay host s.active 0
+  if s.editor == 0; return 0; end
+  s.id = s.editor.doc.selected
+  return s
+
+fn _diagnostic (u:UltraEnv, needle:str) effects(read)
+  return (mem_find (ultra_err_ptr u) (ultra_err_len u) needle needle.len) >= 0
+
+// Return 1 for acceptance, 0 for rejection and -1 for a failed contract.
+fn _apply (s:Session, src:bytes, kind) effects(io,state)
+  u = if s.retain then s.active else ultra_new end
+  ok = if s.retain then ultra_swap u src.ptr src.len else ultra_compile u src.ptr src.len end
+  if !ok
+    if kind == PURE_ERROR && (_diagnostic u "effect contract violated in tick"); return 0; end
+    if s.retain && kind == INCOMPATIBLE && (_diagnostic u "modified variant"); return 0; end
+    return -1
+  end
+  // A fresh compile has no prior protocol. Enforce this fixture's fixed
+  // contract explicitly before admitting a replacement to the workspace.
+  if (ultra_proto_hash u 0) != s.contract
+    if !s.retain && kind == INCOMPATIBLE; return 0; end
+    return -1
+  end
+  s.version += 1
+  if !s.retain
+    fresh = _replay s.host u (s.version%2)
+    if fresh == 0; return -1; end
+    s.editor = fresh
+    s.active = u
+  end
+  return 1
+
+fn _navigation (s:Session) effects(io,state)
+  w = s.editor
+  workspace_event w (ui_event_key UI_EVT_KEY_DOWN UI_KEY_RIGHT 0 0 0)
+  guard w.doc.frame == 42
+  workspace_event w (ui_event_key UI_EVT_KEY_DOWN UI_KEY_LEFT 0 0 0)
+  guard w.doc.frame == 41
+  workspace_event w (ui_event_key UI_EVT_KEY_DOWN UI_KEY_Z UI_MOD_META 0 0)
+  guard w.doc.cursor == 0 && (document_has_key w.doc s.id 30) && !(document_has_key w.doc s.id 41)
+  workspace_event w (ui_event_key UI_EVT_KEY_DOWN UI_KEY_Z (UI_MOD_META|UI_MOD_SHIFT) 0 0)
+  return _unsaved w s.id
+
+fn _step (s:Session, step, emit) effects(io,state)
+  kind = _kind step
+  src = _program kind ((s.version+1)%2)
+  epoch = s.active.epoch
+  history = s.active.has_prev
+  revision = s.editor.doc.revision
+  expected = kind == CHANGE
+  started = clock_ns
+  accepted = _apply s src kind
+  intact = (_unsaved s.editor s.id) && (_timeline s.editor s.active (s.version%2))
+  elapsed = (clock_ns)-started
+  target_epoch = s.initial_epoch + (if s.retain then s.version else 0 end)
+  intact = intact && s.active.epoch == target_epoch && (ultra_proto_hash s.active 0) == s.contract
+  if !expected
+    intact = intact && epoch == s.active.epoch && history == s.active.has_prev && revision == s.editor.doc.revision
+  end
+  checked = _navigation s
+  ok = accepted == expected && intact && checked && elapsed > 0
+  if emit
+    out = JsonOut.new
+    out.obj ""
+    out.int "schema" 1
+    out.str "suite" "continuity"
+    out.str "task" "studio-retime"
+    out.str "variant" (if s.retain then "retain-swap" else "restart-replay" end)
+    out.int "step" step
+    out.str "edit" (if kind == CHANGE then "style" elif kind == PURE_ERROR then "effect" else "protocol" end)
+    out.int "expectedAcceptance" expected
+    out.int "accepted" accepted
+    out.int "version" s.version
+    out.int "epochBefore" epoch
+    out.int "epochAfter" s.active.epoch
+    out.int "elapsedNs" elapsed
+    out.int "stateAndPixels" intact
+    out.int "navigationAndUndo" checked
+    out.int "ok" ok
+    out.close
+    println out.out
+  end
+  return ok
+
+fn main () effects(io,state)
+  if arg_count != 1; return 2; end
+  mode = arg 0
+  if mode != "retain-swap" && mode != "restart-replay"; return 2; end
+  host = studio_host 1340 820 1
+  if host == 0; return 3; end
+  s = _begin host (mode == "retain-swap")
+  if s == 0; studio_close host; return 4; end
+  for step in 1..101
+    if !(_step s step 1); studio_close host; return 5; end
+  end
+  studio_close host
+  return if s.version == 80 then 0 else 6 end
+
+test continuity_rejects_and_continues
+  host = studio_host 1340 820 1
+  assert_ne host 0
+  for retain in 0..2
+    s = _begin host retain
+    assert_ne s 0
+    for i in 1..12
+      assert _step s i 0
+    end
+    assert_eq s.version 9
+    assert_eq s.active.epoch (s.initial_epoch+9*retain)
+  end
+  studio_close host
+end
