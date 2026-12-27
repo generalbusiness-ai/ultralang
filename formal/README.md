@@ -24,6 +24,7 @@ All names below are in `Ultra.Semantics`. Start with the theorem statements. The
 | [Address](Ultra/Semantics/Address.lean) | `run_keeps`, `after_zero`, `nonbyte_offsets_rejected` | Address views and nullability through primitive operations |
 | [CheckedCoreSafety](Ultra/Semantics/CheckedCoreSafety.lean) | `progress`, `preservation`, `run_sound` | Resolved functions, calls, wrapping words and a growing heap of cells |
 | [CheckedCoreWire](Ultra/Semantics/CheckedCoreWire.lean) | `decode_iff`, `verify_iff`, `verified_run` | Exact input consumption and safety after verification |
+| [CheckedBridge](Ultra/Semantics/CheckedBridge.lean) | `run_lowered`, `wire_run`, `uninitialized_rejected` | Straight-line word assignments, checked execution and the wire fuel budget |
 | [LiveMetadata](Ultra/Semantics/LiveMetadata.lean) | `packed_recover`, `rejected_activation`, `published_rollback` | Signature projection and immutable generation changes |
 | [Narrowing](Ultra/Semantics/Narrowing.lean) | `return_original` | Eliminating a signed extension under a proven interval |
 | [Scalar](Ultra/Semantics/Scalar.lean) | `sound`, `match_covered`, `case_roundtrip_iff` | Resolved expressions with wrapping 64-bit addition, bindings, conditionals and payload-free enums, including sparse discriminants |

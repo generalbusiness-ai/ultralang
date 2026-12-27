@@ -22,3 +22,4 @@ import Ultra.Semantics.CheckedCoreWire
 import Ultra.Semantics.LiveMetadata
 import Ultra.Semantics.Narrowing
 import Ultra.Semantics.Address
+import Ultra.Semantics.CheckedBridge
