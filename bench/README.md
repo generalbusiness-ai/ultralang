@@ -29,7 +29,7 @@ Replay validates the raw samples, the pinned matrix, the two 100-edit sequences 
 
 ## Collect new samples
 
-Use a clean checkout and the same toolchain setup as above. The full run builds 77,794 artifacts including warmup. Allow at least 30 GB of free space and use a quiet host.
+Use a clean checkout and the same toolchain setup as above. At the default 100 rounds, the fleet builds 77,794 artifacts including one shared warmup batch. Allow at least 30 GB of free space and use a quiet host.
 
 ```bash
 export JQ="$(realpath "$(command -v jq)")"
@@ -38,7 +38,7 @@ export BJQ=/absolute/path/to/bjq
 bash bench/collect.sh "$OUT/new"
 ```
 
-Every timed comparison requires at least 100 observations per method after warmup. Set `ROUNDS` to any integer from 100 to 1,000. `FAST_ROUNDS` can override the count for JSON tools and the short timeline test. The continuity experiment uses exactly 100 sessions per method and 100 edits per session. Sessions alternate order. The accepted-edit percentiles pool repeated measurements within sessions.
+Every timed comparison requires at least 100 measured observations per method. We exclude the warmup from each series that has one. Set `ROUNDS` to any integer from 100 to 1,000. `FAST_ROUNDS` can override the count for JSON tools and the short timeline test. The continuity experiment uses exactly 100 sessions per method and 100 edits per session. Sessions alternate order and include every edit, with no warmup. The accepted-edit percentiles pool repeated measurements within sessions.
 
 For a single group, use `bash bench/run.sh "$OUT/application" correctness` with `toolchain`, `runtime`, `correctness`, `evolution` or `full`. For just the parallel build, see [the fleet procedure](fleet/). A failed check stops collection. Preserve the external log and partial samples for diagnosis. For a fast behavioral check without timing a series, run `bash bench/check-apps.sh "$OUT/check"`.
 

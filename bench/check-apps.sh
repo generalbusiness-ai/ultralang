@@ -31,6 +31,6 @@ if native check --strict-exhaustive --max-states 400000 --summary "$BENCH_WORK/u
 fi
 grep -Fx 'ultra: invariant violated: EDIT_LOCK' "$BENCH_WORK/diagnostic"
 grep -Fx 'trace: init -> BEGIN_EDIT -> COMMIT -> BEGIN_EDIT -> UNDO' "$BENCH_WORK/diagnostic"
-for file in bench/lab/{main,continuity,report}.ultra bench/fleet/{main,report}.ultra bench/rebuild/main.ultra; do
+for file in bench/lab/{main,continuity,report}.ultra bench/fleet/{main,report}.ultra bench/rebuild/main.ultra bench/evolution/compiler.ultra; do
   native test "$file"
 done

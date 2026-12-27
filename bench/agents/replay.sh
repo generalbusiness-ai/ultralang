@@ -11,7 +11,7 @@ work=$(cd "$work" && pwd -P)
 export BENCH_WORK="$work" ULTRA_LIB_PATH="$PWD/lib"
 native() { "$BENCH_NATIVE" "$@"; }
 build() { native "$ULTRA" build --offline -q --lib-dir lib "$1" -o "$2"; }
-r=bench/results
+r=${BENCH_RESULTS:-bench/results}
 build bench/agents/main.ultra "$work/agents"
 for language in ultra go; do
   journal="$r/agents/$language/session.jsonl"
