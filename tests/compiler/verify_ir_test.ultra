@@ -5,6 +5,11 @@
 
 use compiler/ir
 use compiler/range
+use compiler/arm64
+use compiler/x86_64
+use compiler/macos_x86_64
+use compiler/riscv64
+use compiler/win_arm64
 use compiler/wasm
 use compiler/verify_ir
 use binfmt/wasm
@@ -247,7 +252,7 @@ test verify_ir_catches_arg_arity_ptr_handle_and_effect_bugs
   assert_eq (_vir_err_contains u5 "bad_ptr_float_fn" 16) 1
   assert_eq (_vir_err_contains u5 "ptr T or container handle" 25) 1
 
-  // 6. Effect invariant violation: rewriting OP_ADD (3) -> OP_DIV (6) inside effects(pure) fn
+  // 6. Effect invariant violation: rewriting OP_ADD (3) -> a read of memory (37) inside effects(pure) fn
   u6:UltraEnv = _vir_compile_clean (bytes_as_ptr src) src.len
   fid6 = map_get_i64 u6.fn_map "bad_eff_pure_fn" 15 (-1)
   cv6:vec = u6.code
@@ -257,7 +262,7 @@ test verify_ir_catches_arg_arity_ptr_handle_and_effect_bugs
   pc6 = fpc6[fid6]
   while pc6 < fepc6[fid6]
     if cv6[pc6] == 3
-      cv6[pc6] = 6
+      cv6[pc6] = 37
       patched6 = 1
       break
     end
@@ -293,3 +298,58 @@ test verify_ir_catches_arg_arity_ptr_handle_and_effect_bugs
   assert_eq (_vir_err_contains u7 "verify-ir [inline]" 18) 1
   assert_eq (_vir_err_contains u7 "bad_eff_call_fn" 15) 1
   assert_eq (_vir_err_contains u7 "callee exceeds caller effects" 29) 1
+
+// What a pass leaves where it removed something is no fault: a copy of a slot to itself, and `divz`,
+// which needs no `trap`. A read that moves out of a loop takes all of its arguments along, also the
+// line number of the check it no longer has.
+test verify_ir_accepts_removed_operations
+  src = bytes_new 1024
+  bytes_push src "fn moved (a:vec, b:vec) -> i64 effects(read)\n  n = a.len\n  if n < 4 || a[n - 4] != 29; return 0; end\n  for i in 0..b.len\n    if b[i] == a[n - 2]; return 1; end\n  end\n  return 0\n"
+  bytes_push src "fn zero (a:i64, b:i64) -> i64 effects(pure)\n  return divz a b\n"
+  bytes_push src "fn main () -> i64 effects(alloc,trap)\n  a = vec_new 4\n  for i in 0..8; vec_push a (i * 29); end\n  return (moved a a) + (zero 7 2)\n"
+  u = _vir_compile_clean (bytes_as_ptr src) src.len
+  cv:vec = u.code; fpc:vec = u.fn_pc
+  at = fpc[map_get_i64 u.fn_map "zero" 4 (-1)]
+  assert_eq cv[at] 6
+  into = cv[at + 1]
+  // The slot that the division writes has no value yet.
+  vec_set cv at 2; vec_set cv (at + 2) into; vec_set cv (at + 3) 0
+  vec_set cv (at + 5) 0
+  assert_eq (ultra_verify_ir u) 1
+  // A copy to itself gives the slot no value either.
+  vec_set cv (at + 5) into
+  assert_eq (ultra_verify_ir u) 0
+  assert_eq (_vir_err_contains u "use of undefined slot" 21) 1
+end
+
+// Every backend runs the last pass itself and must not go on when the check after it fails.
+fn _vir_broken () -> UltraEnv effects(io)
+  u = ultra_new
+  ultra_set_verify_ir u 1
+  src = fmt "fn main () -> i64 effects(io)\n  println 7\n  return 0\n"
+  assert_eq (ultra_compile u (bytes_as_ptr src) src.len) 1
+  cv:vec = u.code; fpc:vec = u.fn_pc
+  pc = fpc[map_get_i64 u.fn_map "main" 4 (-1)]
+  while cv[pc] != 30; pc += 4; end
+  // Returns a slot that no operation writes.
+  floc:vec = u.fn_locals
+  fid = map_get_i64 u.fn_map "main" 4 (-1)
+  vec_set cv (pc + 1) floc[fid]
+  vec_set floc fid (floc[fid] + 1)
+  return u
+
+test verify_ir_stops_every_backend
+  for kind in 0..6
+    u = _vir_broken
+    out = match kind
+      0 => ultra_emit_native_arm64_os u 0
+      1 => ultra_emit_native_x86_64 u
+      2 => ultra_emit_macos_x86_64 u
+      3 => ultra_emit_native_riscv64 u
+      4 => ultra_emit_win_arm64 u
+      _ => ultra_emit_native_wasm u
+    end
+    assert_eq out 0
+    assert_eq (_vir_err_contains u "verify-ir [range] in main" 25) 1
+  end
+end
