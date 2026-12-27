@@ -7,8 +7,9 @@ it in a terminal or over MCP. [RFD0080](../../docs/rfds/RFD0080-worlds-made-of-a
 explains the protocol and its limits.
 
 **Use a private process with trusted members.** Parts are interpreted Ultra
-with raw memory access. Loading a save runs the recorded programs again.
-Keep the file private and load only trusted histories.
+with raw memory access. A current snapshot opens without calling a part.
+Importing a v1 file runs historical commands, and timers can run code as
+soon as service resumes. Keep files private and load only trusted worlds.
 
 ## Host interface
 
@@ -18,6 +19,7 @@ use moo
 fn visit () effects(io)
   w = moo_world 128 8
   if w == 0 || !(moo_join w 101 "Una") || !(moo_join w 202 "Scout"); return 1; end
+  if !(moo_steward w 101); return 1; end
   a = moo_attach w 101
   b = moo_attach w 202
   if !(moo_do a "make bell").ok; return 1; end
@@ -33,25 +35,31 @@ fn visit () effects(io)
 | --- | --- |
 | `moo_world capacity depth` | Create a world with 8 initial actors. Capacity is 8–65,536, including members. Depth is 1–4,096 and also bounds each avatar's notice history. |
 | `moo_join w member name` | Enroll a unique positive host identity on the Deck. Return the object ID or 0. |
+| `moo_steward w member` | Choose an enrolled member to own the Deck. Everyone can open ways from it. The steward can describe it, set its capacity and close ways there. |
 | `moo_attach w member` | Return a session or 0. A fresh controller retires its predecessor. The host authenticates members. |
 | `moo_disconnect s` | Release that controller. The avatar stays in the world. |
 | `moo_do s line` | Run one command and drain its mail. The reply has `ok`, `text` and `changed`. |
 | `moo_request s number line` | Use 0 for an unnumbered command. Positive numbers start at 1 and advance on success. Repeating an accepted number and exact line returns its original text with `repeated` set and `changed` clear. |
 | `moo_receipt s number` | Retrieve this member's earlier reply or 0. JSON-RPC IDs are separate. |
 | `avatar_events s.seat after` | Read notices since a personal cursor, starting at 0. Keep `through` and check `missed`. |
-| `moo_tick w instant` | Supply strictly increasing logical seconds. `moo_waiting w` reports pending reminders. |
-| `moo_save w` and `moo_load bytes` | Capture a settled world or reconstruct it with no active controllers. Return 0 on failure. |
+| `moo_tick w instant` | Supply increasing logical seconds. `w.next_due` is the next deadline or zero. `moo_waiting w` reports pending reminders. |
+| `moo_save w` and `moo_load bytes` | Capture a settled world or restore its state with no active controllers. Return 0 on failure. A v1 import sets `w.legacy` until stored. |
 | `moo_store w path first` | Use 1 to create an absent file exclusively. Use 0 to replace the last verified revision at the same path. |
 
 Use the MOO protocol exclusively on this actor system. Keep the host's
 world allocator alive throughout. Calls return reply data in the caller's
-allocator. Service loops may reuse that space between turns.
+allocator. Service loops may reuse that space between turns. Each `remove`
+or `close` retires an address permanently. Size capacity for the total
+number issued, including types, exits and retired objects.
 
 ### Serving participants
 
 `use moo/server` adds `moo_client session path`, `moo_endpoint client input
 output protocol` and `moo_serve peers`. Give each participant a private pair
-of blocking descriptors with a pollable input. Choose 1 for MCP or 0 for
+of pollable descriptors or one duplex socket. The host retains ownership.
+Provide exclusive access during writes. The server drains up to 128 KiB
+of pending output per peer. It retires a failed or overflowing controller,
+leaving the avatar, notices and receipts in place. Choose 1 for MCP or 0 for
 terminal lines. All peers share the same world and path. Use a zero path
 for in-memory service. Initialize a new file with `moo_store w path 1`
 before serving. For an existing file, check `moo_load (file_read path)`
@@ -62,8 +70,25 @@ A host with its own loop can call `moo_execute client request line` or
 peer after every turn. Stop on `w.failed`. One writer owns the save file.
 A failed update leaves the previous save authoritative. After an interrupted
 write, check that no server is running before setting aside a leftover
-`.new` file. The journal records the full history. There is no fsync or
-automatic compaction.
+`.new` file. See [the recovery procedure](../../examples/moo/#keep-a-world).
+
+### Saving and time
+
+`UltraMOO/2` saves state at a quiet boundary. Each store rewrites the whole
+file, verifies the staged bytes and checks the previous file's digest.
+It makes no fsync or power-loss guarantee. The file can include speech,
+programs, private facts and numbered replies. Keep backups.
+
+The diagnostic log keeps the latest 16 checkpoints. Each carries a digest
+of the resulting state and up to 16 recent inputs from the batch. The
+loader never reissues them. Numbered receipts have a separate, permanent
+index that grows with use. The [storage design](../../docs/rfds/RFD0086-keeping-a-world.md)
+describes what crosses a restart.
+
+A quiet tick changes only the running time. The next recorded change
+includes elapsed time, and firing a reminder records the turn. A restart
+resumes the last recorded logical second. The stopped interval and any
+quiet seconds since the last saved change do not count towards a delay.
 
 ## Writing parts
 
@@ -75,18 +100,29 @@ set times of bell to 4
 chime bell
 ```
 
-A part has one lowercase verb. Only the author can publish another edition.
-Fitting or wearing installs the current edition. Refit to accept a rewrite.
-A model's installations and settings reach its followers, subject to local
-overrides. Each object has separate facts for each part. Replacing a part
-keeps its facts and cancels its reminder. Stripping it removes both.
+A part belongs to its author and has one lowercase verb. Two people can
+publish `chime`. A bare name chooses your own or, failing that, the unique
+published one. Use `read chime by Una` and `fit bell with chime by Una`
+when there is a choice. `withdraw chime` stops new fits of your edition.
 
-The optional `with` clause declares up to 16 comma-separated fields. A
-field name belongs to one part across the world. The declaration stays fixed
-across editions. `about` is reserved for a description. Text permits up to
-512 bytes on one line, numbers are whole values from 0 to 999999999, and
-colours accept `#rrggbb` or a name from [values.ultra](values.ultra).
-`turn_setting` returns the text form. MCP returns numbers as JSON numbers.
+Fit or wear to install the current edition. Refit to accept a rewrite.
+A model's installations and settings reach its followers, subject to local
+overrides. Facts are private to each receiver and author/verb pair.
+Replacing an edition cancels its reminder. Changing authors or stripping
+the part also removes its facts.
+
+The optional `with` clause declares up to 16 comma-separated fields with
+defaults. A new edition can omit the clause to keep them or repeat the
+existing fields and add more. Keys belong to a part. The same word is
+available on other objects. Direct fits must leave each field name unique
+on the object. If a model later introduces a collision, use `chime.sound`
+to choose. A part sees its own fields under their short names.
+
+`about` is reserved for a description. Text permits up to 512 bytes on one
+line, numbers are whole values from 0 to 999999999, and colours accept
+`#rrggbb` or a name from [values.ultra](values.ultra). See [record types](#record-types)
+for custom data. `turn_setting` returns the text form. MCP returns numbers
+and records as JSON numbers and objects.
 
 Write the body of `fn act (t:Turn) effects(alloc)`. The 4,096-byte source
 limit and 20,000-unit interpreter budget apply to every part, including
@@ -97,12 +133,16 @@ drafts publish no facts or reminders.
 | Inside the part | Meaning |
 | --- | --- |
 | `t.this`, `t.who`, `t.input` | Object name, caller name and words after `with`. A wakeup uses the object's name as caller. |
-| `t.event` | Empty for direct calls, `say` for speech and `timer` for reminders. `t.timer` is true on a reminder. |
+| `t.id`, `t.actor`, `t.room` | Receiver, initiator and receiver's enclosing scene, as actor numbers. On a timer the receiver acts for itself. |
+| `t.event` | Empty for direct calls, `say` for speech, `timer` for reminders and `move` for checks. `t.timer` is true on a reminder. |
 | `t.now` | Logical seconds, starting at zero. |
 | `turn_setting t "key"` | Effective setting or empty text. |
 | `turn_get t "key"`, `turn_set t "key" value` | Read or propose a fact. A subsequent read sees the draft. `t.facts` is the pre-call snapshot. The `about` fact appears on inspection. |
 | `turn_show t words` | Reply and post a notice in the room. |
 | `turn_refuse t reason` | Discard the draft and tell a direct caller why. |
+| `turn_do t line` | Request a command as this object, after acceptance. |
+| `t.item`, `t.origin`, `t.destination`, `t.via` | Numbers for the moving object, source, destination and optional exit in a move check. |
+| `turn_holds t "ticket"` | During a check, test the initiator's direct possessions by exact name or `#ID`. Use an ID to require a particular key. |
 | `turn_after t seconds` | Replace a reminder with a delay from 1 to 86,400 seconds. Zero cancels it. Omit the call to leave a pending reminder alone. |
 
 Each part can keep 128 facts per receiver. Keys are 1–128 bytes. Values
@@ -121,6 +161,72 @@ recall notebook
 
 `on say` delivers speech to the room and its direct contents, including
 offline avatars. A notebook in a box or a hand hears nothing. Listeners
-cannot veto speech. Their notices never trigger another round of listeners.
+cannot veto speech. `turn_show` emits a notice. Only explicit `say` actions
+invoke listeners.
 `look` identifies listeners. The [ballot](../../examples/moo/ballot.txt)
 shows a part with a separate fact for each voter.
+
+### Locks and requested commands
+
+```text
+make Loft like room
+open up to Loft
+write lock as if !(turn_holds t "key"); return turn_refuse t "Locked."; end; return 1
+fit up with lock
+make key
+go up
+```
+
+Each exit consults its parts. Elsewhere use `write lock before move as ...`
+to check moves involving the receiver. Combine hooks as `on say before move`.
+The exit, item, origin and destination check in that order before anything
+moves. `t.input` describes the proposed action. `turn_refuse` or a failed
+call stops it. Checks retain no fact, notice, timer or command, even if
+the move succeeds.
+
+```text
+write wander as if t.timer; return turn_do t "go out"; end; return turn_after t 3
+make garden like room
+open out to garden
+make cat
+fit cat with wander
+drop cat
+wander cat
+```
+
+A part can request `say`, `set FIELD of me to VALUE` and `clear FIELD of me`.
+Movable actors can `go`. Boxes and tents can also `take`, `drop`, `put` and
+`give`. Put them down before asking them to speak, travel or transfer goods.
+A worn part can speak or walk as the wearer. An occupied tent can drive
+itself. [Harbour](../../examples/moo/harbour.txt) shows how.
+
+A command or clock turn has one shared allowance of 16 requested commands,
+including requests from listeners. An invalid list discards that call's
+draft. Valid requests run in order under ordinary world rules after the
+part commits. A locked door can still refuse one. That refusal appears
+in the room and in the caller's reply. Earlier actions stand. A numbered
+retry never performs the requests again.
+
+## Record types
+
+```text
+define picture with alt:text=untitled,width:number=0
+define postcard like picture with tint:colour=green
+write show with image:picture={} as turn_show t (turn_setting t "image")
+make print
+fit print with show
+set image of print to {"alt":"Orion","width":640}
+show print
+extend picture with credit:text=unknown
+types
+```
+
+A record holds up to 16 scalar fields. Values have an actor number and an
+edition, shown as `#ID.EDITION`. A declaration resolves a type name once.
+Extensions create new editions. Existing values keep their definitions,
+even across a rename. To supply a compatible derived type, use its number
+from `types`, for example `set image of print to #12.1 {"alt":"Sky"}`.
+JSON must have unique, declared keys of the right type. Defaults fill
+omissions. MCP includes the actual type in the object's `types` map.
+A picture can describe content or refer to it. This version has no media
+upload or renderer.
