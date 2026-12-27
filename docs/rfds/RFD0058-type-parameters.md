@@ -79,7 +79,14 @@ end
 * An item of a `vec` is an integer: it has no fields and no `.len`, and it can't be used as text.
 * The last expression of a function has to fit the type of its result, like the value of a `return`.
 
-`Option` and `Result` become ordinary enums in the next step of #131.
+Every program starts with two enum declarations.
+
+```ultra
+enum Option<T> { Some(T), None }
+enum Result<T, E> { Ok(T), Err(E) }
+```
+
+The names `Some`, `None`, `Ok` and `Err` are short ways to write their cases. Both `x:Option<i64> = Some(0)` and `x = Option<i64>.Some(0)` say that a value is present. A function of `Option` can use `T`, just as a function of `Tree` can. The compiler still checks unused results, propagates failures with `?` and runs `errdefer` on a failure.
 
 ## Why
 
@@ -87,7 +94,7 @@ Of the issues found so far that were language bugs, 22 of 47 were a value of one
 
 A plain `vec` used to take anything and to give back numbers. After `vec_push names "ann"`, `println names[0]` printed an address, and a list of numbers passed for a list of text ended the program with a crash.
 
-The alternative was one more built-in type for each case, as `Option`, `Result`, `Vec` and `Map` are today. Each has its own code in the compiler, its own error texts and its own section in the manual. A type parameter is one rule for all of them.
+The old compiler had a separate table for collections and outcomes. It could forget which enum a map key belonged to and had two sets of rules for patterns. Keeping those tables and patching each mistake would leave the same problem for the next type.
 
 ## How it works
 
@@ -101,8 +108,33 @@ The alternative was one more built-in type for each case, as `Option`, `Result`,
 * In the model checker every value is an integer, so there the names stand for `i64`.
 * `>>` closes two lists of types when a `<` stands right behind a name with a capital letter: `Vec<Pair<i64, Vec<i64>>>`. In `v.len<8>>1` it is still a shift.
 
+### How an instance is stored
+
+The [front end](../../lib/compiler/ir.ultra) reads the two prelude declarations with the same tokenizer, header and case parser as source declarations. Embedding the declarations lets the standalone compiler and the in-memory checker agree without reading files. A bare `None` can leave its type argument open until an assignment or branch supplies it. The compiler distinguishes an open argument from an explicit `i64`.
+
+The instance table indexes the declaration and its ordered arguments. It also holds `Vec<T>` and `Map<K, V>`. A plain `vec` and `Vec<i64>` select the same specialization. The runtime still has operations for these two collections. A map keyed by a scalar enum stores numeric keys and preserves their declared type when iterating.
+
+1. An enum of constants keeps its numeric values. Empty cases of a payload enum share immutable records by discriminant and width. All instances of `Option` share the same `None`, so `?` can pass it from `Option<bytes>` to `Option<i64>` or back.
+2. A single case that holds one word is that word. When exactly one case holds a single reference and all others are empty, the reference itself distinguishes that case from the static records. This leaves zero available as a payload. A nested enum could already hold the address of such a record, so the compiler keeps an outer tag in that case.
+3. Other payloads use a tagged record. A bounded optimization in shared IR carries the two words of a small producer as separate locals if every use reads just the tag or payload. It checks definitions, uses, branch targets and argument staging before inlining. This covers ordinary cases, `match`, `unwrap_or` and short chains of `?`. It preserves the existing calling convention. Escaping records, larger bodies and unsupported control flow keep their storage. Effects are checked before this optimization, so a source-level allocation may still require `alloc`.
+
+Always boxing would simplify access at the cost of a fresh allocation per call. A two-register calling convention would cover more calls but would require coordinated changes to all targets and to indirect calls. The shared optimization limits code growth and lets the existing backends handle the same instructions.
+
 ## Measurements
 
-Compiling the compiler takes the same time with and without this change: 13.31 to 13.35 billion instructions against 13.32, 569 MB of memory.
+The original type parameter measurements for compiling the compiler were 13.31 to 13.35 billion instructions against 13.32, 569 MB of memory.
 
 The repository kept text or objects in a plain `vec` in 220 files. Naming the items takes 0.13% more tokens in the 64 example, package and site files among them, and building the compiler still takes 11.86 billion instructions.
+
+### Returning a value or an error
+
+[The small return benchmark](../../bench/small_returns.ultra) calls a function 100 million times. One call in eight returns an error. Both cases contribute to the checksum `4375000050000000`. On an M1 Ultra, five alternating warm runs of the native executable gave these medians. The baseline uses the same program built with `da78e9d8`.
+
+| Build | Elapsed | Instructions | Peak resident memory |
+| --- | ---: | ---: | ---: |
+| Baseline | 0.48 s | 6.42 billion | 1,527 MiB |
+| With scalar replacement | 0.15 s | 1.81 billion | 1.44 MiB |
+
+Build each copy with the corresponding verified CLI. Measure execution with `/usr/bin/time -l bench/macos.sh "$binary"` using the [benchmark setup](../../bench/README.md). The figures include the launcher and exclude compilation. The [IR tests](../../tests/compiler/small_returns_test.ultra) also check that storing a result in an object keeps the storage it needs.
+
+The [example comparison](../../bench/adt/README.md) measures whole programs. The rate limiter, task queue and HTTP router together went from 6,331 to 6,003 Ultra tokens and from 10,592 to 9,905 tokens with the agent tokenizer. The rewrite also removes parallel fields and shares parsing code, so the difference includes those changes.
