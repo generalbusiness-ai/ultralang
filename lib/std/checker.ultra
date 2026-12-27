@@ -4779,51 +4779,6 @@ fn __chk_state_project (ch:UltraChecker, st:ChkState, init_regs, slice) effects(
   end
   return 0
 
-fn __chk_state_eq (ch:UltraChecker, a:ChkState, b:ChkState) effects(read)
-  rc = ch.reg_count
-  for r in 0..rc
-    if (vec_get a.regs r) != (vec_get b.regs r); return 0; end
-  end
-  tc = ch.tbl_count
-  for t in 0..tc
-    na = vec_get a.tbl_len t
-    if na != (vec_get b.tbl_len t); return 0; end
-    if na > 0
-      tot = na * (1 + (vec_get ch.tbl_ncols t))
-      da = vec_get a.tbl_data t
-      db = vec_get b.tbl_data t
-      for k in 0..tot
-        if (vec_get da k) != (vec_get db k); return 0; end
-      end
-    end
-  end
-  relc = ch.rel_count
-  for r in 0..relc
-    na = vec_get a.rel_len r
-    if na != (vec_get b.rel_len r); return 0; end
-    if na > 0
-      tot = na * (vec_get ch.rel_arity r)
-      da = vec_get a.rel_data r
-      db = vec_get b.rel_data r
-      for k in 0..tot
-        if (vec_get da k) != (vec_get db k); return 0; end
-      end
-    end
-  end
-  qc = ch.q_count
-  for q in 0..qc
-    na = vec_get a.q_len q
-    if na != (vec_get b.q_len q); return 0; end
-    if na > 0
-      da = vec_get a.q_data q
-      db = vec_get b.q_data q
-      for k in 0..na
-        if (vec_get da k) != (vec_get db k); return 0; end
-      end
-    end
-  end
-  return 1
-
 fn __chk_state_serialize (ch:UltraChecker, st:ChkState, out_vec) effects(read,write,alloc)
   rc = ch.reg_count
   for r in 0..rc
@@ -7778,8 +7733,8 @@ enum CheckerVerdict
   Invalid
 end
 
-// Ordinary verification uses property-specific projections of the declared
-// initial state. A bounded run is distinct from a complete proof.
+// Check the declared initial state. A bounded run is distinct from a
+// complete proof. Step invariants apply to every committed edge.
 fn checker_verify (ch:UltraChecker, max_states) -> CheckerVerdict effects(read,write,alloc,trap)
   return __chk_explore ch max_states 0 0
 end
@@ -7811,7 +7766,7 @@ fn __chk_incomplete (ch:UltraChecker) -> CheckerVerdict effects(read,write,alloc
   return CheckerVerdict.Incomplete
 end
 
-fn __chk_explore (ch:UltraChecker, max_states, start:vec, whole) -> CheckerVerdict effects(read,write,alloc,trap)
+fn __chk_explore (ch:UltraChecker, max_states, start:vec, from_checkpoint) -> CheckerVerdict effects(read,write,alloc,trap)
   if ch == 0 || ch.status == -1; return CheckerVerdict.Invalid; end
   bytes_clear ch.err_buf
   ch.states = 0
@@ -7834,7 +7789,7 @@ fn __chk_explore (ch:UltraChecker, max_states, start:vec, whole) -> CheckerVerdi
   bytes_clear ch.trace_buf
 
   need_dl = if ch.check_deadlock != 0 || ch.term_count > 0 then 1 else 0 end
-  if whole != 0
+  if from_checkpoint != 0
     if ch.tbl_count != 0 || ch.rel_count != 0 || ch.q_count != 0
       return __chk_invalid_start ch "verification from a register tuple requires a scalar model"
     end
@@ -7867,7 +7822,7 @@ fn __chk_explore (ch:UltraChecker, max_states, start:vec, whole) -> CheckerVerdi
   cur_st:ChkState = __chk_state_new ch
   nxt_st:ChkState = __chk_state_new ch
   init_regs = init_st.regs
-  if whole != 0
+  if from_checkpoint != 0
     for r in 0..rc; vec_set init_regs r start[r]; end
   end
 
@@ -7941,10 +7896,6 @@ fn __chk_explore (ch:UltraChecker, max_states, start:vec, whole) -> CheckerVerdi
   for _iv in 0..(ch.inv_count)
     vec_push inv_group -1
   end
-  step_inv_group = vec_new (ch.step_inv_count + 1)
-  for _si in 0..(ch.step_inv_count)
-    vec_push step_inv_group -1
-  end
   goal_group = vec_new (ch.goal_count + 1)
   for _gi in 0..(ch.goal_count)
     vec_push goal_group -1
@@ -7958,8 +7909,11 @@ fn __chk_explore (ch:UltraChecker, max_states, start:vec, whole) -> CheckerVerdi
     vec_push covered_tx 0
   end
 
-  // A checkpoint is a new root, possibly unreachable from the initializer.
-  // One group preserves the complete tuple and bypasses static discharges.
+  // A checkpoint can be unreachable from the initializer. A step invariant
+  // observes every commit, including transactions that do not write any of
+  // its variables. In either case use one complete graph. Keep ordinary
+  // state-only checks on their existing per-property dependency slices.
+  whole = from_checkpoint != 0 || ch.step_inv_count > 0
   if whole != 0
     grp_count = 1
     vec_push grp_tx_st 0
@@ -8029,49 +7983,7 @@ fn __chk_explore (ch:UltraChecker, max_states, start:vec, whole) -> CheckerVerdi
     end
   end
 
-  // 3a. Add COI groups for transition invariants (`step_inv`) and unreached goals (`goal`)
-  for si in 0..(ch.step_inv_count)
-    if whole != 0; vec_set step_inv_group si 0; continue; end
-    __chk_compute_expr_coi ch (vec_get ch.step_inv_op_start si) (vec_get ch.step_inv_op_count si) tmp_slice tmp_txs tmp_obs
-    nt = tmp_txs.len
-    found_g = -1
-    for g in 0..grp_count
-      same = 1
-      sbase = g * slen
-      for s in 0..slen
-        if (vec_get grp_slices (sbase + s)) != (vec_get tmp_slice s); same = 0; break; end
-      end
-      if same != 0
-        if (vec_get grp_tx_cnt g) != nt
-          same = 0
-        else
-          tbase = vec_get grp_tx_st g
-          for j in 0..nt
-            if (vec_get grp_tx_pool (tbase + j)) != (vec_get tmp_txs j); same = 0; break; end
-          end
-        end
-      end
-      if same != 0; found_g = g; break; end
-    end
-    if found_g >= 0
-      vec_set step_inv_group si found_g
-    else
-      found_g = grp_count
-      grp_count += 1
-      for s in 0..slen; vec_push grp_slices (vec_get tmp_slice s); end
-      vec_push grp_tx_st grp_tx_pool.len
-      vec_push grp_tx_cnt nt
-      vec_push grp_is_dl 0
-      vec_push grp_exh 1
-      for j in 0..nt
-        ti = vec_get tmp_txs j
-        vec_push grp_tx_pool ti
-        vec_set covered_tx ti 1
-      end
-      vec_set step_inv_group si found_g
-    end
-  end
-
+  // 3a. Add COI groups for unreached goals.
   for gi in 0..(ch.goal_count)
     if (vec_get ch.goal_reached gi) != 0; continue; end
     if whole != 0; vec_set goal_group gi 0; continue; end
@@ -8220,7 +8132,6 @@ fn __chk_explore (ch:UltraChecker, max_states, start:vec, whole) -> CheckerVerdi
   bfs_tx = vec_new 128
   bfs_args = vec_new 128
   grp_invs = vec_new (ch.inv_count + 1)
-  grp_step_invs = vec_new (ch.step_inv_count + 1)
   grp_goals = vec_new (ch.goal_count + 1)
 
   total_states = 0
@@ -8283,13 +8194,6 @@ fn __chk_explore (ch:UltraChecker, max_states, start:vec, whole) -> CheckerVerdi
       end
     end
     n_ginvs = grp_invs.len
-    vec_clear grp_step_invs
-    for si in 0..(ch.step_inv_count)
-      if (vec_get step_inv_group si) == g
-        vec_push grp_step_invs si
-      end
-    end
-    n_gsinvs = grp_step_invs.len
     vec_clear grp_goals
     for gi in 0..(ch.goal_count)
       if (vec_get goal_group gi) == g
@@ -8431,44 +8335,41 @@ fn __chk_explore (ch:UltraChecker, max_states, start:vec, whole) -> CheckerVerdi
             end
           end
 
-          // Projection verification skips stuttering. Full-state verification
-          // includes every committed edge, even a return to the same tuple.
-          if n_gsinvs > 0 && (whole != 0 || (__chk_state_eq ch cur_st nxt_st) == 0)
-            for sgi in 0..n_gsinvs
-              si = vec_get grp_step_invs sgi
-              plan:ChkStepBranch = vec_get step_plans si
-              ok_si = 0
-              if plan != 0
-                ch.eval_trap = 0
-                ch.fn_incomplete = 0
-                ch.fn_incomplete_id = -1
-                ok_si = __chk_step_result plan cur_st nxt_st
-              else
-                ok_si = __chk_eval_expr_ops ch (vec_get ch.step_inv_op_start si) (vec_get ch.step_inv_op_count si) cur_st nxt_st slots tmp_tup
-              end
-              if ch.fn_incomplete != 0
-                return __chk_incomplete ch
-              end
-              if ch.eval_trap != 0
-                ch.status = 0
-                ch.states = total_states + vis_cnt
-                ch.transitions = total_trans
-                ch.exhaustive = 0
-                __chk_set_trap_viol ch
-                __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head tx_idx ai arg_pool tx_cstart
-                return CheckerVerdict.Counterexample
-              end
-              if ok_si == 0
-                ch.status = 0
-                ch.states = total_states + vis_cnt
-                ch.transitions = total_trans
-                ch.exhaustive = 0
-                sp_p = (bytes_as_ptr ch.step_inv_name_buf) + (vec_get ch.step_inv_name_off si)
-                sp_l = vec_get ch.step_inv_name_len si
-                __chk_set_viol ch sp_p sp_l
-                __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head tx_idx ai arg_pool tx_cstart
-                return CheckerVerdict.Counterexample
-              end
+          // A rejected guard continued above. Check every commit before
+          // consulting the visited set, including a return to this state.
+          for si in 0..(ch.step_inv_count)
+            plan:ChkStepBranch = vec_get step_plans si
+            ok_si = 0
+            if plan != 0
+              ch.eval_trap = 0
+              ch.fn_incomplete = 0
+              ch.fn_incomplete_id = -1
+              ok_si = __chk_step_result plan cur_st nxt_st
+            else
+              ok_si = __chk_eval_expr_ops ch (vec_get ch.step_inv_op_start si) (vec_get ch.step_inv_op_count si) cur_st nxt_st slots tmp_tup
+            end
+            if ch.fn_incomplete != 0
+              return __chk_incomplete ch
+            end
+            if ch.eval_trap != 0
+              ch.status = 0
+              ch.states = total_states + vis_cnt
+              ch.transitions = total_trans
+              ch.exhaustive = 0
+              __chk_set_trap_viol ch
+              __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head tx_idx ai arg_pool tx_cstart
+              return CheckerVerdict.Counterexample
+            end
+            if ok_si == 0
+              ch.status = 0
+              ch.states = total_states + vis_cnt
+              ch.transitions = total_trans
+              ch.exhaustive = 0
+              sp_p = (bytes_as_ptr ch.step_inv_name_buf) + (vec_get ch.step_inv_name_off si)
+              sp_l = vec_get ch.step_inv_name_len si
+              __chk_set_viol ch sp_p sp_l
+              __chk_build_trace ch bfs_parent bfs_tx bfs_args q_head tx_idx ai arg_pool tx_cstart
+              return CheckerVerdict.Counterexample
             end
           end
 
@@ -9679,13 +9580,14 @@ test checker_soundness_dead_tx_vacuous_inv_and_deadlock
 end
 
 test checker_step_inv_terminal_and_goal
-  // 1. `step_inv` monotonicity (TLS epoch never decreases) + stuttering skip
+  // 1. NOOP preserves monotonicity but violates strict progress.
   s_mono = bytes_new 512
   bytes_push s_mono "state TlsEpoch\nreg epoch 0..3 0\ninv ok expr epoch <= 3\nstep_inv mono epoch >= old(epoch)\nstep_inv strict_step epoch == old(epoch) + 1\ntx ADV ()\n  guard epoch < 3\n  epoch += 1\ntx NOOP ()\n  epoch = epoch\n"
   c1 = checker_parse (bytes_as_ptr s_mono) s_mono.len
   assert_eq (checker_step_inv_count c1) 2
-  assert_eq (checker_run c1 4096) 1
-  assert_eq (checker_exhaustive c1) 1
+  assert_eq (checker_run c1 4096) 0
+  assert_eq c1.viol_buf "strict_step"
+  assert_eq c1.trace_buf "init -> NOOP"
 
   // 2. `step_inv` violation catches backward epoch transition with shortest trace
   s_bad_step = bytes_new 512

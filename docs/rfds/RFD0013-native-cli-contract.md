@@ -99,6 +99,19 @@ EXPERIMENTAL compiler:accepted jit:not-run states:0 exhaustive:true
 It runs the shared native compiler and bounded checker. The result is not a claim
 of equivalent Rust interval typing, JIT verification, or native instruction
 verification. `exhaustive:false` remains false even if no violation is found.
+
+Ordinary verification and live admission share the same rule for
+`step_inv`. Every successful transaction must satisfy it, including a
+self-loop or a write to another register. A rejected guard creates no
+edge. This tightens the former behavior in [#193](https://github.com/leostera/ultralang/issues/193).
+A rule like `score != old(score)` now rejects a committed no-op. To allow
+it while forbidding decreases, write `score >= old(score)`.
+
+A model with a step invariant uses one search over the complete state and
+all transaction arguments. This can expose a state or parameter limit
+that independent property slices avoided. A truncated search cannot
+establish a proof. State-only models still use dependency slices.
+
 Genuine imported models and helpers are checked on the same full merged graph,
 with bidirectional original-line/parser declaration coverage. Rust's local-state
 override semantics and full parser/type/JIT equivalence remain separate gaps.
