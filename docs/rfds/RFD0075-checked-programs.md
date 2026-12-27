@@ -30,6 +30,8 @@ Suppose the new initial score is 0 and the only action changes 7 to 8. An invari
 
 For ordinary models with only state invariants, property slicing reduces work. An action that leaves a state unchanged can still violate a step invariant. With any step invariant, the checker uses one graph of complete tuples and checks every committed action before discarding duplicate destinations. A new root invalidates assumptions about the declared initial state, so live checking uses whole tuples. Exhaustive exploration may be more expensive and can refuse a safe update when a limit is reached. A previously verified closed region could amortize repeated checks if it were tied to the exact transition semantics and action domains. The current driver rechecks instead. See [the live contract](RFD0013-native-cli-contract.md) and [the worklist proof](../../formal/Ultra/Semantics/Resume.lean).
 
+A migrated enum field must name a [declared case](../../formal/Ultra/Semantics/RegisterDomain.lean). The interval between two tags can contain invalid values. A missing transition establishes deadlock only with complete coverage. A search budget of eight never makes a queue of capacity twenty full. A write that would require a ninth slot stops that branch and marks the run incomplete. An exhausted helper leaves the parsed model available for another check.
+
 A visited key must distinguish the states it represents. For example, subtracting the minimum signed integer from zero overflows a signed word. Use the [full register width](../../formal/Ultra/Semantics/Packing.lean) in this case. Truncating an offset can erase a path to a counterexample.
 
 ## Checking a pure function

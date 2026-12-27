@@ -21,6 +21,28 @@ inductive Verdict where
   | invalid
   deriving DecidableEq, Repr
 
+/-- The legacy checker has one sticky parse failure (-1). Status 2
+also presents an error to legacy clients but allows a fresh attempt.
+Search exhaustion may instead present a bounded success (1). -/
+def runStatus (previous : Int) (bounded : Bool) (outcome : Verdict) : Int :=
+  if previous = -1 then -1 else
+    match outcome with
+    | .verified => 1
+    | .counterexample => 0
+    | .invalid => 2
+    | .incomplete => if bounded then 1 else 2
+
+theorem retry_status (previous : Int) (runs : List (Bool × Verdict)) :
+    runs.foldl (fun s r => runStatus s r.1 r.2) previous = -1 ↔ previous = -1 := by
+  induction runs generalizing previous with
+  | nil => rfl
+  | cons head tail ih =>
+    rw [List.foldl_cons, ih]
+    rcases head with ⟨b, v⟩
+    by_cases e : previous = -1
+    · simp [runStatus, e]
+    · cases v <;> cases b <;> simp [runStatus, e]
+
 variable {S A : Type} (m : Machine S A) (actions : List A)
 
 /-- Every action that can commit must have a representative in the enumeration. -/

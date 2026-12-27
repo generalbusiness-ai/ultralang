@@ -26,7 +26,8 @@ All names below are in `Ultra.Semantics`. Start with the theorem statements. The
 | [GenericADT](Ultra/Semantics/GenericADT.lean) | `constructor_sound`, `select_sound` | Arbitrary arity, flat patterns, total guards |
 | [Contracts](Ultra/Semantics/Contracts.lean) | `caller_valid`, `renumber` | Declared memory rights and effect bounds across edits |
 | [Primitive](Ultra/Semantics/Primitive.lean) | `caller_access`, `alias_reads_owner` | Consistency of effect masks, loan access and alias flags |
-| [Resume](Ultra/Semantics/Resume.lean) | `verified_safe`, `accepted_safe` | Finite worklist from an explicit start given complete action coverage |
+| [RegisterDomain](Ultra/Semantics/RegisterDomain.lean) | `accepts_iff`, `declared_case` | Fieldwise checkpoint admission for intervals and sparse enum cases |
+| [Resume](Ultra/Semantics/Resume.lean) | `verified_safe`, `accepted_safe`, `no_commit_iff`, `observed_growth`, `retry_status` | Finite worklist from an explicit start given complete action coverage |
 | [Packing](Ultra/Semantics/Packing.lean) | `width_64_iff`, `roundtrip`, `distinct` | Signed register encoding, including spans that overflow signed subtraction |
 | [TypeArguments](Ultra/Semantics/TypeArguments.lean) | `private_preserves_split`, `local_comparisons_shift` | Nested type arguments with private names and adjacent closing brackets |
 | [Property](Ultra/Semantics/Property.lean) | `verified_all`, `first_failure`, `incomplete_bound` | Enumeration of finite intervals, first counterexamples and budgets for total predicates |

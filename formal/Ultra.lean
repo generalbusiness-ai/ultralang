@@ -16,3 +16,4 @@ import Ultra.Semantics.PairReturns
 import Ultra.Semantics.Property
 import Ultra.Semantics.Packing
 import Ultra.Semantics.TypeArguments
+import Ultra.Semantics.RegisterDomain
