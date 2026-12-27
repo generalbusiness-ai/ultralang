@@ -9,3 +9,4 @@ import Ultra.Semantics.Stock
 import Ultra.Semantics.Contracts
 import Ultra.Semantics.Compatibility
 import Ultra.Semantics.Primitive
+import Ultra.Semantics.Resolution
