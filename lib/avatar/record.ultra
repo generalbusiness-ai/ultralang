@@ -1,0 +1,112 @@
+// Recorded commands share the ordinary mailbox and visibility checks.
+// A receipt belongs to the sender. It outlives the invitation and the part.
+use ./world
+
+fn avatar_identity (member) -> bytes effects(alloc)
+  chain_hash (fmt "avatar/member/{member}")
+
+fn AvatarReceipt.text (self) -> bytes effects(alloc)
+  return fmt "Record {self.record}, request {self.request}, version {self.version}, reply {self.reply}."
+
+fn _receipt (record, request, version, reply) -> AvatarReceipt effects(alloc)
+  r = alloc AvatarReceipt
+  r.record = record
+  r.request = request
+  r.version = version
+  r.reply = reply
+  return r
+
+fn avatar_receipt (s:AvatarSession, record, request) -> AvatarReceipt effects(alloc)
+  me = avatar_player s
+  if me == 0 || me.receipts == 0; return 0; end
+  r = me.receipts[fmt "{record}/{request}"]
+  if r == 0; return 0; end
+  return _receipt record request r.version r.reply
+
+// The world keeps only four numbers. No pointer into the installation or
+// frame survives removal, controller handoff or reuse of the frame arena.
+fn _remember (w:AvatarWorld, me:AvatarObject, record, row:ChainEntry) -> AvatarReceipt effects(alloc)
+  prev = alloc_set w.storage
+  defer alloc_set prev
+  if me.receipts == 0; me.receipts = map_new<bytes, AvatarReceipt>; end
+  request = row.input.key
+  r = _receipt record request row.seq row.reply
+  me.receipts[fmt "{record}/{request}"] = r
+  return r
+
+// The host can inspect a committed entry, for example to publish an
+// edition. Return a snapshot in the caller's storage, never the live owner.
+fn avatar_entry (w:AvatarWorld, target, part:bytes) -> ChainEntry effects(alloc)
+  obj = avatar_object w target
+  if obj == 0; return 0; end
+  for item in obj.parts
+    if item.part.name != part || item.book == 0; continue; end
+    b = item.book
+    prev:ChainEntry = 0
+    if b.tip.seq; prev = b.rows[b.tip.seq-1]; end
+    row = chain_fold prev b.tip.frame
+    if !(chain_load row b.tip.state); return 0; end
+    return row
+  end
+  return 0
+
+fn _refusal (r:AvatarRule, why) -> AvatarDecision effects(alloc)
+  if r.explain
+    line:bytes = call_ind r.explain why
+    if line != 0 && (utf8_is_valid line); return avatar_refuse line; end
+  end
+  return avatar_refuse (fmt "Rule refused the request ({why}).")
+
+// The verb may encode a request, never choose the sender, request number,
+// parent or recipient. The rule, too, receives only detached arguments.
+fn avatar_decide (s:AvatarSession, item:AvatarInstallation, v:AvatarVerb, t:AvatarTurn) -> AvatarDecision effects(alloc)
+  me = avatar_player s
+  n = avatar_number t "request"
+  last = item.last[me.id]
+  if n < 1 || n-1 > last; return avatar_refuse (fmt "Use the next request number after {last}."); end
+  b = item.book
+  basis:bytes = 0
+  if (json_get t.args (json_root t.args) "basis" 5) >= 0
+    version = avatar_number t "basis"
+    if version < 0 || version > b.tip.seq; return avatar_refuse (fmt "Unknown version."); end
+    basis = b.rows[version].head
+  end
+  body:bytes = call_ind v.handler t
+  if body == 0; return avatar_refuse (fmt "Invalid command."); end
+  q = chain_request_at (avatar_identity me.member) n body basis
+  found = chain_lookup b q
+  if found.code == CHAIN_REPEAT && found.entry.observed == v.name
+    return avatar_accept (avatar_receipt s item.record n).text
+  end
+  if found.code == CHAIN_STALE; return avatar_refuse (fmt "Version changed. Read it again."); end
+  if found.code != CHAIN_READY; return avatar_refuse (fmt "Request number already used."); end
+
+  rule = item.part.rule
+  turn = chain_turn b.tip q v.name
+  d:ChainDecision<bytes> = call_ind rule.trial (chain_copy b.tip.rules) (chain_copy b.tip.state) (chain_copy_request q) (avatar_copy v.name)
+  if d == 0; return 0; end
+  match d.answer
+    Refuse(reason) => return _refusal rule reason
+    Need(_) => return avatar_refuse (fmt "The rule requires another observation.")
+    Accept(c) =>
+      // Validate the entire outbox before committing. This adapter can
+      // deliver one public notice to the declared room, or none.
+      if !(chain_recordable c) || c.sends.len > 1; return 0; end
+      if c.sends.len
+        if item.audience != AVATAR_HERE || v.access != AVATAR_SHARED; return 0; end
+        send = c.sends[0]
+        if rule.room == 0 || send.to != rule.room || !(utf8_is_valid send.body); return 0; end
+      end
+  end
+  // Retain just the accepted frame, checkpoint and index. Retries, trials
+  // and refusals use the caller's scratch storage.
+  effect = chain_bind turn d
+  prev = alloc_set item.storage.allocator
+  result = chain_commit b effect
+  if result.code == CHAIN_OK; item.last[me.id] = n; end
+  alloc_set prev
+  if result.code != CHAIN_OK; return 0; end
+  row = result.entry
+  r = _remember s.world me item.record row
+  if row.sends.len; return avatar_announce r.text row.sends[0].body; end
+  return avatar_accept r.text
