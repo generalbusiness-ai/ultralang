@@ -1,0 +1,403 @@
+// io.modelcontextprotocol/events (beta). Poll and push read exactly the
+// same application window. Only push keeps a position on the connection.
+use std/alloc
+use std/json/value
+use std/json/schema
+use encoding/base64
+use crypto/hmac
+use ./server
+
+const MCP_EVENT_STREAMS = 8
+const MCP_EVENT_PAGE = 128
+const MCP_EVENT_BYTES = 114688
+
+struct McpStreams
+  storage:Alloc
+  slots:Vec<_Stream>
+  turn
+  count
+end
+
+// Owned copies only. The server, definitions and parsed frame can all be
+// temporary, including when a host rebuilds the catalogue for every request.
+struct _Stream
+  id:bytes
+  name:bytes
+  args:bytes
+  scope:bytes
+  key:bytes
+  position
+  heartbeat
+  due
+end
+
+fn McpStreams.new () -> McpStreams effects(alloc)
+  streams = alloc McpStreams
+  streams.storage = alloc_get
+  if streams.storage == 0; streams.storage = alloc_default; end
+  streams.slots = vec_new
+  return streams
+
+fn McpStreams.busy (self, id:bytes) effects(read)
+  if id == 0; return 0; end
+  for x in self.slots; if x.due && x.id == id; return 1; end; end
+  0
+
+fn _release (streams:McpStreams, x:_Stream) effects(write)
+  x.due = 0
+  streams.count -= 1
+
+fn McpStreams.cancel (self, id:bytes) effects(read,write)
+  for x in self.slots
+    if x.due && x.id == id
+      _release self x
+      return 1
+    end
+  end
+  0
+
+// Earliest heartbeat in monotonic nanoseconds, or zero for no streams.
+fn McpStreams.deadline (self) effects(read)
+  soon = 0
+  for x in self.slots
+    if x.due && (!soon || x.due < soon); soon = x.due; end
+  end
+  return soon
+
+fn _slot (streams:McpStreams, id:bytes, name:bytes, args:bytes, scope:bytes, key:bytes) -> _Stream effects(alloc)
+  prev = alloc_set streams.storage
+  defer alloc_set prev
+  x:_Stream = 0
+  for slot in streams.slots; if !slot.due; x = slot; break; end; end
+  if x == 0
+    x = alloc _Stream
+    x.id = bytes_new
+    x.name = bytes_new
+    x.args = bytes_new
+    x.scope = bytes_new
+    x.key = bytes_new
+    vec_push streams.slots x
+  end
+  bytes_clear x.id
+  bytes_push x.id id
+  bytes_clear x.name
+  bytes_push x.name name
+  bytes_clear x.args
+  bytes_push x.args args
+  bytes_clear x.scope
+  bytes_push x.scope scope
+  bytes_clear x.key
+  bytes_push x.key key
+  streams.count += 1
+  return x
+
+// Keep the type of an id, and treat escaped spellings of a string alike.
+fn mcp_request_id (v:Json) -> bytes effects(alloc)
+  if v.kind == JsonKind.Text; return json_text v.text; end
+  if v.kind != JsonKind.Number; return 0; end
+  n = json_as_i64 v.doc v.node 0
+  if !n && v.raw != "0" && v.raw != "-0"; return 0; end
+  return fmt "{n}"
+
+// Stable JSON across member order and string escaping. Reject duplicate
+// fields before binding a cursor to a filter a reader could interpret twice.
+fn _ordered (v:Json, depth) -> bytes effects(alloc)
+  if depth > 64; return 0; end
+  if v.kind == JsonKind.Text; return json_text v.text; end
+  if v.kind != JsonKind.Object && v.kind != JsonKind.List; return v.raw; end
+  o = JsonOut.new
+  if v.kind == JsonKind.List
+    o.list ""
+    for child in v
+      value = _ordered child (depth + 1)
+      if value == 0; return 0; end
+      o.raw "" value
+    end
+  else
+    o.obj ""
+    members = map_new<bytes, bytes>
+    for child in v
+      value = _ordered child (depth + 1)
+      if value == 0 || map_has members child.key; return 0; end
+      members[child.key] = value
+    end
+    map_sort members
+    for k, value in members; o.raw "" (fmt "{json_text (fmt "{k}")}:{value}"); end
+  end
+  o.close
+  return o.out
+
+fn _cursor (key:bytes, position) -> bytes effects(alloc,trap)
+  tag = b64url_encode (hmac_sha256 key (fmt "{position}"))
+  return fmt "{position}.{tag}"
+
+fn _resume (key:bytes, cursor:bytes, through) effects(alloc,trap)
+  if cursor.len > 64; return -1; end
+  match cursor
+    "{seq}.{tag}" =>
+      if !seq.len || seq.len > 19; return -1; end
+      n = parse_i64 seq
+      if n >= 0 && n <= through && (_cursor key n) == cursor; return n; end
+    _ => 0
+  end
+  -1
+
+fn _find_event (s:Mcp, name:bytes) -> McpEvent effects(read)
+  for e in s.events; if e.item.name == name; return e; end; end
+  return 0
+
+fn _allowed (f:McpFeed, args:Json) effects(io)
+  if !f.allows; return 1; end
+  return call_ind f.allows f.context args
+
+fn _valid (f:McpFeed) effects(read)
+  f != 0 && f.read != 0 && f.scope != 0 && f.scope.len > 0 && f.floor >= 0 && f.through >= f.floor
+
+fn _list_events (s:Mcp, cursor:Json, o:JsonOut) effects(alloc,trap)
+  start = 0
+  if cursor.ok
+    start = parse_i64 cursor.text
+    if cursor.kind != JsonKind.Text || (fmt "{start}") != cursor.text || !s.page || start <= 0 || start >= s.events.len; return -32602; end
+  end
+  stop = s.events.len
+  if s.page > 0 && s.page < stop - start; stop = start + s.page; end
+  o.list "events"
+  for i in start..stop
+    t = s.events[i].item
+    o.obj ""
+    o.str "name" t.name
+    if t.title != 0; o.str "title" t.title; end
+    o.str "description" t.about
+    o.list "delivery"
+    o.str "" "push"
+    o.str "" "poll"
+    o.close
+    o.raw "inputSchema" (t.schema 1)
+    o.raw "payloadSchema" (fmt "{t.output}")
+    o.close
+  end
+  o.close
+  if stop < s.events.len; o.bytes "nextCursor" (fmt "{stop}"); end
+  0
+
+// Four-digit years, Unix milliseconds. March-based Gregorian eras as in
+// ultragzip's UTC formatter. No local timezone or wall clock is consulted.
+fn _digits (out:bytes, n, place) effects(alloc,trap)
+  while place > 0
+    bytes_push_u8 out ('0' + (n / place) % 10)
+    place = place / 10
+  end
+
+fn mcp_timestamp (ms) -> bytes effects(alloc,trap)
+  if ms < 0 || ms > 253402300799999; return 0; end
+  z = ms / 86400000 + 719468
+  era = z / 146097
+  doe = z % 146097
+  yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  mp = (5 * doy + 2) / 153
+  day = doy - (153 * mp + 2) / 5 + 1
+  month = if mp < 10 then mp + 3 else mp - 9 end
+  year = era * 400 + yoe + (month <= 2)
+  out = fmt "{year}-"
+  _digits out month 10
+  bytes_push_u8 out '-'
+  _digits out day 10
+  bytes_push_u8 out 'T'
+  _digits out (ms / 3600000 % 24) 10
+  bytes_push_u8 out ':'
+  _digits out (ms / 60000 % 60) 10
+  bytes_push_u8 out ':'
+  _digits out (ms / 1000 % 60) 10
+  bytes_push_u8 out '.'
+  _digits out (ms % 1000) 100
+  bytes_push_u8 out 'Z'
+  return out
+
+fn _read_event (f:McpFeed, args:Json, pos) -> McpOccurrence effects(io)
+  row = alloc McpOccurrence
+  row.position = pos
+  row.arguments = args
+  row.ms = -1
+  hit = call_ind f.read f.context row
+  if !hit; row.data = 0; return row; end
+  if hit != 1 || row.data == 0 || row.ms < 0 || row.ms > 253402300799999; return 0; end
+  return row
+
+fn _occurrence (e:McpEvent, row:McpOccurrence, schema:JsonSchema, o:JsonOut) effects(alloc,trap)
+  if row.data.len > MCP_EVENT_BYTES; return 0; end
+  v = Json.parse row.data
+  if v.kind != JsonKind.Object; return 0; end
+  if (schema.check v).len; return 0; end
+  id = row.id
+  if id == 0
+    id = b64url_encode (hmac_sha256 e.feed.scope (fmt "event {e.item.name} {row.position}"))
+  end
+  if !id.len || id.len > 1024; return 0; end
+  o.bytes "eventId" id
+  o.str "name" e.item.name
+  o.bytes "timestamp" (mcp_timestamp row.ms)
+  o.raw "data" row.data
+  1
+
+fn _notice (o:JsonOut, x:_Stream, method:str) effects(alloc)
+  o.obj ""
+  o.str "jsonrpc" "2.0"
+  o.str "method" method
+  o.obj "params"
+  o.obj "_meta"
+  o.raw "io.modelcontextprotocol/subscriptionId" x.id
+  o.close
+
+fn _sent (o:JsonOut, x:_Stream) -> JsonOut effects(io)
+  o.bytes "cursor" (_cursor x.key x.position)
+  o.close
+  o.close
+  x.due = clock_ns + x.heartbeat * 1_000_000
+  return o
+
+fn _active (o:JsonOut, x:_Stream, gap) -> JsonOut effects(io)
+  _notice o x "notifications/events/active"
+  o.bool "truncated" gap
+  o.int "heartbeatMs" x.heartbeat
+  return _sent o x
+
+fn _terminate (streams:McpStreams, x:_Stream, code, why:str) -> JsonOut effects(alloc)
+  o = JsonOut.new
+  _notice o x "notifications/events/terminated"
+  o.obj "error"
+  o.int "code" code
+  o.str "message" why
+  if code == -32023; o.raw "data" (fmt "{{\"kind\":\"event\"}}"); end
+  o.close
+  o.close
+  o.close
+  _release streams x
+  return o
+
+// Return one notification at a time, round-robin. A skipped record still
+// advances the next heartbeat. Never advance past a record we failed to send.
+fn McpStreams.next (self, s:Mcp) -> JsonOut effects(io)
+  for i in 0..self.slots.len
+    x = self.slots[self.turn]
+    self.turn = (self.turn + 1) % self.slots.len
+    if !x.due; continue; end
+    e = _find_event s x.name
+    if e == 0; return _terminate self x (-32023) "Event removed"; end
+    f = e.feed
+    if !(_valid f); return _terminate self x (-32603) "Invalid event source"; end
+    if !f.allows && f.scope == x.scope && x.position == f.through && clock_ns < x.due; continue; end
+    args = Json.parse x.args
+    if f.scope != x.scope || !(_allowed f args); return _terminate self x (-32024) "Forbidden"; end
+    if x.position < f.floor || x.position > f.through
+      x.position = if x.position < f.floor then f.floor else f.through end
+      return _active (JsonOut.new) x 1
+    end
+    while x.position < f.through
+      row = _read_event f args (x.position + 1)
+      if row == 0; return _terminate self x (-32603) "Invalid event source"; end
+      x.position += 1
+      if row.data == 0; continue; end
+      o = JsonOut.new
+      _notice o x "notifications/events/event"
+      schema = JsonSchema.new (Json.parse (fmt "{e.item.output}"))
+      if !(_occurrence e row schema o); return _terminate self x (-32603) "Invalid event payload"; end
+      return _sent o x
+    end
+    if clock_ns >= x.due
+      o = JsonOut.new
+      _notice o x "notifications/events/heartbeat"
+      return _sent o x
+    end
+  end
+  return 0
+
+fn _poll (e:McpEvent, args:Json, key:bytes, position, gap, limit, o:JsonOut) effects(io)
+  o.list "events"
+  n = 0
+  schema:JsonSchema = 0
+  while position < e.feed.through
+    row = _read_event e.feed args (position + 1)
+    if row == 0; return -32603; end
+    if row.data != 0
+      if gap || n >= limit; break; end
+      if schema == 0; schema = JsonSchema.new (Json.parse (fmt "{e.item.output}")); end
+      item = JsonOut.new
+      item.obj ""
+      if !(_occurrence e row schema item); return -32603; end
+      item.close
+      if n && o.out.len + item.out.len > MCP_EVENT_BYTES; break; end
+      o.raw "" item.out
+      n += 1
+    end
+    position += 1
+  end
+  o.close
+  o.bytes "cursor" (_cursor key position)
+  o.bool "truncated" gap
+  o.bool "hasMore" (position < e.feed.through)
+  o.int "nextPollMs" 1000
+  0
+
+fn _number (p:Json, name:str, fallback) effects(alloc)
+  v = p.get name
+  if !v.ok; return fallback; end
+  return json_as_i64 v.doc v.node (-1)
+
+// The connection supplies its ordinary result envelope. Return 1 for a
+// stream's first notice in place of a response, 0 for a result, or an error.
+fn McpStreams.request (self, s:Mcp, method:bytes, id:bytes, p:Json, o:JsonOut, notice:JsonOut) effects(io)
+  if id == 0; return -32602; end
+  fields = map_new<bytes, i64>
+  for field in p
+    if fields[field.key]; return -32602; end
+    fields[field.key] = 1
+  end
+  cursor = p.get "cursor"
+  if method == "events/list"; return _list_events s cursor o; end
+  if method == "events/subscribe" || method == "events/unsubscribe"; return -32026; end
+  push = method == "events/stream"
+  name = p.get "name"
+  args = p.get "arguments"
+  if !args.ok; args = Json.parse (fmt "{{}}"); end
+  if name.kind != JsonKind.Text || args.kind != JsonKind.Object; return -32602; end
+  if cursor.ok && cursor.kind != JsonKind.Text && cursor.kind != JsonKind.Null; return -32602; end
+  age = _number p "maxAgeMs" 0
+  beat = _number p "heartbeatMs" 30000
+  limit = _number p "maxEvents" MCP_EVENT_PAGE
+  if age < 0 || beat < 1 || limit < 1; return -32602; end
+  e = _find_event s name.text
+  if e == 0; return -32023; end
+  f = e.feed
+  if !(_valid f); return -32603; end
+  filter = _ordered args 0
+  if filter == 0 || filter.len > 16384 || id.len > 4096; return -32602; end
+  schema = JsonSchema.new (Json.parse (e.item.schema 1))
+  if (schema.check args).len; return -32602; end
+  if !(_allowed f args); return -32024; end
+  if push && self.count >= MCP_EVENT_STREAMS; return -32025; end
+  key = hmac_sha256 f.scope (fmt "cursor {json_text name.text} {filter}")
+  position = f.through
+  gap = 0
+  if cursor.kind == JsonKind.Text
+    given = _resume key cursor.text f.through
+    if given >= 0; position = max given f.floor; end
+    if p.get("maxAgeMs").ok && position < f.through
+      if f.now_ms < 0; position = f.through; end
+      // Seek backwards so even out-of-order timestamps respect the floor.
+      at = f.through
+      while at > position
+        row = _read_event f args at
+        if row == 0; return -32603; end
+        if row.data != 0 && row.ms < f.now_ms - age; position = at; break; end
+        at -= 1
+      end
+    end
+    gap = position != given
+  end
+  if !push; return _poll e args key position gap (min limit MCP_EVENT_PAGE) o; end
+  x = _slot self id name.text filter f.scope key
+  x.position = position
+  x.heartbeat = max 100 (min beat 60000)
+  _ = _active notice x gap
+  1

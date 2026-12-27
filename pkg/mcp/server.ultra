@@ -21,6 +21,7 @@ struct Mcp
   site:str               // the address of its home page
   icon:str               // the address of a picture
   items:Vec<McpItem>
+  events:Vec<McpEvent>
   page                   // how many items a list shows at a time; 0: all of them
   fresh                  // for how many milliseconds a client may keep a list
   tick                   // the program gets a `Tick` this often, in milliseconds, and may call `changed`
@@ -54,6 +55,29 @@ struct McpItem
   output_check:JsonSchema
 end
 
+// A replayable, ordered source for one principal. The program owns the
+// records in (floor, through], and keeps the bounds
+// current. scope identifies this principal, log and generation across restarts.
+struct McpFeed
+  scope:bytes
+  read
+  context
+  allows                 // optional: (context, arguments) -> 1 while authorized
+  floor
+  through
+  now_ms                 // Unix milliseconds, for maxAgeMs
+end
+
+struct McpOccurrence
+  position               // the source record to inspect, starting at 1
+  arguments:Json         // the validated filter
+  ms                     // Unix milliseconds of this occurrence
+  data:bytes             // JSON object
+  id:bytes               // optional stable upstream identifier
+end
+
+struct McpEvent (item:McpItem, feed:McpFeed)
+
 struct McpArg
   name:str
   about:str
@@ -68,9 +92,35 @@ fn Mcp.new (name:str, version:str) -> Mcp effects(alloc)
   s.name = name
   s.version = version
   s.items = vec_new
+  s.events = vec_new
   s.changes = map_new
   s.fresh = 300_000
   return s
+
+// The reader fills an occurrence and returns 1, or 0 for a filtered record.
+// It may be called again for the same position and must have no side effects.
+fn McpFeed.new (scope:bytes, reader, context) -> McpFeed effects(alloc)
+  f = alloc McpFeed
+  f.scope = scope
+  f.read = reader
+  f.context = context
+  f.now_ms = -1
+  return f
+
+fn McpFeed.window (self, floor, through, now_ms) effects(write)
+  self.floor = floor
+  self.through = through
+  self.now_ms = now_ms
+
+// Use arg or input for the subscription filter. Events have their own
+// namespace and are never offered as callable tools.
+fn Mcp.event (self, name:str, about:str, payload:str, feed:McpFeed) -> McpItem effects(alloc)
+  e = alloc McpEvent
+  e.item = McpItem.new McpKind.Tool name about
+  e.item.output = payload
+  e.feed = feed
+  vec_push self.events e
+  return e.item
 
 fn Mcp.tool (self, name:str, about:str) -> McpItem effects(alloc)
   _item self McpKind.Tool name about
@@ -321,6 +371,15 @@ fn McpItem.check_output (self, value:Json) -> bytes effects(alloc,trap)
 // Looks for mistakes in the definitions before the first client does.
 fn Mcp.check (self) effects(io)
   seen = map_new<bytes, i64>
+  for e in self.events
+    t = e.item
+    key = fmt "event {t.name}"
+    if !t.name.len || t.name.len > 128 || map_has seen key; mcp_stop (fmt "invalid or duplicate event name: {t.name}"); end
+    seen[key] = 1
+    if e.feed == 0 || !e.feed.read || e.feed.scope == 0 || !e.feed.scope.len; mcp_stop (fmt "missing source or scope for {key}"); end
+    if Json.parse(t.schema 1).get("type").text != "object"; mcp_stop (fmt "the input of {key} must describe an object"); end
+    if t.output == 0 || Json.parse(fmt "{t.output}").kind != JsonKind.Object; mcp_stop (fmt "missing payload schema for {key}"); end
+  end
   for t in self.items
     for c in t.name; if t.kind == McpKind.Tool && !(c is 'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' | '.'); mcp_stop (fmt "the name of a tool has letters, digits, _ - and . only: {t.name}"); end; end
     if t.name.len == 0 || t.name.len > 128; mcp_stop (fmt "a name has 1 to 128 characters: {t.name}"); end

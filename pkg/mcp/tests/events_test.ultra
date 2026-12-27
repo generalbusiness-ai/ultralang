@@ -1,0 +1,305 @@
+use mcp
+use std/alloc
+use std/json/value
+
+const BOTH = ["events/poll", "events/stream"]
+const BAD_PARAMS = [",'arguments':null", ",'arguments':{'even':1}", ",'cursor':1", ",'heartbeatMs':0", ",'maxAgeMs':-1", ",'maxAgeMs':0.1", ",'maxAgeMs':9223372036854775808"]
+
+struct _Book (locked, bad)
+
+fn _allowed (b:_Book, args:Json) effects(read)
+  !b.locked
+
+fn _entry (b:_Book, row:McpOccurrence) effects(alloc)
+  if row.arguments.get("even").bool && row.position % 2; return 0; end
+  row.ms = 946684800000 + row.position
+  row.id = fmt "n{row.position}"
+  row.data = if b.bad then fmt "{{}}" else fmt "{{\"n\":{row.position}}}" end
+  1
+
+fn _client (book:_Book, scope:str) -> McpConn effects(io)
+  s = Mcp.new "book" "1"
+  f = McpFeed.new (fmt "{scope}") (fn_ref _entry) (ptr_to_i64 book)
+  f.allows = fn_ref _allowed
+  t = s.event "note" "A new note" "{\"type\":\"object\",\"required\":[\"n\"],\"properties\":{\"n\":{\"type\":\"integer\"}}}" f
+  t.arg "even" "boolean?" "Only even numbers"
+  t.arg "tag" "string?" "Label"
+  s.check
+  return McpConn.new s
+
+fn _json (line:bytes) -> bytes effects(write)
+  for i in 0..line.len; if line[i] == '\''; line[i] = '"'; end; end
+  return line
+
+fn _request (c:McpConn, id:str, method:str, rest:bytes) -> Json effects(io)
+  bytes_clear c.out
+  meta = fmt "'_meta':{{'io.modelcontextprotocol/protocolVersion':'2026-07-28','io.modelcontextprotocol/clientCapabilities':{{}}}}"
+  c.message (_json (fmt "{{'jsonrpc':'2.0','method':'{method}','id':{id},'params':{{{meta}{rest}}}}}"))
+  for call in c.calls; assert 0; end
+  return Json.parse (fmt "{c.out}")
+
+fn _poll (c:McpConn, rest:bytes) -> Json effects(io)
+  return (_request c "9" "events/poll" (fmt ",'name':'note'{rest}")).get "result"
+
+fn _next (c:McpConn) -> Json effects(io)
+  o = c.streams.next c.server
+  if o == 0; return Json.none; end
+  return Json.parse o.out
+
+test event_timestamps_are_utc
+  assert (mcp_timestamp 0) == "1970-01-01T00:00:00.000Z"
+  assert (mcp_timestamp 951868799009) == "2000-02-29T23:59:59.009Z"
+  assert (mcp_timestamp 4107542400000) == "2100-03-01T00:00:00.000Z"
+  assert (mcp_timestamp 253402300799999) == "9999-12-31T23:59:59.999Z"
+  assert (mcp_timestamp (-1)) == 0
+  assert (mcp_timestamp 253402300800000) == 0
+
+test discover_lists_events_separately_and_only_by_request
+  bare = McpConn.new (Mcp.new "blank" "1")
+  assert !(_request bare "1" "server/discover" (fmt "")).get("result").get("capabilities").get("extensions").ok
+  assert_eq (_request bare "1" "events/list" (fmt "")).get("error").get("code").int(0) (-32601)
+  c = _client (alloc _Book) "p"
+  caps = (_request c "1" "server/discover" (fmt "")).get("result").get("capabilities")
+  assert caps.get("extensions").get("io.modelcontextprotocol/events").kind == JsonKind.Object
+  assert !caps.get("tools").ok
+  event = (_request c "1" "events/list" (fmt "")).get("result").get("events")[0]
+  assert event.get("name").text == "note"
+  assert event.get("delivery").len == 2
+  assert event.get("inputSchema").get("properties").get("even").get("type").text == "boolean"
+  assert event.get("payloadSchema").get("required")[0].text == "n"
+  assert !c.streams.count
+  bytes_clear c.out
+  c.message (_json (fmt "{{'jsonrpc':'2.0','method':'initialize','id':1,'params':{{'protocolVersion':'2025-11-25'}}}}"))
+  for call in c.calls; assert 0; end
+  assert !Json.parse(c.out).get("result").get("capabilities").get("extensions").ok
+
+test cross_mode_replay_uses_the_same_occurrences
+  c = _client (alloc _Book) "p"
+  f = c.server.events[0].feed
+  f.window 0 3 946684800003
+  start = _poll c (fmt ",'cursor':null")
+  assert !start.get("events").len
+  assert !start.get("truncated").bool
+  cursor = start.get("cursor").raw
+  active = _request c "7" "events/stream" (fmt ",'name':'note','cursor':{cursor}")
+  assert active.get("method").text == "notifications/events/active"
+  assert active.get("params").get("cursor").raw == cursor
+  assert !(_next c).ok
+  f.window 0 5 946684800005
+  one = _poll c (fmt ",'cursor':{cursor},'maxEvents':1")
+  assert one.get("hasMore").bool
+  first = one.get("events")[0]
+  assert !first.get("cursor").ok
+  assert first.get("timestamp").text == "2000-01-01T00:00:00.004Z"
+  notice = _next c
+  assert notice.get("method").text == "notifications/events/event"
+  row = notice.get "params"
+  assert row.get("eventId").text == first.get("eventId").text
+  assert row.get("data") == first.get("data")
+  assert row.get("cursor") == one.get("cursor")
+  two = _poll c (fmt ",'cursor':{row.get("cursor").raw}")
+  assert !two.get("hasMore").bool
+  assert two.get("events")[0].get("eventId").text == "n5"
+  assert (_next c).get("params").get("cursor") == two.get("cursor")
+  assert !(_next c).ok
+
+test cursor_binds_the_principal_the_log_and_the_arguments
+  c = _client (alloc _Book) "p"
+  start = _poll c (fmt ",'arguments':{{'even':true,'tag':'red'}}")
+  resume = fmt ",'cursor':{start.get("cursor").raw}"
+  other = _client (alloc _Book) "q"
+  other.server.events[0].feed.window 0 3 946684800003
+  c.server.events[0].feed.window 0 3 946684800003
+  args = fmt ",'arguments':{{'tag':'r\\u0065d','even':true}}"
+  same = _poll c (fmt "{args}{resume}")
+  assert !same.get("truncated").bool
+  assert same.get("events").len == 1
+  assert same.get("events")[0].get("eventId").text == "n2"
+  assert !same.get("hasMore").bool
+  assert (_poll c (fmt "{resume}")).get("truncated").bool
+  foreign = _poll other (fmt "{args}{resume}")
+  assert foreign.get("truncated").bool
+  assert !foreign.get("events").len
+  assert !foreign.get("hasMore").bool
+  bad = _poll c (fmt ",'cursor':'9999999999999999999.invalid'")
+  assert bad.get("truncated").bool
+  assert !bad.get("events").len
+  assert bad.get("cursor") == (_poll c (fmt "")).get("cursor")
+  // Another process with the same scope and history resumes normally.
+  fresh = _client (alloc _Book) "p"
+  fresh.server.events[0].feed.window 0 3 946684800003
+  assert (_poll fresh (fmt "{args}{resume}")).get("events") == same.get("events")
+
+test retention_and_age_report_a_fresh_cursor_before_replay
+  c = _client (alloc _Book) "p"
+  start = _poll c (fmt "")
+  resume = fmt ",'cursor':{start.get("cursor").raw}"
+  f = c.server.events[0].feed
+  f.window 2 6 946684800006
+  gap = _poll c resume
+  assert gap.get("truncated").bool
+  assert gap.get("hasMore").bool
+  assert !gap.get("events").len
+  page = _poll c (fmt ",'cursor':{gap.get("cursor").raw}")
+  assert page.get("events").len == 4
+  assert page.get("events")[0].get("eventId").text == "n3"
+  gap = _poll c (fmt "{resume},'maxAgeMs':1")
+  assert gap.get("truncated").bool
+  assert !gap.get("events").len
+  page = _poll c (fmt ",'cursor':{gap.get("cursor").raw},'maxAgeMs':1")
+  assert page.get("events").len == 2
+  assert page.get("events")[0].get("eventId").text == "n5"
+  a = _request c "1" "events/stream" (fmt ",'name':'note'{resume},'maxAgeMs':1")
+  assert a.get("params").get("truncated").bool
+  assert a.get("params").get("cursor") == gap.get("cursor")
+  assert (_next c).get("params").get("eventId").text == "n5"
+  f.window 8 9 946684800009
+  active = _next c
+  assert active.get("method").text == "notifications/events/active"
+  assert active.get("params").get("truncated").bool
+  assert (_next c).get("params").get("eventId").text == "n9"
+
+test streams_multiplex_recheck_permissions_and_cancel_by_typed_id
+  book = alloc _Book
+  c = _client book "p"
+  args = fmt ",'name':'note'"
+  a = _request c "1" "events/stream" args
+  b = _request c "'1'" "events/stream" (fmt "{args},'heartbeatMs':1")
+  assert a.get("params").get("heartbeatMs").int(0) == 30000
+  assert b.get("params").get("heartbeatMs").int(0) == 100
+  sub = "io.modelcontextprotocol/subscriptionId"
+  assert a.get("params").get("_meta").get(sub).kind == JsonKind.Number
+  assert b.get("params").get("_meta").get(sub).kind == JsonKind.Text
+  assert c.streams.count == 2
+  assert c.streams.deadline > 0
+  dup = _request c "'\\u0031'" "events/list" (fmt "")
+  assert dup.get("error").get("code").int(0) == -32600
+  c.server.events[0].feed.window 0 2 946684800002
+  assert (_next c).get("params").get("_meta").get(sub).kind == JsonKind.Number
+  assert (_next c).get("params").get("_meta").get(sub).kind == JsonKind.Text
+  bytes_clear c.out
+  c.message (_json (fmt "{{'jsonrpc':'2.0','method':'notifications/cancelled','params':{{'requestId':'\\u0031'}}}}"))
+  assert !c.out.len && c.streams.count == 1
+  book.locked = 1
+  endmsg = _next c
+  assert endmsg.get("method").text == "notifications/events/terminated"
+  assert endmsg.get("params").get("_meta").get(sub).kind == JsonKind.Number
+  assert endmsg.get("params").get("error").get("code").int(0) == -32024
+  assert !c.streams.deadline && !(_next c).ok
+  for i in 0..BOTH.len
+    mode = BOTH[i]
+    r = _request c "4" mode args
+    assert r.get("error").get("code").int(0) == -32024
+  end
+
+test invalid_filters_and_numbers_leave_no_streams
+  c = _client (alloc _Book) "p"
+  for i in 0..BAD_PARAMS.len
+    suffix = BAD_PARAMS[i]
+    bad = _request c "1" "events/stream" (fmt ",'name':'note'{suffix}")
+    assert bad.get("error").get("code").int(0) == -32602
+  end
+  dup = _request c "1" "events/stream" (fmt ",'name':'note','arguments':{{'even':false,'even':true}}")
+  assert dup.get("error").get("code").int(0) == -32602
+  bad = _request c "1" "events/poll" (fmt ",'name':'note','maxEvents':0")
+  assert bad.get("error").get("code").int(0) == -32602
+  unknown = _request c "1" "events/poll" (fmt ",'name':'gone'")
+  assert unknown.get("error").get("code").int(0) == -32023
+  assert !c.streams.count
+
+test subscription_slots_are_bounded_and_reused
+  c = _client (alloc _Book) "p"
+  for i in 0..MCP_EVENT_STREAMS
+    r = _request c (fmt "{i}").ptr "events/stream" (fmt ",'name':'note'")
+    assert r.get("method").text == "notifications/events/active"
+  end
+  r = _request c "40" "events/stream" (fmt ",'name':'note'")
+  assert r.get("error").get("code").int(0) == -32025
+  assert r.get("error").get("data").get("limit").text == "subscriptions"
+  assert c.streams.cancel (fmt "0")
+  assert !c.streams.cancel (fmt "0")
+  r = _request c "40" "events/stream" (fmt ",'name':'note'")
+  assert r.get("method").text == "notifications/events/active"
+  assert c.streams.count == MCP_EVENT_STREAMS
+  assert c.streams.slots.len == MCP_EVENT_STREAMS
+
+test bad_payloads_cannot_advance_a_checkpoint
+  b = alloc _Book
+  c = _client b "p"
+  active = _request c "1" "events/stream" (fmt ",'name':'note'")
+  resume = fmt ",'name':'note','cursor':{active.get("params").get("cursor").raw}"
+  b.bad = 1
+  c.server.events[0].feed.window 0 1 946684800001
+  assert (_request c "2" "events/poll" resume).get("error").get("code").int(0) == -32603
+  assert (_next c).get("method").text == "notifications/events/terminated"
+  assert !c.streams.count
+  b.bad = 0
+  assert (_request c "2" "events/poll" resume).get("result").get("events").len == 1
+
+test streams_own_their_state_between_request_arenas
+  streams = McpStreams.new
+  frame = arena_new 1048576
+  prev = alloc_set (arena_alloc frame)
+  defer alloc_set prev
+  a = _client (alloc _Book) "p"
+  a.streams = streams
+  first = _request a "'old'" "events/stream" (fmt ",'name':'note','arguments':{{'even':true}}")
+  assert first.get("params").get("heartbeatMs").int(0) == 30000
+  for i in 1..21
+    arena_reset frame
+    other = bytes_new 262144
+    for j in 0..1024; bytes_push_u8 other 'x'; end
+    b = _client (alloc _Book) "p"
+    b.streams = streams
+    b.server.events[0].feed.window 0 i (946684800000 + i)
+    streams.slots[0].due = 1
+    notice = _next b
+    params = notice.get "params"
+    assert params.get("_meta").get("io.modelcontextprotocol/subscriptionId").text == "old"
+    if i % 2
+      assert notice.get("method").text == "notifications/events/heartbeat"
+    else
+      assert params.get("eventId").text == (fmt "n{i}")
+    end
+    page = _poll b (fmt ",'arguments':{{'even':true}}")
+    assert params.get("cursor") == page.get("cursor")
+  end
+  arena_reset frame
+  assert streams.cancel (json_text (fmt "old"))
+
+test event_and_catalogue_subscriptions_share_only_the_id_namespace
+  c = _client (alloc _Book) "p"
+  c.server.tick = 1000
+  _ = c.server.tool "status" "Current status"
+  listen = fmt ",'notifications':{{'toolsListChanged':true}}"
+  ack = _request c "'catalogue'" "subscriptions/listen" listen
+  assert ack.get("method").text == "notifications/subscriptions/acknowledged"
+  args = fmt ",'name':'note'"
+  assert (_request c "'catalogue'" "events/stream" args).get("error").get("code").int(0) == -32600
+  assert (_request c "'letters'" "events/stream" args).get("method").text == "notifications/events/active"
+  assert (_request c "'letters'" "subscriptions/listen" listen).get("error").get("code").int(0) == -32600
+  c.message (_json (fmt "{{'jsonrpc':'2.0','method':'notifications/cancelled','params':{{'requestId':'letters'}}}}"))
+  assert !c.streams.count && c.watches.len == 1
+  bytes_clear c.out
+  c.server.changed "tools"
+  c.flush
+  assert Json.parse(c.out).get("method").text == "notifications/tools/list_changed"
+  assert Json.parse(c.out).get("params").get("_meta").get("io.modelcontextprotocol/subscriptionId").text == "catalogue"
+
+test event_pages_and_type_removal
+  c = _client (alloc _Book) "p"
+  c.server.page = 1
+  _ = c.server.event "second" "Also here" "{}" c.server.events[0].feed
+  first = (_request c "1" "events/list" (fmt "")).get "result"
+  assert first.get("events").len == 1
+  assert first.get("nextCursor").text == "1"
+  last = (_request c "1" "events/list" (fmt ",'cursor':'1'")).get "result"
+  assert last.get("events")[0].get("name").text == "second"
+  assert !last.get("nextCursor").ok
+  assert (_request c "1" "events/list" (fmt ",'cursor':'-1'")).get("error").get("code").int(0) == -32602
+  _ = _request c "3" "events/stream" (fmt ",'name':'second'")
+  vec_pop c.server.events
+  endmsg = _next c
+  assert endmsg.get("method").text == "notifications/events/terminated"
+  assert endmsg.get("params").get("error").get("code").int(0) == -32023
+  assert !c.streams.count
