@@ -1,0 +1,134 @@
+// Programs with `@target` (RFD 0068) in `ultra` and `ultrac`: what is built, checked, printed and refused.
+
+use ../cli_harness
+
+const TARGETS = ["macos-arm64", "macos-x86_64", "linux-arm64", "linux-x86_64", "linux-riscv64", "windows-x86_64", "windows-arm64", "wasm", "wasi"]
+
+const UNIVERSAL = ["ultra build", "ultrac build --native"]
+
+const CLOCK = "@target(wasm)\nconst STEP = 100\n@target(macos-arm64)\nconst STEP = 40\n\nfn clamp (dt:i64) -> i64 effects(pure)\n  if dt > STEP; return STEP; end\n  return dt\nend\n\nfn main () effects(pure)\n  return clamp 75\nend\n"
+
+const QUEUE = "@target(wasm)\nconst LIMIT = 3\n@target(wasi)\nconst LIMIT = 5\n\nreg waiting 0..5 0\n\ntx push () effects(state)\n  guard waiting < LIMIT\n  waiting += 1\nend\n\ninv small waiting <= 3\n\nfn main () effects(io, state)\n  push\n  println waiting\nend\n"
+
+struct Tools
+  dir:bytes
+end
+
+fn Tools.new (name:str) -> Tools effects(io)
+  t = alloc Tools
+  ultrac = bytes_new
+  th_ultrac_path ultrac
+  lib = bytes_new
+  th_lib_dir lib
+  t.dir = bytes_new
+  th_mk_workdir name.ptr name.len t.dir
+  _ = file_write (fmt "{t.dir}/env") (fmt "root=$OLDPWD\nuc={ultrac}\n[ -x \"$root/$uc\" ] && uc=$root/$uc\nexport ULTRA_LIB_DIR=$(cd \"$root\" && cd {lib} && pwd)\nultrac() {{ \"$uc\" \"$@\"; }}\nultra() {{ ./ultra \"$@\"; }}\n")
+  assert_eq (t.sh 0 (fmt "ultrac build --native -o ultra $root/examples/ultra")) ""
+  _ = file_write (fmt "{t.dir}/clock.ultra") CLOCK
+  _ = file_write (fmt "{t.dir}/queue.ultra") QUEUE
+  every = bytes_new
+  for name in TARGETS; bytes_push every (fmt "@target({name})\nconst NAME = \"{name}\"\n"); end
+  bytes_push every "\nfn main () effects(io)\n  println (NAME)\nend\n"
+  _ = file_write (fmt "{t.dir}/every.ultra") every
+  return t
+
+// Runs a command where the programs are; it has to end with this status. Gives what it prints.
+fn Tools.sh (t:Tools, status, command:bytes) -> bytes effects(io)
+  out = bytes_new
+  got = proc_exec (fmt "( cd {t.dir} && . ./env && {command} ) 2>&1") out
+  if got != status; println "{command}: {out}"; end
+  assert_eq got status
+  return out
+
+test each_target_is_built_from_its_own_declarations
+  t = Tools.new "target_build"
+  // The machine's own target is the default, for running as well as for building.
+  _ = t.sh 0 (fmt "ultra run every.ultra > run && ultrac run --native every.ultra | cmp run - && ultra build every.ultra -o own && ./own | cmp run -")
+  host = t.sh 0 (fmt "cat run")
+  _ = t.sh 0 (fmt "ultra build --target {host[..host.len - 1]} every.ultra -o named && cmp own named")
+  // All targets at once are the same files as one after the other, and both tools make the same.
+  _ = t.sh 0 (fmt "mkdir u c && ultra build --target all every.ultra -o u/all && ultrac build --native --target all every.ultra -o c/all && diff -r u c")
+  for name in TARGETS
+    ending = match name
+      "wasm" => fmt ".wasm"
+      "wasi" => fmt ".wasi.wasm"
+      "windows-{cpu}" => fmt "-{name}.exe"
+      _ => fmt "-{name}"
+    end
+    _ = t.sh 0 (fmt "ultra build --target {name} every.ultra -o a-{name} && cmp a-{name} u/all{ending} && ultrac build --native --target {name} every.ultra -o b-{name} && cmp a-{name} b-{name}")
+  end
+  // A universal program has the declarations of each processor in its half.
+  for tool in UNIVERSAL
+    _ = t.sh 0 (fmt "rm -f both && {tool} --target macos-universal every.ultra -o both")
+    both = file_read (fmt "{t.dir}/both")
+    for half in 0..2
+      assert (mem_find both (file_read (fmt "{t.dir}/a-{TARGETS[half]}"))) > 0
+    end
+  end
+end
+
+test tests_run_with_the_declarations_of_their_target
+  t = Tools.new "target_test"
+  _ = file_write (fmt "{t.dir}/own.ultra") (fmt "{file_read (fmt "{t.dir}/every.ultra")}\ntest own_name\n  assert NAME.len > 3\nend\n")
+  assert (t.sh 0 (fmt "ultra test own.ultra") is "{passed}\nOK tests: 1 passed{rest}")
+  assert (t.sh 0 (fmt "ultrac test --native own.ultra") is "{passed}1/1 tests passed\n")
+  // A machine that can't run the binary still has the right declarations in it.
+  _ = file_write (fmt "{t.dir}/intel.ultra") "@target(macos-x86_64)\nconst N = 1\n\ntest n\n  assert_eq N 1\nend\n"
+  assert (mem_find (t.sh 0 (fmt "ultra test --target macos-x86_64 intel.ultra || true")) "undefined") < 0
+  assert (mem_find (t.sh 1 (fmt "ultra test --target linux-arm64 intel.ultra")) "undefined identifier: 'N', declared only for macos-x86_64 (intel.ultra:2)") > 0
+end
+
+test each_target_is_checked_on_its_own
+  t = Tools.new "target_check"
+  assert_eq (t.sh 0 (fmt "ultra check --target wasm clock.ultra")) "Checked  clock.ultra for wasm\n"
+  missing = "clock.ultra:7: undefined identifier: 'STEP', declared only for wasm (clock.ultra:2), macos-arm64 (clock.ultra:4)\n"
+  assert_eq (t.sh 1 (fmt "ultra check --target wasi clock.ultra")) (fmt "ultra check: for wasi:\nultra: compile error: {missing}")
+  // Targets with the same program are checked once and named together.
+  assert_eq (t.sh 1 (fmt "ultra check --target all clock.ultra")) (fmt "Checked  clock.ultra for macos-arm64\nultra check: for macos-x86_64, linux-arm64, linux-x86_64, linux-riscv64, windows-x86_64, windows-arm64, wasi:\nultra: compile error: {missing}")
+  every = t.sh 0 (fmt "ultra check --target all every.ultra")
+  for name in TARGETS; assert (mem_find every (fmt "Checked  every.ultra for {name}\n")) >= 0; end
+  // A model may hold for one target and not for another.
+  assert_eq (t.sh 0 (fmt "ultra check --target wasm queue.ultra")) "Checked  queue.ultra for wasm\nModel    states:4 exhaustive:true\nProved   small\n"
+  broken = t.sh 1 (fmt "ultra check --target wasi queue.ultra")
+  assert (broken is "ultra check: for wasi:\nultra: invariant violated: small\n{trace}")
+  // ultrac proves one program at a time.
+  assert (t.sh 0 (fmt "ultrac check --target wasm queue.ultra") is "OK hash:{hash} targets:wasm\n")
+  assert (t.sh 1 (fmt "ultrac check --target all queue.ultra") is "ultrac: the program is not the same for all targets: {hint}")
+end
+
+test every_target_asks_the_packages
+  t = Tools.new "target_packages"
+  _ = dir_create (fmt "{t.dir}/pkg")
+  _ = file_write (fmt "{t.dir}/pkg/ultra.json") "{\"name\":\"example.org/x/pkg\",\"version\":\"1.0.0\",\"targets\":[\"macos-arm64\"]}"
+  _ = file_write (fmt "{t.dir}/pkg/lib.ultra") "fn one () -> i64 effects(pure)\n  return 1\n"
+  _ = file_write (fmt "{t.dir}/ultra.json") "{\"name\":\"example.org/x/app\",\"replace\":{\"example.org/x/pkg\":\"./pkg\"}}"
+  _ = file_write (fmt "{t.dir}/app.ultra") "use example.org/x/pkg\n\nfn main () effects(io)\n  println (one)\nend\n"
+  no = "module `example.org/x/pkg` does not support target `macos-x86_64`\n"
+  assert (mem_find (t.sh 3 (fmt "ultra check --target all app.ultra")) no) >= 0
+  assert (mem_find (t.sh 3 (fmt "ultra build --target macos-universal app.ultra -o app")) no) >= 0
+  assert (mem_find (t.sh 1 (fmt "ultrac build --native --target all app.ultra -o app")) no) >= 0
+end
+
+test an_output_without_a_target_takes_no_annotations
+  t = Tools.new "target_refuse"
+  no = "clock.ultra:1: @target needs a program for one target, not for"
+  assert_eq (t.sh 1 (fmt "ultra check --target metal clock.ultra")) (fmt "ultra check: {no} metal\n")
+  assert_eq (t.sh 1 (fmt "ultrac emit-c clock.ultra")) (fmt "ultrac: {no} c99\n")
+  // A saved state outlives the program, so it can't depend on the machine.
+  assert (mem_find (t.sh 1 (fmt "ultra live init state.uliv queue.ultra")) "@target") >= 0
+  assert (mem_find (t.sh 1 (fmt "ultrac live init state.uliv queue.ultra")) "@target") >= 0
+end
+
+test tools_keep_annotations_with_their_declarations
+  t = Tools.new "target_tools"
+  source = "// One word for each processor.\n@target(macos-arm64)\nuse ./arm as cpu\n@target(macos-x86_64)\nuse ./intel as cpu\n\n@target(macos-arm64)\n@noalloc\nfn word () -> str effects(read)\n  return cpu.NAME\nend\n\n@target(macos-x86_64)\nfn word () -> str effects(read)\n  return cpu.NAME\nend\n"
+  _ = file_write (fmt "{t.dir}/word.ultra") source
+  _ = file_write (fmt "{t.dir}/arm.ultra") "const NAME = \"arm\"\n"
+  _ = file_write (fmt "{t.dir}/intel.ultra") "const NAME = \"intel\"\n"
+  _ = t.sh 0 (fmt "ultra tidy word.ultra")
+  assert_eq (file_read (fmt "{t.dir}/word.ultra")) source
+  assert_eq (t.sh 0 (fmt "ultra doc ./word.ultra")) "@target(macos-arm64)\n@noalloc\nfn word () -> str effects(read)\n@target(macos-x86_64)\nfn word () -> str effects(read)\nmodules: ./arm ./intel\n"
+  // What a directory's lib.ultra imports lies in the directory, what another file imports next to it.
+  assert (t.sh 0 (fmt "ultra doc mcp") is "modules: mcp/server {rest}")
+  assert (t.sh 0 (fmt "ultra doc net/tls/client") is "{text}\nmodules: net/tls/suites {rest}")
+end
