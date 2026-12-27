@@ -1,6 +1,6 @@
 use ./mcp
 
-fn _rpc (server:AvatarMcp, raw) -> bytes effects(read,write,alloc,trap)
+fn _rpc (server:AvatarMcp, raw) -> bytes effects(io)
   frame = bytes_new 256
   bytes_push frame raw (str_len raw)
   return avatar_mcp_handle server frame
@@ -28,12 +28,12 @@ fn _peer (w:AvatarWorld, member:i64, room:i64) -> AvatarMcp effects(read,write,a
   avatar_join w member (fmt "Peer {member}") room
   return avatar_mcp (avatar_attach w member)
 
-fn _legacy (server:AvatarMcp) -> JsonDoc effects(read,write,alloc,trap)
+fn _legacy (server:AvatarMcp) -> JsonDoc effects(io)
   reply = _rpc server "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":\"x\\\"1\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}"
   _rpc server "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
   return _parse reply
 
-fn _list_request (server:AvatarMcp) -> bytes effects(read,write,alloc,trap)
+fn _list_request (server:AvatarMcp) -> bytes effects(io)
   return _rpc server "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
 
 test avatar_mcp_legacy_requires_a_handshake_and_a_live_controller
@@ -52,16 +52,23 @@ test avatar_mcp_legacy_requires_a_handshake_and_a_live_controller
   assert_eq (avatar_mcp server.session) 0
 end
 
-fn _modern (server:AvatarMcp, id:i64, method:bytes, extra:bytes) -> bytes effects(read,write,alloc,trap)
+fn _modern (server:AvatarMcp, id:i64, method:bytes, extra:bytes) -> bytes effects(io)
   frame = fmt "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{{\"_meta\":{{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{{}}}}{extra}}}}}"
   return avatar_mcp_handle server frame
 
-fn _invoke (server:AvatarMcp, name:bytes, args:bytes) -> JsonDoc effects(read,write,alloc,trap)
+fn _invoke (server:AvatarMcp, name:bytes, args:bytes) -> JsonDoc effects(io)
   extra = fmt ",\"name\":\"{name}\",\"arguments\":{args}"
   return _parse (_modern server 7 (fmt "tools/call") extra)
 
 fn _tool_error (doc:JsonDoc) -> i64 effects(read,write,alloc)
-  return json_as_bool doc (_at doc (_first doc "result") "isError")
+  result = _first doc "result"
+  if result < 0 || (_first doc "error") >= 0; return -1; end
+  content = _at doc result "content"
+  if (json_kind doc content) != JSON_ARR || !(json_len doc content); return -1; end
+  flag = _at doc result "isError"
+  // pkg/mcp omits the optional flag on success.
+  if flag < 0; return 0; end
+  return json_as_bool doc flag
 
 fn _content (doc:JsonDoc) -> i64 effects(read,write,alloc)
   return _at doc (_first doc "result") "structuredContent"
@@ -131,7 +138,9 @@ test avatar_mcp_modern_discovery_and_scoped_subscriptions
   discovery = _parse (_modern server 1 (fmt "server/discover") (fmt ""))
   result = _first discovery "result"
   assert_eq (bytes_eq (_value discovery result "resultType") (fmt "complete")) 1
-  assert_eq (json_len discovery (_at discovery result "supportedVersions")) 2
+  assert_eq (json_len discovery (_at discovery result "supportedVersions")) MCP_REVISIONS.len
+  assert_eq (_value discovery result "cacheScope") (fmt "private")
+  assert_eq (json_as_i64 discovery (_at discovery result "ttlMs") -1) 0
   list = _parse (_modern server 2 (fmt "tools/list") (fmt ""))
   assert_eq (bytes_eq (_value list (_first list "result") "cacheScope") (fmt "private")) 1
   assert_eq (json_as_i64 list (_at list (_first list "result") "ttlMs") -1) 0
@@ -325,4 +334,70 @@ test avatar_host_validates_all_controllers_and_descriptors_before_serving
   assert_ne (avatar_player a) 0
   assert avatar_detach a
   assert_eq (avatar_mcp_server a) 0
+end
+
+test avatar_mcp_compact_tools_stay_fixed_in_a_room_with_160_actions
+  w = avatar_world 42 4
+  room = avatar_room w (fmt "Studio")
+  s = _peer w 1 room
+  compact = avatar_compact_mcp s.session
+  _legacy compact
+  before = _list_request compact
+  list = Json.parse before
+  assert_eq list.get("result").get("tools").len 7
+  part = _beacon
+  for i in 1..4
+    v = avatar_verb part (fmt "lamp{i}") (fmt "Send a color") AVATAR_SHARED (fn_ref _signal)
+    avatar_field v (fmt "color") AVATAR_TEXT
+  end
+  for i in 2..42
+    assert avatar_join w i (fmt "Lamp {i}") room
+    wearer = avatar_attach w i
+    assert avatar_wear wearer part
+    assert avatar_share wearer part.name AVATAR_HERE
+  end
+  assert_eq (avatar_look s.session).actions.len 160
+  assert_eq (_list_request compact) before
+  assert_eq (avatar_mcp_poll compact) 0
+  assert before.len < 4096
+  doc = _invoke compact (fmt "avatar_look") (fmt "{{\"object\":3}}")
+  here = _content doc
+  assert_eq (json_len doc (_at doc here "objects")) 1
+  actions = _at doc here "actions"
+  assert_eq (json_len doc actions) 4
+  key = _value doc (json_at doc actions 0) "action"
+  args = fmt "{{\"action\":\"{key}\",\"arguments\":{{\"color\":\"blue\"}}}}"
+  assert_eq (_tool_error (_invoke compact (fmt "avatar_call") args)) 0
+  owner = avatar_attach w 2
+  assert_eq (avatar_events owner 0).items[0].message (fmt "blue")
+  assert_eq (_tool_error (_invoke compact (fmt "avatar_call") (fmt "{{\"action\":\"{key}\",\"arguments\":false}}"))) 1
+  assert avatar_share owner part.name AVATAR_SELF
+  stale = _invoke compact (fmt "avatar_call") args
+  assert_eq (json_as_i64 stale (_at stale (_first stale "error") "code") 0) (-32602)
+  assert_eq (avatar_events owner 0).through 1
+  assert_eq (_list_request compact) before
+  assert_eq (avatar_mcp_poll compact) 0
+end
+
+test avatar_mcp_canonical_ids_and_listeners_survive_recycling_the_frame
+  w = avatar_world 3 4
+  peer = _peer w 1 (avatar_room w (fmt "Studio"))
+  pool = avatar_scratch 8192
+  prev = alloc_set (avatar_reuse pool)
+  _legacy peer
+  ack = _rpc peer "{\"jsonrpc\":\"2.0\",\"method\":\"subscriptions/listen\",\"id\":\"q\\u0031\",\"params\":{\"notifications\":{\"toolsListChanged\":true},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+  assert_eq (Json.parse ack).get("method").text "notifications/subscriptions/acknowledged"
+  alloc_set prev
+  alloc_set (avatar_reuse pool)
+  assert_eq (_code (_rpc peer "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":\"q1\"}")) (-32600)
+  assert_eq (_code (_rpc peer "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1.1}")) (-32600)
+  assert_eq (_code (_rpc peer "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":9223372036854775808}")) (-32600)
+  assert_eq (_rpc peer "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"q1\"}}") 0
+  alloc_set prev
+  assert avatar_wear peer.session _beacon
+  alloc_set (avatar_reuse pool)
+  assert_ne (avatar_mcp_poll peer) 0
+  assert_eq (avatar_mcp_poll peer) 0
+  assert_eq (_code (_rpc peer "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":\"q1\"}")) 0
+  alloc_set prev
 end

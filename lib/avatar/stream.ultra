@@ -1,9 +1,10 @@
 // Trusted, line-delimited streams for different views of one world. The host supplies
 // the descriptors and the controller for each one. It retains fd ownership.
-use ./lib
+use ./wire
 
 struct AvatarStream
   session:AvatarSession
+  mcp:AvatarMcp
   context:i64
   handle:i64
   poll:i64
@@ -16,11 +17,23 @@ end
 // handle(context, frame) and optional poll(context) return a fresh line or
 // zero. An oversized frame is delivered once as zero, then reading resumes.
 fn avatar_stream (s:AvatarSession, input:i64, output:i64, handle:i64, context) -> AvatarStream effects(read,write,alloc)
-  if (avatar_player s) == 0 || input < 0 || output < 0 || handle == 0; return 0; end
-  stream = alloc AvatarStream
-  stream.session = s
+  if handle == 0; return 0; end
+  stream = _stream s input output
+  if stream == 0; return 0; end
   stream.handle = handle
   stream.context = context
+  return stream
+
+fn AvatarMcp.stream (self, input, output) -> AvatarStream effects(alloc)
+  if self == 0; return 0; end
+  stream = _stream self.session input output
+  if stream != 0; stream.mcp = self; end
+  return stream
+
+fn _stream (s:AvatarSession, input, output) -> AvatarStream effects(alloc)
+  if (avatar_player s) == 0 || input < 0 || output < 0; return 0; end
+  stream = alloc AvatarStream
+  stream.session = s
   stream.input = input
   stream.output = output
   stream.line = bytes_new AVATAR_MAX_FRAME
@@ -37,8 +50,9 @@ fn _write (fd:i64, out:bytes) -> i64 effects(read,write,alloc,io)
 fn _flush (streams:Vec<AvatarStream>) -> i64 effects(read,write,alloc,io)
   for i in 0..streams.len
     stream:AvatarStream = streams[i]
-    while stream.poll != 0
-      pending:bytes = call_ind stream.poll stream.context
+    while stream.mcp != 0 || stream.poll != 0
+      pending:bytes = 0
+      if stream.mcp != 0; pending = avatar_mcp_poll stream.mcp; else; pending = call_ind stream.poll stream.context; end
       if pending == 0; break; end
       if (_write stream.output pending) < 0; return -1; end
     end
@@ -48,6 +62,7 @@ fn _flush (streams:Vec<AvatarStream>) -> i64 effects(read,write,alloc,io)
 struct AvatarServer
   streams:Vec<AvatarStream>
   poll:i64
+  tick:i64
   status:i64
   closed:i64
   storage:Alloc
@@ -68,17 +83,20 @@ fn avatar_server (peers:Vec<AvatarStream>) -> AvatarServer effects(io)
     end
     vec_push s.streams peer
   end
-  if peers.len > 1
-    s.poll = net_poll_new
-    if s.poll < 0; return 0; end
-    for peer in peers
-      if (net_poll_add s.poll peer.input 1) != 0
-        net_poll_close s.poll
-        return 0
-      end
+  if peers.len > 1 && !(_register s); return 0; end
+  return s
+
+fn _register (s:AvatarServer) effects(io)
+  s.poll = net_poll_new
+  if s.poll < 0; return 0; end
+  for peer in s.streams
+    if (net_poll_add s.poll peer.input 1) != 0
+      net_poll_close s.poll
+      s.poll = -1
+      return 0
     end
   end
-  return s
+  return 1
 
 fn AvatarServer.close (self) effects(io)
   if self.closed; return self.status; end
@@ -87,14 +105,14 @@ fn AvatarServer.close (self) effects(io)
   self.closed = 1
   return self.status
 
-fn _ready (s:AvatarServer, ready:vec, events:vec) effects(io)
+fn _ready (s:AvatarServer, ready:vec, events:vec, timeout) effects(io)
   vec_clear ready
   vec_clear events
-  if s.streams.len == 1
+  if s.poll < 0
     vec_push ready s.streams[0].input
     return 1
   end
-  return (net_poll_wait s.poll ready events -1) >= 0
+  return (net_poll_wait s.poll ready events timeout) >= 0
 
 fn _byte (stream:AvatarStream, c) effects(alloc)
   if c == '\n'; return 1; end
@@ -108,12 +126,15 @@ fn _byte (stream:AvatarStream, c) effects(alloc)
 fn _answer (stream:AvatarStream) effects(io)
   frame = stream.line
   if stream.overflow; frame = 0; end
-  answer:bytes = call_ind stream.handle stream.context frame
+  answer:bytes = 0
+  if stream.mcp != 0; answer = avatar_mcp_handle stream.mcp frame; else; answer = call_ind stream.handle stream.context frame; end
   bytes_clear stream.line
   stream.overflow = 0
   return _write stream.output answer
 
 // Turn the host's own loop once between the answer and the notifications.
+// Set tick in milliseconds before entering. A timer turn yields zero,
+// even if there is only one client and it has sent half a line.
 // The loop body borrows frame storage. Defer server.close before iterating
 // so that breaking early also restores the allocator and closes the poll set.
 fiber AvatarServer.each (self) -> AvatarStream effects(io)
@@ -124,8 +145,24 @@ fiber AvatarServer.each (self) -> AvatarStream effects(io)
   scratch = avatar_scratch 65536
   buf = array u8 4096
   self.storage = alloc_get
+  timer = McpClock.new self.tick
+  if timer.period && self.poll < 0 && !(_register self)
+    self.status = -1
+    self.close
+    return
+  end
   while streams.len
-    if !(_ready self ready events); self.status = -1; break; end
+    if !(_ready self ready events timer.timeout); self.status = -1; break; end
+    if timer.take
+      self.in_frame = 1
+      alloc_set (avatar_reuse scratch)
+      yield 0
+      if self.closed; return; end
+      self.status = _flush streams
+      alloc_set self.storage
+      self.in_frame = 0
+      if self.status; break; end
+    end
     for fd in ready
       for j, stream in streams
         if stream.input != fd; continue; end
