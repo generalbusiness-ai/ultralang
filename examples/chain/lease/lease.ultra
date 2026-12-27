@@ -1,0 +1,168 @@
+// One client at a time owns a shard, until a deadline it was told. The same
+// functions run in a test, in a search, at the owner and in a replay.
+use chain
+
+const TEN = 1
+const FIVE = 2
+const FIVE_FOR_NEW = 3
+const STORE = 4
+const OPERATOR = 5
+
+const ASK_CLOCK = 1
+
+const HELD = 1
+const MALFORMED = 2
+const CUTS_SHORT = 3
+const OLD_TOKEN = 4
+
+// Local names for people and rules. A durable host derives a rule's ID from
+// its code, as the loan desk does.
+fn lease_id (label) -> bytes effects(alloc)
+  b = bytes_new 16
+  bytes_push b "lease"
+  chain_word b label
+  return chain_hash b
+
+fn tick (now) -> bytes effects(alloc)
+  b = bytes_new 8
+  chain_word b now
+  return b
+
+// Nobody holds a free shard, so its holder is empty.
+struct Held
+  holder:bytes
+  at:i64
+end
+
+fn _held (holder:bytes, at) -> Held effects(alloc)
+  h = alloc Held
+  h.holder = holder
+  h.at = at
+  return h
+
+fn Held.free (self) effects(read)
+  return self.holder.len == 0
+
+// Every version of the rule that this program can run. Each has its own idea
+// of what the tick next to the holder means.
+enum Lease
+  Ten(Held)              // when the lease began. It lasts ten ticks.
+  Five(Held)             // the obvious edit, which also shortens leases in force
+  FiveForNew(Held)       // when the lease ends, so a new term covers new leases
+end
+
+fn Lease.held (self) -> Held effects(read)
+  match self
+    Ten(h) => return h
+    Five(h) => return h
+    FiveForNew(h) => return h
+  end
+
+fn Lease.rule (self) -> bytes effects(alloc)
+  match self
+    Ten(_) => return lease_id TEN
+    Five(_) => return lease_id FIVE
+    FiveForNew(_) => return lease_id FIVE_FOR_NEW
+  end
+
+// Saved as nothing when the shard is free, else the holder and one tick.
+fn Lease.save (self) -> bytes effects(alloc)
+  h = self.held
+  b = bytes_new 40
+  if h.free; return b; end
+  bytes_push b h.holder
+  chain_word b h.at
+  return b
+
+fn Lease.load (rule:bytes, state:bytes) -> Option<Lease> effects(alloc)
+  if state.len != 0 && state.len != 40; return None; end
+  h = _held state 0
+  if state.len == 40; h = _held (bytes_slice_copy state 0 32) (chain_word_at state 32); end
+  if rule == (lease_id TEN); return Some(Lease.Ten(h)); end
+  if rule == (lease_id FIVE); return Some(Lease.Five(h)); end
+  if rule == (lease_id FIVE_FOR_NEW); return Some(Lease.FiveForNew(h)); end
+  return None
+
+fn Held.keeps_out (self, who:bytes, now, ends) effects(read)
+  return !(self.free) && now < ends && self.holder != who
+
+fn Lease.decide (self, q:ChainInput, clock:bytes) -> ChainDecision<Lease> effects(alloc)
+  if clock.len != 8; return chain_need ASK_CLOCK; end
+  now = chain_word_at clock 0
+  if q.who == (lease_id OPERATOR) && q.body.len == 32
+    change = chain_accept self 0
+    chain_adopt change q.body
+    return change
+  end
+  if q.body.len != 0; return chain_refuse MALFORMED; end
+  match self
+    Ten(h) =>
+      if h.keeps_out(q.who, now, h.at + 10); return chain_refuse HELD; end
+      return chain_accept (Lease.Ten(_held q.who now)) (now + 10)
+    Five(h) =>
+      if h.keeps_out(q.who, now, h.at + 5); return chain_refuse HELD; end
+      return chain_accept (Lease.Five(_held q.who now)) (now + 5)
+    FiveForNew(h) =>
+      if h.keeps_out(q.who, now, h.at); return chain_refuse HELD; end
+      // A renewal never moves a deadline closer, because its reply can be lost.
+      until = max h.at (now + 5)
+      return chain_accept (Lease.FiveForNew(_held q.who until)) until
+  end
+
+// Hand the lease in force to another version, and refuse the change if that
+// version would break what the holder was told.
+fn Lease.transfer (self, to:bytes) -> ChainDecision<Lease> effects(alloc)
+  match self
+    Ten(h) =>
+      next = Lease.Five(h)
+      if to == (lease_id FIVE_FOR_NEW)
+        next = Lease.FiveForNew(_held h.holder (if h.free then 0 else h.at + 10 end))
+      elif to != (lease_id FIVE)
+        return 0
+      end
+      if !(next.keeps h (h.at + 10)); return chain_refuse CUTS_SHORT; end
+      return chain_accept next 0
+    Five(_) => return 0
+    FiveForNew(_) => return 0
+  end
+
+// Run the new version on the lease it would inherit. It must refuse a rival at
+// each tick the holder was promised, then admit one when the lease ends.
+fn Lease.keeps (self, h:Held, until) effects(alloc)
+  if h.free; return 1; end
+  rival = chain_request (chain_hash h.holder) 1 (bytes_new 0)
+  for t in h.at..(until + 1)
+    if (chain_outcome (self.decide rival (tick t))) != (if t < until then CHAIN_REFUSED else CHAIN_OK end)
+      return 0
+    end
+  end
+  return 1
+
+fn lease_rules () -> ChainVersions<Lease> effects(alloc)
+  return chain_versions<Lease>
+
+// A store that accepts a write only from the newest lease it has seen. Its
+// state is a token and a value, so it works on the saved bytes themselves.
+fn store (state:bytes, q:ChainInput, facts:bytes) -> ChainDecision<bytes> effects(alloc)
+  if q.body.len != 16; return chain_refuse MALFORMED; end
+  if state.len != 0 && (chain_word_at q.body 0) < (chain_word_at state 0)
+    return chain_refuse OLD_TOKEN
+  end
+  return chain_accept q.body 0
+
+fn store_rules () -> ChainRules effects(alloc)
+  r = chain_rules
+  chain_define r (lease_id STORE) (fn_ref(store))
+  return r
+
+fn acquire (who, key) -> ChainInput effects(alloc)
+  return chain_request (lease_id who) key (bytes_new 0)
+
+fn change_to (rule, key) -> ChainInput effects(alloc)
+  return chain_request (lease_id OPERATOR) key (lease_id rule)
+
+fn put (who, key, token, value) -> ChainInput effects(alloc)
+  b = bytes_new 16
+  chain_word b token
+  chain_word b value
+  return chain_request (lease_id who) key b
