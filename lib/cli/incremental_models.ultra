@@ -1,0 +1,269 @@
+// Independent model roots in an incremental editing session (RFD 0077).
+// Only a Verified search from the declared initializer is reusable here.
+// The live checkpoint path must still call checker_verify_from.
+use compiler/loader
+use compiler/ir
+use cli/model_coverage
+use std/checker
+
+struct _ModelProof
+  source: UltracLoader
+  application: i64
+  max_states: i64
+  states: i64
+  verify_ns: i64
+  verified: i64
+end
+
+struct ModelBatch
+  states: i64
+  checked: i64
+  reused: i64
+  workers: i64
+  verify_ns: i64
+  app_states: i64
+  app_ns: i64
+  error: bytes
+  proofs: Vec<_ModelProof>
+  pending: Vec<_ModelProof>
+  next: i64[]
+  threads: vec
+  status: i64
+end
+
+// Retain just the inputs to compilation, coverage and exploration. The
+// caller may mutate its loader after the call, including the original unit
+// bytes. No digest, revision number or path is authority to reuse a proof.
+fn _copy_input (src:bytes) -> bytes effects(alloc)
+  out = bytes_new src.len
+  bytes_push out src
+  return out
+end
+
+fn _same_input (a:bytes, b:bytes) effects(read)
+  return a != 0 && b != 0 && a.len == b.len && (mem_eq a.ptr b.ptr a.len)
+end
+
+fn _snapshot (root:UltracLoader) -> UltracLoader effects(alloc)
+  saved = alloc UltracLoader
+  saved.merged = _copy_input root.merged
+  saved.target = _copy_input root.target
+  units:Vec<LoaderUnit> = root.units
+  copies = vec_new<LoaderUnit>
+  for u in units
+    copy = alloc LoaderUnit
+    copy.resolved_path = _copy_input u.resolved_path
+    copy.raw_source = _copy_input u.raw_source
+    copy.search_root = _copy_input u.search_root
+    copy.resolution_kind = u.resolution_kind
+    copy.checker_projection = u.checker_projection
+    copy.load_role = u.load_role
+    copy.merged_line_start = u.merged_line_start
+    copy.merged_line_end = u.merged_line_end
+    vec_push copies copy
+  end
+  saved.units = copies
+  return saved
+end
+
+fn _same_root (saved:UltracLoader, root:UltracLoader) effects(read)
+  if !(_same_input saved.target root.target) || !(_same_input saved.merged root.merged); return 0; end
+  a:Vec<LoaderUnit> = saved.units
+  b:Vec<LoaderUnit> = root.units
+  if a.len != b.len; return 0; end
+  for i in 0..a.len
+    x = a[i]
+    y = b[i]
+    if x.merged_line_start != y.merged_line_start || x.merged_line_end != y.merged_line_end; return 0; end
+    if x.resolution_kind != y.resolution_kind || x.checker_projection != y.checker_projection || x.load_role != y.load_role; return 0; end
+    if !(_same_input x.resolved_path y.resolved_path) || !(_same_input x.search_root y.search_root) || !(_same_input x.raw_source y.raw_source); return 0; end
+  end
+  return 1
+end
+
+fn _prior_proof (base:ModelBatch, root:UltracLoader, max_states) -> _ModelProof effects(read)
+  if base == 0 || base.status != 1; return 0; end
+  for proof in base.proofs
+    if proof.max_states == max_states && (_same_root proof.source root); return proof; end
+  end
+  return 0
+end
+
+fn _valid_input (root:UltracLoader) effects(read)
+  if root == 0 || root.had_err || root.merged == 0 || root.target == 0 || root.units == 0; return 0; end
+  if root.edits != 0
+    for edit in root.edits
+      if !edit.applied; return 0; end
+    end
+  end
+  units:Vec<LoaderUnit> = root.units
+  for unit in units
+    if unit == 0 || unit.raw_source == 0 || unit.resolved_path == 0 || unit.search_root == 0; return 0; end
+  end
+  return units.len > 0
+end
+
+// Each graph and its scratch buffers belong to this call. Failure messages
+// are reproduced by the coordinator, using the same owned bytes in order.
+fn _verify (proof:_ModelProof, detail:bytes) effects(read,write,alloc,trap)
+  root = proof.source
+  src = root.merged
+  graph = checker_parse src.ptr src.len
+  coverage = native_model_coverage root graph
+  if !coverage.accepted
+    if detail != 0
+      bytes_push detail coverage.diagnostic
+      if graph.err_buf.len > 0; bytes_push detail (fmt " ({graph.err_buf})"); end
+    end
+    return 0
+  end
+  if !proof.application
+    if !(graph.inv_count || (checker_step_inv_count graph) || (checker_goal_count graph) || (checker_terminal_count graph) || (checker_live_prop_count graph))
+      if detail != 0; bytes_push detail "no model properties declared"; end
+      return 0
+    end
+    u = ultra_new
+    if !(ultra_compile u src.ptr src.len)
+      if detail != 0; bytes_push detail u.err_buf; end
+      return 0
+    end
+  end
+  verdict = checker_verify graph proof.max_states
+  proof.states = graph.states
+  match verdict
+    Verified => return 1
+    Invalid => if detail != 0; bytes_push detail graph.err_buf; end
+    Counterexample =>
+      if detail != 0; bytes_push detail (fmt "invariant violated: {graph.viol_buf}\ntrace: {graph.trace_buf}"); end
+    Incomplete =>
+      if detail != 0
+        bytes_push detail (fmt "incomplete verification after {graph.states} states (limit {proof.max_states})")
+        if graph.err_buf.len > 0; bytes_push detail (fmt " ({graph.err_buf})"); end
+      end
+  end
+  return 0
+end
+
+fn _model_worker (batch:ModelBatch) effects(read,write,alloc,io,trap)
+  while 1
+    i = atomic_fetch_add_i64 batch.next 0 1
+    if i >= batch.pending.len; break; end
+    job = batch.pending[i]
+    start = clock_ns
+    job.verified = _verify job 0
+    job.verify_ns = (clock_ns) - start
+  end
+  return 0
+end
+
+fn _add_roots (batch:ModelBatch, base:ModelBatch, roots:Vec<UltracLoader>, max_states) effects(alloc)
+  for root in roots
+    if !(_valid_input root)
+      vec_push batch.proofs 0
+      continue
+    end
+    prior = _prior_proof base root max_states
+    if prior != 0
+      vec_push batch.proofs prior
+      batch.reused += 1
+      continue
+    end
+    proof = alloc _ModelProof
+    proof.source = _snapshot root
+    proof.max_states = max_states
+    vec_push batch.proofs proof
+    vec_push batch.pending proof
+    batch.checked += 1
+  end
+  return 0
+end
+
+fn _begin (base:ModelBatch, app:UltracLoader, building, roots:Vec<UltracLoader>, max_states, lanes) -> ModelBatch effects(io,state)
+  batch = alloc ModelBatch
+  batch.error = bytes_new
+  batch.proofs = vec_new<_ModelProof>
+  batch.pending = vec_new<_ModelProof>
+  batch.threads = vec_new
+  batch.next = array i64 1
+  if roots == 0 || max_states <= 0 || lanes < 0
+    bytes_push batch.error "invalid model list or verification limits"
+    batch.status = -1
+    return batch
+  end
+  if building
+    if !(_valid_input app)
+      bytes_push batch.error "invalid application loader input"
+      batch.status = -1
+      return batch
+    end
+    job = alloc _ModelProof
+    job.source = app
+    job.application = 1
+    job.max_states = max_states
+    vec_push batch.pending job
+  end
+  _add_roots batch base roots max_states
+  for i in 0..(min batch.pending.len (min lanes (cpu_count)))
+    tid = thread_spawn _model_worker batch
+    if tid != 0; vec_push batch.threads tid; end
+  end
+  batch.workers = batch.threads.len
+  return batch
+end
+
+// Begin is nonblocking. Every caller must finish the batch, including
+// when a concurrent compilation has failed. Zero lanes requests serial work.
+fn incremental_models_begin (base:ModelBatch, roots:Vec<UltracLoader>, max_states, lanes) -> ModelBatch effects(read,write,alloc,io,state,trap)
+  return _begin base 0 0 roots max_states lanes
+end
+
+// The caller compiles the application concurrently and keeps its loader
+// immutable through finish. Its graph is always checked from scratch, even
+// if there are no model declarations. It never enters the reusable proofs.
+fn incremental_build_models_begin (base:ModelBatch, app:UltracLoader, roots:Vec<UltracLoader>, max_states, lanes) -> ModelBatch effects(read,write,alloc,io,state,trap)
+  return _begin base app 1 roots max_states lanes
+end
+
+fn _explain_failure (proof:_ModelProof, detail:bytes) effects(alloc,trap)
+  if (_verify proof detail); bytes_push detail "verification could not be reproduced"; end
+  return 0
+end
+
+// Only publish after all workers have finished. A failed start leaves the
+// queue to another worker or, if none started, to this thread. Service time
+// is summed across explicit roots and excludes replays for diagnostics.
+fn incremental_models_finish (batch:ModelBatch) effects(read,write,alloc,io,state,trap)
+  if batch == 0; return 0; end
+  if batch.status != 0; return batch.status == 1; end
+  batch.status = -1
+  for tid in batch.threads
+    if (thread_join tid) != 0 && !batch.error.len; bytes_push batch.error "model worker failed to join"; end
+  end
+  if batch.error.len; return 0; end
+  if !batch.workers && batch.pending.len; _model_worker batch; end
+  for job in batch.pending
+    if !job.application; batch.verify_ns += job.verify_ns; continue; end
+    batch.app_states = job.states
+    batch.app_ns = job.verify_ns
+    if !job.verified
+      bytes_push batch.error "application: "
+      _explain_failure job batch.error
+    end
+    job.source = 0
+  end
+  if batch.error.len; return 0; end
+  for i in 0..batch.proofs.len
+    proof = batch.proofs[i]
+    if proof == 0
+      bytes_push batch.error (fmt "model {i+1}: invalid loader input")
+      return 0
+    end
+    if !proof.verified
+      bytes_push batch.error (fmt "model {i+1}: ")
+      return _explain_failure proof batch.error
+    end
+    batch.states += proof.states
+  end
+  batch.status = 1
+  return 1
+end
