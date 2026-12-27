@@ -8391,6 +8391,15 @@ fn __u_enum_unit (c:__UComp, eid, vidx) effects(read,write,alloc)
   __u_emit c 46 dst cid 0
   return dst
 
+// ARG's unused final word carries the extent for typed allocations only.
+// Keep raw buf_alloc and views outside aggregate replacement.
+//@memory(grow c, stack 0)
+fn __u_alloc_aggregate (c:__UComp, size) effects(read,write,alloc)
+  sz_s = __u_alloc_tmp c; __u_emit c 1 sz_s size 0
+  __u_emit c 28 0 sz_s size
+  dst = __u_alloc_tmp c; __u_emit c 45 dst 37 1
+  return dst
+
 // A single-field wrapper is its field. A reference with empty alternatives is
 // also its field: the compiler's unit records have distinct addresses, disjoint
 // from the payload (including a null reference). No address bits are discarded.
@@ -8399,9 +8408,7 @@ fn __u_enum_make (c:__UComp, eid, vidx, args:vec) effects(read,write,alloc)
   arity = c.evar_f_cnt[vidx]
   if arity == 0; return __u_enum_unit c eid vidx; end
   if c.enum_niche_kind[eid] == vidx + 1; return args[0]; end
-  sz_s = __u_alloc_tmp c; __u_emit c 1 sz_s c.enum_size[eid] 0
-  __u_emit c 28 0 sz_s 0
-  obj_s = __u_alloc_tmp c; __u_emit c 45 obj_s 37 1
+  obj_s = __u_alloc_aggregate c c.enum_size[eid]
   tag_s = __u_alloc_tmp c; __u_emit c 1 tag_s c.evar_vals[vidx] 0
   __u_emit c 44 obj_s 0 tag_s
   for ai in 0..arity
@@ -9286,11 +9293,7 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
       ssv:vec = c.struct_size
       sz = ssv[sid]
       if sz <= 0; sz = 8; end
-      sz_s = __u_alloc_tmp c
-      __u_emit c 1 sz_s sz 0
-      __u_emit c 28 0 sz_s 0
-      dst = __u_alloc_tmp c
-      __u_emit c 45 dst 37 1
+      dst = __u_alloc_aggregate c sz
       return __u_apply_postfix c dst (100 + sid) -1 end_pos 1
     end
     if (__u_layout_word c pos) != 0 && (map_has c.loc_map np nl) == 0 && (__u_sym_has c c.fn_map np nl) == 0
@@ -16606,7 +16609,8 @@ fn __u_build_canon (c:__UComp) -> bytes effects(read,write,alloc)
       bytes_push_u8 out ' '
       bytes_push_i64 out a
       bytes_push_u8 out ' '
-      bytes_push_i64 out b
+      // Keep optimization evidence out of structural hashes.
+      bytes_push_i64 out (if op == 28 then 0 else b end)
       bytes_push_u8 out 10
       pc += 4
     end
@@ -25181,8 +25185,17 @@ fn __u_inline_pair (cv:vec, body:vec, base, tag, ar, flags:i64[]) effects(read,w
   end
   return 0
 
-// The projections must be dominated by this call. The interval between the
-// call and its last read may have internal branches, but no entry from outside.
+// Allow branches inside the interval but no entry after its producer.
+//@memory(borrow cv, heap 0, stack 0)
+fn __u_single_entry (cv:vec, lo, hi, call, last) effects(read)
+  pc = lo
+  while pc < hi
+    if pc == call; pc = last + 4; continue; end
+    if (cv[pc] == 26 || cv[pc] == 27) && cv[pc + 2] > call && cv[pc + 2] <= last; return 0; end
+    pc += 4
+  end
+  return 1
+
 //@memory(borrow cv, heap 0, stack 0)
 fn __u_pair_dominates (cv:vec, lo, hi, call, slot) effects(read)
   last = call
@@ -25194,13 +25207,7 @@ fn __u_pair_dominates (cv:vec, lo, hi, call, slot) effects(read)
     end
     pc += 4
   end
-  pc = lo
-  while pc < hi
-    if pc == call; pc = last + 4; continue; end
-    if (cv[pc] == 26 || cv[pc] == 27) && cv[pc + 2] > call && cv[pc + 2] <= last; return 0; end
-    pc += 4
-  end
-  return 1
+  return __u_single_entry cv lo hi call last
 
 //@memory(borrow u, borrow bodies, borrow flags, borrow widths, stack 0)
 fn __u_pair_caller (u:UltraEnv, f, bodies:Vec<vec>, flags:i64[], widths:i64[]) effects(read,write,alloc)
@@ -25313,6 +25320,106 @@ fn __u_opt_pair_returns (u:UltraEnv, c:__UComp, changed:i64[]) effects(read,writ
     end
   end
   return rewrites
+
+// Replace a fresh object by one local per word. Every use must be an aligned
+// field access dominated by its allocation. Only stores in the allocation's
+// basic block prove initialization, so no read can see a previous iteration.
+//@memory(mut cv, borrow leaders, borrow defs, borrow reads, stack 0)
+fn __u_unbox_fields (cv:vec, lo, hi, pc, base, ar, nl, leaders:i64[], defs:i64[], reads:i64[]) effects(read,write)
+  obj = cv[pc + 1]
+  if obj < ar || defs[obj] != 1; return 0; end
+  uses = reads[obj]
+  size = cv[pc - 1]
+  if uses <= 0 || size < 8 || size > 64 || (size & 7) != 0; return 0; end
+  if cv[pc - 8] != 1 || cv[pc - 7] != cv[pc - 2] || cv[pc - 6] != size; return 0; end
+  if leaders[(pc - lo - 4) >> 2] != 0 || leaders[(pc - lo) >> 2] != 0; return 0; end
+  written = 0; initial = 1
+  alias = -1; copy = -1
+  q = pc + 4
+  while q < hi && uses > 0
+    if leaders[(q - lo) >> 2] != 0; initial = 0; end
+    // Naming an enum typically copies the constructed value after its stores.
+    // Follow one such copy before any branch and account for both names.
+    if cv[q] == 2 && cv[q + 2] == obj && initial != 0 && alias < 0
+      alias = cv[q + 1]
+      // A previously replaced field can now be a move to a fresh local.
+      if alias < ar || alias >= nl || defs[alias] != 1; return 0; end
+      copy = q
+      uses += reads[alias] - 1
+    elif cv[q] == 43 && (cv[q + 2] == obj || cv[q + 2] == alias)
+      off = cv[q + 3]
+      if off < 0 || off >= size || (off & 7) != 0 || (written & (1 << (off >> 3))) == 0; return 0; end
+      uses -= 1
+    elif cv[q] == 44 && (cv[q + 1] == obj || cv[q + 1] == alias)
+      off = cv[q + 2]
+      if off < 0 || off >= size || (off & 7) != 0; return 0; end
+      if initial != 0; written |= 1 << (off >> 3); end
+      uses -= 1
+    end
+    q += 4
+  end
+  // An argument, further alias, comparison, stored address (even a self
+  // reference), return, or use before definition leaves an unmatched use.
+  if uses != 0 || (__u_single_entry cv lo hi pc (q - 4)) == 0; return 0; end
+  cv[pc - 4] = 0; cv[pc] = 0
+  if copy >= 0; cv[copy] = 0; end
+  p = pc + 4
+  while p < q
+    if cv[p] == 43 && (cv[p + 2] == obj || cv[p + 2] == alias)
+      cv[p] = 2; cv[p + 2] = base + (cv[p + 3] >> 3); cv[p + 3] = 0
+    elif cv[p] == 44 && (cv[p + 1] == obj || cv[p + 1] == alias)
+      cv[p] = 2; cv[p + 1] = base + (cv[p + 2] >> 3); cv[p + 2] = cv[p + 3]; cv[p + 3] = 0
+    end
+    p += 4
+  end
+  return size >> 3
+
+//@memory(borrow u, mut changed, stack 0)
+fn __u_opt_local_aggregates (u:UltraEnv, changed:i64[]) effects(read,write,alloc)
+  cv:vec = u.code; starts:vec = u.fn_pc; ends:vec = u.fn_end_pc
+  arities:vec = u.fn_arity; locals:vec = u.fn_locals; kernels:vec = u.fn_is_kernel
+  candidates = vec_new 8
+  max_n = 0; max_nl = 0
+  for f in 0..u.fn_count
+    seen = 0; legal = 1
+    pc = starts[f]; hi = ends[f]; n = (hi - pc) >> 2; nl = locals[f]
+    while pc < hi
+      // alloc_set can install an observable callback in a caller.
+      op = cv[pc]
+      if op == 45 && cv[pc + 2] == 213; return 0; end
+      if op < 0 || op >= 95; legal = 0; end
+      if op == 28 && cv[pc + 3] > 0; seen = 1; end
+      pc += 4
+    end
+    if !seen || !legal || kernels[f] != 0; continue; end
+    if n < 4 || n > 4000 || nl < 1 || nl > 2000; continue; end
+    vec_push candidates f
+    if n > max_n; max_n = n; end
+    if nl > max_nl; max_nl = nl; end
+  end
+  if candidates.len == 0; return 0; end
+  defs = array i64 max_nl; uses = array i64 max_nl; leaders = array i64 (max_n + 1)
+  flags = __u_opt_operand_flags
+  count = 0
+  for j in 0..candidates.len
+    f = candidates[j]
+    lo = starts[f]; hi = ends[f]; n = (hi - lo) >> 2; nl = locals[f]
+    __u_opt_cnt_du cv lo n nl defs uses flags leaders 0
+    next = nl
+    for i in 2..n
+      pc = lo + (i << 2)
+      if cv[pc] != 45 || cv[pc + 2] != 37 || cv[pc + 3] != 1; continue; end
+      if cv[pc - 4] != 28 || cv[pc - 3] != 0 || cv[pc - 1] == 0; continue; end
+      if next + (cv[pc - 1] >> 3) > 2000; continue; end
+      next += __u_unbox_fields cv lo hi pc next arities[f] nl leaders defs uses
+    end
+    if next != nl
+      locals[f] = next
+      changed[f] = 1
+      count += 1
+    end
+  end
+  return count
 
 //@memory(borrow u, stack 64)
 fn __u_opt_tce (u:UltraEnv) effects(read,write,alloc)
@@ -26915,9 +27022,12 @@ fn __u_prepare_activation (u:UltraEnv, c:__UComp, save_prev) effects(read,write,
 fn __u_finish_activation (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap)
   if (__u_run_verify_ir u "simplify" 8) == 0; return 0; end
   li_mask = if u.fn_count > 0 then (array i64 u.fn_count) else 0 end
-  if (__u_opt_pair_returns u c li_mask) > 0
+  pairs = __u_opt_pair_returns u c li_mask
+  if pairs > 0 && (__u_run_verify_ir u "pair_returns" 12) == 0; return 0; end
+  aggregates = __u_opt_local_aggregates u li_mask
+  if pairs + aggregates > 0
     __u_opt_simplify_mask u c.effect_bounds li_mask
-    if (__u_run_verify_ir u "pair_returns" 12) == 0; return 0; end
+    if (__u_run_verify_ir u "local_aggregates" 16) == 0; return 0; end
     mem_set li_mask 0 (u.fn_count << 3)
   end
   if (__u_opt_loop_idiom_mask u li_mask) > 0
