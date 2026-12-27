@@ -1,0 +1,172 @@
+// Trusted, line-delimited streams for different views of one world. The host supplies
+// the descriptors and the controller for each one. It retains fd ownership.
+use ./lib
+
+struct AvatarStream
+  session:AvatarSession
+  context:i64
+  handle:i64
+  poll:i64
+  input:i64
+  output:i64
+  line:bytes
+  overflow:i64
+end
+
+// handle(context, frame) and optional poll(context) return a fresh line or
+// zero. An oversized frame is delivered once as zero, then reading resumes.
+fn avatar_stream (s:AvatarSession, input:i64, output:i64, handle:i64, context) -> AvatarStream effects(read,write,alloc)
+  if (avatar_player s) == 0 || input < 0 || output < 0 || handle == 0; return 0; end
+  stream = alloc AvatarStream
+  stream.session = s
+  stream.handle = handle
+  stream.context = context
+  stream.input = input
+  stream.output = output
+  stream.line = bytes_new AVATAR_MAX_FRAME
+  return stream
+
+fn _write (fd:i64, out:bytes) -> i64 effects(read,write,alloc,io)
+  if out == 0; return 0; end
+  bytes_push_u8 out '\n'
+  // On the native hosts tcp_write loops on write(2) for any blocking fd.
+  // io_write buffers fd 1 until a read on fd 0, deadlocking a poll loop.
+  if (tcp_write fd out) != out.len; return -1; end
+  return 0
+
+fn _flush (streams:Vec<AvatarStream>) -> i64 effects(read,write,alloc,io)
+  for i in 0..streams.len
+    stream:AvatarStream = streams[i]
+    while stream.poll != 0
+      pending:bytes = call_ind stream.poll stream.context
+      if pending == 0; break; end
+      if (_write stream.output pending) < 0; return -1; end
+    end
+  end
+  return 0
+
+struct AvatarServer
+  streams:Vec<AvatarStream>
+  poll:i64
+  status:i64
+  closed:i64
+  storage:Alloc
+  in_frame:i64
+end
+
+// A server owns its poll set. The host owns the file descriptors.
+fn avatar_server (peers:Vec<AvatarStream>) -> AvatarServer effects(io)
+  if peers == 0 || !peers.len; return 0; end
+  s = alloc AvatarServer
+  s.streams = vec_new<AvatarStream> peers.len
+  s.poll = -1
+  for peer in peers
+    if peer == 0 || (avatar_player peer.session) == 0; return 0; end
+    for prior in s.streams
+      if prior.input == peer.input || prior.output == peer.output || prior.session == peer.session; return 0; end
+      if prior.input == peer.output || prior.output == peer.input; return 0; end
+    end
+    vec_push s.streams peer
+  end
+  if peers.len > 1
+    s.poll = net_poll_new
+    if s.poll < 0; return 0; end
+    for peer in peers
+      if (net_poll_add s.poll peer.input 1) != 0
+        net_poll_close s.poll
+        return 0
+      end
+    end
+  end
+  return s
+
+fn AvatarServer.close (self) effects(io)
+  if self.closed; return self.status; end
+  if self.in_frame; alloc_set self.storage; end
+  if self.poll >= 0; net_poll_close self.poll; end
+  self.closed = 1
+  return self.status
+
+fn _ready (s:AvatarServer, ready:vec, events:vec) effects(io)
+  vec_clear ready
+  vec_clear events
+  if s.streams.len == 1
+    vec_push ready s.streams[0].input
+    return 1
+  end
+  return (net_poll_wait s.poll ready events -1) >= 0
+
+fn _byte (stream:AvatarStream, c) effects(alloc)
+  if c == '\n'; return 1; end
+  if stream.line.len < AVATAR_MAX_FRAME
+    bytes_push_u8 stream.line c
+  else
+    stream.overflow = 1
+  end
+  return 0
+
+fn _answer (stream:AvatarStream) effects(io)
+  frame = stream.line
+  if stream.overflow; frame = 0; end
+  answer:bytes = call_ind stream.handle stream.context frame
+  bytes_clear stream.line
+  stream.overflow = 0
+  return _write stream.output answer
+
+// Turn the host's own loop once between the answer and the notifications.
+// The loop body borrows frame storage. Defer server.close before iterating
+// so that breaking early also restores the allocator and closes the poll set.
+fiber AvatarServer.each (self) -> AvatarStream effects(io)
+  if self.closed || self.in_frame; return; end
+  streams = self.streams
+  ready = vec_new 128
+  events = vec_new 128
+  scratch = avatar_scratch 65536
+  buf = array u8 4096
+  self.storage = alloc_get
+  while streams.len
+    if !(_ready self ready events); self.status = -1; break; end
+    for fd in ready
+      for j, stream in streams
+        if stream.input != fd; continue; end
+        n = io_read fd buf 4096
+        if n == 0
+          if self.poll >= 0; net_poll_add self.poll fd 0; end
+          avatar_detach stream.session
+          last = vec_pop streams
+          if j < streams.len; streams[j] = last; end
+        elif n > 0
+          for i in 0..n
+            if !(_byte stream buf[i]); continue; end
+            self.in_frame = 1
+            alloc_set (avatar_reuse scratch)
+            self.status = _answer stream
+            if self.status == 0
+              yield stream
+              if self.closed; return; end
+              self.status = _flush streams
+            end
+            alloc_set self.storage
+            self.in_frame = 0
+            if self.status; break; end
+          end
+        elif n != -2
+          self.status = -1
+        end
+        break
+      end
+      if self.status; break; end
+    end
+    if self.status; break; end
+  end
+  self.close
+
+// A callback remains convenient for a host without a loop of its own.
+fn avatar_serve (peers:Vec<AvatarStream>, after:i64, context) effects(io)
+  server = avatar_server peers
+  if server == 0; return -1; end
+  defer server.close
+  for stream in server
+    if after != 0; call_ind after context; end
+  end
+  return server.status

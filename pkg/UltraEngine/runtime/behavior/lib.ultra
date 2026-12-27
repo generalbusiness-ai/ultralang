@@ -5,6 +5,7 @@ struct _BehaviorRule
   channel: i64
   lo: i64
   hi: i64
+  below: i64
   target: i64
 end
 
@@ -20,6 +21,7 @@ struct Behavior
   initial: i64
   capacity: i64
   count: i64
+  inputs: i64
   sealed: i64
 end
 
@@ -49,22 +51,37 @@ fn _behavior_can_add (b:Behavior, from, to) effects(read)
   n = b.nodes.len
   return from >= 0 && from < n && to >= 0 && to < n
 
-// Both range endpoints are inclusive. No event may match two rules.
-fn behavior_when (b:Behavior, from, channel, lo, hi, to) effects(alloc)
+fn _behavior_rule (b:Behavior, from, channel, lo, hi, below, to, fallback) effects(alloc)
   if !(_behavior_can_add b from to); return 0; end
   if channel < 0 || channel > 2147483647 || lo > hi; return 0; end
   node = b.nodes[from]
-  for r in node.rules
-    if r.channel == channel && lo <= r.hi && hi >= r.lo; return 0; end
+  if !fallback
+    for r in node.rules
+      if r.channel == channel && lo <= r.hi && hi >= r.lo; return 0; end
+    end
   end
   rule = alloc _BehaviorRule
   rule.channel = channel
   rule.lo = lo
   rule.hi = hi
+  rule.below = below
+  b.inputs = max b.inputs (below+1)
   rule.target = to
   vec_push node.rules rule
   b.count += 1
   return 1
+
+// Both endpoints are inclusive. Ordinary declarations must be disjoint.
+fn behavior_when (b:Behavior, from, channel, lo, hi, to) effects(alloc)
+  _behavior_rule b from channel lo hi (-1) to 0
+
+// Ordered alternatives run only when no earlier rule matched.
+fn behavior_otherwise (b:Behavior, from, channel, lo, hi, to) effects(alloc)
+  _behavior_rule b from channel lo hi (-1) to 1
+
+fn behavior_below (b:Behavior, from, channel, slot, to) effects(alloc)
+  if slot < 0 || slot >= 65536; return 0; end
+  _behavior_rule b from channel (0-_BEHAVIOR_MAX-1) _BEHAVIOR_MAX slot to 1
 
 fn behavior_on (b:Behavior, from, channel, to) effects(alloc)
   return behavior_when b from channel (0-_BEHAVIOR_MAX-1) _BEHAVIOR_MAX to
@@ -99,39 +116,53 @@ fn behavior_reset (a:BehaviorActor) effects(write)
   a.payload = 0
   return 1
 
-fn behavior_actor (b:Behavior) -> BehaviorActor effects(alloc)
+fn behavior_seal (b:Behavior) effects(write)
   if b == 0; return 0; end
   if !b.sealed; b.sealed = 1; end
+  return 1
+
+fn behavior_actor (b:Behavior) -> BehaviorActor effects(alloc)
+  guard behavior_seal b
   a = alloc BehaviorActor
   a.machine = b
   behavior_reset a
   return a
 
-fn behavior_send (a:BehaviorActor, channel, payload) effects(write)
+fn behavior_send_with (a:BehaviorActor, channel, payload, values:Vec<i64>) effects(write)
   if a == 0 || a.machine == 0; return 0; end
+  required = a.machine.inputs
+  if required && (values == 0 || values.len < required); return 0; end
   node = a.machine.nodes[a.state]
   for r in node.rules
-    if r.channel == channel && payload >= r.lo && payload <= r.hi
-      a.state = r.target
-      a.elapsed = 0
-      a.payload = payload
-      return 1
-    end
+    if r.channel != channel || payload < r.lo || payload > r.hi; continue; end
+    if r.below >= 0 && payload >= values[r.below]; continue; end
+    a.state = r.target
+    a.elapsed = 0
+    a.payload = payload
+    return 1
   end
   return 0
+
+fn behavior_send (a:BehaviorActor, channel, payload) effects(write)
+  behavior_send_with a channel payload 0
+
+// Preflight a group of clocks. With a timer, either the sum stays below
+// its deadline or the first crossing leaves at most ticks to accumulate.
+fn behavior_can_step (a:BehaviorActor, ticks) effects(read)
+  if a == 0 || a.machine == 0 || ticks < 0; return 0; end
+  return ticks <= _BEHAVIOR_MAX-a.elapsed || a.machine.nodes[a.state].duration != 0
 
 // Subtract time to the boundary before adding anything to elapsed.
 // A timer has no side effects beyond state and clock changes, so whole
 // cycles return to the exact same state and position within that state.
 fn behavior_step (a:BehaviorActor, ticks) effects(write,trap)
-  if a == 0 || a.machine == 0 || ticks < 0; return 0; end
+  guard behavior_can_step a ticks
   state = a.state
   elapsed = a.elapsed
   while ticks > 0
     node = a.machine.nodes[state]
     if node.period && ticks >= node.period; ticks = ticks%node.period; end
     if !node.duration || ticks < node.duration-elapsed
-      if ticks > _BEHAVIOR_MAX-elapsed; return 0; end
       elapsed += ticks
       break
     end
@@ -142,6 +173,17 @@ fn behavior_step (a:BehaviorActor, ticks) effects(write,trap)
   a.state = state
   a.elapsed = elapsed
   return 1
+
+// The caller maps the state. Replay its age from zero so even a shorter
+// deadline is paid exactly once. Starting at zero cannot overflow elapsed.
+fn behavior_resume (a:BehaviorActor, b:Behavior, state) effects(write,trap)
+  if a == 0 || a.machine == 0 || b == 0 || state < 0 || state >= b.nodes.len; return 0; end
+  age = a.elapsed
+  behavior_seal b
+  a.machine = b
+  a.state = state
+  a.elapsed = 0
+  behavior_step a age
 
 test behavior_events_and_independent_actors
   b = behavior_create 3 0 5
@@ -295,4 +337,65 @@ test behavior_wide_time_and_overflow
   assert !(behavior_step idle (-1))
   assert_eq idle.elapsed _BEHAVIOR_MAX
   assert_eq idle.state 0
+end
+
+test behavior_ordered_guards_read_the_receivers_settings
+  b = behavior_create 4 0 3
+  assert !(behavior_below b 0 5 (-1) 2)
+  assert !(behavior_below b 0 5 65536 2)
+  assert !(behavior_otherwise b 0 5 2 1 1)
+  assert !(behavior_below b 0 (-1) 0 1)
+  assert_eq b.inputs 0
+  assert_eq b.count 0
+  assert behavior_when b 0 5 10 12 1
+  assert !(behavior_when b 0 5 12 14 3)
+  assert behavior_below b 0 5 1 2
+  assert !(behavior_on b 0 5 1)
+  assert behavior_otherwise b 0 5 0 50 3
+  a = behavior_actor b
+  other = behavior_actor b
+  assert behavior_step a 7
+  values = vec_new<i64>
+  vec_push values 100
+  assert !(behavior_send a 5 10)
+  assert !(behavior_send_with a 5 10 values)
+  assert_eq a.elapsed 7
+  vec_push values 20
+  assert behavior_send_with a 5 12 values
+  assert_eq a.state 1
+  assert behavior_send_with other 5 19 values
+  assert_eq other.state 2
+  assert_eq other.payload 19
+  assert behavior_reset a
+  assert behavior_send_with a 5 20 values
+  assert_eq a.state 3
+  values[1] = 0-_BEHAVIOR_MAX-1
+  assert behavior_reset other
+  assert !(behavior_send_with other 5 (0-_BEHAVIOR_MAX-1) values)
+  values[1] += 1
+  assert behavior_send_with other 5 (0-_BEHAVIOR_MAX-1) values
+  assert_eq other.state 2
+end
+
+test behavior_resume_honors_shorter_deadlines_without_replaying_events
+  first = behavior_create 1 0 1
+  assert behavior_on first 0 42 0
+  a = behavior_actor first
+  assert behavior_send a 42 99
+  assert behavior_step a _BEHAVIOR_MAX
+  next = behavior_create 3 0 3
+  assert behavior_after next 1 5 2
+  assert behavior_after next 2 3 1
+  assert !(behavior_resume a next 3)
+  assert_eq next.sealed 0
+  assert_eq a.machine first
+  assert_eq a.elapsed _BEHAVIOR_MAX
+  assert behavior_resume a next 1
+  assert_eq a.state 2
+  assert_eq a.elapsed 2
+  assert_eq a.payload 99
+  assert !(behavior_below next 1 0 0 1)
+  assert behavior_step a 1
+  assert_eq a.state 1
+  assert_eq a.elapsed 0
 end

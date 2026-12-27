@@ -1,0 +1,223 @@
+// One writer per model. A child accepts editions from its chosen parent.
+// No subscription list, recursive lookup or shared mutable behavior table.
+use UltraEngine/runtime/behavior
+
+const _MAX = 9223372036854775807
+
+// An edition identifies its publisher without exposing the writable model.
+// Choosing an existing origin on construction makes the chain acyclic.
+struct _Origin (parent:_Origin)
+
+struct Model
+  origin: _Origin
+  revision: i64
+  seen: i64
+  settings: Map<str, i64>
+  parts: Map<str, Rules>
+end
+
+struct Rules
+  initial: str
+  events: Map<str, _Event>
+  timers: Map<str, _Timer>
+end
+
+struct _Event
+  name: str
+  from: str
+  channel: i64
+  lo: i64
+  hi: i64
+  below: str
+  to: str
+end
+
+struct _Timer (ticks, to:str)
+
+fn Model.new (parent:Model) -> Model effects(alloc)
+  m = alloc Model
+  m.origin = alloc _Origin
+  if parent != 0; m.origin.parent = parent.origin; end
+  m.settings = map_new<str, i64>
+  m.parts = map_new<str, Rules>
+  return m
+
+fn Model.set (self, key:str, value) effects(alloc)
+  if !key.len; return 0; end
+  self.settings[key] = value
+  return 1
+
+fn _rules (m:Model, name:str, initial:str) -> Rules effects(alloc)
+  if !name.len; return 0; end
+  r = alloc Rules
+  r.initial = initial
+  r.events = map_new<str, _Event>
+  r.timers = map_new<str, _Timer>
+  m.parts[name] = r
+  return r
+
+// Replacing a part and extending one are deliberately different edits.
+fn Model.part (self, name:str, initial:str) -> Rules effects(alloc)
+  if !initial.len; return 0; end
+  _rules self name initial
+
+fn Model.extend (self, name:str) -> Rules effects(alloc)
+  if map_has self.parts name; return self.parts[name]; end
+  _rules self name ""
+
+fn _event (r:Rules, name:str, from:str, channel, lo, hi, below:str, to:str) effects(alloc)
+  if !name.len || !from.len || !to.len || lo > hi || channel < 0 || channel > 2147483647; return 0; end
+  for key, e in r.events
+    if key == name || e.from != from || e.channel != channel; continue; end
+    if lo <= e.hi && hi >= e.lo; return 0; end
+  end
+  e = alloc _Event
+  e.name = name
+  e.from = from
+  e.channel = channel
+  e.lo = lo
+  e.hi = hi
+  e.below = below
+  e.to = to
+  r.events[name] = e
+  return 1
+
+fn Rules.when (self, name:str, from:str, channel, lo, hi, to:str) effects(alloc)
+  _event self name from channel lo hi "" to
+
+fn Rules.below (self, name:str, from:str, channel, key:str, to:str) effects(alloc)
+  if !key.len; return 0; end
+  _event self name from channel (0-_MAX-1) _MAX key to
+
+fn Rules.after (self, from:str, ticks, to:str) effects(alloc)
+  if !from.len || !to.len || ticks <= 0; return 0; end
+  t = alloc _Timer
+  t.ticks = ticks
+  t.to = to
+  self.timers[from] = t
+  return 1
+
+// The declaration lists are for followers. Actors use only the numbered
+// table. A part inherited unchanged shares both representations.
+struct BehaviorPart
+  name: str
+  names: Vec<str>
+  states: Map<str, i64>
+  events: Vec<_Event>
+  timers: Map<str, _Timer>
+  table: Behavior
+end
+
+struct Edition
+  source: _Origin
+  revision: i64
+  slots: Map<str, i64>
+  defaults: Vec<i64>
+  index: Map<str, i64>
+  parts: Vec<BehaviorPart>
+end
+
+fn Edition.part (self, name:str) -> BehaviorPart effects(read)
+  if !(map_has self.index name); return 0; end
+  self.parts[self.index[name]]
+
+fn _state (p:BehaviorPart, name:str) effects(alloc)
+  if map_has p.states name; return 0; end
+  p.states[name] = p.names.len
+  vec_push p.names name
+  return 1
+
+fn _compile (name:str, r:Rules, base:BehaviorPart, slots:Map<str, i64>) -> BehaviorPart effects(alloc)
+  p = alloc BehaviorPart
+  p.name = name
+  p.names = vec_new<str>
+  p.states = map_new<str, i64>
+  p.events = vec_new<_Event>
+  p.timers = map_new<str, _Timer>
+  for key, e in r.events; vec_push p.events e; end
+  for from, t in r.timers; p.timers[from] = t; end
+  if r.initial.len
+    _state p r.initial
+  else
+    if base == 0; return 0; end
+    _state p base.names[0]
+    for e in base.events
+      if !(map_has r.events e.name); vec_push p.events e; end
+    end
+    for from, t in base.timers
+      if !(map_has r.timers from); p.timers[from] = t; end
+    end
+  end
+  for e in p.events
+    _state p e.from
+    _state p e.to
+  end
+  for from, t in p.timers
+    _state p from
+    _state p t.to
+  end
+  b = behavior_create p.names.len 0 (max 1 (p.events.len+p.timers.len))
+  if b == 0; return 0; end
+  for e in p.events
+    src = p.states[e.from]
+    dst = p.states[e.to]
+    if e.below.len
+      guard map_has slots e.below
+      guard behavior_below b src e.channel slots[e.below] dst
+    else
+      guard behavior_otherwise b src e.channel e.lo e.hi dst
+    end
+  end
+  for from, t in p.timers
+    guard behavior_after b p.states[from] t.ticks p.states[t.to]
+  end
+  behavior_seal b
+  p.table = b
+  return p
+
+fn Model.publish (self, parent:Edition) -> Edition effects(alloc)
+  if self.revision == _MAX; return 0; end
+  if parent == 0
+    if self.origin.parent != 0; return 0; end
+  elif self.origin.parent != parent.source || parent.revision < self.seen
+    return 0
+  end
+  plan = alloc Edition
+  plan.source = self.origin
+  plan.slots = map_new<str, i64>
+  plan.defaults = vec_new<i64>
+  plan.index = map_new<str, i64>
+  plan.parts = vec_new<BehaviorPart>
+  if parent != 0
+    for key, i in parent.slots; plan.slots[key] = i; end
+    for value in parent.defaults; vec_push plan.defaults value; end
+    for part in parent.parts
+      plan.index[part.name] = plan.parts.len
+      vec_push plan.parts part
+    end
+  end
+  // Preserve inherited slot numbers so a change to a default can reuse
+  // every table. Appending a new setting cannot move a parent's slots.
+  for key, value in self.settings
+    if map_has plan.slots key
+      plan.defaults[plan.slots[key]] = value
+    else
+      plan.slots[key] = plan.defaults.len
+      vec_push plan.defaults value
+    end
+  end
+  for name, rules in self.parts
+    old = plan.part name
+    part = _compile name rules old plan.slots
+    if part == 0; return 0; end
+    if old == 0
+      plan.index[name] = plan.parts.len
+      vec_push plan.parts part
+    else
+      plan.parts[plan.index[name]] = part
+    end
+  end
+  if parent != 0; self.seen = parent.revision; end
+  self.revision += 1
+  plan.revision = self.revision
+  return plan

@@ -1,0 +1,207 @@
+// A part can offer verbs with shared properties and render notices for
+// its wearer. The host supplies all callbacks as trusted Ultra functions.
+use std/bytes
+use std/utf8
+use std/json
+
+const AVATAR_TEXT = 1
+const AVATAR_INTEGER = 2
+const AVATAR_BOOLEAN = 3
+
+// A private verb stays private even on a shared part.
+const AVATAR_PRIVATE = 1
+const AVATAR_SHARED = 2
+
+// A part's audience is the wearer, the whole room, or one positive avatar ID.
+const AVATAR_SELF = -1
+const AVATAR_HERE = 0
+
+const AVATAR_PENDING = 0
+const AVATAR_OK = 1
+const AVATAR_REFUSED = 2
+const AVATAR_UNAVAILABLE = 3
+const AVATAR_INVALID = 4
+const AVATAR_BUSY = 5
+const AVATAR_BROKEN = 6
+
+struct AvatarField
+  name:bytes
+  kind:i64
+  optional:i64
+end
+
+struct AvatarVerb
+  name:bytes
+  help:bytes
+  access:i64
+  handler:i64
+  fields:Vec<AvatarField>
+end
+
+struct AvatarPart
+  name:bytes
+  verbs:Vec<AvatarVerb>
+  portable:i64
+  render:i64
+end
+
+// Only this private draft reaches a verb. No world, session or actor handle.
+// Use numbers for i64 values and strings for byte strings. Neither holds
+// pointers. Properties are local to this installation.
+struct AvatarTurn
+  player:i64
+  target:i64
+  room:i64
+  part:bytes
+  verb:bytes
+  args:JsonDoc
+  numbers:map
+  strings:map
+end
+
+struct AvatarDecision
+  status:i64
+  reply:bytes
+  notice:bytes
+  broadcast:i64
+end
+
+fn avatar_accept (reply:bytes) -> AvatarDecision effects(write,alloc)
+  d = alloc AvatarDecision
+  d.status = AVATAR_OK
+  d.reply = reply
+  return d
+
+fn avatar_refuse (reason:bytes) -> AvatarDecision effects(write,alloc)
+  d = avatar_accept reason
+  d.status = AVATAR_REFUSED
+  return d
+
+// Deliver a separate message to the receiving avatar. The reply always
+// goes only to the caller. No arguments or properties are echoed by default.
+fn avatar_tell (reply:bytes, message:bytes) -> AvatarDecision effects(write,alloc)
+  d = avatar_accept reply
+  d.notice = message
+  return d
+
+fn avatar_announce (reply:bytes, message:bytes) -> AvatarDecision effects(write,alloc)
+  d = avatar_tell reply message
+  d.broadcast = 1
+  return d
+
+fn avatar_copy (b:bytes) -> bytes effects(read,write,alloc)
+  if b == 0; return 0; end
+  out = bytes_new b.len
+  bytes_push out b
+  return out
+
+fn avatar_identifier (name:bytes) -> i64 effects(read)
+  if name == 0 || name.len < 1 || name.len > 32; return 0; end
+  for i in 0..name.len
+    c = name[i]
+    if (c < 'a' || c > 'z') && (i == 0 || (c != '_' && (c < '0' || c > '9')))
+      return 0
+    end
+  end
+  return 1
+
+fn avatar_part (name:bytes) -> AvatarPart effects(read,write,alloc)
+  if (avatar_identifier name) == 0; return 0; end
+  part = alloc AvatarPart
+  part.name = avatar_copy name
+  part.verbs = vec_new<AvatarVerb> 4
+  return part
+
+fn avatar_verb (part:AvatarPart, name:bytes, help:bytes, access:i64, handler:i64) -> AvatarVerb effects(read,write,alloc)
+  if part == 0 || handler == 0 || (avatar_identifier name) == 0; return 0; end
+  if access != AVATAR_PRIVATE && access != AVATAR_SHARED; return 0; end
+  if help == 0 || help.len == 0 || help.len > 512 || (utf8_is_valid help) == 0; return 0; end
+  for i in 0..part.verbs.len
+    other:AvatarVerb = part.verbs[i]
+    if (bytes_eq name other.name) != 0; return 0; end
+  end
+  v = alloc AvatarVerb
+  v.name = avatar_copy name
+  v.help = avatar_copy help
+  v.handler = handler
+  v.access = access
+  v.fields = vec_new<AvatarField> 2
+  vec_push part.verbs v
+  return v
+
+// Verbs and stable controls use one field declaration and one validator.
+fn avatar_declare (fields:Vec<AvatarField>, name:bytes, kind:i64, optional:i64) -> i64 effects(read,write,alloc)
+  if fields == 0 || (avatar_identifier name) == 0; return 0; end
+  if kind < AVATAR_TEXT || kind > AVATAR_BOOLEAN; return 0; end
+  for i in 0..fields.len
+    old:AvatarField = fields[i]
+    if (bytes_eq old.name name) != 0; return 0; end
+  end
+  f = alloc AvatarField
+  f.name = avatar_copy name
+  f.kind = kind
+  f.optional = optional
+  vec_push fields f
+  return 1
+
+fn avatar_field (v:AvatarVerb, name:bytes, kind:i64) -> i64 effects(read,write,alloc)
+  if v == 0; return 0; end
+  return avatar_declare v.fields name kind 0
+
+// An independent definition. A host can add verbs or change fields before
+// installing it on any object. Installations use the same snapshot.
+fn avatar_named (src:AvatarPart, name:bytes) -> AvatarPart effects(read,write,alloc)
+  if src == 0; return 0; end
+  copy = avatar_part name
+  if copy == 0; return 0; end
+  copy.portable = src.portable
+  copy.render = src.render
+  for i in 0..src.verbs.len
+    from:AvatarVerb = src.verbs[i]
+    v = avatar_verb copy from.name from.help from.access from.handler
+    if v == 0; return 0; end
+    for j in 0..from.fields.len
+      f:AvatarField = from.fields[j]
+      if (avatar_declare v.fields f.name f.kind f.optional) == 0; return 0; end
+    end
+  end
+  return copy
+
+fn avatar_integer_node (doc:JsonDoc, node:i64) -> i64 effects(read)
+  // Reject fractional, exponential and overflowing numbers, including
+  // ambiguous conversions to either valid sentinel.
+  return (json_as_i64 doc node 0) == (json_as_i64 doc node 1)
+
+fn avatar_arguments (fields:Vec<AvatarField>, input:bytes) -> JsonDoc effects(read,write,alloc)
+  if input == 0 || input.len > 8192 || (utf8_is_valid input) == 0; return 0; end
+  doc:JsonDoc = json_parse (bytes_as_ptr input) input.len
+  root = json_root doc
+  // Count distinct declared names present. No extras or duplicates.
+  if (json_kind doc root) != (JSON_OBJ); return 0; end
+  seen = 0
+  for i in 0..fields.len
+    f:AvatarField = fields[i]
+    node = json_get doc root (bytes_as_ptr f.name) f.name.len
+    if node < 0 && f.optional != 0; continue; end
+    seen += 1
+    kind = json_kind doc node
+    if f.kind == AVATAR_TEXT && kind == (JSON_STR); continue; end
+    if f.kind == AVATAR_BOOLEAN && kind == (JSON_BOOL); continue; end
+    if f.kind == AVATAR_INTEGER && (avatar_integer_node doc node) != 0; continue; end
+    return 0
+  end
+  if (json_len doc root) != seen; return 0; end
+  return doc
+
+fn avatar_text (turn:AvatarTurn, key) -> bytes effects(read,write,alloc)
+  doc = turn.args
+  out = bytes_new 32
+  node = json_get doc (json_root doc) key (str_len key)
+  if (json_as_str doc node out) == 0; return 0; end
+  return out
+
+fn avatar_number (turn:AvatarTurn, key) -> i64 effects(read,write,alloc)
+  doc = turn.args
+  node = json_get doc (json_root doc) key (str_len key)
+  if (json_kind doc node) == (JSON_BOOL); return json_as_bool doc node; end
+  return json_as_i64 doc node 0

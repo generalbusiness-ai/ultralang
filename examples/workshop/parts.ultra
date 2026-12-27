@@ -1,0 +1,150 @@
+use avatar/mcp
+
+fn _property (t:AvatarTurn, name) -> bytes effects(read,write,alloc)
+  n = str_len name
+  text = bytes_new 32
+  bytes_push text (map_get_ptr t.strings name n) (map_get_len t.strings name n)
+  return text
+
+// The public brief and the private responses belong to the wearer.
+// A copy of this part starts without either.
+fn _focus (t:AvatarTurn) -> AvatarDecision effects(read,write,alloc)
+  topic = avatar_text t "topic"
+  if (utf8_len topic) > 100; return avatar_refuse (fmt "Choose a shorter topic."); end
+  map_set t.strings "topic" topic
+  return avatar_accept (fmt "Brief updated.")
+
+fn _brief (t:AvatarTurn) -> AvatarDecision effects(read,write,alloc)
+  topic = _property t "topic"
+  if topic.len == 0; return avatar_accept (fmt "Closed to feedback."); end
+  return avatar_accept topic
+
+fn _respond (t:AvatarTurn) -> AvatarDecision effects(read,write,alloc)
+  topic = _property t "topic"
+  if topic.len == 0; return avatar_refuse (fmt "Closed to feedback."); end
+  note = avatar_text t "note"
+  if (utf8_len note) < 1 || (utf8_len note) > 320; return avatar_refuse (fmt "Send 1 to 320 characters."); end
+  author = t.player
+  map_set t.strings "last" (fmt "#{author} on {topic} — {note}")
+  return avatar_tell (fmt "Delivered privately.") note
+
+fn _latest (t:AvatarTurn) -> AvatarDecision effects(read,write,alloc)
+  if (map_has t.strings "last") == 0; return avatar_accept (fmt "No feedback yet."); end
+  return avatar_accept (_property t "last")
+
+struct Edition
+  revision:i64
+  line:bytes
+end
+
+fn workshop_edition (e:AvatarEvent) -> Edition effects(read,write,alloc)
+  if e.broadcast == 0 || (bytes_eq e.part (fmt "edition")) == 0 || (bytes_eq e.verb (fmt "compose")) == 0; return 0; end
+  doc:JsonDoc = json_parse (bytes_as_ptr e.message) e.message.len
+  root = json_root doc
+  edition = alloc Edition
+  edition.line = bytes_new 80
+  if (json_as_str doc (json_get doc root "line" 4) edition.line) == 0; return 0; end
+  edition.revision = json_as_i64 doc (json_get doc root "revision" 8) 0
+  if edition.revision <= 0; return 0; end
+  return edition
+
+// A critic reads the edition as a line of type. The original structured
+// notice remains available to Pica and to any client that needs it.
+fn _caption (e:AvatarEvent) -> bytes effects(read,write,alloc)
+  edition = workshop_edition e
+  if edition == 0; return 0; end
+  n = edition.revision
+  line = edition.line
+  return fmt "Edition {n} — {line}"
+
+fn feedback_part () -> AvatarPart effects(read,write,alloc)
+  part = avatar_part (fmt "feedback")
+  part.portable = 1
+  part.render = fn_ref _caption
+  avatar_verb part (fmt "brief") (fmt "What would this person like feedback on?") AVATAR_SHARED (fn_ref _brief)
+  respond = avatar_verb part (fmt "respond") (fmt "Send a private note about their brief.") AVATAR_SHARED (fn_ref _respond)
+  avatar_field respond (fmt "note") AVATAR_TEXT
+  focus = avatar_verb part (fmt "focus") (fmt "Set your brief. An empty topic closes submissions.") AVATAR_PRIVATE (fn_ref _focus)
+  avatar_field focus (fmt "topic") AVATAR_TEXT
+  avatar_verb part (fmt "latest") (fmt "Read your most recent private response.") AVATAR_PRIVATE (fn_ref _latest)
+  return part
+
+// A shared press. Visibility determines who can ask. The receiver still
+// checks the edition, author and witness against its own current properties.
+fn _status (t:AvatarTurn) -> AvatarDecision effects(read,write,alloc)
+  revision = map_get_i64 t.numbers "revision" 0
+  if revision == 0; return avatar_accept (fmt "Empty. Compose with base 0."); end
+  author = map_get_i64 t.numbers "author" 0
+  witness = map_get_i64 t.numbers "witness" 0
+  line = _property t "line"
+  if (map_get_i64 t.numbers "printed" 0) != 0
+    return avatar_accept (fmt "Edition {revision} by #{author} printed. {line}")
+  end
+  if witness == 0
+    return avatar_accept (fmt "Edition {revision} by #{author} awaits another reader. {line}")
+  end
+  return avatar_accept (fmt "Edition {revision} by #{author} approved by #{witness}. {line}")
+
+fn _compose (t:AvatarTurn) -> AvatarDecision effects(read,write,alloc)
+  if (avatar_number t "base") != (map_get_i64 t.numbers "revision" 0)
+    return avatar_refuse (fmt "Someone changed the type. Check status and try again.")
+  end
+  line = avatar_text t "line"
+  if (utf8_len line) < 1 || (utf8_len line) > 80
+    return avatar_refuse (fmt "Use 1 to 80 characters.")
+  end
+  for i in 0..line.len
+    if line[i] < 32; return avatar_refuse (fmt "Use one line without control characters."); end
+  end
+  revision = map_add_i64 t.numbers "revision" 1
+  map_set_i64 t.numbers "author" t.player
+  map_set_i64 t.numbers "printed" 0
+  map_set_i64 t.numbers "witness" 0
+  map_set t.strings "line" line
+  message = fmt "{{\"revision\":{revision},\"line\":"
+  avatar_quote message line
+  bytes_push_u8 message '}'
+  return avatar_announce (fmt "Edition {revision} set for proof.") message
+
+fn _current (t:AvatarTurn) -> i64 effects(read,write,alloc)
+  revision = avatar_number t "revision"
+  return revision > 0 && revision == (map_get_i64 t.numbers "revision" 0) && (map_get_i64 t.numbers "printed" 0) == 0
+
+fn _approve (t:AvatarTurn) -> AvatarDecision effects(read,write,alloc)
+  if (_current t) == 0; return avatar_refuse (fmt "That edition is no longer open."); end
+  if (map_get_i64 t.numbers "author" 0) == t.player; return avatar_refuse (fmt "Ask another reader."); end
+  if (map_get_i64 t.numbers "witness" 0) != 0; return avatar_refuse (fmt "Already approved."); end
+  map_set_i64 t.numbers "witness" t.player
+  revision = avatar_number t "revision"
+  return avatar_announce (fmt "Approved.") (fmt "Edition {revision} approved.")
+
+fn _pull (t:AvatarTurn) -> AvatarDecision effects(read,write,alloc)
+  if (_current t) == 0; return avatar_refuse (fmt "That edition is no longer open."); end
+  if (map_get_i64 t.numbers "author" 0) != t.player; return avatar_refuse (fmt "Only the author can print."); end
+  if (map_get_i64 t.numbers "witness" 0) == 0; return avatar_refuse (fmt "Waiting for a second reader."); end
+  map_set_i64 t.numbers "printed" 1
+  line = _property t "line"
+  return avatar_announce (fmt "Printed.") (fmt "Fresh off the press — {line}")
+
+fn press_part () -> AvatarPart effects(read,write,alloc)
+  part = avatar_part (fmt "edition")
+  avatar_verb part (fmt "status") (fmt "Inspect the current edition, author and approval.") AVATAR_SHARED (fn_ref _status)
+  compose = avatar_verb part (fmt "compose") (fmt "Replace the shared type using its current revision as base. Pica approves short lines automatically.") AVATAR_SHARED (fn_ref _compose)
+  avatar_field compose (fmt "base") AVATAR_INTEGER
+  avatar_field compose (fmt "line") AVATAR_TEXT
+  approve = avatar_verb part (fmt "approve") (fmt "Approve another author's current edition.") AVATAR_SHARED (fn_ref _approve)
+  avatar_field approve (fmt "revision") AVATAR_INTEGER
+  pull = avatar_verb part (fmt "pull") (fmt "Print your approved edition once.") AVATAR_SHARED (fn_ref _pull)
+  avatar_field pull (fmt "revision") AVATAR_INTEGER
+  return part
+
+fn _measure (t:AvatarTurn) -> AvatarDecision effects(read,write,alloc)
+  n = utf8_len (avatar_text t "line")
+  if n > 24; return avatar_accept (fmt "{n} Unicode scalars. Ask another reader to approve it."); end
+  return avatar_accept (fmt "{n} Unicode scalars. Within my 24-scalar limit.")
+
+fn ruler_part () -> AvatarPart effects(read,write,alloc)
+  part = avatar_part (fmt "ruler")
+  measure = avatar_verb part (fmt "measure") (fmt "Ask Pica whether a line meets its automatic proof limit.") AVATAR_SHARED (fn_ref _measure)
+  avatar_field measure (fmt "line") AVATAR_TEXT
+  return part

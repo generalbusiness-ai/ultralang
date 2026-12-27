@@ -1,0 +1,328 @@
+// One cooperative world. Each room, participant and fixture owns an
+// ActorSystem mailbox. Only the host holds the world and authenticates members.
+use actor/actor
+use ./verbs
+use ./scratch
+
+struct AvatarWorld
+  storage:Alloc
+  actors:ActorSystem
+  objects:Vec<AvatarObject>
+  depth:i64
+  env:vec
+end
+
+struct AvatarSession
+  world:AvatarWorld
+  me:i64
+end
+
+struct AvatarObject
+  id:i64
+  name:bytes
+  here:i64       // room ID, or this object’s own ID for the room itself
+  visit:i64
+  member:i64     // positive for a personal object, including while offline
+  controller:AvatarSession
+  serial:i64
+  parts:Vec<AvatarInstallation>
+  unused:Vec<AvatarScratch>
+  events:Vec<AvatarEvent>
+  next_event:i64
+  sequence:i64
+end
+
+struct AvatarInstallation
+  storage:AvatarScratch
+  drafts:AvatarScratch
+  learned:i64
+  part:AvatarPart
+  revision:i64
+  audience:i64
+  numbers:map
+  strings:map
+  destination:i64
+end
+
+struct AvatarEvent
+  sequence:i64
+  player:i64
+  target:i64
+  room:i64
+  part:bytes
+  verb:bytes
+  message:bytes
+  text:bytes
+  broadcast:i64
+end
+
+struct AvatarEvents
+  missed:i64
+  through:i64
+  items:Vec<AvatarEvent>
+end
+
+fn avatar_world (capacity:i64, depth:i64) -> AvatarWorld effects(read,write,alloc)
+  if capacity < 1 || depth < 1 || capacity > 65536 || depth > 4096; return 0; end
+  w = alloc AvatarWorld
+  // A zero allocator lets a growing vector use the current frame's arena.
+  // Bind world collections to their owner even with the default allocator.
+  w.storage = alloc_get
+  if w.storage == 0; w.storage = alloc_default; end
+  prev = alloc_set w.storage
+  defer alloc_set prev
+  w.actors = asys_new (fsched_new capacity) capacity
+  w.objects = vec_new<AvatarObject> 16
+  w.env = vec_new 5
+  w.depth = depth
+  return w
+
+// IDs are world-local, positive and never recycled. PID zero is a valid actor.
+fn avatar_object (w:AvatarWorld, id:i64) -> AvatarObject effects(read)
+  if w == 0 || id < 1 || id > w.objects.len; return 0; end
+  return w.objects[id - 1]
+
+fn _member (w:AvatarWorld, member:i64) -> AvatarObject effects(read)
+  if w == 0 || member <= 0; return 0; end
+  for i in 0..w.objects.len
+    obj:AvatarObject = w.objects[i]
+    if obj.member == member; return obj; end
+  end
+  return 0
+
+// One actor protocol for every object. Only a room anchors its own location.
+fn avatar_is_room (obj:AvatarObject) -> i64 effects(read)
+  return obj != 0 && obj.here == obj.id
+
+fn _create (w:AvatarWorld, name:bytes, here:i64, member:i64) -> i64 effects(read,write,alloc)
+  if w == 0 || name == 0 || name.len < 1 || name.len > 128 || (utf8_is_valid name) == 0; return 0; end
+  if here != 0 && (avatar_is_room (avatar_object w here)) == 0; return 0; end
+  prev = alloc_set w.storage
+  defer alloc_set prev
+  pid = asys_spawn w.actors 1 0 w.depth
+  if pid < 0; return 0; end
+  obj = alloc AvatarObject
+  obj.id = pid + 1
+  obj.name = avatar_copy name
+  obj.here = if here == 0 then obj.id else here end
+  obj.visit = 1
+  obj.member = member
+  obj.parts = vec_new<AvatarInstallation> 4
+  obj.unused = vec_new<AvatarScratch> 2
+  obj.events = vec_new<AvatarEvent> 4
+  vec_push w.objects obj
+  return obj.id
+
+fn avatar_room (w:AvatarWorld, name:bytes) -> i64 effects(read,write,alloc)
+  return _create w name 0 0
+
+fn avatar_thing (w:AvatarWorld, name:bytes, here:i64) -> i64 effects(read,write,alloc)
+  if here <= 0; return 0; end
+  return _create w name here 0
+
+fn avatar_join (w:AvatarWorld, member:i64, name:bytes, here:i64) -> i64 effects(read,write,alloc)
+  if here <= 0 || member <= 0 || (_member w member) != 0; return 0; end
+  return _create w name here member
+
+// Host only. Attaching a new controller retires the old one, including
+// requests it has queued but whose receivers have not yet acted.
+fn avatar_attach (w:AvatarWorld, member:i64) -> AvatarSession effects(read,write,alloc)
+  obj = _member w member
+  if obj == 0; return 0; end
+  prev = alloc_set w.storage
+  defer alloc_set prev
+  s = alloc AvatarSession
+  s.world = w
+  s.me = obj.id
+  obj.controller = s
+  return s
+
+fn avatar_player (s:AvatarSession) -> AvatarObject effects(read)
+  if s == 0; return 0; end
+  obj = avatar_object s.world s.me
+  if obj == 0 || obj.controller != s; return 0; end
+  return obj
+
+fn avatar_detach (s:AvatarSession) -> i64 effects(read,write)
+  obj = avatar_player s
+  if obj == 0; return 0; end
+  obj.controller = 0
+  return 1
+
+// A name identifies a part on this object. Verb names are local to the part.
+fn _install (obj:AvatarObject, src:AvatarPart, audience:i64, destination:i64) -> i64 effects(read,write,alloc)
+  if obj == 0 || src == 0 || (_part_index obj src.name) >= 0; return 0; end
+  if src.verbs.len == 0 && src.render == 0; return 0; end
+  // No menu, notice or queued request holds a reference into a part.
+  // Reuse its pages on replacement, but always assign a fresh revision.
+  storage:AvatarScratch = 0
+  if obj.unused.len > 0
+    storage = vec_pop obj.unused
+  else
+    storage = avatar_scratch 4096
+  end
+  prev = alloc_set (avatar_reuse storage)
+  defer alloc_set prev
+  part = avatar_named src src.name
+  if part == 0; vec_push obj.unused storage; return 0; end
+  item = alloc AvatarInstallation
+  item.storage = storage
+  obj.serial += 1
+  item.revision = obj.serial
+  item.drafts = avatar_scratch 4096
+  item.part = part
+  item.audience = audience
+  item.destination = destination
+  item.numbers = map_new
+  item.strings = map_new
+  vec_push obj.parts item
+  return 1
+
+// Fixtures belong to the world. Personal parts always start private.
+fn avatar_install (w:AvatarWorld, id:i64, part:AvatarPart) -> i64 effects(read,write,alloc)
+  obj = avatar_object w id
+  if obj == 0 || obj.member != 0 || part == 0 || part.verbs.len == 0; return 0; end
+  for i in 0..part.verbs.len
+    v:AvatarVerb = part.verbs[i]
+    if v.access != AVATAR_SHARED; return 0; end
+  end
+  prev = alloc_set w.storage
+  defer alloc_set prev
+  return _install obj part AVATAR_HERE 0
+
+fn avatar_wear (s:AvatarSession, part:AvatarPart) -> i64 effects(read,write,alloc)
+  me = avatar_player s
+  if me == 0; return 0; end
+  prev = alloc_set s.world.storage
+  defer alloc_set prev
+  return _install me part AVATAR_SELF 0
+
+fn _part_index (me:AvatarObject, name:bytes) -> i64 effects(read)
+  if me == 0 || name == 0; return -1; end
+  for i in 0..me.parts.len
+    item:AvatarInstallation = me.parts[i]
+    if (bytes_eq item.part.name name) != 0; return i; end
+  end
+  return -1
+
+fn avatar_share (s:AvatarSession, name:bytes, audience:i64) -> i64 effects(read,write)
+  me = avatar_player s
+  idx = _part_index me name
+  if idx < 0; return 0; end
+  if audience != AVATAR_SELF && audience != AVATAR_HERE
+    guest = avatar_object s.world audience
+    if guest == 0 || guest.member == 0 || guest.here != me.here || guest == me; return 0; end
+  end
+  item:AvatarInstallation = me.parts[idx]
+  if item.audience != audience
+    me.serial += 1
+    item.revision = me.serial
+    item.audience = audience
+  end
+  return 1
+
+fn avatar_remove (s:AvatarSession, name:bytes) -> i64 effects(read,write,alloc)
+  me = avatar_player s
+  idx = _part_index me name
+  if idx < 0; return 0; end
+  item:AvatarInstallation = me.parts[idx]
+  for i in (idx + 1)..me.parts.len
+    me.parts[i - 1] = me.parts[i]
+  end
+  vec_pop me.parts
+  vec_push me.unused item.storage
+  return 1
+
+// Only the world builder can link rooms. These verbs run on the room
+// actor and move the caller. A copied part can never create an exit.
+fn _walk (turn:AvatarTurn) -> AvatarDecision effects(read,write,alloc)
+  return avatar_accept (fmt "Arrived. Look again to see what is here.")
+
+fn avatar_exit (w:AvatarWorld, from:i64, to:i64, name:bytes) -> i64 effects(read,write,alloc)
+  a = avatar_object w from
+  b = avatar_object w to
+  if (avatar_is_room a) == 0 || (avatar_is_room b) == 0 || a == b; return 0; end
+  part = avatar_part name
+  label = b.name
+  if (avatar_verb part name (fmt "Go to {label}.") AVATAR_SHARED (fn_ref _walk)) == 0; return 0; end
+  prev = alloc_set w.storage
+  defer alloc_set prev
+  return _install a part AVATAR_HERE to
+
+fn _copy_event (e:AvatarEvent) -> AvatarEvent effects(read,write,alloc)
+  copy = alloc AvatarEvent
+  copy.sequence = e.sequence
+  copy.player = e.player
+  copy.target = e.target
+  copy.room = e.room
+  copy.part = avatar_copy e.part
+  copy.verb = avatar_copy e.verb
+  copy.message = avatar_copy e.message
+  copy.broadcast = e.broadcast
+  return copy
+
+// Freeze recipients at delivery. Local sequence numbers reveal no gaps
+// from other people's private traffic. Keep only the last depth notices.
+fn avatar_deliver (w:AvatarWorld, e:AvatarEvent) -> i64 effects(read,write,alloc)
+  prev = alloc_set w.storage
+  defer alloc_set prev
+  for i in 0..w.objects.len
+    obj:AvatarObject = w.objects[i]
+    if obj.member == 0 || obj.here != e.room; continue; end
+    if e.broadcast == 0 && obj.id != e.target; continue; end
+    slot = obj.next_event
+    obj.next_event += 1
+    if obj.next_event == w.depth; obj.next_event = 0; end
+    obj.sequence += 1
+    if slot == obj.events.len
+      vec_push obj.events (_copy_event e)
+    else
+      old:AvatarEvent = obj.events[slot]
+      old.player = e.player
+      old.target = e.target
+      old.room = e.room
+      old.broadcast = e.broadcast
+      bytes_clear old.part
+      bytes_push old.part e.part
+      bytes_clear old.verb
+      bytes_push old.verb e.verb
+      bytes_clear old.message
+      bytes_push old.message e.message
+    end
+    saved:AvatarEvent = obj.events[slot]
+    saved.sequence = obj.sequence
+  end
+  return 1
+
+// The recipient's current parts render a detached copy in wearing order.
+// A part can change text, never the original message or who sent it.
+fn _read (me:AvatarObject, item:AvatarEvent) -> AvatarEvent effects(read,write,alloc)
+  seen = _copy_event item
+  seen.text = seen.message
+  for i in 0..me.parts.len
+    worn:AvatarInstallation = me.parts[i]
+    if worn.part.render == 0; continue; end
+    input = _copy_event item
+    input.text = avatar_copy seen.text
+    next:bytes = call_ind worn.part.render input
+    if next != 0 && (utf8_is_valid next) != 0; seen.text = next; end
+  end
+  return seen
+
+fn avatar_events (s:AvatarSession, after:i64) -> AvatarEvents effects(read,write,alloc)
+  me = avatar_player s
+  if me == 0 || after < 0 || after > me.sequence; return 0; end
+  page = alloc AvatarEvents
+  page.items = vec_new<AvatarEvent> 4
+  page.through = me.sequence
+  first = max after (me.sequence - me.events.len)
+  page.missed = first - after
+  slot = me.next_event - (me.sequence - first)
+  if slot < 0; slot += s.world.depth; end
+  for i in first..(me.sequence)
+    item:AvatarEvent = me.events[slot]
+    vec_push page.items (_read me item)
+    slot += 1
+    if slot == s.world.depth; slot = 0; end
+  end
+  return page

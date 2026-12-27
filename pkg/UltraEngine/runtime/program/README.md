@@ -39,7 +39,7 @@ One role owns each property across all its states. A state without a curve sampl
 - `program_play p input_capacity` evaluates frame zero. Each capacity is 1–4096. Read `t.doc` to render. Keep edits on a separate document.
 - `take_input t channel payload` appends at the current frame and immediately refreshes the pose. Ignored inputs are preserved. Existing future events survive an earlier insertion.
 - `take_seek t frame` reconstructs state on rewind. `take_reset t` discards inputs. Both leave authored cues intact.
-- `take_write t` returns owned bytes. `take_read t data` checks the whole recording before replacing history. Use the same program and settings for an exact performance. Version 1 records the duration, cursor and inputs only. See [the format](record.ultra).
+- `take_write t` returns owned bytes. `take_read t data` checks the whole recording before replacing history. Use the same program and settings for an exact performance. Version 1 records the duration, cursor and inputs only. A role cannot depend on per-creature settings. Both `program_role` and `program_play` reject a table with a setting guard, including a guard added after registration. See [the format](record.ultra).
 - `take_bake t` creates an editable document. Bound objects receive one key per frame. Untouched objects keep their sparse keys. `film_take script name t trim length` inserts that scene into a [film](../../film/). Use a unique relative .uestudio filename per performance.
 
 A failed action returns zero. After changing the source make a new program and reload a compatible take. A destructive change to the working document invalidates playback.

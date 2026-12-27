@@ -1,0 +1,114 @@
+// The small stable vocabulary of an MCP client. The rest of its interface
+// comes from the same AvatarView as a terminal or a graphical projection.
+use ./view
+
+fn _fields (name:bytes) -> Vec<AvatarField> effects(read,write,alloc)
+  fields = vec_new<AvatarField> 2
+  if (bytes_eq name (fmt "avatar_look")) != 0; return fields; end
+  if (bytes_eq name (fmt "avatar_events")) != 0
+    avatar_declare fields (fmt "after") AVATAR_INTEGER 0
+    return fields
+  end
+  if (bytes_eq name (fmt "avatar_learn")) != 0 || (bytes_eq name (fmt "avatar_share")) != 0 || (bytes_eq name (fmt "avatar_forget")) != 0
+    avatar_declare fields (fmt "action") AVATAR_TEXT 0
+    if (bytes_eq name (fmt "avatar_learn")) != 0
+      avatar_declare fields (fmt "name") AVATAR_TEXT 1
+    elif (bytes_eq name (fmt "avatar_share")) != 0
+      avatar_declare fields (fmt "audience") AVATAR_INTEGER 0
+    elif (bytes_eq name (fmt "avatar_forget")) != 0
+      avatar_declare fields (fmt "confirm") AVATAR_BOOLEAN 0
+    end
+    return fields
+  end
+  return 0
+
+fn _tool (out:bytes, name:bytes, help:bytes, fields:Vec<AvatarField>) effects(read,write,alloc)
+  if out.len > 1; bytes_push_u8 out ','; end
+  bytes_push out "{\"name\":"
+  avatar_quote out name
+  bytes_push out ",\"description\":"
+  avatar_quote out help
+  bytes_push out ",\"inputSchema\":"
+  avatar_schema out fields
+  bytes_push_u8 out '}'
+  return 1
+
+fn _control (out:bytes, name:bytes, help:bytes) effects(read,write,alloc)
+  return _tool out name help (_fields name)
+
+fn avatar_mcp_tools (view:AvatarView) -> bytes effects(read,write,alloc)
+  if view == 0; return 0; end
+  out = bytes_new 1024
+  bytes_push_u8 out '['
+  _control out (fmt "avatar_look") (fmt "See your avatar, neighbors and available actions here. Use current action keys as tool names.")
+  _control out (fmt "avatar_events") (fmt "Read your notices after a local sequence number. Start at 0, then pass the previous through. A positive missed count signals lost history.")
+  _control out (fmt "avatar_learn") (fmt "Make a private copy with empty properties. Give it a fresh name to use the same part twice. Use 1–32 lowercase letters, digits or underscores, starting with a letter.")
+  _control out (fmt "avatar_share") (fmt "Change all shareable verbs in one of your parts. Pass your own shareable action key. Audience is -1 for self, 0 for anyone here, or one nearby avatar ID. The choice travels with you.")
+  _control out (fmt "avatar_forget") (fmt "Delete one learned part and its properties. Pass your own current learned action key and confirm true. Delivered notices remain.")
+  for i in 0..view.actions.len
+    a:AvatarAction = view.actions[i]
+    target = a.target
+    label = a.label
+    help = a.help
+    part = a.part
+    _tool out a.key (fmt "{label} (#{target}), {part}. {help}") a.fields
+  end
+  bytes_push_u8 out ']'
+  return out
+
+struct AvatarToolResult
+  status:i64
+  text:bytes
+  structured:i64
+end
+
+fn _report (status:i64, text:bytes, structured:i64) -> AvatarToolResult effects(write,alloc)
+  r = alloc AvatarToolResult
+  r.status = status
+  r.text = text
+  r.structured = structured
+  return r
+
+fn avatar_mcp_invoke (s:AvatarSession, name:bytes, input:bytes) -> AvatarToolResult effects(read,write,alloc)
+  if (avatar_player s) == 0 || name == 0; return 0; end
+  fields = _fields name
+  if fields == 0
+    ticket = avatar_call s name input
+    return _report ticket.status ticket.reply 0
+  end
+  doc = avatar_arguments fields input
+  if doc == 0; return _report AVATAR_INVALID (fmt "Supply exactly the declared fields and types.") 0; end
+  root = json_root doc
+  if (bytes_eq name (fmt "avatar_look")) != 0
+    return _report AVATAR_OK (avatar_view_json (avatar_look s)) 1
+  end
+  if (bytes_eq name (fmt "avatar_events")) != 0
+    page = avatar_events s (json_as_i64 doc (json_get doc root "after" 5) -1)
+    if page == 0; return _report AVATAR_INVALID (fmt "Unknown cursor. Start at 0.") 0; end
+    return _report AVATAR_OK (avatar_events_json page) 1
+  end
+  key = bytes_new 64
+  json_as_str doc (json_get doc root "action" 6) key
+  if (bytes_eq name (fmt "avatar_learn")) != 0
+    local_name:bytes = 0
+    slot = json_get doc root "name" 4
+    if slot >= 0
+      local_name = bytes_new 32
+      json_as_str doc slot local_name
+    end
+    if (avatar_learn_as s key local_name) == 0
+      return _report AVATAR_REFUSED (fmt "Cannot copy this action. Check visibility, portability and part names.") 0
+    end
+    return _report AVATAR_OK (fmt "Learned privately. Look again for your own actions.") 0
+  end
+  if (bytes_eq name (fmt "avatar_forget")) != 0
+    if (json_as_bool doc (json_get doc root "confirm" 7)) != 1 || (avatar_forget s key) == 0
+      return _report AVATAR_REFUSED (fmt "Choose a current learned action and confirm deletion.") 0
+    end
+    return _report AVATAR_OK (fmt "Forgot the part. Delivered notices remain.") 0
+  end
+  audience = json_as_i64 doc (json_get doc root "audience" 8) -2
+  if (avatar_share_action s key audience) == 0
+    return _report AVATAR_REFUSED (fmt "Choose your own shareable action and a valid audience.") 0
+  end
+  return _report AVATAR_OK (fmt "Audience set. Look again for current actions.") 0

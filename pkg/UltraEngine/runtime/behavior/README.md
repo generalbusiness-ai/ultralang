@@ -37,11 +37,36 @@ fn main () effects(alloc,trap)
 | `behavior_after b from ticks to` | Leave the state after this many positive ticks. |
 | `behavior_actor b` | Seal the definition and create an independent actor at the initial state. |
 
-Channel IDs range from 0 to 2147483647. Within one state, ranges for the same channel must be disjoint and at most one timer may run. Registering a rule returns 1 on success. A rejected rule returns 0 and consumes no capacity. Constructors return 0 for invalid arguments. Build the first actor before sharing the definition. Additional actors read the same sealed rules. Treat the definition and actor fields as read-only outside this API.
+Channel IDs range from 0 to 2147483647. For `behavior_on` and `behavior_when`, ranges in one state on the same channel must be disjoint. At most one timer may run in each state. Registering a rule returns 1 on success. A rejected rule returns 0 and consumes no capacity. Constructors return 0 for invalid arguments. Build the first actor before sharing the definition. Additional actors read the same sealed rules. Treat the definition and actor fields as read-only outside this API.
+
+## Generate alternatives from a model
+
+[Creature models](../prototype/) resolve names and overrides before
+building the table. Two operations let a generator append alternatives
+in order. The first matching rule wins.
+
+- `behavior_otherwise b from channel lo hi to` appends an inclusive range.
+- `behavior_below b from channel slot to` compares the payload with a
+  setting at a zero-based slot from 0 through 65535. Equality falls
+  through to the next alternative.
+
+Call `behavior_send_with a channel payload values` with a `Vec<i64>` of
+settings. A table that reads any settings requires the vector to cover
+all its slots, even for an event that could take an earlier branch.
+Missing inputs reject the event without changing the actor. Ordinary
+`behavior_send` supplies no settings.
+
+`behavior_seal b` freezes a table before publication. The first actor
+also seals it. To move a live actor to another table, map the state in
+your application and call `behavior_resume a b state`. This keeps the
+last payload and advances the new state by the actor's age. A deadline
+that has already passed takes effect immediately. An invalid state
+leaves the actor and the proposed table alone.
 
 ## Run the actor
 
 - `behavior_send a channel payload` returns 1 when a rule matches. It stores the payload and resets elapsed time, including on a transition back into the same state. Unmatched events return 0 and leave the actor unchanged.
+- `behavior_can_step a ticks` checks a step without writing. Use it to check a group before advancing any actor.
 - `behavior_step a ticks` advances by a nonnegative integer. A timer fires exactly at its deadline. Surplus time enters the destination state, which may itself have a timer. Timers preserve the last accepted payload. A negative step or an unrepresentable elapsed time returns 0 and leaves the actor unchanged.
 - `behavior_reset a` restores the initial state and clears elapsed time and payload. To scrub backwards, reset and replay the same inputs in the same order.
 

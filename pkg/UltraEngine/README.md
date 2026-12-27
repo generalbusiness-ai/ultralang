@@ -34,6 +34,7 @@ Build a fixed-step game or sample a short film at a specific frame. Ultra handle
 | --- | --- |
 | Reuse geometry and draw many instances | [Device meshes, materials and shadows](render/device/) |
 | Build cylinders and tori | [Surface generation](render/mesh/#turn-a-profile-around-the-y-axis) |
+| Inherit named rules and settings across creatures | [Creature models](runtime/prototype/) |
 | Instance a saved subtree | [Prefabs](world/prefab/) |
 | Reverse edits and restore a pose | [Editor commands](runtime/editor/) |
 | Blend two clips and deform an actor | [Skeleton](animation/skeleton/) and [mesh skinning](runtime/play/skin/) |

@@ -1,0 +1,85 @@
+use ./pack
+use avatar/mcp
+
+// The visitor gets an invitation to ask the keeper. Only the keeper can
+// write its report. A verb sees a private draft, never a pointer to a wolf.
+struct Watch (keeper:AvatarSession, visitor:AvatarSession, pack:Pack, cursor)
+
+fn _request (t:AvatarTurn) -> AvatarDecision effects(alloc)
+  value = avatar_number t "value"
+  if value < 0 || value > 100; return avatar_refuse (fmt "Choose a value from 0 to 100."); end
+  return avatar_tell (fmt "Sent to the keeper. Ask for the report.") (fmt "{value}")
+
+fn _record (t:AvatarTurn) -> AvatarDecision effects(alloc)
+  map_set t.strings "latest" (avatar_text t "text")
+  avatar_accept (fmt "Recorded.")
+
+fn _report (t:AvatarTurn) -> AvatarDecision effects(alloc)
+  line = bytes_new
+  bytes_push line (map_get_ptr t.strings "latest" 6) (map_get_len t.strings "latest" 6)
+  avatar_accept line
+
+fn _observatory () -> AvatarPart effects(alloc)
+  p = avatar_part (fmt "pack")
+  avatar_verb p (fmt "report") (fmt "See both wolves and their next steps.") AVATAR_SHARED (fn_ref _report)
+  v = avatar_verb p (fmt "health") (fmt "Report the same health reading for both wolves.") AVATAR_SHARED (fn_ref _request)
+  avatar_field v (fmt "value") AVATAR_INTEGER
+  v = avatar_verb p (fmt "distance") (fmt "Report a stranger at this distance.") AVATAR_SHARED (fn_ref _request)
+  avatar_field v (fmt "value") AVATAR_INTEGER
+  v = avatar_verb p (fmt "wait") (fmt "Advance both wolves by this many ticks.") AVATAR_SHARED (fn_ref _request)
+  avatar_field v (fmt "value") AVATAR_INTEGER
+  avatar_verb p (fmt "shorten") (fmt "Change the wolf model's recovery from eight ticks to three.") AVATAR_SHARED (fn_ref _request)
+  avatar_verb p (fmt "feed") (fmt "Offer Ash one of her rations.") AVATAR_SHARED (fn_ref _request)
+  v = avatar_verb p (fmt "record") (fmt "Replace the report.") AVATAR_PRIVATE (fn_ref _record)
+  avatar_field v (fmt "text") AVATAR_TEXT
+  return p
+
+fn _save (w:Watch) effects(alloc,trap)
+  k = w.keeper
+  action = avatar_find (avatar_look k) k.me (fmt "record")
+  if action == 0; return 0; end
+  args = fmt "{{\"text\":"
+  avatar_quote args w.pack.report
+  bytes_push_u8 args '}'
+  ticket = avatar_call k action.key args
+  return ticket != 0 && ticket.status == AVATAR_OK
+
+fn Watch.new () -> Watch effects(alloc,trap)
+  world = avatar_world 4 8
+  place = avatar_room world (fmt "The lookout")
+  avatar_join world 1 (fmt "Keeper") place
+  visitor = avatar_join world 2 (fmt "Scout") place
+  w = alloc Watch
+  w.keeper = avatar_attach world 1
+  w.visitor = avatar_attach world 2
+  w.pack = Pack.new
+  if w.pack == 0; return 0; end
+  guard avatar_wear w.keeper _observatory
+  guard avatar_share w.keeper (fmt "pack") visitor
+  guard _save w
+  return w
+
+// The stdio loop pumps the keeper once per frame. Only the single edit
+// needs storage beyond the frame. The world copies the report itself.
+fn keeper_turn (w:Watch) effects(alloc,trap)
+  page = avatar_events w.keeper w.cursor
+  if page == 0 || page.missed; return 0; end
+  w.cursor = page.through
+  for e in page.items
+    if e.target != w.keeper.me || e.player != w.visitor.me || e.broadcast || e.part != "pack"; continue; end
+    value = parse_i64 e.message
+    match e.verb
+      "health" => w.pack.send HEALTH value
+      "distance" => w.pack.send DISTANCE value
+      "wait" => w.pack.advance value
+      "feed" => w.pack.ash.eat
+      "shorten" =>
+        old = alloc_set w.keeper.world.storage
+        done = w.pack.shorten
+        alloc_set old
+        if !done; return 0; end
+      _ => continue
+    end
+    guard _save w
+  end
+  return 1

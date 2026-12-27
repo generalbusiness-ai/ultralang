@@ -1,0 +1,525 @@
+use ./lib
+
+fn _mark (t:AvatarTurn) -> AvatarDecision effects(read,write,alloc)
+  note = avatar_text t "note"
+  n = map_add_i64 t.numbers "total" 1
+  map_set t.strings "last" note
+  if note.len == 0; return avatar_refuse (fmt "Empty note"); end
+  // A callback can scribble on its draft but cannot forge the sender.
+  t.player = 555
+  return avatar_tell (fmt "Left note {n}") note
+
+fn _last (t:AvatarTurn) -> AvatarDecision effects(read,write,alloc)
+  if (map_has t.strings "last") == 0; return avatar_accept (fmt "No notes"); end
+  out = bytes_new 32
+  bytes_push out (map_get_ptr t.strings "last") (map_get_len t.strings "last")
+  return avatar_accept out
+
+fn _notes () -> AvatarPart effects(read,write,alloc)
+  part = avatar_part (fmt "notes")
+  part.portable = 1
+  leave = avatar_verb part (fmt "leave") (fmt "Leave me a note") AVATAR_SHARED (fn_ref _mark)
+  avatar_field leave (fmt "note") AVATAR_TEXT
+  avatar_verb part (fmt "read") (fmt "Read your latest note") AVATAR_PRIVATE (fn_ref _last)
+  return part
+
+fn _say (t:AvatarTurn) -> AvatarDecision effects(read,write,alloc)
+  return avatar_announce (fmt "OK") (avatar_text t "line")
+
+fn _no_args () -> bytes effects(read,write,alloc)
+  return fmt "{{}}"
+
+struct _Party
+  w:AvatarWorld
+  a:AvatarSession
+  b:AvatarSession
+  c:AvatarSession
+  hall:i64
+  desk:i64
+end
+
+fn _party () -> _Party effects(read,write,alloc)
+  p = alloc _Party
+  w = avatar_world 5 2
+  p.w = w
+  p.hall = avatar_room w (fmt "Hall")
+  p.desk = avatar_room w (fmt "Office")
+  avatar_exit w p.hall p.desk (fmt "east")
+  avatar_exit w p.desk p.hall (fmt "west")
+  avatar_join w 33 (fmt "Ali") p.hall
+  avatar_join w 44 (fmt "Bob") p.hall
+  avatar_join w 55 (fmt "Cy") p.hall
+  p.a = avatar_attach w 33
+  p.b = avatar_attach w 44
+  p.c = avatar_attach w 55
+  avatar_wear p.a (_notes)
+  return p
+
+fn _do (s:AvatarSession, id:i64, name:bytes, args:bytes) -> AvatarTicket effects(read,write,alloc,trap)
+  a = avatar_find (avatar_look s) id name
+  if a == 0; return 0; end
+  return avatar_call s a.key args
+
+test avatar_personal_part_is_private_and_learned_without_properties
+  p = _party
+  a = p.a.me
+  assert_eq (avatar_find (avatar_look p.b) a (fmt "leave")) 0
+  assert_eq (avatar_share p.a (fmt "notes") p.b.me) 1
+  view = avatar_look p.b
+  assert_eq (avatar_find view a (fmt "read")) 0
+  assert_eq (avatar_find (avatar_look p.c) a (fmt "leave")) 0
+  action = avatar_find view a (fmt "leave")
+  assert_ne action 0
+  assert_eq action.learnable 1
+  assert_eq (avatar_learn p.c action.key) 0
+  bad = avatar_call p.c action.key (fmt "{{\"note\":\"hmm\"}}")
+  assert_eq bad.status AVATAR_UNAVAILABLE
+  t = avatar_call p.b action.key (fmt "{{\"note\":\"red\"}}")
+  assert_eq t.status AVATAR_OK
+  assert (bytes_eq t.reply (fmt "Left note 1"))
+  assert_eq (avatar_learn p.b action.key) 1
+  assert_eq (avatar_learn p.b action.key) 0
+  copy = _do p.b p.b.me (fmt "read") (_no_args)
+  assert (bytes_eq copy.reply (fmt "No notes"))
+  assert_eq (avatar_find (avatar_look p.a) p.b.me (fmt "leave")) 0
+  orig = _do p.a a (fmt "read") (_no_args)
+  assert (bytes_eq orig.reply (fmt "red"))
+  events = avatar_events p.a 0
+  assert_eq events.items.len 1
+  e:AvatarEvent = events.items[0]
+  assert_eq e.player p.b.me
+  assert_eq e.target a
+  assert (bytes_eq e.message (fmt "red"))
+  other = avatar_events p.c 0
+  assert_eq other.through 0
+end
+
+test avatar_copies_input_and_rolls_back_refused_turns
+  p = _party
+  assert_eq (avatar_share p.a (fmt "notes") AVATAR_HERE) 1
+  action = avatar_find (avatar_look p.b) p.a.me (fmt "leave")
+  body = fmt "{{\"note\":\"one\"}}"
+  pending = avatar_send p.b action.key body
+  assert_eq pending.status AVATAR_PENDING
+  bytes_clear body
+  bytes_clear action.key
+  assert_eq (avatar_step p.w) 1
+  assert_eq pending.status AVATAR_OK
+  assert_eq (avatar_step p.w) 0
+  t = _do p.b p.a.me (fmt "leave") (fmt "{{\"note\":\"\"}}")
+  assert_eq t.status AVATAR_REFUSED
+  read = _do p.a p.a.me (fmt "read") (_no_args)
+  assert (bytes_eq read.reply (fmt "one"))
+  page = avatar_events p.a 0
+  assert_eq page.through 1
+  second = _do p.c p.a.me (fmt "leave") (fmt "{{\"note\":\"two\"}}")
+  assert (bytes_eq second.reply (fmt "Left note 2"))
+end
+
+test avatar_rechecks_audience_even_after_regrant_or_reinstallation
+  p = _party
+  name = fmt "notes"
+  assert_eq (avatar_share p.a name AVATAR_HERE) 1
+  a = avatar_find (avatar_look p.b) p.a.me (fmt "leave")
+  t = avatar_send p.b a.key (fmt "{{\"note\":\"old\"}}")
+  assert_eq (avatar_share p.a name AVATAR_SELF) 1
+  assert_eq (avatar_share p.a name AVATAR_HERE) 1
+  assert_eq (avatar_step p.w) 1
+  assert_eq t.status AVATAR_UNAVAILABLE
+  next = avatar_find (avatar_look p.b) p.a.me (fmt "leave")
+  assert_eq (bytes_eq next.key a.key) 0
+  assert_eq (avatar_remove p.b name) 0
+  assert_eq (avatar_remove p.a name) 1
+  assert_eq (avatar_wear p.a (_notes)) 1
+  assert_eq (avatar_share p.a name AVATAR_HERE) 1
+  stale = avatar_call p.b next.key (fmt "{{\"note\":\"lost\"}}")
+  assert_eq stale.status AVATAR_UNAVAILABLE
+  page = avatar_events p.a 0
+  assert_eq page.through 0
+end
+
+test avatar_actor_backpressure_and_controller_handoff
+  p = _party
+  avatar_share p.a (fmt "notes") AVATAR_HERE
+  a = avatar_find (avatar_look p.b) p.a.me (fmt "leave")
+  first = avatar_send p.b a.key (fmt "{{\"note\":\"1\"}}")
+  second = avatar_send p.c a.key (fmt "{{\"note\":\"2\"}}")
+  overflow = avatar_send p.c a.key (fmt "{{\"note\":\"3\"}}")
+  assert_eq overflow.status AVATAR_BUSY
+  other = avatar_attach p.w 44
+  assert_eq other.me p.b.me
+  assert_eq (avatar_look p.b) 0
+  assert_eq (avatar_detach p.b) 0
+  assert_eq (avatar_step p.w) 1
+  assert_eq first.status AVATAR_UNAVAILABLE
+  assert_eq second.status AVATAR_PENDING
+  assert_eq (avatar_detach p.a) 1
+  assert_eq (avatar_step p.w) 1
+  assert_eq second.status AVATAR_OK
+  again = avatar_attach p.w 33
+  read = _do again again.me (fmt "read") (_no_args)
+  assert (bytes_eq read.reply (fmt "2"))
+  assert_eq (asys_live_count p.w.actors) 5
+  assert_eq (asys_dead_letters p.w.actors) 1
+end
+
+test avatar_movement_fences_both_ends_and_carries_personal_verbs
+  p = _party
+  avatar_share p.a (fmt "notes") AVATAR_HERE
+  a = avatar_find (avatar_look p.b) p.a.me (fmt "leave")
+  // First ready receiver is the Hall. It moves Ali before her mailbox runs.
+  east = avatar_find (avatar_look p.a) p.hall (fmt "east")
+  move = avatar_send p.a east.key (_no_args)
+  msg = avatar_send p.b a.key (fmt "{{\"note\":\"too late\"}}")
+  assert_eq (avatar_step p.w) 1
+  assert_eq move.status AVATAR_OK
+  assert_eq (avatar_step p.w) 1
+  assert_eq msg.status AVATAR_UNAVAILABLE
+  there = avatar_look p.a
+  assert_eq there.here p.desk
+  assert_ne (avatar_find there p.a.me (fmt "read")) 0
+  assert_eq (avatar_find (avatar_look p.b) p.a.me (fmt "leave")) 0
+  back = _do p.a p.desk (fmt "west") (_no_args)
+  assert_eq back.status AVATAR_OK
+  old = avatar_call p.b a.key (fmt "{{\"note\":\"old\"}}")
+  assert_eq old.status AVATAR_UNAVAILABLE
+  old_exit = avatar_call p.a east.key (_no_args)
+  assert_eq old_exit.status AVATAR_UNAVAILABLE
+end
+
+test avatar_arguments_are_exact_named_fields
+  part = avatar_part (fmt "bell")
+  assert_eq (avatar_verb part (fmt "Bad name") (fmt "Bad") AVATAR_SHARED (fn_ref _say)) 0
+  v = avatar_verb part (fmt "ring") (fmt "Ring") AVATAR_SHARED (fn_ref _say)
+  assert_ne v 0
+  assert_eq (avatar_verb part (fmt "ring") (fmt "Other") AVATAR_PRIVATE (fn_ref _mark)) 0
+  assert_eq (avatar_field v (fmt "line") AVATAR_TEXT) 1
+  assert_eq (avatar_field v (fmt "line") AVATAR_INTEGER) 0
+  assert_eq (avatar_field v (fmt "number") AVATAR_INTEGER) 1
+  assert_eq (avatar_field v (fmt "loud") AVATAR_BOOLEAN) 1
+  assert_eq (avatar_arguments v.fields (_no_args)) 0
+  assert_eq (avatar_arguments v.fields (fmt "{{\"line\":\"yes\",\"number\":2,\"loud\":1}}")) 0
+  assert_eq (avatar_arguments v.fields (fmt "{{\"line\":\"yes\",\"number\":2.5,\"loud\":true}}")) 0
+  assert_eq (avatar_arguments v.fields (fmt "{{\"line\":\"yes\",\"number\":9223372036854775808,\"loud\":true}}")) 0
+  assert_eq (avatar_arguments v.fields (fmt "{{\"line\":\"yes\",\"line\":\"no\",\"loud\":true}}")) 0
+  t = alloc AvatarTurn
+  t.args = avatar_arguments v.fields (fmt "{{\"number\":-42,\"loud\":false,\"line\":\"\\u00e9\"}}")
+  assert_ne t.args 0
+  assert (bytes_eq (avatar_text t "line") (fmt "é"))
+  assert_eq (avatar_number t "number") -42
+  assert_eq (avatar_number t "loud") 0
+end
+
+test avatar_room_notices_are_recipient_local_bounded_and_detached
+  p = _party
+  part = avatar_part (fmt "bell")
+  v = avatar_verb part (fmt "ring") (fmt "Ring") AVATAR_SHARED (fn_ref _say)
+  avatar_field v (fmt "line") AVATAR_TEXT
+  assert_eq (avatar_install p.w p.hall part) 1
+  assert_eq (avatar_install p.w p.hall part) 0
+  assert_eq (avatar_install p.w p.a.me part) 0
+  // Builder and returned descriptions are both outside live state.
+  bytes_clear v.name
+  a = avatar_find (avatar_look p.b) p.hall (fmt "ring")
+  bytes_clear a.help
+  f:AvatarField = a.fields[0]
+  bytes_clear f.name
+  gone = _do p.c p.hall (fmt "east") (_no_args)
+  assert_eq gone.status AVATAR_OK
+  for i in 1..4
+    t = avatar_call p.b a.key (fmt "{{\"line\":\"bell {i}\"}}")
+    assert_eq t.status AVATAR_OK
+  end
+  page = avatar_events p.a 0
+  assert_eq page.through 3
+  assert_eq page.missed 1
+  assert_eq page.items.len 2
+  first:AvatarEvent = page.items[0]
+  assert_eq first.sequence 2
+  assert (bytes_eq first.message (fmt "bell 2"))
+  bytes_clear first.message
+  again = avatar_events p.a 1
+  copy:AvatarEvent = again.items[0]
+  assert (bytes_eq copy.message (fmt "bell 2"))
+  assert_eq (avatar_events p.a 4) 0
+  late = _do p.c p.desk (fmt "west") (_no_args)
+  assert_eq late.status AVATAR_OK
+  missed = avatar_events p.c 0
+  assert_eq missed.through 0
+  assert_eq (avatar_learn p.b a.key) 0
+end
+
+fn _broken_verb (t:AvatarTurn) -> AvatarDecision effects(read,write,alloc)
+  map_set t.strings "last" "changed"
+  return 0
+
+test avatar_invalid_behaviors_cannot_commit_or_broadcast_in_private
+  p = _party
+  part = _notes
+  v = avatar_verb part (fmt "leak") (fmt "Try to tell everyone") AVATAR_PRIVATE (fn_ref _say)
+  avatar_field v (fmt "line") AVATAR_TEXT
+  avatar_verb part (fmt "broken") (fmt "No reply") AVATAR_SHARED (fn_ref _broken_verb)
+  assert_eq (avatar_wear p.b part) 1
+  avatar_share p.b (fmt "notes") AVATAR_HERE
+  t = _do p.b p.b.me (fmt "leak") (fmt "{{\"line\":\"secret\"}}")
+  assert_eq t.status AVATAR_BROKEN
+  none = avatar_events p.a 0
+  assert_eq none.through 0
+  x = _do p.b p.b.me (fmt "broken") (_no_args)
+  assert_eq x.status AVATAR_BROKEN
+  read = _do p.b p.b.me (fmt "read") (_no_args)
+  assert (bytes_eq read.reply (fmt "No notes"))
+end
+
+test avatar_world_rejects_unknown_members_and_wrong_locations
+  assert_eq (avatar_world 0 1) 0
+  assert_eq (avatar_world 2 0) 0
+  w = avatar_world 3 2
+  room = avatar_room w (fmt "Here")
+  assert_eq (avatar_join w 0 (fmt "A") room) 0
+  me = avatar_join w 123 (fmt "A") room
+  assert_eq (avatar_join w 123 (fmt "B") room) 0
+  assert_eq (avatar_join w 456 (fmt "Nobody") 0) 0
+  assert_eq (avatar_thing w (fmt "Nowhere") 0) 0
+  assert_eq (avatar_join w 456 (fmt "C") me) 0
+  assert_eq (avatar_attach w 456) 0
+  thing = avatar_thing w (fmt "Press") room
+  assert_eq (avatar_room w (fmt "Overflow")) 0
+  s = avatar_attach w 123
+  assert_eq s.me me
+  assert_eq (avatar_wear s (_notes)) 1
+  assert_eq (avatar_share s (fmt "notes") thing) 0
+  assert_eq (avatar_share s (fmt "notes") me) 0
+  assert_eq (avatar_share s (fmt "notes") 999) 0
+  assert_eq (avatar_share s (fmt "notes") -2) 0
+  assert_eq (avatar_exit w room thing (fmt "leave")) 0
+end
+
+test avatar_scratch_does_not_own_learned_parts_tickets_or_events
+  p = _party
+  avatar_share p.a (fmt "notes") AVATAR_HERE
+  scratch = avatar_scratch 4096
+  prev = alloc_set (avatar_reuse scratch)
+  offered = avatar_find (avatar_look p.b) p.a.me (fmt "leave")
+  assert_eq (avatar_learn p.b offered.key) 1
+  queued = avatar_send p.b offered.key (fmt "{{\"note\":\"posted\"}}")
+  assert_eq queued.status AVATAR_PENDING
+  alloc_set (avatar_reuse scratch)
+  // Interleave work from two different allocation lifetimes. The first
+  // reply must survive the synchronous call and the next scratch reset.
+  for i in 0..32
+    alloc_set (avatar_reuse scratch)
+    large = buf_alloc 8192
+    mem_set large 88 8192
+    answer = _do p.b p.a.me (fmt "leave") (fmt "{{\"note\":\"note {i}\"}}")
+    assert_eq answer.status AVATAR_OK
+  end
+  alloc_set prev
+  assert_eq queued.status AVATAR_OK
+  assert (bytes_eq queued.reply (fmt "Left note 1"))
+  assert (bytes_eq (_do p.a p.a.me (fmt "read") (_no_args)).reply (fmt "note 31"))
+  assert (bytes_eq (_do p.b p.b.me (fmt "read") (_no_args)).reply (fmt "No notes"))
+  page = avatar_events p.a 0
+  assert_eq page.through 33
+  assert_eq page.missed 31
+  first:AvatarEvent = page.items[0]
+  last:AvatarEvent = page.items[1]
+  assert (bytes_eq first.message (fmt "note 30"))
+  assert (bytes_eq last.message (fmt "note 31"))
+  assert_eq (avatar_events p.a 33).items.len 0
+end
+
+test avatar_disconnected_owner_receives_only_its_own_notices
+  p = _party
+  avatar_share p.a (fmt "notes") p.b.me
+  avatar_detach p.a
+  ticket = _do p.b p.a.me (fmt "leave") (fmt "{{\"note\":\"tomorrow\"}}")
+  assert_eq ticket.status AVATAR_OK
+  assert_eq (avatar_events p.a 0) 0
+  resumed = avatar_attach p.w 33
+  page = avatar_events resumed 0
+  assert_eq page.through 1
+  first:AvatarEvent = page.items[0]
+  assert_eq first.player p.b.me
+  assert (bytes_eq first.message (fmt "tomorrow"))
+  assert_eq (avatar_events p.c 0).through 0
+  assert_eq (avatar_events p.b 0).through 0
+  assert_eq (avatar_share_action resumed (avatar_find (avatar_look resumed) resumed.me (fmt "read")).key AVATAR_HERE) 0
+end
+
+test avatar_reusing_a_part_slot_preserves_copies_and_resets_properties
+  p = _party
+  avatar_share p.a (fmt "notes") AVATAR_HERE
+  offered = avatar_find (avatar_look p.b) p.a.me (fmt "leave")
+  assert_eq (avatar_learn p.b offered.key) 1
+  original = _do p.b p.b.me (fmt "leave") (fmt "{{\"note\":\"first\"}}")
+  assert (bytes_eq original.reply (fmt "Left note 1"))
+  avatar_share p.b (fmt "notes") AVATAR_HERE
+  seen = avatar_find (avatar_look p.c) p.b.me (fmt "leave")
+  assert_eq (avatar_learn p.c seen.key) 1
+  for i in 0..12
+    action = avatar_find (avatar_look p.b) p.b.me (fmt "leave")
+    assert_eq (avatar_forget p.b action.key) 1
+    assert_eq (avatar_learn p.b offered.key) 1
+    assert_eq (avatar_call p.b action.key (fmt "{{\"note\":\"old\"}}")).status AVATAR_UNAVAILABLE
+    assert (bytes_eq (_do p.b p.b.me (fmt "read") (_no_args)).reply (fmt "No notes"))
+    again = _do p.b p.b.me (fmt "leave") (fmt "{{\"note\":\"fresh\"}}")
+    assert (bytes_eq again.reply (fmt "Left note 1"))
+  end
+  assert (bytes_eq seen.name (fmt "leave"))
+  assert (bytes_eq (_do p.c p.c.me (fmt "read") (_no_args)).reply (fmt "No notes"))
+  assert (bytes_eq (_do p.c p.c.me (fmt "leave") (fmt "{{\"note\":\"copy\"}}")).reply (fmt "Left note 1"))
+end
+
+fn _caption (e:AvatarEvent) -> bytes effects(read,write,alloc)
+  // A renderer only sees its copy.
+  e.player = 999
+  bytes_clear e.message
+  bytes_clear e.part
+  line = e.text
+  return fmt "Heard {line}"
+
+fn _quote (e:AvatarEvent) -> bytes effects(read,write,alloc)
+  line = e.text
+  return fmt "[{line}]"
+
+test avatar_parts_compose_a_personal_reading_without_editing_history
+  p = _party
+  caption = avatar_part (fmt "caption")
+  caption.render = fn_ref _caption
+  quote = avatar_part (fmt "quote")
+  quote.render = fn_ref _quote
+  assert_eq (avatar_install p.w p.hall caption) 0
+  assert_eq (avatar_share p.a (fmt "notes") p.b.me) 1
+  assert_eq (_do p.b p.a.me (fmt "leave") (fmt "{{\"note\":\"rain\"}}")).status AVATAR_OK
+  assert_eq (avatar_wear p.a caption) 1
+  assert_eq (avatar_wear p.a quote) 1
+  caption.render = 0
+  page = avatar_events p.a 0
+  first:AvatarEvent = page.items[0]
+  assert_eq first.player p.b.me
+  assert (bytes_eq first.part (fmt "notes"))
+  assert (bytes_eq first.message (fmt "rain"))
+  assert (bytes_eq first.text (fmt "[Heard rain]"))
+  assert_eq (avatar_remove p.a quote.name) 1
+  again:AvatarEvent = (avatar_events p.a 0).items[0]
+  assert (bytes_eq again.text (fmt "Heard rain"))
+  assert_eq (avatar_remove p.a caption.name) 1
+  plain:AvatarEvent = (avatar_events p.a 0).items[0]
+  assert (bytes_eq plain.text (fmt "rain"))
+  assert_eq (avatar_events p.a page.through).through 1
+  assert_eq (avatar_events p.b 0).through 0
+end
+
+test avatar_named_copies_are_independent_after_revocation_and_removal
+  p = _party
+  avatar_share p.a (fmt "notes") p.b.me
+  offered = avatar_find (avatar_look p.b) p.a.me (fmt "leave")
+  assert_eq (avatar_learn_as p.b offered.key (fmt "ink")) 1
+  avatar_share p.a (fmt "notes") AVATAR_SELF
+  assert_eq (avatar_learn_as p.b offered.key (fmt "paper")) 0
+  first = avatar_find (avatar_look p.b) p.b.me (fmt "leave")
+  assert_eq (avatar_call p.b first.key (fmt "{{\"note\":\"blue\"}}")).status AVATAR_OK
+  assert_eq (avatar_learn_as p.b first.key (fmt "ink")) 0
+  assert_eq (avatar_learn_as p.b first.key (fmt "paper")) 1
+  assert_eq (avatar_find (avatar_look p.b) p.b.me (fmt "read")) 0
+  blank = avatar_find_in (avatar_look p.b) p.b.me (fmt "paper") (fmt "read")
+  assert (bytes_eq (avatar_call p.b blank.key (_no_args)).reply (fmt "No notes"))
+  assert_eq (avatar_share_action p.b first.key p.a.me) 1
+  assert_eq (avatar_share p.b (fmt "paper") p.c.me) 1
+  ink = avatar_find (avatar_look p.a) p.b.me (fmt "leave")
+  paper = avatar_find (avatar_look p.c) p.b.me (fmt "leave")
+  assert (bytes_eq ink.part (fmt "ink"))
+  assert (bytes_eq paper.part (fmt "paper"))
+  old = avatar_send p.a ink.key (fmt "{{\"note\":\"red\"}}")
+  keep = avatar_send p.c paper.key (fmt "{{\"note\":\"linen\"}}")
+  owned = avatar_find_in (avatar_look p.b) p.b.me (fmt "ink") (fmt "leave")
+  assert_eq (avatar_forget p.b owned.key) 1
+  assert_eq (avatar_step p.w) 1
+  assert_eq old.status AVATAR_UNAVAILABLE
+  assert_eq (avatar_step p.w) 1
+  assert_eq keep.status AVATAR_OK
+  assert (bytes_eq (_do p.b p.b.me (fmt "read") (_no_args)).reply (fmt "linen"))
+  page = avatar_events p.b 0
+  assert_eq page.through 2
+  e:AvatarEvent = page.items[1]
+  assert (bytes_eq e.part (fmt "paper"))
+end
+
+test avatar_reusing_many_names_never_rebinds_an_old_action
+  p = _party
+  me = p.a.me
+  v = avatar_look p.a
+  source = avatar_find v me (fmt "leave")
+  scratch = avatar_scratch 4096
+  for round in 0..3
+    for i in 0..12
+      prev = alloc_set (avatar_reuse scratch)
+      name = fmt "notes_{i}"
+      assert_eq (avatar_learn_as p.a source.key name) 1
+      alloc_set prev
+    end
+    shown = avatar_look p.a
+    for i in 0..12
+      name = fmt "notes_{i}"
+      action = avatar_find_in shown me name (fmt "read")
+      assert_ne action 0
+      assert (bytes_eq (avatar_call p.a action.key (_no_args)).reply (fmt "No notes"))
+      assert_eq (avatar_forget p.a action.key) 1
+      assert_eq (avatar_call p.a action.key (_no_args)).status AVATAR_UNAVAILABLE
+    end
+  end
+  assert_eq (avatar_forget p.a source.key) 0
+  assert_eq (avatar_call p.a source.key (fmt "{{\"note\":\"owned\"}}")).status AVATAR_OK
+end
+
+test avatar_a_named_definition_can_be_extended_without_changing_its_source
+  p = _party
+  original = _notes
+  sibling = avatar_named original (fmt "desk")
+  assert_ne (avatar_verb sibling (fmt "latest") (fmt "Most recent note") AVATAR_PRIVATE (fn_ref _last)) 0
+  assert_eq (avatar_wear p.b original) 1
+  assert_eq (avatar_wear p.b sibling) 1
+  view = avatar_look p.b
+  assert_eq (avatar_find_in view p.b.me (fmt "notes") (fmt "latest")) 0
+  write = avatar_find_in view p.b.me (fmt "desk") (fmt "leave")
+  read = avatar_find view p.b.me (fmt "latest")
+  assert_ne read 0
+  assert_eq (avatar_call p.b write.key (fmt "{{\"note\":\"new\"}}")).status AVATAR_OK
+  assert (bytes_eq (avatar_call p.b read.key (_no_args)).reply (fmt "new"))
+  assert_eq original.verbs.len 2
+end
+
+test avatar_replacing_alternate_parts_survives_a_fresh_allocator_per_frame
+  p = _party
+  me = p.a.me
+  source = avatar_find (avatar_look p.a) me (fmt "leave")
+  scratch = avatar_scratch 65536
+  for i in 0..40
+    prev = alloc_set (avatar_reuse scratch)
+    assert_eq (avatar_learn_as p.a source.key (fmt "copy_{i}")) 1
+    alloc_set prev
+  end
+  before = avatar_look p.a
+  for i in 0..20
+    prev = alloc_set (avatar_reuse scratch)
+    n = 2 * i
+    a = avatar_find_in before me (fmt "copy_{n}") (fmt "read")
+    assert_eq (avatar_forget p.a a.key) 1
+    alloc_set prev
+  end
+  for i in 0..20
+    prev = alloc_set (avatar_reuse scratch)
+    n = 2 * i
+    assert_eq (avatar_learn_as p.a source.key (fmt "copy_{n}")) 1
+    alloc_set prev
+  end
+  after = avatar_look p.a
+  for i in 0..40
+    name = fmt "copy_{i}"
+    old = avatar_find_in before me name (fmt "read")
+    now = avatar_find_in after me name (fmt "read")
+    assert_ne now 0
+    assert_eq (bytes_eq old.key now.key) (i % 2)
+  end
+end

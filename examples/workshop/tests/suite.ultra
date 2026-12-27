@@ -1,0 +1,169 @@
+use ../story
+use ../terminal
+use ../../../tests/cli_harness
+
+fn _edition (s:AvatarSession, press:i64, name:bytes, rev:i64) -> i64 effects(read,write,alloc)
+  ticket = workshop_act s press name (fmt "{{\"revision\":{rev}}}")
+  if ticket == 0; return AVATAR_UNAVAILABLE; end
+  return ticket.status
+
+test workshop_two_readers_must_approve_the_same_edition
+  w = workshop_new
+  a = w.ada
+  b = w.ivo
+  press = w.press
+  action = avatar_find (avatar_look a) press (fmt "compose")
+  first = avatar_send a action.key (fmt "{{\"base\":0,\"line\":\"one\"}}")
+  second = avatar_send b action.key (fmt "{{\"base\":0,\"line\":\"two\"}}")
+  assert_eq (avatar_step a.world) 1
+  assert_eq first.status AVATAR_OK
+  assert_eq second.status AVATAR_PENDING
+  assert_eq (avatar_step a.world) 1
+  assert_eq second.status AVATAR_REFUSED
+  assert_eq (_edition a press (fmt "approve") 1) AVATAR_REFUSED
+  assert_eq (_edition a press (fmt "pull") 1) AVATAR_REFUSED
+  // The agent was away from its controller while both revisions arrived.
+  changed = avatar_call a action.key (fmt "{{\"base\":1,\"line\":\"A long line that needs another reader\"}}")
+  assert_eq changed.status AVATAR_OK
+  assert_eq (proofread w.pica) 0
+  assert_eq (_edition b press (fmt "approve") 1) AVATAR_REFUSED
+  assert_eq (_edition b press (fmt "approve") 2) AVATAR_OK
+  assert_eq (_edition b press (fmt "pull") 2) AVATAR_REFUSED
+  assert_eq (_edition a press (fmt "pull") 2) AVATAR_OK
+  assert_eq (_edition a press (fmt "pull") 2) AVATAR_REFUSED
+end
+
+test workshop_agent_uses_its_own_view_and_cannot_approve_from_elsewhere
+  w = workshop_new
+  p = w.pica
+  compose = avatar_find (avatar_look w.ada) w.press (fmt "compose")
+  assert_eq (avatar_call w.ada compose.key (fmt "{{\"base\":0,\"line\":\"Sunrise ☀\"}}")).status AVATAR_OK
+  workshop_act p.self w.studio (fmt "bindery") (fmt "{{}}")
+  assert_eq (proofread p) 0
+  assert_eq (_edition w.ada w.press (fmt "pull") 1) AVATAR_REFUSED
+  workshop_act p.self w.bindery (fmt "studio") (fmt "{{}}")
+  assert_eq (avatar_call w.ada compose.key (fmt "{{\"base\":1,\"line\":\"Dawn\"}}")).status AVATAR_OK
+  assert_eq (proofread p) 1
+  assert_eq (proofread p) 0
+  notices = avatar_events w.ada 0
+  approval:AvatarEvent = notices.items[2]
+  assert_eq approval.player p.self.me
+  assert (bytes_eq approval.verb (fmt "approve"))
+  assert_eq (_edition w.ada w.press (fmt "pull") 2) AVATAR_OK
+end
+
+test workshop_terminal_and_mcp_share_one_room_but_keep_their_views
+  w = workshop_new
+  human = workshop_seat w.ivo
+  assert_ne (workshop_menu human) 0
+  guest = avatar_mcp w.ada
+  action = avatar_find (avatar_look w.ada) w.ivo.me (fmt "respond")
+  result = avatar_mcp_invoke guest.session action.key (fmt "{{\"note\":\"try indigo\"}}")
+  assert_eq result.status AVATAR_OK
+  assert (bytes_eq (workshop_notices human) (fmt "[private] #4 / feedback.respond  \"try indigo\""))
+  assert_eq (workshop_notices human) 0
+  assert_eq (avatar_events w.ada 0).through 0
+  assert_eq (avatar_learn w.ada action.key) 1
+  assert_eq (avatar_share w.ada (fmt "feedback") w.ivo.me) 1
+  workshop_menu human
+  assert_eq (avatar_share w.ada (fmt "feedback") AVATAR_SELF) 1
+  // Slot 6 named Ada's brief in this menu. Ivo's own brief now occupies
+  // that slot in a fresh menu. Never redirect a stale selection.
+  assert (bytes_eq (workshop_line human (fmt "6")) (fmt "Refused. \"Action unavailable. Look again.\""))
+  workshop_line human (fmt "look")
+  assert (bytes_eq (workshop_line human (fmt "6")) (fmt "\"How does the blue ink read?\""))
+  assert_ne (workshop_story (workshop_new)) 0
+end
+
+test workshop_real_stdio_recovers_framing_and_ignores_incomplete_eof
+  bin = bytes_new 128
+  assert_eq (th_ensure_bin "workshop" 8 "examples/workshop" 17 bin) 1
+  wd = bytes_new 128
+  th_mk_workdir "workshop" 8 wd
+  input = bytes_new 32768
+  // An overlong line starts like a valid request. No prefix or suffix
+  // may execute. Follow it with CRLF, a notification and an unfinished ID.
+  bytes_push input "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":17}"
+  for i in 0..AVATAR_MAX_FRAME; bytes_push_u8 input ' '; end
+  bytes_push input "\n{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":\"ok\"}\r\n"
+  bytes_push input "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}\n"
+  bytes_push input "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":19}"
+  expected = bytes_new 256
+  bytes_push expected "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Invalid or oversized frame.\"}}\n"
+  bytes_push expected "{\"jsonrpc\":\"2.0\",\"id\":\"ok\",\"result\":{}}\n"
+  assert_eq (th_run_expect bin wd (fmt "--mcp") input 0 expected) 1
+  th_rm_rf wd
+end
+
+fn _seat_id (output:bytes) -> i64 effects(read,write,alloc)
+  if output == 0; return 0; end
+  doc:JsonDoc = json_parse (bytes_as_ptr output) output.len
+  result = json_get doc (json_root doc) "result" 6
+  view = json_get doc result "structuredContent" 17
+  return json_as_i64 doc (json_get doc view "me" 2) 0
+
+test workshop_real_pipes_bind_the_same_request_to_different_avatars
+  bin = bytes_new 128
+  assert_eq (th_ensure_bin "workshop" 8 "examples/workshop" 17 bin) 1
+  wd = bytes_new 128
+  th_mk_workdir "two_seats" 9 wd
+  path = fmt "{wd}/ivo"
+  request = bytes_new 256
+  bytes_push request "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"avatar_look\",\"arguments\":{},"
+  bytes_push request "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+  // The outer pipe supplies fd 3. The inner pipe supplies stdin.
+  cmd = bytes_new 512
+  bytes_push cmd "printf '%s\\n' "
+  th_sh_quote cmd (bytes_as_ptr request) request.len
+  bytes_push cmd " | (printf '%s\\n' "
+  th_sh_quote cmd (bytes_as_ptr request) request.len
+  bytes_push cmd " | "
+  th_sh_quote cmd (bytes_as_ptr bin) bin.len
+  bytes_push cmd " --pair 4>"
+  th_sh_quote cmd (bytes_as_ptr path) path.len
+  bytes_push cmd ") 3<&0"
+  ada = bytes_new 512
+  assert_eq (th_run_sh cmd ada) 0
+  ivo = file_read path
+  assert_eq (_seat_id ada) 4
+  assert_eq (_seat_id ivo) 5
+  th_rm_rf wd
+end
+
+test workshop_copying_feedback_also_changes_how_you_read_a_proof
+  w = workshop_new
+  args = fmt "{{\"base\":0,\"line\":\"Blue sun\"}}"
+  assert_eq (workshop_act w.ada w.press (fmt "compose") args).status AVATAR_OK
+  ada:AvatarEvent = (avatar_events w.ada 0).items[0]
+  ivo:AvatarEvent = (avatar_events w.ivo 0).items[0]
+  assert (bytes_eq ada.message ivo.message)
+  assert (bytes_eq ada.text ada.message)
+  assert (bytes_eq ivo.text (fmt "Edition 1 — Blue sun"))
+  offered = avatar_find (avatar_look w.ada) w.ivo.me (fmt "brief")
+  assert_eq (avatar_learn w.ada offered.key) 1
+  human = workshop_seat w.ada
+  assert (bytes_eq (workshop_notices human) (fmt "[room] #4 / edition.compose  \"Edition 1 — Blue sun\""))
+  r = avatar_mcp_invoke w.ada (fmt "avatar_events") (fmt "{{\"after\":0}}")
+  doc:JsonDoc = json_parse (bytes_as_ptr r.text) r.text.len
+  event = json_at doc (json_get doc (json_root doc) "events" 6) 0
+  txt = bytes_new 80
+  assert (json_as_str doc (json_get doc event "text" 4) txt)
+  assert (bytes_eq txt ivo.text)
+  assert_eq (proofread w.pica) 1
+end
+
+test workshop_terminal_names_two_briefs_from_one_part
+  w = workshop_new
+  seat = workshop_seat w.ada
+  workshop_menu seat
+  workshop_line seat (fmt "learn 6 ink")
+  workshop_line seat (fmt "learn 6 paper")
+  workshop_menu seat
+  ink = avatar_find_in seat.shown w.ada.me (fmt "ink") (fmt "focus")
+  paper = avatar_find_in seat.shown w.ada.me (fmt "paper") (fmt "brief")
+  assert_ne ink 0
+  assert_ne paper 0
+  assert_eq (avatar_call w.ada ink.key (fmt "{{\"topic\":\"tone\"}}")).status AVATAR_OK
+  assert (bytes_eq (avatar_call w.ada paper.key (fmt "{{}}")).reply (fmt "Closed to feedback."))
+  assert_eq (avatar_find (avatar_look w.ivo) w.ada.me (fmt "brief")) 0
+end

@@ -1,0 +1,126 @@
+use ./model
+
+struct Creature
+  edition: Edition
+  actors: Vec<BehaviorActor>
+  values: Vec<i64>
+  overrides: bytes
+end
+
+fn Edition.spawn (self) -> Creature effects(alloc)
+  if self == 0; return 0; end
+  c = alloc Creature
+  c.edition = self
+  c.actors = vec_new<BehaviorActor> self.parts.len
+  for p in self.parts; vec_push c.actors (behavior_actor p.table); end
+  c.values = self.defaults
+  return c
+
+fn Creature.actor (self, part:str) -> BehaviorActor effects(read)
+  if !(map_has self.edition.index part); return 0; end
+  self.actors[self.edition.index[part]]
+
+fn Creature.state (self, part:str) -> str effects(read)
+  p = self.edition.part part
+  if p == 0; return ""; end
+  p.names[self.actors[self.edition.index[part]].state]
+
+fn Creature.get (self, key:str) effects(read)
+  if !(map_has self.edition.slots key); return 0; end
+  self.values[self.edition.slots[key]]
+
+// Share defaults until the first local value. One byte per slot keeps an
+// explicit zero distinct from a cleared setting.
+fn _own (c:Creature, plan:Edition) effects(alloc)
+  c.values = vec_new<i64> plan.defaults.len
+  c.overrides = bytes_new plan.defaults.len
+  for n in plan.defaults
+    vec_push c.values n
+    bytes_push_u8 c.overrides 0
+  end
+
+fn Creature.set (self, key:str, value) effects(alloc)
+  if !(map_has self.edition.slots key); return 0; end
+  if self.overrides == 0; _own self self.edition; end
+  i = self.edition.slots[key]
+  self.overrides[i] = 1
+  self.values[i] = value
+  return 1
+
+fn Creature.clear (self, key:str) effects(write)
+  if self.overrides == 0 || !(map_has self.edition.slots key); return 0; end
+  i = self.edition.slots[key]
+  if !self.overrides[i]; return 0; end
+  self.overrides[i] = 0
+  self.values[i] = self.edition.defaults[i]
+  return 1
+
+fn _bind (c:Creature, plan:Edition) effects(alloc)
+  local = c.overrides
+  if local == 0
+    c.values = plan.defaults
+    return 1
+  end
+  same = c.values.len == plan.defaults.len
+  for key, i in c.edition.slots
+    if !local[i]; continue; end
+    if !(map_has plan.slots key); return 0; end
+    if plan.slots[key] != i; same = 0; end
+  end
+  if same
+    for i, n in plan.defaults
+      if !local[i]; c.values[i] = n; end
+    end
+  else
+    old = c.values
+    _own c plan
+    for key, i in c.edition.slots
+      if !local[i]; continue; end
+      j = plan.slots[key]
+      c.overrides[j] = 1
+      c.values[j] = old[i]
+    end
+  end
+  return 1
+
+// Every part hears the same input. Return the number of parts that moved.
+fn Creature.send (self, channel, payload) effects(write)
+  n = 0
+  for a in self.actors; n += behavior_send_with a channel payload self.values; end
+  return n
+
+fn Creature.step (self, ticks) effects(write,trap)
+  if ticks < 0; return 0; end
+  for a in self.actors; guard behavior_can_step a ticks; end
+  for a in self.actors; behavior_step a ticks; end
+  return 1
+
+// One message at a turn boundary. Validate all surviving parts and overrides
+// before changing any actor. Steady layouts reuse their actor and value storage.
+fn Creature.adopt (self, next:Edition) effects(alloc,trap)
+  old = self.edition
+  if next == 0 || next.source != old.source || next.revision <= old.revision; return 0; end
+  same = old.parts.len == next.parts.len
+  for i, p in next.parts
+    before = old.part p.name
+    if before == 0; same = 0; continue; end
+    j = old.index[p.name]
+    if j != i; same = 0; end
+    if !(map_has p.states before.names[self.actors[j].state]); return 0; end
+  end
+  guard _bind self next
+  actors = self.actors
+  if !same; actors = vec_new<BehaviorActor> next.parts.len; end
+  for p in next.parts
+    a = self.actor p.name
+    if a == 0
+      a = behavior_actor p.table
+    elif a.machine != p.table
+      before = old.part p.name
+      behavior_resume a p.table p.states[before.names[a.state]]
+    end
+    if !same; vec_push actors a; end
+  end
+  self.actors = actors
+  self.edition = next
+  return 1

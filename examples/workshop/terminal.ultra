@@ -1,0 +1,167 @@
+// A human view of the same verbs. Menu numbers name a saved observation.
+// They never silently switch targets when another participant changes a part.
+use ./world
+use std/str
+
+struct WorkshopSeat
+  session:AvatarSession
+  storage:AvatarScratch
+  shown:AvatarView
+  seen:i64
+end
+
+fn workshop_seat (s:AvatarSession) -> WorkshopSeat effects(read,write,alloc)
+  seat = alloc WorkshopSeat
+  seat.session = s
+  seat.storage = avatar_scratch 8192
+  return seat
+
+fn _help () -> bytes effects(read,write,alloc)
+  return fmt "Type look to refresh or N [JSON] to act. Use EOF to leave.\nUse learn N [name] to copy, share N me|here|ID to set the audience, or forget N to delete a copy."
+
+fn workshop_menu (seat:WorkshopSeat) -> bytes effects(read,write,alloc)
+  prev = alloc_set (avatar_reuse seat.storage)
+  view = avatar_look seat.session
+  seat.shown = view
+  alloc_set prev
+  if view == 0; return fmt "This seat is closed."; end
+  me = view.me
+  out = fmt "PRINT WORKSHOP   /   You are #{me}\n"
+  for i in 0..view.faces.len
+    face:AvatarFace = view.faces[i]
+    bytes_push out "\n#"
+    bytes_push_i64 out face.id
+    bytes_push out "  "
+    bytes_push out face.name
+    if face.id == me
+      bytes_push out " (you)"
+    elif face.kind == AVATAR_PERSON && face.online == 0
+      bytes_push out " (offline)"
+    end
+    bytes_push_u8 out '\n'
+    for j in 0..view.actions.len
+      a:AvatarAction = view.actions[j]
+      if a.target != face.id; continue; end
+      bytes_push out "    "
+      bytes_push_i64 out (j + 1)
+      bytes_push out "  "
+      bytes_push out a.part
+      bytes_push_u8 out '.'
+      bytes_push out a.name
+      for k in 0..a.fields.len
+        f:AvatarField = a.fields[k]
+        bytes_push out "  "
+        bytes_push out f.name
+        if f.kind == AVATAR_INTEGER; bytes_push out " (integer)"
+        elif f.kind == AVATAR_BOOLEAN; bytes_push out " (boolean)"
+        else; bytes_push out " (text)"; end
+      end
+      if a.learnable != 0; bytes_push out "  [learnable]"; end
+      if a.learned != 0; bytes_push out "  [copy]"; end
+      if a.target == me
+        if a.access == AVATAR_PRIVATE
+          bytes_push out "  [owner only]"
+        elif a.audience == AVATAR_SELF
+          bytes_push out "  [self]"
+        elif a.audience == AVATAR_HERE
+          bytes_push out "  [room]"
+        else
+          bytes_push out "  [guest #"
+          bytes_push_i64 out a.audience
+          bytes_push_u8 out ']'
+        end
+      end
+      bytes_push out "\n       "
+      bytes_push out a.help
+      bytes_push_u8 out '\n'
+    end
+  end
+  bytes_push_u8 out '\n'
+  bytes_push out (_help)
+  return out
+
+fn _positive (text:bytes) -> i64 effects(read)
+  if text.len < 1 || text.len > 9; return 0; end
+  n = 0
+  for i in 0..text.len
+    c = text[i]
+    if c < '0' || c > '9'; return 0; end
+    n = n * 10 + (c - '0')
+  end
+  return n
+
+fn workshop_line (seat:WorkshopSeat, frame:bytes) -> bytes effects(read,write,alloc)
+  if frame == 0 || (utf8_is_valid frame) == 0; return fmt "Invalid or oversized command."; end
+  n = frame.len
+  if n > 0 && frame[n - 1] == '\r'; n -= 1; end
+  line:bytes = bytes_slice_copy frame 0 n
+  if (bytes_eq line (fmt "look")) != 0; return workshop_menu seat; end
+  if seat.shown == 0; return _help; end
+  learn = n >= 6 && (str_starts_with (bytes_as_ptr line) n "learn " 6) != 0
+  share = n >= 6 && (str_starts_with (bytes_as_ptr line) n "share " 6) != 0
+  forget = n >= 7 && (str_starts_with (bytes_as_ptr line) n "forget " 7) != 0
+  if learn != 0 || share != 0 || forget != 0
+    skip = 6 + forget
+    line = bytes_slice_copy line skip (n - skip)
+    n -= skip
+  end
+  space = bytes_index_u8 line ' '
+  if space < 0; space = n; end
+  index = _positive (bytes_slice_copy line 0 space)
+  if index < 1 || index > seat.shown.actions.len; return _help; end
+  a:AvatarAction = seat.shown.actions[index - 1]
+  args:bytes = bytes_slice_copy line (space + 1) (n - space - 1)
+  if learn != 0
+    if space == n; args = 0; end
+    if (avatar_learn_as seat.session a.key args) == 0; return fmt "Cannot copy that part. Try a fresh name."; end
+    return fmt "Learned privately. Type look to see your new actions."
+  end
+  if forget != 0
+    if space != n || (avatar_forget seat.session a.key) == 0; return fmt "Choose a learned action."; end
+    return fmt "Forgot the part. Type look to refresh."
+  end
+  if share != 0
+    guest = _positive args
+    if (bytes_eq args (fmt "me")) != 0; guest = AVATAR_SELF
+    elif (bytes_eq args (fmt "here")) != 0; guest = AVATAR_HERE
+    elif guest == 0; return _help; end
+    if (avatar_share_action seat.session a.key guest) == 0; return fmt "Choose your own shareable action and a valid audience."; end
+    return fmt "Audience set for the part. Type look to refresh."
+  end
+  if space == n; args = fmt "{{}}"; end
+  ticket = avatar_call seat.session a.key args
+  out = bytes_new 80
+  if ticket.status != AVATAR_OK; bytes_push out "Refused. "; end
+  avatar_quote out ticket.reply
+  return out
+
+fn workshop_notices (seat:WorkshopSeat) -> bytes effects(read,write,alloc)
+  page = avatar_events seat.session seat.seen
+  if page == 0 || page.through == seat.seen; return 0; end
+  seat.seen = page.through
+  out = bytes_new 128
+  if page.missed > 0
+    missed = page.missed
+    bytes_push out (fmt "Missed {missed} notices.\n")
+  end
+  for i in 0..page.items.len
+    e:AvatarEvent = page.items[i]
+    if i != 0; bytes_push_u8 out '\n'; end
+    if e.broadcast == 0; bytes_push out "[private] "; else; bytes_push out "[room] "; end
+    who = e.player
+    part = e.part
+    what = e.verb
+    bytes_push out (fmt "#{who} / {part}.{what}  ")
+    avatar_quote out e.text
+  end
+  return out
+
+fn workshop_terminal (s:AvatarSession, input:i64, output:i64) -> AvatarStream effects(read,write,alloc,io)
+  seat = workshop_seat s
+  stream = avatar_stream s input output (fn_ref workshop_line) seat
+  if stream == 0; return 0; end
+  stream.poll = fn_ref workshop_notices
+  menu = workshop_menu seat
+  bytes_push_u8 menu '\n'
+  if (tcp_write output menu) != menu.len; return 0; end
+  return stream

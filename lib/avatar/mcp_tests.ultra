@@ -1,0 +1,328 @@
+use ./mcp
+
+fn _rpc (server:AvatarMcp, raw) -> bytes effects(read,write,alloc,trap)
+  frame = bytes_new 256
+  bytes_push frame raw (str_len raw)
+  return avatar_mcp_handle server frame
+
+fn _parse (out:bytes) -> JsonDoc effects(read,write,alloc)
+  if out == 0; return 0; end
+  return json_parse (bytes_as_ptr out) out.len
+
+fn _at (doc:JsonDoc, obj:i64, key) effects(read,write,alloc)
+  return json_get doc obj key (str_len key)
+
+fn _first (doc:JsonDoc, key) effects(read,write,alloc)
+  return _at doc (json_root doc) key
+
+fn _code (raw:bytes) effects(read,write,alloc)
+  doc = _parse raw
+  return json_as_i64 doc (_at doc (_first doc "error") "code") 0
+
+fn _value (doc:JsonDoc, obj:i64, key) -> bytes effects(read,write,alloc)
+  out = bytes_new 32
+  json_as_str doc (_at doc obj key) out
+  return out
+
+fn _peer (w:AvatarWorld, member:i64, room:i64) -> AvatarMcp effects(read,write,alloc)
+  avatar_join w member (fmt "Peer {member}") room
+  return avatar_mcp (avatar_attach w member)
+
+fn _legacy (server:AvatarMcp) -> JsonDoc effects(read,write,alloc,trap)
+  reply = _rpc server "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":\"x\\\"1\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}"
+  _rpc server "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+  return _parse reply
+
+fn _list_request (server:AvatarMcp) -> bytes effects(read,write,alloc,trap)
+  return _rpc server "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+
+test avatar_mcp_legacy_requires_a_handshake_and_a_live_controller
+  w = avatar_world 4 3
+  server = _peer w 100 (avatar_room w (fmt "Studio"))
+  assert_eq (_code (_list_request server)) -32600
+  hello = _legacy server
+  assert_ne hello 0
+  assert_eq (bytes_eq (_value hello (json_root hello) "id") (fmt "x\"1")) 1
+  assert_eq (bytes_eq (_value hello (_first hello "result") "protocolVersion") (fmt "2025-11-25")) 1
+  doc = _parse (_list_request server)
+  assert_eq (json_len doc (_at doc (_first doc "result") "tools")) 5
+  avatar_attach w 100
+  assert_eq (_code (_list_request server)) -32000
+  assert_eq (avatar_mcp_poll server) 0
+  assert_eq (avatar_mcp server.session) 0
+end
+
+fn _modern (server:AvatarMcp, id:i64, method:bytes, extra:bytes) -> bytes effects(read,write,alloc,trap)
+  frame = fmt "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{{\"_meta\":{{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{{}}}}{extra}}}}}"
+  return avatar_mcp_handle server frame
+
+fn _invoke (server:AvatarMcp, name:bytes, args:bytes) -> JsonDoc effects(read,write,alloc,trap)
+  extra = fmt ",\"name\":\"{name}\",\"arguments\":{args}"
+  return _parse (_modern server 7 (fmt "tools/call") extra)
+
+fn _tool_error (doc:JsonDoc) -> i64 effects(read,write,alloc)
+  return json_as_bool doc (_at doc (_first doc "result") "isError")
+
+fn _content (doc:JsonDoc) -> i64 effects(read,write,alloc)
+  return _at doc (_first doc "result") "structuredContent"
+
+fn _signal (t:AvatarTurn) -> AvatarDecision effects(read,write,alloc)
+  return avatar_tell (fmt "Sent") (avatar_text t "color")
+
+fn _beacon () -> AvatarPart effects(read,write,alloc)
+  part = avatar_part (fmt "beacon")
+  part.portable = 1
+  verb = avatar_verb part (fmt "signal") (fmt "Send a \"color\"") AVATAR_SHARED (fn_ref _signal)
+  avatar_field verb (fmt "color") AVATAR_TEXT
+  return part
+
+test avatar_mcp_same_room_distinct_catalogues_and_recipient_events
+  w = avatar_world 5 4
+  room = avatar_room w (fmt "A room")
+  a = _peer w 100 room
+  b = _peer w 200 room
+  c = _peer w 300 room
+  _legacy b
+  _legacy c
+  assert_eq (avatar_wear a.session (_beacon)) 1
+  assert_eq (avatar_mcp_poll b) 0
+  own = avatar_find (avatar_look a.session) a.session.me (fmt "signal")
+  key = own.key
+  guest = b.session.me
+  control = fmt "{{\"action\":\"{key}\",\"audience\":{guest}}}"
+  assert_eq (_tool_error (_invoke b (fmt "avatar_share") control)) 1
+  assert_eq (_tool_error (_invoke a (fmt "avatar_share") control)) 0
+  assert_eq (avatar_mcp_poll c) 0
+  changed = _parse (avatar_mcp_poll b)
+  assert_eq (bytes_eq (_value changed (json_root changed) "method") (fmt "notifications/tools/list_changed")) 1
+  assert_eq (avatar_mcp_poll b) 0
+  list = _parse (_list_request b)
+  tools = _at list (_first list "result") "tools"
+  assert_eq (json_len list tools) 6
+  tool = json_at list tools 5
+  key = _value list tool "name"
+  schema = _at list tool "inputSchema"
+  assert_eq (json_as_bool list (_at list schema "additionalProperties")) 0
+  props = _at list schema "properties"
+  assert_eq (bytes_eq (_value list (_at list props "color") "type") (fmt "string")) 1
+  forged = _invoke c key (fmt "{{\"color\":\"red\"}}")
+  assert_eq (json_as_i64 forged (_at forged (_first forged "error") "code") 0) -32602
+  assert_eq (_tool_error (_invoke b key (fmt "{{\"color\":\"red\",\"player\":2}}"))) 1
+  assert_eq (_tool_error (_invoke b key (fmt "{{\"color\":\"blue\\n☀\"}}"))) 0
+  page = _invoke a (fmt "avatar_events") (fmt "{{\"after\":0}}")
+  notices = _at page (_content page) "events"
+  assert_eq (json_len page notices) 1
+  event = json_at page notices 0
+  assert_eq (json_as_i64 page (_at page event "player") 0) guest
+  assert_eq (bytes_eq (_value page event "message") (fmt "blue\n☀")) 1
+  look = _invoke b (fmt "avatar_look") (fmt "{{}}")
+  assert_eq (json_as_i64 look (_at look (_content look) "me") 0) guest
+  assert_eq (_tool_error (_invoke b (fmt "avatar_learn") (fmt "{{\"action\":\"{key}\"}}"))) 0
+  assert_ne (avatar_find (avatar_look b.session) guest (fmt "signal")) 0
+  assert_eq (avatar_mcp_poll c) 0
+  avatar_share a.session (fmt "beacon") AVATAR_SELF
+  stale = _invoke b key (fmt "{{\"color\":\"red\"}}")
+  assert_eq (json_as_i64 stale (_at stale (_first stale "error") "code") 0) -32602
+end
+
+test avatar_mcp_modern_discovery_and_scoped_subscriptions
+  w = avatar_world 4 3
+  server = _peer w 100 (avatar_room w (fmt "Studio"))
+  discovery = _parse (_modern server 1 (fmt "server/discover") (fmt ""))
+  result = _first discovery "result"
+  assert_eq (bytes_eq (_value discovery result "resultType") (fmt "complete")) 1
+  assert_eq (json_len discovery (_at discovery result "supportedVersions")) 2
+  list = _parse (_modern server 2 (fmt "tools/list") (fmt ""))
+  assert_eq (bytes_eq (_value list (_first list "result") "cacheScope") (fmt "private")) 1
+  assert_eq (json_as_i64 list (_at list (_first list "result") "ttlMs") -1) 0
+  method = fmt "subscriptions/listen"
+  options = fmt ",\"notifications\":{{\"toolsListChanged\":true}}"
+  ack = _parse (_modern server 3 method options)
+  assert_eq (bytes_eq (_value ack (json_root ack) "method") (fmt "notifications/subscriptions/acknowledged")) 1
+  assert_eq (_code (_modern server 3 method options)) -32600
+  assert_eq (avatar_mcp_poll server) 0
+  avatar_wear server.session (_beacon)
+  changed = _parse (avatar_mcp_poll server)
+  meta = _at changed (_first changed "params") "_meta"
+  assert_eq (json_as_i64 changed (_at changed meta "io.modelcontextprotocol/subscriptionId") -1) 3
+  assert_eq (avatar_mcp_poll server) 0
+  end_one = _rpc server "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"},\"requestId\":3}}"
+  assert_eq end_one 0
+  avatar_remove server.session (fmt "beacon")
+  assert_eq (avatar_mcp_poll server) 0
+end
+
+test avatar_mcp_malformed_messages_and_notifications_cannot_invoke
+  w = avatar_world 4 3
+  room = avatar_room w (fmt "Loft")
+  peer = _peer w 20 room
+  avatar_exit w room (avatar_room w (fmt "Street")) (fmt "down")
+  assert_eq (_code (_rpc peer "{")) -32700
+  assert_eq (_code (_rpc peer "[]")) -32600
+  assert_eq (_code (_rpc peer "{\"id\":null,\"jsonrpc\":\"2.0\",\"method\":\"ping\"}")) -32600
+  assert_eq (_code (_rpc peer "{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"future\"}}}")) -32022
+  assert_eq (_code (_rpc peer "{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}")) -32602
+  _legacy peer
+  exit_action = avatar_find (avatar_look peer.session) room (fmt "down")
+  name = exit_action.key
+  notice = fmt "{{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{{\"name\":\"{name}\"}}}}"
+  assert_eq (avatar_mcp_handle peer notice) 0
+  dup = fmt "{{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"tools/call\",\"params\":{{\"name\":\"x\",\"name\":\"{name}\"}}}}"
+  assert_eq (_code (avatar_mcp_handle peer dup)) -32602
+  assert_eq (_code (_rpc peer "{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"unknown\"}")) -32601
+  assert_eq (_code (_rpc peer "{\"id\":2,\"jsonrpc\":\"2.0\",\"method\":\"tools/list\",\"params\":{\"cursor\":\"stale\"}}")) -32602
+  assert_eq (avatar_look peer.session).here room
+end
+
+test avatar_mcp_forget_is_scoped_to_a_current_personal_copy
+  w = avatar_world 4 4
+  room = avatar_room w (fmt "Loft")
+  a = _peer w 100 room
+  b = _peer w 200 room
+  avatar_wear a.session (_beacon)
+  avatar_share a.session (fmt "beacon") AVATAR_HERE
+  offered = avatar_find (avatar_look b.session) a.session.me (fmt "signal")
+  assert_eq (avatar_forget a.session offered.key) 0
+  assert_eq (avatar_learn b.session offered.key) 1
+  copy = avatar_find (avatar_look b.session) b.session.me (fmt "signal")
+  assert_eq copy.learned 1
+  assert_eq (avatar_share_action b.session copy.key a.session.me) 1
+  current = avatar_find (avatar_look b.session) b.session.me (fmt "signal")
+  key = current.key
+  assert_eq (avatar_forget b.session copy.key) 0
+  assert_eq (avatar_forget a.session key) 0
+  assert_eq (_tool_error (_invoke b (fmt "avatar_forget") (fmt "{{\"action\":\"{key}\",\"confirm\":false}}"))) 1
+  sent = avatar_call a.session key (fmt "{{\"color\":\"gold\"}}")
+  assert_eq sent.status AVATAR_OK
+  queued = avatar_send a.session key (fmt "{{\"color\":\"silver\"}}")
+  assert_eq queued.status AVATAR_PENDING
+  assert_eq (_tool_error (_invoke b (fmt "avatar_forget") (fmt "{{\"action\":\"{key}\",\"confirm\":true}}"))) 0
+  assert_eq (avatar_find (avatar_look b.session) b.session.me (fmt "signal")) 0
+  assert_eq (avatar_learn b.session offered.key) 1
+  assert_eq (avatar_share b.session (fmt "beacon") a.session.me) 1
+  assert_eq (avatar_forget b.session key) 0
+  assert_eq (avatar_step w) 1
+  assert_eq queued.status AVATAR_UNAVAILABLE
+  assert_eq (avatar_events b.session 0).through 1
+end
+
+test avatar_mcp_listens_are_independent_and_cancellation_recycles_slots
+  w = avatar_world 4 4
+  server = _peer w 101 (avatar_room w (fmt "Office"))
+  method = fmt "subscriptions/listen"
+  options = fmt ",\"notifications\":{{\"toolsListChanged\":true}}"
+  for i in 0..AVATAR_MCP_MAX_LISTENS
+    ack = _parse (_modern server i method options)
+    assert_ne (_first ack "params") -1
+  end
+  assert_eq (_code (_modern server 99 method options)) -32001
+  assert_eq (_rpc server "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"0\"}}") 0
+  assert_eq (_code (_modern server 99 method options)) -32001
+  assert_eq (_rpc server "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":0}}") 0
+  ack = _parse (_modern server 99 method (fmt ",\"notifications\":{{}}"))
+  assert_ne (_first ack "params") -1
+  avatar_wear server.session (_beacon)
+  seen = 0
+  for i in 1..AVATAR_MCP_MAX_LISTENS
+    doc = _parse (avatar_mcp_poll server)
+    meta = _at doc (_first doc "params") "_meta"
+    id = json_as_i64 doc (_at doc meta "io.modelcontextprotocol/subscriptionId") -1
+    assert (id > 0 && id < AVATAR_MCP_MAX_LISTENS)
+    assert_eq (seen & (1 << id)) 0
+    seen = seen | (1 << id)
+  end
+  assert_eq (avatar_mcp_poll server) 0
+end
+
+test avatar_mcp_binds_duplicate_verbs_to_their_parts
+  w = avatar_world 4 2
+  room = avatar_room w (fmt "Pier")
+  host = _peer w 10 room
+  guest = _peer w 20 room
+  beacon = _beacon
+  assert_eq (avatar_wear host.session beacon) 1
+  assert_eq (avatar_wear host.session (avatar_named beacon (fmt "blue"))) 1
+  assert_eq (avatar_share host.session (fmt "blue") AVATAR_HERE) 1
+  assert_eq (avatar_share host.session (fmt "beacon") AVATAR_HERE) 1
+  look = _invoke guest (fmt "avatar_look") (fmt "{{}}")
+  actions = _at look (_content look) "actions"
+  list = _parse (_modern guest 8 (fmt "tools/list") (fmt ""))
+  tools = _at list (_first list "result") "tools"
+  assert_eq (json_len look actions) 2
+  for i in 0..2
+    a = json_at look actions i
+    tool = json_at list tools (5 + i)
+    k = _value look a "action"
+    assert (bytes_eq k (_value list tool "name"))
+    part = _value look a "part"
+    assert (bytes_eq part (if i == 0 then fmt "beacon" else fmt "blue" end))
+    schema = _at look a "inputSchema"
+    props = _at look schema "properties"
+    assert (bytes_eq (_value look (_at look props "color") "type") (fmt "string"))
+    assert_eq (_tool_error (_invoke guest k (fmt "{{\"color\":\"red\"}}"))) 0
+  end
+  events = _invoke host (fmt "avatar_events") (fmt "{{\"after\":0}}")
+  items = _at events (_content events) "events"
+  assert_eq (json_len events items) 2
+  assert (bytes_eq (_value events (json_at events items 0) "part") (fmt "beacon"))
+  assert (bytes_eq (_value events (json_at events items 1) "part") (fmt "blue"))
+end
+
+test avatar_mcp_learn_accepts_only_a_fresh_optional_name
+  w = avatar_world 3 3
+  room = avatar_room w (fmt "Studio")
+  a = _peer w 10 room
+  b = _peer w 20 room
+  _legacy b
+  avatar_wear a.session (_beacon)
+  avatar_share a.session (fmt "beacon") AVATAR_HERE
+  _ = avatar_mcp_poll b
+  list = _parse (_list_request b)
+  tools = _at list (_first list "result") "tools"
+  learn = json_at list tools 2
+  method = _value list learn "name"
+  assert (bytes_eq method (fmt "avatar_learn"))
+  schema = _at list learn "inputSchema"
+  props = _at list schema "properties"
+  assert_eq (json_len list props) 2
+  assert (bytes_eq (_value list (_at list props "name") "type") (fmt "string"))
+  assert_eq (json_len list (_at list schema "required")) 1
+  key = (avatar_find (avatar_look b.session) a.session.me (fmt "signal")).key
+  assert_eq (_tool_error (_invoke b method (fmt "{{\"name\":\"lamp\"}}"))) 1
+  assert_eq (_tool_error (_invoke b method (fmt "{{\"action\":\"{key}\",\"name\":true}}"))) 1
+  assert_eq (_tool_error (_invoke b method (fmt "{{\"action\":\"{key}\",\"name\":\"\"}}"))) 1
+  assert_eq (_tool_error (_invoke b method (fmt "{{\"action\":\"{key}\",\"name\":\"a.b\"}}"))) 1
+  assert_eq (_tool_error (_invoke b method (fmt "{{\"action\":\"{key}\",\"name\":\"a\",\"name\":\"b\"}}"))) 1
+  assert_eq (_tool_error (_invoke b method (fmt "{{\"action\":\"{key}\",\"other\":1}}"))) 1
+  assert_eq (avatar_mcp_poll b) 0
+  body = fmt "{{\"action\":\"{key}\",\"name\":\"lamp\"}}"
+  assert_eq (_tool_error (_invoke b method body)) 0
+  assert_ne (avatar_mcp_poll b) 0
+  assert_eq (_tool_error (_invoke b method body)) 1
+  assert_eq (avatar_mcp_poll b) 0
+  assert_ne (avatar_find_in (avatar_look b.session) b.session.me (fmt "lamp") (fmt "signal")) 0
+  assert_eq (avatar_find (avatar_look a.session) b.session.me (fmt "signal")) 0
+end
+
+test avatar_host_validates_all_controllers_and_descriptors_before_serving
+  w = avatar_world 8 4
+  room = avatar_room w (fmt "Lookout")
+  avatar_join w 1 (fmt "Keeper") room
+  avatar_join w 2 (fmt "Scout") room
+  a = avatar_attach w 1
+  b = avatar_attach w 2
+  peers = vec_new<AvatarStream>
+  assert_eq (avatar_server peers) 0
+  vec_push peers (avatar_mcp_stream a 0 1)
+  vec_push peers (avatar_mcp_stream a 3 4)
+  assert_eq (avatar_server peers) 0
+  peers[1] = avatar_mcp_stream b 1 3
+  assert_eq (avatar_server peers) 0
+  server = avatar_mcp_server a
+  assert_ne server 0
+  assert_eq server.close 0
+  assert_eq server.close 0
+  assert_ne (avatar_player a) 0
+  assert avatar_detach a
+  assert_eq (avatar_mcp_server a) 0
+end

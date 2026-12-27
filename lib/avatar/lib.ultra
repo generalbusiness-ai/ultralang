@@ -1,0 +1,342 @@
+// The interaction boundary. Discover an action as one player, then post
+// its exact key to the receiver. Views and tickets never contain live parts.
+use ./world
+
+const AVATAR_MAX_FRAME = 16384
+
+// Presentation labels. The world only stores location and membership.
+const AVATAR_ROOM = 1
+const AVATAR_PERSON = 2
+const AVATAR_THING = 3
+
+struct AvatarFace
+  id:i64
+  kind:i64
+  name:bytes
+  online:i64
+end
+
+struct AvatarAction
+  target:i64
+  label:bytes
+  part:bytes
+  name:bytes
+  key:bytes
+  help:bytes
+  fields:Vec<AvatarField>
+  learnable:i64
+  learned:i64
+  audience:i64
+  access:i64
+end
+
+struct AvatarView
+  me:i64
+  here:i64
+  faces:Vec<AvatarFace>
+  actions:Vec<AvatarAction>
+end
+
+struct AvatarTicket
+  storage:Alloc
+  status:i64
+  reply:bytes
+end
+
+struct _Binding
+  receiver:AvatarObject
+  item:AvatarInstallation
+  verb:AvatarVerb
+  key:bytes
+end
+
+struct _Request
+  sender:AvatarSession
+  key:bytes
+  input:bytes
+  ticket:AvatarTicket
+end
+
+protocol AvatarMessage
+  Invoke request:i64
+end
+
+// One visibility rule for discovery, copying, queue admission and dispatch.
+// No session, key string, or previously returned schema grants a right.
+fn _visible (me:AvatarObject, obj:AvatarObject, item:AvatarInstallation, v:AvatarVerb) -> i64 effects(read)
+  if me.here != obj.here; return 0; end
+  if me == obj; return 1; end
+  return v.access == AVATAR_SHARED && (item.audience == AVATAR_HERE || item.audience == me.id)
+
+fn _key (me:AvatarObject, obj:AvatarObject, item:AvatarInstallation, v:AvatarVerb) -> bytes effects(read,write,alloc)
+  name = v.name
+  id = obj.id
+  rev = item.revision
+  visit = me.visit
+  at = obj.visit
+  return fmt "{name}_{id}_{rev}_{visit}_{at}"
+
+// Look up a name in the current local vocabulary. Compare the whole key,
+// including both visits: leaving and returning cannot revive a stale call.
+fn _resolve (s:AvatarSession, key:bytes) -> _Binding effects(read,write,alloc)
+  me = avatar_player s
+  if me == 0 || key == 0; return 0; end
+  for i in 0..s.world.objects.len
+    obj:AvatarObject = s.world.objects[i]
+    if obj.here != me.here; continue; end
+    for j in 0..obj.parts.len
+      item:AvatarInstallation = obj.parts[j]
+      for k in 0..item.part.verbs.len
+        v:AvatarVerb = item.part.verbs[k]
+        if (_visible me obj item v) == 0; continue; end
+        if (bytes_eq key (_key me obj item v)) != 0
+          binding = alloc _Binding
+          binding.receiver = obj
+          binding.item = item
+          binding.verb = v
+          binding.key = avatar_copy key
+          return binding
+        end
+      end
+    end
+  end
+  return 0
+
+fn _action (me:AvatarObject, obj:AvatarObject, item:AvatarInstallation, v:AvatarVerb) -> AvatarAction effects(read,write,alloc)
+  a = alloc AvatarAction
+  a.target = obj.id
+  a.label = avatar_copy obj.name
+  a.part = avatar_copy item.part.name
+  a.name = avatar_copy v.name
+  a.help = avatar_copy v.help
+  a.key = _key me obj item v
+  a.fields = vec_new<AvatarField> v.fields.len
+  for i in 0..v.fields.len
+    f:AvatarField = v.fields[i]
+    copy = alloc AvatarField
+    copy.name = avatar_copy f.name
+    copy.kind = f.kind
+    copy.optional = f.optional
+    vec_push a.fields copy
+  end
+  a.learnable = item.part.portable == 1
+  if me == obj
+    a.audience = item.audience
+    a.learned = item.learned
+  end
+  a.access = v.access
+  return a
+
+fn avatar_look (s:AvatarSession) -> AvatarView effects(read,write,alloc)
+  me = avatar_player s
+  if me == 0; return 0; end
+  view = alloc AvatarView
+  view.me = me.id
+  view.here = me.here
+  view.faces = vec_new<AvatarFace> 8
+  view.actions = vec_new<AvatarAction> 8
+  for i in 0..s.world.objects.len
+    obj:AvatarObject = s.world.objects[i]
+    if obj.here != me.here; continue; end
+    face = alloc AvatarFace
+    face.id = obj.id
+    face.kind = if obj.member != 0 then AVATAR_PERSON elif (avatar_is_room obj) != 0 then AVATAR_ROOM else AVATAR_THING end
+    face.name = avatar_copy obj.name
+    face.online = obj.controller != 0
+    vec_push view.faces face
+    for j in 0..obj.parts.len
+      item:AvatarInstallation = obj.parts[j]
+      for k in 0..item.part.verbs.len
+        v:AvatarVerb = item.part.verbs[k]
+        if (_visible me obj item v) != 0
+          vec_push view.actions (_action me obj item v)
+        end
+      end
+    end
+  end
+  return view
+
+// Select within a part, or across all visible parts if part is zero.
+// A name alone is a convenience only when the choice is unambiguous.
+fn avatar_find_in (view:AvatarView, target:i64, part:bytes, name:bytes) -> AvatarAction effects(read)
+  if view == 0 || name == 0; return 0; end
+  found:AvatarAction = 0
+  for i in 0..view.actions.len
+    a:AvatarAction = view.actions[i]
+    if a.target != target || (bytes_eq a.name name) == 0; continue; end
+    if part != 0 && (bytes_eq a.part part) == 0; continue; end
+    if found != 0; return 0; end
+    found = a
+  end
+  return found
+
+fn avatar_find (view:AvatarView, target:i64, name:bytes) -> AvatarAction effects(read)
+  return avatar_find_in view target 0 name
+
+// The host opts a whole behavior into copying. Copy its definition only.
+// A local name lets one wearer use the same behavior more than once.
+fn avatar_learn_as (s:AvatarSession, key:bytes, name:bytes) -> i64 effects(read,write,alloc)
+  b = _resolve s key
+  if b == 0 || b.item.part.portable != 1; return 0; end
+  part = b.item.part
+  if name != 0; part = avatar_named part name; end
+  if (avatar_wear s part) == 0; return 0; end
+  me = avatar_player s
+  copy:AvatarInstallation = me.parts[me.parts.len - 1]
+  copy.learned = 1
+  return 1
+
+fn avatar_learn (s:AvatarSession, key:bytes) -> i64 effects(read,write,alloc)
+  return avatar_learn_as s key 0
+
+// Only the copy is removable from a projected interface. A stale key
+// cannot delete a later installation, even if it has the same name.
+fn avatar_forget (s:AvatarSession, key:bytes) -> i64 effects(read,write,alloc)
+  b = _resolve s key
+  if b == 0 || b.receiver.id != s.me || b.item.learned != 1; return 0; end
+  return avatar_remove s b.item.part.name
+
+// A projected control refers to the installation the wearer inspected.
+// Only an owned, shareable action can change the part's audience.
+fn avatar_share_action (s:AvatarSession, key:bytes, audience:i64) -> i64 effects(read,write,alloc)
+  b = _resolve s key
+  if b == 0 || b.receiver.id != s.me || b.verb.access != AVATAR_SHARED; return 0; end
+  return avatar_share s b.item.part.name audience
+
+fn _numbers (src:map) -> map effects(read,write,alloc)
+  copy = map_new
+  for i in 0..src.len
+    map_set_i64 copy (map_key_ptr src i) (map_key_len src i) (map_val_i64 src i)
+  end
+  return copy
+
+fn _strings (src:map) -> map effects(read,write,alloc)
+  copy = map_new
+  for i in 0..src.len
+    map_set copy (map_key_ptr src i) (map_key_len src i) (map_val_ptr src i) (map_val_len src i)
+  end
+  return copy
+
+fn _finish (ticket:AvatarTicket, status:i64, reply:bytes) -> AvatarTicket effects(read,write,alloc)
+  prev = alloc_set ticket.storage
+  defer alloc_set prev
+  ticket.status = status
+  ticket.reply = avatar_copy reply
+  return ticket
+
+fn _missing (ticket:AvatarTicket) -> AvatarTicket effects(read,write,alloc)
+  return _finish ticket AVATAR_UNAVAILABLE (fmt "Action unavailable. Look again.")
+
+fn _invalid (ticket:AvatarTicket) -> AvatarTicket effects(read,write,alloc)
+  return _finish ticket AVATAR_INVALID (fmt "Supply exactly the declared fields and types.")
+
+fn _broken (ticket:AvatarTicket) -> AvatarTicket effects(read,write,alloc)
+  return _finish ticket AVATAR_BROKEN (fmt "Invalid verb result. No change made.")
+
+fn _dispatch (w:AvatarWorld, pid:i64, q:_Request) -> AvatarTicket effects(read,write,alloc)
+  s = q.sender
+  b = _resolve s q.key
+  ticket = q.ticket
+  if b == 0 || b.receiver.id != pid + 1; return _missing ticket; end
+  me = avatar_player s
+  item = b.item
+  turn = alloc AvatarTurn
+  turn.player = me.id
+  turn.target = b.receiver.id
+  turn.room = me.here
+  turn.part = avatar_copy item.part.name
+  turn.verb = avatar_copy b.verb.name
+  turn.args = avatar_arguments b.verb.fields q.input
+  if turn.args == 0; return _invalid ticket; end
+  turn.numbers = _numbers item.numbers
+  turn.strings = _strings item.strings
+  d:AvatarDecision = call_ind b.verb.handler turn
+  if d == 0 || d.reply == 0 || (utf8_is_valid d.reply) == 0; return _broken ticket; end
+  if d.status == AVATAR_REFUSED; return _finish ticket AVATAR_REFUSED d.reply; end
+  if d.status != AVATAR_OK || turn.numbers == 0 || turn.strings == 0; return _broken ticket; end
+  if d.broadcast != 0 && (d.broadcast != 1 || d.notice == 0 || item.audience != AVATAR_HERE || b.verb.access != AVATAR_SHARED)
+    return _broken ticket
+  end
+  if d.notice != 0
+    if (utf8_is_valid d.notice) == 0 || (d.broadcast == 0 && b.receiver.member == 0)
+      return _broken ticket
+    end
+  end
+
+  // Commit only the two drafts. Derive provenance and routing again from
+  // the binding, never from mutable callback arguments.
+  prev = alloc_set (avatar_reuse item.drafts)
+  item.numbers = _numbers turn.numbers
+  item.strings = _strings turn.strings
+  alloc_set prev
+  if d.notice != 0
+    event = alloc AvatarEvent
+    event.player = me.id
+    event.target = b.receiver.id
+    event.room = me.here
+    event.part = item.part.name
+    event.verb = b.verb.name
+    event.message = d.notice
+    event.broadcast = d.broadcast
+    avatar_deliver w event
+  end
+  if item.destination != 0
+    me.here = item.destination
+    me.visit += 1
+  end
+  return _finish ticket AVATAR_OK d.reply
+
+// Posting and stepping separately lets a host multiplex many players.
+// A ticket is just a completion cell. Changing it cannot change the request.
+fn avatar_send (s:AvatarSession, key:bytes, input:bytes) -> AvatarTicket effects(read,write,alloc)
+  if s == 0 || s.world == 0; return _post s key input; end
+  // A posted message and its completion may outlive the caller's frame.
+  prev = alloc_set s.world.storage
+  defer alloc_set prev
+  return _post s key input
+
+fn _post (s:AvatarSession, key:bytes, input:bytes) -> AvatarTicket effects(read,write,alloc)
+  ticket = alloc AvatarTicket
+  ticket.storage = alloc_get
+  b = _resolve s key
+  if b == 0; return _missing ticket; end
+  if input == 0 || input.len > 8192; return _invalid ticket; end
+  q = alloc _Request
+  q.sender = s
+  q.key = b.key
+  q.input = avatar_copy input
+  q.ticket = ticket
+  sys = s.world.actors
+  ref = actor_ref AvatarMessage (b.receiver.id - 1)
+  rc = psend sys ref AvatarMessage.Invoke q
+  if rc == MB_FULL; return _finish ticket AVATAR_BUSY (fmt "Inbox full. Try later."); end
+  if rc != MB_OK; return _missing ticket; end
+  ticket.status = AVATAR_PENDING
+  return ticket
+
+// Execute one receiver turn in round-robin order. Empty mailboxes park
+// until the next send. Returns zero when every actor is parked.
+fn avatar_step (w:AvatarWorld) -> i64 effects(read,write,alloc)
+  if w == 0; return 0; end
+  sched = asys_sched w.actors
+  while (fsched_ready_len sched) > 0
+    fid = fsched_next_ready sched
+    pid = asys_aid_from_fid w.actors fid
+    if (asys_recv w.actors pid w.env) != MB_OK; continue; end
+    tag = w.env[0]
+    pmatch tag AvatarMessage
+      Invoke =>
+        q = ptr_cast(_Request, w.env[1])
+        _dispatch w pid q
+    end
+    fsched_enqueue sched fid
+    return 1
+  end
+  return 0
+
+fn avatar_call (s:AvatarSession, key:bytes, input:bytes) -> AvatarTicket effects(read,write,alloc)
+  ticket = _post s key input
+  while ticket.status == AVATAR_PENDING
+    if (avatar_step s.world) == 0; return _broken ticket; end
+  end
+  return ticket
