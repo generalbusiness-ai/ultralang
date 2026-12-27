@@ -1,0 +1,207 @@
+use ./lib
+
+fn _value (n:i64) -> bytes effects(alloc)
+  b = bytes_new 1
+  bytes_push_u8 b n
+  return b
+
+fn _try (state:bytes, q:ChainInput, facts:bytes) -> ChainDecision<bytes> effects(alloc)
+  act = q.body
+  if act[0] == 0; return chain_refuse 11; end
+  if act[0] == 3; return chain_need 42; end
+  if act[0] == 4
+    d = chain_accept state 4
+    chain_adopt d (chain_hash (_value 8))
+    return d
+  end
+  if act[0] == 2
+    if facts[0] == 0; return chain_refuse 9; end
+    state[0] = 1
+  end
+  return chain_accept state act[0]
+
+// Which requests to try is part of the world here, as a list of numbers.
+struct _World
+  open:i64
+  acts:bytes
+end
+
+fn _world (open, acts:str) -> _World effects(alloc)
+  w = alloc _World
+  w.open = open
+  w.acts = fmt "{acts}"
+  return w
+
+fn _World.save (self) -> bytes effects(alloc)
+  b = _value self.open
+  bytes_push b self.acts
+  return b
+
+fn _World.load (b:bytes) -> _World effects(alloc)
+  w = alloc _World
+  w.open = b[0]
+  w.acts = bytes_slice_copy b 1 (b.len - 1)
+  return w
+
+fn _World.moves (p:StudyPoint<bytes, _World>) -> Vec<StudyMove<_World>> effects(alloc)
+  if p.world.acts == "none"; return 0; end
+  moves = vec_new<StudyMove<_World>>
+  for c in p.world.acts
+    n = c - '0'
+    q = chain_request p.rule_id n (_value n)
+    if n == 0; q.key = 5; end
+    after = _World.load p.world.save
+    if n == 1; after.open = 1; end
+    vec_push moves (study_move q (_value p.world.open) after)
+  end
+  return moves
+
+struct _IsOne (unused)
+fn _IsOne.holds (self, p:StudyPoint<bytes, _World>) effects(read)
+  return p.state[0] == 1
+
+// A claim can edit everything that it receives. The search keeps its own.
+struct _NeverShrinks (unused)
+fn _NeverShrinks.holds (self, p:StudyPoint<bytes, _World>) effects(write)
+  if p.from == 0; return 1; end
+  a = p.from.before.state
+  ok = a[0] <= p.state[0] && p.from.change.reply == p.from.move.request.key
+  a[0] = 77
+  p.state[0] = 88
+  p.from.change.state[0] = 99
+  p.from.move.request.body[0] = 0
+  p.world.open = 5
+  return ok
+
+struct _NoLoop (unused)
+fn _NoLoop.holds (self, p:StudyPoint<bytes, _World>) effects(write)
+  if p.from == 0; return 1; end
+  p.from.move.request.body[0] = 77
+  return p.from.before.state != p.state
+
+fn _id (n) -> bytes effects(alloc)
+  return chain_hash (_value n)
+
+fn _rules () -> ChainRules effects(alloc)
+  r = chain_rules
+  chain_define r (_id 7) (fn_ref(_try))
+  return r
+
+test search_counts_attempts_and_self_loops_and_keeps_a_shortest_witness
+  r = _rules
+  start = study_start (_id 7) (_value 0) (_world 0 "21")
+  witness = study_can r start (alloc _IsOne) 3
+  assert_eq witness.verdict STUDY_HOLDS
+  assert_eq witness.why STUDY_WITNESS
+  assert_eq witness.states 3
+  assert_eq witness.attempts 3
+  assert_eq witness.accepted 2
+  assert_eq witness.path.len 2
+  assert_eq witness.path[0].request.key 1
+  assert_eq witness.path[1].request.key 2
+  closed = study_always r start (alloc _NeverShrinks) 6
+  assert_eq closed.verdict STUDY_HOLDS
+  assert_eq closed.why STUDY_EXHAUSTED
+  assert_eq closed.states 3
+  assert_eq closed.attempts 6
+  assert_eq closed.accepted 5
+  assert_eq start.state[0] 0
+  broken = study_always r start (alloc _NoLoop) 6
+  assert_eq broken.verdict STUDY_BROKEN
+  assert_eq broken.why STUDY_STEP_FAILURE
+  assert_eq broken.path.len 1
+  assert_eq broken.path[0].request.body[0] 1
+end
+
+// A request that leads back to a known point still counts for a claim about
+// the request itself.
+struct _Replied (reply)
+fn _Replied.holds (self, p:StudyPoint<bytes, _World>) effects(read)
+  return p.from != 0 && p.from.change.reply == self.reply
+
+test a_claim_about_a_request_can_be_met_without_reaching_a_new_point
+  claim = alloc _Replied
+  claim.reply = 1
+  found = study_can _rules (study_start (_id 7) (_value 0) (_world 1 "1")) claim 5
+  assert_eq found.verdict STUDY_HOLDS
+  assert_eq found.why STUDY_WITNESS
+  assert_eq found.states 1
+  assert_eq found.path.len 1
+end
+
+test a_missing_function_or_fact_and_a_budget_are_never_proofs
+  r = _rules
+  goal = alloc _IsOne
+  only = study_start (_id 7) (_value 0) (_world 0 "0")
+  missing = study_can (chain_rules) only goal 1
+  assert_eq missing.verdict STUDY_UNSETTLED
+  assert_eq missing.why STUDY_UNSUPPORTED
+  invalid = study_can r (study_start (_id 7) (_value 0) (_world 0 "none")) goal 1
+  assert_eq invalid.verdict STUDY_UNSETTLED
+  assert_eq invalid.why STUDY_INVALID
+  stop = study_can r only goal 0
+  assert_eq stop.why STUDY_BUDGET
+  assert_eq stop.verdict STUDY_UNSETTLED
+  assert_eq stop.attempts 0
+  blocked = study_can r only goal 1
+  assert_eq blocked.why STUDY_EXHAUSTED
+  assert_eq blocked.verdict STUDY_BROKEN
+  assert_eq blocked.accepted 0
+  initial = study_always r only goal 0
+  assert_eq initial.verdict STUDY_BROKEN
+  assert_eq initial.why STUDY_STATE_FAILURE
+  assert_eq initial.attempts 0
+  need = study_can r (study_start (_id 7) (_value 0) (_world 0 "3")) goal 1
+  assert_eq need.verdict STUDY_UNSETTLED
+  assert_eq need.why STUDY_MISSING
+  assert_eq need.question 42
+  still = study_can r (study_start (_id 7) (_value 0) (_world 1 "342")) goal 3
+  assert_eq still.verdict STUDY_HOLDS
+  assert_eq still.path.len 1
+end
+
+fn _bad_send (state:bytes, q:ChainInput, facts:bytes) -> ChainDecision<bytes> effects(alloc)
+  d = chain_accept (_value 1) 0
+  chain_send d (_value 3) state
+  return d
+
+fn _silent (state:bytes, q:ChainInput, facts:bytes) -> ChainDecision<bytes> effects(alloc)
+  return 0
+
+test a_broken_rule_is_an_error_in_the_experiment_and_supplies_no_witness
+  start = study_start (_id 4) (_value 0) (_world 0 "0")
+  for broken in 0..2
+    r = chain_rules
+    chain_define r (_id 4) (if broken then fn_ref(_silent) else fn_ref(_bad_send) end)
+    bad = study_can r start (alloc _IsOne) 5
+    assert_eq bad.verdict STUDY_UNSETTLED
+    assert_eq bad.why STUDY_INVALID
+    assert_eq bad.accepted 0
+  end
+end
+
+test a_complete_search_can_be_confirmed_and_covers_every_point_it_reached
+  r = _rules
+  claim = alloc _NeverShrinks
+  found = study_always r (study_start (_id 7) (_value 0) (_world 0 "21")) claim 6
+  assert_eq found.states 3
+  assert (study_confirm r found claim)
+  assert (study_covers found (study_start (_id 7) (_value 1) (_world 1 "21")))
+  assert (study_covers found (study_start (_id 7) (_value 0) (_world 1 "21")))
+  // State 1 can't occur while the world is still closed.
+  assert !(study_covers found (study_start (_id 7) (_value 1) (_world 0 "21")))
+  assert !(study_covers found (study_start (_id 8) (_value 1) (_world 1 "21")))
+  assert !(study_confirm r found (alloc _IsOne))
+  // This claim fails only on a request, never at a point by itself.
+  assert !(study_confirm r found (alloc _NoLoop))
+  assert !(study_confirm (chain_rules) found claim)
+  // Without one of its points the region is no longer closed.
+  vec_pop found.region
+  assert !(study_confirm r found claim)
+  found.region = vec_new<StudySpot>
+  assert !(study_confirm r found claim)
+  stopped = study_always r (study_start (_id 7) (_value 0) (_world 0 "21")) claim 5
+  assert_eq stopped.verdict STUDY_UNSETTLED
+  assert !(study_confirm r stopped claim)
+  assert !(study_covers stopped (study_start (_id 7) (_value 0) (_world 0 "21")))
+end

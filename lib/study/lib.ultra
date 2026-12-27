@@ -1,0 +1,273 @@
+// A world lists possible requests and facts. Only the actual rule changes
+// application state. A claim asks one question of every point that the
+// requests can lead to. No log, compiler, storage or clock is involved.
+//
+// `rules` is what an owner uses: a ChainVersions<S>, or a ChainRules with
+// bytes for S. The search calls these functions of a world W and a claim C:
+//
+//   fn W.load (b:bytes) -> W
+//   fn W.save (self) -> bytes
+//   fn W.moves (p:StudyPoint<S, W>) -> Vec<StudyMove<W>>
+//   fn C.holds (self, p:StudyPoint<S, W>)            nonzero when it holds
+//
+// Every point is loaded from its saved bytes, and those bytes alone decide
+// whether two points are the same. What `save` leaves out can't affect a
+// later step either, so two points are never merged by mistake.
+use ./walk
+use chain/rules
+
+// What could happen next, and the world after it.
+struct StudyMove<W>
+  request:ChainInput
+  facts:bytes
+  world:W
+end
+
+// `from` is the accepted request that led here. It is 0 at the start.
+struct StudyPoint<S, W>
+  rule_id:bytes
+  state:S
+  world:W
+  from:StudyTurn<S, W>
+end
+
+struct StudyTurn<S, W>
+  before:StudyPoint<S, W>
+  move:StudyMove<W>
+  change:ChainChange<bytes>
+end
+
+struct StudyStart<W>
+  rule_id:bytes
+  state:bytes
+  world:W
+end
+
+struct StudyResult<W>
+  verdict:i64
+  why:i64
+  path:Vec<StudyMove<W>>
+  question:i64
+  states:i64
+  attempts:i64
+  accepted:i64
+  region:Vec<StudySpot>
+  seen:Map<bytes, i64>
+end
+
+// One saved point. The rule ID is part of it, so a change of rule is a step
+// like any other.
+struct StudySpot
+  rule_id:bytes
+  state:bytes
+  world:bytes
+end
+
+fn study_move<W> (request:ChainInput, facts:bytes, world:W) -> StudyMove<W> effects(alloc)
+  m = alloc StudyMove<W>
+  m.request = request
+  m.facts = facts
+  m.world = world
+  return m
+
+// Start from a saved entry with `study_start tip.rules tip.state world`.
+fn study_start<W> (rule_id:bytes, state:bytes, world:W) -> StudyStart<W> effects(alloc)
+  s = alloc StudyStart<W>
+  s.rule_id = rule_id
+  s.state = state
+  s.world = world
+  return s
+
+fn _spot (rule_id:bytes, state:bytes, world:bytes) -> StudySpot effects(alloc)
+  p = alloc StudySpot
+  p.rule_id = chain_copy rule_id
+  p.state = chain_copy state
+  p.world = chain_copy world
+  return p
+
+// The fixed digest and length prefix make the key unambiguous.
+fn StudySpot.key (self) -> bytes effects(alloc)
+  key = chain_copy self.rule_id
+  chain_word key self.state.len
+  bytes_push key self.state
+  bytes_push key self.world
+  return key
+
+fn _point<S, W> (spot:StudySpot, state:S, world:W, from:StudyTurn<S, W>) -> StudyPoint<S, W> effects(alloc)
+  p = alloc StudyPoint<S, W>
+  p.rule_id = chain_copy spot.rule_id
+  p.state = state
+  p.world = world
+  p.from = from
+  return p
+
+fn _turn<S, W> (before:StudyPoint<S, W>, move:StudyMove<W>, change:ChainChange<bytes>) -> StudyTurn<S, W> effects(alloc)
+  t = alloc StudyTurn<S, W>
+  t.before = before
+  t.move = move
+  t.change = change
+  return t
+
+fn _possible<W> (m:StudyMove<W>) effects(read)
+  return m != 0 && m.request != 0 && m.facts != 0 && m.world != 0 && (chain_valid m.request m.request.to)
+
+fn _next<W> (spot:StudySpot, m:StudyMove<W>, c:ChainChange<bytes>) -> StudySpot effects(alloc)
+  return _spot (if c.next == 0 then spot.rule_id else c.next end) c.state (m.world.save)
+
+// Ask the claim about one point, with values of its own that it may edit.
+// 1 holds, 0 fails, -1 when the program has no rule for the saved state.
+fn _claim_at<R, W, C> (rules:R, claim:C, spot:StudySpot, world:W) effects(alloc)
+  match rules.open spot.rule_id spot.state
+    None => return -1
+    Some(state) => return (claim.holds (_point spot state world 0)) != 0
+  end
+
+fn _claim_after<R, W, C> (rules:R, claim:C, spot:StudySpot, m:StudyMove<W>, c:ChainChange<bytes>, after:StudySpot) effects(alloc)
+  sent = study_move (chain_copy_request m.request) (chain_copy m.facts) (W.load (chain_copy after.world))
+  match rules.open spot.rule_id spot.state
+    None => return -1
+    Some(old) =>
+      turn = _turn (_point spot old (W.load (chain_copy spot.world)) 0) sent c
+      match rules.open after.rule_id after.state
+        None => return -1
+        Some(state) => return (claim.holds (_point after state (W.load (chain_copy after.world)) turn)) != 0
+      end
+  end
+
+// Every request that the world thinks possible at this point, or 0.
+fn _moves<R, W> (rules:R, spot:StudySpot, world:W) -> Vec<StudyMove<W>> effects(alloc)
+  match rules.open spot.rule_id spot.state
+    None => return 0
+    Some(state) => return W.moves (_point spot state world 0)
+  end
+
+fn _finish<W> (w:Study, wanted:i64, region:Vec<StudySpot>, moves:Vec<StudyMove<W>>) -> StudyResult<W> effects(alloc)
+  r = alloc StudyResult<W>
+  r.verdict = w.verdict
+  r.why = w.why
+  if w.path.len > 0; r.why = STUDY_STEP_FAILURE; end
+  // Looking for a point where a claim holds is the search for a failure of
+  // the opposite claim.
+  if wanted && w.verdict != STUDY_UNSETTLED
+    r.verdict = !w.verdict
+    if w.why != STUDY_EXHAUSTED; r.why = STUDY_WITNESS; end
+  end
+  r.path = vec_new<StudyMove<W>>
+  for at in w.path; vec_push r.path moves[at - 1]; end
+  r.question = w.question
+  r.states = w.states
+  r.attempts = w.attempts
+  r.accepted = w.accepted
+  r.region = region
+  r.seen = w.seen
+  return r
+
+fn _search<R, W, C> (rules:R, start:StudyStart<W>, claim:C, wanted:i64, budget:i64) -> StudyResult<W> effects(alloc)
+  w = study_open 0 budget -1
+  region = vec_new<StudySpot>
+  moves = vec_new<StudyMove<W>>
+  if start == 0 || (chain_digest start.rule_id) == 0 || start.state == 0 || start.world == 0
+    w.why = STUDY_INVALID
+    return _finish w wanted region moves
+  end
+  first = _spot start.rule_id start.state (start.world.save)
+  holds = _claim_at rules claim first (W.load (chain_copy first.world))
+  if holds < 0
+    w.why = STUDY_UNSUPPORTED
+    return _finish w wanted region moves
+  end
+  vec_push region first
+  study_offer w first.key 1 0 1
+  study_test w (holds != wanted)
+  while w.why == 0
+    at = study_take w
+    if at == 0; break; end
+    spot = region[at - 1]
+    possible = _moves rules spot (W.load (chain_copy spot.world))
+    if possible == 0
+      w.why = STUDY_INVALID
+      break
+    end
+    for m in possible
+      if (study_attempt w) == 0; break; end
+      if !(_possible m)
+        w.why = STUDY_INVALID
+        break
+      end
+      d = rules.trial spot.rule_id spot.state m.request m.facts
+      if d == 0
+        study_gap w STUDY_UNSUPPORTED 0
+        continue
+      end
+      match d.answer
+        Refuse(_) => continue
+        Need(fact) => study_gap w STUDY_MISSING fact
+        Accept(c) =>
+          if (chain_recordable c) == 0
+            w.why = STUDY_INVALID
+            break
+          end
+          after = _next spot m c
+          holds = _claim_after rules claim spot m c after
+          if holds < 0
+            study_gap w STUDY_UNSUPPORTED 0
+            continue
+          end
+          // A new point counts even when the search ends there. A request
+          // that leads to a known point can still settle the question.
+          key = after.key
+          if study_offer w key (region.len + 1) (moves.len + 1) (!w.seen[key] || holds != wanted)
+            vec_push region after
+            vec_push moves m
+            study_test w (holds != wanted)
+          elif w.why == STUDY_STEP_FAILURE
+            vec_push moves m
+          end
+      end
+    end
+  end
+  return _finish w wanted region moves
+
+// Does the claim hold at the start and after every accepted request?
+fn study_always<R, W, C> (rules:R, start:StudyStart<W>, claim:C, budget:i64) -> StudyResult<W> effects(alloc)
+  return _search rules start claim 0 budget
+
+// Can the requests lead to a point where the claim holds?
+fn study_can<R, W, C> (rules:R, start:StudyStart<W>, claim:C, budget:i64) -> StudyResult<W> effects(alloc)
+  return _search rules start claim 1 budget
+
+// ---- What a complete search proved ----
+
+// Check a complete `study_always` again, one point at a time. The claim has
+// to hold at each point of the region, and no possible request may leave it.
+// This trusts neither the order of the search nor its record of what it saw.
+fn study_confirm<R, W, C> (rules:R, r:StudyResult<W>, claim:C) effects(alloc)
+  if r == 0 || r.verdict != STUDY_HOLDS || r.why != STUDY_EXHAUSTED; return 0; end
+  inside = map_new<bytes, i64>
+  for spot in r.region; inside[spot.key] = 1; end
+  for spot in r.region
+    if (_claim_at rules claim spot (W.load (chain_copy spot.world))) != 1; return 0; end
+    possible = _moves rules spot (W.load (chain_copy spot.world))
+    if possible == 0; return 0; end
+    for m in possible
+      if !(_possible m); return 0; end
+      d = rules.trial spot.rule_id spot.state m.request m.facts
+      if d == 0; return 0; end
+      match d.answer
+        Refuse(_) => continue
+        Need(_) => return 0
+        Accept(c) =>
+          if (chain_recordable c) == 0; return 0; end
+          after = _next spot m c
+          if !inside[after.key] || (_claim_after rules claim spot m c after) != 1; return 0; end
+      end
+    end
+  end
+  return r.region.len > 0
+
+// A later state inside the region needs no new search. The rules, the world's
+// moves and the claim have to be the ones that were searched.
+fn study_covers<W> (r:StudyResult<W>, at:StudyStart<W>) effects(alloc)
+  if r == 0 || r.verdict != STUDY_HOLDS || r.why != STUDY_EXHAUSTED; return 0; end
+  if at == 0 || (chain_digest at.rule_id) == 0 || at.state == 0 || at.world == 0; return 0; end
+  return r.seen[(_spot at.rule_id at.state (at.world.save)).key]
