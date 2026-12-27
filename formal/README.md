@@ -22,7 +22,7 @@ All names below are in `Ultra.Semantics`. Start with the theorem statements. The
 | --- | --- | --- |
 | [Scalar](Ultra/Semantics/Scalar.lean) | `sound`, `match_covered`, `case_roundtrip_iff` | Resolved expressions with wrapping 64-bit addition, bindings, conditionals and payload-free enums, including sparse discriminants |
 | [Resolution](Ultra/Semantics/Resolution.lean) | `local_first`, `imported_iff` | Resolution under module visibility and shadowing |
-| [Compatibility](Ultra/Semantics/Compatibility.lean) | `merge_sound`, `merge_principal`, `constantFits_iff` | Resolved generic arguments, signed and unsigned constant widths |
+| [Compatibility](Ultra/Semantics/Compatibility.lean) | `merge_sound`, `merge_principal`, `constantFits_iff`, `Operand.order_independent` | Resolved generic arguments, signed and unsigned constant widths |
 | [GenericADT](Ultra/Semantics/GenericADT.lean) | `constructor_sound`, `select_sound` | Arbitrary arity, flat patterns, total guards |
 | [Contracts](Ultra/Semantics/Contracts.lean) | `caller_valid`, `renumber` | Declared memory rights and effect bounds across edits |
 | [Primitive](Ultra/Semantics/Primitive.lean) | `caller_access`, `alias_reads_owner` | Consistency of effect masks, loan access and alias flags |
@@ -42,7 +42,7 @@ All names below are in `Ultra.Semantics`. Start with the theorem statements. The
 
 For example, `Machine.verified` accepts a finite region and a list of actions. It checks the states and every outgoing edge. The user of the theorem also proves that the list covers every action that can commit. In Stock, requests outside 1 through 3 always reject. The 21-state certificate covers every reachable pair, even for unbounded input lists.
 
-In UltraRedis, induction proves that the register predicate is closed. A converse proof constructs a trace to every admissible tuple. There are two serving modes with 257 possible connection counts each, plus one initial state, one loading state and five stopped states. This count concerns full register tuples. Ultra's native checker can visit multiple projections of a tuple while checking separate properties.
+In UltraRedis, induction proves that the register predicate is closed. A converse proof constructs a trace to every admissible tuple. There are two serving modes with 257 possible connection counts each, plus one initial state, one loading state and five stopped states. This count concerns full register tuples. The native checker now visits these 521 tuples in one graph because the schema includes step invariants. State-only models can still use several projections.
 
 ## Compare the implementation
 
