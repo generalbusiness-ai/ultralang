@@ -1,0 +1,294 @@
+// What a program can do with a call: read its arguments, answer it, and talk to the client while it works.
+
+use std/json/value
+use encoding/base64
+use ./server
+use ./connection
+
+// The argument `name`: what the client sent, or the value after `=` in its definition. For a resource, what `{name}` stands for in its address.
+// The value is missing when there is neither: `c.arg("days").int 3` gives 3 then.
+fn McpCall.arg (self, name:str) -> Json effects(alloc)
+  if self.kind == McpKind.Complete; return self.params.get("context").get("arguments").get name; end
+  if self.kind == McpKind.Read
+    if !self.item.many; return Json.none; end
+    found:Map<bytes, bytes> = self.item.values self.name
+    if !(map_has found name); return Json.none; end
+    return Json.parse (json_text found[name])
+  end
+  v = self.params.get("arguments").get name
+  if v.ok; return v; end
+  for a in self.item.args; if a.name == name && a.preset != 0; return Json.parse a.preset; end; end
+  return v
+
+// Adds text to the answer. `v` can be anything that fits into a text: `c.say 42`, `c.say "done"`, `c.say (fmt "{n} files")`.
+// It is a part of the result of a tool, a message of a prompt, the contents of a resource, or one of the values to choose from.
+fn McpCall.say<T> (self, v:T) effects(alloc)
+  text = fmt "{v}"
+  self.said += 1
+  o = self.body
+  match self.kind
+    Complete => if self.said <= 100; o.bytes "" text; end
+    Read =>
+      o.obj ""
+      o.bytes "uri" self.name
+      o.str "mimeType" (if self.item.mime != 0 then self.item.mime else mcp_mime self.name end)
+      o.bytes "text" text
+      o.close
+    _ =>
+      _open_part self "text"
+      o.bytes "text" text
+      _close_part self
+  end
+
+// The parts of a prompt are messages, those of a tool's result are not.
+fn _open_part (c:McpCall, kind:str) effects(alloc)
+  c.body.obj ""
+  if c.kind == McpKind.Prompt
+    c.body.str "role" c.role
+    c.body.obj "content"
+  end
+  c.body.str "type" kind
+
+fn _close_part (c:McpCall) effects(alloc)
+  c.body.close
+  if c.kind == McpKind.Prompt; c.body.close; end
+
+// Adds a file: a picture, a sound, or anything else. The end of its name says which: "plot.png". For a resource with several files the name is an address.
+fn McpCall.file (self, name:str, data:bytes) effects(alloc,trap)
+  mime = mcp_mime (fmt "{name}")
+  uri = if (mem_find name "://") >= 0 then fmt "{name}" else fmt "file:///{name}" end
+  self.said += 1
+  o = self.body
+  if self.kind == McpKind.Read
+    o.obj ""
+    _contents o (if (mem_find name "://") >= 0 then uri else self.name end) mime data
+    o.close
+    return
+  end
+  image = mime[..6] == "image/"
+  if image || (mime[..6] == "audio/" && self.rev >= McpRev.R2025_03)
+    _open_part self (if image then "image" else "audio" end)
+    o.bytes "data" (b64_encode data)
+    o.str "mimeType" mime
+  else
+    _open_part self "resource"
+    o.obj "resource"
+    _contents o uri mime data
+    o.close
+  end
+  _close_part self
+
+fn _contents (o:JsonOut, uri:bytes, mime:str, data:bytes) effects(alloc,trap)
+  o.bytes "uri" uri
+  o.str "mimeType" mime
+  if mime[..5] == "text/" || mime == "application/json" then o.bytes "text" data else o.bytes "blob" (b64_encode data) end
+
+// Points to a resource that the client can read if it wants to.
+fn McpCall.link (self, uri:str, name:str) effects(alloc)
+  if self.rev < McpRev.R2025_06; return self.say (fmt "{name}: {uri}"); end
+  self.said += 1
+  _open_part self "resource_link"
+  self.body.str "uri" uri
+  self.body.str "name" name
+  _close_part self
+
+// The result of a tool as JSON: a text, or a `JsonOut`. Without `say`, clients that only show texts get it as one.
+fn McpCall.put<T> (self, v:T) effects(alloc)
+  self.value = fmt "{v}"
+
+// The tool did not work, and the model should read why: `c.fail "no such city"`.
+fn McpCall.fail<T> (self, v:T) effects(alloc)
+  if self.kind != McpKind.Tool; return self.error (-32603) v; end
+  self.failed = 1
+  self.say v
+
+// Answers with an error of the protocol, which the model may never see. -32602 is for wrong parameters, -32603 for everything else.
+fn McpCall.error<T> (self, code, v:T) effects(alloc)
+  self.code = code
+  self.message = fmt "{v}"
+
+// Tells the client how far the work is, if it wants to know. `total` is 0 when nobody knows; `about` can be "".
+fn McpCall.progress (self, done, total, about:str) effects(io)
+  token = self.params.get("_meta").get "progressToken"
+  if token.ok && done > self.done && !self.stopped
+    self.done = done
+    o = JsonOut.new
+    o.obj ""
+    o.str "jsonrpc" "2.0"
+    o.str "method" "notifications/progress"
+    o.obj "params"
+    o.raw "progressToken" token.raw
+    o.int "progress" done
+    if total > 0; o.int "total" total; end
+    if about.len > 0 && self.rev >= McpRev.R2025_03; o.str "message" about; end
+    o.close
+    o.close
+    self.conn.send o
+  end
+  _ = self.conn.wait 0
+
+// A message for the log of the client. `level` is debug, info, notice, warning, error, critical, alert or emergency.
+fn McpCall.log<T> (self, level:str, v:T) effects(io)
+  if (mcp_level (fmt "{level}")) < self.level || self.stopped; return; end
+  o = JsonOut.new
+  o.obj ""
+  o.str "jsonrpc" "2.0"
+  o.str "method" "notifications/message"
+  o.obj "params"
+  o.str "level" level
+  o.str "logger" self.conn.server.name
+  o.bytes "data" (fmt "{v}")
+  o.close
+  o.close
+  self.conn.send o
+  self.conn.flush
+
+// 1 when the client does not want the answer any more. A tool that works for long asks now and then.
+fn McpCall.cancelled (self) effects(io)
+  _ = self.conn.wait 0
+  return self.stopped
+
+// Asks the user for one value; `name` and `kind` are like those of an argument: `c.ask "sure" "boolean" "Delete 3 files?"`.
+// The value is missing when the user gives none, and also while the answer is on its way: with the newest revision the client calls again and brings it.
+// So leave the call when it is missing, and do nothing before the last question that must not happen twice. When the call can go on without the value,
+// leave it only while `c.waiting`.
+fn McpCall.ask (self, name:str, kind:str, message:str) -> Json effects(io)
+  f = McpItem.new McpKind.Tool name message
+  f.arg name kind ""
+  return self.ask_all(f).get name
+
+// Asks for several values at once: `f = McpItem.new McpKind.Tool "trip" "Where to?"`, with an `arg` for each. The answer is an object.
+fn McpCall.ask_all (self, form:McpItem) -> Json effects(io)
+  p = JsonOut.new
+  p.obj ""
+  if self.rev >= McpRev.R2025_11; p.str "mode" "form"; end
+  p.str "message" form.about
+  p.raw "requestedSchema" (form.schema 0)
+  p.close
+  r = self.request form.name "elicitation.form" "elicitation/create" p.out
+  if !r.ok; return r; end
+  if r.get("action").text == "accept" && (form.check (r.get "content")).len == 0; return r.get "content"; end
+  self.declined = fmt "{form.about}"
+  return Json.none
+
+// 1 while the answer to a question is on its way.
+fn McpCall.waiting (self) effects(read)
+  self.asks.out.len > 0
+
+// Sends the user to a web page, for things that the client must not see, such as a password. Returns 1 when the user agrees to go there.
+fn McpCall.visit (self, name:str, url:str, message:str) effects(io)
+  p = JsonOut.new
+  p.obj ""
+  p.str "mode" "url"
+  p.str "message" message
+  p.str "url" url
+  if self.rev < McpRev.R2026_07; p.str "elicitationId" name; end
+  p.close
+  r = self.request name "elicitation.url" "elicitation/create" p.out
+  if r.ok && r.get("action").text != "accept"; self.declined = fmt "{message}"; end
+  return r.get("action").text == "accept"
+
+// Lets the model of the client write something: the answer has `content`, `model` and `stopReason`.
+fn McpCall.generate (self, name:str, prompt:bytes, max_tokens) -> Json effects(io)
+  p = JsonOut.new
+  p.obj ""
+  p.list "messages"
+  p.obj ""
+  p.str "role" "user"
+  p.obj "content"
+  p.str "type" "text"
+  p.bytes "text" prompt
+  p.close
+  p.close
+  p.close
+  p.int "maxTokens" max_tokens
+  p.close
+  return self.request name "sampling" "sampling/createMessage" p.out
+
+// The directories that the client works in: a list of objects with `uri` and `name`.
+fn McpCall.roots (self) -> Json effects(io)
+  r = self.request "roots" "roots" "roots/list" (fmt "{{}}")
+  return r.get "roots"
+
+// Any request to the client. `able` is what it must be able to do, `name` tells the questions of a call apart. The result is missing while there is none.
+fn McpCall.request (self, name:str, able:str, method:str, params:bytes) -> Json effects(io)
+  if self.code != 0 || self.stopped; return Json.none; end
+  if !(_able self able)
+    if self.rev < McpRev.R2026_07
+      self.fail (fmt "This client cannot do {able}, which {self.name} needs")
+      return Json.none
+    end
+    self.error (-32021) (fmt "{self.name} needs a client with the capability {able}")
+    self.data = fmt "{{\"requiredCapabilities\":{{\"{able}\":{{}}}}}}"
+    if able is "{group}.{mode}"; self.data = fmt "{{\"requiredCapabilities\":{{\"{group}\":{{\"{mode}\":{{}}}}}}}}"; end
+    return Json.none
+  end
+  if self.rev < McpRev.R2026_07; return _ask_now self method params; end
+  answer = self.answers.get name
+  if !answer.ok; answer = self.earlier.get name; end
+  if answer.ok; return answer; end
+  self.asks.obj name
+  self.asks.str "method" method
+  self.asks.raw "params" params
+  self.asks.close
+  return Json.none
+
+// Whether the client can do something. Forms came with 2025-06-18; since 2025-11-25 a client can also say that it opens web pages, and one that says neither shows forms.
+fn _able (c:McpCall, able:str) effects(alloc)
+  match able
+    "elicitation.{mode}" =>
+      kinds = c.able.get "elicitation"
+      if c.rev < McpRev.R2025_06 || !kinds.ok; return 0; end
+      if mode == "form" && !(kinds.get("url").ok); return 1; end
+      return c.rev >= McpRev.R2025_11 && kinds.member(fmt "{mode}").ok
+    _ => return c.able.get(able).ok
+  end
+
+// Up to 2025-11-25 a server sends its question and waits for the answer.
+fn _ask_now (c:McpCall, method:str, params:bytes) -> Json effects(io)
+  conn = c.conn
+  conn.asked += 1
+  id = fmt "ask-{conn.asked}"
+  o = JsonOut.new
+  o.obj ""
+  o.str "jsonrpc" "2.0"
+  o.bytes "id" id
+  o.str "method" method
+  o.raw "params" params
+  o.close
+  conn.send o
+  while !c.stopped
+    for r in conn.replies
+      if r.get("id").text != id; continue; end
+      if !(r.get("result").ok); c.declined = r.get("error").get("message").text; end
+      return r.get "result"
+    end
+    vec_clear conn.replies
+    if !(conn.wait (-1)); c.stopped = 1; end
+  end
+  return Json.none
+
+// The type of a file by the end of its name.
+fn mcp_mime (name:bytes) -> str effects(read)
+  match name
+    "{n}.png" => "image/png"
+    "{n}.jpg" => "image/jpeg"
+    "{n}.jpeg" => "image/jpeg"
+    "{n}.gif" => "image/gif"
+    "{n}.webp" => "image/webp"
+    "{n}.svg" => "image/svg+xml"
+    "{n}.wav" => "audio/wav"
+    "{n}.mp3" => "audio/mpeg"
+    "{n}.ogg" => "audio/ogg"
+    "{n}.flac" => "audio/flac"
+    "{n}.json" => "application/json"
+    "{n}.pdf" => "application/pdf"
+    "{n}.zip" => "application/zip"
+    "{n}.wasm" => "application/wasm"
+    "{n}.md" => "text/markdown"
+    "{n}.html" => "text/html"
+    "{n}.css" => "text/css"
+    "{n}.csv" => "text/csv"
+    "{n}.js" => "text/javascript"
+    _ => "text/plain"
+  end

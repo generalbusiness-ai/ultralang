@@ -1,0 +1,601 @@
+// One client: turns its messages into calls for the program, and what the program says into answers.
+
+use std/json/value
+use std/json/schema
+use std/io
+use encoding/base64
+use crypto/hmac
+use crypto/random
+use ./server
+use ./pipe
+
+const MCP_LEVELS = ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"]
+
+// `feed` puts in what the client sent, `calls` runs the program over it, and `out` collects what goes back: one JSON message per line.
+struct McpConn
+  server:Mcp
+  out:bytes
+  rev                    // what the client chose with `initialize`; -1 before that, and for a client that names its revision in every request
+  able:Json              // what the client can do, from `initialize`
+  level                  // the log messages it wants, from this one on
+  line:bytes             // the start of a message
+  todo:Vec<Json>         // requests to be handled
+  replies:Vec<Json>      // answers to questions of this server
+  asked                  // how many questions it has sent
+  call:McpCall           // what the program is working on
+  watches:Vec<McpWatch>
+  seen                   // how many changes of the server it has heard of
+  pipe:McpPipe           // moves the bytes; 0 when the program does that itself
+end
+
+// What a client wants to hear about.
+struct McpWatch
+  id:bytes               // the request that asked for it, as JSON; 0 for a session of an older revision
+  tools
+  prompts
+  resources
+  uris:map
+end
+
+// Something the program is asked to do. What it says with `say`, `file`, `link`, `put`, `fail` or `error` is the answer.
+struct McpCall
+  kind:McpKind
+  name:bytes             // the tool, the prompt, or the address of the resource
+  item:McpItem           // its definition
+  field:bytes            // Complete: the argument that is being typed
+  typed:bytes            // Complete: what has been typed of it
+  total                  // Complete: how many values there are, if there are more than the program says
+  role:str               // Prompt: whose words come next, "user" or "assistant"
+  fresh                  // Read: for how many milliseconds the client may keep what it reads
+  conn:McpConn
+  id:bytes               // JSON
+  rev
+  params:Json
+  able:Json              // what the client can do
+  level
+  body:JsonOut           // what was said
+  said                   // how many times
+  value:bytes            // JSON
+  failed
+  code                   // of an error, with its message and data
+  message:bytes
+  data:bytes
+  done                   // the last progress
+  stopped                // the client no longer wants the answer
+  answers:Json           // to the questions of this round
+  earlier:Json           // and of the rounds before
+  asks:JsonOut           // questions for the client
+  declined:bytes         // the last question that got no for an answer
+end
+
+fn McpConn.new (server:Mcp) -> McpConn effects(alloc)
+  conn = alloc McpConn
+  conn.server = server
+  conn.out = bytes_new
+  conn.line = bytes_new
+  conn.rev = -1
+  conn.able = Json.none
+  conn.todo = vec_new
+  conn.replies = vec_new
+  conn.watches = vec_new
+  conn.seen = server.change
+  return conn
+
+// Text from the client: one JSON message per line. A line can come in pieces.
+fn McpConn.feed<T> (self, v:T) effects(io)
+  self.take (fmt "{v}")
+
+fn McpConn.take (self, text:bytes) effects(io)
+  from = 0
+  for i in 0..text.len
+    if text[i] != '\n'; continue; end
+    bytes_push self.line text[from..i]
+    from = i + 1
+    self.message self.line
+    self.line = bytes_new
+  end
+  bytes_push self.line text[from..]
+
+// One message, or a list of them. Cancellations, answers and `ping` count at once, also while a call is running; the rest waits for `calls`.
+fn McpConn.message (self, text:bytes) effects(io)
+  m = Json.parse text
+  if m.kind == JsonKind.List && m.len > 0
+    for one in m; _sort self one; end
+  elif m.ok
+    _sort self m
+  elif text.len > 1 || (text.len == 1 && text[0] != '\r')
+    self.refuse 0 (-32700) (fmt "Parse error: every message is JSON on a line of its own") 0
+  end
+
+fn _sort (conn:McpConn, m:Json) effects(io)
+  if !(m.get("method").ok) && m.get("id").ok
+    vec_push conn.replies m
+  elif m.get("method").text == "notifications/cancelled"
+    _cancel conn (m.get("params").get "requestId")
+  elif m.get("method").text == "ping"
+    _ = _take conn m
+  else
+    vec_push conn.todo m
+  end
+
+fn _cancel (conn:McpConn, id:Json) effects(alloc,trap)
+  if conn.call != 0 && conn.call.id == id.raw; conn.call.stopped = 1; end
+  keep = vec_new<Json>
+  for m in conn.todo; if m.get("id") != id; vec_push keep m; end; end
+  conn.todo = keep
+  still = vec_new<McpWatch>
+  for w in conn.watches; if w.id == 0 || w.id != id.raw; vec_push still w; end; end
+  conn.watches = still
+
+// Everything that the program is asked for. The answer to a call goes out when the loop comes back for the next one.
+fiber McpConn.calls (self) -> McpCall effects(io)
+  while self.todo.len > 0
+    m = self.todo[0]
+    for i in 1..self.todo.len; self.todo[i - 1] = self.todo[i]; end
+    vec_pop self.todo
+    c = _take self m
+    if c != 0
+      self.call = c
+      yield c
+      self.call = 0
+      _finish self c
+    end
+    self.flush
+  end
+end
+
+// The call that a message asks for; 0 when there is nothing for the program to do.
+fn _take (conn:McpConn, m:Json) -> McpCall effects(io)
+  method = m.get "method"
+  params = m.get "params"
+  id = m.get "id"
+  if m.kind != JsonKind.Object || method.kind != JsonKind.Text || m.get("jsonrpc").text != "2.0" || (id.ok && id.kind != JsonKind.Text && id.kind != JsonKind.Number)
+    conn.refuse (if id.ok then id.raw else 0 end) (-32600) (fmt "Invalid request: a message has jsonrpc 2.0, a method, and an id that is a text or a number") 0
+    return 0
+  end
+  if !id.ok; return 0; end
+  meta = params.get "_meta"
+  wanted = meta.get "io.modelcontextprotocol/protocolVersion"
+  c = alloc McpCall
+  c.conn = conn
+  c.id = id.raw
+  c.params = params
+  c.role = "user"
+  c.body = JsonOut.new
+  c.asks = JsonOut.new
+  c.done = -1
+  c.rev = conn.rev
+  c.able = conn.able
+  c.level = conn.level
+  c.answers = params.get "inputResponses"
+  c.earlier = Json.none
+  if wanted.ok
+    c.rev = mcp_revision wanted.text
+    c.able = meta.get "io.modelcontextprotocol/clientCapabilities"
+    if c.rev < McpRev.R2026_07
+      o = JsonOut.new
+      o.obj ""
+      _versions o "supported"
+      o.bytes "requested" wanted.text
+      o.close
+      return _refused c (-32022) (fmt "Unsupported protocol version") o.out
+    end
+    if c.able.kind != JsonKind.Object; return _refused c (-32602) (fmt "params._meta needs io.modelcontextprotocol/clientCapabilities") 0; end
+    c.level = 99
+    level = meta.get "io.modelcontextprotocol/logLevel"
+    if level.ok; c.level = mcp_level level.text; end
+    if c.level < 0; return _refused c (-32602) (fmt "Invalid log level: {level.text}") 0; end
+  elif method.text == "initialize"
+    return _open c
+  elif c.rev < 0 && method.text != "ping"
+    return _refused c (-32602) (fmt "Which revision of the protocol? Put io.modelcontextprotocol/protocolVersion into params._meta, or send initialize first") 0
+  end
+  return _answer c method.text
+
+fn _refused (c:McpCall, code, message:bytes, data:bytes) -> McpCall effects(alloc)
+  c.conn.refuse c.id code message data
+  return 0
+
+// Answers what the library can answer alone, and returns the rest.
+fn _answer (c:McpCall, method:bytes) -> McpCall effects(io)
+  conn = c.conn
+  s = conn.server
+  modern = c.rev >= McpRev.R2026_07
+  match method
+    "server/discover" if modern =>
+      o = _result c "complete"
+      _versions o "supportedVersions"
+      _describe c o
+      _keep c o s.fresh "public"
+      return _done c o
+    "ping" if !modern => return _done c (_result c "complete")
+    "logging/setLevel" if !modern =>
+      level = mcp_level c.params.get("level").text
+      if level < 0; return _refused c (-32602) (fmt "Invalid log level") 0; end
+      conn.level = level
+      return _done c (_result c "complete")
+    "resources/subscribe" | "resources/unsubscribe" if !modern && s.tick > 0 && s.has McpKind.Read =>
+      uri = c.params.get("uri").text
+      for w in conn.watches; if w.id == 0; w.uris[uri] = (if method == "resources/subscribe" then 1 else 0 end); end; end
+      return _done c (_result c "complete")
+    "subscriptions/listen" if modern && s.tick > 0 => return _listen c
+    "tools/list" if s.has McpKind.Tool => return _list c "tools" McpKind.Tool 0
+    "prompts/list" if s.has McpKind.Prompt => return _list c "prompts" McpKind.Prompt 0
+    "resources/list" if s.has McpKind.Read => return _list c "resources" McpKind.Read 0
+    "resources/templates/list" if s.has McpKind.Read => return _list c "resourceTemplates" McpKind.Read 1
+    "tools/call" if s.has McpKind.Tool => return _start c McpKind.Tool c.params.get("name").text "tool"
+    "prompts/get" if s.has McpKind.Prompt => return _start c McpKind.Prompt c.params.get("name").text "prompt"
+    "resources/read" if s.has McpKind.Read => return _start c McpKind.Read c.params.get("uri").text "resource"
+    "completion/complete" if s.completes => return _complete c
+    _ => return _refused c (-32601) (fmt "Method not found: {method}") 0
+  end
+
+// `initialize` opens a session of the revisions up to 2025-11-25.
+fn _open (c:McpCall) -> McpCall effects(alloc,trap)
+  conn = c.conn
+  rev = mcp_revision c.params.get("protocolVersion").text
+  if rev < 0 || rev >= McpRev.R2026_07; rev = McpRev.R2025_11; end
+  c.rev = rev
+  conn.rev = rev
+  conn.able = c.params.get "capabilities"
+  w = alloc McpWatch
+  w.tools = 1
+  w.prompts = 1
+  w.resources = 1
+  w.uris = map_new
+  conn.watches = vec_new
+  if conn.server.tick > 0; vec_push conn.watches w; end
+  o = _result c "complete"
+  o.str "protocolVersion" MCP_REVISIONS[rev]
+  o.obj "serverInfo"
+  conn.server.card o rev
+  o.close
+  _describe c o
+  return _done c o
+
+fn _describe (c:McpCall, o:JsonOut) effects(alloc)
+  s = c.conn.server
+  o.obj "capabilities"
+  _ability s o "tools" McpKind.Tool
+  _ability s o "prompts" McpKind.Prompt
+  _ability s o "resources" McpKind.Read
+  if s.completes && c.rev >= McpRev.R2025_03
+    o.obj "completions"
+    o.close
+  end
+  o.obj "logging"
+  o.close
+  o.close
+  if s.help != 0; o.str "instructions" s.help; end
+
+fn _ability (s:Mcp, o:JsonOut, key:str, kind:McpKind) effects(alloc)
+  if !(s.has kind); return; end
+  o.obj key
+  if s.tick > 0; o.bool "listChanged" 1; end
+  if s.tick > 0 && kind == McpKind.Read; o.bool "subscribe" 1; end
+  o.close
+
+fn _list (c:McpCall, key:str, kind:McpKind, many) -> McpCall effects(alloc,trap)
+  s = c.conn.server
+  cursor = c.params.get "cursor"
+  from = parse_i64 cursor.text
+  if cursor.ok && (s.page == 0 || (fmt "{from}") != cursor.text || from <= 0); return _refused c (-32602) (fmt "Invalid cursor") 0; end
+  o = _result c "complete"
+  o.list key
+  n = 0
+  for t in s.items
+    if t.kind != kind || (kind == McpKind.Read && t.many != many); continue; end
+    if n >= from && (s.page == 0 || n < from + s.page); t.describe o c.rev; end
+    n += 1
+  end
+  o.close
+  if s.page > 0 && from + s.page < n; o.bytes "nextCursor" (fmt "{from + s.page}"); end
+  _keep c o s.fresh "public"
+  return _done c o
+
+// A call of the program. What the library can refuse by itself does not get that far.
+fn _start (c:McpCall, kind:McpKind, name:bytes, word:str) -> McpCall effects(io)
+  c.kind = kind
+  c.name = name
+  c.item = c.conn.server.find kind name
+  if c.item == 0 && kind == McpKind.Read; return _not_found c; end
+  if c.item == 0; return _refused c (-32602) (fmt "Unknown {word}: {name}") 0; end
+  if !(_earlier c); return _refused c (-32602) (fmt "Invalid or expired requestState: call again without it") 0; end
+  if kind == McpKind.Read; return c; end
+  args = c.params.get "arguments"
+  if args.ok && args.kind != JsonKind.Object; return _refused c (-32602) (fmt "arguments must be an object") 0; end
+  problems = c.item.check args
+  if problems.len == 0; return c; end
+  problems = fmt "Invalid arguments for {word} {name}:\n{problems}"
+  if kind == McpKind.Prompt; return _refused c (-32602) problems 0; end
+  _sorry c problems
+  _finish c.conn c
+  return 0
+
+// A result that says what went wrong, not an error: this way the model reads it and can try again.
+fn _sorry (c:McpCall, text:bytes) effects(alloc)
+  c.failed = 1
+  c.said += 1
+  c.body.obj ""
+  c.body.str "type" "text"
+  c.body.bytes "text" text
+  c.body.close
+
+fn _not_found (c:McpCall) -> McpCall effects(alloc)
+  o = JsonOut.new
+  o.obj ""
+  o.bytes "uri" c.name
+  o.close
+  return _refused c (if c.rev >= McpRev.R2026_07 then -32602 else -32002 end) (fmt "Resource not found") o.out
+
+// Values for an argument of a prompt or of an address. The library knows those of `a|b|c`; the program is asked for the others when the item has `completes`.
+fn _complete (c:McpCall) -> McpCall effects(io)
+  ref = c.params.get "ref"
+  c.kind = McpKind.Complete
+  c.name = ref.get("name").text
+  c.item = c.conn.server.find McpKind.Prompt c.name
+  if ref.get("type").text == "ref/resource"
+    c.name = ref.get("uri").text
+    c.item = c.conn.server.find McpKind.Read c.name
+  end
+  if c.item == 0; return _refused c (-32602) (fmt "Unknown prompt or resource: {c.name}") 0; end
+  c.field = c.params.get("argument").get("name").text
+  c.typed = c.params.get("argument").get("value").text
+  if c.item.completes; return c; end
+  for a in c.item.args
+    if a.name != c.field; continue; end
+    for word in a.choices
+      if word.len < c.typed.len || (mem_cmp_ci word[..c.typed.len] c.typed) != 0; continue; end
+      c.body.bytes "" word
+      c.said += 1
+    end
+  end
+  _finish c.conn c
+  return 0
+
+fn _listen (c:McpCall) -> McpCall effects(alloc)
+  s = c.conn.server
+  filter = c.params.get "notifications"
+  w = alloc McpWatch
+  w.id = c.id
+  w.tools = filter.get("toolsListChanged").bool && s.has McpKind.Tool
+  w.prompts = filter.get("promptsListChanged").bool && s.has McpKind.Prompt
+  w.resources = filter.get("resourcesListChanged").bool && s.has McpKind.Read
+  w.uris = map_new
+  o = _notice w "notifications/subscriptions/acknowledged"
+  o.obj "notifications"
+  if w.tools; o.bool "toolsListChanged" 1; end
+  if w.prompts; o.bool "promptsListChanged" 1; end
+  if w.resources; o.bool "resourcesListChanged" 1; end
+  if s.has McpKind.Read && filter.get("resourceSubscriptions").len > 0
+    o.list "resourceSubscriptions"
+    for uri in filter.get "resourceSubscriptions"
+      o.bytes "" uri.text
+      w.uris[uri.text] = 1
+    end
+    o.close
+  end
+  o.close
+  o.close
+  o.close
+  c.conn.send o
+  vec_push c.conn.watches w
+  return 0
+
+// A notification with its `params` open.
+fn _notice (w:McpWatch, method:str) -> JsonOut effects(alloc)
+  o = JsonOut.new
+  o.obj ""
+  o.str "jsonrpc" "2.0"
+  o.str "method" method
+  o.obj "params"
+  if w != 0 && w.id != 0
+    o.obj "_meta"
+    o.raw "io.modelcontextprotocol/subscriptionId" w.id
+    o.close
+  end
+  return o
+
+// What has changed since the last time, for those who listen.
+fn _news (conn:McpConn) effects(alloc,trap)
+  s = conn.server
+  for what, n in s.changes
+    if n <= conn.seen; continue; end
+    for w in conn.watches
+      method = "notifications/resources/updated"
+      hit = w.uris[what]
+      match what
+        "tools" =>
+          method = "notifications/tools/list_changed"
+          hit = w.tools
+        "prompts" =>
+          method = "notifications/prompts/list_changed"
+          hit = w.prompts
+        "resources" =>
+          method = "notifications/resources/list_changed"
+          hit = w.resources
+        _ => 0
+      end
+      if !hit; continue; end
+      o = _notice w method
+      if method == "notifications/resources/updated"; o.bytes "uri" (fmt "{what}"); end
+      o.close
+      o.close
+      conn.send o
+    end
+  end
+  conn.seen = s.change
+
+// The answer to a call, from what the program said.
+fn _finish (conn:McpConn, c:McpCall) effects(io)
+  if c.stopped || c.kind == McpKind.Tick; return; end
+  if c.code != 0; conn.refuse c.id c.code c.message c.data; return; end
+  if c.asks.out.len > 0; _ask_again c; return; end
+  if c.declined != 0 && c.said == 0 && c.value == 0
+    c.declined = fmt "The user did not agree: {c.declined}"
+    if c.kind != McpKind.Tool; conn.refuse c.id (-32603) c.declined 0; return; end
+    _sorry c c.declined
+  end
+  if c.kind == McpKind.Read && c.said == 0; _ = _not_found c; return; end
+  value = Json.none
+  if c.kind == McpKind.Tool && !c.failed; value = _value c; end
+  o = _result c "complete"
+  match c.kind
+    Tool =>
+      if c.said == 0 && value.ok
+        c.body.obj ""
+        c.body.str "type" "text"
+        c.body.bytes "text" c.value
+        c.body.close
+      end
+      o.raw "content" (fmt "[{c.body.out}]")
+      if value.ok && c.rev >= McpRev.R2025_06 && (value.kind == JsonKind.Object || c.rev >= McpRev.R2026_07); o.raw "structuredContent" c.value; end
+      if c.failed; o.bool "isError" 1; end
+    Prompt =>
+      o.str "description" c.item.about
+      o.raw "messages" (fmt "[{c.body.out}]")
+    Read =>
+      o.raw "contents" (fmt "[{c.body.out}]")
+      _keep c o c.fresh "private"
+    _ =>
+      total = max c.said c.total
+      o.obj "completion"
+      o.raw "values" (fmt "[{c.body.out}]")
+      o.int "total" total
+      o.bool "hasMore" (total > min c.said 100)
+      o.close
+  end
+  _ = _done c o
+
+// What the program gave with `put`, if it is what the tool promises.
+fn _value (c:McpCall) -> Json effects(alloc,trap)
+  v = Json.none
+  fault = fmt ""
+  if c.value != 0
+    v = Json.parse c.value
+    if !v.ok; fault = fmt "`put` needs JSON, got {c.value}"; end
+  end
+  if fault.len == 0 && c.item.output != 0; fault = c.item.check_output v; end
+  if fault.len == 0; return v; end
+  _sorry c (fmt "The result of {c.name} is not what its output schema says:\n{fault}")
+  return Json.none
+
+// The questions of this round, and with them the answers of the rounds before: the client brings those back in its next call, and nothing has to be remembered here.
+fn _ask_again (c:McpCall) effects(io)
+  o = _result c "input_required"
+  o.raw "inputRequests" (fmt "{{{c.asks.out}}}")
+  if c.answers.len + c.earlier.len > 0
+    state = JsonOut.new
+    state.obj ""
+    state.int "until" (clock_ns / 1_000_000 + 3_600_000)
+    state.obj "answers"
+    for v in c.answers; state.raw (fmt "{v.key}") v.raw; end
+    for v in c.earlier; if !(c.answers.member(v.key).ok); state.raw (fmt "{v.key}") v.raw; end; end
+    state.close
+    state.close
+    body = b64url_encode state.out
+    o.bytes "requestState" (fmt "{body}.{_signature c body}")
+  end
+  _ = _done c o
+
+// Reads the answers of the rounds before. 0 when somebody has changed them, when they belong to another request, or after an hour.
+fn _earlier (c:McpCall) effects(io)
+  given = c.params.get "requestState"
+  if !given.ok; return 1; end
+  match given.text
+    "{body}.{signature}" =>
+      if !(ct_eq (fmt "{signature}") (_signature c (fmt "{body}"))); return 0; end
+      text = bytes_new
+      if (b64url_decode (fmt "{body}") text) < 0; return 0; end
+      state = Json.parse text
+      c.earlier = state.get "answers"
+      return state.get("until").int 0 > clock_ns / 1_000_000
+    _ => return 0
+  end
+
+fn _signature (c:McpCall, body:bytes) -> bytes effects(io)
+  s = c.conn.server
+  if s.secret == 0
+    s.secret = bytes_new
+    for i in 0..32; bytes_push_u8 s.secret 0; end
+    if (crypto_random_bytes s.secret.ptr 32) != 0; mcp_stop (fmt "no random numbers on this system"); end
+  end
+  args = c.params.get("arguments").canonical
+  return b64url_encode (hmac_sha256 s.secret (fmt "{body}\n{c.name}\n{args}"))
+
+// Opens the message with the result of a request; `_done` closes and sends it.
+fn _result (c:McpCall, kind:str) -> JsonOut effects(alloc)
+  o = JsonOut.new
+  o.obj ""
+  o.str "jsonrpc" "2.0"
+  o.raw "id" c.id
+  o.obj "result"
+  if c.rev >= McpRev.R2026_07
+    o.str "resultType" kind
+    o.obj "_meta"
+    o.obj "io.modelcontextprotocol/serverInfo"
+    c.conn.server.card o c.rev
+    o.close
+    o.close
+  end
+  return o
+
+fn _done (c:McpCall, o:JsonOut) -> McpCall effects(alloc)
+  o.close
+  o.close
+  c.conn.send o
+  return 0
+
+// For how long a client may keep a result, and whether it may show it to other users.
+fn _keep (c:McpCall, o:JsonOut, ms, scope:str) effects(alloc)
+  if c.rev < McpRev.R2026_07; return; end
+  o.int "ttlMs" ms
+  o.str "cacheScope" scope
+
+fn _versions (o:JsonOut, key:str) effects(alloc)
+  o.list key
+  for i in 0..MCP_REVISIONS.len; o.str "" MCP_REVISIONS[MCP_REVISIONS.len - 1 - i]; end
+  o.close
+
+// The place of a revision in MCP_REVISIONS, or -1.
+fn mcp_revision (name:bytes) effects(read)
+  for i in 0..MCP_REVISIONS.len; if name == MCP_REVISIONS[i]; return i; end; end
+  -1
+
+fn mcp_level (name:bytes) effects(read)
+  for i in 0..MCP_LEVELS.len; if name == MCP_LEVELS[i]; return i; end; end
+  -1
+
+// An error in place of an answer. `id` is 0 when the message had none, and so can be `data`.
+fn McpConn.refuse (self, id:bytes, code, message:bytes, data:bytes) effects(alloc)
+  o = JsonOut.new
+  o.obj ""
+  o.str "jsonrpc" "2.0"
+  if id != 0; o.raw "id" id; end
+  o.obj "error"
+  o.int "code" code
+  o.bytes "message" message
+  if data != 0; o.raw "data" data; end
+  o.close
+  o.close
+  self.send o
+
+// Adds a message to `out`. JSON that the program has written over several lines goes on one.
+fn McpConn.send (self, o:JsonOut) effects(alloc)
+  for i in 0..o.out.len; if o.out[i] == '\n' || o.out[i] == '\r'; o.out[i] = ' '; end; end
+  bytes_push self.out o.out
+  bytes_push_u8 self.out '\n'
+
+// Sends what is in `out`, and the news.
+fn McpConn.flush (self) effects(io)
+  if self.seen < self.server.change; _news self; end
+  if self.pipe == 0 || self.out.len == 0; return; end
+  _ = io_write_all 1 self.out.ptr self.out.len
+  bytes_clear self.out
+
+// Takes in what has arrived: waits for `ms` milliseconds, or until there is something when `ms` is -1. Returns 0 once the client is gone.
+fn McpConn.wait (self, ms) effects(io)
+  self.flush
+  if self.pipe == 0; return 0; end
+  self.take (self.pipe.read ms)
+  return !self.pipe.closed

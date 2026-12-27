@@ -1,0 +1,334 @@
+// What a server offers: its tools, prompts and resources, and how they are described to a client.
+
+use std/json/value
+use std/json/schema
+use web/http
+
+// The revisions of the protocol, oldest first. Up to 2025-11-25 a client opens a session with `initialize`; since 2026-07-28 every request names the revision it follows.
+const MCP_REVISIONS = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]
+
+enum McpRev { R2024_11, R2025_03, R2025_06, R2025_11, R2026_07 }
+
+// Tool, Read, Prompt: the program answers. Complete: values for an argument that is being typed, for items with `completes`. Tick: nothing to answer, `tick` milliseconds have passed.
+enum McpKind { Tool, Read, Prompt, Complete, Tick }
+
+struct Mcp
+  name:str
+  version:str
+  title:str              // a name for people
+  about:str              // what the server is, in a sentence
+  help:str               // how to use its tools together: clients may pass this on to the model
+  site:str               // the address of its home page
+  icon:str               // the address of a picture
+  items:Vec<McpItem>
+  page                   // how many items a list shows at a time; 0: all of them
+  fresh                  // for how many milliseconds a client may keep a list
+  tick                   // the program gets a `Tick` this often, in milliseconds, and may call `changed`
+  completes              // there is something to complete: set by the arguments
+  changes:Map<bytes, i64>  // what has changed, and the number of its last change
+  change                 // how many changes there were
+  secret:bytes           // signs what a client keeps for this server between two rounds of questions
+end
+
+// A tool, a prompt or a resource. Set the fields that a client should know about.
+struct McpItem
+  kind:McpKind
+  name:str
+  about:str              // what it is for: the model decides by this text
+  title:str
+  icon:str
+  uri:str                // the address of a resource
+  many                   // the address has `{name}` in it: it stands for many resources
+  mime:str               // the type of a resource, such as "text/markdown"
+  size                   // of a resource, in bytes
+  readonly               // the tool changes nothing
+  additive               // the tool adds, but never deletes or overwrites
+  repeatable             // calling the tool twice does no more than calling it once
+  closed                 // the tool only touches what belongs to this server
+  completes              // the program completes the arguments: calls of the kind `Complete`
+  args:Vec<McpArg>
+  input:str              // a JSON Schema for the arguments of a tool, in place of `arg`
+  output:str             // a JSON Schema for the value that a tool gives with `put`
+  extra:Map<str, bytes>  // members for the definition that have no field here
+  input_check:JsonSchema
+  output_check:JsonSchema
+end
+
+struct McpArg
+  name:str
+  about:str
+  schema:bytes           // JSON
+  choices:Vec<bytes>     // of `a|b|c`
+  preset:bytes           // JSON; 0 without `= value`
+  needed
+end
+
+fn Mcp.new (name:str, version:str) -> Mcp effects(alloc)
+  s = alloc Mcp
+  s.name = name
+  s.version = version
+  s.items = vec_new
+  s.changes = map_new
+  s.fresh = 300_000
+  return s
+
+fn Mcp.tool (self, name:str, about:str) -> McpItem effects(alloc)
+  _item self McpKind.Tool name about
+
+fn Mcp.prompt (self, name:str, about:str) -> McpItem effects(alloc)
+  _item self McpKind.Prompt name about
+
+// `uri` can stand for many resources: "file:///{path}".
+fn Mcp.resource (self, uri:str, name:str, about:str) -> McpItem effects(alloc)
+  t = _item self McpKind.Read name about
+  t.uri = uri
+  t.many = (mem_find uri "{") >= 0
+  return t
+
+fn _item (s:Mcp, kind:McpKind, name:str, about:str) -> McpItem effects(alloc)
+  t = McpItem.new kind name about
+  vec_push s.items t
+  return t
+
+fn McpItem.new (kind:McpKind, name:str, about:str) -> McpItem effects(alloc)
+  t = alloc McpItem
+  t.kind = kind
+  t.name = name
+  t.about = about
+  t.args = vec_new
+  t.extra = map_new
+  return t
+
+// Adds an argument. `kind` is a type: `string`, `integer`, `number`, `boolean`, `object` or `any`; `string[]` for a list; `integer 1..14` or `number 0..`
+// for a range; `red|green|blue` for one of these texts; or a JSON Schema in braces. An argument is needed unless its type ends with `?` or with a value, as in `integer = 3`.
+fn McpItem.arg (self, name:str, kind:str, about:str) effects(io)
+  a = alloc McpArg
+  a.name = name
+  a.about = about
+  a.needed = 1
+  a.choices = vec_new
+  t = fmt "{kind}"
+  value = fmt ""
+  if t[0] != '{'
+    match kind
+      "{k} = {v}" =>
+        t = fmt "{k}"
+        value = fmt "{v}"
+        a.needed = 0
+      "{k}?" =>
+        t = fmt "{k}"
+        a.needed = 0
+      _ => 0
+    end
+  end
+  o = JsonOut.new
+  o.obj ""
+  if about.len > 0; o.str "description" about; end
+  _type a o t
+  if value.len > 0
+    a.preset = value
+    if t == "string" || a.choices.len > 0; a.preset = json_text value; end
+    o.raw "default" a.preset
+  end
+  o.close
+  a.schema = o.out
+  vec_push self.args a
+
+// The members of a JSON Schema for the type `t`.
+fn _type (a:McpArg, o:JsonOut, t:bytes) effects(io)
+  match t
+    "any" => 0
+    "string" | "integer" | "number" | "boolean" | "object" => o.bytes "type" t
+    "{{{members}" =>
+      inner = Json.parse t
+      for m in inner; o.raw (fmt "{m.key}") m.raw; end
+      if !inner.ok; mcp_stop (fmt "the type of {a.name} is no JSON: {t}"); end
+    "{item}[]" =>
+      o.str "type" "array"
+      o.obj "items"
+      _type a o (fmt "{item}")
+      o.close
+    "{k} {low}..{high}" if k == "integer" || k == "number" =>
+      o.str "type" (if k == "integer" then "integer" else "number" end)
+      if low.len > 0; o.raw "minimum" (fmt "{low}"); end
+      if high.len > 0; o.raw "maximum" (fmt "{high}"); end
+    "{first}|{rest}" =>
+      o.str "type" "string"
+      o.list "enum"
+      word = bytes_new
+      for i in 0..t.len + 1
+        if i < t.len && t[i] != '|'; bytes_push_u8 word t[i]; continue; end
+        o.bytes "" word
+        vec_push a.choices (fmt "{word}")
+        bytes_clear word
+      end
+      o.close
+    _ => mcp_stop (fmt "{a.name}: {t} is no type; use string, integer, number, boolean, object, any, string[], integer 1..9 or a|b|c")
+  end
+
+// A member for the definition that has no field here: `t.set "annotations" json`.
+fn McpItem.set (self, key:str, json:str) effects(alloc)
+  self.extra[key] = fmt "{json}"
+
+// A mistake in the program that defines the server: there is no use in serving it.
+fn mcp_stop (message:bytes) effects(io)
+  io_write 2 (fmt "mcp: {message}\n")
+  exit 2
+
+fn json_text (s:bytes) -> bytes effects(alloc)
+  o = JsonOut.new
+  o.bytes "" s
+  return o.out
+
+// Tells every client that listens about a change: of the resource with this address, or of a whole list: "tools", "prompts" or "resources".
+fn Mcp.changed (self, what:str) effects(alloc)
+  self.change += 1
+  self.changes[what] = self.change
+
+// Whether there are tools, prompts or resources.
+fn Mcp.has (self, kind:McpKind) effects(read)
+  for t in self.items; if t.kind == kind; return 1; end; end
+  0
+
+// The definition of a tool or a prompt by its name, of a resource by its address. 0 when there is none.
+fn Mcp.find (self, kind:McpKind, name:bytes) -> McpItem effects(alloc)
+  for t in self.items
+    if t.kind != kind || t.many; continue; end
+    if name == (if kind == McpKind.Read then t.uri else t.name end); return t; end
+  end
+  if kind == McpKind.Read
+    for t in self.items; if t.many && t.values(name) != 0; return t; end; end
+  end
+  return 0
+
+// What the `{names}` in the address of a resource stand for in `uri`; 0 when `uri` is no such address. An address that climbs up with `..` never is.
+fn McpItem.values (self, uri:bytes) -> map effects(alloc)
+  found = map_new
+  j = 0
+  i = 0
+  p = self.uri
+  while i < p.len
+    if p[i] != '{'
+      if j >= uri.len || uri[j] != p[i]; return 0; end
+      i += 1
+      j += 1
+      continue
+    end
+    name = bytes_new
+    while i < p.len && p[i] != '}'
+      if p[i] is 'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '.' | '-'; bytes_push_u8 name p[i]; end
+      i += 1
+    end
+    i += 1
+    from = j
+    while j < uri.len && (i >= p.len || uri[j] != p[i]); j += 1; end
+    value = bytes_new
+    if !(url_decode (uri.ptr + from) (j - from) 0 value); return 0; end
+    steps = fmt "/{value}/"
+    if steps is "{a}/../{b}"; return 0; end
+    found[name] = value
+  end
+  if j != uri.len; return 0; end
+  return found
+
+// The server itself, as the members of an object.
+fn Mcp.card (self, o:JsonOut, rev) effects(alloc)
+  o.str "name" self.name
+  o.str "version" self.version
+  if rev >= McpRev.R2025_06; _maybe o "title" self.title; end
+  if rev < McpRev.R2025_11; return; end
+  _maybe o "description" self.about
+  _maybe o "websiteUrl" self.site
+  _icon o self.icon
+
+fn _maybe (o:JsonOut, key:str, v:str) effects(alloc)
+  if v != 0; o.str key v; end
+
+fn _icon (o:JsonOut, address:str) effects(alloc)
+  if address == 0; return; end
+  o.list "icons"
+  o.obj ""
+  o.str "src" address
+  o.close
+  o.close
+
+// The definition, with the members that revision `rev` has.
+fn McpItem.describe (self, o:JsonOut, rev) effects(alloc,trap)
+  o.obj ""
+  if self.uri != 0; o.str (if self.many then "uriTemplate" else "uri" end) self.uri; end
+  o.str "name" self.name
+  if rev >= McpRev.R2025_06; _maybe o "title" self.title; end
+  o.str "description" self.about
+  match self.kind
+    Tool =>
+      o.raw "inputSchema" (self.schema 1)
+      // Before 2026-07-28 a result is always an object.
+      if self.output != 0 && (rev >= McpRev.R2026_07 || (rev >= McpRev.R2025_06 && Json.parse(fmt "{self.output}").get("type").text == "object")); o.raw "outputSchema" (fmt "{self.output}"); end
+      if rev >= McpRev.R2025_03 && self.readonly + self.additive + self.repeatable + self.closed > 0
+        o.obj "annotations"
+        if self.readonly; o.bool "readOnlyHint" 1; end
+        if self.additive; o.bool "destructiveHint" 0; end
+        if self.repeatable; o.bool "idempotentHint" 1; end
+        if self.closed; o.bool "openWorldHint" 0; end
+        o.close
+      end
+    Prompt =>
+      o.list "arguments"
+      for a in self.args
+        o.obj ""
+        o.str "name" a.name
+        o.str "description" a.about
+        o.bool "required" a.needed
+        o.close
+      end
+      o.close
+    _ =>
+      _maybe o "mimeType" self.mime
+      if self.size > 0 && !self.many; o.int "size" self.size; end
+  end
+  if rev >= McpRev.R2025_11; _icon o self.icon; end
+  for key, json in self.extra; o.raw key json; end
+  o.close
+
+// The JSON Schema of the arguments; `strict` allows no others.
+fn McpItem.schema (self, strict) -> bytes effects(alloc)
+  if self.input != 0; return fmt "{self.input}"; end
+  o = JsonOut.new
+  o.obj ""
+  o.str "type" "object"
+  if self.args.len > 0
+    o.obj "properties"
+    for a in self.args; o.raw a.name a.schema; end
+    o.close
+    o.list "required"
+    for a in self.args; if a.needed; o.str "" a.name; end; end
+    o.close
+  end
+  if strict; o.bool "additionalProperties" 0; end
+  o.close
+  return o.out
+
+// What is wrong with the arguments, one line each; empty when nothing is.
+fn McpItem.check (self, args:Json) -> bytes effects(alloc,trap)
+  if self.input_check == 0; self.input_check = JsonSchema.new (Json.parse (self.schema 1)); end
+  self.input_check.check (if args.ok then args else Json.parse (fmt "{{}}") end)
+
+fn McpItem.check_output (self, value:Json) -> bytes effects(alloc,trap)
+  if !value.ok; return fmt "the program gave no value"; end
+  if self.output_check == 0; self.output_check = JsonSchema.new (Json.parse (fmt "{self.output}")); end
+  self.output_check.check value
+
+// Looks for mistakes in the definitions before the first client does.
+fn Mcp.check (self) effects(io)
+  seen = map_new<bytes, i64>
+  for t in self.items
+    for c in t.name; if t.kind == McpKind.Tool && !(c is 'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' | '.'); mcp_stop (fmt "the name of a tool has letters, digits, _ - and . only: {t.name}"); end; end
+    if t.name.len == 0 || t.name.len > 128; mcp_stop (fmt "a name has 1 to 128 characters: {t.name}"); end
+    name = if t.uri != 0 then fmt "{t.uri}" else fmt "{t.kind} {t.name}" end
+    if map_has seen name; mcp_stop (fmt "{name} is there twice"); end
+    seen[name] = 1
+    if t.input != 0 && !(Json.parse(fmt "{t.input}").ok); mcp_stop (fmt "the input of {t.name} is no JSON"); end
+    if t.output != 0 && !(Json.parse(fmt "{t.output}").ok); mcp_stop (fmt "the output of {t.name} is no JSON"); end
+    for key, json in t.extra; if !(Json.parse(json).ok); mcp_stop (fmt "{key} of {t.name} is no JSON"); end; end
+    if t.kind != McpKind.Tool && t.args.len > 0; self.completes = 1; end
+  end

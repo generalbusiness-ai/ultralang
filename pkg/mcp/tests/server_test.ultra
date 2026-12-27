@@ -1,0 +1,302 @@
+use mcp
+use std/json/value
+
+// A server with one of everything, and a client that speaks to it without a pipe.
+
+fn _server () -> Mcp effects(io)
+  s = Mcp.new "notes" "2.1"
+  s.title = "Notes"
+  s.help = "Add notes, then read them."
+  s.tick = 1000
+  t = s.tool "add" "Adds a note"
+  t.arg "text" "string" "What it says"
+  t.arg "color" "red|green|blue = red" "Its color"
+  t.arg "size" "integer 1..9?" "How large"
+  t.arg "tags" "string[]?" "Words to find it by"
+  t.title = "Add a note"
+  t.additive = 1
+  t = s.tool "count" "How many notes there are"
+  t.output = "{\"type\":\"object\",\"properties\":{\"notes\":{\"type\":\"integer\"}},\"required\":[\"notes\"]}"
+  t.readonly = 1
+  _ = s.tool "clear" "Deletes every note"
+  _ = s.tool "trip" "Plans a trip"
+  _ = s.tool "work" "Works for a while"
+  _ = s.tool "login" "Needs an account"
+  _ = s.tool "crash" "Fails in every way: say how"
+  p = s.prompt "review" "Asks for a review"
+  p.arg "code" "string" "What to look at"
+  p.arg "language" "python|perl|rust = rust" "Its language"
+  r = s.resource "note://index" "index" "All notes"
+  r.mime = "text/markdown"
+  r = s.resource "note://{color}/{name}" "note" "One note"
+  r.completes = 1
+  s.check
+  return s
+
+fn _work (c:McpCall) effects(io)
+  match c.name
+    "add" =>
+      text = c.arg "text"
+      color = c.arg "color"
+      size = c.arg "size"
+      c.say (fmt "{text} in {color}")
+      if size.ok; c.say size; end
+    "count" => c.put (fmt "{{\"notes\": 2}}")
+    "clear" =>
+      sure = c.ask "sure" "boolean" "Delete everything?"
+      if !sure.ok; return; end
+      c.say (if sure.bool then "gone" else "kept" end)
+    "trip" =>
+      city = c.ask "city" "Oslo|Rome" "Where to?"
+      if !city.ok; return; end
+      days = c.ask "days" "integer 1..9?" "For how long?"
+      if c.waiting; return; end
+      c.say (fmt "{days.int 3} days in {city}")
+    "work" =>
+      c.log "debug" "starting"
+      c.log "error" "a wheel fell off"
+      c.progress 1 2 "half"
+      c.progress 1 2 "still half"
+      c.progress 2 2 ""
+      c.say (if c.cancelled then "stopped" else "done" end)
+    "login" =>
+      if !(c.visit "login" "https://example.com/login" "Please log in"); return; end
+      c.say "welcome"
+    "crash" => c.error (-32000) "no more notes"
+    "review" =>
+      language = c.arg "language"
+      code = c.arg "code"
+      c.say (fmt "Review this {language}: {code}")
+      c.role = "assistant"
+      c.say "Sure."
+    "note://index" =>
+      c.fresh = 60000
+      c.say "# Notes"
+    _ =>
+      if c.kind == McpKind.Complete
+        if c.field == "color"; c.say "red"; c.say "pink"; end
+        c.total = 7
+      elif c.arg("name").text == "logo.png"
+        c.file "logo.png" (fmt "PNG")
+      elif c.arg("color").text == "red"
+        name = c.arg "name"
+        c.say (fmt "{name} is red")
+      end
+  end
+
+// JSON is easier to read here with ' in place of ".
+fn _json (text:str) -> bytes effects(alloc)
+  out = fmt "{text}"
+  for i in 0..out.len; if out[i] == '\''; out[i] = '"'; end; end
+  return out
+
+// A client of revision `rev` that can do `able`.
+fn _client (s:Mcp, rev:str, able:str) -> McpConn effects(io)
+  conn = McpConn.new s
+  if rev == "2026-07-28"
+    conn.able = Json.parse (_json able)
+    return conn
+  end
+  _ = _ask conn "initialize" (fmt "{{'protocolVersion':'{rev}','capabilities':{able},'clientInfo':{{'name':'t','version':'1'}}}}").ptr
+  return conn
+
+fn _send (conn:McpConn, method:str, params:str) effects(io)
+  meta = if conn.rev < 0 && method != "initialize" then fmt "'_meta':{{'progressToken':'p','io.modelcontextprotocol/logLevel':'warning','io.modelcontextprotocol/protocolVersion':'2026-07-28','io.modelcontextprotocol/clientCapabilities':{conn.able.raw}}}" else fmt "'_meta':{{'progressToken':'p'}}" end
+  body = fmt "{params}"
+  rest = if body.len > 2 then fmt ",{body[1..]}" else fmt "}}" end
+  conn.feed (_json (fmt "{{'jsonrpc':'2.0','id':7,'method':'{method}','params':{{{meta}{rest}}}\n").ptr)
+  for c in conn.calls; _work c; end
+
+// What the client gets back, without the messages before it: the result, or the error.
+fn _ask (conn:McpConn, method:str, params:str) -> Json effects(io)
+  bytes_clear conn.out
+  _send conn method params
+  last = Json.none
+  start = 0
+  for i in 0..conn.out.len
+    if conn.out[i] != '\n'; continue; end
+    last = Json.parse (fmt "{conn.out[start..i]}")
+    start = i + 1
+  end
+  return if last.get("result").ok then last.get "result" else last.get "error" end
+
+fn _same (v:Json, expected:str) effects(io)
+  if v == Json.parse (_json expected); return 1; end
+  println "got {v.raw}"
+  println "not {_json expected}"
+  0
+
+test arguments_are_described_checked_and_filled_in
+  conn = _client (_server) "2025-11-25" "{}"
+  add = _ask(conn, "tools/list", "{}").get("tools")[0]
+  assert (_same (add.get "inputSchema") "{'type':'object','properties':{'text':{'description':'What it says','type':'string'},'color':{'description':'Its color','type':'string','enum':['red','green','blue'],'default':'red'},'size':{'description':'How large','type':'integer','minimum':1,'maximum':9},'tags':{'description':'Words to find it by','type':'array','items':{'type':'string'}}},'required':['text'],'additionalProperties':false}")
+  assert (_same (add.get "annotations") "{'destructiveHint':false}")
+  r = _ask conn "tools/call" "{'name':'add','arguments':{'text':'hi'}}"
+  assert (_same r "{'content':[{'type':'text','text':'hi in red'}]}")
+  r = _ask conn "tools/call" "{'name':'add','arguments':{'text':'hi','color':'blue','size':3}}"
+  assert (_same r "{'content':[{'type':'text','text':'hi in blue'},{'type':'text','text':'3'}]}")
+  // The model has to read what is wrong, so this is a result and no error.
+  r = _ask conn "tools/call" "{'name':'add','arguments':{'color':'pink','size':10}}"
+  assert r.get("isError").bool
+  text = r.get("content")[0].get("text").text
+  assert (text is "Invalid arguments for tool add:\n{lines}" && (mem_find text "color: ") > 0 && (mem_find text "size: ") > 0 && (mem_find text "text: is missing") > 0)
+  assert_eq (_ask(conn, "tools/call", "{'name':'nope'}").get("code").int 0) (-32602)
+  assert_eq (_ask(conn, "tools/call", "{'name':'crash'}").get("message").text) "no more notes"
+end
+
+test every_revision_gets_what_it_knows
+  s = _server
+  old = _ask (_client s "2024-11-05" "{}") "tools/list" "{}"
+  assert !old.get("tools")[0].get("title").ok
+  assert !old.get("tools")[0].get("annotations").ok
+  assert !old.get("tools")[1].get("outputSchema").ok
+  assert_eq (_ask (_client s "2024-11-05" "{}") "tools/call" "{'name':'count'}").raw "{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"notes\\\": 2}\"}]}"
+  mid = _client s "2025-06-18" "{}"
+  assert _ask(mid, "tools/list", "{}").get("tools")[1].get("outputSchema").ok
+  assert (_same (_ask(mid, "tools/call", "{'name':'count'}").get "structuredContent") "{'notes':2}")
+  new = _client s "2026-07-28" "{}"
+  r = _ask new "tools/list" "{}"
+  assert_eq r.get("resultType").text "complete"
+  assert (_same (r.get("_meta").get "io.modelcontextprotocol/serverInfo") "{'name':'notes','version':'2.1','title':'Notes'}")
+  assert_eq (r.get("ttlMs").int 0) 300000
+  r = _ask new "server/discover" "{}"
+  assert (_same (r.get "supportedVersions") "['2026-07-28','2025-11-25','2025-06-18','2025-03-26','2024-11-05']")
+  assert (_same (r.get "capabilities") "{'tools':{'listChanged':true},'prompts':{'listChanged':true},'resources':{'listChanged':true,'subscribe':true},'completions':{},'logging':{}}")
+  assert_eq r.get("instructions").text "Add notes, then read them."
+  // A revision that nobody knows: the newest one that opens a session.
+  assert_eq (_ask (McpConn.new s) "initialize" "{'protocolVersion':'1999-01-01','capabilities':{}}").get("protocolVersion").text "2025-11-25"
+end
+
+test what_is_no_request_is_refused
+  conn = McpConn.new (_server)
+  conn.feed (_json "{'jsonrpc':'2.0','id':\n")
+  conn.feed (_json "{'jsonrpc':'2.0','id':1.5,'met")
+  conn.feed (_json "hod':'tools/list'}\n{'jsonrpc':'2.0','id':'a','method':'tools/list'}\n{'jsonrpc':'1.0','id':3,'method':'ping'}\n\n")
+  conn.feed (_json "{'jsonrpc':'2.0','method':'notifications/initialized'}\n{'jsonrpc':'2.0','id':'p','method':'ping'}\n")
+  conn.feed (_json "{'jsonrpc':'2.0','id':4,'method':'tools/list','params':{'_meta':{'io.modelcontextprotocol/protocolVersion':'1999-01-01'}}}\n")
+  for c in conn.calls; _work c; end
+  codes = bytes_new
+  start = 0
+  for i in 0..conn.out.len
+    if conn.out[i] != '\n'; continue; end
+    m = Json.parse (fmt "{conn.out[start..i]}")
+    id = m.get "id"
+    code = m.get("error").get("code").int 0
+    bytes_push codes (fmt "{id}:{code} ")
+    start = i + 1
+  end
+  // `ping` is answered at once, the rest in turn.
+  assert_eq codes ":-32700 3:-32600 p:0 1.5:-32602 a:-32602 4:-32022 "
+end
+
+test prompts_and_resources
+  s = _server
+  conn = _client s "2025-11-25" "{}"
+  assert (_same (_ask(conn, "prompts/list", "{}").get("prompts")[0].get "arguments") "[{'name':'code','description':'What to look at','required':true},{'name':'language','description':'Its language','required':false}]")
+  r = _ask conn "prompts/get" "{'name':'review','arguments':{'code':'x=1'}}"
+  assert (_same (r.get "messages") "[{'role':'user','content':{'type':'text','text':'Review this rust: x=1'}},{'role':'assistant','content':{'type':'text','text':'Sure.'}}]")
+  assert (_same (_ask conn "resources/list" "{}") "{'resources':[{'uri':'note://index','name':'index','description':'All notes','mimeType':'text/markdown'}]}")
+  assert (_same (_ask conn "resources/templates/list" "{}") "{'resourceTemplates':[{'uriTemplate':'note://{color}/{name}','name':'note','description':'One note'}]}")
+  assert (_same (_ask conn "resources/read" "{'uri':'note://red/a%20b'}") "{'contents':[{'uri':'note://red/a%20b','mimeType':'text/plain','text':'a b is red'}]}")
+  assert (_same (_ask conn "resources/read" "{'uri':'note://red/logo.png'}") "{'contents':[{'uri':'note://red/logo.png','mimeType':'image/png','blob':'UE5H'}]}")
+  // Nothing was said, and an address that climbs up is never passed on.
+  assert_eq (_ask(conn, "resources/read", "{'uri':'note://blue/x'}").get("code").int 0) (-32002)
+  assert_eq (_ask(conn, "resources/read", "{'uri':'note://red/%2e%2e/x'}").get("code").int 0) (-32002)
+  new = _client s "2026-07-28" "{}"
+  assert_eq (_ask(new, "resources/read", "{'uri':'note://blue/x'}").get("code").int 0) (-32602)
+  r = _ask new "resources/read" "{'uri':'note://index'}"
+  assert (r.get("ttlMs").int 0 == 60000 && r.get("cacheScope").text == "private")
+  // The library completes `a|b|c`, the program the rest.
+  r = _ask conn "completion/complete" "{'ref':{'type':'ref/prompt','name':'review'},'argument':{'name':'language','value':'P'}}"
+  assert (_same (r.get "completion") "{'values':['python','perl'],'total':2,'hasMore':false}")
+  r = _ask conn "completion/complete" "{'ref':{'type':'ref/resource','uri':'note://{color}/{name}'},'argument':{'name':'color','value':''}}"
+  assert (_same (r.get "completion") "{'values':['red','pink'],'total':7,'hasMore':true}")
+end
+
+test the_newest_revision_brings_answers_in_the_next_call
+  conn = _client (_server) "2026-07-28" "{'elicitation':{'form':{}}}"
+  r = _ask conn "tools/call" "{'name':'trip'}"
+  assert_eq r.get("resultType").text "input_required"
+  assert (_same (r.get("inputRequests").get "city") "{'method':'elicitation/create','params':{'mode':'form','message':'Where to?','requestedSchema':{'type':'object','properties':{'city':{'type':'string','enum':['Oslo','Rome']}},'required':['city']}}}")
+  assert !r.get("requestState").ok
+  r = _ask conn "tools/call" "{'name':'trip','inputResponses':{'city':{'action':'accept','content':{'city':'Oslo'}}}}"
+  state = r.get("requestState").text
+  assert (r.get("inputRequests").get("days").ok && state.len > 0)
+  // The answers of the first round come back with the state.
+  r = _ask conn "tools/call" (fmt "{{'name':'trip','requestState':'{state}','inputResponses':{{'days':{{'action':'accept','content':{{'days':4}}}}}}}}").ptr
+  assert_eq r.get("content")[0].get("text").text "4 days in Oslo"
+  // This one can be left out.
+  r = _ask conn "tools/call" (fmt "{{'name':'trip','requestState':'{state}','inputResponses':{{'days':{{'action':'decline'}}}}}}").ptr
+  assert_eq r.get("content")[0].get("text").text "3 days in Oslo"
+  r = _ask conn "tools/call" "{'name':'trip','inputResponses':{'city':{'action':'accept','content':{'city':'Paris'}}}}"
+  assert (r.get("isError").bool && r.get("content")[0].get("text").text == "The user did not agree: Where to?")
+  // The state belongs to this call, as it was given.
+  assert_eq (_ask(conn, "tools/call", (fmt "{{'name':'clear','requestState':'{state}'}}").ptr).get("code").int 0) (-32602)
+  assert_eq (_ask(conn, "tools/call", (fmt "{{'name':'trip','requestState':'x{state}'}}").ptr).get("code").int 0) (-32602)
+  r = _ask conn "tools/call" "{'name':'login'}"
+  assert (_same (r.get "data") "{'requiredCapabilities':{'elicitation':{'url':{}}}}")
+end
+
+test older_revisions_are_asked_while_the_call_runs
+  s = _server
+  conn = _client s "2025-06-18" "{'elicitation':{}}"
+  conn.feed (_json "{'jsonrpc':'2.0','id':'ask-1','result':{'action':'accept','content':{'sure':true}}}\n")
+  r = _ask conn "tools/call" "{'name':'clear'}"
+  assert_eq r.get("content")[0].get("text").text "gone"
+  assert (conn.out is "{a}\"id\":\"ask-1\",\"method\":\"elicitation/create\"{b}")
+  conn.feed (_json "{'jsonrpc':'2.0','id':'ask-2','error':{'code':-1,'message':'nobody there'}}\n")
+  assert_eq _ask(conn, "tools/call", "{'name':'clear'}").get("content")[0].get("text").text "The user did not agree: nobody there"
+  r = _ask (_client s "2025-03-26" "{}") "tools/call" "{'name':'clear'}"
+  assert (r.get("isError").bool && r.get("content")[0].get("text").text == "This client cannot do elicitation.form, which clear needs")
+end
+
+test progress_logs_and_cancellation
+  conn = _client (_server) "2026-07-28" "{}"
+  _ = _ask conn "tools/call" "{'name':'work'}"
+  assert (conn.out is "{a}\"level\":\"error\",\"logger\":\"notes\",\"data\":\"a wheel fell off\"{b}\"progress\":1,\"total\":2,\"message\":\"half\"{c}\"progress\":2,\"total\":2{d}")
+  assert_eq (mem_find conn.out "starting") (-1)
+  assert_eq (mem_find conn.out "still half") (-1)
+  bytes_clear conn.out
+  conn.feed (_json "{'jsonrpc':'2.0','id':8,'method':'server/discover','params':{'_meta':{'io.modelcontextprotocol/protocolVersion':'2026-07-28','io.modelcontextprotocol/clientCapabilities':{}}}}\n{'jsonrpc':'2.0','method':'notifications/cancelled','params':{'requestId':8}}\n")
+  for c in conn.calls; _work c; end
+  assert_eq conn.out.len 0
+end
+
+test clients_hear_about_changes
+  s = _server
+  new = _client s "2026-07-28" "{}"
+  old = _client s "2025-11-25" "{}"
+  _ = _ask new "subscriptions/listen" "{'notifications':{'toolsListChanged':true,'resourceSubscriptions':['note://index']}}"
+  assert (_same (Json.parse new.out) "{'jsonrpc':'2.0','method':'notifications/subscriptions/acknowledged','params':{'_meta':{'io.modelcontextprotocol/subscriptionId':7},'notifications':{'toolsListChanged':true,'resourceSubscriptions':['note://index']}}}")
+  bytes_clear new.out
+  bytes_clear old.out
+  s.changed "note://index"
+  new.flush
+  old.flush
+  assert (_same (Json.parse new.out) "{'jsonrpc':'2.0','method':'notifications/resources/updated','params':{'_meta':{'io.modelcontextprotocol/subscriptionId':7},'uri':'note://index'}}")
+  assert_eq old.out.len 0
+  _ = _ask old "resources/subscribe" "{'uri':'note://index'}"
+  bytes_clear old.out
+  s.changed "note://index"
+  s.changed "prompts"
+  s.changed "note://index"
+  s.changed "note://other"
+  old.flush
+  assert_eq old.out "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"uri\":\"note://index\"}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/prompts/list_changed\",\"params\":{}}\n"
+  bytes_clear new.out
+  new.feed (_json "{'jsonrpc':'2.0','method':'notifications/cancelled','params':{'requestId':7}}\n")
+  s.changed "tools"
+  new.flush
+  assert_eq new.out.len 0
+end
+
+test long_lists_come_in_pages
+  s = _server
+  s.page = 3
+  conn = _client s "2026-07-28" "{}"
+  r = _ask conn "tools/list" "{}"
+  assert (r.get("tools").len == 3 && r.get("nextCursor").text == "3")
+  r = _ask conn "tools/list" "{'cursor':'6'}"
+  assert (r.get("tools").len == 1 && !r.get("nextCursor").ok)
+  assert_eq (_ask(conn, "tools/list", "{'cursor':'x'}").get("code").int 0) (-32602)
+end
