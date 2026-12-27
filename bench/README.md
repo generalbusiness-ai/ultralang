@@ -7,9 +7,11 @@ How long does a verified change take? Use the [application report](https://ultra
 | How quickly can I build an app or run a test? | Native CLI on the compiler, Studio, UltraJQ, UltraRedis and Engine | [Plan and host](results/manifest.json) |
 | What happens as builds overlap? | 194 artifacts, 1/4/10/20 parallel jobs | [Targets](fleet/targets.json) · [Raw builds](results/fleet.jsonl) |
 | What does preserving state save? | Compiler rule replacement and Studio timeline edit with replay, rejection and undo | [Method](evolution/) · [Raw samples](results/samples.jsonl) |
-| Does Undo still work after 100 attempts? | 80 accepted updates and 20 rejected changes to one unsaved timeline | [Method](continuity/) · [Swap](results/retain-swap.jsonl) · [Replay](results/restart-replay.jsonl) |
+| Does Undo still work after 100 attempts? | 100 paired sessions, with 80 accepted updates and 20 rejections in each | [Method](continuity/) · [Swap](results/retain-swap.jsonl) · [Replay](results/restart-replay.jsonl) |
 | How fast are the tools? | Identical queries and exact stdout for UltraJQ, jq and Blood's bjq | [Input generator](lab/main.ultra) |
-| How quickly do we detect bugs? | Two exhaustive models and two deliberately invalid changes | [Fixtures](lab/) |
+| What does a native restart cost? | Identical ruler source, compiled and replayed or updated in place | [Paired rebuilds](rebuild/) |
+| Can a live schema update corrupt Redis state? | Real CLI swaps and byte-for-byte rollback across the previous and current schemas | [Update protocol](evolution/) |
+| How quickly do we detect bugs? | Studio history, Redis shutdown, package resolution and rejected changes | [Studio proof](../tests/modelcheck/studio_history_spec.ultra) · [Mutations](lab/mutations.sh) |
 | Can agents keep earlier features working? | A six-change protocol and a fresh agent at step five | [Protocol](agents/) · [Recorded sessions](results/agents/) |
 
 ## Reproduce the published data
@@ -23,32 +25,42 @@ OUT=$(mktemp -d)
 bash bench/replay.sh "$OUT/replay"
 ```
 
-Replay validates the raw samples, the pinned matrix, the two 100-edit sequences and the agent journals. It regenerates [current.json](results/current.json), renders the home page and both benchmark URLs with the Ultra site generator and requires byte equality. This runs in macOS CI without timing gates. Add `--submissions` to rebuild and execute all twelve pilot snapshots, which requires Go 1.26.3. No agent credentials are needed. The optional Go compiler only builds the Go submissions. An agent's reasoning and elapsed time cannot be reproduced by replaying the checks.
+Replay validates the raw samples, the pinned matrix, the two 100-edit sequences and the agent journals. It regenerates [current.json](results/current.json), renders the home page and both benchmark URLs with the Ultra site generator and requires byte equality. This runs in macOS CI without timing gates. Add `--submissions` to rebuild and execute all twelve pilot snapshots, which requires Go 1.26.3. No agent credentials are needed. The optional Go compiler only builds the Go submissions. The 12 saved programs each run against 100 seeds. All 4,200 cumulative checks must agree with [the stored validation](results/agents/validation.jsonl). An agent's reasoning and elapsed time cannot be reproduced by replaying the checks.
 
 ## Collect new samples
+
+Use a clean checkout and the same toolchain setup as above. The full run builds 77,794 artifacts including warmup. Allow at least 30 GB of free space and use a quiet host.
 
 ```bash
 export JQ="$(realpath "$(command -v jq)")"
 # Optional. Omit this variable to run only jq and UltraJQ.
 export BJQ=/absolute/path/to/bjq
-bash bench/run.sh "$OUT/application" full
-export BENCH_WORK="$OUT/fleet"
-mkdir "$BENCH_WORK"
-bench/macos.sh "$ULTRA" build bench/fleet/main.ultra -o "$BENCH_WORK/fleet"
-bench/macos.sh "$BENCH_WORK/fleet" "$ULTRA" "$ULTRA_ULTRAC" "$BENCH_WORK/run" "$(git rev-parse HEAD)" matrix 5
+bash bench/collect.sh "$OUT/new"
 ```
 
-Select `toolchain`, `evolution`, `runtime` or `correctness` instead of `full` to run one group. For a quick smoke set `ROUNDS=1 FAST_ROUNDS=1`. The full suite uses seven measured build, check and compiler rounds, twenty runtime and editor rounds and one excluded warmup per series. Use fresh external output paths. The driver appends to `samples.jsonl` as operations complete and stops on incorrect results. Preserve stderr alongside failed runs for diagnosis. [Fleet](fleet/) has a separate four-target smoke and a different timer.
+Every timed comparison requires at least 100 observations per method after warmup. Set `ROUNDS` to any integer from 100 to 1,000. `FAST_ROUNDS` can override the count for JSON tools and the short timeline test. The continuity experiment uses exactly 100 sessions per method and 100 edits per session. Sessions alternate order. The accepted-edit percentiles pool repeated measurements within sessions.
 
-To publish a new run, keep its commit reachable, copy the validated manifest and raw samples to `bench/results/`, and copy the full fleet journal as `fleet.jsonl`. Run [the 100-edit trial](continuity/) and copy its two journals alongside the other samples. Record the source revision in the trial notes. Use the same machine for all three workloads. Keep pilot evidence separate. Run `bash bench/replay.sh "$OUT/render" --render`, review the generated files, then copy `current.json` to `bench/results/`, `index.html` to `sites/ultra.leostera.dev/`, and `benchmark.html` to `index.html` in each of its `benchmark/` and `benchmarks/` directories. Run replay again without `--render` in a new directory. Git retains previous versions. Do not compare runs from different platforms or treat the historical release index as a baseline for application builds.
+For a single group, use `bash bench/run.sh "$OUT/application" correctness` with `toolchain`, `runtime`, `correctness`, `evolution` or `full`. For just the parallel build, see [the fleet procedure](fleet/). A failed check stops collection. Preserve the external log and partial samples for diagnosis. For a fast behavioral check without timing a series, run `bash bench/check-apps.sh "$OUT/check"`.
+
+To repeat the checker comparison, build and verify a second CLI at `0d120354403f7b3a236558c2ebe000d5bfb9c0dc`. Set `BENCH_BASELINE` to its absolute path and `BENCH_BASELINE_REV` to its source commit. The next revision, `ac87d9c4`, differs only in `lib/std/checker.ultra`. The two programs take turns going first and must prove exactly 269,280 states exhaustively. Omit both variables for a single-toolchain run.
+
+The published fleet run and application run use the distinct revisions recorded in [the first fleet record](results/fleet.jsonl) and [the application manifest](results/manifest.json). Their observation windows do not overlap. The earlier matrix also predates streaming validation of artifact digests. Digest checks are outside the timed region. Treat the results as two workloads, with no direct speedup comparison between the two source revisions.
+
+## Publish
+
+The collector writes raw results and the aggregate under `$OUT/new/results`, and reviewed HTML goes under `$OUT/new/render`. The agent pilots are copied as historical evidence. The collector never invents new agent sessions or overwrites published data.
+
+1. Review the recorded source revisions, machine, binary digests, samples and checks. Keep the source commit reachable.
+2. Copy the new results into `bench/results/`, and `render/index.html` to `sites/ultra.leostera.dev/index.html`. Copy `render/benchmark.html` to the `index.html` in both the `benchmark/` and `benchmarks/` site directories.
+3. Run `bash bench/replay.sh "$OUT/verify"` from the updated checkout and require byte equality. Git retains earlier editions. Use `--render` in a fresh directory to preview presentation changes.
 
 ## What the timers include
 
 - **Builds.** Launch the native CLI through a shell, wait for exit and capture diagnostics. Emit to a new output with an empty package cache and a warm filesystem. Compare the full binary with the warmup outside the timer. The two edited builds use scratch copies with the compiler help text changed and Studio's idle poll delay reduced from 250 to 240. Alternate which copy builds first. Each build recompiles from source. The Studio test includes compiling and running a single launch-option test.
 - **JSON.** One record, 2,000 records and 20,000 records, rotating the order of the tools. Time a shell invocation through captured stdout. Check status and every ID against an independently generated answer after the timer. Startup and capture can dominate short queries. For the published run, jq was 1.8.2. Build [bjq from Blood v0.0.25](https://github.com/anomalyco/blood/tree/427981f4d5a53da52eaa1f70b75170bd23c2de46/apps/bjq) with the matching release toolchain from the complete workspace using `cd apps/bjq && blood build --release -o /absolute/path/to/bjq`. The manifest records the actual version strings and executable digests.
-- **Correctness.** Require the expected state count and exhaustive flag, the specific undeclared clock effect, or the two-step trace that violates a bound. These are checks on specified models and diagnostics. They say nothing about unmodeled behavior. Review the fixed counts if either model changes.
-- **Evolution.** See [the paired protocol](evolution/). The Studio trial updates a small interpreted style extension on a real offscreen timeline. The process arm launches an existing executable. No arm rebuilds the native app. Compiler and editor sessions answer distinct questions.
-- **Statistics.** One row per operation and variant, with nearest-rank p50, p95, p99 and observed extremes. Fewer than 20 observations cannot support useful tail estimates. No outliers are dropped. Throughput can be computed from item counts, byte counts and elapsed nanoseconds. Use batch wall time for overlapping jobs.
+- **Correctness.** The checker explores the same production history and navigation decisions used by Studio. Separate document tests drive the real API through every control tuple. Mutating the edit guard in a scratch copy must permit an illegal Undo, and clearing live Redis clients during a clean shutdown must violate the drain rule. The checker must find the expected failures. The positive models must reach the expected state counts exhaustively.
+- **Evolution.** See [the protocol](evolution/). The short Studio trial updates a small interpreted style extension on a real offscreen timeline. Its process arm launches an existing executable. The [rebuild trial](rebuild/) includes a native build of the headless timeline application. Redis applies a real schema change to an on-disk checkpoint. The compiler trial changes identifier rules.
+- **Statistics.** One row per operation and variant, with nearest-rank p50, p95, p99 and observed extremes. Fewer than 20 observations cannot support useful tail estimates. No outliers are dropped. The `pairs` array compares elapsed times by round, reporting wins, ties and the median of the differences. Subtracting two individual medians can yield a different value. Throughput can be computed from item counts, byte counts and elapsed nanoseconds. Use batch wall time for overlapping jobs.
 
 The [bench package](../pkg/bench/) and all workload, checking and reporting logic are Ultra. Shell scripts handle workspace preparation, confinement, orchestration and file comparisons. The older individual suites below remain available for narrower questions.
 

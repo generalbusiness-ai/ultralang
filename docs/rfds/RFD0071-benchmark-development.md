@@ -25,3 +25,11 @@ This small public exercise is easy to learn. The pilots test the harness. A comp
 ## Tradeoffs
 
 A single score would simplify the homepage while hiding losses of state and behavioral coverage. Continually replaying one static patch is cheaper than running agents but misses repair and handoff costs. Keep both measurements. Large raw traces will eventually need an archival policy. Small public records and source snapshots live with the code. Do not publish private conversations, credentials or filesystem paths.
+
+## Publication threshold and application coverage
+
+Require 100 timed observations per method, excluding warmups. Report matched differences in round order before sorting, including slower trials and ties. A minimal correctness check can run in CI without publishing a time. When validating a saved agent submission, repeat the behavioral probes with 100 different input seeds. Only independently started agents count as development sessions.
+
+Use the rules of shipping programs for model checking. The [Studio proof](../../tests/modelcheck/studio_history_spec.ultra) imports the history and navigation decisions that run on every document. The document tests use the real API, including serialized checkpoints. The [Redis rules](../../examples/ultraredis/schema.ultra) govern the server poll loop. Both live command paths validate the mapped register values against the destination invariants before replacing the checkpoint. Regressions in the guard or clean-shutdown rule must produce an actionable trace. Never expand a state space just to reach a target number.
+
+The checker may precompute branches for total register and literal comparisons joined by Boolean operators. It must keep evaluating transition invariants on all relevant edges, including edges back to a previously visited state. Expressions with arithmetic, masks, unsupported operations or potential traps retain the full evaluator. Compare the same proof with both toolchains, keep caps and shortest counterexamples stable, and use the exhaustive state count as a correctness requirement.

@@ -40,8 +40,14 @@ export ULTRA_LIB_PATH="$PWD/lib"
 "$ULTRA" test bench/evolution/studio.ultra
 "$ULTRA" build bench/evolution/compiler.ultra -o "$OUT/compiler"
 "$ULTRA" build bench/evolution/studio.ultra -o "$OUT/studio"
-"$RUN_NATIVE" "$OUT/compiler" 7 "$OUT/compiler" > "$OUT/compiler.jsonl"
-"$RUN_NATIVE" "$OUT/studio" 20 "$OUT/studio" > "$OUT/studio.jsonl"
+"$RUN_NATIVE" "$OUT/compiler" 100 "$OUT/compiler" > "$OUT/compiler.jsonl"
+"$RUN_NATIVE" "$OUT/studio" 100 "$OUT/studio" > "$OUT/studio.jsonl"
 ```
 
-The commands above produce 48 compiler records and 63 Studio records including warmups.
+The commands above produce 606 compiler records and 303 Studio records including warmups.
+
+## Redis checkpoints
+
+The [prior schema](redis-before.fixture) is the unmodified UltraRedis schema from `05947ecf`. The new [application schema](../../examples/ultraredis/schema.ultra) requires log replay before reporting a clean shutdown in persistence mode. The driver prepares two persisted ULIV checkpoints outside the clock. One is serving three connections with its log loaded. The other is deliberately inconsistent, reporting a clean stop without loading its log. Both are representable in the previous register ranges.
+
+The [runner](../lab/main.ultra) alternates the two actual executables, `ultra` and `ultrac`. The timer runs from shell dispatch through status and captured output. Rejection requires a migration diagnostic and an untouched file. Success requires the new epoch, matching active clients and persistence state, then rollback to the exact original bytes and original epoch. This measures persisted application state. It does not measure client latency in a running network server.

@@ -56,6 +56,7 @@ On failure, retry the same step in the same working tree. On success, give the n
 tasks
 task N
 check N EXE SEED
+validate N EXE FIRST_SEED COUNT [LANGUAGE REVISION]
 trace N SEED
 start LOG ID LANGUAGE MODE MODEL SEED BUDGET_MS
 record LOG N AGENT REV EXE|:build|:timeout|:abandon auto|MS IN OUT MICRO_USD HELPS
@@ -73,6 +74,18 @@ summary LOG
 ## Comparison policy and limits
 
 Pair runs by task seed, starting behavior, budget and model revision. Randomize condition order. Use idiomatic implementations and appropriate build tools for each language. Compare paired completion, absolute session time, time to recover after handoff, regressions, help, token usage and cost. Show all incomplete sessions and keep failed-attempt costs. Repeat with fresh agents. For a causal test of an Ultra feature, change just that feature within Ultra.
+
+## Recheck a saved implementation
+
+```sh
+"$runner" validate 6 "$candidate" 31127 100 ultra "$revision"
+```
+
+This checks one saved program on seeds 31127 through 31226, including the original pilot seed. Each seed runs requirements 1 through 6 in separate fresh processes. A step N submission runs only the first N requirements. Across six submissions in each of two languages that gives 12 summaries and 4,200 process checks. The same public traces vary keys, values and lifetimes. Running these variants adds no agent sessions, repair attempts or independent estimates of agent performance.
+
+`validate` accepts 1 through 1,000 consecutive seeds within the range accepted by `check`. It writes one compact JSON object without timings and leaves journals untouched. Optional language and revision labels identify the submission. The caller must verify that the executable came from that revision. Exit code 0 requires every comparison and process exit to succeed. Exit code 1 reports the total failures, first failing seed and step, and that process's exit status. Reproduce with `check N EXE FIRST_FAILED_SEED`. Invalid arguments exit 2.
+
+## Limits
 
 Only the working tree and session history persist across submissions. A snapshot is an in-process protocol operation. These probes do not measure live code replacement, real Redis wire compatibility, storage durability or network service availability. A supervisor must instrument the development environment separately before comparing live updates and restarts.
 
