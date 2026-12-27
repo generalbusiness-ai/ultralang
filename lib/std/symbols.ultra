@@ -9,7 +9,13 @@ struct SymbolIndex
   mod_alias_map: map
   mod_unaliased: vec
   mod_key_tmp: bytes
-  path_start: i64     // start of the module path in the latest #@mod header
+  module_ids: map     // the inverse of mod_paths indexed by exact loader spelling
+  mod_paths: bytes
+  mod_path_off: vec
+  mod_path_len: vec
+  module_limit: i64
+  header_cursor: i64
+  header_error: str
   value: i64          // lookup output, meaningful only for a resolved name
 end
 
@@ -23,6 +29,11 @@ end
 fn symbol_index () -> SymbolIndex effects(write,alloc)
   s = alloc SymbolIndex
   s.names = map_new
+  s.module_limit = symbol_module_limit 0
+  s.module_ids = map_new
+  s.mod_paths = bytes_new 256
+  s.mod_path_off = vec_new 16
+  s.mod_path_len = vec_new 16
   s.mod_has_export = vec_new 16
   s.mod_export_map = map_new
   s.mod_alias_map = map_new
@@ -147,46 +158,85 @@ fn symbol_alias (c:SymbolIndex, mid, ap, al) effects(read,write,alloc)
   kb:bytes = symbol_key c mid ap al
   return map_get_i64 c.mod_alias_map (bytes_as_ptr kb) kb.len 0
 
-// Consume the loader header and return the new module ID, or -1 for ordinary source.
+// Dense loader IDs cannot exceed the byte count divided by the
+// minimum header length. Allow sparse IDs too, but never let a short
+// decimal token demand an unbounded table or wrap to another ID.
+fn symbol_module_limit (source_bytes) effects(pure)
+  return max 65535 (source_bytes >> 3)
+end
+
+fn _symbol_bad_header (c:SymbolIndex, reason:str) effects(write)
+  c.header_error = reason
+  return -2
+end
+
+fn _symbol_module_id (c:SymbolIndex, line:ptr u8, pos, n) effects(read,write)
+  while pos < n && line[pos] == ' '; pos += 1; end
+  id = 0
+  while pos < n && line[pos] >= '0' && line[pos] <= '9'
+    digit = line[pos] - '0'
+    if id > (c.module_limit - digit) / 10
+      return _symbol_bad_header c "module ID is too large for this source"
+    end
+    id = id * 10 + digit
+    pos += 1
+  end
+  if id == 0 || (pos < n && line[pos] != ' ' && line[pos] != '\r')
+    return _symbol_bad_header c "expected a positive module ID"
+  end
+  c.header_cursor = pos
+  return id
+end
+
+// A repeated header may resume the same module. Neither side of the
+// identity may change, even when a module has no declarations.
+fn _symbol_register_module (c:SymbolIndex, mid, path, n) effects(read,write,alloc)
+  if n <= 0; return _symbol_bad_header c "expected a module path"; end
+  previous = map_get_i64 c.module_ids path n 0
+  if previous == mid; return mid; end
+  if previous != 0; return _symbol_bad_header c "module path has multiple IDs"; end
+  if mid < c.mod_path_len.len && c.mod_path_len[mid] != 0
+    return _symbol_bad_header c "module ID has multiple paths"
+  end
+  while c.mod_path_len.len <= mid
+    vec_push c.mod_path_off 0
+    vec_push c.mod_path_len 0
+    vec_push c.mod_has_export 0
+  end
+  c.mod_path_off[mid] = c.mod_paths.len
+  c.mod_path_len[mid] = n
+  bytes_push c.mod_paths path n
+  map_set_i64 c.module_ids path n mid
+  return mid
+end
+
+// Return the module ID, -1 for ordinary source, or -2 for a malformed
+// header. Only the first pass registers module identities.
 fn symbol_header (c:SymbolIndex, cur, lp, ll, is_pass1) effects(read,write,alloc)
   _lp_u8 = ptr_cast(u8, lp)
   if ll < 6 || (_lp_u8[0]) != '#' || (_lp_u8[1]) != '@'
     return -1
   end
-  if ll >= 7 && (mem_eq lp "#@mod " 6) != 0
-    i = 6
-    while i < ll && (_lp_u8[i]) == ' '; i += 1; end
-    mid = 0
-    while i < ll
-      d = _lp_u8[i]
-      if d < '0' || d > '9'; break; end
-      mid = mid * 10 + (d - '0')
-      i += 1
-    end
-    if is_pass1 != 0 && mid > 0
-      while i < ll && (_lp_u8[i]) == ' '; i += 1; end
-      c.path_start = i
-      while c.mod_has_export.len <= mid; vec_push c.mod_has_export 0; end
-    end
-    return mid
+  if (mem_eq lp "#@mod " 6) != 0
+    mid = _symbol_module_id c _lp_u8 6 ll
+    if mid < 0 || is_pass1 == 0; return mid; end
+    i = c.header_cursor
+    while i < ll && _lp_u8[i] == ' '; i += 1; end
+    pe = ll
+    while pe > i && (_lp_u8[pe - 1] == '\r' || _lp_u8[pe - 1] == ' '); pe -= 1; end
+    return _symbol_register_module c mid (lp + i) (pe - i)
   end
   if ll >= 9 && (mem_eq lp "#@library" 9) != 0; return cur; end
   if ll >= 9 && (mem_eq lp "#@alias " 8) != 0
     if is_pass1 != 0 && cur > 0
       i = 8
-      while i < ll && (_lp_u8[i]) == ' '; i += 1; end
+      while i < ll && _lp_u8[i] == ' '; i += 1; end
       as_i = i
-      while i < ll && (_lp_u8[i]) != ' ' && (_lp_u8[i]) != '\r'; i += 1; end
+      while i < ll && _lp_u8[i] != ' ' && _lp_u8[i] != '\r'; i += 1; end
       al_i = i - as_i
-      while i < ll && (_lp_u8[i]) == ' '; i += 1; end
-      tmid = 0
-      while i < ll
-        d = _lp_u8[i]
-        if d < '0' || d > '9'; break; end
-        tmid = tmid * 10 + (d - '0')
-        i += 1
-      end
-      if al_i > 0 && tmid > 0
+      tmid = _symbol_module_id c _lp_u8 i ll
+      if tmid < 0; return tmid; end
+      if al_i > 0
         kb:bytes = symbol_key c cur (lp + as_i) al_i
         map_set_i64 c.mod_alias_map (bytes_as_ptr kb) kb.len tmid
       end
@@ -195,22 +245,11 @@ fn symbol_header (c:SymbolIndex, cur, lp, ll, is_pass1) effects(read,write,alloc
   end
   if ll >= 10 && (mem_eq lp "#@import " 9) != 0
     if is_pass1 != 0 && cur > 0
-      i = 9
-      while i < ll && (_lp_u8[i]) == ' '; i += 1; end
-      tmid = 0
-      while i < ll
-        d = _lp_u8[i]
-        if d < '0' || d > '9'; break; end
-        tmid = tmid * 10 + (d - '0')
-        i += 1
-      end
-      if tmid > 0
-        mu:vec = c.mod_unaliased
-        while mu.len <= tmid
-          vec_push mu 0
-        end
-        mu[tmid] = 1
-      end
+      tmid = _symbol_module_id c _lp_u8 9 ll
+      if tmid < 0; return tmid; end
+      mu:vec = c.mod_unaliased
+      while mu.len <= tmid; vec_push mu 0; end
+      mu[tmid] = 1
     end
     return cur
   end

@@ -102,4 +102,79 @@ example : (build 1 limits).resolve = .one ⟨1, true, 0, 10⟩ := by decide
 example : (build 2 limits).resolve = .one ⟨2, true, 0, 5⟩ := by decide
 example : (build 3 limits).resolve = .ambiguous := by decide
 
+/-! #194. The loader has already supplied positive IDs and nonempty
+    paths. Repeating an identical pair resumes a module. The inverse table
+    excludes both forms of ambiguity before looking up a live contract. -/
+
+structure Modules where
+  path : Nat → Option String
+  number : String → Option Nat
+
+def Modules.empty : Modules := ⟨fun _ => none, fun _ => none⟩
+
+def Modules.coherent (m : Modules) : Prop :=
+  ∀ i p, m.path i = some p ↔ m.number p = some i
+
+def Modules.register (m : Modules) (i : Nat) (p : String) : Option Modules :=
+  if m.number p = some i then some m
+  else if m.number p = none ∧ m.path i = none then
+    some ⟨fun j => if j = i then some p else m.path j,
+          fun q => if q = p then some i else m.number q⟩
+  else none
+
+theorem empty_coherent : Modules.empty.coherent := by
+  intro i p
+  simp [Modules.empty]
+
+theorem register_coherent {m n : Modules} {i : Nat} {p : String}
+    (valid : m.coherent) (ok : m.register i p = some n) :
+    n.coherent ∧ n.path i = some p := by
+  unfold Modules.register at ok
+  split at ok
+  · rename_i repeated
+    cases ok
+    exact ⟨valid, (valid i p).mpr repeated⟩
+  split at ok
+  · rename_i fresh
+    cases ok
+    refine ⟨?_, by simp⟩
+    intro j q
+    by_cases a : j = i
+    · subst j
+      by_cases b : q = p
+      · subst q; simp
+      · simp [b, Ne.symm b, (valid i q).symm, fresh.2]
+    · by_cases b : q = p
+      · subst q; simp [a, Ne.symm a, valid j p, fresh.1]
+      · simp [a, b, valid j q]
+  · contradiction
+
+/-- Another header can never rewrite an earlier declaration's path. -/
+theorem registration_preserves {m n : Modules} {i j : Nat} {p q : String}
+    (old : m.path j = some q) (ok : m.register i p = some n) :
+    n.path j = some q := by
+  unfold Modules.register at ok
+  split at ok
+  · cases ok; exact old
+  split at ok
+  · rename_i fresh
+    cases ok
+    have distinct : j ≠ i := by
+      intro same
+      subst j
+      simp [fresh.2] at old
+    simp [distinct, old]
+  · contradiction
+
+/-- Lookup by module number and lookup by path identify the same
+    declaration owner in a coherent table. -/
+theorem identity_unique {m : Modules} {i j : Nat} {p q : String}
+    (valid : m.coherent) (a : m.path i = some p) (b : m.path j = some q) :
+    i = j ↔ p = q := by
+  constructor
+  · intro h; subst j
+    exact Option.some.inj (a.symm.trans b)
+  · intro h; subst q
+    exact Option.some.inj (((valid i p).mp a).symm.trans ((valid j p).mp b))
+
 end Ultra.Semantics.Resolution
