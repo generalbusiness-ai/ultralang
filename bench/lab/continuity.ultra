@@ -3,47 +3,91 @@
 use bench
 use std/json/value
 
-fn _valid (v:Json, name:str, step, before, version) effects(alloc)
+fn _valid (v:Json, name:str, session, step, version) effects(alloc)
   guard v.get("schema").int(0) == 1 && v.get("suite").text == "continuity"
   guard v.get("task").text == "studio-retime" && v.get("variant").text == name
+  guard v.get("session").int(0) == session
   guard v.get("step").int(0) == step && v.get("elapsedNs").int(0) > 0
   edit = if step%10 == 0 then "protocol" elif step%10 == 5 then "effect" else "style" end
   guard v.get("edit").text == edit
   guard v.get("accepted").int(-1) == (edit == "style") && v.get("expectedAcceptance").int(-1) == (edit == "style")
+  before = version - (edit == "style")
   live = name == "retain-swap"
   guard v.get("epochBefore").int(0) == 1 + live*before && v.get("epochAfter").int(0) == 1 + live*version
   guard v.get("version").int(-1) == version && v.get("ok").int(0) == 1
   return v.get("stateAndPixels").int(0) == 1 && v.get("navigationAndUndo").int(0) == 1
 end
 
+// Both input files must cover the same session IDs, 1 through 100. The
+// expected step, version and epoch reset independently of the input values.
+const SESSIONS = 100
+const EDITS = 100
+
 fn continuity_report (out:JsonOut, data:bytes, name:str) effects(alloc)
+  guard name == "retain-swap" || name == "restart-replay"
   guard data != 0 && data.len > 0 && data[data.len-1] == '\n'
   at = 0
-  step = 0
+  count = 0
   times = vec_new<i64>
   for i in 0..data.len
     if data[i] != '\n'; continue; end
-    step += 1
+    guard count < SESSIONS*EDITS
+    session = count/EDITS + 1
+    step = count%EDITS + 1
+    version = step - step/5
     v = Json.parse (fmt "{data[at..i]}")
-    at = i+1
-    before = times.len
+    guard _valid v name session step version
     if step%5 != 0; vec_push times (v.get("elapsedNs").int 0); end
-    guard _valid v name step before times.len
+    at = i+1
+    count += 1
   end
-  guard step == 100 && times.len == 80
+  guard count == SESSIONS*EDITS && times.len == SESSIONS*80
   vec_sort times
   out.obj ""
   out.str "variant" name
-  out.int "edits" step
+  out.int "sessions" SESSIONS
+  out.int "edits" count
   out.int "accepted" times.len
-  out.int "rejected" (step-times.len)
+  out.int "rejected" (count-times.len)
   out.int "acceptedP50Ns" (bench_percentile times 50)
   out.int "acceptedP95Ns" (bench_percentile times 95)
   out.close
   return 1
 end
 
-test continuity_requires_complete_sequence
-  assert !(continuity_report (JsonOut.new) (fmt "{{}}\n") "restart-replay")
-  assert !(continuity_report (JsonOut.new) (bytes_new) "retain-swap")
+test continuity_rejects_repeated_ids_and_bad_resets
+  start = fmt "{{\"schema\":1,\"suite\":\"continuity\",\"task\":\"studio-retime\",\"variant\":\"retain-swap\",\"step\":1,\"edit\":\"style\",\"version\":1,\"elapsedNs\":1,\"accepted\":1,\"expectedAcceptance\":1,\"stateAndPixels\":1,\"navigationAndUndo\":1,\"ok\":1"
+  record = Json.parse (fmt "{start},\"session\":1,\"epochBefore\":1,\"epochAfter\":2}}")
+  assert _valid record "retain-swap" 1 1 1
+  assert !(_valid record "retain-swap" 2 1 1)
+  assert !(_valid record "retain-swap" 1 2 1)
+  stale = Json.parse (fmt "{start},\"session\":2,\"epochBefore\":81,\"epochAfter\":82}}")
+  assert !(_valid stale "retain-swap" 2 1 1)
+  assert !(continuity_report (JsonOut.new) (fmt "{record.raw}\n") "retain-swap")
+  assert !(continuity_report (JsonOut.new) (bytes_new) "restart-replay")
+end
+
+test continuity_reports_all_edits_and_only_accepted_latency
+  data = bytes_new
+  for session in 1..101
+    for step in 1..101
+      accepted = step%5 != 0
+      edit = if accepted then "style" elif step%10 == 0 then "protocol" else "effect" end
+      version = step-step/5
+      ns = if accepted then step else 1000 end
+      bytes_push data (fmt "{{\"schema\":1,\"suite\":\"continuity\",\"task\":\"studio-retime\",\"variant\":\"restart-replay\",\"session\":{session},\"step\":{step},\"edit\":\"{edit}\",\"version\":{version},")
+      bytes_push data (fmt "\"elapsedNs\":{ns},\"accepted\":{accepted},\"expectedAcceptance\":{accepted},\"stateAndPixels\":1,\"navigationAndUndo\":1,\"ok\":1,\"epochBefore\":1,\"epochAfter\":1}}\n")
+    end
+  end
+  out = JsonOut.new
+  out.list ""
+  assert continuity_report out data "restart-replay"
+  out.close
+  report = Json.parse out.out
+  assert_eq report[0].get("sessions").int(0) 100
+  assert_eq report[0].get("edits").int(0) 10000
+  assert_eq report[0].get("accepted").int(0) 8000
+  assert_eq report[0].get("rejected").int(0) 2000
+  assert_eq report[0].get("acceptedP50Ns").int(0) 49
+  assert_eq report[0].get("acceptedP95Ns").int(0) 94
 end

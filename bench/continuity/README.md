@@ -8,26 +8,36 @@ Each invocation runs one continuous session in one process. Starting from Meridi
 
 `retain-swap` invokes `ultra_swap` on the same environment throughout. `restart-replay` compiles each candidate in a fresh environment. Only on acceptance does it recreate the editor workspace and replay the same mouse events. It reuses the headless drawing host. This is a workspace restart, with no process launch, native rebuild, Metal viewport or on-screen presentation.
 
-The [retained](../results/retain-swap.jsonl) and [replayed](../results/restart-replay.jsonl) journals were recorded at commit `3fd543f72e8ae2615696bdc791b266a712cb10b6` on the same M1 Ultra with the same native CLI and S3 as the [main run](../results/manifest.json).
+## Collect the 100 pairs
 
-## Run
-
-Use the verified macOS ARM64 toolchain and an absolute scratch path outside the checkout. Run from the repository root.
+Run from a clean checkout on macOS ARM64 with `T` pointing to verified native tools and `B` to an absolute scratch directory outside the checkout. Each call to the driver starts a fresh process, creates one editor and performs all 100 steps without a process reset. The optional session number accepts 1 through 1000 and defaults to 1. For the published comparison run exactly the paired IDs 1 through 100, alternating which method goes first.
 
 ```sh
+set -eu
 export ULTRA="$T/ultra" ULTRA_ULTRAC="$T/S3" ULTRA_LIB_PATH="$PWD/lib"
 export BENCH_WORK="$B/continuity"
-mkdir -p "$BENCH_WORK"
+mkdir "$BENCH_WORK"
 bench/macos.sh "$ULTRA" test bench/continuity/main.ultra
+bench/macos.sh "$ULTRA" test bench/lab/continuity.ultra
 bench/macos.sh "$ULTRA" build bench/continuity/main.ultra -o "$BENCH_WORK/continuity"
-bench/macos.sh "$BENCH_WORK/continuity" retain-swap > "$BENCH_WORK/retain-swap.jsonl"
-bench/macos.sh "$BENCH_WORK/continuity" restart-replay > "$BENCH_WORK/restart-replay.jsonl"
+for session in $(seq 1 100); do
+  if [ "$((session % 2))" = 1 ]; then
+    set -- retain-swap restart-replay
+  else
+    set -- restart-replay retain-swap
+  fi
+  for method in "$@"; do
+    bench/macos.sh "$BENCH_WORK/continuity" "$method" "$session" >> "$BENCH_WORK/$method.jsonl"
+  done
+done
 ```
 
-The fixed 100-step limit bounds allocations for a run. The host closes at the end and process exit releases the remaining workspace and compiler allocations. No constant-memory or indefinite uptime claim follows from this test.
+The [retained](../results/retain-swap.jsonl) and [replayed](../results/restart-replay.jsonl) journals each contain 10,000 ordered observations. Keep each method in its own file. The [report validator](../lab/continuity.ultra) requires complete consecutive sessions, including rejected edits. A missing session, duplicate ID, malformed row, incorrect transition or failed check invalidates the run.
 
 ## Interpret the journal
 
-Require a successful exit and 100 consecutive records, each with `ok`, `stateAndPixels` and `navigationAndUndo` equal to 1. `elapsedNs` measures dispatch through compilation or swap, any required replay, the unsaved-state check and the verified timeline draw. Epoch, history and protocol checks, right/left navigation, Command-Z and Shift-Command-Z follow the timer. A rejected edit must leave the previous palette, epoch, editor revision and rollback availability unchanged. The next step inherits the resulting workspace.
+Each session must exit successfully with 100 consecutive records, each with `ok`, `stateAndPixels` and `navigationAndUndo` equal to 1. `elapsedNs` measures dispatch through compilation or swap, any required replay, the unsaved-state check and the verified timeline draw. Epoch, history and protocol checks, right/left navigation, Command-Z and Shift-Command-Z follow the timer. A rejected edit must leave the previous palette, epoch, editor revision and rollback availability unchanged. The next step inherits the resulting workspace.
 
-`version` counts accepted changes. A retained environment advances from epoch 1 to 81. Each replacement environment starts at epoch 1. Compare latency by edit type and step within the session. An expected rejection is a successful test. A single scripted session tests continuity and cannot establish agent productivity or predict a long project's distribution of edits.
+Within each session, `version` counts accepted changes. A retained environment advances from epoch 1 to 81. Each replacement environment starts at epoch 1. The next process resets the editor, compiler and rollback history. OS caches and machine load can persist between processes. The fixed session limit bounds allocations for each invocation and leaves indefinite uptime untested.
+
+For each method the report pools the 8,000 accepted edits for latency percentiles. The 2,000 expected rejections count toward correctness only. Edits within one session are repeated measurements of the same working context. For comparisons across runs, pair by session ID and use the 100 session pairs as the sampling units. For drift within sessions, compare matching edit types and step numbers. This scripted workload cannot establish agent productivity or predict the edit mix of a long project.

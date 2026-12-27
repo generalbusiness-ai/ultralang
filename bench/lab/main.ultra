@@ -1,5 +1,6 @@
 // Small deterministic input generators and real CLI calls. Run from the checkout.
 use bench
+use std/json/value
 
 fn quote (s:str) -> bytes effects(alloc)
   b = fmt "'"
@@ -41,13 +42,17 @@ fn build (cli:str, folder:str, source:str, task:str, round) effects(io)
 end
 
 fn check (cli:str, suite:str, task:str, args:str, fail, expected:str, round) effects(io)
+  return trial cli suite task "native" args fail expected round
+end
+
+fn trial (cli:str, suite:str, task:str, label:str, args:str, fail, expected:str, round) effects(io)
   cmd = fmt "exec {quote cli} {args} 2>&1"
   out = bytes_new
   begin = clock_ns
   rc = proc_exec cmd out
   elapsed = (clock_ns) - begin
   ok = (if fail then rc > 0 else rc == 0 end) && (mem_find out expected) >= 0
-  return record suite task "native" round elapsed ok 1 0 out
+  return record suite task label round elapsed ok 1 0 out
 end
 
 fn toolchain (cli:str, folder:str, i) effects(io)
@@ -67,11 +72,94 @@ fn toolchain (cli:str, folder:str, i) effects(io)
   return 1
 end
 
-fn correctness (cli:str, folder:str, i) effects(io)
-  guard check cli "correctness" "redis-model" "check --summary examples/ultraredis/schema.ultra" 0 "states:1561 exhaustive:true" i
+fn correctness (cli:str, folder:str, baseline:str, i) effects(io)
+  guard check cli "correctness" "redis-model" "check --strict-exhaustive --summary examples/ultraredis/schema.ultra" 0 "states:1561 exhaustive:true" i
   guard check cli "correctness" "package-model" "check --summary lib/cli/pkg_model.ultra" 0 "states:36110 exhaustive:true" i
+  flags = "check --strict-exhaustive --max-states 400000 --summary"
+  history = fmt "{flags} tests/modelcheck/studio_history_spec.ultra"
+  expected = "states:269280 exhaustive:true"
+  if baseline.len > 0 && i%2; guard trial baseline "checker" "studio-history" "baseline" history 0 expected i; end
+  guard trial cli "checker" "studio-history" "native" history 0 expected i
+  if baseline.len > 0 && !(i%2); guard trial baseline "checker" "studio-history" "baseline" history 0 expected i; end
+  guard check cli "correctness" "studio-unsafe" (fmt "{flags} {quote folder}/unsafe.ultra") 1 "invariant violated: EDIT_LOCK\ntrace: init -> BEGIN_EDIT -> COMMIT -> BEGIN_EDIT -> UNDO" i
   guard check cli "correctness" "invalid-effect" (fmt "check --summary {quote folder}/effect.ultra") 1 "effect contract violated in now" i
-  guard check cli "correctness" "broken-invariant" (fmt "check --summary {quote folder}/inv.ultra") 1 "trace: init -> NEXT -> NEXT" i
+  guard check cli "correctness" "redis-unsafe" (fmt "check --strict-exhaustive --summary {quote folder}/redis-unsafe.ultra") 1 "invariant violated: drain_before_clean_exit" i
+  return 1
+end
+
+// Exercise the native checkpoint commands on both sides of the real schema
+// change. The persisted bytes, including history, are part of the contract.
+fn _redis_state (data:bytes, epoch, phase, loaded, conns) effects(alloc)
+  v = Json.parse data
+  regs = v.get "regs"
+  guard v.get("epoch").int(-1) == epoch && v.get("history").int(-1) == epoch
+  guard v.get("hash").text.len == 64 && regs.len == 5
+  guard regs.get("phase").int(-1) == phase && regs.get("has_error").int(-1) == 0
+  guard regs.get("aof_enabled").int(-1) == 1 && regs.get("aof_loaded").int(-1) == loaded
+  return regs.get("active_conns").int(-1) == conns
+end
+
+fn _redis_set (cli:str, path:str, setting:str) effects(io)
+  command = fmt "exec {quote cli} live set {quote path} {setting} 2>&1"
+  return (proc_exec command (bytes_new)) == 0
+end
+
+fn _redis_prepare (cli:str, s3:str, folder:str, phase) -> bytes effects(io)
+  path = fmt "{folder}/before-{phase}.uliv"
+  command = fmt "exec {quote cli} live init {quote path} {quote folder}/redis-before.ultra 2>&1"
+  if (proc_exec command (bytes_new)) != 0; return 0; end
+  if !(_redis_set s3 path (fmt "phase {phase}")) || !(_redis_set s3 path "aof_enabled 1"); return 0; end
+  if phase == 2
+    if !(_redis_set s3 path "aof_loaded 1") || !(_redis_set s3 path "active_conns 3"); return 0; end
+  end
+  return file_read path
+end
+
+fn _redis_pair (cli:str, name:str, path:str, valid:bytes, invalid:bytes, round) effects(io)
+  swap = fmt "exec {quote cli} live swap {quote path} examples/ultraredis/schema.ultra 2>&1"
+  rollback = fmt "exec {quote cli} live rollback {quote path} 2>&1"
+  guard (file_write path invalid) == 0
+  out = bytes_new
+  start = clock_ns
+  rc = proc_exec swap out
+  ns = (clock_ns)-start
+  unchanged = file_read path
+  ok = rc != 0 && (mem_find out "invariant") >= 0 && unchanged != 0 && unchanged == invalid
+  guard record "evolution" "redis-reject" name round ns ok 1 invalid.len out
+
+  guard (file_write path valid) == 0
+  bytes_clear out
+  start = clock_ns
+  rc = proc_exec swap out
+  ns = (clock_ns)-start
+  current = file_read path
+  ok = rc == 0 && (_redis_state out 1 2 1 3) && current != 0 && current != valid
+  guard record "evolution" "redis-swap" name round ns ok 1 valid.len out
+  next = (Json.parse out).get("hash").text
+  restored = bytes_new
+  start = clock_ns
+  rc = proc_exec rollback restored
+  ns = (clock_ns)-start
+  original = file_read path
+  ok = rc == 0 && (_redis_state restored 0 2 1 3) && original != 0 && original == valid
+  ok = ok && next != (Json.parse restored).get("hash").text
+  return record "evolution" "redis-restore" name round ns ok 1 current.len restored
+end
+
+fn redis_updates (cli:str, s3:str, folder:str, n) effects(io)
+  valid = _redis_prepare cli s3 folder 2
+  invalid = _redis_prepare cli s3 folder 3
+  guard valid != 0 && invalid != 0
+  path = fmt "{folder}/live.uliv"
+  for i in 0..(n+1)
+    for j in 0..2
+      if (i+j)%2
+        guard _redis_pair cli "ultra" path valid invalid i
+      else
+        guard _redis_pair s3 "ultrac" path valid invalid i
+      end
+    end
+  end
   return 1
 end
 
@@ -117,10 +205,14 @@ end
 fn main () effects(io)
   if arg_count < 4; return 2; end
   suite = arg 0
-  n = bench_count (arg 1)
+  n = bench_rounds (arg 1)
   if !n; return 2; end
   folder = arg 2
   cli = arg 3
+  if suite == "checkpoint"
+    if arg_count != 5; return 2; end
+    return !(redis_updates cli (arg 4) folder n)
+  end
   if suite == "runtime"
     bins = vec_new<str>
     for j in 3..arg_count; vec_push bins (arg j); end
@@ -134,7 +226,8 @@ fn main () effects(io)
       if suite == "toolchain"
         if !(toolchain cli folder i); return 1; end
       elif suite == "correctness"
-        if !(correctness cli folder i); return 1; end
+        baseline = if arg_count > 4 then (arg 4) else "" end
+        if !(correctness cli folder baseline i); return 1; end
       else
         return 2
       end
