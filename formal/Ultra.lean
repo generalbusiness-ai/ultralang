@@ -17,3 +17,7 @@ import Ultra.Semantics.Property
 import Ultra.Semantics.Packing
 import Ultra.Semantics.TypeArguments
 import Ultra.Semantics.RegisterDomain
+import Ultra.Semantics.NumberBoundary
+import Ultra.Semantics.CheckedCoreWire
+import Ultra.Semantics.LiveMetadata
+import Ultra.Semantics.Narrowing
