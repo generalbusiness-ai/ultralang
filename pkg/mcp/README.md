@@ -79,6 +79,17 @@ With the newest revision of the protocol the client calls again and brings the a
 
 With `s.tick = 1000` the loop also gets a call of the kind `McpKind.Tick` every second. Look for changes there and report them: `s.changed "note://index"` for a resource, `s.changed "tools"` for a list.
 
+## When clients see different tools
+
+By default a client may share cached discovery and list results with
+other users. If each user sees different tools, set `s.scope = "private"`.
+Set `s.fresh = 0` as well if the client should ask again each time.
+
+These settings apply to `server/discover` and the lists of tools, prompts,
+resources and resource templates in the 2026-07-28 revision. A resource
+read stays private and has its own lifetime. Older revisions receive
+neither cache field.
+
 ## Test a server
 
 A connection works without a client:
