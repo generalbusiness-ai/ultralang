@@ -480,6 +480,7 @@ struct __UComp
   last_var_len: i64
   last_is_err_ctor: i64
   expected_kind: i64
+  fill_bid: i64 // the builtin whose arguments __u_parse_paren_args reads next, when it fills a container
   in_fmt_callee: i64
   fn_fiber: vec         // per function up to the last fiber: see __u_is_fiber
   fiber_defer: vec      // fibers with a `defer` around a yield
@@ -3070,6 +3071,11 @@ fn __u_vec_elem_kind (c:__UComp, k) effects(read)
   end
   return 0
 
+// The kind of an item taken out of a value of kind k: those of a `vec` are certainly integers.
+fn __u_item_kind (c:__UComp, k) effects(read)
+  ek = __u_vec_elem_kind c k
+  return if ek == 0 && (__u_is_vec_kind k) != 0 then 23 else ek end
+
 fn __u_vec_elem_width (c:__UComp, k) effects(read)
   if k >= 2000000 && k < 3000000
     ek = __u_vec_elem_kind c k
@@ -3768,9 +3774,7 @@ fn __u_kinds_compat (c:__UComp, exp_k, got_k) effects(read)
     ek_e = __u_vec_elem_kind c exp_k
     ek_g = __u_vec_elem_kind c got_k
     if ek_e == 21 || ek_g == 21; return if ek_e == ek_g then 1 else 0 end; end
-    // `vec` holds values of an unknown type.
-    if exp_k != 2 && got_k != 2; return __u_elem_compat c ek_e ek_g; end
-    return if (__u_vec_elem_width c exp_k) == (__u_vec_elem_width c got_k) then 1 else 0 end
+    return __u_elem_compat c ek_e ek_g
   end
   if exp_k == 1 && (__u_vec_elem_width c got_k) == 1; return 1; end
   if (__u_vec_elem_width c exp_k) == 1 && got_k == 1; return 1; end
@@ -5640,7 +5644,7 @@ fn __u_store_var (c:__UComp, np, nl, is_new, rhs, k, sid) effects(read,write,all
   elif sid != -1 || (k == 19 && old == 20)
     rhs = __u_bind_text c np nl slot rhs k sid
   elif k != 0
-    if (__u_is_narrow_int_kind k) == 0 && !(k == 2 && old >= 2000000 && old < 3000000) && !(k == 3 && old >= 3000000 && old < 4000000)
+    if (__u_is_narrow_int_kind k) == 0 && !(k == 3 && old >= 3000000 && old < 4000000)
       map_set_i64 c.loc_kind np nl k
     end
   elif (__u_is_aref_kind old) != 0 || old == 19 || old == 20
@@ -6075,16 +6079,23 @@ fn __u_err_not_int (c:__UComp, what:str) effects(read,write,alloc)
 
 // Reports a float stored into an indexable of kind base_k that holds integers, or the reverse.
 // Returns 1 after reporting.
-fn __u_err_float_elem (c:__UComp, k, elem_k, base_k) effects(read,write,alloc)
-  if k == elem_k || ((__u_is_float_kind k) == 0 && (__u_is_float_kind elem_k) == 0); return 0; end
+// Reports a value of kind k that elements of kind elem_k can't hold because one is a float, or
+// because the elements are integers and the value is text or an object.
+fn __u_err_elem (c:__UComp, k, elem_k, base_k) effects(read,write,alloc)
+  if k == elem_k; return 0; end
+  if (__u_is_float_kind k) == 0 && (__u_is_float_kind elem_k) == 0
+    if (elem_k != 0 && elem_k != 23) || ((__u_is_object_kind k) == 0 && (__u_is_payload_enum_kind c k) == 0); return 0; end
+    if k == 20; k = 19; end
+  end
   em = bytes_new 96
   bytes_push em "element type mismatch: expected "
   __u_append_kind_name c em elem_k
   bytes_push em ", got "
   __u_append_kind_name c em k
   if (__u_is_float_kind elem_k) == 0
-    is_arr = if base_k >= 4 && base_k <= 9 || base_k == 16 then 1 else 0 end
-    if (__u_is_map_kind base_k) != 0; bytes_push em " (declare the values: map_new<str, "
+    is_arr = if (__u_is_float_kind k) != 0 && ((base_k >= 4 && base_k <= 9) || base_k == 16) then 1 else 0 end
+    if (__u_is_map_kind base_k) != 0 && (__u_map_key_kind c base_k) == 0; bytes_push em " (declare the values: map_new<i64, "
+    elif (__u_is_map_kind base_k) != 0; bytes_push em " (declare the values: map_new<str, "
     elif is_arr != 0; bytes_push em " (declare the elements: array "
     else; bytes_push em " (declare the elements: vec_new<"
     end
@@ -6853,7 +6864,7 @@ fn __u_apply_postfix (c:__UComp, cur_s, cur_k, cur_sid, end_pos, require_adj) ef
         cur_s = dst; cur_k = 0; cur_sid = -1
       elif (__u_is_vec_kind cur_k) != 0
         dst = __u_emit_vec_get c cur_s idx_s cur_k
-        cur_s = dst; cur_k = __u_vec_elem_kind c cur_k; cur_sid = -1
+        cur_s = dst; cur_k = __u_item_kind c cur_k; cur_sid = -1
       elif (__u_is_map_kind cur_k) != 0
         mpair = array i64 2
         if (__u_expand_map_key c cur_k idx_s idx_sid idx_k mpair) == 0; return 0; end
@@ -7241,7 +7252,15 @@ fn __u_is_call_paren (c:__UComp, lp_pos, end_pos) effects(read)
   end
   return c.tadj[lp_pos]
 
+// What the next argument of builtin bid is when it goes into a container; ks holds the kinds of the
+// arguments before it.
+fn __u_fill_kind (c:__UComp, bid, ks:vec) -> i64 effects(read)
+  if (bid == 15 && ks.len == 1) || (bid == 14 && ks.len == 2); return __u_guiding_kind (__u_vec_elem_kind c ks[0]); end
+  return if bid == 21 && ks.len == 2 then __u_guiding_kind (__u_map_val_kind c ks[0]) else 0 end
+
 fn __u_parse_paren_args (c:__UComp, lp_pos, end_pos, out_s:vec, out_k:vec, out_sid:vec) effects(read,write,alloc,trap)
+  bid = c.fill_bid
+  c.fill_bid = 0
   close_p = __u_find_matching c lp_pos end_pos 3 4
   if close_p < 0
     __u_err c "unclosed '(' in call argument list" 34
@@ -7274,6 +7293,7 @@ fn __u_parse_paren_args (c:__UComp, lp_pos, end_pos, out_s:vec, out_k:vec, out_s
         return -1
       end
       c.tpos = seg_s
+      if bid != 0; c.expected_kind = __u_fill_kind c bid out_k; end
       aslot = __u_parse_expr c ti 1
       if c.had_err != 0; return -1; end
       if c.tpos != ti
@@ -10332,6 +10352,7 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
       is_paren_fb = __u_is_call_paren c arg_start end_pos
       pa_sid = vec_new 8
       if is_paren_fb != 0
+        c.fill_bid = bid
         npa = __u_parse_paren_args c arg_start end_pos args ak_fb pa_sid
         if npa < 0 || c.had_err != 0; return 0; end
         if (bid == 1 || bid == 10 || bid == 37) && npa == 2
@@ -10395,6 +10416,7 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
             return 0
           end
           ts_fb = c.tpos
+          c.expected_kind = __u_fill_kind c bid ak_fb
           aslot = __u_parse_atom c end_pos
           if c.had_err != 0; return 0; end
           if (bid == 15 && ai == 1) || (bid == 14 && ai == 2)
@@ -10443,7 +10465,7 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
       for fi in 0..ak_fb.len
         if (__u_is_float_kind ak_fb[fi]) == 0 || orig_bid >= 280; continue; end
         if (orig_bid == 14 || orig_bid == 15) && fi == arity - 1 && (__u_elem_float_kind c ak_fb[0]) != 0; continue; end
-        if orig_bid == 14 || orig_bid == 15; __u_err_float_elem c ak_fb[fi] 0 ak_fb[0]; return 0; end
+        if orig_bid == 14 || orig_bid == 15; __u_err_elem c ak_fb[fi] 0 ak_fb[0]; return 0; end
         em = bytes_new 96
         bytes_push_u8 em '\''
         bytes_push em np nl
@@ -10510,6 +10532,8 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
             __u_err_bytes c em
             return 0
           end
+        elif (orig_bid == 14 || orig_bid == 15) && (__u_err_elem c ak_fb[arity - 1] 0 ak_fb[0]) != 0
+          return 0
         end
         if vw_fb >= 1 && vw_fb <= 6
           if vek_fb != 21 && (orig_bid == 14 || orig_bid == 15) && val_ts >= 0 && val_te > val_ts
@@ -10630,7 +10654,7 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
       end
       if orig_bid == 20; rk_fb = if (__u_is_map_kind vec_new_vk) != 0 then vec_new_vk else 3 end; end
       if (orig_bid == 13 || orig_bid == 16) && ak_fb.len >= 1
-        rk_fb = __u_vec_elem_kind c ak_fb[0]
+        rk_fb = __u_item_kind c ak_fb[0]
       end
       return __u_apply_postfix c dst rk_fb -1 end_pos 1
     end
@@ -10643,6 +10667,7 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
       raw_k = vec_new 8
       rcnt = 0
       if (__u_is_call_paren c (pos + 1) end_pos) != 0
+        c.fill_bid = bid
         rcnt = __u_parse_paren_args c (pos + 1) end_pos raw_s raw_k raw_sid
         if rcnt < 0 || c.had_err != 0; return 0; end
       else
@@ -10650,6 +10675,7 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
         bad_sid = -1; bad_n = 0
         while rcnt < max_a && (__u_can_start_arg c c.tpos end_pos) != 0
           at = c.tpos
+          c.expected_kind = __u_fill_kind c bid raw_k
           aslot = __u_parse_atom c end_pos
           if c.had_err != 0; return 0; end
           if rcnt > 0 && (__u_tok_kind c at) == 2 && c.tpos == at + 1
@@ -12498,8 +12524,8 @@ fn __u_open_match (c:__UComp, start_i, assign_slot) effects(read,write,alloc,tra
       meid_h = ceid_h
       evc_h:vec = c.enum_var_cnt
       vc_h = evc_h[ceid_h]
-      sb_h = bytes_new (if vc_h > 0 then vc_h else 1 end)
-      for vi_h in 0..vc_h; bytes_push_u8 sb_h 0; end
+      sb_h = vec_new (if vc_h > 0 then vc_h else 1 end)
+      for vi_h in 0..vc_h; vec_push sb_h 0; end
       mseen_h = sb_h
     end
   end
@@ -12527,8 +12553,8 @@ fn __u_open_match (c:__UComp, start_i, assign_slot) effects(read,write,alloc,tra
       mres_s_h = scrut
       mres_k_h = c.last_expr_kind
       mk_h = if (__u_is_result_kind mres_k_h) != 0 then 3 else 4 end
-      sb_ro = bytes_new 2
-      bytes_push_u8 sb_ro 0; bytes_push_u8 sb_ro 0
+      sb_ro = vec_new 2
+      vec_push sb_ro 0; vec_push sb_ro 0
       mseen_h = sb_ro
       tag_ro = __u_alloc_tmp c
       __u_emit c 43 tag_ro scrut 0
@@ -12549,8 +12575,8 @@ fn __u_open_match (c:__UComp, start_i, assign_slot) effects(read,write,alloc,tra
       meid_h = ceid_h
       evc_h:vec = c.enum_var_cnt
       vc_h = evc_h[ceid_h]
-      sb_h = bytes_new (if vc_h > 0 then vc_h else 1 end)
-      for vi_h in 0..vc_h; bytes_push_u8 sb_h 0; end
+      sb_h = vec_new (if vc_h > 0 then vc_h else 1 end)
+      for vi_h in 0..vc_h; vec_push sb_h 0; end
       mseen_h = sb_h
     end
   end
@@ -12560,7 +12586,7 @@ fn __u_open_match (c:__UComp, start_i, assign_slot) effects(read,write,alloc,tra
   mk_v:vec = c.m_kind
   meid_v:vec = c.m_eid
   mwild_v:vec = c.m_wild
-  mseen_v:vec = c.m_seen
+  mseen_v:Vec<vec> = c.m_seen
   mlen_v:vec = c.m_len_slot
   mret_v:vec = c.m_ret_slot
   mrs_v:vec = c.m_res_slot
@@ -12986,7 +13012,7 @@ fn __u_open_each (c:__UComp, src_s, src_k, a_tok, b_tok) effects(read,write,allo
   over = src_s
   if is_const == 0; over = __u_alloc_tmp c; __u_emit c 2 over src_s 0; end
   e_k = if src_k == -2 then 17 elif src_k == -3 then 20 else 0 end
-  if is_map == 0 && is_const == 0 && src_k != 2; e_k = __u_vec_elem_kind c src_k; end
+  if is_map == 0 && is_const == 0; e_k = __u_item_kind c src_k; end
   a_s = -1; b_s = -1
   if is_map == 0
     if b_tok >= 0; a_s = __u_bind_loop_var c ap al 0; end
@@ -13090,6 +13116,10 @@ fn __u_check_result_used (c:__UComp) effects(read,write,alloc)
   end
   return if c.res_line != 0 then (__u_err_unused_result c) else 0 end
 
+// Kind k when it says what a value such as `None` or `vec_new 4` without a type of its own is, else 0.
+fn __u_guiding_kind (k) -> i64 effects(pure)
+  return if k <= -1000 || (k >= 2000000 && k < 4000000) || (k >= 5000000 && k < 7200000) then k else 0 end
+
 // The type wanted from a value that ends the current statement list: that of the block it is
 // assigned from, else what the function returns.
 fn __u_tail_kind (c:__UComp) -> i64 effects(read)
@@ -13144,7 +13174,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       mk_v:vec = c.m_kind
       meid_v:vec = c.m_eid
       mwild_v:vec = c.m_wild
-      mseen_v:vec = c.m_seen
+      mseen_v:Vec<vec> = c.m_seen
       mlen_v:vec = c.m_len_slot
       midx = mk_v.len - 1
       mk = mk_v[midx]
@@ -13196,7 +13226,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         mrk_v:vec = c.m_res_kind
         r_slot = mrs_v[midx]
         r_kind = mrk_v[midx]
-        sb_ro:bytes = mseen_v[midx]
+        sb_ro:vec = mseen_v[midx]
         want_tag = -1
         bind_k = 0
         if mk == 3
@@ -13250,7 +13280,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         pe_eid = meid_v[midx]
         mrs_pe:vec = c.m_res_slot
         pe_obj = mrs_pe[midx]
-        sb_pe:bytes = mseen_v[midx]
+        sb_pe:vec = mseen_v[midx]
         evo_pe:vec = c.enum_var_off
         evv_pe:vec = c.evar_vals
         evfo_pe:vec = c.evar_f_off
@@ -13475,8 +13505,8 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
               meid_v[midx] = ev_eid
               evc_m:vec = c.enum_var_cnt
               vc_m = evc_m[ev_eid]
-              sb_m = bytes_new (if vc_m > 0 then vc_m else 1 end)
-              for vi_m in 0..vc_m; bytes_push_u8 sb_m 0; end
+              sb_m = vec_new (if vc_m > 0 then vc_m else 1 end)
+              for vi_m in 0..vc_m; vec_push sb_m 0; end
               mseen_v[midx] = sb_m
             elif meid_v[midx] != ev_eid
               __u_err c "match arm uses variant from different enum" 42
@@ -13484,7 +13514,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             end
             evo_m:vec = c.enum_var_off
             rel_v = ev_idx - evo_m[ev_eid]
-            sb_cur:bytes = mseen_v[midx]
+            sb_cur:vec = mseen_v[midx]
             if sb_cur[rel_v] != 0
               __u_err c "duplicate enum variant in match arm" 35
               return 0
@@ -13539,7 +13569,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     if arrow_pos > 0
       pm_pids:vec = c.pm_pid
       pm_wilds:vec = c.pm_wild
-      pm_seens:vec = c.pm_seen
+      pm_seens:Vec<bytes> = c.pm_seen
       pm_envs:vec = c.pm_env
       pidx = pm_pids.len - 1
       pid = pm_pids[pidx]
@@ -14121,6 +14151,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           idx_sid = c.last_str_id
           if c.had_err != 0; return 0; end
           c.tpos = asgn_pos + 1
+          if asgn_cop == 0; c.expected_kind = __u_guiding_kind (if (__u_is_map_kind base_k) != 0 then (__u_map_val_kind c base_k) else (__u_vec_elem_kind c base_k) end); end
           rhs = __u_parse_expr c c.tcnt 1
           rhs_k = c.last_expr_kind
           if c.had_err != 0; return 0; end
@@ -14145,7 +14176,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           elem_fk = __u_elem_float_kind c base_k
           if (__u_lit_to_float c rhs rhs_k elem_fk) != 0; rhs_k = elem_fk; end
           if asgn_cop != 0 && elem_fk == 0 && (__u_check_const_rhs c asgn_cop rhs) == 0; return 0; end
-          if asgn_cop == 0 && (__u_err_float_elem c rhs_k elem_fk base_k) != 0; return 0; end
+          if asgn_cop == 0 && (elem_fk != 0 || (__u_is_float_kind rhs_k) != 0) && (__u_err_elem c rhs_k elem_fk base_k) != 0; return 0; end
           val_s = rhs
           if (__u_is_map_kind base_k) != 0
             mpair = array i64 2
@@ -14282,6 +14313,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             rhs = __u_fit_text c rhs rhs_k c.last_str_id vek_ia
             rhs_k = c.last_expr_kind; val_s = rhs
           end
+          if asgn_cop == 0 && (__u_is_vec_kind base_k) != 0 && (__u_err_elem c (__u_eff_kind rhs_k c.last_str_id) vek_ia base_k) != 0; return 0; end
           if vek_ia != 0 && (__u_kinds_compat c vek_ia rhs_k) == 0
             em = bytes_new 96
             bytes_push em "Vec element type mismatch: expected "
@@ -14370,6 +14402,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         var_s = map_get_i64 c.loc_map lp ll -1
         rid = if var_s < 0 then (__u_reg_local_get c lp ll) else -1 end
         if var_s < 0 && rid < 0 && (__u_err_reg_state c lp ll 1) != 0; return 0; end
+        want = if var_s < 0 then 0 else __u_guiding_kind (map_get_i64 c.loc_kind lp ll 0) end
         // The block works on a copy, which its `end` stores, of a register and of a variable from
         // a finished block, which can get another slot.
         lslot = if var_s < 0 || (__u_in_shut_block c var_s) != 0 then (__u_alloc_tmp c) else var_s end
@@ -14379,14 +14412,14 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         elif var_s >= 0 && lslot != var_s; __u_emit c 2 lslot var_s 0
         end
         if is_match != 0; __u_open_match c 3 lslot; else; __u_open_if c 3 lslot 0; end
-        __u_mark_value_block c lp ll 0
+        __u_mark_value_block c lp ll want
         return 0
       end
     end
     c.tpos = 2
     c.last_var_ptr = 0; c.last_var_len = 0
     old_lk_pre = if cop == 0 then (map_get_i64 c.loc_kind lp ll 0) else 0 end
-    c.expected_kind = if old_lk_pre <= -1000 || (__u_vec_elem_width c old_lk_pre) != 0 || (__u_is_ptr_kind old_lk_pre) != 0 || (__u_is_option_kind old_lk_pre) != 0 || (__u_is_result_kind old_lk_pre) != 0 then old_lk_pre else 0 end
+    c.expected_kind = __u_guiding_kind old_lk_pre
     rhs = __u_parse_expr c c.tcnt 1
     c.expected_kind = 0
     rhs_vp_s = c.last_var_ptr; rhs_vl_s = c.last_var_len
@@ -14594,7 +14627,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       mk_v:vec = c.m_kind
       meid_v:vec = c.m_eid
       mwild_v:vec = c.m_wild
-      mseen_v:vec = c.m_seen
+      mseen_v:Vec<vec> = c.m_seen
       mlen_v:vec = c.m_len_slot
       mret_v:vec = c.m_ret_slot
       mrs_v:vec = c.m_res_slot
@@ -14602,8 +14635,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       mk = vec_pop mk_v
       meid = vec_pop meid_v
       mwild = vec_pop mwild_v
-      mseen_raw = vec_pop mseen_v
-      mseen:bytes = mseen_raw
+      mseen:vec = vec_pop mseen_v
       _mlen = vec_pop mlen_v
       mret = vec_pop mret_v
       _mrs = vec_pop mrs_v
@@ -14671,7 +14703,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         end
       end
       cfs_m:vec = c.cf_stmt
-      if mk == 0 && mwild == 0 && mseen_raw != 0; mwild = __u_ranges_cover_all mseen_raw; end
+      if mk == 0 && mwild == 0 && mseen != 0; mwild = __u_ranges_cover_all mseen; end
       if (mk == 0 || mk == 2) && mwild == 0 && (c.res_line != 0 || (depth <= cfs_m.len && cfs_m[depth - 1] == 0))
         __u_err c "match used as a value needs a default arm: _ => value" 53
         return 0
@@ -14718,7 +14750,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     if kind == 6
       pm_pids:vec = c.pm_pid
       pm_wilds:vec = c.pm_wild
-      pm_seens:vec = c.pm_seen
+      pm_seens:Vec<bytes> = c.pm_seen
       pm_envs:vec = c.pm_env
       pid = vec_pop pm_pids
       wild = vec_pop pm_wilds
@@ -14938,7 +14970,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     end
     pm_pids:vec = c.pm_pid
     pm_wilds:vec = c.pm_wild
-    pm_seens:vec = c.pm_seen
+    pm_seens:Vec<bytes> = c.pm_seen
     pm_envs:vec = c.pm_env
     vec_push pm_pids pid
     vec_push pm_wilds 0
@@ -15437,39 +15469,12 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       __u_err_tok c "unexpected trailing tokens after 'return' (separate statements with ';')" 72 c.tpos
       return 0
     end
-    if ((__u_is_aref_kind c.cur_fn_ret_kind) != 0 || (__u_is_payload_enum_kind c c.cur_fn_ret_kind) != 0) && ret_k != c.cur_fn_ret_kind
-      em = bytes_new 128
-      bytes_push em "return type mismatch: expected "
-      __u_append_kind_name c em c.cur_fn_ret_kind
-      bytes_push em ", got "
-      __u_append_kind_name c em ret_k
-      __u_err_bytes c em
-      return 0
-    end
-    if (__u_check_undeclared_return c (__u_eff_kind ret_k c.last_str_id)) != 0; return 0; end
-    if c.cur_fn_ret_kind != 0 && (((__u_is_payload_enum_kind c ret_k) != 0 && ret_k != c.cur_fn_ret_kind) || (__u_kinds_compat c c.cur_fn_ret_kind ret_k) == 0)
-      em = bytes_new 128
-      bytes_push em "return type mismatch: expected "
-      __u_append_kind_name c em c.cur_fn_ret_kind
-      bytes_push em ", got "
-      __u_append_kind_name c em ret_k
-      __u_err_bytes c em
-      return 0
-    end
+    if (__u_check_undeclared_return c (__u_eff_kind ret_k c.last_str_id)) != 0 || (__u_err_return_kind c ret_k) != 0; return 0; end
     if (__u_tbaa_arr_bit c.cur_fn_ret_kind) != 0 && ret_k != c.cur_fn_ret_kind
       c.tbaa_global_unsafe = 1
     end
     ret_nw = __u_narrow_kind_to_width c.cur_fn_ret_kind
     if ret_nw != 0
-      if (__u_kinds_compat c c.cur_fn_ret_kind ret_k) == 0
-        em = bytes_new 128
-        bytes_push em "return type mismatch: expected "
-        __u_append_kind_name c em c.cur_fn_ret_kind
-        bytes_push em ", got "
-        __u_append_kind_name c em ret_k
-        __u_err_bytes c em
-        return 0
-      end
       if (__u_check_const_width c 1 c.tcnt ret_nw) == 0
         return 0
       end
@@ -15800,7 +15805,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
   c.tpos = 0
   // This may be the last expression, whose type the function declares.
   tail_k = __u_tail_kind c
-  c.expected_kind = if tail_k <= -1000 || (tail_k >= 5000000 && tail_k < 7000000) then tail_k else 0 end
+  c.expected_kind = if (__u_is_struct_kind tail_k) != 0 then tail_k else __u_guiding_kind tail_k end
   es = __u_parse_expr c c.tcnt 1
   c.expected_kind = 0
   if c.had_err != 0; return 0; end
@@ -19127,6 +19132,20 @@ fn __u_finish_observed_tx (c:__UComp, stop) effects(read,write,alloc)
   end
   return 1
 
+// Reports that the function can't return a value of kind got, and gives 1 then.
+fn __u_err_return_kind (c:__UComp, got) -> i64 effects(read,write,alloc)
+  want = c.cur_fn_ret_kind
+  if want == 0 || want == got; return 0; end
+  exact = if (__u_is_aref_kind want) != 0 || (__u_is_payload_enum_kind c want) != 0 || (__u_is_payload_enum_kind c got) != 0 then 1 else 0 end
+  if exact == 0 && (__u_kinds_compat c want got) != 0; return 0; end
+  em = bytes_new 96
+  bytes_push em "return type mismatch: expected "
+  __u_append_kind_name c em want
+  bytes_push em ", got "
+  __u_append_kind_name c em got
+  __u_err_bytes c em
+  return 1
+
 fn __u_emit_implicit_return (c:__UComp, is_test) effects(read,write,alloc,trap)
   slot = c.last_slot
   ret_k = c.cur_fn_ret_kind
@@ -19137,15 +19156,10 @@ fn __u_emit_implicit_return (c:__UComp, is_test) effects(read,write,alloc,trap)
   if c.cf_term == 0 && c.had_err == 0
     __u_lin_check_exit c 0 0 c.val_vp (if c.stmt_val == 2 && c.in_main == 0 then c.val_vl else 0 end)
     if c.val_k == 0; c.val_k = __u_value_kind c slot 0 c.val_sid; end
-    if c.stmt_val != 0 && ((__u_is_result_kind ret_k) != 0 || (__u_is_option_kind ret_k) != 0)
-      if (__u_kinds_compat c ret_k (__u_eff_kind c.val_k c.val_sid)) == 0
-        em = bytes_new 128
-        bytes_push em "return type mismatch: expected "
-        __u_append_kind_name c em ret_k
-        bytes_push em ", got "
-        __u_append_kind_name c em (__u_eff_kind c.val_k c.val_sid)
-        __u_err_bytes c em
-      elif (__u_defer_has_err c 0) != 0
+    if c.stmt_val != 0 && ret_k != 0 && c.in_main == 0 && is_test == 0 && c.in_fiber == 0
+      got_k = __u_eff_kind c.val_k c.val_sid
+      // Text becomes a `str` below.
+      if (__u_err_return_kind c (if ret_k == 19 && got_k == 1 then 19 else got_k end)) == 0 && ((__u_is_result_kind ret_k) != 0 || (__u_is_option_kind ret_k) != 0) && (__u_defer_has_err c 0) != 0
         tag_s = __u_alloc_tmp c
         __u_emit c 43 tag_s slot 0
         jz_ok = __u_emit c 27 tag_s 0 0
