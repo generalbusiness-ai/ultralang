@@ -182,6 +182,39 @@ theorem match_covered {Γ ρ d e t n arms u}
     rw [List.getElem?_eq_getElem lt, List.getElem_idxOf]
   exact ⟨i, v, ev, key, branches i, by simp [eval, ev, lt, i]⟩
 
+/-- Erase a named constructor to a word, then resolve the word back to
+an arm index. This recovers *every* original index exactly when the
+discriminants are distinct, independent of their numeric ordering. -/
+theorem case_roundtrip_iff (d : Decl) :
+    (∀ i : Fin d.tags.length, d.tags.idxOf d.tags[i.val] = i.val) ↔ d.tags.Nodup := by
+  constructor
+  · intro roundtrip
+    apply List.nodup_iff_eq_of_getElem_eq.mpr
+    intro i j hi hj heq
+    have at_i := roundtrip ⟨i, hi⟩
+    have at_j := roundtrip ⟨j, hj⟩
+    simpa only [at_i, at_j] using congrArg (fun w => d.tags.idxOf w) heq
+  · intro distinct i
+    exact distinct.idxOf_getElem i.val i.isLt
+
+/-- Once resolution has supplied a distinct tag table and ordered the arms,
+dispatch selects the exact arm of the constructed case in any environment. -/
+theorem case_dispatch {d : Decl} (distinct : d.tags.Nodup) (i : Fin d.tags.length)
+    (t : Ty) (arms : Fin d.tags.length → Expr) (ρ : List Word) :
+    eval ρ (.cases d (.ctor d d.tags[i.val]) t d.tags.length arms) =
+      eval ρ (arms i) := by
+  have index := (case_roundtrip_iff d).mpr distinct i
+  simp [eval, index, i.isLt]
+
+/-- Issue #178. The second case is erased to the first case's word.
+Membership and coverage still hold, but the second arm cannot be selected. -/
+theorem duplicate_tags :
+    let d : Decl := ⟨"Color", [42, 42]⟩
+    let arms : Fin 2 → Expr := fun i => if i.val = 0 then .num 10 else .num 20
+    let call := Expr.cases d (.ctor d d.tags[1]) .i64 2 arms
+    infer [] call = some .i64 ∧ eval [] call = some 10 ∧ eval [] (arms 1) = some 20 := by
+  decide
+
 namespace Examples
 
 private def color : Decl := ⟨"Color", [0, 1]⟩

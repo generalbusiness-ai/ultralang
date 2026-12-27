@@ -20,7 +20,7 @@ All names below are in `Ultra.Semantics`. Start with the theorem statements. The
 
 | Module | A result to inspect | Boundary |
 | --- | --- | --- |
-| [Scalar](Ultra/Semantics/Scalar.lean) | `sound`, `match_covered` | Resolved expressions with wrapping 64-bit addition, bindings, conditionals and payload-free enums, including sparse discriminants |
+| [Scalar](Ultra/Semantics/Scalar.lean) | `sound`, `match_covered`, `case_roundtrip_iff` | Resolved expressions with wrapping 64-bit addition, bindings, conditionals and payload-free enums, including sparse discriminants |
 | [Payload](Ultra/Semantics/Payload.lean) | `bind_sound`, `Issue177.missing_arm` | Constructor payloads transferred into a pattern binding |
 | [Effects](Ultra/Semantics/Effects.lean) | `check_iff`, `path_safe`, `narrow_replacement` | Explicit effect bounds, nominal slots, direct calls, recursion and replacement under fixed identities |
 | [Transition](Ultra/Semantics/Transition.lean) | `Machine.verified`, `Machine.resume` | Guarded atomic transitions, state and step invariants, finite certificates and arbitrary finite executions |
@@ -50,7 +50,7 @@ The script uses the repository's [macOS sandbox](../bench/macos.sh). [Oracle.lea
 * The direct-call matrix crosses nine caller clauses with nine callee clauses. Two distinct user effects test nominal separation.
 * Small compiled cases exercise both directions of enum conversion and an actual ULIV rejection, accepted migration and rollback. Rejection and rollback compare checkpoint bytes as well.
 
-The comparison retains its raw files in the requested directory. It tests concrete observations. It does not establish parsing, code generation or runtime equivalence for arbitrary programs. The documented counterexamples [#176](https://github.com/leostera/ultralang/issues/176) and [#177](https://github.com/leostera/ultralang/issues/177) are separate from the passing comparisons. Their Lean witnesses remain useful after native fixes.
+The comparison retains its raw files in the requested directory. It tests concrete observations. It does not establish parsing, code generation or runtime equivalence for arbitrary programs. The documented counterexamples [#176](https://github.com/leostera/ultralang/issues/176), [#177](https://github.com/leostera/ultralang/issues/177) and [#178](https://github.com/leostera/ultralang/issues/178) are separate from the passing comparisons. Their Lean witnesses remain useful after native fixes.
 
 ## Next proof obligations
 

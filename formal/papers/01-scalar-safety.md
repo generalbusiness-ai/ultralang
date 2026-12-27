@@ -40,6 +40,12 @@ The proof proceeds by structural induction. At a binding, the induction hypothes
 
 This proof establishes termination and value safety for the finite expression trees in the model. It does not include loops, calls, dynamic allocation, mutable memory, parser correctness or machine-code generation.
 
+## Which arm is selected?
+
+Coverage alone says that some arm applies. The stronger question is whether the selected arm belongs to the case that was constructed. Encode index i as its word, then look up that word in the tag table. The theorem `case_roundtrip_iff` proves that this recovers every original index exactly when the table has no duplicate words. If two indices encode the same word, the lookup has only one answer for both. Conversely, with unique tags, the first occurrence of the word at i is i itself. The theorem `case_dispatch` lifts this fact to evaluation in any environment.
+
+[Issue 178](https://github.com/leostera/ultralang/issues/178) records the native behavior at `b28dbb5b`. With both red and green assigned 42, `show Color.Green` returns 10. Reversing the arms returns 20. With distinct tags 42 and 7, both orders return 20. The Lean witness `duplicate_tags` demonstrates the loss of identity before any execution of the selected branch. A resolver must establish uniqueness to justify ordering the arms by declaration.
+
 ## Crossing a constructor boundary
 
 An `Option<Color>` can introduce a fresh color binding when the program matches `Some(c)`. The proof needs a rule for the transfer. [Payload.lean](../Ultra/Semantics/Payload.lean) selects the destination type for each of `Some`, `Ok` and `Err`. The theorem `bind_sound` proves that checking the constructor payload against that destination establishes the extended environment required by the match body.

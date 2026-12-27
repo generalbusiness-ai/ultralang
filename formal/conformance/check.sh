@@ -103,6 +103,33 @@ sed 's/other Color.Red/other 1/' "$work/enum.ultra" > "$work/invalid.ultra"
 if cli check "$work/invalid.ultra" > "$work/invalid.log" 2>&1; then exit 1; fi
 grep -F 'expected Color, got i64' "$work/invalid.log"
 
+# Distinct sparse tags must select the same case in either arm order.
+cat > "$work/sparse.ultra" <<'SRC'
+enum Color
+  Red = 42
+  Green = 7
+end
+fn forward (c:Color) effects(pure)
+  match c
+    Red => 10
+    Green => 20
+  end
+end
+fn backward (c:Color) effects(pure)
+  match c
+    Green => 20
+    Red => 10
+  end
+end
+fn main () effects(io)
+  println (forward Color.Green)
+  println (backward Color.Green)
+end
+SRC
+cli run "$work/sparse.ultra" > "$work/sparse.log"
+printf '20\n20\n' > "$work/sparse.expect"
+cmp "$work/sparse.expect" "$work/sparse.log"
+
 # Match Live.Examples. The positive schema has no unsafe successor.
 echo 'reg score 0..10 7' > "$work/old.ultra"
 cat > "$work/compatible.ultra" <<'SRC'
