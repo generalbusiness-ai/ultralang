@@ -1,6 +1,7 @@
 // Pure-Ultra line-protocol TCP task queue broker server.
 
 use fmt
+use std/parse
 use ./schema
 use ./scheduler
 
@@ -18,15 +19,7 @@ fn _tq_eq_ci (a: bytes, lit: ptr, lit_l: i64) -> i64 effects(read,trap)
 end
 
 fn _tq_parse_pos (b: bytes) -> i64 effects(read,trap)
-  if b.len == 0; return -1; end
-  p = bytes_as_ptr b
-  v = 0
-  for i in 0..b.len
-    c = p[i]
-    if c < '0' || c > '9'; return -1; end
-    v = v * 10 + (c - '0')
-  end
-  return v
+  return parse_u64_strict (bytes_as_ptr b) b.len
 end
 
 fn _tq_split (p: ptr u8, n: i64, argv:Vec<bytes>) -> i64 effects(alloc,trap)
@@ -61,16 +54,18 @@ fn tq_exec_line (b: TaskBroker, line: bytes, now_ms: i64, out: bytes) -> i64 eff
   elif (_tq_eq_ci cmd "REGISTER" 8) != 0
     if argv.len < 2; bytes_push out "ERR usage: REGISTER worker\r\n"; return 1; end
     w: bytes = argv[1]
-    wid = tq_register_worker b w
-    if wid < 0; bytes_push out "ERR workers_full\r\n"
-    else; fmt_into out "WORKER {}\r\n" wid; end
+    match tq_register_worker b w
+      Some(wid) => fmt_into out "WORKER {}\r\n" wid
+      None => bytes_push out "ERR workers_full\r\n"
+    end
     return 1
   elif (_tq_eq_ci cmd "PUSH" 4) != 0
     if argv.len < 4; bytes_push out "ERR usage: PUSH prio max_tries payload\r\n"; return 1; end
     pb: bytes = argv[1]; mb: bytes = argv[2]; pay: bytes = argv[3]
-    jid = tq_push b (_tq_parse_pos pb) (_tq_parse_pos mb) pay
-    if jid < 0; bytes_push out "ERR push_failed\r\n"
-    else; fmt_into out "JOB {}\r\n" jid; end
+    match tq_push b (_tq_parse_pos pb) (_tq_parse_pos mb) pay
+      Some(jid) => fmt_into out "JOB {}\r\n" jid
+      None => bytes_push out "ERR push_failed\r\n"
+    end
     return 1
   elif (_tq_eq_ci cmd "CLAIM" 5) != 0
     if argv.len < 2; bytes_push out "ERR usage: CLAIM worker [lease_ms]\r\n"; return 1; end
@@ -80,14 +75,14 @@ fn tq_exec_line (b: TaskBroker, line: bytes, now_ms: i64, out: bytes) -> i64 eff
       lb: bytes = argv[2]
       lms = _tq_parse_pos lb
     end
-    slot = tq_claim b w lms now_ms
-    if slot == -2; bytes_push out "ERR unknown_worker\r\n"
-    elif slot < 0; bytes_push out "EMPTY\r\n"
-    else
-      pay: bytes = b.job_payloads[slot]
-      fmt_into2 out "LEASED {} {} " b.job_ids[slot] b.job_prios[slot]
-      bytes_push out (bytes_as_ptr pay) pay.len
-      bytes_push out "\r\n"
+    match tq_claim b w lms now_ms
+      UnknownWorker => bytes_push out "ERR unknown_worker\r\n"
+      Empty => bytes_push out "EMPTY\r\n"
+      Claimed(slot) =>
+        pay: bytes = b.job_payloads[slot]
+        fmt_into2 out "LEASED {} {} " b.job_ids[slot] b.job_prios[slot]
+        bytes_push out (bytes_as_ptr pay) pay.len
+        bytes_push out "\r\n"
     end
     return 1
   elif (_tq_eq_ci cmd "ACK" 3) != 0
@@ -99,10 +94,11 @@ fn tq_exec_line (b: TaskBroker, line: bytes, now_ms: i64, out: bytes) -> i64 eff
   elif (_tq_eq_ci cmd "NACK" 4) != 0
     if argv.len < 3; bytes_push out "ERR usage: NACK job_id worker\r\n"; return 1; end
     jb: bytes = argv[1]; w: bytes = argv[2]
-    rc = tq_nack b (_tq_parse_pos jb) w
-    if rc == 1; bytes_push out "REQUEUED\r\n"
-    elif rc == 2; bytes_push out "DEAD\r\n"
-    else; bytes_push out "ERR invalid_lease\r\n"; end
+    match tq_nack b (_tq_parse_pos jb) w
+      Requeued => bytes_push out "REQUEUED\r\n"
+      Exhausted => bytes_push out "DEAD\r\n"
+      InvalidLease => bytes_push out "ERR invalid_lease\r\n"
+    end
     return 1
   elif (_tq_eq_ci cmd "REAP" 4) != 0
     fmt_into out "REAPED {}\r\n" (tq_reap b now_ms)
@@ -110,12 +106,16 @@ fn tq_exec_line (b: TaskBroker, line: bytes, now_ms: i64, out: bytes) -> i64 eff
   elif (_tq_eq_ci cmd "STATUS" 6) != 0
     if argv.len < 2; bytes_push out "ERR usage: STATUS job_id\r\n"; return 1; end
     jb: bytes = argv[1]
-    st = tq_status b (_tq_parse_pos jb)
-    if st == JOB_READY; bytes_push out "READY\r\n"
-    elif st == JOB_LEASED; bytes_push out "LEASED\r\n"
-    elif st == JOB_ACKED; bytes_push out "ACKED\r\n"
-    elif st == JOB_DEAD; bytes_push out "DEAD\r\n"
-    else; bytes_push out "ERR not_found\r\n"; end
+    match tq_status b (_tq_parse_pos jb)
+      None => bytes_push out "ERR not_found\r\n"
+      Some(status) =>
+        match status
+          Ready => bytes_push out "READY\r\n"
+          Leased(_, _) => bytes_push out "LEASED\r\n"
+          Acked => bytes_push out "ACKED\r\n"
+          Dead => bytes_push out "DEAD\r\n"
+        end
+    end
     return 1
   elif (_tq_eq_ci cmd "STATS" 5) != 0
     fmt_into4 out "ACTIVE {} LEASED {} ACKED {} DEAD {}\r\n" b.active_jobs b.leased_count b.acked_total b.dead_total
