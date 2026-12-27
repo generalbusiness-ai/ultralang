@@ -1,0 +1,176 @@
+// Read a complete fleet matrix in dispatch order. No output until every job,
+// batch and measured round agrees with the pinned plan and its warmup.
+use bench
+use std/json/value
+
+const PLAN_HASH = "872ecb0d4f48aff9b006ac92ab9aa3be27babe9984e1e284785fe2a57f84965b"
+
+struct Journal (data:bytes, at)
+struct Artifact (source:bytes, target:bytes, digest:bytes, size, pass)
+struct Batch (number, count, workers, round, total, last, wall)
+
+fn _next (j:Journal) -> Json effects(alloc)
+  start = j.at
+  while j.at < j.data.len
+    j.at += 1
+    if j.data[j.at-1] == '\n'
+      return Json.parse (fmt "{j.data[start..(j.at-1)]}")
+    end
+  end
+  return Json.none
+
+fn _hex (v:Json, width) effects(alloc)
+  guard v.kind == JsonKind.Text
+  s = v.text
+  guard s.len == width
+  for i in 0..s.len
+    c = s[i]
+    guard (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+  end
+  return 1
+
+fn _manifest (v:Json, smoke, rounds) effects(alloc)
+  guard v.get("schema").int(-1) == 1 && v.get("kind").text == "manifest"
+  guard v.get("round").int(-1) == 0 && v.get("workers").int(-1) == 0
+  guard v.get("smoke").int(-1) == smoke && v.get("rounds").int(-1) == rounds
+  guard v.get("manifestSHA256").text == PLAN_HASH
+  guard _hex (v.get "revision") 40
+  guard _hex (v.get "compilerSHA256") 64
+  return _hex (v.get "cliSHA256") 64
+
+fn _common (b:Batch, v:Json, kind:str) effects(alloc)
+  guard v.get("schema").int(-1) == 1 && v.get("kind").text == kind
+  guard v.get("workers").int(-1) == b.workers && v.get("round").int(-1) == b.round
+  return v.get("ok").int(-1) == 1
+
+fn _job (b:Batch, files:Vec<Artifact>, v:Json) effects(alloc)
+  guard _common b v "job"
+  id = v.get("id").int (-1)
+  guard id >= 0 && id < files.len
+  a = files[id]
+  guard a != 0 && a.pass != b.number
+  guard v.get("source").text == a.source && v.get("target").text == a.target
+  guard v.get("status").int(-1) == 0
+  size = v.get("bytes").int (-1)
+  start = v.get("startNs").int (-1)
+  elapsed = v.get("elapsedNs").int (-1)
+  guard size > 0 && size <= 9223372036854775807-b.total
+  guard start >= 0 && elapsed > 0 && elapsed <= 9223372036854775807-start
+  hash = v.get "sha256"
+  guard _hex hash 64
+  if b.round == 0
+    a.size = size
+    a.digest = hash.text
+  else
+    guard a.size == size && a.digest == hash.text
+  end
+  a.pass = b.number
+  b.last = max b.last (start+elapsed)
+  b.total += size
+  return 1
+
+fn _batch (j:Journal, b:Batch, files:Vec<Artifact>) effects(alloc)
+  for i in 0..b.count
+    guard _job b files (_next j)
+  end
+  v = _next j
+  guard _common b v "batch"
+  guard v.get("outputs").int(-1) == b.count
+  guard v.get("cacheEmpty").int(-1) == 1 && v.get("failures").int(-1) == 0
+  guard v.get("bytes").int(-1) == b.total
+  b.wall = v.get("elapsedNs").int (-1)
+  return b.wall >= b.last && b.wall > 0
+
+fn _summarize (raw:bytes, manifest:bytes, smoke) -> bytes effects(alloc)
+  if raw == 0 || manifest == 0; return 0; end
+  if (mem_sha256 manifest.ptr manifest.len) != PLAN_HASH; return 0; end
+  plan = Json.parse manifest
+  if plan.len != 194; return 0; end
+  j = alloc Journal
+  j.data = raw
+  header = _next j
+  rounds = if smoke then 1 else 5 end
+  if !(_manifest header smoke rounds); return 0; end
+  files = vec_new<Artifact>
+  for i in 0..plan.len
+    if smoke && i != 1 && i != 2 && i != 33 && i != 57
+      vec_push files 0
+      continue
+    end
+    t = plan[i]
+    a = alloc Artifact
+    a.source = t.get("source").text
+    a.target = t.get("target").text
+    vec_push files a
+  end
+  task = if smoke then "4-output-smoke" else "194-outputs" end
+  widths = vec_new<i64>
+  vec_push widths 1
+  vec_push widths 4
+  vec_push widths 10
+  vec_push widths 20
+  all = vec_new<BenchSeries>
+  for n in widths
+    name = if n == 1 then "1 worker" else fmt "{n} workers" end
+    vec_push all (BenchSeries.new "fleet" task name)
+  end
+  // The single four-worker warmup sets the artifact references for all arms.
+  order = "01232301103232100321"
+  for pass in 0..(1+4*rounds)
+    b = alloc Batch
+    b.number = pass+1
+    b.count = if smoke then 4 else 194 end
+    b.round = if pass == 0 then 0 else (pass+3)/4 end
+    index = if pass == 0 then 1 else order[pass-1]-'0' end
+    b.workers = widths[index]
+    if !(_batch j b files); return 0; end
+    if pass
+      series = all[index]
+      series.units = b.count
+      series.size = b.total
+      vec_push series.times b.wall
+    end
+  end
+  if j.at != raw.len; return 0; end
+  out = JsonOut.new
+  out.obj ""
+  out.str "commit" (header.get "revision").text
+  out.list "rows"
+  for series in all
+    if series.times.len != rounds || !(series.write out); return 0; end
+  end
+  out.close
+  out.close
+  return out.out
+
+fn main () effects(io)
+  if arg_count == 1 || (arg_count == 2 && (arg 1) == "--smoke")
+    summary = _summarize (file_read (arg 0)) (file_read "bench/fleet/targets.json") (arg_count == 2)
+    if summary != 0
+      println summary
+      return 0
+    end
+  end
+  io_write 2 "fleet report requires a complete five-round matrix, or a one-round smoke matrix with --smoke\n"
+  return 1
+
+test fleet_report_rejects_duplicate_failed_and_changed_jobs
+  files = vec_new<Artifact>
+  a = alloc Artifact
+  a.source = fmt "source"
+  a.target = fmt "target"
+  vec_push files a
+  b = alloc Batch
+  b.number = 1
+  b.workers = 4
+  head = fmt "{{\"schema\":1,\"kind\":\"job\",\"workers\":4,\"id\":0,\"source\":\"source\",\"target\":\"target\",\"bytes\":3,\"startNs\":1,\"elapsedNs\":2,\"ok\":1"
+  first = Json.parse (fmt "{head},\"round\":0,\"sha256\":\"{PLAN_HASH}\",\"status\":0}}")
+  assert _job b files first
+  assert !(_job b files first)
+  b.round = 1
+  b.number = 2
+  failed = Json.parse (fmt "{head},\"round\":1,\"sha256\":\"{PLAN_HASH}\",\"status\":1}}")
+  changed = Json.parse (fmt "{head},\"round\":1,\"sha256\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"status\":0}}")
+  assert !(_job b files failed)
+  assert !(_job b files changed)
+end

@@ -28,3 +28,16 @@ The smoke checks two native builds, one board and one Wasm module. Its four task
 The timer spans worker creation through the last process exit and thread join. It excludes command preparation and result checks. Require successful runner exit, all expected rows, empty package cache and `ok` equal to 1. The runner rejects missing, empty or byte-different artifacts using a SHA-256 comparison with the warmup. It keeps the outputs for separate validation. It does not run binaries or test Wasm module validity.
 
 The original audit created one sandbox and fresh cache directory per invocation. Here the entire runner and its children share one sandbox. They share one cache directory checked for emptiness before and after every pass. Treat this as a new timing series.
+
+## Summarize a complete matrix
+
+Run [report.ultra](report.ultra) from the repository root. Its first argument is the raw journal. Use `--smoke` only for the four-target, one-round smoke run.
+
+```sh
+"$ULTRA" test bench/fleet/report.ultra
+"$ULTRA" build bench/fleet/report.ultra -o "$OUT/report"
+"$RUN_NATIVE" "$OUT/report" "$OUT/smoke/results.jsonl" --smoke
+"$RUN_NATIVE" "$OUT/report" "$OUT/full/results.jsonl"
+```
+
+The default report requires the pinned manifest, one warmup and five complete interleaved rounds. It checks every job identity, output size and digest against the warmup, rejects failed or duplicate jobs and checks the batch totals, time bounds and worker order. The summary reports one row per worker count. Each observation measures wall time for all 194 outputs. With five observations the nearest-rank p95 and p99 both equal the maximum. Smoke summaries use a separate task name and four units.
