@@ -23820,6 +23820,282 @@ fn __u_opt_simplify_mask (u:UltraEnv, effects:vec, only_mask:i64[]) effects(read
   st = array i64 8
   return __u_opt_simplify_core_mask u st effects only_mask
 
+// A constructor at the end of a conditional expression can set a shared
+// result slot, then fall through or jump directly to the final return.
+fn __u_pair_to_return (cv:vec, pc, hi) effects(read)
+  if pc == hi - 4; return 1; end
+  return if pc < hi - 4 && cv[pc] == 26 && cv[pc + 2] == hi - 4 then 1 else 0 end
+
+// A two-word enum returned to a match need never have an address. Prepare a
+// small producer as an inline body whose last two locals hold the tag and
+// payload. The original function remains callable with its normal ABI. Work
+// on simplified code so dead implicit returns and temporary moves are gone.
+fn __u_pair_body (u:UltraEnv, f, flags:i64[], widths:i64[]) -> vec effects(read,write,alloc)
+  cv:vec = u.code; starts:vec = u.fn_pc; ends:vec = u.fn_end_pc; locals:vec = u.fn_locals
+  lo = starts[f]; hi = ends[f]; n = (hi - lo) >> 2; nl = locals[f]
+  if n < 1 || n > 64 || nl < 1 || nl > 64 || cv[hi - 4] != 30; return 0; end
+  defs = array i64 nl; uses = array i64 nl; leader = array i64 (n + 1)
+  __u_opt_cnt_du cv lo n nl defs uses flags 0 0
+  // Distinguish an incoming branch from the fallthrough of a '?' test.
+  for k in 0..n
+    p = lo + (k << 2)
+    if cv[p] == 26 || cv[p] == 27
+      if cv[p + 2] < lo || cv[p + 2] >= hi; return 0; end
+      leader[(cv[p + 2] - lo) >> 2] = 1
+    end
+  end
+  arities:vec = u.fn_arity
+  effects_v:vec = u.fn_effects
+  join = cv[hi - 3]
+  if join < arities[f] || uses[join] != 1 || defs[join] < 2; join = -1; end
+  pending = if join >= 0 then defs[join] else 0 end
+  body = vec_new (hi - lo)
+  remap = array i64 (n + 1)
+  staged = 0
+  i = 0
+  while i < n
+    remap[i] = body.len
+    pc = lo + (i << 2)
+    op = cv[pc]; d = cv[pc + 1]; a = cv[pc + 2]; b = cv[pc + 3]
+    if staged != 0 && (leader[i] != 0 || (op != 28 && op != 29)); return 0; end
+    if op == 28 && pc + 4 < hi && cv[pc + 4] == 45
+      // buf_alloc(16), optional literal loads, tag and payload stores, return.
+      // No other observation of the allocation or entry into its initializer.
+      if i == 0 || leader[i] != 0 || staged != 0 || d != 0 || cv[pc - 4] != 1 || cv[pc - 3] != a || cv[pc - 2] != 16; return 0; end
+      if cv[pc + 6] != 37 || cv[pc + 7] != 1; return 0; end
+      obj = cv[pc + 5]
+      if defs[obj] != 1 || uses[obj] != 3; return 0; end
+      q = pc + 8
+      while q < hi && cv[q] == 1
+        __u_emit_quad body 1 cv[q + 1] cv[q + 2] 0
+        q += 4
+      end
+      if q + 12 > hi || cv[q] != 44 || cv[q + 1] != obj || cv[q + 2] != 0; return 0; end
+      if cv[q + 4] != 44 || cv[q + 5] != obj || cv[q + 6] != 8; return 0; end
+      if cv[q + 8] == 2 && cv[q + 9] == join && cv[q + 10] == obj && (__u_pair_to_return cv (q + 12) hi) != 0
+        pending -= 1
+      elif cv[q + 8] != 30 || cv[q + 9] != obj
+        return 0
+      end
+      __u_emit_quad body 2 nl cv[q + 3] 0
+      __u_emit_quad body 2 (nl + 1) cv[q + 7] 0
+      __u_emit_quad body 26 0 (hi - lo) 0
+      next = ((q - lo) >> 2) + 3
+      for j in (i + 1)..next; if leader[j] != 0; return 0; end; end
+      i = next
+      continue
+    elif op == 28
+      if d != staged; return 0; end
+      staged += 1
+    elif op == 29
+      // Only complete direct calls to pure helpers or known pair producers.
+      if a < 0 || a >= u.fn_count || a == f || b != staged || b != arities[a]; return 0; end
+      if widths[a] == 0 && effects_v[a] != 1; return 0; end
+      staged = 0
+    elif op == 46 && (d == join || (pc + 4 < hi && cv[pc + 4] == 30 && cv[pc + 5] == d))
+      // A unit case is a static pair. The caller initializes the unused word.
+      sizes:vec = u.const_len; offs:vec = u.const_off; vals:vec = u.const_vals
+      if sizes[a] != 2 || vals[offs[a] + 1] != 0; return 0; end
+      __u_emit_quad body 1 nl vals[offs[a]] 0
+      if d == join
+        if (__u_pair_to_return cv (pc + 4) hi) == 0; return 0; end
+        pending -= 1
+        i += 1
+        continue
+      end
+      if leader[i + 1] != 0 || defs[d] != 1 || uses[d] != 1; return 0; end
+      __u_emit_quad body 26 0 (hi - lo) 0
+      i += 2
+      continue
+    elif op == 30 && d == join && pending == 0 && pc == hi - 4
+      // All definitions came from one of the verified constructors above.
+      if pc == lo || (cv[pc - 4] != 2 && cv[pc - 4] != 46) || cv[pc - 3] != join; return 0; end
+      op = 26; d = 0; a = hi - lo
+    elif op == 30
+      // Forward a known pair, directly or on the error path of '?'. Reading
+      // both words here makes the inner call eligible on the next pass.
+      if leader[i] != 0; return 0; end
+      call = pc - 4
+      if i >= 3 && cv[pc - 4] == 27 && cv[pc - 2] == pc + 4 && cv[pc - 8] == 43 && cv[pc - 7] == cv[pc - 3] && cv[pc - 6] == d && cv[pc - 5] == 0
+        if leader[i - 2] != 0 || leader[i - 1] != 0; return 0; end
+        call = pc - 12
+      end
+      if call < lo || cv[call] != 29 || cv[call + 1] != d || defs[d] != 1 || widths[cv[call + 2]] == 0; return 0; end
+      __u_emit_quad body 43 nl d 0
+      __u_emit_quad body 43 (nl + 1) d 8
+      op = 26; d = 0; a = hi - lo
+    elif op == 26 || op == 27
+      if a <= pc || a >= hi; return 0; end
+      if a == hi - 4 && (join < 0 || op != 26 || i == 0 || leader[i] != 0 || cv[pc - 3] != join); return 0; end
+      a -= lo
+    elif !((op >= 1 && op <= 25) || op == 31 || (op >= 34 && op <= 37) || op == 39 || op == 41 || op == 43 || (op >= 48 && op <= 52) || (op >= 62 && op <= 63) || (op >= 65 && op <= 94))
+      // In particular no other stores or allocations.
+      return 0
+    end
+    __u_emit_quad body op d a b
+    i += 1
+  end
+  // The last return is a fallthrough. Remap branches past elided allocations.
+  vec_trunc body (body.len - 4)
+  remap[n] = body.len
+  p = 0
+  while p < body.len
+    if body[p] == 26 || body[p] == 27; body[p + 2] = remap[body[p + 2] >> 2]; end
+    p += 4
+  end
+  return body
+
+fn __u_inline_pair (cv:vec, body:vec, base, tag, ar, flags:i64[]) effects(read,write,alloc)
+  // Turn the staged arguments into assignments to fresh, private locals.
+  for j in 0..ar
+    p = cv.len - ((ar - j) << 2)
+    cv[p] = 2; cv[p + 1] = base + j
+  end
+  __u_emit_quad cv 1 (tag + 1) 0 0
+  start = cv.len
+  p = 0
+  while p < body.len
+    op = body[p]; d = body[p + 1]; a = body[p + 2]; b = body[p + 3]
+    bits = flags[op]
+    if (bits & 9) != 0; d += base; end
+    if (bits & 2) != 0; a += base; end
+    if (bits & 4) != 0; b += base; end
+    if op == 26 || op == 27; a += start; end
+    __u_emit_quad cv op d a b
+    p += 4
+  end
+  return 0
+
+// The projections must be dominated by this call. The interval between the
+// call and its last read may have internal branches, but no entry from outside.
+fn __u_pair_dominates (cv:vec, lo, hi, call, slot) effects(read)
+  last = call
+  pc = lo
+  while pc < hi
+    if cv[pc] == 43 && cv[pc + 2] == slot
+      if pc < call; return 0; end
+      last = pc
+    end
+    pc += 4
+  end
+  pc = lo
+  while pc < hi
+    if pc == call; pc = last + 4; continue; end
+    if (cv[pc] == 26 || cv[pc] == 27) && cv[pc + 2] > call && cv[pc + 2] <= last; return 0; end
+    pc += 4
+  end
+  return 1
+
+fn __u_pair_caller (u:UltraEnv, f, bodies:Vec<vec>, flags:i64[], widths:i64[]) effects(read,write,alloc)
+  cv:vec = u.code; starts:vec = u.fn_pc; ends:vec = u.fn_end_pc; locals:vec = u.fn_locals; arities:vec = u.fn_arity
+  tainted:vec = u.fn_tbaa_unsafe
+  lo = starts[f]; hi = ends[f]; n = (hi - lo) >> 2; nl = locals[f]
+  if n < 1 || n > 4000 || nl < 1 || nl > 2000; return 0; end
+  seen = 0
+  pc = lo
+  while pc < hi
+    if cv[pc] >= 95; return 0; end
+    if cv[pc] == 29
+      target = cv[pc + 2]
+      if target < 0 || target >= u.fn_count || cv[pc + 3] != arities[target]; return 0; end
+      if widths[target] != 0; seen = 1; end
+    end
+    pc += 4
+  end
+  if seen == 0; return 0; end
+  // A single definition whose only uses are field reads has no escaping
+  // aliases, even when the call runs repeatedly in a loop.
+  defs = array i64 nl; uses = array i64 nl; leader = array i64 (n + 1)
+  __u_opt_cnt_du cv lo n nl defs uses flags leader 0
+  for i in 0..n
+    pc = lo + (i << 2)
+    if cv[pc] == 43 && (cv[pc + 3] == 0 || cv[pc + 3] == 8); uses[cv[pc + 2]] -= 1; end
+  end
+  tag = array i64 nl
+  remap = array i64 (n + 1)
+  next = nl; out = cv.len
+  for i in 0..n
+    pc = lo + (i << 2)
+    remap[i] = out
+    out += 4
+    if cv[pc] != 29 || i + 1 >= n; continue; end
+    d = cv[pc + 1]; callee = cv[pc + 2]; ar = cv[pc + 3]
+    body:vec = bodies[callee]
+    if body == 0 || d < arities[f] || defs[d] != 1 || uses[d] != 0 || ar > i; continue; end
+    if next + widths[callee] + 2 > 2000 || out - cv.len + body.len + ((n - i) << 2) > 16000; continue; end
+    if (__u_pair_dominates cv lo hi pc d) == 0; continue; end
+    valid = 1
+    for j in 0..ar
+      at = pc - ((ar - j) << 2)
+      if cv[at] != 28 || cv[at + 1] != j || leader[i - ar + j + 1] != 0; valid = 0; break; end
+    end
+    if valid == 0; continue; end
+    tag[d] = next + widths[callee]
+    next = tag[d] + 2
+    out += body.len
+  end
+  if next == nl; return 0; end
+  remap[n] = out
+  starts[f] = cv.len
+  for i in 0..n
+    pc = lo + (i << 2)
+    op = cv[pc]; d = cv[pc + 1]; a = cv[pc + 2]; b = cv[pc + 3]
+    if op == 29 && tag[d] != 0
+      // Alias analysis ran before inlining. Preserve its conservative answer.
+      if tainted[a] != 0; tainted[f] = 1; end
+      __u_inline_pair cv bodies[a] (tag[d] - widths[a]) tag[d] b flags
+    elif op == 43 && tag[a] != 0
+      __u_emit_quad cv 2 d (tag[a] + (b >> 3)) 0
+    else
+      if op == 26 || op == 27; a = remap[(a - lo) >> 2]; end
+      __u_emit_quad cv op d a b
+    end
+  end
+  ends[f] = cv.len; locals[f] = next
+  return 1
+
+fn __u_opt_pair_returns (u:UltraEnv, c:__UComp, changed:i64[]) effects(read,write,alloc)
+  ret:vec = u.fn_ret_kind; kernels:vec = u.fn_is_kernel
+  nf = u.fn_count
+  any = 0
+  for f in 0..nf
+    if (__u_is_payload_enum_kind c ret[f]) != 0; any = 1; break; end
+  end
+  if any == 0; return 0; end
+  flags = __u_opt_operand_flags
+  bodies = vec_new<vec> nf
+  widths = array i64 nf
+  locals:vec = u.fn_locals
+  for f in 0..nf; vec_push bodies 0; end
+  count = 0
+  // A producer may only depend on previously accepted pair bodies. Preserve
+  // their original frame widths even if those functions are also callers.
+  for round in 0..3
+    before = count
+    for f in 0..nf
+      if kernels[f] != 0 || widths[f] != 0 || (__u_is_payload_enum_kind c ret[f]) == 0; continue; end
+      eid = -1000 - ret[f]
+      if c.enum_size[eid] != 16 || c.enum_niche_kind[eid] != 0; continue; end
+      body = __u_pair_body u f flags widths
+      if body == 0; continue; end
+      bodies[f] = body
+      widths[f] = locals[f]
+      count += 1
+    end
+    if count == before; break; end
+  end
+  if count == 0; return 0; end
+  rewrites = 0
+  for f in 0..nf
+    if kernels[f] != 0; continue; end
+    for round in 0..3
+      if (__u_pair_caller u f bodies flags widths) == 0; break; end
+      changed[f] = 1
+      rewrites += 1
+    end
+  end
+  return rewrites
+
 fn __u_opt_tce (u:UltraEnv) effects(read,write,alloc)
   nf = u.fn_count
   if nf <= 0
@@ -25380,6 +25656,11 @@ fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap
   __u_opt_simplify u c.effect_bounds
   if (__u_run_verify_ir u "simplify" 8) == 0; return 0; end
   li_mask = if u.fn_count > 0 then (array i64 u.fn_count) else 0 end
+  if (__u_opt_pair_returns u c li_mask) > 0
+    __u_opt_simplify_mask u c.effect_bounds li_mask
+    if (__u_run_verify_ir u "pair_returns" 12) == 0; return 0; end
+    mem_set li_mask 0 (u.fn_count << 3)
+  end
   if (__u_opt_loop_idiom_mask u li_mask) > 0
     if (__u_run_verify_ir u "loop_idiom" 10) == 0; return 0; end
     __u_opt_simplify_mask u c.effect_bounds li_mask
