@@ -14,6 +14,8 @@ The server binds a cursor to the source scope, event type, ordered filter JSON a
 
 A new cursor starts at the end. Resuming an expired one reports a gap before delivering the retained suffix. Unrecognized cursors reset to the end with a gap. For age limits the reader searches the bounded window from newest to oldest, advancing past the last expired match. A source without current UTC time resets an age-limited replay to the end with a gap. Missed records can require re-reading current state with tools.
 
+A record that the reader or the payload schema refuses is reported as a gap as well. The subscriber learns that it missed something and still receives the records on either side. Ending the subscription would hold up every later record until someone repaired the program or the bad record expired.
+
 ## On the wire
 
 1. A client checks `capabilities.extensions["io.modelcontextprotocol/events"]` in `server/discover` and calls `events/list`. The catalogue is static and supports the server's normal page size.
