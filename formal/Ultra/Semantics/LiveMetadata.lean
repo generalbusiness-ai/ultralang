@@ -96,4 +96,49 @@ theorem fresh_history (vm : VM) (p : Program) (flags : List Bool) :
     rollback next = next ∧ next.previous = none ∧ Coherent next.active := by
   exact ⟨rfl, rfl, fun i => packed_lookup p i []⟩
 
+/-! Passes may replace code or metadata, or veto publication. The isolated
+candidate includes its own register values. Diagnostics are intentionally
+outside this model because a caller must be able to read a failure. -/
+structure Candidate (R : Type) where
+  image : Image
+  registers : R
+
+abbrev Pass (R : Type) := Candidate R → Option (Candidate R)
+
+def stage (candidate : Candidate R) : List (Pass R) → Option (Candidate R)
+  | [] => some candidate
+  | pass :: rest => (pass candidate).bind fun next => stage next rest
+
+theorem stage_append (c : Candidate R) (before after : List (Pass R)) :
+    stage c (before ++ after) = (stage c before).bind fun x => stage x after := by
+  induction before generalizing c with
+  | nil => rfl
+  | cons pass rest ih => simp [stage, Option.bind_assoc, ih]
+
+def activate (swap : Bool) (live : VM × R) (c : Candidate R) (passes : List (Pass R)) :
+    VM × R :=
+  match stage c passes with
+  | none => live
+  | some ready =>
+    (if swap then publish live.1 ready.image else replace live.1 ready.image, ready.registers)
+
+/-- A veto at *any* pass preserves active code, registers, epoch, and the
+older rollback target, even if earlier passes changed all candidate data. -/
+theorem rejected_activation (swap : Bool) (live : VM × R)
+    {candidate intermediate : Candidate R} {before : List (Pass R)}
+    {veto : Pass R} (after : List (Pass R))
+    (progress : stage candidate before = some intermediate)
+    (rejected : veto intermediate = none) :
+    activate swap live candidate (before ++ veto :: after) = live := by
+  simp [activate, stage_append, progress, stage, rejected]
+
+/-- A successful swap retains the pre-swap image, never a partially
+optimized candidate. The newly installed register values stay live. -/
+theorem published_rollback (live : VM × R)
+    {candidate ready : Candidate R} {passes : List (Pass R)}
+    (accepted : stage candidate passes = some ready) :
+    let installed := activate true live candidate passes
+    (rollback installed.1).active = live.1.active ∧ installed.2 = ready.registers := by
+  simp [activate, accepted, rollback, publish]
+
 end Ultra.Semantics.LiveMetadata

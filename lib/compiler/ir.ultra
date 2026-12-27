@@ -26840,10 +26840,64 @@ fn __u_discard_tx_result (u:UltraEnv) effects(read,write)
   return map_del u.reg_map p (vec_get u.reg_name_len r)
 
 //@memory(stack 0)
+fn __u_initialize_registers (u:UltraEnv, c:__UComp) effects(read,write,alloc)
+  rn:bytes = c.reg_names
+  rno:vec = c.reg_name_off
+  rnl:vec = c.reg_name_len
+  ri:vec = c.reg_init
+  _lim_r = c.reg_count
+  for r in 0.._lim_r
+    rp = (bytes_as_ptr rn) + rno[r]
+    rl = rnl[r]
+    if r == u.observed_reg || (map_has u.reg_map rp rl) == 0
+      map_set_i64 u.reg_map rp rl ri[r]
+    end
+  end
+  return 1
+end
+
+// Optimizers replace code and per-function tables before the verifier or
+// reclaim checker can veto activation. Stage the environment record and
+// isolate the register map, the one mutable store shared across generations.
+// Diagnostics still go to the caller's buffer.
+//@memory(stack 0)
+fn __u_stage_activation (u:UltraEnv, c:__UComp) -> UltraEnv effects(read,write,alloc)
+  staged = alloc UltraEnv
+  mem_copy staged u (size_of UltraEnv)
+  staged.reg_map = map_new 16
+  names:bytes = c.reg_names
+  for r in 0..c.reg_count
+    p = names.ptr + (vec_get c.reg_name_off r)
+    n = vec_get c.reg_name_len r
+    if map_has u.reg_map p n
+      map_set_i64 staged.reg_map p n (map_get_i64 u.reg_map p n 0)
+    end
+  end
+  return staged
+end
+
+//@memory(stack 0)
+fn __u_publish_activation (u:UltraEnv, staged:UltraEnv, c:__UComp) effects(read,write,alloc)
+  if staged == u; return 1; end
+  // Resolve the old status name before replacing its field layout. Keep
+  // registers absent from the candidate available to a future rollback.
+  __u_discard_tx_result u
+  staged.reg_map = u.reg_map
+  __u_initialize_registers staged c
+  mem_copy u staged (size_of UltraEnv)
+  return 1
+end
+
+//@memory(stack 0)
 fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap)
-  if !(__u_prepare_activation u c save_prev); return 0; end
-  __u_opt_simplify u c.effect_bounds
-  return __u_finish_activation u c save_prev
+  staged = u
+  if u.verify_ir_cb != 0 || c.reclaim_attr_count != 0
+    staged = __u_stage_activation u c
+  end
+  if !(__u_prepare_activation staged c save_prev); return 0; end
+  __u_opt_simplify staged c.effect_bounds
+  if !(__u_finish_activation staged c save_prev); return 0; end
+  return __u_publish_activation u staged c
 
 //@memory(stack 0)
 fn __u_prepare_activation (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap)
@@ -26945,18 +26999,7 @@ fn __u_prepare_activation (u:UltraEnv, c:__UComp, save_prev) effects(read,write,
   u.pvar_sig_off = c.pvar_sig_off
   u.pvar_sig_len = c.pvar_sig_len
   u.pvar_count = c.pvar_count
-  rn:bytes = c.reg_names
-  rno:vec = c.reg_name_off
-  rnl:vec = c.reg_name_len
-  ri:vec = c.reg_init
-  _lim_r = c.reg_count
-  for r in 0.._lim_r
-    rp = (bytes_as_ptr rn) + rno[r]
-    rl = rnl[r]
-    if r == u.observed_reg || (map_has u.reg_map rp rl) == 0
-      map_set_i64 u.reg_map rp rl ri[r]
-    end
-  end
+  __u_initialize_registers u c
   u.reg_names = c.reg_names
   u.reg_name_off = c.reg_name_off
   u.reg_name_len = c.reg_name_len
@@ -27070,13 +27113,7 @@ fn __u_finish_activation (u:UltraEnv, c:__UComp, save_prev) effects(read,write,a
     rc_box = vec_new<i64[]> 1
     rc_ok = __ul_check_reclaim_contracts_raw u.code u.fn_pc u.fn_end_pc u.fn_locals u.fn_arity u.fn_count u.fn_names u.fn_name_off u.fn_name_len u.fn_reclaim_attr u.reclaim_attr_count u.err_buf c.fn_mod c.fn_hdr_line c.mod_paths c.mod_path_off c.mod_path_len ptr_to_i64(c.mod_line_base) rc_box
     if rc_box.len != 0; u.reclaim_cache = ptr_to_i64(rc_box[0]); end
-    if rc_ok == 0
-      if save_prev != 0 && u.has_prev != 0
-        ultra_rollback u
-        u.epoch = u.epoch - 1
-      end
-      return 0
-    end
+    if rc_ok == 0; return 0; end
   end
   // A full compile starts a new history. Only a successful swap retains
   // a rollback target, and only for its immediate predecessor.
