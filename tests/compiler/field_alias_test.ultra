@@ -1,0 +1,88 @@
+use compiler/ir
+use compiler/range
+use compiler/lifetime
+
+fn _field_reads (u:UltraEnv, f) effects(read)
+  code:vec = u.code
+  pc = vec_get u.fn_pc f
+  stop = vec_get u.fn_end_pc f
+  count = 0
+  while pc < stop
+    if code[pc] == 43; count += 1; end
+    pc += 4
+  end
+  return count
+
+// Check both the generated instructions and their behavior. The field offset
+// (16 bytes) is an immediate, even in a function with fewer than 16 locals.
+fn _field_case (edit:str, expected_reads) -> UltraEnv effects(io)
+  src = fmt "struct Triple (x, y, z)\nfn update (t:Triple, k) effects(write)\n  if k > 0; t.z = k; end\n  return k\n"
+  bytes_push src fmt "fn f (a:Triple, b:Triple, k) effects(write,trap)\n  saved = a.z\n  {edit}\n  return saved * 10 + a.z + k\n"
+  u = ultra_new
+  assert_eq (ultra_compile u src.ptr src.len) 1
+  f = map_get_i64 u.fn_map "f" 1 -1
+  assert (f >= 0)
+  assert_eq (_field_reads u f) 2
+  ultra_fn_reclaims_heap u f
+  assert (u.reclaim_cache != 0)
+  assert (ultra_opt_range_fn u f u.fn_effects 0 1) >= 0
+  assert_eq (_field_reads u f) expected_reads
+  if expected_reads == 1; assert_eq u.reclaim_cache 0; end
+  return u
+
+test field_load_survives_disjoint_stores_on_the_same_object
+  u = _field_case "a.y = k; a.x = k + 1" 1
+  words = array i64 3
+  words[2] = 7
+  assert_eq (ultra_call3 u "f" 1 words 0 3) 80
+  assert_eq words[0] 4
+  assert_eq words[1] 3
+  assert_eq (ultra_call3 u "f" 1 0 0 3) 3
+end
+
+const FIELD_WRITES = [
+  "a.z = k",
+  "t = a; t.z = k",
+  "b.y = k",
+  "ptr_cast(i64, a)[2] = k",
+  "ptr_cast(u8, a)[16] = k",
+  "update a k",
+  "if k > 0; a.z = k; end",
+  "for i in 0..k; a.z = i + 1; end",
+]
+
+test field_load_observes_overwrites_and_possible_aliases
+  words = array i64 4
+  // The second parameter can point one word into the first, so b.y aliases a.z.
+  shifted = ptr_add (ptr_cast(u8, words)) 8
+  for i in 0..FIELD_WRITES.len
+    u = _field_case FIELD_WRITES[i] 2
+    words[2] = 7
+    assert_eq (ultra_call3 u "f" 1 words shifted 3) 76
+    assert_eq words[2] 3
+  end
+  u = _field_case "a = b" 2
+  words[2] = 7
+  words[3] = 9
+  assert_eq (ultra_call3 u "f" 1 words shifted 3) 82
+end
+
+test field_load_does_not_reuse_an_overwritten_result
+  u = _field_case "a.y = saved; saved = k" 2
+  words = array i64 3
+  words[2] = 7
+  assert_eq (ultra_call3 u "f" 1 words 0 3) 40
+  assert_eq words[1] 7
+end
+
+test field_load_keeps_intervening_traps
+  // The zero check splits the block. Preserve both loads and the trap.
+  u = _field_case "a.y = 12 / k" 2
+  words = array i64 3
+  words[2] = 7
+  assert_eq (ultra_call3 u "f" 1 words 0 3) 80
+  assert_eq words[1] 4
+  assert_eq (ultra_call3 u "f" 1 words 0 0) 0
+  assert_eq u.err_buf "division by zero at line 7"
+  assert_eq words[1] 4
+end

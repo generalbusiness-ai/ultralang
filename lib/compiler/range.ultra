@@ -1424,6 +1424,16 @@ fn __ur_find_fresh_arrays (u:UltraEnv, fid, out_fresh:i64[]) effects(read,write,
   end
   return n_fresh
 
+//@memory(heap 0, stack 0)
+fn __ur_cse_candidate (op) effects(pure)
+  return (op >= 3 && op <= 5) || (op >= 14 && op <= 18) || op == 48 || op == 37 || op == 39 || op == 41 || op == 43
+
+// FIELD_GET and FIELD_SET access one ordinary word. Exclude unaligned
+// offsets and offsets that could wrap into another word on 32-bit targets.
+//@memory(heap 0, stack 0)
+fn __ur_field_word (offset) effects(pure)
+  return offset >= 0 && offset <= 0x7FFFFFF8 && (offset & 7) == 0
+
 //@memory(borrow u, borrow effects, stack 0)
 fn __ur_cse_local_fn (u:UltraEnv, fid, effects:vec) effects(read,write,alloc,trap)
   return __ur_cse_local_fn_sc u fid effects 0
@@ -1445,7 +1455,7 @@ fn __ur_cse_local_fn_sc (u:UltraEnv, fid, effects:vec, usc:__UrScratch) effects(
   cand_cnt = 0
   for ic0 in 0..n_insns
     cop_c = _cvp_c_i64[ic0 << 2]
-    if cop_c == 3 || cop_c == 4 || cop_c == 5 || cop_c == 14 || cop_c == 15 || cop_c == 16 || cop_c == 17 || cop_c == 18 || cop_c == 48 || cop_c == 37 || cop_c == 39 || cop_c == 41
+    if __ur_cse_candidate cop_c
       cand_cnt += 1
       if cand_cnt >= 2; break; end
     end
@@ -1575,6 +1585,9 @@ fn __ur_cse_local_fn_sc (u:UltraEnv, fid, effects:vec, usc:__UrScratch) effects(
       ebb_ver = cur_ver
     end
 
+    // Field facts are local to this basic block. A barrier retires all
+    // earlier entries without disturbing arithmetic or array expressions.
+    field_start = n_ent
     for i in bb_start[bb]..bb_end[bb]
       off_i = i << 2
       op = _cvp_c_i64[off_i]
@@ -1609,8 +1622,8 @@ fn __ur_cse_local_fn_sc (u:UltraEnv, fid, effects:vec, usc:__UrScratch) effects(
             alias[dst] = -1
           end
         end
-      elif (op == 3 || op == 4 || op == 5 || op == 14 || op == 15 || op == 16 || op == 17 || op == 18 || op == 48 || op == 37 || op == 39 || op == 41) && dst >= 0 && dst < nl && a >= 0 && a < nl && b >= 0 && b < nl
-        is_load = if op == 37 || op == 39 || op == 41 then 1 else 0 end
+      elif (__ur_cse_candidate op) && dst >= 0 && dst < nl && a >= 0 && a < nl && (if op == 43 then (__ur_field_word b) else b >= 0 && b < nl end)
+        is_load = op >= 37 && op <= 43
         a_live = s_epoch[a] == ebb_epoch
         ra = a
         if a_live
@@ -1620,23 +1633,26 @@ fn __ur_cse_local_fn_sc (u:UltraEnv, fid, effects:vec, usc:__UrScratch) effects(
             if al_av == alias_v[a]; ra = al_a; end
           end
         end
-        b_live = s_epoch[b] == ebb_epoch
-        rb = b
-        if b_live
-          al_b = alias[b]
-          if al_b >= 0
-            al_bv = if s_epoch[al_b] == ebb_epoch then sver[al_b] else ebb_ver end
-            if al_bv == alias_v[b]; rb = al_b; end
-          end
-        end
-
         kac = 0; kav = ra; kaver = if s_epoch[ra] == ebb_epoch then sver[ra] else ebb_ver end
         if is_load == 0 && a_live && is_c[a] != 0
           kac = 1; kav = cval[a]; kaver = 0
         end
-        kbc = 0; kbv = rb; kbver = if s_epoch[rb] == ebb_epoch then sver[rb] else ebb_ver end
-        if b_live && is_c[b] != 0
-          kbc = 1; kbv = cval[b]; kbver = 0
+        // FIELD_GET's second operand is an immediate byte offset.
+        kbc = 1; kbv = b; kbver = 0
+        if op != 43
+          b_live = s_epoch[b] == ebb_epoch
+          rb = b
+          if b_live
+            al_b = alias[b]
+            if al_b >= 0
+              al_bv = if s_epoch[al_b] == ebb_epoch then sver[al_b] else ebb_ver end
+              if al_bv == alias_v[b]; rb = al_b; end
+            end
+          end
+          kbc = 0; kbv = rb; kbver = if s_epoch[rb] == ebb_epoch then sver[rb] else ebb_ver end
+          if b_live && is_c[b] != 0
+            kbc = 1; kbv = cval[b]; kbver = 0
+          end
         end
         if op == 3 || op == 5 || op == 14 || op == 15 || op == 16
           if kac > kbc || (kac == kbc && kav > kbv)
@@ -1645,7 +1661,7 @@ fn __ur_cse_local_fn_sc (u:UltraEnv, fid, effects:vec, usc:__UrScratch) effects(
             kbc = tc; kbv = tv; kbver = tver
           end
         end
-        kmv = if is_load != 0 then mem_ver else (-1) end
+        kmv = if op == 43 then field_start elif is_load != 0 then mem_ver else (-1) end
 
         hb = ((op * 31) ^ (kav * 17) ^ kbv) & 63
         hit = -1
@@ -1693,6 +1709,19 @@ fn __ur_cse_local_fn_sc (u:UltraEnv, fid, effects:vec, usc:__UrScratch) effects(
           end
         end
       else
+        // Retain only disjoint words on the same version of the base.
+        // Other slots may alias it at any byte displacement. Invalidate
+        // in place so the bounded hash chains stay intact.
+        if op == 44 && dst >= 0 && dst < nl && (__ur_field_word a)
+          store_ver = if s_epoch[dst] == ebb_epoch then sver[dst] else ebb_ver end
+          for k in field_start..n_ent
+            if e_op[k] == 43 && (e_av[k] != dst || e_aver[k] != store_ver || e_bv[k] == a)
+              e_op[k] = 0
+            end
+          end
+        elif op > 25
+          field_start = n_ent
+        end
         if op == 38 || op == 40 || op == 42 || op == 44 || (op >= 53 && op <= 61) || op == 64
           mem_ver += 1
         elif op == 29
@@ -8104,7 +8133,7 @@ fn __ur_opt_fn_ex (u:UltraEnv, fid, effects:vec, stats:i64[], verify_mode, live_
     end
   end
 
-  __ur_cse_local_fn_sc u fid effects usc
+  if (__ur_cse_local_fn_sc u fid effects usc) > 0; u.reclaim_cache = 0; end
 
   if verify_mode == 0 && has_cons_cand0 == 0 && has_bv_acc0 == 0 && (has_back_jmp0 == 0 || (__ur_licm_has_cand_loop u fid) == 0)
     n_rec_fast = 0
