@@ -11,6 +11,8 @@ work=$(cd "$work" && pwd -P)
 export BENCH_WORK="$work"
 cli() { bench/macos.sh "$ULTRA" "$@"; }
 
+cp formal/conformance/primitives.ultra.inc "$work/primitives.ultra"
+cli run "$work/primitives.ultra" > "$work/primitives.actual"
 (cd formal && lake env lean -DwarningAsError=true --run conformance/Oracle.lean "$work")
 schema=examples/ultraredis/schema.ultra
 # A new register domain or action needs a new enumerator.

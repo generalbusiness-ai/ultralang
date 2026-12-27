@@ -43,8 +43,22 @@ private def effects (file : System.FilePath) : IO Unit := do
         if f = 0 then ⟨a, [.call 1]⟩ else ⟨b, []⟩
       out.putStrLn s!"{caller} {callee} {(Effects.check p).toNat}"
 
+-- Interpret the actual native descriptors with the executable Lean model.
+private def primitives (file : System.FilePath) : IO Unit := do
+  let rows ← IO.FS.lines file
+  unless rows.size == 317 do throw (IO.userError "incomplete primitive inventory")
+  for i in [:rows.size] do
+    let [some id, some word, some eff, some a, some b, some c, some d] :=
+      (rows[i]!.splitOn " ").map String.toNat?
+      | throw (IO.userError s!"bad primitive row {i}")
+    unless id == i && Primitive.valid word &&
+        (Primitive.effects word).toNat == eff &&
+        [a, b, c, d] == ([0,1,2,3].map (Primitive.access word)) do
+      throw (IO.userError s!"inconsistent effect or memory rights on primitive {i}")
+
 def main (args : List String) : IO Unit := do
   let [dir] := args | throw (IO.userError "expected an output directory")
+  primitives (System.FilePath.mk dir / "primitives.actual")
   redis (System.FilePath.mk dir / "edges.expect")
   stock (System.FilePath.mk dir / "stock.expect")
   effects (System.FilePath.mk dir / "effects.expect")
