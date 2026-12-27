@@ -4,8 +4,8 @@ use ./tools
 
 const AVATAR_MCP_MAX_LISTENS = 8
 
-// Only the listener's filter, canonical ID and last catalogue survive a
-// frame. Never retain a parsed request, a view or a cached schema here.
+// Keep connection-owned cursors, filters, IDs and the last catalogue.
+// Never retain a parsed request, a view or a cached schema here.
 struct _Listener (watch:McpWatch, keys:bytes, active)
 
 struct AvatarMcp
@@ -16,6 +16,8 @@ struct AvatarMcp
   ready:i64
   level:i64
   listeners:Vec<_Listener>
+  streams:McpStreams
+  pending:bytes   // one deferred tool request, in the same ID namespace
 end
 
 fn avatar_mcp (s:AvatarSession) -> AvatarMcp effects(alloc)
@@ -28,6 +30,8 @@ fn avatar_mcp (s:AvatarSession) -> AvatarMcp effects(alloc)
   defer alloc_set prev
   peer.rev = -1
   peer.listeners = vec_new<_Listener>
+  peer.streams = McpStreams.new
+  peer.pending = bytes_new
   // Slot zero belongs to the initialized, session-based protocol.
   for i in 0..(AVATAR_MCP_MAX_LISTENS+1)
     slot = alloc _Listener
@@ -43,11 +47,6 @@ fn avatar_compact_mcp (s:AvatarSession) -> AvatarMcp effects(alloc)
   peer = avatar_mcp s
   if peer != 0; peer.compact = 1; end
   return peer
-
-fn _id (v:Json) -> bytes effects(alloc)
-  if v.kind == JsonKind.Text; return json_text v.text; end
-  if v.kind != JsonKind.Number || !(avatar_integer_node v.doc v.node); return 0; end
-  return fmt "{json_as_i64 v.doc v.node 0}"
 
 fn _listener (peer:AvatarMcp, id:bytes) -> _Listener effects(read)
   for i in 1..peer.listeners.len
@@ -147,7 +146,7 @@ fn avatar_mcp_exchange<T> (peer:AvatarMcp, frame:bytes, projection:T) -> bytes e
   if !m.ok; return _error 0 (-32700) "Parse error."; end
   method = m.get "method"
   rid = m.get "id"
-  id = _id rid
+  id = mcp_request_id rid
   p = m.get "params"
   if m.get("jsonrpc").text != "2.0" || m.get("jsonrpc").kind != JsonKind.Text
     return _error 0 (-32600) "Invalid JSON-RPC request."
@@ -172,15 +171,17 @@ fn avatar_mcp_exchange<T> (peer:AvatarMcp, frame:bytes, projection:T) -> bytes e
       peer.ready = 1
       if !peer.compact; _remember peer peer.listeners[0] 0 1 (projection.offer_keys); end
     elif name == "notifications/cancelled" && (!rev.ok || (mcp_revision rev.text) >= McpRev.R2026_07)
-      cancel = _id (p.get "requestId")
+      cancel = mcp_request_id (p.get "requestId")
       if cancel != 0
+        if peer.streams.cancel cancel; return 0; end
+        if cancel == peer.pending; bytes_clear peer.pending; return 0; end
         w = _listener peer cancel
         if w != 0; w.active = 0; end
       end
     end
     return 0
   end
-  if (_listener peer id) != 0; return _error id (-32600) "Request ID already active."; end
+  if id == peer.pending || peer.streams.busy id || (_listener peer id) != 0; return _error id (-32600) "Request ID already active."; end
   if !rev.ok && name == "initialize"
     if peer.rev >= 0; return _error id (-32600) "Already initialized."; end
     if p.get("protocolVersion").kind != JsonKind.Text || p.get("capabilities").kind != JsonKind.Object || p.get("clientInfo").kind != JsonKind.Object
@@ -198,6 +199,7 @@ fn avatar_mcp_exchange<T> (peer:AvatarMcp, frame:bytes, projection:T) -> bytes e
   end
 
   conn = McpConn.new projection.tools
+  conn.streams = peer.streams
   conn.rev = peer.rev
   conn.level = peer.level
   vec_push conn.todo m

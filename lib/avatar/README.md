@@ -98,11 +98,16 @@ restores the previous allocator on early return. It leaves descriptors and
 active controllers with the host. Normal EOF detaches its controller.
 The loop ends with `server.status` equal to 0 on EOF or −1 on I/O failure.
 
+A host that multiplexes MCP Events or delayed reads can set
+`server.deadline` to the next monotonic nanosecond deadline. A yield of
+zero can then mean a required poll. Test `server.ticked` before advancing
+a simulation clock. The [MOO server](../moo/server.ultra) uses both.
+
 ## World and identity
 
 | API | Result |
 | --- | --- |
-| `avatar_world capacity depth` | Creates an `AvatarWorld` with up to `capacity` objects, each with a mailbox of `depth` messages. Each avatar retains the latest `depth` notices. Limits are 65,536 objects and 4,096 entries per queue. |
+| `avatar_world capacity depth` | Creates an `AvatarWorld` with up to `capacity` objects, each with a mailbox of `depth` messages. Each avatar retains the latest `depth` notices. Limits are 1,000,000 objects and 4,096 entries per queue. The ready queue reserves space for the address range. Each new actor gets its own mailbox when spawned. |
 | `avatar_room world name` | Creates a room and returns its positive ID. |
 | `avatar_thing world name room` | Creates a fixed object in the room. |
 | `avatar_exit world from to name` | Adds a named one-way movement verb to the source room. |
@@ -168,6 +173,12 @@ new name in `t.part` and in its notices. A duplicate name fails without
 changing the existing installation.
 
 ## Personal readings
+
+`avatar_event session sequence` reads one retained notice as a detached,
+rendered copy. It returns 0 outside that member's retained window. A host
+can supply `initiated` (the actor responsible for the turn) and `utc_ms`
+(the occurrence time in Unix milliseconds) when delivering an event.
+Both fields default to zero. The host decides which fields to expose.
 
 A part can supply an optional `render` function. It receives a detached
 notice and returns display text or zero to leave the text alone. Parts
