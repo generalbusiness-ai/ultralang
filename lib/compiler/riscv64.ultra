@@ -269,6 +269,69 @@ fn _rv_bswap32 (code:bytes, rd, rs, t1, t2) effects(read,write,alloc)
 //      [s11+64 + r*8]=global registers.
 // =============================================================================
 
+// Runtime routine 27 (a0 kind, a1 a, a2 b, a3 line): prints the text of a failure and ends the program, or the
+// running test when [s11 + 16] is set. s1 to s4 hold the arguments, s5 the message, s6 that flag.
+fn _rv_emit_rt_fail (rv:_URv) effects(read,write,alloc)
+  code:bytes = rv.code
+  rv64_mv code (RV_S1) (RV_A0)
+  for r in 1..4; rv64_mv code (RV_S2 + r - 1) (RV_A0 + r); end
+  rv64_addi code (RV_A0) (RV_ZERO) 128
+  _rv_emit_call rv (-2)
+  rv64_mv code (RV_S5) (RV_A0)
+  rv64_ld code (RV_S6) (RV_S11) 16
+  j_ind = code.len
+  rv64_beq code (RV_S6) (RV_ZERO) 0
+  _rv_emit_fail_text rv "    "
+  rv64_patch_branch code j_ind code.len
+  done = vec_new 8
+  for kind in 1..6
+    j_next = -1
+    if kind < 5
+      rv64_addi code (RV_T0) (RV_ZERO) kind
+      j_next = code.len
+      rv64_bne code (RV_S1) (RV_T0) 0
+    end
+    for part in 0..3
+      t = __u_fail_text kind part
+      if (str_len t) > 0
+        _rv_emit_fail_text rv t
+        rv64_mv code (RV_A0) (RV_S5)
+        rv64_mv code (RV_A1) (if part == 0 then (RV_S4) else (RV_S1) + part end)
+        _rv_emit_call rv (-9)
+      end
+    end
+    if kind < 5
+      vec_push done code.len
+      rv64_jal code (RV_ZERO) 0
+      rv64_patch_branch code j_next code.len
+    end
+  end
+  for i in 0..done.len; rv64_patch_jal code done[i] code.len; end
+  rv64_mv code (RV_A0) (RV_S5)
+  rv64_addi code (RV_A1) (RV_ZERO) 10
+  _rv_emit_call rv (-7)
+  rv64_addi code (RV_A0) (RV_ZERO) 2
+  rv64_ld code (RV_A1) (RV_S5) 0
+  rv64_ld code (RV_A2) (RV_S5) 8
+  _rv_emit_call rv (-18)
+  j_exit = code.len
+  rv64_beq code (RV_S6) (RV_ZERO) 0
+  rv64_addi code (RV_T0) (RV_ZERO) 2
+  rv64_sd code (RV_T0) (RV_S11) 16
+  rv64_ld code (RV_SP) (RV_S11) 48
+  rv64_ld code (RV_T1) (RV_S11) 56
+  rv64_jalr code (RV_ZERO) (RV_T1) 0
+  rv64_patch_branch code j_exit code.len
+  return rv64_emit_exit code 1
+
+// Appends a text to the message of routine 27.
+fn _rv_emit_fail_text (rv:_URv, t:str) effects(read,write,alloc)
+  code:bytes = rv.code
+  rv64_mv code (RV_A0) (RV_S5)
+  _rv_emit_data_addr rv (RV_A1) (_rv_add_rostr rv t (str_len t))
+  rv64_addi code (RV_A2) (RV_ZERO) (str_len t)
+  return _rv_emit_call rv (-6)
+
 fn _rv_emit_runtime_core (rv:_URv) effects(read,write,alloc)
   code:bytes = rv.code
   rto:vec = rv.rt_offs
@@ -1506,24 +1569,8 @@ fn _rv_emit_runtime_core (rv:_URv) effects(read,write,alloc)
   rv64_addi code (RV_A0) (RV_ZERO) 0
   rv64_ret code
 
-  // --- rid 27: __rt_assert_fail(a0=kind, a1=a, a2=b, a3=line) ---
   rto[27] = code.len
-  af_msg_doff = _rv_add_rostr rv "ASSERT FAILED\n" 14
-  // Check native test-isolation flag `[s11 + 16]`
-  rv64_ld code (RV_T0) (RV_S11) 16
-  j_af_norm = code.len
-  rv64_beq code (RV_T0) (RV_ZERO) 0
-  rv64_addi code (RV_T0) (RV_ZERO) 2
-  rv64_sd code (RV_T0) (RV_S11) 16
-  rv64_ld code (RV_SP) (RV_S11) 48
-  rv64_ld code (RV_T1) (RV_S11) 56
-  rv64_jalr code (RV_ZERO) (RV_T1) 0
-  rv64_patch_branch code j_af_norm code.len
-  rv64_addi code (RV_A0) (RV_ZERO) 2
-  _rv_emit_data_addr rv (RV_A1) af_msg_doff
-  rv64_addi code (RV_A2) (RV_ZERO) 14
-  _rv_emit_call rv (-18)
-  rv64_emit_exit code 1
+  _rv_emit_rt_fail rv
 
   // --- rid 28: __rt_bytes_append(a0=dst, a1=src) -> 0 ---
   rto[28] = code.len
@@ -5682,7 +5729,7 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
     if sop == 29 || sop == 64
       has_call = 1
       if sb > max_call_argc; max_call_argc = sb; end
-    elif sop == 33 || sop == 45
+    elif sop == 33 || (sop == 45 && (__u_is_last_fail cv scan end_pc) == 0)
       has_call = 1
     elif sop == 26 || sop == 27
       ti = (sa - start_pc) >> 2
@@ -6312,11 +6359,16 @@ fn _rv_emit_fn (u:UltraEnv, rv:_URv, fid) effects(read,write,alloc)
           rb = _rv_load_slot code b (RV_T1) reg_of_slot slot_off 1
           if ra == dest_reg; rv64_mv code (RV_T0) ra; ra = RV_T0; end
           if rb == dest_reg; rv64_mv code (RV_T1) rb; rb = RV_T1; end
-          rv64_addi code dest_reg (RV_ZERO) 0
-          j_dz = code.len
-          rv64_beq code rb (RV_ZERO) 0
-          if op == 6; rv64_div code dest_reg ra rb; else; rv64_rem code dest_reg ra rb; end
-          rv64_patch_branch code j_dz code.len
+          // `%` has a test for the divisor 0 before it, `divz` gives 0 then.
+          if op == 7
+            rv64_rem code dest_reg ra rb
+          else
+            rv64_addi code dest_reg (RV_ZERO) 0
+            j_dz = code.len
+            rv64_beq code rb (RV_ZERO) 0
+            rv64_div code dest_reg ra rb
+            rv64_patch_branch code j_dz code.len
+          end
         end
       else
         rb = _rv_load_slot code b (RV_T1) reg_of_slot slot_off 1

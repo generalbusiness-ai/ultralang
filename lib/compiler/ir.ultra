@@ -210,6 +210,7 @@ struct __UComp
   loc_kind: i64
   slot_narrow_kind: i64
   num_lits: i64        // slot and code position of each number literal in the current function
+  zero_tests: i64      // jump and line of each test for a divisor 0 in the current function
   arm_slot: vec        // per open block: next_slot where it began and where its current arm began
   shut_slot: vec       // first slot and the slot after the last of each finished block or arm
   mixed_names: i64     // names that held different types in separate blocks of this function
@@ -5121,13 +5122,8 @@ fn __u_compile_assert_cmp (c:__UComp, is_ne) effects(read,write,alloc,trap)
     __u_emit_write_err_value c s[1] k[1] sid[1]
     __u_emit_write_err_lit c (fmt "\"\n")
   end
-  ck = __u_alloc_tmp c; __u_emit c 1 ck (if show != 0 then 1 else 2 + is_ne end) 0
   cl = __u_alloc_tmp c; __u_emit c 1 cl (__u_runtime_line c) 0
-  __u_emit c 28 0 ck 0
-  __u_emit c 28 1 s[0] 0
-  __u_emit c 28 2 s[1] 0
-  __u_emit c 28 3 cl 0
-  __u_emit c 45 (__u_alloc_tmp c) 63 4
+  __u_emit_fail c (if show != 0 then 1 else 2 + is_ne end) s[0] s[1] cl
   __u_patch_jmp c jok cv.len
   return 0
 
@@ -5993,7 +5989,7 @@ fn __u_prefix_call (c:__UComp, pos, end_pos, op) effects(read,write,alloc,trap)
   b = s[1]; bk = ks[1]
   c.last_str_id = -1
   if (__u_is_float_kind ak) == 0 && (__u_is_float_kind bk) == 0
-    if (__u_err_object_op c pos ak bk) != 0 || (op == 48 && (__u_check_const_rhs c op b) == 0); return 0; end
+    if (__u_err_object_op c pos ak bk) != 0 || (op == 48 && (__u_check_rhs c op b) == 0); return 0; end
     c.last_expr_kind = 0
     dst = __u_alloc_tmp c
     __u_emit c op dst a b
@@ -6321,15 +6317,85 @@ fn __u_check_undeclared_return (c:__UComp, kind) effects(read,write,alloc)
   __u_err_bytes c em
   return 1
 
-// 0 with an error when the right side in slot is a constant that op can't take: a divisor 0 or a shift outside 0..63.
-fn __u_check_const_rhs (c:__UComp, op, slot) effects(read,write,alloc)
+// The text of a failure: part 0 stands before the line, 1 before the first value, 2 before the second.
+fn __u_fail_text (kind, part) -> str effects(read)
+  if part == 0
+    if kind == 2; return "assert_eq failed at line "; end
+    if kind == 3; return "assert_ne failed at line "; end
+    if kind == 4; return "vec index out of bounds at line "; end
+    if kind == 5; return "division by zero at line "; end
+    return "assert failed at line "
+  elif part == 1
+    if kind == 2; return ": got "; end
+    if kind == 3; return ": both equal "; end
+    if kind == 4; return ": index "; end
+  elif kind == 2; return " != expected "
+  elif kind == 4; return " >= len "
+  end
+  return ""
+
+// Ends the program or the running test with the text of a failure: line is a slot with the number of the line,
+// a and b are slots with the values or -1. Returns the slot that the call would write.
+fn __u_emit_fail (c:__UComp, kind, a, b, line) effects(read,write,alloc)
+  k = __u_alloc_tmp c
+  __u_emit c 1 k kind 0
+  __u_emit c 28 0 k 0
+  __u_emit c 28 1 (if a >= 0 then a else k end) 0
+  __u_emit c 28 2 (if b >= 0 then b else k end) 0
+  __u_emit c 28 3 line 0
+  t = __u_alloc_tmp c
+  __u_emit c 45 t 63 4
+  return t
+
+// Checks the right side of op, which is in slot: a divisor must not be 0, a constant shift must be 0..63.
+// Returns 0 after an error.
+fn __u_check_rhs (c:__UComp, op, slot) effects(read,write,alloc)
   lits:vec = c.num_lits; cv:vec = c.code
   n = lits.len
-  if n < 2 || lits[n - 2] != slot; return 1; end
+  div = if op == 6 || op == 7 then 1 else 0 end
+  if n < 2 || lits[n - 2] != slot
+    if div != 0
+      if c.cur_fn_is_kernel != 0
+        if op == 6; return __u_err_bytes c (fmt "a kernel cannot stop when the divisor is 0: use divz(a, b), which gives 0"); end
+        return __u_err_bytes c (fmt "a kernel cannot stop when the divisor is 0: use a - b * divz(a, b)")
+      end
+      vec_push c.zero_tests (__u_emit c 27 slot 0 0); vec_push c.zero_tests (__u_runtime_line c)
+    end
+    return 1
+  end
   v = cv[lits[n - 1] + 2]
-  if (op == 6 || op == 7) && v == 0; __u_err c "static division by zero" 23; return 0; end
+  if div != 0 && v == 0; __u_err c "division by zero" 16; return 0; end
   if (op == 17 || op == 18 || op == 48) && (v < 0 || v > 63); __u_err_shift c v; return 0; end
   return 1
+
+// Emits what the tests for a divisor 0 jump to: it ends the program with the line of the division. The code
+// stands behind the function, out of the way of the ordinary path: `line = N; jump` for each line, then the call.
+fn __u_emit_zero_fails (c:__UComp) effects(read,write,alloc)
+  tests:vec = c.zero_tests; cv:vec = c.code
+  n = tests.len
+  if n == 0; return 0; end
+  line = __u_alloc_tmp c
+  jumps = vec_new 8
+  at = -1
+  for i in 0..(n >> 1)
+    if at < 0 || tests[(i << 1) + 1] != tests[(i << 1) - 1]
+      if at >= 0; vec_push jumps (__u_emit c 26 0 0 0); end
+      at = cv.len
+      __u_emit c 1 line tests[(i << 1) + 1] 0
+    end
+    __u_patch_jmp c tests[i << 1] at
+  end
+  for i in 0..jumps.len; __u_patch_jmp c jumps[i] cv.len; end
+  __u_emit c 30 (__u_emit_fail c 5 (-1) (-1) line) 0 0
+  vec_trunc c.zero_tests 0
+  return 0
+
+// The line of the division when the code at pc is what __u_emit_zero_fails emits for it, otherwise -1.
+fn __u_zero_fail_line (cv:vec, pc) effects(read)
+  if pc + 16 > cv.len || cv[pc] != 1; return -1; end
+  k = if cv[pc + 4] == 26 then cv[pc + 6] else pc + 4 end
+  if k + 24 > cv.len || cv[k] != 1 || cv[k + 2] != 5 || cv[k + 20] != 45 || cv[k + 22] != 63; return -1; end
+  return cv[pc + 2]
 
 fn __u_err_shift (c:__UComp, v) effects(read,write,alloc)
   return __u_err_bytes c (fmt "cannot shift by {v}: a shift is 0..63")
@@ -10909,7 +10975,7 @@ fn __u_parse_expr_context (c:__UComp, end_pos, min_prec, inline_stop) effects(re
       c.last_expr_kind = if fop <= 68 then 17 else 0 end
       c.last_str_id = -1
     else
-      if (__u_check_const_rhs c op rhs) == 0; return 0; end
+      if (__u_check_rhs c op rhs) == 0; return 0; end
       __u_emit c op dst lhs rhs
       if (op == 3 || op == 4) && lhs_k == 7000005 && (__u_is_ptr_kind rhs_k) == 0
         if (__u_slot_tbaa_dirty c lhs) != 0; __u_slot_set_tbaa_dirty c dst 1; end
@@ -13696,7 +13762,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           __u_err_tok c "unexpected trailing tokens in field assign" 42 c.tpos
           return 0
         end
-        if asgn_cop != 0 && (__u_is_float_kind fk) == 0 && (__u_check_const_rhs c asgn_cop rhs) == 0; return 0; end
+        if asgn_cop != 0 && (__u_is_float_kind fk) == 0 && (__u_check_rhs c asgn_cop rhs) == 0; return 0; end
         if asgn_cop != 0 && c.dots != 0 && (__u_is_struct_kind fk) != 0
           was = __u_alloc_tmp c
           __u_emit c 43 was base_s foff
@@ -13849,7 +13915,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           end
           elem_fk = __u_elem_float_kind c base_k
           if (__u_lit_to_float c rhs rhs_k elem_fk) != 0; rhs_k = elem_fk; end
-          if asgn_cop != 0 && elem_fk == 0 && (__u_check_const_rhs c asgn_cop rhs) == 0; return 0; end
+          if asgn_cop != 0 && elem_fk == 0 && (__u_check_rhs c asgn_cop rhs) == 0; return 0; end
           if asgn_cop == 0 && (elem_fk != 0 || (__u_is_float_kind rhs_k) != 0) && (__u_err_elem c rhs_k elem_fk base_k) != 0; return 0; end
           num_ek = __u_elem_int_kind c base_k
           if num_ek != 0 && (__u_err_elem c (__u_eff_kind rhs_k c.last_str_id) num_ek base_k) != 0; return 0; end
@@ -14123,7 +14189,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     if cop != 0
       was_k = if lslot < 0 then 0 else (map_get_i64 c.loc_kind lp ll 0) end
       if (__u_err_update c 1 was_k (__u_eff_kind inferred_k c.last_str_id)) != 0; return 0; end
-      if (__u_is_float_kind was_k) == 0 && (__u_check_const_rhs c cop rhs) == 0; return 0; end
+      if (__u_is_float_kind was_k) == 0 && (__u_check_rhs c cop rhs) == 0; return 0; end
     end
     if lslot < 0 && rid >= 0
       reg_k = __u_eff_kind inferred_k c.last_str_id
@@ -15213,14 +15279,8 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     cond_pc_a = cv.len
     __u_compile_cond_jump_pol c 1 c.tcnt pjs_a 1
     if c.had_err != 0; return 0; end
-    ck = __u_alloc_tmp c; __u_emit c 1 ck 1 0
-    cz = __u_alloc_tmp c; __u_emit c 1 cz 0 0
     cl = __u_alloc_tmp c; __u_emit c 1 cl (__u_runtime_line c) 0
-    __u_emit c 28 0 ck 0
-    __u_emit c 28 1 cz 0
-    __u_emit c 28 2 cz 0
-    __u_emit c 28 3 cl 0
-    t0 = __u_alloc_tmp c; __u_emit c 45 t0 63 4
+    __u_emit_fail c 1 (-1) (-1) cl
     npj_a = pjs_a.len
     for pj_i in 0..npj_a; __u_patch_jmp c pjs_a[pj_i] cv.len; end
     _ = __u_scan_null_guards_after c 1 c.tcnt cfk.len 0 cond_pc_a
@@ -16236,6 +16296,7 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
         err_box = array i64 1
         err_box[0] = 0
         rv = __u_vm_call_vec u_ct pfid av_args ar 2000000 err_box
+        if err_box[0] == 2; return __u_err_bytes c u_ct.err_buf; end
         if err_box[0] != 0
           __u_err c "comptime evaluation exceeded step limit" 39
           return 0
@@ -18843,6 +18904,7 @@ fn __u_emit_implicit_return (c:__UComp, is_test) effects(read,write,alloc,trap)
       c.tx_status = -1
     end
   end
+  __u_emit_zero_fails c
   return pc
 
 // The fields of struct `sid` are consecutive: from c.struct_field_lo[sid] up to this one.
@@ -19792,6 +19854,16 @@ fn __u_op_effects (op, a) effects(pure)
   if op == 64; return 7; end
   return 63
 
+// Reports a division in function f, at the line that messages at run time give, whose divisor is 0 every time or
+// in the first round of the loop around it.
+fn __u_err_zero (c:__UComp, f, line, in_loop) effects(read,write,alloc)
+  bases:vec = c.mod_line_base
+  root = bases.len - 1
+  c.cur_mod = vec_get c.fn_mod f
+  c.cur_line = if root >= 0 && c.cur_mod == root then line + bases[root] else line end
+  if in_loop != 0; return __u_err_bytes c (fmt "division by zero: the divisor is 0 in the first round of the loop"); end
+  return __u_err_bytes c (fmt "division by zero: the divisor is 0 here")
+
 // The effects that the compiled body of f uses. The first operation that needs more than allowed
 // sets c.eff_need, and c.eff_callee to the function it calls or -1.
 fn __u_fn_needed_effects (c:__UComp, f, allowed) effects(read,write,alloc)
@@ -19806,41 +19878,48 @@ fn __u_fn_needed_effects (c:__UComp, f, allowed) effects(read,write,alloc)
   en = ends[f]
   nins = (en - st) >> 2
   nl = locals[f]
-  // Only division and remainder use block-local constants to decide whether
-  // an operation can trap. Other bodies still need the full effect check.
-  has_div = 0
-  pc = st
-  while pc < en
-    op_b = code[pc]
-    if op_b == 6 || op_b == 7
-      has_div = 1
-      break
-    end
-    pc += 4
-  end
-  is_bb = if has_div != 0 then (array i64 nins) else 0 end
-  if has_div != 0
+  // Only the tests for a divisor 0 ask what a variable holds. Other bodies need just the effect check.
+  tests = __u_ends_in_zero_fail code st en
+  // What jumps to an operation: 1 for a jump from before it, else the position of the last jump back to it.
+  is_bb = if tests != 0 then (array i64 nins) else 0 end
+  // 1 for a variable that is only ever set to 0, 2 for a parameter and one that is set to something else.
+  set_to = if tests != 0 then (array i64 (max 1 nl)) else 0 end
+  c_gen = if tests != 0 then (array i64 (max 1 nl)) else 0 end
+  c_val = if tests != 0 then (array i64 (max 1 nl)) else 0 end
+  if tests != 0
+    for i in 0..vec_get c.fn_arity f; set_to[i] = 2; end
     pc = st
     while pc < en
       op_b = code[pc]
+      tgt = code[pc + 2]
       if op_b == 26 || op_b == 27
-        tgt = code[pc + 2]
-        if tgt >= st && tgt < en
-          is_bb[(tgt - st) >> 2] = 1
+        if tgt > pc && op_b == 27 && (__u_zero_fail_line code tgt) >= 0
+          // The code for a divisor 0 stands behind the function and counts as part of the division.
+          if tgt < en; en = tgt; end
+        elif tgt > pc && tgt < en; is_bb[(tgt - st) >> 2] = 1
+        elif tgt >= st && tgt <= pc && is_bb[(tgt - st) >> 2] != 1; is_bb[(tgt - st) >> 2] = pc
+        end
+      else
+        d_b = __u_insn_writes op_b code[pc + 1]
+        if d_b >= 0 && d_b < nl
+          is_zero = if (op_b == 1 && tgt == 0) || (op_b == 2 && pc > st && code[pc - 4] == 1 && code[pc - 3] == tgt && code[pc - 2] == 0) then 1 else 2 end
+          if is_zero > set_to[d_b]; set_to[d_b] = is_zero; end
         end
       end
       pc += 4
     end
   end
-  c_gen = if has_div != 0 then (array i64 (max 1 nl)) else 0 end
-  c_val = if has_div != 0 then (array i64 (max 1 nl)) else 0 end
   bb_gen = 1
+  // In the part of a loop that every round runs: bb_gen from before the loop, and the position of its last jump back.
+  first = 0; loop_end = 0
   total = 0
   has_fibers = c.fn_fiber.len
   c.eff_need = 0
   pc = st
   while pc < en
-    if has_div != 0 && is_bb[(pc - st) >> 2] != 0
+    if tests != 0 && is_bb[(pc - st) >> 2] != 0
+      loop_end = is_bb[(pc - st) >> 2]
+      first = if loop_end > 1 then bb_gen else 0 end
       bb_gen += 1
     end
     op = code[pc]
@@ -19849,16 +19928,14 @@ fn __u_fn_needed_effects (c:__UComp, f, allowed) effects(read,write,alloc)
     b = code[pc + 3]
     need = 0
     callee = -1
-    if op == 6 || op == 7
-      if b >= 0 && b < nl && c_gen[b] == bb_gen
-        if c_val[b] == 0
-          c.cur_mod = mods[f]
-          c.cur_line = lines[f]
-          __u_err c "static division by zero" 23
-          return total
-        end
-      else
-        need = 32
+    if op == 27
+      line = if tests != 0 && a > pc then (__u_zero_fail_line code a) else -1 end
+      if line >= 0
+        known = c_gen[dst] == bb_gen
+        if set_to[dst] == 1 || (known && c_val[dst] == 0); __u_err_zero c f line 0; return total; end
+        if first != 0 && c_gen[dst] == first && c_val[dst] == 0; __u_err_zero c f line 1; return total; end
+        if !known; need = 32; end
+      elif a <= loop_end; first = 0
       end
     elif op == 29 || op == 100 || (op == 60 && b == 0)
       callee = a
@@ -19888,7 +19965,7 @@ fn __u_fn_needed_effects (c:__UComp, f, allowed) effects(read,write,alloc)
       c.eff_callee = callee
     end
     total |= need
-    if has_div == 0
+    if tests == 0
       pc += 4
       continue
     end
@@ -19897,11 +19974,11 @@ fn __u_fn_needed_effects (c:__UComp, f, allowed) effects(read,write,alloc)
         c_gen[dst] = bb_gen
         c_val[dst] = a
       end
-    elif op == 23
+    elif op == 2 || op == 23
       if dst >= 0 && dst < nl
         if a >= 0 && a < nl && c_gen[a] == bb_gen
           c_gen[dst] = bb_gen
-          c_val[dst] = 0 - c_val[a]
+          c_val[dst] = if op == 2 then c_val[a] else 0 - c_val[a] end
         else
           c_gen[dst] = 0
         end
@@ -20511,6 +20588,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.loc_kind = map_new
   c.slot_narrow_kind = vec_new 32
   c.num_lits = vec_new 64
+  c.zero_tests = vec_new 16
   c.arm_slot = vec_new 32
   c.shut_slot = vec_new 32
   c.mixed_names = map_new
@@ -22309,6 +22387,144 @@ fn __u_compile_bodies (c:__UComp, src_p, src_l, observed, only) -> __UComp effec
   end
   return c
 
+// 1 for the call at the end of a function that ends the program. It doesn't come back, so a function that calls
+// nothing else needs no stack frame.
+fn __u_is_last_fail (cv:vec, pc, e_pc) effects(read)
+  return if pc + 8 == e_pc && cv[pc] == 45 && cv[pc + 2] == 63 then 1 else 0 end
+
+// 1 when a function that ends at e_pc ends in what __u_emit_zero_fails emits.
+fn __u_ends_in_zero_fail (cv:vec, s_pc, e_pc) effects(read)
+  if e_pc - s_pc < 36; return 0; end
+  return if (__u_is_last_fail cv (e_pc - 8) e_pc) != 0 && cv[e_pc - 28] == 1 && cv[e_pc - 26] == 5 then 1 else 0 end
+
+// Walks through a function with the divisors that are known not to be 0. bit_of[s] is the bit of divisor s, at[i] the
+// bits known at every jump to operation i, with bit 0 set when there is one. A comparison proves a divisor on the
+// side where 0 doesn't lead. up[s] is 1 for a variable that only ever gets constants from 0 and itself plus 1..16:
+// it isn't 0 after counting, because that would take 2^59 steps. In a block, tag[s] is 2 * gen when s holds the
+// constant val[s], and 1 more when it holds variable val[s] plus 1..16.
+// Drops the tests that can't fail when `drop` is set, otherwise returns 1 when it has to run again because
+// something it relied on turned out to be wrong.
+fn __u_walk_zero_tests (cv:vec, s_pc, e_pc, bit_of:i64[], at:i64[], up:i64[], val:i64[], tag:i64[], first_gen, drop) effects(read,write)
+  gen = first_gen; known = 0; live = 1; again = 0
+  cmp = -1; cmp_bit = 0; cmp_zero = 0
+  pc = s_pc - 4
+  while pc + 4 < e_pc
+    pc += 4
+    here = at[(pc - s_pc) >> 2]
+    if here != 0
+      known = if live != 0 then known & here else here end
+      gen += 1; cmp = -1; live = 1
+    end
+    if live == 0; continue; end
+    op = cv[pc]; dst = cv[pc + 1]; a = cv[pc + 2]; b = cv[pc + 3]
+    if op == 26 || op == 27
+      there = known
+      if op == 26
+        live = 0
+      elif bit_of[dst] != 0
+        if drop != 0 && (known & bit_of[dst]) != 0 && a > pc && (__u_zero_fail_line cv a) >= 0
+          cv[pc] = 0
+          continue
+        end
+        known |= bit_of[dst]
+      elif dst == cmp
+        if cmp_zero == 0; known |= cmp_bit; else; there |= cmp_bit; end
+      end
+      ti = (a - s_pc) >> 2
+      if (at[ti] & (there | 1)) != at[ti]
+        at[ti] = at[ti] & (there | 1)
+        if a <= pc; again = 1; end
+      end
+      continue
+    end
+    if op == 30 || (op == 45 && a == 63); live = 0; continue; end
+    if op > 94; known = 0; gen += 1; cmp = -1; continue; end
+    w = __u_insn_writes op dst
+    if w < 0; continue; end
+    is_const = gen * 2
+    new_tag = 0; v = 0; not_zero = 0; bit = 0; zero = 0
+    if op == 1
+      new_tag = is_const; v = a
+    elif op == 2
+      if tag[a] >= is_const; new_tag = tag[a]; v = val[a]; end
+      if (known & bit_of[a]) != 0; not_zero = 1; end
+    elif op == 3 && tag[b] == is_const && val[b] > 0 && val[b] <= 16
+      new_tag = is_const + 1; v = a
+    elif op == 3 && tag[a] == is_const && val[a] > 0 && val[a] <= 16
+      new_tag = is_const + 1; v = b
+    elif op == 24
+      bit = bit_of[a]; zero = 1
+    elif (op >= 8 && op <= 13) || (op >= 49 && op <= 52)
+      if bit_of[a] != 0 && tag[b] == is_const
+        bit = bit_of[a]
+        zero = if op > 13 then __u_eval_ucmp op 0 val[b] else __u_dce_eval_bin op 0 val[b] end
+      elif bit_of[b] != 0 && tag[a] == is_const
+        bit = bit_of[b]
+        zero = if op > 13 then __u_eval_ucmp op val[a] 0 else __u_dce_eval_bin op val[a] 0 end
+      end
+    end
+    counts = 0
+    if new_tag == is_const
+      if v >= 0; counts = 1; end
+      if v != 0; not_zero = 1; end
+    elif new_tag != 0
+      if v == w; counts = 1; end
+      if up[v] != 0; not_zero = 1; end
+    end
+    if counts == 0 && up[w] != 0; up[w] = 0; again = 1; end
+    if w == cmp || (bit_of[w] & cmp_bit) != 0; cmp = -1; end
+    if bit != 0 && bit != bit_of[w]; cmp = w; cmp_bit = bit; cmp_zero = zero; end
+    tag[w] = new_tag; val[w] = v
+    known -= known & bit_of[w]
+    if not_zero != 0; known |= bit_of[w]; end
+  end
+  return again
+
+// Drops the tests for a divisor 0 that can't fail because the divisor was tested or compared before, or counts up.
+fn __u_opt_zero_tests (u:UltraEnv) effects(read,write,alloc)
+  cv:vec = u.code; starts:vec = u.fn_pc; ends:vec = u.fn_end_pc; locals:vec = u.fn_locals; arity:vec = u.fn_arity
+  for f in 0..u.fn_count
+    s_pc = starts[f]; e_pc = ends[f]; nl = locals[f]
+    if (__u_ends_in_zero_fail cv s_pc e_pc) == 0; continue; end
+    n = (e_pc - s_pc) >> 2
+    at = array i64 (n + 1)
+    bit_of = array i64 nl
+    bits = 0
+    for i in 0..n
+      pc = s_pc + (i << 2); to = cv[pc + 2]
+      if cv[pc] != 26 && cv[pc] != 27; continue; end
+      at[(to - s_pc) >> 2] = -1
+      s = cv[pc + 1]
+      if cv[pc] == 27 && to > pc && bits < 62 && bit_of[s] == 0 && (__u_zero_fail_line cv to) >= 0
+        bits += 1
+        bit_of[s] = 1 << bits
+      end
+    end
+    if bits == 0; continue; end
+    up = array i64 nl
+    for i in arity[f]..nl; up[i] = 1; end
+    val = array i64 nl
+    tag = array i64 nl
+    gen = 1
+    while (__u_walk_zero_tests cv s_pc e_pc bit_of at up val tag gen 0) != 0; gen += n + 2; end
+    __u_walk_zero_tests cv s_pc e_pc bit_of at up val tag (gen + n + 2) 1
+  end
+  return 0
+
+// The end of a function without the code for a divisor 0 when nothing leads there any more, otherwise e_pc.
+fn __u_cut_zero_fail (cv:vec, s_pc, e_pc) effects(read)
+  if (__u_ends_in_zero_fail cv s_pc e_pc) == 0; return e_pc; end
+  tail = e_pc - 28
+  first = tail - 4
+  while first - 8 > s_pc && cv[first - 4] == 26 && cv[first - 2] == tail; first -= 8; end
+  if cv[first - 4] != 30 && cv[first - 4] != 26; return e_pc; end
+  pc = s_pc
+  while pc < first
+    if (cv[pc] == 26 || cv[pc] == 27) && cv[pc + 2] >= first; return e_pc; end
+    pc += 4
+  end
+  return first
+
 fn __u_opt_inline (u:UltraEnv) effects(read,write,alloc,trap)
   nf = u.fn_count
   if nf <= 0
@@ -22357,6 +22573,7 @@ fn __u_opt_inline (u:UltraEnv) effects(read,write,alloc,trap)
         dst = cv[pc + 1]
         a = cv[pc + 2]
         b = cv[pc + 3]
+        if op == 0; pc += 4; continue; end
         if op == 30
           if dst >= 0 && dst < nl && cdef[dst] != 0
             fn_kind[f] = 1
@@ -22480,6 +22697,7 @@ fn __u_opt_inline (u:UltraEnv) effects(read,write,alloc,trap)
       dst = cv[pc + 1]
       a = cv[pc + 2]
       b = cv[pc + 3]
+      if op == 0; pc += 4; continue; end
       if op == 30
         if dst >= 0 && dst < nl && cdef[dst] != 0
           fn_kind[f] = 2
@@ -22651,6 +22869,7 @@ fn __u_opt_inline (u:UltraEnv) effects(read,write,alloc,trap)
         while cp < r_pc
           is_last = if (cp + 4) == r_pc then 1 else 0 end
           cop = cv[cp]
+          if cop == 0; cp += 4; continue; end
           cdst = cv[cp + 1]
           ca = cv[cp + 2]
           cb = cv[cp + 3]
@@ -25135,6 +25354,7 @@ fn __u_activate (u:UltraEnv, c:__UComp, save_prev) effects(read,write,alloc,trap
   u.canon_src = if u.skip_canon != 0 then 0 else __u_build_canon c end
   u.hash_hex = 0
   if (__u_run_verify_ir u "lower" 5) == 0; return 0; end
+  __u_opt_zero_tests u
   __u_opt_inline u
   if (__u_run_verify_ir u "inline" 6) == 0; return 0; end
   __u_opt_simplify u c.effect_bounds
@@ -25533,6 +25753,21 @@ fn __u_vm_map_upsert (u:UltraEnv, abox:i64[], m, kp, kl) effects(read,write,allo
   _ep_i64[6] = 0
   _m_i64[1] = (cnt + 1)
   return ep
+
+// Ends an interpreted call as a failure ends a program: the message goes to u.err_buf, 2 to err_box.
+fn __u_vm_fail (u:UltraEnv, err_box:i64[], kind, x, y, line) effects(read,write,alloc)
+  if u.err_buf == 0; u.err_buf = bytes_new 64; end
+  e:bytes = u.err_buf
+  bytes_clear e
+  for part in 0..3
+    t = __u_fail_text kind part
+    if (str_len t) > 0
+      bytes_push e t
+      bytes_push_i64 e (if part == 0 then line elif part == 1 then x else y end)
+    end
+  end
+  err_box[0] = 2
+  return 0
 
 fn __u_vm_call_vec (u:UltraEnv, fid, args:vec, argc, max_steps, err_box) effects(read,write,alloc,trap)
   abox = array i64 1
@@ -26234,6 +26469,7 @@ fn __u_vm_call_vec_ex (u:UltraEnv, fid, args:vec, argc, max_steps, err_box:i64[]
           regs[base + dst] = 0
         elif a == 61
           regs[base + dst] = str_eq arg_stage[0] arg_stage[1] arg_stage[2] arg_stage[3]
+        elif a == 63; return __u_vm_fail u err_box arg_stage[0] arg_stage[1] arg_stage[2] arg_stage[3]
         elif a == 69
           regs[base + dst] = mem_cmp_ci arg_stage[0] arg_stage[1] arg_stage[2] arg_stage[3]
         elif a == 70

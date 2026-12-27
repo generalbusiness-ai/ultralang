@@ -1,0 +1,231 @@
+// `/` and `%` stop the program when the divisor is 0, and don't compile when that is certain (#147, RFD0073).
+// `divz` gives 0 instead.
+
+use compiler/ir
+
+// A program in which function f0, f1, .. runs the statement DIVISIONS[i] in line 6, 10, .. and returns r.
+const DIVISIONS = [
+  "r = x / d",
+  "r = x % d",
+  "r = x; r /= d",
+  "r = x; r %= d",
+  "b = alloc Box; b.n = x; b.n /= d; r = b.n",
+  "a = array i64 2; a[1] = x; a[1] %= d; r = a[1]",
+  "v = vec_new 1; vec_push v x; v[0] /= d; r = v[0]",
+  "total = x; total /= d; r = total",
+  "r = x + 2 * (x % (d * 2))",
+  "if x / d > 1; r = 1; end",
+  "for i in 0..2; r += x / d; end",
+  "while x > 9; x -= x / d; r = x; end",
+]
+const RESULTS = [3, 2, 3, 2, 3, 2, 3, 3, 31, 1, 6, 8]
+
+fn _program () -> bytes effects(read,write,alloc)
+  src = fmt "struct Box (n:i64)\nreg total 0..1000 0\n\n\n"
+  for i in 0..DIVISIONS.len
+    bytes_push src fmt "fn f{i} (x:i64, d:i64) effects(io,state)\n  r = 0; {DIVISIONS[i]}\n  return r\n\n"
+  end
+  return src
+
+fn _error (src:str) -> str effects(alloc,trap)
+  u:UltraEnv = ultra_new
+  if (ultra_compile u src.ptr src.len) != 0; return "accepted"; end
+  err:bytes = u.err_buf
+  return err[..]
+
+// The error of these lines in a function with the numbers x and d.
+fn _line (code:str, effects:str) -> str effects(alloc,trap)
+  return _error (fmt "const NONE = 0\nfn f (x:i64, d:i64) effects({effects})\n  r = 0; {code}\n  return r\n")
+
+// A function that ends in an assertion: what it returns is in a register across the failing call.
+fn _same (a:i64, b:i64) effects(io)
+  c = (divz a b) * b
+  assert_eq c a
+end
+
+test every_division_stops_in_the_interpreter
+  u:UltraEnv = ultra_new
+  src = _program()
+  assert_eq (ultra_compile u src.ptr src.len) 1
+  for i in 0..DIVISIONS.len
+    name = fmt "f{i}"
+    assert_eq (ultra_call2 u name.ptr name.len 17 5) RESULTS[i]
+    assert_eq (ultra_call2 u name.ptr name.len 17 0) 0
+    assert_eq u.err_buf (fmt "division by zero at line {6 + 4 * i}")
+  end
+end
+
+// The result of a shell command, with everything that it prints in out.
+fn _sh (args:str, out:bytes) effects(io)
+  uc = env_get "ULTRA_ULTRAC"
+  if uc == 0 || uc.len == 0; uc = env_get "ULTRA_TEST_COMPILER"; end
+  if uc == 0 || uc.len == 0; uc = fmt "ultrac"; end
+  return proc_exec (fmt "{uc} {args} 2>&1") out
+
+test every_division_stops_its_native_test_and_no_other
+  src = _program()
+  want = fmt ""
+  for i in 0..DIVISIONS.len
+    bytes_push src fmt "test good{i}\n  assert_eq (f{i} 17 5) {RESULTS[i]}\nend\n\ntest bad{i}\n  println (f{i} 17 0)\nend\n\n"
+    bytes_push want fmt "  PASS good{i}\n    division by zero at line {6 + 4 * i}\n  FAIL bad{i}\n"
+  end
+  path = "/tmp/ultra_pt_divisions.ultra"
+  assert_eq (file_write path src) 0
+  out = bytes_new
+  assert (_sh (fmt "test --native {path}") out) != 0
+  path_remove path
+  assert_eq out (fmt "{want}{DIVISIONS.len}/{2 * DIVISIONS.len} tests passed\n")
+end
+
+test a_division_by_zero_ends_the_program
+  path = "/tmp/ultra_pt_division.ultra"
+  assert_eq (file_write path "fn main () effects(io)\n  println \"start\"\n  println (7 % (arg_count - 1))\n  println \"end\"\n") 0
+  out = bytes_new
+  assert_eq (_sh (fmt "run --native {path} -- a b c") out) 0
+  assert_eq out "start\n1\nend\n"
+  bytes_clear out
+  assert_eq (_sh (fmt "run --native {path} -- a") out) 1
+  assert_eq out "start\ndivision by zero at line 3\n"
+  path_remove path
+end
+
+const CERTAIN = [
+  "r = x / 0",
+  "r = x % 0",
+  "r = x / (0)",
+  "r = x / -0",
+  "r = x / NONE",
+  "x /= 0",
+  "x %= NONE",
+]
+
+test a_divisor_that_is_certainly_zero_is_an_error
+  for code in CERTAIN
+    assert_eq (_line code "trap") "line 3: division by zero"
+  end
+  assert_eq (_error "const A = 7 / 0\n") "line 1: division by zero in const expression"
+  assert_eq (_line "n = 0; r = x / n" "trap") "line 3: division by zero: the divisor is 0 here"
+  assert_eq (_line "if x > d; d = 0; r = x / d; end" "trap") "line 3: division by zero: the divisor is 0 here"
+  assert_eq (_line "n = 0; if x > d; n = 0; end; r = x % n" "trap") "line 3: division by zero: the divisor is 0 here"
+  assert_eq (_line "for i in 0..x; r += x / i; end" "trap") "line 3: division by zero: the divisor is 0 in the first round of the loop"
+  assert_eq (_line "i = 0; while i < x; r += x % i; i += 1; end" "trap") "line 3: division by zero: the divisor is 0 in the first round of the loop"
+end
+
+const POSSIBLE = [
+  "for i in 0..x; if i > 0; r += x / i; end; end",
+  "for i in 0..x; for j in 0..i; r += x / i; end; end",
+  "for i in 0..x; if i == 0; continue; end; r += x / i; end",
+  "for i in 1..x; r += x / i; end",
+  "i = 0; while i < x; i += 1; r += x / i; end",
+  "n = 0; if x > d; n = 3; end; r = x / n",
+  "r = x / d; if r > 2; d = 0; end",
+]
+
+test a_divisor_that_may_be_something_else_is_accepted
+  for code in POSSIBLE
+    assert_eq (_line code "trap") "accepted"
+  end
+end
+
+const PURE = ["r = x / 3", "n = 4; r = x % n", "r = divz x d", "r = x - d * divz(x, d)"]
+const TRAPS = ["r = x / d", "r = x % d", "x /= d", "if d != 0; r = x / d; end"]
+
+test only_an_unknown_divisor_needs_trap
+  for code in PURE
+    assert_eq (_line code "pure") "accepted"
+  end
+  for code in TRAPS
+    assert_eq (_line code "pure") "line 2: effect contract violated in f: declared effects(pure), operation requires effects(trap) (use effects(trap))"
+  end
+end
+
+test divz_gives_zero
+  _same 12 4; _same 0 0
+  u:UltraEnv = ultra_new
+  src = "fn quot (x:i64, d:i64) effects(pure)\n  return divz x d\n"
+  assert_eq (ultra_compile u src.ptr src.len) 1
+  assert_eq (ultra_call2 u "quot" 4 17 5) 3
+  assert_eq (ultra_call2 u "quot" 4 17 0) 0
+  assert_eq u.err_buf.len 0
+  assert_eq (divz 17 (arg_count & 0)) 0
+end
+
+fn _kernel (value:str) -> str effects(alloc,trap)
+  return _error (fmt "kernel fn split (y:i32[], x:i32[]) effects(write)\n  i = gpu_global_id_x\n  y[i] = {value}\nend\n")
+
+test a_kernel_cannot_stop
+  assert_eq (_kernel "x[i] / 10 + x[i] % 7") "accepted"
+  assert_eq (_kernel "divz(x[i], y[i])") "accepted"
+  assert_eq (_kernel "x[i] / y[i]") "line 3: a kernel cannot stop when the divisor is 0: use divz(a, b), which gives 0"
+  assert_eq (_kernel "x[i] % y[i]") "line 3: a kernel cannot stop when the divisor is 0: use a - b * divz(a, b)"
+end
+
+// How many tests for a divisor 0 are left in a function with these lines.
+fn _tests_left (code:str) effects(alloc,trap)
+  u:UltraEnv = ultra_new
+  src = fmt "fn f (x:i64, d:i64) effects(io)\n  r = 0; {code}\n  return r\n"
+  if (ultra_compile u src.ptr src.len) == 0; return -1; end
+  code:vec = u.code; starts:vec = u.fn_pc; ends:vec = u.fn_end_pc
+  tail = ends[0] - 28
+  if tail < starts[0] || code[tail + 20] != 45 || code[tail + 22] != 63; return 0; end
+  n = 0
+  for i in (starts[0] >> 2)..(tail >> 2)
+    if code[4 * i] == 27 && code[4 * i + 2] >= tail - 4; n += 1; end
+  end
+  return n
+
+const PROVED = [
+  "if d == 0; return 0; end; r = x / d + x % d",
+  "if !d; return 0; end; r = x / d",
+  "if d > 0; r = x % d; end",
+  "if 0 < d; r = x % d; end",
+  "if d < 0; r = x % d; end",
+  "if d > 3; r = x % d; end",
+  "if x != 0 && d != 0; r = x / d + d / x; end",
+  "if x == 0 || d == 0; return 0; end; r = x / d + d / x",
+  "while d != 0; r = x % d; x = d; d = r; end",
+  "assert d != 0; r = x / d",
+  "n = 10; r = x / n",
+  "if d == 0; d = 7; end; r = x / d",
+  "p = 2; while p * p <= x; if x % p == 0; r += p; end; p += 1; end",
+  "n = 0; while x > 0; x -= d; n += 1; r += x / n; end",
+  "for i in 0..x; r += x / (i + 2); end",
+]
+const TESTED = [
+  "r = x / d",
+  "r = x / d + x % d",
+  "if x != 0; r = x / d; end",
+  "if d != 0; d -= 1; r = x / d; end",
+  "if d > -3; r = x / d; end",
+  "if d != 3; r = x / d; end",
+  "if x > 0 || d != 0; r = x / d; end",
+  "n = 0; if x > 3; n += 1; end; r = x / n",
+  "n = 1; while x > 0; x -= 1; r += x / n; n = x; end",
+  "n = 2; while n > -9; r += x / n; n -= 1; end",
+  "n = 5; if x > 0; n = d; end; r = x / n",
+]
+
+test only_a_divisor_that_may_be_zero_is_tested
+  for code in PROVED
+    if (_tests_left code) != 0; println code; end
+    assert_eq (_tests_left code) 0
+  end
+  for code in TESTED
+    if (_tests_left code) != 1; println code; end
+    assert_eq (_tests_left code) 1
+  end
+end
+
+test a_test_that_always_fails_stays
+  u:UltraEnv = ultra_new
+  src = "fn f (z:i64) effects(trap)\n  x = 2\n  return z + z / (x - 2)\n"
+  assert_eq (ultra_compile u src.ptr src.len) 1
+  assert_eq (ultra_call1 u "f" 1 7) 0
+  assert_eq u.err_buf "division by zero at line 3"
+  path = "/tmp/ultra_pt_always_zero.ultra"
+  assert_eq (file_write path (fmt "{src}\nfn main () effects(io)\n  println (f arg_count)\n")) 0
+  out = bytes_new
+  assert_eq (_sh (fmt "run --native {path}") out) 1
+  path_remove path
+  assert_eq out "division by zero at line 3\n"
+end
