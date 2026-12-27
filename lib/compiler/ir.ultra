@@ -5,6 +5,7 @@
 use crypto/blake3
 use ./float_lit
 use ./reclaim
+use std/quotes
 use std/removed_words
 
 struct UltraEnv
@@ -1730,6 +1731,27 @@ fn __u_cut_type_params (c:__UComp) effects(read,write,alloc)
   c.tcnt = i + n
   return 1
 
+// Reports the text at s, which does not end in its line.
+fn __u_err_open_text (c:__UComp, p:ptr u8, n, s) effects(read,write,alloc)
+  k = s + 1
+  while k < n && p[k] != '"'; k += if p[k] == '\\' then 2 else 1 end; end
+  if k >= n; return __u_fail c "unterminated string literal"; end
+  // It would end without its holes, so one of them is open.
+  k = s + 1
+  e = k
+  while e <= n
+    k = quoted_run_end p n e
+    e = if k < n then (quoted_hole_end p n k) else n + 1 end
+  end
+  while k < n && p[k] != '"'
+    if p[k] == '\\'; return __u_err_hole_backslash c; end
+    k += 1
+  end
+  return __u_fail c "unclosed '{' in this text: it starts a hole for a value, the character itself is written '{{'"
+
+fn __u_err_hole_backslash (c:__UComp) effects(read,write,alloc)
+  return __u_fail c "a backslash in a hole: write its texts with plain quotes, as in \"{m[\"key\"]}\"; the character '{' itself is written '{{'"
+
 fn __u_tokenize (c:__UComp, p, n) effects(read,write,alloc)
   if c.hdr_params.len != 0; vec_clear c.hdr_params; end
   _p_u8 = ptr_cast(u8, p)
@@ -1907,27 +1929,15 @@ fn __u_tokenize (c:__UComp, p, n) effects(read,write,alloc)
     end
     if ch == '"'
       s = i
-      i += 1
-      closed = 0
-      while i < n
-        sc = _p_u8[i]
-        if sc == '"'
-          i += 1
-          closed = 1
-          break
-        end
-        if sc == '\\' && i + 1 < n
-          i += 2
-          continue
-        end
-        i += 1
-      end
-      if closed == 0
-        __u_err c "unterminated string literal" 27
+      i = quoted_end _p_u8 n s
+      if i > n
+        __u_err_open_text c _p_u8 n s
         return 0
       end
       sid = -1
-      if c.intern_strs != 0
+      if (quoted_has_holes _p_u8 s) != 0
+        // __u_parse_template reads it from the source.
+      elif c.intern_strs != 0
         sd:bytes = c.str_data
         so:vec = c.str_off
         slv:vec = c.str_len
@@ -2412,7 +2422,7 @@ fn __u_habit_hint (c:__UComp, ti, out:bytes) effects(read,write,alloc)
   elif (__u_tok_eq c ti "?" 1) != 0; bytes_push out " (use if c then a else b end)"
   elif (__u_tok_eq c ti "->" 2) != 0; bytes_push out " (match arms use =>)"
   elif ti > 0 && (__u_tok_kind c (ti - 1)) == 8 && (__u_str_open_brace c (__u_tok_val c (ti - 1))) != 0
-    bytes_push out " (a string inside {..} ends the literal: assign it to a variable first)"
+    bytes_push out " (a text with {holes} needs fmt before it: fmt \"{m[\"key\"]}\")"
   end
   return 0
 
@@ -5017,19 +5027,12 @@ fn __u_intern_str (c:__UComp, p, l) effects(read,write,alloc)
   return sid
 
 fn __u_emit_bytes_push_lit (c:__UComp, buf_s, lit:bytes) effects(read,write,alloc)
-  ll = lit.len
-  if ll <= 0; return 0; end
-  sid = __u_intern_str c (bytes_as_ptr lit) ll
+  if lit.len <= 0; return 0; end
   ps = __u_alloc_tmp c
-  __u_emit c 34 ps sid 0
+  __u_emit c 34 ps (__u_intern_str c (bytes_as_ptr lit) lit.len) 0
   ls = __u_alloc_tmp c
-  __u_emit c 1 ls ll 0
-  __u_emit c 28 0 buf_s 0
-  __u_emit c 28 1 ps 0
-  __u_emit c 28 2 ls 0
-  d = __u_alloc_tmp c
-  __u_emit c 45 d 6 3
-  return 0
+  __u_emit c 1 ls lit.len 0
+  return __u_emit_text_push c buf_s ps ls
 
 fn __u_emit_io_write_sid (c:__UComp, sid, slen) effects(read,write,alloc)
   fd_s = __u_alloc_tmp c; __u_emit c 1 fd_s 1 0
@@ -5158,283 +5161,193 @@ fn __u_compile_assert_cmp (c:__UComp, is_ne) effects(read,write,alloc,trap)
   __u_patch_jmp c jok cv.len
   return 0
 
-fn __u_parse_fmt_template (c:__UComp, sid, append_nl) effects(read,write,alloc,trap)
-  sd:bytes = c.str_data
-  so:vec = c.str_off
-  slv:vec = c.str_len
-  tlen = slv[sid]
-  tmpl = bytes_new (tlen + 1)
-  if tlen > 0
-    bytes_push tmpl ((bytes_as_ptr sd) + so[sid]) tlen
-  end
-  tp = bytes_as_ptr tmpl
-  cap = if tlen + 64 > 64 then tlen + 64 else 64 end
-  cap_s = __u_alloc_tmp c
-  __u_emit c 1 cap_s cap 0
-  buf_s = __u_alloc_tmp c
-  __u_emit c 28 0 cap_s 0
-  __u_emit c 45 buf_s 1 1
-  lit = bytes_new 64
-  i = 0
-  while i < tlen
-    ch = tp[i]
-    if ch == '{'
-      if i + 1 < tlen && (tp[i + 1]) == '{'
-        bytes_push_u8 lit '{'
-        i += 2
-        continue
+// Pushes p[i..e] to lit: the characters of a text with holes that stand for themselves.
+fn __u_push_template_run (c:__UComp, p:ptr u8, i, e, lit:bytes) effects(read,write,alloc)
+  k = i
+  while k < e
+    if p[k] == '\\'
+      k += 2
+      if p[k - 1] == 'u' && k < e && p[k] == '{'
+        while k < e && p[k] != '}'; k += 1; end
+        k += 1
       end
-      __u_emit_bytes_push_lit c buf_s lit
-      bytes_clear lit
-      i += 1
-      hs = i
-      dp = 0
-      db = 0
-      in_dq = 0
-      in_sq = 0
-      found_c = 0
-      while i < tlen
-        hc = tp[i]
-        if in_dq != 0
-          if hc == '\\' && i + 1 < tlen
-            i += 2
-            continue
-          end
-          if hc == '"'; in_dq = 0; end
-          i += 1
-          continue
-        end
-        if in_sq != 0
-          if hc == '\\' && i + 1 < tlen
-            i += 2
-            continue
-          end
-          if hc == '\''; in_sq = 0; end
-          i += 1
-          continue
-        end
-        if hc == '"'
-          in_dq = 1
-        elif hc == '\''
-          in_sq = 1
-        elif hc == '('
-          dp += 1
-        elif hc == ')'
-          if dp > 0; dp -= 1; end
-        elif hc == '['
-          db += 1
-        elif hc == ']'
-          if db > 0; db -= 1; end
-        elif hc == '}' && dp == 0 && db == 0
-          found_c = 1
-          break
-        end
-        i += 1
-      end
-      if found_c == 0
-        __u_err c "unclosed '{' in fmt string template" 35
-        return 0
-      end
-      he = i
-      i += 1
-      while hs < he
-        wc = tp[hs]
-        if wc == ' ' || wc == '\t' || wc == '\r' || wc == '\n'
-          hs += 1
-        else
-          break
-        end
-      end
-      while he > hs
-        wc = tp[he - 1]
-        if wc == ' ' || wc == '\t' || wc == '\r' || wc == '\n'
-          he -= 1
-        else
-          break
-        end
-      end
-      if hs >= he
-        __u_err c "empty '{}' interpolation in fmt string template" 47
-        return 0
-      end
-      colon_pos = -1
-      dp2 = 0
-      db2 = 0
-      dq2 = 0
-      sq2 = 0
-      j = hs
-      while j < he
-        hc = tp[j]
-        if dq2 != 0
-          if hc == '\\' && j + 1 < he; j += 2; continue; end
-          if hc == '"'; dq2 = 0; end
-          j += 1; continue
-        end
-        if sq2 != 0
-          if hc == '\\' && j + 1 < he; j += 2; continue; end
-          if hc == '\''; sq2 = 0; end
-          j += 1; continue
-        end
-        if hc == '"'; dq2 = 1
-        elif hc == '\''; sq2 = 1
-        elif hc == '('; dp2 += 1
-        elif hc == ')'; if dp2 > 0; dp2 -= 1; end
-        elif hc == '['; db2 += 1
-        elif hc == ']'; if db2 > 0; db2 -= 1; end
-        elif hc == ':' && dp2 == 0 && db2 == 0
-          colon_pos = j
-        end
-        j += 1
-      end
-      hint = 0
-      expr_end = he
-      if colon_pos >= 0
-        hs_r = colon_pos + 1
-        he_r = he
-        while hs_r < he_r && ((tp[hs_r]) == ' ' || (tp[hs_r]) == '\t')
-          hs_r += 1
-        end
-        while he_r > hs_r && ((tp[he_r - 1]) == ' ' || (tp[he_r - 1]) == '\t')
-          he_r -= 1
-        end
-        if he_r - hs_r == 1 && (tp[hs_r]) == 's'
-          hint = 1
-        elif he_r - hs_r == 1 && (tp[hs_r]) == 'i'
-          hint = 2
-        elif he_r - hs_r == 1 && (tp[hs_r]) == 'f'
-          hint = 3
-        else
-          __u_err c "unknown fmt format hint (expected :s, :i, or :f)" 48
-          return 0
-        end
-        expr_end = colon_pos
-        while expr_end > hs && ((tp[expr_end - 1]) == ' ' || (tp[expr_end - 1]) == '\t')
-          expr_end -= 1
-        end
-        if hs >= expr_end
-          __u_err c "empty expression before fmt format hint" 39
-          return 0
-        end
-      end
-      old_tb = c.tbuf; old_to = c.toff; old_tl = c.tlen
-      old_tk = c.tkind; old_tv = c.tval; old_ta = c.tadj
-      old_cnt = c.tcnt; old_pos = c.tpos
-      __u_tok_init c 32
-      fmt_eb = bytes_new (expr_end - hs)
-      bytes_push fmt_eb (tp + hs) (expr_end - hs)
-      __u_tokenize c (bytes_as_ptr fmt_eb) (expr_end - hs)
-      val_s = 0
-      val_k = 0
-      val_sid = -1
-      if c.had_err == 0
-        if c.tcnt == 0
-          __u_err c "empty expression in fmt interpolation" 37
-        else
-          c.last_var_ptr = 0; c.last_var_len = 0
-          val_s = __u_parse_expr c c.tcnt 1
-          val_k = c.last_expr_kind
-          val_sid = __u_text_sid c val_s val_k c.last_str_id
-          if c.had_err == 0 && c.tpos != c.tcnt
-            __u_err_tok c "unexpected trailing tokens in fmt expression" 44 c.tpos
-          end
-        end
-      end
-      c.tbuf = old_tb; c.toff = old_to; c.tlen = old_tl
-      c.tkind = old_tk; c.tval = old_tv; c.tadj = old_ta
-      c.tcnt = old_cnt; c.tpos = old_pos
-      if c.had_err != 0; return 0; end
-      own = __u_hook c val_k "text" 4
-      if own >= 0
-        val_s = __u_call_hook c own (__u_vals val_s val_k -1) 0
-        if c.had_err != 0; return 0; end
-        val_k = c.last_expr_kind
-        val_sid = __u_text_sid c val_s val_k c.last_str_id
-      end
-      if hint == 2
-        if (__u_err_float_int c val_k "':i' takes an integer (i64_from_f64 drops the fraction)") != 0; return 0; end
-        __u_emit c 28 0 buf_s 0
-        __u_emit c 28 1 val_s 0
-        _dp = __u_alloc_tmp c; __u_emit c 45 _dp 8 2
-      elif hint == 3 || (hint == 0 && (val_k == 17 || val_k == 21))
-        fval_s = val_s
-        if hint == 3 && (__u_lit_to_float c val_s val_k 17) == 0 && (__u_is_float_kind val_k) == 0
-          __u_err c "':f' takes a float: convert the value with f64_from_i64 or f64_from_bits" 72
-          return 0
-        end
-        if val_k == 21
-          fval_s = __u_alloc_tmp c
-          __u_emit c 94 fval_s val_s 0
-        end
-        ffid = map_get_i64 c.fn_map "__u_rt_fmt_f64" 14 -1
-        if ffid < 0
-          __u_err c "internal error: missing __u_rt_fmt_f64 helper" 45
-          return 0
-        end
-        __u_emit c 28 0 buf_s 0
-        __u_emit c 28 1 fval_s 0
-        _dp = __u_alloc_tmp c; __u_emit c 29 _dp ffid 2
-      elif hint == 1 || val_k == 1 || val_sid != -1
-        if val_sid >= 0
-          slv_i:vec = c.str_len
-          ls_i = __u_alloc_tmp c; __u_emit c 1 ls_i slv_i[val_sid] 0
-          __u_emit c 28 0 buf_s 0
-          __u_emit c 28 1 val_s 0
-          __u_emit c 28 2 ls_i 0
-          _dp = __u_alloc_tmp c; __u_emit c 45 _dp 6 3
-        elif val_sid <= -1000
-          ls_i = 0 - (val_sid + 1000)
-          __u_emit c 28 0 buf_s 0
-          __u_emit c 28 1 val_s 0
-          __u_emit c 28 2 ls_i 0
-          _dp = __u_alloc_tmp c; __u_emit c 45 _dp 6 3
-        else
-          // Only a bytes handle is left; anything else would read its length from other memory.
-          if (__u_err_untyped c val_s val_k -1 c.last_var_ptr c.last_var_len ":str or :bytes") != 0; return 0; end
-          if val_k != 0 && val_k != 1 && val_k != 2 && (__u_vec_elem_width c val_k) != 1
-            em = bytes_new 64
-            bytes_push em "':s' expects text, got "
-            __u_append_kind_name c em val_k
-            __u_err_bytes c em
-            return 0
-          end
-          ps_i = __u_alloc_tmp c
-          __u_emit c 28 0 val_s 0
-          __u_emit c 45 ps_i 3 1
-          ls_i = __u_alloc_tmp c
-          __u_emit c 28 0 val_s 0
-          __u_emit c 45 ls_i 2 1
-          __u_emit c 28 0 buf_s 0
-          __u_emit c 28 1 ps_i 0
-          __u_emit c 28 2 ls_i 0
-          _dp = __u_alloc_tmp c; __u_emit c 45 _dp 6 3
-        end
-      else
-        if (__u_err_print_object c val_k) != 0; return 0; end
-        __u_note_number c val_s
-        __u_emit c 28 0 buf_s 0
-        __u_emit c 28 1 val_s 0
-        _dp = __u_alloc_tmp c; __u_emit c 45 _dp 8 2
-      end
-    elif ch == '}'
-      if i + 1 < tlen && (tp[i + 1]) == '}'
-        bytes_push_u8 lit '}'
-        i += 2
-        continue
-      end
-      __u_err c "unmatched '}' in fmt string template (use '}}' for literal '}')" 63
-      return 0
+    elif p[k] == '{' || p[k] == '}'
+      // One of the two braces stays.
+      if k + 1 >= e || p[k + 1] != p[k]; return __u_fail c "unmatched '}' in this text (the character itself is written '}}')"; end
+      if (__u_decode_str_inner c p i (k + 1) lit) == 0; return 0; end
+      k += 2
+      i = k
     else
-      bytes_push_u8 lit ch
-      i += 1
+      k += 1
     end
   end
-  if append_nl != 0
-    bytes_push_u8 lit 10
+  if i < e; __u_decode_str_inner c p i e lit; end
+  return 0
+
+// Reads the text at token t, which follows `fmt`, `print` or `println`. Returns the slot of a new buffer with everything
+// up to the last hole, or -1 for a text without holes. The rest of the text is left in lit.
+fn __u_parse_template (c:__UComp, t, lit:bytes) effects(read,write,alloc,trap)
+  p = ptr_cast(u8, c.toff[t] + 1)
+  n = c.tlen[t] - 2
+  buf_s = -1
+  i = 0
+  while i < n
+    hs = quoted_run_end p n i
+    __u_push_template_run c p i hs lit
+    if c.had_err != 0 || hs >= n; return buf_s; end
+    i = quoted_hole_end p n hs
+    if buf_s < 0; buf_s = __u_emit_text_buf c (n + 64); end
+    __u_emit_bytes_push_lit c buf_s lit
+    bytes_clear lit
+    __u_parse_hole c buf_s p (hs + 1) (i - 1)
+    if c.had_err != 0; return buf_s; end
   end
+  return buf_s
+
+// `fmt "…"` with its text at token t.
+fn __u_parse_fmt (c:__UComp, t) effects(read,write,alloc,trap)
+  lit = bytes_new 64
+  buf_s = __u_parse_template c t lit
+  if c.had_err != 0; return 0; end
+  if buf_s < 0; buf_s = __u_emit_text_buf c (lit.len + 64); end
   __u_emit_bytes_push_lit c buf_s lit
   c.last_expr_kind = 1
   c.last_str_id = -1
   return buf_s
+
+// A new buffer with room for n bytes.
+fn __u_emit_text_buf (c:__UComp, n) effects(read,write,alloc)
+  ns = __u_alloc_tmp c
+  __u_emit c 1 ns n 0
+  __u_emit c 28 0 ns 0
+  buf_s = __u_alloc_tmp c
+  __u_emit c 45 buf_s 1 1
+  return buf_s
+
+// Pushes the text with its address in ps and its length in ls to the buffer buf_s.
+fn __u_emit_text_push (c:__UComp, buf_s, ps, ls) effects(read,write,alloc)
+  __u_emit c 28 0 buf_s 0
+  __u_emit c 28 1 ps 0
+  __u_emit c 28 2 ls 0
+  __u_emit c 45 (__u_alloc_tmp c) 6 3
+  return 0
+
+// Pushes the value of the hole p[hs..he] to the buffer buf_s.
+fn __u_parse_hole (c:__UComp, buf_s, p:ptr u8, hs, he) effects(read,write,alloc,trap)
+  while hs < he && (p[hs] == ' ' || p[hs] == '\t'); hs += 1; end
+  while he > hs && (p[he - 1] == ' ' || p[he - 1] == '\t'); he -= 1; end
+  if hs >= he; return __u_fail c "empty '{}' in this text ('{{' and '}}' are the characters themselves)"; end
+  colon = -1
+  d = 0
+  i = hs
+  while i < he
+    ch = p[i]
+    if ch == '"' || ch == '\''
+      i = quoted_end p he i
+      continue
+    end
+    if ch == '\\'; return __u_err_hole_backslash c; end
+    if ch == '(' || ch == '['; d += 1
+    elif ch == ')' || ch == ']'; d -= 1
+    elif ch == ':' && d == 0; colon = i
+    end
+    i += 1
+  end
+  hint = 0
+  if colon >= 0
+    i = colon + 1
+    while i < he - 1 && (p[i] == ' ' || p[i] == '\t'); i += 1; end
+    if i == he - 1; hint = if p[i] == 's' then 1 elif p[i] == 'i' then 2 elif p[i] == 'f' then 3 else 0 end; end
+    if hint == 0; return __u_fail c "unknown fmt format hint (expected :s, :i, or :f)"; end
+    he = colon
+    while he > hs && (p[he - 1] == ' ' || p[he - 1] == '\t'); he -= 1; end
+    if hs >= he; return __u_fail c "empty expression before fmt format hint"; end
+  end
+  old_tb = c.tbuf; old_to = c.toff; old_tl = c.tlen
+  old_tk = c.tkind; old_tv = c.tval; old_ta = c.tadj
+  old_cnt = c.tcnt; old_pos = c.tpos
+  __u_tok_init c 32
+  __u_tokenize c (p + hs) (he - hs)
+  val_s = 0
+  val_k = 0
+  val_sid = -1
+  if c.had_err == 0
+    if c.tcnt == 0
+      __u_err c "empty expression in fmt interpolation" 37
+    else
+      c.last_var_ptr = 0; c.last_var_len = 0
+      val_s = __u_parse_expr c c.tcnt 1
+      val_k = c.last_expr_kind
+      val_sid = __u_text_sid c val_s val_k c.last_str_id
+      if c.had_err == 0 && c.tpos != c.tcnt
+        __u_err_tok c "unexpected trailing tokens in fmt expression" 44 c.tpos
+      end
+    end
+  end
+  c.tbuf = old_tb; c.toff = old_to; c.tlen = old_tl
+  c.tkind = old_tk; c.tval = old_tv; c.tadj = old_ta
+  c.tcnt = old_cnt; c.tpos = old_pos
+  if c.had_err != 0; return 0; end
+  own = __u_hook c val_k "text" 4
+  if own >= 0
+    val_s = __u_call_hook c own (__u_vals val_s val_k -1) 0
+    if c.had_err != 0; return 0; end
+    val_k = c.last_expr_kind
+    val_sid = __u_text_sid c val_s val_k c.last_str_id
+  end
+  if hint == 3 || (hint == 0 && (val_k == 17 || val_k == 21))
+    if hint == 3 && (__u_lit_to_float c val_s val_k 17) == 0 && (__u_is_float_kind val_k) == 0
+      __u_err c "':f' takes a float: convert the value with f64_from_i64 or f64_from_bits" 72
+      return 0
+    end
+    if val_k == 21
+      fs = __u_alloc_tmp c
+      __u_emit c 94 fs val_s 0
+      val_s = fs
+    end
+    ffid = map_get_i64 c.fn_map "__u_rt_fmt_f64" 14 -1
+    if ffid < 0
+      __u_err c "internal error: missing __u_rt_fmt_f64 helper" 45
+      return 0
+    end
+    __u_emit c 28 0 buf_s 0
+    __u_emit c 28 1 val_s 0
+    __u_emit c 29 (__u_alloc_tmp c) ffid 2
+    return 0
+  end
+  if hint != 2 && (hint == 1 || val_k == 1 || val_sid != -1)
+    if val_sid <= -1000; return __u_emit_text_push c buf_s val_s (0 - (val_sid + 1000)); end
+    ls = __u_alloc_tmp c
+    if val_sid >= 0
+      __u_emit c 1 ls (vec_get c.str_len val_sid) 0
+      return __u_emit_text_push c buf_s val_s ls
+    end
+    // Only a bytes handle is left; anything else would read its length from other memory.
+    if (__u_err_untyped c val_s val_k -1 c.last_var_ptr c.last_var_len ":str or :bytes") != 0; return 0; end
+    if val_k != 0 && val_k != 1 && val_k != 2 && (__u_vec_elem_width c val_k) != 1
+      em = bytes_new 64
+      bytes_push em "':s' expects text, got "
+      __u_append_kind_name c em val_k
+      __u_err_bytes c em
+      return 0
+    end
+    ps = __u_alloc_tmp c
+    __u_emit c 28 0 val_s 0
+    __u_emit c 45 ps 3 1
+    __u_emit c 28 0 val_s 0
+    __u_emit c 45 ls 2 1
+    return __u_emit_text_push c buf_s ps ls
+  end
+  if hint == 2
+    if (__u_err_float_int c val_k "':i' takes an integer (i64_from_f64 drops the fraction)") != 0; return 0; end
+  else
+    if (__u_err_print_object c val_k) != 0; return 0; end
+    __u_note_number c val_s
+  end
+  __u_emit c 28 0 buf_s 0
+  __u_emit c 28 1 val_s 0
+  __u_emit c 45 (__u_alloc_tmp c) 8 2
+  return 0
 
 fn __u_field_off (c:__UComp, sid, fp, fl) effects(read,write,alloc)
   fk = bytes_new 32
@@ -8080,7 +7993,17 @@ fn __u_parse_atom_body (c:__UComp, end_pos, expression_head, inline_stop) effect
   if k == 8
     sid = __u_tok_val c pos
     c.tpos = pos + 1
-    if c.in_fmt_callee == 0 && c.loc_map != 0 && (__u_forgot_fmt c ((bytes_as_ptr c.str_data) + (vec_get c.str_off sid)) (vec_get c.str_len sid)) != 0; return 0; end
+    if sid < 0
+      // The text after `print` starts a longer expression, as in `println "{a}{b}".len`.
+      lit = bytes_new 64
+      buf_s = __u_parse_template c pos lit
+      if c.had_err != 0; return 0; end
+      if buf_s >= 0
+        __u_emit_bytes_push_lit c buf_s lit
+        return __u_apply_postfix c buf_s 1 -1 end_pos 1
+      end
+      sid = __u_intern_str c (bytes_as_ptr lit) lit.len
+    elif c.in_fmt_callee == 0 && c.loc_map != 0 && (__u_forgot_fmt c ((bytes_as_ptr c.str_data) + (vec_get c.str_off sid)) (vec_get c.str_len sid)) != 0; return 0; end
     dst = __u_alloc_tmp c
     __u_emit c 34 dst sid 0
     return __u_apply_postfix c dst 0 sid end_pos 1
@@ -8702,10 +8625,16 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
     if (__u_tok_eq c pos "pcall" 5) != 0 && (map_has c.loc_map np nl) == 0
       return __u_parse_psend_or_pcall c end_pos 1
     end
-    if (__u_tok_eq c pos "fmt" 3) != 0 && (map_has c.loc_map np nl) == 0 && pos + 1 < end_pos && (__u_tok_kind c (pos + 1)) == 8
-      fsid = __u_tok_val c (pos + 1)
-      c.tpos = pos + 2
-      return __u_parse_fmt_template c fsid 0
+    if (__u_tok_eq c pos "fmt" 3) != 0 && (map_has c.loc_map np nl) == 0 && pos + 1 < end_pos
+      if (__u_tok_kind c (pos + 1)) == 8
+        c.tpos = pos + 2
+        return __u_parse_fmt c (pos + 1)
+      end
+      // fmt("…")
+      if pos + 3 < end_pos && (__u_is_call_paren c (pos + 1) end_pos) != 0 && (__u_tok_kind c (pos + 2)) == 8 && (__u_tok_kind c (pos + 3)) == 4
+        c.tpos = pos + 4
+        return __u_parse_fmt c (pos + 2)
+      end
     end
     if (__u_tok_eq c pos "fiber_new" 9) != 0 && (map_has c.loc_map np nl) == 0
       c.tpos = pos + 1
@@ -15669,35 +15598,16 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
       return 0
     end
     if c.tcnt == 2 && (__u_tok_kind c 1) == 8
-      sid = __u_tok_val c 1
-      sd:bytes = c.str_data
-      so:vec = c.str_off
-      slv:vec = c.str_len
-      tp = (bytes_as_ptr sd) + so[sid]
-      tl = slv[sid]
-      has_br = 0
-      for ti in 0..tl
-        ch = ptr_cast(u8, tp)[ti]
-        if ch == '{' || ch == '}'
-          has_br = 1
-          break
-        end
-      end
-      if has_br == 0
-        if is_nl != 0
-          out_s = bytes_new (tl + 1)
-          if tl > 0; bytes_push out_s tp tl; end
-          bytes_push_u8 out_s 10
-          nsid = __u_intern_str c (bytes_as_ptr out_s) out_s.len
-          __u_emit_io_write_sid c nsid out_s.len
-        else
-          __u_emit_io_write_sid c sid tl
-        end
-        return 0
-      end
-      fb = __u_parse_fmt_template c sid is_nl
+      lit = bytes_new 64
+      fb = __u_parse_template c 1 lit
       if c.had_err != 0; return 0; end
-      __u_emit_io_write_bytes c fb
+      if is_nl != 0; bytes_push_u8 lit 10; end
+      if fb >= 0
+        __u_emit_bytes_push_lit c fb lit
+        __u_emit_io_write_bytes c fb
+      else
+        __u_emit_io_write_sid c (__u_intern_str c (bytes_as_ptr lit) lit.len) lit.len
+      end
       return 0
     end
     c.tpos = 1
@@ -17212,30 +17122,22 @@ fn __u_ct_block_delta (c:__UComp) effects(read)
   return d
 
 fn __u_find_semi (lp, ll) effects(read)
-  _lp_u8 = ptr_cast(u8, lp)
+  p = ptr_cast(u8, lp)
   if ll <= 0 || (mem_find_u8 lp ll ';') < 0
     return ll
   end
   i = 0
-  in_sq = 0
-  in_dq = 0
   bd = 0
   while i < ll
-    ch = _lp_u8[i]
-    if in_sq != 0
-      if ch == '\\' && i + 1 < ll; i += 2; continue; end
-      if ch == '\''; in_sq = 0; end
-    elif in_dq != 0
-      if ch == '\\' && i + 1 < ll; i += 2; continue; end
-      if ch == '"'; in_dq = 0; end
-    else
-      if ch == '\''; in_sq = 1
-      elif ch == '"'; in_dq = 1
-      elif ch == '/' && i + 1 < ll && (_lp_u8[i + 1]) == '/'; return ll
-      elif ch == '['; bd += 1
-      elif ch == ']' && bd > 0; bd -= 1
-      elif ch == ';' && bd == 0; return i
-      end
+    ch = p[i]
+    if ch == '"' || ch == '\''
+      i = quoted_end p ll i
+      continue
+    end
+    if ch == ';' && bd == 0; return i
+    elif ch == '/' && i + 1 < ll && p[i + 1] == '/'; return ll
+    elif ch == '['; bd += 1
+    elif ch == ']' && bd > 0; bd -= 1
     end
     i += 1
   end
@@ -17276,53 +17178,35 @@ fn __u_try_defer_seg (c:__UComp, sp, sl, ln) effects(read,write,alloc)
   return 1
 
 fn __u_compile_src_line (c:__UComp, lp, ll, ln) effects(read,write,alloc,trap)
-  _lp_u8 = ptr_cast(u8, lp)
+  p = ptr_cast(u8, lp)
   c.cur_line = ln
   eff_l = ll
   ci = 0
-  in_sq = 0
-  in_dq = 0
   while ci < ll
-    cch = _lp_u8[ci]
-    if in_sq != 0
-      if cch == '\\' && ci + 1 < ll; ci += 2; continue; end
-      if cch == '\''; in_sq = 0; end
-    elif in_dq != 0
-      if cch == '\\' && ci + 1 < ll; ci += 2; continue; end
-      if cch == '"'; in_dq = 0; end
-    else
-      if cch == '\''; in_sq = 1
-      elif cch == '"'; in_dq = 1
-      elif cch == '#'
-        __u_err c "deprecated `#` comment was removed; use `//`" 44
-        return 0
-      elif cch == '/' && ci + 1 < ll && (_lp_u8[ci + 1]) == '/'
-        eff_l = ci
-        break
-      end
+    ch = p[ci]
+    if ch == '"' || ch == '\''
+      ci = quoted_end p ll ci
+      continue
+    end
+    if ch == '#'
+      __u_err c "deprecated `#` comment was removed; use `//`" 44
+      return 0
+    end
+    if ch == '/' && ci + 1 < ll && p[ci + 1] == '/'
+      eff_l = ci
+      break
     end
     ci += 1
   end
   c.intern_strs = 1
   seg_s = 0
   si = 0
-  in_sq = 0
-  in_dq = 0
   while si <= eff_l
-    is_sep = if si == eff_l then 1 else 0 end
-    if is_sep == 0
-      sch = _lp_u8[si]
-      if in_sq != 0
-        if sch == '\\' && si + 1 < eff_l; si += 2; continue; end
-        if sch == '\''; in_sq = 0; end
-      elif in_dq != 0
-        if sch == '\\' && si + 1 < eff_l; si += 2; continue; end
-        if sch == '"'; in_dq = 0; end
-      else
-        if sch == '\''; in_sq = 1; end
-        if sch == '"'; in_dq = 1; end
-        if sch == ';'; is_sep = 1; end
-      end
+    is_sep = if si == eff_l || p[si] == ';' then 1 else 0 end
+    if is_sep == 0 && (p[si] == '"' || p[si] == '\'')
+      si = quoted_end p eff_l si
+      if si > eff_l; si = eff_l; end
+      continue
     end
     if is_sep != 0
       seg_l = si - seg_s
@@ -17900,22 +17784,7 @@ fn __u_src_has_ident_at (p, l, sp, sl, at) effects(read)
     if pos < l && (__u_is_alnum (_p_u8[pos])) != 0; continue; end
     ls = abs
     while ls > 0 && (_p_u8[ls - 1]) != '\n'; ls -= 1; end
-    q = 0
-    in_cmt = 0
-    j = ls
-    while j < abs
-      b = _p_u8[j]
-      if q != 0
-        if b == '\\' && j + 1 < abs; j += 2; continue; end
-        if b == q; q = 0; end
-      else
-        if b == '"' || b == '\''; q = b
-        elif b == '/' && j + 1 < abs && (_p_u8[j + 1]) == '/'; in_cmt = 1; break
-        end
-      end
-      j += 1
-    end
-    if q == 0 && in_cmt == 0; return 1; end
+    if (quoted_is_code _p_u8 ls abs) != 0; return 1; end
   end
   return 0
 
@@ -17961,36 +17830,6 @@ fn __u_src_scan_rt_flags (p, l) effects(read)
   end
   if (__u_src_has_ident p l "vec_sort" 8) != 0 && (__u_src_has_ident_at p l "__u_rt_sort" 11 2) == 0; flags = flags | 128; end
   return flags
-
-fn __u_src_uses_ident (p, l, np, nl) effects(read)
-  _p_u8 = ptr_cast(u8, p)
-  if p == 0 || l < nl || nl <= 0; return 0; end
-  pos = 0
-  while pos + nl <= l
-    rel = mem_find (p + pos) (l - pos) np nl
-    if rel < 0; return 0; end
-    cand = pos + rel
-    while pos < cand
-      ch = _p_u8[pos]
-      pos += 1
-      if ch == '"' || ch == '\''
-        while pos < l
-          b = _p_u8[pos]
-          pos += 1
-          if b == ch || b == '\n'; break; end
-          if b == '\\' && pos < l; pos += 1; end
-        end
-      elif ch == '/' && pos < l && (_p_u8[pos]) == '/'
-        while pos < l && (_p_u8[pos]) != '\n'; pos += 1; end
-      end
-    end
-    if pos > cand; continue; end
-    pos = cand + nl
-    if cand > 0 && (__u_is_alnum (_p_u8[cand - 1])) != 0; continue; end
-    if pos < l && (__u_is_alnum (_p_u8[pos])) != 0; continue; end
-    return 1
-  end
-  return 0
 
 // A merge sort that keeps equal elements in order. It works on copies, so nothing that the order
 // function does to the vec can harm it.
@@ -19968,26 +19807,16 @@ fn __u_find_effects_tok (c:__UComp, rp) effects(read)
   return c.tcnt
 
 // Where the comment that ends a line starts, or the length of the line.
-fn __u_comment_start (p, l) effects(read)
-  _p_u8 = ptr_cast(u8, p)
+fn __u_comment_start (lp, l) effects(read)
+  p = ptr_cast(u8, lp)
   i = 0
-  in_sq = 0
-  in_dq = 0
   while i < l
-    ch = _p_u8[i]
-    if in_sq != 0
-      if ch == '\\' && i + 1 < l; i += 2; continue; end
-      if ch == '\''; in_sq = 0; end
-    elif in_dq != 0
-      if ch == '\\' && i + 1 < l; i += 2; continue; end
-      if ch == '"'; in_dq = 0; end
-    else
-      if ch == '\''; in_sq = 1; end
-      if ch == '"'; in_dq = 1; end
-      if ch == '/' && i + 1 < l && (_p_u8[i + 1]) == '/'
-        return i
-      end
+    ch = p[i]
+    if ch == '"' || ch == '\''
+      i = quoted_end p l i
+      continue
     end
+    if ch == '/' && i + 1 < l && p[i + 1] == '/'; return i; end
     i += 1
   end
   return l
@@ -22562,46 +22391,17 @@ fn __u_compile_bodies (c:__UComp, src_p, src_l, observed, only) -> __UComp effec
       vec_push ct_lens semi_p2
       vec_push ct_lns ln
       if semi_p2 < ll
-        ct_eff = ll
-        ct_ci = semi_p2 + 1
-        ct_sq = 0; ct_dq = 0
-        while ct_ci < ll
-          ct_ch = ptr_cast(u8, lp)[ct_ci]
-          if ct_sq != 0
-            if ct_ch == '\\' && ct_ci + 1 < ll; ct_ci += 2; continue; end
-            if ct_ch == '\''; ct_sq = 0; end
-          elif ct_dq != 0
-            if ct_ch == '\\' && ct_ci + 1 < ll; ct_ci += 2; continue; end
-            if ct_ch == '"'; ct_dq = 0; end
-          else
-            if ct_ch == '\''; ct_sq = 1
-            elif ct_ch == '"'; ct_dq = 1
-            elif ct_ch == '/' && ct_ci + 1 < ll && (ptr_cast(u8, lp)[ct_ci + 1]) == '/'; ct_eff = ct_ci; break
-            end
-          end
-          ct_ci += 1
-        end
+        ct_eff = __u_comment_start lp ll
         ct_ss = semi_p2 + 1
         ct_si = semi_p2 + 1
-        ct_sq = 0; ct_dq = 0
         while ct_si <= ct_eff
-          ct_sep = if ct_si == ct_eff then 1 else 0 end
-          if ct_sep == 0
-            ct_ch = ptr_cast(u8, lp)[ct_si]
-            if ct_sq != 0
-              if ct_ch == '\\' && ct_si + 1 < ct_eff; ct_si += 2; continue; end
-              if ct_ch == '\''; ct_sq = 0; end
-            elif ct_dq != 0
-              if ct_ch == '\\' && ct_si + 1 < ct_eff; ct_si += 2; continue; end
-              if ct_ch == '"'; ct_dq = 0; end
-            else
-              if ct_ch == '\''; ct_sq = 1
-              elif ct_ch == '"'; ct_dq = 1
-              elif ct_ch == ';'; ct_sep = 1
-              end
-            end
+          ct_ch = if ct_si == ct_eff then ';' else ptr_cast(u8, lp)[ct_si] end
+          if ct_ch == '"' || ct_ch == '\''
+            ct_si = quoted_end (ptr_cast(u8, lp)) ct_eff ct_si
+            if ct_si > ct_eff; ct_si = ct_eff; end
+            continue
           end
-          if ct_sep != 0
+          if ct_ch == ';'
             ct_sl = ct_si - ct_ss
             if ct_sl > 0
               c.intern_strs = 0
@@ -22630,8 +22430,6 @@ fn __u_compile_bodies (c:__UComp, src_p, src_l, observed, only) -> __UComp effec
     c.intern_strs = 1
     seg_s = inline_seg_start
     si = inline_seg_start
-    in_sq = 0
-    in_dq = 0
     while si <= ll
       is_sep = 0
       is_end_ln = 0
@@ -22640,23 +22438,17 @@ fn __u_compile_bodies (c:__UComp, src_p, src_l, observed, only) -> __UComp effec
         is_end_ln = 1
       else
         sch = ptr_cast(u8, lp)[si]
-        if in_sq != 0
-          if sch == '\\' && si + 1 < ll; si += 2; continue; end
-          if sch == '\''; in_sq = 0; end
-        elif in_dq != 0
-          if sch == '\\' && si + 1 < ll; si += 2; continue; end
-          if sch == '"'; in_dq = 0; end
-        else
-          if sch == '\''; in_sq = 1
-          elif sch == '"'; in_dq = 1
-          elif sch == ';'; is_sep = 1
-          elif sch == '#'
-            __u_err c "deprecated `#` comment was removed; use `//`" 44
-            return c
-          elif sch == '/' && si + 1 < ll && (ptr_cast(u8, lp)[si + 1]) == '/'
-            is_sep = 1
-            is_end_ln = 1
-          end
+        if sch == '"' || sch == '\''
+          si = quoted_end (ptr_cast(u8, lp)) ll si
+          if si > ll; si = ll; end
+          continue
+        elif sch == ';'; is_sep = 1
+        elif sch == '#'
+          __u_err c "deprecated `#` comment was removed; use `//`" 44
+          return c
+        elif sch == '/' && si + 1 < ll && (ptr_cast(u8, lp)[si + 1]) == '/'
+          is_sep = 1
+          is_end_ln = 1
         end
       end
       if is_sep != 0
@@ -26979,11 +26771,11 @@ test runtime_dependency_scan_ignores_quoted_source
   bytes_push src "  x = \"escaped \\\" io __ure_compile (p,l)\"\n"
   bytes_push src "  ch = '\"' // mem_decompress\n"
   bytes_push src "  my_mem_decompress = 0 // mem_decompress\n"
-  assert_eq (__u_src_uses_ident (bytes_as_ptr src) src.len "__uz_compress" 13) 0
-  assert_eq (__u_src_uses_ident (bytes_as_ptr src) src.len "__ure_compile" 13) 0
-  assert_eq (__u_src_uses_ident (bytes_as_ptr src) src.len "mem_decompress" 14) 0
+  assert_eq (__u_src_has_ident (bytes_as_ptr src) src.len "__uz_compress" 13) 0
+  assert_eq (__u_src_has_ident (bytes_as_ptr src) src.len "__ure_compile" 13) 0
+  assert_eq (__u_src_has_ident (bytes_as_ptr src) src.len "mem_decompress" 14) 0
   bytes_push src "  ch = '\"'; mem_decompress data 2\n"
-  assert_eq (__u_src_uses_ident (bytes_as_ptr src) src.len "mem_decompress" 14) 1
+  assert_eq (__u_src_has_ident (bytes_as_ptr src) src.len "mem_decompress" 14) 1
 end
 
 test rollback_restores_register_order_and_keeps_live_writes
