@@ -20518,18 +20518,19 @@ end
 
 // rights: 1 shared, 2 exclusive, 3 exclusive with growth. A result
 // carrying a loan is tracked separately from its source.
-fn __u_check_loan (c:__UComp, f, aliases:i64[], key, rights, start, returns, source) effects(read,write,alloc)
+fn __u_check_loan (c:__UComp, f, aliases:i64[], key, rights, reachable:i64[], returns, source) effects(read,write,alloc)
   code:vec = c.code
   lo = vec_get c.fn_pc f
   hi = vec_get c.fn_end_pc f
   nl = vec_get c.fn_locals f
   root = memory_family c.memory_edges lo hi aliases nl key 0
   owners = if source >= 0 then (memory_family c.memory_edges lo hi aliases nl source 0) else aliases end
-  pc = start
+  pc = lo
   while pc < hi
+    if reachable[(pc - lo) >> 2] == 0; pc += 4; continue; end
     op = code[pc]; d = code[pc + 1]; a = code[pc + 2]; b = code[pc + 3]
     if op == 30 || op == 33 || op == 61
-      if d >= 0 && root[d] == key && (op != 30 || returns == 0) && (memory_reachable code lo hi pc) != 0
+      if d >= 0 && root[d] == key && (op != 30 || returns == 0)
         return __u_memory_error c f "loan escapes through a result"
       end
     elif op == 32 || op == 35
@@ -20587,27 +20588,32 @@ fn __u_memory_calls (c:__UComp, f, m:MemoryContract, scratch:WordRegion) effects
   cv:vec = c.code
   lo = vec_get c.fn_pc f; hi = vec_get c.fn_end_pc f
   nl = vec_get c.fn_locals f
-  if !(region_begin scratch (2 * (nl + 1))); return __u_memory_error c f "cannot reserve alias tables"; end
+  size = ((hi - lo) >> 2) + 1
+  if !(region_begin scratch (2 * (nl + 1) + 3 * size)); return __u_memory_error c f "cannot reserve alias tables"; end
   root = memory_aliases cv lo hi nl (region_take scratch (nl + 1))
+  entry = region_take scratch size
+  todo = region_take scratch size
+  memory_continuation cv lo hi lo entry todo
   if m != 0
     for i in 0..vec_get c.fn_arity f
       if i >= 63; break; end
       bit = 1 << i
       if ((m.borrow | m.mut) & bit) == 0; continue; end
       rights = if (m.borrow & bit) != 0 then 1 elif (m.grow & bit) != 0 then 3 else 2 end
-      if (__u_check_loan c f root root[i] rights lo (m.view == i + 1) (-1)) == 0; return 0; end
+      if (__u_check_loan c f root root[i] rights entry (m.view == i + 1) (-1)) == 0; return 0; end
     end
   end
   if c.memory_calls[f] == 0; return 1; end
   // The graph is immutable within a function. Consecutive calls often
   // reborrow the same compiler state. Keep only its latest closure.
   work = region_take scratch (nl + 1)
+  view = region_take scratch size
   family:i64[] = root
   last_key = -1
   pc = lo
   while pc < hi
     op = cv[pc]
-    if op == 29
+    if op == 29 && entry[(pc - lo) >> 2] != 0
       target = memory_contract c.memory cv[pc + 2]
       if target != 0 && (target.own | target.mut | target.borrow) != 0
         n = cv[pc + 3]
@@ -20638,7 +20644,11 @@ fn __u_memory_calls (c:__UComp, f, m:MemoryContract, scratch:WordRegion) effects
           end
           if target.view == i + 1
             keep = if m != 0 && m.view != 0 && root[m.view - 1] == key then 1 else 0 end
-            if (__u_check_loan c f root root[cv[pc + 1]] 1 (pc + 4) keep key) == 0; return 0; end
+            // A view can survive a loop back edge, but it cannot cross
+            // a return into an unrelated branch.
+            mem_set view 0 (size << 3)
+            memory_continuation cv lo hi (pc + 4) view todo
+            if (__u_check_loan c f root root[cv[pc + 1]] 1 view keep key) == 0; return 0; end
           end
         end
       end
