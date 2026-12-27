@@ -114,4 +114,42 @@ example (option text : Nat) :
       some (app (known option) (app (known option) (known text))) := by
   simp [merge]
 
+/-- The separate conversion step checks the source integer before putting
+    it into a narrow field. Widths are in bits, independently of byte order. -/
+def constantFits (signed : Bool) (width : Nat) (n : Int) : Bool :=
+  if signed then decide (-(2 ^ (width - 1)) ≤ n ∧ n < 2 ^ (width - 1))
+  else decide (0 ≤ n ∧ n < ↑(2 ^ width : Nat))
+
+def narrow (signed : Bool) (width : Nat) (n : Int) : Int :=
+  let bits := BitVec.ofInt width n
+  if signed then bits.toInt else ↑bits.toNat
+
+/-- The constant rule admits precisely the values unchanged by narrowing.
+    This describes the reference conversion, independent of its spelling. -/
+theorem constantFits_iff (signed : Bool) {width : Nat} (hw : 0 < width) (n : Int) :
+    constantFits signed width n = true ↔ narrow signed width n = n := by
+  cases signed with
+  | false =>
+    simp only [constantFits, narrow, Bool.false_eq_true, ↓reduceIte, decide_eq_true_eq]
+    constructor
+    · rintro ⟨lo, hi⟩
+      rw [BitVec.toNat_ofInt, Int.emod_eq_of_lt lo hi, Int.toNat_of_nonneg lo]
+    · intro ok
+      have hi := Int.ofNat_lt.mpr (BitVec.isLt (BitVec.ofInt width n))
+      rw [ok] at hi
+      exact ⟨by omega, hi⟩
+  | true =>
+    simp only [constantFits, narrow, ↓reduceIte, decide_eq_true_eq]
+    constructor
+    · rintro ⟨lo, hi⟩
+      exact BitVec.toInt_ofInt_eq_self hw lo hi
+    · intro ok
+      have lo := BitVec.le_toInt (BitVec.ofInt width n)
+      have hi := BitVec.toInt_lt (x := BitVec.ofInt width n)
+      rw [ok] at lo hi
+      exact ⟨lo, hi⟩
+
+example : constantFits false 8 300 = false := by decide
+example : narrow false 8 300 = 44 := by decide
+
 end Ultra.Semantics.Compatibility
