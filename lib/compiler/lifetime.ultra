@@ -16,6 +16,60 @@ fn ULTRA_STACK_ARRAY_WIN_MAX_BYTES () -> i64 effects(pure)
   return 3072
 end
 
+// Native startup on ARM64 and x86-64. A raw I/O call can flush stdout
+// without allocating. Keep its existing flush threshold when moving the
+// runtime state from an anonymous mapping onto the entry stack.
+//   0  no state
+//   1  heap slab
+//   2  stack state, 1024-byte stdout buffer if needed
+//   3  stack state, 4096-byte stdout buffer if needed
+fn ultra_native_startup_state (u:UltraEnv, live_fn:vec) -> i64 effects(read,write,alloc)
+  cv:vec = u.code
+  fpc:vec = u.fn_pc
+  fepc:vec = u.fn_end_pc
+  nf = u.fn_count
+  mode = 0
+  for f in 0..nf
+    if live_fn[f] == 0; continue; end
+    pc = fpc[f]
+    epc = fepc[f]
+    stack_arrays = 0
+    while pc < epc
+      op = cv[pc]
+      if op == 31 || op == 32 || op == 44 || (op >= 53 && op <= 61)
+        return 1
+      elif op == 33
+        if mode == 0; mode = 2; end
+      elif op == 45
+        bid = cv[pc + 2]
+        if bid == 45 || bid == 46 || bid == 68
+          // io_write, io_read, io_write_err
+          mode = 3
+        elif bid == 57 || bid == 69 || bid == 71 || bid == 72 || (bid >= 74 && bid <= 77)
+          // Buffer searches, comparison, str_len and clock_ns. A program
+          // combining these with print must also retain its 4 KiB threshold.
+          mode = 3
+        elif (bid >= 51 && bid <= 53) || bid == 59 || bid == 62
+          if mode == 0; mode = 2; end
+        elif bid == 247
+          stack_arrays += 1
+        elif !((bid >= 31 && bid <= 36) || (bid >= 38 && bid <= 43) || bid == 55 || bid == 56 || bid == 58 || bid == 60 || bid == 61 || (bid >= 80 && bid <= 82) || bid == 87 || bid == 88 || (bid >= 92 && bid <= 94) || (bid >= 200 && bid <= 211))
+          // Includes proc_exec (54), which allocates its argument list.
+          return 1
+        end
+      end
+      pc += 4
+    end
+    if stack_arrays != 0
+      // The emitter falls back to the heap for escaped or over-budget
+      // arrays. Ordinary array allocations (44) already returned above.
+      sizes = array i64 ((epc - fpc[f]) >> 2)
+      if (ultra_fn_stack_arrays u f (ULTRA_STACK_ARRAY_MAX_BYTES) sizes) != stack_arrays; return 1; end
+    end
+  end
+  return mode
+end
+
 // Identifies provably non-escaping, compile-time-constant-size `array T N`
 // (`OP_BUILTIN dst, 44, 2`) sites in function `fid` that fit within
 // `max_fn_bytes` total stack storage. Writes the 8-byte-aligned byte size
