@@ -1,0 +1,200 @@
+// JSON as values of one type, and a writer.
+//
+//   cfg = Json.parse (file_read "app.json")
+//   port = cfg.get("server").get("port").int 8080
+//   for p in cfg.get "peers"; println p.get("host"); end
+//
+//   o = JsonOut.new
+//   o.obj ""; o.str "name" "ultra"; o.int "port" port; o.list "tags"; o.str "" "fast"; o.close; o.close
+//   println o.out                     // {"name":"ultra","port":8080,"tags":["fast"]}
+//
+// A member or an item that is not there is a missing value, and everything taken from it is missing too, so a path needs no checks on the way.
+
+use std/json
+use std/float64 as bits
+
+enum JsonKind { Missing, Null, Bool, Number, Text, List, Object }
+
+struct Json (doc:JsonDoc, node)
+
+fn _value (doc:JsonDoc, node) -> Json effects(alloc)
+  v = alloc Json
+  v.doc = doc
+  v.node = node
+  return v
+
+// The value in `text`, or a missing value when it is no valid JSON. It reads from `text`, which must not change afterwards.
+fn Json.parse (text:bytes) -> Json effects(alloc)
+  if text == 0; return _value 0 (-1); end
+  doc = json_parse text.ptr text.len
+  return _value doc (json_root doc)
+
+// 1 unless the value is missing. `null` is a value.
+fn Json.ok (self) effects(read)
+  self.node >= 0
+
+fn Json.kind (self) -> JsonKind effects(read)
+  match json_kind self.doc self.node
+    1 => JsonKind.Null
+    2 => JsonKind.Bool
+    3 => JsonKind.Number
+    4 => JsonKind.Text
+    5 => JsonKind.List
+    6 => JsonKind.Object
+    _ => JsonKind.Missing
+  end
+
+// The number of items or members; 0 for everything else.
+fn Json.len (self) effects(read)
+  match self.kind
+    List | Object => json_len self.doc self.node
+    _ => 0
+  end
+
+// The member called `key`.
+fn Json.get (self, key:str) -> Json effects(alloc)
+  _value self.doc (json_get self.doc self.node key.ptr key.len)
+
+// Item or member number `i`: `v[i]`.
+fn Json.at (self, i) -> Json effects(alloc)
+  _value self.doc (json_child self.doc self.node i)
+
+// Every item or member, in the order of the text; `v.key` is the name of a member.
+fiber Json.each (self) -> Json effects(alloc)
+  for i in 0..self.len; yield self[i]; end
+end
+
+fn Json.key (self) -> bytes effects(alloc)
+  out = bytes_new
+  json_key self.doc self.node out
+  return out
+
+// The value as JSON, as it stands in the text it came from.
+fn Json.raw (self) -> bytes effects(alloc)
+  out = bytes_new
+  if self.kind == JsonKind.Text; bytes_push_u8 out '"'; end
+  bytes_push out (json_raw_ptr self.doc self.node) (json_raw_len self.doc self.node)
+  if self.kind == JsonKind.Text; bytes_push_u8 out '"'; end
+  return out
+
+// What a text says; any other value as JSON; nothing for a missing value.
+fn Json.text (self) -> bytes effects(alloc)
+  if self.kind != JsonKind.Text; return self.raw; end
+  out = bytes_new
+  json_as_str self.doc self.node out
+  return out
+
+// The number, or `other` for a value that is no number.
+fn Json.num (self, other:f64) -> f64 effects(read)
+  if self.kind != JsonKind.Number; return other; end
+  return f64_from_bits (bits.f64_parse (ptr_cast(u8, json_raw_ptr self.doc self.node)) (json_raw_len self.doc self.node))
+
+// The whole number, or `other`: also for 1.5, for a number that does not fit, and for a value that is no number. 2.0 and 2e3 are whole.
+fn Json.int (self, other) effects(read)
+  n = json_as_i64 self.doc self.node 0
+  if n != 0 || self.kind != JsonKind.Number; return if n != 0 then n else other end; end
+  x = self.num 0.5
+  if x > -9.2e18 && x < 9.2e18 && (f64_from_i64 (i64_from_f64 x)) == x; return i64_from_f64 x; end
+  return other
+
+// 1 for `true`, 0 for everything else.
+fn Json.bool (self) effects(read)
+  (json_as_bool self.doc self.node) == 1
+
+// Where the value starts in the text it came from, and how many bytes of it it takes.
+fn Json.start (self) effects(read)
+  json_raw_ptr self.doc self.node - ptr_cast(i64, self.doc.src_ptr)
+
+fn Json.size (self) effects(read)
+  json_raw_len self.doc self.node
+
+// `a == b`: numbers by value, objects whatever the order of their members.
+fn Json.eq (self, b:Json) effects(alloc)
+  if self.kind != b.kind; return 0; end
+  return self.canonical == b.canonical
+
+// A text that two values share exactly when they are equal.
+fn Json.canonical (self) -> bytes effects(alloc)
+  out = bytes_new
+  match self.kind
+    Number =>
+      n = self.int (-1)
+      if n == -1 && self.num 0.0 != -1.0; return fmt "{f64_bits (self.num 0.0)}f"; end
+      return fmt "{n}"
+    List =>
+      for v in self; bytes_push out (fmt ",{v.canonical}"); end
+      return fmt "[{out}]"
+    Object =>
+      members = map_new<bytes, bytes>
+      for v in self; members[v.key] = v.canonical; end
+      map_sort members
+      for name, v in members; bytes_push out (fmt ",{name.len}:{name}{v}"); end
+      return fmt "{{{out}}}"
+    Text => return fmt "\"{self.text}"
+    _ => return self.raw
+  end
+
+// The member called `key`, for a name that is not a literal and may hold any byte.
+fn Json.member (self, key:bytes) -> Json effects(alloc)
+  _value self.doc (json_get self.doc self.node key.ptr key.len)
+
+// Writes JSON. Every function takes the name of the member first; it is "" for the items of a list and for the outermost value.
+struct JsonOut (out:bytes, comma, lists)
+
+fn JsonOut.new () -> JsonOut effects(alloc)
+  o = alloc JsonOut
+  o.out = bytes_new
+  return o
+
+fn _name (o:JsonOut, key:str) effects(alloc)
+  if o.comma; bytes_push_u8 o.out ','; end
+  o.comma = 1
+  if key.len > 0
+    json_write_str o.out key.ptr key.len
+    bytes_push_u8 o.out ':'
+  end
+
+// Starts an object; `close` ends it.
+fn JsonOut.obj (self, key:str) effects(alloc)
+  _name self key
+  bytes_push_u8 self.out '{'
+  self.comma = 0
+  self.lists = self.lists << 1
+
+// Starts a list; `close` ends it.
+fn JsonOut.list (self, key:str) effects(alloc)
+  _name self key
+  bytes_push_u8 self.out '['
+  self.comma = 0
+  self.lists = self.lists << 1 | 1
+
+// Ends the innermost object or list. They can be nested 63 deep.
+fn JsonOut.close (self) effects(alloc)
+  bytes_push_u8 self.out (if self.lists & 1 then ']' else '}' end)
+  self.comma = 1
+  self.lists = self.lists >> 1
+
+fn JsonOut.str (self, key:str, v:str) effects(alloc)
+  _name self key
+  json_write_str self.out v.ptr v.len
+
+fn JsonOut.bytes (self, key:str, v:bytes) effects(alloc)
+  _name self key
+  json_write_str self.out v.ptr v.len
+
+fn JsonOut.int (self, key:str, v) effects(alloc)
+  _name self key
+  bytes_push_i64 self.out v
+
+fn JsonOut.num (self, key:str, v:f64) effects(alloc,trap)
+  _name self key
+  if v - v == 0.0; bytes_push self.out (fmt "{v}"); else; bytes_push self.out "null"; end
+
+fn JsonOut.bool (self, key:str, v) effects(alloc)
+  _name self key
+  if v then bytes_push self.out "true" else bytes_push self.out "false" end
+
+// `json` is JSON already.
+fn JsonOut.raw (self, key:str, json:bytes) effects(alloc)
+  _name self key
+  bytes_push self.out json

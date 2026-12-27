@@ -1,0 +1,504 @@
+// JSON Schema, draft 2020-12: does a value fit, and if not, what has to change.
+//
+//   s = JsonSchema.new (Json.parse (file_read "config.schema.json"))
+//   why = s.check config
+//   if why.len > 0; print why; end    // one problem per line: `server.port: "x" is no integer`
+//
+// `$ref` finds what is inside the schema: `#`, `#/$defs/name`, an `$anchor`, or an `$id`. Nothing is ever fetched.
+// A schema that refers to anything else, or that is no schema, fits no value, and `check` says so.
+// `format` and the `content` keywords describe a value; they do not restrict it. `$dynamicRef` works like `$ref`,
+// and a pattern may not use `\p{..}` or look around.
+
+use std/json/value
+use std/regex
+use std/utf8
+
+struct JsonSchema (root:Json, named:Map<bytes, Json>, bases:Map<i64, bytes>, regexes:Map<bytes, Regex>, fault:bytes)
+
+// How far `$ref` and nested values may go before a check gives up.
+const JSON_SCHEMA_DEPTH = 128
+
+// What the keywords of one schema have looked at in an object or a list, for `unevaluatedProperties` and `unevaluatedItems`:
+// names, or positions as text. `all` means everything.
+struct _Seen (names:Map<bytes, i64>, all)
+
+// Where a check is: the path to the value, the problems found (0 when nobody asks), and the depth.
+struct _At (path:bytes, why:bytes, depth)
+
+fn JsonSchema.new (root:Json) -> JsonSchema effects(alloc)
+  s = alloc JsonSchema
+  s.root = root
+  s.named = map_new
+  s.bases = map_new
+  s.regexes = map_new
+  _collect s root (bytes_new)
+  return s
+
+// The problems of `v`, one per line; empty when it fits.
+fn JsonSchema.check (self, v:Json) -> bytes effects(alloc,trap)
+  at = _at (bytes_new) (bytes_new) 0
+  if !(_fits self self.root v at (_seen_new)) && at.why.len == 0; _say at (fmt "does not fit"); end
+  return if self.fault == 0 then at.why else self.fault end
+
+fn _at (path:bytes, why:bytes, depth) -> _At effects(alloc)
+  a = alloc _At
+  a.path = path
+  a.why = why
+  a.depth = depth
+  return a
+
+fn _seen_new () -> _Seen effects(alloc)
+  s = alloc _Seen
+  s.names = map_new
+  return s
+
+fn _merge (to:_Seen, from:_Seen) effects(alloc)
+  for name, n in from.names; to.names[name] = n; end
+  if from.all; to.all = 1; end
+
+// `base` with the reference `ref` applied, without its fragment (RFC 3986, section 5.2).
+fn _join (base:bytes, ref:bytes) -> bytes effects(alloc)
+  text = _until ref "#"
+  if text.len == 0; return base; end
+  if (mem_find text ":") >= 0; return _tidy text; end
+  scheme = mem_find base ":"
+  host = mem_find base "//"
+  if text is "//{rest}"; return _tidy (fmt "{base[..scheme + 1]}{text}"); end
+  from = if host < 0 then scheme + 1 else host + 2 end
+  root = from + _cut base[from..] "/"
+  if text[0] == '/'; return _tidy (fmt "{base[..root]}{text}"); end
+  path = _until base "?"
+  if text[0] == '?'; return fmt "{path}{text}"; end
+  last = path.len
+  while last > root && path[last - 1] != '/'; last -= 1; end
+  slash = if last == root && host >= 0 then "/" else "" end
+  return _tidy (fmt "{path[..last]}{slash}{text}")
+
+// A reference without `.` and `..` steps in its path.
+fn _tidy (text:bytes) -> bytes effects(alloc)
+  host = mem_find text "//"
+  from = if host < 0 then _cut text ":" else host + 2 end
+  if host < 0 && from == text.len; from = 0; end
+  from += _cut text[from..] "/"
+  out = fmt "{text[..from]}"
+  rest = fmt "{text[from..]}"
+  if (mem_find rest "/.") < 0; return text; end
+  while rest.len > 0
+    n = 1 + _cut rest[1..] "/"
+    step = fmt "{rest[..n]}"
+    rest = fmt "{rest[n..]}"
+    if step == "/." || step == "/.."
+      if step == "/.."
+        last = out.len - 1
+        while last > from && out[last] != '/'; last -= 1; end
+        out = fmt "{out[..(max from last)]}"
+      end
+      if rest.len == 0; bytes_push out "/"; end
+    else
+      bytes_push out step
+    end
+  end
+  return out
+
+// Where `mark` starts in `text`, or the end of it.
+fn _cut (text:str, mark:str) effects(read)
+  n = mem_find text mark
+  return if n < 0 then text.len else n end
+
+fn _until (text:bytes, mark:str) -> bytes effects(alloc)
+  n = _cut text mark
+  return fmt "{text[..n]}"
+
+// Notes every `$id` and `$anchor`, and the base that references inside each schema with an `$id` start from.
+fn _collect (s:JsonSchema, v:Json, base:bytes) effects(alloc)
+  if v.kind == JsonKind.Object
+    id = v.get "$id"
+    if id.kind == JsonKind.Text
+      base = _join base id.text
+      s.named[base] = v
+      s.bases[v.node] = base
+    end
+    for word in v
+      match word.key
+        "$anchor" | "$dynamicAnchor" if word.kind == JsonKind.Text => s.named[fmt "{base}#{word}"] = v
+        "const" | "enum" | "default" | "examples" => 0
+        _ => _collect s word base
+      end
+    end
+  elif v.kind == JsonKind.List
+    for item in v; _collect s item base; end
+  end
+
+// Text with `%41` and, in a JSON pointer, `~0` and `~1` replaced.
+fn _plain (text:bytes) -> bytes effects(alloc)
+  out = bytes_new
+  i = 0
+  while i < text.len
+    c = text[i]
+    if c == '%' && i + 2 < text.len
+      c = _hex text[i + 1] * 16 + _hex text[i + 2]
+      i += 2
+    elif c == '~' && i + 1 < text.len
+      c = if text[i + 1] == '1' then '/' else '~' end
+      i += 1
+    end
+    bytes_push_u8 out c
+    i += 1
+  end
+  return out
+
+fn _hex (c) effects(pure)
+  match c
+    '0'..='9' => c - '0'
+    'a'..='f' => c - 'a' + 10
+    'A'..='F' => c - 'A' + 10
+    _ => 0
+  end
+
+// The schema that `ref` names, seen from a place whose base is `base`.
+fn _resolve (s:JsonSchema, ref:bytes, base:bytes) -> Json effects(alloc)
+  where = _join base ref
+  at = _cut ref "#"
+  tail = _plain (fmt "{ref[at..]}")
+  if tail.len > 1 && tail[1] != '/'; return s.named[fmt "{where}{tail}"]; end
+  v = if where.len == 0 then s.root else s.named[where] end
+  if v == 0 && where == s.bases[s.root.node]; v = s.root; end
+  if v == 0 || tail.len < 2; return v; end
+  // Each step of the pointer is replaced on its own, so that `~1` does not split it.
+  steps = fmt "{ref[at + 2..]}/"
+  while steps.len > 0
+    n = _cut steps "/"
+    step = _plain (fmt "{steps[..n]}")
+    v = if v.kind == JsonKind.List then v[parse_i64 step] else v.member step end
+    steps = fmt "{steps[n + 1..]}"
+  end
+  return v
+
+fn _say (at:_At, text:bytes) effects(alloc)
+  if at.why == 0; return; end
+  if at.path.len > 0; bytes_push at.why at.path; bytes_push at.why ": "; end
+  bytes_push at.why text
+  bytes_push_u8 at.why '\n'
+
+fn _short (v:Json) -> bytes effects(alloc)
+  raw = v.raw
+  if raw.len <= 60; return raw; end
+  n = 57
+  while (raw[n] & 0xC0) == 0x80; n -= 1; end
+  return fmt "{raw[..n]}..."
+
+fn _inside (at:_At, name:bytes) -> _At effects(alloc)
+  dot = if at.path.len > 0 then "." else "" end
+  return _at (fmt "{at.path}{dot}{name}") at.why (at.depth + 1)
+
+fn _item (at:_At, i) -> _At effects(alloc)
+  _at (fmt "{at.path}[{i}]") at.why (at.depth + 1)
+
+// The same place, one level deeper: with the problems when `loud`, else silently.
+fn _again (at:_At, loud) -> _At effects(alloc)
+  _at at.path (if loud then at.why else 0 end) (at.depth + 1)
+
+fn _whole (x:f64) effects(pure)
+  if x > 9e15 || x < -9e15; return 1; end
+  return (f64_from_i64 (i64_from_f64 x)) == x
+
+fn _is_type (v:Json, name:bytes) effects(alloc)
+  match name
+    "null" => v.kind == JsonKind.Null
+    "boolean" => v.kind == JsonKind.Bool
+    "string" => v.kind == JsonKind.Text
+    "array" => v.kind == JsonKind.List
+    "object" => v.kind == JsonKind.Object
+    "number" => v.kind == JsonKind.Number
+    "integer" => v.kind == JsonKind.Number && (_whole (v.num 0.5))
+    _ => 0
+  end
+
+fn _type_fits (want:Json, v:Json, at:_At) effects(alloc)
+  if want.kind == JsonKind.Text
+    if _is_type v want.text; return 1; end
+    _say at (fmt "{_short v} is no {want}")
+    return 0
+  end
+  for one in want; if _is_type v one.text; return 1; end; end
+  _say at (fmt "{_short v} is none of {want}")
+  return 0
+
+// a < b, a number at a time: whole numbers exactly, others as f64.
+fn _below (a:Json, b:Json) effects(alloc)
+  x = a.int (-1); y = b.int (-1)
+  if (x != -1 || a.num 0.0 == -1.0) && (y != -1 || b.num 0.0 == -1.0); return x < y; end
+  return a.num 0.0 < b.num 0.0
+
+fn _matches (s:JsonSchema, pattern:bytes, text:bytes) effects(alloc)
+  re = s.regexes[pattern]
+  if re == 0
+    re = regex_compile pattern.ptr pattern.len
+    s.regexes[pattern] = re
+    if !(regex_ok re); s.fault = fmt "the schema has a pattern that is not supported: {pattern}\n"; end
+  end
+  return regex_is_match re text.ptr text.len
+
+fn _limit (good, at:_At, v:Json, text:bytes) effects(alloc)
+  if good; return 1; end
+  _say at (fmt "{_short v} {text}")
+  return 0
+
+// Every item of the list has its own contents.
+fn _unique (v:Json, at:_At) effects(alloc)
+  seen = map_new<bytes, i64>
+  for i, item in v
+    text = item.canonical
+    if seen[text] > 0
+      _say at (fmt "items {seen[text] - 1} and {i} are equal: {_short item}")
+      return 0
+    end
+    seen[text] = i + 1
+  end
+  return 1
+
+fn _names (schema:Json) -> bytes effects(alloc)
+  out = bytes_new
+  for p in schema.get "properties"
+    if out.len > 0; bytes_push out ", "; end
+    bytes_push out p.key
+  end
+  return out
+
+// `additionalProperties`: the members that `properties` and `patternProperties` say nothing about.
+fn _additional (s:JsonSchema, schema:Json, rule:Json, v:Json, at:_At, seen:_Seen) effects(alloc,trap)
+  good = 1
+  known = schema.get "properties"
+  patterns = schema.get "patternProperties"
+  for m in v
+    name = m.key
+    if known.member(name).ok; continue; end
+    hit = 0
+    for p in patterns; if _matches s p.key name; hit = 1; end; end
+    if hit; continue; end
+    seen.names[name] = 1
+    if rule.kind == JsonKind.Bool
+      if rule.bool; continue; end
+      names = _names schema
+      _say (_inside at name) (fmt "is not allowed; the names here are: {names}")
+      good = 0
+    elif !(_fits s rule m (_inside at name) (_seen_new))
+      good = 0
+    end
+  end
+  return good
+
+fn _contains (s:JsonSchema, schema:Json, rule:Json, v:Json, at:_At, seen:_Seen) effects(alloc,trap)
+  least = schema.get("minContains").int 1
+  most = schema.get("maxContains").int (-1)
+  n = 0
+  for i, item in v
+    if _fits s rule item (_again at 0) (_seen_new); n += 1; seen.names[fmt "{i}"] = 1; end
+  end
+  if n < least; _say at (fmt "has {n} items that fit {_short rule}, but needs at least {least}"); return 0; end
+  if most >= 0 && n > most; _say at (fmt "has {n} items that fit {_short rule}, but may have only {most}"); return 0; end
+  return 1
+
+// `allOf`, `anyOf` and `oneOf`: the number of them that fit. What a fitting one looked at counts as seen.
+fn _count_fits (s:JsonSchema, rules:Json, v:Json, at:_At, seen:_Seen, loud) effects(alloc,trap)
+  n = 0
+  for rule in rules; n += _here s rule v at seen loud; end
+  return n
+
+// Another schema for the same value. It does not know what the schema around it has looked at, but that one learns what it has.
+fn _here (s:JsonSchema, rule:Json, v:Json, at:_At, seen:_Seen, loud) effects(alloc,trap)
+  mine = _seen_new
+  if !(_fits s rule v (_again at loud) mine); return 0; end
+  _merge seen mine
+  return 1
+
+// The problems of every alternative on one line, when none of them fits.
+fn _alternatives (s:JsonSchema, rules:Json, v:Json, at:_At) effects(alloc,trap)
+  if at.why == 0; return; end
+  text = fmt "fits none of {rules.len} alternatives:"
+  for i, rule in rules
+    mine = _at (bytes_new) (bytes_new) (at.depth + 1)
+    _fits s rule v mine (_seen_new)
+    line = mine.why[..(_cut mine.why "\n")]
+    bytes_push text (fmt " ({i + 1}) {line}")
+  end
+  _say at text
+
+fn _requires (names:Json, v:Json, at:_At) effects(alloc)
+  good = 1
+  for name in names
+    if !v.member(name.text).ok; _say (_inside at name.text) (fmt "is missing"); good = 0; end
+  end
+  return good
+
+fn _fits (s:JsonSchema, schema:Json, v:Json, at:_At, seen:_Seen) effects(alloc,trap)
+  if schema == 0 || !schema.ok; _say at (fmt "there is no schema here"); return 0; end
+  if schema.kind == JsonKind.Bool
+    if schema.bool; return 1; end
+    _say at (fmt "nothing is allowed here")
+    return 0
+  end
+  if schema.kind != JsonKind.Object; _say at (fmt "{_short schema} is no schema"); return 0; end
+  if at.depth > JSON_SCHEMA_DEPTH; _say at (fmt "is nested too deeply"); return 0; end
+  number = v.kind == JsonKind.Number
+  text = v.kind == JsonKind.Text
+  list = v.kind == JsonKind.List
+  object = v.kind == JsonKind.Object
+  good = 1
+  for rule in schema
+    fits = match rule.key
+      "type" => _type_fits rule v at
+      "const" => _limit (rule == v) at v (fmt "is not {_short rule}")
+      "enum" => _limit (_among rule v) at v (fmt "is none of {rule}")
+      "minimum" if number => _limit !(_below v rule) at v (fmt "is less than {rule}")
+      "maximum" if number => _limit !(_below rule v) at v (fmt "is more than {rule}")
+      "exclusiveMinimum" if number => _limit (_below rule v) at v (fmt "is not more than {rule}")
+      "exclusiveMaximum" if number => _limit (_below v rule) at v (fmt "is not less than {rule}")
+      "multipleOf" if number => _limit (_multiple v rule) at v (fmt "is no multiple of {rule}")
+      "minLength" if text => _limit (utf8_char_count v.text >= rule.int 0) at v (fmt "is shorter than {rule} characters")
+      "maxLength" if text => _limit (utf8_char_count v.text <= rule.int 0) at v (fmt "is longer than {rule} characters")
+      "pattern" if text => _limit (_matches s rule.text v.text) at v (fmt "does not match {rule}")
+      "minItems" if list => _limit (v.len >= rule.int 0) at v (fmt "has {v.len} items, but needs at least {rule}")
+      "maxItems" if list => _limit (v.len <= rule.int 0) at v (fmt "has {v.len} items, but may have only {rule}")
+      "uniqueItems" if list && rule.bool => _unique v at
+      "minProperties" if object => _limit (v.len >= rule.int 0) at v (fmt "has {v.len} members, but needs at least {rule}")
+      "maxProperties" if object => _limit (v.len <= rule.int 0) at v (fmt "has {v.len} members, but may have only {rule}")
+      "required" if object => _requires rule v at
+      "properties" if object => _properties s rule v at seen
+      "patternProperties" if object => _pattern_properties s rule v at seen
+      "additionalProperties" if object => _additional s schema rule v at seen
+      "propertyNames" if object => _property_names s rule v at
+      "dependentRequired" if object => _dependent s rule v at seen 0
+      "dependentSchemas" if object => _dependent s rule v at seen 1
+      "prefixItems" if list => _items s rule v at seen 0 1
+      "items" if list => _items s rule v at seen schema.get("prefixItems").len 0
+      "contains" if list => _contains s schema rule v at seen
+      "allOf" => _count_fits s rule v at seen 1 == rule.len
+      "anyOf" => _any s rule v at seen
+      "oneOf" => _one s rule v at seen
+      "not" => _limit !(_fits s rule v (_again at 0) (_seen_new)) at v (fmt "must not fit {_short rule}")
+      "if" => _choose s schema rule v at seen
+      "$ref" | "$dynamicRef" => _refer s schema rule.text v at seen
+      _ => 1
+    end
+    if !fits
+      if at.why == 0; return 0; end
+      good = 0
+    end
+  end
+  rest = schema.get (if list then "unevaluatedItems" else "unevaluatedProperties" end)
+  if rest.ok && (list || object)
+    for i, item in v
+      name = if list then fmt "{i}" else item.key end
+      if seen.all || seen.names[name] > 0; continue; end
+      place = if list then _item at i else _inside at name end
+      if rest.kind == JsonKind.Bool && !rest.bool
+        _say place (fmt "is not allowed")
+        good = 0
+      elif !(_fits s rest item place (_seen_new))
+        good = 0
+      end
+    end
+    seen.all = 1
+  end
+  return good
+
+fn _among (choices:Json, v:Json) effects(alloc)
+  for one in choices; if one == v; return 1; end; end
+  return 0
+
+fn _multiple (v:Json, by:Json) effects(alloc,trap)
+  n = v.int 0; m = by.int 0
+  if m != 0 && (n != 0 || v.num 1.0 == 0.0); return n % m == 0; end
+  q = v.num 0.0 / by.num 1.0
+  return q - q == 0.0 && (_whole q)
+
+fn _properties (s:JsonSchema, rules:Json, v:Json, at:_At, seen:_Seen) effects(alloc,trap)
+  good = 1
+  for m in v
+    name = m.key
+    rule = rules.member name
+    if !rule.ok; continue; end
+    seen.names[name] = 1
+    if !(_fits s rule m (_inside at name) (_seen_new)); good = 0; end
+  end
+  return good
+
+fn _pattern_properties (s:JsonSchema, rules:Json, v:Json, at:_At, seen:_Seen) effects(alloc,trap)
+  good = 1
+  for m in v
+    name = m.key
+    for rule in rules
+      if !(_matches s rule.key name); continue; end
+      seen.names[name] = 1
+      if !(_fits s rule m (_inside at name) (_seen_new)); good = 0; end
+    end
+  end
+  return good
+
+fn _property_names (s:JsonSchema, rule:Json, v:Json, at:_At) effects(alloc,trap)
+  good = 1
+  for m in v
+    o = JsonOut.new
+    o.bytes "" m.key
+    if !(_fits s rule (Json.parse o.out) (_inside at m.key) (_seen_new)); good = 0; end
+  end
+  return good
+
+fn _dependent (s:JsonSchema, rules:Json, v:Json, at:_At, seen:_Seen, schemas) effects(alloc,trap)
+  good = 1
+  for rule in rules
+    if !v.member(rule.key).ok; continue; end
+    fits = if schemas then _here s rule v at seen 1 else _requires rule v at end
+    if !fits; good = 0; end
+  end
+  return good
+
+// `prefixItems` has a schema for each position; `items` one for all positions from `first` on.
+fn _items (s:JsonSchema, rule:Json, v:Json, at:_At, seen:_Seen, first, each_own) effects(alloc,trap)
+  good = 1
+  for i, item in v
+    if i < first || (each_own && i >= rule.len); continue; end
+    seen.names[fmt "{i}"] = 1
+    want = if each_own then rule[i] else rule end
+    if !(_fits s want item (_item at i) (_seen_new)); good = 0; end
+  end
+  return good
+
+fn _any (s:JsonSchema, rules:Json, v:Json, at:_At, seen:_Seen) effects(alloc,trap)
+  if _count_fits s rules v at seen 0 > 0; return 1; end
+  _alternatives s rules v at
+  return 0
+
+fn _one (s:JsonSchema, rules:Json, v:Json, at:_At, seen:_Seen) effects(alloc,trap)
+  n = _count_fits s rules v at seen 0
+  if n == 1; return 1; end
+  if n == 0; _alternatives s rules v at; else; _say at (fmt "fits {n} alternatives, but must fit exactly one"); end
+  return 0
+
+fn _choose (s:JsonSchema, schema:Json, test:Json, v:Json, at:_At, seen:_Seen) effects(alloc,trap)
+  yes = _here s test v at seen 0
+  rule = schema.get (if yes then "then" else "else" end)
+  if !rule.ok; return 1; end
+  return _here s rule v at seen 1
+
+fn _refer (s:JsonSchema, schema:Json, ref:bytes, v:Json, at:_At, seen:_Seen) effects(alloc,trap)
+  to = _resolve s ref (_base s schema)
+  if to == 0 || !to.ok; _say at (fmt "the schema refers to {ref}, which is not in it"); return 0; end
+  return _here s to v at seen 1
+
+// The base of the innermost schema with an `$id` around `schema`.
+fn _base (s:JsonSchema, schema:Json) -> bytes effects(alloc)
+  base = bytes_new
+  from = schema.start
+  near = -1
+  for node, name in s.bases
+    outer = alloc Json
+    outer.doc = schema.doc
+    outer.node = node
+    if outer.start <= from && outer.start + outer.size > from && outer.start > near
+      near = outer.start
+      base = name
+    end
+  end
+  return base
