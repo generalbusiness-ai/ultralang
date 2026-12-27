@@ -114,11 +114,16 @@ everything would pass the first test.
 A second proposal limits new lines to 24 characters. A longer line may already be
 approved when the rule changes, and its author should still be able to print it.
 
-Before the old rule hands over, it tries this. It asks the new rule to print the
-approved edition on a copy of the state, checks the result, and discards it. If the new
-rule refused, the change would be refused as well. In the example, the new rule passes.
-Ada prints the long line after the change, and the same text is refused when she submits
-it again.
+Before handing over, the old rule asks the new one to print the approved edition on a
+copy of the state. It checks the result and discards the copy and the notice.
+
+The editor tries two versions of the limit. The first also applies to lines already
+on the press. It would prevent Ada from printing the line Ivo approved, so the press
+refuses the change. The second applies only to new submissions. Ada can print the
+approved line, and the press refuses the same text when she submits it again.
+
+In a [separate test](../../examples/press/tests/suite.ultra), the editor tries the
+first version again after Ada has printed. The press now accepts the same change.
 
 ### What was checked
 
@@ -129,7 +134,7 @@ it again.
 
 Both searches finished without finding a print that lacked approval. They cover two
 editions with two possible lines each, and both lines are short. Lines above the limit
-are covered by separate tests.
+and the stricter limit on existing editions are covered by separate tests.
 
 For each request, the tests also build a real workshop, make the same request there, and
 compare the answer, the state and the text of the notice. This was done for all 464
@@ -143,8 +148,9 @@ Ash is fleeing and will calm down after eight ticks. Scout can ask the keeper to
 time pass, or to shorten the recovery time to three ticks.
 
 Scout asks for four ticks as request number 1, and then sends the same request again.
-The keeper returns the first receipt, and the clock stays at four. When Scout asks for
-four ticks as request number 2, the clock moves to eight. A client that repeats a
+The keeper returns the first receipt, and the clock stays at four. Scout shortens the
+recovery time with request number 2. When Scout asks for four more ticks as request
+number 3, the clock moves to eight. A client that repeats a
 request after a lost reply uses the old number, and a person who presses the button
 twice on purpose produces two numbers.
 

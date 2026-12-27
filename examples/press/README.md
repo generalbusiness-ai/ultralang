@@ -13,6 +13,10 @@ Read the four-step example. Ivo approves *red*. Ada replaces it with
 Now read the two steps from an existing approval. The search leaves the
 real edition alone. Ada can still print *red*. A retry returns receipt 3.
 
+The editor then tries two versions of a 24-character limit. The press
+refuses the version that would block an approved line. It accepts the
+version that limits only new submissions.
+
 Run the comparisons with the [workshop](../workshop/).
 
 ```sh
