@@ -50,8 +50,28 @@ Two forms are gone. `match n Color` named the enum in the `match`, which hid tha
 
 A transaction still checks the parameter `m:Mode` when it runs, because a caller from outside of the program can pass any number.
 
+## Arrays
+
+```
+fn main () effects(io)
+  rows = vec_new<u8[]> 3
+  for y in 0..3; vec_push rows (array u8 4); end
+  rows[1][2] = 7
+  println rows[1][2]    // 7
+  a = array i64 3
+  a[0] = "x"            // error: element type mismatch: expected i64, got str (an array holds numbers: use vec_new<str>)
+end
+```
+
+* `array T n`, `stack_array T n`, `T[]` and `[T; n]` hold numbers. So do `bytes` and the memory behind a `ptr`.
+* Text, objects and other arrays go into a vector. `Node[]` and `array Node 8` are errors that name it. Before, both compiled and meant `i64[]`.
+* What is read from an array is a number and never stands for an object.
+* Some memory has to hold an address: the arguments of a C function, a structure that C reads, a block that threads share. The program writes the address out, `args[1] = ptr_cast(u8, node)`, and `ptr_cast(Node, args[1])` gives the object back.
+
 ## Why
 
 A table of 20 kinds of values against 16 declared types, in 10 places where a value can go, showed what the compiler accepted. An enum without values took anything and went anywhere: `show 7` printed the first case, and `b:bytes = Color.Red` compiled.
 
 Of the 1,165 programs, modules and test files in the repository, 8 used an enum in a way that is an error now or kept its values in fields declared as `i64`. Those fields and parameters have the type of the enum now.
+
+Arrays took everything too. After `rows[y] = array u8 16`, `rows[1][1] = 7` wrote byte 8 of the row, because the item had lost its type, and `a[0] = "text"` followed by `n:Node = a[0]` read the text as a `Node`. In 39 files an array held text, objects or other arrays: windows with their event queues, the meshes of UltraEngine, jobs of worker threads, arguments of C and GPU functions. They use vectors now, or write out the address that C needs.
