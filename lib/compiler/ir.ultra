@@ -505,7 +505,9 @@ struct __UComp
   defer_cap_buf: i64
   defer_cap_line: i64
   struct_is_linear: vec
-  fn_param_consume: i64 // bit 0: consumed; bit 1: declared without a type
+  // bit 0: consumed, bit 1: no written type, bit 2: used as an integer
+  // operand. Above those flags, a reference kind seen at a call, or 0.
+  fn_param_consume: i64
   fn_param_rng: vec     // per parameter: where its range starts in rng_vals, or -1
   rng_vals: i64         // lo and hi of each range, and an enum whose cases leave numbers out between them, or -1
   tx_guards_on: i64     // 1 in the body of a transaction
@@ -5878,7 +5880,7 @@ fn __u_prefix_call (c:__UComp, pos, end_pos, op) effects(read,write,alloc,trap)
   b = s[1]; bk = ks[1]
   c.last_str_id = -1
   if (__u_is_float_kind ak) == 0 && (__u_is_float_kind bk) == 0
-    if (__u_err_object_op c pos ak bk) != 0 || (op == 48 && (__u_check_rhs c op b) == 0); return 0; end
+    if (__u_err_object_op c pos ak bk) != 0 || (__u_check_int_op c op a b 1) == 0; return 0; end
     c.last_expr_kind = 0
     dst = __u_alloc_tmp c
     __u_emit c op dst a b
@@ -6252,9 +6254,30 @@ fn __u_emit_fail (c:__UComp, kind, a, b, line) effects(read,write,alloc)
   __u_emit c 45 t 63 4
   return t
 
-// Checks the right side of op, which is in slot: a divisor must not be 0, a constant shift must be 0..63.
-// Returns 0 after an error.
-fn __u_check_rhs (c:__UComp, op, slot) effects(read,write,alloc)
+// Multiplication, division, remainder and bit operations need numbers.
+// Unlike addition, subtraction and comparisons they cannot operate on
+// addresses. Record direct uses of a word parameter, and reject a known
+// object at the call or here, whichever is checked second.
+const _NUMERIC_OPERAND = 4
+
+fn __u_number_operand (c:__UComp, slot) effects(read,write,alloc)
+  f = c.cur_fn_id
+  if slot < 0 || f < 0 || f >= c.fn_arity.len || slot >= (vec_get c.fn_arity f); return 1; end
+  at = (vec_get c.fn_param_off f) + slot
+  if (vec_get c.fn_param_kind at) != 0; return 1; end
+  flags:vec = c.fn_param_consume
+  seen = flags[at] >> 3
+  if seen != 0; return __u_err_arg_kind c (__u_fn_name c f) (__u_untyped_param c f slot) 0 seen; end
+  flags[at] |= _NUMERIC_OPERAND
+  return 1
+
+// A divisor must not be 0, a constant shift must be 0..63. The prefix
+// form divz intentionally accepts a zero divisor.
+fn __u_check_int_op (c:__UComp, op, left, slot, prefix) effects(read,write,alloc)
+  if (op >= 5 && op <= 7) || (op >= 14 && op <= 18) || op == 48 || op == 62
+    if (__u_number_operand c left) == 0 || (__u_number_operand c slot) == 0; return 0; end
+  end
+  if prefix != 0 && op != 48; return 1; end
   lits:vec = c.num_lits; cv:vec = c.code
   n = lits.len
   div = if op == 6 || op == 7 then 1 else 0 end
@@ -7641,9 +7664,16 @@ fn __u_emit_fn_call (c:__UComp, fid, args:vec, how) effects(read,write,alloc,tra
     end
     args[at] = __u_fit_text c args[at] ak sid exp_k
     got_ak = __u_eff_kind c.last_expr_kind sid
-    // Only text still passes for a parameter declared i64; one without a type takes anything.
-    is_num = if exp_k == 0 && (poff + ai) < fpc_v.len && (fpc_v[poff + ai] & 2) == 0 then 1 else 0 end
-    if (__u_kinds_compat c exp_k got_ak) == 0 || (is_num != 0 && got_ak != 19 && got_ak != 20 && (__u_is_object_kind c got_ak) != 0)
+    if exp_k == 0 && got_ak != 0 && (poff + ai) < fpc_v.len && ((__u_is_object_kind c got_ak) != 0 || (__u_is_array_kind got_ak) != 0)
+      flags = fpc_v[poff + ai]
+      // Preserve legacy raw text/array addresses in non-arithmetic
+      // parameters. Explicit i64 parameters already exclude other objects.
+      if (flags & _NUMERIC_OPERAND) != 0 || ((flags & 2) == 0 && got_ak != 19 && got_ak != 20 && (__u_is_array_kind got_ak) == 0)
+        return __u_err_arg_kind c (__u_fn_name c fid) (__u_untyped_param c fid ai) exp_k got_ak
+      end
+      fpc_v[poff + ai] = (flags & 7) | (got_ak << 3)
+    end
+    if (__u_kinds_compat c exp_k got_ak) == 0
       return __u_err_arg_kind c (__u_fn_name c fid) (__u_untyped_param c fid ai) exp_k got_ak
     end
     if (__u_tbaa_arr_bit exp_k) != 0 && (got_ak != exp_k || (__u_slot_tbaa_dirty c args[at]) != 0)
@@ -11023,7 +11053,7 @@ fn __u_parse_expr_context (c:__UComp, end_pos, min_prec, inline_stop) effects(re
       c.last_expr_kind = if fop <= 68 then 17 else 0 end
       c.last_str_id = -1
     else
-      if (__u_check_rhs c op rhs) == 0; return 0; end
+      if (__u_check_int_op c op lhs rhs 0) == 0; return 0; end
       __u_emit c op dst lhs rhs
       if (op == 3 || op == 4) && lhs_k == 7000005 && (__u_is_ptr_kind rhs_k) == 0
         if (__u_slot_tbaa_dirty c lhs) != 0; __u_slot_set_tbaa_dirty c dst 1; end
@@ -13756,7 +13786,6 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           __u_err_tok c "unexpected trailing tokens in field assign" 42 c.tpos
           return 0
         end
-        if asgn_cop != 0 && (__u_is_float_kind fk) == 0 && (__u_check_rhs c asgn_cop rhs) == 0; return 0; end
         if asgn_cop != 0 && c.dots != 0 && (__u_is_struct_kind fk) != 0
           was = __u_alloc_tmp c
           __u_emit c 43 was base_s foff
@@ -13764,6 +13793,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           if c.had_err != 0; return 0; end
           if own >= 0; rhs = own; rhs_k = __u_eff_kind c.last_expr_kind c.last_str_id; asgn_cop = 0; end
         end
+        if asgn_cop != 0 && (__u_is_float_kind fk) == 0 && (__u_check_int_op c asgn_cop -1 rhs 0) == 0; return 0; end
         if asgn_cop != 0 && (__u_err_update c asgn_pos fk rhs_k) != 0; return 0; end
         if asgn_cop == 0 && ((__u_kinds_compat c fk rhs_k) == 0 || (fk == 0 && (rhs_k == 19 || rhs_k == 20)))
           em = bytes_new 128
@@ -13909,7 +13939,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           end
           elem_fk = __u_elem_float_kind c base_k
           if (__u_lit_to_float c rhs rhs_k elem_fk) != 0; rhs_k = elem_fk; end
-          if asgn_cop != 0 && elem_fk == 0 && (__u_check_rhs c asgn_cop rhs) == 0; return 0; end
+          if asgn_cop != 0 && elem_fk == 0 && (__u_check_int_op c asgn_cop -1 rhs 0) == 0; return 0; end
           if asgn_cop == 0 && (elem_fk != 0 || (__u_is_float_kind rhs_k) != 0) && (__u_err_elem c rhs_k elem_fk base_k) != 0; return 0; end
           num_ek = __u_elem_int_kind c base_k
           if num_ek != 0 && (__u_err_elem c (__u_eff_kind rhs_k c.last_str_id) num_ek base_k) != 0; return 0; end
@@ -14184,7 +14214,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     if cop != 0
       was_k = if lslot < 0 then 0 else (map_get_i64 c.loc_kind lp ll 0) end
       if (__u_err_update c 1 was_k (__u_eff_kind inferred_k c.last_str_id)) != 0; return 0; end
-      if (__u_is_float_kind was_k) == 0 && (__u_check_rhs c cop rhs) == 0; return 0; end
+      if (__u_is_float_kind was_k) == 0 && (__u_check_int_op c cop lslot rhs 0) == 0; return 0; end
     end
     if lslot < 0 && rid >= 0
       reg_k = __u_eff_kind inferred_k c.last_str_id

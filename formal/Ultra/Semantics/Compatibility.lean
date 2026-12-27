@@ -210,4 +210,59 @@ theorem no_reference_coercion (id : Nat) (writable : Bool) :
 
 end Storage
 
+/-!
+## Direct operand and argument conflicts
+
+Each resolved word parameter starts with no observations. A direct integer
+operand contributes `numeric`. A known object or array at a call contributes
+`reference`. Neutral uses (such as passing a raw address onward) add nothing.
+This checks direct occurrences, without following aliases or call chains.
+-/
+namespace Operand
+
+inductive Fact where
+  | numeric
+  | reference
+  deriving DecidableEq
+
+/-- The compiler stores the two observations in the parameter flags. We
+    erase the particular reference kind used only for its diagnostic. -/
+def check : Option Fact → List Fact → Bool
+  | _, [] => true
+  | none, x :: xs => check (some x) xs
+  | some seen, x :: xs => decide (seen = x) && check (some seen) xs
+
+theorem seen_iff (seen : Fact) (xs : List Fact) :
+    check (some seen) xs = true ↔ ∀ x ∈ xs, seen = x := by
+  induction xs with
+  | nil => simp [check]
+  | cons x xs ih => simp [check, ih]
+
+theorem accepted_iff (xs : List Fact) :
+    check none xs = true ↔ ¬ (Fact.numeric ∈ xs ∧ Fact.reference ∈ xs) := by
+  cases xs with
+  | nil => simp [check]
+  | cons x xs =>
+    rw [check, seen_iff]
+    cases x <;> simp
+    · constructor
+      · exact fun h member => by cases h _ member
+      · intro h a member
+        cases a
+        · rfl
+        · exact False.elim (h member)
+    · constructor
+      · exact fun h member => by cases h _ member
+      · intro h a member
+        cases a
+        · exact False.elim (h member)
+        · rfl
+
+/-- A forward call and a definition seen before its callers agree. -/
+theorem order_independent {xs ys : List Fact} (order : xs.Perm ys) :
+    check none xs = true ↔ check none ys = true := by
+  rw [accepted_iff, accepted_iff, order.mem_iff, order.mem_iff]
+
+end Operand
+
 end Ultra.Semantics.Compatibility
