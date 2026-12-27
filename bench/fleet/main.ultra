@@ -1,0 +1,258 @@
+// Replay the fixed set of 194 outputs from 56d8dfe2. The worker threads
+// dispatch verified compiler processes. The coordinator alone writes results.
+use bench
+use cli/argv
+use std/json/value
+
+struct Target
+  id: i64
+  source: bytes
+  target: bytes
+  cli: i64
+  driver: str
+  flags: Json
+  reference: bytes
+  output: bytes
+  command: NativeArgv
+  started: i64
+  elapsed: i64
+  status: i64
+end
+
+struct Fleet
+  queue: Vec<Target>
+  cursor: ptr i64
+  folder: str
+  log: bytes
+  cache: bytes
+end
+
+fn _push (cmd:NativeArgv, word:str) effects(alloc)
+  return native_argv_push cmd word.ptr word.len
+
+fn _setup (job:Target, folder:str, round, workers) effects(io)
+  id = job.id
+  job.output = fmt "{folder}/{round}-{workers}-{id}"
+  job.started = 0
+  job.elapsed = 0
+  job.status = -1
+  cmd = native_argv_new
+  guard _push cmd "build"
+  for flag in job.flags; guard _push cmd flag.text; end
+  guard _push cmd "--lib-dir"
+  guard _push cmd "lib"
+  if job.cli
+    guard _push cmd "--offline"
+    guard _push cmd "-q"
+  end
+  guard _push cmd job.source
+  guard _push cmd "-o"
+  guard _push cmd job.output
+  job.command = cmd
+  return (path_stat job.output) == -1
+
+fn _worker (run:Fleet) effects(io,state)
+  while 1
+    index = atomic_fetch_add_i64 run.cursor 0 1
+    if index >= run.queue.len; return 0; end
+    job = run.queue[index]
+    job.started = clock_ns
+    job.status = proc_execv job.driver.ptr job.driver.len job.command.flat_spans
+    job.elapsed = (clock_ns)-job.started
+  end
+  return 0
+
+fn _dispatch (run:Fleet, n) effects(io,state)
+  atomic_store_i64 run.cursor 0 0
+  handles = vec_new<i64>
+  for i in 1..n
+    tid = thread_spawn _worker run
+    if !tid; break; end
+    vec_push handles tid
+  end
+  _worker run
+  ok = handles.len == n-1
+  for tid in handles
+    if (thread_join tid) != 0; ok = 0; end
+  end
+  return ok
+
+fn _empty (folder:bytes) effects(io)
+  if folder == 0 || (path_stat folder) != -2; return 0; end
+  files = dir_list folder
+  return files != 0 && !files.len
+
+fn _digest (path:str) -> bytes effects(io)
+  data = file_read path
+  if data == 0 || !data.len; return bytes_new; end
+  hash:bytes = mem_sha256 data.ptr data.len
+  bytes_free data
+  return hash
+
+fn _row (kind:str, round, workers) -> JsonOut effects(alloc)
+  row = JsonOut.new
+  row.obj ""
+  row.int "schema" 1
+  row.str "kind" kind
+  row.int "round" round
+  row.int "workers" workers
+  return row
+
+fn _save (run:Fleet, row:JsonOut) effects(io)
+  row.close
+  return (file_append run.log (fmt "{row.out}\n")) == 0
+
+fn _batch (run:Fleet, round, workers) effects(io,state)
+  guard _empty run.cache
+  for job in run.queue; guard _setup job run.folder round workers; end
+  start = clock_ns
+  ok = _dispatch run workers
+  wall = (clock_ns)-start
+
+  // Digest and journal writes happen after all workers have joined.
+  total = 0
+  failed = 0
+  for job in run.queue
+    size = path_stat job.output
+    digest = _digest job.output
+    if !round; job.reference = digest; end
+    valid = job.status == 0 && job.elapsed > 0 && size > 0 && digest.len == 64 && digest == job.reference
+    if !valid; failed += 1; end
+    total += max 0 size
+    r = _row "job" round workers
+    r.int "id" job.id
+    r.bytes "source" job.source
+    r.bytes "target" job.target
+    r.int "startNs" (job.started-start)
+    r.int "elapsedNs" job.elapsed
+    r.int "status" job.status
+    r.int "bytes" size
+    r.bytes "sha256" digest
+    r.int "ok" valid
+    guard _save run r
+  end
+  r = _row "batch" round workers
+  r.int "outputs" run.queue.len
+  r.int "elapsedNs" wall
+  r.int "bytes" total
+  r.int "failures" failed
+  cache_ok = _empty run.cache
+  r.int "cacheEmpty" cache_ok
+  ok = ok && !failed && cache_ok && wall > 0
+  r.int "ok" ok
+  guard _save run r
+  println r.out
+  return ok
+
+fn _longest_first (items:Vec<Target>) effects(write)
+  for i in 1..items.len
+    x = items[i]
+    j = i
+    while j > 0 && items[j-1].elapsed < x.elapsed
+      items[j] = items[j-1]
+      j -= 1
+    end
+    items[j] = x
+  end
+  return 1
+
+fn _workers (round, slot) effects(read)
+  // The five interleavings used in the original experiment.
+  schedule = "01232301103232100321"
+  index = ((round-1)%5)*4+slot
+  match schedule[index]
+    '0' => return 1
+    '1' => return 4
+    '2' => return 10
+    _ => return 20
+  end
+
+fn _run (n, rounds, smoke) effects(io,state)
+  source = "bench/fleet/targets.json"
+  digest = _digest source
+  guard digest == "872ecb0d4f48aff9b006ac92ab9aa3be27babe9984e1e284785fe2a57f84965b"
+  tasks = Json.parse (file_read source)
+  guard tasks.len == 194
+  run = alloc Fleet
+  run.folder = arg 2
+  run.cache = env_get "XDG_CACHE_HOME"
+  guard _empty run.cache
+  guard (path_stat run.folder) == -1
+  guard (dir_create run.folder) == 0
+  run.log = fmt "{run.folder}/results.jsonl"
+  run.cursor = ptr_cast(i64,buf_alloc 8)
+  run.queue = vec_new<Target>
+  for id in 0..tasks.len
+    if smoke && id != 1 && id != 2 && id != 33 && id != 57; continue; end
+    t = tasks[id]
+    job = alloc Target
+    job.id = id
+    job.source = t.get("source").text
+    job.target = t.get("target").text
+    job.cli = t.get("driver").text == "ultra"
+    job.driver = if job.cli then arg 0 else arg 1 end
+    job.flags = t.get "args"
+    vec_push run.queue job
+  end
+  intro = _row "manifest" 0 n
+  intro.str "revision" (arg 3)
+  intro.bytes "manifestSHA256" digest
+  intro.bytes "cliSHA256" (_digest (arg 0))
+  intro.bytes "compilerSHA256" (_digest (arg 1))
+  intro.int "rounds" rounds
+  intro.int "smoke" smoke
+  intro.int "cpuCount" cpu_count
+  guard _save run intro
+  guard _batch run 0 4
+  _longest_first run.queue
+  for i in 1..(rounds+1)
+    if n
+      guard _batch run i n
+    else
+      for j in 0..4; guard _batch run i (_workers i j); end
+    end
+  end
+  return 1
+
+fn main () effects(io,state)
+  if arg_count < 6 || arg_count > 7; return 2; end
+  if arg_count == 7 && (arg 6) != "--smoke"; return 2; end
+  for i in 0..3
+    p = arg i
+    if !p.len || p[0] != '/'; return 2; end
+  end
+  revision = arg 3
+  n = bench_count (arg 4)
+  rounds = bench_count (arg 5)
+  if !n && (arg 4) != "matrix"; return 2; end
+  if n > 64 || !rounds || revision.len != 40; return 2; end
+  return !(_run n rounds (arg_count == 7))
+
+test fleet_orders_slowest_first
+  v = vec_new<Target>
+  for i in 0..4
+    t = alloc Target
+    t.id = i
+    t.elapsed = i%2
+    vec_push v t
+  end
+  _longest_first v
+  assert_eq v[0].id 1
+  assert_eq v[1].id 3
+  assert_eq v[2].id 0
+  assert_eq v[3].id 2
+end
+
+test fleet_matrix_interleaves_every_width
+  for round in 1..6
+    seen = 0
+    for slot in 0..4
+      n = _workers round slot
+      seen |= 1 << n
+    end
+    assert_eq seen ((1 << 1) | (1 << 4) | (1 << 10) | (1 << 20))
+  end
+  assert_eq (_workers 1 3) 20
+  assert_eq (_workers 2 2) 1
+  assert_eq (_workers 5 1) 20
+end
