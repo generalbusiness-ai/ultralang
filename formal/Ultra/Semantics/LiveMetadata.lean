@@ -141,4 +141,27 @@ theorem published_rollback (live : VM × R)
     (rollback installed.1).active = live.1.active ∧ installed.2 = ready.registers := by
   simp [activate, accepted, rollback, publish]
 
+/-- The same admission gate applies before a replacement or a swap. The
+source scanner supplies the occurrence count. -/
+def pointerPolicy (deny : Bool) (count : Nat) : Pass R :=
+  fun candidate => if deny && count > 0 then none else some candidate
+
+theorem pointer_policy_parity (swap : Bool) (live : VM × R) (candidate : Candidate R)
+    (deny : Bool) (count : Nat) (passes : List (Pass R)) :
+    activate swap live candidate (pointerPolicy deny count :: passes) =
+      if deny && count > 0 then live else activate swap live candidate passes := by
+  by_cases rejected : deny && count > 0
+  · simp only [activate, stage, pointerPolicy, ite_eq_left rejected, Option.bind_none]
+  · simp only [activate, stage, pointerPolicy, ite_eq_right rejected, Option.bind_some]
+
+/-- A successful retry after a rejection advances the epoch exactly once
+and retains the original live image for rollback. -/
+theorem retry_after_rejection (live : VM × R) (bad good : Candidate R)
+    (failed retry : List (Pass R)) (ready : Candidate R)
+    (rejected : stage bad failed = none) (accepted : stage good retry = some ready) :
+    let installed := activate true (activate true live bad failed) good retry
+    installed.1.epoch = live.1.epoch + 1 ∧ installed.2 = ready.registers ∧
+      (rollback installed.1).active = live.1.active := by
+  simp [activate, rejected, accepted, publish, rollback]
+
 end Ultra.Semantics.LiveMetadata
