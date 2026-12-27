@@ -8,6 +8,8 @@ Each invocation runs one continuous session in one process. Starting from Meridi
 
 `retain-swap` invokes `ultra_swap` on the same environment throughout. `restart-replay` compiles each candidate in a fresh environment. Only on acceptance does it recreate the editor workspace and replay the same mouse events. It reuses the headless drawing host. This is a workspace restart, with no process launch, native rebuild, Metal viewport or on-screen presentation.
 
+The [retained](../results/retain-swap.jsonl) and [replayed](../results/restart-replay.jsonl) journals were recorded at commit `3fd543f72e8ae2615696bdc791b266a712cb10b6` on the same M1 Ultra with the same native CLI and S3 as the [main run](../results/manifest.json).
+
 ## Run
 
 Use the verified macOS ARM64 toolchain and an absolute scratch path outside the checkout. Run from the repository root.
@@ -18,8 +20,8 @@ export BENCH_WORK="$B/continuity"
 mkdir -p "$BENCH_WORK"
 bench/macos.sh "$ULTRA" test bench/continuity/main.ultra
 bench/macos.sh "$ULTRA" build bench/continuity/main.ultra -o "$BENCH_WORK/continuity"
-bench/macos.sh "$BENCH_WORK/continuity" retain-swap > "$BENCH_WORK/retain.jsonl"
-bench/macos.sh "$BENCH_WORK/continuity" restart-replay > "$BENCH_WORK/restart.jsonl"
+bench/macos.sh "$BENCH_WORK/continuity" retain-swap > "$BENCH_WORK/retain-swap.jsonl"
+bench/macos.sh "$BENCH_WORK/continuity" restart-replay > "$BENCH_WORK/restart-replay.jsonl"
 ```
 
 The fixed 100-step limit bounds allocations for a run. The host closes at the end and process exit releases the remaining workspace and compiler allocations. No constant-memory or indefinite uptime claim follows from this test.

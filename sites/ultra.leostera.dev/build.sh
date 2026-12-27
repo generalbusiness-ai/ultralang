@@ -93,7 +93,7 @@ CHANGELOG_GEN_BIN="$SCRATCH/changelog_gen"
 EXAMPLES_GEN_BIN="$SCRATCH/examples_gen"
 trap 'rm -rf "$SCRATCH"' EXIT
 "$ULTRAC" build --native "$SITE_DIR/src/site_gen.ultra" -o "$GEN_BIN" --lib-dir "$LIB_DIR"
-"$GEN_BIN" "$SITE_DIR/index.html" "$METRICS_JSON"
+"$GEN_BIN" "$SITE_DIR/index.html" "$METRICS_JSON" "$REPO_ROOT/bench/results/current.json"
 mkdir -p "$SITE_DIR/packages"
 "$ULTRAC" test --native "$SITE_DIR/src/packages_gen.ultra" --lib-dir "$LIB_DIR"
 "$ULTRAC" build --native "$SITE_DIR/src/packages_gen.ultra" -o "$SCRATCH/packages_gen" --lib-dir "$LIB_DIR"

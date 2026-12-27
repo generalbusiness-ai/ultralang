@@ -7,6 +7,7 @@ How long does a verified change take? Use the [application report](https://ultra
 | How quickly can I build an app or run a test? | Native CLI on the compiler, Studio, UltraJQ, UltraRedis and Engine | [Plan and host](results/manifest.json) |
 | What happens as builds overlap? | 194 artifacts, 1/4/10/20 parallel jobs | [Targets](fleet/targets.json) · [Raw builds](results/fleet.jsonl) |
 | What does preserving state save? | Compiler rule replacement and Studio timeline edit with replay, rejection and undo | [Method](evolution/) · [Raw samples](results/samples.jsonl) |
+| Does Undo still work after 100 attempts? | 80 accepted updates and 20 rejected changes to one unsaved timeline | [Method](continuity/) · [Swap](results/retain-swap.jsonl) · [Replay](results/restart-replay.jsonl) |
 | How fast are the tools? | Identical queries and exact stdout for UltraJQ, jq and Blood's bjq | [Input generator](lab/main.ultra) |
 | How quickly do we detect bugs? | Two exhaustive models and two deliberately invalid changes | [Fixtures](lab/) |
 | Can agents keep earlier features working? | A six-change protocol and a fresh agent at step five | [Protocol](agents/) · [Recorded sessions](results/agents/) |
@@ -22,7 +23,7 @@ OUT=$(mktemp -d)
 bash bench/replay.sh "$OUT/replay"
 ```
 
-Replay validates the raw samples, the pinned matrix and the agent journals. It regenerates [current.json](results/current.json), renders both benchmark URLs with the Ultra site generator and requires byte equality. This runs in macOS CI without timing gates. Add `--submissions` to rebuild and execute all twelve pilot snapshots, which requires Go 1.26.3. No agent credentials are needed. The optional Go compiler only builds the Go submissions. An agent's reasoning and elapsed time cannot be reproduced by replaying the checks.
+Replay validates the raw samples, the pinned matrix, the two 100-edit sequences and the agent journals. It regenerates [current.json](results/current.json), renders the home page and both benchmark URLs with the Ultra site generator and requires byte equality. This runs in macOS CI without timing gates. Add `--submissions` to rebuild and execute all twelve pilot snapshots, which requires Go 1.26.3. No agent credentials are needed. The optional Go compiler only builds the Go submissions. An agent's reasoning and elapsed time cannot be reproduced by replaying the checks.
 
 ## Collect new samples
 
@@ -39,7 +40,7 @@ bench/macos.sh "$BENCH_WORK/fleet" "$ULTRA" "$ULTRA_ULTRAC" "$BENCH_WORK/run" "$
 
 Select `toolchain`, `evolution`, `runtime` or `correctness` instead of `full` to run one group. For a quick smoke set `ROUNDS=1 FAST_ROUNDS=1`. The full suite uses seven measured build, check and compiler rounds, twenty runtime and editor rounds and one excluded warmup per series. Use fresh external output paths. The driver appends to `samples.jsonl` as operations complete and stops on incorrect results. Preserve stderr alongside failed runs for diagnosis. [Fleet](fleet/) has a separate four-target smoke and a different timer.
 
-To publish a new run, keep its commit reachable, copy the validated manifest and raw samples to `bench/results/`, and copy the full fleet journal as `fleet.jsonl`. Use the same machine for both. Keep pilot evidence separate. Run `bash bench/replay.sh "$OUT/render" --render`, review its new `current.json` and `benchmark.html`, then copy those to `bench/results/current.json` and each of the two site routes. Run replay again without `--render` in a new directory. Git retains previous versions. Do not compare runs from different platforms or treat the historical release index as a baseline for application builds.
+To publish a new run, keep its commit reachable, copy the validated manifest and raw samples to `bench/results/`, and copy the full fleet journal as `fleet.jsonl`. Run [the 100-edit trial](continuity/) and copy its two journals alongside the other samples. Record the source revision in the trial notes. Use the same machine for all three workloads. Keep pilot evidence separate. Run `bash bench/replay.sh "$OUT/render" --render`, review the generated files, then copy `current.json` to `bench/results/`, `index.html` to `sites/ultra.leostera.dev/`, and `benchmark.html` to `index.html` in each of its `benchmark/` and `benchmarks/` directories. Run replay again without `--render` in a new directory. Git retains previous versions. Do not compare runs from different platforms or treat the historical release index as a baseline for application builds.
 
 ## What the timers include
 
