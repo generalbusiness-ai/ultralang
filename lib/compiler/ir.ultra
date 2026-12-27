@@ -349,7 +349,8 @@ struct __UComp
   enum_size: vec
   enum_align: vec
   enum_max_arity: vec
-  enum_niche_kind: vec
+  enum_niche_kind: vec // Directly stored variant index + 1, or 0 for a tagged record.
+  enum_units: vec      // Constant array ids for immutable cases without fields.
   evar_map: map
   evar_names: bytes
   evar_name_off: vec
@@ -7854,8 +7855,6 @@ fn __u_emit_enum_ctor (c:__UComp, eid, vidx, end_pos, ek_in) effects(read,write,
   evfo:vec = c.evar_f_off
   evfc:vec = c.evar_f_cnt
   efk:vec = c.efield_kind
-  esz:vec = c.enum_size
-  ema:vec = c.enum_max_arity
   arity = evfc[vidx]
   foff = evfo[vidx]
   has_par = if c.tpos < end_pos && (__u_tok_kind c c.tpos) == 3 then 1 else 0 end
@@ -8007,22 +8006,97 @@ fn __u_emit_enum_ctor (c:__UComp, eid, vidx, end_pos, ek_in) effects(read,write,
       end
     end
   end
-  sz_s = __u_alloc_tmp c; __u_emit c 1 sz_s esz[eid] 0
+  obj_s = __u_enum_make c eid vidx args
+  c.last_var_ptr = 0; c.last_var_len = 0
+  return __u_apply_postfix c obj_s (-1000 - eid) -1 end_pos 1
+
+// The aligned, read-only record [tag, 0, ...] is shared by all constructors of a
+// unit case. Keep one id per (tag, width) even across generic instantiations: a
+// function can propagate an absent value to a different payload type with '?'.
+fn __u_enum_unit (c:__UComp, eid, vidx) effects(read,write,alloc)
+  vals:vec = c.const_vals
+  offs:vec = c.const_off
+  lens:vec = c.const_len
+  count = 1 + c.enum_max_arity[eid]
+  tag = c.evar_vals[vidx]
+  cid = c.const_count
+  for i in 0..c.enum_units.len
+    j = c.enum_units[i]
+    if lens[j] == count && vals[offs[j]] == tag; cid = j; break; end
+  end
+  if cid == c.const_count
+    vec_push c.enum_units cid
+    vec_push offs vals.len
+    vec_push lens count
+    vec_push vals tag
+    for i in 1..count; vec_push vals 0; end
+    c.const_count = cid + 1
+  end
+  dst = __u_alloc_tmp c
+  __u_emit c 46 dst cid 0
+  return dst
+
+// A single-field wrapper is its field. A reference with empty alternatives is
+// also its field: the compiler's unit records have distinct addresses, disjoint
+// from the payload (including a null reference). No address bits are discarded.
+fn __u_enum_make (c:__UComp, eid, vidx, args:vec) effects(read,write,alloc)
+  arity = c.evar_f_cnt[vidx]
+  if arity == 0; return __u_enum_unit c eid vidx; end
+  if c.enum_niche_kind[eid] == vidx + 1; return args[0]; end
+  sz_s = __u_alloc_tmp c; __u_emit c 1 sz_s c.enum_size[eid] 0
   __u_emit c 28 0 sz_s 0
   obj_s = __u_alloc_tmp c; __u_emit c 45 obj_s 37 1
-  tag_s = __u_alloc_tmp c; __u_emit c 1 tag_s evv[vidx] 0
+  tag_s = __u_alloc_tmp c; __u_emit c 1 tag_s c.evar_vals[vidx] 0
   __u_emit c 44 obj_s 0 tag_s
   for ai in 0..arity
     __u_emit c 44 obj_s (8 + ai * 8) args[ai]
   end
-  if arity < ema[eid]
+  if arity < c.enum_max_arity[eid]
     z0_e = __u_alloc_tmp c; __u_emit c 1 z0_e 0 0
-    for zi in arity..ema[eid]
+    for zi in arity..c.enum_max_arity[eid]
       __u_emit c 44 obj_s (8 + zi * 8) z0_e
     end
   end
-  c.last_var_ptr = 0; c.last_var_len = 0
-  return __u_apply_postfix c obj_s (-1000 - eid) -1 end_pos 1
+  return obj_s
+
+// Match and 'is' compare source discriminants, including sparse and negative
+// values. For the common two-case 0/1 layout a single comparison gives the tag.
+fn __u_enum_tag (c:__UComp, eid, obj) effects(read,write,alloc)
+  tag = __u_alloc_tmp c
+  if c.enum_niche_kind[eid] == 0
+    __u_emit c 43 tag obj 0
+    return tag
+  end
+  first = c.enum_var_off[eid]
+  count = c.enum_var_cnt[eid]
+  field = c.enum_niche_kind[eid] - 1
+  if count == 2
+    other = if field == first then first + 1 else first end
+    if c.evar_vals[field] == 0 && c.evar_vals[other] == 1
+      __u_emit c 8 tag obj (__u_enum_unit c eid other)
+      return tag
+    end
+    if c.evar_vals[field] == 1 && c.evar_vals[other] == 0
+      __u_emit c 9 tag obj (__u_enum_unit c eid other)
+      return tag
+    end
+  end
+  __u_emit c 1 tag c.evar_vals[field] 0
+  for vi in first..(first + count)
+    if vi == field; continue; end
+    same = __u_alloc_tmp c
+    __u_emit c 8 same obj (__u_enum_unit c eid vi)
+    skip = __u_emit c 27 same 0 0
+    __u_emit c 1 tag c.evar_vals[vi] 0
+    __u_patch_jmp c skip c.code.len
+  end
+  return tag
+
+fn __u_enum_load (c:__UComp, eid, vidx, dst, obj, index) effects(read,write,alloc)
+  if c.enum_niche_kind[eid] == vidx + 1
+    return __u_emit c 2 dst obj 0
+  end
+  return __u_emit c 43 dst obj (8 + index * 8)
 
 fn __u_parse_atom (c:__UComp, end_pos) effects(read,write,alloc,trap)
   return __u_parse_atom_context c end_pos 0 0
@@ -11779,6 +11853,9 @@ fn __u_pat_const (c:__UComp, pi, stop, eid, out:i64[]) effects(read,write,alloc)
     end
   end
   if vpos >= 0
+    // A qualified pattern names the generic. Bind the concrete fields of
+    // the scrutinee, exactly as for an unqualified case.
+    if eid >= 0 && ceid != eid && (-1000 - ceid) == (__u_base_kind c (-1000 - eid)); ceid = eid; end
     ek = bytes_new 48
     bytes_push_i64 ek ceid; bytes_push_u8 ek ':'
     bytes_push ek (__u_tok_ptr c vpos) (__u_tok_len c vpos)
@@ -12103,7 +12180,8 @@ fn __u_parse_is (c:__UComp, lhs, k, sid, end_pos) effects(read,write,alloc,trap)
     if c.had_err != 0; return 0; end
   elif is_ro != 0 || (__u_is_payload_enum_kind c k) != 0
     eid = if is_ro != 0 then -1 else 0 - (k + 1000) end
-    tag = __u_alloc_tmp c; __u_emit c 43 tag lhs 0
+    tag = __u_alloc_tmp c
+    if is_ro != 0; __u_emit c 43 tag lhs 0; else; tag = __u_enum_tag c eid lhs; end
     names = vec_new 4
     vid = -1
     alts = 0
@@ -12182,7 +12260,7 @@ fn __u_parse_is (c:__UComp, lhs, k, sid, end_pos) effects(read,write,alloc,trap)
           map_set_i64 c.loc_map np nl slot
         end
         map_set_i64 c.loc_kind np nl bk
-        __u_emit c 43 slot lhs (8 + ni * 8)
+        if is_ro != 0; __u_emit c 43 slot lhs 8; else; __u_enum_load c eid vid slot lhs ni; end
         if (__u_is_narrow_int_kind bk) != 0
           __u_set_slot_narrow c slot bk
           __u_emit c 2 slot (__u_emit_narrow c slot bk) 0
@@ -12313,9 +12391,7 @@ fn __u_open_match (c:__UComp, start_i, assign_slot) effects(read,write,alloc,tra
         mk_h = 5
         mres_s_h = scrut
         mres_k_h = c.last_expr_kind
-        tag_pe2 = __u_alloc_tmp c
-        __u_emit c 43 tag_pe2 scrut 0
-        scrut = tag_pe2
+        scrut = __u_enum_tag c ceid_h scrut
       else
         mk_h = 1
       end
@@ -13211,7 +13287,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             bp_b = __u_tok_ptr c bt; bl_b = __u_tok_len c bt
             bk_b = efk_pe[fo_pe + bi]
             bs_b = __u_alloc_tmp c
-            __u_emit c 43 bs_b pe_obj (8 + bi * 8)
+            __u_enum_load c pe_eid single_vidx bs_b pe_obj bi
             if (__u_is_narrow_int_kind bk_b) != 0
               __u_set_slot_narrow c bs_b bk_b
               bs_b = __u_emit_narrow c bs_b bk_b
@@ -16937,7 +17013,7 @@ fn __u_layout_enum (c:__UComp, eid) effects(read,write,alloc,trap)
   v_lo = c.enum_var_off[eid]
   v_hi = v_lo + c.enum_var_cnt[eid]
   unit_cnt = 0
-  ref_cnt = 0
+  direct = -1
   for vidx in v_lo..v_hi
     fo = evfo[vidx]
     fc = evfc[vidx]
@@ -16962,11 +17038,18 @@ fn __u_layout_enum (c:__UComp, eid) effects(read,write,alloc,trap)
     end
     if fc == 1
       k0 = efk[fo]
-      if k0 == 1 || k0 == 2 || k0 == 3 || (__u_is_struct_kind k0) != 0 || (__u_is_vec_kind k0) != 0 || (__u_is_map_kind k0) != 0 || (__u_is_payload_enum_kind c k0) != 0; ref_cnt += 1; end
+      // Nested enums may themselves be unit records, and a number can have
+      // any bit pattern. Neither is disjoint from a surrounding unit case.
+      if v_hi - v_lo == 1 || k0 == 1 || k0 == 19 || (__u_is_struct_kind k0) != 0 || (__u_is_vec_kind k0) != 0 || (__u_is_map_kind k0) != 0 || (__u_is_ptr_kind k0) != 0
+        direct = vidx
+      end
     end
   end
-  esz[eid] = 8 + c.enum_max_arity[eid] * 8
-  enk[eid] = if v_hi - v_lo == 2 && unit_cnt == 1 && ref_cnt == 1 then 1 else 0 end
+  if unit_cnt + 1 == v_hi - v_lo && direct >= 0
+    enk[eid] = direct + 1
+  else
+    esz[eid] = 8 + c.enum_max_arity[eid] * 8
+  end
   return 0
 
 // The size (what = 0) or alignment (1) of the type of kind `k`: a struct, an enum or a number. The line that is being read keeps its tokens.
@@ -19566,11 +19649,10 @@ fn __u_build_struct_layout_buf (c:__UComp) -> bytes effects(read,write,alloc)
     bytes_push_i64 out eal_l[eid]
     bytes_push out ", max_slots="
     bytes_push_i64 out ema_l[eid]
-    if enk_l[eid] != 0
-      bytes_push out ", niche_eligible=nonnull"
-    end
+    if enk_l[eid] != 0; bytes_push out ", direct"; end
     bytes_push out ")\n"
-    bytes_push out "  0..8 <tag> (size=8, align=8)\n"
+    base_l = if enk_l[eid] != 0 then 0 else 8 end
+    if base_l != 0; bytes_push out "  0..8 <tag> (size=8, align=8)\n"; end
     voff_l = evo_l[eid]
     vcnt_l = evc_l[eid]
     for vi_l in 0..vcnt_l
@@ -19587,9 +19669,9 @@ fn __u_build_struct_layout_buf (c:__UComp) -> bytes effects(read,write,alloc)
         for fi_l in 0..fc_l
           ef_l = fo_l + fi_l
           bytes_push out " "
-          bytes_push_i64 out (8 + fi_l * 8)
+          bytes_push_i64 out (base_l + fi_l * 8)
           bytes_push out ".."
-          bytes_push_i64 out (16 + fi_l * 8)
+          bytes_push_i64 out (base_l + 8 + fi_l * 8)
           bytes_push out " "
           bytes_push out ((bytes_as_ptr efn_l) + efno_l[ef_l]) efnl_l[ef_l]
           bytes_push out ":"
@@ -20478,6 +20560,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.enum_align = vec_new 8
   c.enum_max_arity = vec_new 8
   c.enum_niche_kind = vec_new 8
+  c.enum_units = vec_new 8
   c.evar_map = map_new
   c.evar_names = bytes_new 128
   c.evar_name_off = vec_new 16
@@ -26048,6 +26131,9 @@ fn __u_vm_call_vec_ex (u:UltraEnv, fid, args:vec, argc, max_steps, err_box:i64[]
     elif op == 44
       p44 = regs[base + dst]
       if p44 != 0; ptr_cast(i64, ptr_cast(u8, p44) + (a))[0] = regs[base + b]; end
+    elif op == 46
+      coff:vec = u.const_off
+      regs[base + dst] = (vec_ptr u.const_vals) + (coff[a] << 3)
     elif op >= 45
       if op == 45
         if a == 212
