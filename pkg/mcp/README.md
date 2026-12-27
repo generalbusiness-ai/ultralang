@@ -101,6 +101,17 @@ for c in conn.calls; answer c; end
 println conn.out
 ```
 
+## One clock for several connections
+
+If you poll several `McpConn` connections in one loop, create one
+`clock = McpClock.new 1000` before the loop. Pass `clock.timeout` to
+the poller in milliseconds. After handling ready clients, check
+`clock.take` even if no input arrived. It returns 1 once when the
+second is up and starts the next interval. Missed ticks coalesce.
+
+`McpClock.new 0` disables ticks. Its timeout is -1 for an unlimited wait.
+`s.stdio` uses the same clock.
+
 ## What there is of the protocol
 
 One program speaks every revision: 2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25 and 2026-07-28. Each client gets what its revision knows. [RFD 0070](../../docs/rfds/RFD0070-mcp-servers.md) has the design and what comes next: HTTP, authorization and the extensions.
