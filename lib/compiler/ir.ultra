@@ -9,6 +9,7 @@ use ./memory
 use std/scratch
 use std/quotes
 use std/removed_words
+use std/symbols
 
 // A function's ordinal, module number and emitted name can all change across
 // an edit. Keep the loader path and the exact declared spelling for a swap.
@@ -448,17 +449,13 @@ struct __UComp
   tadj: ptr i64
   tok_adj_next: i64
   cur_mod: i64
+  symbols: SymbolIndex
   mod_paths: i64
   mod_path_off: i64
   mod_path_len: i64
   mod_line_base: vec
-  mod_has_export: i64
   mod_library: i64     // per module: 1 when it belongs to the library (`#@library`)
-  mod_alias_map: i64
-  mod_unaliased: i64
-  mod_export_map: i64
   literal_names: map
-  mod_key_tmp: i64
   fn_mod: i64
   fn_is_pure: i64
   cf_fj_pc: i64
@@ -517,8 +514,6 @@ struct __UComp
   type_fns: map         // functions that belong to a type: "<kind>.<name>" -> function id
   dots: i64             // 1 when the program has such functions
   sorters: vec          // functions that sort for vec_sort: the function, then the `cmp` it calls
-  names: map            // "<module>:<name>" -> line of its definition; <name> -> how many modules share it
-  name_clash: i64       // 1 when two modules define the same name
   tx_guards: i64        // per guard in a transaction: function, first op, op after its exit, line
   lin_names: i64
   lin_name_off: i64
@@ -873,84 +868,19 @@ fn __u_err_in_instance (c:__UComp, out:bytes) effects(read,write,alloc)
   bytes_push_u8 out ')'
   return 0
 
-fn __u_mod_key (c:__UComp, mid, np, nl) -> bytes effects(read,write,alloc)
-  kb:bytes = c.mod_key_tmp
-  bytes_clear kb
-  if mid < 10
-    bytes_push_u8 kb (48 + mid)
-  elif mid < 100
-    d1 = mid / 10
-    bytes_push_u8 kb (48 + d1)
-    bytes_push_u8 kb (48 + (mid - d1 * 10))
-  elif mid < 1000
-    d2 = mid / 100
-    r2 = mid - d2 * 100
-    d1 = r2 / 10
-    bytes_push_u8 kb (48 + d2)
-    bytes_push_u8 kb (48 + d1)
-    bytes_push_u8 kb (48 + (r2 - d1 * 10))
-  else
-    bytes_push_i64 kb mid
-  end
-  bytes_push_u8 kb ':'
-  bytes_push kb np nl
-  return kb
-
-fn __u_is_mod_priv (c:__UComp, mid, np, nl) effects(read,write,alloc)
-  _np_u8 = ptr_cast(u8, np)
-  if mid <= 0
-    return 0
-  end
-  if nl >= 2 && (_np_u8[0]) == '_' && (_np_u8[1]) != '_'
-    return 1
-  end
-  if c.dots != 0
-    // `Money._round` is private; the other functions of a type are as visible as the type.
-    dot = __u_dot_at np nl
-    if dot > 0 && (_np_u8[dot + 1]) == '_'; return 1; end
-    if dot > 0; nl = dot; end
-  end
-  mhe:vec = c.mod_has_export
-  if mid < mhe.len && mhe[mid] != 0
-    if nl == 4 && (mem_eq np "main" 4) != 0
-      return 0
-    end
-    kb:bytes = __u_mod_key c mid np nl
-    if (map_has c.mod_export_map (bytes_as_ptr kb) kb.len) == 0
-      return 1
-    end
-  end
-  return 0
-
 fn __u_sym_set (c:__UComp, tbl, np, nl, val) effects(read,write,alloc)
   // Index constant and enum names across all modules. A hit still needs
   // the normal visibility, shadowing and ambiguity checks.
   if tbl == c.sconst_map || tbl == c.enum_map || tbl == c.const_map || tbl == c.bconst_map || tbl == c.sarr_map
     map_set_i64 c.literal_names np nl 1
   end
-  mid = c.cur_mod
-  if mid > 0
-    kb:bytes = __u_mod_key c mid np nl
-    map_set_i64 tbl (bytes_as_ptr kb) kb.len val
-    if (__u_is_mod_priv c mid np nl) == 0
-      if (nl == 4 && (mem_eq np "main" 4) != 0) || (map_has tbl np nl) == 0
-        map_set_i64 tbl np nl val
-      else
-        map_set_i64 tbl np nl -2
-      end
-    end
-    return 0
-  end
-  map_set_i64 tbl np nl val
-  return 0
+  return symbol_bind c.symbols c.cur_mod tbl np nl val
 
 // Records that this module defines np. A module defines a name once. `shared` is 1 for a name that
 // other modules can use. Returns 0 after reporting.
 fn __u_define (c:__UComp, np, nl, shared) -> i64 effects(read,write,alloc)
-  names:map = c.names
   mid = c.cur_mod
-  kb:bytes = __u_mod_key c mid np nl
-  first = map_get_i64 names (bytes_as_ptr kb) kb.len 0
+  first = symbol_declare c.symbols mid np nl c.cur_line shared
   if first != 0
     mlb:vec = c.mod_line_base
     if mid > 0 && mid < mlb.len; first -= mlb[mid]; end
@@ -961,11 +891,6 @@ fn __u_define (c:__UComp, np, nl, shared) -> i64 effects(read,write,alloc)
     __u_err_bytes c em
     return 0
   end
-  map_set_i64 names (bytes_as_ptr kb) kb.len c.cur_line
-  if nl == 4 && (mem_eq np "main" 4) != 0; return 1; end
-  if shared != 0 && (__u_is_mod_priv c mid np nl) != 0; shared = 0; end
-  if (map_has names np nl) != 0; c.name_clash = 1; end
-  map_set_i64 names np nl ((map_get_i64 names np nl 0) + shared)
   return 1
 
 // Where the file name of module m starts in c.mod_paths: `json.ultra`, or `render/lib.ultra`.
@@ -996,8 +921,8 @@ fn __u_err_ambiguous (c:__UComp, np, nl) effects(read,write,alloc)
   mpo:vec = c.mod_path_off; mpl:vec = c.mod_path_len; mpb:bytes = c.mod_paths
   seen = 0
   for m in 1..mpo.len
-    kb:bytes = __u_mod_key c m np nl
-    if (map_has c.names (bytes_as_ptr kb) kb.len) == 0 || (__u_is_mod_priv c m np nl) != 0; continue; end
+    kb:bytes = symbol_key c.symbols m np nl
+    if (map_has c.symbols.names (bytes_as_ptr kb) kb.len) == 0 || (symbol_private c.symbols m np nl) != 0; continue; end
     if seen == 0; bytes_push em ": it is in "; else; bytes_push em " and "; end
     from = __u_mod_base c m
     bytes_push em ((bytes_as_ptr mpb) + from) (mpo[m] + mpl[m] - from)
@@ -1009,50 +934,22 @@ fn __u_err_ambiguous (c:__UComp, np, nl) effects(read,write,alloc)
   return 0
 
 fn __u_sym_get (c:__UComp, tbl, np, nl, def) effects(read,write,alloc)
-  entries:map = tbl
-  if entries.len == 0; return def; end
-  mid = c.cur_mod
-  if mid > 0
-    kb:bytes = __u_mod_key c mid np nl
-    kp = bytes_as_ptr kb
-    kl = kb.len
-    sent = (-9223372036854775807)
-    mv = map_get_i64 tbl kp kl sent
-    if mv != sent
-      return mv
-    end
-    // Only scalar constants can store the sentinel itself. The other
-    // tables contain nonnegative ids or a marker for an ambiguous name.
-    if tbl == c.sconst_map && (map_has tbl kp kl) != 0
-      return sent
-    end
-    // This module's own definition, of whatever kind, comes before the other modules'.
-    if c.name_clash != 0 && (map_has c.names kp kl) != 0; return def; end
-  end
-  v = map_get_i64 tbl np nl def
-  if (v == -2 && tbl != c.sconst_map) || (c.name_clash != 0 && (map_get_i64 c.names np nl 0) > 1 && (map_has tbl np nl) != 0)
+  symbols:SymbolIndex = c.symbols
+  origin = symbol_lookup symbols c.cur_mod tbl np nl (tbl == c.sconst_map)
+  if origin == SymbolOrigin.Absent; return def; end
+  if origin == SymbolOrigin.Ambiguous
     __u_err_ambiguous c np nl
     return def
   end
-  return v
+  return symbols.value
 
 fn __u_sym_has (c:__UComp, tbl, np, nl) effects(read,write,alloc)
-  entries:map = tbl
-  if entries.len == 0; return 0; end
-  mid = c.cur_mod
-  if mid > 0
-    kb:bytes = __u_mod_key c mid np nl
-    if (map_has tbl (bytes_as_ptr kb) kb.len) != 0
-      return 1
-    end
-    if c.name_clash != 0 && (map_has c.names (bytes_as_ptr kb) kb.len) != 0; return 0; end
-  end
-  return map_has tbl np nl
+  return (symbol_lookup c.symbols c.cur_mod tbl np nl (tbl == c.sconst_map)) != SymbolOrigin.Absent
 
 fn __u_sym_has_in_cur_mod (c:__UComp, tbl, np, nl) effects(read,write,alloc)
   mid = c.cur_mod
   if mid > 0
-    kb:bytes = __u_mod_key c mid np nl
+    kb:bytes = symbol_key c.symbols mid np nl
     return map_has tbl (bytes_as_ptr kb) kb.len
   end
   return map_has tbl np nl
@@ -1070,15 +967,15 @@ fn __u_fn_shadows_builtin (c:__UComp, np, nl) effects(read,write,alloc)
   if fmid <= 0
     return 1
   end
-  mu:vec = c.mod_unaliased
+  mu:vec = c.symbols.mod_unaliased
   return if fmid < mu.len && mu[fmid] != 0 then 1 else 0 end
 
 fn __u_reg_sym_set (c:__UComp, np, nl, rid) effects(read,write,alloc)
   mid = c.cur_mod
   if mid > 0
-    kb:bytes = __u_mod_key c mid np nl
+    kb:bytes = symbol_key c.symbols mid np nl
     map_set_i64 c.reg_id_map (bytes_as_ptr kb) kb.len rid
-    if (__u_is_mod_priv c mid np nl) == 0
+    if (symbol_private c.symbols mid np nl) == 0
       if (map_has c.reg_id_map np nl) == 0
         map_set_i64 c.reg_id_map np nl rid
       else
@@ -1097,7 +994,7 @@ fn __u_reg_local_get (c:__UComp, np, nl) effects(read,write,alloc)
 fn __u_reg_find (c:__UComp, np, nl) effects(read,write,alloc)
   mid = c.cur_mod
   if mid > 0
-    kb:bytes = __u_mod_key c mid np nl
+    kb:bytes = symbol_key c.symbols mid np nl
     return map_get_i64 c.reg_id_map (bytes_as_ptr kb) kb.len -1
   end
   return map_get_i64 c.reg_id_map np nl -1
@@ -1119,19 +1016,14 @@ fn __u_err_reg_state (c:__UComp, np, nl, is_write) effects(read,write,alloc)
   return 1
 
 fn __u_resolve_alias (c:__UComp, ap, al) effects(read,write,alloc)
-  mid = c.cur_mod
-  if mid <= 0
-    return 0
-  end
-  kb:bytes = __u_mod_key c mid ap al
-  return map_get_i64 c.mod_alias_map (bytes_as_ptr kb) kb.len 0
+  return symbol_alias c.symbols c.cur_mod ap al
 
 fn __u_check_alias_vis (c:__UComp, t_mid, sp, sl) effects(read,write,alloc)
   _sp_u8 = ptr_cast(u8, sp)
-  if (__u_is_mod_priv c t_mid sp sl) == 0
+  if (symbol_private c.symbols t_mid sp sl) == 0
     return 1
   end
-  mhe:vec = c.mod_has_export
+  mhe:vec = c.symbols.mod_has_export
   em = bytes_new 96
   if sl >= 2 && (_sp_u8[0]) == '_' && (_sp_u8[1]) != '_'
     bytes_push em "cannot access private symbol: "
@@ -1145,129 +1037,43 @@ fn __u_check_alias_vis (c:__UComp, t_mid, sp, sl) effects(read,write,alloc)
   return 0
 
 fn __u_alias_sym_get (c:__UComp, t_mid, tbl, sp, sl, def) effects(read,write,alloc)
-  kb:bytes = __u_mod_key c t_mid sp sl
+  kb:bytes = symbol_key c.symbols t_mid sp sl
   if (map_has tbl (bytes_as_ptr kb) kb.len) == 0
     return def
   end
   return map_get_i64 tbl (bytes_as_ptr kb) kb.len def
 
 fn __u_alias_sym_has (c:__UComp, t_mid, tbl, sp, sl) effects(read,write,alloc)
-  kb:bytes = __u_mod_key c t_mid sp sl
+  kb:bytes = symbol_key c.symbols t_mid sp sl
   return map_has tbl (bytes_as_ptr kb) kb.len
 
 fn __u_parse_mod_directive (c:__UComp, lp, ll, ln, is_pass1) effects(read,write,alloc)
-  _lp_u8 = ptr_cast(u8, lp)
-  if ll < 6 || (_lp_u8[0]) != '#' || (_lp_u8[1]) != '@'
-    return 0
+  if ll < 6 || ptr_cast(u8, lp)[0] != '#'; return 0; end
+  index:SymbolIndex = c.symbols
+  mid = symbol_header index c.cur_mod lp ll is_pass1
+  if mid < 0; return 0; end
+  c.cur_mod = mid
+  if is_pass1 == 0 || mid == 0; return 1; end
+  mlb:vec = c.mod_line_base
+  if (mem_eq lp "#@mod " 6) != 0
+    i = index.path_start
+    pe = ll
+    u = ptr_cast(u8, lp)
+    while pe > i && (u[pe - 1] == '\r' || u[pe - 1] == ' '); pe -= 1; end
+    mpo:vec = c.mod_path_off
+    mpl:vec = c.mod_path_len
+    mpb:bytes = c.mod_paths
+    while mpo.len <= mid; vec_push mpo 0; vec_push mpl 0; vec_push mlb 0; end
+    mpo[mid] = mpb.len
+    if pe > i; bytes_push mpb (lp + i) (pe - i); end
+    mpl[mid] = pe - i
+  elif ll >= 9 && (mem_eq lp "#@library" 9) != 0
+    ml:vec = c.mod_library
+    while ml.len <= mid; vec_push ml 0; end
+    ml[mid] = 1
   end
-  if ll >= 7 && (mem_eq lp "#@mod " 6) != 0
-    i = 6
-    while i < ll && (_lp_u8[i]) == ' '; i += 1; end
-    mid = 0
-    while i < ll
-      d = _lp_u8[i]
-      if d < '0' || d > '9'; break; end
-      mid = mid * 10 + (d - '0')
-      i += 1
-    end
-    c.cur_mod = mid
-    if is_pass1 != 0 && mid > 0
-      while i < ll && (_lp_u8[i]) == ' '; i += 1; end
-      pe = ll
-      while pe > i && ((_lp_u8[pe - 1]) == '\r' || (_lp_u8[pe - 1]) == ' '); pe -= 1; end
-      mpo:vec = c.mod_path_off
-      mpl:vec = c.mod_path_len
-      mlb:vec = c.mod_line_base
-      mhe:vec = c.mod_has_export
-      mpb:bytes = c.mod_paths
-      while mpo.len <= mid
-        vec_push mpo 0; vec_push mpl 0; vec_push mlb 0; vec_push mhe 0
-      end
-      mpo[mid] = mpb.len
-      if pe > i; bytes_push mpb (lp + i) (pe - i); end
-      mpl[mid] = pe - i
-      mlb[mid] = ln
-    end
-    return 1
-  end
-  if ll >= 9 && (mem_eq lp "#@library" 9) != 0
-    if is_pass1 != 0 && c.cur_mod > 0
-      ml:vec = c.mod_library
-      while ml.len <= c.cur_mod; vec_push ml 0; end
-      ml[c.cur_mod] = 1
-      mlb:vec = c.mod_line_base
-      if c.cur_mod < mlb.len; mlb[c.cur_mod] = ln; end
-    end
-    return 1
-  end
-  if ll >= 9 && (mem_eq lp "#@alias " 8) != 0
-    if is_pass1 != 0 && c.cur_mod > 0
-      i = 8
-      while i < ll && (_lp_u8[i]) == ' '; i += 1; end
-      as_i = i
-      while i < ll && (_lp_u8[i]) != ' ' && (_lp_u8[i]) != '\r'; i += 1; end
-      al_i = i - as_i
-      while i < ll && (_lp_u8[i]) == ' '; i += 1; end
-      tmid = 0
-      while i < ll
-        d = _lp_u8[i]
-        if d < '0' || d > '9'; break; end
-        tmid = tmid * 10 + (d - '0')
-        i += 1
-      end
-      if al_i > 0 && tmid > 0
-        kb:bytes = __u_mod_key c c.cur_mod (lp + as_i) al_i
-        map_set_i64 c.mod_alias_map (bytes_as_ptr kb) kb.len tmid
-      end
-      mlb:vec = c.mod_line_base
-      if c.cur_mod < mlb.len; mlb[c.cur_mod] = ln; end
-    end
-    return 1
-  end
-  if ll >= 10 && (mem_eq lp "#@import " 9) != 0
-    if is_pass1 != 0 && c.cur_mod > 0
-      i = 9
-      while i < ll && (_lp_u8[i]) == ' '; i += 1; end
-      tmid = 0
-      while i < ll
-        d = _lp_u8[i]
-        if d < '0' || d > '9'; break; end
-        tmid = tmid * 10 + (d - '0')
-        i += 1
-      end
-      if tmid > 0
-        mu:vec = c.mod_unaliased
-        while mu.len <= tmid
-          vec_push mu 0
-        end
-        mu[tmid] = 1
-      end
-      mlb:vec = c.mod_line_base
-      if c.cur_mod < mlb.len; mlb[c.cur_mod] = ln; end
-    end
-    return 1
-  end
-  if ll >= 8 && (mem_eq lp "#@export" 8) != 0
-    if is_pass1 != 0 && c.cur_mod > 0
-      mhe:vec = c.mod_has_export
-      mlb:vec = c.mod_line_base
-      if c.cur_mod < mhe.len; mhe[c.cur_mod] = 1; end
-      if c.cur_mod < mlb.len; mlb[c.cur_mod] = ln; end
-      i = 8
-      while i < ll
-        while i < ll && ((_lp_u8[i]) == ' ' || (_lp_u8[i]) == '\r'); i += 1; end
-        if i >= ll; break; end
-        ss = i
-        while i < ll && (_lp_u8[i]) != ' ' && (_lp_u8[i]) != '\r'; i += 1; end
-        if i > ss
-          kb:bytes = __u_mod_key c c.cur_mod (lp + ss) (i - ss)
-          map_set_i64 c.mod_export_map (bytes_as_ptr kb) kb.len 1
-        end
-      end
-    end
-    return 1
-  end
-  return 0
+  if mid < mlb.len; mlb[mid] = ln; end
+  return 1
 
 // 1 inside a module of the library. The pinned seed compiles those too, so they may use forms
 // that programs can no longer use.
@@ -1614,7 +1420,7 @@ fn __u_tok_opens_operand (c:__UComp, idx) effects(read,write,alloc)
   if (__u_prefix_binop c idx) != 0 || (__u_fixed_builtin c idx) != 0 || (__u_var_builtin c idx) != 0; return 1; end
   fid = map_get_i64 c.fn_map p l (-1)
   if c.cur_mod > 0
-    kb:bytes = __u_mod_key c c.cur_mod p l
+    kb:bytes = symbol_key c.symbols c.cur_mod p l
     fid = map_get_i64 c.fn_map (bytes_as_ptr kb) kb.len fid
   end
   fa:vec = c.fn_arity
@@ -1671,14 +1477,6 @@ fn __u_dotted_end (c:__UComp, p, s, i, n, tcnt) -> i64 effects(read,write,alloc)
   if tcnt >= 2 && s > 0 && u[s - 1] == '.' && (__u_resolve_alias c (__u_tok_ptr c (tcnt - 2)) (__u_tok_len c (tcnt - 2))) <= 0; return i; end
   return e
 
-// The position of the dot in the function name np, or -1.
-fn __u_dot_at (np, nl) -> i64 effects(read)
-  u = ptr_cast(u8, np)
-  for i in 1..nl
-    if u[i] == '.'; return i; end
-  end
-  return -1
-
 // The key of c.type_fns for the function np of the type with kind k.
 fn __u_type_fn_key (k, np, nl) -> bytes effects(read,write,alloc)
   key = bytes_new 32
@@ -1725,7 +1523,7 @@ fn __u_method (c:__UComp, k, np, nl) -> i64 effects(read,write,alloc,trap)
 fn __u_reg_type_fn (c:__UComp, fid) -> i64 effects(read,write,alloc,trap)
   if c.dots == 0; return 0; end
   np = __u_tok_ptr c 1; nl = __u_tok_len c 1
-  dot = __u_dot_at np nl
+  dot = symbol_dot np nl
   if dot < 0; return 0; end
   c.tlen[1] = dot
   sid = __u_sym_get c c.struct_map np dot -1
@@ -7766,7 +7564,7 @@ fn __u_err_unknown_fn_type (c:__UComp, fid, args:vec) effects(read,write,alloc)
   if t <= 0 || i >= c.gen_cnt[t - 1]; return __u_err_unknown_type c g args name 0 0; end
   head = bytes_new 32
   __u_append_kind_name c head base
-  dot = __u_dot_at (bytes_as_ptr name) name.len
+  dot = symbol_dot (bytes_as_ptr name) name.len
   return __u_err_unknown_type c g args head ((bytes_as_ptr name) + dot) (name.len - dot)
 
 fn __u_fn_name (c:__UComp, f) -> bytes effects(read,write,alloc)
@@ -20563,7 +20361,7 @@ fn __u_check_model_writes (c:__UComp, status) effects(read,write,alloc)
   own = if paths.len > 0 then paths.len - 1 else 0 end
   for f in 0..nf
     skip = __u_fn_name_skip c f
-    if isr[f] >= 0 || (mods[f] == own && inside[f] == 0 && (__u_is_mod_priv c own ((bytes_as_ptr c.fn_names) + offs[f] + skip) (lens[f] - skip)) == 0); vec_push todo f; end
+    if isr[f] >= 0 || (mods[f] == own && inside[f] == 0 && (symbol_private c.symbols own ((bytes_as_ptr c.fn_names) + offs[f] + skip) (lens[f] - skip)) == 0); vec_push todo f; end
   end
   __u_mark_reached c todo outside
   for f in 0..nf
@@ -21055,16 +20853,12 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.sarr_count = 0
   c.tok_adj_next = 0
   c.cur_mod = 0
+  c.symbols = symbol_index
   c.mod_paths = bytes_new 256
   c.mod_path_off = vec_new 16
   c.mod_path_len = vec_new 16
   c.mod_line_base = vec_new 16
-  c.mod_has_export = vec_new 16
   c.mod_library = vec_new 16
-  c.mod_alias_map = map_new
-  c.mod_unaliased = vec_new 32
-  c.mod_export_map = map_new
-  c.mod_key_tmp = bytes_new 64
   c.fn_mod = vec_new 32
   c.fn_is_pure = vec_new 32
   c.fn_fiber = vec_new 8
@@ -21074,8 +20868,6 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
   c.type_fns = map_new
   c.dots = 0
   c.sorters = vec_new 4
-  c.names = map_new
-  c.name_clash = 0
   c.fiber_step = -1
   c.fiber_fid = -1
   c.cf_fj_pc = vec_new 16
@@ -22062,7 +21854,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       if c.had_err != 0; return c; end
       if (__u_define c rnp rnl 0) == 0; return c; end
       rid = c.reg_count
-      need_reg_mangle = if c.cur_mod > 0 && ((__u_is_mod_priv c c.cur_mod rnp rnl) != 0 || (map_has c.reg_id_map rnp rnl) != 0) then 1 else 0 end
+      need_reg_mangle = if c.cur_mod > 0 && ((symbol_private c.symbols c.cur_mod rnp rnl) != 0 || (map_has c.reg_id_map rnp rnl) != 0) then 1 else 0 end
       __u_reg_sym_set c rnp rnl rid
       rn:bytes = c.reg_names
       rno:vec = c.reg_name_off
@@ -22176,7 +21968,7 @@ fn __u_compile_mode_ex (src_p, src_l, err_buf, status_p, status_l, deny_legacy) 
       fnp = __u_tok_ptr c 1
       fnl = __u_tok_len c 1
       if (__u_define c fnp fnl 1) == 0; return c; end
-      need_fn_mangle = if c.cur_mod > 0 && ((__u_is_mod_priv c c.cur_mod fnp fnl) != 0 || (map_has c.fn_map fnp fnl) != 0) then 1 else 0 end
+      need_fn_mangle = if c.cur_mod > 0 && ((symbol_private c.symbols c.cur_mod fnp fnl) != 0 || (map_has c.fn_map fnp fnl) != 0) then 1 else 0 end
       if fnl == 4 && (mem_eq fnp "main" 4) != 0; need_fn_mangle = 0; end
       fid = c.fn_count
       if c.pending_isr_vec >= 0 && arity != 0

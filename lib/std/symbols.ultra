@@ -1,0 +1,235 @@
+// One module namespace for the compiler and model checker. Each kind of
+// declaration has a table, but a local definition shadows *every* imported
+// kind. Module IDs are those assigned by the loader in dependency order.
+struct SymbolIndex
+  names: map          // "<module>:<name>" -> line, "<name>" -> number of public definitions
+  name_clash: i64
+  mod_has_export: vec
+  mod_export_map: map
+  mod_alias_map: map
+  mod_unaliased: vec
+  mod_key_tmp: bytes
+  path_start: i64     // start of the module path in the latest #@mod header
+  value: i64          // lookup output, meaningful only for a resolved name
+end
+
+enum SymbolOrigin
+  Absent
+  Local
+  Shared
+  Ambiguous
+end
+
+fn symbol_index () -> SymbolIndex effects(write,alloc)
+  s = alloc SymbolIndex
+  s.names = map_new
+  s.mod_has_export = vec_new 16
+  s.mod_export_map = map_new
+  s.mod_alias_map = map_new
+  s.mod_unaliased = vec_new 32
+  s.mod_key_tmp = bytes_new 64
+  return s
+end
+
+// The position of the dot in the function name np, or -1.
+fn symbol_dot (np, nl) -> i64 effects(read)
+  u = ptr_cast(u8, np)
+  for i in 1..nl
+    if u[i] == '.'; return i; end
+  end
+  return -1
+
+fn symbol_key (c:SymbolIndex, mid, np, nl) -> bytes effects(read,write,alloc)
+  kb:bytes = c.mod_key_tmp
+  bytes_clear kb
+  if mid < 10
+    bytes_push_u8 kb (48 + mid)
+  elif mid < 100
+    d1 = mid / 10
+    bytes_push_u8 kb (48 + d1)
+    bytes_push_u8 kb (48 + (mid - d1 * 10))
+  elif mid < 1000
+    d2 = mid / 100
+    r2 = mid - d2 * 100
+    d1 = r2 / 10
+    bytes_push_u8 kb (48 + d2)
+    bytes_push_u8 kb (48 + d1)
+    bytes_push_u8 kb (48 + (r2 - d1 * 10))
+  else
+    bytes_push_i64 kb mid
+  end
+  bytes_push_u8 kb ':'
+  bytes_push kb np nl
+  return kb
+
+fn symbol_private (c:SymbolIndex, mid, np, nl) effects(read,write,alloc)
+  _np_u8 = ptr_cast(u8, np)
+  if mid <= 0
+    return 0
+  end
+  if nl >= 2 && (_np_u8[0]) == '_' && (_np_u8[1]) != '_'
+    return 1
+  end
+  // A type's public methods have the visibility of the type.
+  dot = symbol_dot np nl
+  if dot > 0 && dot + 1 < nl && (_np_u8[dot + 1]) == '_'; return 1; end
+  if dot > 0; nl = dot; end
+  mhe:vec = c.mod_has_export
+  if mid < mhe.len && mhe[mid] != 0
+    if nl == 4 && (mem_eq np "main" 4) != 0
+      return 0
+    end
+    kb:bytes = symbol_key c mid np nl
+    if (map_has c.mod_export_map (bytes_as_ptr kb) kb.len) == 0
+      return 1
+    end
+  end
+  return 0
+
+fn symbol_bind (c:SymbolIndex, mid, tbl, np, nl, val) effects(read,write,alloc)
+  if mid > 0
+    kb:bytes = symbol_key c mid np nl
+    map_set_i64 tbl (bytes_as_ptr kb) kb.len val
+    if (symbol_private c mid np nl) == 0
+      if (nl == 4 && (mem_eq np "main" 4) != 0) || (map_has tbl np nl) == 0
+        map_set_i64 tbl np nl val
+      else
+        map_set_i64 tbl np nl -2
+      end
+    end
+    return 0
+  end
+  map_set_i64 tbl np nl val
+  return 0
+
+// Return the first definition line for a duplicate in one module.
+fn symbol_declare (c:SymbolIndex, mid, np, nl, line, shared) effects(read,write,alloc)
+  names:map = c.names
+  kb:bytes = symbol_key c mid np nl
+  first = map_get_i64 names (bytes_as_ptr kb) kb.len 0
+  if first != 0; return first; end
+  map_set_i64 names (bytes_as_ptr kb) kb.len line
+  if nl == 4 && (mem_eq np "main" 4) != 0; return 0; end
+  if shared != 0 && (symbol_private c mid np nl) != 0; shared = 0; end
+  if (map_has names np nl) != 0; c.name_clash = 1; end
+  map_set_i64 names np nl ((map_get_i64 names np nl 0) + shared)
+  return 0
+
+// Scalar constants may have *every* i64 value. Only ID tables can reserve
+// negative values. The origin is separate so -2 and the miss probe survive.
+fn symbol_lookup (c:SymbolIndex, mid, tbl, np, nl, scalar) -> SymbolOrigin effects(read,write,alloc)
+  entries:map = tbl
+  if entries.len == 0; return SymbolOrigin.Absent; end
+  probe = (-9223372036854775807)
+  if mid > 0
+    kb:bytes = symbol_key c mid np nl
+    kp = bytes_as_ptr kb
+    kl = kb.len
+    v = map_get_i64 tbl kp kl probe
+    if v != probe || (scalar != 0 && (map_has tbl kp kl) != 0)
+      c.value = v
+      return SymbolOrigin.Local
+    end
+    if c.name_clash != 0 && (map_has c.names kp kl) != 0; return SymbolOrigin.Absent; end
+  end
+  v = map_get_i64 tbl np nl probe
+  if v == probe && (scalar == 0 || (map_has tbl np nl) == 0); return SymbolOrigin.Absent; end
+  if (v == -2 && scalar == 0) || (c.name_clash != 0 && (map_get_i64 c.names np nl 0) > 1)
+    return SymbolOrigin.Ambiguous
+  end
+  c.value = v
+  return SymbolOrigin.Shared
+
+fn symbol_alias (c:SymbolIndex, mid, ap, al) effects(read,write,alloc)
+  if mid <= 0 || c.mod_alias_map.len == 0
+    return 0
+  end
+  kb:bytes = symbol_key c mid ap al
+  return map_get_i64 c.mod_alias_map (bytes_as_ptr kb) kb.len 0
+
+// Consume the loader header and return the new module ID, or -1 for ordinary source.
+fn symbol_header (c:SymbolIndex, cur, lp, ll, is_pass1) effects(read,write,alloc)
+  _lp_u8 = ptr_cast(u8, lp)
+  if ll < 6 || (_lp_u8[0]) != '#' || (_lp_u8[1]) != '@'
+    return -1
+  end
+  if ll >= 7 && (mem_eq lp "#@mod " 6) != 0
+    i = 6
+    while i < ll && (_lp_u8[i]) == ' '; i += 1; end
+    mid = 0
+    while i < ll
+      d = _lp_u8[i]
+      if d < '0' || d > '9'; break; end
+      mid = mid * 10 + (d - '0')
+      i += 1
+    end
+    if is_pass1 != 0 && mid > 0
+      while i < ll && (_lp_u8[i]) == ' '; i += 1; end
+      c.path_start = i
+      while c.mod_has_export.len <= mid; vec_push c.mod_has_export 0; end
+    end
+    return mid
+  end
+  if ll >= 9 && (mem_eq lp "#@library" 9) != 0; return cur; end
+  if ll >= 9 && (mem_eq lp "#@alias " 8) != 0
+    if is_pass1 != 0 && cur > 0
+      i = 8
+      while i < ll && (_lp_u8[i]) == ' '; i += 1; end
+      as_i = i
+      while i < ll && (_lp_u8[i]) != ' ' && (_lp_u8[i]) != '\r'; i += 1; end
+      al_i = i - as_i
+      while i < ll && (_lp_u8[i]) == ' '; i += 1; end
+      tmid = 0
+      while i < ll
+        d = _lp_u8[i]
+        if d < '0' || d > '9'; break; end
+        tmid = tmid * 10 + (d - '0')
+        i += 1
+      end
+      if al_i > 0 && tmid > 0
+        kb:bytes = symbol_key c cur (lp + as_i) al_i
+        map_set_i64 c.mod_alias_map (bytes_as_ptr kb) kb.len tmid
+      end
+    end
+    return cur
+  end
+  if ll >= 10 && (mem_eq lp "#@import " 9) != 0
+    if is_pass1 != 0 && cur > 0
+      i = 9
+      while i < ll && (_lp_u8[i]) == ' '; i += 1; end
+      tmid = 0
+      while i < ll
+        d = _lp_u8[i]
+        if d < '0' || d > '9'; break; end
+        tmid = tmid * 10 + (d - '0')
+        i += 1
+      end
+      if tmid > 0
+        mu:vec = c.mod_unaliased
+        while mu.len <= tmid
+          vec_push mu 0
+        end
+        mu[tmid] = 1
+      end
+    end
+    return cur
+  end
+  if ll >= 8 && (mem_eq lp "#@export" 8) != 0
+    if is_pass1 != 0 && cur > 0
+      mhe:vec = c.mod_has_export
+      if cur < mhe.len; mhe[cur] = 1; end
+      i = 8
+      while i < ll
+        while i < ll && ((_lp_u8[i]) == ' ' || (_lp_u8[i]) == '\r'); i += 1; end
+        if i >= ll; break; end
+        ss = i
+        while i < ll && (_lp_u8[i]) != ' ' && (_lp_u8[i]) != '\r'; i += 1; end
+        if i > ss
+          kb:bytes = symbol_key c cur (lp + ss) (i - ss)
+          map_set_i64 c.mod_export_map (bytes_as_ptr kb) kb.len 1
+        end
+      end
+    end
+    return cur
+  end
+  return -1
