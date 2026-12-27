@@ -1,8 +1,8 @@
 # RFD 0068 · Select declarations by target
 
-## Proposal
+## Decision
 
-Allow `@target(wasm)` on a complete top-level `use`, `const` or `fn`. The compiler selects declarations for the requested output before resolving imports. The rest of the program sees ordinary Ultra names, types and explicit effects. The examples below use proposed syntax.
+`@target(wasm)` may stand before a complete top-level `use`, `const` or `fn`. The compiler selects declarations for the requested output before resolving imports. The rest of the program sees ordinary Ultra names, types and explicit effects.
 
 ## One clock, two platforms
 
@@ -113,10 +113,31 @@ With `o200k_base`, one import took 11 source tokens with an annotation and 18 wi
 
 Edit counts use unified diffs with three lines of context. They measure how much code an agent would have to write in that format. Agent reasoning time and success rates remain unknown.
 
-## Open question
+## Signatures across targets
 
-Should `check --target all` also require matching signatures and declared effects for public functions with the same name across targets? This proposal checks each target independently. A stricter rule would catch accidental differences in public APIs while limiting intentional platform-specific interfaces.
+`check --target all` checks each target on its own. It does not require that public functions with the same name agree on their signatures or effects across targets. Every caller is checked for every target, so a difference that breaks one is already an error there, and an interface that is meant to differ stays possible.
+
+## Implementation
+
+[`lib/compiler/select.ultra`](../../lib/compiler/select.ultra) picks the declarations of a file before the loader reads its imports. Everything else becomes empty lines. Locations stay true, and the compiler, the model checker and the recoverable source see an ordinary program. Two active imports under one name are now an error, as two constants already were.
+
+What was left out is kept for messages. Checking the clock for `wasi` says:
+
+```
+ultra check: for wasi:
+ultra: compile error: clock.ultra:8: undefined identifier: 'STEP_LIMIT_MS', declared only for wasm (clock.ultra:2), macos-arm64 (clock.ultra:5)
+```
+
+`all` and `macos-universal` load the program for each target. Targets that receive the same text share the front-end work, and one load is enough when no file has an annotation and no package lists its targets. `ultra check --target all` reports each group of targets. `ultrac check --target all` proves a single program, so it refuses one that varies and points to `ultra check`. Live programs, C output, GPU and bare-metal targets reject annotated files.
 
 ## Validation
 
-Before shipping, compare each selected program with its hand-selected equivalent, exercise inactive imports and active errors, and check universal slices, model coverage, package retention and live rejection. Repeat the unchanged compiler build with a proposed median overhead budget of 1%. Measure `all` separately.
+Tests compare a selected program with its hand-selected equivalent, build all ten outputs with both tools and compare them with single builds, look for both halves in a universal binary, and cover inactive imports, active errors, 23 kinds of misuse, package lists, model coverage, tidying and live rejection. A browser-only dependency survives `ultra mod tidy`.
+
+Programs without an annotation keep their speed. Medians of alternating runs on an M1 Ultra, before and after:
+
+| | Instructions | Wall time |
+| --- | ---: | ---: |
+| Build `examples/ultrac` for macOS ARM64 | 11.75 G → 11.80 G | 0.41 s → 0.41 s |
+| Build it for `all` | 41.44 G → 41.49 G | 3.77 s → 3.77 s |
+| Check `examples/ultra` for `all` | 8.19 G → 8.25 G | 0.66 s → 0.66 s |

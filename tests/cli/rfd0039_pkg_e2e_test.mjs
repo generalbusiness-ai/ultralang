@@ -280,6 +280,17 @@ try {
   // 12. `ultra mod tidy` + `ultra mod cache-gc --dry-run` + `ultra mod cache-gc`
   const tidyRes = await runUltra(['mod', 'tidy', '--proxy', proxyUrl, '--cache-dir', cacheDir], { cwd: appDir });
   assert.equal(tidyRes.status, 0, `mod tidy failed: ${tidyRes.stderr}`);
+  // A package that only another target imports stays; one that nothing imports goes.
+  const appMain = path.join(appDir, 'main.ultra');
+  const kept = ['main.ultra', 'ultra.json', 'ultra.lock'].map((name) => [path.join(appDir, name), fs.readFileSync(path.join(appDir, name))]);
+  for (const [header, stays] of [['@target(wasm)\nuse github.com/acme/greet as g\n\n@target(wasi)\nuse github.com/acme/greet as g\n\n', true], ['', false]]) {
+    fs.writeFileSync(appMain, `${header}fn main () effects(io)\n  println 1\nend\n`);
+    const res = await runUltra(['mod', 'tidy', '--proxy', proxyUrl, '--cache-dir', cacheDir], { cwd: appDir });
+    assert.equal(res.status, 0, `mod tidy with ${JSON.stringify(header)} failed: ${res.stderr}`);
+    assert.equal('github.com/acme/greet' in (JSON.parse(fs.readFileSync(path.join(appDir, 'ultra.json'), 'utf8')).requires || {}), stays);
+    assert.equal('github.com/acme/greet@v1.0.0' in JSON.parse(fs.readFileSync(path.join(appDir, 'ultra.lock'), 'utf8')).packages, stays);
+  }
+  for (const [name, data] of kept) fs.writeFileSync(name, data);
   const gcDry = await runUltra(['mod', 'cache-gc', '--dry-run', '--cache-dir', cacheDir], { cwd: cacheDir });
   assert.equal(gcDry.status, 0, `mod cache-gc --dry-run failed: ${gcDry.stderr}`);
   const gcRun = await runUltra(['mod', 'cache-gc', '--cache-dir', cacheDir], { cwd: appDir });
