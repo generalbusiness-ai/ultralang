@@ -1,0 +1,269 @@
+use std/json/value
+use ./tasks
+
+fn require (ok, message:str) effects(io)
+  if !ok
+    io_write 2 (fmt "agents: {message}\n")
+    exit 2
+  end
+
+fn decimal (s:str, lo, hi) effects(io)
+  require (s.len > 0 && s.len <= 15) "expected an integer"
+  value = 0
+  for c in s
+    require (c is '0'..='9') "expected an unsigned decimal integer"
+    value = value * 10 + c - '0'
+  end
+  require (value >= lo && value <= hi) "integer out of range"
+  value
+
+fn _number (event:Json, key:str, lo, hi) effects(io)
+  field = event.get key
+  value = field.int (-2)
+  require (value >= lo && value <= hi && field.kind == JsonKind.Number) key
+  value
+
+fn _label (event:Json, key:str) -> bytes effects(io)
+  field = event.get key
+  value = field.text
+  require (field.kind == JsonKind.Text && value.len > 0) key
+  value
+
+fn _total (previous, extra) effects(pure)
+  if previous < 0 || extra < 0; return -1; end
+  previous + extra
+
+struct Session
+  meta:Json
+  first_tick
+  last_tick
+  seed
+  budget_ms
+  elapsed_ms
+  verification_ns
+  attempts
+  accepted
+  regressions
+  wrong_replies
+  failed_processes
+  build_errors
+  timeouts
+  abandoned
+  input_tokens
+  output_tokens
+  micro_usd
+  interventions
+  first_agent:bytes
+  handoff_ms
+  handoff_attempts
+  handoff_accept_ms
+  second_agent:bytes
+  timer:bytes
+end
+
+fn Session.open (header:Json) -> Session effects(io)
+  require (header.get("suite").text == SUITE && header.get("event").text == "start") "wrong journal version"
+  s = alloc Session
+  s.meta = header
+  _ = _label header "id"
+  _ = _label header "language"
+  _ = _label header "mode"
+  _ = _label header "model"
+  s.budget_ms = _number header "budget_ms" 1 1_000_000_000
+  s.seed = _number header "seed" 0 1_000_000_000
+  s.last_tick = _number header "tick_ns" 0 9_000_000_000_000_000_000
+  s.first_tick = s.last_tick
+  s
+
+fn Session.wall_ms (self) effects(read)
+  if self.timer != 0 && self.timer == "auto"; return (self.last_tick - self.first_tick + 999_999) / 1_000_000; end
+  self.elapsed_ms + (self.verification_ns + 999_999) / 1_000_000
+
+fn Session.complete (self) effects(read)
+  self.accepted == STEPS && self.wall_ms <= self.budget_ms
+
+fn Session.closed (self) effects(read)
+  self.abandoned || self.accepted == STEPS || self.wall_ms >= self.budget_ms || self.attempts >= 10000
+
+fn Session.allow (self, step, agent:bytes) effects(io)
+  require (!self.closed) "session closed"
+  require (step == self.accepted + 1) "submit the earliest unfinished step"
+  require (agent.len > 0) "agent ID is empty"
+  if step < HANDOFF
+    if self.first_agent != 0; require (self.first_agent == agent) "stay with the original agent until step 5"; end
+  else
+    require (self.first_agent != agent) "step 5 requires a fresh agent ID"
+    if self.second_agent != 0; require (self.second_agent == agent) "stay with the handoff agent"; end
+  end
+
+// Summary and writer share this fold. Recompute progress from individual replies,
+// never from a supplied score. Incomplete and malformed records are fatal.
+fn Session.accept (self, e:Json) effects(io)
+  require (e.get("event").text == "attempt") "expected an attempt"
+  step = _number e "step" 1 STEPS
+  agent = _label e "agent"
+  self.allow step agent
+  if step == HANDOFF
+    if self.handoff_attempts == 0; self.handoff_ms = self.wall_ms; end
+    self.handoff_attempts += 1
+  end
+  if step < HANDOFF; self.first_agent = agent; else; self.second_agent = agent; end
+  _ = _label e "revision"
+  timer = _label e "timer"
+  require (timer == "auto" || timer == "external") "unknown timer"
+  if self.timer != 0; require (self.timer == timer) "cannot mix automatic and external timing"; end
+  self.timer = timer
+  tick = _number e "tick_ns" 0 9_000_000_000_000_000_000
+  work = _number e "work_ms" 0 1_000_000_000
+  if timer == "auto"
+    require (tick >= self.last_tick && work == (tick - self.last_tick) / 1_000_000) "invalid monotonic interval"
+  end
+  self.elapsed_ms += work
+  self.input_tokens = _total self.input_tokens (_number e "input_tokens" (-1) 1_000_000_000)
+  self.output_tokens = _total self.output_tokens (_number e "output_tokens" (-1) 1_000_000_000)
+  self.micro_usd = _total self.micro_usd (_number e "micro_usd" (-1) 1_000_000_000_000)
+  self.interventions += _number e "interventions" 0 1_000_000
+  self.attempts += 1
+  checks = e.get "checks"
+  kind = _label e "outcome"
+  if kind == "submitted"
+    require (checks.kind == JsonKind.List && checks.len == step) "missing cumulative results"
+    passed = 0
+    for i in 0..step
+      check = checks[i]
+      require (check.get("step").int(0) == i + 1) "misordered checks"
+      code = _number check "exit" (-1) 65535
+      ok = check.get "ok"
+      require (ok.kind == JsonKind.Bool && (!ok.bool || code == 0)) "invalid check status"
+      self.verification_ns += _number check "elapsed_ns" 0 1_000_000_000_000
+      if ok.bool
+        passed += 1
+      else
+        if code != 0; self.failed_processes += 1; else; self.wrong_replies += 1; end
+        if i + 1 < step; self.regressions += 1; end
+      end
+    end
+    if passed == step; self.accepted += 1; end
+  else
+    require (!checks.ok) "unexpected replies"
+    if kind == ":build"; self.build_errors += 1
+    elif kind == ":timeout"; self.timeouts += 1
+    elif kind == ":abandon"; self.abandoned = 1
+    else; require 0 "unknown outcome"
+    end
+  end
+  self.last_tick = _number e "done_ns" tick 9_000_000_000_000_000_000
+  if step == HANDOFF && self.accepted == step; self.handoff_accept_ms = self.wall_ms - self.handoff_ms; end
+  return self.accepted == step
+
+fn read_session (path:str) -> Session effects(io)
+  data = file_read path
+  require (data != 0 && data.len > 0 && data[data.len - 1] == '\n') "missing or incomplete journal"
+  s = alloc Session
+  start = 0
+  for i in 0..data.len
+    if data[i] != '\n'; continue; end
+    event = Json.parse (fmt "{data[start..i]}")
+    require (event.kind == JsonKind.Object) "invalid JSON line"
+    if start == 0; s = Session.open event; else; _ = s.accept event; end
+    start = i + 1
+  end
+  s
+
+fn Session.summary (self) -> bytes effects(io)
+  out = JsonOut.new
+  out.obj ""
+  out.raw "session" self.meta.raw
+  out.bool "complete" self.complete
+  out.bool "closed" self.closed
+  out.bool "budget_exhausted" (self.wall_ms >= self.budget_ms)
+  out.bool "over_budget" (self.wall_ms > self.budget_ms)
+  out.bool "abandoned" self.abandoned
+  out.int "accepted_steps" self.accepted
+  out.int "attempts" self.attempts
+  out.int "failed_attempts" (self.attempts - self.accepted)
+  out.int "regressed_checks" self.regressions
+  out.int "wrong_replies" self.wrong_replies
+  out.int "failed_processes" self.failed_processes
+  out.int "build_errors" self.build_errors
+  out.int "timeouts" self.timeouts
+  out.int "interventions" self.interventions
+  out.bool "handoff" (self.second_agent != 0)
+  out.int "handoff_attempts" self.handoff_attempts
+  if self.accepted >= HANDOFF; out.int "handoff_to_accept_ms" self.handoff_accept_ms; end
+  if self.timer != 0; out.bytes "timer" self.timer; end
+  out.int "work_ms" self.elapsed_ms
+  out.int "verification_ns" self.verification_ns
+  out.int "wall_ms" self.wall_ms
+  out.int "input_tokens" self.input_tokens
+  out.int "output_tokens" self.output_tokens
+  out.int "micro_usd" self.micro_usd
+  out.close
+  return out.out
+
+fn Session.report (self) effects(io)
+  println self.summary
+  return 0
+
+fn start_session () effects(io)
+  path = arg 1
+  require ((path_stat path) == -1) "journal already exists"
+  out = JsonOut.new
+  out.obj ""
+  out.str "suite" SUITE
+  out.str "event" "start"
+  out.str "id" (arg 2)
+  out.str "language" (arg 3)
+  out.str "mode" (arg 4)
+  out.str "model" (arg 5)
+  out.int "seed" (decimal (arg 6) 0 1_000_000_000)
+  out.int "budget_ms" (decimal (arg 7) 1 1_000_000_000)
+  out.int "tick_ns" clock_ns
+  out.close
+  _ = Session.open (Json.parse out.out)
+  require ((file_write path (fmt "{out.out}\n")) == 0) "failed to create journal"
+  println out.out
+  return 0
+
+fn _metric (index, high) effects(io)
+  if (arg index) == "-"; return -1; end
+  decimal (arg index) 0 high
+
+fn record_attempt () effects(io)
+  tick = clock_ns
+  path = arg 1
+  s = read_session path
+  step = decimal (arg 2) 1 STEPS
+  s.allow step (fmt "{arg 3}")
+  out = JsonOut.new
+  out.obj ""
+  out.str "event" "attempt"
+  out.int "step" step
+  out.str "agent" (arg 3)
+  out.str "revision" (arg 4)
+  out.int "tick_ns" tick
+  if (arg 6) == "auto"
+    require (tick >= s.last_tick) "clock reset"
+    out.str "timer" "auto"
+    out.int "work_ms" ((tick - s.last_tick) / 1_000_000)
+  else
+    out.str "timer" "external"
+    out.int "work_ms" (decimal (arg 6) 0 1_000_000_000)
+  end
+  out.int "input_tokens" (_metric 7 1_000_000_000)
+  out.int "output_tokens" (_metric 8 1_000_000_000)
+  out.int "micro_usd" (_metric 9 1_000_000_000_000)
+  out.int "interventions" (decimal (arg 10) 0 1_000_000)
+  exe = arg 5
+  if exe == ":build" || exe == ":timeout" || exe == ":abandon"
+    out.str "outcome" exe
+  else
+    out.str "outcome" "submitted"
+    _ = evaluate out step s.seed (fmt "{exe}")
+  end
+  out.int "done_ns" clock_ns
+  out.close
+  ok = s.accept (Json.parse out.out)
+  require ((file_append path (fmt "{out.out}\n")) == 0) "failed to append journal"
+  println out.out
+  return !ok || (s.closed && !s.complete)

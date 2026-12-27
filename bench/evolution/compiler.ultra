@@ -1,0 +1,147 @@
+// A paired, timed version of bench/effects/self-checks/compiler-swap.ultra.
+// Each variant starts with the same working compiler. The fresh variant keeps
+// the last good environment ready, as a build-before-restart system could.
+use bench
+use cli/argv
+use compiler/ir
+use compiler/loader
+
+struct CompilerEdits
+  base: bytes
+  rejected: bytes
+  changed: bytes
+end
+
+struct CompilerTrial
+  reject_ns: i64
+  change_ns: i64
+  rollback_ns: i64
+  rejected: i64
+  changed: i64
+  restored: i64
+end
+
+fn _edit (src:bytes, at, remove, value:str) -> bytes effects(alloc)
+  b = bytes_new (src.len+value.len)
+  p = bytes_as_ptr src
+  bytes_push b p at
+  bytes_push b value value.len
+  bytes_push b (ptr_add p (at+remove)) (src.len-at-remove)
+  return b
+
+fn _edits (src:bytes) -> CompilerEdits effects(alloc)
+  header = "fn __u_is_alpha (ch) effects(pure)\n"
+  marker = "ch == '_'"
+  p = bytes_as_ptr src
+  i = mem_find p src.len header header.len
+  if i < 0; return 0; end
+  i += header.len
+  k = mem_find (ptr_add p i) (src.len-i) marker marker.len
+  if k < 0 || k > 160; return 0; end
+  edits = alloc CompilerEdits
+  edits.base = src
+  edits.rejected = _edit src i 0 "  extra = clock_ns\n"
+  edits.changed = _edit src (i+k) marker.len "ch == '$'"
+  return edits
+
+// Module-private symbols can carry a loader prefix. Verify both sides of
+// the replacement and one unaffected input against the activated code.
+fn _recognizes (u:UltraEnv, underscore) effects(alloc,trap)
+  names:bytes = u.fn_names
+  offsets:vec = u.fn_name_off
+  lengths:vec = u.fn_name_len
+  for i in 0..u.fn_count
+    p = ptr_add (bytes_as_ptr names) offsets[i]
+    n = lengths[i]
+    if n >= 12 && (ptr_add p (n-12))[0..12] == "__u_is_alpha"
+      if (ultra_call1 u p n '_') != underscore; return 0; end
+      if (ultra_call1 u p n '$') != 1-underscore; return 0; end
+      return (ultra_call1 u p n 'a') == 1
+    end
+  end
+  return 0
+
+fn _trial (edits:CompilerEdits, swap) -> CompilerTrial effects(io)
+  result = alloc CompilerTrial
+  base = ultra_new
+  if !(ultra_compile base (bytes_as_ptr edits.base) edits.base.len); return result; end
+  if !(_recognizes base 1); return result; end
+  epoch = base.epoch
+  bad = edits.rejected
+  start = clock_ns
+  rejected = if swap then base else ultra_new end
+  status = if swap then ultra_swap base (bytes_as_ptr bad) bad.len else ultra_compile rejected (bytes_as_ptr bad) bad.len end
+  msg = "effect contract violated in "
+  has_error = (mem_find (ultra_err_ptr rejected) (ultra_err_len rejected) msg msg.len) >= 0
+  result.rejected = !status && has_error && base.epoch == epoch && !base.has_prev && (_recognizes base 1)
+  result.reject_ns = (clock_ns)-start
+  if !result.rejected; return result; end
+
+  edit = edits.changed
+  start = clock_ns
+  next = if swap then base else ultra_new end
+  status = if swap then ultra_swap base (bytes_as_ptr edit) edit.len else ultra_compile next (bytes_as_ptr edit) edit.len end
+  result.changed = status == 1 && (!swap || (next.epoch == epoch+1 && next.has_prev)) && (_recognizes next 0)
+  result.change_ns = (clock_ns)-start
+  if !result.changed; return result; end
+
+  start = clock_ns
+  if swap
+    status = (ultra_rollback next) && next.epoch == epoch+2
+  else
+    next = base
+  end
+  result.restored = status && !next.has_prev && (_recognizes next 1)
+  result.rollback_ns = (clock_ns)-start
+  return result
+
+fn _pair (round) effects(io,state)
+  loader = uc_loader_new "lib" 3
+  path = "examples/ultrac"
+  if !(uc_load_target_ex loader path path.len (bytes_new 4096) 0); return 3; end
+  edits = _edits loader.merged
+  if edits == 0; return 4; end
+  for j in 0..2
+    swap = (j+round)%2
+    variant = if swap then "swap" else "fresh-env" end
+    t = _trial edits swap
+    bench_sample "evolution" "compiler-reject" variant round t.reject_ns t.rejected 1
+    bench_sample "evolution" "compiler-change" variant round t.change_ns t.changed 1
+    bench_sample "evolution" "compiler-rollback" variant round t.rollback_ns t.restored 1
+    if !t.restored; return 5; end
+  end
+  return 0
+
+// Use a fresh process for each pair to bound memory when compiling the
+// compiler many times. No worker startup or source loading is timed.
+fn main () effects(io,state)
+  if arg_count != 2; return 2; end
+  worker = (arg 1) == "--pair"
+  if worker && (arg 0) == "0"; return _pair 0; end
+  n = bench_count (arg 0)
+  if n == 0; return 2; end
+  if worker; return _pair n; end
+  for i in 0..(n+1)
+    words = native_argv_new
+    label = fmt "{i}"
+    if !(native_argv_push words (bytes_as_ptr label) label.len); return 2; end
+    if !(native_argv_push words "--pair" 6); return 2; end
+    rc = proc_execv (arg_ptr 1) (arg_len 1) words.flat_spans
+    if rc != 0; return 6; end
+  end
+  return 0
+
+test compiler_edits_require_target
+  assert_eq (_edits (fmt "fn other () effects(pure)\n  return 1\n")) 0
+end
+
+test compiler_edits_reject_change_and_restore
+  edits = _edits (fmt "fn __u_is_alpha (ch) effects(pure)\n  return ch == 'a' || ch == '_'\n")
+  assert_ne edits 0
+  for i in 0..2
+    trial = _trial edits i
+    assert_eq trial.rejected 1
+    assert_eq trial.changed 1
+    assert_eq trial.restored 1
+  end
+end

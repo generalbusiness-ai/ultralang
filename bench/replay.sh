@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Recompute from raw records or rebuild all submitted source snapshots.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+: "${ULTRA:?set ULTRA to the absolute path of the verified native CLI}"
+: "${ULTRA_ULTRAC:?set ULTRA_ULTRAC to the verified S3}"
+export BENCH_NATIVE=${BENCH_NATIVE:-"$PWD/bench/macos.sh"}
+work=${1:?bench/replay.sh NEW_ABSOLUTE_DIRECTORY [--submissions]}
+[[ "$work" == /* && ! -e "$work" ]]
+mkdir -m 700 "$work"
+work=$(cd "$work" && pwd -P)
+export BENCH_WORK="$work" ULTRA_LIB_PATH="$PWD/lib"
+native() { "$BENCH_NATIVE" "$@"; }
+build() { native "$ULTRA" build --offline -q --lib-dir lib "$1" -o "$2"; }
+r=bench/results
+build bench/lab/report.ultra "$work/report"
+build bench/agents/main.ultra "$work/agents"
+native "$work/agents" tasks > "$work/tasks.json"
+cmp "$work/tasks.json" "$r/agents/tasks.json"
+native "$work/report" "$r/manifest.json" "$r/samples.jsonl" "$r/agents/"{ultra,go}/session.jsonl > "$work/current.json"
+cmp "$work/current.json" "$r/current.json"
+echo "Published data reproduced"
+if [[ "${2:-}" == --submissions ]]; then
+  for language in ultra go; do
+    journal="$r/agents/$language/session.jsonl"
+    for i in 1 2 3 4 5 6; do
+      src="$work/$language-$i"
+      mkdir "$src"
+      cp "$r/agents/$language/$i.$language.txt" "$src/main.$language"
+      hash=$(shasum -a 256 "$src/main.$language" | cut -d' ' -f1)
+      sed -n "$((i+1))p" "$journal" | grep -qF "\"revision\":\"$hash\""
+      if [[ "$language" == ultra ]]; then
+        build "$src/main.ultra" "$src/app"
+      else
+        CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=off go build -o "$src/app" "$src/main.go"
+      fi
+      native "$work/agents" check "$i" "$src/app" 31127
+    done
+  done
+fi

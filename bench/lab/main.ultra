@@ -1,0 +1,148 @@
+// Small deterministic input generators and real CLI calls. Run from the checkout.
+use bench
+
+fn quote (s:str) -> bytes effects(alloc)
+  b = fmt "'"
+  for i in 0..s.len
+    if s[i] == 39; bytes_push b "'\\''"; else; bytes_push_u8 b s[i]; end
+  end
+  bytes_push_u8 b 39
+  return b
+end
+
+fn record (suite:str, task:str, variant:str, round, elapsed, ok, units, size, output:bytes) effects(io)
+  println (bench_record suite task variant round elapsed ok units size)
+  if !ok
+    io_write 2 (fmt "failed {suite}/{task}/{variant} round {round}\n")
+    io_write 2 output[..(min 512 output.len)]
+    return 0
+  end
+  return 1
+end
+
+// A fresh artifact per build. Compare each emitted byte with the corresponding
+// warmup before reporting success. Discard time spent reading the result.
+fn build (cli:str, folder:str, source:str, task:str, round) effects(io)
+  file = fmt "{folder}/{task}-{round}"
+  cmd = fmt "exec {quote cli} build --offline -q --lib-dir lib {quote source} -o {quote file} 2>&1"
+  out = bytes_new
+  begin = clock_ns
+  rc = proc_exec cmd out
+  elapsed = (clock_ns) - begin
+  size = path_stat file
+  ok = rc == 0 && size > 0
+  if ok && round
+    reference = file_read (fmt "{folder}/{task}-0")
+    candidate = file_read file
+    ok = reference != 0 && candidate != 0 && reference.len == size && candidate.len == size && (mem_cmp reference candidate) == 0
+    _ = path_remove file
+  end
+  return record "toolchain" task "native" round elapsed ok 1 (max 0 size) out
+end
+
+fn check (cli:str, suite:str, task:str, args:str, fail, expected:str, round) effects(io)
+  cmd = fmt "exec {quote cli} {args} 2>&1"
+  out = bytes_new
+  begin = clock_ns
+  rc = proc_exec cmd out
+  elapsed = (clock_ns) - begin
+  ok = (if fail then rc > 0 else rc == 0 end) && (mem_find out expected) >= 0
+  return record suite task "native" round elapsed ok 1 0 out
+end
+
+fn toolchain (cli:str, folder:str, i) effects(io)
+  for j in 0..2
+    if (i+j)%2 == 0
+      guard build cli folder "examples/ultrac" "compiler-build" i
+      guard build cli folder "pkg/UltraStudio/main.ultra" "studio-build" i
+    else
+      guard build cli folder (fmt "{folder}/ultrac") "compiler-edit" i
+      guard build cli folder (fmt "{folder}/UltraStudio/main.ultra") "studio-edit" i
+    end
+  end
+  guard build cli folder "examples/ultraredis" "redis-build" i
+  guard build cli folder "examples/ultrajq" "jq-build" i
+  guard check cli "toolchain" "engine-check" "check --summary pkg/UltraEngine" 0 "OK hash:" i
+  guard check cli "toolchain" "studio-test" "test pkg/UltraStudio/main.ultra --filter studio_launch_validates_project_options_before_opening_a_window" 0 "1 passed, 0 failed" i
+  return 1
+end
+
+fn correctness (cli:str, folder:str, i) effects(io)
+  guard check cli "correctness" "redis-model" "check --summary examples/ultraredis/schema.ultra" 0 "states:1561 exhaustive:true" i
+  guard check cli "correctness" "package-model" "check --summary lib/cli/pkg_model.ultra" 0 "states:36110 exhaustive:true" i
+  guard check cli "correctness" "invalid-effect" (fmt "check --summary {quote folder}/effect.ultra") 1 "effect contract violated in now" i
+  guard check cli "correctness" "broken-invariant" (fmt "check --summary {quote folder}/inv.ultra") 1 "trace: init -> NEXT -> NEXT" i
+  return 1
+end
+
+fn input (path:str, n) -> bytes effects(io)
+  data = bytes_new
+  for i in 0..n
+    code = if !(i%5) then 503 else 200 end
+    bytes_push data (fmt "{{\"id\":{i},\"status\":{code},\"path\":\"/events/{i%71}\",\"ms\":{i%113}}}\n")
+  end
+  if (file_write path data) != 0; return 0; end
+  return data
+end
+
+fn jq_trial (bin:str, name:str, task:str, filter:str, path:str, expected:bytes, n, size, i) effects(io)
+  cmd = fmt "exec {quote bin} -c {quote filter} {quote path}"
+  out = bytes_new
+  begin = clock_ns
+  rc = proc_exec cmd out
+  elapsed = (clock_ns) - begin
+  ok = rc == 0 && out.len == expected.len && (mem_cmp out expected) == 0
+  return record "runtime" task name i elapsed ok n size out
+end
+
+fn workload (folder:str, task:str, n, selected, rounds, bins:Vec<str>) effects(io,trap)
+  path = fmt "{folder}/{task}.ndjson"
+  data = input path n
+  guard data != 0
+  expected = bytes_new
+  for j in 0..n
+    if !selected || !(j%5); bytes_push expected (fmt "{j}\n"); end
+  end
+  filter = if selected then "select(.status >= 400) | .id" else ".id" end
+  for i in 0..(rounds+1)
+    for offset in 0..bins.len
+      idx = (offset+i)%bins.len
+      label = if idx == 0 then "ultrajq" elif idx == 1 then "jq" else "bloodjq" end
+      guard jq_trial bins[idx] label task filter path expected n data.len i
+    end
+  end
+  return 1
+end
+
+fn main () effects(io)
+  if arg_count < 4; return 2; end
+  suite = arg 0
+  n = bench_count (arg 1)
+  if !n; return 2; end
+  folder = arg 2
+  cli = arg 3
+  if suite == "runtime"
+    bins = vec_new<str>
+    for j in 3..arg_count; vec_push bins (arg j); end
+    if bins.len < 2 || bins.len > 3; return 2; end
+    if !(workload folder "jq-small" 1 0 n bins); return 1; end
+    if !(workload folder "jq-stream" 2000 0 n bins); return 1; end
+    if !(workload folder "jq-filter" 20000 1 n bins); return 1; end
+  else
+    for i in 0..(n+1)
+      io_write 2 (fmt "{suite} {i}/{n}\n")
+      if suite == "toolchain"
+        if !(toolchain cli folder i); return 1; end
+      elif suite == "correctness"
+        if !(correctness cli folder i); return 1; end
+      else
+        return 2
+      end
+    end
+  end
+  return 0
+end
+
+test bench_paths
+  assert_eq (quote "a'b c") "'a'\\''b c'"
+end

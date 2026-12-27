@@ -1,0 +1,106 @@
+use std/json/value
+
+const SUITE = "kv-history-v1"
+const STEPS = 6
+const HANDOFF = 5
+const BRIEF = "Write a standalone executable, no arguments. Read a finite stream of ASCII commands from stdin until EOF. Each command ends in LF and uses single spaces. Write exactly one LF-terminated reply per command and exit 0. Each process starts empty. Keys are alphanumeric. Values are lowercase words or canonical signed decimal integers without a leading plus. Only valid command shapes are sent. All numbers and results fit signed 32 bits. Keep earlier behavior as each request arrives."
+const TASKS = [
+  "Implement GET key (value or NIL), SET key value (replace, OK), DEL key (1 if removed, otherwise 0).",
+  "ADD key delta returns the new decimal value. Missing starts at 0. On a noninteger value return ERR and leave it untouched.",
+  "Use virtual time starting at zero. ADVANCE ms adds positive milliseconds and returns OK. EXPIRE key ms sets or replaces a positive lifetime, returning 1 if present and 0 otherwise. A key disappears at its deadline. TTL key returns remaining milliseconds, -1 if persistent or -2 if missing. SET clears expiry. ADD preserves it.",
+  "SETNX key value creates a persistent key only when absent. CAS key expected replacement changes an existing matching value while preserving expiry. Both return 1 for a write, 0 otherwise.",
+  "SAVE replaces one in-memory snapshot and returns OK. RESTORE replaces all data with an independent copy of that snapshot, preserving absolute deadlines without rewinding time. Return OK, or ERR if there is no snapshot. RESTORE can be repeated.",
+  "BEGIN opens one transaction. Reads see pending writes. COMMIT keeps changes and ROLLBACK undoes them without rewinding time. Return OK on success. Nested BEGIN or COMMIT/ROLLBACK without BEGIN returns ERR and changes nothing. No SAVE or RESTORE occurs inside a transaction."
+]
+
+fn describe_tasks (n) effects(io)
+  if n > 0
+    println BRIEF
+    for i in 0..n; println "{i + 1}. {TASKS[i]}"; end
+    return 0
+  end
+  out = JsonOut.new
+  out.obj ""
+  out.str "suite" SUITE
+  out.str "brief" BRIEF
+  out.int "handoff_step" HANDOFF
+  out.list "tasks"
+  for i, text in TASKS
+    out.obj ""
+    out.int "step" (i + 1)
+    out.str "request" text
+    out.close
+  end
+  out.close
+  out.close
+  println out.out
+  return 0
+
+// Expectations are specified independently of the reference implementation.
+struct Probe (input:bytes, expected:bytes)
+
+fn probe (step, seed) -> Probe effects(alloc)
+  p = alloc Probe
+  a = fmt "ticket{seed}"
+  b = fmt "ticket{seed + 1}"
+  v = seed % 32749 + 11
+  span = seed % 101 + 5
+  match step
+    1 =>
+      p.input = fmt "GET {a}\nSET {a} rose\nSET {b} {v}\nGET {a}\nSET {a} lilac\nGET {a}\nDEL {a}\nDEL {a}\nGET {b}\nGET {a}\n"
+      p.expected = fmt "NIL\nOK\nOK\nrose\nOK\nlilac\n1\n0\n{v}\nNIL\n"
+    2 =>
+      p.input = fmt "ADD {a} -{v}\nADD {a} {v + 1}\nSET {b} rose\nADD {b} 4\nGET {b}\nGET {a}\n"
+      p.expected = fmt "-{v}\n1\nOK\nERR\nrose\n1\n"
+    3 =>
+      p.input = fmt "EXPIRE {a} 2\nSET {a} 7\nTTL {a}\nEXPIRE {a} 1\nEXPIRE {a} {span}\nADVANCE {span - 1}\nADD {a} 1\nTTL {a}\nADVANCE 1\nGET {a}\nTTL {a}\nSET {a} 8\nEXPIRE {a} 1\nSET {a} 9\nADVANCE 2\nGET {a}\n"
+      p.expected = fmt "0\nOK\n-1\n1\n1\nOK\n8\n1\nOK\nNIL\n-2\nOK\n1\nOK\nOK\n9\n"
+    4 =>
+      p.input = fmt "CAS {a} red blue\nSETNX {a} red\nEXPIRE {a} {span}\nSETNX {a} blue\nCAS {a} blue gray\nCAS {a} red white\nGET {a}\nTTL {a}\nADVANCE {span}\nSETNX {a} blue\nTTL {a}\nGET {a}\n"
+      p.expected = fmt "0\n1\n1\n0\n0\n1\nwhite\n{span}\nOK\n1\n-1\nblue\n"
+    5 =>
+      p.input = fmt "RESTORE\nSET {a} {v}\nEXPIRE {a} {span}\nSAVE\nSET {a} 9\nSET {b} 5\nADVANCE 2\nRESTORE\nGET {b}\nGET {a}\nTTL {a}\nADD {a} 1\nRESTORE\nGET {a}\nADVANCE {span}\nRESTORE\nGET {a}\nSET {b} rose\nSAVE\nDEL {b}\nRESTORE\nGET {b}\n"
+      p.expected = fmt "ERR\nOK\n1\nOK\nOK\nOK\nOK\nOK\nNIL\n{v}\n{span - 2}\n{v + 1}\nOK\n{v}\nOK\nOK\nNIL\nOK\nOK\n1\nOK\nrose\n"
+    6 =>
+      p.input = fmt "ROLLBACK\nSET {a} red\nEXPIRE {a} {span}\nBEGIN\nBEGIN\nSET {a} green\nGET {a}\nADD {b} {v}\nADVANCE 2\nROLLBACK\nGET {a}\nTTL {a}\nGET {b}\nBEGIN\nCAS {a} red blue\nCOMMIT\nGET {a}\nCOMMIT\nSAVE\nBEGIN\nADVANCE {span}\nROLLBACK\nGET {a}\nRESTORE\nGET {a}\n"
+      p.expected = fmt "ERR\nOK\n1\nOK\nERR\nOK\ngreen\n{v}\nOK\nOK\nred\n{span - 2}\nNIL\nOK\n1\nOK\nblue\nERR\nOK\nOK\nOK\nOK\nNIL\nOK\nNIL\n"
+  end
+  p
+
+// POSIX single word quoting. The candidate never receives shell syntax as arguments.
+fn quoted_word (s:bytes) -> bytes effects(alloc)
+  out = fmt "'"
+  for i in 0..s.len
+    if s[i] == '\'' then bytes_push out "'\\''" else bytes_push_u8 out s[i] end
+  end
+  bytes_push_u8 out '\''
+  return out
+
+fn evaluate (out:JsonOut, n, seed, exe:bytes) effects(io)
+  out.list "checks"
+  passed = 0
+  for step in 1..(n + 1)
+    p = probe step seed
+    reply = bytes_new
+    cmd = fmt "ulimit -t 3 || exit 125; printf '%s' {quoted_word p.input} | {quoted_word exe}"
+    started = clock_ns
+    code = proc_exec cmd reply
+    elapsed = clock_ns - started
+    ok = code == 0 && reply == p.expected
+    passed += ok
+    out.obj ""
+    out.int "step" step
+    out.int "exit" code
+    out.int "elapsed_ns" elapsed
+    out.bool "ok" ok
+    if !ok
+      i = 0
+      while i < reply.len && i < p.expected.len && reply[i] == p.expected[i]; i += 1; end
+      out.int "first_difference_byte" i
+      out.int "actual_bytes" reply.len
+      out.int "expected_bytes" p.expected.len
+    end
+    out.close
+  end
+  out.close
+  return passed == n

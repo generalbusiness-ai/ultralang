@@ -1,0 +1,140 @@
+// Timers use monotonic nanoseconds. Keep the check outside the timed interval.
+use std/json/value
+
+fn bench_count (s:str) effects(read)
+  if s.len == 0 || s.len > 4 || s[0] == '0'; return 0; end
+  n = 0
+  for c in s
+    if c < '0' || c > '9'; return 0; end
+    n = 10*n + c - '0'
+  end
+  if n > 1000; return 0; end
+  return n
+end
+
+// Round zero is an explicit warmup. Use bytes for the amount of input or output,
+// and units for the number of independent records in the operation.
+fn bench_record (suite:str, task:str, variant:str, round, ns, ok, units, size) -> bytes effects(alloc)
+  o = JsonOut.new
+  o.obj ""
+  o.int "schema" 1
+  o.str "suite" suite
+  o.str "task" task
+  o.str "variant" variant
+  o.int "round" round
+  o.int "elapsedNs" ns
+  o.int "ok" ok
+  o.int "units" units
+  o.int "bytes" size
+  o.close
+  return o.out
+end
+
+fn bench_sample (suite:str, task:str, variant:str, round, ns, ok, units) effects(io)
+  println (bench_record suite task variant round ns ok units 0)
+end
+
+// The nearest-rank estimator picks an observed value even on tiny smoke runs.
+fn bench_percentile (sorted:Vec<i64>, percent) effects(read)
+  if sorted.len == 0 || percent < 1 || percent > 100; return -1; end
+  return sorted[(sorted.len * percent - 1) / 100]
+end
+
+test bench_round_count
+  assert_eq (bench_count "0") 0
+  assert_eq (bench_count "1") 1
+  assert_eq (bench_count "03") 0
+  assert_eq (bench_count "7x") 0
+  assert_eq (bench_count "1000") 1000
+  assert_eq (bench_count "1001") 0
+end
+
+test bench_rank
+  s = vec_new<i64>
+  assert_eq (bench_percentile s 50) (-1)
+  for i in 1..21; vec_push s i; end
+  assert_eq (bench_percentile s 50) 10
+  assert_eq (bench_percentile s 95) 19
+  assert_eq (bench_percentile s 99) 20
+  assert_eq (bench_percentile s 101) (-1)
+end
+
+// A series is identified by its suite, operation and implementation. Presentation
+// metadata belongs to the enclosing run. Reject duplicates and partial series.
+struct BenchSeries
+  suite:bytes
+  task:bytes
+  variant:bytes
+  times:Vec<i64>
+  units
+  size
+  started
+  errors
+end
+
+fn BenchSeries.new (suite:str, task:str, variant:str) -> BenchSeries effects(alloc)
+  s = alloc BenchSeries
+  s.suite = fmt "{suite}"
+  s.task = fmt "{task}"
+  s.variant = fmt "{variant}"
+  s.times = vec_new<i64>
+  return s
+end
+
+fn BenchSeries.add (self, sample:Json) effects(alloc)
+  guard sample.get("schema").int(0) == 1
+  guard sample.get("suite").text == self.suite
+  guard sample.get("task").text == self.task
+  guard sample.get("variant").text == self.variant
+  n = sample.get("round").int (-1)
+  ns = sample.get("elapsedNs").int (-1)
+  count = sample.get("units").int (-1)
+  size = sample.get("bytes").int (-1)
+  ok = sample.get("ok").int (-1)
+  guard n == self.started + self.times.len && ns > 0 && count > 0 && size >= 0 && (ok == 0 || ok == 1)
+  if n == 0
+    self.started = 1
+    self.units = count
+    self.size = size
+  else
+    guard self.units == count && self.size == size
+    vec_push self.times ns
+  end
+  self.errors += 1-ok
+  return 1
+end
+
+fn BenchSeries.write (self, o:JsonOut) effects(alloc)
+  guard self.times.len > 0
+  a = self.times
+  vec_sort a
+  o.obj ""
+  o.str "suite" self.suite
+  o.str "task" self.task
+  o.str "variant" self.variant
+  o.int "n" a.len
+  o.int "units" self.units
+  o.int "bytes" self.size
+  o.int "minNs" a[0]
+  o.int "p50Ns" (bench_percentile a 50)
+  o.int "p95Ns" (bench_percentile a 95)
+  o.int "p99Ns" (bench_percentile a 99)
+  o.int "maxNs" a[a.len-1]
+  o.int "errors" self.errors
+  o.close
+  return 1
+end
+
+test bench_match_and_exclude_warmup
+  s = BenchSeries.new "suite" "case" "arm"
+  first = Json.parse (bench_record "suite" "case" "arm" 0 100 1 3 9)
+  assert s.add first
+  assert !(s.add first)
+  assert !(s.add (Json.parse (bench_record "suite" "case" "arm" 2 1 1 3 9)))
+  assert !(s.add (Json.parse (bench_record "suite" "case" "arm" 1 2 1 3 10)))
+  assert !(s.add (Json.parse (bench_record "suite" "case" "other" 1 2 1 3 9)))
+  assert s.add (Json.parse (bench_record "suite" "case" "arm" 1 7 0 3 9))
+  assert_eq s.errors 1
+  assert_eq s.times.len 1
+  assert_eq s.times[0] 7
+end

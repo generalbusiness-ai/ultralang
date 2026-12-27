@@ -7,6 +7,7 @@ Use `pkg/X/` for the source of a first-party package named X. Keep reusable modu
 | [UltraEngine](UltraEngine/) | `ultralang/UltraEngine` | Portable game, animation, audio and editing libraries |
 | [UltraStudio](UltraStudio/) | `ultralang/UltraStudio` | Native macOS app that uses UltraEngine |
 | [mcp](mcp/) | `ultralang/mcp` | Servers for the Model Context Protocol |
+| [bench](bench/) | `ultralang/bench` | Checked operation samples and latency distributions |
 
 From this checkout, `use UltraEngine/animation/edit` resolves against the workspace. The compiler checks `lib/` before its sibling `pkg/`. Keep platform calls and app-specific UI in the app. A library must never import the app.
 

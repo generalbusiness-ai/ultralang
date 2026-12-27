@@ -1,0 +1,203 @@
+// A real UltraStudio timeline. Only its benchmark-owned ruler extension is
+// interpreted and replaceable. One arm runs in a second process.
+use cli/argv
+use std/parse
+use bench
+use compiler/ir
+use UltraStudio/events
+use UltraStudio/sequence
+
+fn _initial () -> str effects(read)
+  return "fn tick (frame) effects(pure)\n  if frame%30 == 0; return 0xa7acb6; end\n  return 0x818992\n"
+
+fn _broken () -> str effects(read)
+  return "fn tick (frame) effects(pure)\n  return clock_ns\n"
+
+fn _revised () -> str effects(read)
+  return "fn tick (frame) effects(pure)\n  if frame%30 == 0; return 0xf4b961; end\n  return 0x78b9fa\n"
+
+// Accentuate seconds and half seconds on top of the normal ruler. Read back
+// both kinds of ticks from the offscreen RGBA8 buffer after each update.
+fn _timeline (s:Workspace, style:UltraEnv, revised) effects(io)
+  s.hits = 0
+  workspace_layout s
+  if !(studio_sequence s); return 0; end
+  y = s.bottom+54
+  for k in 0..16
+    frame = k*15
+    x = workspace_time_x s frame
+    ink = ultra_call1 style "tick" 4 frame
+    slab s (x-1) y 3 3 ink
+  end
+  host = s.host
+  second = host.pixels[y*host.stride+(workspace_time_x s 60)]
+  half = host.pixels[y*host.stride+(workspace_time_x s 75)]
+  if revised; return second == 0xff61b9f4 && half == 0xfffab978; end
+  return second == 0xffb6aca7 && half == 0xff928981
+
+fn _pointer (s:Workspace, kind, frame, y) effects(io,state)
+  x = workspace_time_x s frame
+  return workspace_event s (ui_event_mouse kind (f64_from_i64 x) (f64_from_i64 y) 0 0)
+
+fn _unsaved (s:Workspace, id) effects(read)
+  d = s.doc
+  if d.frame != 41 || d.selected != id || d.cursor != 1 || d.revision == s.saved; return 0; end
+  return !(document_has_key d id 30) && (document_has_key d id 41)
+
+// Recreate the unsaved edit via the same mouse path as Studio's workflow test.
+fn _replay (host:StudioHost, style:UltraEnv, revised) -> Workspace effects(io,state)
+  s = workspace_create host 0
+  if !(_timeline s style revised); return 0; end
+  id = s.doc.selected
+  x = workspace_time_x s 30
+  y = s.bottom+68
+  if (workspace_hit s x y) != ACT_TRACK+id; return 0; end
+  _pointer s UI_EVT_MOUSE_DOWN 30 y
+  _pointer s UI_EVT_MOUSE_DRAG 41 y
+  _pointer s UI_EVT_MOUSE_UP 41 y
+  if !(_unsaved s id); return 0; end
+  return s
+
+fn _rejected (s:Workspace, style:UltraEnv, retain) effects(io)
+  invalid = _broken
+  epoch = style.epoch
+  candidate = if retain then style else ultra_new end
+  ok = if retain then ultra_swap style invalid invalid.len else ultra_compile candidate invalid invalid.len end
+  message = "effect contract violated in tick"
+  if ok || (mem_find (ultra_err_ptr candidate) (ultra_err_len candidate) message message.len) < 0; return 0; end
+  if style.epoch != epoch || style.has_prev; return 0; end
+  return _timeline s style 0
+
+fn _verified (s:Workspace, style:UltraEnv, id, start) effects(io,state)
+  if !(_timeline s style 1) || !(_unsaved s id); return -7; end
+  elapsed = (clock_ns)-start
+
+  // Undo is a postcondition. Reopening a file at the correct frame alone
+  // could pass a screenshot comparison while throwing away edit history.
+  workspace_event s (ui_event_key UI_EVT_KEY_DOWN UI_KEY_Z UI_MOD_META 0 0)
+  if s.doc.cursor != 0 || !(document_has_key s.doc id 30) || (document_has_key s.doc id 41); return -8; end
+  return elapsed
+
+fn _fresh (host:StudioHost, id, start) effects(io,state)
+  edit = _revised
+  style = ultra_new
+  if !(ultra_compile style edit edit.len); return -5; end
+  s = _replay host style 1
+  if s == 0; return -6; end
+  return _verified s style id start
+
+const REPLAY = 0
+const RETAIN = 1
+const RELAUNCH = 2
+
+fn _report (mode, round, ns) effects(io)
+  name = if mode == RETAIN then "retain-swap" elif mode == RELAUNCH then "process-replay" else "restart-replay" end
+  bench_sample "evolution" "studio-retime" name round (max 0 ns) (ns > 0) 1
+  return if ns > 0 then 0 else 10-ns end
+
+// On Apple silicon clock_ns uses the same virtual counter in both processes.
+// Report from inside the child to exclude teardown, exit and parent wait.
+fn _child () effects(io,state)
+  round = parse_u64_strict (ptr_cast(u8, arg_ptr 1)) (arg_len 1)
+  id = parse_u64_strict (ptr_cast(u8, arg_ptr 2)) (arg_len 2)
+  start = parse_u64_strict (ptr_cast(u8, arg_ptr 3)) (arg_len 3)
+  if round < 0 || round > 1000 || id < 0 || id >= STUDIO_SLOTS || start <= 0 || start > (clock_ns); return 2; end
+  host = studio_host 1340 820 1
+  if host == 0; return _report RELAUNCH round (-9); end
+  ns = _fresh host id start
+  studio_close host
+  return _report RELAUNCH round ns
+
+fn _launch (round, id) effects(io)
+  args = native_argv_new
+  sample = fmt "{round}"
+  selection = fmt "{id}"
+  if !(native_argv_push args "--replay" 8); return 2; end
+  if !(native_argv_push args (bytes_as_ptr sample) sample.len); return 2; end
+  if !(native_argv_push args (bytes_as_ptr selection) selection.len); return 2; end
+  start = clock_ns
+  timestamp = fmt "{start}"
+  if !(native_argv_push args (bytes_as_ptr timestamp) timestamp.len); return 2; end
+  return proc_execv (arg_ptr 1) (arg_len 1) args.flat_spans
+
+struct WorkingEdit
+  timeline: Workspace
+  style: UltraEnv
+end
+
+fn _prepare (host:StudioHost, retain) -> WorkingEdit effects(io,state)
+  original = _initial
+  style = ultra_new
+  if !(ultra_compile style original original.len); return 0; end
+  s = _replay host style 0
+  if s == 0; return 0; end
+  id = s.doc.selected
+  if !(_rejected s style retain) || !(_unsaved s id); return 0; end
+  work = alloc WorkingEdit
+  work.timeline = s
+  work.style = style
+  return work
+
+fn _retained (work:WorkingEdit) effects(io,state)
+  id = work.timeline.doc.selected
+  start = clock_ns
+  edit = _revised
+  if !(ultra_swap work.style edit edit.len); return -4; end
+  return _verified work.timeline work.style id start
+
+fn _retime (host:StudioHost, mode, round) effects(io,state)
+  work = _prepare host (mode == RETAIN)
+  if work == 0; return _report mode round (-1); end
+  id = work.timeline.doc.selected
+  if mode == RELAUNCH; return _launch round id; end
+  ns = if mode == RETAIN then _retained work else _fresh host id clock_ns end
+  return _report mode round ns
+
+// Every six consecutive rounds cover every order once.
+fn _order (round, position) effects(pure)
+  step = if round%6 < 3 then 1 else 2 end
+  return (round+step*position)%3
+
+fn main () effects(io,state)
+  if arg_count == 4 && (arg 0) == "--replay"; return _child; end
+  if arg_count != 2; return 2; end
+  n = bench_count (arg 0)
+  if !n; return 2; end
+  host = studio_host 1340 820 1
+  if host == 0; return 3; end
+  for round in 0..(n+1)
+    for j in 0..3
+      status = _retime host (_order round j) round
+      if status != 0
+        studio_close host
+        return status
+      end
+    end
+  end
+  studio_close host
+  return 0
+
+test studio_evolution_replays_and_retains_undo
+  host = studio_host 1340 820 1
+  assert_ne host 0
+  work = _prepare host 0
+  assert_ne work 0
+  assert (_fresh host work.timeline.doc.selected clock_ns) > 0
+  work = _prepare host 1
+  assert_ne work 0
+  assert (_retained work) > 0
+  studio_close host
+end
+
+test studio_evolution_balances_order
+  mask = 0
+  for round in 1..7
+    a = _order round 0
+    b = _order round 1
+    c = _order round 2
+    assert a != b && b != c && a != c
+    bit = 1 << (3*a+b)
+    assert_eq (mask & bit) 0
+    mask |= bit
+  end
+end
