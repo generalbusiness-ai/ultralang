@@ -35,3 +35,33 @@ Keeping IR, packets and evidence consumes memory. Comparing large unchanged inpu
 Use [the benchmark protocol](RFD0071-benchmark-development.md). Compare serial fresh, parallel fresh and retained execution on the actual compiler and Studio sources. Separate application compilation, the named model roots, native emission and end-to-end latency. Instrument misses as well as hits. Report what is outside the timer, the worker budget, host, source revision and exact build commands. Keep raw samples under [bench](../../bench/), with at least 100 measured observations per reported method, excluding warmup.
 
 Rotate the method order within rounds. Verify every emitted image against the same input compiled from scratch outside the timed comparison. Check the edited program's behavior. Exercise failed compiles, changed declarations, changed model dependencies, insufficient budgets and recovery. A stale result, a different image or a missed rejection invalidates the run. Require an authenticated seed, self-hosted stage equality and the native CI contract before release.
+
+## Using the session
+
+The public functions live in [cli/incremental](../../lib/cli/incremental.ultra). The following example takes the previous successful build, or zero on first use. It loads an unsaved Studio edit and its independent model. The two load operations use the same library root and target. For an edit to an imported control, install the same buffer on both loaders before loading.
+
+```ultra
+use cli/incremental
+
+fn preview (previous:UltraBuild, edits:bytes) -> UltraBuild effects(io,state,trap)
+  app = uc_loader_new "lib" 3
+  rules = uc_loader_new "lib" 3
+  edit = uc_loader_edit app "pkg/UltraStudio/session.ultra" edits
+  guard edit != 0
+  source = "pkg/UltraStudio/main.ultra"
+  model = "tests/modelcheck/studio_history_spec.ultra"
+  guard uc_load_target_ex app source.ptr source.len (bytes_new 4096) 0
+  guard uc_load_target_ex rules model.ptr model.len (bytes_new 4096) 0
+  roots = vec_new<UltracLoader>
+  vec_push roots rules
+  return ultra_build_incremental previous app roots 400000 16
+end
+```
+
+A loader failure returns zero from this example. Otherwise inspect `result.ok` and `result.error`. Only a successful result carries `image`, `front`, `native` and `proofs`. Treat all four as read-only. Adopt that result as the next base. The earlier build stays intact on rejection. Loaders normalize editor paths and copy their text. A duplicate path, an unapplied buffer, a different target or divergent bytes for the same shared dependency prevent publication. The caller is responsible for obtaining a consistent filesystem snapshot.
+
+The [retained front end](../../lib/compiler/incremental.ultra) accepts up to 32 disjoint edits per request, each changing one same-width integer or simple character literal in a closed pure function of one to eight integer parameters. It checks both versions of each body separately, confirms the old instructions against the checked program and permits only new immediate operands. It repeats global optimization, including caller inlining. A miss anywhere triggers ordinary compilation of the whole candidate. The [emitter](../../lib/compiler/arm64_incremental.ultra) independently matches the resulting IR, layout, live functions and transitive caller dependencies. Even a front-end miss can leave reusable machine code.
+
+The [proof coordinator](../../lib/cli/incremental_models.ultra) always rechecks the application graph. It only reuses complete proofs of independent roots. The state limit applies per graph. A zero-length root list requests only the application check. Lane count one gives serial execution. On larger budgets the coordinator reserves slots for active verification workers before handing the remainder to compilation and emission.
+
+Retained generations share immutable metadata and machine-code packets. Keep the storage for all ancestors alive while a descendant is reachable. Long-lived hosts can periodically replace a worker and begin from a fresh base. This first implementation has no persistent cache or automatic eviction. The [benchmark](../../bench/incremental/) bounds memory by preparing the baseline and its four comparisons within one process per round.
