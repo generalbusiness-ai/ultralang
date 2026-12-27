@@ -347,6 +347,27 @@ theorem typedJoin_number_iff (arms : List Arm) :
       cases x <;> cases y <;> simp [typedJoin]
     simp [step, ih, eq_comm]
 
+/-- A bare statement block may still be followed by another statement.
+    Instead of diagnosing discarded values, the compiler can remember
+    just the numeric evidence until it sees an implicit return. -/
+def remember (seen : Bool) (arm : Arm) : Bool :=
+  seen || decide (arm = .number)
+
+theorem remember_iff (arms : List Arm) (seen : Bool) :
+    arms.foldl remember seen = true ↔ seen = true ∨ Arm.number ∈ arms := by
+  induction arms generalizing seen with
+  | nil => simp
+  | cons a rest ih =>
+    rw [List.foldl_cons, ih]
+    cases a <;> simp [remember]
+
+/-- The deferred check in the compiler scans left to right. It rejects
+    precisely the same word arms as an explicit return of this block. -/
+theorem implicit_explicit_agree (arms : List Arm) :
+    arms.foldl remember false = true ↔ arms.foldr typedJoin .zero = .number := by
+  rw [remember_iff, typedJoin_number_iff]
+  simp
+
 end WordExpr
 
 end Ultra.Semantics.Compatibility
