@@ -6316,6 +6316,79 @@ fn __chk_eval_inv (ch:UltraChecker, inv_idx, st:ChkState, slots, tmp_tup) effect
   end
   return 0
 
+// Compile a tree of total comparisons once for a step invariant. A null
+// continuation returns that comparison's truth value. A null *root* means
+// use the full evaluator, including its trap, guard and function handling.
+struct ChkStepBranch
+  cmp:i64
+  left_kind:i64
+  left:i64
+  right_kind:i64
+  right:i64
+  yes:ChkStepBranch
+  no:ChkStepBranch
+end
+
+// [first,last] are slots relative to the start of the expression. Require
+// disjoint, contiguous postorder subtrees consuming every operation. In
+// particular, we cannot short-circuit past a call, trap or masked operation.
+fn __chk_step_tree (ch:UltraChecker, base, first, last, yes:ChkStepBranch, no:ChkStepBranch) -> ChkStepBranch effects(read,write,alloc)
+  idx = base + last
+  if (vec_get ch.op_kind idx) != 8 || (vec_get ch.op_d idx) != 0; return 0; end
+  op = vec_get ch.op_a idx
+  lhs = vec_get ch.op_b idx
+  rhs = vec_get ch.op_c idx
+  if rhs != last - 1; return 0; end
+  if op == 20 || op == 21
+    // Each child needs at least two operands and one comparison.
+    if lhs < first + 2 || lhs > last - 4; return 0; end
+    right = __chk_step_tree ch base (lhs + 1) rhs yes no
+    if right == 0; return 0; end
+    // AND evaluates its right child only on true, OR only on false.
+    if op == 20; return __chk_step_tree ch base first lhs right no; end
+    return __chk_step_tree ch base first lhs yes right
+  end
+  if op < 9 || op > 14 || last != first + 2 || lhs != first; return 0; end
+  for slot in (base + first)..idx
+    kind = vec_get ch.op_kind slot
+    if kind == 1; continue; end
+    if kind != 3 && kind != 51; return 0; end
+    reg_id = vec_get ch.op_a slot
+    if reg_id < 0 || reg_id >= ch.reg_count; return 0; end
+  end
+  node = alloc ChkStepBranch
+  node.cmp = op
+  node.left_kind = vec_get ch.op_kind (base + lhs)
+  node.left = vec_get ch.op_a (base + lhs)
+  node.right_kind = vec_get ch.op_kind (base + rhs)
+  node.right = vec_get ch.op_a (base + rhs)
+  node.yes = yes
+  node.no = no
+  return node
+
+fn __chk_step_plan (ch:UltraChecker, si) -> ChkStepBranch effects(read,write,alloc)
+  count = vec_get ch.step_inv_op_count si
+  // Cap planning at 64 comparisons (4n-1 operations). Every recursive
+  // call discards at least four slots, including on an unsupported tree.
+  if count < 7 || count > 255; return 0; end
+  return __chk_step_tree ch (vec_get ch.step_inv_op_start si) 0 (count - 1) 0 0
+
+fn __chk_step_value (kind, operand, prev:ChkState, cur:ChkState) effects(read)
+  if kind == 3; return vec_get cur.regs operand; end
+  if kind == 51; return vec_get prev.regs operand; end
+  return operand
+
+fn __chk_step_result (root:ChkStepBranch, prev:ChkState, cur:ChkState) effects(read)
+  branch = root
+  result = 0
+  while branch != 0
+    l = __chk_step_value branch.left_kind branch.left prev cur
+    r = __chk_step_value branch.right_kind branch.right prev cur
+    result = __chk_eval_cmp branch.cmp l r
+    branch = if result then branch.yes else branch.no end
+  end
+  return result
+
 // Evaluates any SSA expression slice `[op_st .. op_st + op_cnt)` on `st` (with optional `prev_st` for `old(...)`).
 // Returns 1 if nonzero, 0 if zero. Sets `ch.eval_trap` / `ch.fn_incomplete` on error.
 fn __chk_eval_expr_ops (ch:UltraChecker, op_st, op_cnt, prev_st:ChkState, st:ChkState, slots, tmp_tup) effects(read,write,alloc,trap)
@@ -7883,6 +7956,11 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
   off_r = rc + ch.tbl_count + ch.total_tcols
   off_q = off_r + ch.rel_count
 
+  step_plans:Vec<ChkStepBranch> = vec_new 8
+  for si in 0..(ch.step_inv_count)
+    vec_push step_plans (__chk_step_plan ch si)
+  end
+
   // 4. Run exact BFS per COI group
   for g in 0..grp_count
     nt = vec_get grp_tx_cnt g
@@ -8082,7 +8160,16 @@ fn checker_run (ch:UltraChecker, max_states) effects(read,write,alloc,trap)
           if n_gsinvs > 0 && (__chk_state_eq ch cur_st nxt_st) == 0
             for sgi in 0..n_gsinvs
               si = vec_get grp_step_invs sgi
-              ok_si = __chk_eval_expr_ops ch (vec_get ch.step_inv_op_start si) (vec_get ch.step_inv_op_count si) cur_st nxt_st slots tmp_tup
+              plan:ChkStepBranch = vec_get step_plans si
+              ok_si = 0
+              if plan != 0
+                ch.eval_trap = 0
+                ch.fn_incomplete = 0
+                ch.fn_incomplete_id = -1
+                ok_si = __chk_step_result plan cur_st nxt_st
+              else
+                ok_si = __chk_eval_expr_ops ch (vec_get ch.step_inv_op_start si) (vec_get ch.step_inv_op_count si) cur_st nxt_st slots tmp_tup
+              end
               if ch.fn_incomplete != 0
                 return __chk_set_incomplete_fn_err ch ch.fn_incomplete_id
               end
@@ -9372,6 +9459,52 @@ test checker_step_inv_terminal_and_goal
   assert_eq (checker_run c6 4096) 0
   checker_violated_inv c6 vb
   assert (str_eq (bytes_as_ptr vb) vb.len "Unreachable:impossible")
+end
+
+test checker_step_plan_matches_all_old_and_new_register_pairs
+  src = bytes_new 512
+  bytes_push src "state Compare\nreg x -1..2 0\nreg y -1..2 0\n"
+  bytes_push src "step_inv compare (x == old(x) && y != old(y)) || ((old(x) < y && 1 <= old(y)) || (y > x && old(y) >= 0))\n"
+  bytes_push src "step_inv arithmetic x == old(x) || y > 1 / x\n"
+  ch = checker_parse src.ptr src.len
+  assert_eq ch.step_inv_count 2
+  plan = __chk_step_plan ch 0
+  assert_ne plan 0
+  assert_eq (__chk_step_plan ch 1) 0
+  prev = __chk_state_new ch
+  cur = __chk_state_new ch
+  slots = vec_new 128
+  tup = vec_new 128
+  base = vec_get ch.step_inv_op_start 0
+  count = vec_get ch.step_inv_op_count 0
+  for a in 0..16
+    vec_set prev.regs 0 (a % 4 - 1)
+    vec_set prev.regs 1 (a / 4 - 1)
+    for b in 0..16
+      vec_set cur.regs 0 (b % 4 - 1)
+      vec_set cur.regs 1 (b / 4 - 1)
+      expected = __chk_eval_expr_ops ch base count prev cur slots tup
+      assert_eq (__chk_step_result plan prev cur) expected
+    end
+  end
+end
+
+test checker_step_plan_checks_back_edges_and_preserves_first_failure
+  src = bytes_new 512
+  bytes_push src "state Epoch\nreg x 0..1 0\nstep_inv first x == old(x) || x > old(x)\nstep_inv second x >= old(x)\n"
+  bytes_push src "tx NEXT ()\n  guard x == 0\n  x = 1\ntx RESET ()\n  guard x == 1\n  x = 0\n"
+  ch = checker_parse src.ptr src.len
+  assert_ne (__chk_step_plan ch 0) 0
+  assert_eq (checker_run ch 2) 1
+  assert_eq (checker_exhaustive ch) 0
+  assert_eq (checker_run ch 3) 0
+  assert_eq (checker_states ch) 2
+  assert_eq (checker_transitions ch) 4
+  msg = bytes_new 512
+  checker_violated_inv ch msg
+  assert_eq msg "first"
+  checker_trace ch msg
+  assert_eq msg "init -> NEXT -> RESET"
 end
 
 test checker_bitpacked_state_keys_roundtrip_and_edges
