@@ -238,6 +238,9 @@ fi
 
 TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/ultralang-pkg-verify.XXXXXX")"
 trap 'rm -rf "$TMP_WORK"' EXIT INT TERM
+# macOS TMPDIR may be a symlink with a trailing slash. Use the same
+# physical root for the install prefix and both activation expectations.
+TMP_WORK="$(CDPATH= cd "$TMP_WORK" && pwd -P)"
 
 HOST_ARCHIVE="${PACKAGES_DIR}/ultralang-${HOST}.tar.gz"
 PREFIX_BIN="${TMP_WORK}/prefix/bin"
