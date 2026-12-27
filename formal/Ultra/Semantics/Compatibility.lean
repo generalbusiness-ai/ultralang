@@ -152,4 +152,62 @@ theorem constantFits_iff (signed : Bool) {width : Nat} (hw : 0 < width) (n : Int
 example : constantFits false 8 300 = false := by decide
 example : narrow false 8 300 = 44 := by decide
 
+/-!
+## Reading versus aliasing a resolved word
+
+A tag of a payload-free enum is a valid signed integer. Reading that word
+as an integer in an immutable result is safe. Aliasing a mutable slot this
+way would also allow writing arbitrary integers, including invalid tags.
+Reference values keep their declaration identity even on a machine where
+a pointer occupies the same number of bits. This model starts after type
+resolution and excludes untyped words, explicit pointer casts and the ABI.
+-/
+namespace Storage
+
+inductive Kind where
+  | integer
+  | tag (declaration : Nat)
+  | reference (declaration : Nat)
+  deriving DecidableEq
+
+inductive Value where
+  | number (word : BitVec 64)
+  | address (declaration : Nat) (word : BitVec 64)
+
+def Valid (member : Nat → BitVec 64 → Prop) : Kind → Value → Prop
+  | .integer, .number _ => True
+  | .tag id, .number n => member id n
+  | .reference id, .address other _ => id = other
+  | _, _ => False
+
+/-- Non-identical kinds can only agree on an immutable read of a tag. -/
+def fits (writable : Bool) (want got : Kind) : Bool :=
+  match want, got with
+  | .integer, .tag _ => !writable
+  | _, _ => decide (want = got)
+
+theorem read_preserves (member : Nat → BitVec 64 → Prop) {want got : Kind}
+    {writable : Bool} {value : Value} (ok : fits writable want got = true)
+    (wellFormed : Valid member got value) : Valid member want value := by
+  cases want <;> cases got <;> simp [fits] at ok
+  · exact wellFormed
+  · cases value <;> simp_all [Valid]
+  · rw [ok]; exact wellFormed
+  · rw [ok]; exact wellFormed
+
+/-- A write through either alias preserves the other alias's type. -/
+theorem write_preserves (member : Nat → BitVec 64 → Prop) {want got : Kind}
+    {value : Value} (ok : fits true want got = true)
+    (wellFormed : Valid member want value) : Valid member got value := by
+  have same : want = got := by cases want <;> cases got <;> simp_all [fits]
+  rw [← same]
+  exact wellFormed
+
+theorem no_reference_coercion (id : Nat) (writable : Bool) :
+    fits writable (.reference id) .integer = false ∧
+    fits writable .integer (.reference id) = false := by
+  simp [fits]
+
+end Storage
+
 end Ultra.Semantics.Compatibility

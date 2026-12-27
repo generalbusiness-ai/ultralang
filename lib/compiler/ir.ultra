@@ -3037,12 +3037,15 @@ fn __u_emit_vec_set (c:__UComp, vec_s, idx_s, val_s, vec_k) effects(read,write,a
   end
   return tmp_s
 
-fn __u_map_val_kind (c:__UComp, k) effects(read)
-  if k >= 3000000 && k < 4000000
-    item = c.inst_args[c.inst_lo[k - 3000000] + 1]
-    return if item == 23 then 0 else item end
-  end
+// A declared Map<K,i64> stores integers (23). A raw map has no such
+// declaration (0). Preserve that distinction when checking writes.
+fn __u_map_stored_kind (c:__UComp, k) effects(read)
+  if k >= 3000000 && k < 4000000; return c.inst_args[c.inst_lo[k - 3000000] + 1]; end
   return 0
+
+fn __u_map_val_kind (c:__UComp, k) effects(read)
+  item = __u_map_stored_kind c k
+  return if item == 23 then 0 else item end
 
 // Text and numeric maps call different runtime operations. The instance
 // retains the declared key kind for type substitution.
@@ -6084,6 +6087,9 @@ fn __u_to_text (c:__UComp, slot, k, sid, want) effects(read,write,alloc)
 
 // __u_to_text for a value on its own, which can't be a number when text is wanted.
 fn __u_fit_text (c:__UComp, slot, k, sid, want) effects(read,write,alloc)
+  // Kind 0 also represents legacy untyped words. A local declared i64
+  // must not become a reference by passing through that encoding.
+  if k == 0 && sid == -1 && want != 0 && ((__u_get_note c slot) & 1) != 0 && ((__u_is_object_kind c want) != 0 || (__u_is_array_kind want) != 0); k = 23; end
   if want == 23 && (__u_is_object_kind c (__u_eff_kind k sid)) != 0
     em = bytes_new 64
     bytes_push em "type mismatch: expected i64, got "
@@ -6091,17 +6097,19 @@ fn __u_fit_text (c:__UComp, slot, k, sid, want) effects(read,write,alloc)
     __u_err_bytes c em
     return slot
   end
-  if want == 19 && ((__u_is_narrow_int_kind k) != 0 || ((k == 0 || k == 23) && sid == -1 && (__u_is_number c slot) != 0))
+  if want == 19 && ((__u_is_narrow_int_kind k) != 0 || k == 23 || (k == 0 && sid == -1 && (__u_is_number c slot) != 0))
     __u_err c "type mismatch: expected str, got i64" 36
     return slot
   end
   return __u_to_text c slot k sid want
 
-// Kind of a value of kind k in slot: 23 for a parameter declared i64, which is 0 like one without
-// a type.
+// Parameters and locals declared i64 carry integer evidence (23) even
+// when their low-level kind is 0 like an untyped word.
 fn __u_value_kind (c:__UComp, slot, k, sid) -> i64 effects(read)
   if k != 0 || sid != -1 || slot < 0 || c.cur_fn_id < 0 || c.cur_fn_id >= c.fn_arity.len; return __u_eff_kind k sid; end
-  if slot >= (ptr_read_i64 (vec_ptr c.fn_arity) (c.cur_fn_id << 3)); return 0; end
+  if slot >= (ptr_read_i64 (vec_ptr c.fn_arity) (c.cur_fn_id << 3))
+    return if ((__u_get_note c slot) & 1) != 0 then 23 else 0 end
+  end
   pi = (ptr_read_i64 (vec_ptr c.fn_param_off) (c.cur_fn_id << 3)) + slot
   return if ((ptr_read_i64 (vec_ptr c.fn_param_consume) (pi << 3)) & 2) == 0 then 23 else 0 end
 
@@ -10267,7 +10275,7 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
       elif (orig_bid >= 11 && orig_bid <= 17) || orig_bid == 19 || orig_bid == 215
         vw_fb = if ak_fb.len >= 1 then (__u_vec_elem_width c ak_fb[0]) else 0 end
         vek_fb = if ak_fb.len >= 1 then (__u_vec_elem_kind c ak_fb[0]) else 0 end
-        if (vek_fb == 19 || (__u_is_float_kind vek_fb) != 0) && (orig_bid == 14 || orig_bid == 15) && pa_sid.len == arity
+        if vek_fb != 0 && (orig_bid == 14 || orig_bid == 15) && pa_sid.len == arity
           args[arity - 1] = __u_fit_text c args[arity - 1] ak_fb[arity - 1] pa_sid[arity - 1] vek_fb
           ak_fb[arity - 1] = c.last_expr_kind
         end
@@ -10699,7 +10707,7 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
         elif rcnt == 3 && raw_k[0] >= 3000000 && raw_k[0] < 4000000
           // Map<K, V> keeps each value in one word, as m[k] = v does.
           if (__u_expand_map_key c raw_k[0] raw_s[1] raw_sid[1] raw_k[1] pair) == 0; return 0; end
-          mvk = __u_map_val_kind c raw_k[0]
+          mvk = __u_map_stored_kind c raw_k[0]
           mv_s = __u_fit_text c raw_s[2] raw_k[2] raw_sid[2] mvk
           got_mv = __u_eff_kind c.last_expr_kind raw_sid[2]
           if (__u_kinds_compat c mvk got_mv) == 0
@@ -13766,7 +13774,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
           if own >= 0; rhs = own; rhs_k = __u_eff_kind c.last_expr_kind c.last_str_id; asgn_cop = 0; end
         end
         if asgn_cop != 0 && (__u_err_update c asgn_pos fk rhs_k) != 0; return 0; end
-        if asgn_cop == 0 && (__u_kinds_compat c fk rhs_k) == 0
+        if asgn_cop == 0 && ((__u_kinds_compat c fk rhs_k) == 0 || (fk == 0 && (rhs_k == 19 || rhs_k == 20)))
           em = bytes_new 128
           bytes_push em "field type mismatch: expected "
           __u_append_kind_name c em fk
@@ -13920,7 +13928,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             rhs_sid = c.last_str_id
             if (__u_expand_map_key c base_k idx_s idx_sid idx_k mpair) == 0; return 0; end
             if asgn_cop == 0
-              mvk_ia = __u_map_val_kind c base_k
+              mvk_ia = __u_map_stored_kind c base_k
               val_s = __u_fit_text c rhs rhs_k rhs_sid mvk_ia
               rhs_k = __u_eff_kind c.last_expr_kind rhs_sid
               if (__u_kinds_compat c mvk_ia rhs_k) == 0
@@ -14046,9 +14054,10 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
             return 0
           end
           vek_ia = if (__u_is_vec_kind base_k) != 0 then (__u_vec_elem_kind c base_k) else 0 end
-          if vek_ia == 19 || (__u_is_float_kind vek_ia) != 0
+          if vek_ia != 0
             rhs = __u_fit_text c rhs rhs_k c.last_str_id vek_ia
-            rhs_k = c.last_expr_kind; val_s = rhs
+            rhs_k = __u_eff_kind c.last_expr_kind c.last_str_id
+            val_s = rhs
           end
           if asgn_cop == 0 && (__u_is_vec_kind base_k) != 0 && (__u_err_elem c (__u_eff_kind rhs_k c.last_str_id) vek_ia base_k) != 0; return 0; end
           if vek_ia != 0 && (__u_kinds_compat c vek_ia rhs_k) == 0
