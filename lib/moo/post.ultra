@@ -1,0 +1,166 @@
+use ./objects
+
+struct MooMove (item, origin, destination, version, line:bytes)
+struct MooImage (model, revision, values:MooValues)
+struct MooEdit (op:bytes, key:bytes, value:bytes)
+
+enum MooMessage
+  Input(bytes)
+  Command(bytes)
+  Edit(MooEdit)
+  Traverse
+  Offer(MooMove)
+  Release(MooMove)
+  Admit(MooMove)
+  Position(MooMove)
+  Watch(i64)
+  Forget(i64)
+  Update(MooImage)
+  Invoke(bytes, bytes)
+  Hear(bytes)
+  Schedule(MooAlarm)
+  Advance(i64)
+  Wake(MooAlarm)
+end
+
+// The typed payload lives until this turn's mail is drained. No object
+// retains a pointer into a caller's frame.
+struct MooEnvelope (letter:MooMessage, next:MooEnvelope)
+struct MooPending (first:MooEnvelope, last:MooEnvelope)
+protocol MooMail
+  Deliver envelope:i64
+end
+
+struct MooRun
+  w:MooWorld
+  me:MooObject
+  here:MooObject
+  reply:MooReply
+  pending:Map<i64, MooPending>
+end
+
+fn moo_run (w:MooWorld, me:MooObject) -> MooRun effects(alloc)
+  r = alloc MooRun
+  r.w = w
+  r.me = me
+  if me != 0; r.here = w[me.here]; end
+  r.pending = map_new
+  return r
+
+fn MooRun.finish (self, ok, changed, text:bytes) effects(alloc)
+  self.reply = moo_reply ok text
+  self.reply.changed = changed
+  return ok
+
+fn MooRun.refuse (self, text:str) effects(alloc)
+  self.finish 0 0 (fmt "{text}")
+
+fn MooRun.read (self, text:str) effects(alloc)
+  self.finish 1 0 (fmt "{text}")
+
+fn MooRun.accept (self, text:str) effects(alloc)
+  self.finish 1 1 (fmt "{text}")
+
+fn moo_notice (w:MooWorld, who, target, room, verb:bytes, message:bytes) effects(alloc)
+  e = alloc AvatarEvent
+  e.player = who
+  e.target = target
+  e.room = room
+  e.part = fmt "world"
+  e.verb = verb
+  e.broadcast = 1
+  e.message = message
+  return avatar_deliver w.base e
+
+fn MooRun.announce (self, target, verb:str, message:str) effects(alloc)
+  moo_notice self.w self.me.id target self.here.id (fmt "{verb}") (fmt "{message}")
+
+fn _enqueue (r:MooRun, to, env:MooEnvelope) effects(alloc)
+  sys = r.w.base.actors
+  ref = actor_ref MooMail (to - 1)
+  if (psend sys ref MooMail.Deliver env) != MB_OK
+    // Every recipient has a permanent address. A closed mailbox means a
+    // broken host invariant. Stop accepting actions and refuse to save.
+    r.w.failed = 1
+    return 0
+  end
+  return 1
+
+// Do not lose a message or let a later update overtake it at depth one.
+// Popping a message frees exactly one slot, filled before the actor runs.
+fn MooRun.post (self, to, letter:MooMessage) effects(alloc)
+  env = alloc MooEnvelope
+  env.letter = letter
+  mb = asys_mailbox self.w.base.actors (to - 1)
+  if mb.len < mb.cap; return _enqueue self to env; end
+  q = self.pending[to]
+  if q == 0
+    q = alloc MooPending
+    self.pending[to] = q
+  end
+  if q.first == 0; q.first = env; else; q.last.next = env; end
+  q.last = env
+  self.w.deferred += 1
+  return 1
+
+fn moo_refill (r:MooRun, to) effects(alloc)
+  q = r.pending[to]
+  if q == 0 || q.first == 0; return 0; end
+  env = q.first
+  q.first = env.next
+  env.next = 0
+  return _enqueue r to env
+
+fn moo_local (r:MooRun, x:MooObject) effects(read)
+  return !x.prototype && (x.here == r.me.id || x.here == r.here.id || x == r.here)
+
+// Resolve a phrase once. Only modelling and opening a way can search
+// beyond the local scene. An ID disambiguates a name without adding reach.
+fn MooRun.find (self, name:bytes, global) -> MooObject effects(alloc)
+  if moo_same name (fmt "me"); return self.me; end
+  if moo_same name (fmt "here"); return self.here; end
+  id = 0
+  if name.len && name[0] == '#'; id = moo_number (bytes_slice_copy name 1 name.len); end
+  best = 4
+  found:MooObject = 0
+  other:MooObject = 0
+  for x in self.w.objects
+    if id != 0
+      if x.id != id; continue; end
+    elif !(moo_same name x.name)
+      continue
+    end
+    if x.kind == MooKind.Clock; continue; end
+    rank = 3
+    if !x.prototype
+      if x.here == self.me.id; rank = 1; elif x == self.here || x.here == self.here.id; rank = 2; end
+    end
+    if rank == 3 && !global; continue; end
+    if rank < best
+      best = rank
+      found = x
+      other = 0
+    elif rank == best
+      other = x
+    end
+  end
+  if other != 0
+    self.refuse (fmt "Which {name}? Try #{found.id} or #{other.id}.")
+    return 0
+  end
+  if found == 0; self.refuse (fmt "Cannot find {name}."); end
+  return found
+
+fn moo_inside (r:MooRun, box:MooObject, name:bytes) -> MooObject effects(alloc)
+  found:MooObject = 0
+  for id, _ in box.contents
+    x = r.w[id]
+    if !(moo_same name x.name) && name != (fmt "#{id}"); continue; end
+    if found != 0
+      r.refuse (fmt "Which {name}? Try #{found.id} or #{id}.")
+      return 0
+    end
+    found = x
+  end
+  if found == 0; r.refuse (fmt "There is no {name} in {box.name}."); end
+  return found

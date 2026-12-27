@@ -1,0 +1,70 @@
+// Terminal lines and MCP frames on separately authenticated descriptors.
+use ./mcp
+
+struct MooEndpoint (client:MooClient, stream:AvatarStream, protocol, cursor)
+
+fn moo_endpoint (client:MooClient, input, output, protocol) -> MooEndpoint effects(alloc)
+  if client == 0 || client.session.player == 0; return 0; end
+  p = alloc MooEndpoint
+  p.client = client
+  p.stream = avatar_channel client.session.seat input output
+  p.protocol = protocol
+  p.cursor = client.session.player.face.sequence
+  return p
+
+fn moo_terminal (client:MooClient, frame:bytes) -> bytes effects(io)
+  if frame == 0 || !(utf8_is_valid frame); return fmt "Invalid or oversized line."; end
+  if frame.len && frame[frame.len - 1] == '\r'; frame = bytes_slice_copy frame 0 (frame.len - 1); end
+  a = moo_execute client 0 frame
+  if !a.ok; return fmt "Refused. {a.text}"; end
+  return a.text
+
+fn _poll (p:MooEndpoint) effects(io)
+  if (avatar_player p.stream.session) == 0; return 1; end
+  if p.protocol
+    while 1
+      line = moo_mcp_poll p.client
+      if line == 0; break; end
+      if (p.stream.send line) != 0; return 0; end
+    end
+  else
+    page = avatar_events p.stream.session p.cursor
+    p.cursor = page.through
+    if page.missed && (p.stream.send (fmt "{page.missed} notices expired.")) != 0; return 0; end
+    for e in page.items
+      if e.player != p.stream.session.me && (p.stream.send e.text) != 0; return 0; end
+    end
+  end
+  return 1
+
+// One complete input line per turn. A partial frame does not stop the
+// clock. Advance logical time only while there are outstanding reminders.
+fn moo_serve (peers:Vec<MooEndpoint>) effects(io)
+  if !peers.len || peers[0] == 0; return 1; end
+  first = peers[0].client
+  w = first.session.world
+  streams = vec_new<AvatarStream>
+  for p in peers
+    if p == 0 || p.client.session.world != w || p.client.path != first.path; return 1; end
+    vec_push streams p.stream
+  end
+  server = avatar_server streams
+  if server == 0; return 1; end
+  defer server.close
+  server.tick = 1000
+  for stream in server
+    if stream == 0
+      if !(moo_waiting w); continue; end
+      if !(moo_tick w (w.now + 1)); return 1; end
+      if first.path != 0 && !(moo_store w first.path 0); w.failed = 1; return 1; end
+    else
+      for p in peers
+        if p.stream != stream; continue; end
+        answer = if p.protocol then moo_mcp_handle p.client stream.frame else moo_terminal p.client stream.frame end
+        if (stream.send answer) != 0 || w.failed; return 1; end
+        break
+      end
+    end
+    for p in peers; if !(_poll p); return 1; end; end
+  end
+  return server.status != 0

@@ -1,0 +1,97 @@
+// One writer, one versioned history. Replay recreates actors, subscriptions,
+// receipts, reminders and facts. Native handles and sessions never cross a run.
+use ./turn
+
+fn moo_save (w:MooWorld) -> bytes effects(alloc)
+  if w == 0 || w.running || w.failed; return 0; end
+  body = fmt "UltraMOO/1 {w.base.actors.max_actors} {w.base.depth}\n"
+  bytes_push body w.journal
+  return fmt "{blake3_bytes_hex body}\n{body}"
+
+fn _replay (w:MooWorld, sessions:Map<i64, MooSession>, entry:bytes) effects(alloc,trap)
+  row = Json.parse entry
+  if row.kind != JsonKind.List || row.len != 5 || row[3].kind != JsonKind.Text; return 0; end
+  member = row[1].int (-1)
+  request = row[2].int (-1)
+  line = row[3].text
+  match row[0].text
+    "join" =>
+      if !(moo_join w member line); return 0; end
+      sessions[member] = moo_attach w member
+      return sessions[member] != 0
+    "do" =>
+      s = sessions[member]
+      if s == 0; return 0; end
+      a = moo_request s request line
+      return a.ok && a.changed
+    "time" => return moo_tick w request
+    _ => return 0
+  end
+
+fn _intact (saved:bytes) effects(alloc)
+  if saved == 0 || saved.len < 80 || saved[64] != '\n' || saved[saved.len-1] != '\n'; return 0; end
+  digest = blake3_hex (saved.ptr + 65) (saved.len - 65)
+  return mem_eq saved.ptr digest.ptr 64
+
+fn _remember_file (w:MooWorld, data:bytes) effects(alloc)
+  prev = alloc_set w.base.storage
+  defer alloc_set prev
+  if w.saved_hash == 0; w.saved_hash = bytes_new 64; end
+  bytes_clear w.saved_hash
+  bytes_push w.saved_hash data.ptr 64
+  return 1
+
+// Verify the entire file before running any saved code. A digest detects
+// damage. As with live editing, load only from a trusted source.
+fn moo_load (saved:bytes) -> MooWorld effects(alloc,trap)
+  if !(_intact saved); return 0; end
+  end_head = 65
+  while end_head < saved.len && saved[end_head] != '\n'; end_head += 1; end
+  header = bytes_slice_copy saved 65 (end_head - 65)
+  w:MooWorld = 0
+  if header is "UltraMOO/1 {capacity} {depth}"
+    w = moo_world (moo_number (fmt "{capacity}")) (moo_number (fmt "{depth}"))
+  end
+  if w == 0 || header != (fmt "UltraMOO/1 {w.base.actors.max_actors} {w.base.depth}"); return 0; end
+  // The replay index grows while the current row is in resettable storage.
+  outer = alloc_set w.base.storage
+  defer alloc_set outer
+  sessions = map_new<i64, MooSession>
+  scratch = avatar_scratch 16384
+  start = end_head + 1
+  for i in start..saved.len
+    if saved[i] != '\n'; continue; end
+    prev = alloc_set (avatar_reuse scratch)
+    entry = bytes_slice_copy saved start (i - start)
+    before = w.journal.len
+    ok = _replay w sessions entry
+    alloc_set prev
+    // Both the operation and the actual answer must have been reproduced,
+    // in order, with exactly one record. Reject non-canonical input too.
+    if !ok || w.journal.len != before + entry.len + 1; return 0; end
+    if !(mem_eq (w.journal.ptr + before) entry.ptr entry.len); return 0; end
+    start = i + 1
+  end
+  for _, s in sessions; moo_disconnect s; end
+  _remember_file w saved
+  return w
+
+// Hosts using the same name contend for a single exclusive staging file.
+// Check the prior digest while holding it. A second host with an old view
+// must reopen the world before it can replace a newer save.
+fn moo_store (w:MooWorld, path:str, first) effects(io)
+  data = moo_save w
+  if data == 0 || !path.len; return 0; end
+  if !first && w.saved_hash == 0; return 0; end
+  stage = if first then fmt "{path}" else fmt "{path}.new" end
+  if (file_write_new stage.ptr stage.len data.ptr data.len 384) != 0; return 0; end
+  check = file_read stage
+  if check != 0 && check == data
+    if first; return _remember_file w data; end
+    prior = file_read path
+    if (_intact prior) && (mem_eq w.saved_hash.ptr prior.ptr 64)
+      if (path_rename stage.ptr stage.len path.ptr path.len) == 0; return _remember_file w data; end
+    end
+  end
+  path_remove stage
+  return 0

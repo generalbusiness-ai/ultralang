@@ -1,0 +1,174 @@
+// Run the actual mailbox protocol with a different choice of ready actor
+// at each step. Only the trials change the scheduler. Saves use FIFO.
+use ./lib
+
+fn _send (w:MooWorld, d:FiberDst, who, line:str) effects(alloc,trap)
+  prev = alloc_set (avatar_reuse w.frame)
+  defer alloc_set prev
+  r = moo_run w w[who]
+  r.post who MooMessage.Input(fmt "{line}")
+  return (moo_drain r d) && r.reply.ok
+
+// Independently walk the model chain and check the materialized image.
+fn _image (w:MooWorld, x:MooObject) effects(alloc)
+  cur = x
+  part:MooPart = 0
+  oil:MooValue = 0
+  light:MooValue = 0
+  n = 0
+  while cur != 0
+    n += 1
+    if n > w.objects.len; return 0; end
+    if part == 0; part = cur.own.parts["glow"]; end
+    if oil == 0; oil = cur.own.settings["oil"]; end
+    if light == 0; light = cur.own.settings["light"]; end
+    cur = w[cur.model]
+  end
+  if x.current.parts["glow"] != part; return 0; end
+  return x.current.settings["oil"] == oil && x.current.settings["light"] == light
+
+fn _consistent (w:MooWorld) effects(alloc)
+  sys = w.base.actors
+  if w.failed || (asys_live_count sys) != w.objects.len || (asys_dead_letters sys); return 0; end
+  if (fsched_ready_len (asys_sched sys)) != 0; return 0; end
+  for x in w.objects
+    box = asys_mailbox sys (x.id - 1)
+    if box.len || box.total_recv != box.total_sent; return 0; end
+    if x.limit && x.contents.len > x.limit; return 0; end
+    for id, _ in x.contents
+      if !x.container || w[id].here != x.id || id == x.id; return 0; end
+    end
+    for id, _ in x.followers
+      if w[id].model != x.id || w[id].seen != x.revision; return 0; end
+    end
+    if x.model && !w[x.model].followers[x.id]; return 0; end
+    if !(_image w x); return 0; end
+    if x.prototype; continue; end
+    if x.kind == MooKind.Room
+      if x.here != x.id; return 0; end
+      continue
+    end
+    if !w[x.here].contents[x.id]; return 0; end
+    cur = x
+    n = 0
+    while cur.kind != MooKind.Room
+      n += 1
+      if n > w.objects.len; return 0; end
+      cur = w[cur.here]
+    end
+  end
+  return 1
+
+const _MOVES = [
+  "go up", "go down", "enter camp", "leave", "take lamp", "drop lamp",
+  "take case", "drop case", "take lamp from case", "put lamp in case",
+  "take camp", "drop camp", "put camp in case", "put case in camp",
+  "take case from camp", "take camp from case", "take lamp from camp",
+  "give lamp to Scout", "give lamp to Una", "give case to Scout",
+  "give case to Una", "put lamp in camp", "put case in case",
+]
+
+test moo_seeded_moves_never_lose_an_item_or_overfill_a_container
+  pool = avatar_scratch 262144
+  for seed in 1..33
+    prev = alloc_set (avatar_reuse pool)
+    w = moo_world 32 (1 << (seed % 4))
+    a = moo_join w 1 "Una"
+    b = moo_join w 2 "Scout"
+    d = fdst_new (asys_sched w.base.actors) seed 5000
+    assert (_send w d a "make Loft like room")
+    assert (_send w d a "open up to Loft")
+    assert (_send w d a "go up")
+    assert (_send w d a "open down to Deck")
+    assert (_send w d a "limit here to 2")
+    assert !(_send w d b "go up")
+    assert (_send w d a "go down")
+    assert (_send w d a "make lamp")
+    assert (_send w d a "fit lamp with glow")
+    assert (_send w d b "make camp like tent")
+    assert (_send w d b "drop camp")
+    assert (_send w d a "make case like box")
+    assert (_send w d a "limit case to 1")
+    assert (_send w d a "put lamp in case")
+    assert (_send w d a "give case to Scout")
+    assert (_send w d b "enter camp")
+    assert !(_send w d a "take camp")
+    assert (_consistent w)
+    changed = 0
+    for step in 0..192
+      who = if fdst_prng_chance d 1 2 then a else b end
+      line = _MOVES[fdst_prng_range d 0 (_MOVES.len - 1)]
+      changed += _send w d who line
+      assert (_consistent w)
+    end
+    assert (changed > 0)
+    alloc_set prev
+  end
+end
+
+test moo_seeded_followers_agree_with_walking_the_chain_after_every_delivery_batch
+  pool = avatar_scratch 262144
+  for seed in 1..25
+    prev = alloc_set (avatar_reuse pool)
+    w = moo_world 48 (1 << (seed % 4))
+    a = moo_join w 1 "Una"
+    b = moo_join w 2 "Scout"
+    d = fdst_new (asys_sched w.base.actors) seed 20000
+    base = w.objects.len + 1
+    assert (_send w d a "make lamp")
+    assert (_send w d a "fit lamp with glow")
+    for i in 1..16
+      parent = base + (fdst_prng_range d 0 (i - 1))
+      assert (_send w d (if i % 2 then b else a end) (fmt "make lamp {i} like #{parent}"))
+    end
+    assert (_send w d a "set oil of lamp to 8")
+    assert (_consistent w)
+    for step in 0..128
+      x = w[base + (fdst_prng_range d 0 15)]
+      y = w[base + (fdst_prng_range d 0 15)]
+      mode = fdst_prng_range d 0 8
+      action = match mode
+        0 => fmt "set oil of #{x.id} to {step}"
+        1 => fmt "set light of #{x.id} to green"
+        2 => fmt "clear oil of #{x.id}"
+        3 => fmt "clear light of #{x.id}"
+        4 => fmt "detach #{x.id}"
+        5 => fmt "fit #{x.id} with glow"
+        6 => fmt "strip #{x.id} of glow"
+        _ => fmt "follow #{x.id} like #{y.id}"
+      end
+      _send w d x.owner action
+      assert (_consistent w)
+    end
+    alloc_set prev
+  end
+end
+
+test moo_stale_position_and_model_messages_cannot_undo_a_newer_turn
+  w = moo_world 32 1
+  a = moo_join w 1 "Una"
+  d = fdst_new (asys_sched w.base.actors) 77 500
+  assert (_send w d a "make master")
+  original = w[w.objects.len]
+  assert (_send w d a "fit master with glow")
+  assert (_send w d a "make copy like master")
+  child = w[w.objects.len]
+  stale = alloc MooImage
+  stale.model = original.id
+  stale.values = original.current
+  stale.revision = original.revision
+  assert (_send w d a "set oil of master to 30")
+  assert (_send w d a "drop copy")
+  position = alloc MooMove
+  position.item = child.id
+  position.destination = a
+  position.version = child.face.visit - 1
+  r = moo_run w w[a]
+  r.read "sending stale mail"
+  r.post child.id MooMessage.Position(position)
+  r.post child.id MooMessage.Update(stale)
+  assert (moo_drain r d)
+  assert_eq child.here w.deck
+  assert_eq (moo_setting child (fmt "oil")).number 30
+  assert (_consistent w)
+end

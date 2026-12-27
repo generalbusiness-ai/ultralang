@@ -1,0 +1,151 @@
+use ./mcp
+
+fn _request (client:MooClient, id, method:str, extra:str) -> Json effects(io)
+  frame = fmt "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{{\"_meta\":{{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{{}}}}{extra}}}}}"
+  return Json.parse (moo_mcp_handle client frame)
+
+fn _call (client:MooClient, name:str, args:str) -> Json effects(io)
+  _request client 7 "tools/call" (fmt ",\"name\":\"{name}\",\"arguments\":{args}")
+
+fn _content (reply:Json) -> Json effects(alloc)
+  reply.get("result").get("structuredContent")
+
+fn _said (reply:Json) -> bytes effects(alloc)
+  reply.get("result").get("content")[0].get("text").text
+
+fn _failed (reply:Json) effects(alloc)
+  return reply.get("error").ok || reply.get("result").get("isError").bool
+
+fn _client (w:MooWorld, member, name:str) -> MooClient effects(alloc)
+  moo_join w member name
+  return moo_client (moo_attach w member) 0
+
+fn _local (view:Json, name:str) -> Json effects(alloc)
+  for x in view.get "objects"; if x.get("name").text == name; return x; end; end
+  return Json.none
+
+test moo_mcp_binds_each_offer_to_its_scene_edition_and_receiver
+  w = moo_world 64 4
+  a = _client w 101 "Una"
+  b = _client w 102 "Scout"
+  list = (_request b 1 "tools/list" "").get "result"
+  assert_eq list.get("cacheScope").text "private"
+  assert_eq (list.get("ttlMs").int (-1)) 0
+  assert_eq list.get("tools").len 6
+  sub = _request b 2 "subscriptions/listen" ",\"notifications\":{\"toolsListChanged\":true}"
+  assert_eq sub.get("method").text "notifications/subscriptions/acknowledged"
+  assert (moo_do a.session "make lamp").ok
+  assert (moo_do a.session "fit lamp with glow").ok
+  assert (moo_do a.session "set oil of lamp to 2").ok
+  assert_eq (moo_mcp_poll b) 0
+  assert !(_local (_content (_call b "moo_look" "{}")) "lamp").ok
+  assert (moo_do a.session "drop lamp").ok
+  notice = Json.parse (moo_mcp_poll b)
+  assert_eq notice.get("method").text "notifications/tools/list_changed"
+  assert_eq (notice.get("params").get("_meta").get("io.modelcontextprotocol/subscriptionId").int (-1)) 2
+  assert_eq (moo_mcp_poll b) 0
+  view = _content (_call b "moo_look" "{}")
+  lamp = _local view "lamp"
+  assert_eq lamp.get("settings").get("oil").kind JsonKind.Number
+  assert_eq (lamp.get("settings").get("oil").int (-1)) 2
+  assert_eq lamp.get("settings").get("light").text "white"
+  assert_eq view.get("actions").len 1
+  key = view.get("actions")[0].get("tool").text
+  assert_eq (_said (_call b key "{}")) "The light shines white."
+  assert (moo_do a.session "set light of lamp to amber").ok
+  assert (_failed (_call b key "{}"))
+  next = (_content (_call b "moo_look" "{}")).get("actions")[0].get("tool").text
+  assert_ne key next
+  assert_eq (_said (_call b next "{}")) "The light shines amber."
+  assert (moo_do a.session "take lamp").ok
+  assert (_failed (_call b next "{}"))
+  assert (moo_do a.session "drop lamp").ok
+  assert (_failed (_call b next "{}"))
+  assert (moo_do a.session "make Tower like room").ok
+  assert (moo_do a.session "open up to Tower").ok
+  before = _content (_call b "moo_look" "{}")
+  go = before.get("actions")[1].get("tool").text
+  assert_eq (_said (_call b go "{\"request\":1}")) "Tower."
+  assert (_failed (_call b go "{}"))
+  assert_eq (_said (_call b "moo_receipt" "{\"request\":1}")) "Tower."
+  assert (_failed (_call a "moo_receipt" "{\"request\":1}"))
+  assert_eq (_content (_call b "moo_look" "{}")).get("actions").len 0
+end
+
+test moo_mcp_and_terminal_share_written_parts_and_events
+  w = moo_world 64 4
+  a = _client w 101 "Una"
+  b = _client w 102 "Scout"
+  args = JsonOut.new
+  args.obj ""
+  args.str "name" "chime"
+  args.str "fields" "tone:text=ring"
+  args.str "source" "note = turn_setting t \"tone\"\nreturn turn_show t (fmt \"{note} for {t.who} {t.input}\")"
+  args.int "request" 1
+  args.close
+  assert !(_failed (_call b "write_part" args.out))
+  assert_eq (_said (_call a "read_part" "{\"name\":\"chime\"}")) (moo_do a.session "read chime").text
+  assert (moo_do a.session "make bell").ok
+  assert (moo_do a.session "fit bell with chime").ok
+  assert (moo_do a.session "set tone of bell to ding").ok
+  assert (moo_do a.session "drop bell").ok
+  key = (_content (_call b "moo_look" "{}")).get("actions")[0].get("tool").text
+  assert_eq (_said (_call b key "{\"input\":\"at noon\"}")) "ding for Scout at noon"
+  events = _content (_call a "moo_events" "{\"after\":0}")
+  assert_eq (events.get("through").int 0) 6
+  assert_eq (events.get("missed").int 0) 2
+  assert_eq events.get("events")[3].get("verb").text "chime"
+  assert (_failed (_call b "moo_events" "{\"after\":300}"))
+  loaded = moo_load (moo_save w)
+  assert_ne loaded 0
+  assert_eq (moo_do (moo_attach loaded 101) "chime bell with soon").text "ding for Una soon"
+end
+
+test moo_mcp_retries_survive_reconnect_and_refuse_ambiguous_or_forged_commands
+  w = moo_world 32 1
+  a = _client w 1 "Una"
+  b = _client w 2 "Scout"
+  bad = "{\"line\":\"make fake\",\"member\":2}"
+  assert (_failed (_call a "moo_do" bad))
+  assert (_failed (_call a "moo_do" "{\"line\":\"make fake\",\"line\":\"make other\"}"))
+  assert (_failed (_call a "moo_do" "{\"line\":\"make fake\",\"request\":1.5}"))
+  assert (_failed (_call a "moo_do" "{\"line\":\"make fake\",\"request\":-1}"))
+  assert_eq w.objects.len 10
+  raw = "{\"line\":\"make lantern\",\"request\":1}"
+  first = _call a "moo_do" raw
+  assert !(_failed first)
+  assert_eq w.objects.len 11
+  assert_eq (_said (_call a "moo_do" raw)) (_said first)
+  assert (_failed (_call b "moo_receipt" "{\"request\":1}"))
+  active = moo_client (moo_attach w 1) 0
+  assert (_failed (_call a "moo_do" "{\"line\":\"make retired\"}"))
+  assert_eq (_said (_call active "moo_do" raw)) (_said first)
+  assert_eq w.objects.len 11
+  assert_eq (moo_mcp_poll a) 0
+  loaded = moo_load (moo_save w)
+  again = moo_client (moo_attach loaded 1) 0
+  assert_eq (_said (_call again "moo_do" raw)) (_said first)
+  assert_eq loaded.objects.len 11
+  assert_eq ((_content (_call again "moo_look" "{}")).get("lastRequest").int 0) 1
+end
+
+test moo_mcp_listeners_are_visible_and_publish_only_the_about_fact
+  w = moo_world 32 2
+  a = _client w 1 "Una"
+  b = _client w 2 "Scout"
+  args = JsonOut.new
+  args.obj ""
+  args.str "name" "recall"
+  args.bool "listen" 1
+  args.str "source" "turn_set t \"private\" \"scratchpad\"; turn_set t \"about\" t.input"
+  args.close
+  assert !(_failed (_call a "write_part" args.out))
+  assert (moo_do b.session "wear recall").ok
+  assert (moo_do a.session "say Orion").ok
+  view = _content (_call a "moo_look" "{}")
+  scout = _local view "Scout"
+  assert_eq scout.get("listeners")[0].text "recall"
+  assert_eq scout.get("notes").get("recall").text "Orion"
+  assert ((mem_find view.raw "scratchpad") < 0)
+  assert_eq b.session.player.memory["recall"].facts["private"] "scratchpad"
+end

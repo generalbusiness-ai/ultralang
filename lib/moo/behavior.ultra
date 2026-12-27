@@ -1,0 +1,151 @@
+use ./models
+
+fn _reserved (name:bytes) effects(read)
+  return name is "help" | "look" | "inspect" | "inventory" | "say" | "go" | "make" | "open" | "take" | "drop" | "give" | "put" | "enter" | "leave" | "describe" | "fit" | "strip" | "wear" | "set" | "clear" | "follow" | "detach" | "limit" | "write" | "read" | "parts" | "events"
+
+fn moo_write_part (r:MooRun, signature:bytes, body:bytes) effects(alloc,trap)
+  name = signature
+  declaration = bytes_new
+  if signature is "{verb} with {fields}"
+    name = fmt "{verb}"
+    declaration = fmt "{fields}"
+  end
+  hears = 0
+  if name is "{listener} on say"; name = fmt "{listener}"; hears = 1; end
+  if !(avatar_identifier name) || (_reserved name)
+    return r.refuse "Choose a new lowercase verb starting with a letter."
+  end
+  old = r.w.parts[name]
+  if old != 0 && old.author != r.me.id; return r.refuse "Only the author can replace a part."; end
+  if old != 0
+    if declaration.len && declaration != old.declaration; return r.refuse "This part already has a setting declaration."; end
+    declaration = old.declaration
+  end
+  defaults = moo_defaults declaration
+  if defaults == 0; return r.refuse "Declare fields like shade:colour=white,count:number=0."; end
+  for f in defaults
+    for _, existing in r.w.parts
+      if existing == old; continue; end
+      for k in existing.defaults
+        if k.key == f.key; return r.refuse (fmt "{f.key} already belongs to {existing.name}."); end
+      end
+    end
+  end
+  part = alloc MooPart
+  part.name = name
+  part.author = r.me.id
+  part.source = body
+  why = moo_compile r.w.vm part
+  if why != 0; return r.refuse why; end
+  // Publish only a successful compilation. Objects keep their edition
+  // until fitted again. A model's new installation travels to followers.
+  prev = alloc_set r.w.base.storage
+  edition = alloc MooPart
+  edition.name = avatar_copy name
+  edition.author = part.author
+  edition.source = avatar_copy body
+  edition.hears = hears
+  edition.declaration = avatar_copy declaration
+  edition.defaults = moo_defaults declaration
+  r.w.parts[edition.name] = edition
+  r.w.vm.cached = edition
+  alloc_set prev
+  r.announce r.me.id "write" (fmt "{r.me.name} wrote {name}.")
+  return r.accept (fmt "You wrote {name}. Fit it with 'fit <object> with {name}'.")
+
+fn _scene (w:MooWorld, x:MooObject) -> MooObject effects(read)
+  if x.kind == MooKind.Room; return x; end
+  place = w[x.here]
+  while place.kind != MooKind.Room && place.kind != MooKind.Tent
+    place = w[place.here]
+  end
+  return place
+
+fn _draft (r:MooRun, x:MooObject, key:bytes, input:bytes, event:str) -> MooTurn effects(alloc)
+  t = alloc MooTurn
+  t.event = fmt "{event}"
+  t.timer = event == "timer"
+  t.who = if t.timer then avatar_copy x.name else avatar_copy r.me.name end
+  t.this = avatar_copy x.name
+  t.input = avatar_copy input
+  t.now = r.w.now
+  t.after = -1
+  t.settings = map_new
+  t.facts = map_new
+  for v in moo_settings x; t.settings[avatar_copy v.key] = avatar_copy v.text; end
+  mem = x.memory[key]
+  if mem != 0
+    for k,v in mem.facts; t.facts[fmt "{k}"] = avatar_copy v; end
+  end
+  return t
+
+fn _check (mem:MooMemory, t:MooTurn) -> bytes effects(alloc)
+  if t.changes == 0 || t.after < -1 || t.after > 86400; return fmt "Invalid part result or reminder."; end
+  if t.show != 0 && !(moo_clean_text t.show 1024); return fmt "Keep the message on one line of at most 1024 bytes."; end
+  n = 0
+  if mem != 0; n = mem.facts.len; end
+  for k,v in t.changes
+    if !(moo_clean_text (fmt "{k}") 128) || !k.len || !(moo_clean_text v 1024); return fmt "Invalid fact name or value."; end
+    if mem == 0 || mem.facts[k] == 0; n += 1; end
+  end
+  if n > 128; return fmt "A part can remember up to 128 facts."; end
+  return 0
+
+fn _commit (w:MooWorld, x:MooObject, part:MooPart, t:MooTurn) effects(alloc)
+  prev = alloc_set w.base.storage
+  defer alloc_set prev
+  mem = x.memory[part.name]
+  if mem == 0
+    mem = alloc MooMemory
+    mem.facts = map_new
+    x.memory[part.name] = mem
+  end
+  for k,v in t.changes; mem.facts[fmt "{k}"] = avatar_copy v; end
+  return 1
+
+fn moo_invoke (r:MooRun, x:MooObject, key:bytes, input:bytes, event:str) effects(alloc,trap)
+  part = x.current.parts[key]
+  direct = event == ""
+  if part == 0
+    if direct; return r.refuse (fmt "{x.name} does not offer {key}."); end
+    return 0
+  end
+  if event == "timer"
+    mem = x.memory[key]
+    if mem == 0 || !mem.due || mem.due > r.w.now; return 0; end
+    mem.due = 0
+  elif !(moo_local r x)
+    return r.refuse "That is out of reach."
+  end
+  t = _draft r x key input event
+  why = moo_interpret r.w.vm part t
+  if why == 0; why = _check x.memory[key] t; end
+  if why != 0
+    if !(moo_clean_text why 1024); why = fmt "Part refused the call."; end
+    if direct; return r.refuse why; end
+    if event == "say"; return 0; end
+    moo_notice r.w x.id x.id (_scene r.w x).id key (fmt "{x.name} could not finish its reminder. {why}")
+    return 0
+  end
+  _commit r.w x part t
+  if t.after >= 0; moo_remind r x part.name (if t.after then r.w.now + t.after else 0 end); end
+  if t.show != 0 && t.show.len
+    actor = if direct then r.me.id else x.id end
+    room = if event == "timer" then _scene r.w x else r.here end
+    moo_notice r.w actor x.id room.id key (fmt "{x.name} · {t.show}")
+    if direct; return r.accept t.show; end
+  elif direct
+    return r.accept (fmt "{x.name} accepted {key}.")
+  end
+  return 1
+
+fn moo_hear (r:MooRun, x:MooObject, words:bytes) effects(alloc,trap)
+  for key, p in x.current.parts
+    if p.hears; moo_invoke r x (fmt "{key}") words "say"; end
+  end
+  return 1
+
+fn moo_use (r:MooRun, key:bytes, name:bytes, input:bytes) effects(alloc)
+  x = r.find name 0
+  if x == 0; return 0; end
+  return r.post x.id MooMessage.Invoke(key, input)

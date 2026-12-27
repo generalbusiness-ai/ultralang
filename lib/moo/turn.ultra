@@ -1,0 +1,117 @@
+use ./commands
+
+fn _receive (r:MooRun, x:MooObject, env:MooEnvelope) effects(alloc,trap)
+  match env.letter
+    Input(line) =>
+      if x != r.me || x.here != r.here.id; return r.refuse "You moved. Look again."; end
+      return r.post x.here MooMessage.Command(line)
+    Command(line) =>
+      if x != r.here || !x.contents[r.me.id]; return r.refuse "You are no longer here."; end
+      return moo_command r line
+    Edit(change) => return moo_edit r x change
+    Traverse => return moo_traverse r x
+    Offer(m) => return moo_offer r x m
+    Release(m) => return moo_release r x m
+    Admit(m) => return moo_admit r x m
+    Position(m) => return moo_position r x m
+    Watch(child) => return moo_watch r x child
+    Forget(child) =>
+      map_del x.followers child
+      return 1
+    Update(image) => return moo_update r x image
+    Invoke(key, input) => return moo_invoke r x key input ""
+    Hear(words) => return moo_hear r x words
+    Schedule(alarm) => return moo_schedule r x alarm
+    Advance(seconds) => return moo_advance r x seconds
+    Wake(alarm) =>
+      mem = x.memory[alarm.part]
+      if mem == 0 || mem.due != alarm.due; return 0; end
+      return moo_invoke r x alarm.part (bytes_new) "timer"
+  end
+
+// There is one admission at a time. A command does not return (and a save
+// cannot start) until every causally following delivery is complete.
+// Live turns use FIFO. Trials may supply a seeded ready-fiber picker.
+fn moo_drain (r:MooRun, schedule:FiberDst) effects(alloc,trap)
+  w = r.w
+  sys = w.base.actors
+  sched = asys_sched sys
+  if schedule != 0 && schedule.sched != sched; w.failed = 1; end
+  while !w.failed && (fsched_ready_len sched) > 0
+    fid = if schedule == 0 then fsched_next_ready sched else fdst_pick_next schedule end
+    if fid < 0; w.failed = 1; break; end
+    pid = asys_aid_from_fid sys fid
+    status = asys_recv sys pid w.base.env
+    if status == MB_EMPTY; continue; end
+    if status != MB_OK; w.failed = 1; break; end
+    tag = w.base.env[0]
+    env = ptr_cast(MooEnvelope, w.base.env[1])
+    moo_refill r (pid + 1)
+    pmatch tag MooMail
+      Deliver => _receive r w[pid + 1] env
+    end
+    if schedule == 0; fsched_enqueue sched fid; else; fdst_record_outcome schedule fid FIBER_YIELD tag; end
+  end
+  for _, q in r.pending; if q.first != 0; w.failed = 1; end; end
+  if r.reply == 0; w.failed = 1; end
+  if w.failed; r.refuse "Delivery failed. Reload the last saved world."; end
+  return !w.failed
+
+fn _record (r:MooRun, request, line:bytes) effects(alloc)
+  a = r.reply
+  if !a.ok || (!a.changed && !request); return 0; end
+  if r.me == 0; return moo_record r.w "time" 0 r.w.now (bytes_new) a.text; end
+  moo_record r.w "do" r.me.face.member request line a.text
+  if request
+    prev = alloc_set r.w.base.storage
+    receipt = alloc MooReceipt
+    receipt.line = avatar_copy line
+    receipt.text = avatar_copy a.text
+    vec_push r.me.receipts receipt
+    alloc_set prev
+    a.changed = 1
+    a.request = request
+  end
+  return 1
+
+fn _act (w:MooWorld, me:MooObject, request, line:bytes, instant) -> MooReply effects(alloc,trap)
+  if w.running || w.failed; return moo_reply 0 (fmt "World unavailable."); end
+  w.running = 1
+  prev = alloc_set (avatar_reuse w.frame)
+  r = moo_run w me
+  if me != 0
+    r.post me.id MooMessage.Input(line)
+  else
+    r.post w.clock MooMessage.Advance(instant)
+  end
+  if moo_drain r 0; _record r request line; end
+  alloc_set prev
+  w.running = 0
+  answer = moo_reply r.reply.ok (avatar_copy r.reply.text)
+  answer.changed = r.reply.changed
+  answer.request = r.reply.request
+  return answer
+
+// A positive number is scoped to this authenticated member. Retry before
+// resolving names: an old successful command may no longer be possible.
+fn moo_request (s:MooSession, request, line:str) -> MooReply effects(alloc,trap)
+  me = s.player
+  if me == 0; return moo_reply 0 (fmt "This controller has retired."); end
+  if request < 0 || request > me.receipts.len + 1; return moo_reply 0 (fmt "Next request is {me.receipts.len + 1}."); end
+  if request && request <= me.receipts.len
+    if me.receipts[request-1].line != line; return moo_reply 0 (fmt "Already used for a different command."); end
+    return moo_receipt s request
+  end
+  if !line.len || line.len > 8192; return moo_reply 0 (fmt "Supply a command of 1 to 8192 bytes."); end
+  body = fmt "{line}"
+  if !(utf8_is_valid body) || (mem_find_u8 body.ptr body.len 0) >= 0; return moo_reply 0 (fmt "Invalid command text."); end
+  return _act s.world me request body 0
+
+fn moo_do (s:MooSession, line:str) -> MooReply effects(alloc,trap)
+  moo_request s 0 line
+
+// Absolute logical seconds. The host supplies time, including during replay.
+fn moo_tick (w:MooWorld, instant) effects(alloc,trap)
+  if w == 0 || instant <= w.now || instant > 9000000000000000; return 0; end
+  answer = _act w 0 0 0 instant
+  return answer.ok

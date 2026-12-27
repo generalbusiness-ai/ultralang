@@ -102,6 +102,14 @@ try an event on a fresh creature. Each example can serve an
 [design note](docs/rfds/RFD0079-recorded-rules-for-avatar-actions.md) explains
 where the avatar, the chain owner and the engine each make a decision.
 
+### Build a world while you're in it
+
+In [the Observatory](examples/moo/), Una makes a room and a lantern.
+Scout makes a green lantern that follows Una's. Refill the first lantern
+and the second gains oil while staying green, even across a restart.
+The [MOO library](lib/moo/) gives each object an actor mailbox. A terminal
+and an MCP client can build, speak and write Ultra parts in the same world.
+
 ### Live schema evolution and self-describing binaries
 
 Pure-Ultra `std/live` tracks scalar-register checkpoints (`ULIV` files) with schema compatibility checks, state-preserving migrations, and O(1) rollback across a bounded epoch history via `ultra live init`, `inspect`, `swap`, and `rollback`. Alongside checkpoints, every compiled artifact embeds its authenticated `UPUL` source capsule, making any binary inspectable and reproducibly rebuildable with `ultra pull`.

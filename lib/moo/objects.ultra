@@ -1,0 +1,230 @@
+// An avatar object supplies the one actor, identity, location, controller and
+// notice ring. The parallel record holds what this protocol adds to it.
+use ./program
+use std/json/value
+
+enum MooKind { Room, Person, Thing, Box, Tent, Exit, Clock }
+
+struct MooValues (settings:Map<bytes, MooValue>, parts:Map<bytes, MooPart>)
+struct MooReceipt (line:bytes, text:bytes)
+struct MooReply (ok, changed, text:bytes, request, repeated)
+struct MooAlarm (target, part:bytes, due)
+
+struct MooObject
+  face:AvatarObject
+  kind:MooKind
+  owner:i64
+  prototype:i64
+  destination:i64
+  contents:Map<i64, i64>
+  limit:i64
+  model:i64
+  followers:Map<i64, i64>
+  own:MooValues
+  inherited:MooValues
+  current:MooValues
+  published:AvatarScratch
+  spare:AvatarScratch
+  revision:i64
+  seen:i64
+  memory:Map<bytes, MooMemory>
+  alarms:Map<bytes, MooAlarm>
+  receipts:Vec<MooReceipt>
+end
+
+struct MooWorld
+  base:AvatarWorld
+  objects:Vec<MooObject>
+  parts:Map<bytes, MooPart>
+  vm:MooInterpreter
+  deck:i64
+  clock:i64
+  now:i64
+  frame:AvatarScratch
+  journal:bytes
+  saved_hash:bytes
+  running:i64
+  failed:i64
+  deferred:i64
+end
+
+struct MooSession (world:MooWorld, seat:AvatarSession)
+
+fn MooObject.id (self) effects(read)
+  self.face.id
+
+fn MooObject.name (self) -> bytes effects(read)
+  self.face.name
+
+fn MooObject.here (self) effects(read)
+  self.face.here
+
+fn MooObject.portable (self) effects(read)
+  self.kind is MooKind.Thing | MooKind.Box | MooKind.Tent
+
+fn MooObject.container (self) effects(read)
+  self.kind is MooKind.Room | MooKind.Box | MooKind.Tent | MooKind.Person
+
+fn MooWorld.at (self, id) -> MooObject effects(read)
+  if self == 0 || id < 1 || id > self.objects.len; return 0; end
+  return self.objects[id - 1]
+
+fn MooSession.player (self) -> MooObject effects(read)
+  if self == 0 || self.world == 0 || self.world.failed || (avatar_player self.seat) == 0; return 0; end
+  return self.world[self.seat.me]
+
+fn moo_values () -> MooValues effects(alloc)
+  v = alloc MooValues
+  v.settings = map_new
+  v.parts = map_new
+  return v
+
+fn moo_overlay (out:MooValues, src:MooValues) effects(alloc)
+  if src == 0; return 0; end
+  for k,v in src.settings; out.settings[k] = v; end
+  for k,v in src.parts; out.parts[k] = v; end
+  return 1
+
+fn moo_copy_values (src:MooValues) -> MooValues effects(alloc)
+  copy = moo_values
+  moo_overlay copy src
+  return copy
+
+fn moo_same (a:bytes, b:bytes) effects(read)
+  return a.len == b.len && (mem_cmp_ci a.ptr a.len b.ptr b.len) == 0
+
+fn moo_name (name:bytes) effects(alloc)
+  if !(moo_clean_text name 80) || name.len == 0 || name[0] == '#' || name[0] == ' ' || name[name.len-1] == ' '; return 0; end
+  if (mem_find name "  ") >= 0; return 0; end
+  return !(moo_same name (fmt "me")) && !(moo_same name (fmt "here"))
+
+// The host assigns a fixed, read-only model to the initial Deck, people
+// and exits before their first turn. User-chosen links go through Watch.
+fn _stock (w:MooWorld, x:MooObject) effects(alloc)
+  for p in w.objects
+    if !p.prototype || p.kind != x.kind; continue; end
+    x.model = p.id
+    x.seen = p.revision
+    x.inherited = p.current
+    moo_overlay x.current p.current
+    p.followers[x.id] = 1
+    return 1
+  end
+  return 0
+
+// Only the containing actor admits a new object. Rooms anchor themselves.
+// The prototypes and clock have addresses but are outside the play space.
+fn moo_spawn (w:MooWorld, kind:MooKind, name:bytes, owner, parent, member, prototype) -> MooObject effects(alloc)
+  prev = alloc_set w.base.storage
+  defer alloc_set prev
+  id = 0
+  if kind == MooKind.Room
+    id = avatar_room w.base name
+  elif member
+    id = avatar_join w.base member name w.deck
+  else
+    id = avatar_thing w.base name w.deck
+  end
+  if id == 0; return 0; end
+  x = alloc MooObject
+  x.face = avatar_object w.base id
+  x.kind = kind
+  x.owner = if member then id else owner end
+  x.prototype = prototype
+  x.contents = map_new
+  x.followers = map_new
+  x.memory = map_new
+  x.own = moo_values
+  x.current = moo_values
+  x.revision = 1
+  if member; x.receipts = vec_new; end
+  vec_push w.objects x
+  if !prototype && (kind is MooKind.Person | MooKind.Exit); _stock w x; end
+  if parent && !prototype
+    x.face.here = parent
+    w[parent].contents[id] = 1
+  end
+  return x
+
+fn moo_world (capacity, depth) -> MooWorld effects(alloc)
+  if capacity < 8; return 0; end
+  base = avatar_world capacity depth
+  if base == 0; return 0; end
+  prev = alloc_set base.storage
+  defer alloc_set prev
+  w = alloc MooWorld
+  w.base = base
+  w.objects = vec_new
+  w.parts = map_new
+  w.vm = moo_interpreter
+  w.frame = avatar_scratch 16384
+  w.journal = bytes_new
+  w.deck = (moo_spawn w MooKind.Room (fmt "Deck") 0 0 0 0).id
+  moo_spawn w MooKind.Room (fmt "room") 0 0 0 1
+  moo_spawn w MooKind.Thing (fmt "thing") 0 0 0 1
+  moo_spawn w MooKind.Box (fmt "box") 0 0 0 1
+  moo_spawn w MooKind.Tent (fmt "tent") 0 0 0 1
+  moo_spawn w MooKind.Person (fmt "person") 0 0 0 1
+  moo_spawn w MooKind.Exit (fmt "exit") 0 0 0 1
+  _stock w w[w.deck]
+  w.clock = (moo_spawn w MooKind.Clock (fmt "clock") 0 0 0 1).id
+  w[w.clock].alarms = map_new
+  glow = moo_glow
+  w.parts[glow.name] = glow
+  return w
+
+// Canonical, accepted inputs only. Host operations use a different record
+// kind from commands, so a player's text can never enroll another member.
+fn moo_record (w:MooWorld, kind:str, member, request, line:bytes, text:bytes) effects(alloc)
+  j = JsonOut.new
+  j.list ""
+  j.str "" kind
+  j.int "" member
+  j.int "" request
+  j.bytes "" line
+  j.bytes "" text
+  j.close
+  prev = alloc_set w.base.storage
+  defer alloc_set prev
+  bytes_push w.journal j.out
+  bytes_push_u8 w.journal '\n'
+  return 1
+
+fn moo_join (w:MooWorld, member, name:str) effects(alloc)
+  if w == 0 || w.failed || w.running || member <= 0; return 0; end
+  label = fmt "{name}"
+  if !(moo_name label); return 0; end
+  for x in w.objects; if moo_same x.name label; return 0; end; end
+  x = moo_spawn w MooKind.Person label 0 w.deck member 0
+  if x == 0; return 0; end
+  moo_record w "join" member 0 label (fmt "{x.id}")
+  return x.id
+
+fn moo_attach (w:MooWorld, member) -> MooSession effects(alloc)
+  if w == 0 || w.failed || w.running; return 0; end
+  seat = avatar_attach w.base member
+  if seat == 0; return 0; end
+  prev = alloc_set w.base.storage
+  defer alloc_set prev
+  s = alloc MooSession
+  s.world = w
+  s.seat = seat
+  return s
+
+fn moo_disconnect (s:MooSession) effects(write)
+  if s == 0; return 0; end
+  return avatar_detach s.seat
+
+fn moo_reply (ok, text:bytes) -> MooReply effects(alloc)
+  r = alloc MooReply
+  r.ok = ok
+  r.text = text
+  return r
+
+fn moo_receipt (s:MooSession, request) -> MooReply effects(alloc)
+  me = s.player
+  if me == 0 || request < 1 || request > me.receipts.len; return 0; end
+  r = moo_reply 1 (avatar_copy me.receipts[request - 1].text)
+  r.request = request
+  r.repeated = 1
+  return r

@@ -1,0 +1,104 @@
+// Live parts for trusted members. The host lends only copies to a call.
+// The compiler and VM are the same ones Ultra uses for interpreted calls.
+use compiler/ir
+use ./values
+
+const MOO_STEPS = 20000
+const MOO_SOURCE_LIMIT = 4096
+
+struct MooMemory (facts:Map<bytes, bytes>, due)
+
+// Keep the host and interpreted Turn layouts together. Never put a live
+// actor, part, session or world in a turn.
+struct MooTurn
+  who:bytes
+  this:bytes
+  input:bytes
+  event:bytes
+  now:i64
+  timer:i64
+  settings:Map<bytes, bytes>
+  facts:Map<bytes, bytes>
+  changes:Map<bytes, bytes>
+  no:bytes
+  show:bytes
+  after:i64
+end
+
+fn _prelude () -> bytes effects(alloc)
+  s = bytes_new
+  bytes_push s "struct Turn (who:bytes, this:bytes, input:bytes, event:bytes, now, timer, settings:Map<bytes, bytes>, facts:Map<bytes, bytes>, changes:Map<bytes, bytes>, no:bytes, show:bytes, after)\n"
+  bytes_push s "fn turn_get (t:Turn, key:str) -> bytes effects(alloc)\n"
+  bytes_push s "  v = t.changes[fmt \"{key}\"]\n  if v == 0; v = t.facts[fmt \"{key}\"]; end\n  if v == 0; return bytes_new; end\n  return v\n"
+  bytes_push s "fn turn_setting (t:Turn, key:str) -> bytes effects(alloc)\n  v = t.settings[fmt \"{key}\"]\n  if v == 0; return bytes_new; end\n  return v\n"
+  bytes_push s "fn turn_set (t:Turn, key:str, value:str) effects(alloc)\n  t.changes[fmt \"{key}\"] = fmt \"{value}\"\n  return 1\n"
+  bytes_push s "fn turn_show (t:Turn, words:str) effects(alloc)\n  t.show = fmt \"{words}\"\n  return 1\n"
+  bytes_push s "fn turn_refuse (t:Turn, why:str) effects(alloc)\n  t.no = fmt \"{why}\"\n  return 0\n"
+  bytes_push s "fn turn_after (t:Turn, seconds) effects(write)\n  t.after = seconds\n  return 1\n"
+  bytes_push s "fn act (t:Turn) effects(alloc)\n  t.changes = map_new<bytes, bytes>\n"
+  return s
+
+// A one-entry compilation cache. Editions are immutable and survive as
+// source. An edit or a call on another edition can always evict the code.
+struct MooInterpreter (pool:AvatarScratch, cached:MooPart, env:UltraEnv)
+
+fn moo_interpreter () -> MooInterpreter effects(alloc)
+  vm = alloc MooInterpreter
+  vm.pool = avatar_scratch 65536
+  return vm
+
+fn moo_compile (vm:MooInterpreter, part:MooPart) -> bytes effects(alloc,trap)
+  if part == vm.cached && vm.env != 0; return 0; end
+  if part.source.len < 1 || part.source.len > MOO_SOURCE_LIMIT; return fmt "Supply 1 to {MOO_SOURCE_LIMIT} bytes of Ultra."; end
+  vm.cached = 0
+  prev = alloc_set (avatar_reuse vm.pool)
+  u = ultra_new
+  vm.env = u
+  src = _prelude
+  offset = mem_count_u8 src.ptr src.len '\n'
+  bytes_push src part.source
+  bytes_push src "\nend\n"
+  ok = ultra_compile_owned u src
+  alloc_set prev
+  if !ok
+    if u.err_buf is "line {number}: {reason}"
+      if reason is "effect contract violated in act: {detail}"
+        return fmt "A part must stay within effects(alloc). It cannot perform I/O, access registers or trap."
+      end
+      n = (moo_number (fmt "{number}")) - offset
+      if n > 0; return fmt "Part did not compile at line {n}. {reason}"; end
+    end
+    return fmt "Part did not compile. {u.err_buf}"
+  end
+  // IR stores a declared effect mask plus one. Reject io (8) or state
+  // (16) anywhere in the program, including additional helper functions.
+  bounds:vec = u.fn_effects
+  for i in 0..u.fn_count
+    if bounds == 0 || i >= bounds.len || bounds[i] <= 0 || ((bounds[i] - 1) & 24)
+      return fmt "Parts cannot use I/O or registers."
+    end
+  end
+  vm.cached = part
+  return 0
+
+fn moo_interpret (vm:MooInterpreter, part:MooPart, t:MooTurn) -> bytes effects(alloc,trap)
+  why = moo_compile vm part
+  if why != 0; return why; end
+  match ultra_try_call vm.env "act" t MOO_STEPS
+    Err(reason) => return reason
+    Ok(_) => return t.no
+  end
+
+// The built-in part uses exactly the same fact and reminder interface.
+fn moo_glow () -> MooPart effects(alloc)
+  p = alloc MooPart
+  p.name = fmt "glow"
+  p.declaration = fmt "light:colour=white,oil:number=0"
+  p.defaults = moo_defaults p.declaration
+  s = bytes_new
+  bytes_push s "if t.timer; turn_set t \"lit\" \"no\"; return turn_show t \"The light fades.\"; end\n"
+  bytes_push s "if (parse_i64 (turn_setting t \"oil\")) <= 0; return turn_refuse t \"There is no oil.\"; end\n"
+  bytes_push s "turn_set t \"lit\" \"yes\"\nturn_after t 5\n"
+  bytes_push s "return turn_show t (fmt \"The light shines {turn_setting t \"light\"}.\")"
+  p.source = s
+  return p
