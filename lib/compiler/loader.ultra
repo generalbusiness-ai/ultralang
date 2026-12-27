@@ -292,7 +292,7 @@ fn uc_record_unit (ld:UltracLoader, path:bytes, raw:bytes, is_std, load_role) ->
   unit.load_role = load_role
   unit.merged_line_start = -1
   unit.merged_line_end = -1
-  units:vec = ld.units
+  units:Vec<LoaderUnit> = ld.units
   vec_push units unit
   return unit
 end
@@ -2117,7 +2117,7 @@ fn uc_parse_export_line (lp, ll, exp_syms:bytes) effects(read,write,alloc)
 end
 
 // Formats `cycle: a -> b -> a` from the active DFS stack `stack:vec` of `bytes`.
-fn uc_set_cycle_err (ld:UltracLoader, stack:vec, np, nl) effects(read,write,alloc)
+fn uc_set_cycle_err (ld:UltracLoader, stack:Vec<bytes>, np, nl) effects(read,write,alloc)
   msg = bytes_new 256
   bytes_push msg "cycle: "
   sn = stack.len
@@ -2142,30 +2142,26 @@ end
 // RFD0020 Phase B: Text-level `_private` / `alias.sym` mangling removed; modules emit
 // structured `#@mod` / `#@library` / `#@alias` / `#@export` headers resolved in `lib/compiler/ir.ultra`.
 
-fn uc_ctx_new (ld:UltracLoader) -> vec effects(read,write,alloc)
-  ctx:vec = vec_new 8
-  vec_push ctx (vec_new 16)
-  // ctx[1] contains normalized source paths ONLY; logical bindings live in ld.
-  vec_push ctx (map_new)
-  mp:vec = vec_new 32
-  mhe:vec = vec_new 32
-  me:vec = vec_new 32
-  vec_push mp 0
-  vec_push mhe 0
-  vec_push me 0
-  vec_push ctx mp
-  vec_push ctx mhe
-  vec_push ctx me
-  sd_norm = bytes_new 64
+// What loading a program keeps from file to file.
+struct LoaderCtx
+  stack: Vec<bytes>  // the files being loaded, the innermost last
+  module_ids: map    // by normalized source path only; logical bindings live in the loader
+  lib_root: bytes    // the folder of the library, normalized
+  in_library: i64    // 1 when the program itself is a file of the library, such as lib/std/str.ultra
+  pkg_aliases: map   // possible pkg/ aliases only, separate from logical keys
+end
+
+fn uc_ctx_new (ld:UltracLoader) -> LoaderCtx effects(read,write,alloc)
+  ctx:LoaderCtx = alloc LoaderCtx
+  ctx.stack = vec_new 16
+  ctx.module_ids = map_new
+  ctx.lib_root = bytes_new 64
+  ctx.in_library = 0
+  ctx.pkg_aliases = map_new
   sd:bytes = ld.std_dir
   if sd.len > 0
-    uc_norm_path (bytes_as_ptr sd) sd.len sd_norm
+    uc_norm_path (bytes_as_ptr sd) sd.len ctx.lib_root
   end
-  vec_push ctx sd_norm
-  // ctx[6] is 1 when the program itself is a file of the library, such as lib/std/str.ultra.
-  vec_push ctx 0
-  // ctx[7] indexes only possible pkg/ aliases, separate from logical keys.
-  vec_push ctx (map_new)
   return ctx
 end
 
@@ -2197,7 +2193,7 @@ fn _uc_pkg_alias (ld:UltracLoader, candidates, path:bytes) -> bytes effects(read
   end
   if start < 0; return 0; end
   suffix = n-start
-  paths:vec = map_get_i64 candidates (p+start) suffix 0
+  paths:Vec<bytes> = map_get_i64 candidates (p+start) suffix 0
   if paths == 0
     paths = vec_new 1
     map_set_i64 candidates (p+start) suffix paths
@@ -2213,13 +2209,10 @@ end
 // Load a single .ultra file with 3-color DFS (diamond dedup + cycle detection),
 // hierarchical `lib.ultra` + `./rel` + `../rel` + `std/...` + `as alias` + `_private` + `export`!
 // is_std: 0 for a file of the program, 1 for one of a package, 2 for one of the library.
-fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std, load_role) effects(read,write,alloc,io)
-  stack:vec = ctx[0]
-  module_ids_by_path = ctx[1]
-  mod_privs:vec = ctx[2]
-  mod_has_exp:vec = ctx[3]
-  mod_exps:vec = ctx[4]
-  sd_norm:bytes = ctx[5]
+fn uc_load_file_ex (ld:UltracLoader, ctx:LoaderCtx, path_p, path_l, proj:bytes, is_std, load_role) effects(read,write,alloc,io)
+  stack:Vec<bytes> = ctx.stack
+  module_ids_by_path = ctx.module_ids
+  sd_norm:bytes = ctx.lib_root
 
   norm = bytes_new 256
   uc_norm_path path_p path_l norm
@@ -2251,7 +2244,7 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
       orig_norm = 0
     end
   end
-  alias = _uc_pkg_alias ld ctx[7] norm
+  alias = _uc_pkg_alias ld ctx.pkg_aliases norm
   if alias != 0
     if orig_norm == 0; orig_norm = norm; end
     np = bytes_as_ptr alias
@@ -2282,7 +2275,7 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
   map_set_i64 ld.visited_paths np nl 1
   vec_push stack norm
 
-  if load_role == 0; ctx[6] = uc_in_library np nl; end
+  if load_role == 0; ctx.in_library = uc_in_library np nl; end
   basedir = bytes_new 128
   uc_dirname np nl basedir
   rp = bytes_as_ptr raw
@@ -2290,7 +2283,7 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
 
   // Resolve imports and record the ranges to blank while visiting each line
   // once. Keep newline bytes so diagnostics refer to the original source.
-  alias_names:vec = vec_new 8
+  alias_names:Vec<bytes> = vec_new 8
   alias_mids:vec = vec_new 8
   unaliased_mids:vec = vec_new 8
   uspec = bytes_new 128
@@ -2376,12 +2369,6 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
   ld.file_n = ld.file_n + 1
   mod_id = ld.file_n
 
-  while mod_privs.len <= mod_id
-    vec_push mod_privs 0
-    vec_push mod_has_exp 0
-    vec_push mod_exps 0
-  end
-  mod_has_exp[mod_id] = has_exp
   map_set_i64 module_ids_by_path np nl mod_id
   if orig_norm != 0
     map_set_i64 module_ids_by_path (bytes_as_ptr orig_norm) orig_norm.len mod_id
@@ -2402,7 +2389,7 @@ fn uc_load_file_ex (ld:UltracLoader, ctx:vec, path_p, path_l, proj:bytes, is_std
     bytes_push out np nl
     bytes_push_u8 out 10
     hdr_lines += 1
-    if is_std == 2 || (is_std == 0 && ctx[6] != 0)
+    if is_std == 2 || (is_std == 0 && ctx.in_library != 0)
       bytes_push out "#@library\n"
       hdr_lines += 1
     end
@@ -2531,7 +2518,7 @@ end
 
 fn uc_load_target_ex (ld:UltracLoader, tp, tl, proj:bytes, recursive) effects(read,write,alloc,io)
   _tp_u8 = ptr_cast(u8, tp)
-  ctx:vec = uc_ctx_new ld
+  ctx:LoaderCtx = uc_ctx_new ld
   if (uc_is_dir tp tl) != 0
     if recursive != 0
       pool = bytes_new 2048
