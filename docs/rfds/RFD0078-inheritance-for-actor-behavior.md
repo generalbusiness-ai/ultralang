@@ -18,8 +18,9 @@ the behavior of creatures that are already alive.
 This RFD describes a library that adds both. An author writes a **model**, which
 consists of named settings and named rules. A model can have a parent, and then contains
 only what is different. The library combines a model with its ancestors and compiles the
-result into ordinary behavior tables, so handling an event takes only about 10% longer
-than with a table that was written by hand. When the author publishes a new version, each creature can move to it and keep
+result into ordinary behavior tables. Sending an event through a creature with one part
+takes about 10% longer than sending it straight to the same table. When the author
+publishes a new version, each creature can move to it and keep
 its current state, its timers and its own settings.
 
 In short, creatures inherit *descriptions* of behavior, share the compiled *tables*, and
@@ -56,7 +57,7 @@ The library introduces three kinds of value, each with a different lifetime:
 | --- | --- | --- |
 | **Model** | What the author wrote: default settings such as `bravery`, named rules, and timers | Whenever the author edits it. Creatures don't see these edits yet. |
 | **Edition** | A published version of a model, combined with its ancestors and compiled into tables | Never. Publishing again creates a new edition. |
-| **Creature** | Its current state, the time that it has spent there, the last event that it accepted, and any settings of its own | When it receives an event, when time passes, when its own settings are changed, or when it moves to a newer edition |
+| **Creature** | Its current state, the time that it has spent there, the payload of the last event that it accepted, and any settings of its own | When it receives an event, when time passes, when its own settings are changed, or when it moves to a newer edition |
 
 Here is the example from above:
 
@@ -164,7 +165,7 @@ two events. Suppose that Ash has been fleeing for four ticks when the author sho
 the recovery from eight ticks to three. The library does the following for each part:
 
 1. It finds the creature's current state in the new table by its name.
-2. It keeps the last event. The wound isn't applied a second time.
+2. It keeps the payload of the last accepted event. The wound isn't applied a second time.
 3. It applies the time that the creature has already spent in the state to the new
    timers. Four ticks are one more than the new recovery time, so Ash has now been calm
    for one tick.
@@ -222,10 +223,10 @@ generations. These are typical results from three runs on an Apple M5 Max:
 | Operation | Time |
 | --- | ---: |
 | Send one event to each creature | 54 µs |
-| The same with a plain behavior table | 49 µs |
+| Send directly to the same behavior actors | 49 µs |
 | The same by reading the models each time | 548 µs |
 | Advance all creatures by one step | 49 µs |
-| The same with a plain behavior table | 33 µs |
+| Advance the same behavior actors directly | 33 µs |
 | Publish one edition | 0.8 µs |
 | Move all creatures to a new edition | 602 µs |
 

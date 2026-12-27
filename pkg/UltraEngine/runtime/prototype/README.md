@@ -81,7 +81,8 @@ no revision. The same parent edition can support several local edits.
 - `c.send channel payload` gives all parts the event and returns the
   number that accepted it. `c.step ticks` advances all their clocks.
   Both run without allocation. A negative step or clock overflow fails
-  before any clock moves.
+  before any clock moves. For a group, check `c.can_step ticks` on
+  every creature before advancing the group.
 - `c.get key` reads a setting. A missing key reads as 0. Use
   `map_has plan.slots key` to distinguish absence. `c.set key value`
   overrides an existing key. `c.clear key` reveals its current default.
