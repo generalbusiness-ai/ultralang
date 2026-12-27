@@ -60,6 +60,12 @@ fn _label (key:str) -> str effects(read)
     "studio-test" => "Test Studio launch options"
     "compiler-edit" => "Rebuild after a CLI text edit"
     "studio-edit" => "Rebuild after a Studio edit"
+    "compiler" => "Compiler · Change which characters can start an identifier"
+    "studio" => "UltraStudio · Change a palette color"
+    "fresh-serial" => "Fresh · serial"
+    "fresh-parallel" => "Fresh · parallel"
+    "retained-serial" => "Retained · serial"
+    "retained-parallel" => "Retained · parallel"
     "compiler-change" => "Compiler · Change identifier rules"
     "compiler-reject" => "Compiler · Reject an invalid effect"
     "compiler-rollback" => "Compiler · Restore the previous rules"
@@ -108,7 +114,7 @@ fn _duration (out:bytes, ns) effects(alloc,trap)
   if ns < 1_000_000; bytes_push out " µs"; elif ns >= 1_000_000_000; bytes_push out " s"; else; bytes_push out " ms"; end
   return 0
 
-fn _intro (out:bytes, rows:Vec<BenchTiming>, host:str, revision:str, has_fleet) effects(alloc,trap)
+fn _intro (out:bytes, rows:Vec<BenchTiming>, host:str, revision:str, has_fleet, has_incremental) effects(alloc,trap)
   html_push out "<header class=\"bm-intro\"><div><h1>Benchmarks</h1>"
   html_push out "<p>How long does a change take? Compare native builds, in-process updates and checks on the compiler and UltraStudio.</p></div>"
   html_push out "<dl class=\"bm-highlights\">"
@@ -131,6 +137,7 @@ fn _intro (out:bytes, rows:Vec<BenchTiming>, host:str, revision:str, has_fleet) 
   html_push out "</code></span><a href=\"https://github.com/leostera/ultralang/blob/main/bench/results/samples.jsonl\">Raw samples ↗</a><a href=\"https://github.com/leostera/ultralang/blob/main/bench/README.md\">Reproduce this run ↗</a></div></header>"
   html_push out "<nav class=\"bm-index\" aria-label=\"Benchmark sections\"><span>On this page</span>"
   html_push out "<a href=\"#toolchain\">Build and edit</a>"
+  if has_incremental; html_push out "<a href=\"#incremental\">Incremental builds</a>"; end
   if has_fleet; html_push out "<a href=\"#fleet\">Parallel builds</a>"; end
   html_push out "<a href=\"#evolution\">Live evolution</a><a href=\"#rebuild\">Native restart</a><a href=\"#runtime\">JSON tools</a><a href=\"#checker\">Model checking</a><a href=\"#correctness\">Correctness</a><a href=\"#agents\">Agent sessions</a><a href=\"#archive\">Archive</a></nav>"
   return 1
@@ -138,7 +145,7 @@ fn _intro (out:bytes, rows:Vec<BenchTiming>, host:str, revision:str, has_fleet) 
 // Build/check tasks share one axis within their section. Implementations of
 // the same edit or filter share a task axis instead. No logarithmic scaling.
 fn _scale (rows:Vec<BenchTiming>, row:BenchTiming) effects(read)
-  paired = row.suite is "runtime" | "evolution" | "checker" | "rebuild"
+  paired = row.suite is "runtime" | "evolution" | "checker" | "rebuild" | "incremental"
   ceiling = 1
   for r in rows
     if r.suite != row.suite || r.errors != 0; continue; end
@@ -209,7 +216,7 @@ fn _row (out:bytes, r:BenchTiming, ceiling, paired) effects(alloc,trap)
   return 1
 
 fn _table (out:bytes, rows:Vec<BenchTiming>, suite:str, title:str) effects(alloc,trap)
-  paired = suite is "runtime" | "evolution" | "checker" | "rebuild"
+  paired = suite is "runtime" | "evolution" | "checker" | "rebuild" | "incremental"
   groups = map_new<str, i64>
   for r in rows
     if r.suite != suite; continue; end
@@ -261,6 +268,107 @@ fn _section (out:bytes, rows:Vec<BenchTiming>, suite:str, title:str, question:st
   _escape out question
   html_push out "</p>"
   return _table out rows suite title
+
+// The edit report records a separate run. Compare four methods for the
+// same application and keep its source revision independent of the CLI run.
+fn _edit_rows (rows:Vec<BenchTiming>, doc:JsonDoc, app, task:str) effects(alloc)
+  runs = _read_rows doc app
+  if runs == 0 || runs.len != 4; return 0; end
+  seen = map_new<str, i64>
+  for r in runs
+    if r.suite != "incremental" || r.task != task || r.errors != 0; return 0; end
+    if !(r.variant is "fresh-serial" | "fresh-parallel" | "retained-serial" | "retained-parallel"); return 0; end
+    if (map_has seen r.variant) || r.items != runs[0].items || r.samples != runs[0].samples; return 0; end
+    seen[r.variant] = 1
+    vec_push rows r
+  end
+  return 1
+end
+
+fn _native_reuse (out:bytes, doc:JsonDoc, app) effects(alloc)
+  phases = metrics_get_obj doc app "phases"
+  if (json_kind doc phases) != (JSON_ARR); return 0; end
+  for i in 0..(json_len doc phases)
+    phase = json_at doc phases i
+    if (_text doc phase "variant") != "retained-parallel"; continue; end
+    used = metrics_i64 doc phase "nativeReused" -1
+    lowered = metrics_i64 doc phase "lowered" -1
+    if used <= 0 || lowered <= 0; return 0; end
+    bytes_push_i64 out used
+    html_push out " of "
+    bytes_push_i64 out (used + lowered)
+    return 1
+  end
+  return 0
+end
+
+fn _phase_value (out:bytes, label:str, ns) effects(alloc,trap)
+  html_push out "<td data-label=\""
+  _escape out label
+  html_push out "\">"
+  if ns == 0; html_push out "Reused"; else; _duration out ns; end
+  html_push out "</td>"
+  return 1
+end
+
+fn _phase_table (out:bytes, doc:JsonDoc, app, name:str) effects(alloc,trap)
+  phases = metrics_get_obj doc app "phases"
+  timings = metrics_get_obj doc app "rows"
+  if (json_len doc phases) != 4; return 0; end
+  html_push out "<table class=\"bm-phases\"><caption>"
+  _escape out name
+  html_push out "</caption><thead><tr><th scope=\"col\">Method</th><th scope=\"col\">Compile</th><th scope=\"col\">Emit</th>"
+  html_push out "<th scope=\"col\">App checks</th><th scope=\"col\">Separate proof</th></tr></thead><tbody>"
+  for i in 0..4
+    phase = json_at doc phases i
+    method = _text doc phase "variant"
+    if method != (_text doc (json_at doc timings i) "variant"); return 0; end
+    compile = metrics_i64 doc phase "compileP50Ns" -1
+    emit = metrics_i64 doc phase "emitP50Ns" -1
+    app_ns = metrics_i64 doc phase "appVerifyP50Ns" -1
+    proof = metrics_i64 doc phase "proofP50Ns" -1
+    if compile <= 0 || emit <= 0 || app_ns <= 0 || proof < 0; return 0; end
+    if (proof == 0) != (method is "retained-serial" | "retained-parallel"); return 0; end
+    html_push out "<tr><th scope=\"row\">"
+    _escape out (_label method)
+    html_push out "</th>"
+    _phase_value out "Compile" compile
+    _phase_value out "Emit" emit
+    _phase_value out "App checks" app_ns
+    _phase_value out "Separate proof" proof
+    html_push out "</tr>"
+  end
+  html_push out "</tbody></table>"
+  return 1
+end
+
+fn _incremental (out:bytes, doc:JsonDoc, run) effects(alloc,trap)
+  host = _text doc run "host"
+  commit = _text doc run "commit"
+  if host.len == 0 || commit.len != 40; return 0; end
+  compiler = metrics_get_obj doc run "compiler"
+  studio = metrics_get_obj doc run "studio"
+  rows = vec_new<BenchTiming>
+  if !(_edit_rows rows doc compiler "compiler") || !(_edit_rows rows doc studio "studio"); return 0; end
+  _section out rows "incremental" "Incremental builds" "How long does a one-line edit take with the source already in memory? Every run checks the application and links a new native executable. Timing excludes file writes and launch. Each app has its own scale."
+  html_push out "<p class=\"bm-note\">Fresh builds repeat the separate proof of the compiler pipeline or Studio’s undo history. Retained builds start from a verified revision and reuse the proof when its inputs and limits match. Parallel workers can check the app while it compiles.</p>"
+  html_push out "<p class=\"bm-note\">The retained parallel build reused "
+  if !(_native_reuse out doc compiler); return 0; end
+  html_push out " native functions in the compiler and "
+  if !(_native_reuse out doc studio); return 0; end
+  html_push out " in UltraStudio. Every executable matched a fresh serial build byte for byte.</p>"
+  html_push out "<details class=\"bm-phases-panel\"><summary>Where the time went <small>Medians</small></summary>"
+  html_push out "<p class=\"bm-note\">Compilation includes optimization. Emission includes native code generation, linking and signing. Checks can run alongside both, so the columns overlap. Looking up an earlier proof still counts toward the total time.</p>"
+  if !(_phase_table out doc compiler "Compiler"); return 0; end
+  if !(_phase_table out doc studio "UltraStudio"); return 0; end
+  html_push out "</details>"
+  html_push out "<p class=\"bm-note\">"
+  _escape out host
+  html_push out " · revision <code>"
+  _escape out commit[..12]
+  html_push out "</code> · <a href=\"https://github.com/leostera/ultralang/tree/main/bench/incremental\">Method ↗</a> · <a href=\"https://github.com/leostera/ultralang/tree/main/bench/results/incremental\">Raw samples ↗</a></p></section>"
+  return 1
+end
 
 // kv-history-v1 accepts steps in order. A second agent takes over at step
 // five. A session stopped before that handoff has no post-handoff result.
@@ -387,10 +495,12 @@ fn benchmark_report (out:bytes, raw:bytes) effects(alloc,trap)
   rows = _read_rows doc root
   if rows == 0 || rows.len == 0 || host.len == 0 || revision.len == 0; return 0; end
   fleet = metrics_get_obj doc root "fleet"
-  _intro out rows host revision (fleet >= 0)
+  incremental = metrics_get_obj doc root "incremental"
+  _intro out rows host revision (fleet >= 0) (incremental >= 0)
   html_push out "<div class=\"bm-results\">"
   _section out rows "toolchain" "Build and edit" "Both edits trigger a full native rebuild. One changes the compiler’s usage text. The other changes Studio’s idle polling delay. The launch test checks arguments before a window opens."
   html_push out "<p class=\"bm-note\">Bars show median elapsed time from zero. Shorter is faster. The range spans the fastest and slowest runs. Each method has at least 100 measured runs after warmup. The p95 column shows the time within which 95% of runs finished.</p></section>"
+  if incremental >= 0 && !(_incremental out doc incremental); return 0; end
   if fleet >= 0
     runs = _read_rows doc fleet
     commit = _text doc fleet "commit"
