@@ -117,6 +117,10 @@ struct UltraEnv
   fn_effects: i64
   prev_fn_effects: i64
   fn_ret_kind: i64
+  fn_ret_flags: vec
+  fn_param_flags: vec
+  prev_fn_ret_flags: vec
+  prev_fn_param_flags: vec
   prev_fn_ret_kind: i64
   prev_fn_param_off: i64
   prev_fn_param_kind: i64
@@ -349,7 +353,7 @@ struct __UComp
   fn_param_kind: i64
   fn_ret_kind: i64
   cur_fn_ret_kind: i64
-  fn_ret_i64: i64      // per function: 1 for a declared i64, u64 or bool result
+  fn_ret_flags: vec    // bit 0: declared i64, u64 or bool. Bits 2+: signature tag.
   cur_fn_is_kernel: i64
   cur_fn_bound: i64
   cur_fn_id: i64
@@ -512,7 +516,7 @@ struct __UComp
   defer_cap_line: i64
   struct_is_linear: vec
   // Bit 0 means consumed. Bit 1 means the parameter type was omitted.
-  fn_param_consume: i64
+  fn_param_consume: vec  // Bits 2+: signature tag.
   fn_param_rng: vec     // per parameter: where its range starts in rng_vals, or -1
   rng_vals: i64         // lo and hi of each range, and an enum whose cases leave numbers out between them, or -1
   tx_guards_on: i64     // 1 in the body of a transaction
@@ -608,6 +612,8 @@ fn ultra_new () -> UltraEnv effects(write,alloc)
   u.fn_effects = 0
   u.prev_fn_effects = 0
   u.fn_ret_kind = 0
+  u.fn_ret_flags = 0; u.fn_param_flags = 0
+  u.prev_fn_ret_flags = 0; u.prev_fn_param_flags = 0
   u.prev_fn_ret_kind = 0
   u.prev_fn_param_off = 0
   u.prev_fn_param_kind = 0
@@ -801,6 +807,83 @@ fn ultra_set_skip_canon (u:UltraEnv, flag) effects(read,write)
 //@memory(borrow u, stack 0)
 fn ultra_epoch (u:UltraEnv) effects(read)
   return u.epoch
+
+// Resolved signature kinds. Existing nonzero kind handles, including
+// nominal identities, are scoped to one active image. Extra tags below
+// distinguish declarations with the same ABI kind. Raw includes omitted
+// and generated machine words. A missing table or slot is invalid.
+const ULTRA_IR_INVALID = -1
+const ULTRA_IR_RAW = 0
+const ULTRA_IR_I64 = 23
+const ULTRA_IR_U64 = 26
+const ULTRA_IR_BOOL = 27
+const ULTRA_IR_PTR = 28
+const ULTRA_IR_REF = 29
+const ULTRA_IR_VOID = 30
+const ULTRA_IR_OPEN = 31
+const ULTRA_IR_WORD = 32
+const ULTRA_IR_PTR_U64 = 33
+const ULTRA_IR_NULL_PTR_U64 = 34
+const ULTRA_IR_PTR_WORD = 35
+const ULTRA_IR_NULL_PTR_WORD = 36
+const ULTRA_IR_U64_ARRAY = 37
+const ULTRA_IR_BOOL_ARRAY = 38
+const ULTRA_IR_RANGE = 39
+const ULTRA_IR_WORD_ARRAY = 40
+const ULTRA_IR_PTR_I64 = 7000004
+
+// The parser's low two flag bits remain available to the checker. An
+// override in the high bits records a distinction the ABI would erase.
+//@memory(heap 0, stack 0)
+fn __u_signature_kind (abi:i64, flags:i64) -> i64 effects(pure)
+  tag = flags >> 2
+  if (flags & 2) != 0 && (abi != 0 || tag != 0); return ULTRA_IR_INVALID; end
+  if abi == ULTRA_IR_I64; return ULTRA_IR_INVALID; end
+  if abi == 0
+    if tag == ULTRA_IR_RAW || tag == ULTRA_IR_I64 || (tag >= ULTRA_IR_U64 && tag <= ULTRA_IR_WORD) || tag == ULTRA_IR_RANGE; return tag; end
+  elif abi == ULTRA_IR_PTR_I64
+    if tag == ULTRA_IR_PTR_I64 || tag == ULTRA_IR_PTR_U64 || tag == ULTRA_IR_PTR_WORD; return tag; end
+  elif tag == 0; return abi
+  elif abi == 7100004 && (tag == ULTRA_IR_NULL_PTR_U64 || tag == ULTRA_IR_NULL_PTR_WORD); return tag
+  elif abi == 4 && (tag == ULTRA_IR_U64_ARRAY || tag == ULTRA_IR_BOOL_ARRAY || tag == ULTRA_IR_WORD_ARRAY); return tag
+  end
+  return ULTRA_IR_INVALID
+
+//@memory(borrow u, stack 0)
+fn ultra_ir_result_kind (u:UltraEnv, f:i64) -> i64 effects(read)
+  if u == 0 || f < 0 || f >= u.fn_count; return ULTRA_IR_INVALID; end
+  kinds:vec = u.fn_ret_kind
+  flags = u.fn_ret_flags
+  if kinds == 0 || flags == 0 || f >= kinds.len || f >= flags.len; return ULTRA_IR_INVALID; end
+  return __u_signature_kind kinds[f] flags[f]
+
+//@memory(borrow u, stack 0)
+fn ultra_ir_param_kind (u:UltraEnv, f:i64, i:i64) -> i64 effects(read)
+  if u == 0 || f < 0 || f >= u.fn_count || i < 0; return ULTRA_IR_INVALID; end
+  arity:vec = u.fn_arity; start:vec = u.fn_param_off
+  kinds:vec = u.fn_param_kind
+  flags = u.fn_param_flags
+  if arity == 0 || start == 0 || kinds == 0 || flags == 0; return ULTRA_IR_INVALID; end
+  if f >= arity.len || f >= start.len || i >= arity[f]; return ULTRA_IR_INVALID; end
+  base = start[f]
+  if base < 0 || arity[f] > kinds.len - base || arity[f] > flags.len - base; return ULTRA_IR_INVALID; end
+  return __u_signature_kind kinds[base + i] flags[base + i]
+
+// Storage width of a declared scalar, not a bound on its value. Raw
+// storage, references and unresolved declarations supply no width.
+//@memory(heap 0, stack 0)
+fn ultra_ir_scalar_bits (k:i64) -> i64 effects(pure)
+  if k == 10 || k == 11; return 8; end
+  if k == 12 || k == 13; return 16; end
+  if k == 14 || k == 15 || k == 21; return 32; end
+  if k == 17 || k == ULTRA_IR_I64 || k == ULTRA_IR_U64 || k == ULTRA_IR_BOOL || k == ULTRA_IR_RANGE; return 64; end
+  return 0
+
+// Only exact i64 and non-null ptr i64 project to the two checked-core
+// representations. The latter says nothing about allocation or liveness.
+//@memory(heap 0, stack 0)
+fn ultra_ir_core_kind (k:i64) -> i64 effects(pure)
+  return if k == ULTRA_IR_I64 then 0 elif k == ULTRA_IR_PTR_I64 then 1 else ULTRA_IR_INVALID end
 
 //@memory(borrow u, stack 0)
 fn ultra_fn_count (u:UltraEnv) effects(read)
@@ -6568,7 +6651,7 @@ fn __u_check_undeclared_return (c:__UComp, kind) effects(read,write,alloc)
   k = if kind == 20 then 19 else kind end
   if c.cur_fn_ret_kind != 0 || (__u_word_accepts c k) != 0; return 0; end
   em = bytes_new 96
-  if c.in_fiber != 0 || (c.cur_fn_id >= 0 && (vec_get c.fn_ret_i64 c.cur_fn_id) != 0)
+  if c.in_fiber != 0 || (c.cur_fn_id >= 0 && (c.fn_ret_flags[c.cur_fn_id] & 1) != 0)
     bytes_push em "return type mismatch: expected i64, got "
     __u_append_kind_name c em k
   else
@@ -8101,7 +8184,7 @@ fn __u_emit_fn_call (c:__UComp, fid, args:vec, how) effects(read,write,alloc,tra
   c.last_expr_kind = if fiber != 0 then 0 else (vec_get c.fn_ret_kind fid) end
   // Unannotated calls keep the legacy unknown word. An explicit i64
   // result has the same type evidence as an explicit i64 parameter.
-  if fiber == 0 && c.last_expr_kind == 0 && (vec_get c.fn_ret_i64 fid) != 0; c.last_expr_kind = 23; end
+  if fiber == 0 && c.last_expr_kind == 0 && (c.fn_ret_flags[fid] & 1) != 0; c.last_expr_kind = 23; end
   c.last_str_id = -1
   return dst
 
@@ -16312,6 +16395,33 @@ fn __u_emit_tx_fail (c:__UComp) effects(read,write,alloc)
   __u_emit c 30 z 0 0
   return 0
 
+// Only inspect type tokens when the resolved ABI handle is ambiguous.
+// Generic word substitutions lack the original signedness and must not
+// be upgraded to an exact i64 or ptr i64 by a downstream consumer.
+//@memory(borrow c, stack 0)
+fn __u_signature_tag (c:__UComp, k, start, stop) -> i64 effects(read)
+  if start >= stop; return 0; end
+  last = stop - 1
+  if k == 0
+    if (__u_tok_eq c last "i64" 3) != 0; return ULTRA_IR_I64; end
+    if (__u_tok_eq c last "u64" 3) != 0; return ULTRA_IR_U64; end
+    if (__u_tok_eq c last "bool" 4) != 0; return ULTRA_IR_BOOL; end
+    if (__u_tok_eq c last "ptr" 3) != 0; return ULTRA_IR_PTR; end
+    if (__u_tok_eq c last "Ref" 3) != 0; return ULTRA_IR_REF; end
+    if (__u_tok_eq c last "void" 4) != 0; return ULTRA_IR_VOID; end
+    return ULTRA_IR_WORD
+  end
+  if k == ULTRA_IR_PTR_I64 || k == 7100004
+    if (__u_tok_eq c last "i64" 3) != 0; return if k == ULTRA_IR_PTR_I64 then k else 0 end; end
+    if (__u_tok_eq c last "u64" 3) != 0; return if k == ULTRA_IR_PTR_I64 then ULTRA_IR_PTR_U64 else ULTRA_IR_NULL_PTR_U64 end; end
+    return if k == ULTRA_IR_PTR_I64 then ULTRA_IR_PTR_WORD else ULTRA_IR_NULL_PTR_WORD end
+  end
+  if k == 4 && stop - start >= 3
+    if (__u_tok_eq c (stop - 3) "u64" 3) != 0; return ULTRA_IR_U64_ARRAY; end
+    if (__u_tok_eq c (stop - 3) "bool" 4) != 0; return ULTRA_IR_BOOL_ARRAY; end
+  end
+  return 0
+
 //@memory(stack 0)
 fn __u_parse_fn_sig (c:__UComp, fid) effects(read,write,alloc,trap)
   fpo:vec = c.fn_param_off
@@ -16372,7 +16482,13 @@ fn __u_parse_fn_sig (c:__UComp, fid) effects(read,write,alloc,trap)
     elif is_self != 0; pk = self_k
     else; p_cons |= 2
     end
-    if gen > 0 && (__u_push_sig c gen ts ti is_self) != 0; pk = 0; end
+    if gen > 0 && (__u_push_sig c gen ts ti is_self) != 0
+      pk = 0; p_cons |= ULTRA_IR_OPEN << 2
+    elif rng >= 0 && pk == 0
+      p_cons |= ULTRA_IR_RANGE << 2
+    elif ts < ti
+      p_cons |= (__u_signature_tag c pk ts ti) << 2
+    end
     vec_push fpk pk
     vec_push fpc_v p_cons
     vec_push c.fn_param_rng rng
@@ -16390,9 +16506,14 @@ fn __u_parse_fn_sig (c:__UComp, fid) effects(read,write,alloc,trap)
       end
       rk = __u_parse_type c (rp + 2) eff_i
       if c.had_err != 0; return 0; end
-      if gen > 0 && (__u_push_sig c gen (rp + 2) eff_i 0) != 0; rk = 0; end
+      if gen > 0 && (__u_push_sig c gen (rp + 2) eff_i 0) != 0
+        rk = 0; tag = ULTRA_IR_OPEN
+      else
+        tag = __u_signature_tag c rk (rp + 2) eff_i
+      end
       frk[fid] = rk
-      if rk == 0 && ((__u_tok_eq c (rp + 2) "i64" 3) != 0 || (__u_tok_eq c (rp + 2) "u64" 3) != 0 || (__u_tok_eq c (rp + 2) "bool" 4) != 0); vec_set c.fn_ret_i64 fid 1; end
+      numeric = tag == ULTRA_IR_I64 || tag == ULTRA_IR_U64 || tag == ULTRA_IR_BOOL
+      c.fn_ret_flags[fid] = (tag << 2) | numeric
     else
       __u_err c "unexpected tokens in function header" 36
       return 0
@@ -16437,6 +16558,14 @@ fn __u_push_sig (c:__UComp, g, s, e, is_self) effects(read,write,alloc)
 
 // ---- Calls of functions with type parameters ----
 
+// Substitution rewrites T to i64 for all one-word type arguments. Only
+// the slots that mention T lose this evidence. Preserve low checker bits.
+//@memory(heap 0, stack 0)
+fn __u_specialized_flags (k, template, flags) -> i64 effects(pure)
+  if (template >> 2) != ULTRA_IR_OPEN; return flags; end
+  tag = if k == 0 then ULTRA_IR_WORD elif k == ULTRA_IR_PTR_I64 then ULTRA_IR_PTR_WORD elif k == 7100004 then ULTRA_IR_NULL_PTR_WORD elif k == 4 then ULTRA_IR_WORD_ARRAY else 0 end
+  return if tag == 0 then flags else (tag << 2) | (flags & 3) end
+
 // Function fid for the types in args: a function of its own, compiled from the same text after all others. Its first use adds it.
 //@memory(borrow args, stack 0)
 fn __u_fn_instance (c:__UComp, fid, args:vec) effects(read,write,alloc,trap)
@@ -16469,7 +16598,15 @@ fn __u_fn_instance (c:__UComp, fid, args:vec) effects(read,write,alloc,trap)
   __u_enter_scope c (-1 - inst)
   __u_name_types c
   __u_parse_fn_sig c f
-  if c.had_err == 0; __u_take_back c old; end
+  if c.had_err == 0
+    __u_take_back c old
+    off = vec_get c.fn_param_off f
+    base = vec_get c.fn_param_off fid
+    for i in 0..(vec_get c.fn_arity f)
+      c.fn_param_consume[off + i] = __u_specialized_flags (vec_get c.fn_param_kind (off + i)) c.fn_param_consume[base + i] c.fn_param_consume[off + i]
+    end
+    c.fn_ret_flags[f] = __u_specialized_flags (vec_get c.fn_ret_kind f) c.fn_ret_flags[fid] c.fn_ret_flags[f]
+  end
   return f
 
 // Argument i of a call of fid has kind k, or its result (i is the number of parameters) goes to a place of kind k. Notes in args what this says about the type parameters of fid, _OPEN_ARGUMENT for what isn't known, and returns the instance of fid when all of them are known, else fid.
@@ -18860,7 +18997,7 @@ fn __u_new_fn (c:__UComp, name:bytes, arity, mod, line) -> i64 effects(read,writ
   kinds:vec = c.fn_param_kind
   vec_push c.fn_param_off kinds.len
   for i in 0..arity; vec_push c.fn_param_kind 0; vec_push c.fn_param_consume 0; vec_push c.fn_param_rng -1; end
-  vec_push c.fn_ret_kind 0; vec_push c.fn_ret_i64 0; vec_push c.fn_mod mod; vec_push c.fn_is_pure 0
+  vec_push c.fn_ret_kind 0; vec_push c.fn_ret_flags 0; vec_push c.fn_mod mod; vec_push c.fn_is_pure 0
   vec_push c.fn_is_kernel 0; vec_push c.fn_isr_vec -1; vec_push c.fn_reclaim_attr 0
   vec_push c.effect_bounds 0
   c.fn_count = f + 1
@@ -18888,7 +19025,7 @@ fn __u_parse_yield (c:__UComp, pos, end_pos, status) effects(read,write,alloc,tr
     if want == 0 && ((__u_is_float_kind got) != 0 || (__u_is_object_kind c got) != 0)
       if got == 20; got = 19; end
       em = bytes_new 96
-      if status == 1 && (vec_get c.fn_ret_i64 c.cur_fn_id) == 0
+      if status == 1 && (c.fn_ret_flags[c.cur_fn_id] & 1) == 0
         bytes_push em "this fiber yields "
         __u_append_kind_name c em got
         bytes_push em ": add '-> "
@@ -19509,6 +19646,7 @@ fn __u_split_fiber (c:__UComp, f, kind) -> i64 effects(read,write,alloc)
   vec_set c.fn_param_off f kinds.len
   for i in 0..2; vec_push c.fn_param_kind 0; vec_push c.fn_param_consume 0; vec_push c.fn_param_rng -1; end
   vec_set c.fn_ret_kind f 0
+  vec_set c.fn_ret_flags f 0
   vec_set c.fn_is_pure f 0
   vec_set c.effect_bounds f ((((vec_get c.effect_bounds f) - 1) | 3) + 1)
   return init
@@ -19694,7 +19832,7 @@ fn __u_emit_implicit_return (c:__UComp, is_test) effects(read,write,alloc,trap)
     __u_emit c 1 slot 0 0
   else
     if c.stmt_val != 0 && c.had_err == 0 && c.cf_term == 0
-      if c.stmt_val == 2 || (vec_get c.fn_ret_i64 c.cur_fn_id) != 0
+      if c.stmt_val == 2 || (c.fn_ret_flags[c.cur_fn_id] & 1) != 0
         // Without its own `end`, the function ends at the header of the next one.
         next_line = c.cur_line
         c.cur_line = c.stmt_line
@@ -21703,7 +21841,7 @@ fn __u_compile_front (src_p, src_l, err_buf, status_p, status_l, deny_legacy) ->
   c.defer_cap_buf = ptr_to_i64(bytes_new 256)
   c.defer_cap_line = 0
   c.struct_is_linear = vec_new 16
-  c.fn_param_consume = ptr_to_i64(vec_new 64)
+  c.fn_param_consume = vec_new 64
   c.fn_param_rng = vec_new 64
   c.rng_vals = ptr_to_i64(vec_new 16)
   c.tx_guards = ptr_to_i64(vec_new 8)
@@ -21818,7 +21956,7 @@ fn __u_compile_front (src_p, src_l, err_buf, status_p, status_l, deny_legacy) ->
   c.fn_param_off = ptr_to_i64(vec_new 32)
   c.fn_param_kind = ptr_to_i64(vec_new 64)
   c.fn_ret_kind = ptr_to_i64(vec_new 32)
-  c.fn_ret_i64 = ptr_to_i64(vec_new 32)
+  c.fn_ret_flags = vec_new 32
   c.cur_fn_ret_kind = 0
   c.cur_fn_is_kernel = 0
   c.cur_fn_bound = 0
@@ -22259,7 +22397,7 @@ fn __u_compile_front (src_p, src_l, err_buf, status_p, status_l, deny_legacy) ->
       vec_push fhl hdr_l_p1
       vec_push fhln ln
       vec_push fpo 0
-      vec_push frk 0; vec_push c.fn_ret_i64 0
+      vec_push frk 0; vec_push c.fn_ret_flags 0
       c.fn_count = fid + 1
       continue
     end
@@ -22337,7 +22475,7 @@ fn __u_compile_front (src_p, src_l, err_buf, status_p, status_l, deny_legacy) ->
       vec_push fhl 0
       vec_push fhln ln
       vec_push fpo 0
-      vec_push frk 0; vec_push c.fn_ret_i64 0
+      vec_push frk 0; vec_push c.fn_ret_flags 0
       fm_ts:vec = c.fn_mod; fip_ts:vec = c.fn_is_pure; fik_ts:vec = c.fn_is_kernel; fisr_ts:vec = c.fn_isr_vec; frec_ts:vec = c.fn_reclaim_attr
       vec_push fm_ts c.cur_mod; vec_push fip_ts 0; vec_push fik_ts 0; vec_push fisr_ts (-1); vec_push frec_ts 0
       c.fn_count = fid + 1
@@ -22821,7 +22959,7 @@ fn __u_compile_front (src_p, src_l, err_buf, status_p, status_l, deny_legacy) ->
       vec_push fhl hdr_len_p1
       vec_push fhln ln
       vec_push fpo 0
-      vec_push frk 0; vec_push c.fn_ret_i64 0
+      vec_push frk 0; vec_push c.fn_ret_flags 0
       c.fn_count = fid + 1
       if c.memory_at != 0
         __u_memory_header c fid
@@ -26977,6 +27115,8 @@ fn __u_prepare_activation (u:UltraEnv, c:__UComp, save_prev) effects(read,write,
     u.prev_reg_count = u.reg_count
     u.prev_fn_effects = u.fn_effects
     u.prev_fn_ret_kind = u.fn_ret_kind
+    u.prev_fn_ret_flags = u.fn_ret_flags
+    u.prev_fn_param_flags = u.fn_param_flags
     u.prev_fn_param_off = u.fn_param_off
     u.prev_fn_param_kind = u.fn_param_kind
     u.prev_fn_tbaa_unsafe = u.fn_tbaa_unsafe
@@ -27037,6 +27177,8 @@ fn __u_prepare_activation (u:UltraEnv, c:__UComp, save_prev) effects(read,write,
   u.reg_count = c.reg_count
   u.fn_effects = c.effect_bounds
   u.fn_ret_kind = c.fn_ret_kind
+  u.fn_ret_flags = c.fn_ret_flags
+  u.fn_param_flags = c.fn_param_consume
   u.fn_is_kernel = c.fn_is_kernel
   u.fn_isr_vec = c.fn_isr_vec
   u.memory = c.memory
@@ -27307,6 +27449,8 @@ fn ultra_rollback (u:UltraEnv) effects(read,write)
   u.reg_count = u.prev_reg_count
   u.fn_effects = u.prev_fn_effects
   u.fn_ret_kind = u.prev_fn_ret_kind
+  u.fn_ret_flags = u.prev_fn_ret_flags
+  u.fn_param_flags = u.prev_fn_param_flags
   u.fn_param_off = u.prev_fn_param_off
   u.fn_param_kind = u.prev_fn_param_kind
   u.fn_tbaa_unsafe = u.prev_fn_tbaa_unsafe
