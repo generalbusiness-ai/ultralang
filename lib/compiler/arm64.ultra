@@ -144,9 +144,18 @@ fn __na_scratch_new () -> __NaScratch effects(read,write,alloc)
 end
 
 fn __na_scratch_ensure (sc:__NaScratch, need_insns, need_slots) -> i64 effects(read,write,alloc)
+  if sc.cap_insns >= need_insns && sc.cap_slots >= need_slots; return 0; end
+  // Single-function callers have no batch bounds. Grow geometrically.
+  insns = if sc.cap_insns > 0 then sc.cap_insns else 2048 end
+  slots = if sc.cap_slots > 0 then sc.cap_slots else 512 end
+  while insns < need_insns; insns = insns << 1; end
+  while slots < need_slots; slots = slots << 1; end
+  return __na_scratch_reserve sc insns slots
+end
+
+fn __na_scratch_reserve (sc:__NaScratch, need_insns, need_slots) -> i64 effects(read,write,alloc)
   if sc.cap_insns < need_insns
-    nc = if sc.cap_insns > 0 then sc.cap_insns else 2048 end
-    while nc < need_insns; nc = nc << 1; end
+    nc = need_insns
     sc.cap_insns = nc
     sc.is_target = array i64 nc; sc.back_end = array i64 nc; sc.tgt_min_src = array i64 nc; sc.tgt_max_src = array i64 nc
     sc.call_prefix = array i64 nc; sc.loop_delta = array i64 nc; sc.loop_wt = array i64 nc; sc.bb_of_idx = array i64 nc
@@ -155,8 +164,7 @@ fn __na_scratch_ensure (sc:__NaScratch, need_insns, need_slots) -> i64 effects(r
     sc.pc_offs = array i64 nc; sc.tgts = array i64 nc; sc.ret_hoist = array i64 nc
   end
   if sc.cap_slots < need_slots
-    nc = if sc.cap_slots > 0 then sc.cap_slots else 512 end
-    while nc < need_slots; nc = nc << 1; end
+    nc = need_slots
     sc.cap_slots = nc
     sc.def_cnt = array i64 nc; sc.use_cnt = array i64 nc; sc.use_bb = array i64 nc; sc.first_use_idx = array i64 nc
     sc.last_use_idx = array i64 nc; sc.slot_wt = array i64 nc; sc.elide_cand = array i64 nc; sc.dead_imm = array i64 nc
@@ -19537,11 +19545,10 @@ fn __na_init_fixups (na:__UNative) effects(read,write,alloc)
 
 fn __na_prepare_arm64 (u:UltraEnv, is_test, target_os, trace_mode, profile_id) -> __UNative effects(read,write,alloc,trap)
   na = alloc __UNative
-  na.code = bytes_new 65536
   na.data = bytes_new 4096
-  na.const_doff = vec_new 16
-  na.str_doff = vec_new 32
-  na.fn_offs = vec_new 32
+  na.const_doff = vec_new (max 16 u.const_count)
+  na.str_doff = vec_new (max 32 u.str_count)
+  na.fn_offs = vec_new (max 32 u.fn_count)
   __na_init_fixups na
   na.rt_offs = vec_new 120
   __na_apply_target_desc na (target_desc_for (if target_os == 0 then 0 else 3 end) (if profile_id == (-2) then (TD_PROF_DEFAULT) else profile_id end))
@@ -19640,10 +19647,13 @@ fn __na_prepare_arm64 (u:UltraEnv, is_test, target_os, trace_mode, profile_id) -
   sc_fpc:vec = u.fn_pc
   sc_fepc:vec = u.fn_end_pc
   sc_fc = u.fn_count
+  live_words = 0
   for sc_fi in 0..sc_fc
     if live_fn[sc_fi] != 0
       sc_p = sc_fpc[sc_fi]
       sc_ep = sc_fepc[sc_fi]
+      live_words += sc_ep - sc_p
+      if na.uses_threads != 0 && na.uses_ffi != 0 && na.uses_cb != 0; continue; end
       while sc_p < sc_ep
         if sc_cv[sc_p] == 45
           sc_bid = sc_cv[sc_p + 2]
@@ -19659,8 +19669,10 @@ fn __na_prepare_arm64 (u:UltraEnv, is_test, target_os, trace_mode, profile_id) -
         sc_p += 4
       end
     end
-    if na.uses_threads != 0 && na.uses_ffi != 0 && na.uses_cb != 0; break; end
   end
+  // Budget two ARM instructions per live four-word IR instruction. The
+  // buffer still grows for larger expansions and runtime helpers.
+  na.code = bytes_new (65536 + (live_words << 1))
   na.live = live_fn
   return na
 
@@ -19952,6 +19964,22 @@ end
 
 fn __na_functions (u:UltraEnv, na:__UNative, first, limit) effects(read,write,alloc,trap)
   live:vec = na.live
+  // Old scratch arrays stay in the lane's arena until it exits. Size both
+  // sets once from the live functions, including the cold-block PC slots.
+  pc:vec = u.fn_pc
+  ep:vec = u.fn_end_pc
+  arity:vec = u.fn_arity
+  locals:vec = u.fn_locals
+  insns = 0
+  slots = 1
+  for f in first..limit
+    if live[f] == 0; continue; end
+    insns = max insns (((ep[f] - pc[f]) >> 2) + 65)
+    slots = max slots (max locals[f] arity[f])
+  end
+  if insns == 0; return 1; end
+  if na.sc == 0; na.sc = __na_scratch_new; end
+  __na_scratch_reserve na.sc insns slots
   for f in first..limit
     if live[f] != 0 && (__na_emit_fn u na f) != 0; return 0; end
   end
@@ -19988,7 +20016,7 @@ fn __na_lower_part (p:__NaPart) effects(read,write,alloc,trap)
   // The floating-point verifier runs even outside --verify-opt. Diagnostics
   // stay local until the coordinator repeats a failed job in source order.
   na.job_error = bytes_new 128
-  na.code = bytes_new p.room
+  na.code = bytes_new (p.room << 1)
   __na_init_fixups na
   if !(__na_functions p.env na p.first p.limit); return 0; end
   code:bytes = na.code
@@ -20264,7 +20292,13 @@ fn __na_finish_arm64 (u:UltraEnv, na:__UNative, is_test) -> bytes effects(read,w
     end
   end
 
-  exe = bytes_new (code_len + data.len + 49152)
+  image_room = code_len + data.len + 49152
+  if target_os == 0
+    // The Mach-O signature adds a 32-byte hash per 4 KiB page.
+    // Missing it can force a copy of the entire image at the last append.
+    image_room += ((image_room + 4095) >> 12) << 5
+  end
+  exe = bytes_new image_room
   if target_os == 0
     if na.gpu_bundle_len > 0
       macho_build_arm64_exe_dyn_gpu code data na.gpu_bundle_doff na.gpu_bundle_len exe
