@@ -21,6 +21,12 @@ All names below are in `Ultra.Semantics`. Start with the theorem statements. The
 | Module | A result to inspect | Boundary |
 | --- | --- | --- |
 | [Scalar](Ultra/Semantics/Scalar.lean) | `sound`, `match_covered`, `case_roundtrip_iff` | Resolved expressions with wrapping 64-bit addition, bindings, conditionals and payload-free enums, including sparse discriminants |
+| [Resolution](Ultra/Semantics/Resolution.lean) | `local_first`, `imported_iff` | Resolution under module visibility and shadowing |
+| [Compatibility](Ultra/Semantics/Compatibility.lean) | `merge_sound`, `merge_principal`, `constantFits_iff` | Resolved generic arguments, signed and unsigned constant widths |
+| [GenericADT](Ultra/Semantics/GenericADT.lean) | `constructor_sound`, `select_sound` | Arbitrary arity, flat patterns, total guards |
+| [Contracts](Ultra/Semantics/Contracts.lean) | `caller_valid`, `renumber` | Declared memory rights and effect bounds across edits |
+| [Primitive](Ultra/Semantics/Primitive.lean) | `caller_access`, `alias_reads_owner` | Consistency of effect masks, loan access and alias flags |
+| [Resume](Ultra/Semantics/Resume.lean) | `verified_safe`, `accepted_safe` | Finite worklist from an explicit start given complete action coverage |
 | [Payload](Ultra/Semantics/Payload.lean) | `bind_sound`, `Issue177.missing_arm` | Constructor payloads transferred into a pattern binding |
 | [Effects](Ultra/Semantics/Effects.lean) | `check_iff`, `path_safe`, `narrow_replacement` | Explicit effect bounds, nominal slots, direct calls, recursion and replacement under fixed identities |
 | [Transition](Ultra/Semantics/Transition.lean) | `Machine.verified`, `Machine.resume` | Guarded atomic transitions, state and step invariants, finite certificates and arbitrary finite executions |
@@ -50,7 +56,7 @@ The script uses the repository's [macOS sandbox](../bench/macos.sh). [Oracle.lea
 * The direct-call matrix crosses nine caller clauses with nine callee clauses. Two distinct user effects test nominal separation.
 * Small compiled cases exercise both directions of enum conversion, the payload of an `Option`, distinct discriminants and an actual ULIV rejection, accepted migration and rollback. Rejection and rollback compare checkpoint bytes as well.
 
-The comparison retains its raw files in the requested directory. It tests concrete observations. It does not establish parsing, code generation or runtime equivalence for arbitrary programs. The documented counterexamples [#176](https://github.com/leostera/ultralang/issues/176), [#177](https://github.com/leostera/ultralang/issues/177) and [#178](https://github.com/leostera/ultralang/issues/178) are separate from the passing comparisons. Their Lean witnesses remain useful after native fixes.
+The comparison retains its raw files in the requested directory. It tests concrete observations. It does not establish parsing, code generation or runtime equivalence for arbitrary programs. The comparison also checks 317 builtin ID positions, including gaps, and replays module shadowing and the safe and unsafe checkpoint successors. The historical counterexamples [#176](https://github.com/leostera/ultralang/issues/176), [#177](https://github.com/leostera/ultralang/issues/177) and [#178](https://github.com/leostera/ultralang/issues/178) have executable regression cases. Their Lean witnesses remain useful after native fixes.
 
 ## Next proof obligations
 

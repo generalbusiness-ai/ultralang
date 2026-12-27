@@ -10,3 +10,4 @@ import Ultra.Semantics.Contracts
 import Ultra.Semantics.Compatibility
 import Ultra.Semantics.Primitive
 import Ultra.Semantics.Resolution
+import Ultra.Semantics.Resume

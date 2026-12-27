@@ -178,3 +178,59 @@ cli live rollback "$state" > "$work/rollback.json"
 cmp "$work/start.json" "$work/rollback.json"
 cmp "$work/original.uliv" "$state"
 echo 'Enum compatibility, payloads, distinct tags, rejection, migration and rollback matched'
+
+# #180. Use the real loader. The helper sees its own declaration in both
+# execution and the model, even if its importer defines the same name.
+mkdir "$work/shadow"
+cat > "$work/shadow/limit.ultra" <<'SRC'
+const LIMIT = 10
+fn clamp (x:i64) -> i64 effects(pure)
+  return min x LIMIT
+end
+SRC
+cat > "$work/shadow/main.ultra" <<'SRC'
+use ./limit
+const LIMIT = 5
+reg n 0..100 0
+tx T () effects(state)
+  n = clamp 50
+end
+SRC
+cp "$work/shadow/main.ultra" "$work/shadow/execute.ultra"
+echo 'inv SMALL n <= 5' >> "$work/shadow/main.ultra"
+cat >> "$work/shadow/execute.ultra" <<'SRC'
+fn main () effects(state,io)
+  T()
+  println n
+end
+SRC
+cli run "$work/shadow/execute.ultra" > "$work/shadow/native"
+[[ $(cat "$work/shadow/native") == 10 ]]
+if cli check "$work/shadow/main.ultra" > "$work/shadow/model" 2>&1; then exit 1; fi
+grep -F 'invariant violated: SMALL' "$work/shadow/model"
+grep -F 'init -> T' "$work/shadow/model"
+
+# #176. A fresh model is safe from 0. Membership in its initial reachable
+# set is sufficient but unnecessary. From 6 it is safe, from 7 it is not.
+cat > "$work/resume.ultra" <<'SRC'
+reg score 0..10 0
+tx STEP () effects(state)
+  guard score == 7
+  score = 8
+end
+inv within score <= 7
+SRC
+cli check --strict-exhaustive "$work/resume.ultra"
+if cli live swap "$state" "$work/resume.ultra" > "$work/unsafe.log" 2>&1; then exit 1; fi
+grep -F 'unsafe continuation' "$work/unsafe.log"
+grep -F 'init -> STEP' "$work/unsafe.log"
+cmp "$work/original.uliv" "$state"
+echo 'reg score 0..10 6' > "$work/six.ultra"
+cli live init "$work/six.uliv" "$work/six.ultra" > "$work/six.json"
+cp "$work/six.uliv" "$work/saved.uliv"
+cli live swap "$work/six.uliv" "$work/resume.ultra" > "$work/resumed.json"
+grep -F '"score":6' "$work/resumed.json"
+cli live rollback "$work/six.uliv" > "$work/restored.json"
+cmp "$work/six.json" "$work/restored.json"
+cmp "$work/saved.uliv" "$work/six.uliv"
+echo 'Resolved symbols, checkpoint successors and atomic rejection matched'
