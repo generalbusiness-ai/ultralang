@@ -5,7 +5,8 @@ This is the resolved fragment of the primitive binary operators,
 compound assignment and branch joins in lib/compiler/ir.ultra. It
 distinguishes a literal zero at a join from an integer of unknown value.
 An integer offset can itself be zero. Element keys belong to one image.
-As in the compiler, 99 is the erased element of a void pointer.
+As in the compiler, 5 and 7 represent u8 and i8, and 99 is the erased
+element of a void pointer.
 
 The result concerns type evidence. It says nothing about bounds, overflow,
 allocation, aliasing or the runtime value of a non-null pointer. Raw words,
@@ -103,16 +104,30 @@ inductive Op where
   | add | sub | compare | other
   deriving DecidableEq, Repr
 
+/-- Raw arithmetic changes an address by bytes. Wider typed pointers
+    require element offsets through ptr_add. Array arithmetic is unchanged. -/
+def directOffset (v : View) : Bool :=
+  match v.form with
+  | .array _ => true
+  | .nonnull | .nullable => decide (v.elem = 5 ∨ v.elem = 7)
+
+def offsetResult (a : View) : Option Kind :=
+  if directOffset a then some (.addr a) else none
+
+@[simp] theorem offsetResult_iff (a b : View) :
+    offsetResult a = some (.addr b) ↔ directOffset b ∧ a = b := by
+  by_cases same : a = b <;> simp [offsetResult, same]
+
 /-- Comparisons produce an integer. The remaining operators other than
     addition and subtraction require two integer operands. -/
 def binary (op : Op) (x y : Kind) : Option Kind :=
   match x, y with
   | .addr _, .addr _ => if op = .sub ∨ op = .compare then some .number else none
   | .addr a, _ =>
-    if op = .add ∨ op = .sub then some (.addr a)
+    if op = .add ∨ op = .sub then offsetResult a
     else if op = .compare then some .number else none
   | _, .addr b =>
-    if op = .add then some (.addr b)
+    if op = .add then offsetResult b
     else if op = .compare then some .number else none
   | _, _ => some .number
 
@@ -123,8 +138,9 @@ def update (op : Op) (x y : Kind) : Option Kind :=
 
 theorem offset_iff (op : Op) (x y : Kind) (a : View) :
     binary op x y = some (.addr a) ↔
-    ((op = .add ∨ op = .sub) ∧ x = .addr a ∧ (y = .number ∨ y = .zero)) ∨
-    (op = .add ∧ y = .addr a ∧ (x = .number ∨ x = .zero)) := by
+    directOffset a ∧
+      (((op = .add ∨ op = .sub) ∧ x = .addr a ∧ (y = .number ∨ y = .zero)) ∨
+       (op = .add ∧ y = .addr a ∧ (x = .number ∨ x = .zero))) := by
   cases x <;> cases y <;> cases op <;> simp [binary]
 
 theorem wrong_operation (a : View) (x : Kind) :
@@ -136,12 +152,29 @@ theorem difference (a b : View) :
 
 theorem update_address_iff (op : Op) (a : View) (y : Kind) :
     update op (.addr a) y = some (.addr a) ↔
-    (op = .add ∨ op = .sub) ∧ (y = .number ∨ y = .zero) := by
+    directOffset a ∧ (op = .add ∨ op = .sub) ∧ (y = .number ∨ y = .zero) := by
   cases op <;> cases y <;> simp [update, binary]
+
+/-- Both pointer forms require byte-sized elements, even for literal
+    zero. This restriction concerns offsets, never pointer differences. -/
+theorem nonbyte_offsets_rejected (a : View) (n : Kind)
+    (ptr : a.form = .nonnull ∨ a.form = .nullable)
+    (wide : a.elem ≠ 5 ∧ a.elem ≠ 7) (integer : n = .number ∨ n = .zero) :
+    binary .add (.addr a) n = none ∧ binary .add n (.addr a) = none ∧
+    binary .sub (.addr a) n = none ∧ update .add (.addr a) n = none ∧
+    update .sub (.addr a) n = none := by
+  have denied : directOffset a = false := by
+    rcases ptr with h | h <;> simp [directOffset, h, wide.1, wide.2]
+  rcases integer with rfl | rfl <;> simp [update, binary, offsetResult, denied]
+
+theorem array_offsets (elem : Nat) (extent : Option Nat) :
+    let a := .addr ⟨elem, .array extent⟩
+    binary .add .number a = some a ∧ update .sub a .number = some a := by
+  simp [update, binary, directOffset]
 
 theorem no_address_rhs_update (op : Op) (x : Kind) (b : View) :
     update op x (.addr b) = none := by
-  cases op <;> cases x <;> simp [update, binary]
+  cases op <;> cases x <;> cases h : directOffset b <;> simp [update, binary, offsetResult, h]
 
 /-- Follow one arm of a computation. Other arms may provide any resolved
     kind. Comparisons and pointer differences intentionally end the path. -/
@@ -176,7 +209,8 @@ theorem one_step {a : View} {s : Step} {y : Kind} (path : s.preserves)
   | right => rw [applyStep, join_comm] at ok; exact join_keeps ok
   | offset op | reverse op | inPlace op =>
     refine ⟨a, ?_, Or.inl rfl⟩
-    cases op <;> simp_all [applyStep, Step.preserves, update, binary]
+    cases op <;> cases h : directOffset a <;>
+      simp_all [applyStep, Step.preserves, update, binary, offsetResult]
 
 /-- Any accepted chain of offsets, compound updates and branch choices
     keeps the original address evidence, including possible nullability. -/
@@ -205,8 +239,8 @@ theorem after_zero (elem : Nat) {steps : List Step} {r : Kind}
   have h : form = .nullable := kept.nullable rfl
   exact ⟨e, by rw [h], by unfold Keeps at kept; grind⟩
 
-private def p : Kind := .addr ⟨4, .nonnull⟩
-private def q : Kind := .addr ⟨4, .nullable⟩
+private def p : Kind := .addr ⟨5, .nonnull⟩
+private def q : Kind := .addr ⟨5, .nullable⟩
 
 example : run p [.reverse .add, .left .zero, .inPlace .sub, .right p] = some q := by decide
 example : binary .add p .number = some p := by decide
@@ -216,7 +250,12 @@ example : binary .sub .number p = none := by decide
 example : binary .add p q = none := by decide
 example : binary .other p .number = none := by decide
 example : update .sub p q = none := by decide
-example : join p (.addr ⟨5, .nonnull⟩) = none := by decide
+example : join p (.addr ⟨7, .nonnull⟩) = none := by decide
 example : join q (.addr ⟨99, .nullable⟩) = some (.addr ⟨99, .nullable⟩) := by decide
+
+example : binary .add (.addr ⟨7, .nonnull⟩) .zero = some (.addr ⟨7, .nonnull⟩) := by decide
+example : binary .add .number (.addr ⟨4, .nullable⟩) = none := by decide
+example : update .sub (.addr ⟨99, .nonnull⟩) .number = none := by decide
+example : binary .sub (.addr ⟨4, .nullable⟩) (.addr ⟨4, .nonnull⟩) = some .number := by decide
 
 end Ultra.Semantics.Address
