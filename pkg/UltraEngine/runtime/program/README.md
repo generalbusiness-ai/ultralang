@@ -13,8 +13,8 @@ test light_on_impact
   assert behavior_on b 0 7 1
   assert behavior_after b 1 12 0
   role = program_role p b
-  assert program_key p role 1 lamp CHANNEL_GLOW 0 255 TRACK_EASE
-  assert program_key p role 1 lamp CHANNEL_GLOW 11 0 TRACK_HOLD
+  assert p.key(role, 1, lamp, Property.Glow, 0, Keyframe.Ease(255))
+  assert p.key(role, 1, lamp, Property.Glow, 11, Keyframe.Hold(0))
   assert program_trigger p 30 7 1
   t = program_play p 32
   assert take_seek t 30
@@ -30,7 +30,9 @@ end
 
 `program_trigger` sends one pulse. `program_repeat` sends one every frame for a given length. [Channels](../../animation/events/) carry a signed 64-bit payload. Each frame runs timers first, then scripted cues, then recorded inputs. Within each group declaration order breaks ties. Every role receives the event.
 
-`program_key` takes a role, state, object slot, property, local frame, value and interpolation. One role owns each property across all its states. A state without a curve samples the original pose at the current scene frame. Use hold, linear or ease interpolation. Translation accepts ±4096, rotation −32768 through 32767 in 4096 units per turn, size and minor radius 1–1024, and red, green, blue, metal and glow 0–255.
+`p.key(role, state, slot, property, frame, key)` sets a point at a local frame. The key carries its value and how it moves toward the next point. Choose `Keyframe.Hold(value)`, `Keyframe.Linear(value)` or `Keyframe.Ease(value)`. A bare number in place of the key is a type error. The program unpacks the key once during authoring. Sampling still reads the original numeric tracks.
+
+One role owns each property across all its states. A state without a curve samples the original pose at the current scene frame. The numeric `program_key` entry point remains available to importers with existing `CHANNEL_*` and `TRACK_*` codes. Translation accepts ±4096, rotation −32768 through 32767 in 4096 units per turn, size and minor radius 1–1024, and red, green, blue, metal and glow 0–255.
 
 ## Perform and edit
 
