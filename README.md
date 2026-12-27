@@ -91,6 +91,14 @@ The [`chain`](docs/rfds/RFD0073-one-rule.md) and [`study`](docs/rfds/RFD0074-tes
 
 Everything runs in one process today. The participants communicate only through data that could be sent between machines, so people, agents and services can each try out changes and check the history for themselves. The [examples](examples/chain/) include a lease, a loan that involves two services, and a tool library whose members can change its booking rules.
 
+### Which actors need a rule?
+
+The [press](examples/press/) checks that an editor can change the maximum
+line length while preserving an existing approval. The [lookout](examples/lookout/)
+shows why a retry should leave the wolves' clocks alone. The
+[design note](docs/rfds/RFD0077-which-actors-need-a-rule.md) explains
+where the avatar, the chain owner and the engine each make a decision.
+
 ### Live schema evolution and self-describing binaries
 
 Pure-Ultra `std/live` tracks scalar-register checkpoints (`ULIV` files) with schema compatibility checks, state-preserving migrations, and O(1) rollback across a bounded epoch history via `ultra live init`, `inspect`, `swap`, and `rollback`. Alongside checkpoints, every compiled artifact embeds its authenticated `UPUL` source capsule, making any binary inspectable and reproducibly rebuildable with `ultra pull`.

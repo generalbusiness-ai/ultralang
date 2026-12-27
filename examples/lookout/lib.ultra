@@ -1,0 +1,97 @@
+// One visitor, health fixed at 12, two commands. The keeper remembers
+// when the model changed. The engine still decides what the wolves do.
+use ../wolves/keeper
+use chain
+
+struct Keeper (tick, shortened)
+const WAIT = 1
+const SHORTEN = 2
+
+fn scout () -> bytes effects(alloc)
+  chain_hash (fmt "lookout/Scout")
+
+fn keeper_rule () -> bytes effects(alloc)
+  chain_hash (fmt "lookout/keeper")
+
+fn Keeper.rule (self) -> bytes effects(alloc)
+  keeper_rule
+
+fn Keeper.save (self) -> bytes effects(alloc)
+  b = bytes_new 16
+  chain_word b self.tick
+  chain_word b self.shortened
+  return b
+
+fn Keeper.load (id:bytes, b:bytes) -> Option<Keeper> effects(alloc)
+  if id != keeper_rule || b.len != 16; return None; end
+  k = alloc Keeper
+  k.tick = chain_word_at b 0
+  k.shortened = chain_word_at b 8
+  if k.tick < 0 || k.shortened < -1 || k.shortened > k.tick; return None; end
+  return Some(k)
+
+fn start_keeper () -> ChainEntry effects(alloc,trap)
+  k = alloc Keeper
+  k.shortened = -1
+  chain_start (chain_hash (fmt "lookout")) k.rule k.save
+
+fn Keeper.decide (self, q:ChainInput, facts:bytes) -> ChainDecision<Keeper> effects(alloc)
+  b = q.body
+  if q.ordinal != -1 || q.who != scout; return chain_refuse AVATAR_UNAVAILABLE; end
+  if b.len == 9 && b[0] == WAIT
+    ticks = chain_word_at b 1
+    if ticks < 0 || ticks > 100 || ticks > 9223372036854775807-self.tick
+      return chain_refuse AVATAR_REFUSED
+    end
+    self.tick += ticks
+  elif b.len == 1 && b[0] == SHORTEN
+    if self.shortened < 0; self.shortened = self.tick; end
+  else
+    return chain_refuse AVATAR_INVALID
+  end
+  return chain_accept self self.tick
+
+fn Keeper.transfer (self, to:bytes) -> ChainDecision<Keeper> effects(alloc)
+  chain_refuse AVATAR_UNAVAILABLE
+
+// Project the accepted state without calling a live actor. A retry or
+// replay never releases another command. No timer logic is duplicated.
+fn Keeper.pack (self) -> Pack effects(alloc,trap)
+  p = Pack.new
+  guard (p.send HEALTH 12) == 1
+  since = 0
+  if self.shortened >= 0
+    guard p.advance self.shortened
+    guard p.shorten
+    since = self.shortened
+  end
+  guard p.advance (self.tick-since)
+  return p
+
+fn pack_at (e:ChainEntry) -> Pack effects(alloc,trap)
+  match Keeper.load e.rules e.state
+    Some(k) => return k.pack
+    None => return 0
+  end
+
+// The host binds this seat to Scout. A fresh request number means a new
+// command. Even a retry requires a currently visible offer.
+fn offer (w:Watch, name:bytes) -> AvatarAction effects(alloc)
+  avatar_find_in (avatar_look w.visitor) w.keeper.me (fmt "pack") name
+
+fn ask (w:Watch, book:Chain, key, action:bytes, args:bytes) -> ChainResult effects(alloc,trap)
+  if (avatar_player w.visitor) == 0 || (avatar_player w.keeper) == 0; return 0; end
+  a = offer w (fmt "wait")
+  op = WAIT
+  if a == 0 || a.key != action
+    a = offer w (fmt "shorten")
+    if a == 0 || a.key != action; return 0; end
+    op = SHORTEN
+  end
+  t = alloc AvatarTurn
+  t.args = avatar_arguments a.fields args
+  if t.args == 0; return 0; end
+  body = bytes_new 9
+  bytes_push_u8 body op
+  if op == WAIT; chain_word body (avatar_number t "value"); end
+  return chain_submit book (chain_versions<Keeper>) (chain_request scout key body) (bytes_new 0)

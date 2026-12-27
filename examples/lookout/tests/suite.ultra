@@ -1,0 +1,174 @@
+use ../lib
+use std/alloc
+
+// Run the existing visitor, mailbox, keeper and pack, including the
+// keeper's private recording of the report. This path has no chain.
+fn _call (w:Watch, verb:bytes, value) effects(alloc,trap)
+  a = offer w verb
+  guard a != 0
+  args = if verb == "shorten" then fmt "{{}}" else fmt "{{\"value\":{value}}}" end
+  sent = avatar_call w.visitor a.key args
+  guard sent != 0 && sent.status == AVATAR_OK
+  return keeper_turn w
+
+fn _watch () -> Watch effects(alloc,trap)
+  w = Watch.new
+  guard _call w (fmt "health") 12
+  return w
+
+fn _same (w:Watch, book:Chain) effects(alloc,trap)
+  p = pack_at book.tip
+  guard p != 0
+  report = offer w (fmt "report")
+  actual = avatar_call w.visitor report.key (fmt "{{}}")
+  guard actual != 0 && actual.status == AVATAR_OK && actual.reply == p.report
+  guard (p.ash.mind.actor "hunger").elapsed == (w.pack.ash.mind.actor "hunger").elapsed
+  return (p.birch.mind.actor "hunger").elapsed == (w.pack.birch.mind.actor "hunger").elapsed
+
+test two_unkeyed_waits_really_do_advance_the_old_clock_twice
+  w = _watch
+  assert _call w (fmt "wait") 4
+  assert _call w (fmt "wait") 4
+  assert_eq (w.pack.ash.mind.state "fear") "calm"
+  assert_eq (w.pack.ash.mind.actor "fear").elapsed 0
+end
+
+test the_keeper_records_the_command_once_and_replays_the_edit_in_place
+  w = _watch
+  book = chain_open start_keeper
+  wait = (offer w (fmt "wait")).key
+  edit = (offer w (fmt "shorten")).key
+  four = fmt "{{\"value\":4}}"
+  empty = fmt "{{}}"
+  one = ask w book 1 wait four
+  assert_eq one.code CHAIN_OK
+  assert_eq one.entry.reply 4
+  assert_eq (ask w book 1 wait four).code CHAIN_REPEAT
+  assert_eq (ask w book 1 edit empty).code CHAIN_CONFLICT
+  assert_eq (ask w book 1 wait (fmt "{{\"value\":8}}")).code CHAIN_CONFLICT
+  assert_eq book.tip.seq 1
+  assert _call w (fmt "wait") 4
+  assert _same w book
+  assert_eq (w.pack.ash.mind.state "fear") "fleeing"
+  assert_eq (w.pack.ash.mind.actor "fear").elapsed 4
+  assert_eq (ask w book 2 edit empty).code CHAIN_OK
+  assert_eq book.tip.rules one.entry.rules
+  assert_eq book.tip.reply 4
+  assert _call w (fmt "shorten") 0
+  assert _same w book
+  assert_eq (w.pack.ash.mind.state "fear") "calm"
+  assert_eq (w.pack.ash.mind.actor "fear").elapsed 1
+  assert_eq (ask w book 3 wait four).code CHAIN_OK
+  assert _call w (fmt "wait") 4
+  assert _same w book
+  assert_eq (w.pack.ash.mind.actor "fear").elapsed 5
+  assert_eq book.tip.seq 3
+  assert_eq book.tip.reply 8
+  assert_eq (ask w book 1 wait four).entry.head one.entry.head
+  restored = chain_open start_keeper
+  rules = chain_versions<Keeper>
+  for i in 1..book.rows.len
+    row = chain_fold restored.tip book.rows[i].frame
+    assert_eq (chain_replay restored rules row).code CHAIN_OK
+    assert_eq restored.tip.state book.rows[i].state
+    assert_eq restored.tip.sends.len 0
+  end
+  assert_eq restored.tip.head book.tip.head
+  assert_eq (ask w restored 1 wait four).code CHAIN_REPEAT
+  assert_eq restored.tip.reply 8
+  assert _same w restored
+end
+
+test an_old_offer_cannot_retrieve_receipts_or_advance_the_clock
+  w = _watch
+  book = chain_open start_keeper
+  wait = (offer w (fmt "wait")).key
+  four = fmt "{{\"value\":4}}"
+  assert_eq (ask w book 1 wait four).code CHAIN_OK
+  assert avatar_share w.keeper (fmt "pack") AVATAR_SELF
+  assert_eq (ask w book 1 wait four) 0
+  assert_eq (ask w book 2 wait four) 0
+  assert avatar_share w.keeper (fmt "pack") w.visitor.me
+  assert_eq (ask w book 1 wait four) 0
+  fresh = (offer w (fmt "wait")).key
+  assert_eq (ask w book 1 fresh four).code CHAIN_REPEAT
+  assert_eq (ask w book 2 fresh (fmt "{{\"value\":-1}}")).code CHAIN_REFUSED
+  assert_eq (ask w book 2 fresh (fmt "{{\"value\":101}}")).code CHAIN_REFUSED
+  assert_eq (ask w book 2 fresh (fmt "{{\"value\":4,\"who\":1}}")) 0
+  assert_eq (ask w book 2 fresh (fmt "{{\"value\":4,\"value\":4}}")) 0
+  assert avatar_detach w.visitor
+  assert_eq (ask w book 1 fresh four) 0
+  assert_eq (ask w book 2 fresh four) 0
+  assert_eq book.tip.seq 1
+  assert_eq book.tip.reply 4
+end
+
+fn _schedule (edit, observe) effects(alloc,trap)
+  w = _watch
+  book = chain_open start_keeper
+  wait = (offer w (fmt "wait")).key
+  shorten = (offer w (fmt "shorten")).key
+  delay = observe-edit
+  guard _call w (fmt "wait") edit
+  guard (ask w book 1 wait (fmt "{{\"value\":{edit}}}")).code == CHAIN_OK
+  guard _same w book
+  guard _call w (fmt "shorten") 0
+  guard (ask w book 2 shorten (fmt "{{}}")).code == CHAIN_OK
+  guard _same w book
+  guard _call w (fmt "wait") delay
+  guard (ask w book 3 wait (fmt "{{\"value\":{delay}}}")).code == CHAIN_OK
+  guard _same w book
+  guard _call w (fmt "shorten") 0
+  guard (ask w book 4 shorten (fmt "{{}}")).code == CHAIN_OK
+  guard book.tip.state == book.rows[3].state
+  return _same w book
+
+test the_time_of_the_first_model_edit_is_part_of_the_state
+  pool = arena_new 16777216
+  tried = 0
+  for observe in 0..13
+    for edit in 0..(observe+1)
+      arena_reset pool
+      old = alloc_set (arena_alloc pool)
+      ok = _schedule edit observe
+      alloc_set old
+      assert ok
+      tried += 1
+    end
+  end
+  assert_eq tried 91
+end
+
+test a_late_edit_and_an_early_edit_at_the_same_tick_are_different
+  early = alloc Keeper
+  early.tick = 9
+  early.shortened = 4
+  late = alloc Keeper
+  late.tick = 9
+  late.shortened = 9
+  a = early.pack.ash.mind
+  b = late.pack.ash.mind
+  assert_eq (a.state "fear") "calm"
+  assert_eq (b.state "fear") "calm"
+  assert_eq (a.actor "fear").elapsed 6
+  assert_eq (b.actor "fear").elapsed 1
+  assert_eq early.rule late.rule
+  assert early.save != late.save
+end
+
+test a_bad_clock_or_an_overflowing_wait_cannot_be_accepted
+  k = alloc Keeper
+  k.tick = 3
+  k.shortened = 4
+  rules = chain_versions<Keeper>
+  match rules.open k.rule k.save
+    Some(_) => assert 0
+    None => assert 1
+  end
+  k.tick = 9223372036854775807
+  q = bytes_new 9
+  bytes_push_u8 q WAIT
+  chain_word q 1
+  answer = rules.trial k.rule k.save (chain_request scout 1 q) (bytes_new 0)
+  assert_eq (chain_outcome answer) CHAIN_REFUSED
+end

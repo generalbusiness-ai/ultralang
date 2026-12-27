@@ -1,0 +1,310 @@
+use ../search
+use ../../workshop/world
+use std/alloc
+
+// Rebuild each point in a real workshop. Never write its properties directly.
+fn _live (w:Workshop, q:ChainInput) -> AvatarTicket effects(alloc)
+  s = if q.who == (member_id ADA) then w.ada elif q.who == (member_id IVO) then w.ivo else w.pica.self end
+  return workshop_act s w.press (verb_name q.body[0]) (press_arguments q)
+
+fn _matches (w:Workshop, b:bytes) effects(alloc)
+  item = (avatar_object w.ada.world w.press).parts[0]
+  if (map_get_i64 item.numbers "revision" 0) != (chain_word_at b 0); return 0; end
+  if (map_get_i64 item.numbers "author" 0) != (chain_word_at b 8); return 0; end
+  if (map_get_i64 item.numbers "witness" 0) != (chain_word_at b 16); return 0; end
+  if (map_get_i64 item.numbers "printed" 0) != (chain_word_at b 24); return 0; end
+  if b.len == 32; return !(map_has item.strings "line"); end
+  line = bytes_new
+  bytes_push line (map_get_ptr item.strings "line" 4) (map_get_len item.strings "line" 4)
+  return line == (bytes_slice_copy b 32 (b.len-32))
+
+struct AtSpot (spot:StudySpot)
+fn AtSpot.holds (self, p:StudyPoint<Press, Reader>) effects(alloc)
+  return self.spot.rule_id == p.rule_id && self.spot.state == p.state.save && self.spot.world == p.world.save
+
+fn _compare (rules:ChainVersions<Press>, path:Vec<StudyMove<Reader>>, spot:StudySpot, move:StudyMove<Reader>) effects(alloc)
+  w = workshop_new
+  guard w.ada.me == ADA && w.ivo.me == IVO && w.pica.self.me == PICA
+  // The live workshop has no editor. A handover in this search changes
+  // only admission for future long lines. Both test lines fit either limit.
+  for earlier in path
+    if earlier.request.who == (member_id EDITOR); continue; end
+    guard (_live w earlier.request).status == AVATAR_OK
+  end
+  guard _matches w spot.state
+  before = (avatar_events w.ada 0).through
+  actual = _live w move.request
+  notices = avatar_events w.ada before
+  d = rules.trial spot.rule_id spot.state move.request move.facts
+  if d == 0; return 0; end
+  match d.answer
+    Refuse(reason) =>
+      return actual.status == reason && notices.items.len == 0 && (_matches w spot.state)
+    Need(_) => return 0
+    Accept(c) =>
+      guard actual.status == AVATAR_OK && (_matches w c.state)
+      guard notices.items.len == 1 && c.sends.len == 1
+      e = notices.items[0]
+      return e.target == w.press && e.broadcast && e.message == c.sends[0].body
+  end
+
+// Use study_can to get a route to each point. A fresh actor world tries
+// every next request, including stale revisions and refusals.
+fn _at (rules:ChainVersions<Press>, first:StudyStart<Reader>, spot:StudySpot, scratch:Arena) effects(alloc)
+  target = alloc AtSpot
+  target.spot = spot
+  route = study_can rules first target 4000
+  if route.verdict != STUDY_HOLDS; return -1; end
+  p = alloc StudyPoint<Press, Reader>
+  p.rule_id = spot.rule_id
+  p.world = Reader.load spot.world
+  match rules.open spot.rule_id spot.state
+    Some(s) => p.state = s
+    None => return -1
+  end
+  menu = Reader.moves p
+  count = 0
+  for move in menu
+    if move.request.who == (member_id EDITOR); continue; end
+    count += 1
+    arena_reset scratch
+    old = alloc_set (arena_alloc scratch)
+    ok = _compare rules route.path spot move
+    alloc_set old
+    if !ok; return -1; end
+  end
+  return count
+
+test press_agrees_with_the_live_workshop_at_every_reached_point
+  rules = chain_versions<Press>
+  root = start_press
+  first = study_start root.rules root.state (reading 0)
+  claim = alloc Witnessed
+  report = study_always rules first claim 1000
+  assert_eq report.verdict STUDY_HOLDS
+  assert_eq report.why STUDY_EXHAUSTED
+  assert_eq report.states 29
+  assert_eq report.attempts 464
+  assert_eq report.accepted 72
+  assert study_confirm rules report claim
+  possible = alloc Printed
+  possible.revision = 2
+  route = study_can rules first possible 1000
+  assert_eq route.verdict STUDY_HOLDS
+  assert_eq route.path.len 4
+  assert_eq (_compare_all rules first report) report.attempts
+end
+
+fn _compare_all (rules:ChainVersions<Press>, first:StudyStart<Reader>, report:StudyResult<Reader>) effects(alloc,trap)
+  search = arena_new 67108864
+  call = arena_new 4194304
+  n = 0
+  for spot in report.region
+    arena_reset search
+    old = alloc_set (arena_alloc search)
+    count = _at rules first spot call
+    alloc_set old
+    if count < 16; return -1; end
+    n += count
+  end
+  return n
+
+test delayed_proofreading_remains_safe_across_a_change_of_policy
+  rules = chain_versions<Press>
+  root = start_press
+  crew = reading 0
+  crew.staffed = 1
+  first = study_start root.rules root.state crew
+  claim = alloc Witnessed
+  report = study_always rules first claim 4000
+  assert_eq report.verdict STUDY_HOLDS
+  assert_eq report.why STUDY_EXHAUSTED
+  assert_eq report.states 90
+  assert_eq report.attempts 1621
+  assert_eq report.accepted 293
+  assert study_confirm rules report claim
+  assert !(study_covers report (study_start root.rules root.state (reading 0)))
+  changes = 0
+  for spot in report.region
+    if spot.rule_id == standard; changes += 1; end
+  end
+  assert_eq changes 45
+  assert_eq (_compare_all rules first report) (report.attempts-changes)
+end
+
+test proposal_fails_in_four_steps_from_empty_and_two_after_approval
+  rules = chain_versions<Press>
+  root = start_press
+  first = study_start standard root.state (reading 0)
+  claim = alloc Witnessed
+  safe = study_always rules first claim 1000
+  broken = study_always rules (study_start unsafe_edit root.state (reading 0)) claim 1000
+  assert_eq broken.verdict STUDY_BROKEN
+  assert_eq broken.path.len 4
+  assert !(study_confirm rules broken claim)
+  shop = workshop_new
+  for i, m in broken.path
+    response = _live shop m.request
+    if i < 3
+      assert_eq response.status AVATAR_OK
+    else
+      assert_eq response.status AVATAR_REFUSED
+      assert_eq response.reply "Waiting for a second reader."
+    end
+  end
+  owner = chain_open root
+  assert_eq (chain_submit owner rules (compose ADA 1 0 (fmt "red")) (bytes_new 0)).code CHAIN_OK
+  assert_eq (chain_submit owner rules (on_revision IVO 1 APPROVE 1) (bytes_new 0)).code CHAIN_OK
+  approved = owner.tip
+  assert study_covers safe (study_start approved.rules approved.state (reading 1))
+  assert !(study_covers safe (study_start approved.rules approved.state (reading 0)))
+  trial = study_start unsafe_edit approved.state (reading 1)
+  assert !(study_covers safe trial)
+  after = study_always rules trial claim 1000
+  assert_eq after.verdict STUDY_BROKEN
+  assert_eq after.path.len 2
+  assert_eq after.path[0].request.body[0] COMPOSE
+  assert_eq after.path[1].request.body[0] PULL
+  assert_eq owner.tip approved
+  assert_eq owner.tip.rules standard
+  assert_eq owner.tip.seq 2
+  assert_eq (chain_word_at owner.tip.state 16) IVO
+  assert_eq (chain_word_at owner.tip.state 24) 0
+end
+
+test a_shorter_limit_applies_to_new_lines_and_preserves_an_old_approval
+  rules = chain_versions<Press>
+  root = start_press
+  book = chain_open root
+  facts = bytes_new 0
+  fits = fmt "é12345678901234567890123"
+  long = fmt "{fits}!"
+  assert_eq (utf8_len fits) SHORT_LINE
+  assert_eq (utf8_len long) (SHORT_LINE+1)
+  assert_eq (chain_submit book rules (compose ADA 1 0 long) facts).code CHAIN_OK
+  assert_eq (chain_submit book rules (on_revision IVO 1 APPROVE 1) facts).code CHAIN_OK
+  ready = book.tip
+  stranger = chain_request (member_id ADA) 2 short_lines
+  assert_eq (chain_submit book rules stranger facts).code CHAIN_REFUSED
+  unsafe = chain_request (member_id EDITOR) 1 unsafe_edit
+  assert_eq (chain_submit book rules unsafe facts).code CHAIN_REFUSED
+  assert_eq book.tip ready
+  change = chain_request (member_id EDITOR) 1 short_lines
+  switched = chain_submit book rules change facts
+  assert_eq switched.code CHAIN_OK
+  assert_eq switched.entry.seq 3
+  assert_eq switched.entry.rules short_lines
+  assert_eq switched.entry.state ready.state
+  assert_eq switched.entry.sends.len 0
+  assert_eq (chain_submit book rules change facts).code CHAIN_REPEAT
+
+  point = study_start book.tip.rules book.tip.state (reading 1)
+  check = alloc Witnessed
+  future = study_always rules point check 1000
+  assert study_confirm rules future check
+  possible = alloc Printed
+  possible.revision = 1
+  path = study_can rules point possible 1000
+  assert_eq path.verdict STUDY_HOLDS
+  assert_eq path.path.len 1
+  assert_eq path.path[0].request.body[0] PULL
+
+  pull = on_revision ADA 2 PULL 1
+  receipt = chain_submit book rules pull facts
+  assert_eq receipt.code CHAIN_OK
+  assert_eq receipt.entry.sends.len 1
+  assert_eq receipt.entry.sends[0].body (fmt "Fresh off the press — {long}")
+  refused = chain_submit book rules (compose ADA 3 1 long) facts
+  assert_eq refused.code CHAIN_REFUSED
+  assert_eq refused.reason AVATAR_REFUSED
+  assert_eq book.tip receipt.entry
+  assert_eq (chain_submit book rules (compose ADA 3 1 fits) facts).code CHAIN_OK
+  assert_eq book.tip.reply 2
+  retry = chain_submit book rules pull facts
+  assert_eq retry.code CHAIN_REPEAT
+  assert_eq retry.entry.head receipt.entry.head
+  assert_eq (chain_submit book rules (on_revision ADA 2 PULL 2) facts).code CHAIN_CONFLICT
+  assert_eq (chain_submit book rules (on_revision ADA 4 PULL 1) facts).code CHAIN_REFUSED
+  assert_eq book.tip.seq 5
+
+  reader = chain_open start_press
+  for i in 1..book.rows.len
+    row = chain_fold reader.tip book.rows[i].frame
+    assert_eq (chain_replay reader rules row).code CHAIN_OK
+    assert_eq reader.tip.state book.rows[i].state
+  end
+  assert_eq reader.tip.head book.tip.head
+  assert_eq reader.tip.rules short_lines
+  assert_eq (chain_submit reader rules pull facts).code CHAIN_REPEAT
+  assert_eq reader.tip.seq 5
+end
+
+test an_incomplete_search_cannot_vouch_for_the_press
+  rules = chain_versions<Press>
+  root = start_press
+  first = study_start root.rules root.state (reading 0)
+  claim = alloc Witnessed
+  stopped = study_always rules first claim 463
+  assert_eq stopped.verdict STUDY_UNSETTLED
+  assert !(study_confirm rules stopped claim)
+  assert !(study_covers stopped first)
+  done = study_always rules first claim 464
+  assert study_confirm rules done claim
+  vec_pop done.region
+  assert !(study_confirm rules done claim)
+end
+
+test pica_cannot_approve_a_replacement_that_exceeds_its_limit
+  w = workshop_new
+  rules = chain_versions<Press>
+  book = chain_open start_press
+  facts = bytes_new 0
+  red = compose ADA 1 0 (fmt "red")
+  long = compose ADA 2 1 (fmt "This replacement needs another human reader.")
+  assert_eq (_live w red).status AVATAR_OK
+  assert_eq (chain_submit book rules red facts).code CHAIN_OK
+  assert_eq (_live w long).status AVATAR_OK
+  assert_eq (chain_submit book rules long facts).code CHAIN_OK
+  // The actual proofreader wakes after both notices. Only red was short.
+  assert_eq (proofread w.pica) 0
+  assert_eq (chain_submit book rules (on_revision PICA 1 APPROVE 1) facts).code CHAIN_REFUSED
+  assert _matches w book.tip.state
+  assert_eq book.tip.seq 2
+  assert_eq (chain_word_at book.tip.state 16) 0
+  blue = compose ADA 3 2 (fmt "blue")
+  assert_eq (_live w blue).status AVATAR_OK
+  assert_eq (chain_submit book rules blue facts).code CHAIN_OK
+  assert_eq (proofread w.pica) 1
+  vote = on_revision PICA 2 APPROVE 3
+  assert_eq (chain_submit book rules vote facts).code CHAIN_OK
+  assert_eq (chain_submit book rules vote facts).code CHAIN_REPEAT
+  assert _matches w book.tip.state
+  assert_eq (chain_word_at book.tip.state 16) PICA
+end
+
+test only_an_authenticated_seat_can_request_the_exact_edition_it_saw
+  rules = chain_versions<Press>
+  book = chain_open start_press
+  facts = bytes_new 0
+  red = compose ADA 1 0 (fmt "red")
+  other = compose IVO 1 0 (fmt "blue")
+  red.based_on = book.tip.head
+  other.based_on = book.tip.head
+  assert_eq (chain_submit book rules red facts).code CHAIN_OK
+  assert_eq (chain_submit book rules other facts).code CHAIN_STALE
+  vote = on_revision IVO 1 APPROVE 1
+  assert_eq (chain_submit book rules vote facts).code CHAIN_OK
+  assert_eq (chain_submit book rules red facts).code CHAIN_REPEAT
+  spoof = press_request ADA 2 PULL (fmt "{{\"revision\":1,\"who\":5}}")
+  assert_eq (chain_submit book rules spoof facts).reason AVATAR_INVALID
+  assert_eq (chain_submit book rules (on_revision 99 1 PULL 1) facts).reason AVATAR_UNAVAILABLE
+  assert_eq (chain_submit book rules (on_revision IVO 2 PULL 1) facts).reason AVATAR_REFUSED
+  assert_eq book.tip.seq 2
+  match rules.open book.tip.rules book.tip.state
+    Some(p) =>
+      assert p.honors_approval short_lines
+      assert !(p.honors_approval (chain_hash (fmt "unavailable")))
+      assert_eq p.save book.tip.state
+    None => assert 0
+  end
+end

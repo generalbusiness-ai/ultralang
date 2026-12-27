@@ -1,0 +1,205 @@
+// The workshop still supplies the verbs. This owner records just the facts
+// the press needs. It has no session, mailbox or world handle.
+use ../workshop/parts
+use chain
+
+const COMPOSE = 1
+const APPROVE = 2
+const PULL = 3
+const ADA = 4
+const IVO = 5
+const PICA = 6
+const EDITOR = 7
+const SHORT_LINE = 24
+
+struct Proof (revision, author, witness, printed, line:bytes)
+
+enum Press
+  Original(Proof)
+  ShortLines(Proof)
+  KeepApproval(Proof)
+end
+
+fn Press.proof (self) -> Proof effects(read)
+  match self
+    Original(p) => return p
+    ShortLines(p) => return p
+    KeepApproval(p) => return p
+  end
+
+// Domain names for locally compiled versions. Only the original and
+// short-line policies can take over a live press in this exercise.
+fn standard () -> bytes effects(alloc)
+  chain_hash (fmt "press/original")
+
+fn short_lines () -> bytes effects(alloc)
+  chain_hash (fmt "press/short-lines")
+
+fn unsafe_edit () -> bytes effects(alloc)
+  chain_hash (fmt "trial/keep-approval")
+
+fn Press.rule (self) -> bytes effects(alloc)
+  match self
+    Original(_) => return standard
+    ShortLines(_) => return short_lines
+    KeepApproval(_) => return unsafe_edit
+  end
+
+fn Press.save (self) -> bytes effects(alloc)
+  p = self.proof
+  b = bytes_new (32 + p.line.len)
+  chain_word b p.revision
+  chain_word b p.author
+  chain_word b p.witness
+  chain_word b p.printed
+  bytes_push b p.line
+  return b
+
+fn Press.load (id:bytes, b:bytes) -> Option<Press> effects(alloc)
+  if b.len < 32 || b.len > 352; return None; end
+  p = alloc Proof
+  p.revision = chain_word_at b 0
+  p.author = chain_word_at b 8
+  p.witness = chain_word_at b 16
+  p.printed = chain_word_at b 24
+  p.line = bytes_slice_copy b 32 (b.len - 32)
+  if p.revision == 0
+    if p.author || p.witness || p.printed || p.line.len; return None; end
+  else
+    if p.revision < 0 || p.author < ADA || p.author > PICA; return None; end
+    if p.witness && (p.witness == p.author || p.witness < ADA || p.witness > PICA); return None; end
+    if p.printed && (p.printed != 1 || !p.witness); return None; end
+    if !p.line.len || !(utf8_is_valid p.line) || (utf8_len p.line) > 80; return None; end
+    for c in p.line; if c < 32; return None; end; end
+  end
+  if id == standard; return Some(Press.Original(p)); end
+  if id == short_lines; return Some(Press.ShortLines(p)); end
+  if id == unsafe_edit; return Some(Press.KeepApproval(p)); end
+  return None
+
+fn start_press () -> ChainEntry effects(alloc,trap)
+  p = alloc Proof
+  p.line = bytes_new 0
+  return chain_start (chain_hash (fmt "print room/press")) standard (Press.Original(p)).save
+
+// In this fixed workshop the host has already checked the offer.
+// The caller cannot choose the sender in the JSON arguments.
+fn member_id (who) -> bytes effects(alloc)
+  chain_hash (fmt "workshop/member/{who}")
+
+fn verb_name (op) -> bytes effects(alloc)
+  if op == COMPOSE; return fmt "compose"; end
+  if op == APPROVE; return fmt "approve"; end
+  if op == PULL; return fmt "pull"; end
+  return 0
+
+fn press_request (who, key, op, args:bytes) -> ChainInput effects(alloc)
+  b = bytes_new (1+args.len)
+  bytes_push_u8 b op
+  bytes_push b args
+  chain_request (member_id who) key b
+
+fn compose (who, key, base, line:bytes) -> ChainInput effects(alloc)
+  args = fmt "{{\"base\":{base},\"line\":"
+  avatar_quote args line
+  bytes_push_u8 args '}'
+  press_request who key COMPOSE args
+
+fn on_revision (who, key, op, revision) -> ChainInput effects(alloc)
+  press_request who key op (fmt "{{\"revision\":{revision}}}")
+
+fn press_arguments (q:ChainInput) -> bytes effects(alloc)
+  bytes_slice_copy q.body 1 (q.body.len-1)
+
+fn Proof.turn (self, player, part:AvatarPart, v:AvatarVerb, args:bytes) -> AvatarTurn effects(alloc)
+  t = alloc AvatarTurn
+  t.player = player
+  t.target = 3
+  t.room = 1
+  t.part = part.name
+  t.verb = v.name
+  t.args = avatar_arguments v.fields args
+  if t.args == 0; return 0; end
+  t.numbers = map_new
+  t.strings = map_new
+  map_set_i64 t.numbers "revision" self.revision
+  map_set_i64 t.numbers "author" self.author
+  map_set_i64 t.numbers "witness" self.witness
+  map_set_i64 t.numbers "printed" self.printed
+  if self.revision; map_set t.strings "line" self.line; end
+  return t
+
+fn Proof.read_turn (self, t:AvatarTurn) effects(alloc)
+  self.revision = map_get_i64 t.numbers "revision" 0
+  self.author = map_get_i64 t.numbers "author" 0
+  self.witness = map_get_i64 t.numbers "witness" 0
+  self.printed = map_get_i64 t.numbers "printed" 0
+  self.line = bytes_new
+  bytes_push self.line (map_get_ptr t.strings "line" 4) (map_get_len t.strings "line" 4)
+  return 1
+
+// The same functions that answer terminal and MCP calls decide the request.
+// The extra versions change one policy each.
+fn Press.decide (self, q:ChainInput, facts:bytes) -> ChainDecision<Press> effects(alloc)
+  if q.ordinal != -1; return chain_refuse AVATAR_UNAVAILABLE; end
+  if q.who == (member_id EDITOR)
+    if q.body != short_lines; return chain_refuse AVATAR_UNAVAILABLE; end
+    change = chain_accept self self.proof.revision
+    chain_adopt change q.body
+    return change
+  end
+  player = 0
+  for seat in ADA..(PICA+1)
+    if q.who == (member_id seat); player = seat; break; end
+  end
+  if !player; return chain_refuse AVATAR_UNAVAILABLE; end
+  if !q.body.len; return chain_refuse AVATAR_INVALID; end
+  op = q.body[0]
+  name = verb_name op
+  if name == 0; return chain_refuse AVATAR_INVALID; end
+  part = press_part
+  p = self.proof
+  for v in part.verbs
+    if v.name != name; continue; end
+    t = p.turn player part v (press_arguments q)
+    if t == 0; return chain_refuse AVATAR_INVALID; end
+    if op == COMPOSE && p.revision == 9223372036854775807; return chain_refuse AVATAR_REFUSED; end
+    if op == COMPOSE && (self is ShortLines(_)) && (utf8_len (avatar_text t "line")) > SHORT_LINE
+      return chain_refuse AVATAR_REFUSED
+    end
+    d:AvatarDecision = call_ind v.handler t
+    if d.status != AVATAR_OK; return chain_refuse d.status; end
+    if !d.broadcast || d.notice == 0; return 0; end
+    old = p.witness
+    author = p.author
+    p.read_turn t
+    // Deliberately faulty proposal. A proofreader approved different words.
+    if op == COMPOSE && author == p.author && (self is KeepApproval(_))
+      p.witness = old
+    end
+    result = chain_accept self p.revision
+    chain_send result (chain_hash (fmt "print room")) d.notice
+    return result
+  end
+  return chain_refuse AVATAR_UNAVAILABLE
+
+// If the author can print now, try that same pull on a private copy
+// under the successor. Neither its new state nor its notice escapes.
+fn Press.honors_approval (self, to:bytes) effects(alloc)
+  p = self.proof
+  if !p.witness || p.printed; return 1; end
+  match Press.load to self.save
+    None => return 0
+    Some(next) =>
+      q = on_revision p.author 1 PULL p.revision
+      c = chain_change (next.decide q (bytes_new 0))
+      if c == 0 || c.sends.len != 1; return 0; end
+      return c.state.proof.printed && c.reply == p.revision && c.sends[0].body == (fmt "Fresh off the press — {p.line}")
+  end
+
+fn Press.transfer (self, to:bytes) -> ChainDecision<Press> effects(alloc)
+  if self is Original(_) && to == short_lines
+    if !(self.honors_approval to); return chain_refuse AVATAR_REFUSED; end
+    return chain_accept (Press.ShortLines(self.proof)) 0
+  end
+  return chain_refuse AVATAR_UNAVAILABLE
