@@ -40,7 +40,7 @@ fn _read_rows (doc:JsonDoc, root) -> Vec<BenchTiming> effects(alloc)
     r.tail = metrics_i64 doc node "p95Ns" -1
     r.maximum = metrics_i64 doc node "maxNs" -1
     if r.suite.len == 0 || r.task.len == 0 || r.variant.len == 0; return 0; end
-    if r.samples < 1 || r.errors < 0 || r.items < 1; return 0; end
+    if r.samples < 100 || r.errors < 0 || r.items < 1; return 0; end
     if r.minimum < 0 || r.minimum > r.median || r.median > r.tail || r.tail > r.maximum; return 0; end
     vec_push rows r
   end
@@ -77,7 +77,17 @@ fn _label (key:str) -> str effects(read)
     "redis-model" => "Check the UltraRedis model"
     "package-model" => "Check package resolution"
     "invalid-effect" => "Reject an undeclared effect"
-    "broken-invariant" => "Find a broken invariant"
+    "redis-unsafe" => "Catch a shutdown that drops clients"
+    "studio-unsafe" => "Catch Undo during a drag"
+    "studio-history" => "Studio · 269,280 document states"
+    "redis-reject" => "Redis · Reject an invalid checkpoint"
+    "redis-swap" => "Redis · Apply a schema change"
+    "redis-restore" => "Redis · Roll back to the original bytes"
+    "build-replay" => "Native build, launch and replay"
+    "baseline" => "Before"
+    "native" => "Current"
+    "ultra" => "ultra"
+    "ultrac" => "ultrac"
     _ => key
   end
 
@@ -122,13 +132,13 @@ fn _intro (out:bytes, rows:Vec<BenchTiming>, host:str, revision:str, has_fleet) 
   html_push out "<nav class=\"bm-index\" aria-label=\"Benchmark sections\"><span>On this page</span>"
   html_push out "<a href=\"#toolchain\">Build and edit</a>"
   if has_fleet; html_push out "<a href=\"#fleet\">Parallel builds</a>"; end
-  html_push out "<a href=\"#evolution\">Live evolution</a><a href=\"#runtime\">JSON tools</a><a href=\"#correctness\">Correctness</a><a href=\"#agents\">Agent sessions</a><a href=\"#archive\">Archive</a></nav>"
+  html_push out "<a href=\"#evolution\">Live evolution</a><a href=\"#rebuild\">Native restart</a><a href=\"#runtime\">JSON tools</a><a href=\"#checker\">Model checking</a><a href=\"#correctness\">Correctness</a><a href=\"#agents\">Agent sessions</a><a href=\"#archive\">Archive</a></nav>"
   return 1
 
 // Build/check tasks share one axis within their section. Implementations of
 // the same edit or filter share a task axis instead. No logarithmic scaling.
 fn _scale (rows:Vec<BenchTiming>, row:BenchTiming) effects(read)
-  paired = row.suite is "runtime" | "evolution"
+  paired = row.suite is "runtime" | "evolution" | "checker" | "rebuild"
   ceiling = 1
   for r in rows
     if r.suite != row.suite || r.errors != 0; continue; end
@@ -199,7 +209,7 @@ fn _row (out:bytes, r:BenchTiming, ceiling, paired) effects(alloc,trap)
   return 1
 
 fn _table (out:bytes, rows:Vec<BenchTiming>, suite:str, title:str) effects(alloc,trap)
-  paired = suite is "runtime" | "evolution"
+  paired = suite is "runtime" | "evolution" | "checker" | "rebuild"
   groups = map_new<str, i64>
   for r in rows
     if r.suite != suite; continue; end
@@ -310,7 +320,21 @@ fn _agent_protocol (out:bytes, doc:JsonDoc, root) effects(alloc)
     for i in 0..count
       if !(_pilot_row out doc (json_at doc pilots i)); return 0; end
     end
-    html_push out "</tbody></table><p class=\"bm-note\">Each row covers one session. Every submission reruns all earlier checks. Each earlier check that fails counts as a regression, even if a later attempt fixes it. This pilot is too small to rank languages or compare time and cost.</p>"
+    html_push out "</tbody></table><p class=\"bm-note\">Each row covers one session. Every submission reruns all earlier checks. Each earlier check that fails counts as a regression, even if a later attempt fixes it. These pilots are too small to rank languages or compare time and cost.</p>"
+    verified = metrics_get_obj doc root "validation"
+    if verified >= 0
+      checks = metrics_i64 doc verified "checks" 0
+      saved = metrics_i64 doc verified "snapshots" 0
+      seeds = metrics_i64 doc verified "seeds" 0
+      if checks <= 0 || saved <= 0 || seeds < 100; return 0; end
+      html_push out "<p class=\"bm-note\">We replayed the "
+      bytes_push_i64 out saved
+      html_push out " saved programs across "
+      bytes_push_i64 out seeds
+      html_push out " input seeds each. <a href=\"https://github.com/leostera/ultralang/blob/main/bench/results/agents/validation.jsonl\">All "
+      bytes_push_i64 out checks
+      html_push out " checks passed ↗</a>. Each replay tests an existing submission and adds no new agent session.</p>"
+    end
   else
     html_push out "<p class=\"bm-note\">The protocol tracks each attempt and reruns earlier checks after each change. There are no pilot trials in this run.</p>"
   end
@@ -319,6 +343,38 @@ fn _agent_protocol (out:bytes, doc:JsonDoc, root) effects(alloc)
     html_push out " · <a href=\"https://github.com/leostera/ultralang/tree/main/bench/results/agents\">Pilot logs and submissions ↗</a>"
   end
   html_push out "</p></section>"
+  return 1
+
+// A paired comparison answers how often a change actually saved time.
+fn _comparison (out:bytes, doc:JsonDoc, root, task:str, label:str) effects(alloc,trap)
+  items = metrics_get_obj doc root "pairs"
+  if items < 0; return 1; end
+  for i in 0..(json_len doc items)
+    entry = json_at doc items i
+    if (_text doc entry "task") != task; continue; end
+    if task == "studio-history" && (_text doc entry "reference") != "baseline"; continue; end
+    if task == "compiler-change" && (_text doc entry "reference") != "fresh-env"; continue; end
+    n = metrics_i64 doc entry "n" -1
+    faster = metrics_i64 doc entry "faster" -1
+    slower = metrics_i64 doc entry "slower" -1
+    same = metrics_i64 doc entry "ties" -1
+    if n < 100 || faster < 0 || slower < 0 || same < 0 || faster+slower+same != n; return 0; end
+    html_push out "<p class=\"bm-note\"><strong>"
+    _escape out label
+    html_push out "</strong> finished sooner in "
+    bytes_push_i64 out faster
+    html_push out " of "
+    bytes_push_i64 out n
+    html_push out " matched runs."
+    delta = metrics_i64 doc entry "p50DeltaNs" 0
+    if delta != 0
+      html_push out " The median paired difference was "
+      _duration out (if delta < 0 then 0-delta else delta end)
+      if delta < 0; html_push out " faster."; else; html_push out " slower."; end
+    end
+    html_push out "</p>"
+    return 1
+  end
   return 1
 
 fn benchmark_report (out:bytes, raw:bytes) effects(alloc,trap)
@@ -334,7 +390,7 @@ fn benchmark_report (out:bytes, raw:bytes) effects(alloc,trap)
   _intro out rows host revision (fleet >= 0)
   html_push out "<div class=\"bm-results\">"
   _section out rows "toolchain" "Build and edit" "Both edits trigger a full native rebuild. One changes the compiler’s usage text. The other changes Studio’s idle polling delay. The launch test checks arguments before a window opens."
-  html_push out "<p class=\"bm-note\">Bars show median elapsed time from zero. Shorter is faster. The range spans the fastest and slowest runs. We show p95 from 20 samples onward and omit timings for failed checks.</p></section>"
+  html_push out "<p class=\"bm-note\">Bars show median elapsed time from zero. Shorter is faster. The range spans the fastest and slowest runs. Each method has at least 100 measured runs after warmup. The p95 column shows the time within which 95% of runs finished.</p></section>"
   if fleet >= 0
     runs = _read_rows doc fleet
     commit = _text doc fleet "commit"
@@ -347,9 +403,11 @@ fn benchmark_report (out:bytes, raw:bytes) effects(alloc,trap)
     _escape out commit[..12]
     html_push out "</code>. Wall time includes process launch and artifact writes. Tests, packaging and deployment run separately. <a href=\"https://github.com/leostera/ultralang/tree/main/bench/fleet\">Workload ↗</a> · <a href=\"https://github.com/leostera/ultralang/blob/main/bench/results/fleet.jsonl\">Raw timings ↗</a></p></section>"
   end
-  _section out rows "evolution" "Live evolution" "What does preserving state save? Each task has its own scale. The timings exclude native rebuilds."
+  _section out rows "evolution" "Live evolution" "How long until the change takes effect? Each task has its own scale. The first table uses existing executables."
   html_push out "<p class=\"bm-note\">The compiler experiment changes which characters begin an identifier. It runs in one process and keeps the original environment available for rollback.</p>"
+  if !(_comparison out doc root "compiler-change" "The in-place compiler update"); return 0; end
   html_push out "<p class=\"bm-note\">Studio changes the timeline ruler’s colors after dragging a keyframe from frame 30 to 41. It either swaps the styling function in place or replays the drag in a new workspace or process. The new process starts from an existing binary. Its timer stops at the first verified offscreen frame. All three paths must also pass an undo check after timing. <a href=\"https://github.com/leostera/ultralang/blob/main/bench/evolution/README.md\">See how state is checked ↗</a></p>"
+  html_push out "<p class=\"bm-note\">UltraRedis migrates a checkpoint with three open connections. A second checkpoint claims a clean shutdown before log replay finished. Both command-line tools must reject it without changing a byte. Rollback must restore the original file.</p>"
   history = metrics_get_obj doc root "continuity"
   if history >= 0
     if (json_len doc history) != 2; return 0; end
@@ -358,23 +416,36 @@ fn benchmark_report (out:bytes, raw:bytes) effects(alloc,trap)
     if (_text doc kept "variant") != "retain-swap" || (_text doc fresh "variant") != "restart-replay"; return 0; end
     for i in 0..2
       attempt = json_at doc history i
-      if (metrics_i64 doc attempt "accepted" -1) != 80 || (metrics_i64 doc attempt "rejected" -1) != 20; return 0; end
+      if (metrics_i64 doc attempt "sessions" -1) != 100 || (metrics_i64 doc attempt "edits" -1) != 10000; return 0; end
+      if (metrics_i64 doc attempt "accepted" -1) != 8000 || (metrics_i64 doc attempt "rejected" -1) != 2000; return 0; end
       if (metrics_i64 doc attempt "acceptedP50Ns" -1) <= 0; return 0; end
     end
-    html_push out "<p class=\"bm-note\"><strong>After 100 consecutive edits</strong> · Both methods preserved Undo and Redo across 80 accepted changes and 20 rejections. Accepted changes took a median of "
+    html_push out "<p class=\"bm-note\"><strong>100 sessions per method</strong> · Each session kept Undo and Redo working through 80 changes and 20 rejections. Across 8,000 accepted edits per method, the median was "
     _duration out (metrics_i64 doc kept "acceptedP50Ns" -1)
     html_push out " with live updates and "
     _duration out (metrics_i64 doc fresh "acceptedP50Ns" -1)
     html_push out " with workspace recreation and replay. <a href=\"https://github.com/leostera/ultralang/tree/main/bench/continuity\">Replay the session ↗</a></p>"
   end
   html_push out "</section>"
+  _section out rows "rebuild" "Live update or rebuild?" "The same ruler change runs two ways. Replace the function in a running timeline, or compile a native timeline app, launch it and replay the unsaved drag."
+  html_push out "<p class=\"bm-note\">Both timers include checking the changed pixels, selection, keyframe and Undo. The native path builds a small headless app using Studio’s timeline code. The live path requires a function that can be replaced. <a href=\"https://github.com/leostera/ultralang/tree/main/bench/rebuild\">Inspect the paired test ↗</a></p></section>"
   _section out rows "runtime" "JSON tools" "Each tool reads the same newline-delimited JSON file. Timings include the command shell, process startup and output capture. Each query has its own scale."
   html_push out "<p class=\"bm-note\">The runner checks the exit status and every output byte against the expected IDs. These results cover only the queries shown. <a href=\"/examples/ultrajq/\">Try UltraJQ ↗</a></p></section>"
+  _section out rows "checker" "Model checking" "Can Undo move the timeline during a drag? The checker explores every combination of 240 frames, 561 valid history positions and an open or closed edit."
+  if !(_comparison out doc root "studio-history" "The current checker"); return 0; end
+  html_push out "<p class=\"bm-note\">The proof calls the same navigation and history functions as UltraStudio. It checks the edit lock, cursor bounds and redo branch, with a separate test exercising the actual document. "
+  before = _text doc root "baselineCommit"
+  if before.len == 40
+    html_push out "The baseline predates the checker optimization. We alternate both compilers on the same source. Baseline <code>"
+    _escape out before[..12]
+    html_push out "</code>. "
+  end
+  html_push out "<a href=\"https://github.com/leostera/ultralang/blob/main/tests/modelcheck/studio_history_spec.ultra\">Read the four rules ↗</a></p></section>"
   _section out rows "correctness" "Correctness" "How fast can the checker explore a model or find a deliberately introduced error? An expected rejection counts as a successful check."
-  html_push out "<p class=\"bm-note\">The checker explores declared transactions and invariants. Passing a model check still leaves application behavior outside that model untested.</p></section>"
+  html_push out "<p class=\"bm-note\">Removing Studio’s edit lock produces a four-action counterexample. Letting Redis silently close active sockets produces a three-action counterexample. The checks cover the declared behavior of each app.</p></section>"
   seen = map_new<str, i64>
   for r in rows
-    if r.suite is "toolchain" | "evolution" | "runtime" | "correctness"; continue; end
+    if r.suite is "toolchain" | "evolution" | "runtime" | "correctness" | "rebuild" | "checker"; continue; end
     if map_has seen r.suite; continue; end
     seen[r.suite] = 1
     _section out rows r.suite r.suite "Elapsed time per operation."

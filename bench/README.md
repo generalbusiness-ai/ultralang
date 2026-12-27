@@ -44,7 +44,7 @@ For a single group, use `bash bench/run.sh "$OUT/application" correctness` with 
 
 To repeat the checker comparison, build and verify a second CLI at `0d120354403f7b3a236558c2ebe000d5bfb9c0dc`. Set `BENCH_BASELINE` to its absolute path and `BENCH_BASELINE_REV` to its source commit. The next revision, `ac87d9c4`, differs only in `lib/std/checker.ultra`. The two programs take turns going first and must prove exactly 269,280 states exhaustively. Omit both variables for a single-toolchain run.
 
-The published fleet run and application run use the distinct revisions recorded in [the first fleet record](results/fleet.jsonl) and [the application manifest](results/manifest.json). Their observation windows do not overlap. The earlier matrix also predates streaming validation of artifact digests. Digest checks are outside the timed region. Treat the results as two workloads, with no direct speedup comparison between the two source revisions.
+The [collection notes](results/README.md) give the timing windows, host load and source revisions. See [the first fleet record](results/fleet.jsonl) and [the application manifest](results/manifest.json) for binary digests. Their observation windows do not overlap. The earlier matrix also predates streaming validation of artifact digests. Digest checks are outside the timed region. Treat the results as two workloads, with no direct speedup comparison between the two source revisions.
 
 ## Publish
 
@@ -111,5 +111,5 @@ time, peak RSS with explicit tracking of the 12 `array i64 257` tasks,
 default CI test corpus):
 
 ```sh
-node bench/index/run.mjs --ultrac /path/to/ultrac --runs 5 --check --no-write
+node bench/index/run.mjs --ultrac /path/to/ultrac --runs 100 --compile-runs 100 --check --no-write
 ```
