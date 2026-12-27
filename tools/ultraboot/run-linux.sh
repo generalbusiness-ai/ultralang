@@ -54,7 +54,7 @@ done
 case "$OUT/" in "$ROOT/"*|"$SEED/"*) fail 'output overlaps an input' ;; esac
 case "$ROOT/" in "$OUT/"*) fail 'source overlaps output' ;; esac
 # Never turn a source grant into a broad OS grant through a symlinked root.
-for rel in lib tools/ultraboot examples/ultrac examples/ultragzip examples/ultratar examples/ultragrep examples/ultrawc examples/redis examples/task_queue; do
+for rel in lib tools/ultraboot examples/ultrac examples/ultra pkg/mcp examples/ultragzip examples/ultratar examples/ultragrep examples/ultrawc examples/redis examples/task_queue; do
   [ "$(/usr/bin/realpath -e -- "$ROOT/$rel")" = "$ROOT/$rel" ] || fail "symlinked source grant root: $rel"
 done
 # OUT is reserved natively because Landlock requires an existing inode. The
