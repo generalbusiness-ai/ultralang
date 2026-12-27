@@ -2,6 +2,10 @@
 // the descriptors and the controller for each one. It retains fd ownership.
 use ./wire
 
+// Back pressure is local to a session. Queues own their bytes across
+// frame resets, including the unsent suffix of a partially written line.
+const AVATAR_MAX_PENDING = 131072
+
 struct AvatarStream
   session:AvatarSession
   mcp:AvatarMcp
@@ -13,6 +17,11 @@ struct AvatarStream
   line:bytes
   overflow:i64
   frame:bytes
+  outbox:bytes
+  suffix:bytes
+  watching:i64
+  eof:i64
+  dropped:i64
 end
 
 // handle(context, frame) and optional poll(context) return a fresh line or
@@ -37,8 +46,40 @@ fn AvatarMcp.stream (self, input, output) -> AvatarStream effects(alloc)
 fn avatar_channel (s:AvatarSession, input, output) -> AvatarStream effects(alloc)
   return _stream s input output
 
+fn _drop (stream:AvatarStream) effects(write)
+  stream.dropped = 1
+  avatar_detach stream.session
+  return -1
+
+fn _pump (stream:AvatarStream) effects(io)
+  buf = stream.outbox
+  if stream.dropped || !buf.len; return 0; end
+  n = io_try_write stream.output buf
+  if n == -2; return 0; end
+  if n <= 0 || n > buf.len; return _drop stream; end
+  if n < buf.len
+    prev = alloc_set stream.session.world.storage
+    bytes_clear stream.suffix
+    bytes_push stream.suffix (buf.ptr + n) (buf.len - n)
+    stream.outbox = stream.suffix
+    stream.suffix = buf
+    alloc_set prev
+  end
+  bytes_clear buf
+  return 0
+
 fn AvatarStream.send (self, line:bytes) effects(io)
-  return _write self.output line
+  if line == 0; return 0; end
+  if self.dropped || self.eof; return -1; end
+  buf = self.outbox
+  if line.len >= AVATAR_MAX_PENDING - buf.len; return _drop self; end
+  waiting = buf.len
+  prev = alloc_set self.session.world.storage
+  bytes_push buf line
+  bytes_push_u8 buf '\n'
+  alloc_set prev
+  if waiting; return 0; end
+  return _pump self
 
 fn _stream (s:AvatarSession, input, output) -> AvatarStream effects(alloc)
   if (avatar_player s) == 0 || input < 0 || output < 0; return 0; end
@@ -47,24 +88,20 @@ fn _stream (s:AvatarSession, input, output) -> AvatarStream effects(alloc)
   stream.input = input
   stream.output = output
   stream.line = bytes_new AVATAR_MAX_FRAME
+  prev = alloc_set s.world.storage
+  stream.outbox = bytes_new 4096
+  stream.suffix = bytes_new 4096
+  alloc_set prev
   return stream
-
-fn _write (fd:i64, out:bytes) -> i64 effects(read,write,alloc,io)
-  if out == 0; return 0; end
-  bytes_push_u8 out '\n'
-  // On the native hosts tcp_write loops on write(2) for any blocking fd.
-  // io_write buffers fd 1 until a read on fd 0, deadlocking a poll loop.
-  if (tcp_write fd out) != out.len; return -1; end
-  return 0
 
 fn _flush (streams:Vec<AvatarStream>) -> i64 effects(read,write,alloc,io)
   for i in 0..streams.len
     stream:AvatarStream = streams[i]
-    while stream.mcp != 0 || stream.poll != 0
+    while !stream.dropped && !stream.eof && (stream.mcp != 0 || stream.poll != 0)
       pending:bytes = 0
       if stream.mcp != 0; pending = avatar_mcp_poll stream.mcp; else; pending = call_ind stream.poll stream.context; end
       if pending == 0; break; end
-      if (_write stream.output pending) < 0; return -1; end
+      if (stream.send pending) < 0; break; end
     end
   end
   return 0
@@ -100,6 +137,7 @@ fn _register (s:AvatarServer) effects(io)
   s.poll = net_poll_new
   if s.poll < 0; return 0; end
   for peer in s.streams
+    peer.watching = 1
     if (net_poll_add s.poll peer.input 1) != 0
       net_poll_close s.poll
       s.poll = -1
@@ -115,11 +153,48 @@ fn AvatarServer.close (self) effects(io)
   self.closed = 1
   return self.status
 
+// Register writable interest only while there are unsent bytes. A socket
+// may use the same fd for both directions. An input EOF drains queued
+// replies but never subscribes the departing peer to new notifications.
+fn _interest (s:AvatarServer, peer:AvatarStream) effects(io)
+  if s.poll < 0; return 1; end
+  mask = if peer.eof then 0 else 1 end
+  if peer.outbox.len; mask += 2; end
+  if mask == peer.watching; return 1; end
+  if peer.input == peer.output
+    if (net_poll_add s.poll peer.input mask) != 0; return 0; end
+  else
+    if (mask & 1) != (peer.watching & 1) && (net_poll_add s.poll peer.input (mask & 1)) != 0; return 0; end
+    if (mask & 2) != (peer.watching & 2) && (net_poll_add s.poll peer.output (mask & 2)) != 0; return 0; end
+  end
+  peer.watching = mask
+  return 1
+
+fn _update (s:AvatarServer) effects(io)
+  peers = s.streams
+  i = 0
+  while i < peers.len
+    p = peers[i]
+    if !p.dropped && !(p.eof && !p.outbox.len)
+      if p.outbox.len && s.poll < 0 && !(_register s); return 0; end
+      if _interest s p; i += 1; continue; end
+    end
+    _drop p
+    if s.poll >= 0
+      net_poll_add s.poll p.input 0
+      if p.output != p.input && (p.watching & 2); net_poll_add s.poll p.output 0; end
+    end
+    last = vec_pop peers
+    if i < peers.len; peers[i] = last; end
+  end
+  return 1
+
 fn _ready (s:AvatarServer, ready:vec, events:vec, timeout) effects(io)
   vec_clear ready
   vec_clear events
   if s.poll < 0
     vec_push ready s.streams[0].input
+    vec_push events 1
     return 1
   end
   return (net_poll_wait s.poll ready events timeout) >= 0
@@ -146,7 +221,8 @@ fn _answer (stream:AvatarStream) effects(io)
   end
   bytes_clear stream.line
   stream.overflow = 0
-  return _write stream.output answer
+  stream.send answer
+  return 0
 
 // Turn the host's own loop once between the answer and the notifications.
 // Set tick in milliseconds before entering. A timer turn yields zero,
@@ -168,6 +244,8 @@ fiber AvatarServer.each (self) -> AvatarStream effects(io)
     return
   end
   while streams.len
+    if !(_update self); self.status = -1; break; end
+    if !streams.len; break; end
     if !(_ready self ready events timer.timeout); self.status = -1; break; end
     if timer.take
       self.in_frame = 1
@@ -179,15 +257,18 @@ fiber AvatarServer.each (self) -> AvatarStream effects(io)
       self.in_frame = 0
       if self.status; break; end
     end
-    for fd in ready
-      for j, stream in streams
-        if stream.input != fd; continue; end
+    for k, fd in ready
+      flags = events[k]
+      for stream in streams
+        if stream.dropped; continue; end
+        if stream.output == fd && (flags & 6) && stream.outbox.len
+          if (_pump stream) < 0; break; end
+        end
+        if stream.input != fd || stream.eof || !(flags & 5); continue; end
         n = io_read fd buf 4096
         if n == 0
-          if self.poll >= 0; net_poll_add self.poll fd 0; end
+          stream.eof = 1
           avatar_detach stream.session
-          last = vec_pop streams
-          if j < streams.len; streams[j] = last; end
         elif n > 0
           for i in 0..n
             if !(_byte stream buf[i]); continue; end
@@ -202,10 +283,10 @@ fiber AvatarServer.each (self) -> AvatarStream effects(io)
             end
             alloc_set self.storage
             self.in_frame = 0
-            if self.status; break; end
+            if self.status || stream.dropped; break; end
           end
         elif n != -2
-          self.status = -1
+          _drop stream
         end
         break
       end

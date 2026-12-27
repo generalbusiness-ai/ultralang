@@ -51,9 +51,17 @@ fn serve_member (session:AvatarSession) -> i64 effects(read,write,alloc,io,trap)
 | `avatar_serve peers after context` | Runs a vector of streams. The optional `after(context)` function runs between frames, before polling all peers. Zero disables it. |
 
 Each stream has its own controller and descriptors. Multiple or timed inputs must
-support `kqueue` or `epoll`. Output descriptors must accept blocking writes.
-EOF discards an incomplete line and detaches that player. The host owns
-the descriptors. An I/O error ends the loop. The host handles cleanup.
+support `kqueue` or `epoll`. Give each client an independent pipe, terminal
+or socket. The server needs exclusive use of the output during a write.
+`io_try_write fd bytes` temporarily selects nonblocking mode, returning the
+byte count, −2 for a full pipe and −1 on failure. The server retains the
+unwritten suffix and polls for space. A closed output or more than 128 KiB
+of pending output detaches only that controller. Read `avatar_events` on
+reconnect to catch up. A poll set failure still stops the server.
+
+Input EOF discards an incomplete line, drains queued replies and detaches
+the controller. The host retains ownership of the descriptors and closes
+them. The streaming server targets the native macOS and Linux proof hosts.
 The frame API leaves transport, polling, and detachment to the caller.
 
 ### Let the world act between frames

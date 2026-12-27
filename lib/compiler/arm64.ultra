@@ -240,7 +240,7 @@ fn __na_live_uses_net (u:UltraEnv, live_fn:vec) effects(read)
       pc = fpc[f]
       epc = fepc[f]
       while pc < epc
-        if cv[pc] == 45 && cv[pc + 2] >= 97 && cv[pc + 2] <= 107
+        if cv[pc] == 45 && ((cv[pc + 2] >= 97 && cv[pc + 2] <= 107) || cv[pc + 2] == 110)
           return 1
         end
         pc += 4
@@ -9085,7 +9085,12 @@ fn __na_emit_runtime_net_poll (na:__UNative) effects(read,write,alloc)
     arm64_str_w code 9 31 0
     arm64_str code 20 31 8
     arm64_mov_reg code 0 19
+    // Remove a retired descriptor. A zero mask on EPOLL_CTL_MOD would
+    // still deliver EPOLLHUP continuously while the host owns the fd.
+    arm64_cmp_imm code 9 0
     arm64_movz code 1 1 0
+    arm64_movz code 10 2 0
+    arm64_csel code 1 10 1 0
     arm64_mov_reg code 2 20
     arm64_add_imm code 3 31 0
     __na_emit_syscall na 363 21
@@ -10160,6 +10165,79 @@ fn __na_emit_vec_oob_trap (na:__UNative, idx_r, is_c_idx, c_idx, len_r, line_val
   arm64_movz code 0 4 0
   __na_emit_bl na (-27)
   return 0
+
+// A borrowed descriptor may share its file status flags with a shell.
+// Limit O_NONBLOCK to this call. Darwin also needs per-descriptor protection
+// against SIGPIPE on inherited pipes. Linux uses the network startup policy.
+//@memory(borrow na, stack 0)
+fn __na_output_ctl (na:__UNative, op, value) effects(read,write,alloc)
+  code:bytes = na.code
+  again = code.len
+  arm64_mov_reg code 0 19
+  arm64_movz code 1 op 0
+  arm64_mov_reg code 2 value
+  __na_emit_syscall na 92 25
+  ok = code.len
+  arm64_b_cond code 3 0
+  __na_cmp_errno na 4
+  arm64_b_cond code 0 (again - code.len)
+  arm64_movn code 0 0 0
+  arm64_patch_b_cond code ok 3 code.len
+  arm64_cmp_imm code 0 0
+  return 0
+
+//@memory(borrow na, stack 0)
+fn __na_try_write (na:__UNative) effects(read,write,alloc)
+  code:bytes = na.code
+  if na.os_abi != (TD_OS_MACOS) && na.os_abi != (TD_OS_LINUX)
+    arm64_movn code 0 0 0
+    return 1
+  end
+  arm64_stp_pre code 19 20 31 (-16)
+  arm64_stp_pre code 21 22 31 (-16)
+  arm64_stp_pre code 23 24 31 (-16)
+  arm64_mov_reg code 19 0
+  arm64_mov_reg code 20 1
+  arm64_movn code 22 0 0
+  __na_output_ctl na 3 31
+  bad = code.len
+  arm64_b_cond code 11 0
+  arm64_mov_reg code 21 0
+  bad_get = 0
+  bad_set = 0
+  if na.target_os == 0
+    __na_output_ctl na 74 31
+    bad_get = code.len
+    arm64_b_cond code 11 0
+    arm64_mov_reg code 23 0
+    arm64_movz code 24 1 0
+    __na_output_ctl na 73 24
+    bad_set = code.len
+    arm64_b_cond code 11 0
+  end
+  arm64_mov_reg code 0 19
+  __na_emit_bl na (-82)
+  restore = code.len
+  arm64_cbnz code 0 0
+  arm64_mov_reg code 0 19
+  arm64_mov_reg code 1 20
+  __na_emit_bl na (-80)
+  arm64_mov_reg code 22 0
+  __na_output_ctl na 4 21
+  arm64_csel code 22 0 22 11
+  arm64_patch_cbnz code restore 0 code.len
+  if na.target_os == 0
+    __na_output_ctl na 73 23
+    arm64_csel code 22 0 22 11
+    arm64_patch_b_cond code bad_set 11 code.len
+    arm64_patch_b_cond code bad_get 11 code.len
+  end
+  arm64_patch_b_cond code bad 11 code.len
+  arm64_mov_reg code 0 22
+  arm64_ldp_post code 23 24 31 16
+  arm64_ldp_post code 21 22 31 16
+  arm64_ldp_post code 19 20 31 16
+  return 1
 
 //@memory(borrow na, borrow arg_slots, borrow arg_is_c, borrow arg_cval, borrow reg_of_slot, borrow slot_off, stack 192)
 fn __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[], arg_is_c:i64[], arg_cval:i64[], cache_slot, reg_of_slot:i64[], slot_off:i64[]) effects(read,write,alloc)
@@ -11645,6 +11723,7 @@ fn __na_emit_builtin (na:__UNative, bid, argc, dest_reg, bflags, arg_slots:i64[]
   if bid == 99; __na_emit_bl na (-78); return 1; end
   if bid == 100; __na_emit_bl na (-79); return 1; end
   if bid == 101; __na_emit_bl na (-80); return 1; end
+  if bid == 110; return __na_try_write na; end
   if bid == 102; __na_emit_bl na (-81); return 1; end
   if bid == 103; __na_emit_bl na (-82); return 1; end
   if bid == 104; __na_emit_bl na (-83); return 1; end
