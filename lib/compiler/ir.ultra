@@ -4,6 +4,7 @@
 
 use crypto/blake3
 use ./float_lit
+use ./checkedcore
 use ./reclaim
 use ./memory
 use std/scratch
@@ -510,8 +511,7 @@ struct __UComp
   defer_cap_buf: i64
   defer_cap_line: i64
   struct_is_linear: vec
-  // bit 0: consumed, bit 1: no written type, bit 2: used as an integer
-  // operand. Above those flags, a reference kind seen at a call, or 0.
+  // Bit 0 means consumed. Bit 1 means the parameter type was omitted.
   fn_param_consume: i64
   fn_param_rng: vec     // per parameter: where its range starts in rng_vals, or -1
   rng_vals: i64         // lo and hi of each range, and an enum whose cases leave numbers out between them, or -1
@@ -3666,6 +3666,20 @@ fn __u_mark_tbaa_unsafe (c:__UComp, fid) effects(read,write,alloc)
 fn __u_is_int_kind (c:__UComp, k) effects(read)
   return if k == 0 || k == 23 || (__u_is_narrow_int_kind k) != 0 || (k <= -1000 && (__u_is_payload_enum_kind c k) == 0) then 1 else 0 end
 
+// Representation is not a type. Include pointers and inline arrays, which
+// have distinct arithmetic and alias rules from managed objects.
+//@memory(borrow c, stack 0)
+fn __u_is_reference_kind (c:__UComp, k) -> i64 effects(read)
+  return (__u_is_object_kind c k) != 0 || (__u_is_ptr_kind k) != 0 || (__u_is_array_kind k) != 0
+
+// Use the checked core's transfer rule only at numeric destinations.
+// The legacy raw collection kind 0 does not itself mean a numeric slot.
+//@memory(borrow c, stack 0)
+fn __u_word_accepts (c:__UComp, k) -> i64 effects(read)
+  if k == 0 || k == 23; return 1; end
+  cls = if (__u_is_int_kind c k) != 0 then 0 elif (__u_is_reference_kind c k) != 0 then 1 else -1 end
+  return checked_core_transfer 0 cls
+
 // An existing collection cannot convert its elements on assignment.
 // In particular Vec<Enum> cannot alias Vec<i64>, in either direction.
 //@memory(borrow c, stack 0)
@@ -3766,6 +3780,7 @@ fn __u_join_kind (c:__UComp, a, b, want) -> i64 effects(read,write,alloc,trap)
 //@memory(borrow c, stack 0)
 fn __u_kinds_compat (c:__UComp, exp_k, got_k) effects(read)
   if exp_k == got_k; return 1; end
+  if exp_k == 23 || (__u_is_narrow_int_kind exp_k) != 0; return __u_word_accepts c got_k; end
   if exp_k <= -1000 && got_k <= -1000; return __u_arguments_fit c exp_k got_k 1; end
   // A value of an enum without payload can be used as a number, but a number is no value of an enum.
   if exp_k <= -1000; return 0; end
@@ -3782,12 +3797,8 @@ fn __u_kinds_compat (c:__UComp, exp_k, got_k) effects(read)
     end
     return 0
   end
-  if exp_k == 23
-    if got_k == 0 || got_k == 23 || (__u_is_narrow_int_kind got_k) != 0 || got_k == 19 || got_k == 20; return 1; end
-    return 0
-  end
   if got_k == 19 || got_k == 20
-    if exp_k == 0 || (__u_is_narrow_int_kind exp_k) != 0 || exp_k == 19 || exp_k == 20; return 1; end
+    if exp_k == 0 || exp_k == 19 || exp_k == 20; return 1; end
     if got_k == 19 && (__u_is_ptr_kind exp_k) != 0
       pek_s = __u_ptr_elem_kind exp_k
       if pek_s == 5 || pek_s == 99; return 1; end
@@ -5770,6 +5781,9 @@ fn __u_retype (c:__UComp, np, nl, rhs, k, depth) effects(read,write,alloc)
   // __u_store_var joins the arguments and keeps the more precise kind.
   if (__u_is_outcome c old) != 0 && (__u_kinds_compat c old k) != 0; return k; end
   note = __u_get_note c slot
+  if old == 0 && k != 0 && (__u_is_reference_kind c k) != 0 && ((note & 1) != 0 || (c.cur_fn_id >= 0 && slot < (vec_get c.fn_arity c.cur_fn_id)))
+    return __u_err_assign c 23 k
+  end
   // Nothing but its cases is a value of an enum.
   is_enum = if old <= -1000 then 1 else 0 end
   is_known = if k != 0 || is_enum != 0 || (rhs >= 0 && (__u_is_last_zero c rhs) != 0) then 1 else 0 end
@@ -6341,7 +6355,7 @@ fn __u_err_elem (c:__UComp, k, elem_k, base_k) effects(read,write,alloc)
   if k == elem_k; return 0; end
   if (__u_is_float_kind k) == 0 && (__u_is_float_kind elem_k) == 0
     is_num = if elem_k == 0 || elem_k == 23 || (__u_is_narrow_int_kind elem_k) != 0 then 1 else 0 end
-    if is_num == 0 || ((__u_is_object_kind c k) == 0 && (__u_is_payload_enum_kind c k) == 0 && (__u_is_array_kind k) == 0); return 0; end
+    if is_num == 0 || (__u_word_accepts c k) != 0; return 0; end
     if k == 20; k = 19; end
   end
   em = bytes_new 96
@@ -6400,7 +6414,7 @@ fn __u_to_text (c:__UComp, slot, k, sid, want) effects(read,write,alloc)
 // __u_to_text for a value on its own, which can't be a number when text is wanted.
 //@memory(grow c, stack 0)
 fn __u_fit_text (c:__UComp, slot, k, sid, want) effects(read,write,alloc)
-  if want == 23 && (__u_is_object_kind c (__u_eff_kind k sid)) != 0
+  if want == 23 && (__u_is_reference_kind c (__u_eff_kind k sid)) != 0
     em = bytes_new 64
     bytes_push em "type mismatch: expected i64, got "
     __u_append_kind_name c em (__u_eff_kind k sid)
@@ -6535,7 +6549,7 @@ fn __u_append_own_name (c:__UComp, em:bytes, k) effects(read,write,alloc)
 //@memory(mut c, stack 0)
 fn __u_check_undeclared_return (c:__UComp, kind) effects(read,write,alloc)
   k = if kind == 20 then 19 else kind end
-  if c.cur_fn_ret_kind != 0 || ((__u_is_float_kind k) == 0 && (__u_is_object_kind c k) == 0); return 0; end
+  if c.cur_fn_ret_kind != 0 || (__u_word_accepts c k) != 0; return 0; end
   em = bytes_new 96
   if c.in_fiber != 0 || (c.cur_fn_id >= 0 && (vec_get c.fn_ret_i64 c.cur_fn_id) != 0)
     bytes_push em "return type mismatch: expected i64, got "
@@ -6582,31 +6596,10 @@ fn __u_emit_fail (c:__UComp, kind, a, b, line) effects(read,write,alloc)
   __u_emit c 45 t 63 4
   return t
 
-// Multiplication, division, remainder and bit operations need numbers.
-// Unlike addition, subtraction and comparisons they cannot operate on
-// addresses. Record direct uses of a word parameter, and reject a known
-// object at the call or here, whichever is checked second.
-const _NUMERIC_OPERAND = 4
-
-//@memory(grow c, stack 0)
-fn __u_number_operand (c:__UComp, slot) effects(read,write,alloc)
-  f = c.cur_fn_id
-  if slot < 0 || f < 0 || f >= c.fn_arity.len || slot >= (vec_get c.fn_arity f); return 1; end
-  at = (vec_get c.fn_param_off f) + slot
-  if (vec_get c.fn_param_kind at) != 0; return 1; end
-  flags:vec = c.fn_param_consume
-  seen = flags[at] >> 3
-  if seen != 0; return __u_err_arg_kind c (__u_fn_name c f) (__u_untyped_param c f slot) 0 seen; end
-  flags[at] |= _NUMERIC_OPERAND
-  return 1
-
 // A divisor must not be 0, a constant shift must be 0..63. The prefix
 // form divz intentionally accepts a zero divisor.
 //@memory(grow c, stack 0)
 fn __u_check_int_op (c:__UComp, op, left, slot, prefix) effects(read,write,alloc)
-  if (op >= 5 && op <= 7) || (op >= 14 && op <= 18) || op == 48 || op == 62
-    if (__u_number_operand c left) == 0 || (__u_number_operand c slot) == 0; return 0; end
-  end
   if prefix != 0 && op != 48; return 1; end
   lits:vec = c.num_lits; cv:vec = c.code
   n = lits.len
@@ -8025,16 +8018,9 @@ fn __u_emit_fn_call (c:__UComp, fid, args:vec, how) effects(read,write,alloc,tra
     end
     args[at] = __u_fit_text c args[at] ak sid exp_k
     got_ak = __u_eff_kind c.last_expr_kind sid
-    if exp_k == 0 && got_ak != 0 && (poff + ai) < fpc_v.len && ((__u_is_object_kind c got_ak) != 0 || (__u_is_array_kind got_ak) != 0)
-      flags = fpc_v[poff + ai]
-      // Preserve legacy raw text/array addresses in non-arithmetic
-      // parameters. Explicit i64 parameters already exclude other objects.
-      if (flags & _NUMERIC_OPERAND) != 0 || ((flags & 2) == 0 && got_ak != 19 && got_ak != 20 && (__u_is_array_kind got_ak) == 0)
-        return __u_err_arg_kind c (__u_fn_name c fid) (__u_untyped_param c fid ai) exp_k got_ak
-      end
-      fpc_v[poff + ai] = (flags & 7) | (got_ak << 3)
-    end
-    if (__u_kinds_compat c exp_k got_ak) == 0
+    // Calls with an omitted parameter type have the same numeric
+    // boundary as i64, independent of body order and forwarding.
+    if (exp_k == 0 && (__u_word_accepts c got_ak) == 0) || (__u_kinds_compat c exp_k got_ak) == 0
       return __u_err_arg_kind c (__u_fn_name c fid) (__u_untyped_param c fid ai) exp_k got_ak
     end
     if (__u_tbaa_arr_bit exp_k) != 0 && (got_ak != exp_k || (__u_slot_tbaa_dirty c args[at]) != 0)
@@ -13164,7 +13150,7 @@ fn __u_end_value_block (c:__UComp, depth, lslot) effects(read,write,alloc,trap)
   c.val_vl = 0
   k = cfr[d]
   if cfnl[d] < 0
-    if (__u_is_object_kind c k) != 0 || (__u_is_float_kind k) != 0; return __u_err_assign c 23 k; end
+    if (__u_word_accepts c k) == 0; return __u_err_assign c 23 k; end
     __u_emit c 32 cfnp[d] lslot 0
     return 0
   end
@@ -14128,7 +14114,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         __u_err_tok c "unexpected trailing tokens in typed assign" 42 c.tpos
         return 0
       end
-      if (__u_kinds_compat c lkind rhs_k) == 0 || ((__u_is_object_kind c rhs_k) != 0 && lkind == 0 && (__u_tok_eq c 2 "i64" 3) != 0)
+      if (__u_kinds_compat c lkind rhs_k) == 0 || ((__u_is_reference_kind c rhs_k) != 0 && lkind == 0 && (__u_tok_eq c 2 "i64" 3) != 0)
         em = bytes_new 128
         bytes_push em "type mismatch in assignment: expected "
         __u_append_kind_name c em lkind
@@ -14257,7 +14243,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
         end
         if asgn_cop != 0 && (__u_is_float_kind fk) == 0 && (__u_check_int_op c asgn_cop -1 rhs 0) == 0; return 0; end
         if asgn_cop != 0 && (__u_err_update c asgn_pos fk rhs_k) != 0; return 0; end
-        if asgn_cop == 0 && ((__u_kinds_compat c fk rhs_k) == 0 || (fk == 0 && (rhs_k == 19 || rhs_k == 20)))
+        if asgn_cop == 0 && ((__u_kinds_compat c fk rhs_k) == 0 || (fk == 0 && (__u_word_accepts c rhs_k) == 0))
           em = bytes_new 128
           bytes_push em "field type mismatch: expected "
           __u_append_kind_name c em fk
@@ -14680,7 +14666,7 @@ fn __u_compile_stmt (c:__UComp) effects(read,write,alloc,trap)
     end
     if lslot < 0 && rid >= 0
       reg_k = __u_eff_kind inferred_k c.last_str_id
-      if (__u_is_object_kind c reg_k) != 0 || (__u_is_float_kind reg_k) != 0; __u_err_assign c 23 reg_k; return 0; end
+      if (__u_word_accepts c reg_k) == 0; __u_err_assign c 23 reg_k; return 0; end
       if cop != 0
         old_s = __u_alloc_tmp c
         __u_emit c 31 old_s rid 0
@@ -27701,7 +27687,7 @@ fn __u_vm_call_vec_ex (u:UltraEnv, fid, args:vec, argc, max_steps, err_box:i64[]
     elif op == 34
       sd_vm:bytes = u.str_data
       so_vm:vec = u.str_off
-      regs[base + dst] = (bytes_as_ptr sd_vm) + so_vm[a]
+      regs[base + dst] = ptr_to_i64((bytes_as_ptr sd_vm) + so_vm[a])
     elif op == 35
       cvals:vec = u.const_vals
       coff:vec = u.const_off
