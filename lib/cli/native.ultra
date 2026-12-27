@@ -3,6 +3,7 @@
 // Command tags: 1=check, 2=build, 3=run. No C emitter or external compiler path.
 use cli/help
 use compiler/loader
+use compiler/jobs
 use compiler/arm64
 use compiler/artifact
 use std/alloc
@@ -920,6 +921,7 @@ end
 fn _native_cli_model_worker (job:_NativeModelJob) effects(read,write,alloc,io,trap)
   loader = job.loader
   cmd = job.command
+  uc_finish_unit_digests loader
   checker = _native_cli_coverage loader loader.merged 0
   if checker == 0; return 0; end
   return (_native_cli_model loader checker cmd.max_states cmd.max_cap cmd.max_param_domain cmd.strict_exhaustive 0) != 0
@@ -934,17 +936,24 @@ fn _native_cli_parallel_build (loader:UltracLoader, u:UltraEnv, cmd:NativeCliCom
   job.command = cmd
   worker = thread_spawn _native_cli_model_worker job
   merged:bytes = loader.merged
-  compiled = ultra_compile u (bytes_as_ptr merged) merged.len
+  // The source remains immutable while compilation and verification
+  // share it. The loader transfers it only after the checker has joined.
+  compiled = __u_compile_jobs u (bytes_as_ptr merged) merged.len
   // On any failure replay verification from the same immutable loader bytes
   // in diagnostic order: coverage, compilation, model execution.
   checker:UltraChecker = 0
-  if worker <= 0 || (thread_join worker) != 1
+  status = if worker > 0 then (thread_join worker) else 0 end
+  if status < 0; native_cli_operation_error "model worker join failed" 24; end
+  if status != 1
+    uc_finish_unit_digests loader
     checker = _native_cli_coverage loader merged 1
   end
   _native_cli_require_compiled loader u compiled
   if checker != 0
     _native_cli_model loader checker cmd.max_states cmd.max_cap cmd.max_param_domain cmd.strict_exhaustive 1
   end
+  loader.merged = 0
+  u.raw_src = merged
   return 0
 end
 
@@ -1402,6 +1411,9 @@ end
 // each of its two slices.
 fn _native_cli_load (cmd:NativeCliCommand, target) -> UltracLoader effects(read,write,alloc,io,trap)
   loader = uc_loader_new cmd.lib_dir.ptr cmd.lib_dir.len
+  if cmd.kind == 2 && (target == -1 || target == 0) && (native_image_target) == 0 && (cpu_count) > 1
+    loader.defer_raw_digest = 1
+  end
   uc_loader_set_pkg_opts loader cmd.cache_dir.ptr cmd.cache_dir.len cmd.pkg_offline cmd.pkg_frozen cmd.pkg_vendor
   if target >= 0
     output = native_target_name (if cmd.target == 2 then 2 else target end)
@@ -1503,9 +1515,10 @@ fn _native_cli_checked (cmd:NativeCliCommand, loader:UltracLoader, target) -> Ul
   else
     // Target deduplication is finished. Once coverage owns its snapshot,
     // hand the merged source to the compiler for capsule emission.
+    uc_finish_unit_digests loader
     checker = native_cli_require_model_coverage loader merged 0
     loader.merged = 0
-    compiled = ultra_compile_owned u merged
+    compiled = ultra_compile_owned_jobs u merged
     _native_cli_require_compiled loader u compiled
     checker = _native_cli_model loader checker cmd.max_states cmd.max_cap cmd.max_param_domain cmd.strict_exhaustive 1
   end
