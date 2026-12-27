@@ -3,7 +3,7 @@
 - Feature — [`moo`](../../lib/moo/) and [the Observatory](../../examples/moo/)
 - Status — Implemented experiment for a small world shared by trusted members
 - Start date — 2026-12-27
-- Builds on — [avatars](RFD0077-avatars-as-the-interface.md), [inheritance](RFD0078-inheritance-for-actor-behavior.md) and [recorded actions](RFD0079-recorded-rules-for-avatar-actions.md)
+- Builds on — [avatars](RFD0083-avatars-as-the-interface.md), [inheritance](RFD0078-inheritance-for-actor-behavior.md) and [recorded actions](RFD0079-recorded-rules-for-avatar-actions.md)
 
 ## What an inhabitant can do
 

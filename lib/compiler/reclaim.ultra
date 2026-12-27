@@ -1,10 +1,13 @@
 // UltraLang Pure Standard Library: compiler/reclaim
-// Standalone, zero-import call-local heap escape analysis, disqualifier diagnostics,
+// Call-local heap escape analysis, disqualifier diagnostics,
 // and checked `@reclaim` contract enforcement over flat 4-word UltraIR.
 // Shared directly by `compiler/ir` (`ultra_compile` / `ultra_swap`) and `compiler/lifetime`.
 
+use std/scratch
+
 // Returns 1 iff builtin `bid` only reads/writes bytes/scalars through pointer
 // argument `ai` during the call and never retains, stores, or returns `arg[ai]`.
+//@memory(heap 0, stack 0)
 fn __ul_is_safe_array_builtin_arg (bid, ai) -> i64 effects(pure)
   if bid == 31 || bid == 32 || bid == 33 || bid == 68 || bid == 200 || bid == 201 || bid == 208 || bid == 209 || (bid >= 220 && bid <= 227) || (bid >= 242 && bid <= 245)
     return if ai == 0 then 1 else 0 end
@@ -27,6 +30,7 @@ fn __ul_is_safe_array_builtin_arg (bid, ai) -> i64 effects(pure)
   return 0
 end
 
+//@memory(heap 0, stack 0)
 fn __ul_op_defines_dst (op) -> i64 effects(pure)
   if op == 1 || (op >= 2 && op <= 25) || op == 29 || op == 31 || (op >= 34 && op <= 37) || op == 39 || op == 41 || op == 43 || op == 45 || op == 46 || (op >= 48 && op <= 53) || (op >= 55 && op <= 57) || (op >= 60 && op <= 94)
     return 1
@@ -40,12 +44,15 @@ end
 // values from, or forwards `param_idx` to any indirect call, global/register, cycle, or
 // unknown builtin. Fail-closed (returns 1) on cycles (`visited`), depth exhaustion, or
 // any unknown opcode.
+//@memory(borrow cv, borrow fp, borrow fe, borrow fl, borrow fa, mut visited, stack 128)
 fn __ul_callee_param_escapes_depth (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, callee_fid, param_idx, depth, visited:i64[]) -> i64 effects(read,write,alloc)
-  if callee_fid < 0 || callee_fid >= nf || depth < 0
+  if callee_fid < 0 || callee_fid >= nf || depth < 0 || depth > 8
     return 1
   end
-  if visited[callee_fid] != 0
-    return 1
+  // Only ancestors are live. Siblings overwrite their own slot, so an early
+  // exit never leaves a stale cycle marker in a later branch.
+  for i in (depth + 1)..10
+    if visited[i] == callee_fid; return 1; end
   end
   ar = fa[callee_fid]
   if param_idx < 0 || param_idx >= ar
@@ -58,10 +65,9 @@ fn __ul_callee_param_escapes_depth (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, 
   n_insns = (hi - lo) >> 2
   if n_insns <= 0; return 0; end
 
-  visited[callee_fid] = 1
-  defer visited[callee_fid] = 0
+  visited[depth] = callee_fid
 
-  is_tgt = array i64 (n_insns + 1)
+  is_tgt = array u8 (n_insns + 1)
   pc = lo
   while pc < hi
     op = cv[pc]
@@ -72,7 +78,7 @@ fn __ul_callee_param_escapes_depth (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, 
     pc += 4
   end
 
-  taint = array i64 (nl + 1)
+  taint = array u8 (nl + 1)
   taint[param_idx] = 1
   for pass in 0..(nl + 1)
     changed = 0
@@ -124,7 +130,7 @@ fn __ul_callee_param_escapes_depth (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, 
         s = args[ai]
         if s < 0 || s >= nl; return 1; end
         if taint[s] != 0
-          if depth <= 0 || a < 0 || a >= nf || visited[a] != 0
+          if depth <= 0 || a < 0 || a >= nf
             return 1
           end
           if (__ul_callee_param_escapes_depth cv fp fe fl fa nf a ai (depth - 1) visited) != 0
@@ -192,17 +198,18 @@ end
 
 // Entry wrapper seeding `caller_fid` as visited so mutual recursion back into the
 // stack-allocating frame always fails closed (returns 1). Max transitive depth = 8.
+//@memory(borrow cv, borrow fp, borrow fe, borrow fl, borrow fa, stack 0)
 fn __ul_callee_param_escapes_from_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, caller_fid, callee_fid, param_idx) -> i64 effects(read,write,alloc)
   if callee_fid < 0 || callee_fid >= nf || callee_fid == caller_fid
     return 1
   end
-  visited = array i64 nf
-  if caller_fid >= 0 && caller_fid < nf
-    visited[caller_fid] = 1
-  end
+  // One caller plus the nine frames at remaining depths 8 through 0.
+  visited = array i64 10
+  visited[9] = caller_fid
   return __ul_callee_param_escapes_depth cv fp fe fl fa nf callee_fid param_idx 8 visited
 end
 
+//@memory(borrow cv, borrow fp, borrow fe, borrow fl, borrow fa, stack 0)
 fn __ul_callee_param_escapes_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, callee_fid, param_idx) -> i64 effects(read,write,alloc)
   return __ul_callee_param_escapes_from_raw cv fp fe fl fa nf (-1) callee_fid param_idx
 end
@@ -212,16 +219,69 @@ end
 // `max_fn_bytes` total stack storage. Writes the 8-byte-aligned byte size
 // (`>= 8`) to `out_sz[insn_idx]` for each promoted site (0 otherwise) and
 // returns the count of promoted sites.
+//@memory(borrow cv, borrow fp, borrow fe, borrow fl, borrow fa, mut out_sz, stack 0)
 fn __ul_fn_stack_arrays_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fid, max_fn_bytes, out_sz:i64[]) -> i64 effects(read,write,alloc)
-  if fid < 0 || fid >= nf || max_fn_bytes < 8
-    return 0
+  return max 0 (__ul_fn_stack_arrays_in cv fp fe fl fa nf fid max_fn_bytes out_sz 0)
+end
+
+// At a repeated allocation, a slot may still point into an earlier
+// iteration's array. Reuse the array only when every such slot is
+// rebuilt from the current array before its old value can be read.
+// Follow only straight-line copies and offsets. A constant can supply
+// an offset but cannot establish an alias, even in a reused temporary.
+//@memory(borrow cv, borrow mask, mut stale, heap 0, stack 0)
+fn __ul_loop_aliases_overwritten (cv:vec, pc, hi, ar, nl, mask:i64[], bit, stale:ptr u8) effects(read,write)
+  base = cv[pc + 1]
+  // Tail recursion can lower to writes into parameter slots and a jump.
+  // Treat these aliases like passing the array to a self-call.
+  for s in 0..ar
+    if (mask[s] & bit) != 0; return 0; end
   end
+  pending = 0
+  for s in 0..nl
+    stale[s] = if s != base && (mask[s] & bit) != 0 then 1 else 0 end
+    pending += stale[s]
+  end
+  while pending != 0
+    pc += 4
+    if pc >= hi; return 0; end
+    op = cv[pc]
+    if op == 1; continue; end
+    if op < 2 || op > 4; return 0; end
+    a = cv[pc + 2]
+    if a < 0 || a >= nl || stale[a] != 0; return 0; end
+    sources = mask[a]
+    if op == 3 || op == 4
+      b = cv[pc + 3]
+      if b < 0 || b >= nl || stale[b] != 0; return 0; end
+      sources = sources | mask[b]
+    end
+    dst = cv[pc + 1]
+    if dst < 0 || dst >= nl; return 0; end
+    if (sources & bit) != 0
+      pending -= stale[dst]
+      stale[dst] = 0
+    end
+  end
+  return 1
+end
+
+// Use a dedicated scratch region per sweep, separate from out_sz. The
+// one-shot wrapper allocates it lazily after the cheap no-array check.
+// Return -1 on workspace exhaustion so a budget checker cannot silently
+// accept a smaller stack charge than a later backend computes.
+//@memory(borrow cv, borrow fp, borrow fe, borrow fl, borrow fa, mut out_sz, stack 2048)
+fn __ul_fn_stack_arrays_in (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fid, max_fn_bytes, out_sz:i64[], scratch:WordRegion) -> i64 effects(read,write,alloc)
+  if fid < 0 || fid >= nf; return 0; end
   lo = fp[fid]
   hi = fe[fid]
   n_insns = (hi - lo) >> 2
   if n_insns <= 0; return 0; end
 
-  // Fast pre-scan: avoid allocating any analysis tables when no `array` exists.
+  if n_insns > 268435455; return -1; end
+  mem_set out_sz 0 (n_insns << 3)
+  if max_fn_bytes < 8; return 0; end
+  // Fast pre-scan: avoid allocating any analysis tables when no array exists.
   has_arr = 0
   pc = lo
   while pc < hi
@@ -233,18 +293,25 @@ fn __ul_fn_stack_arrays_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fid, ma
   end
   if has_arr == 0; return 0; end
 
-  for i in 0..n_insns; out_sz[i] = 0; end
   ar = fa[fid]
   nl = fl[fid]
   if nl < ar; nl = ar; end
   if nl <= 0; return 0; end
 
-  // Step 1: Collect jump targets, def/use counts, and function-wide single-def constants.
-  is_tgt = array i64 (n_insns + 1)
-  def_cnt = array i64 nl
-  use_cnt = array i64 nl
-  gconst_ok = array i64 nl
-  gconst_val = array i64 nl
+  // Step 1: Collect jump targets, definition counts, and function-wide single-def constants.
+  // Definition counts and block generations fit in 32 bits under this
+  // bound. Reserve the complete layout once.
+  if nl > 268435455; return -1; end
+  if scratch == 0; scratch = word_region 268435455; end
+  targets = (n_insns + 8) >> 3
+  counts = (nl + 1) >> 1
+  flags = (nl + 7) >> 3
+  words = targets + 2 * counts + flags + 2 * nl
+  if !(region_begin scratch words); return -1; end
+  is_tgt = ptr_cast(u8, region_take scratch targets)
+  def_cnt = ptr_cast(i32, region_take scratch counts)
+  gconst_ok = ptr_cast(u8, region_take scratch flags)
+  gconst_val = region_take scratch nl
   for ai in 0..ar; def_cnt[ai] = 1; end
 
   pc = lo
@@ -252,35 +319,12 @@ fn __ul_fn_stack_arrays_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fid, ma
     op = cv[pc]
     dst = cv[pc + 1]
     a = cv[pc + 2]
-    b = cv[pc + 3]
     if (__ul_op_defines_dst op) != 0 && dst >= 0 && dst < nl
       def_cnt[dst] += 1
     end
     if op == 26 || op == 27
       ti = (a - lo) >> 2
       if ti >= 0 && ti <= n_insns; is_tgt[ti] = 1; end
-      if op == 27 && dst >= 0 && dst < nl; use_cnt[dst] += 1; end
-    elif op == 2 || op == 23 || op == 24 || op == 25 || op == 28 || op == 32 || op == 43 || op == 63 || (op >= 75 && op <= 78) || (op >= 89 && op <= 94)
-      if a >= 0 && a < nl; use_cnt[a] += 1; end
-    elif op == 30 || op == 33 || op == 61
-      if dst >= 0 && dst < nl; use_cnt[dst] += 1; end
-    elif op == 35
-      if b >= 0 && b < nl; use_cnt[b] += 1; end
-    elif op == 37 || op == 39 || op == 41 || op == 53 || op == 56 || op == 57 || (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 62 || (op >= 65 && op <= 74) || (op >= 79 && op <= 88)
-      if a >= 0 && a < nl; use_cnt[a] += 1; end
-      if b >= 0 && b < nl; use_cnt[b] += 1; end
-    elif op == 38 || op == 40 || op == 42 || op == 54 || op == 58
-      if dst >= 0 && dst < nl; use_cnt[dst] += 1; end
-      if a >= 0 && a < nl; use_cnt[a] += 1; end
-      if b >= 0 && b < nl; use_cnt[b] += 1; end
-    elif op == 44
-      if dst >= 0 && dst < nl; use_cnt[dst] += 1; end
-      if b >= 0 && b < nl; use_cnt[b] += 1; end
-    elif op == 64
-      if a >= 0 && a < nl; use_cnt[a] += 1; end
-    elif op == 47
-      if a >= 0 && a < nl; use_cnt[a] += 1; end
-      if b >= 0 && b < nl; use_cnt[b] += 1; end
     end
     pc += 4
   end
@@ -309,14 +353,13 @@ fn __ul_fn_stack_arrays_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fid, ma
   // Step 2: Find candidate `bid == 44` allocations with compile-time constant (esz, count).
   cand_idx = array i64 60
   cand_dst = array i64 60
-  cand_owner = array i64 60
   cand_sz = array i64 60
   cand_in_loop = array i64 60
   n_cand = 0
 
   bb_cgen = 1
-  bb_cseen = array i64 nl
-  bb_cval = array i64 nl
+  bb_cseen = ptr_cast(i32, region_take scratch counts)
+  bb_cval = region_take scratch nl
   pend = array i64 16
   for ai in 0..16; pend[ai] = -1; end
 
@@ -364,18 +407,7 @@ fn __ul_fn_stack_arrays_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fid, ma
                 if asz >= 8 && asz <= max_fn_bytes
                   cand_idx[n_cand] = ii
                   cand_dst[n_cand] = dst
-                  cand_owner[n_cand] = dst
                   cand_sz[n_cand] = asz
-                  // Recognize compiler's immediate `tmp = arr_alloc; var = tmp` idiom
-                  // so loop-local `a = array T N` does not falsely appear aliased.
-                  if ii + 1 < n_insns && is_tgt[ii + 1] == 0 && def_cnt[dst] == 1 && use_cnt[dst] == 1
-                    if cv[pc + 4] == 2 && cv[pc + 6] == dst
-                      ov = cv[pc + 5]
-                      if ov >= 0 && ov < nl
-                        cand_owner[n_cand] = ov
-                      end
-                    end
-                  end
                   n_cand += 1
                 end
               end
@@ -419,7 +451,9 @@ fn __ul_fn_stack_arrays_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fid, ma
   end
 
   // Step 4: Flow-insensitive bitmask propagation & fail-closed escape analysis.
-  mask = array i64 nl
+  // Constant tracking is complete. Recycle its value table as the mask.
+  mask = bb_cval
+  mem_set mask 0 (nl << 3)
   for k in 0..n_cand
     mask[cand_dst[k]] = mask[cand_dst[k]] | (1 << k)
   end
@@ -450,18 +484,13 @@ fn __ul_fn_stack_arrays_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fid, ma
   end
 
   escaped = 0
-  // Loop-local candidates must never alias any slot other than their immediate
-  // def/owner slots (otherwise iteration i+1 would overwrite iteration i's alias).
+  // Constant tracking is finished. Reuse its flags for old aliases.
   for k in 0..n_cand
     if cand_in_loop[k] != 0
       bit = 1 << k
-      cd = cand_dst[k]
-      co = cand_owner[k]
-      for s in 0..nl
-        if (mask[s] & bit) != 0 && s != cd && s != co
-          escaped = escaped | bit
-          break
-        end
+      site = lo + (cand_idx[k] << 2)
+      if !(__ul_loop_aliases_overwritten cv site hi ar nl mask bit gconst_ok)
+        escaped = escaped | bit
       end
     end
   end
@@ -594,6 +623,7 @@ fn __ul_fn_stack_arrays_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fid, ma
   return n_ok
 end
 
+//@memory(grow out, stack 0)
 fn __ul_builtin_name (out:bytes, bid) effects(read,write,alloc)
   if bid == 1; bytes_push out "bytes_new"
   elif bid == 2; bytes_push out "bytes_len"
@@ -733,6 +763,7 @@ fn __ul_builtin_name (out:bytes, bid) effects(read,write,alloc)
   return 0
 end
 
+//@memory(grow out, stack 0)
 fn __ul_op_name (out:bytes, op) effects(read,write,alloc)
   if op == 3; bytes_push out "add"
   elif op == 4; bytes_push out "sub"
@@ -794,7 +825,8 @@ fn __ul_op_name (out:bytes, op) effects(read,write,alloc)
   return 0
 end
 
-fn __ul_push_fn_name_raw (nf, fn_names_b, fn_name_off_v, fn_name_len_v, fid, out:bytes) effects(read,write,alloc)
+//@memory(grow out, stack 0)
+fn __ul_push_fn_name_raw (nf, fn_names_b:bytes, fn_name_off_v:vec, fn_name_len_v:vec, fid, out:bytes) effects(read,write,alloc)
   if fid >= 0 && fid < nf && fn_names_b != 0 && fn_name_off_v != 0 && fn_name_len_v != 0
     fn_b:bytes = fn_names_b
     fn_o:vec = fn_name_off_v
@@ -809,7 +841,7 @@ fn __ul_push_fn_name_raw (nf, fn_names_b, fn_name_off_v, fn_name_len_v, fid, out
   return 0
 end
 
-//@memory(region)
+//@memory(borrow cv, borrow fp, borrow fe, borrow fl, borrow fa, borrow s_kind, borrow s_ret_orig, borrow s_bad_pmask, mut out_res, region, stack 64)
 fn __ul_analyze_fn_summary_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, fid, s_kind:i64[], s_ret_orig:i64[], s_bad_pmask:i64[], out_res:i64[]) effects(read,write,alloc)
   // Computes bottom-up escape summary for `fid` assuming all `op 29` callees have `s_kind[c] != 0`.
   // Writes out_res[0]=kind (0=dead, 1=RO-scalar, 2=reclaim-scalar, 3=fresh-builder, 4=p0-mutator),
@@ -1155,7 +1187,8 @@ fn __ul_analyze_fn_summary_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, fid, s_k
   return 1
 end
 
-fn __ul_compute_reclaim_summaries_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, out_elig_v, out_rcode_v, out_d1_v, out_d2_v) -> i64[] effects(read,write,alloc)
+//@memory(borrow cv, borrow fp, borrow fe, borrow fl, borrow fa, stack 64)
+fn __ul_compute_reclaim_summaries_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, out_elig_v:i64[], out_rcode_v:i64[], out_d1_v:i64[], out_d2_v:i64[]) -> i64[] effects(read,write,alloc)
   rc = array i64 (if nf > 0 then nf else 1 end)
   if nf <= 0; return rc; end
   want_diag = if out_rcode_v != 0 then 1 else 0 end
@@ -1273,7 +1306,8 @@ fn __ul_compute_reclaim_summaries_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, n
   return rc
 end
 
-fn __ul_format_reclaim_reason_raw (nf, fn_names_b, fn_name_off_v, fn_name_len_v, fid, rc_a:i64[], d1_a:i64[], d2_a:i64[], out:bytes, depth) effects(read,write,alloc)
+//@memory(borrow rc_a, borrow d1_a, borrow d2_a, grow out, stack 0)
+fn __ul_format_reclaim_reason_raw (nf, fn_names_b:bytes, fn_name_off_v:vec, fn_name_len_v:vec, fid, rc_a:i64[], d1_a:i64[], d2_a:i64[], out:bytes, depth) effects(read,write,alloc)
   if fid < 0 || fid >= nf
     bytes_push out "invalid function id"
     return 0
@@ -1428,8 +1462,12 @@ end
 //   3. None of its transitive callees allocate on the heap.
 // Constant-size non-escaping `array T N` promoted to the stack within the conservative
 // cross-OS 3072-byte budget (`__ul_fn_stack_arrays_raw`) does NOT allocate on the heap.
+//@memory(borrow cv, borrow fp, borrow fe, borrow fl, borrow fa, borrow rc, borrow elig, borrow rcodes, borrow d1s, borrow d2s, mut out_na_ok, mut out_na_rcode, mut out_na_d1, mut out_na_d2, stack 0)
 fn __ul_compute_noalloc_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, rc:i64[], elig:i64[], rcodes:i64[], d1s:i64[], d2s:i64[], out_na_ok:i64[], out_na_rcode:i64[], out_na_d1:i64[], out_na_d2:i64[]) effects(read,write,alloc)
   if nf <= 0; return 0; end
+  // Keep results live through the direct scan, separate from analysis scratch.
+  sizes = word_region 268435455
+  scratch = word_region 268435455
   // Step 1: Direct heap-allocation scan per function.
   for f in 0..nf
     out_na_ok[f] = 0
@@ -1453,9 +1491,9 @@ fn __ul_compute_noalloc_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, rc:i64[
         pc += 4
       end
       sa_sz:i64[] = 0
-      if has_arr != 0 && n_insns > 0
-        sa_sz = array i64 n_insns
-        __ul_fn_stack_arrays_raw cv fp fe fl fa nf f 3072 sa_sz
+      if has_arr != 0 && n_insns > 0 && (region_begin sizes n_insns)
+        sa_sz = region_take sizes n_insns
+        __ul_fn_stack_arrays_in cv fp fe fl fa nf f 3072 sa_sz scratch
       end
       pc = lo
       while pc < hi
@@ -1518,7 +1556,8 @@ end
 // Checks all `@reclaim` (bit 1) and `@noalloc` (bit 2) function contracts and stores
 // the computed `reclaim_cache` in `rc_box[0]`, when there is one.
 // Returns 1 if all contracts pass, 0 on first violation (writing diagnostic into `err_buf`).
-fn __ul_check_reclaim_contracts_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fn_names_b, fn_name_off_v, fn_name_len_v, fn_reclaim_v, reclaim_cnt, err_buf:bytes, fn_mod_v, fn_hdr_line_v, mod_paths_b, mod_path_off_v, mod_path_len_v, mod_line_base_v, rc_box:Vec<i64[]>) -> i64 effects(read,write,alloc)
+//@memory(borrow cv, borrow fp, borrow fe, borrow fl, borrow fa, grow err_buf, grow rc_box, stack 0)
+fn __ul_check_reclaim_contracts_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fn_names_b:bytes, fn_name_off_v:vec, fn_name_len_v:vec, fn_reclaim_v:vec, reclaim_cnt, err_buf:bytes, fn_mod_v:vec, fn_hdr_line_v:vec, mod_paths_b:bytes, mod_path_off_v:vec, mod_path_len_v:vec, mod_line_base_v:vec, rc_box:Vec<i64[]>) -> i64 effects(read,write,alloc)
   if reclaim_cnt <= 0 || fn_reclaim_v == 0 || nf <= 0; return 1; end
   frec:vec = fn_reclaim_v
   n_rec = frec.len

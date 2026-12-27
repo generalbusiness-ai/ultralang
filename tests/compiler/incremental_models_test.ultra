@@ -1,0 +1,167 @@
+use cli/incremental_models
+use compiler/loader
+
+fn _load (path:str) -> UltracLoader effects(io)
+  root = uc_loader_new "lib" 3
+  if !(uc_load_target root path.ptr path.len (bytes_new 256)); return 0; end
+  return root
+end
+
+// Mutate both views of an actual loaded file in place. The saved digest and
+// path deliberately stay unchanged, and byte and line offsets stay stable.
+fn _edit (src:bytes, old:str, replacement:str) effects(write)
+  if old.len != replacement.len; return 0; end
+  start = mem_find src old
+  if start < 0; return 0; end
+  for i in 0..old.len; src[start + i] = replacement[i]; end
+  return 1
+end
+
+fn _edit_unit (model:UltracLoader, old:str, replacement:str) effects(write)
+  if !(_edit model.merged old replacement); return 0; end
+  units:Vec<LoaderUnit> = model.units
+  for unit in units
+    if (_edit unit.raw_source old replacement); return 1; end
+  end
+  return 0
+end
+
+test model_batch_keeps_independent_studio_and_compiler_proofs
+  compiler = _load "examples/ultrac/schema.ultra"
+  studio = _load "tests/modelcheck/studio_history_spec.ultra"
+  assert compiler != 0 && studio != 0
+  roots = vec_new<UltracLoader>
+  vec_push roots compiler
+  vec_push roots studio
+  good = incremental_models_begin 0 roots 400000 4
+  assert_eq (incremental_models_finish good) 1
+  assert_eq good.states (269280 + 36)
+  assert_eq good.checked 2
+  assert_eq good.reused 0
+  assert good.workers <= 2
+  assert good.verify_ns > 0
+  assert_eq (incremental_models_finish good) 1
+  assert_eq good.states (269280 + 36)
+
+  // Change Studio's imported history guard. Undo can now move the cursor
+  // while an edit is in progress. The pipeline proof is still reusable.
+  assert (_edit_unit studio "if editing || (direction" "if            (direction")
+  bad = incremental_models_begin good roots 400000 2
+  assert_eq (incremental_models_finish bad) 0
+  assert_eq bad.checked 1
+  assert_eq bad.reused 1
+  assert_eq bad.error "model 2: invariant violated: EDIT_LOCK\ntrace: init -> BEGIN_EDIT -> COMMIT -> BEGIN_EDIT -> UNDO"
+
+  // Neither the caller's writes nor a rejected revision poison the base.
+  roots[0] = _load "tests/modelcheck/studio_history_spec.ultra"
+  roots[1] = _load "examples/ultrac/schema.ultra"
+  recovered = incremental_models_begin good roots 400000 2
+  assert_eq (incremental_models_finish recovered) 1
+  assert_eq recovered.reused 2
+  assert_eq recovered.checked 0
+  assert_eq recovered.workers 0
+  assert_eq recovered.verify_ns 0
+  assert_eq recovered.states good.states
+end
+
+test model_batch_checks_budgets_and_original_declaration_coverage
+  compiler = _load "examples/ultrac/schema.ultra"
+  assert compiler != 0
+  roots = vec_new<UltracLoader>
+  vec_push roots compiler
+  good = incremental_models_begin 0 roots 4096 0
+  assert_eq (incremental_models_finish good) 1
+  assert_eq good.states 36
+  assert_eq good.workers 0
+  small = incremental_models_begin good roots 1 1
+  assert_eq (incremental_models_finish small) 0
+  assert_eq small.reused 0
+  assert (mem_find small.error "incomplete verification") >= 0
+  retry = incremental_models_begin small roots 1 0
+  assert_eq (incremental_models_finish retry) 0
+  assert_eq retry.checked 1
+  assert_eq retry.error small.error
+
+  // Even an identical merged source must retain coverage of the exact
+  // original lines. A dishonest raw declaration cannot use the old proof.
+  units:Vec<LoaderUnit> = compiler.units
+  assert_eq units.len 1
+  assert (_edit units[0].raw_source "inv phase_valid" "xxx phase_valid")
+  bad = incremental_models_begin good roots 4096 1
+  assert_eq (incremental_models_finish bad) 0
+  assert_eq bad.checked 1
+  assert bad.error.len > 0
+end
+
+test model_batch_reports_the_first_rejection_and_rejects_missing_proofs
+  roots = vec_new<UltracLoader>
+  empty = incremental_models_begin 0 roots 4096 2
+  assert_eq (incremental_models_finish empty) 1
+  assert_eq empty.workers 0
+  assert_eq (incremental_models_finish (incremental_models_begin 0 0 4096 2)) 0
+  assert_eq (incremental_models_finish (incremental_models_begin 0 roots 0 2)) 0
+  assert_eq (incremental_models_finish (incremental_models_begin 0 roots 4096 (-1))) 0
+  no_model = _load "pkg/UltraEngine/runtime/editor/document/controls.ultra"
+  compiler = _load "examples/ultrac/schema.ultra"
+  assert no_model != 0 && compiler != 0
+  vec_push roots no_model
+  vec_push roots compiler
+  first = incremental_models_begin empty roots 1 2
+  assert_eq (incremental_models_finish first) 0
+  assert_eq first.error "model 1: no model properties declared"
+  serial = incremental_models_begin first roots 1 0
+  assert_eq (incremental_models_finish serial) 0
+  assert_eq serial.error first.error
+  roots[0] = 0
+  invalid = incremental_models_begin 0 roots 4096 1
+  assert_eq (incremental_models_finish invalid) 0
+  assert_eq invalid.error "model 1: invalid loader input"
+end
+
+test model_batch_always_rechecks_the_application_graph
+  app = _load "examples/ultrac/schema.ultra"
+  roots = vec_new<UltracLoader>
+  first = incremental_build_models_begin 0 app roots 4096 1
+  assert_eq (incremental_models_finish first) 1
+  assert_eq first.app_states 36
+  assert first.app_ns > 0
+  assert_eq first.states 0
+  assert_eq first.verify_ns 0
+  assert_eq first.checked 0
+
+  // The application's graph has no reusable compile evidence. Adding
+  // the same source as an explicit model requires an independent check.
+  vec_push roots (_load "examples/ultrac/schema.ultra")
+  both = incremental_build_models_begin first app roots 4096 2
+  assert_eq (incremental_models_finish both) 1
+  assert_eq both.app_states 36
+  assert_eq both.states 36
+  assert_eq both.checked 1
+  assert_eq both.reused 0
+
+  assert (_edit_unit app "pipe_phase <= 6" "pipe_phase <= 0")
+  bad = incremental_build_models_begin both app roots 4096 2
+  assert_eq (incremental_models_finish bad) 0
+  assert_eq bad.reused 1
+  assert_eq bad.verify_ns 0
+  assert_eq bad.error "application: invariant violated: phase_valid\ntrace: init -> BEGIN_LEX"
+
+  // Unlike an empty proof, an application may have no model obligations.
+  plain = _load "pkg/UltraEngine/runtime/editor/document/controls.ultra"
+  next = incremental_build_models_begin both plain roots 4096 0
+  assert_eq (incremental_models_finish next) 1
+  assert_eq next.app_states 0
+  assert_eq next.states 36
+  assert_eq next.reused 1
+end
+
+test model_batch_also_compiles_independent_roots
+  pipeline = _load "examples/ultrac/schema.ultra"
+  assert pipeline != 0
+  assert (_edit_unit pipeline "effects(state)" "effects(pure) ")
+  roots = vec_new<UltracLoader>
+  vec_push roots pipeline
+  bad = incremental_models_begin 0 roots 400000 1
+  assert_eq (incremental_models_finish bad) 0
+  assert (mem_find bad.error "effect contract violated in BEGIN_LEX") >= 0
+end

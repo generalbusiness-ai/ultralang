@@ -6,7 +6,7 @@ rules](../chain/rules.ultra) as the owner of a chain, including the conversion a
 check that run when a rule is replaced. It works on copies, so a search leaves the real
 owner unchanged and delivers no messages.
 
-[RFD0076](../../docs/rfds/RFD0076-search-from-any-state.md) explains when to use a
+[RFD0082](../../docs/rfds/RFD0082-search-from-any-state.md) explains when to use a
 search and what the results mean. For a complete example, run `ultra run
 examples/chain/lease`, which uses [this scenario](../../examples/chain/lease/futures.ultra).
 

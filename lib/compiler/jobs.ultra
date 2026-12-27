@@ -1,0 +1,154 @@
+// Native driver for independent compiler passes. The embedded compiler
+// keeps its synchronous, IO-free entry point.
+use ./ir
+
+struct __UMemoryQueue
+  source: __UComp
+  next: i64[]
+end
+
+//@memory(stack 0)
+fn __u_memory_worker (batch:__UMemoryQueue) effects(read,write,alloc,io)
+  // Borrow immutable metadata only. Even diagnostics cannot write through
+  // the driver's compiler state. All scratch dies with this worker.
+  src = batch.source
+  c = alloc __UComp
+  c.memory = src.memory
+  c.memory_calls = src.memory_calls
+  c.memory_edges = src.memory_edges
+  c.code = src.code
+  c.fn_pc = src.fn_pc
+  c.fn_end_pc = src.fn_end_pc
+  c.fn_arity = src.fn_arity
+  c.fn_locals = src.fn_locals
+  c.fn_count = src.fn_count
+  c.effect_bounds = src.effect_bounds
+  scratch = word_region 268435455
+  frames = word_region 268435455
+  sizes = word_region 268435455
+  while 1
+    f = atomic_fetch_add_i64 batch.next 0 4
+    if f >= c.fn_count; break; end
+    if !(__u_check_memory_slice c f (min c.fn_count (f + 4)) scratch frames sizes); return 1; end
+  end
+  return 0
+
+//@memory(stack 0)
+fn __u_memory_jobs (c:__UComp, lanes) effects(read,write,alloc,io,state,trap)
+  if lanes < 2 || c.fn_count < 256; return __u_check_memory c; end
+  q = alloc __UMemoryQueue
+  q.source = c
+  q.next = array i64 1
+  tids = array i64 lanes
+  alive = 0
+  for i in 0..lanes
+    tids[i] = thread_spawn __u_memory_worker q
+    if tids[i] != 0; alive += 1; end
+  end
+  failed = 0
+  unjoined = 0
+  for i in 0..lanes
+    if tids[i] == 0; continue; end
+    status = thread_join tids[i]
+    if status < 0; unjoined = 1; end
+    if status != 0; failed = 1; end
+  end
+  // If a worker may still hold references, never start mutating the IR.
+  if unjoined != 0; return __u_err c "memory worker join failed" 25; end
+  if failed != 0 || alive == 0; return __u_check_memory c; end
+  return 1
+
+//@memory(own src, stack 0)
+fn ultra_compile_owned_jobs (u:UltraEnv, src:bytes) effects(read,write,alloc,io,state,trap)
+  if src == 0 || src.len < 131072; return ultra_compile_owned u src; end
+  if !(__u_compile_jobs u (bytes_as_ptr src) src.len); return 0; end
+  u.raw_src = src
+  return 1
+
+// The owner keeps the source alive through compilation and attaches it
+// to the environment after concurrent readers finish. No emission before then.
+//@memory(stack 0)
+fn __u_compile_jobs (u:UltraEnv, src_p:ptr u8, src_len) effects(read,write,alloc,io,state,trap)
+  bytes_clear u.err_buf
+  u.legacy_ptr_count = 0
+  c = __u_compile_front ptr_to_i64(src_p) src_len ptr_to_i64(u.err_buf) 0 0 u.deny_legacy_ptrs
+  if c.had_err != 0; return 0; end
+  lanes = min 10 (cpu_count)
+  if c.memory != 0 && !(__u_memory_jobs c lanes); return 0; end
+  __u_compile_lower c
+  if c.had_err != 0 || (__u_finish_deny_legacy u c) != 0; return 0; end
+  // A worker failure must also leave the original generation intact.
+  staged = __u_stage_activation u c
+  if !(__u_prepare_activation staged c 0); return 0; end
+  if !(__u_simplify_jobs staged c lanes); return 0; end
+  if !(__u_finish_activation staged c 0); return 0; end
+  return __u_publish_activation u staged c
+
+struct __USimplifyLane
+  program: UltraEnv
+  effects: vec
+  facts: i64[]
+  pending: i64[]
+  lane: i64
+  stride: i64
+end
+
+//@memory(stack 64)
+fn __u_simplify_worker (job:__USimplifyLane) effects(read,write,alloc,trap)
+  __u_simplify_lane job.program (array i64 8) job.effects 0 job.lane job.stride job.pending job.facts
+  return 0
+
+// Until all lanes join, neither the code vector nor any function table may
+// grow. Lanes shorten disjoint bodies in place. The coordinator alone
+// expands negative shifts and restores lost definitions, in source order.
+//@memory(mut c, stack 0)
+fn __u_simplify_jobs (u:UltraEnv, c:__UComp, lanes) effects(read,write,alloc,io,state,trap)
+  effects:vec = c.effect_bounds
+  nf = u.fn_count
+  if lanes < 2 || nf < 256
+    __u_opt_simplify u effects
+    return 1
+  end
+  facts = __u_scalar_facts u effects
+  pending = array i64 nf
+  tids = array i64 lanes
+  for i in 0..lanes
+    job = alloc __USimplifyLane
+    job.program = u
+    job.effects = effects
+    job.facts = facts
+    job.pending = pending
+    job.lane = i
+    job.stride = lanes
+    tids[i] = thread_spawn __u_simplify_worker job
+    if tids[i] == 0; __u_simplify_worker job; end
+  end
+  failed = 0
+  for i in 0..lanes
+    if tids[i] != 0 && (thread_join tids[i]) != 0; failed = 1; end
+  end
+  if failed != 0; return __u_err c "simplification worker failed" 28; end
+
+  starts:vec = u.fn_pc
+  ends:vec = u.fn_end_pc
+  max_n = 0
+  for f in 0..nf
+    if pending[f] != 0; max_n = max max_n ((ends[f] - starts[f]) >> 2); end
+  end
+  if max_n == 0; return 1; end
+  pc_map = array i64 (max_n + 1)
+  lost = vec_new 8
+  cv:vec = u.code
+  for f in 0..nf
+    if pending[f] == 0; continue; end
+    vec_clear lost
+    n = pending[f] - 1
+    ip = starts[f]
+    while lost.len < n && ip < ends[f]
+      if cv[ip] == 0; vec_push lost cv[ip + 1]; end
+      ip += 4
+    end
+    if lost.len != n; return __u_err c "missing deleted definition" 26; end
+    __u_append_simplified u f pc_map lost n
+  end
+  return 1

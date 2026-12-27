@@ -1,0 +1,24 @@
+import Ultra.Semantics.CheckedCoreWire
+
+/-! The producer compiles the same functions natively and to production
+IR. Check the wire independently, then compare its execution in the Lean
+semantics with both observed results, including signed overflow. -/
+open Ultra.Semantics.CheckedCore
+open Ultra.Semantics.CheckedCore.Wire
+
+private def checkLine (line : String) : Bool := Id.run do
+  let some (native :: vm :: words) := (line.splitOn " ").mapM String.toInt? | return false
+  let some p := decode words | return false
+  if !check p then return false
+  -- One transition per binding, call or return is less than the wire size.
+  let .done (.word value) := run p words.length | return false
+  return native == value.toInt && vm == value.toInt
+
+def main (args : List String) : IO Unit := do
+  let [path] := args | throw (IO.userError "expected a projection journal")
+  let rows ← IO.FS.lines path
+  unless rows.size == 1 + 8 + 3 * 8 * 8 do
+    throw (IO.userError s!"expected 201 programs, got {rows.size}")
+  for row in rows, i in [:rows.size] do
+    unless checkLine row do throw (IO.userError s!"projection {i} rejected or disagreed: {row}")
+  IO.println s!"Native, IR VM and checked Lean execution agreed on {rows.size} projections"

@@ -1,0 +1,86 @@
+// Module headers are those of the native loader. Compare executing the
+// transaction with the checker on exactly the same merged source.
+use std/checker
+use compiler/ir
+
+enum ModelAgreement
+  CompileFailed
+  WrongExecution
+  InvalidModel
+  MissingProof
+  MissingCounterexample
+  WrongTrace
+  Agrees
+end
+
+fn _agrees (a:str, b:str, body:str, expected) -> ModelAgreement effects(io,state)
+  src = fmt "#@mod 1 left.ultra\n{a}\n#@mod 2 right.ultra\n{b}\nreg n 0..100 0\ntx T () effects(read,state)\n  {body}\nend\n"
+  u:UltraEnv = ultra_new
+  if (ultra_compile u src.ptr src.len) != 1; println u.err_buf; return ModelAgreement.CompileFailed; end
+  ultra_call0 u "T" 1
+  actual = ultra_reg_get u "n" 1
+  if actual != expected; return ModelAgreement.WrongExecution; end
+  safe = fmt "{src}inv OK n == 0 || n == {expected}\n"
+  good:UltraChecker = checker_parse safe.ptr safe.len
+  if good.status == -1; println good.err_buf; return ModelAgreement.InvalidModel; end
+  if (checker_run good 256) != 1 || (checker_exhaustive good) != 1; return ModelAgreement.MissingProof; end
+  bad = fmt "{src}inv SMALL n != {expected}\n"
+  violated:UltraChecker = checker_parse bad.ptr bad.len
+  if violated.status == -1 || (checker_run violated 256) != 0; return ModelAgreement.MissingCounterexample; end
+  return if violated.trace_buf == "init -> T" then ModelAgreement.Agrees else ModelAgreement.WrongTrace end
+end
+
+test a_helper_uses_the_constants_of_its_defining_module
+  a = "const LIMIT = 10\nfn clamp (x:i64) -> i64 effects(pure)\n  return min x LIMIT\nend"
+  assert_eq (_agrees a "const LIMIT = 5" "n = clamp 50" 10) ModelAgreement.Agrees
+  a = "const _LIMIT = 10\nfn cap () effects(pure)\n  return _LIMIT\nend"
+  assert_eq (_agrees a "const _LIMIT = 5" "n = cap + _LIMIT" 15) ModelAgreement.Agrees
+  a = "const DATA = [7, 8]\nfn first () effects(read)\n  return DATA[0]\nend"
+  assert_eq (_agrees a "const DATA = [1, 2]" "n = first + DATA[1]" 9) ModelAgreement.Agrees
+end
+
+test local_helpers_can_have_the_same_name_or_shadow_another_kind
+  a = "fn amount () effects(pure)\n  7\nend\nfn earlier () effects(pure)\n  amount\nend"
+  b = "fn amount () effects(pure)\n  9\nend"
+  assert_eq (_agrees a b "n = earlier + amount" 16) ModelAgreement.Agrees
+  assert_eq (_agrees a "const amount = 4" "n = earlier + amount" 11) ModelAgreement.Agrees
+  assert_eq (_agrees "const amount = 4" b "n = amount" 9) ModelAgreement.Agrees
+end
+
+test result_enum_names_resolve_where_the_function_was_declared
+  a = "enum Mode\n  A = 7\n  B = 8\nend\nfn mode () -> Mode effects(pure)\n  Mode.A\nend"
+  b = "enum Mode\n  A = 1\n  B = 2\nend"
+  body = "match mode\n    A => n = 9\n    B => n = 2\n  end"
+  assert_eq (_agrees a b body 9) ModelAgreement.Agrees
+  assert_eq (_agrees a b "n = mode + Mode.B" 9) ModelAgreement.Agrees
+end
+
+test a_followed_body_restores_the_callers_scope
+  a = "const LIMIT = 10\nfn previous () effects(state)\n  return LIMIT\nend"
+  assert_eq (_agrees a "const LIMIT = 5" "n = previous + LIMIT" 15) ModelAgreement.Agrees
+end
+
+test explicit_imports_select_the_exported_definition
+  a = "#@export LIMIT count\nconst LIMIT = 8\nconst HIDDEN = 17\nfn count () effects(pure)\n  HIDDEN\nend"
+  b = "#@alias lib 1\nconst LIMIT = 2\nfn count () effects(pure)\n  3\nend"
+  assert_eq (_agrees a b "n = lib.LIMIT + LIMIT + lib.count + count" 30) ModelAgreement.Agrees
+end
+
+fn _rejected (a:str, b:str, body:str) effects(io,state)
+  src = fmt "#@mod 1 left.ultra\n{a}\n#@mod 2 right.ultra\n{b}\n#@mod 3 main.ultra\n#@alias left 1\nreg n 0..10 0\ntx T () effects(read,state)\n  n = {body}\nend\n"
+  u:UltraEnv = ultra_new
+  ch:UltraChecker = checker_parse src.ptr src.len
+  return ch.status == -1 && (ultra_compile u src.ptr src.len) == 0
+end
+
+test a_model_cannot_choose_the_last_public_name_or_read_a_private_one
+  assert (_rejected "const K = 1" "const K = 2" "K")
+  assert (_rejected "const K = 1" "fn K () effects(pure)\n  2\nend" "K")
+  assert (_rejected "const _K = 1" "" "_K")
+  assert (_rejected "#@export OK\nconst OK = 2\nconst K = 1" "const K = 2" "left.K")
+end
+
+test all_integer_values_survive_lookup
+  a = "const N = -2\nconst LOW = -9223372036854775807\nfn small () effects(pure)\n  if LOW == -9223372036854775807 then 5 + N else 0 end\nend"
+  assert_eq (_agrees a "const N = 6\nconst LOW = 0" "n = small + N" 9) ModelAgreement.Agrees
+end

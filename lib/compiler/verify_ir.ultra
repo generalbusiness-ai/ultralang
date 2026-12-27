@@ -16,11 +16,12 @@
 //      no cross-kind corruption (`ptr T` / `bytes` / `vec` / `map` vs `f64`/`f32`, container handle
 //      builtin mismatch, or `f64`/`f32` used as memory pointer base)
 //   7. Effect invariants (reusing `__u_op_effects` / `__u_builtin_effects` from `compiler/ir`):
-//      post-pass operations, calls, `fn_ref` targets, and non-const-nonzero `div`/`mod` remain
-//      within the function's declared `fn_effects` bound.
+//      post-pass operations, calls and `fn_ref` targets remain within the function's declared
+//      `fn_effects` bound. A division has no effect itself: the test before it stops the program.
 
 use ./ir
 
+//@memory(grow u, borrow pass_p, borrow msg_p, stack 0)
 fn __uvir_fail (u:UltraEnv, pass_p:ptr u8, pass_l, fid, pc, op, msg_p:ptr u8, msg_l) -> i64 effects(read,write,alloc)
   eb:bytes = u.err_buf
   if eb == 0; return 0; end
@@ -64,7 +65,7 @@ fn __uvir_fail (u:UltraEnv, pass_p:ptr u8, pass_l, fid, pc, op, msg_p:ptr u8, ms
   end
   return 0
 
-//@memory(heap 0)
+//@memory(heap 0, stack 0)
 fn __uvir_valid_kind (k) -> i64 effects(pure)
   if k <= -1000; return 1; end
   if k >= 0 && k <= 23; return 1; end
@@ -91,7 +92,7 @@ fn __uvir_valid_kind (k) -> i64 effects(pure)
 //   5 = f64
 //   6 = f32
 //   7 = generic Vec<T> handle (may lower to UBytes* for Vec<u8>/Vec<i8> or UVec*/compact)
-//@memory(heap 0)
+//@memory(heap 0, stack 0)
 fn __uvir_kind_cat (k) -> i64 effects(pure)
   if k == 1; return 1; end
   if k == 2; return 2; end
@@ -102,7 +103,7 @@ fn __uvir_kind_cat (k) -> i64 effects(pure)
   if k == 22; return 6; end
   return 0
 
-//@memory(heap 0)
+//@memory(heap 0, stack 0)
 fn __uvir_builtin_recv_cat (bid) -> i64 effects(pure)
   if (bid >= 2 && bid <= 9) || bid == 70 || bid == 204 || bid == 206 || bid == 214
     return 1
@@ -118,14 +119,14 @@ fn __uvir_builtin_recv_cat (bid) -> i64 effects(pure)
   end
   return 0
 
-//@memory(heap 0)
+//@memory(heap 0, stack 0)
 fn __uvir_builtin_ret_cat (bid) -> i64 effects(pure)
   if bid == 1; return 1; end
   if bid == 10; return 2; end
   if bid == 20; return 3; end
   return 0
 
-//@memory(heap 0)
+//@memory(heap 0, stack 0)
 fn __uvir_cats_conflict (exp_cat, got_cat) -> i64 effects(pure)
   if exp_cat == 0 || got_cat == 0 || exp_cat == got_cat
     return 0
@@ -143,6 +144,7 @@ fn __uvir_cats_conflict (exp_cat, got_cat) -> i64 effects(pure)
   if exp_cat == 4 && ((got_cat >= 1 && got_cat <= 3) || got_cat == 7); return 1; end
   return 0
 
+//@memory(grow u, borrow pass_p, stack 4096)
 fn ultra_verify_ir_fn (u:UltraEnv, f, pass_p:ptr u8, pass_l) -> i64 effects(read,write,alloc)
   if u == 0; return 0; end
   nf = u.fn_count
@@ -225,7 +227,7 @@ fn ultra_verify_ir_fn (u:UltraEnv, f, pass_p:ptr u8, pass_l) -> i64 effects(read
       if dst < 0 || dst >= nl || a < 0 || a >= nl
         return __uvir_fail u pass_p pass_l f pc op "unary/mov slot out of bounds" 28
       end
-      def_cnt[dst] = def_cnt[dst] + 1
+      if op != 2 || dst != a; def_cnt[dst] = def_cnt[dst] + 1; end
     elif (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 37 || op == 39 || op == 41 || op == 53 || op == 56 || op == 57 || op == 62 || (op >= 65 && op <= 74) || (op >= 79 && op <= 88)
       if dst < 0 || dst >= nl || a < 0 || a >= nl || b < 0 || b >= nl
         return __uvir_fail u pass_p pass_l f pc op "binary/load slot out of bounds" 30
@@ -398,23 +400,6 @@ fn ultra_verify_ir_fn (u:UltraEnv, f, pass_p:ptr u8, pass_l) -> i64 effects(read
     allowed = feff[f] - 1
   end
 
-  // Track single-def function-wide constants + per-BB constants (for div/mod nonzero proof).
-  c_gen = array i64 nl_sz
-  c_val = array i64 nl_sz
-  sdef_c = array i64 nl_sz
-  sdef_v = array i64 nl_sz
-  pc = st
-  while pc < en
-    if cv[pc] == 1
-      cd = cv[pc + 1]
-      if def_cnt[cd] == 1
-        sdef_c[cd] = 1
-        sdef_v[cd] = cv[pc + 2]
-      end
-    end
-    pc += 4
-  end
-
   seen_def = array i64 nl_sz
   scat = array i64 nl_sz
   scat_gen = array i64 nl_sz
@@ -448,12 +433,11 @@ fn ultra_verify_ir_fn (u:UltraEnv, f, pass_p:ptr u8, pass_l) -> i64 effects(read
     end
     pc = st + (i << 2)
     op = cv[pc]
-    if op == 0
-      continue
-    end
     dst = cv[pc + 1]
     a = cv[pc + 2]
     b = cv[pc + 3]
+    // Passes write a copy of a slot to itself where they removed an operation.
+    if op == 0 || (op == 2 && dst == a); continue; end
 
     // 3a. Def-use checks for all read operands (+ strict use-before-def in entry block).
     if op == 2 || (op >= 23 && op <= 25) || op == 28 || op == 32 || op == 43 || op == 63 || op == 64 || (op >= 75 && op <= 78) || (op >= 89 && op <= 94)
@@ -579,17 +563,7 @@ fn ultra_verify_ir_fn (u:UltraEnv, f, pass_p:ptr u8, pass_l) -> i64 effects(read
 
     // 3d. Effect contract invariants (reusing __u_op_effects from compiler/ir).
     if check_eff != 0
-      if op == 6 || op == 7
-        is_nz = 0
-        if c_gen[b] == bb_gen && c_val[b] != 0
-          is_nz = 1
-        elif sdef_c[b] != 0 && sdef_v[b] != 0
-          is_nz = 1
-        end
-        if is_nz == 0 && (32 & allowed) != 32
-          return __uvir_fail u pass_p pass_l f pc op "effect invariant violated: div/mod requires trap" 48
-        end
-      elif op == 29
+      if op == 29
         if a < feff.len
           req = feff[a] - 1
           if req < 0 || (req & allowed) != req
@@ -616,59 +590,32 @@ fn ultra_verify_ir_fn (u:UltraEnv, f, pass_p:ptr u8, pass_l) -> i64 effects(read
       end
     end
 
-    // 3e. Update def/const/kind tracking for destination slot.
-    if op == 1
+    // 3e. Update def/kind tracking for destination slot.
+    if op == 2
       seen_def[dst] = 1
-      c_gen[dst] = bb_gen
-      c_val[dst] = a
-      scat[dst] = 0
-      scat_gen[dst] = bb_gen
-    elif op == 2
-      seen_def[dst] = 1
-      if c_gen[a] == bb_gen
-        c_gen[dst] = bb_gen
-        c_val[dst] = c_val[a]
-      else
-        c_gen[dst] = 0
-      end
       ca = if scat_gen[a] == (-1) || scat_gen[a] == bb_gen then scat[a] else 0 end
       scat[dst] = ca
       scat_gen[dst] = if def_cnt[dst] == 1 && ca != 0 then (-1) else bb_gen end
-    elif op == 23
-      seen_def[dst] = 1
-      if c_gen[a] == bb_gen
-        c_gen[dst] = bb_gen
-        c_val[dst] = 0 - c_val[a]
-      else
-        c_gen[dst] = 0
-      end
-      scat[dst] = 0
-      scat_gen[dst] = bb_gen
     elif op == 29
       seen_def[dst] = 1
-      c_gen[dst] = 0
       rc = if frk != 0 && a < frk.len then (__uvir_kind_cat frk[a]) else 0 end
       scat[dst] = rc
       scat_gen[dst] = if def_cnt[dst] == 1 && rc != 0 then (-1) else bb_gen end
     elif op == 45
       seen_def[dst] = 1
-      c_gen[dst] = 0
       rc = __uvir_builtin_ret_cat a
       scat[dst] = rc
       scat_gen[dst] = if def_cnt[dst] == 1 && rc != 0 then (-1) else bb_gen end
     elif (op >= 65 && op <= 68) || op == 75 || op == 76 || op == 78 || op == 94
       seen_def[dst] = 1
-      c_gen[dst] = 0
       scat[dst] = 5
       scat_gen[dst] = if def_cnt[dst] == 1 then (-1) else bb_gen end
     elif (op >= 79 && op <= 82) || op == 89 || op == 90 || op == 92 || op == 93
       seen_def[dst] = 1
-      c_gen[dst] = 0
       scat[dst] = 6
       scat_gen[dst] = if def_cnt[dst] == 1 then (-1) else bb_gen end
-    elif (op >= 3 && op <= 25) || op == 31 || (op >= 34 && op <= 37) || op == 39 || op == 41 || op == 43 || op == 46 || (op >= 48 && op <= 53) || op == 55 || op == 56 || op == 57 || (op >= 60 && op <= 64) || (op >= 69 && op <= 74) || op == 77 || (op >= 83 && op <= 88) || op == 91
+    elif op == 1 || (op >= 3 && op <= 25) || op == 31 || (op >= 34 && op <= 37) || op == 39 || op == 41 || op == 43 || op == 46 || (op >= 48 && op <= 53) || op == 55 || op == 56 || op == 57 || (op >= 60 && op <= 64) || (op >= 69 && op <= 74) || op == 77 || (op >= 83 && op <= 88) || op == 91
       seen_def[dst] = 1
-      c_gen[dst] = 0
       scat[dst] = 0
       scat_gen[dst] = bb_gen
     end
@@ -678,6 +625,7 @@ fn ultra_verify_ir_fn (u:UltraEnv, f, pass_p:ptr u8, pass_l) -> i64 effects(read
 
 // Verifies all functions in `u` after `pass_p[0..pass_l]`.
 // Returns 1 if valid; 0 on first structural invariant violation (diagnostic written to `u.err_buf`).
+//@memory(stack 0)
 fn ultra_verify_ir_pass (u:UltraEnv, pass_p:ptr u8, pass_l) -> i64 effects(read,write,alloc)
   if u == 0; return 0; end
   if u.code == 0 || u.fn_pc == 0 || u.fn_end_pc == 0 || u.fn_arity == 0 || u.fn_locals == 0
@@ -699,6 +647,7 @@ fn ultra_verify_ir_pass (u:UltraEnv, pass_p:ptr u8, pass_l) -> i64 effects(read,
   return 1
 
 // Verifies live functions in `u` (or all functions if `live_fn == 0`).
+//@memory(borrow live_fn, stack 0)
 fn ultra_verify_ir_live (u:UltraEnv, live_fn:vec, pass_p:ptr u8, pass_l) -> i64 effects(read,write,alloc)
   if live_fn == 0
     return ultra_verify_ir_pass u pass_p pass_l
@@ -719,15 +668,18 @@ fn ultra_verify_ir_live (u:UltraEnv, live_fn:vec, pass_p:ptr u8, pass_l) -> i64 
   end
   return 1
 
+//@memory(stack 0)
 fn ultra_verify_ir (u:UltraEnv) -> i64 effects(read,write,alloc)
   return ultra_verify_ir_pass u "ir" 2
 
 // Registers (or clears) the per-pass structural IR verifier callback on `u`.
+//@memory(mut u, stack 0)
 fn ultra_set_verify_ir (u:UltraEnv, enabled) -> i64 effects(read,write)
   if u == 0; return 0; end
   u.verify_ir_cb = if enabled != 0 then (fn_ref ultra_verify_ir_pass) else 0 end
   return 0
 
+//@memory(borrow u, stack 0)
 fn ultra_verify_ir_enabled (u:UltraEnv) -> i64 effects(read)
   if u == 0; return 0; end
   return if u.verify_ir_cb != 0 then 1 else 0 end

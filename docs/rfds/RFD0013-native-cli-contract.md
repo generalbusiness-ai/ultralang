@@ -99,6 +99,19 @@ EXPERIMENTAL compiler:accepted jit:not-run states:0 exhaustive:true
 It runs the shared native compiler and bounded checker. The result is not a claim
 of equivalent Rust interval typing, JIT verification, or native instruction
 verification. `exhaustive:false` remains false even if no violation is found.
+
+Ordinary verification and live admission share the same rule for
+`step_inv`. Every successful transaction must satisfy it, including a
+self-loop or a write to another register. A rejected guard creates no
+edge. This tightens the former behavior in [#193](https://github.com/leostera/ultralang/issues/193).
+A rule like `score != old(score)` now rejects a committed no-op. To allow
+it while forbidding decreases, write `score >= old(score)`.
+
+A model with a step invariant uses one search over the complete state and
+all transaction arguments. This can expose a state or parameter limit
+that independent property slices avoided. A truncated search cannot
+establish a proof. State-only models still use dependency slices.
+
 Genuine imported models and helpers are checked on the same full merged graph,
 with bidirectional original-line/parser declaration coverage. Rust's local-state
 override semantics and full parser/type/JIT equivalence remain separate gaps.
@@ -780,9 +793,13 @@ ultra live rollback state.uliv
 the same covered full merged graph used by ordinary verification; imported model
 violations fail BEFORE checkpoint writes. Only scalar-register schemas are
 accepted; tables, relations and queues are explicitly rejected rather than dropped.
-Swap checks register preservation/bounds and evaluates ALL new invariants on actual
-migrated current values with the existing checker evaluator. Incomplete helper
-evaluation rejects. Only then does `live_swap` commit the in-memory snapshot.
+Swap checks register preservation and bounds. Init and swap explore the complete
+scalar tuple from the actual starting values, including any migrated values.
+Each successful transaction must satisfy the step invariants even if it leaves
+the tuple unchanged. Any counterexample, incomplete exploration, failed helper
+evaluation or invalid start rejects the operation before publication. See
+[the resumption argument](../../formal/papers/02-live-updates.md) for the limits
+of this stronger admission check.
 
 Init is create-new 0644, inspect is read-only, and swap/rollback persist the changed
 ULIV through the existing cooperative single-writer `file_write` contract. That

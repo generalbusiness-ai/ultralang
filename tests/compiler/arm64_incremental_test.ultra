@@ -1,0 +1,139 @@
+use compiler/arm64_incremental
+
+fn _fresh_arm64 (src:bytes) -> UltraEnv effects(read,write,alloc,trap)
+  u = ultra_new
+  if !(ultra_compile u (bytes_as_ptr src) src.len); return 0; end
+  return u
+end
+
+fn _same_arm64 (src:bytes, cache:UltraArm64Cache, lanes) effects(read,write,alloc,io,state,trap)
+  cold = _fresh_arm64 src
+  warm = _fresh_arm64 src
+  if cold == 0 || warm == 0; return 0; end
+  expect = ultra_emit_native_arm64 cold
+  result = ultra_emit_arm64_incremental warm cache lanes
+  if result == 0 || expect == 0 || result.len != expect.len; return 0; end
+  for f in 0..cold.fn_count
+    if (ultra_fn_frame_bytes warm f) != (ultra_fn_frame_bytes cold f); return 0; end
+  end
+  return mem_eq (bytes_as_ptr result) (bytes_as_ptr expect) result.len
+end
+
+test arm64_incremental_reuses_unresolved_code
+  cache = ultra_arm64_fork 0
+  src = fmt "fn add (x) effects(pure); return x + 1; end\nfn main () effects(pure); return add 41; end\n"
+  assert (_same_arm64 src cache 1)
+  assert cache.lowered > 0
+  assert_eq cache.reused 0
+  n = cache.lowered
+  assert (_same_arm64 src cache 1)
+  assert_eq cache.reused n
+  assert_eq cache.lowered 0
+end
+
+fn _many_arm64 (first, tag:str) -> bytes effects(alloc)
+  src = bytes_new 300000
+  for i in 0..224
+    bias = if i == 0 then first else i end
+    bytes_push src (fmt "fn row{i} (x) effects(io)\n  if x == 0; println \"{tag}{i}\"; end\n  return x + {bias}\nend\n")
+  end
+  bytes_push src "fn main () effects(io)\n  x = arg_count\n"
+  for i in 0..224
+    bytes_push src (fmt "  x = row{i} x\n")
+  end
+  bytes_push src "  return x & 255\nend\n"
+  while src.len < 262144; bytes_push src "// immutable source capsule\n"; end
+  return src
+end
+
+test arm64_incremental_relinks_across_lanes_and_isolates_forks
+  src = _many_arm64 27 "entry"
+  base = ultra_arm64_fork 0
+  assert (_same_arm64 src base 4)
+  assert base.lowered > 224
+  // One instruction grows into a sequence. All following function entry
+  // points move, as do cached string references and the caller's branches.
+  edited = _many_arm64 123456789 "entry"
+  fork = ultra_arm64_fork base
+  assert (_same_arm64 edited fork 2)
+  assert fork.reused >= 220
+  assert fork.lowered >= 2
+  assert_eq (fork.reused + fork.lowered) base.lowered
+  assert (_same_arm64 edited fork 1)
+  assert_eq fork.lowered 0
+  // A different data layout invalidates the whole packet set.
+  assert (_same_arm64 (_many_arm64 27 "different") fork 4)
+  assert_eq fork.reused 0
+  // A source-only change still needs a fresh signed source capsule.
+  bytes_push src "// new comment\n"
+  assert (_same_arm64 src base 1)
+  assert_eq base.lowered 0
+end
+
+fn _arm64_chain (literal) -> bytes effects(alloc)
+  src = bytes_new 512
+  bytes_push src (fmt "fn leaf (x) effects(io); if x == 0; println \"zero\"; end; return x + {literal}; end\n")
+  bytes_push src "fn inner (x) effects(io); return (leaf x) * 2; end\n"
+  bytes_push src "fn outer (x) effects(io); return (inner x) + 3; end\n"
+  bytes_push src "fn independent (x) effects(io); if x == 1; println \"one\"; end; return x + 1; end\n"
+  bytes_push src "fn main () effects(io); return (independent arg_count) + (outer arg_count); end\n"
+  return src
+end
+
+test arm64_incremental_invalidates_callers_and_owns_compilation_inputs
+  src = _arm64_chain 51
+  u = _fresh_arm64 src
+  cache = alloc UltraArm64Cache
+  first = ultra_emit_arm64_incremental u cache 1
+  assert first != 0
+  assert_eq cache.lowered 5
+  // Overwriting caller buffers must not damage immutable snapshot storage.
+  bytes_clear src
+  bytes_clear first
+  ir:vec = u.code
+  for i in 0..ir.len; ir[i] = -1; end
+  assert (_same_arm64 (_arm64_chain 51) cache 1)
+  assert_eq cache.reused 5
+  assert (_same_arm64 (_arm64_chain 52) cache 1)
+  assert_eq cache.reused 1
+  assert_eq cache.lowered 4
+end
+
+fn _reject_arm64_range (u:UltraEnv, pass_p:ptr u8, pass_l) effects(read)
+  return u != 0 && (pass_l != 5 || pass_p[0..5] != "range")
+end
+
+test arm64_incremental_preserves_cache_on_failure_and_skips_checked_emission
+  src = _arm64_chain 41
+  cache = alloc UltraArm64Cache
+  assert (_same_arm64 src cache 1)
+  before = cache.lowered
+  failing = _fresh_arm64 (_arm64_chain 87)
+  failing.verify_ir_cb = fn_ref _reject_arm64_range
+  assert (ultra_emit_arm64_incremental failing cache 1) == 0
+  assert_eq cache.lowered before
+  assert (_same_arm64 src cache 1)
+  assert_eq cache.reused before
+  checked = _fresh_arm64 src
+  ultra_set_verify_opt checked 1
+  assert (ultra_emit_arm64_incremental checked cache 1) != 0
+  assert_eq cache.reused 0
+  assert_eq cache.lowered before
+end
+
+test arm64_incremental_keys_packets_by_declared_types_even_when_the_abi_matches
+  cache = ultra_arm64_fork 0
+  main_text = "fn main () effects(pure)\n  return leaf 11\nend\n"
+  a = fmt "fn leaf (x:i64) -> i64 effects(pure)\n  return x\nend\n{main_text}"
+  b = fmt "fn leaf (x:u64) -> i64 effects(pure)\n  return x\nend\n{main_text}"
+  c = fmt "fn leaf (x:u64) -> u64 effects(pure)\n  return x\nend\n{main_text}"
+  assert (_same_arm64 a cache 1)
+  assert (_same_arm64 a cache 1)
+  assert cache.reused > 0
+  assert (_same_arm64 b cache 1)
+  assert_eq cache.reused 0
+  assert (_same_arm64 c cache 1)
+  assert_eq cache.reused 0
+  assert (_same_arm64 c cache 1)
+  assert cache.reused > 0
+end

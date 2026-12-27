@@ -78,18 +78,48 @@ def verify (states : List S) (actions : List A) : Bool :=
     | none => true
     | some t => decide (t ∈ states) && decide (m.edge s t)
 
+/-- Every enumerated commit has an edge obligation, including one whose
+target has already been visited. A rejected guard has no such obligation. -/
+theorem verify_iff {states : List S} {actions : List A} :
+    m.verify states actions = true ↔
+    ∀ s ∈ states, m.invariant s ∧
+      ∀ a ∈ actions, ∀ t, m.step s a = some t → t ∈ states ∧ m.edge s t := by
+  simp only [verify, List.all_eq_true, Bool.and_eq_true, decide_eq_true_eq]
+  constructor
+  · intro h s hs
+    refine ⟨(h s hs).1, ?_⟩
+    intro a ha t commit
+    simpa [commit] using (h s hs).2 a ha
+  · intro h s hs
+    refine ⟨(h s hs).1, ?_⟩
+    intro a ha
+    cases commit : m.step s a with
+    | none => rfl
+    | some t => simpa using (h s hs).2 a ha t commit
+
+/-- Issue #193. A strict progress rule fails both on a self-loop (observe is
+the identity) and on a transaction writing only unobserved fields. -/
+theorem reject_unchanged {V : Type} (observe : S → V)
+    (strict : ∀ s t, m.edge s t → observe s ≠ observe t)
+    {states : List S} {actions : List A} {s t : S} {a : A}
+    (member : s ∈ states) (listed : a ∈ actions)
+    (commit : m.step s a = some t) (same : observe s = observe t) :
+    m.verify states actions = false := by
+  cases passed : m.verify states actions with
+  | false => rfl
+  | true =>
+    have checked := ((m.verify_iff.mp passed) s member).2 a listed t commit
+    exact False.elim (strict s t checked.2 same)
+
 /-- A success becomes a usable proof only after accounting for every
 action that can commit, including every in-range transaction parameter. -/
 theorem verified {states : List S} {actions : List A}
     (covers : ∀ s, s ∈ states → ∀ a t, m.step s a = some t → a ∈ actions)
     (ok : m.verify states actions = true) :
     m.Closed (· ∈ states) := by
-  unfold verify at ok
-  simp only [List.all_eq_true, Bool.and_eq_true, decide_eq_true_eq] at ok
-  refine ⟨fun s hs => (ok s hs).1, ?_⟩
-  intro s hs a t h
-  have checked := (ok s hs).2 a (covers s hs a t h)
-  simpa [h] using checked
+  have checked := m.verify_iff.mp ok
+  exact ⟨fun s hs => (checked s hs).1,
+    fun s hs a t h => (checked s hs).2 a (covers s hs a t h) t h⟩
 
 end Finite
 end Machine

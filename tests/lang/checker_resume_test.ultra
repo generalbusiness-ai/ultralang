@@ -1,0 +1,152 @@
+// A migrated checkpoint can be valid in isolation and unsafe on its next call.
+use std/checker
+use std/live
+
+fn _resume_model (body:str) -> UltraChecker effects(alloc,trap)
+  source = fmt "reg score 0..10 0\n{body}\n"
+  return checker_parse source.ptr source.len
+end
+
+fn _resume_at (m:UltraChecker, score, bound) -> CheckerVerdict effects(io)
+  start = vec_new
+  vec_push start score
+  result = checker_verify_from m start bound
+  assert_eq start[0] score
+  return result
+end
+
+test checkpoint_safety_depends_on_the_actual_start
+  m = _resume_model "tx STEP () effects(state)\n  guard score == 7\n  score = 8\nend\ninv within score <= 7"
+  assert_eq (checker_verify m 4096) CheckerVerdict.Verified
+  assert_eq (_resume_at m 7 4096) CheckerVerdict.Counterexample
+  assert_eq m.viol_buf "within"
+  assert_eq m.trace_buf "init -> STEP"
+  assert_eq (_resume_at m 8 4096) CheckerVerdict.Counterexample
+  assert_eq m.trace_buf "init"
+  assert_eq (_resume_at m 6 4096) CheckerVerdict.Verified
+  assert_eq (checker_verify m 4096) CheckerVerdict.Verified
+  assert_eq (vec_get m.reg_init 0) 0
+end
+
+test checkpoint_safety_checks_deep_edges_and_committed_self_loops
+  m = _resume_model "tx STEP () effects(state)\n  guard score >= 7 && score <= 8\n  score += 1\nend\nstep_inv stop score <= 8"
+  assert_eq (_resume_at m 7 1) CheckerVerdict.Incomplete
+  assert_eq (checker_exhaustive m) 0
+  assert_eq (_resume_at m 7 4096) CheckerVerdict.Counterexample
+  assert_eq m.viol_buf "stop"
+  assert_eq m.trace_buf "init -> STEP -> STEP"
+  same = _resume_model "tx HOLD () effects(state)\n  guard score == 7\n  score = 7\nend\nstep_inv changed score != old(score)"
+  assert_eq (_resume_at same 6 4096) CheckerVerdict.Verified
+  assert_eq (_resume_at same 7 4096) CheckerVerdict.Counterexample
+  assert_eq same.viol_buf "changed"
+end
+
+test checkpoint_safety_requires_complete_action_coverage
+  m = _resume_model "tx STEP (x:0..9) effects(state)\n  guard score == 7\n  score = x\nend\ninv within score <= 8"
+  assert_eq (_resume_at m 7 4096) CheckerVerdict.Incomplete
+  assert_eq (checker_exhaustive m) 0
+  checker_set_param_domain m 10
+  assert_eq (_resume_at m 7 4096) CheckerVerdict.Counterexample
+  assert_eq m.trace_buf "init -> STEP(9)"
+  assert_eq (_resume_at m 6 4096) CheckerVerdict.Verified
+end
+
+test checkpoint_safety_rejects_a_malformed_start_and_preserves_the_schema
+  m = _resume_model "inv within score <= 7"
+  assert_eq (_resume_at m 0 0) CheckerVerdict.Incomplete
+  assert_eq (checker_verify_from m (vec_new) 4096) CheckerVerdict.Invalid
+  assert_eq (checker_exhaustive m) 0
+  assert_eq (_resume_at m 11 4096) CheckerVerdict.Invalid
+  assert_eq (_resume_at m 6 4096) CheckerVerdict.Verified
+  assert_eq (checker_exhaustive m) 1
+  assert_eq (vec_get m.reg_init 0) 0
+end
+
+test checkpoint_installs_the_explored_tuple_after_reordering
+  host = live_new "old" 3
+  assert_eq (live_add_reg host "score" 5 0 10 7) 0
+  schema = live_schema_new
+  assert_eq (live_schema_add_reg schema "bonus" 5 0 5 3) 0
+  assert_eq (live_schema_add_reg schema "score" 5 0 9 0) 1
+  start = live_migrated_values host schema 0
+  assert_eq start[0] 3
+  assert_eq start[1] 7
+  assert_eq host.epoch 0
+  assert_eq (live_swap host schema "next" 4 1) 1
+  assert_eq (vec_get host.reg_val 0) start[0]
+  assert_eq (vec_get host.reg_val 1) start[1]
+end
+
+test declared_start_checks_every_commit_before_deduplication
+  hold = _resume_model "tx HOLD () effects(state)\n  score = 0\nend\nstep_inv changed score != old(score)"
+  assert_eq (checker_verify hold 4096) CheckerVerdict.Counterexample
+  assert_eq hold.viol_buf "changed"
+  assert_eq hold.trace_buf "init -> HOLD"
+  // A commit to another register alone also violates strict progress.
+  other = _resume_model "reg flag 0..1 0\ntx FLIP () effects(state)\n  flag = 1\nend\nstep_inv changed score != old(score)"
+  assert_eq (checker_verify other 4096) CheckerVerdict.Counterexample
+  assert_eq other.viol_buf "changed"
+  assert_eq other.trace_buf "init -> FLIP"
+  // A rejected guard never commits. A weak inequality permits a no-op.
+  rejected = _resume_model "tx HOLD () effects(state)\n  guard score > 0\n  score = 0\nend\nstep_inv changed score != old(score)"
+  assert_eq (checker_verify rejected 4096) CheckerVerdict.Verified
+  allowed = _resume_model "tx HOLD () effects(state)\n  score = 0\nend\nstep_inv steady score >= old(score)"
+  assert_eq (checker_verify allowed 4096) CheckerVerdict.Verified
+end
+
+test checkpoint_deadlock_requires_all_possible_commits
+  m = _resume_model "inv no_deadlock\ntx GO (x:0..9) effects(state)\n  guard x == 9\n  score = 1\nend"
+  checker_set_param_domain m 6
+  assert_eq (checker_verify m 4096) CheckerVerdict.Incomplete
+  assert_eq m.viol_buf.len 0
+  assert_eq (_resume_at m 7 4096) CheckerVerdict.Incomplete
+  assert_eq m.trace_buf.len 0
+  checker_set_param_domain m 10
+  assert_eq (_resume_at m 7 4096) CheckerVerdict.Verified
+  // A witnessed bad commit needs no search of the remaining arguments.
+  bad = _resume_model "inv no_deadlock\ninv zero score == 0\ntx GO (x:0..9) effects(state)\n  guard x == 0\n  score = 1\nend"
+  checker_set_param_domain bad 6
+  assert_eq (_resume_at bad 0 4096) CheckerVerdict.Counterexample
+  assert_eq bad.viol_buf "zero"
+  closed = _resume_model "inv no_deadlock\ntx GO () effects(state)\n  guard score == 9\n  score = 1\nend"
+  assert_eq (_resume_at closed 7 4096) CheckerVerdict.Counterexample
+  assert_eq closed.viol_buf "deadlock"
+end
+
+test incomplete_evaluation_does_not_invalidate_a_parsed_model
+  m = _resume_model "fn huge () -> i64\n  a = fill 100000 1\n  s = sum a\n  min s 10\nend\ninv ok expr score != 10\ntx SET ()\n  guard score == 0\n  x = call huge\n  score = x\nend"
+  assert_eq (_resume_at m 0 4096) CheckerVerdict.Incomplete
+  assert_eq (checker_ok m) (-1)
+  assert_eq (_resume_at m 0 4096) CheckerVerdict.Incomplete
+  assert_eq (_resume_at m 1 4096) CheckerVerdict.Verified
+  assert_eq m.err_buf.len 0
+  broken = _resume_model "reg score 0..1 0"
+  assert_eq (checker_verify broken 4096) CheckerVerdict.Invalid
+  assert_eq (checker_verify broken 4096) CheckerVerdict.Invalid
+end
+
+test search_capacity_cannot_make_a_queue_full
+  src = fmt "state Q\nqueue q cap 20\nreg n 0..8 0\nstep_inv room (q_full q) == 0\ntx PUSH ()\n  guard n < 8\n  q_push q 1\n  n += 1\nend\n"
+  m = checker_parse src.ptr src.len
+  checker_set_max_cap m 8
+  assert_eq (checker_verify m 4096) CheckerVerdict.Incomplete
+  assert_eq m.viol_buf.len 0
+  checker_set_max_cap m 20
+  assert_eq (checker_verify m 4096) CheckerVerdict.Verified
+end
+
+fn _bounded_insert (decl:str, op:str) effects(io)
+  src = fmt "state Size\n{decl}\nreg n 0..3 0\nreg ok 0..1 1\nstep_inv fits ok == 1\ntx ADD ()\n  guard n < 3\n  result = {op}\n  ok = result\n  n += 1\nend\n"
+  m = checker_parse src.ptr src.len
+  checker_set_max_cap m 2
+  assert_eq (checker_verify m 4096) CheckerVerdict.Incomplete
+  assert_eq m.viol_buf.len 0
+  checker_set_max_cap m 3
+  assert_eq (checker_verify m 4096) CheckerVerdict.Verified
+end
+
+test insertion_never_returns_a_search_limit_to_the_program
+  _bounded_insert "tbl items cap 3 cols 1" "tbl_put items n 1"
+  _bounded_insert "rel items cap 3 arity 2" "rel_add items n 1"
+  _bounded_insert "queue items cap 3" "q_push items n"
+end

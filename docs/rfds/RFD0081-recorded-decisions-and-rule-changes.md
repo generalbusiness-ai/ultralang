@@ -1,4 +1,4 @@
-# RFD0075 - Recorded decisions and safe rule changes
+# RFD0081 - Recorded decisions and safe rule changes
 
 - Feature Name — `chain`
 - Status — Draft, with a working library in [`lib/chain`](../../lib/chain/)
@@ -6,7 +6,7 @@
 - Extends — RFD0001 (live modification and replay), RFD0025 (effects)
 - Works beside — RFD0019 (actors), [RFD0072](RFD0072-executable-semantics.md)
   (executable semantics)
-- Used by — [RFD0076](RFD0076-search-from-any-state.md) (search),
+- Used by — [RFD0082](RFD0082-search-from-any-state.md) (search),
   [RFD0079](RFD0079-recorded-rules-for-avatar-actions.md) (actions in an avatar world)
 
 ## Summary
@@ -26,7 +26,7 @@ rule is replaced, the current rule has to approve the change, and the new rule i
 tried on the state that it would take over.
 
 A second library, `study`, uses the same rules to search for future requests that would
-cause a problem. [RFD0076](RFD0076-search-from-any-state.md) describes it. When these
+cause a problem. [RFD0082](RFD0082-search-from-any-state.md) describes it. When these
 are combined, it becomes possible for people, agents and machines to change the rules of
 a shared system while it is in use. We believe this provides useful robustness to
 agentic apps.
@@ -123,7 +123,7 @@ decisions as one function, and then to use that same function for four purposes:
 | **Search** | Runs the rule on many possible future requests, starting from any state, and reports the shortest sequence that breaks a condition you care about. | `ultra check` |
 
 A program can use any one of these without the others. This RFD covers the first three
-parts, and [RFD0076](RFD0076-search-from-any-state.md) covers search.
+parts, and [RFD0082](RFD0082-search-from-any-state.md) covers search.
 
 A few terms appear throughout. Each piece of shared state has one **owner**, which is
 the only part of the program that can accept requests to change it. In the library, an
@@ -627,7 +627,7 @@ been checked, or search again from that state before it commits.
 This library applies the same condition to programs whose decisions are ordinary
 functions. A search starts from the state that the program is in. When it finishes, the
 states that it reached are such a set, and the program can look up a later state in it.
-[RFD0076](RFD0076-search-from-any-state.md#what-a-finished-search-proves) describes
+[RFD0082](RFD0082-search-from-any-state.md#what-a-finished-search-proves) describes
 this.
 
 The library also covers three things that are outside the model in RFD0072:

@@ -1,4 +1,4 @@
-# RFD0077 - Avatars as the interface for people and agents
+# RFD0083 - Avatars as the interface for people and agents
 
 - Feature Name — `avatar`
 - Status — Draft, with a working library in [`lib/avatar`](../../lib/avatar/)

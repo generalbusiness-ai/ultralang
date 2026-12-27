@@ -4,20 +4,20 @@
 - Status — Experiment in [the press](../../examples/press/),
   [the lookout](../../examples/lookout/) and [the rulebook](../../examples/rulebook/)
 - Start Date — 2026-12-27
-- Builds on — [RFD0075](RFD0075-recorded-decisions-and-rule-changes.md) (recorded decisions),
-  [RFD0076](RFD0076-search-from-any-state.md) (search),
-  [RFD0077](RFD0077-avatars-as-the-interface.md) (avatars),
+- Builds on — [RFD0081](RFD0081-recorded-decisions-and-rule-changes.md) (recorded decisions),
+  [RFD0082](RFD0082-search-from-any-state.md) (search),
+  [RFD0083](RFD0083-avatars-as-the-interface.md) (avatars),
   [RFD0078](RFD0078-inheritance-for-actor-behavior.md) (inheritance)
 
 ## Summary
 
-In an avatar world (RFD0077), an object checks who is asking and then decides what to
+In an avatar world (RFD0083), an object checks who is asking and then decides what to
 do. That is enough for most actions. Some decisions matter for longer. A client that has
 lost the reply needs to know whether its request was carried out, and a person who was
 promised something needs that promise to survive a change to the object's rules.
 
 This RFD proposes that an object makes such decisions with a rule from the `chain`
-library (RFD0075), which records each accepted request and gives the caller a receipt.
+library (RFD0081), which records each accepted request and gives the caller a receipt.
 The avatar library continues to decide which actions are visible, and most objects need
 no rule. A press can change its policy while an approval is outstanding. A visitor can
 safely repeat a request to the keeper of wolves. Two members can edit one wolf model
@@ -25,7 +25,7 @@ without losing each other's work.
 
 ## The problem
 
-RFD0077 leaves three questions open:
+RFD0083 leaves three questions open:
 
 - **Did my request take effect?** Scout asks the keeper to let four ticks pass, and the
   connection drops before the reply arrives. If Scout asks again and the first request
@@ -111,7 +111,7 @@ therefore compare the two directly.
 
 Suppose that somebody finds it tedious to ask for a new approval after every correction,
 and proposes that an approval should survive an edit by the same author. The search from
-RFD0076 looks for a sequence of requests that prints something nobody approved. Starting
+RFD0082 looks for a sequence of requests that prints something nobody approved. Starting
 from an empty press, it finds four steps:
 
 ```text

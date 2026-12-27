@@ -83,7 +83,7 @@ fn web_frame (ren:ptr u32, raw:ptr u8, animated) effects(alloc,state,trap)
   $after
   web_after_frame animated
   return samples
-fn web_present (src:ptr u32, dst:ptr u32, reduced) effects(alloc,state,trap)
+fn web_present (src:ptr u32, dst:ptr u32, reduced) -> ptr u32 effects(alloc,state,trap)
   reg_set fx_reduced reduced
   art_draw src dst
   return dst

@@ -1,0 +1,197 @@
+use compiler/ir
+use compiler/jobs
+use compiler/verify_ir
+
+test rollback_restores_the_parameter_and_return_types_together
+  u = ultra_new
+  a = "fn f (x:i64) -> i64 effects(pure)\n  x\nend\n"
+  b = "fn f (x:bytes) -> bytes effects(pure)\n  x\nend\n"
+  assert (ultra_compile u a.ptr a.len)
+  ultra_record_frame_bytes u 0 16
+  assert (ultra_swap u b.ptr b.len)
+  assert_eq (ultra_fn_frame_bytes u 0) (-1)
+  assert_eq (vec_get u.fn_param_kind (vec_get u.fn_param_off 0)) 1
+  assert_eq (vec_get u.fn_ret_kind 0) 1
+  ultra_record_frame_bytes u 0 96
+  assert (ultra_rollback u)
+  assert_eq (vec_get u.fn_ret_kind 0) 0
+  assert_eq (vec_get u.fn_param_kind (vec_get u.fn_param_off 0)) 0
+  assert_eq (ultra_fn_frame_bytes u 0) 16
+  assert_eq (ultra_call1 u "f" 1 47) 47
+end
+
+test reordered_functions_keep_their_own_parameter_spans
+  u = ultra_new
+  a = "fn pad (x, y) effects(pure)\n  x + y\nend\nfn f (x:bytes) effects(read)\n  x.len\nend\n"
+  b = "fn f (x:i64) effects(pure)\n  x\nend\n"
+  assert (ultra_compile u a.ptr a.len)
+  offsets = u.fn_param_off
+  kinds = u.fn_param_kind
+  aliasing = u.fn_tbaa_unsafe
+  assert (ultra_swap u b.ptr b.len)
+  assert_eq (ultra_fn_count u) 1
+  assert (ultra_rollback u)
+  assert_eq (ultra_fn_count u) 2
+  assert_eq u.fn_param_off offsets
+  assert_eq u.fn_param_kind kinds
+  assert_eq u.fn_tbaa_unsafe aliasing
+  f = map_get_i64 u.fn_map "f" 1 (-1)
+  assert_eq f 1
+  assert_eq (vec_get u.fn_param_off f) 2
+  assert_eq (vec_get u.fn_param_kind 2) 1
+  x = fmt "hello"
+  assert_eq (ultra_call1 u "f" 1 ptr_to_i64(x)) 5
+end
+
+test successful_full_compile_replaces_the_previous_swap_history
+  a = "fn f () effects(pure)\n  1\nend\n"
+  b = "fn f () effects(pure)\n  2\nend\n"
+  c = "fn f () effects(pure)\n  3\nend\n"
+  bad = "fn broken (\n"
+  u = ultra_new
+  assert (ultra_compile u a.ptr a.len)
+  assert (ultra_swap u b.ptr b.len)
+  assert_eq (ultra_compile u bad.ptr bad.len) 0
+  assert (ultra_rollback u)
+  assert_eq (ultra_call0 u "f" 1) 1
+  assert (ultra_swap u b.ptr b.len)
+  assert (ultra_compile u c.ptr c.len)
+  epoch = ultra_epoch u
+  assert_eq (ultra_rollback u) 0
+  assert_eq (ultra_epoch u) epoch
+  assert_eq (ultra_call0 u "f" 1) 3
+end
+
+fn _reject_any_pass (u:UltraEnv, pass:ptr u8, n) effects(alloc)
+  bytes_push u.err_buf pass n
+  return 0
+end
+
+fn _reject_final_pass (u:UltraEnv, pass:ptr u8, n) effects(alloc)
+  if pass[0..n] == "tce"; return _reject_any_pass u pass n; end
+  return 1
+end
+
+fn _accept_pass (_u:UltraEnv, _pass:ptr u8, _n) effects(pure)
+  return 1
+end
+
+test rejected_ir_preserves_active_code_registers_and_rollback_target
+  a = "reg count 0..10 1\nfn f () effects(pure)\n  1\nend\n"
+  b = "reg count 0..10 2\nfn f () effects(pure)\n  2\nend\n"
+  c = "reg leaked 0..8 7\nfn f () effects(pure)\n  3\nend\n"
+  u = ultra_new
+  assert (ultra_compile u a.ptr a.len)
+  ultra_reg_set u "count" 5 6
+  u.verify_ir_cb = fn_ref _accept_pass
+  assert (ultra_swap u b.ptr b.len)
+  assert_eq (ultra_reg_get u "count" 5) 6
+  before = ultra_hash u
+  u.verify_ir_cb = fn_ref _reject_any_pass
+  assert_eq (ultra_swap u c.ptr c.len) 0
+  assert_eq u.err_buf "lower"
+  u.verify_ir_cb = fn_ref _reject_final_pass
+  assert_eq (ultra_swap u c.ptr c.len) 0
+  assert_eq u.err_buf "tce"
+  assert_eq (ultra_epoch u) 2
+  assert_eq (ultra_hash u) before
+  assert_eq (ultra_call0 u "f" 1) 2
+  assert_eq (ultra_reg_get u "leaked" 6) 0
+  assert_eq (ultra_reg_get u "count" 5) 6
+  assert (ultra_rollback u)
+  assert_eq (ultra_call0 u "f" 1) 1
+  u.verify_ir_cb = fn_ref _accept_pass
+  assert (ultra_swap u c.ptr c.len)
+  assert_eq (ultra_reg_get u "leaked" 6) 7
+  assert (ultra_rollback u)
+  assert_eq (ultra_reg_get u "count" 5) 6
+end
+
+test failed_reclaim_preserves_an_earlier_checkpoint
+  u = ultra_new
+  a = "fn f () effects(pure)\n  1\nend\n"
+  b = "fn f () effects(pure)\n  2\nend\n"
+  c = "reg leaked 0..8 7\n@reclaim\nfn f () -> bytes effects(alloc)\n  return bytes_new 32\nend\n"
+  assert (ultra_compile u a.ptr a.len)
+  assert (ultra_swap u b.ptr b.len)
+  assert_eq (ultra_swap u c.ptr c.len) 0
+  assert ((mem_find u.err_buf "returns local heap allocation") >= 0)
+  assert_eq (ultra_call0 u "f" 1) 2
+  assert_eq (ultra_reg_get u "leaked" 6) 0
+  assert (ultra_rollback u)
+  assert_eq (ultra_call0 u "f" 1) 1
+end
+
+test rejected_full_compile_keeps_live_history_in_both_drivers
+  u = ultra_new
+  a = "fn f () effects(pure)\n  1\nend\n"
+  b = "fn f () effects(pure)\n  2\nend\n"
+  c = "reg leaked 0..8 7\nfn f () effects(pure)\n  3\nend\n"
+  assert (ultra_compile u a.ptr a.len)
+  assert (ultra_swap u b.ptr b.len)
+  u.verify_ir_cb = fn_ref _reject_final_pass
+  assert_eq (ultra_compile u c.ptr c.len) 0
+  assert_eq u.err_buf "tce"
+  assert_eq (ultra_call0 u "f" 1) 2
+  large = bytes_new 140000
+  bytes_push large c
+  while large.len < 131072; bytes_push large "// padding to exercise the jobs driver\n"; end
+  assert_eq (ultra_compile_owned_jobs u large) 0
+  assert_eq u.err_buf "tce"
+  assert_eq (ultra_call0 u "f" 1) 2
+  assert_eq (ultra_reg_get u "leaked" 6) 0
+  assert (ultra_rollback u)
+  assert_eq (ultra_call0 u "f" 1) 1
+end
+
+test swaps_enforce_the_configured_pointer_mode_per_attempt
+  a = "fn f (b:bytes) effects(read)\n  b[0]\nend\n"
+  b = "fn f (b:bytes) effects(read)\n  bytes_get b 0\nend\n"
+  u = ultra_new
+  ultra_set_deny_legacy_ptrs u 1
+  assert (ultra_compile u a.ptr a.len)
+  assert_eq (ultra_compile u b.ptr b.len) 0
+  assert_eq (ultra_legacy_ptr_count u) 1
+  assert_eq (ultra_swap u b.ptr b.len) 0
+  assert_eq (ultra_legacy_ptr_count u) 1
+  assert ((mem_find u.err_buf "deny-legacy-ptrs: 1") >= 0)
+  assert_eq (ultra_epoch u) 1
+  assert_eq (ultra_rollback u) 0
+  assert (ultra_swap u a.ptr a.len)
+  assert_eq (ultra_legacy_ptr_count u) 0
+  assert_eq (ultra_epoch u) 2
+  ultra_set_deny_legacy_ptrs u 0
+  assert (ultra_swap u b.ptr b.len)
+  assert_eq (ultra_legacy_ptr_count u) 0
+  assert_eq (ultra_epoch u) 3
+end
+
+test rejected_swap_retains_observed_state_until_the_next_validated_edit
+  source = "reg n 0..9 0\nreg ok 0..1 0\ntx INC () effects(state)\n  n += 1\n"
+  rejected = "reg new_field 0..9 7\nreg ok 0..1 0\nreg n 0..9 6\n"
+  accepted = "reg new_field 0..9 2\nreg ok 0..1 0\nreg n 0..9 6\n"
+  u = ultra_new
+  assert (ultra_compile_observed u source.ptr source.len "ok" 2)
+  assert (ultra_call0 u "INC" 3)
+  assert_eq (ultra_reg_get u "ok" 2) 1
+  u.verify_ir_cb = fn_ref _reject_final_pass
+  assert_eq (ultra_swap u rejected.ptr rejected.len) 0
+  assert_eq u.err_buf "tce"
+  assert_eq (ultra_epoch u) 1
+  assert_eq (ultra_reg_get u "ok" 2) 1
+  assert_eq (ultra_reg_get u "n" 1) 1
+  assert_eq (ultra_reg_get u "new_field" 9) 0
+  assert (ultra_verify_ir_pass u "after" 5)
+  ultra_set_verify_ir u 1
+  assert (ultra_swap u accepted.ptr accepted.len)
+  assert_eq (ultra_epoch u) 2
+  assert_eq (ultra_reg_get u "ok" 2) 0
+  assert_eq (ultra_reg_get u "new_field" 9) 2
+  assert_eq (ultra_reg_get u "n" 1) 1
+  assert (ultra_rollback u)
+  assert_eq (ultra_epoch u) 3
+  assert (ultra_verify_ir_pass u "restored" 8)
+  assert (ultra_call0 u "INC" 3)
+  assert_eq (ultra_reg_get u "n" 1) 2
+  assert_eq (ultra_reg_get u "ok" 2) 1
+end

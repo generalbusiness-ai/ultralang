@@ -9,7 +9,7 @@ avatar. Both use the same observations and actor mailboxes.
 - In [the wolves example](../../examples/wolves/), Scout talks to Ash, Birch and the keeper as time passes between requests.
 - In [the Observatory](../../examples/moo/), inhabitants build rooms and objects through [moo](../moo/). The MOO uses the same actors, sessions and transport with its own message protocol.
 - [The press](../../examples/press/), [the recorded keeper](../../examples/lookout/) and [the rulebook](../../examples/rulebook/) give senders receipts.
-- [RFD0077](../../docs/rfds/RFD0077-avatars-as-the-interface.md) explains the ownership model and trade-offs.
+- [RFD0083](../../docs/rfds/RFD0083-avatars-as-the-interface.md) explains the ownership model and trade-offs.
 
 A person or program controls an object in a room. That object is their
 avatar. It wears parts. A part can offer actions, give notices a personal

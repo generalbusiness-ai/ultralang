@@ -104,8 +104,10 @@ fn _mt_valid_rt (rt: ptr? i64) -> i64 effects(read)
   end
   return 1
 
+// The arena header stores aligned byte offsets and strides. Convert only
+// these base lookups to byte pointers, leaving word offsets inside each block.
 fn _mt_actor_base (rt: ptr i64, aid:i64) -> ptr i64 effects(read)
-  return ptr_cast(i64, ptr_cast(u8, rt) + (rt[12]) + aid * (rt[13]))
+  return ptr_cast(i64, ptr_add(ptr_cast(u8, rt), rt[12] + aid * rt[13]))
 
 fn _mt_valid_aid (rt: ptr i64, aid:i64) -> i64 effects(read,io)
   if (_mt_valid_rt rt) == 0 || aid < 0
@@ -117,23 +119,26 @@ fn _mt_valid_aid (rt: ptr i64, aid:i64) -> i64 effects(read,io)
   return 1
 
 fn _mt_worker_base (rt: ptr i64, wid:i64) -> ptr i64 effects(read)
-  return ptr_cast(i64, ptr_cast(u8, rt) + (rt[15]) + wid * 256)
+  return ptr_cast(i64, ptr_add(ptr_cast(u8, rt), rt[15] + wid * 256))
 
 fn _mt_rq_base (rt: ptr i64, w:i64) -> ptr i64 effects(read)
-  return ptr_cast(i64, ptr_cast(u8, rt) + (rt[8]) + w * (rt[11]))
+  return ptr_cast(i64, ptr_add(ptr_cast(u8, rt), rt[8] + w * rt[11]))
 
 fn _mt_sup_base (rt: ptr i64, sid:i64) -> ptr i64 effects(read)
-  return ptr_cast(i64, ptr_cast(u8, rt) + (rt[14]) + sid * 512)
+  return ptr_cast(i64, ptr_add(ptr_cast(u8, rt), rt[14] + sid * 512))
+
+fn _mt_links_base (rt: ptr i64) -> ptr i64 effects(read)
+  return ptr_cast(i64, ptr_add(ptr_cast(u8, rt), rt[16]))
 
 fn _mt_mb_base (rt: ptr i64, abase: ptr i64) -> ptr i64 effects(read)
-  return ptr_cast(i64, ptr_cast(u8, abase) + (rt[18]))
+  return ptr_cast(i64, ptr_add(ptr_cast(u8, abase), rt[18]))
 
 fn _mt_rmb_base (rt: ptr i64, abase: ptr i64) -> ptr i64 effects(read)
-  return ptr_cast(i64, ptr_cast(u8, abase) + (rt[19]))
+  return ptr_cast(i64, ptr_add(ptr_cast(u8, abase), rt[19]))
 
 // Lightweight TTAS spinlock with pure-CPU exponential backoff for cold admin paths
 // (supervision restarts, link/monitor registration). Never used on message/schedule hot paths.
-fn _mt_spin_lock (addr:i64) -> i64 effects(read,write,io)
+fn _mt_spin_lock (addr:ptr i64) -> i64 effects(read,write,io)
   backoff = 4
   while (atomic_cas_i64 addr 0 0 1) != 0
     while (atomic_load_i64 addr 0) != 0
@@ -150,7 +155,7 @@ fn _mt_spin_lock (addr:i64) -> i64 effects(read,write,io)
   end
   return 1
 
-fn _mt_spin_unlock (addr:i64) -> i64 effects(read,write,io)
+fn _mt_spin_unlock (addr:ptr i64) -> i64 effects(read,write,io)
   atomic_store_i64 addr 0 0
   return 0
 
@@ -258,7 +263,7 @@ fn _mt_sys_init (max_actors:i64, mb_cap:i64, state_words:i64, workers:i64, mode:
 
   // CL1 (128..255): immutable secondary offsets + backing arena handle
   rt[16] = links_off
-  rt[17] = ptr_cast(u8, arena)
+  rt[17] = ptr_to_i64(ptr_cast(u8, arena))
   rt[18] = mb_ring_off
   rt[19] = rmb_ring_off
 
@@ -275,7 +280,7 @@ fn _mt_sys_init (max_actors:i64, mb_cap:i64, state_words:i64, workers:i64, mode:
 
   // Initialize each per-worker ready ring sequence numbers: slot[i].seq = i
   for w in 0..nw
-    q_slots = ptr_cast(i64, (_mt_rq_base rt w) + 256)
+    q_slots = ptr_add((_mt_rq_base rt w), 32)
     for i in 0..rq_cap
       q_slots[i * 2] = i
     end
@@ -368,11 +373,11 @@ fn mt_sys_digest (rt: ptr i64) -> i64 effects(read,io)
 fn _mt_rq_push_w (rt: ptr i64, w:i64, aid:i64) -> i64 effects(read,write,io)
   rq = _mt_rq_base rt w
   rq_mask = rt[10]
-  q_slots = ptr_cast(i64, rq + 256)
+  q_slots = ptr_add(rq, 32)
 
   while 1 == 1
     pos = atomic_load_i64 rq 0
-    slot = q_slots + (pos & rq_mask) * 16
+    slot = ptr_add(q_slots, (pos & rq_mask) * 2)
     seq = atomic_load_i64 slot 0
     dif = seq - pos
     if dif == 0
@@ -397,7 +402,7 @@ fn _mt_rq_peek_w (rt: ptr i64, w:i64) -> i64 effects(read,io)
   rq = _mt_rq_base rt w
   rq_mask = rt[10]
   pos = atomic_load_i64 rq 128
-  slot = ptr_cast(i64, rq + 256 + (pos & rq_mask) * 16)
+  slot = ptr_add(rq, 32 + (pos & rq_mask) * 2)
   if (atomic_load_i64 slot 0) == pos + 1
     return 1
   end
@@ -415,7 +420,7 @@ fn _mt_rq_has_any_w (rt: ptr i64, w:i64) -> i64 effects(read,io)
 
 // Lock-free pop from worker `w`'s sharded ready ring (used for local pop and stealing).
 fn _mt_rq_pop_w (rt: ptr i64, w:i64) -> i64 effects(read,write,io)
-  rq = ptr_cast(i64, _mt_rq_base rt w)
+  rq = _mt_rq_base rt w
   rq_cap = rt[9]
   rq_mask = rt[10]
   head_addr = ptr_add rq 16
@@ -423,7 +428,7 @@ fn _mt_rq_pop_w (rt: ptr i64, w:i64) -> i64 effects(read,write,io)
 
   while 1 == 1
     pos = atomic_load_i64 head_addr 0
-    slot = q_slots + (pos & rq_mask) * 16
+    slot = ptr_add(q_slots, (pos & rq_mask) * 2)
     seq = atomic_load_i64 slot 0
     dif = seq - (pos + 1)
     if dif == 0
@@ -444,8 +449,8 @@ fn _mt_rq_pop_deterministic (rt: ptr i64) -> i64 effects(read,write,io,trap)
   rq = _mt_rq_base rt 0
   rq_cap = rt[9]
   rq_mask = rt[10]
-  head_addr = ptr_cast(i64, rq + 128)
-  q_slots = ptr_cast(i64, rq + 256)
+  head_addr = ptr_add(rq, 16)
+  q_slots = ptr_add(rq, 32)
 
   head = head_addr[0]
   tail = rq[0]
@@ -457,15 +462,15 @@ fn _mt_rq_pop_deterministic (rt: ptr i64) -> i64 effects(read,write,io,trap)
     r = _mt_dst_next_rand rt
     pick = r % cnt
     if pick != 0
-      s0 = q_slots + (head & rq_mask) * 16
-      sp = q_slots + ((head + pick) & rq_mask) * 16
+      s0 = ptr_add(q_slots, (head & rq_mask) * 2)
+      sp = ptr_add(q_slots, ((head + pick) & rq_mask) * 2)
       a0 = s0[1]
       ap = sp[1]
       s0[1] = ap
       sp[1] = a0
     end
   end
-  s_head = q_slots + (head & rq_mask) * 16
+  s_head = ptr_add(q_slots, (head & rq_mask) * 2)
   aid = s_head[1]
   s_head[0] = (head + rq_cap)
   head_addr[0] = (head + 1)
@@ -475,7 +480,7 @@ fn _mt_rq_pop_deterministic (rt: ptr i64) -> i64 effects(read,write,io,trap)
 // if RUNNING. Fast-path zero-RMW return when already QUEUED or RESCHED!
 fn _mt_schedule_actor (rt: ptr i64, aid:i64) -> i64 effects(read,write,io)
   abase = _mt_actor_base rt aid
-  st_addr = abase + 8
+  st_addr = ptr_add(abase, 1)
   st = atomic_load_i64 st_addr 0
   if st == MT_SCHED_QUEUED || st == MT_SCHED_RESCHED
     return 0
@@ -502,7 +507,7 @@ fn _mt_schedule_actor (rt: ptr i64, aid:i64) -> i64 effects(read,write,io)
 // 4. Lock-Free Vyukov Bounded MPSC Ring Operations (Zero Global Counter RMWs!)
 // =============================================================================
 
-fn _mt_ring_init (ring_base:i64, cap:i64) -> i64 effects(read,write,io)
+fn _mt_ring_init (ring_base:ptr i64, cap:i64) -> i64 effects(read,write,io)
   for i in 0..cap
     ring_base[i * 6] = i
   end
@@ -510,10 +515,10 @@ fn _mt_ring_init (ring_base:i64, cap:i64) -> i64 effects(read,write,io)
 
 // Lock-free multi-producer enqueue into a Vyukov MPSC ring (`tail_addr`, `ring_base`).
 // Zero global cache-line writes! Returns `MB_OK (0)` or `MB_FULL (-1)`.
-fn _mt_ring_enqueue (tail_addr:i64, ring_base:i64, mask:i64, tag:i64, arg0, arg1, reply_actor:i64, reply_id:i64) -> i64 effects(read,write,io)
+fn _mt_ring_enqueue (tail_addr:ptr i64, ring_base:ptr i64, mask:i64, tag:i64, arg0:i64, arg1:i64, reply_actor:i64, reply_id:i64) -> i64 effects(read,write,io)
   while 1 == 1
     pos = atomic_load_i64 tail_addr 0
-    slot = ring_base + (pos & mask) * 48
+    slot = ptr_add(ring_base, (pos & mask) * 6)
     seq = atomic_load_i64 slot 0
     dif = seq - pos
     if dif == 0
@@ -537,9 +542,9 @@ fn _mt_ring_enqueue (tail_addr:i64, ring_base:i64, mask:i64, tag:i64, arg0, arg1
 // ZERO global counter RMWs!). When `nw > 1` and worker `wid` has no other queued actor and
 // shutdown has not started, performs a brief bounded read-only spin on `slot.seq` so bursty
 // producers coalesce batches into a single turn instead of triggering per-message wakeups.
-fn _mt_ring_dequeue (rt: ptr i64, abase: ptr i64, head_addr:i64, tail_addr:i64, ring_base:i64, cap:i64, mask:i64, wid:i64) -> i64 effects(read,write,io)
+fn _mt_ring_dequeue (rt: ptr i64, abase: ptr i64, head_addr:ptr i64, tail_addr:ptr i64, ring_base:ptr i64, cap:i64, mask:i64, wid:i64) -> i64 effects(read,write,io)
   pos = head_addr[0]
-  slot = ring_base + (pos & mask) * 48
+  slot = ptr_add(ring_base, (pos & mask) * 6)
   seq = atomic_load_i64 slot 0
   if seq != pos + 1
     // 1. If a producer already reserved `pos` and is mid-write (2-3 insns), spin briefly.
@@ -586,7 +591,7 @@ fn _mt_ring_dequeue (rt: ptr i64, abase: ptr i64, head_addr:i64, tail_addr:i64, 
   atomic_store_i64 slot 0 (pos + cap)
   return MB_OK
 
-fn _mt_ring_has_work (head_addr:i64, tail_addr:i64) -> i64 effects(read,io)
+fn _mt_ring_has_work (head_addr:ptr i64, tail_addr:ptr i64) -> i64 effects(read,io)
   h = atomic_load_i64 head_addr 0
   t = atomic_load_i64 tail_addr 0
   if t > h
@@ -595,7 +600,7 @@ fn _mt_ring_has_work (head_addr:i64, tail_addr:i64) -> i64 effects(read,io)
   return 0
 
 // Drains all queued envelopes in a closed ring buffer into `dead_letters`.
-fn _mt_ring_drain_closed (rt: ptr i64, head_addr:i64, tail_addr:i64, ring_base:i64, cap:i64, mask:i64) -> i64 effects(read,write,io)
+fn _mt_ring_drain_closed (rt: ptr i64, head_addr:ptr i64, tail_addr:ptr i64, ring_base:ptr i64, cap:i64, mask:i64) -> i64 effects(read,write,io)
   dropped = 0
   while 1 == 1
     pos = atomic_load_i64 head_addr 0
@@ -603,7 +608,7 @@ fn _mt_ring_drain_closed (rt: ptr i64, head_addr:i64, tail_addr:i64, ring_base:i
     if pos >= tail
       break
     end
-    slot = ring_base + (pos & mask) * 48
+    slot = ptr_add(ring_base, (pos & mask) * 6)
     // Wait for in-progress producer to publish `slot.seq = pos + 1`
     while (atomic_load_i64 slot 0) != pos + 1
       atomic_fence
@@ -656,7 +661,7 @@ fn mt_spawn (rt: ptr i64, kind:i64) -> i64 effects(read,write,io,trap)
   abase[32] = 0
   abase[33] = 0
   abase[34] = 0
-  mem_set (abase + 384) 0 (sw * 8)
+  mem_set (ptr_add(abase, 48)) 0 (sw * 8)
 
   _mt_ring_init (_mt_mb_base rt abase) mc
   _mt_ring_init (_mt_rmb_base rt abase) mc
@@ -675,7 +680,7 @@ fn mt_actor_state_ptr (rt: ptr i64, aid:i64) -> ptr? i64 effects(read,io)
   if (_mt_valid_aid rt aid) == 0
     return 0
   end
-  return ptr_cast(i64, ptr_cast(u8, _mt_actor_base rt aid) + 384)
+  return ptr_add((_mt_actor_base rt aid), 48)
 
 fn mt_actor_lifecycle (rt: ptr i64, aid:i64) -> i64 effects(read,io)
   if (_mt_valid_aid rt aid) == 0
@@ -716,7 +721,7 @@ fn mt_actor_set_trap_exit (rt: ptr i64, aid:i64, enabled:i64) -> i64 effects(rea
   return 1
 
 // Lock-free fire-and-forget bounded send to `target_aid` from ANY thread!
-fn mt_send (rt: ptr i64, target_aid:i64, tag:i64, arg0, arg1) -> i64 effects(read,write,io)
+fn mt_send (rt: ptr i64, target_aid:i64, tag:i64, arg0:i64, arg1:i64) -> i64 effects(read,write,io)
   if (_mt_valid_rt rt) == 0
     return MB_CLOSED
   end
@@ -730,7 +735,7 @@ fn mt_send (rt: ptr i64, target_aid:i64, tag:i64, arg0, arg1) -> i64 effects(rea
     return MB_CLOSED
   end
   mask = rt[3]
-  rc = _mt_ring_enqueue (abase + 128) (_mt_mb_base rt abase) mask tag arg0 arg1 -1 0
+  rc = _mt_ring_enqueue (ptr_add(abase, 16)) (_mt_mb_base rt abase) mask tag arg0 arg1 -1 0
   if rc == MB_OK
     _ = _mt_schedule_actor rt target_aid
     return MB_OK
@@ -739,7 +744,7 @@ fn mt_send (rt: ptr i64, target_aid:i64, tag:i64, arg0, arg1) -> i64 effects(rea
   return rc
 
 // Lock-free request/response RPC send: allocates unique correlation ID >= 1 and schedules target.
-fn mt_call (rt: ptr i64, caller_aid:i64, target_aid:i64, tag:i64, arg0, arg1) -> i64 effects(read,write,io)
+fn mt_call (rt: ptr i64, caller_aid:i64, target_aid:i64, tag:i64, arg0:i64, arg1:i64) -> i64 effects(read,write,io)
   if (_mt_valid_rt rt) == 0
     return MB_CLOSED
   end
@@ -756,7 +761,7 @@ fn mt_call (rt: ptr i64, caller_aid:i64, target_aid:i64, tag:i64, arg0, arg1) ->
   end
   cid = atomic_fetch_add_i64 rt 272 1
   mask = rt[3]
-  rc = _mt_ring_enqueue (tbase + 128) (_mt_mb_base rt tbase) mask tag arg0 arg1 caller_aid cid
+  rc = _mt_ring_enqueue (ptr_add(tbase, 16)) (_mt_mb_base rt tbase) mask tag arg0 arg1 caller_aid cid
   if rc == MB_OK
     _ = _mt_schedule_actor rt target_aid
     return cid
@@ -765,7 +770,7 @@ fn mt_call (rt: ptr i64, caller_aid:i64, target_aid:i64, tag:i64, arg0, arg1) ->
   return rc
 
 // Lock-free RPC reply directly into `reply_actor`'s dedicated MPSC reply mailbox!
-fn mt_reply (rt: ptr i64, reply_actor:i64, reply_id:i64, tag:i64, arg0, arg1) -> i64 effects(read,write,io)
+fn mt_reply (rt: ptr i64, reply_actor:i64, reply_id:i64, tag:i64, arg0:i64, arg1:i64) -> i64 effects(read,write,io)
   if (_mt_valid_rt rt) == 0
     return MB_CLOSED
   end
@@ -779,7 +784,7 @@ fn mt_reply (rt: ptr i64, reply_actor:i64, reply_id:i64, tag:i64, arg0, arg1) ->
     return MB_CLOSED
   end
   mask = rt[3]
-  rc = _mt_ring_enqueue (rbase + 136) (_mt_rmb_base rt rbase) mask tag arg0 arg1 reply_actor reply_id
+  rc = _mt_ring_enqueue (ptr_add(rbase, 17)) (_mt_rmb_base rt rbase) mask tag arg0 arg1 reply_actor reply_id
   if rc == MB_OK
     _ = _mt_schedule_actor rt reply_actor
     return MB_OK
@@ -795,7 +800,7 @@ fn mt_actor_recv (rt: ptr i64, aid:i64, wid:i64) -> i64 effects(read,write,io)
   abase = _mt_actor_base rt aid
   mc = rt[2]
   mask = rt[3]
-  rc = _mt_ring_dequeue rt abase (abase + 256) (abase + 128) (_mt_mb_base rt abase) mc mask wid
+  rc = _mt_ring_dequeue rt abase (ptr_add(abase, 32)) (ptr_add(abase, 16)) (_mt_mb_base rt abase) mc mask wid
   if rc == MB_OK
     abase[34] = ((abase[34]) + 1)
     wb = _mt_worker_base rt wid
@@ -821,7 +826,7 @@ fn mt_actor_recv_reply (rt: ptr i64, aid:i64, wid:i64) -> i64 effects(read,write
   abase = _mt_actor_base rt aid
   mc = rt[2]
   mask = rt[3]
-  rc = _mt_ring_dequeue rt abase (abase + 264) (abase + 136) (_mt_rmb_base rt abase) mc mask wid
+  rc = _mt_ring_dequeue rt abase (ptr_add(abase, 33)) (ptr_add(abase, 17)) (_mt_rmb_base rt abase) mc mask wid
   if rc == MB_OK
     wb = _mt_worker_base rt wid
     wb[2] = ((wb[2]) + 1)
@@ -861,19 +866,19 @@ fn mt_link (rt: ptr i64, aid_a:i64, aid_b:i64) -> i64 effects(read,write,io)
   if (_mt_valid_aid rt aid_a) == 0 || (_mt_valid_aid rt aid_b) == 0 || aid_a == aid_b
     return 0
   end
-  _ = _mt_spin_lock (rt + 640)
+  _ = _mt_spin_lock (ptr_add(rt, 80))
   cnt = rt[81]
   if cnt >= MT_MAX_SIGNALS
-    _ = _mt_spin_unlock (rt + 640)
+    _ = _mt_spin_unlock (ptr_add(rt, 80))
     return 0
   end
-  lbase = ptr_cast(i64, rt + (rt[16]) + cnt * 32)
+  lbase = ptr_add((_mt_links_base rt), cnt * 4)
   lbase[0] = 1
   lbase[1] = aid_a
   lbase[2] = aid_b
   lbase[3] = 0
   rt[81] = (cnt + 1)
-  _ = _mt_spin_unlock (rt + 640)
+  _ = _mt_spin_unlock (ptr_add(rt, 80))
   return 1
 
 fn mt_monitor (rt: ptr i64, watcher_aid:i64, target_aid:i64) -> i64 effects(read,write,io)
@@ -885,31 +890,31 @@ fn mt_monitor (rt: ptr i64, watcher_aid:i64, target_aid:i64) -> i64 effects(read
     _ = mt_send rt watcher_aid MT_MSG_DOWN target_aid -2
     return ref_id
   end
-  _ = _mt_spin_lock (rt + 640)
+  _ = _mt_spin_lock (ptr_add(rt, 80))
   if (mt_actor_is_alive rt target_aid) == 0
-    _ = _mt_spin_unlock (rt + 640)
+    _ = _mt_spin_unlock (ptr_add(rt, 80))
     _ = mt_send rt watcher_aid MT_MSG_DOWN target_aid -2
     return ref_id
   end
   cnt = rt[81]
   if cnt >= MT_MAX_SIGNALS
-    _ = _mt_spin_unlock (rt + 640)
+    _ = _mt_spin_unlock (ptr_add(rt, 80))
     return -1
   end
-  lbase = ptr_cast(i64, rt + (rt[16]) + cnt * 32)
+  lbase = ptr_add((_mt_links_base rt), cnt * 4)
   lbase[0] = 2
   lbase[1] = watcher_aid
   lbase[2] = target_aid
   lbase[3] = ref_id
   rt[81] = (cnt + 1)
-  _ = _mt_spin_unlock (rt + 640)
+  _ = _mt_spin_unlock (ptr_add(rt, 80))
   return ref_id
 
 // Delivers MT_MSG_DOWN to monitors and MT_MSG_EXIT (or crash propagation) to links of `aid`.
 fn _mt_deliver_exit_signals (rt: ptr i64, aid:i64, reason:i64) -> i64 effects(read,write,io,trap)
-  _ = _mt_spin_lock (rt + 640)
+  _ = _mt_spin_lock (ptr_add(rt, 80))
   cnt = rt[81]
-  links_base = ptr_cast(i64, rt + (rt[16]))
+  links_base = _mt_links_base rt
   delivered = 0
   for i in 0..cnt
     e = ptr_add links_base (i * 4)
@@ -918,10 +923,10 @@ fn _mt_deliver_exit_signals (rt: ptr i64, aid:i64, reason:i64) -> i64 effects(re
       if (e[2]) == aid
         watcher = e[1]
         e[0] = 0
-        _ = _mt_spin_unlock (rt + 640)
+        _ = _mt_spin_unlock (ptr_add(rt, 80))
         _ = mt_send rt watcher MT_MSG_DOWN aid reason
         delivered += 1
-        _ = _mt_spin_lock (rt + 640)
+        _ = _mt_spin_lock (ptr_add(rt, 80))
         cnt = rt[81]
       end
     elif k == 1 && reason != 0
@@ -935,7 +940,7 @@ fn _mt_deliver_exit_signals (rt: ptr i64, aid:i64, reason:i64) -> i64 effects(re
       end
       if other >= 0
         e[0] = 0
-        _ = _mt_spin_unlock (rt + 640)
+        _ = _mt_spin_unlock (ptr_add(rt, 80))
         obase = _mt_actor_base rt other
         if (atomic_load_i64 obase 0) == MT_STATE_RUNNING
           if (atomic_load_i64 obase 56) != 0
@@ -945,12 +950,12 @@ fn _mt_deliver_exit_signals (rt: ptr i64, aid:i64, reason:i64) -> i64 effects(re
           end
           delivered += 1
         end
-        _ = _mt_spin_lock (rt + 640)
+        _ = _mt_spin_lock (ptr_add(rt, 80))
         cnt = rt[81]
       end
     end
   end
-  _ = _mt_spin_unlock (rt + 640)
+  _ = _mt_spin_unlock (ptr_add(rt, 80))
   return delivered
 
 // Supervisor creation & child registration:
@@ -1041,7 +1046,7 @@ fn mt_sup_escalation_count (rt: ptr i64, sid:i64) -> i64 effects(read,io)
 // Strictly deadlock-free: NEVER called while caller holds any actor's turn (`sched_state`).
 fn _mt_claim_actor_exclusive (rt: ptr i64, cid:i64) -> i64 effects(read,write,io,trap)
   abase = _mt_actor_base rt cid
-  st_addr = abase + 8
+  st_addr = ptr_add(abase, 1)
   backoff = 4
   while 1 == 1
     st = atomic_load_i64 st_addr 0
@@ -1069,7 +1074,7 @@ fn _mt_claim_actor_exclusive (rt: ptr i64, cid:i64) -> i64 effects(read,write,io
 
 fn _mt_release_actor_after_admin (rt: ptr i64, cid:i64) -> i64 effects(read,write,io,trap)
   abase = _mt_actor_base rt cid
-  st_addr = abase + 8
+  st_addr = ptr_add(abase, 1)
   if (atomic_cas_i64 st_addr 0 MT_SCHED_RUNNING MT_SCHED_IDLE) != MT_SCHED_RUNNING
     atomic_store_i64 st_addr 0 MT_SCHED_QUEUED
     hw = abase[10]
@@ -1077,7 +1082,7 @@ fn _mt_release_actor_after_admin (rt: ptr i64, cid:i64) -> i64 effects(read,writ
     return 1
   end
   if (atomic_load_i64 abase 0) == MT_STATE_RUNNING
-    if (_mt_ring_has_work (abase + 256) (abase + 128)) != 0 || (_mt_ring_has_work (abase + 264) (abase + 136)) != 0
+    if (_mt_ring_has_work (ptr_add(abase, 32)) (ptr_add(abase, 16))) != 0 || (_mt_ring_has_work (ptr_add(abase, 33)) (ptr_add(abase, 17))) != 0
       _ = _mt_schedule_actor rt cid
     end
   end
@@ -1099,15 +1104,15 @@ fn _mt_sup_restart_child (rt: ptr i64, cid:i64) -> i64 effects(read,write,io,tra
   // Drain pending envelopes into dead_letters
   mc = rt[2]
   mask = rt[3]
-  _ = _mt_ring_drain_closed rt (abase + 256) (abase + 128) (_mt_mb_base rt abase) mc mask
-  _ = _mt_ring_drain_closed rt (abase + 264) (abase + 136) (_mt_rmb_base rt abase) mc mask
+  _ = _mt_ring_drain_closed rt (ptr_add(abase, 32)) (ptr_add(abase, 16)) (_mt_mb_base rt abase) mc mask
+  _ = _mt_ring_drain_closed rt (ptr_add(abase, 33)) (ptr_add(abase, 17)) (_mt_rmb_base rt abase) mc mask
 
   // Clean-slate actor state reset: commit ALL visible restart effects and mark
-  // `MT_STATE_RUNNING` BEFORE bumping `generation` (`abase + 16`), so any thread
+  // `MT_STATE_RUNNING` BEFORE bumping `generation` (`ptr_add(abase, 2)`), so any thread
   // observing the new generation is guaranteed to see `is_alive == 1`, cleared state,
   // reopened mailbox, and updated restart/live counters (release-acquire publication).
   sw = rt[4]
-  mem_set (abase + 384) 0 (sw * 8)
+  mem_set (ptr_add(abase, 48)) 0 (sw * 8)
   atomic_store_i64 abase 24 0
   atomic_store_i64 abase 64 0
   _ = atomic_fetch_add_i64 abase 72 1
@@ -1133,8 +1138,8 @@ fn _mt_sup_stop_child (rt: ptr i64, cid:i64) -> i64 effects(read,write,io,trap)
   _ = _mt_claim_actor_exclusive rt cid
   mc = rt[2]
   mask = rt[3]
-  _ = _mt_ring_drain_closed rt (abase + 256) (abase + 128) (_mt_mb_base rt abase) mc mask
-  _ = _mt_ring_drain_closed rt (abase + 264) (abase + 136) (_mt_rmb_base rt abase) mc mask
+  _ = _mt_ring_drain_closed rt (ptr_add(abase, 32)) (ptr_add(abase, 16)) (_mt_mb_base rt abase) mc mask
+  _ = _mt_ring_drain_closed rt (ptr_add(abase, 33)) (ptr_add(abase, 17)) (_mt_rmb_base rt abase) mc mask
   atomic_store_i64 abase 0 MT_STATE_STOPPED
   if was_running != 0
     _ = atomic_fetch_add_i64 rt 264 -1
@@ -1299,8 +1304,8 @@ fn _mt_handle_actor_crash (rt: ptr i64, aid:i64) -> i64 effects(read,write,io,tr
 
   mc = rt[2]
   mask = rt[3]
-  _ = _mt_ring_drain_closed rt (abase + 256) (abase + 128) (_mt_mb_base rt abase) mc mask
-  _ = _mt_ring_drain_closed rt (abase + 264) (abase + 136) (_mt_rmb_base rt abase) mc mask
+  _ = _mt_ring_drain_closed rt (ptr_add(abase, 32)) (ptr_add(abase, 16)) (_mt_mb_base rt abase) mc mask
+  _ = _mt_ring_drain_closed rt (ptr_add(abase, 33)) (ptr_add(abase, 17)) (_mt_rmb_base rt abase) mc mask
 
   _ = _mt_deliver_exit_signals rt aid reason
 
@@ -1334,8 +1339,8 @@ fn mt_actor_stop (rt: ptr i64, aid:i64) -> i64 effects(read,write,io,trap)
   if claimed != 0
     mc = rt[2]
     mask = rt[3]
-    _ = _mt_ring_drain_closed rt (abase + 256) (abase + 128) (_mt_mb_base rt abase) mc mask
-    _ = _mt_ring_drain_closed rt (abase + 264) (abase + 136) (_mt_rmb_base rt abase) mc mask
+    _ = _mt_ring_drain_closed rt (ptr_add(abase, 32)) (ptr_add(abase, 16)) (_mt_mb_base rt abase) mc mask
+    _ = _mt_ring_drain_closed rt (ptr_add(abase, 33)) (ptr_add(abase, 17)) (_mt_rmb_base rt abase) mc mask
     atomic_store_i64 abase 0 MT_STATE_STOPPED
     atomic_store_i64 abase 8 MT_SCHED_IDLE
     _ = _mt_deliver_exit_signals rt aid 0
@@ -1406,7 +1411,7 @@ fn _mt_has_any_pending_work (rt: ptr i64) -> i64 effects(read,io)
   na = atomic_load_i64 rt 256
   for a in 0..na
     ab = _mt_actor_base rt a
-    if (_mt_ring_has_work (ab + 256) (ab + 128)) != 0 || (_mt_ring_has_work (ab + 264) (ab + 136)) != 0
+    if (_mt_ring_has_work (ptr_add(ab, 32)) (ptr_add(ab, 16))) != 0 || (_mt_ring_has_work (ptr_add(ab, 33)) (ptr_add(ab, 17))) != 0
       return 1
     end
   end
@@ -1435,7 +1440,7 @@ fn _mt_is_quiescent (rt: ptr i64) -> i64 effects(read,io)
 
 // Attempts to finalize claim of popped `aid` (with `wb.active == 1` already set).
 // Returns `aid >= 0` on exclusive `MT_SCHED_RUNNING` ownership, or `-1` on stale/admin cleanup.
-fn _mt_try_acquire_actor (rt: ptr i64, wb:i64, aid:i64) -> i64 effects(read,write,io,trap)
+fn _mt_try_acquire_actor (rt: ptr i64, wb:ptr i64, aid:i64) -> i64 effects(read,write,io,trap)
   abase = _mt_actor_base rt aid
   if (atomic_cas_i64 abase 8 MT_SCHED_QUEUED MT_SCHED_RUNNING) == MT_SCHED_QUEUED
     lc = atomic_load_i64 abase 0
@@ -1447,16 +1452,16 @@ fn _mt_try_acquire_actor (rt: ptr i64, wb:i64, aid:i64) -> i64 effects(read,writ
     if lc == MT_STATE_STOPPING
       mc = rt[2]
       mask = rt[3]
-      _ = _mt_ring_drain_closed rt (abase + 256) (abase + 128) (_mt_mb_base rt abase) mc mask
-      _ = _mt_ring_drain_closed rt (abase + 264) (abase + 136) (_mt_rmb_base rt abase) mc mask
+      _ = _mt_ring_drain_closed rt (ptr_add(abase, 32)) (ptr_add(abase, 16)) (_mt_mb_base rt abase) mc mask
+      _ = _mt_ring_drain_closed rt (ptr_add(abase, 33)) (ptr_add(abase, 17)) (_mt_rmb_base rt abase) mc mask
       atomic_store_i64 abase 0 MT_STATE_STOPPED
       atomic_store_i64 abase 8 MT_SCHED_IDLE
       _ = _mt_deliver_exit_signals rt aid 0
     elif lc == MT_STATE_STOPPED
       mc = rt[2]
       mask = rt[3]
-      _ = _mt_ring_drain_closed rt (abase + 256) (abase + 128) (_mt_mb_base rt abase) mc mask
-      _ = _mt_ring_drain_closed rt (abase + 264) (abase + 136) (_mt_rmb_base rt abase) mc mask
+      _ = _mt_ring_drain_closed rt (ptr_add(abase, 32)) (ptr_add(abase, 16)) (_mt_mb_base rt abase) mc mask
+      _ = _mt_ring_drain_closed rt (ptr_add(abase, 33)) (ptr_add(abase, 17)) (_mt_rmb_base rt abase) mc mask
       atomic_store_i64 abase 8 MT_SCHED_IDLE
     else
       atomic_store_i64 abase 8 MT_SCHED_IDLE
@@ -1586,8 +1591,8 @@ fn mt_worker_release (rt: ptr i64, wid:i64, aid:i64) -> i64 effects(read,write,i
   if lc == MT_STATE_STOPPING
     mc = rt[2]
     mask = rt[3]
-    _ = _mt_ring_drain_closed rt (abase + 256) (abase + 128) (_mt_mb_base rt abase) mc mask
-    _ = _mt_ring_drain_closed rt (abase + 264) (abase + 136) (_mt_rmb_base rt abase) mc mask
+    _ = _mt_ring_drain_closed rt (ptr_add(abase, 32)) (ptr_add(abase, 16)) (_mt_mb_base rt abase) mc mask
+    _ = _mt_ring_drain_closed rt (ptr_add(abase, 33)) (ptr_add(abase, 17)) (_mt_rmb_base rt abase) mc mask
     atomic_store_i64 abase 0 MT_STATE_STOPPED
     atomic_store_i64 abase 8 MT_SCHED_IDLE
     _ = _mt_deliver_exit_signals rt aid 0
@@ -1603,7 +1608,7 @@ fn mt_worker_release (rt: ptr i64, wid:i64, aid:i64) -> i64 effects(read,write,i
 
   // Check if actor still has pending primary or reply messages (e.g. hit reduction_budget)
   more = 0
-  if (_mt_ring_has_work (abase + 256) (abase + 128)) != 0 || (_mt_ring_has_work (abase + 264) (abase + 136)) != 0
+  if (_mt_ring_has_work (ptr_add(abase, 32)) (ptr_add(abase, 16))) != 0 || (_mt_ring_has_work (ptr_add(abase, 33)) (ptr_add(abase, 17))) != 0
     more = 1
   end
 

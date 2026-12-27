@@ -5,7 +5,7 @@
   [`pkg/UltraEngine/runtime/prototype`](../../pkg/UltraEngine/runtime/prototype/)
 - Start Date — 2026-12-27
 - Builds on — [RFD0056](RFD0056-performances.md) (shared behavior tables)
-- Works beside — [RFD0077](RFD0077-avatars-as-the-interface.md) (avatars),
+- Works beside — [RFD0083](RFD0083-avatars-as-the-interface.md) (avatars),
   [RFD0079](RFD0079-recorded-rules-for-avatar-actions.md) (recorded rules)
 
 ## Summary
@@ -281,7 +281,7 @@ setting of its own. Sending an event and advancing time allocate no memory.
   one.
 - **Build inheritance into avatars.** An avatar decides who may ask for something, and a
   creature decides how it reacts to an event. If both used the same mechanism, a change
-  to a model could affect the invitations that a person has given. RFD0077 therefore
+  to a model could affect the invitations that a person has given. RFD0083 therefore
   lets avatars copy parts instead.
 
 ## Open questions

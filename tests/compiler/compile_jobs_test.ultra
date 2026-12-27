@@ -1,0 +1,95 @@
+use compiler/jobs
+use compiler/verify_ir
+
+// Cross both native scheduling thresholds using real bodies. The multiply
+// shares its constant with an addition, so it needs a fresh shift slot.
+// Removing the dead branch also leaves two live slots with no definitions.
+fn jobs_source (suffix:str) -> bytes effects(io)
+  src = bytes_new 196608
+  for i in 0..557
+    bytes_push src "@memory(heap 0, stack 0)\nfn calc_"
+    bytes_push_i64 src i
+    bytes_push src " (x:i64) -> i64 effects(pure)\n"
+    bytes_push src "  if 0\n    left = x + 11\n    right = x + 23\n  end\n"
+    bytes_push src "  scale = 128\n  product = x * scale\n"
+    bytes_push src "  if x < 0\n    return product - scale + left\n  end\n"
+    bytes_push src "  return product + scale + right + "
+    bytes_push_i64 src i
+    bytes_push src "\nend\n"
+  end
+  assert (src.len > 131072)
+  bytes_push src suffix
+  return src
+end
+
+fn jobs_reject (suffix:str, expected:str) effects(io,state)
+  sync = ultra_new
+  jobs = ultra_new
+  assert_eq (ultra_compile_owned sync (jobs_source suffix)) 0
+  assert_eq (ultra_compile_owned_jobs jobs (jobs_source suffix)) 0
+  a:bytes = sync.err_buf
+  b:bytes = jobs.err_buf
+  if (mem_find a expected) < 0; println a; end
+  assert ((mem_find a expected) >= 0)
+  assert_eq a b
+end
+
+test compile_jobs_late_memory_errors
+  invalid = "@memory(borrow x)\nfn change (x:bytes) effects(write)\n  alias = x\n  alias[0] = 4\n  return 1\nend\n"
+  alias = "@memory(borrow x, mut y)\nfn copy (x:bytes,y:bytes) effects(write)\n  y[0] = x[0]\n  return 1\nend\nfn bad (x:bytes) effects(write)\n  y = x\n  return copy x y\nend\n"
+  stack = "@memory(stack 63)\nfn spill (x) effects(alloc)\n  b = stack_array i64 8\n  b[0] = x\n  return b[0]\nend\n"
+  heap = "@memory(heap 31)\nfn reserve () effects(alloc)\n  return buf_alloc 32\nend\n"
+  jobs_reject invalid "loan rights"
+  jobs_reject alias "conflicting arguments"
+  jobs_reject stack "stack array budget"
+  jobs_reject heap "heap budget"
+  // Competing errors in different work batches must report the first one.
+  jobs_reject (fmt "{alias}{heap}{invalid}{stack}") "conflicting arguments"
+end
+
+test compile_jobs_simplification_matches_serial_ir
+  sync = ultra_new
+  jobs = ultra_new
+  ultra_set_verify_ir sync 1
+  ultra_set_verify_ir jobs 1
+  // End with a shift alone, a lost definition alone and an unchanged body.
+  shift = "fn scaled (x) effects(pure)\n  k = 32\n  return (x * k) + k\nend\n"
+  lost = "fn lost (x) effects(pure)\n  if 0; y = x + 11; end\n  return x + y\nend\n"
+  tail = fmt "{shift}{lost}fn identity (x) effects(pure)\n  return x\nend\n"
+  assert_eq (ultra_compile_owned sync (jobs_source tail)) 1
+  assert_eq sync.fn_count 560
+  assert_eq (ultra_compile_owned_jobs jobs (jobs_source tail)) 1
+  assert_eq jobs.fn_count sync.fn_count
+  a:vec = sync.code
+  b:vec = jobs.code
+  sync_start:vec = sync.fn_pc
+  jobs_start:vec = jobs.fn_pc
+  sync_end:vec = sync.fn_end_pc
+  jobs_end:vec = jobs.fn_end_pc
+  sync_locals:vec = sync.fn_locals
+  jobs_locals:vec = jobs.fn_locals
+  assert_eq b.len a.len
+  for f in 0..sync.fn_count
+    assert_eq jobs_start[f] sync_start[f]
+    assert_eq jobs_end[f] sync_end[f]
+    assert_eq jobs_locals[f] sync_locals[f]
+    // Only the active body is IR. Deleted instruction payloads are scratch.
+    for pc in sync_start[f]..sync_end[f]
+      assert_eq a[pc] b[pc]
+    end
+  end
+  // The verifier validates shift operands. Check the generated shift also
+  // survives optimization and both paths use the restored zero definitions.
+  ip = jobs_start[0]
+  shifts = 0
+  while ip < jobs_end[0]
+    if b[ip] == 17; shifts += 1; end
+    ip += 4
+  end
+  assert_eq shifts 1
+  assert_eq (ultra_call1 jobs "calc_0" 6 (-5)) (-768)
+  assert_eq (ultra_call1 jobs "calc_556" 8 3) 1068
+  assert_eq (ultra_call1 jobs "scaled" 6 3) 128
+  assert_eq (ultra_call1 jobs "lost" 4 42) 42
+  assert_eq (ultra_call1 jobs "identity" 8 7) 7
+end

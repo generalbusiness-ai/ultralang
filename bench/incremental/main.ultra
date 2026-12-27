@@ -1,0 +1,140 @@
+// One process per matched round bounds the lifetime of retained compiler
+// storage. Loading, initial state, comparison and logging are outside timers.
+use bench
+use cli/incremental
+use compiler/jobs
+use compiler/target_desc
+use crypto/blake3
+use std/json/value
+use ./workload
+use ./plan
+
+fn _fresh (input:ProgramEdit, parallel) -> UltraBuild effects(io,state,trap)
+  started = clock_ns
+  app = input.after
+  roots = input.roots
+  t = alloc UltraBuild
+  t.error = bytes_new 128
+  if !(incremental_inputs_agree app roots); return t; end
+  batch = incremental_build_models_begin 0 app roots PROOF_LIMIT (if parallel then 2 else 0 end)
+  tick = clock_ns
+  u = ultra_new
+  // The application checker still borrows the loader. Only the private
+  // copy below may be transferred to the compiler and the emitted program.
+  source = bytes_new app.merged.len
+  bytes_push source app.merged
+  compiled = if parallel then ultra_compile_owned_jobs u source else ultra_compile_owned u source end
+  t.compile_ns = (clock_ns) - tick
+  if compiled
+    tick = clock_ns
+    t.image = if parallel then ultra_emit_arm64_jobs u 0 0 (TD_PROF_DEFAULT) else ultra_emit_native_arm64 u end
+    t.emit_ns = (clock_ns) - tick
+  end
+  verified = incremental_models_finish batch
+  t.elapsed_ns = (clock_ns) - started
+  if !compiled; t.error = u.err_buf; return t; end
+  if !verified; t.error = batch.error; return t; end
+  if t.image == 0 || t.image.len == 0; return t; end
+  t.proofs = batch
+  t.front = alloc UltraFrontier
+  t.front.program = u
+  t.front.compiled = u.fn_count
+  t.ok = 1
+  return t
+end
+
+fn _record (input:ProgramEdit, result:UltraBuild, round, position, method, digest:bytes) effects(io,trap)
+  o = JsonOut.new
+  o.obj ""
+  o.int "schema" 1
+  o.str "suite" "incremental"
+  o.str "task" (if input.compiler then "compiler" else "studio" end)
+  o.str "variant" (incremental_variant method)
+  o.int "round" round
+  o.int "position" position
+  o.int "elapsedNs" result.elapsed_ns
+  o.int "compileNs" result.compile_ns
+  o.int "emitNs" result.emit_ns
+  o.int "appVerifyNs" result.proofs.app_ns
+  o.int "proofNs" result.proofs.verify_ns
+  o.int "appStates" result.proofs.app_states
+  o.int "states" result.proofs.states
+  o.int "modelsReused" result.proofs.reused
+  o.int "modelWorkers" result.proofs.workers
+  o.int "units" result.front.program.fn_count
+  o.int "compiled" result.front.compiled
+  o.int "functionsReused" result.front.reused
+  if method >= 2
+    o.int "lowered" result.native.lowered
+    o.int "nativeReused" result.native.reused
+  end
+  o.int "bytes" result.image.len
+  o.bytes "imageBLAKE3" digest
+  o.int "ok" 1
+  o.close
+  println o.out
+  return 1
+end
+
+fn _round (input:ProgramEdit, round, report) effects(io,state,trap)
+  base = ultra_build_incremental 0 input.before input.roots PROOF_LIMIT RETAINED_LANES
+  if !base.ok; io_write 2 (fmt "initial build: {base.error}\n"); return 0; end
+  guard behavior_matches base.front.program input.compiler 0
+  guard base.proofs.states == input.states && base.proofs.checked == 1
+  trials = vec_new<UltraBuild>
+  for position in 0..4
+    method = (round+position)%4
+    if method < 2
+      vec_push trials (_fresh input method)
+    else
+      lanes = if method == 2 then 1 else RETAINED_LANES end
+      vec_push trials (ultra_build_incremental base input.after input.roots PROOF_LIMIT lanes)
+    end
+  end
+  serial = trials[(4-round%4)%4]
+  if !serial.ok; io_write 2 (fmt "reference build: {serial.error}\n"); return 0; end
+  digest = blake3_bytes_hex serial.image
+  guard !(bytes_eq serial.image base.image)
+  for position in 0..4
+    method = (round+position)%4
+    t = trials[position]
+    if !t.ok; io_write 2 (fmt "method {method}: {t.error}\n"); return 0; end
+    raw:bytes = t.front.program.raw_src
+    guard raw != 0 && raw.ptr != input.after.merged.ptr
+    guard raw.len == input.after.merged.len && (mem_eq raw.ptr input.after.merged.ptr raw.len)
+    for j in 0..position
+      other:bytes = trials[j].front.program.raw_src
+      guard raw.ptr != other.ptr
+    end
+    guard behavior_matches t.front.program input.compiler 1
+    guard t.proofs.states == input.states && t.proofs.app_states == serial.proofs.app_states
+    guard t.proofs.app_ns > 0 && t.proofs.reused == (method >= 2)
+    guard (t.proofs.workers > 0) == (method%2)
+    if method >= 2
+      guard t.front.reused > 0 && t.front.compiled == 1 && t.front.hit
+      guard t.native.lowered > 0 && t.native.reused > 0
+    end
+    guard t.front.reused+t.front.compiled == serial.front.program.fn_count
+    guard t.image.len == serial.image.len && (mem_eq t.image.ptr serial.image.ptr t.image.len)
+    guard bytes_eq (ultra_hash t.front.program) (ultra_hash serial.front.program)
+  end
+  guard behavior_matches base.front.program input.compiler 0
+  if report
+    for position in 0..4; _record input trials[position] round position ((round+position)%4) digest; end
+  end
+  return 1
+end
+
+fn main () effects(io,state,trap)
+  if arg_count != 2 || !((arg 0) is "compiler" | "studio"); return 2; end
+  report = (arg 1) != "--check"
+  round = bench_count (arg 1)
+  if report && !round && (arg 1) != "0"; return 2; end
+  input = incremental_workload ((arg 0) == "compiler")
+  if input == 0; io_write 2 "could not load both versions of the application\n"; return 3; end
+  if !(_round input round report)
+    io_write 2 (fmt "comparison failed for {arg 0} round {round}\n")
+    return 4
+  end
+  return 0
+end

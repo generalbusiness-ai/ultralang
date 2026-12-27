@@ -1,0 +1,68 @@
+use compiler/ir
+use compiler/range
+
+fn _narrow_instructions (u:UltraEnv) -> i64 effects(read)
+  return ((vec_get u.fn_end_pc 0) - (vec_get u.fn_pc 0)) >> 2
+end
+
+fn _narrow_check (source:str, removed:i64) -> i64 effects(io)
+  u = ultra_new
+  assert (ultra_compile u ptr_cast(u8, source.ptr) source.len)
+  count = _narrow_instructions u
+  inputs = vec_new 32
+  vec_push inputs (-9223372036854775807 - 1)
+  vec_push inputs 9223372036854775807
+  vec_push inputs (-2147483649)
+  vec_push inputs 2147483648
+  vec_push inputs (-32769)
+  vec_push inputs 32768
+  for i in 0..513; vec_push inputs (i - 256); end
+  expected = vec_new inputs.len
+  for x in inputs; vec_push expected (__u_vm_call u 0 1 x 0 0); end
+  stats = array i64 8
+  assert ((ultra_opt_range_fn u 0 0 stats 1) >= 0)
+  assert_eq stats[6] 0
+  assert_eq (count - (_narrow_instructions u)) removed
+  for i, x in inputs
+    assert_eq (__u_vm_call u 0 1 x 0 0) expected[i]
+  end
+  return 1
+end
+
+test signed_return_drops_only_the_redundant_conversion
+  // Each removes a constant and two shifts, retaining ABI normalization.
+  _narrow_check "fn f (x:i8) -> i8 effects(pure)\n  return x\nend\n" 3
+  _narrow_check "fn f (x:i8) -> i16 effects(pure)\n  return x\nend\n" 3
+  _narrow_check "fn f (x:i16) -> i32 effects(pure)\n  return x\nend\n" 3
+  _narrow_check "fn f (x:i64) -> i8 effects(pure)\n  if x >= -128 && x <= 127\n    return x\n  end\n  return 0\nend\n" 3
+end
+
+test signed_return_preserves_wide_paths_and_wraparound
+  _narrow_check "fn f (x:i64) -> i8 effects(pure)\n  return x\nend\n" 0
+  _narrow_check "fn f (x:i16) -> i8 effects(pure)\n  return x\nend\n" 0
+  _narrow_check "fn f (x:i8) -> i8 effects(pure)\n  return x + 1\nend\n" 0
+  _narrow_check "fn f (x:i64) -> i8 effects(pure)\n  y = 0\n  if x > 0; y = x; end\n  return y\nend\n" 0
+  _narrow_check "fn f (x:i64) -> i8 effects(pure)\n  if x >= -128 && x <= 128\n    return x\n  end\n  return 0\nend\n" 0
+end
+
+test signed_return_does_not_assume_heap_or_cast_provenance
+  _narrow_check "fn f (x:i64) -> i8 effects(alloc)\n  v = array i64 1\n  v[0] = x\n  return v[0]\nend\n" 0
+  _narrow_check "fn f (x:i64) -> i8 effects(pure)\n  p = ptr_cast(u8, x)\n  return ptr_to_i64 p\nend\n" 0
+  // Mismatched shifts are arithmetic, even on a known small input.
+  _narrow_check "fn f (x:i64) -> i64 effects(pure)\n  return ((x & 127) << 56) >> 48\nend\n" 0
+end
+
+test signed_return_rechecks_after_swap_and_preserves_rollback
+  old = "fn f (x:i8) -> i16 effects(pure)\n  return x\nend\n"
+  next = "fn f (x:i8) -> i16 effects(pure)\n  return x * 1024\nend\n"
+  u = ultra_new
+  assert (ultra_compile u ptr_cast(u8, old.ptr) old.len)
+  stats = array i64 8
+  assert ((ultra_opt_range_fn u 0 0 stats 1) > 0)
+  assert_eq (__u_vm_call u 0 1 255 0 0) (-1)
+  assert (ultra_swap u ptr_cast(u8, next.ptr) next.len)
+  assert ((ultra_opt_range_fn u 0 0 stats 1) >= 0)
+  assert_eq (__u_vm_call u 0 1 64 0 0) 0
+  assert (ultra_rollback u)
+  assert_eq (__u_vm_call u 0 1 255 0 0) (-1)
+end

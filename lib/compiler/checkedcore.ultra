@@ -1,0 +1,143 @@
+// The resolved fragment in formal/Ultra/Semantics/CheckedCore.lean has
+// two classes. The caller classifies a value before crossing this boundary.
+// Native IR, casts and raw storage have their own rules.
+const _CORE_WORD = 0
+const _CORE_REF = 1
+const _CORE_INVALID = -1
+
+//@memory(heap 0, stack 0)
+fn checked_core_transfer (expected:i64, actual:i64) -> i64 effects(pure)
+  return expected == actual && (expected == _CORE_WORD || expected == _CORE_REF)
+end
+
+// The wire program is a vector of signed words. It starts with a function
+// count. Each function holds its arity, result type, parameter types in
+// declaration order, body length in words, then the prefix-encoded body.
+// Validate all signatures and extents before following any call, including
+// forward and recursive calls. Bound lengths by subtraction before adding.
+//@memory(borrow program, grow offsets)
+fn _core_index (program:vec, offsets:vec) -> i64 effects(read,write,alloc)
+  pos = 1
+  for f in 0..program[0]
+    if program.len - pos < 3; return 0; end
+    arity = program[pos]
+    if arity < 0 || arity > program.len - pos - 3; return 0; end
+    if f == 0 && arity != 0; return 0; end
+    end_types = pos + 2 + arity
+    for j in (pos + 1)..end_types
+      if !(checked_core_transfer program[j] program[j]); return 0; end
+    end
+    size = program[end_types]
+    if size < 3 || size > program.len - end_types - 1; return 0; end
+    vec_push offsets pos
+    pos = end_types + 1 + size
+  end
+  return pos == program.len
+end
+
+// Each argument is a tag followed by a literal word (0) or a local index
+// (1). A literal, even zero, can never introduce a reference. Physically the
+// top of the stack is the last element, logically it is slot zero.
+//@memory(borrow program, borrow slots)
+fn _core_arg (program:vec, at:i64, stop:i64, slots:vec) -> i64 effects(read)
+  if at < 0 || at > stop || stop > program.len || stop - at < 2; return _CORE_INVALID; end
+  if program[at] == 0; return _CORE_WORD; end
+  if program[at] != 1; return _CORE_INVALID; end
+  slot = program[at + 1]
+  if slot < 0 || slot >= slots.len; return _CORE_INVALID; end
+  return slots[slots.len - 1 - slot]
+end
+
+const _CORE_RET = 0
+const _CORE_COPY = 1
+const _CORE_ADD = 2
+const _CORE_SUB = 3
+const _CORE_DIV = 4
+const _CORE_ALLOC = 5
+const _CORE_LOAD = 6
+const _CORE_STORE = 7
+const _CORE_BRANCH = 8
+const _CORE_CALL = 9
+
+// All leaves must return the declared result. A branch records the depth
+// to restore for its second arm. No host recursion or path expansion is
+// needed, and a binding in the first arm cannot reach the second.
+//@memory(borrow program, borrow offsets, grow slots, grow pending)
+fn _core_body (program:vec, offsets:vec, start:i64, slots:vec, pending:vec) -> i64 effects(read,write,alloc)
+  vec_clear slots
+  vec_clear pending
+  arity = program[start]
+  result = program[start + 1]
+  for j in 0..arity
+    vec_push slots program[start + 1 + arity - j]
+  end
+  pos = start + 3 + arity
+  stop = pos + program[pos - 1]
+  while pos < stop
+    op = program[pos]
+    pos += 1
+    if op == _CORE_CALL
+      if stop - pos < 2; return 0; end
+      target = program[pos]
+      argc = program[pos + 1]
+      pos += 2
+      if target < 0 || target >= offsets.len; return 0; end
+      callee = offsets[target]
+      if argc < 0 || argc != program[callee] || argc > ((stop - pos) >> 1); return 0; end
+      for j in 0..argc
+        arg = _core_arg program pos stop slots
+        if !(checked_core_transfer program[callee + 2 + j] arg); return 0; end
+        pos += 2
+      end
+      vec_push slots program[callee + 1]
+      continue
+    end
+    left = _core_arg program pos stop slots
+    if left == _CORE_INVALID; return 0; end
+    pos += 2
+    if op == _CORE_RET
+      if !(checked_core_transfer result left); return 0; end
+      if pending.len == 0; return pos == stop; end
+      depth = vec_pop pending
+      while slots.len > depth; _ = vec_pop slots; end
+    elif op == _CORE_BRANCH
+      if left != _CORE_WORD; return 0; end
+      vec_push pending slots.len
+    elif op == _CORE_COPY
+      vec_push slots left
+    elif op == _CORE_ALLOC
+      if left != _CORE_WORD; return 0; end
+      vec_push slots _CORE_REF
+    elif op == _CORE_LOAD
+      if left != _CORE_REF; return 0; end
+      vec_push slots _CORE_WORD
+    elif op == _CORE_STORE || op == _CORE_ADD || op == _CORE_SUB || op == _CORE_DIV
+      expected = if op == _CORE_STORE then _CORE_REF else _CORE_WORD end
+      if !(checked_core_transfer expected left); return 0; end
+      if (_core_arg program pos stop slots) != _CORE_WORD; return 0; end
+      pos += 2
+      vec_push slots _CORE_WORD
+    else
+      return 0
+    end
+  end
+  // Out of words with a missing return, continuation or second arm.
+  return 0
+end
+
+// The input vector is a normal Ultra value. Its contents are untrusted.
+// Each function needs at least three header words and a three-word return.
+//@memory(borrow program)
+fn checked_core_verify (program:vec) -> i64 effects(read,write,alloc)
+  if program == 0 || program.len < 7; return 0; end
+  count = program[0]
+  if count <= 0 || count > (program.len - 1) / 6; return 0; end
+  offsets = vec_new count
+  if !(_core_index program offsets); return 0; end
+  slots = vec_new 16
+  pending = vec_new 8
+  for f in 0..count
+    if !(_core_body program offsets offsets[f] slots pending); return 0; end
+  end
+  return 1
+end

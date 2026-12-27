@@ -120,3 +120,71 @@ test small_returns_native_branch_around_call_and_multiple_read_paths
     assert_eq (_sum_choices 0 0) 0
   end
 end
+
+// A fresh aggregate can stay in locals even across a branch. Its stores
+// must take effect in source order on every trip through the loop.
+test local_struct_and_named_payloads_use_only_scalars
+  src = bytes_new 800
+  bytes_push src "struct Point (x, y)\nenum Shape\n  Rect(i64, i64)\n  Empty\nend\n"
+  bytes_push src "fn boxes (n) effects(alloc)\n  total = 0\n  for i in 0..n\n"
+  bytes_push src "    if i == 2; continue; end\n    p = alloc Point\n    p.x = i\n    p.y = i + 1\n"
+  bytes_push src "    if i & 1; p.y += p.x; end\n    total += p.x * p.y\n  end\n  total\nend\n"
+  bytes_push src "fn area (x) effects(alloc)\n  s = Shape.Rect(x, x + 1)\n  match s\n"
+  bytes_push src "    Rect(a, b) => return a * b\n    Empty => return 0\n  end\nend\n"
+  bytes_push src "fn maybe (x) effects(alloc)\n  v:Option<i64> = Some(x)\n  v.unwrap_or(5)\nend\n"
+  bytes_push src "fn main () effects(alloc)\n  (boxes 6) + (area 5) + (maybe 11)\nend\n"
+  u = ultra_new
+  ultra_set_verify_ir u 1
+  assert_eq (ultra_compile u src.ptr src.len) 1
+  for op in 43..46
+    assert_eq (_result_ops u "boxes" op) 0
+    assert_eq (_result_ops u "area" op) 0
+    assert_eq (_result_ops u "maybe" op) 0
+  end
+  assert_eq (ultra_call1 u "boxes" 5 0) 0
+  assert_eq (ultra_call1 u "boxes" 5 6) 99
+  assert_eq (ultra_call1 u "area" 4 5) 30
+  assert_eq (ultra_call1 u "maybe" 5 0) 0
+  assert_eq (ultra_call0 u "main" 4) 140
+  image = ultra_emit_native_wasm u
+  assert_eq (wasm_validate_basic (bytes_as_ptr image) image.len) 1
+end
+
+test local_aggregate_keeps_zero_initialization_and_observable_addresses
+  src = bytes_new 1024
+  bytes_push src "struct Point (x, y)\nstruct Box (p:Point)\n"
+  bytes_push src "fn partial (x) effects(alloc)\n  p = alloc Point\n  p.x = 1\n"
+  bytes_push src "  if x; p.y = x; end\n  p.x + p.y\nend\n"
+  bytes_push src "fn observe (p:Point) effects(read)\n  if p.x < 0; return -1; end\n  p.x + p.y\nend\n"
+  bytes_push src "fn caller (x) effects(alloc)\n  p = alloc Point\n  p.x = x\n  p.y = 5\n  observe p\nend\n"
+  bytes_push src "fn raw (x) effects(alloc)\n  p = view(Point, buf_alloc 16)\n  p.x = x\n  p.x\nend\n"
+  // Removing the outer box exposes a move to a fresh slot. Its contents escape.
+  bytes_push src "fn wrap (x) -> Point effects(alloc)\n  box = alloc Box\n  p = alloc Point\n"
+  bytes_push src "  p.x = x\n  box.p = p\n  box.p\nend\n"
+  bytes_push src "fn main () effects(alloc)\n  a = wrap 3\n  b = wrap 5\n  a.x + b.x\nend\n"
+  u = ultra_new
+  ultra_set_verify_ir u 1
+  assert_eq (ultra_compile u src.ptr src.len) 1
+  assert_eq (_result_ops u "partial" 45) 1
+  assert_eq (_result_ops u "caller" 45) 1
+  assert_eq (_result_ops u "raw" 45) 1
+  assert_eq (_result_ops u "wrap" 45) 1
+  assert_eq (ultra_call1 u "partial" 7 9) 10
+  assert_eq (ultra_call1 u "partial" 7 0) 1
+  assert_eq (ultra_call1 u "caller" 6 9) 14
+  assert_eq (ultra_call1 u "raw" 3 8) 8
+  assert_eq (ultra_call0 u "main" 4) 8
+end
+
+test local_aggregate_preserves_custom_allocator_calls
+  src = bytes_new 320
+  bytes_push src "struct Point (x, y)\nfn work (x) effects(alloc)\n"
+  bytes_push src "  p = alloc Point\n  p.x = x\n  p.x\nend\n"
+  bytes_push src "fn caller (a) effects(alloc)\n  prev = alloc_set a\n"
+  bytes_push src "  v = work 7\n  alloc_set prev\n  v\nend\n"
+  u = ultra_new
+  ultra_set_verify_ir u 1
+  assert_eq (ultra_compile u src.ptr src.len) 1
+  assert_eq (_result_ops u "work" 45) 1
+  assert_eq (ultra_call1 u "caller" 6 0) 7
+end

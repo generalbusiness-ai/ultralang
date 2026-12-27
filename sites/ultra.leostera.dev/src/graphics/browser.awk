@@ -74,10 +74,16 @@ skip { next }
   sub(/pcm = buf_alloc (32|40|64)/, "pcm = reg_get web_scratch")
   # Expose the renderer's computed landing row, even at ground contact.
   if (slug=="tetris" && $1=="gshow" && $3=="gt" && $4=="gy") emit("reg_set web_landing_row gy")
-  if (slug=="galaga") sub(/step SET_LIVES 3/,"web_player_hit")
-  if (slug=="life_studio") sub(/(io_call|call) update_life keys mxy/,"web_update_life keys mxy")
+  if (slug=="galaga") {
+    sub(/step SET_LIVES 3/,"web_player_hit")
+    if ($1=="SDL_QueueAudio") sub(/ pcm /," (ptr_cast(u8, pcm)) ")
+  }
+  if (slug=="life_studio") {
+    sub(/(io_call|call) update_life keys mxy/,"web_update_life keys mxy")
+    sub(/LIFE_INIT_BUFS ga gb/,"LIFE_INIT_BUFS ptr_to_i64(ga) ptr_to_i64(gb)")
+  }
   if (slug=="synth_seq") {
-    sub(/SDL_QueueAudio dev wb step_samples/,"web_note dev wb step_samples")
+    sub(/SDL_QueueAudio dev wb step_samples/,"web_note dev (ptr_cast(u8, wb)) step_samples")
     if (FILENAME ~ /ui[.]ultra$/) sub(/cur = reg_get cur_step/,"cur = (web_step) - 1")
   }
   if (slug=="asteroids" || slug=="snake") sub(/ = mod /," = web_wrap_index ")

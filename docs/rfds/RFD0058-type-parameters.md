@@ -106,7 +106,7 @@ The old compiler had a separate table for collections and outcomes. It could for
 * A function is compiled once for each combination of types that the program calls it with, from the same lines of source. The calls inside are decided then, so `largest` on numbers is the loop that one would write by hand. A function that calls itself with ever larger types is an error.
 * A function that is never called has only its header checked. Its body has no meaning before the types are known.
 * In the model checker every value is an integer, so there the names stand for `i64`.
-* `>>` closes two lists of types when a `<` stands right behind a name with a capital letter: `Vec<Pair<i64, Vec<i64>>>`. In `v.len<8>>1` it is still a shift.
+* `>>` closes two open type argument lists in `Vec<Pair<i64, Vec<i64>>>` and `width<_Local<i64>>()`. A `<` immediately after a generic function or capitalized type name opens a list. The first letter of a private type name follows its leading underscore. In `v.len<8>>1` or a comparison with a local variable such as `_N<8>>1`, `>>` remains a shift.
 
 ### How an instance is stored
 

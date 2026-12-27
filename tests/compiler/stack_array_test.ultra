@@ -15,7 +15,7 @@ use compiler/verify
 use compiler/target_desc
 
 struct _SaBox
-  ptr: i64
+  ptr: ptr
   tag: i64
 end
 
@@ -122,7 +122,7 @@ fn _sa_escape_struct (b:_SaBox, base:i64) -> i64 effects(alloc)
   for i in 0..8
     arr[i] = base + i * 10
   end
-  b.ptr = arr
+  b.ptr = ptr_to_i64(arr)
   b.tag = base
   return 1
 end
@@ -243,11 +243,11 @@ test stack_array_escape_analysis_and_budget
   assert_eq (_sa_reclaim_class src) 0
 
   bytes_clear src
-  bytes_push src "struct Box\n  p: i64\nend\nfn work (b:Box) -> i64 effects(alloc)\n  a = array i64 16\n  b.p = a\n  return 0\nend\n"
+  bytes_push src "struct Box\n  p: i64\nend\nfn work (b:Box) -> i64 effects(alloc)\n  a = array i64 16\n  b.p = ptr_to_i64(a)\n  return 0\nend\n"
   assert_eq (_sa_count_stack src unix_b) 0
 
   bytes_clear src
-  bytes_push src "fn work (out:i64[]) -> i64 effects(alloc)\n  a = array i64 16\n  out[0] = ptr_cast(i64, a)\n  return 0\nend\n"
+  bytes_push src "fn work (out:i64[]) -> i64 effects(alloc)\n  a = array i64 16\n  out[0] = ptr_to_i64(a)\n  return 0\nend\n"
   assert_eq (_sa_count_stack src unix_b) 0
   assert_eq (_sa_reclaim_class src) 0
 
@@ -262,7 +262,7 @@ test stack_array_escape_analysis_and_budget
   assert_eq (_sa_count_stack src unix_b) 1
 
   bytes_clear src
-  bytes_push src "fn work (out:i64[]) -> i64 effects(alloc)\n  a = array i64 8\n  return retainer out a\nend\nfn retainer (out:i64[], p:i64[]) -> i64 effects(write)\n  out[0] = ptr_cast(i64, p)\n  return 0\nend\n"
+  bytes_push src "fn work (out:i64[]) -> i64 effects(alloc)\n  a = array i64 8\n  return retainer out a\nend\nfn retainer (out:i64[], p:i64[]) -> i64 effects(write)\n  out[0] = ptr_to_i64(p)\n  return 0\nend\n"
   assert_eq (_sa_count_stack src unix_b) 0
 
   // 6. Self-recursive call passing array must not stack-allocate (TCO-safe)
@@ -291,6 +291,80 @@ test stack_array_escape_analysis_and_budget
   bytes_push src "fn work () -> i64 effects(alloc)\n  a = array i64 2049\n  a[0] = 1\n  return a[0]\nend\n"
   assert_eq (_sa_count_stack src unix_b) 0
   assert_eq (_sa_reclaim_class src) 1
+end
+
+fn _sa_view_checksum (left:ptr u8, right:ptr u8) effects(read)
+  score = 0
+  for j in 0..16
+    score += left[j] ^ right[j]
+  end
+  return score
+end
+
+fn _sa_two_views (n) effects(alloc)
+  total = 0
+  for i in 0..n
+    row = array u8 32
+    left = ptr_cast(u8, row)
+    right = ptr_cast(u8, row + 16)
+    for j in 0..16
+      // Stack reuse still has to supply a fresh zeroed array each time.
+      if left[j] != 0 || right[j] != 0; return -1; end
+      left[j] = i + j
+      right[j] = i ^ j
+    end
+    total += _sa_view_checksum left right
+  end
+  return total
+end
+
+test stack_array_loop_rebuilds_views_before_use
+  assert_eq (_sa_two_views 100) 39488
+  src = bytes_new 512
+  bytes_push src "fn work (n) effects(alloc)\n  s = 0\n  for i in 0..n\n"
+  bytes_push src "    a = array u8 32\n    left = ptr_cast(u8, a)\n    right = ptr_cast(u8, a + 16)\n"
+  bytes_push src "    left[0] = i\n    right[0] = i + 1\n    s += sum left right\n  end\n  return s\nend\n"
+  bytes_push src "fn sum (a:ptr u8, b:ptr u8) effects(read)\n  s = 0\n  for j in 0..16; s += a[j] + b[j]; end\n  return s\nend\n"
+  assert_eq (_sa_total_stack_bytes src 32) 32
+  assert_eq (_sa_count_stack src 31) 0
+
+  // Reading the original slot before fully writing its copy still needs
+  // zero initialization, even though the storage can now be reused.
+  bytes_clear src
+  bytes_push src "fn work (n) effects(alloc)\n  s = 0\n  for i in 0..n\n"
+  bytes_push src "    a = array i64 4\n    v = ptr_cast(i64, a)\n    s += a[0]\n"
+  bytes_push src "    for j in 0..4; v[j] = i + 1; end\n  end\n  return s\nend\n"
+  u = ultra_new
+  assert_eq (ultra_compile u (bytes_as_ptr src) src.len) 1
+  sizes = array i64 128
+  nozero = array i64 128
+  assert_eq (ultra_fn_stack_arrays u 0 32 sizes) 1
+  assert_eq (ultra_fn_stack_arr_nozero u 0 sizes nozero) 0
+
+  // A branch can skip renewal and leave an older iteration's view live.
+  bytes_clear src
+  bytes_push src "fn work (n) effects(alloc)\n  s = 0\n  keep = ptr_cast(u8, 0)\n  for i in 0..n\n"
+  bytes_push src "    a = array u8 32\n    right = ptr_cast(u8, a + 16)\n    if i == 0; keep = right; end\n"
+  bytes_push src "    right[0] = i\n    s += keep[0]\n  end\n  return s\nend\n"
+  assert_eq (_sa_count_stack src 32) 0
+
+  // A copy may read an old view before the view is overwritten.
+  bytes_clear src
+  bytes_push src "fn work (n) effects(alloc)\n  s = 0\n  keep = ptr_cast(u8, 0)\n  for i in 0..n\n"
+  bytes_push src "    a = array u8 32\n    old = keep\n    keep = ptr_cast(u8, a + 16)\n"
+  bytes_push src "    keep[0] = i\n    if i > 0; s += old[0]; end\n  end\n  return s\nend\n"
+  assert_eq (_sa_count_stack src 32) 0
+
+  // Even a freshly reconstructed view may leave through a callee or return.
+  bytes_clear src
+  bytes_push src "fn work (n, sink:i64[]) effects(alloc)\n  for i in 0..n\n"
+  bytes_push src "    a = array u8 32\n    right = ptr_cast(u8, a + 16)\n    stash sink right\n  end\n  return 0\nend\n"
+  bytes_push src "fn stash (sink:i64[], p:ptr u8) effects(write)\n  sink[0] = ptr_to_i64(p)\n  return 0\nend\n"
+  assert_eq (_sa_count_stack src 32) 0
+  bytes_clear src
+  bytes_push src "fn work (n) -> ptr u8 effects(alloc)\n  result = ptr_cast(u8, 0)\n  for i in 0..n\n"
+  bytes_push src "    a = array u8 32\n    result = ptr_cast(u8, a + 16)\n  end\n  return result\nend\n"
+  assert_eq (_sa_count_stack src 32) 0
 end
 
 test stack_array_element_widths_zero_init_and_ptr_semantics
@@ -417,7 +491,7 @@ end
 
 fn _sa_parse_macos_maxrss (out:bytes) -> i64 effects(read)
   // macOS `/usr/bin/time -l` emits `<bytes>  maximum resident set size` on stderr.
-  pos = _sa_bytes_find out "maximum resident set size" 25
+  pos = _sa_bytes_find out ptr_to_i64("maximum resident set size") 25
   if pos < 0; return -1; end
   hp = bytes_as_ptr out
   ls = pos
@@ -443,7 +517,7 @@ end
 
 fn _sa_parse_rss_line (out:bytes) -> i64 effects(read)
   // Linux probe prints `RSS=<bytes>\n` parsed directly from `/proc/self/status` `VmHWM:`.
-  pos = _sa_bytes_find out "RSS=" 4
+  pos = _sa_bytes_find out ptr_to_i64("RSS=") 4
   if pos < 0; return -1; end
   hp = bytes_as_ptr out
   hl = out.len

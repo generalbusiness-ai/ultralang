@@ -34,3 +34,8 @@ grep -Fx 'trace: init -> BEGIN_EDIT -> COMMIT -> BEGIN_EDIT -> UNDO' "$BENCH_WOR
 for file in bench/lab/{main,continuity,report}.ultra bench/fleet/{main,report}.ultra bench/rebuild/main.ultra bench/evolution/compiler.ultra; do
   native test "$file"
 done
+native test bench/incremental/report.ultra
+native build --offline -q --lib-dir lib bench/incremental/main.ultra -o "$BENCH_WORK/incremental"
+for application in compiler studio; do
+  "$BENCH_NATIVE" "$BENCH_WORK/incremental" "$application" --check
+done
