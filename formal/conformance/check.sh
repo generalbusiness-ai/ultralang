@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Compare executable definitions with the verified native CLI after formal/check.sh.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+: "${ULTRA:?set ULTRA to the absolute path of the verified native CLI}"
+: "${ULTRA_ULTRAC:?set ULTRA_ULTRAC to the absolute path of S3}"
+work=${1:?expected a new external output directory}
+[[ "$work" == /* && ! -e "$work" ]]
+mkdir -m 700 "$work"
+work=$(cd "$work" && pwd -P)
+export BENCH_WORK="$work"
+cli() { bench/macos.sh "$ULTRA" "$@"; }
+
+(cd formal && lake env lean -DwarningAsError=true --run conformance/Oracle.lean "$work")
+schema=examples/ultraredis/schema.ultra
+# A new register domain or action needs a new enumerator.
+awk '$1=="reg" || $1=="tx" {print $1, $2, $3, $4}' "$schema" > "$work/shape"
+diff -u "$work/shape" - <<'SHAPE'
+reg phase 0..3 0
+reg aof_enabled 0..1 0
+reg aof_loaded 0..1 0
+reg active_conns 0..256 0
+reg has_error 0..1 0
+tx BEGIN_LOAD () effects(state)
+tx LOAD_OK () effects(state)
+tx LOAD_ERROR () effects(state)
+tx START_SERVING () effects(state)
+tx INIT_ERROR () effects(state)
+tx CONN_OPEN () effects(state)
+tx CONN_CLOSE () effects(state)
+tx STOP_CLEAN () effects(state)
+tx STOP_ERROR () effects(state)
+SHAPE
+cli check --strict-exhaustive "$schema"
+cat "$schema" formal/conformance/redis.ultra.inc > "$work/redis.ultra"
+cli test "$work/redis.ultra" > "$work/redis.log"
+grep -q '^PASS redis_formal_edges ' "$work/redis.log"
+grep '^edge ' "$work/redis.log" > "$work/edges.actual"
+[[ $(wc -l < "$work/edges.expect") -eq 74016 ]]
+cmp "$work/edges.expect" "$work/edges.actual"
+echo 'Redis matched 8,224 register tuples × 9 transactions'
+
+# The stock model is the example printed by the actual CLI.
+cli spec > "$work/spec"
+sed -n '/^reg stock /,/^inv NEVER_OVERSOLD /p' "$work/spec" > "$work/stock.ultra"
+cat formal/conformance/stock.ultra.inc >> "$work/stock.ultra"
+cli test "$work/stock.ultra" > "$work/stock.log"
+grep -q '^PASS stock_formal_edges ' "$work/stock.log"
+grep '^stock ' "$work/stock.log" > "$work/stock.actual"
+[[ $(wc -l < "$work/stock.expect") -eq 147 ]]
+cmp "$work/stock.expect" "$work/stock.actual"
+echo 'Stock matched 21 reachable register tuples × 7 calls'
+
+# An unrelated compilation error must never count as a rejected effect.
+[[ $(wc -l < "$work/effects.expect") -eq 81 ]]
+while read -r caller callee expected; do
+  stem="$work/$caller-$callee"
+  cat > "$stem.ultra" <<SRC
+effect audit
+effect net
+fn child () effects($callee)
+  return 1
+end
+fn parent () effects($caller)
+  return child
+end
+SRC
+  if cli check "$stem.ultra" </dev/null > "$stem.log" 2>&1; then
+    actual=1
+  else
+    [[ $? == 1 ]] && grep -q 'effect contract violated in parent' "$stem.log" ||
+      { cat "$stem.log" >&2; exit 1; }
+    actual=0
+  fi
+  if [[ $actual != "$expected" ]]; then
+    echo "$caller calling $callee expected $expected, got $actual" >&2
+    cat "$stem.log" >&2
+    exit 1
+  fi
+done < "$work/effects.expect"
+echo 'All 81 direct call effect comparisons matched'
+
+# Test both directions of scalar compatibility with a real enum match.
+cat > "$work/enum.ultra" <<'SRC'
+enum Color
+  Red
+  Green
+end
+fn other (c:Color) -> Color effects(pure)
+  match c
+    Red => Color.Green
+    Green => Color.Red
+  end
+end
+fn main () effects(io)
+  n:i64 = other Color.Red
+  println n
+end
+SRC
+cli run "$work/enum.ultra" > "$work/enum.log"
+[[ $(cat "$work/enum.log") == 1 ]]
+sed 's/other Color.Red/other 1/' "$work/enum.ultra" > "$work/invalid.ultra"
+if cli check "$work/invalid.ultra" > "$work/invalid.log" 2>&1; then exit 1; fi
+grep -F 'expected Color, got i64' "$work/invalid.log"
+
+# Match Live.Examples. The positive schema has no unsafe successor.
+echo 'reg score 0..10 7' > "$work/old.ultra"
+cat > "$work/compatible.ultra" <<'SRC'
+reg bonus 0..5 3
+reg score 0..9 0
+inv within score <= 7
+SRC
+sed 's/<= 7/<= 6/' "$work/compatible.ultra" > "$work/incompatible.ultra"
+state="$work/current.uliv"
+cli live init "$state" "$work/old.ultra" > "$work/start.json"
+cp "$state" "$work/original.uliv"
+if cli live swap "$state" "$work/incompatible.ultra" > "$work/rejected.log" 2>&1; then exit 1; fi
+grep -F 'current-value invariant failure' "$work/rejected.log"
+cmp "$work/original.uliv" "$state"
+cli live swap "$state" "$work/compatible.ultra" > "$work/swap.json"
+grep -qF '"epoch":1,' "$work/swap.json"
+grep -qF '"history":1,"regs":{"bonus":3,"score":7}' "$work/swap.json"
+cli live rollback "$state" > "$work/rollback.json"
+cmp "$work/start.json" "$work/rollback.json"
+cmp "$work/original.uliv" "$state"
+echo 'Enum compatibility, rejection, migration and rollback matched'

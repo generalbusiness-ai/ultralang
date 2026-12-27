@@ -15,15 +15,17 @@
 // 18=CHAIN (a=lhs,b=rhs)  [postfix chain: eval a then apply b to each result]
 // Binop codes: 1=or 2=and 3=eq 4=ne 5=lt 6=le 7=gt 8=ge 9=add 10=sub 11=mul 12=div 13=mod 14=alt(//)
 
-struct JqAst (op:vec, a, b, c, elems:vec, strbuf:bytes, ptr: ptr u8, len, pos, err)
+struct JqAst (op:vec, a, b, c, elems:vec, results:Vec<vec>, strbuf:bytes, ptr: ptr u8, len, pos, err)
 
 fn ast_init (ast:JqAst, ptr: ptr u8, len) effects(alloc,trap)
   ast.op = vec_new 128; ast.a = vec_new 128; ast.b = vec_new 128; ast.c = vec_new 128
+  ast.results = vec_new 128
   ast.elems = vec_new 128; ast.strbuf = bytes_new 256
   ast.ptr = ptr; ast.len = len; ast.pos = 0; ast.err = 0
 
 fn ast_mk (ast:JqAst, op, va, vb, vc) -> i64 effects(alloc,trap)
   id = ast.op.len
+  vec_push ast.results 0
   vec_push ast.op op; vec_push ast.a va; vec_push ast.b vb; vec_push ast.c vc
   id
 
@@ -489,6 +491,20 @@ fn ast_parse_primary (ast:JqAst) -> i64 effects(alloc,trap)
 
 // --- Filter Stream Evaluator ---
 
+// A filter is a tree. Siblings can have live results at the same time, but a
+// child finishes before it is evaluated again. Keep one buffer per child and
+// discard its node IDs before reuse, including after an arena reset.
+fn jq_eval_temp (ar:JqArena, ast:JqAst, eid, cur) -> vec effects(alloc,trap)
+  values:vec = ast.results[eid]
+  if values == 0
+    values = vec_new 4
+    ast.results[eid] = values
+  else
+    vec_trunc values 0
+  end
+  jq_eval ar ast eid cur values
+  values
+
 fn jq_is_truthy (ar:JqArena, id) -> i64 effects(alloc,trap)
   t = jq_node_tag ar id
   (t != 0) && (t != 1)
@@ -694,8 +710,7 @@ fn jq_eval_builtin (ar:JqArena, ast:JqAst, arg_id, np, nl, cur, out) effects(all
   match np nl
     "select" =>
       if arg_id >= 0
-        cres = vec_new 4
-        jq_eval ar ast arg_id cur cres
+        cres = jq_eval_temp ar ast arg_id cur
         nc = cres.len
         for i in 0..nc
           if (jq_is_truthy ar cres[i]) != 0
@@ -874,8 +889,7 @@ fn jq_eval_builtin (ar:JqArena, ast:JqAst, arg_id, np, nl, cur, out) effects(all
       end
     "first" =>
       if arg_id >= 0
-        tmp = vec_new 8
-        jq_eval ar ast arg_id cur tmp
+        tmp = jq_eval_temp ar ast arg_id cur
         if tmp.len > 0
           vec_push out tmp[0]
         end
@@ -886,8 +900,7 @@ fn jq_eval_builtin (ar:JqArena, ast:JqAst, arg_id, np, nl, cur, out) effects(all
       end
     "last" =>
       if arg_id >= 0
-        tmp = vec_new 8
-        jq_eval ar ast arg_id cur tmp
+        tmp = jq_eval_temp ar ast arg_id cur
         if tmp.len > 0
           vec_push out tmp[tmp.len - 1]
         end
@@ -1067,8 +1080,7 @@ fn jq_eval (ar:JqArena, ast:JqAst, eid, cur, out) effects(alloc,trap)
   match op
     0 => vec_push out cur
     1 | 18 =>
-      mid = vec_new 8
-      jq_eval ar ast va cur mid
+      mid = jq_eval_temp ar ast va cur
       nm = mid.len
       for i in 0..nm
         jq_eval ar ast vb mid[i] out
@@ -1080,8 +1092,7 @@ fn jq_eval (ar:JqArena, ast:JqAst, eid, cur, out) effects(alloc,trap)
       kp = (bytes_as_ptr ast.strbuf) + va
       vec_push out (jq_obj_lookup ar cur kp vb)
     4 =>
-      idxs = vec_new 4
-      jq_eval ar ast va cur idxs
+      idxs = jq_eval_temp ar ast va cur
       ni = idxs.len
       ct = jq_node_tag ar cur
       for i in 0..ni
@@ -1128,13 +1139,13 @@ fn jq_eval (ar:JqArena, ast:JqAst, eid, cur, out) effects(alloc,trap)
       end
       s_idx = 0; e_idx = total
       if va >= 0
-        sv = vec_new 2; jq_eval ar ast va cur sv
+        sv = jq_eval_temp ar ast va cur
         if sv.len > 0 && (jq_node_tag ar sv[0]) == 3
           s_idx = jq_node_a ar sv[0]
         end
       end
       if vb >= 0
-        ev = vec_new 2; jq_eval ar ast vb cur ev
+        ev = jq_eval_temp ar ast vb cur
         if ev.len > 0 && (jq_node_tag ar ev[0]) == 3
           e_idx = jq_node_a ar ev[0]
         end
@@ -1178,8 +1189,8 @@ fn jq_eval (ar:JqArena, ast:JqAst, eid, cur, out) effects(alloc,trap)
       for i in 0..vb
         ke = vec_get ast.elems (va + i * 2)
         ve = vec_get ast.elems (va + i * 2 + 1)
-        kr = vec_new 2; jq_eval ar ast ke cur kr
-        vr = vec_new 2; jq_eval ar ast ve cur vr
+        kr = jq_eval_temp ar ast ke cur
+        vr = jq_eval_temp ar ast ve cur
         kv = if kr.len > 0 then kr[0] else 0 end
         vv = if vr.len > 0 then vr[0] else 0 end
         vec_push tmp kv; vec_push tmp vv
@@ -1190,8 +1201,7 @@ fn jq_eval (ar:JqArena, ast:JqAst, eid, cur, out) effects(alloc,trap)
         14 =>
           // jq alternative operator `lhs // rhs`: emit all truthy outputs of `lhs`;
           // only if `lhs` yields zero truthy outputs (including `empty`), emit `rhs`.
-          lr = vec_new 4
-          jq_eval ar ast va cur lr
+          lr = jq_eval_temp ar ast va cur
           nl = lr.len
           any_truthy = 0
           for i in 0..nl
@@ -1206,16 +1216,14 @@ fn jq_eval (ar:JqArena, ast:JqAst, eid, cur, out) effects(alloc,trap)
           end
         1 =>
           // jq `or` (short-circuiting per lhs value)
-          lr = vec_new 4
-          jq_eval ar ast va cur lr
+          lr = jq_eval_temp ar ast va cur
           nl = lr.len
           for i in 0..nl
             lv = lr[i]
             if (jq_is_truthy ar lv) != 0
               vec_push out 2
             else
-              rr = vec_new 4
-              jq_eval ar ast vb cur rr
+              rr = jq_eval_temp ar ast vb cur
               nr = rr.len
               for j in 0..nr
                 vec_push out (if (jq_is_truthy ar rr[j]) != 0 then 2 else 1 end)
@@ -1224,16 +1232,14 @@ fn jq_eval (ar:JqArena, ast:JqAst, eid, cur, out) effects(alloc,trap)
           end
         2 =>
           // jq `and` (short-circuiting per lhs value)
-          lr = vec_new 4
-          jq_eval ar ast va cur lr
+          lr = jq_eval_temp ar ast va cur
           nl = lr.len
           for i in 0..nl
             lv = lr[i]
             if (jq_is_truthy ar lv) == 0
               vec_push out 1
             else
-              rr = vec_new 4
-              jq_eval ar ast vb cur rr
+              rr = jq_eval_temp ar ast vb cur
               nr = rr.len
               for j in 0..nr
                 vec_push out (if (jq_is_truthy ar rr[j]) != 0 then 2 else 1 end)
@@ -1241,9 +1247,8 @@ fn jq_eval (ar:JqArena, ast:JqAst, eid, cur, out) effects(alloc,trap)
             end
           end
         _ =>
-          lr = vec_new 4; rr = vec_new 4
-          jq_eval ar ast va cur lr
-          jq_eval ar ast vb cur rr
+          lr = jq_eval_temp ar ast va cur
+          rr = jq_eval_temp ar ast vb cur
           nl = lr.len; nr = rr.len
           for i in 0..nl
             lv = lr[i]
@@ -1253,8 +1258,7 @@ fn jq_eval (ar:JqArena, ast:JqAst, eid, cur, out) effects(alloc,trap)
           end
       end
     11 =>
-      sr = vec_new 4
-      jq_eval ar ast va cur sr
+      sr = jq_eval_temp ar ast va cur
       ns = sr.len
       for i in 0..ns
         sv = sr[i]
@@ -1269,8 +1273,7 @@ fn jq_eval (ar:JqArena, ast:JqAst, eid, cur, out) effects(alloc,trap)
         end
       end
     12 =>
-      cr = vec_new 4
-      jq_eval ar ast va cur cr
+      cr = jq_eval_temp ar ast va cur
       nc = cr.len
       for i in 0..nc
         if (jq_is_truthy ar cr[i]) != 0

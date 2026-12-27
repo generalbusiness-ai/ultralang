@@ -206,6 +206,7 @@ Run `ultra --help` / `ultra spec` (or see [`docs/rfds/RFD0013-native-cli-contrac
 | [`tools/ultraboot/`](tools/ultraboot/) | Sandboxed offline bootstrapper, ten-target packager, installed-only regeneration check, and 3-host native CI scripts |
 | [`tests/`](tests/) | Native language, compiler, and CLI suites (1,437 dynamically discovered tests run across `lib/`, `tests/`, and `examples/`) |
 | [`evals/`](evals/) | Reproducible LLM coding evaluation suites and `o200k_base` token-efficiency benchmarks |
+| [`formal/`](formal/) | Executable Lean semantics, mechanized proofs, native conformance checks and white papers |
 | [`docs/rfds/`](docs/rfds/) | Design documents covering architecture, fibers & actors, typed protocols, cross-compilation, tracing, atomics & threads, language ergonomics, and the pure-Ultra bootstrapper |
 | [`sites/ultra.leostera.dev/`](sites/ultra.leostera.dev/) | Source for the interactive documentation site, benchmarks dashboard, and in-browser WASM playground |
 

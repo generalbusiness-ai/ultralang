@@ -1,0 +1,121 @@
+/-!
+Guarded, atomic register transactions, after evaluating the transaction body.
+A rejected guard has no successor in the search graph. At the call site it
+leaves the state unchanged. A successful return value of zero is distinct
+from rejection. We erase return values here and keep the commit decision.
+-/
+namespace Ultra.Semantics
+
+structure Machine (State Action : Type) where
+  step : State → Action → Option State
+  invariant : State → Prop
+  edge : State → State → Prop
+
+namespace Machine
+
+variable {S A : Type} (m : Machine S A)
+
+/-- Finite executions of arbitrary length from the *given* starting state. -/
+inductive Reach (start : S) : S → Prop
+  | init : Reach start start
+  | next {s t : S} {a : A} : Reach start s → m.step s a = some t → Reach start t
+
+def run (s : S) : List A → S
+  | [] => s
+  | a :: rest => run ((m.step s a).getD s) rest
+
+theorem run_reachable (s : S) (actions : List A) : m.Reach s (m.run s actions) := by
+  have go (as : List A) : ∀ t, m.Reach s t → m.Reach s (m.run t as) := by
+    induction as with
+    | nil => exact fun _ h => h
+    | cons a tail ih =>
+      intro t ht
+      rw [run]
+      apply ih
+      cases h : m.step t a with
+      | none => exact ht
+      | some t' => exact .next ht h
+  exact go actions s .init
+
+/-- State invariants hold at every visit. Step invariants refer to the old
+and new state of each successful transaction, including self-loops. -/
+def SafeFrom (start : S) : Prop :=
+  ∀ s, m.Reach start s → m.invariant s ∧
+    ∀ a t, m.step s a = some t → m.edge s t
+
+structure Closed (region : S → Prop) : Prop where
+  valid : ∀ s, region s → m.invariant s
+  stable : ∀ s, region s → ∀ a t, m.step s a = some t → region t ∧ m.edge s t
+
+/-- One certificate suffices for every initial or migrated state it covers. -/
+theorem resume {region : S → Prop} (proof : m.Closed region) {start : S}
+    (inside : region start) : m.SafeFrom start := by
+  intro s reach
+  have hs : region s := by
+    induction reach with
+    | init => exact inside
+    | next _ h ih => exact (proof.stable _ ih _ _ h).1
+  exact ⟨proof.valid s hs, fun a t h => (proof.stable s hs a t h).2⟩
+
+theorem safe_run {s : S} (h : m.SafeFrom s) (actions : List A) :
+    m.invariant (m.run s actions) :=
+  (h _ (m.run_reachable s actions)).1
+
+/-- The visited region of a safe graph is itself a reusable certificate. -/
+theorem reachable_closed {start : S} (h : m.SafeFrom start) :
+    m.Closed (m.Reach start) :=
+  ⟨fun _ hs => (h _ hs).1,
+   fun _ hs a t ht => ⟨.next hs ht, (h _ hs).2 a t ht⟩⟩
+
+section Finite
+variable [DecidableEq S] [DecidablePred m.invariant] [DecidableRel m.edge]
+
+/-- An independent verifier for a proposed finite region. No trust in a
+particular search order, visited-state hash or exploration depth is needed. -/
+def verify (states : List S) (actions : List A) : Bool :=
+  states.all fun s => decide (m.invariant s) && actions.all fun a =>
+    match m.step s a with
+    | none => true
+    | some t => decide (t ∈ states) && decide (m.edge s t)
+
+/-- A success becomes a usable proof only after accounting for every
+action that can commit, including every in-range transaction parameter. -/
+theorem verified {states : List S} {actions : List A}
+    (covers : ∀ s, s ∈ states → ∀ a t, m.step s a = some t → a ∈ actions)
+    (ok : m.verify states actions = true) :
+    m.Closed (· ∈ states) := by
+  unfold verify at ok
+  simp only [List.all_eq_true, Bool.and_eq_true, decide_eq_true_eq] at ok
+  refine ⟨fun s hs => (ok s hs).1, ?_⟩
+  intro s hs a t h
+  have checked := (ok s hs).2 a (covers s hs a t h)
+  simpa [h] using checked
+
+end Finite
+end Machine
+
+/-! Issue #176. The new initializer and migrated registers can both pass
+their checks while the graph reachable from the latter contains a bad state. -/
+namespace Migration
+
+def next (s : Nat) (_ : Unit) : Option Nat :=
+  if s = 7 then some 8 else none
+
+def rules : Machine Nat Unit := ⟨next, (· ≤ 7), fun _ _ => True⟩
+
+instance : DecidablePred rules.invariant := fun s => inferInstanceAs (Decidable (s ≤ 7))
+instance : DecidableRel rules.edge := fun _ _ => inferInstanceAs (Decidable True)
+
+theorem default_safe : rules.SafeFrom 0 := by
+  have cert := rules.verified (states := [0]) (actions := [()])
+    (by simp) (by decide)
+  exact rules.resume cert (by simp)
+
+theorem migration_gap :
+    rules.SafeFrom 0 ∧ rules.invariant 7 ∧ ¬ rules.SafeFrom 7 := by
+  refine ⟨default_safe, by decide, fun h => ?_⟩
+  have bad := rules.safe_run h [()]
+  exact (by decide : ¬ rules.invariant (rules.run 7 [()])) bad
+
+end Migration
+end Ultra.Semantics

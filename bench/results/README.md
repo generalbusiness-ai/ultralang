@@ -14,3 +14,7 @@ At the end of the application run the same three load averages were 13.98, 15.00
 Two more files record the same 100 edits in each of 100 sessions per method. [Retaining the workspace](retain-swap.jsonl) and [restarting and replaying edits](restart-replay.jsonl) both exercise unsaved Studio state. Every edit counts. The separate [native rebuild comparison](../rebuild/) compiles the headless timeline and verifies rendered pixels and Undo.
 
 The [agent pilots](agents/) are historical runs. The [replay records](agents/validation.jsonl) test 12 archived submissions across 100 input seeds each. Only two development sessions took place, one in Ultra and one in Go.
+
+## Changes since collection
+
+The measured application revision predates the [UltraJQ stream filter change](https://github.com/leostera/ultralang/commit/a00d77b6) and [ARM64 memory comparison change](https://github.com/leostera/ultralang/commit/c8d4fc81). Both landed on main during this run. Use the pinned revisions above to measure the same code. A new collection on main includes both changes.
