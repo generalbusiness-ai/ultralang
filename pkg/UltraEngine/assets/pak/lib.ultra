@@ -56,12 +56,12 @@ fn _read (data:bytes, off) effects(read)
   return data[off] | (data[off+1] << 8) | (data[off+2] << 16) | (data[off+3] << 24)
 
 fn _directory_crc (data:bytes, limit) effects(read)
-  first = mem_crc32 (bytes_as_ptr data) 20 0
-  return mem_crc32 ((bytes_as_ptr data)+_PAK_HEADER) (limit-_PAK_HEADER) first
+  first = mem_crc32 data.ptr 20 0
+  return mem_crc32 (data.ptr+_PAK_HEADER) (limit-_PAK_HEADER) first
 
 fn _copy (data:bytes, at, n) -> bytes effects(alloc)
   copy = bytes_new (max 1 n)
-  if n; bytes_push copy ((bytes_as_ptr data)+at) n; end
+  if n; bytes_push copy (data.ptr+at) n; end
   return copy
 
 fn pak_builder () -> PakBuilder effects(alloc)
@@ -112,48 +112,70 @@ fn pak_finish (b:PakBuilder) -> bytes effects(alloc,trap)
   crc = _directory_crc out b.index_end
   for i in 0..4; out[20+i] = (crc >> (i*8)) & 255; end
   for name, payload in b.files
-    if payload.len; bytes_push out (bytes_as_ptr payload) payload.len; end
+    if payload.len; bytes_push out payload.ptr payload.len; end
   end
   return out
 
 fn pak_write (b:PakBuilder, path:str) effects(io,trap)
-  if !path.len || (path_stat path path.len) != -1; return 0; end
+  if !path.len || (path_stat path) != -1; return 0; end
   data = pak_finish b
   if data == 0; return 0; end
-  status = file_write_new path path.len (bytes_as_ptr data) data.len 420
+  status = file_write_new path path.len data.ptr data.len 420
   bytes_free data
   return status == 0
 
-// Validate the entire index and every payload before exposing the first
-// asset. Advancing both cursors exactly rules out overlaps, gaps, duplicate
+// Errors must outlive the input buffer. Keep only facts about the failure,
+// never slices of the untrusted file. Entry numbers start at one.
+enum PakError
+  Unreadable
+  FileChanged
+  InvalidSize
+  InvalidMagic
+  UnsupportedVersion(i64)
+  InvalidIndex
+  IndexChecksum
+  InvalidEntry(i64)
+  InvalidName(i64)
+  OutOfOrder(i64)
+  PayloadChecksum(i64)
+end
+
+// Own data on entry. Only a fully checked archive keeps the buffer.
+// Advancing both cursors exactly rules out overlaps, gaps, duplicate
 // offsets for nonempty data and unindexed bytes after the last payload.
-fn _parse (data:bytes) -> Pak effects(alloc,trap)
-  if data.len < _PAK_HEADER || data.len > PAK_MAX_BYTES; return 0; end
-  if !(data.ptr[0..4] == "UPAK") || (_read data 4) != 1; return 0; end
+fn _adopt (data:bytes) -> Result<Pak, PakError> effects(alloc,trap)
+  errdefer bytes_free data
+  if data.len < _PAK_HEADER || data.len > PAK_MAX_BYTES; return Err(PakError.InvalidSize); end
+  if data.ptr[0..4] != "UPAK"; return Err(PakError.InvalidMagic); end
+  version = _read data 4
+  if version != 1; return Err(PakError.UnsupportedVersion(version)); end
   count = _read data 8
   limit = _read data 12
-  if count > PAK_MAX_ENTRIES || (_read data 16) != data.len; return 0; end
-  if limit > data.len || limit < _PAK_HEADER+count*(_PAK_ROW+1); return 0; end
-  if (_read data 20) != (_directory_crc data limit); return 0; end
+  if (_read data 16) != data.len; return Err(PakError.InvalidSize); end
+  if count > PAK_MAX_ENTRIES || limit > data.len || limit < _PAK_HEADER+count*(_PAK_ROW+1)
+    return Err(PakError.InvalidIndex)
+  end
+  if (_read data 20) != (_directory_crc data limit); return Err(PakError.IndexChecksum); end
   p = alloc Pak
   p.blob = data
-  p.entries = vec_new<PakEntry>
+  p.entries = vec_new<PakEntry> count
   pos = _PAK_HEADER
   offset = limit
   previous:str = ""
   for i in 0..count
-    if limit-pos < _PAK_ROW; return 0; end
+    row = i+1
+    if limit-pos < _PAK_ROW; return Err(PakError.InvalidEntry(row)); end
     length = _read data pos
-    if (_read data (pos+4)) != offset; return 0; end
+    if (_read data (pos+4)) != offset; return Err(PakError.InvalidEntry(row)); end
     n = _read data (pos+8)
     crc = _read data (pos+12)
     pos += _PAK_ROW
-    if length > PAK_MAX_PATH || length > limit-pos || n > data.len-offset; return 0; end
+    if length > limit-pos || n > data.len-offset; return Err(PakError.InvalidEntry(row)); end
     // Unlike bytes, str may stop at a NUL. Validate the raw span first.
-    if !(_valid_path (data.ptr+pos) length); return 0; end
+    if !(_valid_path (data.ptr+pos) length); return Err(PakError.InvalidName(row)); end
     name:str = data.ptr[pos..(pos+length)]
-    if !(previous < name); return 0; end
-    if crc != (mem_crc32 ((bytes_as_ptr data)+offset) n 0); return 0; end
+    if !(previous < name); return Err(PakError.OutOfOrder(row)); end
+    if crc != (mem_crc32 (data.ptr+offset) n 0); return Err(PakError.PayloadChecksum(row)); end
     entry = alloc PakEntry
     entry.name = name
     entry.size = n
@@ -163,26 +185,40 @@ fn _parse (data:bytes) -> Pak effects(alloc,trap)
     pos += length
     offset += n
   end
-  if pos != limit || offset != data.len; return 0; end
-  return p
+  if pos != limit || offset != data.len; return Err(PakError.InvalidIndex); end
+  Ok(p)
 
-fn _adopt (data:bytes) -> Pak effects(alloc,trap)
-  p = _parse data
-  if p == 0; bytes_free data; end
-  return p
+// The caller keeps its own buffer, including on failure.
+fn pak_read_checked (data:bytes) -> Result<Pak, PakError> effects(alloc,trap)
+  if data == 0; return Err(PakError.Unreadable); end
+  if data.len < _PAK_HEADER || data.len > PAK_MAX_BYTES; return Err(PakError.InvalidSize); end
+  _adopt (_copy data 0 data.len)
 
+fn pak_open_checked (path:str) -> Result<Pak, PakError> effects(io,trap)
+  if !path.len; return Err(PakError.Unreadable); end
+  size = path_stat path
+  if size < 0; return Err(PakError.Unreadable); end
+  if size < _PAK_HEADER || size > PAK_MAX_BYTES; return Err(PakError.InvalidSize); end
+  data = file_read path
+  if data == 0; return Err(PakError.Unreadable); end
+  if data.len != size
+    bytes_free data
+    return Err(PakError.FileChanged)
+  end
+  _adopt data
+
+// Preserve the original zero-on-failure API for game startup.
 fn pak_read (data:bytes) -> Pak effects(alloc,trap)
-  if data == 0 || data.len < _PAK_HEADER || data.len > PAK_MAX_BYTES; return 0; end
-  return _adopt (_copy data 0 data.len)
+  match pak_read_checked data
+    Ok(p) => return p
+    Err(_) => return 0
+  end
 
 fn pak_open (path:str) -> Pak effects(io,trap)
-  if !path.len; return 0; end
-  size = path_stat path path.len
-  if size < _PAK_HEADER || size > PAK_MAX_BYTES; return 0; end
-  data = file_read path path.len
-  if data == 0; return 0; end
-  if data.len != size; bytes_free data; return 0; end
-  return _adopt data
+  match pak_open_checked path
+    Ok(p) => return p
+    Err(_) => return 0
+  end
 
 fn pak_close (p:Pak) effects(alloc)
   if p == 0 || p.blob == 0; return 0; end
@@ -458,4 +494,64 @@ test pak_nul_cannot_alias_a_shorter_name
   for i in 0..4; data[20+i] = (crc >> (8*i)) & 255; end
   assert_eq (pak_read data) 0
   bytes_free data
+end
+
+// Once the read returns, the caller can discard the original buffer.
+// Both success and error payloads must still be usable.
+test pak_checked_read_owns_its_result
+  b = pak_builder
+  data = fmt "a"
+  assert pak_add b "first" data
+  assert pak_add b "last" data
+  bytes_free data
+  archive = pak_finish b
+  assert pak_builder_close b
+  good = pak_read_checked archive
+  archive[archive.len-1] ^= 1
+  damaged = pak_read_checked archive
+  bytes_free archive
+  match good
+    Ok(p) =>
+      assert_eq (pak_name p 1) "last"
+      payload = pak_get p "last"
+      assert_eq payload "a"
+      bytes_free payload
+      assert pak_close p
+    Err(_) => assert 0
+  end
+  match damaged
+    Err(problem) =>
+      match problem
+        PayloadChecksum(row) => assert_eq row 2
+        _ => assert 0
+      end
+    Ok(_) => assert 0
+  end
+end
+
+test pak_checked_version_and_directory_errors
+  b = pak_builder
+  archive = pak_finish b
+  assert pak_builder_close b
+  archive[4] = 8
+  match pak_read_checked archive
+    Err(problem) =>
+      match problem
+        UnsupportedVersion(version) => assert_eq version 8
+        _ => assert 0
+      end
+    Ok(_) => assert 0
+  end
+  archive[4] = 1
+  archive[20] ^= 1
+  match pak_read_checked archive
+    Err(problem) =>
+      bad_index = match problem
+        IndexChecksum => 1
+        _ => 0
+      end
+      assert bad_index
+    Ok(_) => assert 0
+  end
+  bytes_free archive
 end
