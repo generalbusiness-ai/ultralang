@@ -5354,6 +5354,13 @@ fn __u_find_close_br (c:__UComp, open_pos, end_pos) effects(read)
   end
   return -1
 
+// 1 when the operand that should be at idx is missing.
+fn __u_no_operand (c:__UComp, idx, end_pos) effects(read)
+  if idx >= end_pos; return 1; end
+  k = __u_tok_kind c idx
+  if k == 1; return if (__u_tok_eq c idx "then" 4) != 0 || (__u_tok_eq c idx "elif" 4) != 0 || (__u_tok_eq c idx "else" 4) != 0 || (__u_tok_eq c idx "end" 3) != 0 then 1 else 0 end; end
+  return if k == 4 || k == 7 || (k == 5 && (__u_tok_eq c idx "," 1) != 0) then 1 else 0 end
+
 fn __u_can_start_arg (c:__UComp, idx, end_pos) effects(read)
   if idx >= end_pos
     return 0
@@ -5918,38 +5925,165 @@ fn __u_err_mix (c:__UComp, a, b) effects(read,write,alloc)
   __u_append_kind_name c em a
   bytes_push em " with "
   __u_append_kind_name c em b
-  if b == 21; bytes_push em ": convert it with f64_from_f32"
-  elif b == 17; bytes_push em ": convert it with f32_from_f64"
-  elif a == 21; bytes_push em ": convert it with f32_from_f64 (f64_from_i64 x)"
-  else; bytes_push em ": convert it with f64_from_i64"
-  end
-  __u_err_bytes c em
+  __u_push_convert c em a b
+  return __u_err_bytes c em
+
+// Adds how a number of kind got becomes one of kind want, when one of them is a float.
+fn __u_push_convert (c:__UComp, em:bytes, want, got) effects(read,write,alloc)
+  to_float = __u_is_float_kind want; is_float = __u_is_float_kind got
+  if (to_float == 0 && is_float == 0) || want <= -1000; return 0; end
+  if (to_float == 0 && (__u_is_int_kind c want) == 0) || (is_float == 0 && (__u_is_int_kind c got) == 0); return 0; end
+  bytes_push em ": convert it with "
+  __u_append_kind_name c em (if to_float != 0 then want else 23 end)
+  bytes_push em "_from_"
+  __u_append_kind_name c em (if is_float != 0 then got else 23 end)
   return 0
 
-// `min a b`, `max a b`, `add a b`, `lt a b` and so on when a or b is a float.
-fn __u_emit_float_prefix (c:__UComp, op, a, ak, b, bk) effects(read,write,alloc)
+// Reports the operator at token tok, which floats don't have. Returns 0.
+fn __u_err_float_op (c:__UComp, tok, k) effects(read,write,alloc)
+  em = bytes_new 64
+  bytes_push em "cannot use "
+  bytes_push em (__u_tok_ptr c tok) (__u_tok_len c tok)
+  bytes_push em " on "
+  __u_append_kind_name c em k
+  return __u_err_bytes c em
+
+fn __u_word (c:__UComp, pos) -> bytes effects(read,write,alloc)
+  w = bytes_new 32
+  bytes_push w (__u_tok_ptr c pos) (__u_tok_len c pos)
+  return w
+
+// Reports a call of `name` with `got` arguments instead of `want`. Returns 0.
+fn __u_err_arg_count (c:__UComp, name:bytes, want, got) effects(read,write,alloc)
+  bytes_push name " takes "
+  if want == 0; bytes_push name "no"; else; bytes_push_i64 name want; end
+  bytes_push name " argument"
+  if want != 1; bytes_push_u8 name 's'; end
+  bytes_push name ", got "
+  bytes_push_i64 name got
+  return __u_err_bytes c name
+
+// Reads the n arguments of the word at pos, `f a b` or `f(a, b)`: their slots into s, their kinds
+// into k. Returns 0 after an error.
+fn __u_word_args (c:__UComp, pos, end_pos, n, s:vec, k:vec) -> i64 effects(read,write,alloc,trap)
+  if (__u_is_call_paren c (pos + 1) end_pos) != 0
+    sid = vec_new 4
+    got = __u_parse_paren_args c (pos + 1) end_pos s k sid
+    if c.had_err != 0; return 0; end
+    if got != n; return __u_err_arg_count c (__u_word c pos) n got; end
+    for i in 0..n; k[i] = __u_eff_kind k[i] sid[i]; end
+    return 1
+  end
+  c.tpos = pos + 1
+  for i in 0..n
+    if (__u_no_operand c c.tpos end_pos) != 0; return __u_err_arg_count c (__u_word c pos) n i; end
+    vec_push s (__u_parse_atom c end_pos)
+    vec_push k (__u_eff_kind c.last_expr_kind c.last_str_id)
+    if c.had_err != 0; return 0; end
+  end
+  return 1
+
+// `min a b`, `ushr a n`, `divz(a, b)`: op is written in front of its operands.
+fn __u_prefix_call (c:__UComp, pos, end_pos, op) effects(read,write,alloc,trap)
+  s = vec_new 4; ks = vec_new 4
+  if (__u_word_args c pos end_pos 2 s ks) == 0; return 0; end
+  a = s[0]; ak = ks[0]
+  b = s[1]; bk = ks[1]
+  c.last_str_id = -1
+  if (__u_is_float_kind ak) == 0 && (__u_is_float_kind bk) == 0
+    if (__u_err_object_op c pos ak bk) != 0 || (op == 48 && (__u_check_const_rhs c op b) == 0); return 0; end
+    c.last_expr_kind = 0
+    dst = __u_alloc_tmp c
+    __u_emit c op dst a b
+    return dst
+  end
   if (__u_lit_to_float c b bk ak) != 0; bk = ak
   elif (__u_lit_to_float c a ak bk) != 0; ak = bk
   end
   if ak != bk; return __u_err_mix c ak bk; end
-  is_sel = if op == 21 || op == 22 then 1 else 0 end
-  cmp = if op == 21 then 10 elif op == 22 then 12 else op end
-  fop = if ak == 17 then (__u_f64_binop cmp) else (__u_f32_binop cmp) end
-  if fop == 0; __u_err c "invalid binary operator for a float" 35; return 0; end
+  if op != 21 && op != 22; return __u_err_float_op c pos ak; end
+  c.last_expr_kind = ak
   dst = __u_alloc_tmp c
-  c.last_str_id = -1
-  if is_sel != 0
-    c.last_expr_kind = ak
-    t = __u_alloc_tmp c
-    __u_emit c fop t a b
-    __u_emit c 2 dst b 0
-    jz = __u_emit c 27 t 0 0
-    __u_emit c 2 dst a 0
-    __u_patch_jmp c jz c.code.len
+  if c.cur_fn_is_kernel != 0
+    __u_emit c 28 0 a 0
+    __u_emit c 28 1 b 0
+    __u_emit c 45 dst (op + 268 + (if ak == 17 then 20 else 0 end)) 2
     return dst
   end
-  __u_emit c fop dst a b
-  c.last_expr_kind = if cmp <= 6 then ak else 0 end
+  first = __u_alloc_tmp c
+  __u_emit c ((if op == 21 then 71 else 73 end) + (if ak == 17 then 0 else 14 end)) first a b
+  __u_emit c 2 dst b 0
+  jz = __u_emit c 27 first 0 0
+  __u_emit c 2 dst a 0
+  __u_patch_jmp c jz c.code.len
+  return dst
+
+// The built-in function of one number called p, or 0: gives << 16 | takes << 8 | op. It takes and
+// gives a kind: 17 f64, 21 f32, 0 an integer, 1 a float of either width, 2 any number.
+fn __u_num_fn (p, l) effects(read)
+  if l > 13 && (mem_eq p "__" 2) != 0; p += 2; l -= 2; end
+  if l == 3; return if (mem_eq p "abs" 3) != 0 then (2 << 16) | (2 << 8) | 25 else 0 end; end
+  if l == 4; return if (mem_eq p "sqrt" 4) != 0 then (1 << 16) | (1 << 8) | 78 else 0 end; end
+  if l == 5
+    if (mem_eq p "bswap" 5) != 0; return 63; end
+    if (mem_eq p "isnan" 5) != 0; return (1 << 8) | 70; end
+    if (mem_eq p "isinf" 5) != 0; return (1 << 8) | 69; end
+  elif l == 8
+    if (mem_eq p "f64_bits" 8) != 0; return (17 << 8) | 2; end
+    if (mem_eq p "f32_bits" 8) != 0; return (21 << 8) | 14; end
+  elif l == 12
+    if (mem_eq p "f64_from_i64" 12) != 0; return (17 << 16) | 76; end
+    if (mem_eq p "i64_from_f64" 12) != 0; return (17 << 8) | 77; end
+    if (mem_eq p "f32_from_i64" 12) != 0; return (21 << 16) | 90; end
+    if (mem_eq p "i64_from_f32" 12) != 0; return (21 << 8) | 91; end
+    if (mem_eq p "f32_from_f64" 12) != 0; return (21 << 16) | (17 << 8) | 93; end
+    if (mem_eq p "f64_from_f32" 12) != 0; return (17 << 16) | (21 << 8) | 94; end
+  elif l == 13
+    if (mem_eq p "f64_from_bits" 13) != 0; return (17 << 16) | 2; end
+    if (mem_eq p "f32_from_bits" 13) != 0; return (21 << 16) | 14; end
+  end
+  return 0
+
+// -2 when the function f of __u_num_fn is a conversion, else -1: see __u_err_arg_kind.
+fn __u_num_param (f) effects(pure)
+  takes = (f >> 8) & 255
+  return if takes == 1 || takes == 2 || (f & 255) == 63 then -1 else -2 end
+
+// `abs x`, `sqrt x`, `f64_from_i64(x)`: the word at pos is the function f of __u_num_fn.
+fn __u_num_call (c:__UComp, pos, end_pos, f) effects(read,write,alloc,trap)
+  s = vec_new 2; ks = vec_new 2
+  if (__u_word_args c pos end_pos 1 s ks) == 0; return 0; end
+  a = s[0]; k = ks[0]
+  op = f & 255; takes = (f >> 8) & 255; gives = f >> 16
+  want = takes
+  if takes == 1; want = if k == 21 then 21 else 17 end; end
+  if takes == 2; want = if (__u_is_float_kind k) != 0 then k else 0 end; end
+  if (__u_lit_to_float c a k want) != 0; k = want; end
+  if (if want == 0 then (__u_is_int_kind c k) == 0 else k != want end)
+    return __u_err_arg_kind c (__u_word c pos) (__u_num_param f) want k
+  end
+  c.last_expr_kind = if gives > 2 then gives elif gives != 0 && want != 0 then k else 23 end
+  c.last_str_id = -1
+  if op == 25 && want != 0 && c.cur_fn_is_kernel != 0
+    dst = __u_alloc_tmp c
+    __u_emit c 28 0 a 0
+    __u_emit c 45 dst (if k == 17 then 315 else 295 end) 1
+    return dst
+  end
+  // Without its sign bit a float is its absolute value.
+  size = if k == 17 then 0x7FFFFFFFFFFFFFFF else 0x7FFFFFFF end
+  if op == 14; return __u_emit_imm c 14 a 0xFFFFFFFF; end
+  if op == 25 && want != 0; return __u_emit_imm c 14 a size; end
+  if op == 69; return __u_emit_imm c 8 (__u_emit_imm c 14 a size) (if k == 17 then 0x7FF0000000000000 else 0x7F800000 end); end
+  dst = __u_alloc_tmp c
+  if k == 21 && takes == 1; op += 14; end
+  __u_emit c op dst a (if takes == 1 && gives == 0 then a else 0 end)
+  return dst
+
+// The result of op with the value in slot a and the number n.
+fn __u_emit_imm (c:__UComp, op, a, n) effects(read,write,alloc)
+  b = __u_alloc_tmp c; __u_emit c 1 b n 0
+  dst = __u_alloc_tmp c; __u_emit c op dst a b
   return dst
 
 // The float an element of an indexable of kind k holds: 17, 21, or 0 for anything else.
@@ -7315,6 +7449,7 @@ fn __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
     end
     got = 1
   end
+  has_self = got
   old_ifc = c.in_fmt_callee
   if nl >= 4 && (mem_eq np "fmt_" 4) != 0
     c.in_fmt_callee = 1
@@ -7363,17 +7498,13 @@ fn __u_parse_fn_call_ex (c:__UComp, end_pos, fid, callee_pos, self_slot, self_ki
     end
     c.in_fmt_callee = old_ifc
     c.tpos = close_p + 1
-    if got != arity
-      __u_err c "wrong number of arguments in call" 33
-      return 0
-    end
+    if got != arity; return __u_err_arg_count c (__u_fn_name c fid) (arity - has_self) (got - has_self); end
   else
     c.tpos = callee_pos + 1
     for ai in got..arity
-      if c.tpos >= end_pos
+      if (__u_no_operand c c.tpos end_pos) != 0
         c.in_fmt_callee = old_ifc
-        __u_err c "wrong number of arguments in call" 33
-        return 0
+        return __u_err_arg_count c (__u_fn_name c fid) (arity - has_self) (ai - has_self)
       end
       c.last_var_ptr = 0; c.last_var_len = 0
       ts_a = c.tpos
@@ -7422,16 +7553,27 @@ fn __u_err_unknown_fn_type (c:__UComp, fid, args:vec) effects(read,write,alloc)
   dot = __u_dot_at (bytes_as_ptr name) name.len
   return __u_err_unknown_type c g args head ((bytes_as_ptr name) + dot) (name.len - dot)
 
-// Reports argument i of function f, which is a `got` where a `want` belongs.
-fn __u_err_arg_kind (c:__UComp, f, i, want, got) effects(read,write,alloc)
+fn __u_fn_name (c:__UComp, f) -> bytes effects(read,write,alloc)
+  name = bytes_new 32
+  __u_append_fn_name c name f
+  return name
+
+// i when parameter i of function f has no type, -1 when it has one.
+fn __u_untyped_param (c:__UComp, f, i) effects(read)
+  return if ((vec_get c.fn_param_consume ((vec_get c.fn_param_off f) + i)) & 2) != 0 then i else -1 end
+
+// Reports an argument of the function called name, which is a `got` where a `want` belongs. Its
+// parameter is number i and has no type, or i is -1 for one with a type and -2 for a conversion.
+fn __u_err_arg_kind (c:__UComp, name:bytes, i, want, got) effects(read,write,alloc)
   em = bytes_new 128
   bytes_push em "argument type mismatch in call to '"
-  __u_append_fn_name c em f
+  bytes_push em name
   bytes_push em "': expected "
   __u_append_kind_name c em want
   bytes_push em ", got "
   __u_append_kind_name c em got
-  if want == 0 && (__u_is_float_kind got) != 0
+  if i == -1; __u_push_convert c em want got
+  elif i >= 0 && (__u_is_float_kind got) != 0
     bytes_push em " (declare parameter "
     bytes_push_i64 em (i + 1)
     bytes_push em " as "
@@ -7468,7 +7610,7 @@ fn __u_emit_fn_call (c:__UComp, fid, args:vec, how) effects(read,write,alloc,tra
     // Only text still passes for a parameter declared i64; one without a type takes anything.
     is_num = if exp_k == 0 && (poff + ai) < fpc_v.len && (fpc_v[poff + ai] & 2) == 0 then 1 else 0 end
     if (__u_kinds_compat c exp_k got_ak) == 0 || (is_num != 0 && got_ak != 19 && got_ak != 20 && (__u_is_object_kind got_ak) != 0)
-      return __u_err_arg_kind c fid ai exp_k got_ak
+      return __u_err_arg_kind c (__u_fn_name c fid) (__u_untyped_param c fid ai) exp_k got_ak
     end
     if (__u_tbaa_arr_bit exp_k) != 0 && (got_ak != exp_k || (__u_slot_tbaa_dirty c args[at]) != 0)
       __u_mark_tbaa_unsafe c fid
@@ -8210,331 +8352,8 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
     np = __u_tok_ptr c pos
     nl = __u_tok_len c pos
     if special != 0
-    if (__u_tok_eq c pos "abs" 3) != 0 && (map_has c.loc_map np nl) == 0
-      if (__u_sym_has c c.fn_map np nl) != 0; __u_err_shadowed_builtin c np nl; return 0; end
-      a = 0; ak = 0
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 1 || c.had_err != 0; __u_err c "abs expects 1 arg" 17; return 0; end
-        a = pa_s[0]; ak = pa_k[0]
-      else
-        c.tpos = pos + 1; a = __u_parse_atom c end_pos; ak = c.last_expr_kind
-      end
-      c.last_str_id = -1
-      dst = __u_alloc_tmp c
-      if ak == 21
-        c.last_expr_kind = 21
-        if c.cur_fn_is_kernel != 0
-          __u_emit c 28 0 a 0
-          __u_emit c 45 dst 295 1
-        else
-          m_s = __u_alloc_tmp c; __u_emit c 1 m_s 0x7FFFFFFF 0
-          __u_emit c 14 dst a m_s
-        end
-      elif ak == 17
-        c.last_expr_kind = 17
-        if c.cur_fn_is_kernel != 0
-          __u_emit c 28 0 a 0
-          __u_emit c 45 dst 315 1
-        else
-          m_s = __u_alloc_tmp c; __u_emit c 1 m_s 0x7FFFFFFFFFFFFFFF 0
-          __u_emit c 14 dst a m_s
-        end
-      else
-        c.last_expr_kind = 0
-        __u_emit c 25 dst a 0
-      end
-      return dst
-    end
-    if (__u_tok_eq c pos "bswap" 5) != 0 && (map_has c.loc_map np nl) == 0
-      if (__u_sym_has c c.fn_map np nl) != 0; __u_err_shadowed_builtin c np nl; return 0; end
-      a = 0
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 1 || c.had_err != 0; __u_err c "bswap expects 1 arg" 19; return 0; end
-        a = pa_s[0]
-      else
-        c.tpos = pos + 1; a = __u_parse_atom c end_pos
-      end
-      c.last_expr_kind = 0; c.last_str_id = -1
-      dst = __u_alloc_tmp c
-      __u_emit c 63 dst a 0
-      return dst
-    end
-    if ((__u_tok_eq c pos "f64_from_i64" 12) != 0 && (map_has c.loc_map np nl) == 0 && (__u_fn_shadows_builtin c np nl) == 0) || (__u_tok_eq c pos "__f64_from_i64" 14) != 0
-      a = 0
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 1 || c.had_err != 0; __u_err c "f64_from_i64 expects 1 arg" 26; return 0; end
-        a = pa_s[0]
-      else
-        c.tpos = pos + 1; a = __u_parse_atom c end_pos
-      end
-      c.last_expr_kind = 17; c.last_str_id = -1
-      dst = __u_alloc_tmp c
-      __u_emit c 76 dst a 0
-      return dst
-    end
-    if (__u_tok_eq c pos "i64_from_f64" 12) != 0 && (map_has c.loc_map np nl) == 0 && (__u_fn_shadows_builtin c np nl) == 0
-      a = 0
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 1 || c.had_err != 0; __u_err c "i64_from_f64 expects 1 arg" 26; return 0; end
-        a = pa_s[0]
-      else
-        c.tpos = pos + 1; a = __u_parse_atom c end_pos
-      end
-      c.last_expr_kind = 0; c.last_str_id = -1
-      dst = __u_alloc_tmp c
-      __u_emit c 77 dst a 0
-      return dst
-    end
-    if (__u_tok_eq c pos "f64_bits" 8) != 0 && (map_has c.loc_map np nl) == 0 && (__u_fn_shadows_builtin c np nl) == 0
-      a = 0
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 1 || c.had_err != 0; __u_err c "f64_bits expects 1 arg" 22; return 0; end
-        a = pa_s[0]
-      else
-        c.tpos = pos + 1; a = __u_parse_atom c end_pos
-      end
-      c.last_expr_kind = 0; c.last_str_id = -1
-      dst = __u_alloc_tmp c
-      __u_emit c 2 dst a 0
-      return dst
-    end
-    if (__u_tok_eq c pos "f64_from_bits" 13) != 0 && (map_has c.loc_map np nl) == 0 && (__u_fn_shadows_builtin c np nl) == 0
-      a = 0
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 1 || c.had_err != 0; __u_err c "f64_from_bits expects 1 arg" 27; return 0; end
-        a = pa_s[0]
-      else
-        c.tpos = pos + 1; a = __u_parse_atom c end_pos
-      end
-      c.last_expr_kind = 17; c.last_str_id = -1
-      dst = __u_alloc_tmp c
-      __u_emit c 2 dst a 0
-      return dst
-    end
-    if (((__u_tok_eq c pos "sqrt" 4) != 0 || (__u_tok_eq c pos "f64_sqrt" 8) != 0) && (map_has c.loc_map np nl) == 0 && (__u_fn_shadows_builtin c np nl) == 0) || (__u_tok_eq c pos "__f64_sqrt" 10) != 0
-      is_f64_sq = (__u_tok_eq c pos "sqrt" 4) == 0
-      a = 0; ak = 0
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 1 || c.had_err != 0; __u_err c "sqrt expects 1 arg" 18; return 0; end
-        a = pa_s[0]; ak = pa_k[0]
-      else
-        c.tpos = pos + 1; a = __u_parse_atom c end_pos; ak = c.last_expr_kind
-      end
-      c.last_str_id = -1
-      dst = __u_alloc_tmp c
-      if is_f64_sq == 0 && ak == 21
-        c.last_expr_kind = 21
-        __u_emit c 92 dst a 0
-      else
-        if is_f64_sq != 0 && ak == 21; __u_err c "f64_sqrt expects f64, got f32" 29; return 0; end
-        c.last_expr_kind = 17
-        __u_emit c 78 dst a 0
-      end
-      return dst
-    end
-    if (__u_tok_eq c pos "isnan" 5) != 0 && (map_has c.loc_map np nl) == 0 && (__u_fn_shadows_builtin c np nl) == 0
-      a = 0; ak = 0
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 1 || c.had_err != 0; __u_err c "isnan expects 1 arg" 19; return 0; end
-        a = pa_s[0]; ak = pa_k[0]
-      else
-        c.tpos = pos + 1; a = __u_parse_atom c end_pos; ak = c.last_expr_kind
-      end
-      c.last_expr_kind = 0; c.last_str_id = -1
-      dst = __u_alloc_tmp c
-      if ak == 21
-        __u_emit c 84 dst a a
-      else
-        __u_emit c 70 dst a a
-      end
-      return dst
-    end
-    if (__u_tok_eq c pos "isinf" 5) != 0 && (map_has c.loc_map np nl) == 0 && (__u_fn_shadows_builtin c np nl) == 0
-      a = 0; ak = 0
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 1 || c.had_err != 0; __u_err c "isinf expects 1 arg" 19; return 0; end
-        a = pa_s[0]; ak = pa_k[0]
-      else
-        c.tpos = pos + 1; a = __u_parse_atom c end_pos; ak = c.last_expr_kind
-      end
-      c.last_expr_kind = 0; c.last_str_id = -1
-      if ak == 21
-        m_s = __u_alloc_tmp c; __u_emit c 1 m_s 0x7FFFFFFF 0
-        ab_s = __u_alloc_tmp c; __u_emit c 14 ab_s a m_s
-        inf_s = __u_alloc_tmp c; __u_emit c 1 inf_s 0x7F800000 0
-        dst = __u_alloc_tmp c; __u_emit c 8 dst ab_s inf_s
-        return dst
-      end
-      m_s = __u_alloc_tmp c; __u_emit c 1 m_s 0x7FFFFFFFFFFFFFFF 0
-      ab_s = __u_alloc_tmp c; __u_emit c 14 ab_s a m_s
-      inf_s = __u_alloc_tmp c; __u_emit c 1 inf_s 0x7FF0000000000000 0
-      dst = __u_alloc_tmp c; __u_emit c 8 dst ab_s inf_s
-      return dst
-    end
-    if ((__u_tok_eq c pos "f32_from_i64" 12) != 0 && (map_has c.loc_map np nl) == 0 && (__u_fn_shadows_builtin c np nl) == 0) || (__u_tok_eq c pos "__f32_from_i64" 14) != 0
-      a = 0; ak = 0
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 1 || c.had_err != 0; __u_err c "f32_from_i64 expects 1 arg" 26; return 0; end
-        a = pa_s[0]; ak = pa_k[0]
-      else
-        c.tpos = pos + 1; a = __u_parse_atom c end_pos; ak = c.last_expr_kind
-      end
-      if ak == 17 || ak == 21; __u_err c "f32_from_i64 expects integer arg" 32; return 0; end
-      c.last_expr_kind = 21; c.last_str_id = -1
-      dst = __u_alloc_tmp c
-      __u_emit c 90 dst a 0
-      return dst
-    end
-    if ((__u_tok_eq c pos "i64_from_f32" 12) != 0 && (map_has c.loc_map np nl) == 0 && (__u_fn_shadows_builtin c np nl) == 0) || (__u_tok_eq c pos "__i64_from_f32" 14) != 0
-      a = 0; ak = 0
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 1 || c.had_err != 0; __u_err c "i64_from_f32 expects 1 arg" 26; return 0; end
-        a = pa_s[0]; ak = pa_k[0]
-      else
-        c.tpos = pos + 1; a = __u_parse_atom c end_pos; ak = c.last_expr_kind
-      end
-      if ak != 21; __u_err c "i64_from_f32 expects f32 arg" 28; return 0; end
-      c.last_expr_kind = 0; c.last_str_id = -1
-      dst = __u_alloc_tmp c
-      __u_emit c 91 dst a 0
-      return dst
-    end
-    if ((__u_tok_eq c pos "f32_from_f64" 12) != 0 && (map_has c.loc_map np nl) == 0 && (__u_fn_shadows_builtin c np nl) == 0) || (__u_tok_eq c pos "__f32_from_f64" 14) != 0
-      a = 0; ak = 0
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 1 || c.had_err != 0; __u_err c "f32_from_f64 expects 1 arg" 26; return 0; end
-        a = pa_s[0]; ak = pa_k[0]
-      else
-        c.tpos = pos + 1; a = __u_parse_atom c end_pos; ak = c.last_expr_kind
-      end
-      if ak == 21; __u_err c "f32_from_f64 expects f64, got f32" 33; return 0; end
-      c.last_expr_kind = 21; c.last_str_id = -1
-      dst = __u_alloc_tmp c
-      __u_emit c 93 dst a 0
-      return dst
-    end
-    if ((__u_tok_eq c pos "f64_from_f32" 12) != 0 && (map_has c.loc_map np nl) == 0 && (__u_fn_shadows_builtin c np nl) == 0) || (__u_tok_eq c pos "__f64_from_f32" 14) != 0
-      a = 0; ak = 0
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 1 || c.had_err != 0; __u_err c "f64_from_f32 expects 1 arg" 26; return 0; end
-        a = pa_s[0]; ak = pa_k[0]
-      else
-        c.tpos = pos + 1; a = __u_parse_atom c end_pos; ak = c.last_expr_kind
-      end
-      if ak != 21; __u_err c "f64_from_f32 expects f32 arg" 28; return 0; end
-      c.last_expr_kind = 17; c.last_str_id = -1
-      dst = __u_alloc_tmp c
-      __u_emit c 94 dst a 0
-      return dst
-    end
-    if (__u_tok_eq c pos "f32_bits" 8) != 0 && (map_has c.loc_map np nl) == 0 && (__u_fn_shadows_builtin c np nl) == 0
-      a = 0; ak = 0
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 1 || c.had_err != 0; __u_err c "f32_bits expects 1 arg" 22; return 0; end
-        a = pa_s[0]; ak = pa_k[0]
-      else
-        c.tpos = pos + 1; a = __u_parse_atom c end_pos; ak = c.last_expr_kind
-      end
-      if ak != 21; __u_err c "f32_bits expects f32 arg" 24; return 0; end
-      c.last_expr_kind = 0; c.last_str_id = -1
-      m_s = __u_alloc_tmp c; __u_emit c 1 m_s 0xFFFFFFFF 0
-      dst = __u_alloc_tmp c
-      __u_emit c 14 dst a m_s
-      return dst
-    end
-    if (__u_tok_eq c pos "f32_from_bits" 13) != 0 && (map_has c.loc_map np nl) == 0 && (__u_fn_shadows_builtin c np nl) == 0
-      a = 0; ak = 0
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 1 || c.had_err != 0; __u_err c "f32_from_bits expects 1 arg" 27; return 0; end
-        a = pa_s[0]; ak = pa_k[0]
-      else
-        c.tpos = pos + 1; a = __u_parse_atom c end_pos; ak = c.last_expr_kind
-      end
-      if ak == 17 || ak == 21; __u_err c "f32_from_bits expects integer bits" 34; return 0; end
-      c.last_expr_kind = 21; c.last_str_id = -1
-      m_s = __u_alloc_tmp c; __u_emit c 1 m_s 0xFFFFFFFF 0
-      dst = __u_alloc_tmp c
-      __u_emit c 14 dst a m_s
-      return dst
-    end
-    if ((__u_tok_eq c pos "f32_sqrt" 8) != 0 && (map_has c.loc_map np nl) == 0 && (__u_fn_shadows_builtin c np nl) == 0) || (__u_tok_eq c pos "__f32_sqrt" 10) != 0
-      a = 0; ak = 0
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 1 || c.had_err != 0; __u_err c "f32_sqrt expects 1 arg" 22; return 0; end
-        a = pa_s[0]; ak = pa_k[0]
-      else
-        c.tpos = pos + 1; a = __u_parse_atom c end_pos; ak = c.last_expr_kind
-      end
-      if ak != 21; __u_err c "f32_sqrt expects f32 arg" 24; return 0; end
-      c.last_expr_kind = 21; c.last_str_id = -1
-      dst = __u_alloc_tmp c
-      __u_emit c 92 dst a 0
-      return dst
-    end
-    if (__u_tok_eq c pos "f32_abs" 7) != 0 && (map_has c.loc_map np nl) == 0 && (__u_fn_shadows_builtin c np nl) == 0
-      a = 0; ak = 0
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 1 || c.had_err != 0; __u_err c "f32_abs expects 1 arg" 21; return 0; end
-        a = pa_s[0]; ak = pa_k[0]
-      else
-        c.tpos = pos + 1; a = __u_parse_atom c end_pos; ak = c.last_expr_kind
-      end
-      if ak != 21; __u_err c "f32_abs expects f32 arg" 23; return 0; end
-      c.last_expr_kind = 21; c.last_str_id = -1
-      m_s = __u_alloc_tmp c; __u_emit c 1 m_s 0x7FFFFFFF 0
-      dst = __u_alloc_tmp c
-      __u_emit c 14 dst a m_s
-      return dst
-    end
-    if (__u_tok_eq c pos "f32_isnan" 9) != 0 && (map_has c.loc_map np nl) == 0 && (__u_fn_shadows_builtin c np nl) == 0
-      a = 0; ak = 0
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 1 || c.had_err != 0; __u_err c "f32_isnan expects 1 arg" 23; return 0; end
-        a = pa_s[0]; ak = pa_k[0]
-      else
-        c.tpos = pos + 1; a = __u_parse_atom c end_pos; ak = c.last_expr_kind
-      end
-      if ak != 21; __u_err c "f32_isnan expects f32 arg" 25; return 0; end
-      c.last_expr_kind = 0; c.last_str_id = -1
-      dst = __u_alloc_tmp c
-      __u_emit c 84 dst a a
-      return dst
-    end
-    if (__u_tok_eq c pos "f32_isinf" 9) != 0 && (map_has c.loc_map np nl) == 0 && (__u_fn_shadows_builtin c np nl) == 0
-      a = 0; ak = 0
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 2; pa_k = vec_new 2; pa_sid = vec_new 2
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 1 || c.had_err != 0; __u_err c "f32_isinf expects 1 arg" 23; return 0; end
-        a = pa_s[0]; ak = pa_k[0]
-      else
-        c.tpos = pos + 1; a = __u_parse_atom c end_pos; ak = c.last_expr_kind
-      end
-      if ak != 21; __u_err c "f32_isinf expects f32 arg" 25; return 0; end
-      c.last_expr_kind = 0; c.last_str_id = -1
-      m_s = __u_alloc_tmp c; __u_emit c 1 m_s 0x7FFFFFFF 0
-      ab_s = __u_alloc_tmp c; __u_emit c 14 ab_s a m_s
-      inf_s = __u_alloc_tmp c; __u_emit c 1 inf_s 0x7F800000 0
-      dst = __u_alloc_tmp c; __u_emit c 8 dst ab_s inf_s
-      return dst
-    end
+    nf = __u_num_fn np nl
+    if nf != 0 && (nl > 13 || ((map_has c.loc_map np nl) == 0 && (__u_fn_shadows_builtin c np nl) == 0)); return __u_num_call c pos end_pos nf; end
     named_call_head = expression_head != 0 && pos + 1 < end_pos && (__u_tok_kind c (pos + 1)) == 1 && (__u_inline_boundary c (pos + 1) inline_stop) == 0
     if (__u_tok_eq c pos "io_call" 7) != 0 && (named_call_head != 0 || (map_has c.loc_map np nl) == 0)
       __u_err c "deprecated `io_call` was removed; use `call`" 44
@@ -9190,58 +9009,7 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
     pbin = __u_prefix_binop c pos
     if pbin != 0 && (map_has c.loc_map np nl) == 0
       if (__u_sym_has c c.fn_map np nl) != 0; __u_err_shadowed_builtin c np nl; return 0; end
-      if (__u_is_call_paren c (pos + 1) end_pos) != 0
-        pa_s = vec_new 4; pa_k = vec_new 4; pa_sid = vec_new 4
-        if (__u_parse_paren_args c (pos + 1) end_pos pa_s pa_k pa_sid) != 2 || c.had_err != 0
-          __u_err c "binary prefix op expects 2 args" 31
-          return 0
-        end
-        ak_p = pa_k[0]; bk_p = pa_k[1]
-        if c.cur_fn_is_kernel != 0 && (pbin == 21 || pbin == 22) && (ak_p == 21 || ak_p == 17 || bk_p == 21 || bk_p == 17)
-          if ak_p != bk_p
-            __u_err c "gpu math min/max requires matching f32 or f64 arguments" 55
-            return 0
-          end
-          mbid = (if pbin == 21 then 289 else 290 end) + (if ak_p == 17 then 20 else 0 end)
-          __u_emit c 28 0 pa_s[0] 0
-          __u_emit c 28 1 pa_s[1] 0
-          dst = __u_alloc_tmp c
-          __u_emit c 45 dst mbid 2
-          c.last_expr_kind = ak_p; c.last_str_id = -1
-          return dst
-        end
-        if (__u_is_float_kind ak_p) != 0 || (__u_is_float_kind bk_p) != 0; return __u_emit_float_prefix c pbin pa_s[0] ak_p pa_s[1] bk_p; end
-        if pbin == 48 && (__u_check_const_rhs c pbin pa_s[1]) == 0; return 0; end
-        c.last_expr_kind = 0; c.last_str_id = -1
-        dst = __u_alloc_tmp c
-        __u_emit c pbin dst pa_s[0] pa_s[1]
-        return dst
-      elif pos + 2 < end_pos
-        c.tpos = pos + 1
-        a = __u_parse_atom c end_pos
-        ak_p = c.last_expr_kind
-        b = __u_parse_atom c end_pos
-        bk_p = c.last_expr_kind
-        if c.cur_fn_is_kernel != 0 && (pbin == 21 || pbin == 22) && (ak_p == 21 || ak_p == 17 || bk_p == 21 || bk_p == 17)
-          if ak_p != bk_p
-            __u_err c "gpu math min/max requires matching f32 or f64 arguments" 55
-            return 0
-          end
-          mbid = (if pbin == 21 then 289 else 290 end) + (if ak_p == 17 then 20 else 0 end)
-          __u_emit c 28 0 a 0
-          __u_emit c 28 1 b 0
-          dst = __u_alloc_tmp c
-          __u_emit c 45 dst mbid 2
-          c.last_expr_kind = ak_p; c.last_str_id = -1
-          return dst
-        end
-        if (__u_is_float_kind ak_p) != 0 || (__u_is_float_kind bk_p) != 0; return __u_emit_float_prefix c pbin a ak_p b bk_p; end
-        if pbin == 48 && (__u_check_const_rhs c pbin b) == 0; return 0; end
-        c.last_expr_kind = 0; c.last_str_id = -1
-        dst = __u_alloc_tmp c
-        __u_emit c pbin dst a b
-        return dst
-      end
+      return __u_prefix_call c pos end_pos pbin
     end
     if ((__u_tok_eq c pos "Ok" 2) != 0 || (__u_tok_eq c pos "Err" 3) != 0 || (__u_tok_eq c pos "Some" 4) != 0) && (map_has c.loc_map np nl) == 0 && (__u_sym_has c c.fn_map np nl) == 0
       is_ok_c = __u_tok_eq c pos "Ok" 2
@@ -10276,9 +10044,7 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
             alloc_ov_slot = args[0]
           end
           arity = 0
-        elif npa != arity
-          __u_err c "wrong number of arguments in builtin" 36
-          return 0
+        elif npa != arity; return __u_err_arg_count c (__u_word c pos) arity npa
         end
         if (bid == 14 || bid == 15) && (__u_vec_elem_width c ak_fb[0]) != 0
           want_ai = if bid == 15 then 1 else 2 end
@@ -10319,10 +10085,7 @@ fn __u_parse_atom_tail (c:__UComp, end_pos, expression_head, inline_stop, ek_in,
             vec_push args cap_df; vec_push ak_fb 0; vec_push pa_sid -1
             break
           end
-          if c.tpos >= end_pos
-            __u_err c "wrong number of arguments in builtin" 36
-            return 0
-          end
+          if (__u_no_operand c c.tpos end_pos) != 0; return __u_err_arg_count c (__u_word c pos) arity ai; end
           ts_fb = c.tpos
           c.expected_kind = __u_fill_kind c bid ak_fb
           aslot = __u_parse_atom c end_pos
@@ -11128,10 +10891,7 @@ fn __u_parse_expr_context (c:__UComp, end_pos, min_prec, inline_stop) effects(re
     if lhs_k == 21 || rhs_k == 21
       if lhs_k != 21 || rhs_k != 21; return __u_err_mix c lhs_k rhs_k; end
       fop32 = __u_f32_binop op
-      if fop32 == 0
-        __u_err c "invalid binary operator for f32" 31
-        return 0
-      end
+      if fop32 == 0; return __u_err_float_op c op_tok 21; end
       __u_emit c fop32 dst lhs rhs
       lhs = dst
       c.last_expr_kind = if fop32 <= 82 then 21 else 0 end
@@ -11139,10 +10899,7 @@ fn __u_parse_expr_context (c:__UComp, end_pos, min_prec, inline_stop) effects(re
     elif lhs_k == 17 || rhs_k == 17
       if lhs_k != 17 || rhs_k != 17; return __u_err_mix c lhs_k rhs_k; end
       fop = __u_f64_binop op
-      if fop == 0
-        __u_err c "invalid binary operator for f64" 31
-        return 0
-      end
+      if fop == 0; return __u_err_float_op c op_tok 17; end
       __u_emit c fop dst lhs rhs
       lhs = dst
       c.last_expr_kind = if fop <= 68 then 17 else 0 end
@@ -16286,17 +16043,6 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
     np = __u_tok_ptr c pos
     nl = __u_tok_len c pos
     if (__u_layout_word c pos) != 0 && (map_has c.ct_var_map np nl) == 0 && (__u_sym_has c c.sconst_map np nl) == 0; return __u_layout_query c pos end_pos; end
-    if (__u_tok_eq c pos "abs" 3) != 0
-      c.tpos = pos + 1
-      v = __u_eval_ct_atom c end_pos allow_fn
-      if c.ct_float == 1; return v & 0x7FFFFFFFFFFFFFFF; end
-      c.ct_float = 0
-      return if v < 0 then (0 - v) else v end
-    end
-    if (__u_tok_eq c pos "bswap" 5) != 0
-      c.tpos = pos + 1
-      return __u_eval_bswap (__u_ct_int c (__u_eval_ct_atom c end_pos allow_fn))
-    end
     if (__u_tok_eq c pos "if" 2) != 0
       c.tpos = pos + 1
       then_p = -1
@@ -16377,16 +16123,6 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
       if bsid >= 0; return __u_ct_byte c bsid cp_g cl_g (__u_ct_int c (__u_eval_ct_atom c end_pos allow_fn)); end
       __u_err c "unknown const in const_get" 26
       return 0
-    end
-    pbin = __u_prefix_binop c pos
-    if pbin != 0 && pos + 2 < end_pos
-      c.tpos = pos + 1
-      av = __u_eval_ct_atom c end_pos allow_fn
-      if c.had_err != 0; return 0; end
-      ak = c.ct_float
-      bv = __u_eval_ct_atom c end_pos allow_fn
-      if c.had_err != 0; return 0; end
-      return __u_eval_ct_binop c pbin av ak bv c.ct_float
     end
     if (map_has c.ct_var_map np nl) != 0
       c.tpos = pos + 1
@@ -16473,45 +16209,10 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
           return __u_err_bytes c em
         end
         ar = fa_c[pfid]
-        av_args = vec_new (if ar > 0 then ar else 1 end)
-        if (__u_is_call_paren c (pos + 1) end_pos) != 0
-          close_cp = __u_find_matching c (pos + 1) end_pos 3 4
-          if close_cp < 0; __u_err c "unclosed '(' in comptime call" 29; return 0; end
-          if close_cp > pos + 2
-            seg_s = pos + 2; ti_cp = seg_s; pdep_cp = 0; bdep_cp = 0
-            while ti_cp <= close_cp
-              is_s = if ti_cp == close_cp then 1 else 0 end
-              if is_s == 0
-                tk_cp = __u_tok_kind c ti_cp
-                if tk_cp == 3; pdep_cp += 1
-                elif tk_cp == 4; pdep_cp -= 1
-                elif tk_cp == 6; bdep_cp += 1
-                elif tk_cp == 7; bdep_cp -= 1
-                elif pdep_cp == 0 && bdep_cp == 0 && tk_cp == 5 && (__u_tok_eq c ti_cp "," 1) != 0; is_s = 1
-                end
-              end
-              if is_s != 0
-                c.tpos = seg_s
-                v = __u_eval_ct_expr c ti_cp 1 allow_fn
-                if c.had_err == 0 && av_args.len < ar; v = __u_fit_ct_arg c pfid av_args.len v; end
-                if c.had_err != 0; return 0; end
-                vec_push av_args v
-                seg_s = ti_cp + 1
-              end
-              ti_cp += 1
-            end
-          end
-          if av_args.len != ar; __u_err c "wrong arg count in comptime call" 32; return 0; end
-          c.tpos = close_cp + 1
-        else
-          c.tpos = pos + 1
-          for ai in 0..ar
-            v = __u_eval_ct_atom c end_pos allow_fn
-            if c.had_err == 0; v = __u_fit_ct_arg c pfid ai v; end
-            if c.had_err != 0; return 0; end
-            vec_push av_args v
-          end
-        end
+        av_args = vec_new 4; kinds = vec_new 4
+        if (__u_ct_args c pos end_pos ar allow_fn av_args kinds) == 0; return 0; end
+        for i in 0..ar; av_args[i] = __u_fit_ct_arg c pfid i av_args[i] kinds[i]; end
+        if c.had_err != 0; return 0; end
         u_ct = alloc UltraEnv
         u_ct.code = c.code
         u_ct.fn_pc = c.fn_pc
@@ -16538,6 +16239,16 @@ fn __u_eval_ct_atom (c:__UComp, end_pos, allow_fn) effects(read,write,alloc,trap
         c.ct_float = if rk_ct == 17 then 1 else 0 end
         return rv
       end
+    end
+    nf = __u_num_fn np nl
+    op = __u_prefix_binop c pos
+    if nf != 0 || op != 0
+      vs = vec_new 2; ks = vec_new 2
+      if (__u_ct_args c pos end_pos (if nf != 0 then 1 else 2 end) allow_fn vs ks) == 0; return 0; end
+      if nf != 0; return __u_eval_ct_num c pos nf vs[0] ks[0]; end
+      // Of these floats have min and max only.
+      if op != 21 && op != 22 && (ks[0] == 1 || ks[1] == 1); return __u_err_float_op c pos 17; end
+      return __u_eval_ct_binop c pos op vs[0] ks[0] vs[1] ks[1]
     end
   end
   if tk == 1 && (__u_sym_get c c.fn_map (__u_tok_ptr c pos) (__u_tok_len c pos) -1) >= 0
@@ -16595,23 +16306,68 @@ fn __u_err_ct_index (c:__UComp, np, nl, i, n) effects(read,write,alloc)
   __u_err_bytes c em
   return 1
 
-// The value v of the constant read last as argument i of function f, in the type of the parameter.
-fn __u_fit_ct_arg (c:__UComp, f, i, v) effects(read,write,alloc)
+// Reads the n arguments of the word at pos, `f a b` or `f(a, b)`: their values into vs, and what
+// c.ct_float says of each into ks. Returns 0 after an error.
+fn __u_ct_args (c:__UComp, pos, end_pos, n, allow_fn, vs:vec, ks:vec) -> i64 effects(read,write,alloc,trap)
+  c.tpos = pos + 1
+  if (__u_is_call_paren c (pos + 1) end_pos) == 0
+    for i in 0..n
+      if (__u_no_operand c c.tpos end_pos) != 0; return __u_err_arg_count c (__u_word c pos) n i; end
+      vec_push vs (__u_eval_ct_atom c end_pos allow_fn)
+      vec_push ks c.ct_float
+      if c.had_err != 0; return 0; end
+    end
+    return 1
+  end
+  shut = __u_find_matching c (pos + 1) end_pos 3 4
+  if shut < 0; __u_err c "missing closing ')'" 19; return 0; end
+  c.tpos = pos + 2
+  while c.tpos < shut || vs.len > 0
+    if c.tpos == shut; __u_err c "empty argument in call" 22; return 0; end
+    vec_push vs (__u_eval_ct_expr c shut 1 allow_fn)
+    vec_push ks c.ct_float
+    if c.had_err != 0; return 0; end
+    if c.tpos == shut; break; end
+    if (__u_tok_eq c c.tpos "," 1) == 0; __u_err_tok c "unexpected trailing tokens in call argument" 43 c.tpos; return 0; end
+    c.tpos = c.tpos + 1
+  end
+  c.tpos = shut + 1
+  if vs.len != n; return __u_err_arg_count c (__u_word c pos) n vs.len; end
+  return 1
+
+// The function f of __u_num_fn, whose word is at token pos, with the constant v. `got` is what
+// c.ct_float says of v.
+fn __u_eval_ct_num (c:__UComp, pos, f, v, got) effects(read,write,alloc)
+  op = f & 255; takes = (f >> 8) & 255; gives = f >> 16
+  if takes == 21 || gives == 21; return __u_err_bytes c (fmt "a constant can't be f32"); end
+  if got == 2 && takes != 0 && takes != 2; v = f64_eval_unop 76 v; got = 1; end
+  if (takes == 0 && got == 1) || (takes != 0 && takes != 2 && got != 1); return __u_err_arg_kind c (__u_word c pos) (__u_num_param f) (if takes == 0 then 0 else 17 end) (if got == 1 then 17 else 23 end); end
+  c.ct_float = if gives == 17 || (gives != 0 && got == 1) then 1 else 0 end
+  size = v & 0x7FFFFFFFFFFFFFFF
+  if op == 25; return if got == 1 then size elif v < 0 then 0 - v else v end; end
+  if op == 2; return v; end
+  if op == 63; return __u_eval_bswap v; end
+  if op == 69; return if size == 0x7FF0000000000000 then 1 else 0 end; end
+  if op == 70; return if size > 0x7FF0000000000000 then 1 else 0 end; end
+  return f64_eval_unop op v
+
+// The value v as argument i of function f, in the type of the parameter. `got` is what c.ct_float
+// says of v.
+fn __u_fit_ct_arg (c:__UComp, f, i, v, got) effects(read,write,alloc)
   kinds:vec = c.fn_param_kind
   k = kinds[(vec_get c.fn_param_off f) + i]
-  got = c.ct_float
-  c.ct_float = 0
   if (__u_is_float_kind k) != 0 && got != 0
     bits = if got == 2 then (f64_bits (f64_from_i64 v)) else v end
     return if k == 21 then (soft_f32_from_f64 bits) else bits end
   end
-  if got == 1 || (__u_is_float_kind k) != 0 || (__u_is_object_kind k) != 0; return __u_err_arg_kind c f i k (if got == 1 then 17 else 23 end); end
+  if got == 1 || (__u_is_float_kind k) != 0 || (__u_is_object_kind k) != 0; return __u_err_arg_kind c (__u_fn_name c f) (__u_untyped_param c f i) k (if got == 1 then 17 else 23 end); end
   w = __u_narrow_kind_to_width k
   if w != 0 && w <= 6 && (__u_err_width c v w) != 0; return 0; end
   return v
 
-// The operator op with two constants, whose types are ak and bk as in c.ct_float.
-fn __u_eval_ct_binop (c:__UComp, op, av, ak, bv, bk) effects(read,write,alloc,trap)
+// The operator op, written at token tok, with two constants, whose types are ak and bk as in
+// c.ct_float.
+fn __u_eval_ct_binop (c:__UComp, tok, op, av, ak, bv, bk) effects(read,write,alloc,trap)
   c.ct_float = 0
   if ak == 1 || bk == 1
     if ak == 0 || bk == 0; return __u_err_mix c 17 23; end
@@ -16619,7 +16375,7 @@ fn __u_eval_ct_binop (c:__UComp, op, av, ak, bv, bk) effects(read,write,alloc,tr
     b = if bk == 2 then (f64_bits (f64_from_i64 bv)) else bv end
     if op == 19 || op == 20; return __u_err_object_cond c 17; end
     fop = __u_f64_binop (if op == 21 then 10 elif op == 22 then 12 else op end)
-    if fop == 0; __u_err c "invalid binary operator for f64" 31; return 0; end
+    if fop == 0; return __u_err_float_op c tok 17; end
     v = f64_eval_binop fop a b
     if fop > 68 && op < 21; return v; end
     c.ct_float = 1
@@ -16670,10 +16426,11 @@ fn __u_eval_ct_expr (c:__UComp, end_pos, min_prec, allow_fn) effects(read,write,
     end
     op = info & 255
     lk = c.ct_float
-    c.tpos = c.tpos + 1
+    tok = c.tpos
+    c.tpos = tok + 1
     rhs = __u_eval_ct_expr c end_pos (prec + 1) allow_fn
     if c.had_err != 0; return 0; end
-    lhs = __u_eval_ct_binop c op lhs lk rhs c.ct_float
+    lhs = __u_eval_ct_binop c tok op lhs lk rhs c.ct_float
     if c.had_err != 0; return 0; end
   end
   return lhs
