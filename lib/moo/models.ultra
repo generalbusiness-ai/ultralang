@@ -1,6 +1,7 @@
 // A reader never calls its model. A full, immutable image travels down
 // each subscription edge. Each receiver overlays only its own choices.
 use ./clock
+use ./types
 
 fn _send_image (r:MooRun, x:MooObject, child) effects(alloc)
   a = alloc MooImage
@@ -45,7 +46,7 @@ fn _publish (r:MooRun, x:MooObject) effects(alloc)
   for key, part in old.parts
     next = v.parts[key]
     if next != part; moo_remind r x (fmt "{key}") 0; end
-    if next == 0; map_del x.memory key; end
+    if next == 0 || next.family != part.family; map_del x.memory key; end
   end
   for child, _ in x.followers; _send_image r x child; end
   return 1
@@ -91,45 +92,112 @@ fn moo_link (r:MooRun, x:MooObject, model:MooObject) effects(alloc)
   alloc_set prev
   return _publish r x
 
-fn moo_setting (x:MooObject, key:bytes) -> MooValue effects(read)
+fn moo_author (w:MooWorld, p:MooPart) -> bytes effects(alloc)
+  if p.author; return w[p.author].name; end
+  return fmt "world"
+
+fn moo_resolve_part (r:MooRun, spec:bytes) -> MooPart effects(alloc)
+  name = spec
+  by:bytes = 0
+  if spec is "{verb} by {author}"; name = fmt "{verb}"; by = fmt "{author}"; end
+  if by == 0
+    own = r.w.parts[fmt "{r.me.id}/{name}"]
+    if own != 0 && !own.withdrawn; return own; end
+  end
+  choice:MooPart = 0
+  for _, p in r.w.parts
+    if p.name != name || p.withdrawn; continue; end
+    writer = moo_author r.w p
+    if by != 0 && !(moo_same by writer) && by != (fmt "#{p.author}"); continue; end
+    if choice != 0
+      r.refuse (fmt "Which {name}? Try {name} by {moo_author r.w choice} or {name} by {writer}.")
+      return 0
+    end
+    choice = p
+  end
+  if choice == 0; r.refuse (fmt "No part called {spec}."); end
+  return choice
+
+fn _effective (x:MooObject, field:MooValue) -> MooValue effects(read)
+  v = x.current.settings[field.slot]
+  if v == 0; return field; end
+  return v
+
+fn moo_definition (x:MooObject, key:bytes) -> MooValue effects(read)
   if key == "about"; return x.current.settings[key]; end
+  choice:MooValue = 0
   for _, p in x.current.parts
     for d in p.defaults
+      if d.qualified == key; return d; end
       if d.key != key; continue; end
-      v = x.current.settings[key]
-      return if v != 0 then v else d end
+      if choice != 0; return 0; end
+      choice = d
     end
   end
-  return 0
+  return choice
+
+fn moo_setting (x:MooObject, key:bytes) -> MooValue effects(read)
+  field = moo_definition x key
+  if field == 0; return 0; end
+  return _effective x field
+
+// A model edit can introduce an additional field after a follower fitted
+// a different part. Preserve both choices and qualify only the collision.
+fn moo_label (x:MooObject, v:MooValue) -> bytes effects(read)
+  if (moo_setting x v.key) == 0; return v.qualified; end
+  return v.key
 
 fiber moo_settings (x:MooObject) -> MooValue effects(read)
   about = x.current.settings["about"]
   if about != 0; yield about; end
   for _, p in x.current.parts
-    for d in p.defaults
-      v = x.current.settings[d.key]
-      if v != 0; yield v; else; yield d; end
-    end
+    for d in p.defaults; yield _effective x d; end
   end
 end
 
 fn _set (r:MooRun, x:MooObject, k:bytes, s:bytes) effects(alloc)
-  kind = MooType.Text
-  if k != "about"
-    field = moo_setting x k
-    if field == 0; return r.refuse (fmt "{x.name} has no {k} setting."); end
-    kind = field.kind
+  v:MooValue = 0
+  if k == "about"
+    v = moo_value k k k (moo_scalar MOO_TEXT) s
+  else
+    field = moo_definition x k
+    if field == 0; return r.refuse (fmt "No unique {k} setting. Check the name or use verb.field."); end
+    schema = field.schema
+    raw = s
+    if schema.id > 0 && s is "{ref} {body}" && ref.len && ref[0] == '#'
+      actual = r.w.types[fmt "{ref}"]
+      if actual == 0 || !(moo_follows_type actual schema); return r.refuse "Choose a compatible record type."; end
+      schema = actual
+      raw = fmt "{body}"
+    end
+    v = moo_value field.key field.slot field.qualified schema raw
+    if v == 0
+      if field.schema.id == MOO_COLOUR; return r.refuse "Use a colour such as amber, green or #39A858."; end
+      if field.schema.id == MOO_NUMBER; return r.refuse "Use a whole number from 0 to 999999999."; end
+      if field.schema.id > 0; return r.refuse (fmt "Use a JSON object matching {moo_show_schema field.schema}."); end
+    end
   end
+  if v == 0; return r.refuse "Use at most 512 bytes of text."; end
   prev = alloc_set r.w.base.storage
-  v = moo_value k kind s
-  if v != 0; x.own.settings[v.key] = v; end
+  value = moo_copy_value v
+  x.own.settings[value.slot] = value
   alloc_set prev
-  if v != 0; return 1; end
-  match kind
-    Text => return r.refuse "Use at most 512 bytes of text."
-    Colour => return r.refuse "Use a colour such as amber, green or #39A858."
-    Number => return r.refuse "Use a whole number from 0 to 999999999."
+  return 1
+
+fn _fit (r:MooRun, x:MooObject, spec:bytes) effects(alloc)
+  part = moo_resolve_part r spec
+  if part == 0; return 0; end
+  if x.own.parts[part.name] == part; return r.refuse "That edition is already fitted."; end
+  for _, p in x.current.parts
+    if p.name == part.name; continue; end
+    for d in p.defaults
+      for other in part.defaults
+        if d.key == other.key; return r.refuse (fmt "{p.name} already provides {d.key} here."); end
+      end
+    end
   end
+  x.own.parts[part.name] = part
+  return 1
 
 fn moo_edit (r:MooRun, x:MooObject, change:MooEdit) effects(alloc)
   if x.owner != r.me.id; return r.refuse (fmt "Only the owner can change {x.name}."); end
@@ -143,14 +211,12 @@ fn moo_edit (r:MooRun, x:MooObject, change:MooEdit) effects(alloc)
       if !(_set r x key val); return 0; end
       line = fmt "set {key} of {x.name} to {val}"
     "clear" =>
-      if x.own.settings[key] == 0; return r.refuse "There is no local value to clear."; end
-      map_del x.own.settings key
+      field = moo_setting x key
+      if field == 0 || x.own.settings[field.slot] == 0; return r.refuse "There is no unique local value to clear."; end
+      map_del x.own.settings field.slot
       line = fmt "clear {key} of {x.name}"
     "fit" =>
-      part = r.w.parts[key]
-      if part == 0; return r.refuse (fmt "No part called {key}."); end
-      if x.own.parts[key] == part; return r.refuse "That edition is already fitted."; end
-      x.own.parts[part.name] = part
+      if !(_fit r x key); return 0; end
       line = fmt "fit {x.name} with {key}"
     "strip" =>
       if x.own.parts[key] == 0; return r.refuse "Only a locally fitted part can be removed."; end

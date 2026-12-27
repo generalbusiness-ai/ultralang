@@ -1,10 +1,25 @@
 use avatar/world
 use std/parse
+use std/json/value
 
-enum MooType { Text, Colour, Number }
-
-struct MooValue (key:bytes, kind:MooType, text:bytes, number)
-struct MooPart (name:bytes, author, source:bytes, declaration:bytes, defaults:Vec<MooValue>, hears)
+// Stable wire numbers. Positive IDs refer to type actors. See RFD0085.
+const MOO_TEXT = -1
+const MOO_COLOUR = -2
+const MOO_NUMBER = -3
+struct MooType (id, edition, parent:MooType, fields:Vec<MooValue>)
+struct MooValue (key:bytes, slot:bytes, qualified:bytes, schema:MooType, text:bytes, number)
+struct MooPart
+  name:bytes
+  author:i64
+  family:bytes
+  edition:i64
+  source:bytes
+  declaration:bytes
+  defaults:Vec<MooValue>
+  hears:i64
+  guards:i64
+  withdrawn:i64
+end
 
 fn moo_clean_text (text:bytes, limit) effects(read)
   if text == 0 || text.len > limit || !(utf8_is_valid text); return 0; end
@@ -24,47 +39,174 @@ fn _colour (s:bytes) effects(read)
   end
   return 1
 
-fn moo_value (key:bytes, kind:MooType, s:bytes) -> MooValue effects(alloc)
-  if !(moo_clean_text s 512); return 0; end
-  n = 0
-  if kind == MooType.Colour && !(_colour s); return 0; end
-  if kind == MooType.Number
-    n = moo_number s
-    if n < 0; return 0; end
-  end
-  v = alloc MooValue
-  v.key = avatar_copy key
-  v.kind = kind
-  v.text = if kind == MooType.Number then fmt "{n}" else avatar_copy s end
-  v.number = n
-  return v
+fn moo_scalar (id) -> MooType effects(alloc)
+  if id < MOO_NUMBER || id > MOO_TEXT; return 0; end
+  schema = alloc MooType
+  schema.id = id
+  schema.edition = 1
+  return schema
 
-fn _field (spec:bytes) -> MooValue effects(alloc)
-  if spec is "{name}:{type}={value}"
-    k = fmt "{name}"
-    if !(avatar_identifier k) || k == "about"; return 0; end
-    match type
-      "text" => return moo_value k MooType.Text (fmt "{value}")
-      "colour" => return moo_value k MooType.Colour (fmt "{value}")
-      "number" => return moo_value k MooType.Number (fmt "{value}")
-      _ => return 0
-    end
+fn moo_type_ref (schema:MooType) -> bytes effects(alloc)
+  if schema.id == MOO_TEXT; return fmt "text"; end
+  if schema.id == MOO_COLOUR; return fmt "colour"; end
+  if schema.id == MOO_NUMBER; return fmt "number"; end
+  return fmt "#{schema.id}.{schema.edition}"
+
+fn moo_type (types:Map<bytes, MooType>, name:bytes) -> MooType effects(alloc)
+  match name
+    "text" => return moo_scalar MOO_TEXT
+    "colour" => return moo_scalar MOO_COLOUR
+    "number" => return moo_scalar MOO_NUMBER
+    _ =>
+      if types == 0; return 0; end
+      return types[name]
+  end
+
+fn moo_same_type (a:MooType, b:MooType) effects(read)
+  return a.id == b.id && a.edition == b.edition
+
+fn moo_follows_type (actual:MooType, expected:MooType) effects(read)
+  t = actual
+  while t != 0
+    if t.id == expected.id && t.edition >= expected.edition; return 1; end
+    t = t.parent
   end
   return 0
 
-// Declarations belong to the part, for example "light:colour=white,oil:number=0".
-// A key has a single declaring part and keeps its type across editions.
-fn moo_defaults (declaration:bytes) -> Vec<MooValue> effects(alloc)
+fn _plain (kind, s:bytes) -> bytes effects(alloc)
+  if !(moo_clean_text s 512); return 0; end
+  if kind == MOO_NUMBER
+    n = moo_number s
+    if n < 0; return 0; end
+    return fmt "{n}"
+  end
+  if kind == MOO_COLOUR && !(_colour s); return 0; end
+  return avatar_copy s
+
+// Reject duplicate or unknown keys. Decode the actual JSON scalar type
+// and re-encode in declaration order, filling every omitted default.
+fn _record (schema:MooType, s:bytes) -> bytes effects(alloc)
+  if !(moo_clean_text s 4096); return 0; end
+  obj = Json.parse s
+  if obj.kind != JsonKind.Object || obj.len > schema.fields.len; return 0; end
+  seen = map_new<bytes, i64>
+  for item in obj
+    key = item.key
+    if seen[key]; return 0; end
+    seen[key] = 1
+  end
+  out = JsonOut.new
+  out.obj ""
+  for field in schema.fields
+    key = field.key
+    v = obj.get key
+    text = field.text
+    kind = field.schema.id
+    if v.ok
+      map_del seen key
+      if kind == MOO_NUMBER
+        if v.kind != JsonKind.Number; return 0; end
+        text = _plain kind v.raw
+      else
+        if v.kind != JsonKind.Text; return 0; end
+        text = _plain kind v.text
+      end
+      if text == 0; return 0; end
+    end
+    if kind == MOO_NUMBER; out.raw key text; else; out.bytes key text; end
+  end
+  out.close
+  if seen.len || out.out.len > 4096; return 0; end
+  return out.out
+
+fn moo_value (key:bytes, slot:bytes, qualified:bytes, schema:MooType, s:bytes) -> MooValue effects(alloc)
+  if schema == 0; return 0; end
+  text = if schema.id > 0 then _record schema s else _plain schema.id s end
+  if text == 0; return 0; end
+  v = alloc MooValue
+  v.key = avatar_copy key
+  v.slot = avatar_copy slot
+  v.qualified = avatar_copy qualified
+  v.schema = schema
+  v.text = text
+  if schema.id == MOO_NUMBER; v.number = moo_number text; end
+  return v
+
+fn moo_copy_value (field:MooValue) -> MooValue effects(alloc)
+  v = alloc MooValue
+  v.key = avatar_copy field.key
+  v.slot = avatar_copy field.slot
+  v.qualified = avatar_copy field.qualified
+  v.schema = if field.schema.id < 0 then moo_scalar field.schema.id else field.schema end
+  v.text = avatar_copy field.text
+  v.number = field.number
+  return v
+
+fn moo_field (name:bytes, family:bytes, verb:bytes, schema:MooType, text:bytes) -> MooValue effects(alloc)
+  if !(avatar_identifier name) || name == "about"; return 0; end
+  if family == 0; return moo_value name name name schema text; end
+  return moo_value name (fmt "{family}/{name}") (fmt "{verb}.{name}") schema text
+
+fn _field (types:Map<bytes, MooType>, part:MooPart, spec:bytes) -> MooValue effects(alloc)
+  if spec is "{name}:{type}={value}"
+    schema = moo_type types (fmt "{type}")
+    if schema == 0; return 0; end
+    if part == 0
+      if schema.id > 0; return 0; end
+      return moo_field (fmt "{name}") 0 0 schema (fmt "{value}")
+    end
+    return moo_field (fmt "{name}") part.family part.name schema (fmt "{value}")
+  end
+  return 0
+
+fn moo_append_field (fields:Vec<MooValue>, v:MooValue) effects(alloc)
+  if v == 0 || fields.len >= 16; return 0; end
+  for other in fields; if other.key == v.key; return 0; end; end
+  vec_push fields v
+  return 1
+
+// Scalar defaults are bare words. A record default can contain commas or
+// quoted braces. Each part stores the resolved type of each field.
+fn moo_defaults (types:Map<bytes, MooType>, part:MooPart, declaration:bytes) -> Vec<MooValue> effects(alloc)
   fields = vec_new<MooValue>
   if !declaration.len; return fields; end
   if !(moo_clean_text declaration 1024); return 0; end
   start = 0
+  depth = 0
+  quote = 0
+  escape = 0
   for i in 0..(declaration.len + 1)
-    if i < declaration.len && declaration[i] != ','; continue; end
-    field = _field (bytes_slice_copy declaration start (i - start))
-    if field == 0 || fields.len >= 16; return 0; end
-    for other in fields; if other.key == field.key; return 0; end; end
-    vec_push fields field
+    if i < declaration.len
+      c = declaration[i]
+      if quote
+        if escape; escape = 0; elif c == '\\'; escape = 1; elif c == '"'; quote = 0; end
+        continue
+      end
+      if c == '{'; depth += 1; end
+      if c == '}' && depth; depth -= 1; end
+      if c == '"' && depth; quote = 1; end
+      if c != ',' || depth; continue; end
+    end
+    v = _field types part (bytes_slice_copy declaration start (i - start))
+    if !(moo_append_field fields v); return 0; end
     start = i + 1
   end
   return fields
+
+fn moo_declaration (fields:Vec<MooValue>) -> bytes effects(alloc)
+  out = bytes_new
+  for field in fields
+    if out.len; bytes_push_u8 out ','; end
+    bytes_push out (fmt "{field.key}:{moo_type_ref field.schema}={field.text}")
+  end
+  return out
+
+fn moo_compatible (old:Vec<MooValue>, next:Vec<MooValue>) effects(read)
+  for field in old
+    ok = 0
+    for other in next
+      if other.key == field.key && other.schema.id == field.schema.id && other.schema.edition >= field.schema.edition; ok = 1; end
+    end
+    if !ok; return 0; end
+  end
+  return 1
