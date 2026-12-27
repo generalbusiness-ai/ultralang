@@ -129,6 +129,31 @@ SRC
 cli run "$work/sparse.ultra" > "$work/sparse.log"
 printf '20\n20\n' > "$work/sparse.expect"
 cmp "$work/sparse.expect" "$work/sparse.log"
+# A payload crosses the same boundary as an assignment (issue 177), and the
+# tags of a declaration are distinct (issue 178).
+cat > "$work/payload.ultra" <<'SRC'
+enum Color
+  Red
+  Green
+end
+fn paint () -> Option<Color> effects(alloc)
+  return Some(Color.Green)
+end
+fn main () effects(io)
+  match paint
+    Some(c) => println c
+    None => println "none"
+  end
+end
+SRC
+cli run "$work/payload.ultra" > "$work/payload.log"
+[[ $(cat "$work/payload.log") == 1 ]]
+sed 's/Some(Color.Green)/Some(42)/' "$work/payload.ultra" > "$work/forged.ultra"
+if cli check "$work/forged.ultra" > "$work/forged.log" 2>&1; then exit 1; fi
+grep -F 'expected Color, got i64' "$work/forged.log"
+sed 's/^  Green$/  Green = 0/' "$work/payload.ultra" > "$work/twice.ultra"
+if cli check "$work/twice.ultra" > "$work/twice.log" 2>&1; then exit 1; fi
+grep -F 'Green has the same value as Red' "$work/twice.log"
 
 # Match Live.Examples. The positive schema has no unsafe successor.
 echo 'reg score 0..10 7' > "$work/old.ultra"
@@ -150,4 +175,4 @@ grep -qF '"history":1,"regs":{"bonus":3,"score":7}' "$work/swap.json"
 cli live rollback "$state" > "$work/rollback.json"
 cmp "$work/start.json" "$work/rollback.json"
 cmp "$work/original.uliv" "$state"
-echo 'Enum compatibility, rejection, migration and rollback matched'
+echo 'Enum compatibility, payloads, distinct tags, rejection, migration and rollback matched'
