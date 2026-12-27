@@ -224,11 +224,53 @@ fn __ul_fn_stack_arrays_raw (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fid, ma
   return max 0 (__ul_fn_stack_arrays_in cv fp fe fl fa nf fid max_fn_bytes out_sz 0)
 end
 
+// At a repeated allocation, a slot may still point into an earlier
+// iteration's array. Reuse the array only when every such slot is
+// rebuilt from the current array before its old value can be read.
+// Follow only straight-line copies and offsets. A constant can supply
+// an offset but cannot establish an alias, even in a reused temporary.
+//@memory(borrow cv, borrow mask, mut stale, heap 0, stack 0)
+fn __ul_loop_aliases_overwritten (cv:vec, pc, hi, ar, nl, mask:i64[], bit, stale:ptr u8) effects(read,write)
+  base = cv[pc + 1]
+  // Tail recursion can lower to writes into parameter slots and a jump.
+  // Treat these aliases like passing the array to a self-call.
+  for s in 0..ar
+    if (mask[s] & bit) != 0; return 0; end
+  end
+  pending = 0
+  for s in 0..nl
+    stale[s] = if s != base && (mask[s] & bit) != 0 then 1 else 0 end
+    pending += stale[s]
+  end
+  while pending != 0
+    pc += 4
+    if pc >= hi; return 0; end
+    op = cv[pc]
+    if op == 1; continue; end
+    if op < 2 || op > 4; return 0; end
+    a = cv[pc + 2]
+    if a < 0 || a >= nl || stale[a] != 0; return 0; end
+    sources = mask[a]
+    if op == 3 || op == 4
+      b = cv[pc + 3]
+      if b < 0 || b >= nl || stale[b] != 0; return 0; end
+      sources = sources | mask[b]
+    end
+    dst = cv[pc + 1]
+    if dst < 0 || dst >= nl; return 0; end
+    if (sources & bit) != 0
+      pending -= stale[dst]
+      stale[dst] = 0
+    end
+  end
+  return 1
+end
+
 // Use a dedicated scratch region per sweep, separate from out_sz. The
 // one-shot wrapper allocates it lazily after the cheap no-array check.
 // Return -1 on workspace exhaustion so a budget checker cannot silently
 // accept a smaller stack charge than a later backend computes.
-//@memory(borrow cv, borrow fp, borrow fe, borrow fl, borrow fa, mut out_sz, stack 2528)
+//@memory(borrow cv, borrow fp, borrow fe, borrow fl, borrow fa, mut out_sz, stack 2048)
 fn __ul_fn_stack_arrays_in (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fid, max_fn_bytes, out_sz:i64[], scratch:WordRegion) -> i64 effects(read,write,alloc)
   if fid < 0 || fid >= nf; return 0; end
   lo = fp[fid]
@@ -256,19 +298,18 @@ fn __ul_fn_stack_arrays_in (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fid, max
   if nl < ar; nl = ar; end
   if nl <= 0; return 0; end
 
-  // Step 1: Collect jump targets, def/use counts, and function-wide single-def constants.
-  // At most three uses per instruction. Counts and block generations
-  // fit in 32 bits under this bound. Reserve the complete layout once.
+  // Step 1: Collect jump targets, definition counts, and function-wide single-def constants.
+  // Definition counts and block generations fit in 32 bits under this
+  // bound. Reserve the complete layout once.
   if nl > 268435455; return -1; end
   if scratch == 0; scratch = word_region 268435455; end
   targets = (n_insns + 8) >> 3
   counts = (nl + 1) >> 1
   flags = (nl + 7) >> 3
-  words = targets + 3 * counts + flags + 2 * nl
+  words = targets + 2 * counts + flags + 2 * nl
   if !(region_begin scratch words); return -1; end
   is_tgt = ptr_cast(u8, region_take scratch targets)
   def_cnt = ptr_cast(i32, region_take scratch counts)
-  use_cnt = ptr_cast(i32, region_take scratch counts)
   gconst_ok = ptr_cast(u8, region_take scratch flags)
   gconst_val = region_take scratch nl
   for ai in 0..ar; def_cnt[ai] = 1; end
@@ -278,35 +319,12 @@ fn __ul_fn_stack_arrays_in (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fid, max
     op = cv[pc]
     dst = cv[pc + 1]
     a = cv[pc + 2]
-    b = cv[pc + 3]
     if (__ul_op_defines_dst op) != 0 && dst >= 0 && dst < nl
       def_cnt[dst] += 1
     end
     if op == 26 || op == 27
       ti = (a - lo) >> 2
       if ti >= 0 && ti <= n_insns; is_tgt[ti] = 1; end
-      if op == 27 && dst >= 0 && dst < nl; use_cnt[dst] += 1; end
-    elif op == 2 || op == 23 || op == 24 || op == 25 || op == 28 || op == 32 || op == 43 || op == 63 || (op >= 75 && op <= 78) || (op >= 89 && op <= 94)
-      if a >= 0 && a < nl; use_cnt[a] += 1; end
-    elif op == 30 || op == 33 || op == 61
-      if dst >= 0 && dst < nl; use_cnt[dst] += 1; end
-    elif op == 35
-      if b >= 0 && b < nl; use_cnt[b] += 1; end
-    elif op == 37 || op == 39 || op == 41 || op == 53 || op == 56 || op == 57 || (op >= 3 && op <= 22) || (op >= 48 && op <= 52) || op == 62 || (op >= 65 && op <= 74) || (op >= 79 && op <= 88)
-      if a >= 0 && a < nl; use_cnt[a] += 1; end
-      if b >= 0 && b < nl; use_cnt[b] += 1; end
-    elif op == 38 || op == 40 || op == 42 || op == 54 || op == 58
-      if dst >= 0 && dst < nl; use_cnt[dst] += 1; end
-      if a >= 0 && a < nl; use_cnt[a] += 1; end
-      if b >= 0 && b < nl; use_cnt[b] += 1; end
-    elif op == 44
-      if dst >= 0 && dst < nl; use_cnt[dst] += 1; end
-      if b >= 0 && b < nl; use_cnt[b] += 1; end
-    elif op == 64
-      if a >= 0 && a < nl; use_cnt[a] += 1; end
-    elif op == 47
-      if a >= 0 && a < nl; use_cnt[a] += 1; end
-      if b >= 0 && b < nl; use_cnt[b] += 1; end
     end
     pc += 4
   end
@@ -335,7 +353,6 @@ fn __ul_fn_stack_arrays_in (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fid, max
   // Step 2: Find candidate `bid == 44` allocations with compile-time constant (esz, count).
   cand_idx = array i64 60
   cand_dst = array i64 60
-  cand_owner = array i64 60
   cand_sz = array i64 60
   cand_in_loop = array i64 60
   n_cand = 0
@@ -390,18 +407,7 @@ fn __ul_fn_stack_arrays_in (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fid, max
                 if asz >= 8 && asz <= max_fn_bytes
                   cand_idx[n_cand] = ii
                   cand_dst[n_cand] = dst
-                  cand_owner[n_cand] = dst
                   cand_sz[n_cand] = asz
-                  // Recognize compiler's immediate `tmp = arr_alloc; var = tmp` idiom
-                  // so loop-local `a = array T N` does not falsely appear aliased.
-                  if ii + 1 < n_insns && is_tgt[ii + 1] == 0 && def_cnt[dst] == 1 && use_cnt[dst] == 1
-                    if cv[pc + 4] == 2 && cv[pc + 6] == dst
-                      ov = cv[pc + 5]
-                      if ov >= 0 && ov < nl
-                        cand_owner[n_cand] = ov
-                      end
-                    end
-                  end
                   n_cand += 1
                 end
               end
@@ -478,18 +484,13 @@ fn __ul_fn_stack_arrays_in (cv:vec, fp:vec, fe:vec, fl:vec, fa:vec, nf, fid, max
   end
 
   escaped = 0
-  // Loop-local candidates must never alias any slot other than their immediate
-  // def/owner slots (otherwise iteration i+1 would overwrite iteration i's alias).
+  // Constant tracking is finished. Reuse its flags for old aliases.
   for k in 0..n_cand
     if cand_in_loop[k] != 0
       bit = 1 << k
-      cd = cand_dst[k]
-      co = cand_owner[k]
-      for s in 0..nl
-        if (mask[s] & bit) != 0 && s != cd && s != co
-          escaped = escaped | bit
-          break
-        end
+      site = lo + (cand_idx[k] << 2)
+      if !(__ul_loop_aliases_overwritten cv site hi ar nl mask bit gconst_ok)
+        escaped = escaped | bit
       end
     end
   end
