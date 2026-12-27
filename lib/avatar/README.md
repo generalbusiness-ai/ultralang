@@ -7,6 +7,7 @@ avatar. Both use the same observations and actor mailboxes.
 - [Office hours](../../examples/officehours/) is a small stdio server.
 - [The print workshop](../../examples/workshop/) pairs a terminal with MCP or two MCP clients with each other.
 - In [the wolves example](../../examples/wolves/), Scout talks to Ash, Birch and the keeper as time passes between requests.
+- In [the Observatory](../../examples/moo/), inhabitants build rooms and objects through [moo](../moo/). The MOO uses the same actors, sessions and transport with its own message protocol.
 - [The press](../../examples/press/), [the recorded keeper](../../examples/lookout/) and [the rulebook](../../examples/rulebook/) give senders receipts.
 - [RFD0077](../../docs/rfds/RFD0077-avatars-as-the-interface.md) explains the ownership model and trade-offs.
 
@@ -43,8 +44,10 @@ fn serve_member (session:AvatarSession) -> i64 effects(read,write,alloc,io,trap)
 | `avatar_compact_mcp session` | Returns a peer with seven fixed tools. Use `peer.stdio`, `peer.server` or `peer.stream input output` with either kind of peer. |
 | `avatar_mcp_handle server frame` | Handles one UTF-8 JSON-RPC message without its newline. Returns response or acknowledgment bytes, or 0 for silence. |
 | `avatar_mcp_poll server` | Returns one pending catalogue change, or 0. A host drains this for each peer after a world change. |
+| `avatar_mcp_exchange peer frame projection` and `avatar_mcp_changes peer projection` | Reuse the authenticated transport for a host with its own `tools`, `invoke(call)` and `offer_keys` methods. The keys describe visible actions for change notifications. |
 | `avatar_mcp_stream session input output` | Binds an MCP endpoint to an input and output descriptor. |
 | `avatar_stream session input output handler context` | Binds a different line interface. `handler(context, frame)` and optional `stream.poll(context)` return a fresh response or 0. |
+| `avatar_channel session input output` | Read `stream.frame` inside the server iterator and answer with `stream.send line`. The frame expires at the next turn. An oversized frame yields a zero value. |
 | `avatar_serve peers after context` | Runs a vector of streams. The optional `after(context)` function runs between frames, before polling all peers. Zero disables it. |
 
 Each stream has its own controller and descriptors. Multiple or timed inputs must

@@ -23,6 +23,9 @@ fn avatar_mcp (s:AvatarSession) -> AvatarMcp effects(alloc)
   peer = alloc AvatarMcp
   peer.session = s
   peer.storage = alloc_get
+  if peer.storage == 0; peer.storage = alloc_default; end
+  prev = alloc_set peer.storage
+  defer alloc_set prev
   peer.rev = -1
   peer.listeners = vec_new<_Listener>
   // Slot zero belongs to the initialized, session-based protocol.
@@ -57,7 +60,8 @@ fn _listener (peer:AvatarMcp, id:bytes) -> _Listener effects(read)
   end
   return 0
 
-fn _keys (view:AvatarView) -> bytes effects(alloc)
+fn AvatarMcp.offer_keys (self) -> bytes effects(alloc)
+  view = avatar_look self.session
   out = bytes_new
   if view.receipts; bytes_push out "avatar_receipt "; end
   for a in view.actions; bytes_push out a.key; bytes_push_u8 out ' '; end
@@ -85,11 +89,14 @@ fn _error (id:bytes, code, message:str) -> bytes effects(alloc)
 // Exactly one notice per poll. A change in an unrelated room or an
 // invisible part must never wake another peer.
 fn avatar_mcp_poll (peer:AvatarMcp) -> bytes effects(io)
+  avatar_mcp_changes peer peer
+
+fn avatar_mcp_changes<T> (peer:AvatarMcp, projection:T) -> bytes effects(io)
   if peer == 0 || peer.compact || (avatar_player peer.session) == 0; return 0; end
   keys:bytes = 0
   for w in peer.listeners
     if !w.active || !w.watch.tools; continue; end
-    if keys == 0; keys = _keys (avatar_look peer.session); end
+    if keys == 0; keys = projection.offer_keys; end
     if keys == w.keys; continue; end
     _remember peer w 0 1 keys
     c = McpConn.new (Mcp.new "ultra-avatar" "1.0.0")
@@ -100,7 +107,13 @@ fn avatar_mcp_poll (peer:AvatarMcp) -> bytes effects(io)
   end
   return 0
 
-fn _call (s:AvatarSession, c:McpCall) effects(alloc)
+fn AvatarMcp.tools (self) -> Mcp effects(alloc)
+  view:AvatarView = 0
+  if !self.compact; view = avatar_look self.session; end
+  return avatar_catalogue view self.compact
+
+fn AvatarMcp.invoke (self, c:McpCall) effects(alloc)
+  s = self.session
   args = c.params.get "arguments"
   r = avatar_mcp_invoke s c.name (if args.ok then args.raw else fmt "{{}}" end)
   if r == 0 || r.status == AVATAR_UNAVAILABLE; return c.error (-32602) "Unknown or unavailable action. Look again."; end
@@ -121,6 +134,12 @@ fn _unique (obj:Json) effects(alloc)
 // The avatar transport accepts one request per line. A notification
 // cannot run a tool. An ID never selects the member or numbers a command.
 fn avatar_mcp_handle (peer:AvatarMcp, frame:bytes) -> bytes effects(io)
+  avatar_mcp_exchange peer frame peer
+
+// A host can supply a different local catalogue and call handler. Keep the
+// authenticated framing, subscriptions and request checks here. A projection
+// supplies tools(), offer_keys() and invoke(call), all in frame storage.
+fn avatar_mcp_exchange<T> (peer:AvatarMcp, frame:bytes, projection:T) -> bytes effects(io)
   if frame == 0 || frame.len > AVATAR_MAX_FRAME || !(utf8_is_valid frame)
     return _error 0 (-32700) "Invalid or oversized frame."
   end
@@ -151,7 +170,7 @@ fn avatar_mcp_handle (peer:AvatarMcp, frame:bytes) -> bytes effects(io)
   if id == 0
     if name == "notifications/initialized" && !rev.ok && peer.rev >= 0 && !peer.ready
       peer.ready = 1
-      if !peer.compact; _remember peer peer.listeners[0] 0 1 (_keys (avatar_look peer.session)); end
+      if !peer.compact; _remember peer peer.listeners[0] 0 1 (projection.offer_keys); end
     elif name == "notifications/cancelled" && (!rev.ok || (mcp_revision rev.text) >= McpRev.R2026_07)
       cancel = _id (p.get "requestId")
       if cancel != 0
@@ -178,18 +197,16 @@ fn avatar_mcp_handle (peer:AvatarMcp, frame:bytes) -> bytes effects(io)
     if p.get("notifications").kind != JsonKind.Object; return _error id (-32602) "Expected notifications."; end
   end
 
-  view:AvatarView = 0
-  if !peer.compact; view = avatar_look peer.session; end
-  conn = McpConn.new (avatar_catalogue view peer.compact)
+  conn = McpConn.new projection.tools
   conn.rev = peer.rev
   conn.level = peer.level
   vec_push conn.todo m
-  for c in conn.calls; _call peer.session c; end
+  for c in conn.calls; projection.invoke c; end
   peer.rev = conn.rev
   peer.level = conn.level
   if name == "subscriptions/listen" && conn.watches.len
-    _remember peer (_listener peer 0) id conn.watches[0].tools (_keys view)
+    _remember peer (_listener peer 0) id conn.watches[0].tools projection.offer_keys
   elif name == "tools/list" && !rev.ok && !peer.compact && !(p.get("cursor").ok)
-    _remember peer peer.listeners[0] 0 1 (_keys view)
+    _remember peer peer.listeners[0] 0 1 projection.offer_keys
   end
   return _line conn
