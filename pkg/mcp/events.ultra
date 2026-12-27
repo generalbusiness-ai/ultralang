@@ -9,11 +9,14 @@ use ./server
 
 const MCP_EVENT_STREAMS = 8
 const MCP_EVENT_PAGE = 128
+const MCP_EVENT_WORK = 2097152
 const MCP_EVENT_BYTES = 114688
 
 struct McpStreams
   storage:Alloc
   slots:Vec<_Stream>
+  room:Arena             // the last notice, and after it the reply being made
+  desk:Alloc             // hands out `room`, and ordinary memory once it is full
   turn
   count
 end
@@ -63,6 +66,26 @@ fn McpStreams.deadline (self) effects(read)
     if x.due && (!soon || x.due < soon); soon = x.due; end
   end
   return soon
+
+// Room for the work on one notice or reply. Each one uses the same room, so
+// a program that runs for weeks stays the same size while events pass through.
+fn McpStreams.work (self) -> Alloc effects(alloc)
+  if self.room == 0
+    prev = alloc_set self.storage
+    self.room = arena_new MCP_EVENT_WORK
+    self.desk = alloc Alloc
+    self.desk.alloc_fn = fn_ref _desk
+    self.desk.ctx = ptr_to_i64 self
+    alloc_set prev
+  end
+  return self.desk
+
+// A reader may build a record larger than the room before it is refused.
+fn _desk (ctx, size, align) effects(read,write,alloc)
+  streams:McpStreams = ptr_cast(McpStreams, ctx)
+  p = alloc_raw (arena_alloc streams.room) size align
+  if p; return p; end
+  return alloc_raw streams.storage size align
 
 fn _slot (streams:McpStreams, id:bytes, name:bytes, args:bytes, scope:bytes, key:bytes) -> _Stream effects(alloc)
   prev = alloc_set streams.storage
@@ -277,7 +300,12 @@ fn _terminate (streams:McpStreams, x:_Stream, code, why:str) -> JsonOut effects(
 
 // Return one notification at a time, round-robin. A skipped record still
 // advances the next heartbeat. Never advance past a record we failed to send.
+// The notice lasts until the next call.
 fn McpStreams.next (self, s:Mcp) -> JsonOut effects(io)
+  if !self.count; return 0; end
+  prev = alloc_set self.work
+  defer alloc_set prev
+  arena_reset self.room
   for i in 0..self.slots.len
     x = self.slots[self.turn]
     self.turn = (self.turn + 1) % self.slots.len
@@ -293,7 +321,9 @@ fn McpStreams.next (self, s:Mcp) -> JsonOut effects(io)
       x.position = if x.position < f.floor then f.floor else f.through end
       return _active (JsonOut.new) x 1
     end
+    mark = arena_mark self.room
     while x.position < f.through
+      arena_reset_to self.room mark
       row = _read_event f args (x.position + 1)
       if row == 0; return _terminate self x (-32603) "Invalid event source"; end
       x.position += 1
@@ -312,11 +342,12 @@ fn McpStreams.next (self, s:Mcp) -> JsonOut effects(io)
   end
   return 0
 
-fn _poll (e:McpEvent, args:Json, key:bytes, position, gap, limit, o:JsonOut) effects(io)
+fn _poll (room:Arena, e:McpEvent, args:Json, key:bytes, position, gap, limit, o:JsonOut) effects(io)
   o.list "events"
   n = 0
   schema:JsonSchema = 0
   while position < e.feed.through
+    mark = arena_mark room
     row = _read_event e.feed args (position + 1)
     if row == 0; return -32603; end
     if row.data != 0
@@ -329,6 +360,8 @@ fn _poll (e:McpEvent, args:Json, key:bytes, position, gap, limit, o:JsonOut) eff
       if n && o.out.len + item.out.len > MCP_EVENT_BYTES; break; end
       o.raw "" item.out
       n += 1
+    else
+      arena_reset_to room mark
     end
     position += 1
   end
@@ -386,7 +419,9 @@ fn McpStreams.request (self, s:Mcp, method:bytes, id:bytes, p:Json, o:JsonOut, n
       if f.now_ms < 0; position = f.through; end
       // Seek backwards so even out-of-order timestamps respect the floor.
       at = f.through
+      mark = arena_mark self.room
       while at > position
+        arena_reset_to self.room mark
         row = _read_event f args at
         if row == 0; return -32603; end
         if row.data != 0 && row.ms < f.now_ms - age; position = at; break; end
@@ -395,7 +430,7 @@ fn McpStreams.request (self, s:Mcp, method:bytes, id:bytes, p:Json, o:JsonOut, n
     end
     gap = position != given
   end
-  if !push; return _poll e args key position gap (min limit MCP_EVENT_PAGE) o; end
+  if !push; return _poll self.room e args key position gap (min limit MCP_EVENT_PAGE) o; end
   x = _slot self id name.text filter f.scope key
   x.position = position
   x.heartbeat = max 100 (min beat 60000)
