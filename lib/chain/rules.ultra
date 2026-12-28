@@ -1,0 +1,182 @@
+// Two ways to connect a recorded rule ID to the code that decides. An owner,
+// a replay and a search accept either one. They call its `trial` function.
+//
+//   ChainVersions<S>  rules compiled into this program, with their state in S
+//   ChainRules        functions of bytes, bound by fn_ref while it runs
+//
+// Persist IDs, never fn_ref values. The program vouches for the bindings,
+// including each conversion and check.
+use ./decision
+
+// ---- Rules with typed state ----
+
+// S is a struct or an enum with these functions. A missing one, or a version
+// that a `match` leaves out, is a compile error.
+//
+//   fn S.load (rule:bytes, state:bytes) -> Option<S>   None: no such rule here
+//   fn S.save (self) -> bytes                          what an entry commits to
+//   fn S.rule (self) -> bytes                          the ID of the rule in force
+//   fn S.decide (self, q:ChainInput, facts:bytes) -> ChainDecision<S>
+//   fn S.transfer (self, to:bytes) -> ChainDecision<S>
+//
+// `transfer` hands a state that was just accepted to the rule `to`. It accepts
+// the converted state, refuses with a reason, or returns 0 when there is no
+// such handover.
+struct ChainVersions<S>
+  unused:i64
+end
+
+fn chain_versions<S> () -> ChainVersions<S> effects(alloc)
+  return alloc ChainVersions<S>
+
+// A rule that returns nothing, or a state of the wrong version, is broken.
+// Report it as an acceptance that nobody can record.
+fn _broken () -> ChainDecision<bytes> effects(alloc)
+  return chain_accept<bytes> 0 0
+
+// Every decision starts from saved bytes. Whatever `save` leaves out is
+// therefore lost in the same way for an owner, a reader and a search.
+fn ChainVersions.open (self, id:bytes, state:bytes) -> Option<S> effects(alloc)
+  if (chain_digest id) == 0 || state == 0; return None; end
+  match S.load (chain_copy id) (chain_copy state)
+    None => return None
+    Some(s) =>
+      if !(bytes_eq s.rule id); return None; end
+      return Some(s)
+  end
+
+fn ChainVersions.trial (self, id:bytes, state:bytes, q:ChainInput, facts:bytes) -> ChainDecision<bytes> effects(alloc)
+  if q == 0 || facts == 0; return 0; end
+  match self.open id state
+    None => return 0
+    Some(s) =>
+      d = s.decide (chain_copy_request q) (chain_copy facts)
+      if d == 0; return _broken; end
+      match d.answer
+        Refuse(reason) => return chain_refuse reason
+        Need(fact) => return chain_need fact
+        Accept(c) =>
+          if !(bytes_eq c.state.rule id); return _broken; end      // that takes chain_adopt
+          approved = chain_accept (c.state.save) c.reply
+          change = chain_change approved
+          change.sends = c.sends
+          change.next = c.next
+          if !(chain_recordable change); return approved; end
+          return self._handover id approved
+      end
+  end
+
+fn ChainVersions._handover (self, id:bytes, approved:ChainDecision<bytes>) -> ChainDecision<bytes> effects(alloc)
+  c = chain_change approved
+  // A state that can't be loaded again would leave the owner stuck.
+  match self.open id c.state
+    None => return _broken
+    Some(s) =>
+      if c.next == 0; return approved; end
+      d = s.transfer (chain_copy c.next)
+      if d == 0; return 0; end
+      match d.answer
+        Refuse(reason) => return chain_refuse reason
+        Need(fact) => return chain_need fact
+        Accept(carried) =>
+          if !(bytes_eq carried.state.rule c.next); return _broken; end
+          c.state = carried.state.save
+          match self.open c.next c.state
+            None => return _broken
+            Some(_) => return approved
+          end
+      end
+  end
+
+// ---- Rules bound while the program runs ----
+
+struct ChainRules
+  handlers:Map<bytes, i64>
+  transfers:Map<bytes, _Transfer>
+end
+
+struct _Transfer
+  convert:i64
+  check:i64
+  reason:i64
+end
+
+fn chain_rules () -> ChainRules effects(alloc)
+  r = alloc ChainRules
+  r.handlers = map_new<bytes, i64>
+  r.transfers = map_new<bytes, _Transfer>
+  return r
+
+// The write effect permits filling a new buffer and editing a received
+// one. Give even a refusing rule its own copies, including nested fields.
+fn chain_decide (rule_fn:i64, state:bytes, request:ChainInput, facts:bytes) -> ChainDecision<bytes> effects(alloc)
+  if rule_fn == 0 || state == 0 || request == 0 || facts == 0
+    return 0
+  end
+  return call_ind(rule_fn, chain_copy state, chain_copy_request request, chain_copy facts)
+
+fn chain_resolve (r:ChainRules, id:bytes) effects(alloc)
+  if r == 0 || (chain_digest id) == 0; return 0; end
+  return r.handlers[id]
+
+fn chain_define (r:ChainRules, id:bytes, run:i64) effects(alloc)
+  if r == 0 || (chain_digest id) == 0 || run == 0 || (chain_resolve r id) != 0
+    return 0
+  end
+  r.handlers[id] = run
+  return 1
+
+fn _pair_key (old:bytes, next:bytes) -> bytes effects(alloc)
+  b = bytes_new 64
+  bytes_push b old
+  bytes_push b next
+  return b
+
+// Conversion and the evidence required for this particular change are
+// separate from permission to make it. There is no implicit migration.
+fn chain_transfer (r:ChainRules, old:bytes, next:bytes, convert:i64, check:i64, reason:i64) effects(alloc)
+  if convert == 0 || check == 0 || (chain_resolve r old) == 0 || (chain_resolve r next) == 0
+    return 0
+  end
+  key = _pair_key old next
+  if map_has r.transfers key
+    return 0
+  end
+  t = alloc _Transfer
+  t.convert = convert
+  t.check = check
+  t.reason = reason
+  r.transfers[key] = t
+  return 1
+
+fn chain_keep (state:bytes) -> bytes effects(pure)
+  return state
+
+fn ChainRules.open (self, id:bytes, state:bytes) -> Option<bytes> effects(alloc)
+  if state == 0 || (chain_resolve self id) == 0; return None; end
+  return Some(chain_copy state)
+
+// Complete one hypothetical or live decision with the same bindings.
+// convert(approved) -> carried bytes. check(approved, carried, successor)
+// can run the actual successor on inherited cases and returns 1 on success.
+// Neither function gets writable access to the other's evidence.
+fn ChainRules.trial (self, id:bytes, state:bytes, q:ChainInput, facts:bytes) -> ChainDecision<bytes> effects(alloc)
+  run = chain_resolve self id
+  if run == 0; return 0; end
+  d = chain_decide run state q facts
+  if d == 0; return _broken; end
+  c = chain_change d
+  if c == 0 || c.next == 0 || (chain_recordable c) == 0
+    return d
+  end
+  successor = chain_resolve self c.next
+  link = self.transfers[_pair_key id c.next]
+  if successor == 0 || link == 0
+    return 0
+  end
+  carried:bytes = call_ind(link.convert, chain_copy c.state)
+  if carried == 0 || (call_ind(link.check, chain_copy c.state, chain_copy carried, successor)) != 1
+    return chain_refuse link.reason
+  end
+  c.state = carried
+  return d

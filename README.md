@@ -83,6 +83,18 @@ Concurrency in UltraLang lives in the pure-Ultra standard library rather than a 
 
 Work is distributed across OS threads through 128-byte cache-line-isolated work-stealing rings, scaling to 9.0× on 12 cores while automatically falling back to deterministic single-threaded execution under simulation or single-core targets like WebAssembly.
 
+### Changing rules that people rely on
+
+Suppose a client holds a lease until tick 10. If you change the duration to
+five ticks, could another client take the lease at tick 5? The answer depends
+on what the new rule inherits.
+
+[`chain`](lib/chain/) records accepted requests with the rules that decided
+them. [`study`](lib/study/) starts from a saved state and tries the requests
+that a scenario allows, using those same rules. Run `ultra run examples/chain`
+to try a lease, a loan across two services and a club that changes its
+booking rules. See [the examples](examples/chain/) for the code.
+
 ### Live schema evolution and self-describing binaries
 
 Pure-Ultra `std/live` tracks scalar-register checkpoints (`ULIV` files) with schema compatibility checks, state-preserving migrations, and O(1) rollback across a bounded epoch history via `ultra live init`, `inspect`, `swap`, and `rollback`. Alongside checkpoints, every compiled artifact embeds its authenticated `UPUL` source capsule, making any binary inspectable and reproducibly rebuildable with `ultra pull`.
