@@ -1,0 +1,161 @@
+// Three small worlds based on DAP's audience tests. Each has one type
+// of earlier event and one kind of decision people need to check.
+// Actors, membership and the active rule are fixed within each search.
+use study
+
+const SALE = 1
+const BOOKING = 2
+const CLUB = 3
+
+const NO_SUCH_OFFER = 1
+const NO_SUCH_OCCUPANCY = 2
+const LAPSED = 3
+const DECIDED = 4
+const OCCUPIED = 5
+const ALREADY_FREE = 6
+const DUPLICATE = 7
+
+// A record is a sequence of pairs. The first byte says what happened.
+// The second names a lot, a booking, a standing or a vote.
+const OFFER = 1
+const ACCEPT = 2
+const OCCUPY = 3
+const FREE = 4
+const STANDING = 5
+const VOTE = 6
+
+fn _record (state:bytes, act:bytes) -> ChainDecision<bytes> effects(alloc)
+  bytes_push state act
+  return chain_accept state 0
+
+// Bob can offer for either lot, up to three times. One acceptance ends
+// the sale. Multiple offers may concern the same lot.
+fn _sale (state:bytes, q:ChainInput, facts:bytes) -> ChainDecision<bytes> effects(alloc)
+  found = 0
+  for i in 0..(state.len / 2)
+    if state[2*i] == ACCEPT; return chain_refuse DECIDED; end
+    if state[2*i+1] == q.body[1]; found = 1; end
+  end
+  if q.body[0] == ACCEPT && !found; return chain_refuse NO_SUCH_OFFER; end
+  return _record state q.body
+
+// One room at one time. Alice can occupy it under either booking number,
+// then free it. Each number can be issued only once.
+fn _booking (state:bytes, q:ChainInput, facts:bytes) -> ChainDecision<bytes> effects(alloc)
+  active = 0
+  known = 0
+  for i in 0..(state.len / 2)
+    active = if state[2*i] == OCCUPY then state[2*i+1] else 0 end
+    if state[2*i+1] == q.body[1]; known = 1; end
+  end
+  if q.body[0] == OCCUPY
+    if known; return chain_refuse DUPLICATE; end
+    if active; return chain_refuse OCCUPIED; end
+  else
+    if !known; return chain_refuse NO_SUCH_OCCUPANCY; end
+    if active != q.body[1]; return chain_refuse ALREADY_FREE; end
+  end
+  return _record state q.body
+
+// Dana has applied. Bob starts in good standing. Alice may record up to
+// three updates, each lapsed (1) or good (2). Bob may vote yes (1) or no (2).
+fn _club (state:bytes, q:ChainInput, facts:bytes) -> ChainDecision<bytes> effects(alloc)
+  lapsed = 0
+  for i in 0..(state.len / 2)
+    if state[2*i] == VOTE; return chain_refuse DECIDED; end
+    lapsed = state[2*i+1] == 1
+  end
+  if q.body[0] == VOTE && lapsed; return chain_refuse LAPSED; end
+  return _record state q.body
+
+struct Meeting (which)
+
+fn Meeting.save (self) -> bytes effects(alloc)
+  b = bytes_new 1
+  bytes_push_u8 b self.which
+  return b
+
+fn Meeting.load (b:bytes) -> Meeting effects(alloc)
+  w = alloc Meeting
+  w.which = b[0]
+  return w
+
+fn _move (p:StudyPoint<bytes, Meeting>, act, value) -> StudyMove<Meeting> effects(alloc)
+  body = bytes_new 2
+  bytes_push_u8 body act
+  bytes_push_u8 body value
+  who = if act == OFFER || act == VOTE then fmt "bob" else fmt "alice" end
+  q = chain_request (chain_hash who) (1 + p.state.len / 2) body
+  return study_move q (bytes_new 0) p.world
+
+fn Meeting.moves (p:StudyPoint<bytes, Meeting>) -> Vec<StudyMove<Meeting>> effects(alloc)
+  out = vec_new<StudyMove<Meeting>>
+  for value in 1..3
+    if p.world.which == SALE
+      if p.state.len < 6; vec_push out (_move p OFFER value); end
+      vec_push out (_move p ACCEPT value)
+    elif p.world.which == BOOKING
+      vec_push out (_move p OCCUPY value)
+      vec_push out (_move p FREE value)
+    else
+      if p.state.len < 6; vec_push out (_move p STANDING value); end
+      vec_push out (_move p VOTE value)
+    end
+  end
+  return out
+
+struct Audience (narrow)
+
+fn _visible (state:bytes, request:bytes, reader:bytes, narrow) -> bytes effects(alloc)
+  shown = chain_copy request
+  for i in 0..(state.len / 2)
+    kind = state[2*i]
+    earlier = kind == OFFER || kind == OCCUPY || kind == STANDING
+    author = if kind == OFFER then fmt "bob" else fmt "alice" end
+    if narrow && earlier && reader != author
+      // The reader knows an entry exists and where it occurred.
+      bytes_push_u8 shown 0
+      bytes_push_u8 shown 0
+    else
+      bytes_push_u8 shown kind
+      bytes_push_u8 shown state[2*i+1]
+    end
+  end
+  return shown
+
+fn Audience.sees (self, p:StudyPoint<bytes, Meeting>, m:StudyMove<Meeting>) -> Vec<StudyView> effects(alloc)
+  readers = vec_new<StudyView>
+  act = m.request.body[0]
+  if act != ACCEPT && act != FREE && act != VOTE; return readers; end
+  // Choose the readers independently of the fault in _visible.
+  for i in 0..(if act == VOTE then 3 else 2 end)
+    name = if i == 0 then fmt "alice" elif i == 1 then fmt "bob" else fmt "dana" end
+    vec_push readers (study_view name (_visible p.state m.request.body name self.narrow))
+  end
+  return readers
+
+// Everyone needs to distinguish acceptance and each reason for refusal.
+fn Audience.result (self, p:StudyPoint<bytes, Meeting>, m:StudyMove<Meeting>, d:ChainDecision<bytes>) -> bytes effects(alloc)
+  return bytes_new 0
+
+fn meeting_start (which) -> StudyStart<Meeting> effects(alloc)
+  w = alloc Meeting
+  w.which = which
+  return study_start (chain_hash w.save) (bytes_new 0) w
+
+fn meeting_rules (which) -> ChainRules effects(alloc)
+  r = chain_rules
+  id = (meeting_start which).rule_id
+  if which == SALE
+    chain_define r id (fn_ref(_sale))
+  elif which == BOOKING
+    chain_define r id (fn_ref(_booking))
+  elif which == CLUB
+    chain_define r id (fn_ref(_club))
+  end
+  return r
+
+fn audience_check (which, narrow) -> StudySight<Meeting> effects(alloc)
+  view = alloc Audience
+  view.narrow = narrow
+  return study_sees (meeting_rules which) (meeting_start which) view 1000

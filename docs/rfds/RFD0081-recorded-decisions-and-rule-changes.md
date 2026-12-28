@@ -12,11 +12,12 @@
 ## Summary
 
 A long-running program makes decisions that people and other programs rely on, such as
-granting a lease, approving a change or accepting a payment. The rules for these
-decisions also change while the program is in use. Ultra can check a program before it
-runs and replace its code while it runs, but it can't tell whether a new version
-respects what the old version has already promised. It also keeps no record of which
-version made a decision.
+granting a lease, approving a change or accepting a payment. These decisions are the
+**business logic** of an application, and their rules change while the program is in use.
+Ultra can already check a program that is written as a `state` block, and can check that
+a new version is safe to continue from its current values. Most business logic is
+written as ordinary functions, which these checks don't cover. Ultra also keeps no
+record of which version made a decision.
 
 This RFD describes a library, `chain`, for such decisions. You write each one as an
 ordinary Ultra function, which we call a **rule**. The library records every accepted
@@ -76,22 +77,23 @@ operator decides that ten ticks is too long to wait. They [change each 10 to a
 states of the new version, and the invariant holds there as well.
 
 The operator then applies the change to the running system at tick 6. Client A had
-acquired the shard at tick 0 and was told that it could use it until tick
-10. `ultra live swap` confirms that every register is within its range and that the
-    invariant is true at that moment, and it accepts the new version. Then client B asks
-    for the shard. The new code works out when A's lease ends by adding five to the tick
-    at which it was granted. It concludes that the lease ended at tick 5, and it gives
-    the shard to B. Client A still believes that it has the shard until tick 10, so for
-    the next few ticks both clients may write to the same data.
+acquired the shard at tick 0, and was told that it could use the shard until tick 10. If
+client B now asks for the shard, the new code works out when A's lease ends by adding
+five to the tick at which it was granted. It concludes that the lease ended at tick 5,
+and it gives the shard to B. Client A still believes that it has the shard, so for the
+next few ticks both clients may write to the same data.
 
-This happened even though both tools worked as designed. `ultra check` showed that each
-version is consistent when it starts from its own defaults. `ultra live swap` showed
-that the current values satisfy the invariant. The failure needs a lease that was
-granted by the old version and is then interpreted by the new one, and neither tool
-looks at that combination. If the shard had been free at the time, the same change would
-have been safe. We therefore can't tell whether the change is safe by studying the two
-versions on their own. We have to test it against the state that the program is in when
+`ultra check` doesn't find this, because it explores each version from its own defaults.
+The failure needs a lease that was granted by the old version and is then interpreted by
+the new one. If the shard had been free at the time, the same change would have been
+safe. We therefore have to test the change against the state that the program is in when
 the change is made.
+
+`ultra live swap` does this for a `state` block. It explores what the new version could do
+from the current values of the registers. For this change it reports `unsafe continuation
+(one_client)`, with `ACQUIRE_B` as the step that breaks the invariant, and it keeps the
+old version. This RFD applies the same idea to decisions that are written as ordinary
+functions.
 
 ### What the existing tools leave open
 
@@ -101,11 +103,11 @@ different question from the one that matters when a running program evolves:
 - `ultra check` explores a model from its declared defaults. A running program may have
   moved on from them, into a state that the new version of the model would never reach
   from its own defaults.
-- `ultra live swap` carries registers over by name, and checks that the invariants hold
-  for the values it carried. It doesn't explore what the new code will do with those
-  values, so it can accept a change that breaks an invariant on the very next
-  transaction. [Issue 176](https://github.com/leostera/ultralang/issues/176) has a small
-  example.
+- `ultra live swap` checks a `state` block, whose registers are numbers with declared
+  ranges, and explores up to 4,096 states from their current values. Business logic often
+  works with records, lists, keys and messages as well. A swap also carries each register
+  over by name, so it can't calculate a new value from the old ones, which a new version
+  may need if it stores something different.
 - The source capsule says what a binary was built from. It leaves open which version was
   active for a transaction in the past.
 
@@ -620,9 +622,9 @@ updates](../../formal/papers/02-live-updates.md) studies the same gap that the l
 example shows, for a program written as a `state` block, and proves a condition that
 closes it. Suppose that there is a set of states that contains the converted state.
 Every state in the set satisfies the invariants, and every accepted transaction from a
-state in the set leads to another state in the set. It is then safe to continue. The
-paper suggests that a swap could look for the converted state in a set that has already
-been checked, or search again from that state before it commits.
+state in the set leads to another state in the set. It is then safe to continue.
+`ultra live swap` now establishes such a set by searching from the converted state
+before it commits.
 
 This library applies the same condition to programs whose decisions are ordinary
 functions. A search starts from the state that the program is in. When it finishes, the

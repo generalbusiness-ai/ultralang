@@ -79,7 +79,89 @@ for a claim that compares the state before and after a request:
 The search tests the claim after every accepted request, including one that leads back to
 a point that it has already reached.
 
-## Read the result
+## Can each reader tell what the rule will decide?
+
+A change to a rule can make it depend on information a reader lacks.
+`study_sees rules start view budget` looks for two requests that look
+the same to one reader but produce different answers.
+
+The author writes two functions on the type of `view`. The first names
+the readers and what each sees before hearing the answer. The second
+selects what else they need to work out beyond the reply or refusal
+reason. Here only the caller judges a request. The caller knows its body
+and needs only the reply or reason.
+
+```ultra
+struct Screen (unused)
+fn Screen.sees<S, W> (self, p:StudyPoint<S, W>, m:StudyMove<W>) -> Vec<StudyView> effects(alloc)
+  readers = vec_new<StudyView>
+  vec_push readers (study_view m.request.who m.request.body)
+  return readers
+
+fn Screen.result<S, W> (self, p:StudyPoint<S, W>, m:StudyMove<W>, d:ChainDecision<bytes>) -> bytes effects(alloc)
+  return bytes_new 0
+```
+
+Add one `study_view reader shown` for each person who should be able to
+judge this move. Name each person once with a nonempty byte string. Use a
+stable name. Return an empty list for moves outside the question. Return
+`0` if the projection failed. An empty byte string for `shown` is a valid
+view that reveals nothing.
+
+The function gets copies of the point before the move (`p.from` is zero)
+and of the proposed move. Make the projection deterministic. Include only
+visible fields, even for the rule and request. Encode multiple fields
+unambiguously, for example with lengths. Use the application's own
+projection and choose the required readers independently of successful
+delivery. The search cannot detect a reader you never listed.
+
+The search saves the reader names and views before it calls `result`.
+That function receives fresh copies of the starting point and move,
+plus the decision in the form used by the chain owner. For typed rules
+the new state in `chain_change d` is already encoded as bytes.
+
+The search always compares the outcome and its numeric reply or refusal
+reason. It also compares the bytes from `result` for every reader of
+this request. Return `bytes_new 0` if the reply or reason is enough.
+Return `0` if the required result is unavailable. The [sealed sale](../../examples/chain/audience/sealed.ultra)
+selects the recipient of a message because the reply alone cannot name
+the winner. You can also select a field of the new state or the next
+rule. Use separate checks if readers need to work out different facts.
+
+A move with no readers skips `result`. A request for a missing fact leaves
+a gap. The search counts refusals and accepted moves to known states.
+
+`verdict` is `STUDY_BROKEN` for a witnessed disagreement, `STUDY_HOLDS`
+for a complete search with judgments and no disagreement, and
+`STUDY_UNSETTLED` otherwise. Invalid input or a failed projection invalidates
+the search. Check `why == STUDY_EXHAUSTED` before treating counts as complete.
+A budget or missing fact can leave a valid pair but incomplete totals.
+
+- `cases.asked` counts judgments, one per attempt and reader. `cases.views`
+  counts distinct pairs of reader and visible bytes.
+- `cases.unclear` counts views with more than one answer. `cases.covered`
+  counts all judgments in those groups.
+- `cases.conflicts` contains one example per unclear view. For a group `g`,
+  read `g.reader`, `g.shown`, `g.one.source` and `g.other.source`. Each source
+  has the accepted `history`, the saved point `before`, the pending `move`,
+  its outcome `code`, the reply or reason in `detail`, and the extra bytes in
+  `result`.
+
+For a short complete program, run `ultra run examples/chain/reservation`. The
+[Lending example](../../examples/chain/lending/visibility.ultra) uses three
+readers for every reservation. Run `ultra run examples/chain/lending/views`.
+The check compares current views. The [memory example](../../examples/chain/lending/recall.ultra)
+adds remembered observations with a separate search over pairs of histories.
+A consistent answer can still violate a rule you meant to enforce. See [RFD0091](../../docs/rfds/RFD0091-decisions-constrained-by-partial-visibility.md).
+
+For answers collected outside this search, use `use study/views` and
+`cases = study_cases<T>`. Call `cases.add reader shown answer source` with
+three byte strings and a source of type `T`. The table copies the bytes.
+Keep the source stable. A rejected row returns 0 and sets `cases.invalid`.
+The table records disagreements among the examples supplied. It gives
+no verdict about coverage.
+
+## Read the result of a state search
 
 `verdict` is `STUDY_HOLDS`, `STUDY_BROKEN` or `STUDY_UNSETTLED`, and `why` gives the
 reason. If the search found the point that it was looking for, `path` contains the

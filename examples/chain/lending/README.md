@@ -26,9 +26,9 @@ leaves the club's real bookings as they are.
    time. If the club adopts it today, however, Una keeps all three bookings, because
    the limit applies only to new ones.
 3. **See what Vic can work out for himself.** Change the limit so that it counts
-   bookings for **the club**, and select **Use only each member's calendar**. Vic
-   knows that he has no bookings, but he can't tell whether he may book Friday without
-   knowing the club's total.
+   bookings for **the club**, and select **Show personal bookings and the requested
+   day only**. The consultation sees Vic's own bookings and whether Friday is free.
+   It asks for the club total. With all the occupied days Vic could count it.
 4. **Adopt the draft.** Change the limit back to **the member**. If you try to adopt
    the draft as Vic, the current rule refuses, because Vic isn't a steward. Then try
    as Rita, and look at entry 4. It records that the change was decided by the old
@@ -41,6 +41,64 @@ leaves the club's real bookings as they are.
 6. **Save a copy.** You can open the copy without a network connection, and continue
    from the same entry. From then on the two copies are independent. A real club would
    need to agree on which one was the official record.
+
+## What can each reader tell?
+
+Run `ultra run examples/chain/lending/views`. Three members can book and
+release three days. The steward can change the rule. For every reachable
+calendar and rule, the [example](visibility.ultra) tries each reservation
+and shows it to the borrower and both other members. A view includes the
+reader's own dates, the rule, the borrower, the requested day and the
+availability indicated below. A view is unclear if the desk gives different
+answers for the same information.
+
+| Reader and extra information | One each | Two each | Two for the club |
+| --- | ---: | ---: | ---: |
+| Borrower, requested day free or taken | 0 of 99 | 0 of 99 | 27 of 99 |
+| Borrower, every day free or taken | 0 of 234 | 0 of 234 | 0 of 234 |
+| Another member, every day free or taken | 90 of 468 | 18 of 468 | 0 of 468 |
+| Borrower, no extra information | 36 of 63 | 36 of 63 | 36 of 63 |
+
+The example prints the two histories behind a disagreement. The page uses
+the same [calendar function](display.ultra) for the first row. The search
+compares the current views only. It does not track earlier conversations,
+replies or what somebody remembers. See the [guide](GUIDE.md#consider-what-each-person-can-see)
+for why a change of reader can reverse the result.
+
+## What if a member remembers earlier answers?
+
+Run `ultra run examples/chain/lending/memory`. The [program](recall.ultra)
+starts two books empty. It follows two histories together as long as the
+same person could see the same sequence of changes in both. Without a
+counter, an invisible step can advance one book alone. With a counter,
+an accepted step must advance both. There are only 183 possible states
+on each side, so the program can check every reachable pair.
+
+The table counts current views that still allow two answers after the
+reader takes their memory into account. The borrower tracks one requested
+day throughout. The other member tracks availability on every day. Each
+row adds to what the reader remembers.
+
+| Information remembered | Borrower, two for the club | Other member, one each | Other member, two each |
+| --- | ---: | ---: | ---: |
+| Changes to the calendar and the rule | 27 | 90 | 18 |
+| Also my own requests and their answers | 27 | 90 | 18 |
+| Also a count of accepted entries | 21 | 90 | 18 |
+| Also the kind of each entry | 0 | 90 | 18 |
+| Also who made each entry | 0 | 0 | 0 |
+
+Why does the counter clear six cases? The steward knows how many entries
+were rule edits because only the steward can make one. Each remaining
+entry adds or removes one booking. Starting from zero, an odd count means
+an odd number of bookings. Suppose the steward holds Monday and wants
+Wednesday, which is free. There must be either one or two bookings. The
+count tells the steward whether Tuesday is taken. There are three choices
+of day held and two of day requested.
+
+A particular refusal can teach someone something. In this world refusals
+leave the book and its counter unchanged, and nobody has to make a
+particular request. The search can find histories with no earlier refusal
+for every ambiguous view in the first row.
 
 ## Search for a problem
 

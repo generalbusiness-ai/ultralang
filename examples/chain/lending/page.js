@@ -55,11 +55,11 @@ function heldBy(row, member) {
 function opinion(row, actor, act) {
   if (!$('local').checked) return trial(row, actor, act)
   const day = bytes(act)[1]
-  const mine = heldBy(row, actor === una ? 1 : 2)
-  // Simulated disclosure. Members see their own dates and whether
-  // the requested day is free. No list of other holders is passed.
-  const free = !bytes(row.holds).some((b, i) => i % 2 === 0 && b === day)
-  return env.consult(row.rule, actor, observe(actor), act,
+  const facts = observe(actor), member = bytes(facts)[32]
+  const holds = env.personalCalendar(row.holds, member, day)
+  const mine = heldBy({ holds }, member)
+  const free = !bytes(holds).some((b, i) => i % 2 === 0 && b === day)
+  return env.consult(row.rule, actor, facts, act,
     { free: Number(free), yours: Number(mine.includes(day)), mine: mine.length })
 }
 function resultCell(cell, result) {
@@ -111,8 +111,8 @@ function compare() {
     }
   }
   const grouped = pooledRule(previous) || pooledRule(next)
-  $('explanation').textContent = unknown ? 'The club total is missing from a personal calendar.' :
-    $('local').checked ? 'Each member knows their dates and whether a day is free.' :
+  $('explanation').textContent = unknown ? 'This view omits the club total. A calendar showing every occupied day would let the member count it.' :
+    $('local').checked ? 'Each member sees their dates and whether the requested day is free.' :
     grouped ? 'A club limit counts everyone’s holds.' : ''
   const count = row.holds.length / 4
   $('promise').textContent = !possible ? 'The current rule stays in force.' :

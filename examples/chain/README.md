@@ -11,6 +11,21 @@ use the libraries described in [RFD0081](../../docs/rfds/RFD0081-recorded-decisi
 | [Loan](loan/) | Reserves a drill at one service and hands it over at another | How two owners exchange messages, and what happens when a message is late or arrives twice |
 | [Lending](lending/) | Lets the members of a club book a drill, and change the rules for booking it | How to change a policy while people have bookings under the old one |
 
+## Who can check the answer?
+
+The [reservation example](reservation/) is the shortest one, at about 130 lines. Clients
+reserve slots from a shared pool, and each sees only its own slots. Run `ultra run
+examples/chain/reservation` to see that a client can work out the answer when the limit is
+for each client, and can't when the limit is for the whole pool.
+
+Run `ultra run examples/chain/audience` to see what happens when the
+program hides an earlier event from someone who needs it. The [examples](audience/)
+cover a sale, a booking, a club vote, and a sealed bid. They use
+[`study_sees`](../../lib/study/README.md#can-each-reader-tell-what-the-rule-will-decide)
+to find two histories with the same visible information and different
+answers. The [Lending example](lending/#what-can-each-reader-tell) also
+checks how much a member can learn by remembering earlier events.
+
 ## Lease: shorten a lease that somebody holds
 
 [Client A](lease/main.ultra) has been told that it can use some data until tick 10. An

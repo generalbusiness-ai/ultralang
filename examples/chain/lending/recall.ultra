@@ -1,0 +1,204 @@
+// Check which currently ambiguous calendar views have two histories
+// that a particular reader could have experienced as identical.
+// Applies only to this finite world with fixed dates and members.
+use ./visibility
+
+// Each successive mode gives the reader one more piece of information.
+const CHANGES = 0
+const OWN_REQUESTS = 1
+const COUNTER = 2
+const KIND = 3
+const AUTHOR = 4
+
+struct Edge
+  to:i64
+  move:i64
+  who:i64
+  kind:i64
+  reply:i64
+end
+
+struct Reach
+  points:Vec<StudySpot>
+  edges:Vec<Vec<Edge>>
+  decisions:Vec<Vec<ChainDecision<bytes>>>
+  moves:Vec<StudyMove<Club>>
+end
+
+fn graph () -> Reach effects(alloc)
+  rules = lending_rules
+  r = study_always rules (opening 1) (alloc ExcessNeverGrows) 4000
+  if r.verdict != STUDY_HOLDS || r.why != STUDY_EXHAUSTED || r.states != 183; return 0; end
+  g = alloc Reach
+  g.points = r.region
+  g.edges = vec_new<Vec<Edge>>
+  g.decisions = vec_new<Vec<ChainDecision<bytes>>>
+  first = alloc StudyPoint<bytes, Club>
+  first.world = club 1
+  // The move list is constant in this world.
+  g.moves = Club.moves first
+  ids = map_new<bytes, i64>
+  for i in 0..r.states; ids[r.region[i].key] = i+1; end
+  accepted = 0
+  for p in r.region
+    to = vec_new<Edge>
+    outcomes = vec_new<ChainDecision<bytes>>
+    for m in g.moves
+      d = rules.trial p.rule_id p.state m.request m.facts
+      vec_push outcomes d
+      if (chain_outcome d) == CHAIN_REFUSED; continue; end
+      if (chain_outcome d) != CHAIN_OK; return 0; end
+      c = chain_change d
+      next = alloc StudySpot
+      next.rule_id = if c.next == 0 then p.rule_id else c.next end
+      next.state = c.state
+      next.world = m.world.save
+      step = alloc Edge
+      step.to = ids[next.key] - 1
+      if step.to < 0; return 0; end
+      step.move = outcomes.len
+      step.who = m.request.who[0]
+      step.kind = m.request.body[0]
+      step.reply = c.reply
+      vec_push to step
+      accepted += 1
+    end
+    vec_push g.edges to
+    vec_push g.decisions outcomes
+  end
+  if accepted != r.accepted || r.attempts != g.moves.len * r.states; return 0; end
+  return g
+
+struct Pairs
+  n:i64
+  todo:Vec<i64>
+  seen:Map<i64, i64>
+  visible:Vec<bytes>
+end
+
+fn Pairs.offer (self, a, b) effects(alloc)
+  if self.visible[a] != self.visible[b]; return 0; end
+  key = a*self.n + b
+  if self.seen[key]; return 0; end
+  self.seen[key] = 1
+  vec_push self.todo key
+  return 1
+
+// Refusals do not change state or revision. Matching private refusals are
+// self-loops here and cannot add a reachable pair. None is mandatory.
+fn compatible (x:Edge, y:Edge, me, mode) effects(read)
+  if mode >= OWN_REQUESTS && (x.who == me || y.who == me)
+    return x.move == y.move && x.reply == y.reply
+  end
+  if mode >= KIND && x.kind != y.kind; return 0; end
+  return mode < AUTHOR || x.who == y.who
+
+// Start both books empty. Keep a pair of states if they could follow the
+// same sequence of observations. Before the counter, an invisible action
+// can advance just one book. Otherwise both books must advance together.
+// At most n*n pairs can enter the queue, even when the books have loops.
+fn pairs (g:Reach, me, day, detail, mode) -> Pairs effects(alloc,trap)
+  q = alloc Pairs
+  q.n = g.points.len
+  q.seen = map_new<i64, i64>
+  q.todo = vec_new<i64>
+  q.visible = vec_new<bytes>
+  for p in g.points
+    b = chain_copy p.rule_id
+    bytes_push b (show_calendar p.state me day detail)
+    vec_push q.visible b
+  end
+  q.offer 0 0
+  at = 0
+  while at < q.todo.len
+    a = q.todo[at] / q.n
+    b = q.todo[at] % q.n
+    at += 1
+    for x in g.edges[a]
+      if mode < COUNTER && (mode == CHANGES || x.who != me); q.offer x.to b; end
+      for y in g.edges[b]
+        if compatible x y me mode; q.offer x.to y.to; end
+      end
+    end
+    if mode < COUNTER
+      for y in g.edges[b]
+        if mode == CHANGES || y.who != me; q.offer a y.to; end
+      end
+    end
+  end
+  return q
+
+struct Unclear
+  cases:Map<bytes, i64>
+  totals:Vec<i64>
+end
+
+// Count each current view once if at least one pair of histories still
+// has different answers. The question is the same on both sides.
+fn counts (g:Reach, borrower, mode) -> Unclear effects(alloc,trap)
+  detail = if borrower then ASKED_DAY else ALL_DAYS end
+  groups = map_new<bytes, i64>
+  out = vec_new<i64>
+  ids = vec_new<bytes>
+  vec_push out 0
+  vec_push ids (bytes_new 0)
+  for i in ONE_EACH..(TWO_TOTAL + 1); vec_push out 0; vec_push ids (club_rule i); end
+  for me in 1..4
+    for day in 1..4
+      q = pairs g me day detail mode
+      for k in q.todo
+        a = k / q.n
+        b = k % q.n
+        if a >= b; continue; end
+        for i in 0..(g.moves.len)
+          m = g.moves[i]
+          if m.request.body[0] != 1 || m.request.body[1] != day; continue; end
+          if (m.request.who[0] == me) != borrower; continue; end
+          one = g.decisions[a][i]
+          other = g.decisions[b][i]
+          if (chain_outcome one) == (chain_outcome other) && (chain_detail one) == (chain_detail other); continue; end
+          key = chain_copy g.points[a].rule_id
+          bytes_push_u8 key m.request.who[0]
+          bytes_push_u8 key day
+          bytes_push key (show_calendar g.points[a].state me day detail)
+          bytes_push_u8 key me
+          if groups[key]; continue; end
+          groups[key] = 1
+          for j in ONE_EACH..(TWO_TOTAL + 1)
+            if g.points[a].rule_id == ids[j]; out[j] = out[j] + 1; end
+          end
+        end
+      end
+    end
+  end
+  result = alloc Unclear
+  result.cases = groups
+  result.totals = out
+  return result
+
+// Every candidate must be a real disagreement from the independent
+// snapshot check. Check exactly which ones survive learning more.
+fn verify (s:StudySight<Club>, found:Unclear, borrower, mode) effects(alloc)
+  expected = 0
+  for x in s.cases.conflicts
+    t = x.one.source
+    me = x.reader[0] - '0'
+    if (t.move.request.who[0] == me) != borrower; continue; end
+    key = chain_copy x.shown
+    bytes_push_u8 key me
+    keep = 1
+    if borrower
+      if t.before.rule_id != (club_rule TWO_TOTAL); return 0; end
+      date = t.move.request.body[1]
+      mine = show_calendar t.before.state me date MY_DATES
+      // The steward knows how many revisions were edits. With exactly
+      // one hold and the requested day free, parity settles the last day.
+      if mode == COUNTER && me == 3 && mine.len == 2; keep = 0; end
+      if mode >= KIND; keep = 0; end
+    elif mode == AUTHOR
+      keep = 0
+    end
+    if found.cases[key] != keep; return 0; end
+    expected += keep
+  end
+  return expected == found.cases.len && expected == found.totals[1] + found.totals[2] + found.totals[3]

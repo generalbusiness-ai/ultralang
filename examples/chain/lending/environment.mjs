@@ -95,6 +95,13 @@ export function environment(owner, resolve) {
     return { status: 'allowed' }
   }
 
+  // Use the same projection as the native visibility study. The page
+  // simulates this disclosure locally and still holds the full calendar.
+  function personalCalendar(holds, member, day) {
+    const x = start(wire)
+    return get(x, x.personal_calendar(put(x, holds), BigInt(member), BigInt(day)))
+  }
+
   // A member with partial answers can ask the very same rule. This call
   // receives no frames, hidden state, or authority to publish a decision.
   function consult(rule, who, facts, act, { free, yours, mine, total }) {
@@ -289,5 +296,5 @@ export function environment(owner, resolve) {
   }
   // Each independent search gets an empty queue, separate from the book.
   step.walk = () => start(wire)
-  return { hash, open, consult, step, explore, library, replay }
+  return { hash, open, consult, personalCalendar, step, explore, library, replay }
 }

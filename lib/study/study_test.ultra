@@ -205,3 +205,267 @@ test a_complete_search_can_be_confirmed_and_covers_every_point_it_reached
   assert !(study_confirm r stopped claim)
   assert !(study_covers stopped (study_start (_id 7) (_value 0) (_world 0 "21")))
 end
+
+struct _Screen (mode)
+fn _Screen.sees (self, p:StudyPoint<bytes, _World>, m:StudyMove<_World>) -> Vec<StudyView> effects(alloc)
+  if self.mode == 3; return 0; end
+  readers = vec_new<StudyView>
+  if self.mode == 2 || m.request.body[0] != 2; return readers; end
+  b = if self.mode == 1 then _value p.world.open else bytes_new 0 end
+  vec_push readers (study_view (fmt "Ada") b)
+  vec_push readers (study_view (fmt "Ivo") (_value p.world.open))
+  if self.mode == 4; vec_push readers (study_view (fmt "Ada") b); end
+  if self.mode == 5; vec_push readers (study_view (fmt "Mia") 0); end
+  // These are drafts. Changing one cannot affect the search or the witness.
+  p.state[0] = 88
+  m.request.body[0] = 99
+  m.facts[0] = 77
+  return readers
+
+fn _Screen.result (self, p:StudyPoint<bytes, _World>, m:StudyMove<_World>, d:ChainDecision<bytes>) -> bytes effects(alloc)
+  if m.request.body[0] != 2; return 0; end  // No readers, so result must be skipped.
+  return bytes_new 0
+
+fn _see (mode, acts:str, budget) -> StudySight<_World> effects(alloc)
+  screen = alloc _Screen
+  screen.mode = mode
+  return study_sees _rules (study_start (_id 7) (_value 0) (_world 0 acts)) screen budget
+
+test a_view_can_hide_a_fact_even_when_the_rule_and_state_match
+  s = _see 0 "21" 6
+  assert_eq s.verdict STUDY_BROKEN
+  assert_eq s.why STUDY_EXHAUSTED
+  assert_eq s.states 3
+  assert_eq s.cases.asked 6
+  assert_eq s.cases.views 3
+  assert_eq s.cases.unclear 1
+  assert_eq s.cases.covered 3
+  g = s.cases.conflicts[0]
+  assert (g.reader == "Ada")
+  a = g.one.source
+  b = g.other.source
+  assert (a.before.state == b.before.state)
+  assert (a.before.world != b.before.world)
+  assert_eq a.code CHAIN_REFUSED
+  assert_eq a.detail 9
+  assert_eq b.code CHAIN_OK
+  assert_eq b.detail 2
+  assert_eq a.move.facts[0] 0
+  assert_eq b.move.facts[0] 1
+  assert_eq a.move.request.body[0] 2
+  assert_eq b.move.request.body[0] 2
+  first = a.history
+  second = b.history
+  assert_eq first.len 0
+  assert_eq second.len 1
+  assert_eq second[0].request.body[0] 1
+  clear = _see 1 "21" 6
+  assert_eq clear.verdict STUDY_HOLDS
+  assert_eq clear.cases.views 4
+end
+
+test visibility_needs_a_real_question_and_a_finished_search_to_pass
+  assert_eq (_see 2 "21" 6).verdict STUDY_UNSETTLED
+  broken = _see 3 "21" 6
+  assert_eq broken.verdict STUDY_UNSETTLED
+  assert_eq broken.why STUDY_INVALID
+  assert_eq (_see 4 "21" 6).verdict STUDY_UNSETTLED
+  assert_eq (_see 5 "21" 6).verdict STUDY_UNSETTLED
+  ask = _see 1 "23" 20
+  assert_eq ask.verdict STUDY_UNSETTLED
+  assert_eq ask.question 42
+  assert_eq ask.cases.asked 2
+  assert_eq (_see 1 "24" 20).verdict STUDY_UNSETTLED
+  assert_eq (_see 1 "21" 5).verdict STUDY_UNSETTLED
+  counter = _see 0 "21" 3
+  assert_eq counter.verdict STUDY_BROKEN
+  assert_eq counter.why STUDY_BUDGET
+end
+
+test groups_use_exact_bytes_and_keep_both_sources_and_all_counts
+  cases = study_cases<i64>
+  name = fmt "a"
+  value = fmt "bc"
+  reply = _value 0
+  assert (cases.add name value reply 100)
+  name[0] = 'x'
+  value[0] = 'y'
+  reply[0] = 3
+  // The reader and the observation are framed independently.
+  assert (cases.add (fmt "ab") (fmt "c") reply 200)
+  assert (cases.add (fmt "a") (fmt "bc") (_value 0) 300)
+  assert_eq cases.unclear 0
+  assert (cases.add (fmt "a") (fmt "bc") reply 400)
+  assert (cases.add (fmt "a") (fmt "bc") (_value 8) 500)
+  assert_eq cases.asked 5
+  assert_eq cases.views 2
+  assert_eq cases.unclear 1
+  assert_eq cases.covered 4
+  g = cases.conflicts[0]
+  assert (g.reader == "a")
+  assert (g.shown == "bc")
+  assert_eq g.count 4
+  assert_eq g.one.answer[0] 0
+  assert_eq g.one.source 100
+  assert_eq g.other.source 400
+  assert !(cases.add (bytes_new 0) (fmt "c") reply 600)
+  assert !(cases.add (fmt "a") 0 reply 600)
+  assert !(cases.add (fmt "a") (fmt "bc") 0 600)
+  assert_eq cases.invalid 1
+  assert_eq cases.asked 5
+end
+
+// Numeric packing would confuse refusal 1001 and acceptance 1. The
+// request and the active rule are hidden unless the view includes them.
+fn _tag (state:bytes, q:ChainInput, facts:bytes) -> ChainDecision<bytes> effects(alloc)
+  if q.body[0] == 0; return chain_refuse 1001; end
+  return chain_accept state 1
+
+struct _Blank (unused)
+fn _Blank.sees (self, p:StudyPoint<bytes, _World>, m:StudyMove<_World>) -> Vec<StudyView> effects(alloc)
+  views = vec_new<StudyView>
+  vec_push views (study_view (fmt "reader") (bytes_new 0))
+  return views
+
+fn _Blank.result (self, p:StudyPoint<bytes, _World>, m:StudyMove<_World>, d:ChainDecision<bytes>) -> bytes effects(alloc)
+  return bytes_new 0
+
+test a_refusal_and_a_reply_with_different_hidden_requests_are_distinct
+  rules = chain_rules
+  assert (chain_define rules (_id 7) (fn_ref(_tag)))
+  s = study_sees rules (study_start (_id 7) (_value 0) (_world 1 "01")) (alloc _Blank) 2
+  assert_eq s.verdict STUDY_BROKEN
+  assert_eq s.why STUDY_EXHAUSTED
+  assert_eq s.cases.views 1
+  g = s.cases.conflicts[0]
+  assert_eq g.one.source.move.request.body[0] 0
+  assert_eq g.other.source.move.request.body[0] 1
+  assert_eq g.one.source.detail 1001
+  assert_eq g.other.source.detail 1
+end
+
+// Identical next state, message body and reply. Only the recipient changes.
+fn _award (state:bytes, q:ChainInput, facts:bytes) -> ChainDecision<bytes> effects(alloc)
+  d = chain_accept state 0
+  chain_send d (chain_hash q.body) (fmt "Won")
+  return d
+
+struct _Contest
+  mode:i64
+  scratch:bytes
+  name:bytes
+end
+
+fn _Contest.sees (self, p:StudyPoint<bytes, _World>, m:StudyMove<_World>) -> Vec<StudyView> effects(alloc)
+  self.name = fmt "Cy"
+  bytes_clear self.scratch
+  bytes_push_u8 self.scratch p.state[0]
+  readers = vec_new<StudyView>
+  vec_push readers (study_view self.name self.scratch)
+  p.state[0] = 9
+  m.facts[0] = 0
+  m.request.body[0] = 99
+  return readers
+
+fn _Contest.result (self, p:StudyPoint<bytes, _World>, m:StudyMove<_World>, d:ChainDecision<bytes>) -> bytes effects(alloc)
+  c = chain_change d
+  if c == 0 || c.sends.len != 1; return 0; end
+  if p.state[0] != 0 || m.facts[0] != 1 || c.sends[0].to != (chain_hash m.request.body); return 0; end
+  if self.mode == 0; return bytes_new 0; end
+  if self.mode == 2 && m.request.body[0] == 1; return 0; end
+  // Reuse both buffers from sees. Neither may alter the question.
+  self.name[0] = 'X'
+  bytes_clear self.scratch
+  bytes_push self.scratch c.sends[0].to
+  c.reply = 7
+  c.state[0] = 99
+  m.request.body[0] = 98
+  return self.scratch
+
+fn _contest (mode, acts:str) -> StudySight<_World> effects(alloc)
+  rules = chain_rules
+  chain_define rules (_id 7) (fn_ref(_award))
+  view = alloc _Contest
+  view.mode = mode
+  view.scratch = bytes_new 32
+  return study_sees rules (study_start (_id 7) (_value 0) (_world 1 acts)) view 3
+
+test a_reader_can_need_the_outgoing_recipient_even_when_the_reply_is_constant
+  reply = _contest 0 "01"
+  assert_eq reply.verdict STUDY_HOLDS
+  assert_eq reply.cases.views 1
+  s = _contest 1 "01"
+  assert_eq s.verdict STUDY_BROKEN
+  assert_eq s.why STUDY_EXHAUSTED
+  assert_eq s.states 1
+  assert_eq s.cases.asked 2
+  assert_eq s.cases.unclear 1
+  g = s.cases.conflicts[0]
+  assert (g.reader == "Cy")
+  assert (g.shown == (_value 0))
+  assert (g.one.source.result == (_id 0))
+  assert (g.other.source.result == (_id 1))
+  assert (g.one.answer != g.other.answer)
+  assert_eq g.one.source.move.request.body[0] 0
+  assert_eq g.other.source.move.request.body[0] 1
+  assert_eq g.one.source.detail 0
+  assert_eq g.other.source.detail 0
+  assert_eq g.one.source.before.state[0] 0
+end
+
+test a_missing_result_cannot_certify_a_partly_compared_view
+  s = _contest 2 "01"
+  assert_eq s.why STUDY_INVALID
+  assert_eq s.verdict STUDY_UNSETTLED
+  assert_eq s.cases.asked 1
+  later = _contest 2 "021"
+  assert_eq later.cases.unclear 1
+  assert_eq later.why STUDY_INVALID
+  assert_eq later.verdict STUDY_UNSETTLED
+end
+
+// A replacement rule gets the converted state. Both edits reply 0.
+fn _replace (state:bytes, q:ChainInput, facts:bytes) -> ChainDecision<bytes> effects(alloc)
+  d = chain_accept q.body 0
+  chain_adopt d (_id (8 + q.body[0]))
+  return d
+
+fn _carry (old:bytes) -> bytes effects(alloc)
+  return _value (10 + old[0])
+
+fn _carried (old:bytes, new:bytes, successor:i64) effects(read)
+  return new[0] == 10 + old[0]
+
+struct _Edit (ask_rule)
+fn _Edit.sees (self, p:StudyPoint<bytes, _World>, m:StudyMove<_World>) -> Vec<StudyView> effects(alloc)
+  readers = vec_new<StudyView>
+  if p.rule_id == (_id 7)
+    vec_push readers (study_view (fmt "Jo") p.rule_id)
+  end
+  return readers
+
+fn _Edit.result (self, p:StudyPoint<bytes, _World>, m:StudyMove<_World>, d:ChainDecision<bytes>) -> bytes effects(alloc)
+  c = chain_change d
+  if c == 0 || c.next == 0; return 0; end
+  return if self.ask_rule then c.next else c.state end
+
+test a_reader_can_check_the_adopted_rule_or_the_state_it_received
+  rules = chain_rules
+  assert (chain_define rules (_id 7) (fn_ref(_replace)))
+  for i in 8..10
+    assert (chain_define rules (_id i) (fn_ref(_try)))
+    assert (chain_transfer rules (_id 7) (_id i) (fn_ref(_carry)) (fn_ref(_carried)) 9)
+  end
+  start = study_start (_id 7) (_value 0) (_world 1 "01")
+  for which in 0..2
+    view = alloc _Edit
+    view.ask_rule = which
+    s = study_sees rules start view 6
+    assert_eq s.verdict STUDY_BROKEN
+    assert_eq s.why STUDY_EXHAUSTED
+    assert_eq s.cases.asked 2
+    g = s.cases.conflicts[0]
+    assert (g.one.source.result == (if which then _id 8 else _value 10 end))
+    assert (g.other.source.result == (if which then _id 9 else _value 11 end))
+  end
+end

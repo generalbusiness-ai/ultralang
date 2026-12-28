@@ -83,13 +83,23 @@ Concurrency in UltraLang lives in the pure-Ultra standard library rather than a 
 
 Work is distributed across OS threads through 128-byte cache-line-isolated work-stealing rings, scaling to 9.0× on 12 cores while automatically falling back to deterministic single-threaded execution under simulation or single-core targets like WebAssembly.
 
-### Changing the rules while others rely on them
+### Changing rules that people rely on
 
-Suppose that a client has been given a lease until tick 10, and you then shorten the length of a lease to five ticks. Both versions of the program pass `ultra check`. The new version can still give the same lease to another client at tick 5, because it doesn't know that the first client was promised ten ticks.
+Suppose a client holds a lease until tick 10. If you change the duration to
+five ticks, could another client take the lease at tick 5? The answer depends
+on what the new rule inherits.
 
-The [`chain`](docs/rfds/RFD0081-recorded-decisions-and-rule-changes.md) and [`study`](docs/rfds/RFD0082-search-from-any-state.md) libraries help with changes like this one. You write each decision as an ordinary function of your own type, with one case for each version. The library records every accepted request and identifies the version of the function that decided it, so that anyone can replay the history and check it. Before a new version takes over, it is tried on the state that it would inherit. You can also search for problems starting from any state, including the one that a running program is in now.
+[`chain`](lib/chain/) records accepted requests with the rules that decided
+them. [`study`](lib/study/) starts from a saved state and tries the requests
+that a scenario allows, using those same rules. Run `ultra run examples/chain`
+to try a lease, a loan across two services and a club that changes its
+booking rules. See [the examples](examples/chain/) for the code.
 
-Everything runs in one process today. The participants communicate only through data that could be sent between machines, so people, agents and services can each try out changes and check the history for themselves. The [examples](examples/chain/) include a lease, a loan that involves two services, and a tool library whose members can change its booking rules.
+A new rule can also depend on information that some people can't see, so that
+they can no longer work out its decisions. Run `ultra run examples/chain/reservation`
+to see two situations that look the same to a client but lead to different answers.
+[The design](docs/rfds/RFD0091-decisions-constrained-by-partial-visibility.md) explains how to ask this
+question of your own rules.
 
 ### Recorded rules for actions that others rely on
 
