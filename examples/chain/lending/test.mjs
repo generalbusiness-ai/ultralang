@@ -197,6 +197,19 @@ test('a large domain is admitted by runtime checks', () => {
   verify(f, desk.read())
 })
 
+test('the partial calendar shows only my dates and availability for the day I asked about', () => {
+  const f = fixture()
+  const show = f.env.personalCalendar
+  const holds = last(f.begin().read()).holds
+  assert.equal(show(holds, 1, 2), holds)
+  assert.equal(show(holds, 2, 5), '')
+  assert.equal(show(holds, 2, 2), hex([2, 0]))
+  assert.equal(show(hex([2, 3]), 2, 2), hex([2, 0]))
+  assert.equal(show(hex([1, 2, 3, 1, 4, 3]), 2, 4), hex([1, 2, 4, 0]))
+  assert.throws(() => show(holds, 0, 2))
+  assert.throws(() => show(holds, 2, 101))
+})
+
 test('Vic can judge a per-member limit without seeing the club total', () => {
   const f = fixture(), available = { free: 1, mine: 0 }
   const askVic = (rule, known) => f.env.consult(rule, f.vic, f.observe(f.vic), reserve(5), known)

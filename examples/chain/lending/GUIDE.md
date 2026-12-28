@@ -89,17 +89,34 @@ entries, as they would if they were on separate machines.
 
 ## Consider what each person can see
 
-A member may not be able to see everybody's bookings. Suppose that Friday is free,
-and that Vic knows he has no bookings of his own. If the limit is two for each
-member, Vic can work out for himself that he is allowed to book Friday. If the limit
-is two for the whole club, he can't, because he doesn't know how many bookings the
-others have. In that case the rule replies that it needs the club's total.
+Before you change a rule, check whether it will depend on information
+that people could previously keep private. Someone who can check today's
+answer may need to ask the desk tomorrow.
 
-This is worth checking before you change a rule, because a new rule may depend on
-information that used to be private. The club could respond by publishing the total,
-by asking the desk to answer such questions, or by keeping the original rule. The
-demo shows what each member would see, but it doesn't actually hide any information,
-since everything is on one page.
+Vic has no bookings. He wants to reserve Friday, which is free. Can he tell
+whether the club will accept his request? First say which calendar he sees.
+
+- **His bookings and Friday's availability.** Vic can apply a two-per-member
+  limit. Under a club limit of two, an empty calendar and a calendar with
+  Monday and Tuesday booked by Una look the same to him. The desk gives
+  different answers. The consultation on the page asks for the club total.
+- **His bookings and every day's availability.** One drill means one booking
+  per occupied day. Vic can count the club total himself. A third member who
+  sees the same availability and their own dates may still be unable to check
+  a limit on Vic. They need to know how many days belong to Vic.
+- **His bookings alone.** Even under a personal limit, Vic may have no way
+  to tell whether somebody else has taken Friday.
+
+The checkbox simulates the first view for each question. The page has the full
+book. A person who can check every day at the same revision can learn more
+than this single consultation reveals. Being offline matters only insofar as
+it changes what that person knows and how current it is.
+
+Run the [three-day study](README.md#what-can-each-reader-tell) to find pairs
+of histories like these. When two answers fit one view, learning the actual
+answer distinguishes the histories. The club should decide whether to share
+that information. Agreement alone cannot tell the club whether its rule is
+right.
 
 ## Keep permission to act outside the rule
 

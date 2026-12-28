@@ -14,6 +14,7 @@
 // whether two points are the same. What `save` leaves out can't affect a
 // later step either, so two points are never merged by mistake.
 use ./walk
+use ./views
 use chain/rules
 
 // What could happen next, and the world after it.
@@ -162,7 +163,11 @@ fn _finish<W> (w:Study, wanted:i64, region:Vec<StudySpot>, moves:Vec<StudyMove<W
   r.seen = w.seen
   return r
 
-fn _search<R, W, C> (rules:R, start:StudyStart<W>, claim:C, wanted:i64, budget:i64) -> StudyResult<W> effects(alloc)
+struct _NoObserver (unused)
+fn _NoObserver.observe<R, W> (self, rules:R, spot:StudySpot, m:StudyMove<W>, d:ChainDecision<bytes>, node:StudyNode, moves:Vec<StudyMove<W>>) effects(pure)
+  return 1
+
+fn _search<R, W, C, V> (rules:R, start:StudyStart<W>, claim:C, wanted:i64, budget:i64, observer:V) -> StudyResult<W> effects(alloc)
   w = study_open 0 budget -1
   region = vec_new<StudySpot>
   moves = vec_new<StudyMove<W>>
@@ -200,8 +205,10 @@ fn _search<R, W, C> (rules:R, start:StudyStart<W>, claim:C, wanted:i64, budget:i
         continue
       end
       match d.answer
-        Refuse(_) => continue
-        Need(fact) => study_gap w STUDY_MISSING fact
+        Refuse(_) => 0
+        Need(fact) =>
+          study_gap w STUDY_MISSING fact
+          continue
         Accept(c) =>
           if (chain_recordable c) == 0
             w.why = STUDY_INVALID
@@ -224,17 +231,21 @@ fn _search<R, W, C> (rules:R, start:StudyStart<W>, claim:C, wanted:i64, budget:i
             vec_push moves m
           end
       end
+      if !(observer.observe rules spot m d w.current moves)
+        w.why = STUDY_INVALID
+        break
+      end
     end
   end
   return _finish w wanted region moves
 
 // Does the claim hold at the start and after every accepted request?
 fn study_always<R, W, C> (rules:R, start:StudyStart<W>, claim:C, budget:i64) -> StudyResult<W> effects(alloc)
-  return _search rules start claim 0 budget
+  return _search rules start claim 0 budget (alloc _NoObserver)
 
 // Can the requests lead to a point where the claim holds?
 fn study_can<R, W, C> (rules:R, start:StudyStart<W>, claim:C, budget:i64) -> StudyResult<W> effects(alloc)
-  return _search rules start claim 1 budget
+  return _search rules start claim 1 budget (alloc _NoObserver)
 
 // ---- What a complete search proved ----
 
@@ -271,3 +282,124 @@ fn study_covers<W> (r:StudyResult<W>, at:StudyStart<W>) effects(alloc)
   if r == 0 || r.verdict != STUDY_HOLDS || r.why != STUDY_EXHAUSTED; return 0; end
   if at == 0 || (chain_digest at.rule_id) == 0 || at.state == 0 || at.world == 0; return 0; end
   return r.seen[(_spot at.rule_id at.state (at.world.save)).key]
+
+// A study of what each reader can tell. Keep the search tree's back links
+// so two different histories can be recovered without another search.
+struct StudyAttempt<W>
+  before:StudySpot
+  move:StudyMove<W>
+  code:i64
+  detail:i64
+  result:bytes
+  node:StudyNode
+  moves:Vec<StudyMove<W>>
+end
+
+// Accepted steps BEFORE the move in question. The root has an empty history.
+fn StudyAttempt.history (self) -> Vec<StudyMove<W>> effects(alloc)
+  nodes = vec_new<StudyNode>
+  n = self.node
+  while n.parent != 0
+    vec_push nodes n
+    n = n.parent
+  end
+  out = vec_new<StudyMove<W>>
+  while nodes.len > 0
+    step = vec_pop nodes
+    vec_push out self.moves[step.move - 1]
+  end
+  return out
+
+struct StudySight<W>
+  verdict:i64
+  why:i64
+  question:i64
+  states:i64
+  attempts:i64
+  accepted:i64
+  cases:StudyCases<StudyAttempt<W>>
+end
+
+struct _Observer<W, V>
+  view:V
+  cases:StudyCases<StudyAttempt<W>>
+end
+
+// Freeze the question before the author inspects the result. A view can
+// retain its own buffers and reuse them while writing the answer.
+fn _Observer.observe<R> (self, rules:R, spot:StudySpot, m:StudyMove<W>, d:ChainDecision<bytes>, node:StudyNode, moves:Vec<StudyMove<W>>) effects(alloc)
+  match rules.open spot.rule_id spot.state
+    None => return 0
+    Some(state) =>
+      p = _point spot state (W.load (chain_copy spot.world)) 0
+      sent = study_move (chain_copy_request m.request) (chain_copy m.facts) (W.load (chain_copy (m.world.save)))
+      readers = self.view.sees p sent
+      if readers == 0; return 0; end
+      if readers.len == 0; return 1; end
+      visible = vec_new<StudyView>
+      audience = map_new<bytes, i64>
+      for v in readers
+        if v == 0 || v.reader == 0 || v.reader.len == 0 || v.shown == 0 || audience[v.reader]
+          return 0
+        end
+        audience[v.reader] = 1
+        vec_push visible (study_view (chain_copy v.reader) (chain_copy v.shown))
+      end
+      trial = alloc StudyAttempt<W>
+      trial.before = spot
+      trial.move = m
+      trial.code = chain_outcome d
+      trial.detail = chain_detail d
+      trial.node = node
+      trial.moves = moves
+      // sees may have edited its inputs. Reopen the original point and
+      // move. The search has already saved the successor and the reply.
+      match rules.open spot.rule_id spot.state
+        None => return 0
+        Some(before) =>
+          point = _point spot before (W.load (chain_copy spot.world)) 0
+          move = study_move (chain_copy_request m.request) (chain_copy m.facts) (W.load (chain_copy (m.world.save)))
+          extra:bytes = self.view.result point move d
+          if extra == 0; return 0; end
+          trial.result = chain_copy extra
+      end
+      answer = bytes_new (16 + trial.result.len)
+      chain_word answer trial.code
+      chain_word answer trial.detail
+      bytes_push answer trial.result
+      for v in visible
+        if !(self.cases.add v.reader v.shown answer trial); return 0; end
+      end
+      return 1
+  end
+
+struct _EveryPoint (unused)
+fn _EveryPoint.holds<S, W> (self, p:StudyPoint<S, W>) effects(pure)
+  return 1
+
+// V.sees(point, move) returns one StudyView per reader of this decision.
+// Include any visible parts of the request, facts and rule ID explicitly.
+// V.result(point, move, decision) selects additional facts to compare for
+// this request. Empty bytes ask for just the reply or reason. Returning 0
+// from either function invalidates the study. An empty reader list skips both
+// the question and its result.
+fn study_sees<R, W, V> (rules:R, start:StudyStart<W>, view:V, budget:i64) -> StudySight<W> effects(alloc)
+  observer = alloc _Observer<W, V>
+  observer.view = view
+  observer.cases = study_cases<StudyAttempt<W>>
+  s = alloc StudySight<W>
+  done = _search rules start (alloc _EveryPoint) 0 budget observer
+  s.why = done.why
+  s.question = done.question
+  s.states = done.states
+  s.attempts = done.attempts
+  s.accepted = done.accepted
+  s.cases = observer.cases
+  s.verdict = STUDY_UNSETTLED
+  if s.why == STUDY_INVALID; return s; end
+  if s.cases.unclear > 0
+    s.verdict = STUDY_BROKEN
+  elif s.why == STUDY_EXHAUSTED && s.cases.asked > 0
+    s.verdict = STUDY_HOLDS
+  end
+  return s

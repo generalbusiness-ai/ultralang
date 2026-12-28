@@ -95,6 +95,12 @@ that a scenario allows, using those same rules. Run `ultra run examples/chain`
 to try a lease, a loan across two services and a club that changes its
 booking rules. See [the examples](examples/chain/) for the code.
 
+Can people still check a booking if the new rule uses information they
+cannot see? Run `ultra run examples/chain/lending/views` to see two
+histories that look the same to a member but lead to different answers.
+[The design](docs/rfds/RFD0091-checking-decisions-with-partial-information.md) explains how to ask this
+question of your own rules.
+
 ### Live schema evolution and self-describing binaries
 
 Pure-Ultra `std/live` tracks scalar-register checkpoints (`ULIV` files) with schema compatibility checks, state-preserving migrations, and O(1) rollback across a bounded epoch history via `ultra live init`, `inspect`, `swap`, and `rollback`. Alongside checkpoints, every compiled artifact embeds its authenticated `UPUL` source capsule, making any binary inspectable and reproducibly rebuildable with `ultra pull`.

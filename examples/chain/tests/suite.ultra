@@ -1,8 +1,14 @@
 use study
+use ../audience/cases as cases
+use ../audience/sealed as bids
 use ../loan/desk
 use ../lease/futures as lease
 use ../lease/lease as shard
 use ../lease/models/five as model
+use ../lending/visibility as lending
+use ../lending/display as calendar
+use ../lending/scenario as club
+use ../lending/recall as recall
 
 test the_sender_records_only_a_report_about_the_exact_outstanding_send
   rule = loan_id 99
@@ -242,4 +248,186 @@ test a_retry_keeps_its_token_and_a_reader_checks_both_rules
     assert_eq copy.code CHAIN_OK
   end
   assert_eq (bytes_eq reader.tip.head owner.tip.head) 1
+end
+
+struct _LeaseView (clock)
+fn _LeaseView.sees (self, p:StudyPoint<shard.Lease, lease.World>, m:StudyMove<lease.World>) -> Vec<StudyView> effects(alloc)
+  readers = vec_new<StudyView>
+  if m.request.who != (shard.lease_id lease.B); return readers; end
+  shown = chain_copy p.rule_id
+  bytes_push shown p.state.save
+  if self.clock; bytes_push shown m.facts; end
+  vec_push readers (study_view m.request.who shown)
+  return readers
+
+fn _LeaseView.result (self, p:StudyPoint<shard.Lease, lease.World>, m:StudyMove<lease.World>, d:ChainDecision<bytes>) -> bytes effects(alloc)
+  return bytes_new 0
+
+test a_lease_holder_and_a_clock_can_explain_a_typed_decision
+  start = lease.lease_start shard.TEN (_held 0) 8 10
+  v = alloc _LeaseView
+  hidden = study_sees shard.lease_rules start v 4000
+  assert_eq hidden.verdict STUDY_BROKEN
+  assert_eq hidden.why STUDY_EXHAUSTED
+  v.clock = 1
+  shown = study_sees shard.lease_rules start v 4000
+  assert_eq shown.verdict STUDY_HOLDS
+  assert_eq shown.cases.asked hidden.cases.asked
+end
+
+test a_change_of_reader_reverses_which_booking_limits_are_clear
+  personal = lending.club_sight calendar.ASKED_DAY
+  assert_eq personal.states 183
+  assert_eq personal.attempts 3843
+  assert_eq personal.why STUDY_EXHAUSTED
+  assert_eq personal.cases.asked 4941
+  assert_eq (lending.count_views personal club.TWO_EACH 1).unclear 0
+  pooled = lending.count_views personal club.TWO_TOTAL 1
+  assert_eq pooled.views 99
+  assert_eq pooled.unclear 27
+  assert_eq pooled.covered 135
+  assert_eq pooled.asked 549
+  full = lending.club_sight calendar.ALL_DAYS
+  assert_eq full.why STUDY_EXHAUSTED
+  peers = lending.count_views full club.TWO_EACH 0
+  assert_eq peers.views 468
+  assert_eq peers.unclear 18
+  assert_eq peers.covered 72
+  assert_eq peers.asked 1098
+  assert_eq (lending.count_views full club.ONE_EACH 0).unclear 90
+  assert_eq (lending.count_views full club.TWO_TOTAL 0).unclear 0
+  for which in club.ONE_EACH..(club.TWO_TOTAL + 1)
+    reader = lending.count_views full which 1
+    assert_eq reader.views 234
+    assert_eq reader.unclear 0
+  end
+end
+
+// These scenarios are small enough to check every reported pair in both
+// directions. Submit the saved moves to a fresh owner on each side.
+fn _recreate (rules:ChainRules, start:StudyStart<cases.Meeting>, t:StudyAttempt<cases.Meeting>) effects(alloc)
+  book = chain_open (chain_start (chain_hash start.world.save) start.rule_id start.state)
+  for m in t.history
+    if (chain_submit book rules m.request m.facts).code != CHAIN_OK; return 0; end
+  end
+  if book.tip.state != t.before.state || book.tip.rules != t.before.rule_id; return 0; end
+  got = chain_submit book rules t.move.request t.move.facts
+  if got.code != t.code; return 0; end
+  if got.code == CHAIN_OK; return got.entry.reply == t.detail; end
+  return got.code == CHAIN_REFUSED && got.reason == t.detail
+
+fn _audience (which, states, all_views, limited_views, unclear) -> StudySight<cases.Meeting> effects(alloc)
+  all = cases.audience_check which 0
+  limited = cases.audience_check which 1
+  if all.verdict != STUDY_HOLDS || limited.verdict != STUDY_BROKEN; return 0; end
+  if all.why != STUDY_EXHAUSTED || limited.why != STUDY_EXHAUSTED; return 0; end
+  if all.states != states || limited.states != states; return 0; end
+  if all.cases.asked != limited.cases.asked || all.cases.views != all_views; return 0; end
+  if limited.cases.views != limited_views || limited.cases.unclear != unclear; return 0; end
+  rules = cases.meeting_rules which
+  start = cases.meeting_start which
+  for g in limited.cases.conflicts
+    one = g.one.source
+    other = g.other.source
+    if one.move.request.body != other.move.request.body || one.move.request.who != other.move.request.who; return 0; end
+    if one.code == other.code && one.detail == other.detail; return 0; end
+    if !(_recreate rules start one) || !(_recreate rules start other); return 0; end
+  end
+  return limited
+
+test hidden_offers_prevent_alice_from_checking_an_acceptance
+  s = _audience cases.SALE 37 148 94 6
+  assert (s != 0)
+  for g in s.cases.conflicts; assert (g.reader == "alice"); end
+  g = s.cases.conflicts[0]
+  a = g.one.source
+  b = g.other.source
+  assert_eq a.move.request.body[0] cases.ACCEPT
+  assert_eq a.move.request.body[1] 1
+  assert_eq a.history.len 1
+  assert_eq b.history.len 1
+  assert_eq a.history[0].request.body[0] cases.OFFER
+  assert_eq a.history[0].request.body[1] 1
+  assert_eq b.history[0].request.body[1] 2
+  assert_eq a.code CHAIN_OK
+  assert_eq b.code CHAIN_REFUSED
+  assert_eq b.detail cases.NO_SUCH_OFFER
+end
+
+test a_hidden_booking_matters_to_bob_even_when_alice_is_asking
+  s = _audience cases.BOOKING 9 36 34 2
+  assert (s != 0)
+  for g in s.cases.conflicts
+    assert (g.reader == "bob")
+    assert (g.one.source.move.request.who == (chain_hash (fmt "alice")))
+    assert_eq g.one.source.move.request.body[0] cases.FREE
+    assert_eq g.one.source.history[0].request.body[0] cases.OCCUPY
+  end
+  g = s.cases.conflicts[0]
+  assert_eq g.one.source.code CHAIN_OK
+  assert_eq g.other.source.code CHAIN_REFUSED
+  assert_eq g.other.source.detail cases.NO_SUCH_OCCUPANCY
+end
+
+test a_hidden_change_of_standing_matters_to_the_voter_and_the_applicant
+  s = _audience cases.CLUB 31 186 110 12
+  assert (s != 0)
+  voters = 0
+  applicants = 0
+  for g in s.cases.conflicts
+    if g.reader == "bob"; voters += 1; end
+    if g.reader == "dana"; applicants += 1; end
+    assert_eq g.one.source.move.request.body[0] cases.VOTE
+    assert_eq g.one.source.history[0].request.body[0] cases.STANDING
+  end
+  assert_eq voters 6
+  assert_eq applicants 6
+  g = s.cases.conflicts[0]
+  assert_eq g.one.source.code CHAIN_REFUSED
+  assert_eq g.one.source.detail cases.LAPSED
+  assert_eq g.other.source.code CHAIN_OK
+end
+
+test cy_cannot_tell_who_won_the_sealed_sale_from_two_bid_flags
+  replies = bids.auction_check 0 0 0
+  assert_eq replies.verdict STUDY_HOLDS
+  assert_eq replies.cases.views 5
+  for named in 0..2
+    s = bids.auction_check named 0 1
+    assert_eq s.why STUDY_EXHAUSTED
+    assert_eq s.states 13
+    assert_eq s.cases.views 5
+    assert_eq s.cases.unclear 1
+    assert_eq s.verdict STUDY_BROKEN
+    g = s.cases.conflicts[0]
+    assert (g.reader == "Cy")
+    assert_eq g.one.source.code CHAIN_OK
+    assert_eq g.other.source.code CHAIN_OK
+    assert_eq g.one.source.detail named
+    assert_eq g.other.source.detail (2 * named)
+    assert (g.one.source.result == (chain_hash (fmt "Ann")))
+    assert (g.other.source.result == (chain_hash (fmt "Bob")))
+    full = bids.auction_check named 1 1
+    assert_eq full.verdict STUDY_HOLDS
+    assert_eq full.cases.asked s.cases.asked
+  end
+end
+
+test a_counter_of_accepted_entries_resolves_six_of_the_stewards_views
+  g = recall.graph
+  assert (g != 0)
+  personal = lending.club_sight calendar.ASKED_DAY
+  shared = lending.club_sight calendar.ALL_DAYS
+  assert_eq personal.why STUDY_EXHAUSTED
+  assert_eq shared.why STUDY_EXHAUSTED
+  for mode in recall.CHANGES..(recall.AUTHOR + 1)
+    borrower = recall.counts g 1 mode
+    other = recall.counts g 0 mode
+    assert (recall.verify personal borrower 1 mode)
+    assert (recall.verify shared other 0 mode)
+    remaining = if mode < recall.COUNTER then 27 elif mode == recall.COUNTER then 21 else 0 end
+    assert_eq borrower.totals[club.TWO_TOTAL] remaining
+    assert_eq other.totals[club.ONE_EACH] (if mode < recall.AUTHOR then 90 else 0 end)
+    assert_eq other.totals[club.TWO_EACH] (if mode < recall.AUTHOR then 18 else 0 end)
+  end
 end
