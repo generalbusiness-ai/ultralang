@@ -76,7 +76,7 @@ for each piece of work.
 
 One `look` shows which cards are in each box and who is holding the others.
 The boxes are ordinary ones. The rule about `done` is a part that Una wrote,
-and she can change it like any other. [RFD0092](../../docs/rfds/RFD0092-sharing-work-in-a-world.md)
+and she can change it like any other. [RFD0092](../../docs/rfds/RFD0092-agents-sharing-work-in-a-running-world.md)
 describes a trial with four agents.
 
 ## Keep a world
