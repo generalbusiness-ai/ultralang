@@ -79,7 +79,9 @@ learned from old records.
 
 `ultra check` is the better choice for a machine that is written as a `state` block and
 always starts from its defaults. It finds every possible transition by reading the
-source, whereas `study` tries only the requests that you list.
+source, whereas `study` tries only the requests that you list. When you replace such a
+machine while it is running, `ultra live swap` makes the same kind of check from its
+current values.
 
 `study` is useful in these cases:
 

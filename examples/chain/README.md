@@ -13,6 +13,11 @@ use the libraries described in [RFD0081](../../docs/rfds/RFD0081-recorded-decisi
 
 ## Who can check the answer?
 
+The [reservation example](reservation/) is the shortest one, at about 130 lines. Clients
+reserve slots from a shared pool, and each sees only its own slots. Run `ultra run
+examples/chain/reservation` to see that a client can work out the answer when the limit is
+for each client, and can't when the limit is for the whole pool.
+
 Run `ultra run examples/chain/audience` to see what happens when the
 program hides an earlier event from someone who needs it. The [examples](audience/)
 cover a sale, a booking, a club vote, and a sealed bid. They use

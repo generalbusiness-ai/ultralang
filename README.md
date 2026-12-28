@@ -95,10 +95,10 @@ that a scenario allows, using those same rules. Run `ultra run examples/chain`
 to try a lease, a loan across two services and a club that changes its
 booking rules. See [the examples](examples/chain/) for the code.
 
-Can people still check a booking if the new rule uses information they
-cannot see? Run `ultra run examples/chain/lending/views` to see two
-histories that look the same to a member but lead to different answers.
-[The design](docs/rfds/RFD0091-checking-decisions-with-partial-information.md) explains how to ask this
+A new rule can also depend on information that some people can't see, so that
+they can no longer work out its decisions. Run `ultra run examples/chain/reservation`
+to see two situations that look the same to a client but lead to different answers.
+[The design](docs/rfds/RFD0091-decisions-constrained-by-partial-visibility.md) explains how to ask this
 question of your own rules.
 
 ### Live schema evolution and self-describing binaries

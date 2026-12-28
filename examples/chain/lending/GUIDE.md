@@ -1,7 +1,8 @@
 # Changing the rules while people are using them
 
-Ultra lets you replace the code of a running program. `ultra live swap` works out
-whether the program's current data fits the new version. When other people depend on
+Ultra lets you replace the code of a running program. For a program written as a `state`
+block, `ultra live swap` checks whether the new version can continue safely from the
+program's current values. When other people depend on
 the program, two more questions come up. Who is allowed to make the change? And what
 happens to the promises that the program has already made?
 

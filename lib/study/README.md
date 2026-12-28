@@ -147,11 +147,12 @@ A budget or missing fact can leave a valid pair but incomplete totals.
   its outcome `code`, the reply or reason in `detail`, and the extra bytes in
   `result`.
 
-The [Lending example](../../examples/chain/lending/visibility.ultra) uses
-three readers for every reservation. Run `ultra run examples/chain/lending/views`.
+For a short complete program, run `ultra run examples/chain/reservation`. The
+[Lending example](../../examples/chain/lending/visibility.ultra) uses three
+readers for every reservation. Run `ultra run examples/chain/lending/views`.
 The check compares current views. The [memory example](../../examples/chain/lending/recall.ultra)
 adds remembered observations with a separate search over pairs of histories.
-A consistent answer can still violate a rule you meant to enforce. See [RFD0091](../../docs/rfds/RFD0091-checking-decisions-with-partial-information.md).
+A consistent answer can still violate a rule you meant to enforce. See [RFD0091](../../docs/rfds/RFD0091-decisions-constrained-by-partial-visibility.md).
 
 For answers collected outside this search, use `use study/views` and
 `cases = study_cases<T>`. Call `cases.add reader shown answer source` with

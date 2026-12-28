@@ -38,6 +38,6 @@ needs only the reply, the first check is clear. If Cy also needs the
 winner, the search finds two answers. Revealing the bids lets Cy work
 out the winner, at the cost of disclosing the bids.
 
-See [RFD0091](../../../docs/rfds/RFD0091-checking-decisions-with-partial-information.md) for the
+See [RFD0091](../../../docs/rfds/RFD0091-decisions-constrained-by-partial-visibility.md) for the
 decision to make the result explicit, and the [library guide](../../../lib/study/README.md)
 for the calling convention.
