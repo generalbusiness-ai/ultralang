@@ -16,8 +16,9 @@ and destination each get their own mailbox turn. The last acceptance
 allows the source to release the item. One external admission at a time
 keeps the facts they checked valid until the release.
 
-An exit consults every fitted part, including an existing `lock` that just
-calls `turn_refuse`. On other objects the author opts in with `before move`.
+The author of a part opts in to these checks with `before move`, on an exit
+as on any other object. Exits in worlds saved before this rule keep their
+existing guards, such as a `lock` that just calls `turn_refuse`.
 This keeps an ordinary lantern from trying to light itself whenever somebody
 picks it up. A check gets a detached turn with the initiator, item, route,
 two places and the initiator's direct possessions. A refusal or a failed
@@ -43,7 +44,8 @@ one limit of 16 commands. The interpreter budget still applies separately
 to each call. This bounds recursion and lets other participants get a turn.
 
 The vocabulary is deliberately small. A part can speak, set or clear a
-setting on itself and go through a local exit if its host can move. Only
+setting on itself and go through a local exit if its host can move. While
+somebody carries its host, it can only set or clear a setting. Only
 portable containers can take, give, put or drop goods. An occupied tent
 can drive itself through an exit. Nobody can carry an occupied vehicle.
 Commands to build, publish, retire, edit other objects or give away a

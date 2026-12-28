@@ -25,9 +25,9 @@ so a follower cannot veto another builder's work.
 
 ## A value carries its type
 
-A value carries a type number, an edition and content. The three scalar
-codecs have fixed numbers −1 (text), −2 (colour) and −3 (number), all at
-edition 1. These numbers are part of the storage contract. The order of
+A value carries a type number, an edition and content. The four scalar
+codecs have fixed numbers −1 (text), −2 (colour), −3 (number) and −4
+(object), all at edition 1. These numbers are part of the storage contract. The order of
 a compiler enum and the spelling of a display name have no bearing on
 the format. Positive numbers refer to ordinary persistent actor IDs.
 

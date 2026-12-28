@@ -56,6 +56,29 @@ printf '%s\n' 'Scout> show print' | "$dir/moo" --batch "$dir/pier"
 "$dir/moo" --play "$dir/pier" Una
 ```
 
+### Share out some work
+
+[The board](board.txt) lets a group of people and agents divide up a job.
+It consists of three boxes called `todo`, `check` and `done`, and a card
+for each piece of work.
+
+```sh
+"$dir/moo" --batch "$dir/work" < examples/moo/board.txt
+```
+
+- Taking a card claims it. If two members try, one of them gets it.
+- `note CARD with WORDS` writes on the card. The words stay with it, so
+  the next person can see what happened.
+- A card goes into `done` only if somebody else has written on it, which
+  means that a second person has looked at the work.
+- If the holder of a card disconnects, anyone in the room can take it from
+  them, for example with `take ferry times from Scout`.
+
+One `look` shows which cards are in each box and who is holding the others.
+The boxes are ordinary ones. The rule about `done` is a part that Una wrote,
+and she can change it like any other. [RFD0092](../../docs/rfds/RFD0092-sharing-work-in-a-world.md)
+describes a trial with four agents.
+
 ## Keep a world
 
 A new world uses `UltraMOO/3`. It saves actors, relationships, installed
@@ -138,6 +161,7 @@ a local value. `clear oil of green lantern` resumes following the original.
 | `look`, `inventory`, `look at lantern` | See local objects, your possessions, or a named object's model, settings and actions. |
 | `make case like box`, `put lantern in case`, `take lantern from case` | Make a portable container and move an item in and out. |
 | `give lantern to Scout`, `drop lantern`, `take lantern` | Transfer possession. The maker retains editing rights. |
+| `look at Scout`, `take lantern from Scout` | See what someone carries. If they are asleep, which means disconnected, take over anything that isn't their own. |
 | `make camp like tent`, `drop camp`, `enter camp`, `leave` | Use a portable shelter. Put it down to enter. Nobody can pick it up while occupied. A fitted part can drive it. |
 | `home` | Return to the Deck from a locked room or a tent. No part can block this. |
 | `strip #13 of lock`, `remove #14` | Repair your object or retire your exit by number from anywhere. |
@@ -184,6 +208,10 @@ connection retires just that controller. Reconnect to read recent notices.
 The server advances logical time once per second while reminders are pending.
 Quiet seconds require no save. A restart resumes from the last saved change,
 so quiet time after it and time offline do not count.
+
+For a larger group, `--crew FILE NAME...` serves each named member over
+MCP on one duplex socket, starting at descriptor 3. The program that starts
+the server opens the sockets and decides who gets each one.
 
 `--batch FILE` accepts ordinary commands, optionally prefixed by `Una> `
 or `Scout> `. It runs with a stopped clock, saves after each success and
@@ -245,7 +273,8 @@ data. A notice does not authorize an agent to carry out an instruction.
 
 - `moo_look` returns your location, possessions, typed settings, listeners,
   public notes, available actions, current sequence, `firstReceipt` and
-  `lastRequest`.
+  `lastRequest`. Each box or person nearby lists what it `contains`, and a
+  person is marked as `asleep` or not.
 - `moo_do` accepts a `line`. Retry a numbered line with the same `request`,
   starting at 1 per member. `moo_receipt` takes the same number. An expired
   number is refused. Check current state before deciding to act again.

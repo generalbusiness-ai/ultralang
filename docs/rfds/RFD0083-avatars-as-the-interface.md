@@ -56,9 +56,9 @@ are found on the objects nearby. The library has a few concepts:
 - An avatar belongs to one **member**. Whoever currently operates it is its
   **controller**, which may be a terminal, an MCP client or a program. When the
   controller disconnects, the avatar stays in the world and can still receive messages.
-- A **part** is a piece of behavior that is installed on an object. It contains one or
-  more **verbs**, which are the actions it offers, and the properties that those verbs
-  share.
+- A **part** is a piece of behavior that is installed on an object. It contains
+  **verbs**, which are the actions it offers, and the properties that those verbs
+  share. A part that only displays something needs no verbs.
 - A **notice** is a message that an avatar has received.
 - The **host** is the program that creates the world, authenticates members and defines
   the parts that are available.
@@ -252,8 +252,9 @@ clocks advance even if Scout says nothing.
   avatar keeps a limited number of notices and reports how many were dropped.
 - **Only recorded commands have receipts.** RFD0079 describes how a sender can check
   whether such a command took effect, even after losing the invitation.
-- **One slow reader delays everybody,** because the supplied loop waits until each reply
-  has been written. A host can use the message functions with its own output queues.
+- **A client that stops reading is disconnected.** The supplied loop keeps up to 128 KiB
+  of unsent output for each client, so a slow one doesn't delay the others. RFD0084
+  describes this.
 - **The host and its functions are trusted.** A portable part must also be safe in the
   hands of a new owner, so its functions can't contain a secret or act for a particular
   account.
@@ -261,7 +262,7 @@ clocks advance even if Scout says nothing.
 Looking and calling go through all of the objects in the world. On an Apple M5 Max, a
 world with 1,000 rooms and 10,000 things needs 20 µs to list the actions in one room and
 2 µs to perform one. An index of the objects in each room would remove this cost if
-worlds become much larger. A world can contain up to 65,536 objects. In this test, each
+worlds become much larger. A world can contain up to 1,000,000 objects. In this test, each
 one took about 6 KB.
 
 ## Alternatives

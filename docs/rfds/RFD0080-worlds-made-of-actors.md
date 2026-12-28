@@ -85,7 +85,8 @@ acceptance the source releases the item, the destination admits it and the
 item receives its numbered position. It ignores stale positions. A broken
 delivery stops the world and disables saving.
 
-Hands, rooms, boxes and tents count direct occupants. Ownership controls
+Hands, rooms, boxes and tents count direct occupants. A limit on the Deck
+also reserves a place for each member who is elsewhere. Ownership controls
 editing. Possession controls carrying and giving. A person can enter a
 standing tent. Nobody can pick it up with someone inside. A tent can
 drive itself through an exit and keep its passengers. The exit, moving

@@ -98,9 +98,9 @@ A creature can have several **parts**, such as `fear` and `hunger`. Each one is 
 separate state machine with its own clock, so Ash can be frightened and hungry at the
 same time.
 
-A model can also supply other values that the game looks up, such as the color of a
-coat, a sound, the number of rations that a new wolf starts with, or the name of a
-function that finds a path. These are defaults for new creatures. The food that a wolf
+A model can also supply other numbers that the game looks up, such as the color of a
+coat, which sound to play, the number of rations that a new wolf starts with, or which
+way of finding a path to use. These are defaults for new creatures. The food that a wolf
 has left belongs to that wolf, so a change to the starting number never refills a bag.
 
 ## How it works

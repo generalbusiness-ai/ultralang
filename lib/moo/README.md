@@ -37,7 +37,7 @@ fn visit () effects(io)
 | `moo_join w member name` | Enroll a unique positive host identity on the Deck. Return the object ID or 0. |
 | `moo_steward w member` | Choose an enrolled member to own the Deck. Everyone can open ways from it. The steward can describe it, set its capacity and close ways there. |
 | `moo_attach w member` | Return a session or 0. A fresh controller retires its predecessor. The host authenticates members. |
-| `moo_disconnect s` | Release that controller. The avatar stays in the world. |
+| `moo_disconnect s` | Release that controller. The avatar stays in the world, asleep. Others there can take what it carries, except its own things. |
 | `moo_do s line` | Run one command and drain its mail. The reply has `ok`, `text` and `changed`. |
 | `moo_request s number line` | Use 0 for an unnumbered command. Positive numbers start at 1 and advance on success. Repeating one of the last 256 accepted numbers with the same line returns its original text with `repeated` set and `changed` clear. |
 | `moo_receipt s number` | Retrieve this member's earlier reply or 0. JSON-RPC IDs are separate. |

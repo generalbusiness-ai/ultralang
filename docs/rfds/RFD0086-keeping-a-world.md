@@ -21,10 +21,10 @@ once, however many actors use it. Descriptors, controller sessions, native
 pointers, bytecode and derived model images never cross the boundary.
 
 Each file begins with a BLAKE3 digest of the remaining bytes, a newline
-and `UltraMOO/2`. The following lines are JSON arrays. A tag identifies
+and `UltraMOO/3`. The following lines are JSON arrays. A tag identifies
 the record kind. The world row stores capacity, mailbox depth, address
-high-water mark, last recorded logical time, change number and last issued
-part edition. Actor numbers never move. A retired slot reserves its number
+high-water mark, last recorded logical time, change number, last issued
+part edition and the identity of its event history. Actor numbers never move. A retired slot reserves its number
 so that receipts, references and old actions cannot name a replacement.
 The capacity still bounds all addresses issued during the world's lifetime.
 
@@ -33,9 +33,9 @@ first. Each row contains the change number, digest of the exact resulting
 state and up to 16 recent inputs from that batch. The file-backed server
 checkpoints after each change. A host saving in-memory work less often
 has several operations per checkpoint. After 16 checkpoints the oldest
-row expires. Positive per-member request numbers have a separate permanent
-receipt index. That index preserves the answer as given, even if the
-world later changes its vocabulary.
+row expires. Each member's last 256 numbered replies are kept separately,
+as described in RFD0090. A retained reply stays as it was given, even if
+the world later changes its vocabulary.
 
 Opening a snapshot checks the envelope before decoding. The loader builds
 a private world, checks identities and references, and walks both forests
