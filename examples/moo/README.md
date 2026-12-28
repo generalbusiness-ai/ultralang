@@ -173,8 +173,10 @@ each participant. Use one of these modes for simultaneous clients.
 | `--together FILE` | Scout over MCP | Una in a terminal |
 | `--pair FILE` | Una over MCP | Scout over MCP |
 
-For example, launch `"$dir/moo" --together "$dir/sky" 3</dev/tty 4>/dev/tty`
-from a terminal with the MCP client connected to standard input and output.
+For example, launch `"$dir/moo" --together "$dir/sky" 3<"$terminal" 4>"$terminal"`
+with the MCP client connected to standard input and output. Set `terminal`
+to what `tty` prints in the window that Una uses. On macOS the server can't
+wait for input from `/dev/tty` itself.
 For a single stdio connection use `--mcp FILE [Una|Scout]`. It defaults to
 Scout. `--play FILE [Una|Scout]` defaults to Una. Both need pollable input.
 Each connection has 128 KiB of pending output. A closed or overflowing

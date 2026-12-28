@@ -45,13 +45,15 @@ action from this menu.
 ```text
 9
 8 {"topic":"Is the title legible?"}
+look
 share 6 5
 look
 ```
 
-The first command reports `No feedback yet.` The last menu shows that
-only Ivo, avatar 5, has guest access to Ada's part. Ada keeps the private
-`focus` and `latest` actions.
+The first command reports `No feedback yet.` Setting the topic replaces the
+actions of that part, so `look` refreshes the menu before Ada shares it.
+The last menu shows that only Ivo, avatar 5, has guest access to Ada's
+part. Ada keeps the private `focus` and `latest` actions.
 
 Set the type and try a print.
 
@@ -164,7 +166,8 @@ Try the approval by hand.
 4. Ask Ada's client to print again. Both participants see the new print.
 
 Send EOF in the terminal and disconnect the MCP client. Each controller
-can leave independently. The process exits when both inputs close.
+can leave independently. The process exits when both inputs close. On macOS
+the server isn't told when a named pipe closes, so stop it yourself.
 The named pipes belong to this session. A new run starts a new world.
 
 To connect two MCP clients instead, a supervisor can start `--pair`
